@@ -5697,6 +5697,11 @@ impl Cx<'_> {
             (None, None)
         };
         fn_only |= want_kind == Some("Fn");
+        let path_callback = self.texts.path_callbacks.contains(&(c as *const Expr as usize));
+        if path_callback {
+            let mut g = self.insts.lock().unwrap();
+            if g.path_callbacks.insert(cid) { g.fx_log.push(cid); }
+        }
         let param_bounds = self.texts.closure_param_bounds.get(&(c as *const Expr as usize)).cloned();
         let cd = &prog.closures[&cid];
         let sig0 = &prog.sigs[cid as usize];
@@ -5978,6 +5983,7 @@ impl Cx<'_> {
                 &[],
                 None,
                 None,
+                path_callback,
             );
             if sol[ri].is_none() {
                 // A destructured input can require the closure body's own

@@ -665,6 +665,15 @@ impl Cx<'_> {
             Expr::AssignOp(op, l, r, _) => (op.as_str(), &**l, &**r, true),
             _ => unreachable!(),
         };
+        if !self.texts.path_ops.is_empty() && let Expr::Binary(_, _, _, sp) = e
+            && self.texts.path_ops.contains(&(sp.at, crate::ast_infer::expr_hash(e)))
+        {
+            let callee = Expr::Path(None, crate::acg::path_of("__exr_path_cmp"));
+            let call = Expr::Call(Box::new(callee), vec![left.clone(), right.clone()]);
+            let zero = Expr::Lit("0i32".into(), Default::default());
+            let cmp = self.keep_expr(Expr::Binary(op.into(), Box::new(call), Box::new(zero), *sp));
+            return self.expr(cmp, expected);
+        }
         // (`s[r] == s[k]` with Range values: the operands as their written ranges (quick-xml, #304), so the comparison
         // sees the slices the type inference saw)
         if (matches!(left, Expr::Index(..)) || matches!(right, Expr::Index(..))) && crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {

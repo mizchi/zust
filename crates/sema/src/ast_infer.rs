@@ -500,6 +500,8 @@ struct Inf<'p> {
     // binding over one is a path value, `obj.strip_prefix(dir)` std's Path::strip_prefix (cc))
     path_slice_vars: crate::fxhash::FxSet<u32>,
     path_to_owned_calls: Vec<u64>,
+    path_callbacks: Vec<usize>,
+    path_ops: Vec<(crate::parse::Pos, u64)>,
     as_ref_text_results: crate::fxhash::FxMap<usize, crate::program::TextTarget>,
     os_texts: Option<Box<OsTextHints>>,
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
@@ -639,6 +641,8 @@ pub struct TextTypes {
     pub os_string_calls: Box<[(crate::parse::Pos, u64)]>,
     pub types: crate::fxhash::FxMap<u64, Option<Ty>>,
     pub path_to_owned: Vec<u64>,
+    pub path_callbacks: Vec<usize>,
+    pub path_ops: Vec<(crate::parse::Pos, u64)>,
     pub as_ref_text_results: crate::fxhash::FxMap<usize, crate::program::TextTarget>,
     pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
     pub future_operand_hints: Option<Box<crate::fxhash::FxMap<usize, Ty>>>,
@@ -688,7 +692,7 @@ pub fn infer_ctx(
     ret: Option<Ty>,
     root: Option<(u32, u32)>,
 ) -> Full {
-    infer_ctx_margs(prog, recv, params, body, sig, env, extra, ret, root, &[], None, None).0
+    infer_ctx_margs(prog, recv, params, body, sig, env, extra, ret, root, &[], None, None, false).0
 }
 
 /// infer_ctx of a fn whose result is written as an `impl Trait` (`written`): the bindings of its bounds constrain the
@@ -705,7 +709,7 @@ pub fn infer_ctx_opaque(
     written: Option<&PTy>,
     root: Option<(u32, u32)>,
 ) -> Full {
-    infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, &[], (ret, written), root, &[], false, None).0
+    infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, &[], (ret, written), root, &[], false, None, false).0
 }
 
 /// infer_ctx と同じで、読んだマクロの引数も返す
@@ -723,12 +727,13 @@ pub fn infer_ctx_margs(
     gen_params: &[(String, Ty)],
     source_origin: Option<(u32, u32)>,
     written: Option<&PTy>,
+    path_callback: bool,
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
     // (a result written with an `impl Trait` in it, `-> Option<impl Iterator<Item = u32>>` too: its bindings
     // constrain the body's types, as the hidden type's inference has them, infer_ctx_opaque. The program's own fns
     // only: the prelude's are written with their literals' types)
     let written = written.filter(|ty| crate::ast_summary::has_impl(ty, 0) && root.is_some_and(|(fn_id, _)| prog.is_user_fn(fn_id)));
-    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, (ret, written), root, gen_params, ordered, source_origin);
+    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, (ret, written), root, gen_params, ordered, source_origin, path_callback);
     let mut result = run(false);
     if result.3.is_some() { result.3 = run(true).3; }
     result
@@ -743,13 +748,13 @@ pub fn const_pointee(prog: &Program, e: &Expr) -> Option<Ty> {
 
 /// Infer the types within a constant initializer, with its own local bindings and expected type.
 pub fn infer_const(prog: &Program, env: &TyEnv, body: &Block, want: Option<Ty>) -> (Full, MacroArgs, TextTypes) {
-    let (inferred, margs, texts, _) = infer_block(prog, false, &[], body, (&[], &[]), env, &[], (want, None), None, &[], false, None);
+    let (inferred, margs, texts, _) = infer_block(prog, false, &[], body, (&[], &[]), env, &[], (want, None), None, &[], false, None, false);
     (inferred, margs, texts)
 }
 
 /// Infer local types for the interpreter of an already instantiated const function.
 pub(crate) fn const_fn_locals(prog: &Program, env: &TyEnv, body: &Block, args: &[(String, Ty)], result: Ty) -> LetTypes {
-    let ((locals, _, _), _, _, _) = infer_block(prog, false, &[], body, (&[], &[]), env, args, (Some(result), None), None, &[], false, None);
+    let ((locals, _, _), _, _, _) = infer_block(prog, false, &[], body, (&[], &[]), env, args, (Some(result), None), None, &[], false, None, false);
     locals
 }
 
@@ -769,7 +774,7 @@ pub fn infer_opaque_return(
     infer_block(
         prog, recv, params, body,
         (&sig.params, &sig.generics), env, &[], (expected, written),
-        Some((root, 0)), &[], false, None,
+        Some((root, 0)), &[], false, None, false,
     ).0.1
 }
 
@@ -787,6 +792,7 @@ fn infer_block(
     gen_params: &[(String, Ty)],
     ordered_arguments: bool,
     source_origin: Option<(u32, u32)>,
+    path_callback: bool,
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
     let clo_root = root.map(|(r, base)| (r, base, body as *const Block));
     // (inference outside the fn's compilation (an opaque return's) sees the trait imports its compilation sees)
@@ -867,6 +873,8 @@ fn infer_block(
         path_values: Default::default(),
         path_slice_vars: Default::default(),
         path_to_owned_calls: Vec::new(),
+        path_callbacks: Vec::new(),
+        path_ops: Vec::new(),
         as_ref_text_results: Default::default(),
         os_texts: None,
         box_try_into: vec![],
@@ -959,6 +967,10 @@ fn infer_block(
         s.scopes[0].push((name, v));
     }
     if prog.track_path_values {
+        // Option::map's one input follows the optional closure environment.
+        if path_callback && let Some(&input) = pvars.last() {
+            s.path_values.insert(input, PathNesting::PATH);
+        }
         for ((pat, ty), &variable) in params.iter().zip(pvars.iter().skip(usize::from(recv))) {
             if matches!(pat, Pat::Ident(_, _, _, None)) {
                 if let Some(path) = s.written_path_type(ty) {
@@ -1321,6 +1333,8 @@ fn infer_block(
         future_operand_hints: (!future_operand_hints.is_empty()).then(|| Box::new(future_operand_hints)),
         types: texts,
         path_to_owned: s.path_to_owned_calls,
+        path_callbacks: s.path_callbacks,
+        path_ops: s.path_ops,
         as_ref_text_results: s.as_ref_text_results,
         os_string_calls: s.os_texts.map_or_else(Box::default, |hints| hints.calls.into_boxed_slice()),
         opaque_call_types: s.opaque_call_types,
@@ -5963,6 +5977,16 @@ impl Inf<'_> {
                 }
                 v
             }
+            Expr::Binary(op, l, r, sp) if self.prog.track_path_values && matches!(op.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=") => {
+                let left = self.expr(l);
+                let right = self.expr(r);
+                if (self.is_path(left) || self.path_value(l)) && (self.is_path(right) || self.path_value(r))
+                    && (self.no_record == 0 || self.pos_record > 0)
+                {
+                    self.path_ops.push((sp.at, expr_hash(e)));
+                }
+                self.binary_vars(op, left, right)
+            }
             Expr::Binary(op, l, r, _) => self.binary(op, l, r),
             // (構文木の AssignOp の演算子は `=` を除いたもの: `+=` は "+")
             Expr::AssignOp(op, l, r, _) => self.binary(&format!("{op}="), l, r),
@@ -6051,6 +6075,9 @@ impl Inf<'_> {
             Expr::Continue(..) => self.known(Ty::Never),
             Expr::Call(f, args) => {
                 let result = self.call(f, args, self.aggregate_var(e));
+                if self.prog.track_path_values && self.path_value(e) {
+                    self.path_values.insert(result, PathNesting::PATH);
+                }
                 if self.prog.track_os_text() {
                     self.record_text_constructor(f, result);
                 }
@@ -6183,6 +6210,19 @@ impl Inf<'_> {
                         self.path_values.insert(result, path);
                     }
                     return result;
+                }
+                if self.prog.track_path_values && matches!(name.as_str(), "starts_with" | "ends_with")
+                    && args.len() == 1 && self.named_trait.is_none()
+                {
+                    let receiver = self.expr(recv);
+                    if self.is_path(receiver) || self.path_value(recv) {
+                        if self.no_record == 0 || self.pos_record > 0 {
+                            self.path_ops.push((sp.at, expr_hash(e)));
+                        }
+                        let _ = self.expr(&args[0]);
+                        return self.known(Ty::Bool);
+                    }
+                    self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
                 }
                 if let Some(id) = self.prog.path_to_owned
                     && name == "to_owned" && tf.is_empty() && args.is_empty()
@@ -8197,7 +8237,14 @@ impl Inf<'_> {
                     } else {
                         sid
                     };
+                    // Preserve the borrowed Path behind Some even after its type erases to &str.
+                    let nested = if self.prog.track_path_values && xs.len() == 1
+                        && self.prog.struct_index.get("Option") == Some(&self.prog.base_of(sid))
+                    {
+                        self.path_values.get(&xs[0].1).and_then(|path| path.wrap(PathWrapper::Option))
+                    } else { None };
                     let v = self.adt_ctor(sid, Some(vi), xs);
+                    if let Some(path) = nested { self.path_values.insert(v, path); }
                     // A variant selected through Self constructs the enclosing impl's
                     // instance, even when its fields do not use every type parameter.
                     if let [owner, _] = segs.as_slice()
@@ -11577,6 +11624,9 @@ impl Inf<'_> {
             if let Some(Shape::Clo(start, 1)) = self.shape[root as usize] {
                 let parameter = self.adt_args[start as usize];
                 self.path_values.insert(parameter, path);
+                if path == PathNesting::PATH {
+                    self.path_callbacks.push(crate::program::strip_parens(argument) as *const Expr as usize);
+                }
             }
         }
         // `it.zip(&v)` / `it.chain([x])`: Vec / スライス / 配列の引数はそのイテレータの型

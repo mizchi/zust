@@ -2910,6 +2910,15 @@ impl Cx<'_> {
             let call = self.keep_expr(Expr::MethodCall(recv.clone(), "to_path_buf".into(), Vec::new(), Vec::new(), msp));
             return self.method_call_inner(call, expected);
         }
+        if matches!(method.as_str(), "starts_with" | "ends_with") && self.explicit_trait.is_none()
+            && let [other] = margs.as_slice() && !self.texts.path_ops.is_empty()
+            && self.texts.path_ops.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
+        {
+            let helper = if method == "starts_with" { "__exr_path_starts_with" } else { "__exr_path_ends_with" };
+            let callee = with_targs(helper, gargs, msp.at);
+            let call = self.keep_expr(Expr::Call(Box::new(callee), vec![(**recv).clone(), other.clone()]));
+            return self.expr(call, expected);
+        }
         if self.prog.path_strip_prefix.is_some() && method == "strip_prefix" && self.explicit_trait.is_none()
             && let [prefix] = margs.as_slice()
             && self.peek(recv).is_some_and(|ty| self.strip_refs(ty) == Ty::Str)
