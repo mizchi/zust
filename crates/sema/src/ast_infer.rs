@@ -9813,6 +9813,39 @@ impl Inf<'_> {
         prog.resolve_env_edition(&result, self.env, self.edition).ok()
     }
 
+    /// Of the methods named n that the receiver's instance has (id, the one its lookup took, the others of its name, and
+    /// a blanket impl's), the one of the trait that the bounds of the receiver's type parameter (gen_ty) declare it in,
+    /// when that is another than id's and only one of them is of it
+    #[cold]
+    #[inline(never)]
+    fn bound_trait_pick(&self, recv: &Expr, n: &str, id: u32) -> Option<u32> {
+        let prog = self.prog;
+        let mut g = self.gen_ty(recv, 0)?;
+        while let Ty::Ref(_, i) = g {
+            g = *i;
+        }
+        let Ty::Param(k) = g else { return None };
+        let (_, bounds) = prog.sigs.get(self.gen_root? as usize)?.generics.get(k as usize)?;
+        let short = |tr: &str| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next().unwrap_or(tr).to_string();
+        let trait_of = |c: u32| prog.sigs[c as usize].impl_trait.as_deref().or(prog.sigs[c as usize].trait_of.as_deref()).map(short);
+        // (the bound's trait that declares n, or whose supertrait does)
+        let mut declaring = bounds.iter().filter_map(|b| {
+            let tr = b.split('<').next().unwrap_or(b).trim();
+            prog.dyn_methods(tr).into_iter().find(|&d| prog.names[d as usize].rsplit("::").next() == Some(n)).and_then(trait_of)
+        });
+        let want = declaring.next()?;
+        if declaring.next().is_some() || trait_of(id).as_deref() == Some(want.as_str()) {
+            return None;
+        }
+        let name = &prog.names[id as usize];
+        let mut picks = std::iter::once(id)
+            .chain(prog.overloads.get(name).into_iter().flatten().copied())
+            .chain(prog.blanket_method(n))
+            .filter(|&c| prog.sigs[c as usize].has_self && trait_of(c).as_deref() == Some(want.as_str()));
+        let pick = picks.next()?;
+        picks.all(|c| c == pick).then_some(pick)
+    }
+
     /// method_call's for a method in Program::ref_dispatch: the probe's walk (Program::ref_impl_walk) of the receiver's
     /// type, of a type parameter as the generic body writes it (gen_ty) or of a type of its own. None where it takes
     /// another method, method_call_rest's (the receiver inferred is kept for it, pre_recv)
@@ -9947,6 +9980,24 @@ impl Inf<'_> {
                 // (only a constant a trait of T's bounds declares of Self's type, `const ZERO: Self`; not `const N:
                 // u32`, nor another trait's)
                 self.prog.bound_const_is_self(&gens[i].1, &p.segs[1].name).then_some(Ty::Param(i as u8))
+            }
+            // (`D::new()`, an associated fn of a type parameter's bound whose result is Self: a value of D, as
+            // `T::ZERO`; ed25519-dalek's `let mut h = CtxDigest::new();` of `CtxDigest: Digest`)
+            Expr::Call(callee, _) if !self.prog.user_traits.is_empty() => {
+                let Expr::Path(None, p) = &**callee else { return None };
+                if p.segs.len() != 2 || !p.segs.iter().all(|s| s.args.is_empty()) {
+                    return None;
+                }
+                let gens = &self.prog.sigs.get(self.gen_root? as usize)?.generics;
+                let i = gens.iter().position(|g| g.0 == p.segs[0].name && !g.1.is_empty())?;
+                let prog = self.prog;
+                gens[i].1.iter().any(|b| {
+                    let tr = b.split('<').next().unwrap_or(b).trim();
+                    prog.tdb.user.contains(tr) && prog.dyn_methods(tr).into_iter().any(|d| {
+                        let sig = &prog.sigs[d as usize];
+                        !sig.has_self && sig.ret == Ty::Param(0) && prog.names[d as usize].rsplit("::").next() == Some(p.segs[1].name.as_str())
+                    })
+                }).then_some(Ty::Param(i as u8))
             }
             Expr::Path(None, p) if p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let v = self.lookup(&p.segs[0].name)?;
@@ -10967,6 +11018,17 @@ impl Inf<'_> {
             && self.prog.impl_bounds_surely_fail(id, t)
         {
             callee = self.prog.self_method_at(inst, n, wrap);
+        }
+        // (a receiver of a type parameter as the generic body writes it, whose bounds' trait has the method, beside another
+        // trait's method of the name that the instance has: the bound's, as the lowering's bound_method_call takes it,
+        // so its arguments are typed by it; ed25519-dalek's `h.update([1])` of a `CtxDigest: Digest` at sha2's
+        // Sha512, whose Update::update takes a `&[u8]` beside Digest's `impl AsRef<[u8]>`)
+        if let Some(id) = callee && self.named_trait.is_none() && self.clo_depth == 0 && self.gen_root.is_some()
+            && prog.sigs[id as usize].impl_trait.is_some()
+            && (prog.blanket.contains_key(n) || prog.overloads.contains_key(&prog.names[id as usize]))
+            && let Some(pick) = self.bound_trait_pick(recv, n, id)
+        {
+            callee = Some(pick);
         }
         // Tuple impls share a method table even when their element types differ.
         // Ignore an out-of-scope trait and let the visible impl infer an integer
