@@ -194,7 +194,7 @@ pub struct Info {
     /// effects whose handlers all resume in tail position (see [`direct_effects`]): in JS they are plain calls to the
     /// handler's arm, not generators
     pub direct: BTreeSet<String>,
-    /// Expression types for Rust lowering, including ordinary helpers reached from Wasm.
+    /// The type of each expression (Rust lowering, and what the JS of an `Option` is)
     pub ty: HashMap<Id, Ty>,
     /// each `?`: the enum of its value (`Option` / `Result`)
     pub tries: HashMap<Id, String>,
@@ -328,6 +328,7 @@ pub struct Checker {
     in_async: bool,
     /// (the closure about to be checked is an `async` one)
     next_closure_async: bool,
+    /// (Rust is written too: from the types of every expression, and of every generic call)
     record_types: bool,
     /// (checked when the function is done, once inference has decided the types)
     deferred: Vec<(Pos, Id, &'static str, Ty)>,
@@ -1803,9 +1804,7 @@ impl Checker {
 
     fn infer(&mut self, e: &Expr, expect: Option<&Ty>) -> Ty {
         let t = self.infer_kind(e, expect);
-        if self.record_types {
-            self.tys.push((e.id, t.clone()));
-        }
+        self.tys.push((e.id, t.clone()));
         t
     }
 

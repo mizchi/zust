@@ -1,7 +1,7 @@
 import { asks, both, call, find, i32, keep$f64, f64, load, or_zero, positive } from "./users.js";
 import type { User } from "./users.js";
 
-const users: User[] = [{ id: i32(1), nick: { TAG: "None" } }];
+const users: User[] = [{ id: i32(1), nick: undefined }, { id: i32(2) }];
 const u = find(users);
 if (u) {
   const id: number = u.id;
@@ -24,6 +24,7 @@ if (r.done) {
   const v: number | undefined = r.value;
   console.log(v);
 }
-// @ts-expect-error: `undefined` is `None`
+// @ts-expect-error: `None` is `undefined`
 or_zero({ TAG: "None" });
-console.log(n, s, k);
+const nick: string | undefined = users[0].nick;
+console.log(n, s, k, nick);

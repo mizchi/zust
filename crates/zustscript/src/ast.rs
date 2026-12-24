@@ -274,10 +274,21 @@ pub enum WS {
     Arr(Box<WS>),
     /// (Rust type, fields)
     Rec(String, Vec<(String, WS)>),
-    /// An enum: its variant's index as a u32, then that variant's fields. `key`: the JS property holding the tag
-    /// (`TAG`, or a TS union's `kind`); None: the JS value is the tag string itself. Each variant: its Rust name, its
+    /// An enum: its variant's index as a u32, then that variant's fields. Each variant: its Rust name, its
     /// JS tag, and its fields by JS name
-    Enum { rt: String, key: Option<String>, variants: Vec<(String, String, Vec<(String, WS)>)> },
+    Enum { rt: String, held: Held, variants: Vec<(String, String, Vec<(String, WS)>)> },
+}
+
+/// How JS tells the variants of an enum that crosses to wasm
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// by the tag in this property
+    Key(String),
+    /// the value is the tag, a string
+    Text,
+    /// the prelude's `Option`: `None` is `undefined`, `Some(x)` is `x` (an `x` that may be one itself: in a box, see
+    /// `$some` in js.rs)
+    Option,
 }
 
 /// The shape of a value that crosses the boundary as slots
@@ -287,9 +298,9 @@ pub enum VTy {
     Scalar(WTy),
     /// (Rust type, fields)
     Record(String, Vec<(String, VTy)>),
-    /// (Rust type, the JS property holding the tag or None for a string, variants: Rust name, JS tag, fields by JS
+    /// (Rust type, how JS tells the variants, variants: Rust name, JS tag, fields by JS
     /// name): one i32 slot for the tag, then the slots of every variant's fields
-    Enum(String, Option<String>, Vec<(String, String, Vec<(String, VTy)>)>),
+    Enum(String, Held, Vec<(String, String, Vec<(String, VTy)>)>),
 }
 
 impl VTy {
@@ -390,44 +401,7 @@ pub struct ZscFn {
     pub native: bool,
 }
 
-/// Where an exported function meets TS code with an `Option<T>`: there it is `T | undefined`
-pub struct Boundary {
-    /// each argument
-    pub args: Vec<bool>,
-    pub ret: bool,
-    /// (the result is a `Promise` of one)
-    pub promise: bool,
-}
-
-impl Boundary {
-    /// None: every value of the signature is the same on both sides. (An `Option` in a record, an array or a function
-    /// stays as it is, as in an `extern`; so do `Option<Option<T>>` and `Option<()>`, which `undefined` cannot tell)
-    pub fn of(args: &[(String, TyS)], ret: Option<&TyS>, is_async: bool) -> Option<Boundary> {
-        let option = |t: &TyS| matches!(t, TyS::Name(n, a, _) if n == "Option" && a.len() == 1 && !matches!(&a[0], TyS::Unit) && !matches!(&a[0], TyS::Name(m, ..) if m == "Option"));
-        let args: Vec<bool> = args.iter().map(|a| option(&a.1)).collect();
-        let (ret, promise) = match ret {
-            Some(TyS::Name(n, a, _)) if n == "Promise" && a.len() == 1 && option(&a[0]) && !is_async => (true, true),
-            Some(t) if option(t) => (true, is_async),
-            _ => (false, false),
-        };
-        (ret || args.contains(&true)).then_some(Boundary { args, ret, promise })
-    }
-
-    /// The name another zustscript module imports such a function by: its own values, not TS's
-    pub fn inner(name: &str) -> String {
-        format!("$z_{name}")
-    }
-}
-
 impl Item {
-    /// See [`Boundary::of`] (None for what TS code does not call)
-    pub fn boundary(&self) -> Option<Boundary> {
-        match self {
-            Item::Fn { public: true, only, args, ret, is_async, .. } if *only != Some(Only::Native) => Boundary::of(args, ret.as_ref(), *is_async),
-            _ => None,
-        }
-    }
-
     pub fn only(&self) -> Option<Only> {
         if let Item::Fn { only, .. } = self { *only } else { None }
     }

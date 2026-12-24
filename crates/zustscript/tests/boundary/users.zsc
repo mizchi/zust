@@ -11,7 +11,7 @@ export async fn load(ok: bool) -> Option<String> { if ok { Some("x") } else { No
 export fn call(f: Option<fn(i32) -> i32>) -> i32 { match f { Some(g) => g(1), None => 0 } }
 export fn keep<T: Num>(a: T, d: Option<T>) -> Option<T> { if a > d.unwrap_or(a) { Some(a) } else { None } }
 export fn asks(q: String) -> Option<i32> { let n = perform Ask(q); if n > 0 { Some(n) } else { None } }
-// (`undefined` cannot tell `None` from `Some(None)`: as it is in zustscript)
+// (`undefined` cannot tell `None` from `Some(None)`: the latter is in a box, see tests/option_repr)
 export fn nested(x: Option<Option<i32>>) -> i32 { match x { Some(Some(n)) => n, Some(None) => -1, None => -2 } }
 
 // between zustscript functions, of this module or another, an `Option` is itself
