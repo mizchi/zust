@@ -1153,6 +1153,10 @@ impl Checker {
                         c.err(*pos, format!("`{n}` takes {want} type argument(s), found {}", args.len()));
                     }
                 };
+                let param = params.contains(n);
+                if !matches!(n.as_str(), "Array" | "Promise") && (param || built_in(n)) {
+                    arity(self, 0);
+                }
                 match n.as_str() {
                     "i32" => Ty::I32,
                     "u32" => Ty::U32,
@@ -1174,7 +1178,7 @@ impl Checker {
                         arity(self, 1);
                         promise(args.into_iter().next().unwrap_or(Ty::Unit))
                     }
-                    _ if params.contains(n) => Ty::Param(n.clone()),
+                    _ if param => Ty::Param(n.clone()),
                     _ if self.info.aliases.contains_key(n) => {
                         arity(self, self.info.aliases[n].0.len());
                         self.alias(n, args, *pos)
@@ -1248,8 +1252,12 @@ impl Checker {
                     todo.push((n, true));
                     let mut used = vec![];
                     uses(ty, &mut used);
-                    for p in params.iter().filter(|p| !used.contains(&p.as_str())) {
-                        self.err(*pos, format!("`{n}` does not use its type parameter `{p}`"));
+                    for p in params {
+                        if built_in(p) {
+                            self.err(*pos, format!("`{p}` is a built-in type: name the type parameter of `{n}` otherwise"));
+                        } else if !used.contains(&p.as_str()) {
+                            self.err(*pos, format!("`{n}` does not use its type parameter `{p}`"));
+                        }
                     }
                     for u in used.into_iter().filter(|u| of.contains_key(u) && !params.iter().any(|p| p == u)) {
                         match done.get(u) {
@@ -1342,7 +1350,7 @@ impl Checker {
             // (`Map` / `Set` are the built-in collections, in every output: an extern type of another JS class named so
             // would be `ReadonlyMap` / `ReadonlySet` in the .d.ts)
             if let Item::Record { name, pos, .. } | Item::Enum { name, pos, .. } | Item::ExternType { name, pos, .. } | Item::Alias { name, pos, .. } = it {
-                if BUILTIN.contains(&name.as_str()) || TYPED.iter().any(|t| t.0 == name) {
+                if name != "Promise" && built_in(name) {
                     self.err(*pos, format!("`{name}` is a built-in type: name this type otherwise"));
                 }
                 if name == "Map" || name == "Set" {
@@ -4037,8 +4045,10 @@ fn map_keys<'a>(t: &'a Ty, out: &mut Vec<&'a Ty>) {
     ty_parts(t).into_iter().for_each(|t| map_keys(t, out));
 }
 
-/// The types `ty_of` knows by name, besides [`TYPED`] and those that have an error of their own
-const BUILTIN: &[&str] = &["i32", "u32", "i64", "f32", "f64", "String", "bool", "Jsx", "Array"];
+/// The types that are these, whatever else has the name
+fn built_in(n: &str) -> bool {
+    matches!(n, "i32" | "u32" | "i64" | "f32" | "f64" | "String" | "bool" | "Jsx" | "Array" | "Promise") || TYPED.iter().any(|t| t.0 == n)
+}
 
 pub fn mentions(e: &Expr, k: &str) -> bool {
     matches!(&e.kind, EK::Var(n) if n == k) || subexprs(e).into_iter().any(|c| mentions(c, k))

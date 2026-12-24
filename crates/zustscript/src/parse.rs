@@ -1268,6 +1268,16 @@ impl Parser {
         self.eat("->")
     }
 
+    /// Is one of `ps` after the next token?
+    fn after(&mut self, ps: &[&str]) -> PResult<bool> {
+        self.peek()?;
+        let (t, at) = (self.peeked.take(), (self.i, self.line, self.col));
+        let is = matches!(&self.peek()?.t, T::P(p) if ps.contains(p));
+        self.peeked = t;
+        (self.i, self.line, self.col) = at;
+        Ok(is)
+    }
+
     fn old_fn_ty(&mut self) -> PResult<TyS> {
         self.expect("(")?;
         let mut ts = vec![];
@@ -1288,8 +1298,7 @@ impl Parser {
         while !self.eat(")")? {
             let t = self.peek()?;
             let (pos, n) = (t.pos, if let T::Ident(n) = &t.t { n.clone() } else { String::new() });
-            let after: String = self.src[self.i..].iter().skip_while(|c| c.is_whitespace()).take(2).collect();
-            let name = !n.is_empty() && (after.starts_with(':') && after != "::" || after.starts_with('?'));
+            let name = !n.is_empty() && self.after(&[":", "?"])?;
             if name {
                 self.next()?;
                 if self.is("?")? {
@@ -2398,6 +2407,20 @@ mod tests {
         assert_eq!(items.len(), 2);
         let Item::WasmFn { text, .. } = &items[0] else { panic!("expected embedded Rust") };
         assert!(text.ends_with(body));
+    }
+
+    #[test]
+    fn types_in_parentheses() {
+        for (src, want) in [
+            ("(x /* : */ : i32, // the y\n y\n: (String)) => ()", "(x: i32, y: String) => ()"),
+            ("(x /* : */, y) => (z) => w", "(x, y) => (z) => w"),
+            ("((i32), (i32,), ()) => ((n: i32) => i32)", "(i32, (i32,), ()) => (n: i32) => i32"),
+            ("(Array<(a: i32,) => ()>, i32)", "(Array<(a: i32) => ()>, i32)"),
+        ] {
+            let mut parser = Parser::new(src);
+            assert_eq!(crate::symbols::ty(&parser.ty().unwrap()), want);
+            assert_eq!(parser.peek().unwrap().t, T::Eof);
+        }
     }
 
     #[test]

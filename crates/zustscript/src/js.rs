@@ -2594,7 +2594,7 @@ impl<'a> As<'a> {
         let (TyS::Name(n, args, _), aliases) = self.0? else { return None };
         let (params, def) = aliases.get(n).filter(|a| a.0.len() == args.len())?;
         let mut of = HashMap::new();
-        if !fits(def, t, &mut of) {
+        if !fits(def, t, &mut of) || boxes(def, &of) {
             return None;
         }
         let args: Option<Vec<String>> = params.iter().zip(args).map(|(p, a)| Some(ts_as(of.get(p.as_str())?, As(Some((a, aliases)))))).collect();
@@ -2612,6 +2612,18 @@ fn fits<'a>(def: &'a Ty, t: &'a Ty, of: &mut HashMap<&'a str, &'a Ty>) -> bool {
         (Ty::Named(n, a), Ty::Named(m, b)) => n == m && all(a, b, of),
         (Ty::Fn(a, r), Ty::Fn(b, s)) => all(a, b, of) && fits(r, s, of),
         (a, b) => a == b,
+    }
+}
+
+/// Has `def` an `Option` of a parameter that stands for what a `Some` of boxes? (`type Maybe<T> = Option<T>` is
+/// `T | undefined` in TS: `Maybe<Option<i32>>` is not)
+fn boxes(def: &Ty, of: &HashMap<&str, &Ty>) -> bool {
+    match def {
+        Ty::Named(_, a) => is_option(def) && matches!(&a[0], Ty::Param(p) if of.get(p.as_str()).is_some_and(|t| boxable(t))) || a.iter().any(|t| boxes(t, of)),
+        Ty::Array(a) => boxes(a, of),
+        Ty::Tuple(ts) => ts.iter().any(|t| boxes(t, of)),
+        Ty::Fn(a, r) => a.iter().chain([&**r]).any(|t| boxes(t, of)),
+        _ => false,
     }
 }
 

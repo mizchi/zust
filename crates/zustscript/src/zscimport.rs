@@ -128,8 +128,10 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, read: &mut
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` performs an effect (a generator in JS): it cannot be imported yet") });
                 }
                 Some(Item::Fn { name, generics, args, ret, is_async, only, .. }) => {
-                    let args: Vec<TyS> = args.iter().map(|(_, t)| m.unaliased(t, generics)).collect();
-                    let ret = ret.as_ref().map_or(TyS::Unit, |t| m.unaliased(t, generics));
+                    let new = m.apart(generics);
+                    let args: Vec<TyS> = args.iter().map(|(_, t)| m.unaliased(t, generics, &new)).collect();
+                    let ret = ret.as_ref().map_or(TyS::Unit, |t| m.unaliased(t, generics, &new));
+                    let generics = &new;
                     // (an `async fn`'s callers get a `Promise` of its result)
                     let ret = if *is_async { TyS::Name("Promise".into(), vec![ret], *npos) } else { ret };
                     for t in args.iter().chain([&ret]) {
@@ -297,36 +299,53 @@ fn written(t: &NTy, pos: Pos) -> TyS {
 impl Module {
     /// `it` with the type each alias of the module stands for in its place
     fn unalias(&self, it: &mut Item) {
-        match it {
-            Item::Record { params, fields, .. } => fields.iter_mut().for_each(|f| f.1 = self.unaliased(&f.1, params)),
-            Item::Enum { params, variants, .. } => variants.iter_mut().flat_map(|v| v.1.iter_mut().chain(&mut v.2)).for_each(|t| *t = self.unaliased(t, params)),
-            Item::Alias { params, ty, .. } => *ty = self.unaliased(ty, params),
-            Item::ExternType { params, members, .. } => {
-                for m in members {
-                    match m {
-                        Member::Prop { ty, .. } => *ty = self.unaliased(ty, params),
-                        Member::Method { args, ret, .. } => args.iter_mut().chain([ret]).for_each(|t| *t = self.unaliased(t, params)),
-                    }
-                }
-            }
-            _ => {}
-        }
+        let (Item::Record { params, .. } | Item::Enum { params, .. } | Item::Alias { params, .. } | Item::ExternType { params, .. }) = it else { return };
+        let new = self.apart(params);
+        let old = std::mem::replace(params, new.clone());
+        let types: Vec<&mut TyS> = match it {
+            Item::Record { fields, .. } => fields.iter_mut().map(|f| &mut f.1).collect(),
+            Item::Enum { variants, .. } => variants.iter_mut().flat_map(|v| v.1.iter_mut().chain(&mut v.2)).collect(),
+            Item::Alias { ty, .. } => vec![ty],
+            Item::ExternType { members, .. } => members
+                .iter_mut()
+                .flat_map(|m| match m {
+                    Member::Prop { ty, .. } => vec![ty],
+                    Member::Method { args, ret, .. } => args.iter_mut().chain([ret]).collect(),
+                })
+                .collect(),
+            _ => vec![],
+        };
+        types.into_iter().for_each(|t| *t = self.unaliased(t, &old, &new));
     }
 
-    /// `params`: the generic parameters in scope. (The checker has read the module: no alias is part of itself, and none
-    /// is too large)
-    fn unaliased(&self, t: &TyS, params: &[String]) -> TyS {
-        // (`of`: what stands for each of the parameters, inside an alias)
-        fn go(m: &Module, t: &TyS, params: &[String], of: Option<&[TyS]>) -> TyS {
+    /// Type parameters by names that no type has: an alias may stand for one with a type of the parameter's name in it
+    /// (`type Pair<T> = (T, Row)`, used in `fn f<Row>(p: Pair<Row>)`)
+    fn apart(&self, params: &[String]) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for (k, p) in params.iter().enumerate() {
+            let mut n = p.clone();
+            while self.find(&n).is_some() || n == "Map" || n == "Set" || out.contains(&n) || n != *p && params[k..].contains(&n) {
+                n.push('_');
+            }
+            out.push(n);
+        }
+        out
+    }
+
+    /// `params`: the generic parameters in scope, `new`: their names in what it gives. (The checker has read the module:
+    /// no alias is part of itself, and none is too large)
+    fn unaliased(&self, t: &TyS, params: &[String], new: &[String]) -> TyS {
+        // (`of`: what stands for each of the parameters)
+        fn go(m: &Module, t: &TyS, params: &[String], of: &dyn Fn(usize, Pos) -> TyS) -> TyS {
             let all = |ts: &[TyS]| ts.iter().map(|t| go(m, t, params, of)).collect::<Vec<_>>();
             match t {
                 TyS::Name(n, args, pos) => {
                     if let Some(k) = params.iter().position(|p| p == n) {
-                        return of.map_or(t.clone(), |ts| ts[k].clone());
+                        return of(k, *pos);
                     }
                     let args = all(args);
                     match m.find(n) {
-                        Some(Item::Alias { params, ty, .. }) => go(m, ty, params, Some(&args)),
+                        Some(Item::Alias { params, ty, .. }) => go(m, ty, params, &|k, _| args[k].clone()),
                         _ => TyS::Name(n.clone(), args, *pos),
                     }
                 }
@@ -336,7 +355,7 @@ impl Module {
                 TyS::Unit => TyS::Unit,
             }
         }
-        go(self, t, params, None)
+        go(self, t, params, &|k, pos| TyS::Name(new[k].clone(), vec![], pos))
     }
 }
 

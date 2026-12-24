@@ -1,4 +1,4 @@
-import { Handler, Id, OnPick, Todo, entries, entry } from "./lib.zsc";
+import { Handler, Id, OnPick, Todo, entries, entry, row_x } from "./lib.zsc";
 
 // (a type may use an alias that comes after it, and an alias a type that has it in a field)
 type Tree = { value: Id, kids: Kids }
@@ -9,6 +9,7 @@ type Step = (n: i32) => (m: i32) => i32
 type Table<V> = Map<String, V>
 type Index<K> = Map<K, Id>;
 type Num2 = (f64, f64)
+type Opt<T> = Option<T>
 type Shown = { on: OnPick, all: Array<OnPick>, name?: Maybe, env: Env, later?: Handler<Id> }
 enum Msg { Pick(OnPick), Set(Env), Go(Handler<String>, Id) }
 
@@ -29,6 +30,10 @@ export fn swap(p: Num2) -> Num2 { let (a, b) = p; (b, a) }
 export fn todos() -> Array<(String, i32)> { let ts: Array<Todo> = [{ id: 1, title: "a" }, { id: 2, title: "b" }]; entries(ts) }
 export fn one(t: Todo) -> String { let (title, _) = entry(t); title }
 export async fn later(f: () => Id) -> Env { [("x", f() as f64)] }
+export fn other_row() -> Id { row_x(("a", { x: 3 })) }
+// (`Opt<Option<i32>>` is not TS's `Opt<i32 | undefined>`)
+export fn inner(x: Opt<Option<i32>>) -> Opt<i32> { x.unwrap_or(None) }
+export fn outer(x: Opt<i32>) -> Array<Opt<Opt<i32>>> { [Some(x), None] }
 
 // (`(T)` is `T`; the arm's `=>` after a cast; a tuple of one)
 export fn parens(x: (i32), f: ((i32) => i32)) -> (i32) { match x { n if n == 2.0 as (i32) => f(n), (n) => n } }

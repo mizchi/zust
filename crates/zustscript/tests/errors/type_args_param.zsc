@@ -1,0 +1,2 @@
+// expect: `T` takes 0 type argument(s), found 1
+fn f<T>(x: T<i32>) -> i32 { 1 }

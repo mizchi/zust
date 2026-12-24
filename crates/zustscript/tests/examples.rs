@@ -876,7 +876,9 @@ fn aliases_and_function_types() {
         let o = Command::new("node").arg(from.join("run.mjs")).arg(&out).output().unwrap();
         assert!(o.status.success(), "{}: {}", out.display(), String::from_utf8_lossy(&o.stderr));
     }
-    assert_eq!(String::from_utf8(Command::new(d.join("app")).output().unwrap().stdout).unwrap(), "3 3 5 4 -1 6 5 0\n");
+    let o = Command::new(d.join("app")).output().unwrap();
+    assert!(o.status.success(), "app: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), "3 3 5 4 -1 6 5 0\n");
     let dts = |f: &str| std::fs::read_to_string(d.join(f)).unwrap();
     for (f, want) in [
         ("lib.d.ts", "export type OnPick = (id: Id, name: string) => void;"),
@@ -890,6 +892,7 @@ fn aliases_and_function_types() {
         ("main.d.ts", "{ readonly TAG: \"Go\"; readonly _0: Handler<string>; readonly _1: Id };"),
         ("main.d.ts", "export declare function picked(on: OnPick, ids: readonly Id[]): void;"),
         ("main.d.ts", "export declare function handled<E>(h: Handler<E>, e: E): Maybe;"),
+        ("main.d.ts", "inner(x?: { readonly $some: true; readonly _0: undefined } | i32 | undefined): Opt<i32>;"),
         ("main.d.ts", "export declare function later(f: () => Id): Promise<Env>;"),
         ("main.d.ts", "export declare function parens(x: i32, f: (a0: i32) => i32): i32;"),
         ("main.d.ts", "export declare function one_of(p: readonly [i32]): i32;"),
