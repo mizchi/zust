@@ -14456,7 +14456,7 @@ impl Program {
                 self.const_error_origin(|| self.const_array_size(length).err())
                     .is_some_and(|(cause, origin)| cause == error && origin.is_none())
             } else {
-                error.starts_with("mismatched types:")
+                (error.starts_with("mismatched types:") || error.starts_with("cannot move a value of type"))
                     && self.const_array_size(length).is_err_and(|cause| cause == error)
             };
             if local {
@@ -17783,6 +17783,15 @@ impl Program {
             }
             // (`{ 3 }` / `{ let x = ..; }` is not: a block of one expression; `if c { a } else { b }`)
             Expr::Block(None, _, b) | Expr::Const(b) => match b.stmts.as_slice() {
+                // Unlike parentheses, a block returns its tail by value.
+                // The method on the block result cannot borrow the original place.
+                [.., crate::parse::Stmt::Expr(x, false)]
+                    if let Expr::Unary(op, operand, _) = strip_parens(x)
+                        && op == "*" && let Expr::Lit(text, _) = strip_parens(operand)
+                        && matches!(crate::lit::str_lit(text), Some((false, _))) =>
+                {
+                    Err("cannot move a value of type `str` (E0161)".into())
+                }
                 [crate::parse::Stmt::Expr(x, false)] => eval(x, depth, want),
                 _ => self.eval_block_env(b, &mut vec![], depth + 1, want, false, env),
             },
@@ -18588,7 +18597,10 @@ impl Program {
                 if matches!(name.as_str(), "len" | "is_empty")
                     && types.is_empty()
                     && args.is_empty()
-                    && let Some((kind, contents)) = crate::ast_consteval::const_string_bytes(self, recv, depth + 1)
+                    && let Some((kind, contents)) = crate::ast_consteval::const_string_bytes(self, match strip_parens(recv) {
+                        Expr::Unary(op, operand, _) if op == "*" && matches!(strip_parens(operand), Expr::Lit(..)) => operand,
+                        _ => recv,
+                    }, depth + 1)
                     // A trait method on a byte array can take precedence over the slice method.
                     && kind != crate::ast_consteval::ConstStringKind::ByteArray =>
             {

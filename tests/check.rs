@@ -18304,3 +18304,26 @@ fn nested_item_bound_is_local_to_the_declaring_trait() {
         assert!(errors.is_empty(), "{errors:?}");
     }
 }
+
+#[test]
+fn const_array_length_distinguishes_string_place_from_block_value() {
+    let source = "struct Data {\n    bytes: [u8; { *\"abc\" }.len()],\n}\nfn main() {}";
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let errors = check(source);
+    assert!(errors.iter().any(|e| e.line == 2 && e.msg.contains("cannot move a value of type `str`")), "{errors:?}");
+    let errors = check(&source.replace("{ *\"abc\" }", "(*\"abc\")"));
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn generic_receiver_error_survives_signature_evaluation() {
+    let source = r#"struct Item(u32);
+impl Item {
+    const fn take<R: std::ops::Deref<Target = Self>>(self: R) -> u32 { self.0 }
+}
+const VALUE: () = { let item = Item(0); item.take::<&Item>(); };
+const EMPTY: [(); { VALUE; 0 }] = [];
+fn main() {}"#;
+    let errors = Session::new(Options::default()).check(source);
+    assert!(errors.iter().any(|e| e.line == 3 && e.msg.contains("self")), "{errors:?}");
+}

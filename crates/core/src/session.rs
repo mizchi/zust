@@ -4448,6 +4448,9 @@ impl Session {
                     // An invalid constant can block signature evaluation before the
                     // full escape check runs. A literal is always a temporary.
                     if e.contains("unsupported expression in constant") {
+                        if let Some(error) = receiver::early_generic_error(&src, &items[..user_src]) {
+                            return error;
+                        }
                         for (item, summary) in items[..user_src].iter().zip(&sums) {
                             for (_, ty, initializer) in &summary.consts {
                                 if matches!(ty, crate::types::TySyn::Ref(true, _))

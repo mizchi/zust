@@ -6881,6 +6881,7 @@ check-pass	mir/issue-109004-drop-large-array.rs
 compile-fail	mir/issue-112269.rs
 compile-fail	mir/issue-121103.rs
 run-pass	mir/issue-29227.rs
+compile-fail	mir/issue-67947.rs
 build-pass	mir/issue-75419-validation-impl-trait.rs
 run-pass	mir/issue-76803-branches-not-same.rs
 run-pass	mir/issue-77359-simplify-arm-identity.rs
@@ -9769,6 +9770,7 @@ compile-fail	rustdoc/duplicate_doc_alias.rs
 compile-fail	rustdoc/feature-gate-doc_primitive.rs
 check-pass	rustdoc/hidden-doc-associated-item.rs
 compile-fail	rustdoc/unterminated-doc-comment.rs
+compile-fail	self/arbitrary-self-from-method-substs-ice.rs
 compile-fail	self/arbitrary-self-types-dyn-incompatible.rs
 compile-fail	self/arbitrary_self_type_mut_difference.rs
 compile-fail	self/arbitrary_self_types_needing_box_or_arc_wrapping.rs

@@ -190,3 +190,28 @@ fn receiver_target(prog: &Program, ty: Ty, trait_name: &str) -> Option<Ty> {
     }
     target
 }
+
+/// A length in a signature can require CTFE before the receiver table exists.
+/// A method's own generic parameter cannot be its receiver on stable Rust.
+#[cold]
+pub(super) fn early_generic_error(src: &str, items: &[SrcItem]) -> Option<String> {
+    use crate::parse::{self, GParam};
+    if items.iter().take_while(|it| it.kind == ItemKind::InnerAttr)
+        .flat_map(|it| enabled_features(&src[it.start..it.end]))
+        .any(|f| matches!(f.as_str(), "arbitrary_self_types" | "arbitrary_self_types_pointers"))
+    { return None; }
+    for it in items {
+        if !matches!(it.kind, ItemKind::ImplMember(_) | ItemKind::TraitMember(_)) { continue; }
+        let text = &src[it.start..it.end];
+        if !text.contains("self") { continue; }
+        let Ok(file) = parse::parse_file(text) else { continue };
+        let Some(parse::ItemKind::Fn(sig, _)) = file.items.first().map(|item| &item.kind) else { continue };
+        let Some(parse::Ty::Path(None, path)) = &sig.recv_ty else { continue };
+        let [name] = path.segs.as_slice() else { continue };
+        if !path.global && name.args.is_empty() && sig.generics.params.iter().any(|p| matches!(p, GParam::Ty(n, ..) if n == &name.name)) {
+            let line = it.line + path.pos.line.saturating_sub(1) as usize;
+            return Some(format!("{line}:{}: invalid generic `self` parameter type: `{}` (E0801)", path.pos.col + 1, name.name));
+        }
+    }
+    None
+}
