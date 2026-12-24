@@ -16,12 +16,12 @@ type Team = { title: String, people: Array<Person>, scores: Array<Array<f64>>, o
   best
 }
 
-@wasm export fn rename(p: Person, name: String) -> Person { Person { name: name, ..p } }
+@wasm export fn rename(p: Person, name: String) -> Person { Person { ...p, name: name } }
 
 @wasm export fn total(t: Team) -> f64 { t.scores.fold(0.0, (s, row) => row.fold(s, (a, x) => a + x)) }
 
 @wasm export fn grow(t: Team, p: Person) -> Team {
-  Team { people: t.people.push(p), scores: t.scores.push([1.5]), open: !t.open, id: t.id + 1, ..t }
+  Team { ...t, people: t.people.push(p), scores: t.scores.push([1.5]), open: !t.open, id: t.id + 1 }
 }
 
 @wasm export fn names(t: Team) -> Array<String> { t.people.map((p) => p.name.to_upper()) }
@@ -51,7 +51,7 @@ type Note = { text: String, tag: Tag, mood: Mood }
     Pair(_, _) => Anon,
   };
   let m = match n.mood { Happy => Sad, Sad => Happy };
-  Note { tag: t, mood: m, ..n }
+  Note { ...n, tag: t, mood: m }
 }
 
 @wasm export fn tags(ns: Array<Note>) -> Array<Tag> { ns.map((n) => n.tag) }

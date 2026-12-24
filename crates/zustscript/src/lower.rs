@@ -39,7 +39,7 @@
 //! zustc's borrow checker checks the Rust again, so a mistake here is a compile error, never unsafety.
 
 use crate::ast::*;
-use crate::check::{Builtin, Callee, Info, On, Ty};
+use crate::check::{Builtin, Callee, Info, On, Ty, anon_fields, anon_text, anon_types};
 use crate::js::inst_name;
 use crate::link::Files;
 use crate::own::{self, Live};
@@ -247,6 +247,7 @@ fn show(t: &Ty) -> String {
         Ty::Tuple(ts) => format!("({})", ts.iter().map(show).collect::<Vec<_>>().join(", ")),
         Ty::Fn(a, r) => format!("fn({}) -> {}", a.iter().map(show).collect::<Vec<_>>().join(", "), show(r)),
         Ty::Named(n, a) if a.is_empty() => n.clone(),
+        t if let Some(fs) = anon_types(t) => anon_text(&fs, show),
         Ty::Named(n, a) => format!("{n}<{}>", a.iter().map(show).collect::<Vec<_>>().join(", ")),
         Ty::Param(p) => p.clone(),
         t => scalar(t).unwrap_or("?").to_string(),
@@ -340,6 +341,10 @@ pub struct Lower<'a> {
 
 /// The Rust name of a record or enum: `ZsPoint`
 fn rs_type(n: &str) -> String {
+    // (a record without a name: from its fields' names, each after its length, so two cannot meet)
+    if let Some(fs) = anon_fields(n) {
+        return format!("__zs_Rec{}", fs.iter().map(|(f, o)| format!("_{}{}{f}", if *o { "o" } else { "" }, f.len())).collect::<String>());
+    }
     format!("Zs{n}")
 }
 
@@ -1763,8 +1768,15 @@ impl<'a> Lower<'a> {
             }
             EK::Record(n, fields, base) => {
                 self.used.insert(n.clone());
+                // (Rust evaluates `..base` last: where that can be seen, it is a local before the fields)
+                let first = match base {
+                    Some(b) if own::base_first(fields, b) => Some(self.expr(b)?),
+                    _ => None,
+                };
                 let mut parts = fields.iter().map(|(f, x)| Ok(format!("{}: {}", local(f), self.expr(x)?))).collect::<LResult<Vec<_>>>()?;
-                if let Some(b) = base {
+                if first.is_some() {
+                    parts.push("..__zs_base".into());
+                } else if let Some(b) = base {
                     parts.push(format!("..{}", self.expr(b)?));
                 } else {
                     let left: Vec<String> = self.info.records[n].optional.iter().filter(|f| !fields.iter().any(|x| x.0 == **f)).cloned().collect();
@@ -1773,7 +1785,8 @@ impl<'a> Lower<'a> {
                         parts.push(format!("{}: {}::None", local(&f), rs_type("Option")));
                     }
                 }
-                val(format!("{} {{ {} }}", rs_type(n), parts.join(", ")))
+                let made = format!("{} {{ {} }}", rs_type(n), parts.join(", "));
+                val(first.map_or(made.clone(), |b| format!("{{ let __zs_base = {b}; {made} }}")))
             }
             EK::Tuple(_) => not_in_subset(pos, "a tuple"),
             EK::Await(_) | EK::Async(_) => not_in_subset(pos, "`await` / an async closure (a Promise is JS's)"),

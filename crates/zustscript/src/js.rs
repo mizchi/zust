@@ -12,7 +12,7 @@
 //!   value of a `let` or of the function, and an immediately called function otherwise.
 
 use crate::ast::*;
-use crate::check::{Builtin, Callee, Info, Ty, bound_types};
+use crate::check::{Builtin, Callee, Info, Ty, anon_types, bound_types};
 use crate::srcmap::Marks;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -2547,6 +2547,7 @@ pub fn ts(t: &Ty) -> String {
         Ty::Named(n, a) if a.is_empty() => n.clone(),
         // (the built-in collections: JS's own, read-only to TS as they are immutable here)
         Ty::Named(n, a) if (n == "Map" && a.len() == 2) || (n == "Set" && a.len() == 1) => format!("Readonly{n}<{}>", a.iter().map(ts).collect::<Vec<_>>().join(", ")),
+        t if let Some(fs) = anon_types(t) => ts_anon(&fs, &mut |t| ts(t)),
         Ty::Named(n, a) => format!("{n}<{}>", a.iter().map(ts).collect::<Vec<_>>().join(", ")),
         Ty::Param(p) => p.clone(),
         Ty::Var(_) => "unknown".into(),
@@ -2582,6 +2583,19 @@ fn ts_boxed(t: &Ty) -> String {
 /// Parameter `k` of an exported function. An `Option` can be left out, when what follows it can
 fn ts_arg(name: &str, args: &[Ty], k: usize) -> String {
     format!("{name}{}: {}", if args[k..].iter().all(is_option) { "?" } else { "" }, ts(&args[k]))
+}
+
+/// A record type without a name
+fn ts_anon(fs: &[(String, Ty, bool)], ts: &mut dyn FnMut(&Ty) -> String) -> String {
+    let fs: Vec<String> = fs
+        .iter()
+        .map(|(f, t, o)| {
+            let t = if *o { Ty::Named("Option".into(), vec![t.clone()]) } else { t.clone() };
+            let s = ts(&t);
+            ts_field(f, &t, s)
+        })
+        .collect();
+    format!("{{ {} }}", fs.join("; "))
 }
 
 /// A record's field. An `Option` can be left out
@@ -2637,6 +2651,7 @@ fn ts_plain(t: &Ty, named: &mut BTreeSet<String>) -> String {
             let named = std::cell::RefCell::new(named);
             ts_undefined(t, &|t| ts_plain(t, &mut named.borrow_mut()))
         }
+        t if let Some(fs) = anon_types(t) => ts_anon(&fs, &mut |t| ts_plain(t, named)),
         // (a local copy of the record or enum with its numbers unbranded: TS's values carry no brands)
         Ty::Named(n, a) => {
             named.insert(n.clone());

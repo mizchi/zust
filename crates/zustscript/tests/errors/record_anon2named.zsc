@@ -1,0 +1,5 @@
+// expect: expected S, found { a: i32, b: i32 } (a value of a type without a name is made a `S` with `S { ...x }`)
+type S = { a: i32, b: i32 }
+fn k() -> { a: i32, b: i32 } { { a: 1, b: 2 } }
+fn f(s: S) -> i32 { s.a }
+export fn g() -> i32 { let c = k(); f(c) }

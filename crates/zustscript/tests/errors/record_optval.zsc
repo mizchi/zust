@@ -1,0 +1,4 @@
+// expect: write `Some(..)`, or say the record's type where it is made: `let r: T = ..`
+type T = { a: i32, note?: String }
+fn f(t: T) -> i32 { t.a }
+export fn g() -> i32 { let r = { a: 1, note: "x" }; f(r) }

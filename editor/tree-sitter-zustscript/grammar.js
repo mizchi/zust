@@ -25,6 +25,7 @@ export default grammar({
     [$.closure_parameter, $._expression],
     // (`A if () => ..`: the guard `()` and an arm, or a closure)
     [$.unit, $.closure_parameters],
+    [$._expression, $.single_field_record],
   ],
 
   rules: {
@@ -167,7 +168,7 @@ export default grammar({
     char: (_) => token(seq("'", choice(/[^'\\]/, /\\./, /\\u\{[0-9a-fA-F]+\}/), "'")),
 
     // ---- types
-    _type: ($) => choice($.primitive_type, $.type_identifier, $.generic_type, $.function_type, $.tuple_type, $.unit_type),
+    _type: ($) => choice($.primitive_type, $.type_identifier, $.generic_type, $.function_type, $.tuple_type, $.unit_type, $.record_type),
     primitive_type: (_) => choice('i8', 'i16', 'i32', 'i64', 'u8', 'u16', 'u32', 'u64', 'usize', 'isize', 'f32', 'f64', 'bool', 'String', 'str'),
     generic_type: ($) => seq(field('name', $.type_identifier), '<', commaSep($._type), '>'),
     function_type: ($) => prec.right(seq('fn', '(', commaSep($._type), ')', optional(seq('->', $._type)))),
@@ -224,6 +225,7 @@ export default grammar({
         $.tuple_expression,
         $.array_expression,
         $.record_expression,
+        $.anonymous_record_expression,
         $.call_expression,
         $.field_expression,
         $.index_expression,
@@ -255,7 +257,18 @@ export default grammar({
     record_expression: ($) =>
       seq(optional(seq(alias($._upper, $.type_identifier), '::')), field('name', alias($._upper, $.type_identifier)), '{', commaSep(choice($.field_initializer, $.base_initializer, alias($.identifier, $.shorthand_field))), '}'),
     field_initializer: ($) => seq(field('name', $.field_identifier), ':', field('value', $._expression)),
-    base_initializer: ($) => seq('..', $._expression),
+    base_initializer: ($) => seq('...', $._expression),
+    // `{ x: 1 }`, `{ x, y }`, `{ ...r }` (`{ x }` is a block)
+    anonymous_record_expression: ($) =>
+      seq(
+        '{',
+        choice(
+          seq(choice($.base_initializer, $.field_initializer), optional(seq(',', commaSep($._record_part)))),
+          seq(alias($.identifier, $.shorthand_field), ',', commaSep($._record_part)),
+        ),
+        '}',
+      ),
+    _record_part: ($) => choice($.field_initializer, alias($.identifier, $.shorthand_field)),
 
     arguments: ($) => seq('(', commaSep($._expression), ')'),
     call_expression: ($) => prec(PREC.postfix, seq(field('function', $._expression), $.arguments)),
@@ -323,7 +336,10 @@ export default grammar({
     jsx_self_closing_element: ($) => seq('<', field('name', $.jsx_tag), repeat($.jsx_attribute), '/', '>'),
     jsx_tag: ($) => seq($.identifier, repeat(seq('.', $.identifier))),
     jsx_attribute: ($) =>
-      seq(field('name', alias($.identifier, $.jsx_attribute_name)), optional(seq('=', field('value', choice($.string, $.jsx_expression))))),
+      seq(field('name', alias($.identifier, $.jsx_attribute_name)), optional(seq('=', field('value', choice($.string, $.jsx_expression, alias($.jsx_record, $.jsx_expression)))))),
+    // (`style={{ color }}`: a record in an attribute)
+    jsx_record: ($) => seq('{', alias($.single_field_record, $.anonymous_record_expression), '}'),
+    single_field_record: ($) => prec.dynamic(1, seq('{', alias($.identifier, $.shorthand_field), '}')),
     jsx_expression: ($) => seq('{', optional($._expression), '}'),
     _jsx_child: ($) => choice($.jsx_text, $.jsx_expression, $.jsx_element, $.jsx_self_closing_element),
     jsx_text: (_) => token(prec(-1, /[^{}<>]+/)),

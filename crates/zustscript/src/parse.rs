@@ -48,6 +48,8 @@ pub struct Parser {
     in_raw: bool,
     /// in the body of the function being read: its name and signature were read
     in_body: bool,
+    /// the next `{` is the start of a JSX attribute's value, and of a record
+    attr_record: bool,
     /// the text ends in the middle of a declaration, at the place an editor asks about: everything open there ends
     /// with it (its brackets close, and an expression or a name that is missing is [`HOLE`])
     ends_open: bool,
@@ -90,13 +92,13 @@ fn signed_int(magnitude: u64, negative: bool, pos: Pos) -> PResult<i64> {
 }
 
 const PUNCTS: &[&str] = &[
-    "|>", "..", "::", "->", "=>", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "%", "=", "<", ">", "!", "(", ")",
+    "|>", "...", "..", "::", "->", "=>", "+=", "-=", "*=", "/=", "%=", "==", "!=", "<=", ">=", "&&", "||", "+", "-", "*", "/", "%", "=", "<", ">", "!", "(", ")",
     "{", "}", "[", "]", ",", ";", ":", ".", "|", "&", "#", "@", "?",
 ];
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
-        Parser { src: src.chars().collect(), i: 0, line: 1, col: 0, peeked: None, next_id: 0, names: Names::default(), #[cfg(test)] idents: vec![], params: vec![], self_ty: None, depth: 0, heights: vec![], too_deep: None, in_raw: false, in_body: false, ends_open: false }
+        Parser { src: src.chars().collect(), i: 0, line: 1, col: 0, peeked: None, next_id: 0, names: Names::default(), #[cfg(test)] idents: vec![], params: vec![], self_ty: None, depth: 0, heights: vec![], too_deep: None, in_raw: false, in_body: false, attr_record: false, ends_open: false }
     }
 
     /// The items of `src`, then those of `rest` (from the start of a line on). The last declaration of `src` may stop
@@ -1226,6 +1228,25 @@ impl Parser {
             }
             return Ok(if ts.is_empty() { TyS::Unit } else { TyS::Tuple(ts) });
         }
+        // `{ x: f64, note?: String }`
+        if self.is("{")? {
+            let pos = self.next()?.pos;
+            let mut fs: Vec<(String, TyS, bool, Pos)> = vec![];
+            while !self.eat("}")? {
+                let (f, fpos) = self.ident()?;
+                if fs.iter().any(|x| x.0 == f) {
+                    return Err((fpos, format!("the field `{f}` is there twice")));
+                }
+                let optional = self.eat("?")?;
+                self.expect(":")?;
+                fs.push((f, self.ty()?, optional, fpos));
+                self.eat(",")?;
+            }
+            if fs.is_empty() {
+                return Err((pos, "a record type has a field (`()` is the type of no value)".into()));
+            }
+            return Ok(TyS::Rec(fs));
+        }
         if self.is_kw("fn")? {
             self.next()?;
             self.expect("(")?;
@@ -1263,6 +1284,9 @@ impl Parser {
         let mut stmts = vec![];
         let mut muts = vec![];
         let mut tail = None;
+        if self.record_ahead() {
+            return Err((pos, "a record as the value of a block has braces of its own: `{ { x: 1 } }`".into()));
+        }
         loop {
             if self.eat("}")? {
                 break;
@@ -1455,13 +1479,58 @@ impl Parser {
         })
     }
 
-    /// `{ x, y: 1, ..base }` after a record's name, or a variant's (`Shape::Circle`). `at`: where its fields' names go
+    /// After a `{`: does it start a record without a name (`{ x: 1 }`, `{ x, y }`, `{ ...r }`), not a block. (Only the
+    /// text says, so what it means does not depend on types: `{ x }` is a block)
+    fn record_ahead(&mut self) -> bool {
+        self.record_next(false)
+    }
+
+    /// The same for the second `{` (not read yet) of an attribute's `={{`, where `{ x }` and `{}` are records too
+    fn record_in_attr(&mut self) -> bool {
+        self.record_next(true)
+    }
+
+    fn record_next(&mut self, attr: bool) -> bool {
+        let save = (self.i, self.line, self.col, self.peeked.clone(), self.next_id);
+        #[cfg(test)]
+        let idents = self.idents.len();
+        if attr {
+            let _ = self.next();
+        }
+        let r = match self.next().map(|t| t.t) {
+            Ok(T::P("...")) => true,
+            Ok(T::P("}")) => attr,
+            Ok(T::Ident(_)) => match self.next().map(|t| t.t) {
+                Ok(T::P(":" | ",")) => true,
+                Ok(T::P("}")) => attr,
+                _ => false,
+            },
+            _ => false,
+        };
+        #[cfg(test)]
+        self.idents.truncate(idents);
+        (self.i, self.line, self.col, self.peeked, self.next_id) = save;
+        r
+    }
+
+    /// `{ ...base, x, y: 1 }` after a record's name, or a variant's (`Shape::Circle`), or without one (`n` is empty).
+    /// `at`: where its fields' names go
     fn record(&mut self, pos: Pos, n: String, mut at: Vec<Pos>) -> PResult<Expr> {
         self.expect("{")?;
         let mut fields = vec![];
         let mut base = None;
         while !self.eat("}")? {
-            if self.eat("..")? {
+            let t = self.peek()?.clone();
+            if t.t == T::P("..") {
+                return Err((t.pos, "the record a new one starts from is written first, with three dots: `{ ...t, done: true }`".into()));
+            }
+            if self.eat("...")? {
+                if base.is_some() {
+                    return Err((t.pos, "one `...` in a record: write the other's fields out (`{ ...a, x: b.x }`)".into()));
+                }
+                if !fields.is_empty() {
+                    return Err((t.pos, "`...` comes first: a field after it replaces its own (`{ ...t, done: true }`)".into()));
+                }
                 base = Some(Box::new(self.expr(false)?));
                 self.eat(",")?;
                 continue;
@@ -1475,6 +1544,9 @@ impl Parser {
             };
             fields.push((f, v));
             self.eat(",")?;
+        }
+        if n.is_empty() && fields.is_empty() && base.is_none() {
+            return Err((pos, "a record has a field (`()` is no value)".into()));
         }
         let e = self.mk(pos, EK::Record(n, fields, base));
         self.names.expr.insert(e.id, at);
@@ -1687,8 +1759,20 @@ impl Parser {
                 self.mk(pos, EK::Interp(parts, holes))
             }
             T::P("{") => {
+                let record = std::mem::take(&mut self.attr_record) || self.record_ahead();
                 self.peeked = Some(Tok { t: T::P("{"), pos, start: t.start });
-                self.block()?
+                if record {
+                    self.record(pos, String::new(), vec![])?
+                } else {
+                    let b = self.block()?;
+                    if let EK::Block(ss, Some(x)) = &b.kind
+                        && ss.is_empty()
+                        && let EK::Var(n) = &x.kind
+                    {
+                        self.names.warnings.push((pos, format!("a block with only `{n}` is `{n}`: write `{n}`, or `{{ {n}, }}` for a record")));
+                    }
+                    b
+                }
             }
             T::P("|") | T::P("||") => return Err((pos, "a closure is written `(x) => e`".into())),
             T::P("<") => {
@@ -1947,6 +2031,8 @@ impl Parser {
                     }
                     T::P("{") => {
                         self.next()?;
+                        // (`style={{ color }}`: a record, as in React, though elsewhere `{ color }` is a block)
+                        self.attr_record = self.is("{")? && self.record_in_attr();
                         let e = self.expr(false)?;
                         self.expect("}")?;
                         e

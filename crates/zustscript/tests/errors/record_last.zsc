@@ -1,0 +1,3 @@
+// expect: `...` comes first
+type S = { a: i32, b: i32 }
+export fn g(s: S) -> S { { a: 1, ...s } }

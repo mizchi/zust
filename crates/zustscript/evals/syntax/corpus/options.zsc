@@ -64,7 +64,7 @@ fn rename(todos: Array<Todo>, id: i32, d: Draft) -> Result<Array<Todo>, FormErro
     None => Err(NotFound(id)),
     Some(old) => match validate(d, id) {
       Err(e) => Err(e),
-      Ok(t) => Ok(todos.map((x) => if x.id == id { Todo { done: old.done, ..t } } else { x })),
+      Ok(t) => Ok(todos.map((x) => if x.id == id { Todo { ...t, done: old.done } } else { x })),
     },
   }
 }

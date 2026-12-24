@@ -301,6 +301,7 @@ fn uses(t: &TyS, params: &[String], out: &mut Vec<String>) {
             }
         }
         TyS::Tuple(ts) => ts.iter().for_each(|t| uses(t, params, out)),
+        TyS::Rec(fs) => fs.iter().for_each(|f| uses(&f.1, params, out)),
         TyS::Fn(a, r) => {
             a.iter().for_each(|t| uses(t, params, out));
             uses(r, params, out);

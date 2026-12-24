@@ -1,0 +1,2 @@
+// expect: { a: {integer} } has no field `c`
+export fn g() -> i32 { let s = { a: 1 }; let t = { ...s, c: 1 }; t.a }

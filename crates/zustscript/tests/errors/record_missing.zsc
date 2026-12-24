@@ -1,0 +1,4 @@
+// expect: (missing `a`)
+type T = { a: i32, note?: String }
+fn f(t: T) -> i32 { t.a }
+export fn g() -> i32 { let r = { note: Some("x") }; f(r) }
