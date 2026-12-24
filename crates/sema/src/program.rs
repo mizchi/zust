@@ -8292,7 +8292,7 @@ impl Program {
             .filter(|(i, n)| {
                 let sig = &p.sigs[*i];
                 n.ends_with("::deref") && (
-                    matches!(sig.ret, Ty::Ref(_, Ty::Array(..) | Ty::Slice(_) | Ty::Str))
+                    matches!(sig.ret, Ty::Ref(_, Ty::Array(..) | Ty::Slice(_) | Ty::Str | Ty::Box(Ty::Slice(_) | Ty::Str)))
                     || sig.impl_trait.as_deref() == Some("Deref") && matches!(sig.ret, Ty::Ref(_, Ty::Param(_) | Ty::Ref(..)))
                 )
             })

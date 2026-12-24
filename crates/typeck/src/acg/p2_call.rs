@@ -3627,17 +3627,38 @@ impl Cx<'_> {
                 }
                 // (the Deref impl's, not an inherent `deref` of the type: deref_impl_method, deref_call)
                 if let Some(did) = self.deref_impl_method(sid, "deref") {
+                    // (or a Box of a slice or a str, whose own deref the call's receiver steps take next; and of a
+                    // generic one, `impl<Z> Deref for Zeroizing<Z> { type Target = Z; }`, the instance's, of
+                    // `Zeroizing<[u8; 32]>` or `Zeroizing<Box<[u8]>>`)
+                    let owned_sequence = |cx: &Self| {
+                        cx.deref_target(sid).filter(|&target| match target {
+                            Ty::Array(..) => method != "into_iter" || cx.edition() < 2021,
+                            Ty::Slice(_) | Ty::Box(Ty::Slice(_) | Ty::Str) => true,
+                            _ => false,
+                        })
+                    };
                     let target = match self.prog.sigs[did as usize].ret {
                         // Since 2021 an array's own IntoIterator takes precedence over the slice borrow.
                         Ty::Ref(_, Ty::Array(..)) if method == "into_iter" && self.edition() >= 2021 => None,
-                        Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str)) => Some(*target),
+                        Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str | Ty::Box(Ty::Slice(_) | Ty::Str))) => Some(*target),
+                        Ty::Ref(_, Ty::Param(_)) if self.explicit_trait.is_none() => referenced_sequence(self).or_else(|| owned_sequence(self)),
                         _ if self.explicit_trait.is_none() => referenced_sequence(self),
                         _ => None,
                     };
                     if let Some(target) = target {
                         // (`deref_mut` for a method that takes `&mut self` (`c.reverse()`), as autoderef takes it)
-                        let needs_mut = self.takes_mut_self(self.strip_refs(target), method);
+                        let sequence = match target {
+                            Ty::Box(inner) => *inner,
+                            target => self.strip_refs(target),
+                        };
+                        let needs_mut = self.takes_mut_self(sequence, method);
                         let m = if self.prog.method(sid, "deref_mut").is_some() && needs_mut { "deref_mut" } else { "deref" };
+                        // (an array's `&mut self` slice method through a Deref without DerefMut, `a.reverse()` of a
+                        // `W<[u8; 3]>`: E0596, as a slice's is through its `&` reference)
+                        if needs_mut && m == "deref" && matches!(target, Ty::Array(..)) {
+                            let shown = self.prog.tn(Ty::Struct(sid));
+                            return err(msp.start, format!("cannot borrow data in dereference of `{shown}` as mutable (E0596)"));
+                        }
                         let deref_ty = Ty::Ref(m == "deref_mut", intern(target));
                         let d = match self.deref_call(recv, sid, m) {
                             Expr::MethodCall(r, m, g, a, _) => Expr::MethodCall(r, m, g, a, msp),
