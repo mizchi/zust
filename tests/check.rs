@@ -700,6 +700,17 @@ fn main() { assert_eq!(twice(Counter(21)), 42); }
 }
 
 #[test]
+fn inherent_as_ref_precedes_slice_deref() {
+    let source = include_str!("acg/deref_slice_as_ref.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let own = format!("{source}\nimpl<A> Sample<A> {{ fn as_ref(&self) -> bool {{ false }} }}");
+    let diagnostics = check(&own);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("bool: IntoIterator")), "{diagnostics:?}");
+}
+
+#[test]
 fn boxed_slice_as_ref_matches_its_element_type() {
     let source = r#"
 fn accept<T: AsRef<[u8]>>(_value: T) {}
