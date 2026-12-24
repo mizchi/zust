@@ -4391,6 +4391,39 @@ impl<'p> Solver<'p> {
         }
         let r = self.find(v);
         let prog = self.prog;
+        // (a trait of the program's whose impls that may fit are one blanket impl, `impl<T: std::io::Write> Write for T`
+        // (ciborium-io's with its std feature, beside ciborium-ll's `impl<W: Write> Write for Encoder<W>`): the bounds of
+        // its parameter, which pass the hint on, `into_writer(&value, &mut out)` of a `let mut out = Vec::new()` the
+        // `Vec<u8>` std's io::Write gives)
+        if prog.blanket_traits.contains(tr) && prog.user_traits.contains(tr) {
+            let mut blanket: Option<&[String]> = None;
+            let mut other = false;
+            for sig in &prog.sigs {
+                let Some(it) = sig.impl_trait.as_deref() else { continue };
+                if it.split('<').next().unwrap_or(it).trim() != tr {
+                    continue;
+                }
+                match sig.self_ty {
+                    Some(Ty::Param(i)) if let Some((_, bounds)) = sig.generics.get(i as usize)
+                        && blanket.is_none_or(|b| b == bounds.as_slice()) => blanket = Some(bounds),
+                    Some(st @ Ty::Struct(_)) if !self.fits(r, st, 0) => {}
+                    _ => {
+                        other = true;
+                        break;
+                    }
+                }
+            }
+            if !other && let Some(bounds) = blanket {
+                let mut picked = false;
+                for b in bounds {
+                    let bt = b.split('<').next().unwrap_or(b).trim();
+                    if bt != tr && !bt.starts_with('?') && bt != "Sized" {
+                        picked |= self.hint_impl(v, bt, depth + 1);
+                    }
+                }
+                return picked;
+            }
+        }
         // (`copy_all(src, &mut out)` of a `let mut out = Vec::new()` for a `W: Write`: std's `impl<W: Write + ?Sized>
         // Write for &mut W` passes the bound on to what the reference points at, where `impl Write for Vec<u8>` is
         // the one impl that fits)
