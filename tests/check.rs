@@ -19247,3 +19247,13 @@ fn main() { println!("{:?}", encode(&[2, 3]).unwrap()); }
     let diagnostics = session.check(&wrong);
     assert!(diagnostics.first().is_some_and(|d| d.line == 14), "{diagnostics:?}");
 }
+
+#[test]
+fn import_path_component_does_not_make_a_later_macro_visible() {
+    let check = |src: &str| Session::new(Options { edition: 2021, ..Options::default() }).check(src);
+    let src = "use std::fmt::Display;\nfmt!();\nmacro_rules! fmt { () => {} }\nfn main() {}";
+    let errors = check(src);
+    assert!(errors.iter().any(|e| e.line == 2 && e.msg.contains("cannot find macro `fmt`")), "{errors:?}");
+    let valid = check("mod a { run!(); macro_rules! run { () => {} } use run; } fn main() {}");
+    assert!(valid.is_empty(), "{valid:?}");
+}

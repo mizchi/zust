@@ -6707,10 +6707,18 @@ fn expand_joined(
                 let later = first.get(name).is_some_and(|&d| d != usize::MAX && toks[i].1 < d)
                     && !(0..toks.len().saturating_sub(1)).any(|k| toks[k].0 == 0 && tk(k) == b"use" && {
                         let mut j = k + 1;
-                        while j < toks.len() && !sym(j, b';') && !(toks[j].0 == 0 && tk(j) == name.as_bytes()) {
+                        // Only the imported name can supply a path-scoped
+                        // macro. `fmt` in `use std::fmt::Display` names a
+                        // module, and `use m as other` introduces only other.
+                        while j + 1 < toks.len() && !sym(j, b';') {
+                            if toks[j].0 == 0 && tk(j) == name.as_bytes()
+                                && (sym(j + 1, b';') || sym(j + 1, b',') || sym(j + 1, b'}'))
+                            {
+                                return true;
+                            }
                             j += 1;
                         }
-                        j < toks.len() && !sym(j, b';')
+                        false
                     });
                 // (`pub m!(..);` in an item list)
                 let vis = i >= 1 && toks[i - 1].0 == 0 && tk(i - 1) == b"pub";
