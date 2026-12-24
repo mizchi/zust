@@ -1695,6 +1695,9 @@ pub struct Program {
     /// The same of std's Deref and DerefMut, whose impls for Box, String and references give `b.deref()` where the
     /// trait is in scope (std_deref_hidden)
     pub deref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    /// The same of std's operator traits the program imports somewhere (op_imports, op_assign_imports) whose impl gives
+    /// a type a method taking `self` beside an inherent one of the name (op_named_traits), for self_method_at
+    pub op_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// Aggregate trait scopes in groups of 63 names, built when queried.
     struct_trait_scopes: OnceLock<(Vec<String>, Vec<OnceLock<Vec<crate::lexer::TraitNameScope>>>)>,
     pub expanded_struct_trait_source: Option<String>,
@@ -4052,6 +4055,58 @@ impl Program {
 
     /// Which of traits (bits of their positions, the first 64) the module of the item being compiled surely does not
     /// have in scope, by the scopes of table (made from names() the first time)
+    /// Of the traits names gives (once, into table), the bits of those named in the innermost scope over item's line
+    /// (lexer::trait_name_scopes; bit 63 a glob), and the names: None where the item is not of the own source, or no
+    /// scope is over it
+    fn trait_names_at<'t>(
+        &self, table: &'t std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>, names: impl FnOnce() -> Vec<String>, item: usize,
+    ) -> Option<(&'t [String], u64)> {
+        let line = self.item_lines.get(item).copied()?;
+        if self.own_src.is_empty() || line == 0 || line > self.own_last_line {
+            return None;
+        }
+        let (names, scopes) = self.trait_name_table(table, names);
+        let &(_, _, bits) = scopes.iter().filter(|(lo, hi, _)| *lo <= line && line <= *hi).min_by_key(|(lo, hi, _)| hi - lo)?;
+        Some((names, bits))
+    }
+
+    /// The traits names gives and their scopes in the own source (lexer::trait_name_scopes), made once into table
+    fn trait_name_table<'t>(
+        &self, table: &'t std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>, names: impl FnOnce() -> Vec<String>,
+    ) -> &'t (Vec<String>, Vec<(u32, u32, u64)>) {
+        table.get_or_init(|| {
+            let names = names();
+            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let scopes = if names.is_empty() { vec![] } else { crate::lexer::trait_name_scopes(&self.own_src, None, &refs) };
+            (names, scopes)
+        })
+    }
+
+    /// What the check's record of the last check (ChkMemo) takes of std's operator traits in scope, which
+    /// self_method_at's candidates read (op_scope_key): None where the program imports none
+    pub fn op_imports_key(&self) -> Option<(u16, u16, &[(u32, u32, u64)])> {
+        if self.op_imports | self.op_assign_imports == 0 {
+            return None;
+        }
+        let scopes: &[(u32, u32, u64)] = if self.own_src.is_empty() { &[] } else { &self.trait_name_table(&self.op_trait_scopes, || self.op_named_traits()).1 };
+        Some((self.op_imports, self.op_assign_imports, scopes))
+    }
+
+    /// What the check key of a fn takes of std's operator traits in scope, for the text of its item (`m.shr(k)`):
+    /// None where the text calls no method of one the program imports (op_imports, op_assign_imports, which
+    /// self_method_at's std_op reads); else those bits, and which of the traits whose impl is beside an inherent method
+    /// of the name (op_named_traits) are named in the scope over the item (op_trait_scopes), as its call reads them.
+    /// The bits, not the scopes' lines, which an edit above the item moves
+    pub fn op_scope_key(&self, item: usize, text: &str) -> Option<(u16, u16, u64)> {
+        const METHODS: [&str; 12] = [".add", ".sub", ".mul", ".div", ".rem", ".bitand", ".bitor", ".bitxor", ".shl", ".shr", ".neg", ".not"];
+        let bits = self.op_imports | self.op_assign_imports;
+        if bits == 0 || !METHODS.iter().enumerate().any(|(i, m)| bits & 1 << i != 0 && text.contains(m)) {
+            return None;
+        }
+        let scoped = self.trait_names_at(&self.op_trait_scopes, || self.op_named_traits(), item).map_or(u64::MAX, |(_, b)| b);
+        Some((self.op_imports, self.op_assign_imports, scoped))
+    }
+
     fn hidden_traits<'a>(
         &self, table: &std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>, names: impl FnOnce() -> Vec<String>,
         traits: impl Iterator<Item = &'a str>,
@@ -4059,19 +4114,8 @@ impl Program {
         if self.own_src.is_empty() {
             return 0;
         }
-        let Some(line) = SCOPE_ITEM.with(|c| c.get()).and_then(|ii| self.item_lines.get(ii as usize).copied()) else { return 0 };
-        if line == 0 || line > self.own_last_line {
-            return 0;
-        }
-        let (names, scopes) = table.get_or_init(|| {
-            let names = names();
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            let scopes = if names.is_empty() { vec![] } else { crate::lexer::trait_name_scopes(&self.own_src, None, &refs) };
-            (names, scopes)
-        });
-        let Some(&(_, _, bits)) = scopes.iter().filter(|(lo, hi, _)| *lo <= line && line <= *hi).min_by_key(|(lo, hi, _)| hi - lo) else {
-            return 0;
-        };
+        let Some(ii) = SCOPE_ITEM.with(|c| c.get()) else { return 0 };
+        let Some((names, bits)) = self.trait_names_at(table, names, ii as usize) else { return 0 };
         if bits & 1 << 63 != 0 {
             return 0;
         }
@@ -4286,6 +4330,43 @@ impl Program {
             for tr in with_self().filter_map(|sig| sig.impl_trait.as_deref()) {
                 let short = trait_short_name(tr);
                 if declared.contains(short) && !out.iter().any(|o| o == short) {
+                    out.push(short.to_string());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Whether the impl of c is of a std operator trait (or an assignment's) that the program imports in some module
+    /// (op_imports, op_assign_imports)
+    fn imported_std_op(&self, c: u32) -> bool {
+        self.sigs[c as usize].impl_trait.as_deref().is_some_and(|t| {
+            let b = t.split('<').next().unwrap_or(t).trim();
+            let b = b.path_tail().unwrap_or(b);
+            if self.user_traits.contains(b) {
+                return false;
+            }
+            let (bit, imports) = match op_trait_bit(b) {
+                0 => (op_assign_trait_bit(b), self.op_assign_imports),
+                bit => (bit, self.op_imports),
+            };
+            bit != 0 && (imports & bit) != 0
+        })
+    }
+
+    /// The std operator traits, by their names, whose impl that the program imports gives a type a method taking `self`
+    /// beside an inherent one of the name (imported_std_op; method_named_traits of the program's own traits)
+    fn op_named_traits(&self) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for group in self.overloads.values() {
+            let with_self = || group.iter().copied().filter(|&c| self.sigs[c as usize].has_self);
+            if !with_self().any(|c| self.sigs[c as usize].impl_trait.is_none()) {
+                continue;
+            }
+            for c in with_self().filter(|&c| self.imported_std_op(c)) {
+                let short = trait_short_name(self.sigs[c as usize].impl_trait.as_deref().unwrap_or(""));
+                if !out.iter().any(|o| o == short) {
                     out.push(short.to_string());
                 }
             }
@@ -4876,6 +4957,7 @@ impl Program {
             pin_trait_scopes: Default::default(),
             ref_trait_scopes: Default::default(),
             deref_trait_scopes: Default::default(),
+            op_trait_scopes: Default::default(),
             trait_source_mentions: Default::default(),
             struct_trait_scopes: Default::default(),
             expanded_struct_trait_source: None,
@@ -27322,6 +27404,14 @@ impl Program {
             self.hidden_traits(&self.method_trait_scopes, || self.method_named_traits(), group.iter().map(|&c| self.sigs[c as usize].impl_trait.as_deref().unwrap_or("")))
         } else {
             0
+        };
+        // (and one of a std operator trait that another module of the program imports and the call's module surely does
+        // not: crypto-bigint's `modulus.shr(k)` of the inherent `BoxedUint::shr(&self, u32)` in a module that does not
+        // name `Shr`, beside the `impl Shr<u32> for BoxedUint` of the module that does)
+        let hidden = if inherent_self && !self.own_src.is_empty() && group.iter().any(|&c| self.imported_std_op(c)) {
+            hidden | self.hidden_traits(&self.op_trait_scopes, || self.op_named_traits(), group.iter().map(|&c| self.sigs[c as usize].impl_trait.as_deref().unwrap_or("")))
+        } else {
+            hidden
         };
         let out_of_scope = |c: u32| group.iter().position(|&g| g == c).is_some_and(|i| i < 64 && hidden & 1 << i != 0);
         // (an inherent method of the prelude's Vec / String that is std's of its deref target, beside a program's trait's

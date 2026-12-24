@@ -1940,6 +1940,73 @@ fn main() {
 }
 
 #[test]
+fn an_unsigned_integer_divides_by_a_nonzero() {
+    // (std's `impl Rem<NonZero<u32>> for u32` and the other unsigned integers' `/`, `%`, `/=` and `%=` by a NonZero,
+    // crypto-primes' `residue % d` of a `d: NonZero<u32>` (mismatched types: expected `u32`, found `NonZero<u32>`), and
+    // an integer's `|` with one)
+    let source = r#"
+use std::num::NonZero;
+fn main() {
+    let d = NonZero::new(7u32).unwrap();
+    let x: u32 = 100;
+    let mut y = 50u64;
+    y %= NonZero::new(3u64).unwrap();
+    println!("{} {} {} {}", x % d, x / d, y, 5u8 | NonZero::new(2u8).unwrap());
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (a signed integer's are not std's: rustc's E0277, "cannot calculate the remainder of `i32` divided by `NonZero<i32>`")
+    let wrong = source.replace("7u32", "7i32").replace("let x: u32", "let x: i32").replace(", x / d", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 8), "{diagnostics:?}");
+}
+
+#[test]
+fn a_std_operator_trait_imported_in_another_module_is_not_in_scope() {
+    // (crypto-bigint's `modulus.shr(k)` of an inherent `BoxedUint::shr(&self, u32)` through a `&NonZero<BoxedUint>`,
+    // in a module that does not import `Shr` (cannot move out of dereference of `NonZero<BoxedUint>`): the trait's
+    // `shr(self)` is a candidate only where `Shr` is in scope)
+    let source = r#"
+mod m {
+    use core::ops::{Deref, Shr};
+    pub struct B(pub Vec<u64>);
+    impl B {
+        pub fn shr(&self, k: u32) -> B { B(self.0.iter().map(|x| x >> k).collect()) }
+    }
+    impl Shr<u32> for B {
+        type Output = B;
+        fn shr(self, k: u32) -> B { B(self.0.into_iter().map(|x| x << k).collect()) }
+    }
+    pub struct NonZero<T>(pub T);
+    impl<T> Deref for NonZero<T> {
+        type Target = T;
+        fn deref(&self) -> &T { &self.0 }
+    }
+}
+mod n {
+    use super::m::{B, NonZero};
+    pub fn f(m: &NonZero<B>) -> B { m.shr(1) }
+}
+fn main() {
+    let z = m::NonZero(m::B(vec![8, 4]));
+    println!("{:?}", n::f(&z).0);
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (with `Shr` imported there too, the by-value trait method comes first: rustc's E0507 at the receiver. In the same
+    // session, the body the same: the check's record and the fn's key take the operator traits in scope)
+    let wrong = source.replace("    use super::m::{B, NonZero};\n", "    use super::m::{B, NonZero};\n    use core::ops::Shr;\n");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 21 && d.col == 37 && d.msg.contains("E0507")), "{diagnostics:?}");
+}
+
+#[test]
 fn a_boxed_slices_as_mut_and_an_integer_aliass_constant_are_receivers() {
     // (crypto-bigint's `self.limbs.as_mut().fill(Limb::ZERO)` of a `Box<[Limb]>`: the slice's method through `&mut *b`
     // (no method `fill` on type `[Limb]`), so that a `b` not declared mutable is rustc's E0596 at the receiver; and
