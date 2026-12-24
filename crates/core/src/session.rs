@@ -3917,7 +3917,7 @@ impl Session {
                         let r = r.trim_start()[name.len()..].trim_start();
                         r.strip_prefix('<').map(|g| g.split('>').next().unwrap_or("").contains(':'))
                     });
-                    if !word(dt, "where") && inline != Some(true) {
+                    if !word(dt, "where") && inline != Some(true) && !gat_where_implied_by_decl(t, dt, &name, tr) {
                         return Err(format!("{}:1: impl has stricter requirements than trait (E0276)", it.line));
                     }
                     // (both with a `where`: an outlives between the GAT's own lifetimes that the declaration's do not
@@ -32971,6 +32971,36 @@ fn gat_static_lifetime_error(sums: &[Summary], src: &str, items: &[SrcItem], use
         }
     }
     None
+}
+
+/// Whether every predicate of an impl's GAT `where` (member, the impl's `type ..`) is the declaration's own bound of the
+/// GAT on another implementor: `where <E as Reference>::Kind<'env>: 'env` beside `type Kind<'local>: .. + 'local;`
+/// (jni's JObjectArray), which holds of any `E: Reference`, so it asks nothing the trait does not
+fn gat_where_implied_by_decl(member: &str, decl: &str, name: &str, tr: &str) -> bool {
+    // (`as` kept apart from the names around it once the spaces are gone; a doc comment before the declaration left out)
+    let squeeze = |s: &str| s.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join(" ")
+        .replace(" as ", "@").chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let decl = squeeze(decl);
+    let head = format!("type{name}<");
+    let Some(rest) = decl.find(&head).map(|at| &decl[at + head.len()..]) else { return false };
+    let Some((params, bounds)) = rest.split_once('>') else { return false };
+    let [own] = params.split(',').collect::<Vec<_>>()[..] else { return false };
+    if !own.starts_with('\'') || own.contains(':') {
+        return false;
+    }
+    let outlives_own = bounds.strip_prefix(':').is_some_and(|b| b.trim_end_matches(';').split('+').any(|b| b == own));
+    let Some((_, preds)) = member.rsplit_once("where") else { return false };
+    let preds = squeeze(preds);
+    let preds = preds.trim_end_matches(';');
+    outlives_own && !preds.is_empty() && preds.split(',').all(|pred| {
+        let Some((subject, bound)) = pred.rsplit_once(':') else { return false };
+        let Some(base) = subject.strip_suffix(&format!("::{name}<{bound}>")) else { return false };
+        // (of the trait's GAT: `<E as Tr>::A<'x>` written with the trait, or `E::A<'x>`)
+        bound.starts_with('\'') && match base.strip_prefix('<').and_then(|b| b.strip_suffix('>')) {
+            Some(qualified) => qualified.rsplit_once('@').is_some_and(|(_, t)| t.rsplit("::").next() == Some(tr.rsplit("::").next().unwrap_or(tr))),
+            None => !base.is_empty() && base.chars().all(|c| c.is_alphanumeric() || c == '_'),
+        }
+    })
 }
 
 /// Whether an impl's generic associated type's where clause (member: its text from `type`) asks only `Self: 'x`
