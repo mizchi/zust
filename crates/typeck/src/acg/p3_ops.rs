@@ -2041,7 +2041,15 @@ impl Cx<'_> {
     /// Whether a and b (values of type t; addresses for an aggregate) are equal (an i8 0/1)
     pub(crate) fn agg_eq(&mut self, a: Value, b: Value, t: Ty, span: Sp) -> R<Value> {
         if let Ty::Struct(sid) = t {
-            if let Some(id) = self.prog.method(sid, "eq") {
+            // (PartialEq's `eq(&self, other) -> bool`, where the name's first fn is another `eq`: crypto-bigint's
+            // associated `SignedInt::eq(a: &Self, b: &Self) -> Choice` beside its PartialEq impl)
+            let found = match self.prog.method(sid, "eq") {
+                Some(id) if !(self.prog.sigs[id as usize].has_self && self.prog.sigs[id as usize].ret == Ty::Bool) => {
+                    self.partial_eq_beside(sid, t)
+                }
+                found => found,
+            };
+            if let Some(id) = found {
                 let sig0 = self.prog.sigs[id as usize].clone();
                 let (fid, sig) = if sig0.is_generic() {
                     // eq of a generic impl (`impl<T: PartialEq> Vec<T>`): instantiate it
@@ -2060,6 +2068,24 @@ impl Cx<'_> {
             }
         }
         self.eq_at(a, b, t, span)
+    }
+
+    /// Of the fns named `eq` of sid's type, a `fn eq(&self, other: &T) -> bool` for the type t itself, its
+    /// PartialEq impl's first (None for a derived PartialEq, which eq_at compares field by field)
+    #[cold]
+    #[inline(never)]
+    fn partial_eq_beside(&self, sid: u32, t: Ty) -> Option<u32> {
+        let key = format!("{}::eq", self.prog.structs[self.prog.base_of(sid) as usize].name);
+        let rhs = Ty::Ref(false, intern(t));
+        let eqs = self.prog.overloads.get(&key)?.iter().copied().filter(|&c| {
+            let sig = &self.prog.sigs[c as usize];
+            let mut sol = vec![None; sig.generics.len()];
+            sig.has_self && sig.ret == Ty::Bool && sig.params.len() == 2 && self.prog.match_ty(sig.params[1], rhs, &mut sol)
+        });
+        let of_partial_eq = |c: &u32| {
+            self.prog.sigs[*c as usize].impl_trait.as_deref().is_some_and(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() == Some("PartialEq"))
+        };
+        eqs.clone().find(of_partial_eq).or_else(|| eqs.clone().next())
     }
 
     pub(crate) fn eq_at(&mut self, a: Value, b: Value, t: Ty, span: Sp) -> R<Value> {
