@@ -44,7 +44,7 @@
 2. 004 を書く: or パターン(`A | B =>`)、match のガード(`if` つきの腕)、バリアントを関数の値として渡す(`xs.map(Some)`)
 3. 実装の順序を決める。003 は 001(候補つきの型変数)と 002(`Ty::Rec`)が前提
    - 001: パターンの Id と side table、候補つきの型変数、絞り込みのメタデータ、パターン行列の網羅性
-   - 002: 名前のないレコードの値と型は済み。残りは、引数での分解 `fn Row({ todo }: Props)`、TS 風の関数型 `(id: i32) => ()`、関数型とタプルの `type`
+   - 002: 名前のないレコードの値と型は済み。引数での分解 `fn Row({ todo }: Props)` も済み。残りは、TS 風の関数型 `(id: i32) => ()`、関数型とタプルの `type`
    - 003: prelude、`?` の脱糖(型検査の後の AST の書き換え)、境界での `undefined` の変換
 
 ## 実用に向けて: 足りない機能の棚卸し(2026-11)
@@ -101,14 +101,14 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
      - 型つき配列(`F64Array` など)の新しいメソッド
      - zustc の制限への回避: [#207](https://github.com/mizchi/zust/issues/207)(`Wire::get` が `Vec::get` を隠す: helper の名前を `decode` にした)、[#208](https://github.com/mizchi/zust/issues/208)(`vec![..]` の中のクロージャ: `includes` / `index_of` はクロージャなしの補助関数)、[#209](https://github.com/mizchi/zust/issues/209)(`parse::<f64>` が `strtod` を要る: `to_f64` はグルーの JS で読む)
 6. **済: パターン**(README の「パターン」)。or パターン(`A | B =>`、入れ子も)、ガード(`n if n > 1 =>`)、レコードのパターン(`Point { x, .. }`。`match` / `if let` / `let`)
-   - 残り: バリアントの `..`(`Rect(..)`)、クロージャの引数と `for` の分解(`((a, b)) =>`、`for (i, x) in ..`)、`@wasm` での `let` の分解、`while let`
+   - 残り: バリアントの `..`(`Rect(..)`)、`for` の分解(`for (i, x) in ..`)、`@wasm` でのタプルの `let` の分解、`while let`
 7. **済: 例外**(README の「JS の値」)。`extern` の結果を `Result<T, String>`(メッセージ)か `Result<T, E>`(E は extern type: 投げた値)にすると、throw を `Err` で受ける。`Promise<Result<T, E>>` は reject も
    - 残り: zustscript の側で投げる手段(`panic` 相当)、境界の `pub fn` の `Result` を TS の例外にするか(下の 003 の未決事項)
 8. **済: `return` と `loop`**(README の「ローカルな可変性とループ」)。JS では式の中の `return` を `?` と同じく文として前に書き出す。Rust でも `return` / `loop`
    - 残り: `break value`、ラベルつきの `break`、`handle` の中の `return`、`@wasm` のクロージャの中の `return`
 9. **プログラムを書いて見つかったもの**(電卓、Todo アプリ、CSV の集計、ライフゲーム、粒子のシミュレーション、3 モジュールの非同期アプリ)。上の 5 / 6 以外で
    - 型: 型の別名(`type Env = Array<(String, f64)>`)、enum のレコード形のバリアント(`Eq` / `Ord` の bound と `impl` は済)
-   - パターン: クロージャの引数の `((a, b)) =>`、`for (i, x) in ..`、`while let`(`let P { x, y } = p` は済)。網羅性で漏れたときのメッセージ(タプルや入れ子では「`_` を足す」としか言わない)
+   - パターン: `for (i, x) in ..`、`while let`(`let P { x, y } = p` と引数の分解は済)。網羅性で漏れたときのメッセージ(タプルや入れ子では「`_` を足す」としか言わない)
    - 文法: トップレベルの `const`、入れ子の `fn` と自分を呼ぶクロージャ、ビット演算子(`& | ^ << >>`)、`unwrap` / `panic`
    - JSX: 子の `Option<Jsx>`、`{...props}`、`cond && <x />`
    - `@wasm`: タプル、`Option` / `Result` の関数を取るメソッド(`map` など。`unwrap_or` `is_some` `ok` `ok_or` は済)

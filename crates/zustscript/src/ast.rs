@@ -588,9 +588,31 @@ pub fn desugar_methods(items: &mut [Item], info: &mut crate::check::Info) {
             each_expr_mut(body, &mut |e| next = next.max(e.id + 1));
         }
     }
+    // (`{ x, y }` as a pattern: of the type of what it takes apart)
+    fn name_pat(p: &mut Pat, info: &crate::check::Info) {
+        match p {
+            Pat::Record(n, fs, _, pos) => {
+                if n.is_empty()
+                    && let Some(t) = info.pat_rec.get(pos)
+                {
+                    n.clone_from(t);
+                }
+                fs.iter_mut().for_each(|f| name_pat(&mut f.1, info));
+            }
+            Pat::Tuple(ps) | Pat::Variant(_, _, ps, _) | Pat::Or(ps) => ps.iter_mut().for_each(|p| name_pat(p, info)),
+            _ => {}
+        }
+    }
     for it in items.iter_mut() {
         let Item::Fn { body, .. } = it else { continue };
         each_expr_mut(body, &mut |e| {
+            match &mut e.kind {
+                _ if info.pat_rec.is_empty() => {}
+                EK::Block(ss, _) => ss.iter_mut().for_each(|s| if let Stmt::Let(p, ..) = s { name_pat(p, info) }),
+                EK::Match(_, arms) => arms.iter_mut().for_each(|a| name_pat(&mut a.pat, info)),
+                EK::Handle(_, arms) => arms.iter_mut().for_each(|a| a.pats.iter_mut().for_each(|p| name_pat(p, info))),
+                _ => {}
+            }
             if let Some((fname, ft)) = info.method_fn.remove(&e.id) {
                 let EK::Method(recv, _, args) = std::mem::replace(&mut e.kind, EK::Break) else { unreachable!() };
                 let id = next;

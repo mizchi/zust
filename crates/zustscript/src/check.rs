@@ -208,6 +208,8 @@ pub struct Info {
     pub tries: HashMap<Id, String>,
     /// `Stats { ...s }` where `s` is a record without a name: the fields it takes from it
     pub spread: HashMap<Id, Vec<(String, Ty)>>,
+    /// the record types of the patterns that name none, `{ x, y }`, by where they are
+    pub pat_rec: HashMap<Pos, String>,
     /// `==` / `!=` that compare values with parts (arrays, records, enums with data, tuples): by content, in JS with
     /// `$eq`, in Rust with `derive(PartialEq)`. Values are immutable, so equal contents are equal values
     pub deep_eq: HashMap<Id, Ty>,
@@ -348,6 +350,10 @@ pub struct Checker {
     /// record literals without a name: a variable that a record type with their fields may fill (one of the fields
     /// alone when nothing decides), and the literals it is the type of
     lits: BTreeMap<u32, Vec<RecLit>>,
+    /// see [`Info::pat_rec`]
+    pat_recs: Vec<(Pos, Ty)>,
+    /// in the pattern of a `let` or a parameter: it need not name all the fields
+    partial: bool,
     /// see [`Info::spread`]
     spreads: Vec<(Id, Vec<(String, Ty)>)>,
     /// what is behind the last mismatch of a record
@@ -598,6 +604,8 @@ impl Checker {
             lits: BTreeMap::new(),
             why: None,
             spreads: vec![],
+            pat_recs: vec![],
+            partial: false,
             nums: vec![],
             jsons: vec![],
             method_fns: vec![],
@@ -1558,6 +1566,11 @@ impl Checker {
                 self.subst[w as usize] = Some(Ty::F64);
             }
         }
+        for (pos, t) in std::mem::take(&mut self.pat_recs) {
+            if let Ty::Named(n, _) = self.resolve(&t) {
+                self.info.pat_rec.insert(pos, n);
+            }
+        }
         for (id, fs) in std::mem::take(&mut self.spreads) {
             let fs = fs.into_iter().map(|(f, t)| (f, self.resolve(&t))).collect();
             self.info.spread.insert(id, fs);
@@ -1871,7 +1884,60 @@ impl Checker {
                 }
                 binds.extend(first.unwrap_or_default());
             }
-            Pat::Record(n, fs, rest, rpos) => {
+            Pat::Record(written, fs, rest, rpos) => {
+                // (one without a name takes apart the record that is there)
+                let there = self.resolve(t);
+                if written.is_empty() {
+                    match &there {
+                        Ty::Named(n, _) if self.info.records.contains_key(n) => {}
+                        Ty::Var(v) if self.lits.contains_key(v) => {}
+                        Ty::Var(_) => {
+                            self.err(*rpos, "cannot infer the type of the record taken apart here: write it (`(p: Todo) => ..`, `({ id }: Todo) => ..`)");
+                            for (_, p) in fs {
+                                let t = self.fresh();
+                                self.check_pat(p, &t, *rpos, binds);
+                            }
+                            return;
+                        }
+                        _ => {
+                            let s = self.show(&there);
+                            return self.err(*rpos, format!("`{{ .. }}` takes a record apart, found {s}"));
+                        }
+                    }
+                    self.pat_recs.push((*rpos, t.clone()));
+                }
+                // (a literal whose type is not decided: the fields it has)
+                if let Ty::Var(v) = &there
+                    && written.is_empty()
+                {
+                    let have = self.lit_fields(*v);
+                    for (nth, (f, p)) in fs.iter().enumerate() {
+                        if self.wanted(f) {
+                            self.found(Place::Field(Some(there.clone()), fs.iter().map(|f| f.0.clone()).collect(), false));
+                        }
+                        if fs[..nth].iter().any(|x| x.0 == *f) {
+                            self.err(*rpos, format!("the field `{f}` is named twice in the pattern"));
+                        }
+                        let ft = match have.iter().find(|h| h.0 == *f) {
+                            Some((_, ft, _)) => ft.clone(),
+                            None => {
+                                let s = self.show(&there);
+                                self.err(*rpos, format!("{s} has no field `{f}`"));
+                                self.fresh()
+                            }
+                        };
+                        self.note(self.pat_at(*rpos, nth), f, || What::Member(there.clone(), ft.clone()));
+                        self.check_pat(p, &ft, *rpos, binds);
+                    }
+                    if !rest && !self.partial && have.iter().any(|h| !fs.iter().any(|f| f.0 == h.0)) {
+                        self.err(*rpos, "the pattern leaves out fields of the record: name them, or end with `..`");
+                    }
+                    return;
+                }
+                let n = match &there {
+                    Ty::Named(n, _) if written.is_empty() => n,
+                    _ => written,
+                };
                 let Some(r) = self.info.records.get(n) else {
                     return self.unknown(*rpos, n, format!("`{n}` is not a record type"));
                 };
@@ -1882,8 +1948,11 @@ impl Checker {
                 let inst = self.instantiate(&params, &all);
                 let (ftys, targs) = inst.split_at(fields.len());
                 let owner = Ty::Named(n.clone(), targs.to_vec());
-                self.note(Some(*rpos), n, || What::Type(n.clone()));
+                if !written.is_empty() {
+                    self.note(Some(*rpos), n, || What::Type(n.clone()));
+                }
                 self.unify(*rpos, t, &owner);
+                let label = if anon_fields(n).is_some() { self.show(&owner) } else { n.clone() };
                 for (nth, (f, p)) in fs.iter().enumerate() {
                     if self.wanted(f) {
                         self.found(Place::Field(Some(owner.clone()), fs.iter().map(|f| f.0.clone()).collect(), false));
@@ -1897,12 +1966,16 @@ impl Checker {
                             self.note(self.pat_at(*rpos, nth), f, || What::Member(owner.clone(), ft.clone()));
                             self.check_pat(p, &ft, *rpos, binds);
                         }
-                        None => self.err(*rpos, format!("`{n}` has no field `{f}`")),
+                        None => {
+                            self.err(*rpos, format!("`{label}` has no field `{f}`"));
+                            let t = self.fresh();
+                            self.check_pat(p, &t, *rpos, binds);
+                        }
                     }
                 }
                 let missing: Vec<&str> = fields.iter().filter(|x| !fs.iter().any(|f| f.0 == x.0)).map(|x| x.0.as_str()).collect();
-                if !rest && !missing.is_empty() {
-                    self.err(*rpos, format!("the pattern leaves out the field(s) {} of `{n}`: name them, or end with `..`", missing.join(", ")));
+                if !rest && !self.partial && !missing.is_empty() {
+                    self.err(*rpos, format!("the pattern leaves out the field(s) {} of `{label}`: name them, or end with `..`", missing.join(", ")));
                 }
             }
         }
@@ -2758,13 +2831,15 @@ impl Checker {
                                 self.unify(x.pos, &t, a);
                             }
                             if !irrefutable(p) {
-                                self.err(x.pos, "a `let` pattern must always match (use `match`)");
+                                self.err(x.pos, "the pattern of a `let` or a parameter must always match (use `match`)");
                             } else if crate::ast::has_or(p) {
                                 self.err(x.pos, "an `|` pattern in a `let`: use `match`");
                             }
                             let mut binds = vec![];
                             self.always(true);
+                            self.partial = true;
                             self.check_pat(p, &t, x.pos, &mut binds);
+                            self.partial = false;
                             self.always(false);
                             let k = self.scopes.len() - 1;
                             self.note_bound(k);
@@ -3806,7 +3881,7 @@ fn tail_resumes(e: &Expr, k: &str) -> bool {
     }
 }
 
-fn mentions(e: &Expr, k: &str) -> bool {
+pub fn mentions(e: &Expr, k: &str) -> bool {
     matches!(&e.kind, EK::Var(n) if n == k) || subexprs(e).into_iter().any(|c| mentions(c, k))
 }
 

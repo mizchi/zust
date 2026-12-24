@@ -26,6 +26,18 @@ export default grammar({
     // (`A if () => ..`: the guard `()` and an arm, or a closure)
     [$.unit, $.closure_parameters],
     [$._expression, $.single_field_record],
+    // (`(`: a pattern in a closure's parameter, or an expression)
+    [$.path_expression, $.variant_identifier],
+    [$.record_expression, $.field_identifier],
+    [$.record_pattern, $.record_expression],
+    [$._parameter_pattern, $._pattern_one],
+    [$._pattern_one, $._expression],
+    [$.constructor, $.variant_identifier],
+    [$._pattern_one, $._expression, $.closure_parameter],
+    [$.tuple_pattern, $.unit],
+    [$.anonymous_record_expression, $.field_identifier],
+    [$._expression, $.field_identifier],
+    [$.block, $.record_pattern],
   ],
 
   rules: {
@@ -79,7 +91,9 @@ export default grammar({
     type_parameters: ($) => seq('<', commaSep(seq($.type_identifier, optional(seq(':', $.type_identifier)))), '>'),
     parameters: ($) => seq('(', commaSep(choice($.self_parameter, $.parameter)), ')'),
     self_parameter: (_) => 'self',
-    parameter: ($) => seq(field('name', $.identifier), ':', field('type', $._type)),
+    parameter: ($) => seq(choice(field('name', $.identifier), field('pattern', $._parameter_pattern)), ':', field('type', $._type)),
+    // `{ x, y }`, `Point { x, y }`, `(a, b)` in a parameter's place
+    _parameter_pattern: ($) => choice($.record_pattern, $.tuple_pattern),
 
     extern_item: ($) =>
       seq(
@@ -204,7 +218,7 @@ export default grammar({
       ),
     wildcard: (_) => '_',
     record_pattern: ($) =>
-      seq(optional(seq(alias($._upper, $.type_identifier), '::')), field('type', alias($._upper, $.type_identifier)), '{', commaSep(choice($.field_pattern, '..')), '}'),
+      seq(optional(seq(optional(seq(alias($._upper, $.type_identifier), '::')), field('type', alias($._upper, $.type_identifier)))), '{', commaSep(choice($.field_pattern, '..')), '}'),
     field_pattern: ($) => seq(field('name', $.field_identifier), optional(seq(':', $.pattern))),
     tuple_pattern: ($) => seq('(', commaSep($.pattern), ')'),
     variant_pattern: ($) =>
@@ -301,7 +315,7 @@ export default grammar({
       ),
     closure_expression: ($) => prec.right(PREC.closure, seq(optional('async'), $.closure_parameters, '=>', field('body', $._expression))),
     closure_parameters: ($) => seq('(', commaSep($.closure_parameter), ')'),
-    closure_parameter: ($) => seq($.identifier, optional(seq(':', $._type))),
+    closure_parameter: ($) => seq(choice($.identifier, $._parameter_pattern), optional(seq(':', $._type))),
 
     if_expression: ($) =>
       prec.right(

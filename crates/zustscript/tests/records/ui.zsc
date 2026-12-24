@@ -6,3 +6,7 @@ export fn notes() -> String { renderToStaticMarkup(<p><Note text="a" note="n" />
 export fn page(color: String) -> String {
   renderToStaticMarkup(<div style={{ color, padding: 4 }}><i style={{ color }}>y</i><Box style={{ color: "red", fontSize: 3 }} /></div>)
 }
+fn Row({ todo: { title }, onPick, n }: { todo: { title: String }, onPick: fn(i32) -> (), n?: i32 }) -> Jsx {
+  <li onClick={() => onPick(1)}>{title}{n.unwrap_or(0)}</li>
+}
+export fn rows() -> String { renderToStaticMarkup(<ul><Row todo={{ title: "r" }} onPick={(n) => ()} /><Row todo={{ title: "s" }} onPick={(n) => ()} n={2} /></ul>) }

@@ -806,10 +806,12 @@ fn anonymous_records() {
     for (f, out, flags) in [
         ("main.zsc", d.clone(), &[][..]),
         ("shapes.zsc", d.clone(), &[]),
+        ("params.zsc", d.clone(), &[]),
         ("wasm.zsc", d.clone(), &[]),
         ("ui.zsc", d.clone(), &[]),
         ("main.zsc", d.join("js"), &["--all-js"]),
         ("shapes.zsc", d.join("js"), &["--all-js"]),
+        ("params.zsc", d.join("js"), &["--all-js"]),
         ("wasm.zsc", d.join("js"), &["--all-js"]),
         ("native/app.zsc", d.join("app"), &["--target", "native"]),
     ] {
@@ -820,11 +822,18 @@ fn anonymous_records() {
         let o = Command::new("node").arg(from.join("run.mjs")).arg(&out).output().unwrap();
         assert!(o.status.success(), "{}: {}", out.display(), String::from_utf8_lossy(&o.stderr));
     }
-    assert_eq!(String::from_utf8(Command::new(d.join("app")).output().unwrap().stdout).unwrap(), "2/3 1 ann 62\n");
+    assert_eq!(String::from_utf8(Command::new(d.join("app")).output().unwrap().stdout).unwrap(), "k3 1k3 mz 12s 12 k\n2/3 1 ann 62\n");
     let js = std::fs::read_to_string(d.join("ui.js")).unwrap();
     assert!(js.contains("note: \"n\"") && js.contains("title: { a: p.text }.a"), "{js}");
     assert!(js.contains("style: { color, padding: 4 }"), "{js}");
     assert!(js.contains("style: { color }"), "{js}");
+    // a component's parameter is `props`, another function's `arg0`; a closure's pattern is in the parameter's place
+    assert!(js.contains("function Row(props) {\n  const { todo: { title }, onPick, n } = props;"), "{js}");
+    let js = std::fs::read_to_string(d.join("params.js")).unwrap();
+    assert!(js.contains("function title_of(arg0) {\n  const { title } = arg0;"), "{js}");
+    assert!(js.contains(".map(({ id }) => id)") && js.contains(".map(([n, s]) => "), "{js}");
+    let dts = std::fs::read_to_string(d.join("params.d.ts")).unwrap();
+    assert!(dts.contains("add(arg0: Pt, arg1: readonly [i32, i32], n: i32): i32;"), "{dts}");
     let dts = std::fs::read_to_string(d.join("shapes.d.ts")).unwrap();
     assert!(dts.contains("count(xs: readonly boolean[]): { readonly done: i32; readonly total: i32 };"), "{dts}");
     let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());

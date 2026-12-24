@@ -424,7 +424,89 @@ pub fn lower(items: &[Item], info: &Info, wanted: &[(String, Vec<Ty>)], target: 
 /// The entry points; the Rust the functions use; the other functions, each with its JS name
 type Lowered = (Vec<WFn>, String, Vec<(String, String)>);
 
+/// `let { x, y: py } = p;` as `let x = p.x; let py = p.y;`: Rust's own pattern would move out of what `p` borrows, and the
+/// ownership of a field that is read is known. None when no `let` takes a record apart
+fn records_apart(items: &[Item], info: &Info) -> Option<(Vec<Item>, Info)> {
+    fn only_records(p: &Pat) -> bool {
+        match p {
+            Pat::Record(_, fs, _, _) => fs.iter().all(|f| only_records(&f.1)),
+            p => matches!(p, Pat::Bind(..) | Pat::Wild),
+        }
+    }
+    let one = |s: &Stmt| matches!(s, Stmt::Let(p @ Pat::Record(..), ..) if only_records(p));
+    let (mut items, mut next, mut any) = (items.to_vec(), 0, false);
+    let mut each = |f: &mut dyn FnMut(&mut Expr)| items.iter_mut().for_each(|it| if let Item::Fn { body, .. } = it { each_expr_mut(body, f) });
+    each(&mut |e| {
+        next = next.max(e.id + 1);
+        any |= matches!(&e.kind, EK::Block(ss, _) if ss.iter().any(one));
+    });
+    if !any {
+        return None;
+    }
+    let mut info = info.clone();
+    fn go(p: &Pat, from: &Expr, info: &mut Info, next: &mut Id, out: &mut Vec<Stmt>) {
+        let Pat::Record(n, fs, _, _) = p else {
+            return out.push(Stmt::Let(p.clone(), None, from.clone()));
+        };
+        let r = &info.records[n];
+        let m: HashMap<String, Ty> = match &info.ty[&from.id] {
+            Ty::Named(_, targs) => r.params.iter().cloned().zip(targs.iter().cloned()).collect(),
+            _ => HashMap::new(),
+        };
+        let tys: HashMap<String, Ty> = r.fields.iter().map(|(f, t)| (f.clone(), subst_ty(t, &m))).collect();
+        for (f, p) in fs.iter().filter(|f| !matches!(f.1, Pat::Wild)) {
+            // (each read of `from` is an expression of its own)
+            let mut x = from.clone();
+            each_expr_mut(&mut x, &mut |e| {
+                info.ty.insert(*next, info.ty[&e.id].clone());
+                if let Some(c) = info.callee.get(&e.id).cloned() {
+                    info.callee.insert(*next, c);
+                }
+                e.id = *next;
+                *next += 1;
+            });
+            info.ty.insert(*next, tys[f].clone());
+            let read = Expr { id: *next, pos: from.pos, kind: EK::Field(Box::new(x), f.clone()) };
+            *next += 1;
+            go(p, &read, info, next, out);
+        }
+    }
+    each(&mut |e| {
+        let EK::Block(ss, _) = &mut e.kind else { return };
+        if !ss.iter().any(one) {
+            return;
+        }
+        let mut out = vec![];
+        for s in std::mem::take(ss) {
+            let Stmt::Let(p, _, x) = &s else {
+                out.push(s);
+                continue;
+            };
+            if !one(&s) {
+                out.push(s);
+                continue;
+            }
+            // (a local that no name of the pattern hides is read in place)
+            if matches!(&x.kind, EK::Var(n) if !own::pat_names(p).contains(n)) {
+                go(p, x, &mut info, &mut next, &mut out);
+                continue;
+            }
+            let name = format!("__zs_whole{next}");
+            let from = Expr { id: next, pos: x.pos, kind: EK::Var(name.clone()) };
+            next += 1;
+            info.ty.insert(from.id, info.ty[&x.id].clone());
+            info.callee.insert(from.id, Callee::Local);
+            out.push(Stmt::Let(Pat::Bind(name, x.pos), None, x.clone()));
+            go(p, &from, &mut info, &mut next, &mut out);
+        }
+        *ss = out;
+    });
+    Some((items, info))
+}
+
 fn lower_apart(items: &[Item], info: &Info, wanted: &[(String, Vec<Ty>)], target: Target) -> Result<Lowered, Vec<(Pos, String)>> {
+    let apart = records_apart(items, info);
+    let (items, info) = apart.as_ref().map_or((items, info), |a| (&a.0[..], &a.1));
     let fns: HashMap<&str, &Item> = items
         .iter()
         .filter_map(|it| match it {
