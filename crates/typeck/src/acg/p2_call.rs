@@ -2889,6 +2889,22 @@ impl Cx<'_> {
             self.rg_took_call(e);
             return Ok(r);
         }
+        if !self.prog.os_str_receivers.is_empty() && self.explicit_trait.is_none()
+            && !self.texts.os_string_calls.is_empty() && Program::std_inherent(Ty::Str, method)
+            && self.texts.os_string_calls.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
+        {
+            let id = match self.prog.os_str_extension(method) {
+                Ok(Some(id)) => id,
+                Ok(None) => return err(msp.at, format!("no method named `{method}` found for type `OsStr` in the current scope (E0599)")),
+                Err(()) => return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")),
+            };
+            let args: Vec<_> = std::iter::once(recv.as_ref()).chain(margs.iter()).collect();
+            let tf = (!gargs.is_empty()).then_some(gargs.as_slice());
+            let previous = self.keep_overload.replace(Some(id));
+            let result = self.call_fn(id, None, &args, tf, expected, msp.at);
+            self.keep_overload.set(previous);
+            return result;
+        }
         if matches!(method.as_str(), "push" | "into_vec") && self.explicit_trait.is_none()
             && !self.texts.os_string_calls.is_empty()
             && self.texts.os_string_calls.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
@@ -3394,6 +3410,13 @@ impl Cx<'_> {
                     Ty::Struct(sid) => Ty::Struct(self.prog.base_of(sid)),
                     k => k,
                 };
+                // OsStr extensions share str's primitive lookup key.
+                // A built-in str method at this receiver wins before them.
+                if k == Ty::Str && !self.prog.os_str_receivers.is_empty()
+                    && matches!(self.prog.prim_probe(t, method, None), Some(crate::program::PrimPick::Own))
+                {
+                    return None;
+                }
                 self.prog.ambiguous_for(method, k).then_some(t)
             }).flatten();
             if let Some(t) = maybe {

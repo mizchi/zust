@@ -631,6 +631,7 @@ pub type MacroArgs = crate::fxhash::FxMap<usize, Vec<Expr>>;
 
 #[derive(Default)]
 struct OsTextHints {
+    options: crate::fxhash::FxMap<u32, crate::program::OsText>,
     values: crate::fxhash::FxMap<u32, crate::program::OsText>,
     calls: Vec<(crate::parse::Pos, u64)>,
 }
@@ -986,6 +987,10 @@ fn infer_block(
             && let Some(&receiver) = pvars.first()
         {
             s.set_os_text(receiver, crate::program::OsText::Owned);
+        } else if recv && root.is_some_and(|(id, _)| prog.os_str_receivers.contains(&id))
+            && let Some(&receiver) = pvars.first()
+        {
+            s.set_os_text(receiver, crate::program::OsText::Borrowed);
         }
         for ((pat, ty), &variable) in params.iter().zip(pvars.iter().skip(usize::from(recv))) {
             if matches!(pat, Pat::Ident(..)) {
@@ -3517,19 +3522,25 @@ impl Inf<'_> {
             }
             Pat::TupleStruct(p, elems) => {
                 let option_path = self.path_values.get(&v).and_then(|path| path.unwrap(PathWrapper::Option));
+                let option_text = self.os_texts.as_deref().and_then(|h| h.options.get(&v)).copied();
                 let (v, mode) = self.auto_deref(v, mode);
                 let fts: Vec<u32> = if let Some((sid, vi)) = self.variant_by(p).or_else(|| self.variant_of_value(p, v)) {
                     let value = self.resolve(v);
                     let sid = self.prog.specialized_cow_variant(sid, value).unwrap_or(sid);
                     self.pat_turbofish(v, p, sid);
                     let fields = self.pat_fields(v, sid, Some(vi));
-                    if let Some(path) = option_path
+                    if (option_path.is_some() || option_text.is_some())
                         && let [(_, payload)] = fields.as_slice()
                         && self.prog.structs[sid as usize].variants[vi].name == "Some"
                         && self.prog.struct_index.get("Option") == Some(&self.prog.base_of(sid))
                         && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&item| item >= self.prog.std_items_from)
                     {
-                        self.path_values.insert(*payload, path);
+                        if let Some(path) = option_path {
+                            self.path_values.insert(*payload, path);
+                        }
+                        if let Some(kind) = option_text {
+                            self.set_os_text(*payload, kind);
+                        }
                     }
                     fields.into_iter().map(|f| f.1).collect()
                 } else if let Some(sid) = self.struct_by(p).or_else(|| self.struct_by_turbofish(p)) {
@@ -6165,6 +6176,30 @@ impl Inf<'_> {
                         return self.adt(base, vec![receiver]);
                     }
                     self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
+                }
+                // A shared OsStr extension can have the same name as an
+                // inherent method of str, the type used for its storage.
+                if !self.prog.os_str_receivers.is_empty() && self.named_trait.is_none()
+                    && Program::std_inherent(Ty::Str, name)
+                    && !self.prog.user_trait_methods(name).is_empty()
+                {
+                    let receiver = self.expr(recv);
+                    self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
+                    if self.os_texts.as_ref().and_then(|hints| hints.values.get(&receiver)) == Some(&crate::program::OsText::Borrowed)
+                    {
+                        let selected = self.prog.os_str_extension(name);
+                        if selected != Ok(None) && (self.no_record == 0 || self.pos_record > 0)
+                            && let Some(hints) = self.os_texts.as_deref_mut()
+                        {
+                            hints.calls.push((sp.at, expr_hash(e)));
+                        }
+                        if let Ok(Some(id)) = selected && let Some(tr) = &self.prog.sigs[id as usize].impl_trait {
+                            self.named_trait = Some((name.clone(), tr.clone()));
+                            let result = self.method_call(recv, name, tf, args, sp.at);
+                            self.record_os_text_result(id, result);
+                            return result;
+                        }
+                    }
                 }
                 if let Some(push) = self.prog.os_string_push && self.named_trait.is_none() {
                     use crate::program::OsText;
@@ -9514,10 +9549,15 @@ impl Inf<'_> {
     }
 
     fn record_written_os_text(&mut self, variable: u32, ty: &PTy) {
-        if let Ok(ty) = crate::ast_types::tysyn(ty, None)
-            && let Some(kind) = self.prog.os_text_type(&ty)
-        {
+        let Ok(ty) = crate::ast_types::tysyn(ty, None) else { return };
+        if let Some(kind) = self.prog.os_text_type(&ty) {
             self.set_os_text(variable, kind);
+        } else if let TySyn::App(name, args) = &ty
+            && matches!(name.as_str(), "Option" | "std::option::Option" | "core::option::Option")
+            && let [inner] = args.as_slice()
+            && let Some(kind) = self.prog.os_text_type(inner)
+        {
+            self.os_texts.get_or_insert_with(Box::default).options.insert(variable, kind);
         }
     }
 

@@ -2,6 +2,17 @@
 use zustc::{Options, Session};
 
 #[test]
+fn os_str_extension_ambiguity_is_distinct_from_str() {
+    let src = include_str!("acg/os_str_extension_methods.rs");
+    let mut session = Session::new(Options::default());
+    let diagnostics = session.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let both = src.replace("impl Prefix for str", "impl Prefix for OsStr");
+    let diagnostics = session.check(&both);
+    assert!(diagnostics.iter().any(|error| error.msg.contains("E0034")), "{diagnostics:?}");
+}
+
+#[test]
 fn higher_ranked_reference_comparison_uses_the_exact_rhs() {
     let source = r#"
 fn compare<T>(left: &str, right: &T) -> bool
