@@ -2826,6 +2826,17 @@ impl Cx<'_> {
                 })
             });
             if reader {
+                // (a place of a `&mut R` is reborrowed, `&mut *file`, as rustc adjusts a method's receiver: `file.take(n)`
+                // with file: `&mut File`, in a loop (tar's sparse entries), does not move file)
+                if by_ref.is_none() && matches!(self.peek(recv), Some(Ty::Ref(true, _))) && is_place_expr(strip_paren(recv)) {
+                    let reborrow: &Expr = self.keep_expr(Expr::Ref(true, Box::new(Expr::Unary("*".into(), recv.clone(), Default::default()))));
+                    if let Expr::Ref(_, deref) = reborrow
+                        && let Expr::Unary(_, place, _) = &**deref
+                    {
+                        self.copy_lets(recv, place);
+                    }
+                    return self.call_fn(take, None, &[reborrow, limit], None, expected, msp.at);
+                }
                 return self.call_fn(take, None, &[recv, limit], None, expected, msp.at);
             }
         }
