@@ -4518,6 +4518,9 @@ impl String {
     pub fn to_owned(&self) -> String {
         self.clone()
     }
+    pub fn clone_into(&self, target: &mut String) {
+        self.as_str().clone_into(target);
+    }
     pub fn eq(&self, other: &String) -> bool {
         self.vec.eq(&other.vec)
     }
@@ -23706,6 +23709,9 @@ pub trait BorrowMut {
 pub trait ToOwned {
     type Owned;
     fn to_owned(&self) -> Self::Owned;
+    fn clone_into(&self, target: &mut Self::Owned) {
+        *target = self.to_owned();
+    }
 }
 pub fn __exr_to_owned_clone<T: Clone>(value: &T) -> T {
     Clone::clone(value)
@@ -39815,6 +39821,10 @@ impl String {
 
 // (str's methods std has that zustc does not build in)
 impl str {
+    pub fn clone_into(&self, target: &mut String) {
+        target.clear();
+        target.push_str(self);
+    }
     pub fn trim_prefix<P: __StrTrimPattern>(&self, prefix: P) -> &str {
         match prefix.__strip_prefix_of(self) {
             Some(rest) => rest,
