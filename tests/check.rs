@@ -1940,6 +1940,73 @@ fn main() {
 }
 
 #[test]
+fn an_unsigned_integer_divides_by_a_nonzero() {
+    // (std's `impl Rem<NonZero<u32>> for u32` and the other unsigned integers' `/`, `%`, `/=` and `%=` by a NonZero,
+    // crypto-primes' `residue % d` of a `d: NonZero<u32>` (mismatched types: expected `u32`, found `NonZero<u32>`), and
+    // an integer's `|` with one)
+    let source = r#"
+use std::num::NonZero;
+fn main() {
+    let d = NonZero::new(7u32).unwrap();
+    let x: u32 = 100;
+    let mut y = 50u64;
+    y %= NonZero::new(3u64).unwrap();
+    println!("{} {} {} {}", x % d, x / d, y, 5u8 | NonZero::new(2u8).unwrap());
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (a signed integer's are not std's: rustc's E0277, "cannot calculate the remainder of `i32` divided by `NonZero<i32>`")
+    let wrong = source.replace("7u32", "7i32").replace("let x: u32", "let x: i32").replace(", x / d", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 8), "{diagnostics:?}");
+}
+
+#[test]
+fn a_std_operator_trait_imported_in_another_module_is_not_in_scope() {
+    // (crypto-bigint's `modulus.shr(k)` of an inherent `BoxedUint::shr(&self, u32)` through a `&NonZero<BoxedUint>`,
+    // in a module that does not import `Shr` (cannot move out of dereference of `NonZero<BoxedUint>`): the trait's
+    // `shr(self)` is a candidate only where `Shr` is in scope)
+    let source = r#"
+mod m {
+    use core::ops::{Deref, Shr};
+    pub struct B(pub Vec<u64>);
+    impl B {
+        pub fn shr(&self, k: u32) -> B { B(self.0.iter().map(|x| x >> k).collect()) }
+    }
+    impl Shr<u32> for B {
+        type Output = B;
+        fn shr(self, k: u32) -> B { B(self.0.into_iter().map(|x| x << k).collect()) }
+    }
+    pub struct NonZero<T>(pub T);
+    impl<T> Deref for NonZero<T> {
+        type Target = T;
+        fn deref(&self) -> &T { &self.0 }
+    }
+}
+mod n {
+    use super::m::{B, NonZero};
+    pub fn f(m: &NonZero<B>) -> B { m.shr(1) }
+}
+fn main() {
+    let z = m::NonZero(m::B(vec![8, 4]));
+    println!("{:?}", n::f(&z).0);
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (with `Shr` imported there too, the by-value trait method comes first: rustc's E0507 at the receiver. In the same
+    // session, the body the same: the check's record and the fn's key take the operator traits in scope)
+    let wrong = source.replace("    use super::m::{B, NonZero};\n", "    use super::m::{B, NonZero};\n    use core::ops::Shr;\n");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 21 && d.col == 37 && d.msg.contains("E0507")), "{diagnostics:?}");
+}
+
+#[test]
 fn a_boxed_slices_as_mut_and_an_integer_aliass_constant_are_receivers() {
     // (crypto-bigint's `self.limbs.as_mut().fill(Limb::ZERO)` of a `Box<[Limb]>`: the slice's method through `&mut *b`
     // (no method `fill` on type `[Limb]`), so that a `b` not declared mutable is rustc's E0596 at the receiver; and
@@ -19082,4 +19149,101 @@ fn method_self_bound_can_compete_with_the_enclosing_trait() {
         let errors = check(generics, bound);
         assert!(errors.is_empty(), "{generics} {bound}: {errors:?}");
     }
+}
+
+
+#[test]
+fn a_fn_of_an_associated_type_through_a_qualified_path_gives_its_result_type() {
+    // (crypto-primes' lucas.rs, `let one = <T as UnsignedWithMontyForm>::MontyForm::one(&p); one.clone() + &one`:
+    // the parser gives the call as the projection's `<<T as UWith>::MontyForm>::one`, whose result's type the
+    // inference had no record of, and the operator was the numeric one (mismatched types: expected `M`, found `&M`))
+    let source = r#"
+use std::ops::Add;
+pub trait Monty: Clone + Add<Output = Self> + for<'a> Add<&'a Self, Output = Self> {
+    fn one(p: &u64) -> Self;
+    fn get(&self) -> u64;
+}
+pub trait UWith { type MontyForm: Monty; }
+#[derive(Clone, Debug)]
+pub struct M(u64);
+impl Add for M { type Output = M; fn add(self, o: M) -> M { M(self.0 + o.0) } }
+impl<'a> Add<&'a M> for M { type Output = M; fn add(self, o: &M) -> M { M(self.0 * 10 + o.0) } }
+impl Monty for M { fn one(p: &u64) -> M { M(*p) } fn get(&self) -> u64 { self.0 } }
+impl UWith for u64 { type MontyForm = M; }
+fn lucas<T: UWith>(p: u64) -> u64 {
+    let one = <T as UWith>::MontyForm::one(&p);
+    let two = one.clone() + &one;
+    two.get()
+}
+fn main() {
+    let concrete = <u64 as UWith>::MontyForm::one(&2);
+    println!("{} {}", lucas::<u64>(1), (concrete.clone() + &concrete).get());
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (the result is the associated type's, not a value of any type: rustc's E0308)
+    let wrong = source.replace("    let two = one.clone() + &one;\n", "    let _: () = one.clone();\n    let two = one.clone() + &one;\n");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 16), "{diagnostics:?}");
+}
+
+#[test]
+fn an_operator_bound_without_its_argument_beside_one_with_a_reference_takes_the_argument() {
+    // (crypto-primes' `X: Add<Output = X> + for<'a> Add<&'a X, Output = X>`: `a.clone() + a` is the bound without an
+    // argument's, whose Rhs is X, not the one with `&X`, which the instance's overload took (mismatched types: expected
+    // `&M`, found `M`))
+    let source = r#"
+use std::ops::Add;
+#[derive(Clone, Debug)]
+pub struct M(u64);
+impl Add for M { type Output = M; fn add(self, o: M) -> M { M(self.0 + o.0) } }
+impl<'a> Add<&'a M> for M { type Output = M; fn add(self, o: &M) -> M { M(self.0 * 10 + o.0) } }
+fn by_value<X: Clone + Add<Output = X> + for<'a> Add<&'a X, Output = X>>(a: X) -> X { a.clone() + a }
+fn by_ref<X: Clone + Add<Output = X> + for<'a> Add<&'a X, Output = X>>(a: X) -> X { a.clone() + &a }
+fn main() { println!("{:?} {:?}", by_value(M(3)), by_ref(M(3))); }
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (with the bound with `&X` alone, `a.clone() + a` is rustc's E0308 at `a`)
+    let wrong = source.replacen("Clone + Add<Output = X> + ", "Clone + ", 1);
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 7), "{diagnostics:?}");
+}
+
+#[test]
+fn a_struct_literal_through_an_alias_converts_by_its_instance() {
+    // (rsa's `SubjectPublicKeyInfoRef { .. }.try_into()` of `type SubjectPublicKeyInfoRef<'a> =
+    // SubjectPublicKeyInfo<AnyRef<'a>, BitStringRef<'a>>`: the literal's type, which the target's conversions are
+    // chosen by, was not known before it was compiled, and the target's other conversion was taken (mismatched types:
+    // expected `&[u8]`, found `SubjectPublicKeyInfo<..>`))
+    let source = r#"
+#[derive(Debug)]
+pub struct Document(Vec<u8>);
+#[derive(Debug)]
+pub struct Error;
+pub struct BitRef<'a>(&'a [u8]);
+impl TryFrom<&[u8]> for Document { type Error = Error; fn try_from(b: &[u8]) -> Result<Self, Error> { Ok(Document(b.to_vec())) } }
+pub struct Info<P, K> { p: P, k: K }
+pub type InfoRef<'a> = Info<u8, BitRef<'a>>;
+impl<'a> TryFrom<Info<u8, BitRef<'a>>> for Document {
+    type Error = Error;
+    fn try_from(info: Info<u8, BitRef<'a>>) -> Result<Self, Error> { let mut v = vec![info.p]; v.extend_from_slice(info.k.0); Ok(Document(v)) }
+}
+fn encode(k: &[u8]) -> Result<Document, Error> { InfoRef { p: 1, k: BitRef(k) }.try_into() }
+fn main() { println!("{:?}", encode(&[2, 3]).unwrap()); }
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (an alias to an instance without a conversion: rustc's E0271 at it, std's blanket `TryFrom<U>` of an `Into` one,
+    // whose Error is not this one)
+    let wrong = source.replace("pub type InfoRef<'a> = Info<u8, BitRef<'a>>;", "pub type InfoRef<'a> = Info<u16, BitRef<'a>>;");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 14), "{diagnostics:?}");
 }

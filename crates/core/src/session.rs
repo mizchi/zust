@@ -23789,6 +23789,14 @@ impl Session {
         let op_assign_mask = || (a.prog.op_assign_imports != 0
             && a.src.get(a.items[ii].start..a.items[ii].end).is_some_and(|t| t.contains("_assign")))
             .then_some(a.prog.op_assign_imports);
+        // (and std's operator traits in scope, which a body calling one's method by name (`m.shr(k)` beside an inherent
+        // `shr`) takes its candidates by (Program::op_scope_key): a `use core::ops::Shr;` changed elsewhere changes the
+        // call, the body the same)
+        let op_scope = || if a.prog.op_imports | a.prog.op_assign_imports == 0 {
+            None
+        } else {
+            a.src.get(a.items[ii].start..a.items[ii].end).and_then(|t| a.prog.op_scope_key(ii, t))
+        };
         let hash_item_imports = |id: usize, h: &mut KeyHasher| {
             let item = a.prog.item_of[id].unwrap() as usize;
             if item >= pf { return; }
@@ -23905,6 +23913,9 @@ impl Session {
             if let Some(m) = op_assign_mask() {
                 h.add(&m);
             }
+            if let Some(m) = op_scope() {
+                h.add(&m);
+            }
             match a.prog.panic_handler {
                 Some(p) => h.add(&a.prog.names[p as usize]),
                 None => h.add(&0u8),
@@ -23958,6 +23969,9 @@ impl Session {
         // (and whether std's Borrow is imported, which `x.borrow()` takes std's impls by)
         h.add(&a.prog.borrow_imported);
         if let Some(m) = op_assign_mask() {
+            h.add(&m);
+        }
+        if let Some(m) = op_scope() {
             h.add(&m);
         }
         if a.prog.closures.contains_key(&(id as u32)) {
@@ -30238,6 +30252,7 @@ impl Session {
             && a.prog.double_ref_lints.is_empty() && a.prog.noop_method_lints.is_empty()
             && a.prog.unsafe_op_lints.is_empty() && a.prog.unnecessary_transmute_lints.is_empty() && a.trait_import_scope_key.is_none()
             && a.os_string_ext_scope_key.is_none() && a.must_use_key.is_none() && a.prog.fmt_write_scopes.is_empty()
+            && a.prog.op_imports | a.prog.op_assign_imports == 0
         {
             a.iface_fp
         } else {
@@ -30258,6 +30273,9 @@ impl Session {
             h.add(&a.prog.fmt_write_scopes);
             h.add(&a.os_string_ext_scope_key);
             h.add(&a.must_use_key);
+            // (and std's operator traits in scope (Program::op_imports_key), which a method call beside an inherent
+            // method of the name takes its candidates by: a `use core::ops::Shr;` changed leaves the interfaces as they were)
+            h.add(&a.prog.op_imports_key());
             h.finish() as u64
         };
         let mut old = match self.chk.take() {

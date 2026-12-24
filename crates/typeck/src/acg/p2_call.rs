@@ -14197,6 +14197,15 @@ impl Cx<'_> {
         if standard_borrow {
             wanted.dedup();
         }
+        // (a bound of a std operator trait without its argument, `X: Add<Output = X>` beside `for<'a> Add<&'a X, Output
+        // = X>` (crypto-primes' Monty): its Rhs is the default, Self, so the bounds name two impls, and the argument
+        // chooses between them, `a.clone() + a` the one for X)
+        let default_rhs = (crate::program::op_trait_bit(tr) | crate::program::op_assign_trait_bit(tr) != 0 || matches!(tr, "PartialEq" | "PartialOrd"))
+            && !self.prog.tdb.user.contains(tr)
+            && bounds.iter().filter_map(|b| crate::ast_summary::bound_args(b)).any(|(n, xs)| n == tr && xs.is_empty());
+        if default_rhs && wanted.iter().any(|w| w.as_slice() != [bare]) {
+            return None;
+        }
         let by_method = |wanted: &[Ty]| {
             let mut selected = fit.iter().copied().filter(|id| {
                 self.prog.impl_fn_targs.get(id).is_some_and(|args| args == wanted)
