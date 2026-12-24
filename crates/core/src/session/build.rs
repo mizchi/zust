@@ -1526,6 +1526,9 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     0xc3,                         // ret
                 ],
             ),
+            // SysV entry (target, accumulator). A tail jump leaves the
+            // return address in place and returns the target's RAX directly.
+            ("__exr_x86_call_rax", &[0x48, 0x89, 0xf0, 0xff, 0xe7]), // mov rax, rsi; jmp rdi
             // `mov (rdi), accumulator` or `mov rsi, (rdi)`.
             ("__exr_x86_asm_load8", &[0x8a, 0x07, 0xc3]),
             ("__exr_x86_asm_load16", &[0x66, 0x8b, 0x07, 0xc3]),

@@ -6,6 +6,7 @@ run-pass	abi/c-stack-returning-int64.rs
 run-pass	abi/cabi-int-widening.rs
 run-pass	abi/cross-crate/anon-extern-mod-cross-crate-2.rs
 run-pass	abi/cross-crate/duplicated-external-mods.rs
+run-pass	abi/custom.rs
 check-pass	abi/explicit_repr_rust.rs
 build-pass	abi/extern-c-two-doubles-x86_64-5754.rs
 build-pass	abi/extern/extern-c-method-return-struct.rs

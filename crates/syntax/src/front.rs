@@ -590,6 +590,71 @@ pub fn with_prelude_with_spans(
     Ok(result)
 }
 
+/// Pair a single-symbol global assembly definition with its custom-ABI
+/// declaration. Keep the assembler input on the normal naked-body path,
+/// which checks instructions and refuses arbitrary assembler directives.
+#[cold]
+fn lower_asm_definition(src: &str, items: &[SrcItem], spans: Option<&mut crate::macro_spans::MacroSpans>) -> Option<String> {
+    use crate::macro_text::{literal_string, split_top, strip_delims};
+    let mut definitions = crate::fxhash::FxMap::default();
+    let mut decls = Vec::new();
+    for it in items.iter().filter(|it| it.kind == ItemKind::Normal) {
+        let text = &src[it.start..it.end];
+        if text.starts_with("global_asm") {
+            let file = crate::parse::parse_file(text).ok()?;
+            let [item] = file.items.as_slice() else { return None };
+            let crate::parse::ItemKind::Macro(path, group) = &item.kind else { return None };
+            if path.segs.last()?.name != "global_asm" { return None }
+            let mut parts = split_top(strip_delims(group)?, ",")?;
+            if parts.last()?.trim().is_empty() { parts.pop(); }
+            let [global, label, code @ .., operand] = parts.as_slice() else { return None };
+            let name = operand.trim().strip_prefix("sym ")?.trim();
+            let global = literal_string(global.trim())?;
+            let label = literal_string(label.trim())?;
+            if !matches!(global.split_whitespace().collect::<Vec<_>>().as_slice(), [".globl" | ".global", "{0}"])
+                || label.trim() != "{0}:" || code.is_empty() || definitions.contains_key(name)
+            {
+                return None;
+            }
+            let mut lines = Vec::new();
+            for line in code {
+                let value = literal_string(line.trim())?;
+                lines.push(format!("{value:?}"));
+            }
+            definitions.insert(name.to_owned(), (it, lines.join(", ")));
+        } else if text.contains("extern") && text.contains("\"custom\"") {
+            let tokens = lexer::tokenize(text.as_bytes());
+            let words: Vec<_> = tokens.iter().map(|&(_, a, b)| &text[a..b]).collect();
+            if let ["unsafe", "extern", "\"custom\"", "{", "fn", name, "(", ")", ";", "}"] = words.as_slice() {
+                decls.push((*name, it));
+            }
+        }
+    }
+    let mut edits = Vec::new();
+    for (name, decl) in decls {
+        let Some((def, body)) = definitions.remove(name) else { continue };
+        let code = format!("#[unsafe(no_mangle)] #[unsafe(naked)] unsafe extern \"custom\" fn {name}() {{ naked_asm!({body}); }}");
+        edits.push((def, String::new()));
+        edits.push((decl, code));
+    }
+    if edits.is_empty() { return None }
+    edits.sort_by_key(|(item, _)| item.start);
+    let mut changes = Vec::new();
+    let mut out = String::new();
+    let mut at = 0;
+    for (item, mut code) in edits {
+        code.extend(src[item.start..item.end].matches('\n').map(|_| '\n'));
+        out.push_str(&src[at..item.start]);
+        out.push_str(&code);
+        changes.push((item.start, item.end, code.len()));
+        at = item.end;
+    }
+    out.push_str(&src[at..]);
+    if let Some(spans) = spans { spans.rewrite(changes.iter().copied()); }
+    lexer::note_rewrite(src.as_bytes(), out.as_bytes(), &changes);
+    Some(out)
+}
+
 fn prepare(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, cache: &mut FrontMemo,
     mut spans: Option<&mut crate::macro_spans::MacroSpans>,
@@ -622,6 +687,12 @@ fn prepare(
         None => pre,
     };
     let mut items = split_inc_in(&pre, &mut cache.split, &mut cache.deps)?;
+    let pre = if memchr::memmem::find(pre.as_bytes(), b"global_asm").is_some()
+        && let Some(s) = lower_asm_definition(&pre, &items, spans.as_deref_mut())
+    {
+        items = split_inc_in(&s, &mut cache.split, &mut cache.deps)?;
+        s
+    } else { pre };
     let pre = if memchr::memmem::find(pre.as_bytes(), b"async").is_some()
         && let Some(s) = crate::inline_future::lower(&pre, &items, spans.as_deref_mut())
     {

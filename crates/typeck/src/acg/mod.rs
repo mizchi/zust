@@ -1565,7 +1565,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // item, an instance's being its body's: Program::blanket_method)
     let _scope = prog.scope_guard(body_id);
     if crate::ast_summary::is_naked(&f.attrs) {
-        return naked::compile(prog, &sig, f, line_base);
+        return naked::compile(prog, &sig, &env, f, line_base);
     }
     // (zustc check's last round: instances with placeholders for type parameters, and those they request (only
     // there are placeholders): see below)
@@ -2367,6 +2367,11 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                                 if let Some(name) = root(place) { out.insert(name); }
                                 visit(place, out, mm);
                             }
+                        }
+                        if let p5_loops_macros::AsmEffect::AccumulatorCall { .. } = &effect
+                            && let Some(name) = root(&operands[1].value)
+                        {
+                            out.insert(name);
                         }
                         if let p5_loops_macros::AsmEffect::X86Transfer { transfer, .. } = &effect
                             && transfer.has_output() && let Some(name) = root(&operands[1].value)
