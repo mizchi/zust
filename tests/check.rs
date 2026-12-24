@@ -3960,6 +3960,40 @@ platforms! {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// An inherent impl for a struct of a trait object whose lifetime is `'_` (tar's `impl Archive<dyn Read + '_>`): the
+/// object's lifetime is the impl's own, any the caller has, not `'static`. A generic method that unsizes `&mut W<T>`
+/// to `&mut W<dyn Display>` calls it: E0310 (`T` must outlive `'static`) before
+#[test]
+fn impl_for_a_trait_object_with_an_anonymous_lifetime() {
+    let source = r#"
+use std::cell::RefCell;
+use std::fmt::Display;
+pub struct W<T: ?Sized> {
+    c: RefCell<T>,
+}
+impl<T: Display> W<T> {
+    pub fn show(&mut self) -> String {
+        let me: &mut W<dyn Display> = self;
+        me.text() + &me.text_mut()
+    }
+}
+impl W<dyn Display + '_> {
+    fn text(&self) -> String {
+        format!("{}", self.c.borrow())
+    }
+    fn text_mut(&mut self) -> String {
+        format!("[{}]", self.c.get_mut())
+    }
+}
+fn main() {
+    let w: &mut W<dyn Display> = &mut W { c: RefCell::new(5) };
+    assert_eq!(w.text() + &w.text_mut(), "5[5]");
+}
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
 /// Positions after and inside the code `include!` puts in (#2167), as rustc gives them: after it, the including
 /// file's own (`zustc check` and a build); in it, the included file's and its lines (a build, which names a file
 /// other than the root as it names a module's file: `src/<path>`; `zustc check`, which reports the root's lines, at

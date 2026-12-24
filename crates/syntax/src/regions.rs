@@ -555,10 +555,11 @@ pub fn lifetimes_in(t: &PTy, out: &mut Vec<String>) {
     }
 }
 
-/// t writes `'_` (outside fn pointer, `dyn` and `impl` types)
+/// t writes `'_` (outside fn pointer, `dyn` and `impl` types, but as a trait object's own bound: `S<dyn Tr + '_>`)
 fn has_anon(t: &PTy) -> bool {
     match t {
         PTy::Ref(l, _, i) => l.as_deref() == Some("'_") || has_anon(i),
+        PTy::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Lifetime(l) if l == "'_")),
         PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has_anon(i),
         PTy::Tuple(ts) => ts.iter().any(has_anon),
         PTy::Path(None, p) => p.segs.iter().any(|s| {
@@ -572,7 +573,8 @@ fn has_anon(t: &PTy) -> bool {
     }
 }
 
-/// Names each `'_` written in an impl's self type (outside fn pointer, `dyn` and `impl` types): `'_0`, `'_1`, ..
+/// Names each `'_` written in an impl's self type (outside fn pointer, `dyn` and `impl` types, but as a trait object's
+/// own bound): `'_0`, `'_1`, .. (tar's `impl Archive<dyn Read + '_>`, whose object lifetime is the impl's, not 'static)
 fn name_anon(t: &mut PTy, out: &mut Vec<String>) {
     let fresh = |out: &mut Vec<String>| {
         let n = format!("'_{}", out.len());
@@ -588,6 +590,15 @@ fn name_anon(t: &mut PTy, out: &mut Vec<String>) {
         }
         PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => name_anon(i, out),
         PTy::Tuple(ts) => ts.iter_mut().for_each(|t| name_anon(t, out)),
+        PTy::Dyn(bs) => {
+            for b in bs {
+                if let Bound::Lifetime(l) = b
+                    && l == "'_"
+                {
+                    *l = fresh(out);
+                }
+            }
+        }
         PTy::Path(None, p) => {
             for s in &mut p.segs {
                 for a in &mut s.args {
