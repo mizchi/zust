@@ -1701,3 +1701,48 @@ fn std_modules() {
     assert_eq!(node(&d, "const m = await import('./two.js'); console.log(m.twice(4), 'main' in m);"), "8 false\n");
     assert!(!std::fs::read_to_string(d.join("two.js")).unwrap().contains("print"));
 }
+
+/// `--source-map` changes no JS: every file here that compiles, with and without it
+#[test]
+fn source_maps_leave_the_js_alone() {
+    fn list(d: &Path, out: &mut Vec<PathBuf>) {
+        for p in std::fs::read_dir(d).unwrap().map(|e| e.unwrap().path()) {
+            if p.is_dir() { list(&p, out) } else if p.extension().is_some_and(|e| e == "zsc") { out.push(p) }
+        }
+    }
+    let mut files = vec![];
+    ["tests", "examples", "bench"].iter().for_each(|d| list(&root().join(d), &mut files));
+    let (a, b) = (out_dir("map-without"), out_dir("map-with"));
+    let mut n = 0;
+    for f in &files {
+        // (without zustc: the JS layer is what has the marks)
+        if !zsc(f, &a, &["--no-native-exports", "--all-js"]).status.success() {
+            continue;
+        }
+        n += 1;
+        let o = zsc(f, &b, &["--no-native-exports", "--all-js", "--source-map"]);
+        assert!(o.status.success(), "{}: {}", f.display(), String::from_utf8_lossy(&o.stderr));
+        let stem = f.file_stem().unwrap().to_string_lossy();
+        let read = |d: &Path, ext: &str| std::fs::read_to_string(d.join(format!("{stem}.{ext}"))).unwrap();
+        assert_eq!(read(&b, "js"), read(&a, "js") + &format!("//# sourceMappingURL={stem}.js.map\n"), "{}", f.display());
+        assert_eq!(read(&b, "d.ts"), read(&a, "d.ts"));
+        assert!(read(&b, "js.map").contains("\"version\":3"));
+    }
+    assert!(n > 30, "{n} files");
+}
+
+/// The characters the marks are made of, in a program: others are taken, or there is no map
+#[test]
+fn source_maps_with_the_characters_of_the_marks() {
+    let d = out_dir("map-characters");
+    std::fs::create_dir_all(&d).unwrap();
+    let f = d.join("a.zsc");
+    for (chars, mapped) in [("\u{30ede}", true), ("\u{30ede}\u{2d001}\u{2a701}", false)] {
+        std::fs::write(&f, format!("export fn f(s: String) -> String {{ s.trim() + \"{chars}\" }}\n")).unwrap();
+        let _ = std::fs::remove_file(d.join("out/a.js.map"));
+        let o = zsc(&f, &d.join("out"), &["--source-map"]);
+        let (js, err) = (std::fs::read_to_string(d.join("out/a.js")).unwrap(), String::from_utf8_lossy(&o.stderr).to_string());
+        assert!(o.status.success() && js.contains(&format!("s.trim() + \"{chars}\"")), "{js}{err}");
+        assert_eq!((d.join("out/a.js.map").exists(), err.contains("no source map"), js.contains("sourceMappingURL")), (mapped, !mapped, mapped));
+    }
+}

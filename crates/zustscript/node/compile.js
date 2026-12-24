@@ -3,7 +3,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** The module of helpers the JS of every .zsc file imports (one for the program) */
 export const RUNTIME = "./zsc-runtime.js";
@@ -13,10 +13,11 @@ let shared;
 const output = () => mkdtempSync(join(tmpdir(), "zsc-"));
 const remove = (out) => rmSync(out, { recursive: true, force: true });
 const zsc = () => process.env.ZSC || "zsc";
-const args = (file, out, more) => [file, "-o", out, "--no-native-exports", "--deps", ...more];
+const args = (file, out, more) => [file, "-o", out, "--no-native-exports", "--deps", "--source-map", ...more];
 
 /**
- * What zsc made: `js`, and `deps` (the files it read). Throws zsc's errors. `url`: the JS expression for the URL of a
+ * What zsc made: `js`, its source map `map` (with the file's name as the source, relative to the file), and `deps` (the
+ * files it read). Throws zsc's errors. `url`: the JS expression for the URL of a
  * .wasm file, which it reads (what zsc wrote is removed then)
  */
 function result(file, out, r, url) {
@@ -36,21 +37,28 @@ function result(file, out, r, url) {
     process.stderr.write(`${said}\n`);
   }
   shared ??= readFileSync(join(out, RUNTIME), "utf8");
-  const js = readFileSync(join(out, `${basename(file, ".zsc")}.js`), "utf8");
-  return { js: js.replace(/new URL\("(\.\/[^"\n]*\.wasm)", import\.meta\.url\)/g, (_, f) => `new URL(${url(join(out, f))}, import.meta.url)`), deps };
+  const at = join(out, `${basename(file, ".zsc")}.js`);
+  // (where the map is in a build: each loader takes it its own way)
+  const js = readFileSync(at, "utf8").replace(/\/\/# sourceMappingURL=.*\n$/, "");
+  const map = existsSync(`${at}.map`) ? { ...JSON.parse(readFileSync(`${at}.map`, "utf8")), sources: [basename(file)] } : null;
+  return { js: js.replace(/new URL\("(\.\/[^"\n]*\.wasm)", import\.meta\.url\)/g, (_, f) => `new URL(${url(join(out, f))}, import.meta.url)`), map, deps };
 }
 
-/** The JS of the .zsc file at the path `file` */
+/** JS with its map in it */
+export const withMap = (js, map) => (map ? `${js}//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(map)).toString("base64")}\n` : js);
+
+/** The JS of the .zsc file at the path `file`, with its map in it */
 export function compile(file) {
   const out = output();
   try {
-    return result(file, out, spawnSync(zsc(), args(file, out, []), { encoding: "utf8", maxBuffer: Infinity }), inline).js;
+    const { js, map } = result(file, out, spawnSync(zsc(), args(file, out, []), { encoding: "utf8", maxBuffer: Infinity }), inline);
+    return withMap(js, map && { ...map, sources: [pathToFileURL(file).href] });
   } finally {
     remove(out);
   }
 }
 
-/** The same, while other files are compiled: `js` and `deps` */
+/** The same, while other files are compiled: `js`, `map` and `deps` */
 export async function compileAsync(file, url, more = []) {
   const out = output();
   try {
@@ -62,9 +70,9 @@ export async function compileAsync(file, url, more = []) {
       }
       p.on("error", (error) => done({ ...r, error })).on("close", (status) => done({ ...r, status }));
     });
-    const { js, deps } = result(file, out, r, url);
+    const { js, map, deps } = result(file, out, r, url);
     // (a bundle for browsers must not hold `node:fs`)
-    return { js: js.replace('(await import("node:fs"))', 'process.getBuiltinModule("node:fs")'), deps };
+    return { js: js.replace('(await import("node:fs"))', 'process.getBuiltinModule("node:fs")'), map, deps };
   } finally {
     remove(out);
   }

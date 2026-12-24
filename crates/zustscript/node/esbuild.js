@@ -1,7 +1,7 @@
 // import zustscript from "zustscript/esbuild": .zsc files in esbuild
 import { dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { compileAsync, inline, runtime, source } from "./compile.js";
+import { compileAsync, inline, runtime, source, withMap } from "./compile.js";
 
 /** `args`: more options for zsc, as `["--jsx-runtime", "hono/jsx/jsx-runtime"]` */
 export default function zustscript({ args = [] } = {}) {
@@ -16,8 +16,8 @@ export default function zustscript({ args = [] } = {}) {
       });
       build.onLoad({ filter: /\.zsc$/ }, async ({ path }) => {
         try {
-          const { js, deps } = await compileAsync(path, inline, args);
-          return { contents: js, loader: "js", resolveDir: dirname(path), watchFiles: deps };
+          const { js, map, deps } = await compileAsync(path, inline, args);
+          return { contents: withMap(js, map), loader: "js", resolveDir: dirname(path), watchFiles: deps };
         } catch (e) {
           const text = e.said || e.message;
           return { errors: [{ text, location: e.loc ?? { file: path } }], watchFiles: e.deps };

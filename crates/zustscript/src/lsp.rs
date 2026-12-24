@@ -821,7 +821,7 @@ fn check(d: &Doc, sources: &Sources) -> Found {
         }
     });
     crate::target::select(&mut items, &info, &[], false, None);
-    let opts = emit::Options { jsx_runtime: "react/jsx-runtime", shared_runtime: true, all_js: false, no_simd: false };
+    let opts = emit::Options { jsx_runtime: "react/jsx-runtime", shared_runtime: true, all_js: false, no_simd: false, marks: false };
     match emit::module(&items, &info, &opts) {
         Ok(m) => {
             let rust = wasm::generate(&items, m.lowered, &m.raw, "x.wasm").map(|w| rust_of(&items, Side::Wasm, w.rust, w.pieces, None));
