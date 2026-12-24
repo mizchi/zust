@@ -13169,6 +13169,19 @@ impl Cx<'_> {
             None if crate::acg::infer_fallback() => sol.iter().map(|s| s.unwrap_or(Ty::Never)).collect(),
             None => {
                 let i = sol.iter().position(|s| s.is_none()).unwrap();
+                // Neither the callback's projected input nor a value of
+                // that projection determines its implementing type.
+                let param = Ty::Param(i as u8);
+                if !sig.has_self && !self.prog.names_param(sig.ret, i as u8)
+                    && sig.params.iter().any(|t| matches!(t, Ty::Assoc(a) if a.base == param))
+                    && sig.params.iter().all(|&t| !self.prog.names_param(t, i as u8) || matches!(t, Ty::Assoc(a) if a.base == param))
+                    && sig.generics.iter().any(|(_, bounds)| bounds.iter().any(|b| {
+                        crate::ast_summary::parse_fn_bound(b).is_some_and(|(_, inputs, _)| inputs.iter().any(|t|
+                            matches!(t, crate::types::TySyn::Assoc(base, _) if matches!(&**base, crate::types::TySyn::Named(n) if n == &sig.generics[i].0))))
+                    }))
+                {
+                    return err(span, format!("type annotations needed for projected trait parameter `{}` (E0284)", sig.generics[i].0));
+                }
                 // A fresh function parameter cannot be inferred from the
                 // surrounding impl. Its ambiguity survives substitution of
                 // the placeholder types used to check a generic body.

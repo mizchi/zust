@@ -3028,6 +3028,16 @@ impl Insts {
                 return Err(message);
             }
             for tr in bounds {
+                // A rigid parameter assumes its own declared callback bound.
+                // Comparing its unnormalized Self projection to the concrete
+                // impl's argument here would skip checking the body entirely.
+                if b.impl_trait.is_some() && tr.contains("::") && let Ty::Struct(s) = t
+                    && prog.placeholder_owner(s) == Some((base, param as u32))
+                    && let Some((_, inputs, _)) = crate::ast_summary::parse_fn_bound(tr)
+                    && inputs.iter().any(|ty| matches!(ty, TySyn::Assoc(subject, _) if matches!(&**subject, TySyn::Named(n) if n == "Self")))
+                {
+                    continue;
+                }
                 // (`!` has core's impls of these: `impl Ord for !`, ..)
                 if t == Ty::Never && matches!(tr.as_str(), "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash" | "Send" | "Sync") {
                     continue;

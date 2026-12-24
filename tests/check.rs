@@ -18252,3 +18252,26 @@ fn auto_trait_cycle_requires_an_inductive_obligation() {
         assert!(errors.is_empty(), "{errors:?}");
     }
 }
+
+#[test]
+fn callback_argument_projection_does_not_identify_its_implementor() {
+    let source = r#"
+        trait Project<'a> { type Item; }
+        impl<'a> Project<'a> for () { type Item = (); }
+        trait Invoke: for<'a> Project<'a> {
+            fn run<F: for<'a> Fn(<Self as Project<'a>>::Item)>(f: F);
+        }
+        fn apply<'b, T: for<'a> Project<'a>, F: for<'a> Fn(<T as Project<'a>>::Item)>(f: F, x: <T as Project<'b>>::Item) { f(x); }
+        impl Invoke for () {
+            fn run<F: for<'a> Fn(<Self as Project<'a>>::Item)>(f: F) {
+                apply(f, ());
+            }
+        }
+        fn main() {}
+    "#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let errors = check(source);
+    assert!(errors.iter().any(|e| e.msg.contains("projected trait parameter")), "{errors:?}");
+    let errors = check(&source.replace("apply(f", "apply::<(), _>(f"));
+    assert!(errors.is_empty(), "{errors:?}");
+}
