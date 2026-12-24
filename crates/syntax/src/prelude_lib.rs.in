@@ -7909,7 +7909,7 @@ fn __exr_io_start<G>() -> Result<(), IoError> { Ok(()) }
 
 fn __exr_io_piece<W: Write>(w: &mut W, f: &mut Formatter, result: &mut Result<(), IoError>) -> bool {
     if !f.buf.is_empty() {
-        *result = w.write_all(f.buf.as_str().as_bytes());
+        *result = w.write_all(String::as_str(&*f.buf).as_bytes());
         if result.is_err() { return false; }
         f.buf.clear();
     }
