@@ -1,0 +1,2 @@
+// expect: `Handler` has type parameters
+import type { Handler } from "../ts/unsupported.ts";

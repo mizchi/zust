@@ -1,0 +1,3 @@
+// Another module's names from TS go on as TS's
+import { Id, OnPick, Entry, next } from "./app.zsc";
+export fn entry(id: Id, on: OnPick) -> Entry { { id: next(id), on } }

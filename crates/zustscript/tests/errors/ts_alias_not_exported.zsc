@@ -1,0 +1,2 @@
+// expect: does not export `Maybe`
+import type { Maybe } from "../ts/unsupported.ts";

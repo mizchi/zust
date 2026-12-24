@@ -196,7 +196,7 @@ export fn total(shapes: Array<Shape>) -> f64 { shapes.fold(0.0, (acc, s) => acc 
 
 ### TS の型の取り込み: `import type`
 
-取り込めるのはレコード型、文字列リテラルの union、共通のタグで判別できる union です。たとえば、TypeScript で処理の状態を次のように定義します。
+取り込めるのはレコード型、文字列リテラルの union、共通のタグで判別できる union と、型の別名(`type Id = number`)です。たとえば、TypeScript で処理の状態を次のように定義します。
 
 ```ts
 // model.ts
@@ -224,7 +224,7 @@ export fn display(u: User) -> String { u.name + " #" + (u.id as i32).to_string()
 ```
 
 - **レコード型** (src/tsimport.rs): `interface X { .. }` か `type X = { .. }` で、型引数と `extends` がないもの
-  - フィールドの型: `string` は `String`、`number` は `f64`(JS の number は倍精度。整数にするときは `as i32`)、`boolean` は `bool`、`bigint` は `i64`。配列(`T[]`、`readonly T[]`、`Array<T>`、`ReadonlyArray<T>`)と、同じファイルの別のレコード型
+  - フィールドの型: `string` は `String`、`number` は `f64`(JS の number は倍精度。整数にするときは `as i32`)、`boolean` は `bool`、`bigint` は `i64`。配列(`T[]`、`readonly T[]`、`Array<T>`、`ReadonlyArray<T>`)、関数(`(id: number) => void`)、タプル(`[number, string]`)、`Float64Array` / `Float32Array` / `Int32Array` と、同じファイルの別のレコード型
   - 任意のフィールド `x?: T` と `x: T | undefined` は `Option<T>`。JS での値は同じなので変換はない。zustscript で作るときも、`x?: T` は TS と同じく省略できる(下の「任意のフィールド」)。`x: T | undefined` は `None` を書く。`null` は `undefined` と並んでいれば(`x?: T | null`)読める。`None` として読み、書くときは `undefined` になる。`None` と明示するとキーは残るので(`{ nick: undefined }`)、`exactOptionalPropertyTypes` の TS に渡す値では省略する。`T | null` だけのフィールドはエラー
   - 読み込む型が使う型(`Post` の `author: User`)も一緒に読む。export されていない型でもよい
   - ファイルの残り(union、総称型など)は、import しない限り読まない。import した型が部分集合の外なら、TS のファイルのその位置でエラーになる(`` `Sub` extends another type ``、tests/errors/ts_*.zsc)
@@ -234,6 +234,26 @@ export fn display(u: User) -> String { u.name + " #" + (u.id as i32).to_string()
   - 判別キーつきの union `type Shape = { kind: "circle"; r: number } | { kind: "rect"; w: number; h: number }`: 全メンバーが同じ文字列リテラルのフィールド(タグ)を持つもの。メンバーはファイルの別のオブジェクト型の名前でもよい(`Square | { kind: "empty" }`)。バリアントは `Circle(f64)`、`Rect(f64, f64)` で、フィールドは TS のメンバーの順。パターン `Circle(r)` は `s.kind === "circle"` と `s.r` になり、`Circle(2.0)` は `{ kind: "circle", r: 2.0 }` を作る。`==` もタグとメンバー名で比べる
   - 読まないもの(エラー): 文字列とオブジェクトが混ざった union、共通のタグがない union、名前にならないタグ(`"in-progress"`)、大文字にすると同じになるタグ
   - TS から読んだ union も `@wasm` との境界を越える(TS の形のまま。数値だけならスロット、ほかは下の「バイト列で越える値」)
+- **型の別名**: `type Id = number` や `type OnPick = (id: Id, name: string) => void` は、使っている場所に中身を書いたのと同じに読む
+
+  ```ts
+  // model.ts
+  export type Id = number;
+  export type OnPick = (id: Id, name: string) => void;
+  export interface RowProps { id: Id; onPick: OnPick; nick?: string }
+  ```
+
+  ```zsc
+  import type { Id, OnPick, RowProps } from "./model.ts";
+
+  export fn next(id: Id) -> Id { id + 1.0 }
+  export fn pick(p: RowProps, on: OnPick) { on(next(p.id), p.nick.unwrap_or("")); }
+  ```
+
+  - 中身に書けるのは、フィールドの型、ほかの型の名前(`type Owner = User`)、`T | undefined`。`type Maybe = string | undefined` なら、`x?: Maybe` は `Option<String>`(`Option` は二重にならない)
+  - `.zsc` で使えるのは、import に書いた別名だけ。ほかの型や関数の中で使われているだけの別名は、中身に置き換えて読む(書かなくてよい)
+  - `.d.ts` は `import type { Id } from "./model.js"` で TS の別名をそのまま使う。`null` を含む別名(`string | null | undefined`)だけは、`string | undefined` と書く(zustscript の関数は `null` を受け取らないため)
+  - 読まないもの(エラー): 型引数のある別名(`Handler<E>`)、ブランド型(`string & { __brand: "UserId" }`)、自分自身を含む別名、`Promise<T>` の別名の名前での import(TS の関数の戻り値に使われている時は読む)、再 export された別名
 - 読み込んだ型は、zustscript のレコードと同じに使える(フィールドの読み出し、`{ ...u }` の更新、`==`、`@wasm` との境界)
 - JS の出力には何も足さない(レコードは素のオブジェクト)。`.d.ts` は自分で interface を書かず、`import type { User } from "./model.js"` で TS の型そのものを使う。TS 側は自分の値をそのまま渡せる(tests/ts/consumer.ts を tsc で検査)
   - export されていない型が `.d.ts` に出るときだけ、TS と同じ形(数値は素の `number`)の interface を書く。TS は構造で型を比べるので、同じ型として扱われる
@@ -252,11 +272,10 @@ export fn show(n: f64) -> String { label(n, Some("px")) }   // 省略すると�
 ```
 
 - 引数と戻り値の型を TS の宣言から読み、同じ型の `extern "./unit.js" fn` を書いたのと同じに扱う(src/tsfn.rs)。型は 1 か所に書けばよい
-- 読むもの: `export function f(..): T`、`export const f = (..): T => ..`、`export const f: (..) => T = ..`、`export { f }`。`async` と型引数(`<T>`)も使える
+- 読むもの: `export function f(..): T`、`export const f = (..): T => ..`、`export const f: (..) => T = ..`(型は別名でもよい: `export const f: OnPick = ..`)、`export { f }`。`async` と型引数(`<T>`)も使える
 - 型は `import type` と同じものに加えて次のもの
-  - 省略できる引数(`x?: T`、`x: T = 1`)と `x: T | undefined` は `Option<T>`。zustscript の呼び出しでは省略せず `None` を渡す
+  - 省略できる引数(`x?: T`、`x: T = 1`、`x?: T | null`)と `x: T | undefined` は `Option<T>`。zustscript の呼び出しでは省略せず `None` を渡す
   - 戻り値の `T | null`、`T | undefined` は `Option<T>`、`void` は `()`、`Promise<T>` は `Promise<T>`
-  - 関数 `(x: T) => U`、タプル `[T, U]`、`Float64Array` / `Float32Array` / `Int32Array`
   - 別の TS ファイルから import した型も、そのファイルまで読む(相対パスで、名前を変えていないもの)
 - `...rest` は渡さない
 - 配列の引数は、TS 側が `readonly T[]` でも `T[]` でも渡せる。zustscript の値は変わらない前提なので、受け取った配列を書き換える TS の関数には渡さない。`--check-externs` は `T[]` をエラーにするので、`readonly T[]` と書くと確かめられる
@@ -656,8 +675,8 @@ export interface RowProps { readonly id: Id; readonly onPick: OnPick; }
   - 別名を定義する順序は問わない。自分自身を含む別名(`type F = Array<F>`)はエラー(レコードか enum なら書ける)
   - レコードの別名 `type M = Meters` は型を書く所でだけ使える。`M { .. }`、`M::f()`、`impl M` は、元の名前で書く
   - エラーメッセージには、別名ではなく元の型が出る
-- 別名も `import { OnPick } from "./lib.zsc"` で取り込める。取り込んだ関数や型の中で使われているだけの別名は入らないので、2 つのファイルがそれぞれ `type Id` を持っていてもよい
-- まだないもの: 関数の型の省ける引数(`(a?: i32) => ()`)、TS のファイルの別名(`type Id = number`)の取り込み
+- 別名も `import { OnPick } from "./lib.zsc"` で取り込める。取り込んだ関数や型の中で使われているだけの別名は入らないので、2 つのファイルがそれぞれ `type Id` を持っていてもよい。TS のファイルの別名(`type Id = number`)も同じ(「TS の型の取り込み」)
+- まだないもの: 関数の型の省ける引数(`(a?: i32) => ()`)
 
 ### パターン: `|`、ガード、レコード
 

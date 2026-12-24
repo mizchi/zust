@@ -1,0 +1,2 @@
+// expect: not inside another type
+import type { Holes } from "../ts/unsupported.ts";

@@ -26,3 +26,17 @@ export type OptTagLines = {
 } | {
   kind: "b"
 };
+// other names for types
+export type Handler<E> = (event: E) => void;
+export type UserId = string & { readonly __brand: "UserId" };
+export type OnlyNull = string | null;
+export type Later = Promise<string>;
+export type Loop = Turn[];
+type Turn = [number, Loop];
+export type Holes = Maybe[];
+type Maybe = string | undefined;
+export interface Named { first: Base["id"] }
+export type Pick2 = Base["id"];
+export type Wide = [W1, W1]; type W1 = [W2, W2]; type W2 = [W3, W3]; type W3 = [W4, W4]; type W4 = [W5, W5];
+type W5 = [W6, W6]; type W6 = [W7, W7]; type W7 = [W8, W8]; type W8 = [W9, W9]; type W9 = [number, number];
+export interface Calls { on: (id?: number) => void }

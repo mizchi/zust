@@ -1,0 +1,2 @@
+// expect: the type of `Named.first` is not one zsc reads
+import type { Named } from "../ts/unsupported.ts";
