@@ -42665,3 +42665,53 @@ impl Debug for __CowPath {
         }
     }
 }
+
+// (std's Debug of a `btree_map::RangeMut`: its entries, as IterMut's)
+impl<'a, K: Debug, V: Debug> Debug for __BtRMut<'a, K, V> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let mut l = f.debug_list();
+        let mut j = self.inner.i;
+        while j < self.inner.len {
+            l.entry(&unsafe { (&*self.inner.ks.add(j), &*self.inner.vs.add(j)) });
+            j += 1;
+        }
+        l.finish()
+    }
+}
+
+// std::process::Termination: what a value `main` returns reports to the process. `()` and ExitCode report
+// themselves, a Result its Ok value's report or, for an Err, the error's Debug on stderr and a failure
+pub trait Termination {
+    fn report(self) -> ExitCode;
+}
+
+impl Termination for () {
+    fn report(self) -> ExitCode {
+        ExitCode::SUCCESS
+    }
+}
+
+impl Termination for ExitCode {
+    fn report(self) -> ExitCode {
+        self
+    }
+}
+
+impl<T: Termination, E: Debug> Termination for Result<T, E> {
+    fn report(self) -> ExitCode {
+        match self {
+            Ok(value) => value.report(),
+            Err(err) => {
+                eprintln!("Error: {:?}", err);
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+// (std's `impl From<u8> for ExitCode`, for a bound or a conversion: the inherent `from` is the call's)
+impl From<u8> for ExitCode {
+    fn from(code: u8) -> ExitCode {
+        ExitCode { code }
+    }
+}

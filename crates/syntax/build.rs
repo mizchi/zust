@@ -528,9 +528,12 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "PartialEq", .., "for", "__CowPath"] => Some("__cow_path_cmp"),
         ["impl", "From", .., "for", "__CowPath"] => Some("__cow_path_from"),
         ["impl", "PartialEq" | "From", .., "for", "__CowOwned", "CStr", "CString"] => Some("__cow_cstr"),
-        // (their Debug, only for a program that writes a Cow and formats with Debug: an impl with no gate is kept
+        // (their Debug, only for a program that has the Cow and formats with Debug: an impl with no gate is kept
         // wherever its trait is, and keeps its type, a `Cow<Path>`'s PathBuf with it)
-        ["impl", "Debug", "for", "__CowPath"] | ["impl", "B", "Sized", "Debug", "O", "Debug", "Debug", "for", "__CowOwned", "B", "O"] => Some("__cow_debug"),
+        ["impl", "Debug", "for", "__CowPath"] => Some("__cow_path_debug"),
+        ["impl", "B", "Sized", "Debug", "O", "Debug", "Debug", "for", "__CowOwned", "B", "O"] => Some("__cow_owned_debug"),
+        // (std's `impl From<u8> for ExitCode`: only for a program that converts or bounds by From / Into)
+        ["impl", "From", "u8", "for", "ExitCode"] => Some("__exit_code_from"),
         ["impl", "T", "PartialEq", "U", "U", "PartialEq", .., "for", "Cow", "T"] | ["impl", "T", "PartialEq", "PartialEq", "for", "Cow", "T"] => Some("__cow_slice_eq"),
         ["impl", "T", "__FromIter", "for", "Cow", "T"] => Some("__cow_slice_from_iter"),
         ["impl", "T", tr, .., "for", "__CowSized", "T"] if matches!(*tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") => Some("__cow_sized_cmp"),

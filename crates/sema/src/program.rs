@@ -9392,7 +9392,8 @@ impl Program {
                     "IntoIter", "Iter", "IterMut", "Drain", "Chars", "CharIndices", "Bytes", "Keys", "Values", "ValuesMut",
                     "IntoKeys", "IntoValues", "Range", "RangeInclusive", "RangeFrom", "Empty", "Once", "OptIter", "Lines",
                     "SplitWhitespace", "Windows", "Chunks", "Fuse",
-                    "DqIntoIter", "DqIter", "DqIterMut", "BtIter", "BtIterMut", "HmIter", "HmIterMut", "HmKeys", "HmValues",
+                    "DqIntoIter", "DqIter", "DqIterMut", "BtIter", "BtIterMut", "__BtProjection", "__BtRMut", "HmIter",
+                    "HmIterMut", "HmKeys", "HmValues",
                     "HmValuesMut", "HmIntoIter", "HmIntoKeys", "HmIntoValues", "HmSetIter", "SetIntoIter", "__SetHeapIter",
                     "__LinkedListIter", "__VecDrain", "StrDrain", "Split", "SplitTerminator", "SplitNStr", "RSplitStr",
                     "__RSplitNStr", "__SplitInclusiveStr", "__SliceSplit", "__SliceSplitMut", "__SliceSplitInclusive",
@@ -9499,6 +9500,10 @@ impl Program {
                 };
                 match inner {
                     Ty::Array(..) | Ty::Slice(_) => Some(true),
+                    // (and std's `Box<[T]>` / `Box<[T; N]>`, by value or a reference, whose loops are the slice's. Not
+                    // yet a `&Box<[T; N]>`, whose `into_iter()` in a generic fn is not lowered)
+                    Ty::Box(Ty::Slice(_)) => Some(true),
+                    Ty::Box(Ty::Array(..)) if !matches!(t, Ty::Ref(false, _)) => Some(true),
                     Ty::Struct(sid) => Some(
                         self.method(sid, "into_iter").is_some()
                             || self.method(sid, "__ref_into_iter").is_some()
@@ -10215,15 +10220,16 @@ impl Program {
             "Rc" | "Arc" if tr == "Default" => first(tr) || matches!(args.first(), Some(Ty::Str | Ty::Slice(_))),
             "__CowStr" | "CString" if tr == "Default" => true,
             // (std's Default of its iterators, an empty one: a slice's, a Vec's (and so a BinaryHeap's and a
-            // LinkedList's IntoIter), the maps', sets' and VecDeque's, iter::Empty; and of Condvar, Once, ExitStatus and
-            // BuildHasherDefault. The prelude's all-zero value is each (default_into): null pointers with no length, an
-            // empty map, a zero state)
+            // LinkedList's IntoIter), the maps', sets' and VecDeque's, iter::Empty; and of Condvar, Once, ExitStatus,
+            // ExitCode (SUCCESS, a code of 0) and BuildHasherDefault. The prelude's all-zero value is each
+            // (default_into): null pointers with no length, an empty map, a zero state)
             // (the trait asked first: most calls ask another, and the names are many)
             n if tr == "Default"
                 && matches!(n, "Iter" | "IterMut" | "IntoIter" | "HmIter" | "HmIterMut" | "HmKeys" | "HmValues" | "HmValuesMut" | "HmIntoIter"
                     | "HmIntoKeys" | "HmIntoValues" | "HmSetIter" | "SetIntoIter" | "BtIter" | "BtIterMut" | "BtIntoIter"
-                    | "__BtIntoKeys" | "__BtIntoValues" | "__SetHeapIter" | "__LinkedListIter" | "DqIter" | "DqIterMut"
-                    | "__IterEmpty" | "Condvar" | "Once" | "__ExitStatus" | "BuildHasherDefault") => true,
+                    | "__BtIntoKeys" | "__BtIntoValues" | "__BtProjection" | "__BtRMut" | "__SetHeapIter" | "__LinkedListIter"
+                    | "DqIter" | "DqIterMut" | "__IterEmpty" | "Condvar" | "Once" | "__ExitStatus" | "ExitCode"
+                    | "BuildHasherDefault") => true,
             // (and of the adapters and holders whose zero is a default when what they hold is: `impl<I: Default> Default
             // for Rev<I>`, Enumerate's, Cursor's)
             n if tr == "Default" && matches!(n, "Rev" | "Enumerate" | "Cursor") => first(tr),

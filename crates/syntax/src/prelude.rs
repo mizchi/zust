@@ -1283,6 +1283,7 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "SetIntoIter" => (&["hash_set"], &["IntoIter"]),
         "BtIter" => (&["btree_map"], &["Iter", "Range"]),
         "BtIterMut" => (&["btree_map"], &["IterMut", "__BtIMu"]),
+        "__BtRMut" => (&["btree_map"], &["RangeMut", "__BtRMut"]),
         "BtIntoIter" => (&["btree_map"], &["IntoIter"]),
         "__BtProjection" => (&["btree_map"], &["Keys", "Values"]),
         "__SetHeapIter" => (&["btree_set", "binary_heap"], &["Iter"]),
@@ -4007,6 +4008,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if need.contains("Keys") || need.contains("Values") || sc.has("Keys") || sc.has("Values") {
             need.extend(["__BtProjection", "Iterator", "next"]);
         }
+        // (`btree_map::ValuesMut<K, V>`, which ast_types reads as the slice's `IterMut<V>` that `values_mut()` returns)
+        if sc.has("ValuesMut") {
+            need.extend(["IterMut", "Iterator", "next"]);
+        }
     }
     let hash_map = sc.has("hash_map");
     for (m, tys) in [
@@ -4454,10 +4459,6 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if sc.has("Cow") {
         need.extend(["Cow", "__CowStr", "__CowSized", "__CowOwned", "Deref", "deref", "into_owned", "to_vec", "__exr_slice_to_vec", "Vec", "String"]);
-        // (the Debug of a `Cow<Path>` and a `Cow<CStr>`)
-        if sc.has(":?") || sc.has("Debug") || sc.has("dbg!") {
-            need.insert("__cow_debug");
-        }
     }
     if need.contains("CStr") && (need.contains("Cow") || need.contains("ToOwned")) {
         need.extend(["CString", "ToOwned", "Owned", "to_owned", "Borrow", "borrow", "as_c_str"]);
@@ -4505,6 +4506,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
 
     if need.contains("ExitCode") && !process_name && !sc.has("__p_ExitCode") {
         need.remove("ExitCode");
+    }
+    // (std::process::Termination, named by the program: the trait, its `report`, and its impls of `()`, ExitCode and
+    // Result)
+    if process_name && sc.has("Termination") {
+        need.extend(["Termination", "report", "ExitCode"]);
     }
     if process_name {
         if sc.has("ExitStatus") {
@@ -5061,9 +5067,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (`s.parse()`, `x.try_into()`) or a caller only needs the bound to hold)
     // (and on an iterator trait, `I: ExactSizeIterator`: the methods by which the prelude's iterators are ones, `next`,
     // `len` and `next_back`, for the program's generic body to call or a caller only to need the bound to hold)
+    // (and on Future / IntoFuture, `F: Future`: `poll` and `into_future`, by which the prelude's futures are ones)
     for (tr, methods) in [
         ("TryFrom", &["try_from"][..]), ("FromStr", &["from_str"]), ("From", &["from"]), ("FusedIterator", &["next"]),
         ("ExactSizeIterator", &["next", "len"]), ("DoubleEndedIterator", &["next", "next_back"]),
+        ("Future", &["poll"]), ("IntoFuture", &["poll", "into_future"]),
     ] {
         if methods.iter().any(|m| !need.contains(m)) && sc.has(tr)
             && sc.items_any_by_part(&format!("prelude: a bound names {tr}"), user_items, &|items| names_operator_bound(user_src, items, tr))
@@ -5549,6 +5557,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }))
     {
         need.extend(["__exr_box_pin", "Pin", "Deref", "deref", "deref_mut"]);
+    }
+    // (`IntoFuture::into_future(f)` / `<F as IntoFuture>::into_future(f)` of a prelude future, which no bound names:
+    // the traits and the future's `poll`)
+    if need.contains("into_future") && sc.has("IntoFuture") {
+        need.extend(["IntoFuture", "Future", "poll"]);
     }
     // (`fut.await` of a future the program implements or gets: `__exr_await` polls it (Program::future_output))
     if need.contains("Future") && sc.has("await") {
@@ -6239,6 +6252,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         cmp_impl = true;
     }
     let cow_from = ["From", "from", "Into", "into"].iter().any(|n| need.contains(n));
+    // (std's `From<u8>` of an ExitCode, for a program that converts to one or bounds by From / Into)
+    if need.contains("ExitCode") && ["From", "Into", "into"].iter().any(|n| need.contains(n)) {
+        if !op_impls.contains(&"From") {
+            op_impls.push("From");
+        }
+        need.insert("__exit_code_from");
+    }
     if need.contains("__CowPath") && cow_from {
         if !op_impls.contains(&"From") {
             op_impls.push("From");
@@ -6250,6 +6270,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             op_impls.push("From");
         }
         need.extend(["__cow_cstr", "to_bytes", "as_c_str"]);
+    }
+    // (the Debug of a `Cow<Path>` and a `Cow<CStr>`: for a program that has the Cow, writes one and formats with Debug)
+    if (need.contains("__CowPath") || need.contains("__CowOwned")) && sc.has("Cow") && (sc.has(":?") || sc.has("Debug") || sc.has("dbg!")) {
+        for (owner, gate) in [("__CowPath", "__cow_path_debug"), ("__CowOwned", "__cow_owned_debug")] {
+            if need.contains(owner) {
+                need.insert(gate);
+            }
+        }
     }
     // (a `Cow<[T]>`'s comparisons: for a program that writes one beside a comparison)
     if need.contains("Cow") && ["Cow<[", "Cow<'static, [", "Cow<'_, [", "Cow<'a, ["].iter().any(|t| sc.has(t)) && cow_cmp(&mut sc) {
