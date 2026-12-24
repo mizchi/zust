@@ -2294,7 +2294,9 @@ impl Session {
             }
             error
         })?;
-        if self.checking && has_bang && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some() {
+        if has_bang && (self.checking || src0.contains("unused_parens"))
+            && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some()
+        {
             let mut h = KeyHasher::new();
             h.add(src.as_str());
             self.front_key = Some(h.finish());
@@ -4654,7 +4656,8 @@ impl Session {
         }
         // (one look at the program's own text for `dyn`, for E0038's check and, in a standalone file, every `dyn` for
         // the check below)
-        let standalone = self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty();
+        let standalone = (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path && self.ctx.map.inputs.len() == 1)
+            && self.ctx.deps.is_empty();
         let user_text = items[..user].last().map_or(&b""[..], |l| &src.as_bytes()[..l.end.min(src.len())]);
         let dyn_at: Vec<usize> = if standalone {
             let mut at = Vec::with_capacity(64);
@@ -25194,6 +25197,10 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
 
 /// compile_id と、コード生成が要求した (総称関数の) インスタンス
 fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u32>)> {
+    compile_body(a, insts, id, &a.inl)
+}
+
+fn compile_body(a: &Analysis, insts: &Mutex<Insts>, id: u32, mode: &acg::Inline) -> R<(Blob, Vec<u32>)> {
     let (body, virtual_method) = {
         let g = insts.lock().unwrap();
         let body = g.body_of(id);
@@ -25242,7 +25249,7 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
     };
     let l0 = insts.lock().unwrap().fx_log.len();
     let origin = acg::ItemOrigin { line_base: lb, first_col: a.item_cols.get(ii).copied().unwrap_or(0) };
-    let (c, req) = acg::compile(&a.prog, insts, id, f, origin, &a.inl)
+    let (c, req) = acg::compile(&a.prog, insts, id, f, origin, mode)
         .map_err(|e| {
             if let Some((part, message)) = e.strip_prefix('\u{6}').and_then(|parts| parts.split_once('\u{6}'))
                 && part.starts_with('m')
@@ -25261,7 +25268,7 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
                 let name = &a.prog.names[body as usize];
                 // Check mode also tries speculative instances with placeholder types.
                 // Keep their type errors out of source diagnostics as before.
-                let report = !a.inl.check_only || d.msg.starts_with("no method named");
+                let report = !mode.check_only || d.msg.starts_with("no method named");
                 if report && d.line > PRELUDE_LINE as usize {
                     return format!("in <zustc prelude>:{}:{} (`{name}`): {}", d.line - PRELUDE_LINE as usize, d.col, d.msg);
                 }
@@ -25289,7 +25296,7 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
     // (what it told the closures it makes goes with its Blob: one read back (a cache, another process) tells them too)
     let clo_facts = insts.lock().unwrap().facts_since(l0);
     // (check は機械語にしない。ビルドは記録をバックエンドで機械語にする)
-    if a.inl.check_only {
+    if mode.check_only {
         return Ok((Blob { clo_facts, ..acg::Compiled::empty_blob() }, req));
     }
     lower_blob(a, c, req).map(|(b, req)| (Blob { clo_facts, ..b }, req))
@@ -30601,7 +30608,7 @@ impl Session {
                     fs.iter().any(|x| x == f)
                 })
             };
-            wave = placeholder_wave(&a, &insts, self.record_types.then_some(&want as &dyn Fn(usize) -> bool));
+            wave = placeholder_wave(&a, &insts, true, self.record_types.then_some(&want as &dyn Fn(usize) -> bool));
             wave.retain(|id| !done.contains(id));
             if wave.is_empty() {
                 break;
@@ -32022,7 +32029,7 @@ fn literal_tail(text: &str) -> bool {
 ///
 /// With `record` (the editor's table of types): also the user's generic fns those leave out, made only for the table
 /// (Insts::record_only), so that a generic fn's types are shown with its parameters' names
-fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(usize) -> bool>) -> Vec<u32> {
+fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool, record: Option<&dyn Fn(usize) -> bool>) -> Vec<u32> {
     let p = &a.prog;
     let mut g = insts.lock().unwrap();
     g.lenient = true;
@@ -32171,6 +32178,10 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 && p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(literal_tail)
         };
         let (recheck, mut recheck_static, recheck_env, recheck_ret) = match made.get(&(id as u32)) {
+            // A build only needs additional work for bodies which didn't
+            // produce an instance. A placeholder may lack information used
+            // by a real instance, such as an associated constant's layout.
+            Some(_) if !recheck_instances => continue,
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);

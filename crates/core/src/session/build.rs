@@ -501,7 +501,11 @@ impl Session {
         if let Some(tm) = tm {
             tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.list.len(), self.opts.jobs));
         }
-        emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, (self.opts.module_writer, &used_statics))
+        let object = emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, (self.opts.module_writer, &used_statics))?;
+        if self.ctx.deps.is_empty() && self.ctx.lib.is_none() {
+            check_unlinked(a, insts, &blobs)?;
+        }
+        Ok(object)
     }
 
     fn build_output(&mut self, src: &str, tm: &mut Timer) -> R<(Analysis, Vec<u8>, BuildReport)> {
@@ -869,6 +873,43 @@ fn shift_trap_lines(b: &mut Blob, from: u32, to: u32) -> bool {
     b.traps = traps;
     b.trap_base = Some(to);
     true
+}
+
+/// Reachability controls what is linked. The rest of this crate still
+/// needs type and borrow checks. Reuse the build's instances so bodies
+/// which contributed code aren't checked twice, and use the same
+/// placeholders as check for generics that were never instantiated.
+fn check_unlinked(a: &Analysis, insts: Insts, emitted: &FxMap<u32, Blob>) -> R<()> {
+    let mut wave: Vec<_> = (0..a.prog.names.len() as u32)
+        .filter(|&id| a.prog.item_of[id as usize].is_some_and(|i| i < a.prog.prelude_from)
+            && !a.is_ext(id) && concrete(&a.prog, id as usize) && !emitted.contains_key(&id))
+        .collect();
+    let insts = Mutex::new(insts);
+    let mut checked = FxSet::default();
+    let mut mode = acg::Inline::default();
+    mode.check_only = true;
+    for generic in [false, true] {
+        if generic {
+            wave = placeholder_wave(a, &insts, false, None);
+        }
+        let mut depth = 0;
+        while !wave.is_empty() {
+            for id in wave.drain(..) {
+                if checked.insert(id) && !emitted.contains_key(&id) {
+                    compile_body(a, &insts, id, &mode)?;
+                }
+            }
+            let mut g = insts.lock().unwrap();
+            wave = std::mem::take(&mut g.pending);
+            if generic {
+                // As in check_bodies, follow closures but don't recursively
+                // instantiate generic callees with placeholder arguments.
+                depth += 1;
+                wave.retain(|&id| depth < 4 && a.prog.closures.contains_key(&g.body_of(id)));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Compiles one fn (instance)
