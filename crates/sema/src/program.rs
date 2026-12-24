@@ -2653,6 +2653,7 @@ pub struct Insts {
     /// A closure's region signature, by its fn id, from the bound it is passed to or its annotations, and the regions
     /// of the function it is in that its captures hold (typeck's regionck)
     pub closure_rg: HashMap<u32, Box<CloRg>>,
+    pub path_callbacks: FxSet<u32>,
     pub closure_param_bounds: HashMap<u32, Vec<(u8, u8)>>,
     /// The region check's implied relations of struct types, by position (typeck's Rg::imp_cache): kept between
     /// the functions of a build
@@ -2772,6 +2773,7 @@ pub struct CloFact {
     pub kind_free: bool,
     pub once: bool,
     pub rg: Option<Box<CloRg>>,
+    pub path_callback: bool,
     pub param_bounds: Vec<(u8, u8)>,
     /// Insts::kind_want: `Fn` or `FnMut`
     pub want: Option<&'static str>,
@@ -2966,6 +2968,7 @@ impl Insts {
             map: HashMap::default(),
             pending: vec![],
             closure_rg: HashMap::default(),
+            path_callbacks: FxSet::default(),
             closure_param_bounds: HashMap::default(),
             imp_cache: HashMap::default(),
             lenient: false,
@@ -3663,6 +3666,7 @@ impl Insts {
             kind_free: self.kind_free.contains(&b),
             once: self.fnonce_clo.contains(&b),
             rg: self.closure_rg.get(&b).cloned(),
+            path_callback: self.path_callbacks.contains(&b),
             param_bounds: self.closure_param_bounds.get(&b).cloned().unwrap_or_default(),
             want: self.kind_want.get(&b).copied(),
             made: self.kind_made.contains(&b),
@@ -3684,6 +3688,7 @@ impl Insts {
             if let Some(rg) = &f.rg {
                 self.closure_rg.insert(f.body, rg.clone());
             }
+            if f.path_callback { self.path_callbacks.insert(f.body); }
             if !f.param_bounds.is_empty() {
                 self.closure_param_bounds.insert(f.body, f.param_bounds.clone());
             }

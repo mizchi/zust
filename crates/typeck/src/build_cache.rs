@@ -483,7 +483,7 @@ pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
     put_uv(out, b.clo_facts.len() as u64);
     for f in &b.clo_facts {
         put_bytes(out, prog.names[f.body as usize].as_bytes());
-        out.push(f.kind_free as u8 | (f.rg.is_some() as u8) << 1 | (f.once as u8) << 2 | ((!f.param_bounds.is_empty()) as u8) << 3 | (f.want.is_some() as u8) << 4);
+        out.push(f.kind_free as u8 | (f.rg.is_some() as u8) << 1 | (f.once as u8) << 2 | ((!f.param_bounds.is_empty()) as u8) << 3 | (f.want.is_some() as u8) << 4 | (f.path_callback as u8) << 5);
         if let Some(w) = f.want {
             out.push((w == "FnMut") as u8 | (f.made as u8) << 1);
         }
@@ -558,7 +558,7 @@ fn get_clo_fact(r: &mut Rd, prog: &Program) -> Option<CloFact> {
             param_bounds.push((r.u8()?, r.u8()?));
         }
     }
-    Some(CloFact { body, kind_free: fl & 1 != 0, once: fl & 4 != 0, rg, param_bounds, want, made: w & 2 != 0 })
+    Some(CloFact { body, path_callback: fl & 32 != 0, kind_free: fl & 1 != 0, once: fl & 4 != 0, rg, param_bounds, want, made: w & 2 != 0 })
 }
 
 /// The inverse of encode_blob. Callee instances are requested again from insts
