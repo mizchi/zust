@@ -450,6 +450,8 @@ pub struct AdtTable {
     inst: Mutex<HashMap<(u32, Vec<Ty>), u32>>,
     tuples: Mutex<HashMap<usize, u32>>,
     function_items: Mutex<HashMap<u32, u32>>,
+    // Derived from function_items. Most crates never materialize a function item type.
+    any_function_item: std::sync::atomic::AtomicBool,
     /// The placeholders made, by (fn, type parameter)
     placeholders: Mutex<HashMap<(u32, u32), u32>>,
     /// The placeholders of placeholders' associated types, by (placeholder, name), and what each is of: (placeholder,
@@ -557,6 +559,7 @@ impl Clone for AdtTable {
             inst: Mutex::new(self.inst.lock().unwrap().clone()),
             tuples: Mutex::new(self.tuples.lock().unwrap().clone()),
             function_items: Mutex::new(self.function_items.lock().unwrap().clone()),
+            any_function_item: std::sync::atomic::AtomicBool::new(self.any_function_item.load(std::sync::atomic::Ordering::Relaxed)),
             placeholders: Mutex::new(self.placeholders.lock().unwrap().clone()),
             assoc_placeholders: Mutex::new(self.assoc_placeholders.lock().unwrap().clone()),
             any_placeholder: std::sync::atomic::AtomicBool::new(self.any_placeholder.load(std::sync::atomic::Ordering::Relaxed)),
@@ -589,6 +592,7 @@ impl crate::penc::PEnc for AdtTable {
         t.inst = PEnc::pdec(r)?;
         t.tuples = PEnc::pdec(r)?;
         t.function_items = PEnc::pdec(r)?;
+        *t.any_function_item.get_mut() = !t.function_items.get_mut().ok()?.is_empty();
         t.placeholders = PEnc::pdec(r)?;
         t.assoc_placeholders = PEnc::pdec(r)?;
         t.any_placeholder = PEnc::pdec(r)?;
@@ -605,6 +609,7 @@ impl AdtTable {
             inst: Mutex::new(HashMap::default()),
             tuples: Mutex::new(HashMap::default()),
             function_items: Mutex::new(HashMap::default()),
+            any_function_item: std::sync::atomic::AtomicBool::new(false),
             placeholders: Mutex::new(HashMap::default()),
             assoc_placeholders: Mutex::new((HashMap::default(), HashMap::default())),
             any_placeholder: std::sync::atomic::AtomicBool::new(false),
@@ -20848,7 +20853,11 @@ impl Program {
     // Keep the concrete identity separate from an opaque impl Trait result.
     pub(crate) fn function_item_struct(&self, id: u32) -> u32 {
         *self.structs.function_items.lock().unwrap().entry(id)
-            .or_insert_with(|| self.new_function_item(id, "#const_fn_item:"))
+            .or_insert_with(|| {
+                let sid = self.new_function_item(id, "#const_fn_item:");
+                self.structs.any_function_item.store(true, std::sync::atomic::Ordering::Relaxed);
+                sid
+            })
     }
 
     pub(crate) fn function_item_bound(&self, id: u32, tr: &str) -> bool {
@@ -20861,8 +20870,11 @@ impl Program {
             && self.resolve(&result) == Ok(sig.ret)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn function_item_target(&self, sid: u32) -> Option<u32> {
+        if !self.structs.any_function_item.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         let name = self.structs[sid as usize].name.strip_prefix("#const_fn_item:")?;
         self.index.get(name).copied()
     }
