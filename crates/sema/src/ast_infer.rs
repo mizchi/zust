@@ -9257,6 +9257,49 @@ impl Inf<'_> {
         }
     }
 
+    /// Keep the trait arguments written on a generic receiver when method
+    /// lookup selects a default body on its concrete instantiation. An impl
+    /// for every argument would otherwise lose the caller's constraints.
+    #[cold]
+    fn hint_receiver_bound(&mut self, recv: &Expr, method: u32, args: &[u32]) -> Option<()> {
+        let p = self.prog;
+        let sig = &p.sigs[method as usize];
+        let tr = sig.trait_of.as_deref()?;
+        if !sig.has_body || *p.trait_ngen.get(tr)? <= 1 { return None }
+        let Ty::Param(index) = Self::strip_refs_ty(self.gen_ty(recv, 0)?) else { return None };
+        let caller = &p.sigs[self.gen_root? as usize];
+        let mut bounds = caller.generics.get(index as usize)?.1.iter().filter(|b| crate::traits::trait_name(b) == tr);
+        let (Some(bound), None) = (bounds.next(), bounds.next()) else { return None };
+        let (_, actuals) = crate::ast_summary::bound_args(bound)?;
+        let names: Vec<_> = caller.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let instance: Vec<_> = names.iter().map(|name| {
+            self.env.params.iter().find(|(n, _)| n == name).map(|(_, ty)| *ty)
+        }).collect::<Option<_>>()?;
+        let mut types = vec![instance[index as usize]];
+        for arg in &actuals {
+            let formal = p.resolve_bound_g(arg, &names, caller.self_ty).ok()?;
+            let ty = if let Ty::Assoc(a) = formal && let Ty::Param(k) = a.base {
+                let (member, owner) = crate::ast_types::split_trait_assoc(&a.name);
+                let mut candidates = caller.generics.get(k as usize)?.1.iter().filter_map(|b| {
+                    let (source, inputs) = crate::ast_summary::bound_args(b)?;
+                    if owner.is_some_and(|tr| tr != source) { return None }
+                    let inputs = inputs.iter().map(|syn| Some(p.subst(p.resolve_bound_g(syn, &names, caller.self_ty).ok()?, &instance))).collect::<Option<Vec<_>>>()?;
+                    p.tdb.infer_binding(p, instance[k as usize], &source, member, &inputs)
+                });
+                let (Some(value), None) = (candidates.next(), candidates.next()) else { return None };
+                value
+            } else { p.subst(formal, &instance) };
+            if p.has_param(ty) { return None }
+            types.push(ty);
+        }
+        if types.len() != sig.generics.len() { return None }
+        for (&var, &param) in args.iter().zip(sig.params.get(1..)?) {
+            let expected = self.known(p.subst(param, &types));
+            self.unify_argument(var, expected);
+        }
+        Some(())
+    }
+
     /// In a trait's default body, the declared Self inherits the active trait arguments.
     #[cold]
     fn enclosing_trait_call(
@@ -11847,6 +11890,11 @@ impl Inf<'_> {
             }
         } else { callee };
         self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
+        if self.gen_root.is_some() && !avs.is_empty() && let Some(id) = callee
+            && prog.sigs[id as usize].trait_of.is_some() && avs.iter().any(|&v| !self.known_in_full(v, 0))
+        {
+            self.hint_receiver_bound(recv, id, &avs);
+        }
         let r = self.apply_recv(callee, avs, rv);
         self.turbofish = None;
         if n == "collect"
