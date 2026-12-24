@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798106919660,
+  "lastUpdate": 1798106931618,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -369064,6 +369064,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 486.035,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f60a3bafd386119568c95ba4d792c282aa47b0ab",
+          "message": "Prelude: Debug of iter::Once and btree_map::IterMut again (#2558)\n\nTwo Debug impls of std's iterators stopped being chosen after later\nchanges on main (the dashboard of #2547 counts them as failing):\n\n- A program's `std::iter::Once` is renamed `__I1`, and\n  `btree_map::IterMut` `__BtIMu`, before the prelude is chosen\n  (STD_RENAMES). Their Debug impls are chosen only for a program that\n  writes the type's name (std_debug_names), which looked for `Once` and\n  `IterMut` alone. It looks for the renamed names too.\n- BtIterMut took a lifetime parameter; its Debug impl still named\n  `BtIterMut<K, V>` and so matched no type. It is\n  `impl<'a, K: Debug, V: Debug> Debug for BtIterMut<'a, K, V>` now.\n\ntests/acg/std_debug_of_renamed_paths.rs prints both, as rustc's build\nof it does; on main it does not compile.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T09:27:25Z",
+          "tree_id": "e6dab49c490fda613558d0397f85fe45a8e1ea01",
+          "url": "https://github.com/mizchi/zust/commit/f60a3bafd386119568c95ba4d792c282aa47b0ab"
+        },
+        "date": 1798106929983,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.178,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.968,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.887,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 36.966,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.325,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.468,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.496,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 577.815,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 553.383,
             "unit": "MiB"
           }
         ]
