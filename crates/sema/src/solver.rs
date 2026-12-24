@@ -1609,17 +1609,14 @@ impl<'p> Solver<'p> {
                     }
                 }
                 let value = def.value;
-                // Match the input iterator's Item against its bound, which can wrap T in another type.
-                if let Ty::Param(output) = value
-                    && pv.get(output as usize) == Some(&None)
-                {
-                    for &(input, pattern) in prog.iterator_item_bounds(def) {
-                        if let Some(&Some(input)) = pv.get(input as usize)
-                            && let Some(actual) = self.assoc_var_at(input, crate::program::ITERATOR_ITEM, depth + 1)
-                        {
-                            let expected = self.known_g(pattern, &mut pv);
-                            self.unify(expected, actual);
-                        }
+                // Match what the impl's bounds bind (an input iterator's Item) against the binding, which can wrap T
+                // in another type.
+                for (input, projection, pattern) in prog.bound_projections(def) {
+                    if let Some(&Some(input)) = pv.get(*input as usize)
+                        && let Some(actual) = self.assoc_var_at(input, projection, depth + 1)
+                    {
+                        let expected = self.known_g(*pattern, &mut pv);
+                        self.unify(expected, actual);
                     }
                 }
                 // The associated type can be the still-open result of an adapter's callback.

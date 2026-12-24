@@ -5679,6 +5679,27 @@ fn main() {}
 }
 
 #[test]
+fn an_associated_type_by_a_bounds_binding_is_only_of_the_types_that_fit_it() {
+    // (tests/acg/assoc_type_by_bound_binding.rs has the ones that do)
+    let items = "type R<T> = Result<T, u8>;
+trait C: Iterator { type Ok; fn c(self) -> R<Vec<Self::Ok>>; }
+impl<I, T> C for I where I: Iterator<Item = R<T>> { type Ok = T; fn c(self) -> R<Vec<Self::Ok>> { let mut v: Vec<Self::Ok> = Vec::new(); for r in self { v.push(r?); } Ok(v) } }
+struct Z;
+";
+    for (body, want) in [
+        ("let x: Option<<std::vec::IntoIter<u8> as C>::Ok> = None;", "cannot find associated type `Ok` for `IntoIter<u8>`"),
+        ("let x: Option<<Z as C>::Ok> = None;", "cannot find associated type `Ok` for `Z`"),
+        ("let x: <std::vec::IntoIter<R<u8>> as C>::Ok = \"a\";", "expected `u8`, found `&str`"),
+        ("let v: Vec<Result<u8, String>> = vec![]; let _ = v.into_iter().c();", "type mismatch resolving"),
+        ("let v: Vec<R<u8>> = vec![]; let o: R<Vec<u16>> = v.into_iter().c();", "type mismatch resolving"),
+    ] {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        let msg = s.check(&format!("{items}fn main() {{ {body} }}")).first().map(|d| d.msg.clone());
+        assert!(msg.as_ref().is_some_and(|msg| msg.contains(want)), "{body}: {msg:?}");
+    }
+}
+
+#[test]
 fn a_borrow_that_ends_in_a_closure_is_not_in_its_result() {
     // (rustc accepts the first of each and rejects the second)
     let check = |src: &str| {

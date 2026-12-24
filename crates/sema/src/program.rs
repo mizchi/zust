@@ -1293,8 +1293,10 @@ pub struct Program {
     /// the future that its parameter is. Beside assocs and not in AssocDef: few impls have one, and the lookup walks
     /// them all
     pub assoc_param_fn_bounds: FxMap<u32, Vec<(u8, Option<Vec<Ty>>, Ty)>>,
-    /// Impl parameters whose `Iterator::Item` determines the impl's own Item.
-    assoc_iter_item_bounds: FxMap<u32, Vec<(u8, Ty)>>,
+    /// By an associated type's index in assocs: the bindings of its impl's bounds that determine parameters its self
+    /// type leaves open, `impl<I, T> Tr for I where I: Iterator<Item = Result<T, E>> { type Ok = T; }`: the parameter
+    /// bounded, the projection of it (qualified by its trait), and what the binding asks of it
+    assoc_bound_projections: FxMap<u32, Vec<(u8, String, Ty)>>,
     assoc_future_outputs: FxMap<u32, (Option<u8>, Vec<u8>)>,
     /// Whether arithmetic is checked for overflow (when not -O)
     pub overflow_checks: bool,
@@ -4490,7 +4492,7 @@ impl Program {
             std_items_from: user as u32,
             unwind_safe: None,
             assoc_param_fn_bounds: FxMap::default(),
-            assoc_iter_item_bounds: FxMap::default(),
+            assoc_bound_projections: FxMap::default(),
             assoc_future_outputs: FxMap::default(),
             fn_preds: FxMap::default(),
             static_blankets: FxMap::default(),
@@ -5643,7 +5645,7 @@ impl Program {
                     if !param_fn_bounds.is_empty() {
                         p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                     }
-                    p.note_iterator_item_bounds(items, sums, ii, &gn);
+                    p.note_bound_projections(items, sums, ii, &gn);
                     p.note_future_output_bounds(items, sums, ii, &gn);
                     p.note_assoc_regions(items, sums, ii, k);
                     p.assoc_items.push(ii as u32);
@@ -5718,7 +5720,7 @@ impl Program {
                 if !param_fn_bounds.is_empty() {
                     p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                 }
-                p.note_iterator_item_bounds(items, sums, ii, &gn);
+                p.note_bound_projections(items, sums, ii, &gn);
                 p.note_future_output_bounds(items, sums, ii, &gn);
                 p.note_assoc_regions(items, sums, ii, k);
                 p.assoc_items.push(ii as u32);
@@ -6045,7 +6047,7 @@ impl Program {
                 if !param_fn_bounds.is_empty() {
                     p.assoc_param_fn_bounds.insert(p.assocs.len() as u32 - 1, param_fn_bounds);
                 }
-                p.note_iterator_item_bounds(items, sums, ii, &gn);
+                p.note_bound_projections(items, sums, ii, &gn);
                 p.note_future_output_bounds(items, sums, ii, &gn);
                 p.note_assoc_regions(items, sums, ii, k);
                 p.assoc_items.push(ii as u32);
@@ -21566,7 +21568,7 @@ impl Program {
                 .and_then(|a| {
                     let mut sol = vec![None; a.ngen];
                     self.match_ty_exact(a.self_ty, t, &mut sol);
-                    self.solve_iterator_item(a, &mut sol);
+                    self.solve_bound_projections(a, &mut sol);
                     Some(self.subst(a.value, &sol.into_iter().collect::<Option<Vec<Ty>>>()?))
                 })
                 .or_else(|| self.std_into_iter_assoc(t, "Item"))
@@ -22346,8 +22348,8 @@ impl Program {
         if !self.assoc_param_fn_bounds.is_empty() && sol.iter().any(Option::is_none) {
             self.solve_param_fn_bounds(a, &mut sol);
         }
-        if !self.assoc_iter_item_bounds.is_empty() {
-            self.solve_iterator_item(a, &mut sol);
+        if !self.assoc_bound_projections.is_empty() {
+            self.solve_bound_projections(a, &mut sol);
         }
         let Some(args) = sol.into_iter().collect::<Option<Vec<Ty>>>() else {
             return self.infer_open_associated_type(t, name, tr, None);
@@ -22662,6 +22664,9 @@ impl Program {
         // Serializer<W, F>`, which is no SeqAccess. Another impl's is the answer then (serde_json's `impl
         // ser::Serializer for &mut Serializer<W, F>`), and that projection only where there is none)
         let mut unresolved = None;
+        // (what an impl gives by the bindings of its bounds (solve_bound_projections), where no trait is named: after
+        // another trait's associated type of the name that the self type alone gives, and none where two differ)
+        let mut projected: Option<Option<Ty>> = None;
         for (a, ex) in exact.chain(rest) {
             // (a generic associated type without its arguments (`<() as Outer>::Ty` of a qualified path): its value
             // when that does not use its own parameters)
@@ -22699,8 +22704,10 @@ impl Program {
                 if !self.assoc_param_fn_bounds.is_empty() && sol.iter().any(Option::is_none) {
                     self.solve_param_fn_bounds(a, &mut sol);
                 }
-                if !self.assoc_iter_item_bounds.is_empty() {
-                    self.solve_iterator_item(a, &mut sol);
+                let mut by_bounds = false;
+                if !self.assoc_bound_projections.is_empty() && sol.iter().any(Option::is_none) {
+                    self.solve_bound_projections(a, &mut sol);
+                    by_bounds = tr.is_none() && !(a.name == "Item" && a.trait_name == "Iterator") && sol.iter().all(Option::is_some);
                 }
                 let Some(mut args) = sol.iter().copied().collect::<Option<Vec<Ty>>>() else {
                     // (a parameter only a where clause says, `impl<I, T, E> De for Seq<I, E> where I: Iterator<Item =
@@ -22741,8 +22748,15 @@ impl Program {
                     unresolved.get_or_insert(v);
                     continue;
                 }
+                if by_bounds {
+                    projected = Some(projected.map_or(Some(v), |other| other.filter(|&other| other == v)));
+                    continue;
+                }
                 return Some(v);
             }
+        }
+        if let Some(value) = projected {
+            return value;
         }
         if unresolved.is_some() {
             return unresolved;
@@ -22778,35 +22792,40 @@ impl Program {
         }
     }
 
-    fn note_iterator_item_bounds(&mut self, items: &[SrcItem], sums: &[Summary], item: usize, names: &[&str]) {
+    /// assoc_bound_projections of the definition last added
+    fn note_bound_projections(&mut self, items: &[SrcItem], sums: &[Summary], item: usize, names: &[&str]) {
         let Some(def) = self.assocs.last() else { return };
-        let Ty::Param(output) = def.value else { return };
-        if def.name != "Item" || def.trait_name != "Iterator" || self.names_param(def.self_ty, output) {
+        // (nothing to determine where the self type names every parameter that the value does)
+        let open = |ty: Ty| (0..def.ngen.min(names.len())).any(|index| self.names_param(ty, index as u8) && !self.names_param(def.self_ty, index as u8));
+        if def.trait_name.is_empty() || !open(def.value) {
             return;
         }
         let crate::lexer::ItemKind::ImplMember(header) = items[item].kind else { return };
-        let mut inputs = Vec::new();
+        let mut bindings = Vec::new();
         for (name, bounds) in &sums[header as usize].impl_generics {
             let Some(index) = names.iter().position(|candidate| candidate == name) else { continue };
-            if !self.names_param(def.self_ty, index as u8) {
-                continue;
-            }
             for bound in bounds {
-                if !bound.split('<').next().is_some_and(|tr| tr.trim().path_tail() == Some("Iterator")) {
+                if !bound.contains('=') || bound.starts_with("for<") || bound.starts_with("for ") {
+                    continue;
+                }
+                let Some(tr) = bound.split('<').next().and_then(|tr| tr.trim().path_tail()) else { continue };
+                // (a trait with type arguments has a projection for each of them, which the self type does not choose)
+                if crate::ast_summary::parse_fn_bound(bound).is_some()
+                    || !crate::ast_summary::bound_args(bound).is_some_and(|(_, args)| args.is_empty())
+                {
                     continue;
                 }
                 for (member, ty) in crate::ast_summary::assoc_bindings(bound) {
-                    if member == "Item"
-                        && let Ok(pattern) = self.resolve_g(&ty, names)
-                        && self.names_param(pattern, output)
+                    if let Ok(pattern) = self.resolve_g(&ty, names)
+                        && open(pattern) && !self.mentions_assoc(pattern)
                     {
-                        inputs.push((index as u8, pattern));
+                        bindings.push((index as u8, format!("{}{tr}:{member}", crate::ast_types::TRAIT_ASSOC), pattern));
                     }
                 }
             }
         }
-        if !inputs.is_empty() {
-            self.assoc_iter_item_bounds.insert(self.assocs.len() as u32 - 1, inputs);
+        if !bindings.is_empty() {
+            self.assoc_bound_projections.insert(self.assocs.len() as u32 - 1, bindings);
         }
     }
 
@@ -22882,29 +22901,42 @@ impl Program {
         !self.assoc_future_outputs.is_empty()
     }
 
-    pub(crate) fn iterator_item_bounds(&self, def: &AssocDef) -> &[(u8, Ty)] {
-        if self.assoc_iter_item_bounds.is_empty() {
+    pub(crate) fn bound_projections(&self, def: &AssocDef) -> &[(u8, String, Ty)] {
+        if self.assoc_bound_projections.is_empty() {
             return &[];
         }
         let at = (def as *const AssocDef as usize).wrapping_sub(self.assocs.as_ptr() as usize) / std::mem::size_of::<AssocDef>();
-        self.assoc_iter_item_bounds.get(&(at as u32)).map_or(&[], Vec::as_slice)
+        self.assoc_bound_projections.get(&(at as u32)).map_or(&[], Vec::as_slice)
     }
 
-    fn solve_iterator_item(&self, def: &AssocDef, solution: &mut [Option<Ty>]) {
-        let Ty::Param(output) = def.value else { return };
-        if solution.get(output as usize) != Some(&None) {
+    /// The parameters a matched impl's self type left open, from the associated types its bounds bind (a step of
+    /// assoc_of0 and assoc_of_trait): none of them where a binding does not fit, as the impl is not of the type then
+    fn solve_bound_projections(&self, def: &AssocDef, solution: &mut [Option<Ty>]) {
+        if solution.iter().all(Option::is_some) {
             return;
         }
-        let bounds = self.iterator_item_bounds(def);
-        if bounds.is_empty() {
+        let bindings = self.bound_projections(def);
+        if bindings.is_empty() {
             return;
         }
         let mut inferred = solution.to_vec();
-        for &(input, pattern) in bounds {
-            let Some(ty) = inferred[input as usize] else { return };
-            let Some(found) = self.assoc_of(ty, ITERATOR_ITEM) else { return };
-            if !self.match_ty_exact(pattern, found, &mut inferred) {
-                return;
+        let mut done = vec![false; bindings.len()];
+        // (a binding can give the parameter that another is of, `I: Iterator<Item = S>, S: Source<Out = T>`)
+        loop {
+            let mut progress = false;
+            for ((input, projection, pattern), done) in bindings.iter().zip(&mut done) {
+                if *done {
+                    continue;
+                }
+                let Some(ty) = inferred[*input as usize] else { continue };
+                let Some(found) = self.assoc_of(ty, projection) else { continue };
+                if !self.match_ty_exact(*pattern, found, &mut inferred) {
+                    return;
+                }
+                (*done, progress) = (true, true);
+            }
+            if !progress {
+                break;
             }
         }
         solution.copy_from_slice(&inferred);
