@@ -2241,6 +2241,19 @@ impl<T> Iterator for Windows<T> {
     }
 }
 
+// (from the back: the last window, the end moving down by one; `w.windows(2).rev()`)
+impl<T> DoubleEndedIterator for Windows<T> {
+    fn next_back(&mut self) -> Option<&[T]> {
+        if self.i + self.n <= self.len {
+            let s = unsafe { core::slice::from_raw_parts(self.ptr.add(self.len - self.n), self.n) };
+            self.len -= 1;
+            Some(s)
+        } else {
+            None
+        }
+    }
+}
+
 impl<T> ExactSizeIterator for Windows<T> {
     fn len(&self) -> usize {
         if self.i + self.n <= self.len { self.len - self.i - self.n + 1 } else { 0 }
@@ -2269,6 +2282,21 @@ impl<T> Iterator for Chunks<T> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let len = self.len();
         (len, Some(len))
+    }
+}
+
+// (from the back: the last chunk, the shorter one where the length is no multiple of the size; `v.chunks(2).rev()`)
+impl<T> DoubleEndedIterator for Chunks<T> {
+    fn next_back(&mut self) -> Option<&[T]> {
+        if self.i < self.len {
+            let rem = (self.len - self.i) % self.n;
+            let k = if rem == 0 { self.n } else { rem };
+            let s = unsafe { core::slice::from_raw_parts(self.ptr.add(self.len - k), k) };
+            self.len -= k;
+            Some(s)
+        } else {
+            None
+        }
     }
 }
 
@@ -2659,6 +2687,8 @@ pub struct ChunksExact<T> {
     len: usize,
     n: usize,
     i: usize,
+    // (the end of the whole chunks still to come: next_back moves it down, the remainder stays where len puts it)
+    end: usize,
 }
 
 impl<T> ChunksExact<T> {
@@ -2668,14 +2698,25 @@ impl<T> ChunksExact<T> {
     }
     // (ExactSizeIterator's: the whole chunks still to come)
     pub fn len(&self) -> usize {
-        (self.len - self.i) / self.n
+        (self.end - self.i) / self.n
+    }
+}
+
+impl<T> DoubleEndedIterator for ChunksExact<T> {
+    fn next_back(&mut self) -> Option<&[T]> {
+        if self.i + self.n <= self.end {
+            self.end -= self.n;
+            Some(unsafe { core::slice::from_raw_parts(self.ptr.add(self.end), self.n) })
+        } else {
+            None
+        }
     }
 }
 
 impl<T> Iterator for ChunksExact<T> {
     type Item = &[T];
     fn next(&mut self) -> Option<&[T]> {
-        if self.i + self.n <= self.len {
+        if self.i + self.n <= self.end {
             let s = unsafe { core::slice::from_raw_parts(self.ptr.add(self.i), self.n) };
             self.i += self.n;
             Some(s)
@@ -2691,7 +2732,7 @@ impl<T> Iterator for ChunksExact<T> {
 
 impl<T> ExactSizeIterator for ChunksExact<T> {
     fn len(&self) -> usize {
-        (self.len - self.i) / self.n
+        (self.end - self.i) / self.n
     }
 }
 
@@ -2699,7 +2740,7 @@ fn __exr_slice_chunks_exact<T>(s: &[T], n: usize) -> ChunksExact<T> {
     if n == 0 {
         panic!("chunk size must be non-zero");
     }
-    ChunksExact { ptr: s.as_ptr(), len: s.len(), n: n, i: 0 }
+    ChunksExact { ptr: s.as_ptr(), len: s.len(), n: n, i: 0, end: s.len() - s.len() % n }
 }
 
 // (`s.split_first_chunk::<N>()`: turbofish の N が先頭の型パラメータに当たるように N を先に置く)
@@ -2902,6 +2943,20 @@ impl<T> ChunksMut<T> {
         let left = self.len - self.i;
         let whole = left / self.n;
         whole + usize::from(left % self.n != 0)
+    }
+}
+
+impl<T> DoubleEndedIterator for ChunksMut<T> {
+    fn next_back(&mut self) -> Option<&mut [T]> {
+        let left = self.len - self.i;
+        if left == 0 {
+            return None;
+        }
+        let rem = left % self.n;
+        let k = if rem == 0 { self.n } else { rem };
+        let s = unsafe { core::slice::from_raw_parts_mut(self.ptr.add(self.len - k), k) };
+        self.len -= k;
+        Some(s)
     }
 }
 
@@ -40914,7 +40969,7 @@ impl<T: Debug> Debug for Windows<T> {
 impl<T: Debug> Debug for ChunksExact<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         let end = self.len - self.len % self.n;
-        let v: &[T] = unsafe { core::slice::from_raw_parts(self.ptr.add(self.i), end - self.i) };
+        let v: &[T] = unsafe { core::slice::from_raw_parts(self.ptr.add(self.i), self.end - self.i) };
         let rem: &[T] = unsafe { core::slice::from_raw_parts(self.ptr.add(end), self.len - end) };
         f.debug_struct("\x43hunksExact").field("v", &v).field("rem", &rem).field("chunk_size", &self.n).finish()
     }

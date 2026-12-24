@@ -6475,6 +6475,11 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             {
                 return true;
             }
+            // (and a primitive's module of std's by its imported name, `f64::consts::LN_2` after `use core::f64;`
+            // beside a nested `const LN_2` (crypto-primes' float.rs))
+            if root + 3 < k && matches!(tok(root), b"f32" | b"f64") && tok(root + 3) == b"consts" {
+                return true;
+            }
             // The module pass can qualify an imported atomic hint before this
             // pass lifts a same-named item out of the block.
             let atomic = if k >= 3 && tok(k) == b"spin_loop_hint" && tok(k - 3) == b"atomic"

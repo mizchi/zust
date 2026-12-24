@@ -5596,7 +5596,16 @@ impl Inf<'_> {
                             [member] => ["", member.name.as_str()],
                             [] => unreachable!(),
                         };
-                        match Ty::from_suffix(first).or((first == "char").then_some(Ty::Char)) {
+                        // (and an alias of an integer's, `Word::MAX` with crypto-bigint's `type Word = u64`: the
+                        // integer's constant, so a method called on it is found with its arguments typed by it,
+                        // `Word::MAX.ilog(radix.into())`)
+                        let written = match (Ty::from_suffix(first).or((first == "char").then_some(Ty::Char)), path) {
+                            (None, [owner, _]) if owner.args.is_empty() && self.prog.aliases.get(first).is_some_and(|(params, _)| params.is_empty()) => {
+                                self.parse_ty(&PTy::Path(None, Path { segs: vec![owner.clone()], ..p.clone() })).filter(|t| t.is_int())
+                            }
+                            (written, _) => written,
+                        };
+                        match written {
                             Some(t) if t.is_int() && p.segs.len() == 2 && second == "saturating_add"
                                 && p.segs.iter().all(|seg| seg.args.is_empty()) && self.fn_by(p).is_none() =>
                             {
@@ -5655,6 +5664,22 @@ impl Inf<'_> {
                                         let ty = self.prog.partial_subst(value_ty, &sol);
                                         return self.known(ty);
                                     }
+                                }
+                                // (and its arguments not written, of a constant of the type itself: `Uint::MAX` of
+                                // `const MAX: Self`, an instance whose arguments a later use decides, so a method called
+                                // on it is the type's (crypto-bigint's `mf.bitand(&Uint::MAX.shr_vartime(n))`))
+                                if let [.., owner, _] = path
+                                    && owner.args.is_empty()
+                                    && let Some(ci) = self.assoc_const_index(&tail)
+                                    && let Some(decl) = self.prog.const_generics.get(&ci)
+                                    && decl.value_ty == Some(decl.self_ty)
+                                    && let Ty::Struct(sid) = decl.self_ty
+                                    && let Some(&base) = self.prog.struct_index.get(&owner.name)
+                                    && self.prog.base_of(sid) == base
+                                {
+                                    let n = self.prog.structs[base as usize].generics.len();
+                                    let vars = (0..n).map(|_| self.var()).collect();
+                                    return self.adt(base, vars);
                                 }
                                 // Read a qualified unit constructor's written arguments before method lookup.
                                 if !p.segs.last().unwrap().args.is_empty()
