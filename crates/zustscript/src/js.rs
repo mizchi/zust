@@ -390,6 +390,7 @@ impl<'a> Js<'a> {
             self.function(it, &inst_name(&name, &targs), *public);
             self.subst.clear();
         }
+        items.iter().for_each(|it| self.boundary(it));
         let eqs = std::mem::take(&mut self.eq_defs);
         self.out.push_str(&eqs);
         std::mem::take(&mut self.out)
@@ -437,6 +438,34 @@ impl<'a> Js<'a> {
         self.locals.iter().rev().find(|x| x.0 == n).map_or_else(|| ident(n), |x| x.1.clone())
     }
 
+    /// What TS code calls of an exported function with an `Option<T>` in its signature: `T | undefined` there. The
+    /// function itself, whose values are zustscript's, goes to the other zustscript modules
+    fn boundary(&mut self, it: &Item) {
+        let (Some(b), Item::Fn { name, generics, bounds, args, .. }) = (it.boundary(), it) else { return };
+        let gen_ = self.generator(name);
+        let names = if bounds.is_empty() { vec![ident(name)] } else { all_instances(generics, bounds).iter().map(|t| inst_name(name, t)).collect() };
+        for n in names {
+            // (a parameter does not hide the function it is passed to)
+            let ps: Vec<String> = args.iter().map(|a| ident(&a.0)).map(|a| if a == n { a + "$" } else { a }).collect();
+            let vs: Vec<String> = ps.iter().zip(&b.args).map(|(p, o)| if *o { format!("$nullable({p})") } else { p.clone() }).collect();
+            let call = format!("{}{n}({})", if gen_ { "yield* " } else { "" }, vs.join(", "));
+            if b.args.contains(&true) {
+                self.helpers.insert("$nullable");
+            }
+            let call = match (b.ret, b.promise) {
+                (false, _) => call,
+                (_, true) => format!("{call}.then($undef)"),
+                _ => format!("$undef({call})"),
+            };
+            if b.ret {
+                self.helpers.insert("$undef");
+            }
+            // (a numeric-bound or an effectful function is not imported by another module)
+            let inner = if gen_ || !bounds.is_empty() { String::new() } else { format!(", {n} as {}", crate::ast::Boundary::inner(&n)) };
+            let _ = write!(self.out, "function{} $ts_{n}({}) {{\n  return {call};\n}}\nexport {{ $ts_{n} as {n}{inner} }};\n\n", if gen_ { "*" } else { "" }, ps.join(", "));
+        }
+    }
+
     fn function(&mut self, it: &Item, js_name: &str, public: bool) {
         let Item::Fn { name, args, body, .. } = it else { return };
         let gen_ = self.generator(name);
@@ -444,12 +473,13 @@ impl<'a> Js<'a> {
         // (the module's own names: a local never takes one, so a call of a top-level function still reaches it)
         self.declared.clear();
         let ps: Vec<String> = args.iter().map(|a| self.bind(&a.0)).collect();
+        let export = public && it.boundary().is_none();
         let params: Vec<String> = args.iter().map(|a| a.0.clone()).collect();
         let places = crate::own::inplace_changes(&params, body, self.info, &self.only_read);
         (self.inplace, self.copies) = (places.inplace, places.copies);
         let saved = std::mem::take(&mut self.out);
         let is_async = matches!(it, Item::Fn { is_async: true, .. });
-        self.line(&format!("{}{}function{} {js_name}({}) {{", if public { "export " } else { "" }, if is_async { "async " } else { "" }, if gen_ { "*" } else { "" }, ps.join(", ")));
+        self.line(&format!("{}{}function{} {js_name}({}) {{", if export { "export " } else { "" }, if is_async { "async " } else { "" }, if gen_ { "*" } else { "" }, ps.join(", ")));
         self.ind += 1;
         self.gen_ = gen_;
         self.tmp = 0;
@@ -2378,6 +2408,32 @@ pub fn ts(t: &Ty) -> String {
     }
 }
 
+/// An `Option<T>` as TS code gives and takes it: `T | undefined`
+fn ts_undefined(t: &Ty) -> String {
+    match t {
+        Ty::Named(_, a) => format!("{} | undefined", ts_inner(&a[0])),
+        t => ts(t),
+    }
+}
+
+/// Parameter `k` of an exported function. An `Option` can be left out, when what follows it can
+fn ts_arg(name: &str, t: &Ty, b: Option<&crate::ast::Boundary>, k: usize) -> String {
+    match b {
+        Some(b) if b.args[k..].iter().all(|o| *o) => format!("{name}?: {}", ts_undefined(t)),
+        Some(b) if b.args[k] => format!("{name}: {}", ts_undefined(t)),
+        _ => format!("{name}: {}", ts(t)),
+    }
+}
+
+/// The result of an exported function
+fn ts_ret(t: &Ty, b: Option<&crate::ast::Boundary>) -> String {
+    match (b, t) {
+        (Some(b), Ty::Named(_, a)) if b.promise => format!("Promise<{}>", ts_undefined(&a[0])),
+        (Some(b), t) if b.ret => ts_undefined(t),
+        _ => ts(t),
+    }
+}
+
 fn ts_inner(t: &Ty) -> String {
     let s = ts(t);
     if matches!(t, Ty::Fn(..)) { format!("({s})") } else { s }
@@ -2494,12 +2550,14 @@ pub fn extern_check(items: &[Item], info: &Info) -> Option<(String, Vec<(usize, 
     let mut imports: Vec<String> = vec![];
     let mut checks: Vec<(String, String, Pos)> = vec![];
     for it in items {
-        if let Item::Extern { name, module, pos, .. } = it {
+        // (another zustscript module's function: its signature is read from its source, so there is nothing to compare)
+        if let Item::Extern { name, module, pos, .. } = it
+            && !info.zsc_externs.contains_key(name)
+        {
             let (sig, _, js) = &info.externs[name];
             let g = if sig.generics.is_empty() { String::new() } else { format!("<{}>", sig.generics.join(", ")) };
-            let side = |t: &Ty, named: &mut BTreeSet<String>, ret: bool| if info.zsc_externs.contains_key(name) { ts_plain(t, named) } else { ts_js_side(t, named, ret) };
-            let ps: Vec<String> = sig.args.iter().enumerate().map(|(k, t)| format!("a{k}: {}", side(t, &mut named, false))).collect();
-            let want = format!("{g}({}) => {}", ps.join(", "), side(&sig.ret, &mut named, true));
+            let ps: Vec<String> = sig.args.iter().enumerate().map(|(k, t)| format!("a{k}: {}", ts_js_side(t, &mut named, false))).collect();
+            let want = format!("{g}({}) => {}", ps.join(", "), ts_js_side(&sig.ret, &mut named, true));
             let k = checks.len();
             let value = match module {
                 // (a constructor: called with `new`, its parameters the class's)
@@ -2760,20 +2818,22 @@ pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn 
                 let Some(s) = info.fns.get(name) else { continue };
                 for targs in all_instances(generics, bounds) {
                     let m: HashMap<String, Ty> = generics.iter().cloned().zip(targs.iter().cloned()).collect();
-                    let ps: Vec<String> = args.iter().zip(&s.args).enumerate().map(|(k, ((n, _), t))| format!("{}: {}", member_at(pos, k, &ident(n)), ts(&subst_ty(t, &m)))).collect();
-                    let _ = writeln!(o, "export declare function {}({}): {};", name_at(pos, &inst_name(name, &targs)), ps.join(", "), ts(&subst_ty(&s.ret, &m)));
+                    let b = it.boundary();
+                    let ps = args.iter().zip(&s.args).enumerate().map(|(k, ((n, _), t))| ts_arg(&member_at(pos, k, &ident(n)), &subst_ty(t, &m), b.as_ref(), k)).collect::<Vec<_>>();
+                    let _ = writeln!(o, "export declare function {}({}): {};", name_at(pos, &inst_name(name, &targs)), ps.join(", "), ts_ret(&subst_ty(&s.ret, &m), b.as_ref()));
                 }
             }
             Item::Fn { name, public: true, generics, args, pos, .. } => {
                 let (Some(s), Some(effects)) = (info.fns.get(name), info.effects.get(name)) else { continue };
                 let g = if generics.is_empty() { String::new() } else { format!("<{}>", generics.join(", ")) };
-                let ps: Vec<String> = args.iter().zip(&s.args).enumerate().map(|(k, ((n, _), t))| format!("{}: {}", member_at(pos, k, &ident(n)), ts(t))).collect();
+                let b = it.boundary();
+                let ps: Vec<String> = args.iter().zip(&s.args).enumerate().map(|(k, ((n, _), t))| ts_arg(&member_at(pos, k, &ident(n)), t, b.as_ref(), k)).collect();
                 let r = if effects.is_empty() {
-                    ts(&s.ret)
+                    ts_ret(&s.ret, b.as_ref())
                 } else {
                     // (an effectful function is a generator of the effects' operations)
                     let ops: Vec<&String> = effects.iter().collect();
-                    format!("Generator<{}, {}, unknown>", ops.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | "), ts(&s.ret))
+                    format!("Generator<{}, {}, unknown>", ops.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | "), ts_ret(&s.ret, b.as_ref()))
                 };
                 let _ = writeln!(o, "export declare function {}{g}({}): {r};", name_at(pos, &ident(name)), ps.join(", "));
             }
