@@ -488,6 +488,18 @@ fn main() {
             assert!(diagnostics.is_empty(), "`{body}`, edition {edition}: {diagnostics:?}");
         }
     }
+    for bound in ["PrimeField", "Field"] {
+        let source = source.replace("ratio<F: PrimeField>", &format!("ratio<F: {bound}>"));
+        for body in [
+            "F::invert(div) * num", "let x = F::invert(div); x * num", "let x: F = F::invert(div); x * num",
+            "<F as Field>::invert(div) * num", "<F as Field>::invert(div) * &F::invert(num)",
+            "Field::invert(div) * num", "F::invert(div).mul(num)",
+        ] {
+            let src = source.replace("    div.invert() * num\n", &format!("    {body}\n"));
+            let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&src);
+            assert!(diagnostics.is_empty(), "`{body}` with {bound}: {diagnostics:?}");
+        }
+    }
 }
 
 #[test]
