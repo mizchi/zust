@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798109927041,
+  "lastUpdate": 1798110897362,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -257738,6 +257738,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 53.328,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2b4027d7aa4f7fbe147bd7f8e0fbf52e41adf2cc",
+          "message": "zustscript: records without a name (`{ x: 1 }`, `{ ...t, done: true }`) (#2561)\n\n* zustscript: records without a name, `{ x: 1 }`, `{ ...t, done: true }`\n\n- A record literal without a name is of the type it is used as, also through a\n  variable (a type variable, as a number literal's), or of a type without a name\n- `{ total: i32, done?: i32 }` as a type: one generic record for each set of\n  field names, in JS, wasm, native, `==` and the `.d.ts`\n- An update is `{ ...t, done: true }` (also `Todo { ...t, .. }`); `..t` is an error\n  that says so\n- `style={{ color }}` in JSX is a record. `{ x }` elsewhere is a block, warned of\n- `Stats { ...s }` makes a named record of one without a name\n- What an update starts from is evaluated first in Rust too, as in JS\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: review of records without a name\n\n- Nested updates are checked for assignments once: 24 levels took 27 s, now 2 ms\n- `Stats { ...s, x: e }` of a record without a name reads `s` before `e` runs\n- An optional field of a component's props without a name takes a plain value\n- A field twice in a literal of a known type is an error too\n- `title={{ a: x }.a}`: an attribute's value goes on after the record\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T10:44:07Z",
+          "tree_id": "fcbb42804ec0e38f56e549e1c2fe18bbda3cb271",
+          "url": "https://github.com/mizchi/zust/commit/2b4027d7aa4f7fbe147bd7f8e0fbf52e41adf2cc"
+        },
+        "date": 1798110893489,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 78.851,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 1.023,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 15.179,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 12.462,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 46.074,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.375,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.547,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 131.705,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 771.667,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 291.151,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.958,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 44.51,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 47.715,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 95.258,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.719,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.547,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 558.307,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3845.353,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 41.796,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 92.138,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 27.226,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 48.138,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 51.085,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 130.998,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 33.313,
             "unit": "ms"
           }
         ]
