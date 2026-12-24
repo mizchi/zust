@@ -5095,7 +5095,22 @@ impl Cx<'_> {
             return;
         }
         let names: Vec<String> = sig0.regions.as_deref().map(|r| r.lts.clone()).unwrap_or_default();
-        let scope: Vec<(String, u32)> = names.into_iter().zip(lts.iter().copied()).collect();
+        let mut scope: Vec<(String, u32)> = names.into_iter().zip(lts.iter().copied()).collect();
+        // (a closure's call: the bounds it has of its fn's name the fn's lifetimes, which are some region each of
+        // the closure's type, not placeholders of the call (der's `read_value(reader, header, |reader, _|
+        // T::decode(reader))` in `impl<'a, T: Decode<'a>> Decode<'a> for ContextSpecific<T>`))
+        let name = &prog.names[id as usize];
+        if let Some(i) = name.find("::{closure#")
+            && let Some(&parent) = prog.index.get(&name[..i])
+            && let Some(r) = prog.sigs.get(parent as usize).and_then(|s| s.regions.as_deref())
+        {
+            for l in &r.lts {
+                if !scope.iter().any(|x| x.0 == *l) {
+                    let v = self.rg.var();
+                    scope.push((l.clone(), v));
+                }
+            }
+        }
         let gn: Vec<&str> = sig0.generics.iter().map(|g| g.0.as_str()).collect();
         // (a type parameter that only a bound's trait arguments name and the call leaves unknown (`U` of `fn f<T,
         // U>(x: T) where T: Subtrait<U>`): the one impl for the bound's self type gives it, as rustc's selection
