@@ -19761,3 +19761,30 @@ fn main() { let _ = leak(); }
 "#);
     assert!(escaping.iter().any(|d| d.msg.contains("E0373")), "{escaping:?}");
 }
+
+#[test]
+fn legacy_object_lifetimes_survive_an_option_return_type() {
+    let source = r#"
+trait Arg<'a, 'b> { fn name(&self) -> &'b str; }
+struct Parser<'a, 'b> { args: Vec<Box<Arg<'a, 'b> + 'a>> }
+impl<'a, 'b> Parser<'a, 'b> {
+    fn first(&self) -> Option<&Arg<'a, 'b>> {
+        self.args.first().map(|x| &**x)
+    }
+}
+fn main() {
+    let parser = Parser { args: vec![] };
+    assert!(parser.first().is_none());
+}
+"#;
+    let check = |src: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+    for edition in [2015, 2018] {
+        let diagnostics = check(source, edition);
+        assert!(diagnostics.is_empty(), "{edition}: {diagnostics:?}");
+        assert!(!check(&source.replace("Option<&Arg<'a, 'b>>", "Option<&Arg>"), edition).is_empty());
+    }
+    assert!(!check(source, 2021).is_empty());
+    let explicit = source.replace("Box<Arg", "Box<dyn Arg").replace("&Arg", "&dyn Arg");
+    let diagnostics = check(&explicit, 2021);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
