@@ -2376,7 +2376,11 @@ impl Cx<'_> {
             if !hit {
                 continue;
             }
-            for b in bs {
+            // A default method may rely on `Self: Into<T>` even if
+            // the only visible From impl imposes stronger bounds.
+            let inherited = sig.trait_of.as_deref().filter(|_| g == "Self")
+                .and_then(|tr| self.prog.trait_super_args.get(tr));
+            for b in bs.iter().chain(inherited.into_iter().flat_map(|(_, bounds)| bounds)) {
                 let n = b.split('<').next().unwrap_or(b).trim();
                 if n.rsplit("::").next() != Some(trait_name) || !b.contains('<') {
                     continue;
