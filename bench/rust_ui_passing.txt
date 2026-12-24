@@ -6281,6 +6281,7 @@ check-pass	lint/use-redundant/use-redundant.rs
 compile-fail	lint/warn-unused-inline-on-fn-prototypes.rs
 check-pass	lint/wide_pointer_comparisons-no_std.rs
 check-pass	lint/wide_pointer_comparisons.rs
+check-pass	liveness/liveness-asm.rs
 run-pass	liveness/liveness-assign-imm-local-after-ret.rs
 compile-fail	liveness/liveness-assign/liveness-assign-imm-local-in-loop.rs
 compile-fail	liveness/liveness-assign/liveness-assign-imm-local-in-op-eq.rs

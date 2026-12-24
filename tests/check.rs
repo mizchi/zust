@@ -10656,6 +10656,14 @@ fn comment_only_asm_checks_unsafety_and_inout_places() {
             "fn main() { unsafe { core::arch::asm!(\"/*{0}*/\", inout(reg) 1u64); } }",
             "invalid asm output",
         ),
+        (
+            "fn main() { unsafe { core::arch::asm!(\"/*{0}*/\", inout(reg) 1u64 => 2u64); } }",
+            "invalid asm output",
+        ),
+        (
+            "fn main() { let y: u32; unsafe { core::arch::asm!(\"/*{0}*/\", inlateout(reg) 1u64 => y); } }",
+            "incompatible types for asm inout argument",
+        ),
     ] {
         let errors = Session::new(Options::default()).check(source);
         assert!(errors.iter().any(|e| e.msg.contains(message)), "{errors:?}");

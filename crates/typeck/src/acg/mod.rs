@@ -2176,6 +2176,10 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
                     if let Some((effect, operands)) = p5_loops_macros::parse_asm(g, span.at) {
                         for operand in &operands {
                             visit(&operand.value, out, mm);
+                            if let Some(place) = &operand.split {
+                                if let Some(name) = root(place) { out.insert(name); }
+                                visit(place, out, mm);
+                            }
                         }
                         if let p5_loops_macros::AsmEffect::X86Transfer { transfer, .. } = &effect
                             && transfer.has_output() && let Some(name) = root(&operands[1].value)
