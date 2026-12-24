@@ -22887,8 +22887,17 @@ impl Program {
             let mut found = None;
             for tr in &traits {
                 if let Some(v) = self.normalize(base, tr, &a.name).or_else(|| {
+                    // (an iterator's, `I::Item` of `I: IntoIterator` given a `vec::IntoIter<Kvm>` or a `Filter` of one:
+                    // its Iterator::Item, by std's blanket impl, which std_into_iter_assoc leaves to the Iterator impl;
+                    // an adapter's is a projection of its iterator's, which assoc_of follows (opentelemetry's
+                    // `impl<I> From<I> for Baggage where I::Item: Into<KeyValueMetadata>`))
                     (tr == "IntoIterator" && a.name == "Item" && !self.tdb.user.contains(tr))
-                        .then(|| self.std_into_iter_assoc(base, &a.name)).flatten()
+                        .then(|| self.std_into_iter_assoc(base, &a.name).or_else(|| {
+                            let Ty::Struct(sid) = base else { return None };
+                            self.method(sid, "next")?;
+                            self.normalize(base, "Iterator", "Item").or_else(|| self.assoc_of(base, "Item"))
+                                .filter(|&v| !self.has_param(v) && !self.mentions_assoc(v))
+                        })).flatten()
                 }) {
                     if found.is_some_and(|f| f != v) {
                         return None;
