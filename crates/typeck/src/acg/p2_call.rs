@@ -5128,6 +5128,19 @@ impl Cx<'_> {
                     self.keep_overload.set(overload);
                     return converted;
                 }
+                // (std's blanket `impl<T, U: Into<T>> TryFrom<U> for T` of the program's From or Into impl, never an
+                // error: `self.clone().try_into()` into a `Box<[u8]>` with `impl From<Signature> for Box<[u8]>` (rsa's
+                // signature encoding), `Ok(x.into())`)
+                if let Some(d) = destination
+                    && d != source
+                    && !["From", "Into", "TryFrom", "TryInto"].iter().any(|t| self.prog.user_traits.contains(*t))
+                    && self.prog.program_converts(source, d)
+                    && let Some(result) = self.result_of(d, "Infallible")
+                {
+                    let into = mcall(recv.clone(), "into", vec![]);
+                    let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![into]));
+                    return self.expr(ok, Some(result));
+                }
             }
             // (`let a: Alphabet = "x".try_into().unwrap()`: the target is the unwrap's, left in try_into_hint)
             if !recv_own && target.is_none() {

@@ -544,9 +544,11 @@ struct Inf<'p> {
     try_ret_defaults: Vec<(u32, u32)>,
     /// A `char` conversion's success and error variables. The destination selects the error type.
     char_try_into: Vec<(u32, u32)>,
-    /// An integer's `try_into()` in a program with its own `impl TryFrom<..> for X`: the success and error variables,
-    /// and TryFromIntError. The destination selects the error type: X's impl's `Error`, or TryFromIntError
-    int_try_into: Vec<(u32, u32, u32)>,
+    /// An integer's `try_into()` in a program with its own `impl TryFrom<..> for X`, or a value's of a type of the
+    /// program's: the success and error variables, TryFromIntError and the receiver's variable. The destination
+    /// selects the error type: Infallible where the program's From or Into impl converts the receiver into it (std's
+    /// blanket TryFrom of an Into), X's impl's `Error`, or TryFromIntError
+    int_try_into: Vec<(u32, u32, u32, u32)>,
     /// `x as *const _` / `x as *mut _`: the pointee's variable and the operand's, for the end of the fn (rustc checks
     /// a cast last: the hole is the operand's pointee only where nothing else has said what it is)
     ptr_casts: Vec<(u32, u32)>,
@@ -1084,7 +1086,14 @@ fn infer_block(
             }
         }
     }
-    for (dst, error, int_error) in std::mem::take(&mut s.int_try_into) {
+    for (dst, error, int_error, source) in std::mem::take(&mut s.int_try_into) {
+        let converts = !["From", "Into", "TryFrom", "TryInto"].iter().any(|t| s.prog.user_traits.contains(*t))
+            && s.resolve(source).zip(s.resolve(dst)).is_some_and(|(a, b)| a != b && s.prog.program_converts(a, b));
+        if converts && let Some(&infallible) = s.prog.struct_index.get("Infallible") {
+            let known = s.known(Ty::Struct(infallible));
+            s.unify(error, known);
+            continue;
+        }
         let own = match s.resolve(dst) {
             Some(t @ Ty::Struct(sid)) if s.prog.struct_item.get(s.prog.base_of(sid) as usize).is_some_and(|&i| i < s.prog.prelude_from) => {
                 s.prog.assoc_of(t, "Error")
@@ -6793,6 +6802,25 @@ impl Inf<'_> {
                 return r;
             }
         }
+        // (and through an alias of an array, `SignatureBytes::try_from(bytes)` with `type SignatureBytes = [u8;
+        // Signature::BYTE_SIZE]` (ed25519) of a slice: that array or TryFromSliceError, as the lowering makes it)
+        if let (Expr::Path(None, p), [x]) = (f, args)
+            && let [owner, method] = p.segs.as_slice()
+            && method.name == "try_from" && method.args.is_empty() && owner.args.is_empty()
+            && self.prog.aliases.get(&owner.name).is_some_and(|(params, _)| params.is_empty())
+            && !self.prog.tdb.user.contains("TryFrom")
+            && let Some(array @ Ty::Array(..)) = self.parse_ty(&PTy::Path(None, Path { segs: vec![owner.clone()], ..p.clone() }))
+            && let (Some(&result), Some(&error)) = (self.prog.struct_index.get("Result"), self.prog.struct_index.get("TryFromSliceError"))
+        {
+            let source = self.expr(x);
+            let slice = self.deref_expr(source);
+            let root = self.find(slice);
+            if matches!(self.shape[root as usize], Some(Shape::Slc(_) | Shape::Known(Ty::Slice(_)))) {
+                let target = self.known(array);
+                let error = self.known(Ty::Struct(error));
+                return self.adt(result, vec![target, error]);
+            }
+        }
         // (`u16::try_from(x)` of a number or a char: `x.try_into()` into that integer type, as the lowering makes it, so
         // that a method of its value is the integer's (flate2's `(u16::try_from(n).expect(..)).to_le_bytes()`). Not
         // where the program implements TryFrom for that type)
@@ -11778,9 +11806,13 @@ impl Inf<'_> {
                         sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next() == Some("TryFrom"))
                             && prog.item_of.get(id).copied().flatten().is_some_and(|i| i < prog.prelude_from)
                     });
-                    if own_impl {
+                    // (or of a value of a type of the program's, `n.try_into()` with `impl From<N> for u32`: Infallible,
+                    // std's blanket TryFrom of an Into)
+                    let root = self.find(rv);
+                    let adt = matches!(self.shape[root as usize], Some(Shape::Known(Ty::Struct(_)) | Shape::Adt(..)));
+                    if own_impl || adt {
                         let e = self.var();
-                        self.int_try_into.push((t, e, eb));
+                        self.int_try_into.push((t, e, eb, rv));
                         return self.adt(rb, vec![t, e]);
                     }
                     let e = self.known(Ty::Struct(eb));

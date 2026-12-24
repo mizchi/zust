@@ -5636,6 +5636,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (`i32::try_from(x)` is `x.try_into()`)
     if sc.has("try_into") || sc.has("try_from") {
         need.extend(["TryFromIntError", "TryFromSliceError", "Result", "try_into"]);
+        // (std's blanket TryFrom of the program's From or Into impl, whose error is Infallible)
+        if sc.has("From") || sc.has("Into") {
+            need.insert("Infallible");
+        }
         if sc.any("qualified_ref_try_from", &|source| source.contains("try_from")
             && source.split('<').skip(1).any(|tail| tail.trim_start().starts_with('&')))
         {
