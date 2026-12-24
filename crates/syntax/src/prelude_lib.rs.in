@@ -11399,6 +11399,26 @@ impl<T> Deref for Cow<[T]> {
     }
 }
 
+// (std's `impl PartialEq<Cow<[U]>> for Cow<[T]>`, `PartialEq<&[U]>` and `PartialEq<Vec<U>>`: by the slices, Borrowed
+// or Owned, globset's `got == &b".."[..]`)
+impl<T: PartialEq> PartialEq for Cow<[T]> {
+    fn eq(&self, other: &Cow<[T]>) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: PartialEq> PartialEq<&[T]> for Cow<[T]> {
+    fn eq(&self, other: &&[T]) -> bool {
+        **self == **other
+    }
+}
+
+impl<T: PartialEq> PartialEq<Vec<T>> for Cow<[T]> {
+    fn eq(&self, other: &Vec<T>) -> bool {
+        **self == other[..]
+    }
+}
+
 // (`s.into()` / `Cow::from(v)`: std's `From<&[T]>` / `From<Vec<T>>`, and `From<&str>` / `From<String>` for
 // `Cow<str>` (#256))
 impl<T> From<&[T]> for Cow<[T]> {

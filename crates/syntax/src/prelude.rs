@@ -6222,6 +6222,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         op_impls.push("PartialEq");
         need.insert("__cow_os_str_eq");
     }
+    // (and a `Cow<[T]>`'s, by its slice, Borrowed or Owned: only for a program that compares one)
+    if need.contains("Cow") && !need.contains("__cow_slice_eq")
+        && (sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("PartialEq"))
+    {
+        op_impls.push("PartialEq");
+        need.insert("__cow_slice_eq");
+    }
     if (need.contains("Rc") || need.contains("Arc")) && need.contains("as_deref") {
         need.insert("__rc_as_deref");
     }
@@ -6892,7 +6899,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 }
                 // A prelude impl can request its specific trait declaration.
                 if !cmp_impl && is_cmp_trait(h as usize)
-                    && !(name.as_deref() == Some("eq") && need.contains("PathBuf"))
+                    && !(name.as_deref() == Some("eq") && (need.contains("PathBuf") || need.contains("__cow_slice_eq")))
                     // (NonNull's own PartialOrd / Ord, for its `cmp` / `partial_cmp` called by name)
                     && !(matches!(name.as_deref(), Some("cmp" | "partial_cmp")) && need.contains("NonNull"))
                     && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
