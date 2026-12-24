@@ -4005,6 +4005,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // Select the owning array iterator for written array iteration or an explicit standard type.
     if (need.contains("into_iter") && sc.any_pre("array_iteration_syntax", &["["], &has_array_iteration_syntax))
         || need.contains("__ArrayIntoIter")
+        || ((need.contains("chain") || need.contains("zip")) && sc.any_pre("array_chain_argument", &["(["], &has_array_chain_argument))
         || (need.contains("IntoIter") && sc.has("array") && sc.any("array_into_iter_fn", &|s| {
             crate::lexer::may_have_module_function(s, "array", "IntoIter") && has_module_function(s, b"array", b"IntoIter")
         }))
@@ -7706,6 +7707,15 @@ fn selects_as_str_for_str_methods_of_strings_the_source_never_names() {
     let source = "fn main() { let a = std::env::args().nth(0).unwrap(); std::process::exit(a.trim().len() as i32); }";
     let items = crate::lexer::split(source).unwrap();
     assert!(select(source, &items).contains("fn as_str"), "{source}");
+}
+
+/// Whether an array is written as the argument of a `.chain(..)` / `.zip(..)` (x509-cert's `find(s, b).chain([s.len()])`):
+/// codegen iterates it by value, as `[..].into_iter()` written, with the owning array iterator
+fn has_array_chain_argument(src: &str) -> bool {
+    ["chain", "zip"].iter().any(|name| crate::lexer::match_indices_mm(src, name).any(|(at, n)| {
+        src[..at].trim_end().ends_with('.')
+            && src[at + n.len()..].trim_start().strip_prefix('(').is_some_and(|args| args.trim_start().starts_with('['))
+    }))
 }
 
 /// Find array literals and declared arrays used as receivers of `into_iter`.

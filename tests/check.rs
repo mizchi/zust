@@ -8611,6 +8611,24 @@ fn a_macro_export_beside_a_reexport_of_std_s_macro() {
 }
 
 #[test]
+fn a_modules_items_without_indentation_are_not_the_roots_beside_its_imports() {
+    // (`use crate::s::A;` beside module s's `pub struct A;` written without indentation is no clash: rustc runs
+    // these. A clash of the root's own is found past them: E0255 at the root's `struct A`, E0252 at the second `B`)
+    let first = |src: &str| {
+        let mut s = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    assert_eq!(first("mod s {\npub struct A;\n}\nuse crate::s::A;\nfn main() { let _ = A; }\n"), None);
+    assert_eq!(first("mod s {\npub fn f() -> u8 { 1 }\npub mod t {\npub struct B;\n}\n}\nuse s::f;\nuse crate::s::t::B;\nfn main() { let _ = (B, f()); }\n"), None);
+    let defined = |src: &str| first(src).map(|(line, msg)| (line, msg.split(" (E").next().unwrap_or(&msg).to_string()));
+    assert_eq!(defined("mod s {\npub struct A;\n}\nuse crate::s::A;\nstruct A;\nfn main() {}\n"), Some((5, "the name `A` is defined multiple times".to_string())));
+    assert_eq!(
+        defined("mod s {\npub struct A;\npub struct B;\n}\nuse crate::s::{A, B};\nuse crate::s::B;\nfn main() { let _ = (A, B); }\n"),
+        Some((6, "the name `B` is defined multiple times".to_string()))
+    );
+}
+
+#[test]
 fn std_deref_calls_of_bounded_parameters_in_library_bodies() {
     // (`v.deref_mut()` of a `&mut T` with `T: DerefMut`, `b.deref()` of a `&B` with `B: ByteSlice` (Deref its
     // supertrait): the bound's impl, T's / B's own, not std's of the reference (wasm-bindgen's Nullable, zerocopy's
@@ -18015,6 +18033,42 @@ fn days() -> Result<i64, ()> {
 
 fn main() {
     println!("{:?} {} {}", a::S, len(&[1, 2]).unwrap(), days().unwrap());
+}
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn an_array_written_as_a_chain_argument_is_iterated_by_value() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (`.chain([s.len()])` and `.zip([n, n + 1])` iterate the array by value, with its owning iterator, whose
+    // item is the receiver's: x509-cert's `split` was "cannot infer the `impl Trait` return type"
+    // (rustc: `["a", "b\\,c", "d"] [3, 5] [0, 1, 9, 4]`))
+    let source = r#"fn find(s: &str, b: u8) -> impl '_ + Iterator<Item = usize> {
+    (0..s.len()).filter(move |i| s.as_bytes()[*i] == b).filter(|i| {
+        let x = i.checked_sub(2).map(|i| s.as_bytes()[i]).unwrap_or_default();
+        let y = i.checked_sub(1).map(|i| s.as_bytes()[i]).unwrap_or_default();
+        y != b'\\' || x == b'\\'
+    })
+}
+
+fn split(s: &str, b: u8) -> impl '_ + Iterator<Item = &'_ str> {
+    let mut prev = 0;
+    find(s, b).chain([s.len()]).map(move |i| {
+        let x = &s[prev..i];
+        prev = i + 1;
+        x
+    })
+}
+
+fn ends(n: usize) -> impl Iterator<Item = usize> {
+    (0..n).zip([n, n + 1]).map(|(a, b)| a + b)
+}
+
+fn main() {
+    let v: Vec<u64> = (0..2u64).chain(vec![9]).chain([4]).collect();
+    println!("{:?} {:?} {:?}", split("a,b\\,c,d", b',').collect::<Vec<_>>(), ends(3).collect::<Vec<_>>(), v);
 }
 "#;
     let diagnostics = check(source);

@@ -10696,6 +10696,22 @@ impl Inf<'_> {
                 avs[0] = self.adt(opt_iter, vec![item]);
             } else if own {
                 avs[0] = self.expr_kept(mcall(args[0].clone(), "into_iter", vec![]), false);
+            } else if !is_ref
+                && self.prog.struct_index.contains_key("__ArrayIntoIter")
+                && let Some(Shape::Arr(element, len)) = self.shape[argument as usize]
+            {
+                // (an array by value, `.chain([7])`: its owning iterator over the argument's own element, so that
+                //  `Item = Self::Item` gives the literal the chain's type, as the Option's above. A copy of the argument
+                //  inferred again would leave the argument's own `7` an i32)
+                avs[0] = self.array_into_iter_type(element, len);
+            } else if !is_ref
+                && let Some(Shape::Adt(id, start, 1)) = self.shape[argument as usize]
+                && Some(id) == vec_id
+                && let Some(&into_iter) = self.prog.struct_index.get("IntoIter")
+            {
+                // (and a Vec by value, `.chain(vec![7])`: its IntoIter over the argument's own element)
+                let element = self.adt_vars_of(start, 1)[0];
+                avs[0] = self.adt(into_iter, vec![element]);
             } else if seq || syntactic_array {
                 let a = &args[0];
                 let it = if is_mut { "iter_mut" } else { "iter" };
