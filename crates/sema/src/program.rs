@@ -30847,11 +30847,6 @@ impl PPath {
 // --- Looking up struct / enum variants / fns by path (front.rs's syn version calls these) ---
 impl Program {
     /// The path without its leading module part (`crate::` / `self::` / `super::` / a lowercase module name)
-    /// `std::fmt::Write::write_str` / `core::clone::Clone::clone`: a path through std's modules to a fn of a trait, which
-    /// its last two segments `Trait::m` name as a two-segment path does (#153). The trait is one the program knows (the
-    /// prelude's) or one of std's the lowering takes without a declaration (STD_PATH_TRAITS). strip_mods_p
-    /// leaves std paths alone, so that `std::mem::swap` is not a `swap` of the program's: here the segment before the
-    /// fn must be such a trait. The number of leading segments to leave out
     /// Whether a standard `Index::index` / `IndexMut::index_mut` path borrows mutably.
     pub fn std_index_call(&self, p: &crate::parse::Path) -> Option<bool> {
         let [prefix @ .., tr, method] = p.segs.as_slice() else { return None };
@@ -30871,6 +30866,21 @@ impl Program {
         }
     }
 
+    /// Standard sequence receivers for qualified indexing calls, before method lookup.
+    pub fn std_index_receiver(&self, ty: Ty, mutable: bool) -> bool {
+        let Ty::Ref(m, inner) = ty else { return false };
+        (m || !mutable) && match *inner {
+            Ty::Slice(_) | Ty::Array(..) => true,
+            Ty::Struct(id) => self.is_prelude_ty(*inner) && self.structs[self.base_of(id) as usize].name == "Vec",
+            _ => false,
+        }
+    }
+
+    /// `std::fmt::Write::write_str` / `core::clone::Clone::clone`: a path through std's modules to a fn of a trait, which
+    /// its last two segments `Trait::m` name as a two-segment path does (#153). The trait is one the program knows (the
+    /// prelude's) or one of std's the lowering takes without a declaration (STD_PATH_TRAITS). strip_mods_p
+    /// leaves std paths alone, so that `std::mem::swap` is not a `swap` of the program's: here the segment before the
+    /// fn must be such a trait. The number of leading segments to leave out
     pub fn std_trait_path_skip(&self, p: &crate::parse::Path) -> Option<usize> {
         let n = p.segs.len();
         // (most paths stop here: one or two segments, or not std's)

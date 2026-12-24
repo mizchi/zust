@@ -7673,7 +7673,7 @@ impl Inf<'_> {
             && let Some(mutable) = self.prog.std_index_call(path)
         {
             let argument = self.expr(receiver);
-            if matches!(self.resolve(argument), Some(Ty::Ref(m, Ty::Slice(_) | Ty::Array(..))) if m || !mutable) {
+            if self.resolve(argument).is_some_and(|ty| self.prog.std_index_receiver(ty, mutable)) {
                 let indexed = self.index(receiver, subscript);
                 return self.with(Shape::Ref(mutable, indexed));
             }
