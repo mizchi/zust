@@ -21502,7 +21502,7 @@ struct __Coro {
     uc: *mut u8,
     stack: *mut u8,
     cx: *mut u8,
-    run: Option<Box<dyn FnOnce()>>,
+    run: Option<Box<dyn FnMut()>>,
     done: bool,
     prev: *mut __Coro,
     catch: *mut __ExrCatch,
@@ -21562,7 +21562,7 @@ fn __exr_coro_stack() -> *mut u8 {
     }
 }
 // (a coroutine ready to run its body, or null where there is none to have)
-fn __exr_coro_new(run: Box<dyn FnOnce()>) -> Result<*mut __Coro, Box<dyn FnOnce()>> {
+fn __exr_coro_new(run: Box<dyn FnMut()>) -> Result<*mut __Coro, Box<dyn FnMut()>> {
     unsafe {
         let uc = __exr_malloc(2 * __EXR_CORO_UC);
         if uc.is_null() {
@@ -21589,8 +21589,10 @@ fn __exr_coro_new(run: Box<dyn FnOnce()>) -> Result<*mut __Coro, Box<dyn FnOnce(
 extern "C" fn __exr_coro_entry() {
     unsafe {
         let co = (*__exr_coro_tls()).coro;
-        if let Some(run) = (*co).run.take() {
-            if let Err(payload) = __exr_panic_catch_unwind(run) {
+        // Keep the allocation on the owner: cancellation can discard this stack
+        // before a by-value call gets a chance to deallocate its environment.
+        if let Some(run) = (*co).run.as_mut() {
+            if let Err(payload) = __exr_panic_catch_unwind(|| run()) {
                 (*co).panic = Some(payload);
             }
         }
@@ -21690,9 +21692,13 @@ pub fn __exr_async<T, F: FnOnce() -> T>(f: F) -> __AsyncFut<T> {
                 return Poll::Ready(f());
             }
             let slot: *mut Option<T> = &mut *out;
-            match __exr_coro_new(Box::new(move || unsafe { *slot = Some(f()); })) {
+            let mut body = Some(f);
+            match __exr_coro_new(Box::new(move || unsafe {
+                let run = body.take().unwrap();
+                *slot = Some(run());
+            })) {
                 Ok(co) => owner.co = co,
-                Err(run) => {
+                Err(mut run) => {
                     run();
                     return Poll::Ready(out.take().unwrap());
                 }
@@ -26734,6 +26740,11 @@ fn __exr_cleanup_replace<T>(pair: *mut *mut T) {
 // Cleanup callbacks take one pointer, while slice drop glue takes two words.
 fn __exr_cleanup_slice<T>(tail: *mut *mut [T]) {
     unsafe { __exr_drop_in_place(*tail); }
+}
+
+// A Box whose pointee is currently being destroyed owns only the allocation.
+fn __exr_cleanup_allocation<T>(p: *mut u8) {
+    unsafe { __exr_free(p); }
 }
 
 fn __exr_cleanup_head() -> *mut __ExrCleanup {
