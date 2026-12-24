@@ -2561,8 +2561,9 @@ impl Cx<'_> {
             self.lub_fnptr -= 1;
             return result;
         }
-        // let chains (`if let Some(x) = o && x > 0 { A } else { B }`): nested ifs, B in each failing branch
-        // (`if let Some(x) = o { if x > 0 { A } else { B } } else { B }`)
+        // A let chain has a single failure edge outside the binding scope.
+        // Lower it as a guard on unit so each failed test drops the successful
+        // prefix before entering the else branch, including on shadowing.
         if let Expr::Binary(op, ..) = &**cond {
             if op == "&&" {
                 fn chain<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -2585,41 +2586,39 @@ impl Cx<'_> {
                         let pos = if pos.line == 0 { expr_start(scrutinee) } else { pos };
                         return err(pos, "let chains are only allowed in Rust 2024 or later");
                     }
-                    // Inference keys are AST addresses. The boxed conditions and statements in the cloned
-                    // branches keep their new addresses as the nested ifs are assembled.
-                    let mut body = then_branch.clone();
+                    let at = cs.iter().map(|c| match c {
+                        Expr::Let(_, x) => expr_start(x),
+                        c => expr_start(c),
+                    }).find(|p| p.line != 0).unwrap_or(SP);
+                    let arms = vec![
+                        crate::parse::Arm {
+                            pat: Pat::Wild, pos: at, guard: Some((**cond).clone()),
+                            body: Expr::Block(None, false, then_branch.clone()),
+                        },
+                        crate::parse::Arm {
+                            pat: Pat::Wild, pos: at, guard: None,
+                            body: else_branch.as_deref().cloned().unwrap_or(Expr::Tuple(vec![])),
+                        },
+                    ];
+                    let ne = self.keep_expr(Expr::Match(Box::new(Expr::Tuple(vec![])), arms));
+                    let Expr::Match(_, arms) = ne else { unreachable!() };
+                    let Expr::Block(_, _, body) = &arms[0].body else { unreachable!() };
                     let (mut original, mut copied) = (vec![], vec![]);
+                    expr_type_keys(cond, &mut original);
+                    expr_type_keys(arms[0].guard.as_ref().unwrap(), &mut copied);
                     block_type_keys(then_branch, &mut original);
-                    block_type_keys(&body, &mut copied);
-                    copy_types(&mut self.lets, original, copied);
-                    for (i, c) in cs.iter().enumerate().rev() {
-                        let condition = Box::new((*c).clone());
-                        let otherwise = else_branch.clone();
-                        let (mut original, mut copied) = (vec![], vec![]);
-                        expr_type_keys(c, &mut original);
-                        expr_type_keys(&condition, &mut copied);
-                        if let Some((before, after)) = else_branch.as_deref().zip(otherwise.as_deref()) {
-                            expr_type_keys(before, &mut original);
-                            expr_type_keys(after, &mut copied);
-                        }
-                        copy_types(&mut self.lets, original, copied);
-                        let nested = Expr::If(condition, body, otherwise);
-                        if i == 0 {
-                            let at = cs
-                                .iter()
-                                .map(|c| match c {
-                                    Expr::Let(_, x) => expr_start(x),
-                                    c => expr_start(c),
-                                })
-                                .find(|p| p.line != 0)
-                                .unwrap_or(SP);
-                            let ne: &Expr = self.keep_expr(nested);
-                            let h = self.bk_take_hint();
-                            self.bk_give_hint(&h);
-                            return self.expr(ne, expected).map_err(|m| self.at(at, m));
-                        }
-                        body = crate::parse::Block { stmts: vec![Stmt::Expr(nested, false)], spos: Default::default() };
+                    block_type_keys(body, &mut copied);
+                    if let Some(otherwise) = else_branch {
+                        expr_type_keys(otherwise, &mut original);
+                        expr_type_keys(&arms[1].body, &mut copied);
                     }
+                    copy_types(&mut self.lets, original, copied);
+                    let h = self.bk_take_hint();
+                    self.bk_give_hint(&h);
+                    if self.bk.stmt_block == e as *const Expr as usize {
+                        self.bk.stmt_block = ne as *const Expr as usize;
+                    }
+                    return self.expr(ne, expected).map_err(|m| self.at(at, m));
                 }
             }
         }
@@ -2850,7 +2849,7 @@ impl Cx<'_> {
             .unwrap_or(sid);
         let r = self.adt_value(sid, Some(vi), args, expected, SP, None, None);
         if let Ok((_, t)) = &r {
-            if self.user_code && !self.prog.adt_fn_bounds.is_empty() {
+            if self.user_code && !self.prog.adt_signature_bounds.is_empty() {
                 self.fn_items_for_adt_bounds(*t, Some(vi), args)?;
             }
             self.rg_variant(*t, vi, args);
@@ -2973,6 +2972,16 @@ impl Cx<'_> {
                 }
             }
         }
+        if inst.is_none() && alias_pattern.is_none() && sol.iter().any(Option::is_none)
+            && let Some(bounds) = self.prog.adt_self_bounds.get(&self.prog.base_of(base))
+        {
+            for tr in bounds {
+                if let Some(args) = self.infer_from_self_bound(self.prog.base_of(base), tr, &sol) {
+                    sol.iter_mut().zip(args).for_each(|(param, t)| *param = Some(t));
+                    break;
+                }
+            }
+        }
         // Before the aggregate exists, each initialized field is an
         // independent temporary. Keep it live across later early exits.
         let mut prefix = Vec::new();
@@ -3031,12 +3040,18 @@ impl Cx<'_> {
             if field_sources.is_some() {
                 self.bk_frame();
             }
+            let temps = self.temps.len();
             let (v, vt) = self.expr(e, exp)?;
             if vt == Ty::Never {
                 if field_sources.is_some() {
                     self.bk_frame_end();
                 }
                 return Ok((None, Ty::Never));
+            }
+            // The initialized operands belong to the aggregate expression.
+            // Temporaries borrowed by completed fields live until the statement.
+            if self.cleanup_head.is_some() && self.temps.len() > temps && !prefix.is_empty() {
+                self.prioritize_prefix(&prefix);
             }
             if let Some(hint) = &mut hint_sol {
                 self.prog.match_ty(gen_fields[fi].1, vt, hint);
@@ -3065,7 +3080,7 @@ impl Cx<'_> {
             vals.push((fi, v, vt, expr_start(e)));
         }
         self.finish_prefix(prefix);
-        if inst.is_none() && alias_pattern.is_none() && sol.iter().any(Option::is_none) && !self.prog.adt_fn_bounds.is_empty() {
+        if inst.is_none() && alias_pattern.is_none() && sol.iter().any(Option::is_none) && !self.prog.adt_signature_bounds.is_empty() {
             self.sol_from_fn_bounds(self.prog.base_of(base), &mut sol);
         }
         let inst = match inst.take() {
@@ -3153,6 +3168,15 @@ impl Cx<'_> {
                     None => err(span, message),
                 };
             }
+            // The expected ADT may supply an argument before a field fixes
+            // the input of a projection. Validate the final substitution too.
+            if let Some((k, want, got)) = self.adt_output_mismatch(inst) {
+                let message = format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got));
+                if let Some((_, e)) = args.iter().find(|(fi, _)| gen_fields.get(*fi).is_some_and(|f| names_param(self.prog, f.1, k, 0))) {
+                    return Err(self.at(expr_start(e), message));
+                }
+                return err(span, message);
+            }
         }
         let a = match hint {
             Some(d) if t == self.ret => d,
@@ -3171,7 +3195,13 @@ impl Cx<'_> {
             };
             // (`V(x)` with x: &&T into a &T field: deref coercion)
             let (v, vt) = self.deref_coerce(v, vt, fty);
-            self.same(sp, vt, fty)?;
+            // A lifetime parameter in the field type belongs to the
+            // ADT. Its instantiation is inferred from the initializer.
+            let inferred = vt != fty && matches!(vt, Ty::Ref(_, Ty::Dyn(_)))
+                && inferred_object_field_lifetime(self.prog, inst, vt, fty);
+            if !inferred {
+                self.same(sp, vt, fty)?;
+            }
             self.write(Place::Mem(a, off as i32, fty), v);
         }
         Ok((Some(a), t))
@@ -4170,6 +4200,16 @@ impl Cx<'_> {
         result
     }
 
+    fn prioritize_prefix(&mut self, prefix: &[usize]) {
+        let Some(&id) = self.prog.index.get("__exr_cleanup_prefix") else { return };
+        let last = self.temps[*prefix.last().unwrap()].flag;
+        let first = self.temps[prefix[0]].flag;
+        let last = self.b.ins().stack_addr(PTR, last, 0);
+        let first = self.b.ins().stack_addr(PTR, first, 0);
+        let f = self.fref(id, &self.prog.sigs[id as usize]);
+        self.b.ins().call(f, &[last, first]);
+    }
+
     /// The completed aggregate now owns each initialized element.
     pub(crate) fn finish_prefix(&mut self, prefix: Vec<usize>) {
         for index in prefix.into_iter().rev() {
@@ -4244,9 +4284,13 @@ impl Cx<'_> {
         let given = !soft && matches!(elem, Some(Ty::Ref(..)));
         for (k, e) in elems.iter().enumerate() {
             let moved = k == 0 && self.elem_first_hint(first_open, e, elem);
+            let temps = self.temps.len();
             let (v, t) = self.expr(e, elem)?;
             if t == Ty::Never {
                 return Ok((None, Ty::Never));
+            }
+            if self.cleanup_head.is_some() && self.temps.len() > temps && !prefix.is_empty() {
+                self.prioritize_prefix(&prefix);
             }
             // (a coercion site, as a struct literal's field: a place of a `&mut` is reborrowed, and the array holds the
             // loan (`[rr]` of rr: `&mut &mut i32` as a `[&mut i32; 1]`, then `**rr = 1` while it lives, E0506))
@@ -4601,4 +4645,12 @@ fn names_param(p: &Program, t: Ty, k: u32, depth: u32) -> bool {
         Ty::Fn(f) => f.params.iter().chain([&f.ret]).any(|&a| names_param(p, a, k, depth + 1)),
         _ => false,
     }
+}
+
+fn inferred_object_field_lifetime(prog: &Program, inst: u32, value: Ty, field: Ty) -> bool {
+    let Ty::Ref(_, Ty::Dyn(target)) = field else { return false };
+    let Some(regions) = prog.adt_regions.get(&prog.base_of(inst)) else { return false };
+    let Some((_, args)) = super::dyn_type_arguments(crate::types::dyn_autos(target).0) else { return false };
+    matches!(args.as_slice(), [arg] if regions.lts.iter().any(|name| name == arg))
+        && super::elided_dyn_lifetimes_fit(prog, value, field)
 }

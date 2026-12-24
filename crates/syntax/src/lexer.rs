@@ -3506,10 +3506,10 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
 /// place the source writes it, so module paths prefix it like any other (zerocopy's `mod r#ref;`, #374). The lines
 /// stay as they are. None when no module has a raw name
 pub fn rename_raw_mods(src: &str) -> Option<String> {
-    rename_raw_mods_with_spans(src, None)
+    rename_raw_mods_with_spans(src, None, false)
 }
 
-pub(crate) fn rename_raw_mods_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> Option<String> {
+pub(crate) fn rename_raw_mods_with_spans(src: &str, spans: Option<&mut MacroSpans>, edition_2015: bool) -> Option<String> {
     let s = src.as_bytes();
     let toks = tokenize_shared(s);
     // (a raw name at k: `r`, `#` and the name, adjacent; its end and the name)
@@ -3535,7 +3535,12 @@ pub(crate) fn rename_raw_mods_with_spans(src: &str, spans: Option<&mut MacroSpan
     let mut edits = Vec::new();
     let mut k = 0;
     while k < toks.len() {
-        if let Some((end, n)) = raw_at(k).filter(|(_, n)| names.contains(n)) {
+        // In 2015 a path segment can spell r#dyn as dyn. Keep the
+        // contextual keyword in types such as &dyn Trait unchanged.
+        let plain_dyn = edition_2015 && &s[toks[k].1..toks[k].2] == b"dyn"
+            && (src[..toks[k].1].trim_end().ends_with("::") || src[toks[k].2..].trim_start().starts_with("::"));
+        let name = if plain_dyn { Some((toks[k].2, &s[toks[k].1..toks[k].2])) } else { raw_at(k) };
+        if let Some((end, n)) = name.filter(|(_, n)| names.contains(n)) {
             out.push_str(&src[last..toks[k].1]);
             let at = out.len();
             // (a keyword's raw name, `r#ref`, gets a name of its own: its plain spelling is no identifier. Any other is
@@ -3546,7 +3551,7 @@ pub(crate) fn rename_raw_mods_with_spans(src: &str, spans: Option<&mut MacroSpan
             out.push_str(std::str::from_utf8(n).unwrap_or_default());
             edits.push((toks[k].1, end, out.len() - at));
             last = end;
-            k += 3;
+            k += if plain_dyn { 1 } else { 3 };
             continue;
         }
         k += 1;
@@ -8655,6 +8660,8 @@ pub(crate) const STD_RENAMES: &[(&str, &str, &str)] = &[
     ("btree_map", "VacantEntry", "__BtVacantE"),
     // Keep iterator Once distinct from the synchronization primitive.
     ("iter", "Once", "__I1"),
+    ("btree_map", "IterMut", "__BtIMu"),
+    ("btree_map", "RangeMut", "__BtRMut"),
 ];
 
 /// The original name of a standard type whose path was lowered to a prelude name.
@@ -8714,7 +8721,6 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
 // even a lowercase path or a path with turbofish, whose fields are not candidates for qualification either.
 fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize, module_glob: bool) -> bool {
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
-    let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
     if f == 0 || k + 1 >= toks.len() || !(is_sym(f - 1, b'{') || is_sym(f - 1, b',')) || !(is_sym(k + 1, b',') || is_sym(k + 1, b'}')) {
         return false;
     }
@@ -8738,6 +8744,12 @@ fn is_shorthand_field(toks: &[(u8, usize, usize)], s: &[u8], f: usize, k: usize,
             d -= 1;
         }
     };
+    record_expression_open(toks, s, open, module_glob)
+}
+
+fn record_expression_open(toks: &[(u8, usize, usize)], s: &[u8], open: usize, module_glob: bool) -> bool {
+    let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
+    let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
     let segment = |end: usize| -> Option<usize> {
         if !module_glob || !is_sym(end, b'>') {
             return (toks[end].0 == 0).then_some(end);
@@ -9128,6 +9140,9 @@ fn rename_module_collisions_pass(
         }
         if d.1 != usize::MAX && !renamed_map.contains_key(&(d.1, d.0.as_slice()))
             && (shadows_primitive || in_crate(d.1) || entry || d.0 == b"main" && is_id(d.2-1, b"fn") || colliding(&d.0)
+                // A module and its eponymous struct must remain distinct
+                // when stripping module prefixes from constructor paths.
+                || is_id(d.2 - 1, b"struct") && mods[d.1].0.last() == Some(&d.0)
                 // Flatten a qualified alias to its declaration even where another alias shadows its name.
                 || is_id(d.2 - 1, b"type")
                 // Preserve the distinction between a program's fs::copy and the prelude helper.
@@ -10127,7 +10142,7 @@ fn rename_module_collisions_pass(
             if local.as_slice() == b"*" {
                 // Module globs were resolved above. Enum globs in a block must be
                 // qualified while their lexical bounds are still available.
-                if !variant_names.is_empty() && !path.is_empty() {
+                if (in_block.is_some() || !variant_names.is_empty()) && !path.is_empty() {
                     // A locally declared enum wins over a same-named
                     // module at the crate root in a relative glob.
                     let local_enum = path.len() == 1 && !use_lead(k)
@@ -10543,15 +10558,22 @@ fn rename_module_collisions_pass(
     }
     // A glob's ordinary imports may hide an alias in an enclosing scope. Resolve
     // just the names the lexer can rewrite and respect explicit imports first.
-    if !block_globs.is_empty() && (!value_variant_aliases.is_empty() || !record_variant_paths.is_empty()) {
+    if !block_globs.is_empty() {
         let mut aliases: LSet<(Vec<u8>, u8)> = value_variant_aliases.iter().map(|name| (name.clone(), NS_VALUE)).collect();
         aliases.extend(imports.iter().map(|(_, name, path)| (name, path))
             .chain(block_imports.iter().map(|(_, _, name, path, _, _)| (name, path)))
             .filter(|(_, path)| record_variant_paths.contains(path.as_slice()))
             .map(|(name, _)| (name.clone(), NS_TYPE)));
         let names = names_with!(&final_globs, &imp_map);
+        // A named import only shadows a glob in its own namespace.
+        let mut missing: LMap<usize, LSet<(Vec<u8>, u8)>> = LMap::default();
+        for (open, _, name, _, _, ns) in &block_imports {
+            if *ns == NS_VALUE || *ns == NS_TYPE {
+                missing.entry(*open).or_default().insert((name.clone(), NS_ANY ^ ns));
+            }
+        }
         for ((start, end, sc), targets) in block_globs {
-            for (name, ns) in &aliases {
+            for (name, ns) in aliases.iter().chain(missing.get(&start).into_iter().flatten()) {
                 if block_imports.iter().any(|i| i.0 == start && i.2 == *name && i.5 & ns != 0) { continue; }
                 let mut found = GlobHit::None;
                 for &m in &targets {
@@ -10854,7 +10876,16 @@ fn rename_module_collisions_pass(
                 && j + 1 < toks.len()
                 && (is_sym(j + 1, b',') || is_sym(j + 1, b')') || is_sym(j + 1, b'<'))
         };
-        let want = if call {
+        // In a record expression the colon introduces a value. The same
+        // punctuation in a declaration introduces a type.
+        // Reject declaration blocks before scanning backwards over fields.
+        // The full check also rules out nested argument lists and statements.
+        let field_value = start >= 3 && is_sym(start - 1, b':') && toks[start - 2].0 == 0
+            && block_of[start - 2] != usize::MAX && block_of[start - 2] != 0
+            && !variant_tok[block_of[start - 2] - 1]
+            && record_expression_open(&toks, s, block_of[start - 2], true)
+            && is_shorthand_field(&toks, s, start - 2, j, true);
+        let want = if call || field_value {
             NS_VALUE
         } else if type_place_before(&toks, s, start)
             || (start > 0 && is_sym(start - 1, b'<') && after < toks.len() && is_id(after, b"as")
@@ -12701,6 +12732,32 @@ fn type_place_before(toks: &[(u8, usize, usize)], s: &[u8], q: usize) -> bool {
 
 #[cfg(test)]
 mod raw_mod_tests {
+    #[test]
+    fn plain_dyn_in_2015_module_paths_keeps_trait_objects_intact() {
+        let src = "mod r#dyn { pub struct r#dyn; } fn f(_: &dyn Trait) { dyn::dyn; }";
+        let text = super::rename_raw_mods_with_spans(src, None, true).unwrap();
+        let flat = super::flatten_modules_in(&text, &[]).unwrap();
+        assert!(flat.contains("&dyn Trait"), "{flat}");
+        assert_eq!(flat.matches("__rmod_dyn____rmod_dyn").count(), 2, "{flat}");
+        assert!(super::rename_raw_mods(src).unwrap().contains("dyn::dyn;"));
+    }
+
+    #[test]
+    fn enum_record_fields_use_imported_types() {
+        let src = "mod types { pub struct Ident { pub name: u8 } } mod values { pub fn Ident() {} } use types::Ident; use values::Ident; enum Kind { A, B { name: Ident, } }";
+        let flat = super::flatten_modules_in(src, &[]).unwrap();
+        assert!(flat.contains("name: types__Ident"), "{flat}");
+    }
+
+    #[test]
+    fn named_import_keeps_the_other_namespace_of_a_glob() {
+        for imports in ["use records::*; use values::Unit;", "use values::Unit; use records::*;"] {
+            let src = format!("mod records {{ pub struct Unit {{ pub n: i32 }} }} mod values {{ pub const Unit: i32 = 2; }} fn f() {{ {imports} Unit {{ n: Unit }}; }}");
+            let flat = super::flatten_modules_in(&src, &[]).unwrap();
+            assert!(flat.contains("records__Unit { n: values__Unit }"), "{flat}");
+        }
+    }
+
     /// `mod r#ref` and the paths through it name the module `__rmod_ref` (#374)
     #[test]
     fn raw_module_names_become_plain() {

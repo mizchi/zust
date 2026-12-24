@@ -351,13 +351,27 @@ fn get_func(r: &mut Rd, tag: u8, prog: &Program, insts: &Mutex<Insts>) -> Option
     }
     let na = r.u8()? as usize;
     let mut args = Vec::with_capacity(na);
-    for _ in 0..na {
-        let mut pos = r.pos;
-        let ts = crate::types_enc::read_ty(r.d, &mut pos)?;
-        r.pos = pos;
-        args.push(prog.resolve_with(&ts, &|n| prog.placeholder_named(n)).ok()?);
-    }
     let mut insts = insts.lock().unwrap();
+    for _ in 0..na {
+        let start = r.pos;
+        let ts = crate::types_enc::read_ty(r.d, &mut r.pos)?;
+        // Repeated calls and vtable entries often share the same concrete
+        // argument. Keep the decoder's validation and reuse name resolution.
+        let ty = match ts {
+            crate::types::TySyn::Prim(t) => t,
+            _ => {
+                let key = &r.d[start..r.pos];
+                if let Some(&t) = insts.decoded_args.get(key) {
+                    t
+                } else {
+                    let t = prog.resolve_with(&ts, &|n| prog.placeholder_named(n)).ok()?;
+                    insts.decoded_args.insert(key.to_vec(), t);
+                    t
+                }
+            }
+        };
+        args.push(ty);
+    }
     let target = insts.request(prog, id, args).ok()?;
     Some(if tag == 8 { insts.request_once(prog, target) } else { target })
 }

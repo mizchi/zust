@@ -83,6 +83,9 @@ pub struct Solver<'p> {
     pub env: &'p TyEnv,
     pub parent: Vec<u32>,
     pub shape: Vec<Option<Shape>>,
+    /// A refused recursive assignment. An open variable can still be
+    /// constrained by a later expression, so diagnose only after solving.
+    pub(crate) recursive_assignment: Option<(u32, u32)>,
     /// 整数リテラル由来 (決まらなければ i32 にしてよい) か
     pub int_lit: Vec<bool>,
     /// 接尾辞のない浮動小数点リテラルの型変数 (決まらなければ f64)
@@ -194,6 +197,7 @@ pub(crate) struct DeferredOpaque {
 impl<'p> Solver<'p> {
     pub fn new(prog: &'p Program, env: &'p TyEnv) -> Solver<'p> {
         Solver {
+            recursive_assignment: None,
             prog,
             self_sid: env.self_sid,
             env,
@@ -464,7 +468,7 @@ impl<'p> Solver<'p> {
 
     /// 型変数 v が t の形の中に現れるか (単一化で無限の型を作らないため)。形は共有された部分を持つ (DAG) ので、
     /// 見た型変数に印を付けて 1 度だけ辿る (印は世代の番号で、毎回消さない)
-    fn occurs(&mut self, v: u32, t: u32, _depth: u32) -> bool {
+    pub(crate) fn occurs(&mut self, v: u32, t: u32, _depth: u32) -> bool {
         self.occ_gen = self.occ_gen.wrapping_add(1);
         if self.occ_gen == 0 {
             self.occ_mark.iter_mut().for_each(|m| *m = 0);
@@ -711,18 +715,15 @@ impl<'p> Solver<'p> {
             (None, None) if (self.int_lit[a as usize] && self.float_lit[b as usize]) || (self.float_lit[a as usize] && self.int_lit[b as usize]) => {}
             // A unit-valued branch cannot settle the type of a numeric literal
             // in another branch, including a literal flowing through a pattern.
-            (None, other) => {
-                if !(matches!(other, Some(Shape::Known(Ty::Unit))) && (self.int_lit[a as usize] || self.float_lit[a as usize]))
-                    && !self.occurs(a, b, 0)
-                {
-                    self.link(a, b)
+            (None, other) | (other, None) => {
+                let (var, ty) = if self.shape[a as usize].is_none() { (a, b) } else { (b, a) };
+                if matches!(other, Some(Shape::Known(Ty::Unit))) && (self.int_lit[var as usize] || self.float_lit[var as usize]) {
+                    return;
                 }
-            }
-            (other, None) => {
-                if !(matches!(other, Some(Shape::Known(Ty::Unit))) && (self.int_lit[b as usize] || self.float_lit[b as usize]))
-                    && !self.occurs(b, a, 0)
-                {
-                    self.link(b, a)
+                if self.occurs(var, ty, 0) {
+                    self.recursive_assignment.get_or_insert((var, ty));
+                } else {
+                    self.link(var, ty);
                 }
             }
             (Some(Shape::Ref(ma, x)), Some(Shape::Ref(mb, y))) => {
@@ -1308,7 +1309,7 @@ impl<'p> Solver<'p> {
                     params = sig.params.clone();
                 }
             }
-            let f = self.known(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params, ret })));
+            let f = self.known(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params, ret })));
             self.unify(v, f);
         }
     }
@@ -2792,7 +2793,7 @@ impl<'p> Solver<'p> {
                     ps.push(self.resolve(self.adt_args[(st + i) as usize])?);
                 }
                 let ret = self.resolve(self.adt_args[(st + n) as usize])?;
-                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ps, ret })))
+                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: abi.static_adt_output, foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ps, ret })))
             }
             Some(Shape::Clo(st, n)) => {
                 // クロージャの struct: 親の型引数 + キャプチャ + 注釈のない引数 + 戻り値

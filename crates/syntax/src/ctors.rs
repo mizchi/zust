@@ -1,10 +1,34 @@
 //! Rewrites tuple variants / tuple structs used as values (`.map(Some)` / `.map(Ty::Struct)` / `.map(Wrapper)`)
 //! into closures (`|a0| Some(a0)`). As closures, type inference and lifting treat them the same as hand-written ones.
+//! Constructors whose addresses are taken share a single generated function instead.
 //! The rewriting is done within the same line and does not change the line numbers after it.
 //! It depends on no external crates (only the lexer's tokenizing), so zustc itself can compile it too.
 
+/// Plain named fields of a monomorphic tuple constructor. Skip field
+/// attributes and visibility, keeping the type itself for the shim.
+fn constructor_params(src: &[u8], tokens: &[(u8, usize, usize)]) -> Option<Vec<String>> {
+    let mut args = vec![];
+    let mut tokens = tokens.iter().map(|&(_, a, b)| &src[a..b]).peekable();
+    while tokens.peek().is_some() {
+        while tokens.peek() == Some(&b"#".as_slice()) {
+            tokens.next();
+            if tokens.next()? != b"[" { return None; }
+            let mut depth = 1;
+            while depth > 0 {
+                match tokens.next()? { b"[" => depth += 1, b"]" => depth -= 1, _ => {} }
+            }
+        }
+        if tokens.peek() == Some(&b"pub".as_slice()) { tokens.next(); }
+        let name = std::str::from_utf8(tokens.next()?).ok()?;
+        if !name.starts_with(char::is_alphabetic) || name == "Self" { return None; }
+        args.push(name.to_owned());
+        if tokens.peek().is_some() && tokens.next()? != b"," { return None; }
+    }
+    Some(args)
+}
+
 /// Element counts of tuple variants / tuple structs read from definitions: (enum name (empty for a struct), name, element count)
-fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>) -> Vec<(String, String, usize)> {
+fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>, fields: &mut Vec<Option<(usize, usize)>>) -> Vec<(String, String, usize)> {
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let name = |k: usize| String::from_utf8_lossy(tok(k)).into_owned();
@@ -49,6 +73,7 @@ fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>
             if kw == b"struct".as_slice() {
                 if is_sym(j, b'(') {
                     let (n, close) = count(j);
+                    fields.push((j == k + 2).then_some((j, close)));
                     out.push((String::new(), name(k + 1), n));
                     defs.push((j, close));
                 }
@@ -70,6 +95,7 @@ fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>
                 if is_sym(m, b'(') || is_sym(m, b'[') || is_sym(m, b'{') {
                     if d == 0 && is_sym(m, b'(') && m >= 1 && toks[m - 1].0 == 0 {
                         let (n, close) = count(m);
+                        fields.push((j == k + 2).then_some((m, close)));
                         out.push((name(k + 1), name(m - 1), n));
                         m = close + 1;
                         continue;
@@ -138,6 +164,72 @@ fn op_trait_method(tr: &[u8], m: Option<&[u8]>) -> Option<&'static str> {
     })
 }
 
+/// A tuple constructor is a const function item. Keep a direct call through
+/// a single-use immutable binding or a transparent temporary as a constructor
+/// call, before the general value rewrite would turn the item into a closure.
+#[cold]
+fn const_ctor_calls(
+    src: &str, toks: &[(u8, usize, usize)], start: usize, arity: &dyn Fn(&str, &str) -> Option<usize>,
+    skip: &mut [bool], edits: &mut Vec<(usize, usize, String)>,
+) {
+    let word = |i: usize| toks.get(i).map_or("", |&(_, a, b)| &src[a..b]);
+    if !matches!(word(start + 1), "fn" | "{") && word(start + 2) != ":" { return; }
+    if word(start + 1) != "fn" && word(start + 1) != "{" && (start + 3..toks.len())
+        .take_while(|&j| !matches!(word(j), ";" | "{" | "}")).all(|j| word(j) != "=")
+    { return; }
+    let open = declaration_end(start + 1, src.as_bytes(), toks);
+    if word(open) != "{" || word(open + 1) != "let" { return; }
+    let mut i = open + 1;
+    while word(i) == "let" && toks.get(i + 1).is_some_and(|t| t.0 == 0) && word(i + 2) == "=" {
+        let from = i + 3;
+        let (path, close): (_, &[&str]) = match word(from) {
+            "{" => (from + 1, &["}"]),
+            "(" if word(from + 1) == "*" && word(from + 2) == "&" => (from + 3, &[")"]),
+            "[" => (from + 1, &["]", "[", "0", "]"]),
+            _ => (from, &[]),
+        };
+        let mut last = path;
+        while word(last + 1) == ":" && word(last + 2) == ":" { last += 3; }
+        let name = word(last);
+        let ctor = match last - path {
+            0 => matches!(name, "Some" | "Ok" | "Err") || arity("", name).is_some(),
+            3 => arity(word(path), name).is_some() || matches!((word(path), name),
+                ("Option", "Some") | ("Result", "Ok" | "Err") | ("panic", "AssertUnwindSafe")),
+            6 => matches!(word(path), "core" | "std") && word(path + 3) == "panic" && name == "AssertUnwindSafe",
+            _ => false,
+        };
+        let after = last + 1 + close.len();
+        if ctor && close.iter().enumerate().all(|(j, &token)| word(last + 1 + j) == token) {
+            let value = &src[toks[path].1..toks[last].2];
+            if !close.is_empty() && word(after) == "(" {
+                skip[from..after].fill(true);
+                edits.push((toks[from].1, toks[after - 1].2, value.to_owned()));
+            } else if close.is_empty() && word(after) == ";" && word(i + 1) != "_" {
+                // Stay in one straight-line scope. In particular, replacing
+                // two uses independently could change generic inference.
+                let binding = word(i + 1);
+                let mut uses = (after + 1..toks.len()).take_while(|&j| word(j) != "}")
+                    .filter(|&j| matches!(word(j), "{" | "!" | "|") || word(j) == binding || word(j) == word(path));
+                if let Some(call) = uses.next() && word(call) == binding
+                    && word(call - 1) == "=" && word(call + 1) == "(" && uses.next().is_none()
+                {
+                    skip[i..=after].fill(true);
+                    skip[call] = true;
+                    let old = &src[toks[i].1..toks[after].2];
+                    edits.push((toks[i].1, toks[after].2, old.chars().filter(|&c| c == '\n').collect()));
+                    edits.push((toks[call].1, toks[call].2, value.to_owned()));
+                }
+            }
+        }
+        let mut j = if word(from) == "{" && word(last + 1) == "}" { last + 2 } else { from };
+        while !matches!(word(j), "" | ";" | "{" | "}") {
+            j += 1;
+        }
+        if word(j) != ";" { return; }
+        i = j + 1;
+    }
+}
+
 pub fn rewrite_ctor_values(src: &str, has_paths: bool) -> Option<String> {
     rewrite_ctor_values_with_spans(src, has_paths, None)
 }
@@ -151,6 +243,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         let Some(n) = ["Some", "Ok", "Err"].into_iter().find(|n| s[i..].starts_with(n.as_bytes())) else { return false };
         let (before, after) = (src[..i].trim_end(), src[i + n.len()..].trim_start());
         before.ends_with('(') && after.starts_with(')') || after.starts_with("as")
+            || before.ends_with('{') && after.starts_with('}') || before.ends_with("*&") && after.starts_with(')')
             || before.ends_with(['=', '[', ',']) && after.starts_with([';', ']', ','])
     });
     let quick = has_paths || src.contains("struct") || variant_value();
@@ -161,7 +254,32 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;
     let mut defs = vec![];
-    let ar = arities(s, &toks, &mut defs);
+    let mut fields = vec![];
+    let ar = arities(s, &toks, &mut defs, &mut fields);
+    // A cast exposes the address of a constructor. All its uses as
+    // values must share one function, including those in constants.
+    let mut pointers = crate::fxhash::FxMap::default();
+    let mut helpers = String::new();
+    if !ar.is_empty() && src.contains('*') {
+        for k in 1..toks.len().saturating_sub(1) {
+            if !is_sym(k + 1, b'*') || tok(k) != b"as" || toks[k - 1].0 != 0 { continue; }
+            let owner = if k >= 4 && is_sym(k - 2, b':') && is_sym(k - 3, b':') { tok(k - 4) } else { b"" };
+            let Some(index) = ar.iter().position(|(t, n, _)| t.as_bytes() == owner && n.as_bytes() == tok(k - 1)) else { continue };
+            let (ty, name, count) = &ar[index];
+            let Some((open, close)) = fields[index] else { continue };
+            if close >= toks.len() || pointers.contains_key(&(ty.as_str(), name.as_str())) { continue; }
+            let Some(params) = constructor_params(s, &toks[open+1..close]) else { continue };
+            if params.len() != *count { continue; }
+            let mut helper = format!("__zust_ctor_{index}");
+            while src.contains(&helper) { helper.push('_'); }
+            let ret = if ty.is_empty() { name } else { ty };
+            let path = if ty.is_empty() { name.clone() } else { format!("{ty}::{name}") };
+            let args: Vec<_> = params.iter().enumerate().map(|(i,t)| format!("a{i}: {t}")).collect();
+            let values: Vec<_> = (0..*count).map(|i| format!("a{i}")).collect();
+            helpers.push_str(&format!("fn {helper}({}) -> {ret} {{ {path}({}) }} ", args.join(", "), values.join(", ")));
+            pointers.insert((ty.as_str(), name.as_str()), helper);
+        }
+    }
     // (the arity of each (type, name) as `ar.iter().find(..)` takes it, its first: a crate's text has thousands)
     let first_ar: std::cell::OnceCell<crate::fxhash::FxMap<(&str, &str), usize>> = std::cell::OnceCell::new();
     let first_of = |t: &str, n: &str| -> Option<usize> {
@@ -218,6 +336,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     };
     // Item headers and constructor definitions contain types, even when a
     // parameter or associated type is named like a variant (`Ok`, `Err`).
+    let mut repl: Vec<(usize, usize, String)> = vec![];
     let mut skip = vec![false; toks.len()];
     for &(a, b) in &defs {
         skip[a..b.min(toks.len())].fill(true);
@@ -240,6 +359,10 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                     }
                     j
                 }
+                b"const" => {
+                    const_ctor_calls(src, &toks, k, &first_of, &mut skip, &mut repl);
+                    k
+                }
                 b"use" => (k + 1..toks.len()).find(|&j| is_sym(j, b';')).unwrap_or(toks.len()),
                 b"impl" | b"trait" | b"struct" | b"enum" | b"union" => declaration_end(k + 1, s, &toks),
                 b"fn" if toks.get(k + 1).is_some_and(|t| t.0 == 0) => declaration_end(k + 1, s, &toks),
@@ -250,7 +373,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         }
         k += 1;
     }
-    let mut repl: Vec<(usize, usize, String)> = vec![];
+    let has_const_edits = !repl.is_empty();
     let mut impls: Option<Vec<(usize, usize, String)>> = None;
     let mut tuple_variants = None;
     let mut alias_prim: crate::fxhash::FxMap<String, bool> = Default::default();
@@ -265,6 +388,14 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         }
         // Before: `(` / `,` / `=` (not `==` etc.)
         let p = k - 1;
+        // A borrowed constructor can be the initializer or a call argument.
+        // Keep the reference outside the closure and leave field types alone.
+        let borrowed = p >= 2 && is_sym(p, b'&') && first_of("", &String::from_utf8_lossy(tok(k))).is_some()
+            && (is_sym(p - 1, b'=') && !alias_value(p - 1)
+                || is_sym(p - 1, b'(') && toks[p - 2].0 == 0
+                    && !matches!(tok(p - 2), b"fn" | b"Fn" | b"FnMut" | b"FnOnce" | b"for")
+                    && !(p >= 3 && matches!(tok(p - 3), b"struct" | b"fn" | b"type" | b"trait")));
+        let p = if borrowed { p - 1 } else { p };
         // (none of the symbols the forms below follow, `(` `,` `=` `:` `>`: nothing to look at, the common case)
         if !(toks[p].0 == 1 && toks[p].2 == toks[p].1 + 1 && matches!(s[toks[p].1], b'(' | b',' | b'=' | b':' | b'>' | b'[' | b'{')) {
             k += 1;
@@ -526,7 +657,8 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         // (last: it may read every token)
         let bracket_ok = || !bracket || (!ty.is_empty() || matches!(name, "Some" | "Ok" | "Err") && !names_own_type(s, &toks, name))
             && !is_sym(last + 1, b';');
-        if !(next_ok || inferred_cast || element || block && is_sym(last + 1, b'}')) || !ctor_name || !bracket_ok() {
+        let address = !pointers.is_empty() && is_sym(last + 2, b'*') && tok(last + 1) == b"as" && pointers.contains_key(&(ty, name));
+        if !(next_ok || inferred_cast || address || element || block && is_sym(last + 1, b'}')) || !ctor_name || !bracket_ok() {
             k += 1;
             continue;
         }
@@ -569,8 +701,8 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             ("", _) => first_of("", name)
                 // (or the value of a `let` / `const` / assignment: `let f: fn(isize) -> Foo = Foo;`, not `type A = Foo;`)
                 // Type positions include fn pointers, Fn bounds, and the tuple type in `impl Trait for (Foo,)`.
-                .filter(|_| call_argument
-                    || (eq && is_sym(last + 1, b';') && !alias_value(p) && (after_ret || !(p >= 1 && is_sym(p - 1, b'>'))))
+                .filter(|_| call_argument || address
+                    || (eq && is_sym(last + 1, b';') && !alias_value(p) && (borrowed || after_ret || !(p >= 1 && is_sym(p - 1, b'>'))))
                     || (block && is_sym(last + 1, b'}'))
                     || (is_sym(p, b'(') && p > 0 && is_sym(p - 1, b'=') && fn_context(p) && is_sym(last + 1, b')'))
                     || field)
@@ -614,14 +746,38 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             k += 1;
             continue;
         };
+        if let Some(helper) = pointers.get(&(ty, name)) {
+            let end = if inferred_cast { last + 2 } else { last };
+            repl.push((toks[start].1, toks[end].2, helper.clone()));
+            k = end + 1;
+            continue;
+        }
         let xs: Vec<String> = (0..n).map(|i| format!("__c{i}")).collect();
         let path = String::from_utf8_lossy(&s[toks[start].1..toks[last].2]).into_owned();
         let end = if inferred_cast { last + 2 } else { last };
-        repl.push((toks[start].1, toks[end].2, format!("|{}| {path}({})", xs.join(", "), xs.join(", "))));
+        let body = format!("|{}| {path}({})", xs.join(", "), xs.join(", "));
+        repl.push((toks[start].1, toks[end].2, if borrowed { format!("({body})") } else { body }));
         k = end + 1;
     }
     if repl.is_empty() {
         return None;
+    }
+    if has_const_edits { repl.sort_by_key(|edit| edit.0); }
+    if !helpers.is_empty() {
+        // Keep the shims in the calling crate, before any appended
+        // dependency interfaces. Leave inner attributes in front.
+        let mut i = 0;
+        while is_sym(i, b'#') && is_sym(i + 1, b'!') && is_sym(i + 2, b'[') {
+            i += 3;
+            let mut depth = 1;
+            while i < toks.len() && depth > 0 {
+                if is_sym(i, b'[') { depth += 1; }
+                if is_sym(i, b']') { depth -= 1; }
+                i += 1;
+            }
+        }
+        let at = toks.get(i)?.1;
+        repl.insert(0, (at, at, helpers));
     }
     let edits: Vec<(usize, usize, usize)> = repl.iter().map(|(start, end, text)| (*start, *end, text.len())).collect();
     if let Some(spans) = spans {
@@ -832,6 +988,17 @@ fn primitive_alias<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], mut name: &'a s
 #[cfg(test)]
 mod tests {
     use super::rewrite_ctor_values;
+
+    #[test]
+    fn const_constructor_rewrites_preserve_shared_inference_and_scope() {
+        let call = "const fn build() -> Option<u8> { let x = { Some }(1); x }";
+        assert_eq!(rewrite_ctor_values(call, false), Some(call.replace("{ Some }", "Some")));
+        for other in ["let b = f(2);", "let b = &f;", "let f = alias;", "let b = || f(3);"] {
+            let text = format!("const fn build() {{ let f = Some; let a = f(1); {other} }}");
+            let lowered = rewrite_ctor_values(&text, false).unwrap_or(text);
+            assert!(lowered.contains("let a = f(1)"), "{lowered}");
+        }
+    }
 
     #[test]
     fn parenthesized_field_types_stay_types() {

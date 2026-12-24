@@ -343,6 +343,49 @@ fn main() {
 }
 
 #[test]
+fn let_chains_drop_bound_values_once_before_fallback() {
+    let dir = private_dir("zust_guard_drop");
+    let source = dir.join("main.rs");
+    std::fs::write(&source, r#"
+struct Item(i32);
+impl Drop for Item {
+    fn drop(&mut self) { println!("drop {}", self.0); }
+}
+fn unwrap(value: Option<Option<Item>>) {
+    if let Some(value) = value && let Some(value) = value {
+        println!("got {}", value.0);
+    } else {
+        println!("empty");
+    }
+}
+fn main() {
+    unwrap(Some(Some(Item(1))));
+    unwrap(Some(None));
+    let item = 7;
+    if let Some(item) = Some(Item(2)) && item.0 == 0 {
+        panic!("unexpected branch");
+    } else {
+        println!("else {}", item);
+    }
+    match () {
+        () if let Some(x) = Some(Item(3)) && x.0 == 0 => panic!("unexpected arm"),
+        _ => println!("fallback"),
+    }
+}
+"#).unwrap();
+    for backend in ["--backend=cranelift", "--backend=minclif"] {
+        let exe = dir.join("chain");
+        let built = std::process::Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["--no-cache", "--edition=2024", backend]).arg(&source).arg("-o").arg(&exe).output().unwrap();
+        assert!(built.status.success(), "{backend}: {}", String::from_utf8_lossy(&built.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{backend}: {}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout),
+            "got 1\ndrop 1\nempty\ndrop 2\nelse 7\ndrop 3\nfallback\n", "{backend}");
+    }
+}
+
+#[test]
 fn while_let_chains_stop_at_the_first_failed_condition() {
     let dir = private_dir("zust_while_let");
     let source = dir.join("main.rs");

@@ -52,8 +52,8 @@ impl Cx<'_> {
     }
 
     /// `b.try_into()` of a `Box<[T]>` into a `Box<[T; N]>` (miniz_oxide's `vec![0; N].into_boxed_slice().try_into()`),
-    /// rs the Result: the same allocation, Ok when the length is N, else Err with the box back
-    pub(crate) fn box_slice_try_into(&mut self, recv: &Expr, rs: u32, n: u32) -> R<V> {
+    /// rs the Result: the same allocation, Ok when the length is N, else Err with the original owner back
+    pub(crate) fn owned_slice_try_into(&mut self, recv: &Expr, rs: u32, n: u32) -> R<V> {
         let (v, vt) = self.expr(recv, None)?;
         let Some(v) = v else { return Ok((None, Ty::Never)) };
         let vs = &self.prog.structs[rs as usize].variants;
@@ -119,6 +119,16 @@ impl Cx<'_> {
         let mc_recv: &Expr = mc_recv;
         let _ = (mc_name, mc_tf, mc_args);
         let name = mc_name.to_string();
+        // `(&[]).as_ptr()` gets its otherwise unconstrained element
+        // from the expected pointer, just as an empty array argument does.
+        if name == "as_ptr" && mc_args.is_empty() && mc_tf.is_empty()
+            && let Some(Ty::Ptr(false, element)) = expected
+            && let Expr::Ref(false, array) = strip_paren(mc_recv)
+            && let literal @ Expr::Array(xs) = strip_paren(array) && xs.is_empty()
+            && !element.is_unsized() && !has_hole(self.prog, *element)
+        {
+            self.lets.insert(literal as *const Expr as usize, Ty::Array(element, 0));
+        }
         // (an array's `map(f)`: the prelude's `__exr_array_map(a, f)`, which moves the array in)
         if name == "map" && mc_args.len() == 1 && self.prog.index.contains_key("__exr_array_map")
             && (matches!(self.peek(mc_recv).map(|t| self.strip_refs(t)), Some(Ty::Array(..)))
@@ -512,7 +522,11 @@ impl Cx<'_> {
                 } else {
                     &*mc_recv
                 };
-                if str_method != name || matches!(name.as_str(), "char_indices" | "encode_utf16" | "escape_debug" | "escape_default") {
+                // OsString is stored as String. The prelude's OsStr conversion
+                // may return a borrowed Cow pointing at that storage.
+                let borrowed_cow = name == "to_string_lossy" && self.prog.prim_method(Ty::Str, &name)
+                    .is_some_and(|id| self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.prelude_from));
+                if borrowed_cow || str_method != name || matches!(name.as_str(), "char_indices" | "encode_utf16" | "escape_debug" | "escape_default") {
                     self.bk_builtin_recv(mc, r, false, true);
                 }
                 // These iterators retain the loan of the String and of an explicitly borrowed temporary.
@@ -750,6 +764,12 @@ impl Cx<'_> {
             }
             _ => return Ok(None),
         };
+        // Auto-borrow of an array or slice element is still a borrow of its static.
+        if self.prog.any_immutable_static && self.takes_mut_self(rt, &name)
+            && let Some((n, _)) = self.immutable_static_place(mc_recv)
+        {
+            return err(expr_start(mc_recv), format!("cannot borrow as mutable, as `{n}` is an immutable static item (E0596)"));
+        }
         let args: Vec<&Expr> = mc_args.iter().collect();
         let opt = |this: &Self, t: Ty| -> R<Ty> {
             let ob = *this
