@@ -17899,3 +17899,90 @@ fn main() { require::<_>(); }"#;
         assert!(!diagnostics.is_empty(), "{invalid}");
     }
 }
+
+#[test]
+fn a_closures_call_has_the_lifetimes_of_its_fn_in_the_bounds_it_has_of_it() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (der's `read_value(reader, header, |reader, _| T::decode(reader))` in `impl<'a, T: Decode<'a>> Decode<'a> for
+    // ContextSpecific<T>`, called from `read_value`'s own closure: the closure's `T: Decode<'a>` is of the impl's 'a,
+    // some region, not one of every lifetime; rustc prints `Some([1, 2])`)
+    let source = r#"
+#[derive(Debug)]
+pub struct Error;
+#[derive(Clone, Copy)]
+pub struct Header { len: usize, tag: u8 }
+pub trait Reader<'r>: Sized {
+    fn read_nested<T, F, E>(&mut self, len: usize, f: F) -> Result<T, E> where E: From<Error>, F: FnOnce(&mut Self) -> Result<T, E>;
+    fn read_slice(&mut self, len: usize) -> Result<&'r [u8], Error>;
+    fn context_specific<T>(&mut self, n: u8) -> Result<Option<T>, T::Error>
+    where T: DecodeValue<'r> + 'r {
+        Ok(ContextSpecific::<T>::decode_explicit(self, n)?.map(|field| field.value))
+    }
+}
+pub struct SliceReader<'a> { bytes: &'a [u8], pos: usize }
+impl<'a> Reader<'a> for SliceReader<'a> {
+    fn read_nested<T, F, E>(&mut self, len: usize, f: F) -> Result<T, E> where E: From<Error>, F: FnOnce(&mut Self) -> Result<T, E> {
+        let _ = len; f(self)
+    }
+    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], Error> {
+        let s = &self.bytes[self.pos..self.pos + len]; self.pos += len; Ok(s)
+    }
+}
+pub(crate) fn read_value<'r, R, T, F, E>(reader: &mut R, header: Header, f: F) -> Result<T, E>
+where R: Reader<'r>, E: From<Error>, F: FnOnce(&mut R, Header) -> Result<T, E> {
+    let ret = reader.read_nested(header.len, |r| f(r, header))?;
+    Ok(ret)
+}
+pub trait DecodeValue<'a>: Sized {
+    type Error: From<Error>;
+    fn decode_value<R: Reader<'a>>(reader: &mut R, header: Header) -> Result<Self, Self::Error>;
+}
+pub trait Decode<'a>: Sized + 'a {
+    type Error: From<Error>;
+    fn decode<R: Reader<'a>>(reader: &mut R) -> Result<Self, Self::Error>;
+}
+impl<'a, T> Decode<'a> for T where T: DecodeValue<'a> + 'a {
+    type Error = <T as DecodeValue<'a>>::Error;
+    fn decode<R: Reader<'a>>(reader: &mut R) -> Result<T, <T as DecodeValue<'a>>::Error> {
+        let header = Header { len: 2, tag: 0 };
+        read_value(reader, header, T::decode_value)
+    }
+}
+pub struct ContextSpecific<T> { pub n: u8, pub value: T }
+impl<T> ContextSpecific<T> {
+    pub fn decode_explicit<'a, R: Reader<'a>>(reader: &mut R, n: u8) -> Result<Option<Self>, T::Error>
+    where T: Decode<'a> {
+        if n == 9 { return Ok(None); }
+        Ok(Some(Self::decode(reader)?))
+    }
+}
+impl<'a, T> Decode<'a> for ContextSpecific<T> where T: Decode<'a> {
+    type Error = T::Error;
+    fn decode<R: Reader<'a>>(reader: &mut R) -> Result<Self, Self::Error> {
+        let header = Header { len: 2, tag: 1 };
+        Ok(Self { n: header.tag, value: read_value(reader, header, |reader, _| T::decode(reader))? })
+    }
+}
+pub struct Bytes<'a>(&'a [u8]);
+impl<'a> DecodeValue<'a> for Bytes<'a> {
+    type Error = Error;
+    fn decode_value<R: Reader<'a>>(reader: &mut R, header: Header) -> Result<Self, Error> { Ok(Bytes(reader.read_slice(header.len)?)) }
+}
+pub struct Key<'a> { pub p: Option<Bytes<'a>> }
+impl<'a> DecodeValue<'a> for Key<'a> {
+    type Error = Error;
+    fn decode_value<R: Reader<'a>>(reader: &mut R, _header: Header) -> Result<Self, Error> {
+        let p = reader.context_specific(0)?;
+        Ok(Key { p })
+    }
+}
+fn main() {
+    let data = [1u8, 2, 3, 4];
+    let mut r = SliceReader { bytes: &data, pos: 0 };
+    let k = Key::decode(&mut r).unwrap();
+    println!("{:?}", k.p.map(|b| b.0));
+}
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
