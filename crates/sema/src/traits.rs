@@ -1017,7 +1017,7 @@ impl TraitDb {
                 .then(|| future_static_parameters(s)).flatten();
             let future_binding = future_static.is_some();
             if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Unpin") || crate::program::op_trait_bit(&tr) != 0
-                || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr) || future_binding)
+                || tr == "Clone" || layout_markers && tr == "Default" || db.user.contains(&tr) || future_binding)
             {
                 continue;
             }
@@ -4794,7 +4794,8 @@ impl Cx<'_> {
         {
             return Ans::Yes;
         }
-        let layout_marker = self.search.region_free && matches!(tr, "Clone" | "Default") && !self.db.user.contains(tr)
+        let layout_marker = (self.search.region_free || self.norm_depth > 0 && self.search.expand_trait_defaults && tr == "Clone")
+            && matches!(tr, "Clone" | "Default") && !self.db.user.contains(tr)
             && args.is_none_or(<[Ty]>::is_empty);
         if layout_marker && tr == "Clone" && let Ty::Array(item, _) = t {
             return self.solve(fuel - 1, *item, tr, tr, Some(&[]));
@@ -4824,6 +4825,13 @@ impl Cx<'_> {
                 }
             }
             return answer;
+        }
+        // A closure created in a generic function also carries type arguments.
+        // Its Clone implementation depends on captures, not on explicit impls.
+        if layout_marker && tr == "Clone" && matches!(t, Ty::Struct(id) if self.p.is_closure(self.p.base_of(id)))
+            && self.structural_clone(t, 0)
+        {
+            return Ans::Yes;
         }
         let explicit_layout_marker = layout_marker && self.db.clauses.contains_key(tr)
             && matches!(t, Ty::Struct(sid) if !self.p.structs[sid as usize].args.is_empty());
@@ -5026,6 +5034,11 @@ impl Cx<'_> {
         }
         // Projection normalization can require a forwarded callable predicate
         // whose signature determines an impl parameter absent from its head.
+        if self.norm_depth > 0 && !weak && sol.contains(&None)
+            && self.db.nominal_callable_bounds.get(tr).is_some_and(|bounds| bounds.contains_key(&c.item))
+        {
+            return self.prove_projection_body(fuel, Some(tr), c, &mut sol);
+        }
         let mut r = Ans::Overflow;
         if self.norm_depth > 0 && !weak
             && let [predicate] = c.body.as_slice()
@@ -5715,42 +5728,7 @@ impl Cx<'_> {
             if rigid_parameters.is_some() && (c.head.is_some() || c.body.iter().any(|pred| pred.raw.contains('\'') || pred.hr.is_some())) {
                 return None;
             }
-            let mut proven = Vec::new();
-            let incomplete = sol.contains(&None);
-            if let Some(tr) = tr
-                && (incomplete && self.db.callable_signatures.contains_key(&c.item)
-                    || (incomplete || self.search.region_free && tr == "Future")
-                        && self.db.nominal_callable_bounds.get(tr).is_some_and(|bounds| bounds.contains_key(&c.item)))
-            {
-                let mut impossible = false;
-                for (index, pred) in c.body.iter().enumerate() {
-                    if pred.tr != "FnOnce" && !(incomplete && matches!(pred.tr.as_str(), "Fn" | "FnMut")) {
-                        continue;
-                    }
-                    let Some(subject) = sub.isubst(pred.ty, &sol, 0) else { continue };
-                    match sub.infer_builtin_bound(tr, c, pred, subject, &mut sol) {
-                        Ans::Yes => proven.push(index),
-                        Ans::No => {
-                            impossible = true;
-                            break;
-                        }
-                        Ans::Overflow => {}
-                    }
-                }
-                if impossible {
-                    continue;
-                }
-            }
-            sub.infer_projection_parameters(c, &mut sol);
-            let answer = if proven.is_empty() {
-                sub.body(FUEL, c, &sol)
-            } else {
-                let mut remaining = c.clone();
-                for index in proven.into_iter().rev() {
-                    remaining.body.remove(index);
-                }
-                sub.body(FUEL, &remaining, &sol)
-            };
+            let answer = sub.prove_projection_body(FUEL, tr, c, &mut sol);
             match answer {
                 Ans::Yes => {}
                 Ans::No => continue,
@@ -5763,6 +5741,41 @@ impl Cx<'_> {
             found = Some(u);
         }
         found
+    }
+
+    /// When an adapter forwards a projection, a nested impl can need
+    /// the output of a callable before its remaining predicates are known.
+    /// Only omit callable predicates whose full signature was proved.
+    fn prove_projection_body(&mut self, fuel: u32, tr: Option<&str>, c: &Clause, sol: &mut [Option<Ty>]) -> Ans {
+        let mut proven = Vec::new();
+        let incomplete = sol.contains(&None);
+        if let Some(tr) = tr
+            && (incomplete && self.db.callable_signatures.contains_key(&c.item)
+                || (incomplete || self.search.region_free && tr == "Future")
+                    && self.db.nominal_callable_bounds.get(tr).is_some_and(|bounds| bounds.contains_key(&c.item)))
+        {
+            for (index, pred) in c.body.iter().enumerate() {
+                if pred.tr != "FnOnce" && !(incomplete && matches!(pred.tr.as_str(), "Fn" | "FnMut")) {
+                    continue;
+                }
+                let Some(subject) = self.isubst(pred.ty, sol, 0) else { continue };
+                match self.infer_builtin_bound(tr, c, pred, subject, sol) {
+                    Ans::Yes => proven.push(index),
+                    Ans::No => return Ans::No,
+                    Ans::Overflow => {}
+                }
+            }
+        }
+        self.infer_projection_parameters(c, sol);
+        if proven.is_empty() {
+            self.body(fuel, c, sol)
+        } else {
+            let mut remaining = c.clone();
+            for index in proven.into_iter().rev() {
+                remaining.body.remove(index);
+            }
+            self.body(fuel, &remaining, sol)
+        }
     }
 
     /// A where-clause projection can determine parameters that the impl head left open.
