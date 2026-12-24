@@ -34584,6 +34584,8 @@ impl File {
 unsafe extern "C" {
     #[link_name = "futimens"]
     fn __exr_futimens(fd: i32, times: *const i64) -> i32;
+    #[link_name = "utimensat"]
+    fn __exr_utimensat(fd: i32, path: *const u8, times: *const i64, flags: i32) -> i32;
 }
 
 // `std::fs::FileTimes`: the times `File::set_times` gives a file, each one set or left as it is
@@ -34615,19 +34617,44 @@ impl Debug for FileTimes {
     }
 }
 
+// Linux timespec pairs for futimens and utimensat. UTIME_OMIT leaves
+// either timestamp untouched, including when both are unspecified.
+fn __exr_timespec_pair(times: FileTimes) -> [i64; 4] {
+    let mut ts = [0i64, 1073741822, 0, 1073741822];
+    if let Some(t) = times.__ft_accessed {
+        ts[0] = (t.__since_min.as_secs() ^ (1u64 << 63)) as i64;
+        ts[1] = t.__since_min.subsec_nanos() as i64;
+    }
+    if let Some(t) = times.__ft_modified {
+        ts[2] = (t.__since_min.as_secs() ^ (1u64 << 63)) as i64;
+        ts[3] = t.__since_min.subsec_nanos() as i64;
+    }
+    ts
+}
+
+fn __exr_set_path_times<P>(path: P, times: FileTimes, flags: i32) -> Result<(), IoError> {
+    if __exr_has_nul::<()>(path.__as_bytes()) {
+        return Err(IoError { code: -8, os: false, cx: 0 });
+    }
+    let c = __exr_c_path::<()>(path.__as_bytes());
+    let ts = __exr_timespec_pair(times);
+    if unsafe { __exr_utimensat(-100, c.as_ptr(), ts.as_ptr(), flags) } != 0 {
+        return Err(IoError::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn __core_set_times<P>(path: P, times: FileTimes) -> Result<(), IoError> {
+    __exr_set_path_times(path, times, 0)
+}
+
+pub fn __core_set_times_nofollow<P>(path: P, times: FileTimes) -> Result<(), IoError> {
+    __exr_set_path_times(path, times, 0x100) // AT_SYMLINK_NOFOLLOW
+}
+
 impl File {
-    // (futimens with the two times as timespecs, access then modification: seconds since the epoch and nanoseconds,
-    // UTIME_OMIT for one that stays)
     pub fn set_times(&self, times: FileTimes) -> Result<(), IoError> {
-        let mut ts = [0i64, 1073741822, 0, 1073741822];
-        if let Some(t) = times.__ft_accessed {
-            ts[0] = (t.__since_min.as_secs() ^ (1u64 << 63)) as i64;
-            ts[1] = t.__since_min.subsec_nanos() as i64;
-        }
-        if let Some(t) = times.__ft_modified {
-            ts[2] = (t.__since_min.as_secs() ^ (1u64 << 63)) as i64;
-            ts[3] = t.__since_min.subsec_nanos() as i64;
-        }
+        let ts = __exr_timespec_pair(times);
         if unsafe { __exr_futimens(self.__f_fd, ts.as_ptr()) } != 0 {
             return Err(IoError::last_os_error());
         }
