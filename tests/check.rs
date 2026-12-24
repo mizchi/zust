@@ -19529,3 +19529,87 @@ fn main() { let _ = 5u8.pick(); }",
         assert!(errors.iter().any(|e| e.msg.contains("E0034")), "{src}\n{errors:?}");
     }
 }
+
+#[test]
+fn escaping_borrows_and_higher_ranked_obligations_in_both_modes() {
+    let dir = std::env::temp_dir().join(format!("zust-borrow-pairs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let session = || Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let reject = |source: &str, reason: &str| {
+        let diagnostics = session().check(source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(reason)), "{source}\n{diagnostics:?}");
+        let error = session().build(source, &dir.join("bad")).unwrap_err();
+        assert!(error.contains(reason), "{source}\n{error}");
+    };
+    let accept = |source: &str| {
+        let diagnostics = session().check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+        session().build(source, &dir.join("good")).unwrap();
+    };
+
+    let source = r#"
+fn visit() {
+    let lines = vec![String::from("hi")];
+    let _ = lines.into_iter().filter_map(|ref line| Some(line.as_str())).count();
+}
+fn main() { visit(); }
+"#;
+    for view in ["line.as_str()", "line.as_bytes()", "line.trim()", "&line[..]", "&**line"] {
+        let owned = source.replace("line.as_str()", view);
+        reject(&owned, "E0515");
+        accept(&owned.replace("into_iter()", "iter()"));
+    }
+    let bytes = source.replace("String::from(\"hi\")", "vec![1u8]").replace("line.as_str()", "&**line");
+    reject(&bytes, "E0515");
+    accept(&bytes.replace("into_iter()", "iter()"));
+    for owned in ["line.len()", "line.clone()"] {
+        accept(&source.replace("line.as_str()", owned));
+    }
+
+    let source = r#"
+struct Bytes(Vec<u8>);
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.0 }
+}
+fn first(b: &Bytes) -> Option<&'static u8> { b.first() }
+fn main() {}
+"#;
+    reject(source, "lifetime may not live long enough");
+    accept(&source.replace("&'static u8", "&u8"));
+
+    let source = r#"
+fn once<S, T, F: FnOnce(S, T)>(f: F, s: S, t: T) { f(s, t) }
+fn escape() -> &'static [i32] {
+    let local = [1, 2];
+    let mut out: &'static [i32] = &[];
+    once(|mut z: &[i32], slot: &mut &[i32]| {
+        z = &local;
+        *slot = &local;
+    }, &[] as &[i32], &mut out);
+    out
+}
+fn main() { let _ = escape(); }
+"#;
+    reject(source, "does not live long enough");
+    accept(&source.replace("let local =", "static local: [i32; 2] ="));
+
+    let source = r#"
+use std::future::Future;
+trait LoadQuery<'a>: Sized {
+    type LoadFuture: Future;
+    fn get_future(self) -> Self::LoadFuture { loop {} }
+}
+impl<'a> LoadQuery<'a> for &'a u8 { type LoadFuture = std::future::Ready<()>; }
+fn send<T: Send>(_: T) {}
+async fn load<'a, T: LoadQuery<'a>>(v: T) { v.get_future().await; }
+async fn test() {
+    let x = 0u8;
+    send(load(&x));
+}
+fn main() {}
+"#;
+    reject(source, "not general enough");
+    accept(&source.replace("for &'a u8", "for &u8"));
+    let _ = std::fs::remove_dir_all(dir);
+}
