@@ -10836,6 +10836,8 @@ impl Program {
                         Ty::Ref(false, Ty::Str) => true,
                         Ty::Struct(sid) if self.structs[sid as usize].name == "String"
                             && self.struct_item.get(sid as usize).is_some_and(|&i| i >= self.std_items_from) => true,
+                        // (and a `Cow<str>`, std's `From<Cow<'a, str>>` of it: whoami's `io::Error::new(kind, message)`)
+                        Ty::Struct(sid) if self.std_box_from(Ty::Dyn(object), t) && matches!(self.structs[self.base_of(sid) as usize].name.as_str(), "__CowStr" | "Cow") => true,
                         Ty::Box(inner) => supported(*inner),
                         value => supported(value),
                     } {

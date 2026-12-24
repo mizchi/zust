@@ -421,6 +421,48 @@ impl<'p> Solver<'p> {
                 return;
             }
         }
+        // (two values of one generic type with a reference to a slice against a reference to an array for an argument,
+        // `Option<&[u8]> == Some(&lang)` of a `lang: [u8; 2]` (whoami's lang_str_eq): the right operand coerces to the
+        // left's type there, so that argument is compared as the references are, not one type)
+        if let (Some(Shape::Adt(ba, sa, la)), Some(Shape::Adt(bb, sb, lb))) = (self.shape[fa as usize], self.shape[fb as usize])
+            && ba == bb && la == lb
+        {
+            let (xs, ys) = (self.adt_vars_of(sa, la), self.adt_vars_of(sb, lb));
+            let seq_ref = |s: &mut Self, v: u32| -> Option<(bool, u32)> {
+                let v = s.find(v);
+                match s.shape[v as usize] {
+                    Some(Shape::Ref(_, i)) => {
+                        let i = s.find(i);
+                        match s.shape[i as usize] {
+                            Some(Shape::Slc(e)) => Some((false, e)),
+                            Some(Shape::Arr(e, _)) => Some((true, e)),
+                            Some(Shape::Known(Ty::Slice(e))) => Some((false, s.known(*e))),
+                            Some(Shape::Known(Ty::Array(e, _))) => Some((true, s.known(*e))),
+                            _ => None,
+                        }
+                    }
+                    Some(Shape::Known(Ty::Ref(_, Ty::Slice(e)))) => Some((false, s.known(**e))),
+                    Some(Shape::Known(Ty::Ref(_, Ty::Array(e, _)))) => Some((true, s.known(**e))),
+                    _ => None,
+                }
+            };
+            let mut pairs = Vec::with_capacity(xs.len());
+            for (&x, &y) in xs.iter().zip(&ys) {
+                pairs.push(match (seq_ref(self, x), seq_ref(self, y)) {
+                    (Some((ax, ex)), Some((ay, ey))) if ax != ay => Some((ex, ey)),
+                    _ => None,
+                });
+            }
+            if pairs.iter().any(Option::is_some) {
+                for ((&x, &y), pair) in xs.iter().zip(&ys).zip(pairs) {
+                    match pair {
+                        Some((ex, ey)) => self.elem_hint(ex, ey),
+                        None => self.unify(x, y),
+                    }
+                }
+                return;
+            }
+        }
         let same_kind = shape_tag(&self.shape[fa as usize]) == shape_tag(&self.shape[fb as usize]);
         match (elem(self, fa), elem(self, fb)) {
             (Some(x), Some(y)) if !same_kind || matches!(self.shape[fa as usize], Some(Shape::Adt(..) | Shape::Known(Ty::Struct(_)))) => {
