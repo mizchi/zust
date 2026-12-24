@@ -1,0 +1,7 @@
+// An `Option` on its way to wasm and back: as slots (numbers), and as bytes
+export type Num = { a: Option<i32>, b: Option<Option<f64>>, c: bool }
+export type Text = { s: Option<String>, k: Option<Option<f64>>, u: Option<Num> }
+@wasm export fn step(o: Option<Option<i32>>) -> Option<Option<i32>> { match o { Some(Some(n)) => Some(Some(n + 1)), Some(None) => Some(None), None => None } }
+@wasm export fn nums(n: Num) -> Num { n }
+@wasm export fn wrap(o: Option<String>, d: Text) -> Array<Option<Option<String>>> { [Some(o), Some(d.s), None, Some(None)] }
+@wasm export fn same(d: Text) -> Text { d }

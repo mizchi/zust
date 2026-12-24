@@ -1,4 +1,4 @@
-// Native code: an `Option` goes between the modules as it is
+// Native code: an `Option` between modules
 import { half } from "./lib.zsc";
 
 native fn print(line: &str) { println!("{line}") }

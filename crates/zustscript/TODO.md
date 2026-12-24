@@ -80,8 +80,8 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
      - async の React コンポーネント(Server Components)は対象外
 3. **済: `Option` / `Result` と `?`**(README の「Option / Result と `?`」。提案 003 の A / B / D)。prelude、`?`、`if let`、メソッドと `try_map`
    - 残り
-     - 任意のフィールド `x?: T` と、TS との境界での `undefined` の変換(提案 003 の C)。`import type` で TS の任意のフィールドを読むのも、これが前提
-     - `zsc-prelude.d.ts`(今は `.d.ts` ごとに `Option` / `Result` を宣言するので、TS 側で 2 つのモジュールを `export *` すると衝突する)
+     - `import type` で TS の任意のフィールド `x?: T` を `Option<T>` として読む。`.zsc` での `x?: T`(リテラルで省略できる。提案 003 の C)
+     - `zsc-prelude.d.ts`(今は `.d.ts` ごとに `Result` を宣言するので、TS 側で 2 つのモジュールを `export *` すると衝突する)
      - `@wasm` での `Option` / `Result` のメソッド(今は Rust の enum `ZsOption`。std の `Option` に下ろすか)
      - `unwrap()` / `expect()`、`while let`、JSX の子の `Option<Jsx>`(提案 003 の E)
      - ユーザーの enum の `None` と prelude の `None` を同じファイルで使うこと(001 の修飾と一緒に)
@@ -174,7 +174,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 - **済: 判別キー、タグの文字列、フィールドの名前を enum ごとに選ぶ**(README の「enum の JS での形」)。`@tag(kind)`、`Circle { .. } = "circle"`。書かなければ今までの形
 - 既定の形(`TAG`、`_0`)を変えるか。別の enum の同名のバリアントが同じ TAG になること(`Parsed.None` と `Hit.None`)と、データなしの enum にデータつきのバリアントを足すと `.d.ts` の形が変わることは、`@tag` を書けば避けられる
 - TS 側でバリアントの値を作るコンストラクタ(`Shape.Circle(…)`、`Option` / `Result`)
-- **済: 公開関数の境界の `Option<T>` を `T | undefined` にする**(README の「Option / Result と `?`」)。`Result` は判別共用体のまま。JS の例外にする印(`@throws`。wasm_bindgen と同じ)は、要るとわかったら
+- **済: `Option<T>` の JS での表現を `T | undefined` にする**。境界だけの変換はやめた。レコードや配列の中でも TS と同じ値になる(README の「Option / Result と `?`」)。`Result` は判別共用体のまま。JS の例外にする印(`@throws`。wasm_bindgen と同じ)は、要るとわかったら
 
 ### 001 バリアント
 
@@ -203,7 +203,6 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 - `unwrap()` / `expect()`、`or` / `or_else` / `filter` / `flatten`
 - `handle` の本体と arm の中の `?` を、どの関数から返すことにするか
 - 関数の任意の引数(`fn f(x?: i32)`)と、バリアントの任意のフィールド
-- 境界で包んだ関数が、渡るたびに新しい関数になること(React の `memo`)
 - 例外を投げる `extern` の関数を `-> Result<T, String>` で受けること
 
 ### 文法の refine の残り(提案になっていないもの)

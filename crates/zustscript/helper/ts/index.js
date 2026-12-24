@@ -5,6 +5,8 @@
 // A schema: "i32" | "u32" | "i64" | "f32" | "f64" | "bool" | "str" | ["arr", schema] | ["rec", [[field, schema], ..]]
 //   | ["enum", key, [[tag, [[field, schema], ..]], ..]]: the variant's index (u32), then its fields. `key` is the
 //     property holding the tag (`TAG`, or a TS union's `kind`); null: the value is the tag string itself
+//   | ["opt", schema]: an `Option`, 0 or 1 (u32), then the value. `None` is `undefined`, `Some(x)` is `x`; an `x` that is
+//     such a value itself is in a box, `{ $some: true, _0: x }`
 
 const enc = new TextEncoder();
 // (a leading U+FEFF is part of the string, not a byte order mark to drop)
@@ -64,6 +66,13 @@ function put(w, s, v) {
     for (let i = 0; i < fs.length; i++) put(w, fs[i][1], v[fs[i][0]]);
     return;
   }
+  if (s[0] === "opt") {
+    room(w, 4);
+    w.view.setUint32(w.n, v == null ? 0 : 1, true);
+    w.n += 4;
+    if (v != null) put(w, s[1], v.$some === true ? v._0 : v);
+    return;
+  }
   if (s[0] === "arr") {
     room(w, 4);
     w.view.setUint32(w.n, v.length, true);
@@ -103,6 +112,14 @@ function get(r, s) {
     const fs = vr[1];
     for (let i = 0; i < fs.length; i++) Object.defineProperty(v, fs[i][0], { value: get(r, fs[i][1]), enumerable: true, writable: true, configurable: true });
     return v;
+  }
+  if (s[0] === "opt") {
+    const k = r.view.getUint32(r.i, true);
+    r.i += 4;
+    if (k > 1) throw new TypeError("zustscript-helper: no variant " + k);
+    if (k === 0) return undefined;
+    v = get(r, s[1]);
+    return v === undefined || v.$some === true ? { $some: true, _0: v } : v;
   }
   if (s[0] === "arr") {
     const n = r.view.getUint32(r.i, true);

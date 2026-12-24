@@ -11,6 +11,8 @@ export type Schema =
   | "str"
   | readonly ["arr", Schema]
   | readonly ["rec", ReadonlyArray<readonly [string, Schema]>]
+  /** an `Option`: 0 or 1, then the value; `undefined`, or the value (in `{ $some: true, _0 }` when it may be one itself) */
+  | readonly ["opt", Schema]
   /** an enum: the variant's index, then its fields; the key holds the tag (null: the value is the tag string) */
   | readonly ["enum", string | null, ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, Schema]>]>];
 
