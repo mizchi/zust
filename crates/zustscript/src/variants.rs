@@ -168,7 +168,7 @@ impl Pass<'_> {
             return;
         }
         if let Some(b) = &base {
-            self.err(b.pos, format!("`{v} {{ ..x }}`: a variant is written with all its fields (`..` is for records)"));
+            self.err(b.pos, format!("`{v} {{ ...x }}`: a variant is written with all its fields (`...` is for records)"));
         }
         let given_at: Vec<(String, Pos)> = given.iter().enumerate().map(|(k, (f, x))| (f.clone(), at.get(k).copied().unwrap_or(x.pos))).collect();
         let Some((fields, places)) = self.places(e.pos, &v, &given_at) else {

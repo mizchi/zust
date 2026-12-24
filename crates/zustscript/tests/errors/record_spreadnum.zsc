@@ -1,0 +1,2 @@
+// expect: `...` takes a record, found i32
+export fn g(x: i32) -> i32 { let r = { ...x, a: 1 }; 1 }

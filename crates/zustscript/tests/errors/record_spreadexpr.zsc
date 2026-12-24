@@ -1,0 +1,4 @@
+// expect: from a variable: `let r = ..; S { ...r }`
+type S = { a: i32, b: i32 }
+fn k() -> { a: i32, b: i32 } { { a: 1, b: 2 } }
+export fn g() -> S { S { ...k() } }

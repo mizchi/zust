@@ -1,0 +1,2 @@
+// expect: a record has a field
+export fn g() -> Jsx { <a style={{}}>x</a> }

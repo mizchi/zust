@@ -6,7 +6,7 @@ native fn print(line: &str) { println!("{line}") }
 
 @native export fn main() -> () {
   let l = Line { at: Range { name: "r", to: 3 } };
-  let m = Line { text: "two", ..l };
+  let m = Line { ...l, text: "two" };
   let n = Range { name: "s", label: m.text };
   print(`${l.text.unwrap_or("-")} ${m.text.unwrap_or("-")} ${n.label.unwrap_or("-")} ${m.at.to.unwrap_or(0)} ${n.from.unwrap_or(-1)} ${named("l").label.unwrap_or("-")}`);
 }

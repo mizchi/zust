@@ -24,7 +24,7 @@ export fn visible(todos: Array<Todo>, f: Filter) -> Array<Todo> {
 }
 
 fn toggle(t: Todo) -> Todo {
-  Todo { done: !t.done, ..t }
+  Todo { ...t, done: !t.done }
 }
 
 fn find_title(todos: Array<Todo>, id: i32) -> Option<String> {

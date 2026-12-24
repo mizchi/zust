@@ -173,30 +173,30 @@ export fn fold_kept() -> Array<i32> {
 // a field of a record in a local
 export fn field_push() -> i32 {
   let mut s = S { items: [], other: [7], n: 0 };
-  for i in range(0, 5) { s = S { items: s.items.push(i + s.items.len()), n: s.n + 1, ..s }; }
+  for i in range(0, 5) { s = S { ...s, items: s.items.push(i + s.items.len()), n: s.n + 1 }; }
   s.items.fold(0, (a, x) => a * 10 + x) + s.n + s.other.len()
 }
 // the field, or the whole record, is kept before the push
 export fn field_kept() -> Array<i32> {
   let mut s = S { items: [1], other: [], n: 0 };
   let items = s.items;
-  s = S { items: s.items.push(2), ..s };
+  s = S { ...s, items: s.items.push(2) };
   let old = s;
-  s = S { items: s.items.push(3), ..s };
+  s = S { ...s, items: s.items.push(3) };
   [items.len(), old.items.len(), s.items.len()]
 }
 // another field of the new record reads the array, or takes it
 export fn field_siblings() -> Array<i32> {
   let mut s = S { items: [1], other: [], n: 0 };
-  s = S { items: s.items.push(2), n: s.items.len(), ..s };
-  s = S { items: s.items.push(3), other: s.items, ..s };
-  s = S { items: s.items.push(4), ..s };
+  s = S { ...s, items: s.items.push(2), n: s.items.len() };
+  s = S { ...s, items: s.items.push(3), other: s.items };
+  s = S { ...s, items: s.items.push(4) };
   [s.n, s.items.len(), s.other.len()]
 }
 // the caller's record
 export fn field_param(p: S) -> i32 {
   let mut s = p;
-  s = S { items: s.items.push(1), ..s };
+  s = S { ...s, items: s.items.push(1) };
   s.items.len() * 10 + p.items.len()
 }
 // two arrays in a tuple, and the two exchanged

@@ -3,4 +3,4 @@ export type Range = { from?: i32, to?: i32, name: String, label?: String }
 fn size(r: Range) -> i32 { r.to.unwrap_or(10) - r.from.unwrap_or(0) }
 @wasm export fn sizes(n: i32) -> Array<i32> { [size(Range { name: "a" }), size(Range { name: "b", from: n }), size(Range { from: n, to: n * 2, name: "c", label: "l" }), size(Range { to: if n > 1 { Some(n) } else { None }, name: "d" })] }
 @wasm export fn named(s: String) -> Range { Range { name: "x", label: s } }
-@wasm export fn renamed(r: Range, s: String) -> Range { Range { label: s, to: 7, ..r } }
+@wasm export fn renamed(r: Range, s: String) -> Range { Range { ...r, label: s, to: 7 } }

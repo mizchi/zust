@@ -76,7 +76,7 @@ type P = { x: f64, y: f64 }
 }
 @wasm export fn points(n: i32) -> f64 {
   let mut ps = range(0, n).map((i) => P { x: i as f64, y: 0.0 });
-  for i in range(1, n) { ps[i] = P { y: ps[i - 1].x + ps[i - 1].y, ..ps[i] }; }
+  for i in range(1, n) { ps[i] = P { ...ps[i], y: ps[i - 1].x + ps[i - 1].y }; }
   ps[n - 1].y
 }
 @wasm export fn words(n: i32) -> String {

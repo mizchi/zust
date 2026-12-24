@@ -21,6 +21,8 @@ pub type Id = u32;
 /// Where the names are that the tree holds without a position. (An editor's questions need them, nothing else does)
 #[derive(Default)]
 pub struct Names {
+    /// what the parser warns of
+    pub warnings: Vec<(Pos, String)>,
     /// an expression's: a record literal's fields, a closure's parameters, the name after `::`, a `for`'s variable, the
     /// `let mut`s of a block, the continuations of a `handle`, an assigned local
     pub expr: HashMap<Id, Vec<Pos>>,
@@ -46,6 +48,8 @@ pub enum TyS {
     /// `Int`, `Array<T>`, `Todo`, a generic parameter
     Name(String, Vec<TyS>, Pos),
     Tuple(Vec<TyS>),
+    /// `{ x: f64, note?: String }`: the fields, which are optional (each with its `T`), and where
+    Rec(Vec<(String, TyS, bool, Pos)>),
     Fn(Vec<TyS>, Box<TyS>),
     Unit,
 }
@@ -110,7 +114,8 @@ pub enum EK {
     Match(Box<Expr>, Vec<Arm>),
     Block(Vec<Stmt>, Option<Box<Expr>>),
     Closure(Vec<(String, Option<TyS>)>, Box<Expr>),
-    /// `Todo { done: true, ..t }`
+    /// `Todo { ...t, done: true }`. The name is empty in one without (`{ x: 1 }`), until [`desugar_methods`] writes that
+    /// of the type it was given
     Record(String, Vec<(String, Expr)>, Option<Box<Expr>>),
     Array(Vec<Expr>),
     Tuple(Vec<Expr>),
@@ -605,6 +610,26 @@ pub fn desugar_methods(items: &mut [Item], info: &mut crate::check::Info) {
                 && matches!(info.callee.get(&e.id), Some(crate::check::Callee::Fn))
             {
                 e.kind = EK::Var(format!("{tn}${c}"));
+            }
+            // (`Stats { ...s }` of a record without a name: the fields one by one)
+            if let Some(names) = info.spread.remove(&e.id) {
+                let EK::Record(_, fs, base) = &mut e.kind else { unreachable!() };
+                let b = base.take().unwrap();
+                for (f, t) in names {
+                    let (from, id) = (next, next + 1);
+                    next += 2;
+                    info.ty.insert(from, info.ty[&b.id].clone());
+                    info.callee.insert(from, info.callee[&b.id].clone());
+                    info.ty.insert(id, t);
+                    let x = Expr { id: from, pos: b.pos, kind: b.kind.clone() };
+                    fs.push((f.clone(), Expr { id, pos: b.pos, kind: EK::Field(Box::new(x), f) }));
+                }
+            }
+            if let EK::Record(n, ..) = &mut e.kind
+                && n.is_empty()
+                && let Some(crate::check::Ty::Named(t, _)) = info.ty.get(&e.id)
+            {
+                n.clone_from(t);
             }
             if info.implicit_some.remove(&e.id) {
                 let (id, some) = (next, next + 1);

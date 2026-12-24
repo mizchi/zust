@@ -216,7 +216,7 @@ impl Offer<'_> {
                     if !always {
                         self.variants(|_, e| !e.is_effect());
                     }
-                    let mut rs: Vec<String> = self.ck.info.records.keys().cloned().collect();
+                    let mut rs: Vec<String> = self.ck.info.records.keys().filter(|n| crate::check::anon_fields(n).is_none()).cloned().collect();
                     rs.sort();
                     rs.iter().for_each(|r| self.declared(r, Kind::Record, (true, r, ""), String::new, 1));
                 }
@@ -264,7 +264,7 @@ impl Offer<'_> {
     /// The types: all (`written`), or those an expression starts with (`Point { .. }`, `Shape::Dot`, `Map::new()`)
     fn types(&mut self, written: bool) {
         let i = &self.ck.info;
-        let mut ns: Vec<(String, Kind)> = i.records.keys().map(|n| (n.clone(), Kind::Record)).collect();
+        let mut ns: Vec<(String, Kind)> = i.records.keys().filter(|n| crate::check::anon_fields(n).is_none()).map(|n| (n.clone(), Kind::Record)).collect();
         ns.extend(i.enums.iter().filter(|e| !e.1.is_effect()).map(|e| (e.0.clone(), Kind::Enum)));
         if written {
             ns.extend(i.ext_types.keys().map(|n| (n.clone(), Kind::Type)));
@@ -379,6 +379,11 @@ fn Card(p: Props) -> Jsx { <p>{p.title}</p> }
         assert_eq!(in_types("fn f() -> Shape { Shape:: }\n                         ^\n"), "Dot Circle");
         assert_eq!(in_types("fn f() -> P { P::z }\n                  ^\n"), "sum zero_p");
         assert_eq!(in_types("fn f() -> P { P { x: 1, n\n                         ^\n}\n"), "name");
+        // (a record without a name: of the type wanted there; and its own fields)
+        assert_eq!(in_types("fn f() -> P { { x: 1, n\n                       ^\n}\n"), "name");
+        assert_eq!(in_types("fn f(r: { a: i32, b: i32 }) -> i32 { r.\n                                       ^\n}\n"), "a b");
+        assert_eq!(in_types("fn f() -> i32 { let r = { a: 1, b: 2 }; r.\n                                          ^\n}\n"), "a b");
+        assert_eq!(in_types("fn g(r: { a: i32 }) -> i32 { 1 }\nfn f() -> i32 { let  }\n                    ^\n"), "P Props");
         assert_eq!(in_types("fn f(p: P) -> i32 { let P { x, } = p; x }\n                              ^\n"), "name");
         assert_eq!(in_types("fn f() -> Jsx { <div><Card title=\"a\" o\n                                      ^\n"), "onPick");
         assert_eq!(in_types("fn f() -> Jsx { <div><C</div> }\n                       ^\n"), "Card");

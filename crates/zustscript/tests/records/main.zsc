@@ -1,0 +1,54 @@
+import { count, label } from "./shapes.zsc";
+
+export type Todo = { id: i32, title: String, note?: String }
+export type Stats = { total: i32, done: i32 }
+type Point = { x: f64, y: f64 }
+type Pair<A, B> = { a: A, b: B }
+type Tree = { value: i32, kids: Array<{ name: String, tree: Tree }> }
+
+fn save(t: Todo) -> String { `${t.id}:${t.title}:${match t.note { Some(n) => n, None => "-" }}` }
+fn len2(p: Point) -> f64 { p.x * p.x + p.y * p.y }
+
+// a literal is of the type it is used as, also through a variable
+export fn direct() -> String { save({ id: 1, title: "a", note: "n" }) }
+export fn through() -> String {
+  let t = { id: 2, title: "b" };
+  let id = t.id + 1;
+  `${save(t)} ${id}`
+}
+export fn list() -> f64 { [{ x: 1.0, y: 2.0 }, { y: 0.0, x: 3.0 }].map(len2).fold(0.0, (a, b) => a + b) }
+export fn typed() -> Todo { let t: Todo = { title: "c", id: 3 }; t }
+export fn returned(id: i32) -> Todo { { id, title: "d" } }
+export fn pair() -> Pair<i32, { x: f64, y: f64 }> { { a: 1, b: { x: 1.0, y: 2.0 } } }
+
+// one that no use gives a name
+export fn free() -> String { let r = { x: 1, name: "n" }; `${r.name}${r.x}` }
+export fn grouped(xs: Array<i32>) -> Array<{ value: i32, double: i32 }> { xs.map((x) => { value: x, double: x * 2 }) }
+export fn stats(xs: Array<bool>) -> Stats { let c = count(xs); Stats { ...c } }
+export fn stats_plus(xs: Array<bool>) -> Stats { let c = count(xs); Stats { ...c, total: c.total + 1 } }
+export fn counted(xs: Array<bool>) -> String { label(count(xs)) }
+export fn opt(r: { x: i32, note?: String }) -> { x: i32, note?: String } { { ...r, x: r.x + 1 } }
+export fn opt_new() -> { x: i32, note?: String, id: i32 } { { x: 1, id: 2 } }
+export fn opt_some() -> { x: i32, note?: String } { { x: 1, note: "s" } }
+export fn same(a: { x: i32, y: i32 }, b: { y: i32, x: i32 }) -> bool { a == b && a == { x: a.x, y: a.y } }
+export fn tree(n: i32) -> Tree { { value: n, kids: if n == 0 { [] } else { [{ name: "k", tree: tree(n - 1) }] } } }
+fn swap<A, B>(r: { a: A, b: B }) -> { a: B, b: A } { { a: r.b, b: r.a } }
+export fn swapped() -> { a: String, b: i32 } { swap({ a: 1, b: "s" }) }
+
+// an update: of the type it starts from
+export fn renamed(t: Todo, title: String) -> Todo { { ...t, title } }
+export fn literal_update() -> String { let t = { id: 1, title: "a" }; let u = { ...t, title: "u" }; save(u) }
+export fn branch(b: bool) -> i32 { let r = if b { { x: 1, y: 2 } } else { { x: 3, y: 4 } }; r.x + r.y }
+export fn matched(o: Option<i32>) -> { x: i32, } { match o { Some(x) => { x, }, None => { x: 0 } } }
+export fn called() -> i32 { let r = { inc: (x) => x + 1, n: 2 }; r.inc(r.n) }
+export fn made(xs: Array<i32>) -> i32 { let mk = (x) => { x, y: x + 1 }; let r = mk(1); r.y + xs.map(mk).fold(0, (n, p) => n + p.y) }
+fn add<T: Num>(r: { a: T, b: T }) -> T { r.a + r.b }
+export fn added() -> f64 { add({ a: 1.5, b: 2.0 }) + f64_of({ n: add({ a: 1, b: 2 }) }) }
+fn f64_of(r: { n: i32 }) -> f64 { r.n as f64 }
+fn checked(x: Option<{ a: i32 }>) -> Result<{ a: i32 }, { code: i32 }> { match x { Some(r) => Ok(r), None => Err({ code: 1 }) } }
+export fn tried(a: i32) -> i32 {
+  let r = if a == 0 { checked(None) } else { checked(Some({ a, })) };
+  match r { Ok(r) => r.a, Err(e) => 0 - e.code }
+}
+export async fn later() -> { a: i32 } { { a: 1 } }
+export fn counted_up(on: bool) -> i32 { let mut s = { n: 0, on }; while s.n < 3 { s = { ...s, n: s.n + 1 }; } s.n }

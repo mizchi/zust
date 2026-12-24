@@ -180,6 +180,8 @@ fn compile() {
         sources.seen.lock().unwrap().iter().for_each(|f| println!("{}", f.display()));
     }
     if !a.ok() {
+        // (they may say why: `Some({ x })` holds x, not a record)
+        report_warnings(&file, &src, &a.warnings);
         if !a.errors.is_empty() {
             report(&file, &src, &a.errors);
         }

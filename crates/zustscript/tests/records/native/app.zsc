@@ -1,0 +1,14 @@
+import { count, label } from "../shapes.zsc";
+type Stats = { done: i32, total: i32, note?: String }
+type User = { name: String, age?: i32 }
+fn twice(s: Stats) -> Stats { { ...s, total: s.total * 2 } }
+fn who(u: User) -> String { u.name }
+native fn say(s: &str) { println!("{s}") }
+@native export fn main() -> () {
+  let u = { name: "ann" };
+  let c = count([true, false, true]);
+  let d = { ...c, done: c.total - c.done };
+  let s = Stats { ...c };
+  let t = twice(s);
+  say(`${label(c)} ${d.done} ${who(u)} ${t.total}${t.done}`);
+}

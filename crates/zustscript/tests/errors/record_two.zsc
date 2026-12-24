@@ -1,0 +1,3 @@
+// expect: one `...` in a record
+type S = { a: i32, b: i32 }
+export fn g(s: S) -> S { { ...s, ...s } }

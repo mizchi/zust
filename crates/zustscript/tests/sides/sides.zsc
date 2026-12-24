@@ -30,7 +30,7 @@ fn loud(s: Stat) -> String { shout(s.line()) }
 
 @native export fn report(name: String, text: String) -> String {
   let s = stat(name, text);
-  loud(Stat { words: twice(s.words), ..s })
+  loud(Stat { ...s, words: twice(s.words) })
 }
 
 export fn count(text: String) -> i32 { stat("", text).words }

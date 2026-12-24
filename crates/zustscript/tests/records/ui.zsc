@@ -1,0 +1,6 @@
+extern "react-dom/server" fn renderToStaticMarkup(e: Jsx) -> String = "renderToStaticMarkup";
+type Props = { style: { color: String, fontSize: i32 } }
+fn Box(p: Props) -> Jsx { <b style={p.style}>x</b> }
+export fn page(color: String) -> String {
+  renderToStaticMarkup(<div style={{ color, padding: 4 }}><i style={{ color }}>y</i><Box style={{ color: "red", fontSize: 3 }} /></div>)
+}
