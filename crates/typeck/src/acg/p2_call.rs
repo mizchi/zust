@@ -7054,7 +7054,11 @@ impl Cx<'_> {
                     let Some(Ty::Param(g)) = sig.self_ty else { return true };
                     let mut sol = vec![None; sig.generics.len()];
                     sol[g as usize] = Some(receiver);
-                    self.solve_from_fn_bounds(sig, &mut sol);
+                    // A failed input match is not an unconstrained variable.
+                    // FnOnce(&A) cannot take a by-value argument here.
+                    if !self.solve_callable_bounds(sig, &mut sol, Some(g as usize)) {
+                        return false;
+                    }
                     sig.generics.iter().zip(sol).all(|((_, bounds), ty)| {
                         ty.is_none_or(|t| t == receiver || bounds.iter().all(|bound| prog.implements(t, bound)))
                     })
@@ -22758,29 +22762,41 @@ impl Cx<'_> {
     #[cold]
     #[inline(never)]
     fn solve_from_fn_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+        self.solve_callable_bounds(sig, sol, None);
+    }
+
+    fn solve_callable_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>], exact_input: Option<usize>) -> bool {
         let mut open = sol.iter().filter(|s| s.is_none()).count();
         for _ in 0..sig.generics.len() {
-            self.solve_from_fn_bounds_once(sig, sol);
+            if !self.solve_from_fn_bounds_once(sig, sol, exact_input) { return false; }
             let now = sol.iter().filter(|s| s.is_none()).count();
             if now == 0 || now == open {
                 break;
             }
             open = now;
         }
+        true
     }
 
-    fn solve_from_fn_bounds_once(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+    fn solve_from_fn_bounds_once(&self, sig: &FnSig, sol: &mut [Option<Ty>], exact_input: Option<usize>) -> bool {
         let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
         for (k, (_, bs)) in sig.generics.iter().enumerate() {
             let Some((ps, r)) = sol.get(k).copied().flatten().and_then(|ct| self.prog.callable_sig(ct)) else { continue };
             for b in bs {
                 let Some((_, bps, bret)) = crate::ast_summary::parse_fn_bound(b) else { continue };
                 if bps.len() != ps.len() {
+                    if exact_input == Some(k) { return false; }
                     continue;
                 }
                 for (bp, &x) in bps.iter().zip(&ps) {
                     if let Ok(bp) = self.prog.resolve_bound_g(bp, &names, sig.self_ty) {
-                        self.prog.match_ty(bp, x, sol);
+                        if exact_input == Some(k) && !self.prog.has_param(x) && !self.prog.holds_placeholder(x, 0)
+                            && !matches!(bp, Ty::Assoc(_))
+                        {
+                            if !self.prog.match_ty_exact(bp, x, sol) { return false; }
+                        } else {
+                            self.prog.match_ty(bp, x, sol);
+                        }
                     }
                 }
                 if let Ok(bret) = self.prog.resolve_bound_g(&bret, &names, sig.self_ty) {
@@ -22788,6 +22804,7 @@ impl Cx<'_> {
                 }
             }
         }
+        true
     }
 }
 
