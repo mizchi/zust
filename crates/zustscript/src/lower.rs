@@ -1766,6 +1766,12 @@ impl<'a> Lower<'a> {
                 let mut parts = fields.iter().map(|(f, x)| Ok(format!("{}: {}", local(f), self.expr(x)?))).collect::<LResult<Vec<_>>>()?;
                 if let Some(b) = base {
                     parts.push(format!("..{}", self.expr(b)?));
+                } else {
+                    let left: Vec<String> = self.info.records[n].optional.iter().filter(|f| !fields.iter().any(|x| x.0 == **f)).cloned().collect();
+                    for f in left {
+                        self.used.insert("Option".into());
+                        parts.push(format!("{}: {}::None", local(&f), rs_type("Option")));
+                    }
                 }
                 val(format!("{} {{ {} }}", rs_type(n), parts.join(", ")))
             }

@@ -106,6 +106,8 @@ pub enum On {
 pub struct RecordDef {
     pub params: Vec<String>,
     pub fields: Vec<(String, Ty)>,
+    /// the fields a literal may leave out (`note?: T`, an `Option<T>`)
+    pub optional: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -196,6 +198,12 @@ pub struct Info {
     pub direct: BTreeSet<String>,
     /// The type of each expression (Rust lowering, and what the JS of an `Option` is)
     pub ty: HashMap<Id, Ty>,
+    /// the values given to an optional field `note?: T` that are a `T`, not an `Option<T>` (ast::desugar_methods puts
+    /// each in a `Some`)
+    pub implicit_some: HashSet<Id>,
+    /// the fields of TS types that may hold a `null`: (the type, the variant or "", the field in JS). Read, it is a
+    /// `None` like another: `undefined`
+    pub nulls: HashSet<(String, String, String)>,
     /// each `?`: the enum of its value (`Option` / `Result`)
     pub tries: HashMap<Id, String>,
     /// `==` / `!=` that compare values with parts (arrays, records, enums with data, tuples): by content, in JS with
@@ -495,6 +503,15 @@ pub(crate) fn promised(t: &Ty) -> Option<Ty> {
         Ty::Named(n, a) if n == "Promise" && a.len() == 1 => Some(a[0].clone()),
         _ => None,
     }
+}
+
+/// Can a `T` be told from an `Option<T>` (`t`, the type of an optional field), whatever the inference decides later
+fn takes_value(t: &Ty) -> bool {
+    matches!(t, Ty::Named(n, a) if n == "Option" && match &a[0] {
+        Ty::Unit | Ty::Param(_) | Ty::Var(_) => false,
+        Ty::Named(m, _) => m != "Option",
+        _ => true,
+    })
 }
 
 pub(crate) fn subst_named(t: &Ty, m: &HashMap<String, Ty>) -> Ty {
@@ -1042,7 +1059,7 @@ impl Checker {
             }
             match it {
                 Item::Record { name, params, .. } => {
-                    self.info.records.insert(name.clone(), RecordDef { params: params.clone(), fields: vec![] });
+                    self.info.records.insert(name.clone(), RecordDef { params: params.clone(), fields: vec![], optional: vec![] });
                 }
                 Item::Enum { name, params, .. } => {
                     self.info.enums.insert(name.clone(), EnumDef { params: params.clone(), variants: vec![], ops: HashMap::new(), ts: None });
@@ -1064,10 +1081,14 @@ impl Checker {
         }
         for it in items {
             self.note_item(it);
+            if let Item::Record { name, from: Some(f), .. } | Item::Enum { name, from: Some(f), .. } = it {
+                self.info.nulls.extend(f.nulls.iter().map(|(v, m)| (name.clone(), v.clone(), m.clone())));
+            }
             match it {
-                Item::Record { name, params, fields, .. } => {
+                Item::Record { name, params, fields, optional, .. } => {
                     let fs = fields.iter().map(|(f, t)| (f.clone(), self.ty_of(t, params))).collect();
-                    self.info.records.get_mut(name).unwrap().fields = fs;
+                    let r = self.info.records.get_mut(name).unwrap();
+                    (r.fields, r.optional) = (fs, optional.clone());
                 }
                 Item::Enum { name, params, variants, pos, from, shape } => {
                     let mut vs = vec![];
@@ -2658,6 +2679,8 @@ impl Checker {
                 let params = r.params.clone();
                 let mut all: Vec<Ty> = r.fields.iter().map(|f| f.1.clone()).collect();
                 let names: Vec<String> = r.fields.iter().map(|f| f.0.clone()).collect();
+                let optional = r.optional.clone();
+                let takes: Vec<bool> = r.fields.iter().map(|(f, t)| optional.contains(f) && takes_value(t)).collect();
                 all.extend(params.iter().map(|p| Ty::Param(p.clone())));
                 let inst = self.instantiate(&params, &all);
                 let (ftys, targs) = inst.split_at(names.len());
@@ -2672,8 +2695,7 @@ impl Checker {
                         continue;
                     };
                     self.note(self.at(e.id, nth), f, || What::Member(rt.clone(), ftys[k].clone()));
-                    let t = self.infer(x, Some(&ftys[k]));
-                    self.unify(x.pos, &t, &ftys[k]);
+                    self.field_value(x, &ftys[k], takes[k]);
                 }
                 match base {
                     Some(b) => {
@@ -2681,7 +2703,7 @@ impl Checker {
                         self.unify(b.pos, &bt, &rt);
                     }
                     None => {
-                        let missing: Vec<&String> = names.iter().filter(|m| !fields.iter().any(|f| f.0 == **m)).collect();
+                        let missing: Vec<&String> = names.iter().filter(|m| !optional.contains(m) && !fields.iter().any(|f| f.0 == **m)).collect();
                         if !missing.is_empty() {
                             let m = missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("`, `");
                             self.err(pos, format!("missing field(s) `{m}` of `{n}`"));
@@ -2862,6 +2884,40 @@ impl Checker {
         if nf == 0 { rt } else { Ty::Fn(inst[..nf].to_vec(), Box::new(rt)) }
     }
 
+    /// The value `x` of a field of type `ft`. `takes`: the field is `note?: T`, and takes a `T` as `Some` of it
+    fn field_value(&mut self, x: &Expr, ft: &Ty, takes: bool) {
+        let Ty::Named(_, a) = ft else {
+            let t = self.infer(x, Some(ft));
+            return self.unify(x.pos, &t, ft);
+        };
+        // (`Some(..)` / `None`, or an `if` that ends in one, is checked as the `Option` it is)
+        if !takes || self.ends_in_option(x) {
+            let t = self.infer(x, Some(ft));
+            return self.unify(x.pos, &t, ft);
+        }
+        let t = self.infer(x, Some(&a[0]));
+        match self.resolve(&t) {
+            Ty::Named(n, _) if n == "Option" => self.unify(x.pos, &t, ft),
+            _ => {
+                self.info.implicit_some.insert(x.id);
+                self.unify(x.pos, &t, &a[0]);
+            }
+        }
+    }
+
+    /// Is a value of `x` written as a variant of `Option`
+    fn ends_in_option(&self, x: &Expr) -> bool {
+        match &x.kind {
+            EK::Var(n) => self.info.variant_of.get(n).is_some_and(|e| e == "Option"),
+            EK::Path(e, _) => e == "Option",
+            EK::Call(f, _) => matches!(f.kind, EK::Var(_) | EK::Path(..)) && self.ends_in_option(f),
+            EK::If(_, a, b) => self.ends_in_option(a) || b.as_ref().is_some_and(|b| self.ends_in_option(b)),
+            EK::Match(_, arms) => arms.iter().any(|a| self.ends_in_option(&a.body)),
+            EK::Block(_, Some(t)) => self.ends_in_option(t),
+            _ => false,
+        }
+    }
+
     fn jsx(&mut self, j: &Jsx) {
         if self.wanted(&j.tag) {
             self.found(Place::Component);
@@ -2876,11 +2932,14 @@ impl Checker {
                     for k in [0, j.attrs.len() + 1] {
                         self.note(self.pat_at(j.pos, k), &j.tag, || What::Fn(j.tag.clone(), ft.clone()));
                     }
+                    let (mut optional, mut takes) = (vec![], vec![]);
                     let fields = match args.first() {
                         // (a generic record of props: its fields at the component's type arguments)
                         Some(Ty::Named(n, targs)) if self.info.records.contains_key(n) => {
                             let r = &self.info.records[n];
                             let m: HashMap<String, Ty> = r.params.iter().cloned().zip(targs.iter().cloned()).collect();
+                            optional = r.optional.clone();
+                            takes = r.fields.iter().filter(|(f, t)| optional.contains(f) && takes_value(t)).map(|f| f.0.clone()).collect();
                             r.fields.iter().map(|(f, t)| (f.clone(), Self::subst_params(t, &m))).collect()
                         }
                         None => vec![],
@@ -2903,8 +2962,7 @@ impl Checker {
                                 if let Some(owner) = args.first() {
                                     self.note(self.pat_at(j.pos, nth + 1), a, || What::Member(owner.clone(), ft.clone()));
                                 }
-                                let t = self.infer(x, Some(ft));
-                                self.unify(x.pos, &t, ft);
+                                self.field_value(x, ft, takes.contains(a));
                             }
                             None => {
                                 self.err(x.pos, format!("component `{}` has no prop `{a}`", j.tag));
@@ -2913,7 +2971,7 @@ impl Checker {
                         }
                     }
                     for (f, _) in &fields {
-                        if f != "children" && !j.attrs.iter().any(|a| a.0 == *f) {
+                        if f != "children" && !optional.contains(f) && !j.attrs.iter().any(|a| a.0 == *f) {
                             self.err(j.pos, format!("missing prop `{f}` of <{}>", j.tag));
                         }
                     }

@@ -80,7 +80,8 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
      - async の React コンポーネント(Server Components)は対象外
 3. **済: `Option` / `Result` と `?`**(README の「Option / Result と `?`」。提案 003 の A / B / D)。prelude、`?`、`if let`、メソッドと `try_map`
    - 残り
-     - **済: `import type` で TS の任意のフィールド `x?: T` を `Option<T>` として読む**。残り: `T | null` だけのフィールド、`(T | undefined)[]`、`.zsc` での `x?: T`(リテラルで省略できる。提案 003 の C)
+     - **済: `import type` で TS の任意のフィールド `x?: T` を `Option<T>` として読む**。残り: `T | null` だけのフィールド、`(T | undefined)[]`
+     - **済: `.zsc` での `note?: T`**(レコードのリテラルと JSX の属性で省略でき、`T` の値をそのまま書ける。提案 003 の C)
      - `zsc-prelude.d.ts`(今は `.d.ts` ごとに `Result` を宣言するので、TS 側で 2 つのモジュールを `export *` すると衝突する)
      - `@wasm` での `Option` / `Result` のメソッド(今は Rust の enum `ZsOption`。std の `Option` に下ろすか)
      - `unwrap()` / `expect()`、`while let`、JSX の子の `Option<Jsx>`(提案 003 の E)

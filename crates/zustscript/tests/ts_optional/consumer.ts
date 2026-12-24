@@ -1,5 +1,7 @@
 // @ts-ignore: no @types/node here
 import assert from "node:assert/strict";
+import { destructured, field, matched, or, variant } from "./nulls.js";
+import type { E } from "./nulls_types.ts";
 import { back_w, f64, fresh, in_city, label, nick, nick_w, read, rename, same, shape_w, tags, write, zip } from "./users.js";
 import type { User } from "./model.js";
 
@@ -23,4 +25,8 @@ assert.ok(same(back_w(ana), ana) && same(back_w(bare), bare));
 assert.deepEqual([shape_w({ kind: "circle", r: 2 }), shape_w({ kind: "empty", why: "w" })], [{ kind: "circle", r: 2, label: undefined }, { kind: "empty", why: "w" }]);
 // @ts-expect-error: `null` is not one of model.ts's `nick`
 nick({ id: 1, nick: null, age: 1 });
+const z = { zip: null };
+const at: E = { kind: "one", at: null };
+assert.deepEqual([field(z), destructured(z), matched(z), variant(at), or(z)], [undefined, [undefined, undefined], undefined, undefined, "-"]);
+assert.deepEqual([field({ zip: "1" }), destructured({ zip: "1", nick: "n" }), matched({ zip: "2" }), variant({ kind: "one", at: 0 })], ["1", ["1", "n"], "2", 0]);
 console.log("ok");

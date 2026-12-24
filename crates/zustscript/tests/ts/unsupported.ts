@@ -21,3 +21,8 @@ type Inter = { kind: "a" } & { extra: number };
 export type UsesInter = Inter | { kind: "b" };
 export interface Dup { a: number; a: string }
 export interface Proto { __proto__: string }
+export type OptTagLines = {
+  kind?: "a"
+} | {
+  kind: "b"
+};

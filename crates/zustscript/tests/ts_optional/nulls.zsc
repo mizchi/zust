@@ -1,0 +1,7 @@
+// A `null` TS holds in a field is a `None`, `undefined`, however the field is read
+import type { A, E } from "./nulls_types.ts";
+export fn field(a: A) -> Option<String> { a.zip }
+export fn destructured(a: A) -> Array<Option<String>> { let A { zip, nick: n } = a; [zip, n] }
+export fn matched(a: A) -> Option<String> { match a { A { nick: Some(_), .. } => None, A { zip, .. } => zip } }
+export fn variant(e: E) -> Option<f64> { match e { One(at) => at, Two => None } }
+export fn or(a: A) -> String { a.zip.unwrap_or("-") }

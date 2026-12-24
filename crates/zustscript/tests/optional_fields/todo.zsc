@@ -1,0 +1,40 @@
+// Optional fields: `note?: T` is an `Option<T>` that a literal may leave out, and that takes a `T` as it is
+import type { User } from "./user.ts";
+
+export enum Kind { Home, Work(String) }
+export type Place = { city: String, zip?: String }
+export type Todo = { id: i32, title: String, note?: String, tags?: Array<String>, due?: i32, kind?: Kind, at?: Place, on?: fn(i32) -> i32, twice?: Option<i32>, seen: Option<bool> }
+type Box<T> = { name: String, value?: T }
+
+fn todo(id: i32) -> Todo { Todo { id, title: `t${id}`, seen: None } }
+fn maybe(s: String) -> Option<String> { if s.is_empty() { None } else { Some(s) } }
+
+export fn bare() -> Todo { todo(1) }
+export fn full() -> Todo {
+  Todo { id: 2, title: "full", note: "n", tags: ["a"], due: 1 + 2, kind: Work("w"), at: Place { city: "Oslo", zip: "0150" }, on: (x) => x + 1, twice: Some(Some(4)), seen: Some(true) }
+}
+// (an `Option` goes in as it is: a call's, a field's, one written out, one of an `if` or a `match`)
+export fn options(s: String, t: Todo) -> Array<Todo> {
+  let note = maybe(s);
+  let half = Todo { id: 3, title: "o", note, tags: t.tags, due: Some(5), kind: None, seen: None };
+  [half, Todo { note: maybe(s), due: if s.is_empty() { None } else { Some(s.len()) }, ..half },
+   Todo { note: match s.len() { 0 => None, _ => Some("m") }, due: if s.is_empty() { 0 } else { 1 }, twice: None, ..half }]
+}
+export fn with_note(t: Todo, s: String) -> Todo { Todo { note: s, ..t } }
+export fn note(t: Todo) -> String { match t { Todo { note: Some(n), .. } => n, _ => "-" } }
+export fn call(t: Todo) -> i32 { match t.on { Some(f) => f(1), None => -1 } }
+export fn same() -> Array<bool> {
+  let p = Place { city: "a" };
+  [p == Place { city: "a", zip: None }, p == Place { zip: "1", ..p }]
+}
+export fn json() -> String { json_encode(Place { city: "Rome" }) }
+export fn place(s: String) -> Result<Place, String> { json_decode(s) }
+fn unbox<T>(b: Box<T>, d: T) -> T { b.value.unwrap_or(d) }
+export fn boxes() -> Array<i32> { [unbox(Box { name: "a" }, 1), unbox(Box { name: "b", value: Some(2) }, 1)] }
+// (a TS type's `x?: T` too)
+export fn user(id: f64) -> User { User { id, name: "u" } }
+export fn named(id: f64) -> User { User { id, name: "u", nick: "n", team: "red" } }
+
+type RowProps = { todo: Todo, subtitle?: String, children?: Jsx }
+export fn Row(p: RowProps) -> Jsx { <li>{p.todo.title}: {p.subtitle.unwrap_or("none")}</li> }
+export fn List() -> Jsx { <ul><Row todo={todo(1)} /><Row todo={todo(2)} subtitle="two" /><Row todo={full()} subtitle={full().note} /></ul> }

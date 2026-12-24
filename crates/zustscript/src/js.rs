@@ -939,33 +939,50 @@ impl<'a> Js<'a> {
             if let Pat::Bind(n, _) = p {
                 self.push_local(n, &t);
             } else {
-                let lhs = self.pat_lhs(p);
-                self.line(&format!("const {lhs} = {t};"));
+                self.destructure(p, &t);
             }
             return;
         }
         let v = self.expr(x);
         match p {
             Pat::Wild => self.line(&format!("{v};")),
-            _ => {
-                let lhs = self.pat_lhs(p);
-                self.line(&format!("const {lhs} = {v};"));
-            }
+            _ => self.destructure(p, &v),
         }
     }
 
-    /// An irrefutable pattern as a JS binding target (`[a, b]`)
-    fn pat_lhs(&mut self, p: &Pat) -> String {
+    /// `const { a, b } = v;`
+    fn destructure(&mut self, p: &Pat, v: &str) {
+        let mut nulls = vec![];
+        let lhs = self.pat_lhs(p, &mut nulls);
+        self.line(&format!("const {lhs} = {v};"));
+        for (n, t) in nulls {
+            self.line(&format!("const {n} = {t} ?? undefined;"));
+        }
+    }
+
+    /// `x`, the field `f` of a value of type `t`: a `null` TS may hold there is `undefined`
+    fn unnull(&self, x: String, t: &Ty, v: &str, f: &str) -> String {
+        let Ty::Named(n, _) = t else { return x };
+        if !self.info.nulls.is_empty() && self.info.nulls.contains(&(n.clone(), v.into(), f.into())) { format!("({x} ?? undefined)") } else { x }
+    }
+
+    /// An irrefutable pattern as a JS binding target (`[a, b]`). `nulls`: the names of fields TS may hold a `null` in,
+    /// and what holds each as it is
+    fn pat_lhs(&mut self, p: &Pat, nulls: &mut Vec<(String, String)>) -> String {
         match p {
             Pat::Bind(n, _) => self.bind(n),
-            Pat::Tuple(ps) => format!("[{}]", ps.iter().map(|p| if matches!(p, Pat::Wild) { String::new() } else { self.pat_lhs(p) }).collect::<Vec<_>>().join(", ")),
-            Pat::Record(_, fs, _, _) => {
+            Pat::Tuple(ps) => format!("[{}]", ps.iter().map(|p| if matches!(p, Pat::Wild) { String::new() } else { self.pat_lhs(p, nulls) }).collect::<Vec<_>>().join(", ")),
+            Pat::Record(rec, fs, _, _) => {
                 let plain = |f: &str| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') && !f.starts_with(|c: char| c.is_ascii_digit());
                 let parts: Vec<String> = fs
                     .iter()
                     .filter(|f| !matches!(f.1, Pat::Wild))
                     .map(|(f, p)| {
-                        let lhs = self.pat_lhs(p);
+                        let mut lhs = self.pat_lhs(p, nulls);
+                        if matches!(p, Pat::Bind(..)) && self.info.nulls.contains(&(rec.clone(), String::new(), f.clone())) {
+                            let t = self.fresh();
+                            nulls.push((std::mem::replace(&mut lhs, t.clone()), t));
+                        }
                         let key = if plain(f) { f.clone() } else { js_str(f) };
                         if lhs == key { lhs } else { format!("{key}: {lhs}") }
                     })
@@ -1054,12 +1071,17 @@ impl<'a> Js<'a> {
                     return;
                 }
                 for (k, p) in subs.iter().enumerate() {
-                    self.pat_binds(p, &format!("{s}.{}", self.field_key(&en, v, k)), &ts[k], out);
+                    let key = self.field_key(&en, v, k);
+                    let x = format!("{s}.{key}");
+                    let x = if matches!(p, Pat::Bind(..)) { self.unnull(x, t, v, &key) } else { x };
+                    self.pat_binds(p, &x, &ts[k], out);
                 }
             }
             Pat::Record(n, fs, _, _) => {
                 for (f, p) in fs {
-                    self.pat_binds(p, &format!("{s}{}", member(f)), &self.field_ty(n, f, t), out);
+                    let x = format!("{s}{}", member(f));
+                    let x = if matches!(p, Pat::Bind(..)) { self.unnull(x, t, "", f) } else { x };
+                    self.pat_binds(p, &x, &self.field_ty(n, f, t), out);
                 }
             }
             // (a name of an `|` is where the alternative that matched has it: `s._0` for both of `A(x) | B(x)`, or
@@ -1692,7 +1714,7 @@ impl<'a> Js<'a> {
             }
             EK::Field(x, f) => {
                 let s = self.operand(x);
-                if f.parse::<usize>().is_ok() { format!("{s}[{f}]") } else { format!("{s}.{f}") }
+                if f.parse::<usize>().is_ok() { format!("{s}[{f}]") } else { self.unnull(format!("{s}.{f}"), &self.ty(x.id), "", f) }
             }
             EK::Bin(op, l, r) => self.binary(e.id, op, l, r),
             EK::Un("!", x) => format!("!{}", self.operand(x)),

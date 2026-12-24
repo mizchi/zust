@@ -580,10 +580,12 @@ console.log(m.same_user(u, { ...u, tags: ["a"] }), m.same_user(u, m.promote(u)),
 #[test]
 fn ts_optional_fields() {
     let d = out_dir("ts_optional");
-    for f in ["model.ts", "users.zsc", "consumer.ts"] {
+    for f in ["model.ts", "users.zsc", "nulls_types.ts", "nulls.zsc", "consumer.ts"] {
         std::fs::copy(root().join("tests/ts_optional").join(f), d.join(f)).unwrap();
     }
     let o = zsc(&d.join("users.zsc"), &d, &[]);
+    assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    let o = zsc(&d.join("nulls.zsc"), &d, &[]);
     assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
     // (a type model.ts does not export, as it writes it)
     let dts = std::fs::read_to_string(d.join("users.d.ts")).unwrap();
@@ -757,6 +759,38 @@ fn options_are_the_value_or_undefined() {
     }
     let o = Command::new("node").arg(from.join("driver.mjs")).arg(&d).output().unwrap();
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// tests/optional_fields: `note?: T` is an `Option<T>` a record literal and a JSX element may leave out, and that takes
+/// a `T` as it is, in JS, in wasm and in native code of two modules
+#[test]
+fn optional_fields() {
+    let d = out_dir("optional-fields");
+    std::fs::create_dir_all(d.join("js")).unwrap();
+    let from = root().join("tests/optional_fields");
+    for f in ["user.ts", "consumer.ts"] {
+        std::fs::copy(from.join(f), d.join(f)).unwrap();
+    }
+    for (f, out, flags) in [("todo.zsc", d.clone(), &[][..]), ("wasm.zsc", d.clone(), &[]), ("wasm.zsc", d.join("js"), &["--all-js"]), ("app.zsc", d.join("app"), &["--target", "native"])] {
+        let o = compare_build(&from.join(f), &out, flags);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let o = Command::new("node").arg(from.join("driver.mjs")).arg(&d).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8(Command::new(d.join("app")).output().unwrap().stdout).unwrap(), "- two two 3 -1 l\n");
+    let out = node(&d, "const m = await import('./todo.js'); const { render } = await import('react/jsx-runtime'); console.log(render(m.List()));");
+    assert_eq!(out, "<ul><li>t1: none</li><li>t2: two</li><li>full: n</li></ul>\n");
+    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
+    if Command::new(&tsc).arg("--version").output().is_err() {
+        eprintln!("skipped tsc: no tsc (set TSC)");
+        return;
+    }
+    let o = Command::new(&tsc)
+        .current_dir(&d)
+        .args(["--strict", "--noEmit", "--skipLibCheck", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "consumer.ts"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
 /// tests/modules: app.zsc imports types, functions, an `@wasm fn` and a component from shapes.zsc. Each module is

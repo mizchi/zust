@@ -225,7 +225,7 @@ export fn display(u: User) -> String { u.name + " #" + (u.id as i32).to_string()
 
 - **レコード型** (src/tsimport.rs): `interface X { .. }` か `type X = { .. }` で、型引数と `extends` がないもの
   - フィールドの型: `string` は `String`、`number` は `f64`(JS の number は倍精度。整数にするときは `as i32`)、`boolean` は `bool`、`bigint` は `i64`。配列(`T[]`、`readonly T[]`、`Array<T>`、`ReadonlyArray<T>`)と、同じファイルの別のレコード型
-  - 任意のフィールド `x?: T` と `x: T | undefined` は `Option<T>`。JS での値は同じなので変換はない。zustscript で作るときは省略せず `None` を書き、JS では `undefined` になる(キーはある)。`null` は `undefined` と並んでいれば(`x?: T | null`)読める。`None` として読み、書くときは `undefined` になる。`T | null` だけのフィールドはエラー
+  - 任意のフィールド `x?: T` と `x: T | undefined` は `Option<T>`。JS での値は同じなので変換はない。zustscript で作るときも、`x?: T` は TS と同じく省略できる(下の「任意のフィールド」)。`x: T | undefined` は `None` を書く。`null` は `undefined` と並んでいれば(`x?: T | null`)読める。`None` として読み、書くときは `undefined` になる。`None` と明示するとキーは残るので(`{ nick: undefined }`)、`exactOptionalPropertyTypes` の TS に渡す値では省略する。`T | null` だけのフィールドはエラー
   - 読み込む型が使う型(`Post` の `author: User`)も一緒に読む。export されていない型でもよい
   - ファイルの残り(union、総称型など)は、import しない限り読まない。import した型が部分集合の外なら、TS のファイルのその位置でエラーになる(`` `Sub` extends another type ``、tests/errors/ts_*.zsc)
   - パスは zsc のファイルからの相対パス。パッケージ(`"react"`)からはまだ読まない
@@ -510,7 +510,20 @@ fn first(todos: Array<Todo>) -> String {
   - **箱**: `Some(None)` と `Some(())` は、そのままでは `None` と区別できないので、`{ $some: true, _0: undefined }` に入れる。ほかの `Some` に箱はない。型引数の値の `Some(x)` は、入れるかどうかを実行時に調べる
   - TS から総称の関数に `undefined` を渡すとき(`last([undefined])`)も箱が返る。`.d.ts` の `T | undefined` には現れない
   - `Result<T, E>` は `{ TAG: "Ok", _0 }` / `{ TAG: "Err", _0 }` のまま。TS の `switch (r.TAG)` で絞り込め、エラーの型も残るため
-- まだないもの: `unwrap()` / `expect()`、`.zsc` での任意のフィールド `x?: T`(提案 003 の C)、`zsc-prelude.d.ts`(今は `.d.ts` ごとに `Result` を宣言する)
+- **任意のフィールド `note?: T`**: `note: Option<T>` と同じ型で、作るときに省略できる
+
+  ```zsc
+  type Todo = { id: i32, title: String, note?: String }
+  fn a() -> Todo { Todo { id: 1, title: "a" } }                  // note は None (JS にはキーがない)
+  fn b() -> Todo { Todo { id: 2, title: "b", note: "memo" } }    // Some("memo") と書いたのと同じ
+  type RowProps = { todo: Todo, subtitle?: String }              // <Row todo={t} />、<Row todo={t} subtitle="x" />
+  ```
+
+  - 効くのは、レコードのリテラルのフィールドと JSX の属性だけ。変数、引数、印のない `note: Option<T>` では `Some(x)` / `None` を書く
+  - `Option<T>` の値(`Some(x)`、`None`、`t.note`、`Option` を返す呼び出し)は、そのまま渡せる
+  - 値をそのまま書けないもの: `x?: Option<U>` と、型引数の `x?: T`(値が `Option` かどうかが決まらないため)。省略はできる
+  - `if` / `match` の分岐では、片方が `Some(..)` / `None` なら、ほかの分岐も `Option` で書く
+- まだないもの: `unwrap()` / `expect()`、関数の引数とバリアントのフィールドの `x?: T`、`zsc-prelude.d.ts`(今は `.d.ts` ごとに `Result` を宣言する)
 
 ### JS の値: `extern type`、`null`、例外
 
