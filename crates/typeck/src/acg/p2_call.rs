@@ -20446,7 +20446,8 @@ impl Cx<'_> {
         let forwards_mut = || !self.prog.ref_impls_of.is_empty()
             && self.env.params.iter().any(|(_, ty)| matches!(ty, Ty::Ref(true, _)))
             && self.prog.sigs[self.root as usize].generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| {
-                let tr = bound.split('<').next().unwrap_or(bound).trim();
+                let Some((tr, _)) = bound.split_once('<') else { return false };
+                let tr = tr.trim();
                 self.prog.ref_impls_of.get(tr).is_some_and(|impls| impls.iter().any(|(m, _)| *m)) && declares(tr).is_some()
             }));
         let declared_param = || -> Option<String> {
