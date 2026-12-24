@@ -5373,7 +5373,10 @@ impl Cx<'_> {
                         // (a receiver inference has no type of: `T::from(x)` is a T, `std::ffi::OsString::from(name)`)
                         let rt = rt.or_else(|| self.from_call_ty(recv));
                         if let Some(id) = self.prog.method(sid, "from").filter(|_| !is_vec || !self.std_vec_from(rt)) {
-                            let id = self.from_for_source(sid, id, rt);
+                            let id = match rt {
+                                None => self.from_by_form(sid, recv).unwrap_or(id),
+                                rt => self.from_for_source(sid, id, rt),
+                            };
                             // An unsized receiver can be borrowed for From<&T> after autoderef.
                             let recv: &Expr = if self.peek(recv).is_some_and(Ty::is_unsized) {
                                 self.keep_expr(Expr::Ref(false, Box::new(paren(recv.clone()))))
@@ -14963,6 +14966,54 @@ impl Cx<'_> {
             return id;
         }
         group.iter().copied().find(|&c| takes(c)).unwrap_or(id)
+    }
+
+    /// The `from` of the target's impls whose source type x's form alone fits, where inference has no type of x yet:
+    /// ciborium's `vec![(name.into(), data.into())].into()` into its Value, whose only `From` of a Vec of pairs is
+    /// `From<Vec<(Value, Value)>>` (the `.into()`s in the pairs then into Value). None unless exactly one fits
+    fn from_by_form(&self, sid: u32, x: &Expr) -> Option<u32> {
+        if !matches!(strip_paren(x), Expr::Tuple(_) | Expr::Macro(..)) {
+            return None;
+        }
+        let target = Ty::Struct(sid);
+        if self.prog.has_param(target) || has_hole(self.prog, target) {
+            return None;
+        }
+        let key = format!("{}::from", self.prog.structs[self.prog.base_of(sid) as usize].name);
+        let group = self.prog.overloads.get(&key)?;
+        let mut fits = group.iter().copied().filter(|&c| {
+            let sig = &self.prog.sigs[c as usize];
+            sig.generics.is_empty() && sig.ret == target && matches!(sig.params.as_slice(), [input] if self.fits_form(x, *input, 0))
+        });
+        let id = fits.next()?;
+        fits.next().is_none().then_some(id)
+    }
+
+    /// Whether a value of type t can be written as e, by e's form: a `vec![..]` is a Vec of what its elements can
+    /// be, a tuple a tuple of as many (from_by_form). Any other expression can be of any type
+    fn fits_form(&self, e: &Expr, t: Ty, depth: u32) -> bool {
+        if depth > 4 {
+            return true;
+        }
+        match strip_paren(e) {
+            Expr::Tuple(es) => match t {
+                Ty::Struct(s) if self.prog.is_tuple(s) => {
+                    let fields = &self.prog.structs[s as usize].fields;
+                    fields.len() == es.len() && es.iter().zip(fields).all(|(x, f)| self.fits_form(x, f.1, depth + 1))
+                }
+                _ => false,
+            },
+            // (`vec![..]`, or `::alloc::vec![..]` as a `use alloc::vec;` of a no_std crate names it)
+            Expr::Macro(p, g, _) if p.segs.last().is_some_and(|s| s.name == "vec") => {
+                let Some((_, _, elem)) = (match t { Ty::Struct(s) => self.vec_fields(s), _ => None }) else { return false };
+                match crate::ast_closure::macro_args(g).as_deref() {
+                    Some([Expr::Repeat(x, _)]) => self.fits_form(x, elem, depth + 1),
+                    Some(es) => es.iter().all(|x| self.fits_form(x, elem, depth + 1)),
+                    None => true,
+                }
+            }
+            _ => true,
+        }
     }
 
     /// The type of `T::from(x)` written with T's path (a `From::from`, whose result is Self): T, where T names a type
