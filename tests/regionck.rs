@@ -26001,6 +26001,22 @@ fn run() {
 }
 
 #[test]
+fn coercing_a_copied_inner_reference_still_borrows_its_owner() {
+    let src = r#"fn find<'a>() -> Option<&'a str> {
+    let text = String::from("local");
+    let values = vec![&text];
+    for v in &values { return Some(v); }
+    None
+}
+"#;
+    let err = Some((4, "cannot return a reference to a local variable"));
+    part118_cases(&[
+        (src, err, err),
+        (&src.replace("str>", "[u32]>").replace("String::from(\"local\")", "vec![1u32]"), err, err),
+    ]);
+}
+
+#[test]
 fn extend_from_slice_keeps_element_borrows_after_moving_the_source() {
     let src = r#"fn run() {
     let mut values = Vec::new();
