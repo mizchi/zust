@@ -21254,6 +21254,18 @@ impl Program {
             let ty = variant.fields.get(i)?.1;
             return (self.implements(ty, "Copy") && !matches!(ty, Ty::Ref(true, _))).then_some(ty);
         }
+        // A Drop impl forbids moving out of a field. Copying a field into
+        // a precise move capture leaves the original owner intact.
+        if explicit_move && edition >= 2021 && !field.contains('.')
+            && let Ty::Struct(id) = owner
+            && self.drop_impls.contains(&self.base_of(id))
+            && !self.packed.contains_key(&self.structs[self.base_of(id) as usize].name)
+            && self.inaccessible_field(id, field, None).is_none()
+            && let Some((ty, _)) = self.field(id, field)
+            && !matches!(ty, Ty::Ref(true, _)) && self.implements(ty, "Copy")
+        {
+            return Some(ty);
+        }
         let ty = self.owning_capture_field(owner, field, explicit_move)?;
         // (a use of the field, or of a field within it (`f(s.inner.zone)` of `inner`), moves it where its own type
         // moves by name or the method it is the receiver of takes it by value)

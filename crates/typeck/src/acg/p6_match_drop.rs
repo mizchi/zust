@@ -5484,7 +5484,7 @@ impl Cx<'_> {
 
     // Until the pointee returns from Drop, the allocation must be released
     // by unwinding as well. Save the dynamic layout for a custom allocator.
-    fn guard_allocation(&mut self, ptr: Value, ty: Ty, meta: Option<Value>) -> Option<Value> {
+    pub(super) fn guard_allocation(&mut self, ptr: Value, ty: Ty, meta: Option<Value>) -> Option<Value> {
         let global = self.global_hook("__exr_global_cleanup_allocation");
         let helper = global.or_else(|| self.global_hook("__exr_cleanup_allocation"))?;
         let head = self.save_cleanup_head()?;

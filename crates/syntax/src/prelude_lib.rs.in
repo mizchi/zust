@@ -21954,11 +21954,10 @@ impl<T: ?Sized> Hash for NonNull<T> {
     }
 }
 
-// (`{:?}` is the address, as std writes it, whatever T is: a derive's would format the field by T)
+// Debug delegates to pointer formatting, including metadata for unsized pointees.
 impl<T: ?Sized> Debug for NonNull<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        __exr_fmt_ptr::<()>(f, self.p as *mut u8 as usize);
-        Ok(())
+        Pointer::fmt(&self.p, f)
     }
 }
 
