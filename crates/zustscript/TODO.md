@@ -122,7 +122,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 - トップレベルの定数(`const N: i32 = 3;`)、関数の中の関数
 - 可変のローカル変数をクロージャが捕まえられないこと(`let mut s = 0; xs.map((x) => { s += x; .. })` は型エラー)。イベントハンドラでは React の state を使うので困りにくいが、ガイドに書く
 - 道具
-  - フォーマッタ、source map(段階 2)
+  - フォーマッタ(段階 2)
   - LSP: `zsc lsp` として zsc に内蔵する(zust の crate には依存しない)
     1. **済: 編集途中のファイルを安全に検査する関数**(src/analysis.rs の `analyze`。CLI とプレイグラウンドも使う)
        - ファイルを書かず、何も実行しない。import は、エディタが開いている未保存の内容を優先して読む(`Sources`)
@@ -152,7 +152,8 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
   - Node の読み込みフック: `node --import zustscript/register app.ts`(node/)
   - TS の関数の `import`: `import { label } from "./unit.ts"`(src/tsfn.rs)
   - ディレクトリ単位のビルド: `zsc src -o dist`(src/tree.rs)。続き: `--watch`、変わったファイルだけのビルド
-  - Vite、Rollup、Rolldown、esbuild のプラグイン(node/)。続き: ソースマップ、React Fast Refresh、npm への公開
+  - ソースマップ: `--source-map`(src/srcmap.rs)。式の JS の前に印を付け、最後に外して対応表にする。続き: `@wasm` の中、`.d.ts` の対応表(エディタの定義へ移動)、ブラウザの開発者ツールでのステップ実行の確認
+  - Vite、Rollup、Rolldown、esbuild のプラグイン(node/)。続き: React Fast Refresh、npm への公開
   - テストの書き方(`#[test]` 相当か、TS のテストから呼ぶか)
 - プレイグラウンド: 複数ファイルと、`import type` で読む TS ファイルのタブ
 

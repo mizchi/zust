@@ -1,0 +1,14 @@
+extern "./boom.js" fn boom(n: i32) -> i32 = "boom";
+@wasm export fn twice(x: i32) -> i32 { x * 2 }
+
+export fn pick(xs: Array<i32>, k: i32) -> i32 {
+  let ys = xs.map((x) => x + 1);
+  ys[k] + twice(k)
+}
+export fn far(xs: Array<i32>) -> i32 {
+  let s = "𝒳"; let n = xs.map((x) => if x > 1 { boom(x) } else { x });
+  n.len() + s.len()
+}
+export fn opt(k: Option<i32>) -> i32 {
+  match k { Some(n) => boom(n), None => 0 }
+}

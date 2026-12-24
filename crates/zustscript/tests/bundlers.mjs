@@ -28,6 +28,17 @@ await Promise.all([
 for (const f of ["es/app.js", "rd/app.js", "ssr/app.js"]) {
   assert.equal(run(f), want, f);
 }
+// a stack trace of the bundle is in the .zsc files (a bundler keeps some places only: the lines)
+await Promise.all([
+  esbuild.build({ ...es, entryPoints: ["trace.ts"], outfile: "es/trace.js", sourcemap: true }),
+  rolldown({ input: "trace.ts", platform: "node", plugins: [rolldownPlugin()] }).then((b) => b.write({ dir: "rd", sourcemap: true })),
+  vite({ build: { ssr: "trace.ts", outDir: "ssr", emptyOutDir: false, sourcemap: true } }),
+]);
+for (const f of ["es/trace.js", "rd/trace.js", "ssr/trace.js"]) {
+  const lines = execFileSync("node", ["--enable-source-maps", f], { encoding: "utf8" }).trimEnd().split("\n").map((l) => l.replace(/:\d+/g, ""));
+  assert.deepEqual(lines, ["6", "9 9", "13 12"], f);
+}
+
 // (for a browser: the .wasm is a file, and nothing of Node is imported)
 const web = readdirSync("web/assets");
 assert.equal(web.map((f) => f.replace(/^.*\./, ".")).sort().join(" "), ".js .wasm");
