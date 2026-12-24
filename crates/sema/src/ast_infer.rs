@@ -6075,6 +6075,11 @@ impl Inf<'_> {
             Expr::Continue(..) => self.known(Ty::Never),
             Expr::Call(f, args) => {
                 let result = self.call(f, args, self.aggregate_var(e));
+                if !self.env.params.is_empty() && self.user && !args.is_empty()
+                    && let Some(owner) = self.bound_self_return(f, args.len())
+                {
+                    return self.known(owner);
+                }
                 if self.prog.track_path_values && self.path_value(e) {
                     self.path_values.insert(result, PathNesting::PATH);
                 }
@@ -7361,6 +7366,34 @@ impl Inf<'_> {
             }
         }
         arguments.iter().any(Option::is_some).then_some(OpaqueCallTypes { site, callee, arguments })
+    }
+
+    /// A path call of a method returning Self uses the written owner, even
+    /// when its first argument is a reference. An operator on the result
+    /// must not infer Self from its other operand before method selection.
+    #[cold]
+    fn bound_self_return(&self, f: &Expr, arity: usize) -> Option<Ty> {
+        let Expr::Path(qualified, path) = f else { return None };
+        let [owner, member] = path.segs.as_slice() else { return None };
+        let name = match qualified.as_deref() {
+            Some(PTy::Path(None, p)) => ident(p)?,
+            Some(_) => return None,
+            None => &owner.name,
+        };
+        let ty = self.env.params.iter().find(|(n, _)| n == name)?.1;
+        let returns_self = |d: u32| {
+            let sig = &self.prog.sigs[d as usize];
+            sig.has_self && sig.params.len() == arity && self.prog.names[d as usize].rsplit("::").next() == Some(member.name.as_str())
+        };
+        let mut methods = if qualified.is_some() {
+            self.prog.dyn_methods(&owner.name)
+        } else {
+            let Ty::Struct(sid) = ty else { return None };
+            let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
+            bounds.iter().flat_map(|b| self.prog.dyn_methods(b.split('<').next().unwrap_or(b).trim())).collect()
+        };
+        methods.retain(|&d| returns_self(d));
+        (!methods.is_empty() && methods.iter().all(|&d| self.prog.sigs[d as usize].ret == Ty::Param(0))).then_some(ty)
     }
 
     fn call(&mut self, f: &Expr, args: &[Expr], expected: Option<u32>) -> u32 {
