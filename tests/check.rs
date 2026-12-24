@@ -1208,6 +1208,19 @@ fn clone_state_handler_requires_send_futures() {
 }
 
 #[test]
+fn function_pointer_bound_hints_require_matching_signatures() {
+    let source = include_str!("acg/function_pointer_bound_hint.rs");
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for incompatible in ["fn(T, T)", "fn(T) -> bool", "unsafe fn(T)", "extern \"C\" fn(T)"] {
+        let invalid = source.replace("Args<fn(T)>", &format!("Args<{incompatible}>"));
+        let diagnostics = check(&invalid);
+        assert!(!diagnostics.is_empty(), "accepted {incompatible}");
+    }
+}
+
+#[test]
 fn callable_blankets_require_unique_applicable_impl() {
     let source = include_str!("acg/callable_blanket_methods.rs")
         .replace("Fut: Future", "Fut: ToString");
