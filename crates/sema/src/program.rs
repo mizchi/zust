@@ -14641,7 +14641,13 @@ impl Program {
                 if let Some(declarations) = self.const_param_tys.get(&id) {
                     self.check_named_const_arguments(args, declarations, names)?;
                 }
-                let mut args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
+                // Before Rust 2021 a trait in a ?Sized slot, e.g. Rc<Fn(...)>,
+                // is a trait object under the same lint as Box<Trait>.
+                let mut args = if edition < 2021 && self.unsized_params.get(&id).is_some_and(|p| p.contains(&0)) && let [inner] = args.as_slice() {
+                    vec![self.bare_dyn(inner, names, edition).unwrap_or_else(|| r(inner))?]
+                } else {
+                    args.iter().map(r).collect::<R<Vec<Ty>>>()?
+                };
                 if let Some(ds) = self.struct_defaults.get(&id) {
                     if args.len() < ds.len() && ds[args.len()..].iter().all(Option::is_some) {
                         let declaring_edition = self.struct_item.get(id as usize).map_or(edition, |&item| self.edition_of_item(item as usize, edition));

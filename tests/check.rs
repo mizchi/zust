@@ -16862,6 +16862,33 @@ fn moves_across_try_closure_patterns_and_trait_calls() {
 }
 
 #[test]
+fn legacy_callable_in_a_shared_pointer_obeys_edition_and_lint_level() {
+    let check = |source: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    for pointer in ["std::rc::Rc", "std::sync::Arc"] {
+        let source = format!(r#"
+use {pointer};
+#[derive(Clone)]
+struct Valued {{ validator: Option<Ptr<Fn(String) -> Result<(), String>>> }}
+fn main() {{
+    let v = Valued {{ validator: Some(Ptr::new(|s| if s.is_empty() {{ Err(s) }} else {{ Ok(()) }})) }};
+    assert!(v.clone().validator.unwrap()("ok".into()).is_ok());
+}}
+"#).replace("Ptr", pointer.rsplit("::").next().unwrap());
+        for edition in [2015, 2018] {
+            let ds = check(&source, edition);
+            assert!(ds.is_empty(), "{edition}: {ds:?}");
+            let ds = check(&format!("#![deny(bare_trait_objects)]\n{source}"), edition);
+            assert!(ds.iter().any(|d| d.msg.contains("bare_trait_objects")), "{edition}: {ds:?}");
+        }
+        for edition in [2021, 2024] {
+            assert!(!check(&source, edition).is_empty());
+            let ds = check(&source.replace("Fn(", "dyn Fn("), edition);
+            assert!(ds.is_empty(), "{edition}: {ds:?}");
+        }
+    }
+}
+
+#[test]
 fn bare_callable_objects_respect_edition_and_extension_traits_infer_float_receivers() {
     let check = |src: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
     let bare = "fn invoke(f: &mut FnMut(u32)) { f(5); } fn main() {}";
