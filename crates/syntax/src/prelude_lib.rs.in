@@ -14577,9 +14577,24 @@ impl Display for __ExitStatus {
     }
 }
 
+// (`ExitStatus(unix_wait_status(768, "exit status: 3"))` as of Rust 1.101, the number alone before: as the Rust build
+// toolchain's)
 impl Debug for __ExitStatus {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        f.debug_tuple("\x45xitStatus").field(&__DbgTuple { name: "unix_wait_status", v: &self.raw }).finish()
+        f.debug_tuple("\x45xitStatus").field(&__DbgWaitStatus { st: self }).finish()
+    }
+}
+
+struct __DbgWaitStatus<'a> {
+    st: &'a __ExitStatus,
+}
+
+impl<'a> Debug for __DbgWaitStatus<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        if __dbg_wait_status_says() {
+            return write!(f, "unix_wait_status({}, \"{}\")", self.st.raw, self.st);
+        }
+        f.debug_tuple("unix_wait_status").field(&self.st.raw).finish()
     }
 }
 
@@ -41120,7 +41135,7 @@ impl Debug for Builder {
         f.debug_struct("\x42uilder").field("name", &self.__b_name).field("stack_size", &stack_size).field("no_hooks", &false).finish()
     }
 }
-// (a tuple struct of std's whose Debug shows one field: the `unix_wait_status(0)` of an ExitStatus)
+// (a tuple struct of std's whose Debug shows one field: the `VacantEntry(..)` of a map's Entry)
 struct __DbgTuple<'a, T> {
     name: &'static str,
     v: &'a T,

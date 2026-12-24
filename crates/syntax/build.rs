@@ -61,6 +61,7 @@ fn main() {
     println!("cargo:rerun-if-changed=../base/src/key.rs");
     let mut src = std::fs::read_to_string("src/prelude_lib.rs.in").unwrap();
     append_unicode_tables(&mut src);
+    append_exit_status_debug(&mut src);
     append_integer_methods(&mut src, &std::fs::read_to_string("src/prelude_int.rs.in").unwrap());
     let mut out = String::new();
     // A function item needs an address even though a direct call folds to MIN or MAX.
@@ -651,6 +652,13 @@ fn append_unicode_tables(src: &mut String) {
     }
     append_case_table(src, "__EXR_CHAR_UPPERCASE", "__EXR_CHAR_UPPERCASE_MULTI", &uppercase);
     append_case_table(src, "__EXR_CHAR_LOWERCASE", "__EXR_CHAR_LOWERCASE_MULTI", &lowercase);
+}
+
+/// Does the Rust build toolchain's `{:?}` of an ExitStatus say what the status is? (`unix_wait_status(0, "exit status:
+/// 0")`, as of 1.101)
+fn append_exit_status_debug(src: &mut String) {
+    let says = format!("{:?}", std::process::ExitStatus::default()).contains('"');
+    writeln!(src, "fn __dbg_wait_status_says() -> bool {{ {says} }}").unwrap();
 }
 
 #[derive(Default)]

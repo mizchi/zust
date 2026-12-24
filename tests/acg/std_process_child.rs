@@ -117,6 +117,7 @@ fn main() {
     let st = ExitStatus::from_raw(0x137f);
     println!("{} | {:?} {}", st, st.stopped_signal(), st.continued());
     println!("{} {}", ExitStatus::from_raw(0xffff), ExitStatus::default());
+    println!("{:?} {:#?}", st, ExitStatus::from_raw(0x300));
     println!("{:?} {:?}", Stdio::piped(), Stdio::inherit());
     let mut child = Command::new("cat").stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
     println!("{:?}", child);
