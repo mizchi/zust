@@ -6391,7 +6391,7 @@ impl Cx<'_> {
             }
         }
         if let Place::Mem(address, offset, receiver @ Ty::Struct(sid)) = p
-            && let Some((base, Ty::Dyn(object))) = self.prog.rc_receiver(receiver)
+            && let Some((base, Ty::Dyn(object))) = self.prog.dyn_owner(receiver)
             && self.prog.method(sid, method).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.is_some())
         {
             let (principal, _) = self.dyn_trait_args(object);
@@ -6400,7 +6400,7 @@ impl Cx<'_> {
                 let decl = &self.prog.sigs[id as usize];
                 decl.has_self && self.prog.names[id as usize].path_tail() == Some(method)
                     && forced.is_none_or(|tr| decl.trait_of.as_deref() == Some(tr))
-                    && decl.params.first().and_then(|&ty| self.prog.rc_receiver(ty)) == Some((base, Ty::Param(0)))
+                    && decl.params.first().and_then(|&ty| self.prog.dyn_owner(ty)) == Some((base, Ty::Param(0)))
             });
             if let Some(id) = matching {
                 self.check_unsafe_call(id, msp.start)?;
@@ -16986,6 +16986,16 @@ impl Cx<'_> {
                         }
                         let source = if filter_callback_captures { self.bk_unconfined(source) } else { Some(source) };
                         if let Some(source) = source {
+                            // A returned call can carry the callback's output even though
+                            // the callback type itself does not occur in the result.
+                            // With callback parameters a borrow may instead come
+                            // from the caller of the closure (enter guards, etc.).
+                            if callback_output && !sig0.has_self
+                                && fb.as_ref().is_some_and(|(params, out)| params.is_empty()
+                                    && matches!(*out, Ty::Param(k) if names_param(self.prog, sig0.ret, k, 0)))
+                            {
+                                self.bk.returned_calls.entry(*a as *const Expr as usize).or_default().push(source);
+                            }
                             self.bk.src(source);
                         }
                     }
