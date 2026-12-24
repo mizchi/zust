@@ -17825,6 +17825,17 @@ fn forwarded_const_args_and_cast_closure_results() {
 }
 
 #[test]
+fn boxed_task_callback_keeps_its_declared_fn_once_bound() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let valid = include_str!("acg/boxed_task_callback.rs");
+    let errors = session.check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+    let direct = "fn main() { let s = String::from(\"data\"); let mut f = Some(Box::new(move || drop(s))); f.take().unwrap()(); }";
+    let errors = session.check(direct);
+    assert!(errors.iter().any(|e| e.msg.contains("E0525")), "{errors:?}");
+}
+
+#[test]
 fn owned_array_pattern_moves_non_copy_elements() {
     let src = "fn twice<F:Fn()>(_:F){} fn main(){let xs=[String::new()];let c=||{let [v]=xs;};twice(c);}";
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
