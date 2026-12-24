@@ -8182,6 +8182,45 @@ impl Cx<'_> {
         (0..n).find(|&i| fits(i, false)).or_else(|| (0..n).find(|&i| fits(i, true)))
     }
 
+    /// A type with a rigid parameter in it, `A<P>`, that a where clause of the fn being checked bounds by a
+    /// non-parameterized trait, `A<P>: T`: the trait's own item at `<A<P> as T>::m`, not an impl's for an `A<u8>`.
+    /// Not of a type with a region in it, as `Slot<'static, T>: Visit` is no bound of a `Slot<'a, T>`, and types here
+    /// do not carry their regions: the impl's, as before
+    #[cold]
+    pub(crate) fn where_clause_holds_trait(&self, subject: Ty, trait_name: &str) -> bool {
+        if !self.prog.holds_placeholder(subject, 0) || self.prog.is_placeholder_ty(subject) || !self.regionless(subject, 0) {
+            return false;
+        }
+        let Some(predicates) = self.prog.fn_preds.get(&self.root) else { return false };
+        let sig = &self.prog.sigs[self.root as usize];
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let Some(types) = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<Vec<Ty>>>() else {
+            return false;
+        };
+        predicates.iter().any(|(subject_syn, qualifier, bounds)| {
+            bounds.iter().any(|bound| crate::ast_summary::bound_args(bound).is_some_and(|(name, args)| name == trait_name && args.is_empty()))
+                && self.prog.pred_subject(subject_syn, qualifier, sig, &names, &types) == Some(subject)
+        })
+    }
+
+    /// Whether a type has no region in it: no reference, object or fn pointer, and no struct with lifetime parameters
+    /// (where_clause_holds_trait)
+    fn regionless(&self, t: Ty, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match t {
+            Ty::Ref(..) | Ty::Dyn(_) | Ty::Fn(_) => false,
+            Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => self.regionless(*i, depth + 1),
+            Ty::Struct(sid) => {
+                let sid = sid & !crate::types::DST_TAG;
+                self.prog.adt_regions.get(&self.prog.base_of(sid)).is_none_or(|r| r.lts.is_empty())
+                    && self.prog.structs[sid as usize].args.iter().all(|&a| self.regionless(a, depth + 1))
+            }
+            _ => true,
+        }
+    }
+
     /// A rigid parameter whose declared bounds supply a non-parameterized trait.
     pub(crate) fn placeholder_holds_trait(&self, subject: Ty, trait_name: &str) -> bool {
         let Ty::Struct(sid) = subject else { return false };
@@ -8240,7 +8279,8 @@ impl Cx<'_> {
             // trait's of the same name)
             if p.segs.len() >= 2 {
                 let tr = &p.segs[p.segs.len() - 2].name;
-                if p.segs.len() == 2 && p.segs[0].args.is_empty() && self.placeholder_holds_trait(t, tr)
+                if p.segs.len() == 2 && p.segs[0].args.is_empty()
+                    && (self.placeholder_holds_trait(t, tr) || self.prog.any_placeholder() && self.where_clause_holds_trait(t, tr))
                     && let Some(id) = self.prog.traits.get(tr).and_then(|items| items.iter().copied().find(|&id| {
                         self.prog.names[id as usize].rsplit("::").next() == Some(m.as_str())
                     }))
