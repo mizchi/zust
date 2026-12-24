@@ -37,7 +37,9 @@ pub(super) fn compile(prog: &Program, sig: &FnSig, env: &crate::program::TyEnv, 
                         None => prog.eval_const(&expr, 0)?.to_string(),
                     }
                 }
-                Expr::Call(f, args) if args.is_empty() && matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == "size_of")) => {
+                Expr::Call(f, args) if args.is_empty() && matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == "size_of")
+                    && (p.segs.len() == 1 || matches!(&p.segs[..], [root, module, _] if matches!(root.name.as_str(), "core" | "std") && module.name == "mem"))
+                    && !prog.fn_by_p(&PPath::of(p), sig.impl_of).is_some_and(|id| prog.is_user_fn(id))) => {
                     let Expr::Path(None, p) = &**f else { unreachable!() };
                     let [crate::parse::GArg::Ty(t)] = p.segs.last().unwrap().args.as_slice() else { return Err(bad()) };
                     let ty = prog.resolve_env(&crate::ast_types::tysyn(t, None)?, env)?;
