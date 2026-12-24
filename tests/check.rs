@@ -8611,6 +8611,24 @@ fn a_macro_export_beside_a_reexport_of_std_s_macro() {
 }
 
 #[test]
+fn a_modules_items_without_indentation_are_not_the_roots_beside_its_imports() {
+    // (`use crate::s::A;` beside module s's `pub struct A;` written without indentation is no clash: rustc runs
+    // these. A clash of the root's own is found past them: E0255 at the root's `struct A`, E0252 at the second `B`)
+    let first = |src: &str| {
+        let mut s = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() });
+        s.check(src).first().map(|d| (d.line, d.msg.clone()))
+    };
+    assert_eq!(first("mod s {\npub struct A;\n}\nuse crate::s::A;\nfn main() { let _ = A; }\n"), None);
+    assert_eq!(first("mod s {\npub fn f() -> u8 { 1 }\npub mod t {\npub struct B;\n}\n}\nuse s::f;\nuse crate::s::t::B;\nfn main() { let _ = (B, f()); }\n"), None);
+    let defined = |src: &str| first(src).map(|(line, msg)| (line, msg.split(" (E").next().unwrap_or(&msg).to_string()));
+    assert_eq!(defined("mod s {\npub struct A;\n}\nuse crate::s::A;\nstruct A;\nfn main() {}\n"), Some((5, "the name `A` is defined multiple times".to_string())));
+    assert_eq!(
+        defined("mod s {\npub struct A;\npub struct B;\n}\nuse crate::s::{A, B};\nuse crate::s::B;\nfn main() { let _ = (A, B); }\n"),
+        Some((6, "the name `B` is defined multiple times".to_string()))
+    );
+}
+
+#[test]
 fn std_deref_calls_of_bounded_parameters_in_library_bodies() {
     // (`v.deref_mut()` of a `&mut T` with `T: DerefMut`, `b.deref()` of a `&B` with `B: ByteSlice` (Deref its
     // supertrait): the bound's impl, T's / B's own, not std's of the reference (wasm-bindgen's Nullable, zerocopy's

@@ -21430,7 +21430,8 @@ fn duplicate_name(src: &str, src_toks: Option<&[(u8, usize, usize)]>, externs: &
 
 /// E0252 / E0255: a name a top-level `use` brings in that another top-level `use` or item of the crate root also
 /// defines ("the name `X` is defined multiple times", at the second). Top level = the item starts a line (the
-/// flattened modules' items keep their indentation)
+/// flattened modules' items keep their indentation), and for a name found twice, a line at the root of the original
+/// text (a module's items written without indentation start lines too)
 fn duplicate_import(src0: &str, split: &str, items: &[SrcItem]) -> Option<String> {
     // (no crate-root `use`, no clash to look for: the common case costs one look at each item's first bytes)
     if !items.iter().any(|it| {
@@ -21450,6 +21451,15 @@ fn duplicate_import(src0: &str, split: &str, items: &[SrcItem]) -> Option<String
     }) {
         return None;
     }
+    // (`mod s {\npub struct A;\n}` with `use s::A;`: the search again with the root's lines, which only a text with a
+    //  name found twice pays)
+    first_duplicate_import(src0, split, items, None)?;
+    first_duplicate_import(src0, split, items, Some(&root_lines(src0)))
+}
+
+/// duplicate_import's search, past the items on a line that roots says is not at the root (root_lines; None: every
+/// item that starts a line)
+fn first_duplicate_import(src0: &str, split: &str, items: &[SrcItem], roots: Option<&[bool]>) -> Option<String> {
     // (name → (some definition is a `use`, some definition is an item, a line): a hash, as a crate has thousands of items)
     let mut seen: FxMap<&str, (bool, bool, usize)> = FxMap::default();
     // (the original file's last line: items past it were hoisted out of fn bodies, and are their blocks')
@@ -21521,6 +21531,9 @@ fn duplicate_import(src0: &str, split: &str, items: &[SrcItem]) -> Option<String
             }
         }
         let line = it.line + line_shift;
+        if roots.is_some_and(|roots| !roots.get(line).copied().unwrap_or(true)) {
+            continue;
+        }
         for &(n, is_use) in &names {
             // (two items of one name are the build's own duplicate check; here at least one is a `use`)
             if let Some(&(any_use, any_item, l0)) = seen.get(&n) {
@@ -21540,6 +21553,30 @@ fn duplicate_import(src0: &str, split: &str, items: &[SrcItem]) -> Option<String
         }
     }
     None
+}
+
+/// Whether each line of a text, by its number from 1, starts at the text's root: its first token outside every
+/// bracket. A line with no token does not
+fn root_lines(src: &str) -> Vec<bool> {
+    let s = src.as_bytes();
+    let mut roots = vec![false; crate::newlines::count(s) + 2];
+    let (mut depth, mut line, mut at, mut seen) = (0usize, 1usize, 0usize, 0usize);
+    for &(kind, start, _) in crate::lexer::tokenize(s).iter() {
+        line += crate::newlines::count(&s[at..start]);
+        at = start;
+        if line != seen {
+            roots[line] = depth == 0;
+            seen = line;
+        }
+        if kind == 1 {
+            match s[start] {
+                b'{' | b'(' | b'[' => depth += 1,
+                b'}' | b')' | b']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    roots
 }
 
 /// A top-level `use a::..` (at the start of a line) whose first segment is no crate the build knows (std, core,
