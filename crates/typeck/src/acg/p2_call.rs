@@ -1454,10 +1454,26 @@ impl Cx<'_> {
         let sig = &self.prog.sigs[id as usize];
         let mut solution = vec![None; sig.generics.len()];
         sig.self_ty.is_some_and(|template| self.prog.match_ty_exact(template, receiver, &mut solution))
-            && self.bind_impl_targs(patterns, actual, &mut solution)
+            && self.bind_impl_targs(id, patterns, actual, &mut solution)
     }
 
-    fn bind_impl_targs(&self, patterns: &[Ty], actual: &[Ty], solution: &mut [Option<Ty>]) -> bool {
+    fn bind_impl_targs(&self, id: u32, patterns: &[Ty], actual: &[Ty], solution: &mut [Option<Ty>]) -> bool {
+        // A bound can spell a trailing argument that the impl leaves at
+        // its default. Compare that default in the impl's parameter space.
+        let mut expanded;
+        let patterns = if patterns.len() < actual.len() {
+            let sig = &self.prog.sigs[id as usize];
+            let (Some(tr), Some(subject)) = (sig.impl_trait.as_deref(), sig.self_ty) else { return false };
+            let tr = tr.split('<').next().unwrap_or(tr).trim();
+            if self.prog.trait_parameters(tr).len() != actual.len() || !self.prog.has_trait_type_defaults(tr) {
+                return false;
+            }
+            expanded = patterns.to_vec();
+            if self.prog.fill_trait_type_defaults(tr, subject, &mut expanded).is_err() { return false; }
+            &expanded[..]
+        } else {
+            patterns
+        };
         patterns.len() == actual.len() && patterns.iter().zip(actual).all(|(&pattern, &ty)| {
             self.prog.has_param(ty) || has_hole(self.prog, ty) || self.prog.match_ty_exact(pattern, ty, solution)
         })
@@ -2889,6 +2905,22 @@ impl Cx<'_> {
             self.rg_took_call(e);
             return Ok(r);
         }
+        if !self.prog.os_str_receivers.is_empty() && self.explicit_trait.is_none()
+            && !self.texts.os_string_calls.is_empty() && Program::std_inherent(Ty::Str, method)
+            && self.texts.os_string_calls.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
+        {
+            let id = match self.prog.os_str_extension(method) {
+                Ok(Some(id)) => id,
+                Ok(None) => return err(msp.at, format!("no method named `{method}` found for type `OsStr` in the current scope (E0599)")),
+                Err(()) => return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")),
+            };
+            let args: Vec<_> = std::iter::once(recv.as_ref()).chain(margs.iter()).collect();
+            let tf = (!gargs.is_empty()).then_some(gargs.as_slice());
+            let previous = self.keep_overload.replace(Some(id));
+            let result = self.call_fn(id, None, &args, tf, expected, msp.at);
+            self.keep_overload.set(previous);
+            return result;
+        }
         if matches!(method.as_str(), "push" | "into_vec") && self.explicit_trait.is_none()
             && !self.texts.os_string_calls.is_empty()
             && self.texts.os_string_calls.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
@@ -3394,6 +3426,13 @@ impl Cx<'_> {
                     Ty::Struct(sid) => Ty::Struct(self.prog.base_of(sid)),
                     k => k,
                 };
+                // OsStr extensions share str's primitive lookup key.
+                // A built-in str method at this receiver wins before them.
+                if k == Ty::Str && !self.prog.os_str_receivers.is_empty()
+                    && matches!(self.prog.prim_probe(t, method, None), Some(crate::program::PrimPick::Own))
+                {
+                    return None;
+                }
                 self.prog.ambiguous_for(method, k).then_some(t)
             }).flatten();
             if let Some(t) = maybe {
@@ -8216,6 +8255,23 @@ impl Cx<'_> {
         }
         if into_recv {
             let mut srcs = self.bk_frame_end();
+            // Vec clones the slice's elements. Only their loans can
+            // escape the call, not the borrow used to read the slice.
+            if method == "extend_from_slice" && self.std_struct_name(sid) == "Vec"
+                && self.prog.sigs[id as usize].impl_trait.is_none()
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+                && let [arg] = margs.as_slice()
+                && let Some((place, _)) = self.bk_place(arg)
+                && place.proj.is_empty()
+                && matches!(self.bk.locals[place.local as usize].ty, Ty::Ref(..))
+                && let [elem] = self.prog.structs[sid as usize].args.as_slice()
+            {
+                for src in &mut srcs {
+                    if *src == borrowck::Src::Local(place.local) {
+                        *src = borrowck::Src::Local(self.bk_copy_out_of(place.local, *elem));
+                    }
+                }
+            }
             if matches!(recv_ty, Ty::Ref(true, _)) {
                 self.retain_receiver_sources(id, &args, &mut srcs);
             }
@@ -14115,7 +14171,7 @@ impl Cx<'_> {
                         let method_start = s2.len().saturating_sub(args.len() - own_from);
                         if s2[..method_start].contains(&None) {
                             if let Some(patterns) = self.prog.generic_impl_fn_targs.get(&imp) {
-                                if !self.bind_impl_targs(patterns, &args[1..own_from], &mut s2) {
+                                if !self.bind_impl_targs(imp, patterns, &args[1..own_from], &mut s2) {
                                     return err(span, "selected trait implementation does not match its trait arguments (E0277)");
                                 }
                             } else if !self.prog.impl_fn_targs.contains_key(&imp) {
@@ -15815,7 +15871,7 @@ impl Cx<'_> {
         }
         if let Some(actual) = &self.seg_targs
             && let Some(patterns) = self.prog.generic_impl_fn_targs.get(&id)
-            && !self.bind_impl_targs(patterns, actual, &mut initial_types)
+            && !self.bind_impl_targs(id, patterns, actual, &mut initial_types)
         {
             return err(span, "selected trait implementation does not match its trait arguments (E0277)");
         }
@@ -19307,8 +19363,27 @@ impl Cx<'_> {
                 {
                     return self.prog.std_collection_output(sid).map(|v| Ty::Ref(m == "index_mut", intern(v)));
                 }
-                if !self.prog.ref_dispatch.is_empty() && generic_args.is_empty()
+                // A callback taken from Option<F> is still F in the generic
+                // body, even when monomorphization chooses Box<closure>.
+                if m == "take" && generic_args.is_empty() && arguments.is_empty()
+                    && let Some(Ty::Struct(sid)) = self.gen_ty(r, depth + 1).map(|t| self.strip_refs(t))
+                    && self.std_struct_name(sid) == "Option"
+                {
+                    return Some(Ty::Struct(sid));
+                }
+                if generic_args.is_empty()
                     && matches!((m.as_str(), arguments.len()), ("unwrap", 0) | ("expect", 1))
+                    && let Expr::MethodCall(option, op, types, args, _) = strip_paren(r)
+                    && matches!(op.as_str(), "as_mut" | "as_ref") && types.is_empty() && args.is_empty()
+                    && let Some(Ty::Struct(sid)) = self.gen_ty(option, depth + 1).map(|t| self.strip_refs(t))
+                    && self.std_struct_name(sid) == "Option"
+                    && let [inner] = self.prog.structs[sid as usize].args.as_slice()
+                {
+                    return Some(Ty::Ref(op == "as_mut", intern(*inner)));
+                }
+                if generic_args.is_empty()
+                    && matches!((m.as_str(), arguments.len()), ("unwrap", 0) | ("expect", 1))
+                    && (!self.prog.ref_dispatch.is_empty() || matches!(strip_paren(r), Expr::MethodCall(_, name, ..) if name == "take"))
                     && let Some(Ty::Struct(sid)) = self.gen_ty(r, depth + 1)
                     && matches!(self.std_struct_name(sid), "Option" | "Result")
                 {
@@ -19385,7 +19460,7 @@ impl Cx<'_> {
                     t = *i;
                 }
                 let Ty::Struct(mut sid) = t else { return None };
-                if self.prog.is_prelude_pin(sid) && self.tracks_associated_receiver()
+                if self.prog.is_prelude_pin(sid) && (self.tracks_associated_receiver() || !self.prog.ref_impls_of.is_empty())
                     && let [Ty::Ref(_, Ty::Struct(pointee))] = self.prog.structs[sid as usize].args.as_slice()
                 {
                     sid = *pointee;
@@ -19405,7 +19480,9 @@ impl Cx<'_> {
         // field, when it is a type parameter of the definition under references, `inner: &'a mut T`)
         let base = &self.prog.structs[sd.base? as usize];
         let ft = base.fields.iter().find(|x| x.0 == f)?.1;
-        if self.tracks_associated_receiver() && sd.args.len() == base.generics.len() {
+        if sd.args.len() == base.generics.len()
+            && (self.tracks_associated_receiver() || matches!(ft, Ty::Struct(field) if self.std_struct_name(field) == "Option"))
+        {
             return Some(self.prog.subst(ft, &sd.args));
         }
         if !self.prog.has_param(ft) && !self.prog.mentions_assoc(ft) {
@@ -20428,9 +20505,19 @@ impl Cx<'_> {
             }
             trs
         };
+        // A generic &mut T receiver can become &mut &mut S. In that case
+        // resolve the written bound on T before trying methods of S.
+        let forwards_mut = || !self.prog.ref_impls_of.is_empty()
+            && self.env.params.iter().any(|(_, ty)| matches!(ty, Ty::Ref(true, _)))
+            && self.prog.sigs[self.root as usize].generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| {
+                let Some((tr, _)) = bound.split_once('<') else { return false };
+                let tr = tr.trim();
+                self.prog.ref_impls_of.get(tr).is_some_and(|impls| impls.iter().any(|(m, _)| *m)) && declares(tr).is_some()
+            }));
         let declared_param = || -> Option<String> {
             // (also a name two traits declare, a field's or a dereference's receiver, `self.0.m()` of `T: Foo + Bar`)
-            if !self.prog.num_trait_methods.contains(method) && !self.prog.bound_inherent_methods.contains(method) && !self.prog.multi_blanket_methods.contains(method) && !self.prog.multi_trait_methods.contains(method) { return None; }
+            if !self.prog.num_trait_methods.contains(method) && !self.prog.bound_inherent_methods.contains(method) && !self.prog.multi_blanket_methods.contains(method) && !self.prog.multi_trait_methods.contains(method)
+                && !forwards_mut() { return None; }
             let mut g = self.gen_ty(recv, 0)?;
             while let Ty::Ref(_, i) = g {
                 g = *i;
@@ -20473,7 +20560,14 @@ impl Cx<'_> {
         };
         let declared = direct.map(|d| d.1.clone()).or_else(declared_param).or_else(by_type)?;
         let t = self.env.params.iter().find(|p| p.0 == declared)?.1;
-        let mut actual = self.peek(recv)?;
+        let mut actual = self.peek(recv).or_else(|| {
+            if !forwards_mut() { return None; }
+            let Ty::Ref(m, Ty::Param(index)) = self.gen_ty(recv, 0)? else { return None };
+            if self.prog.sigs[self.root as usize].generics.get(*index as usize)?.0 != declared {
+                return None;
+            }
+            Some(Ty::Ref(m, intern(t)))
+        })?;
         let mut references = 0;
         while actual != t {
             let Ty::Ref(_, inner) = actual else { return None };
@@ -20498,7 +20592,7 @@ impl Cx<'_> {
         let unsized_ref = by_ref && (matches!(t, Ty::Str | Ty::Slice(_)) || matches!(t, Ty::Struct(sid) if self.prog.self_method(sid, method).is_none()));
         // A bound can be implemented for a reference to a sequence or its wrapper.
         let bound_on_reference = matches!(t, Ty::Ref(..))
-            && (sequence_wrapper || matches!(self.strip_refs(t), Ty::Slice(_) | Ty::Array(..) | Ty::Unit));
+            && (sequence_wrapper || matches!(t, Ty::Ref(true, _)) && forwards_mut() || matches!(self.strip_refs(t), Ty::Slice(_) | Ty::Array(..) | Ty::Unit));
         // (a reference the parameter is, `x: T` with `T = &u32`, and a name two traits declare: the bound's trait, by
         // its impl for the reference, not a blanket impl of the other trait the lookup would take for the referent
         // (quote's `ToTokens for &T` beside syn's `impl<T: ToTokens> Spanned for T`))
@@ -20641,7 +20735,7 @@ impl Cx<'_> {
                     let id = if ref_id.is_some() || (ref_own.is_some() && !others) {
                         ref_id
                     } else if bound_on_reference {
-                        let forwarded = matches!(t, Ty::Ref(_, Ty::Ref(..))) && self.prog.ref_impls_of.contains_key(tr);
+                        let forwarded = matches!(t, Ty::Ref(_, Ty::Ref(..)) | Ty::Ref(true, _)) && self.prog.ref_impls_of.contains_key(tr);
                         forwarded.then(|| self.ref_blanket_fn(t, method, Some(tr))).flatten()
                             .or_else(|| self.prog.trait_fn_for(tr, method, t))
                     } else if ref_inherent {

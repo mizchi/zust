@@ -4506,8 +4506,8 @@ impl Session {
                         let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() + 1;
                         return format!("{line}:{col}: cannot find type `{ret}` in this scope (E0412)");
                     }
-                    // Layout can encounter a generic Self before the const-argument checks.
-                    if e.contains("cannot find constant `Self::")
+                    // Layout can encounter a generic length before the const-argument checks.
+                    if (e.contains("cannot find constant `") || e.contains("cannot evaluate `") && e.contains("in a constant"))
                         && let Some(error) = gated_declarations(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks, self.edition())
                     {
                         return error;
@@ -25349,6 +25349,8 @@ fn fits_check_record(prog: &Program, ty: Ty, remaining: &mut usize) -> bool {
     }
     *remaining -= 1;
     match ty {
+        // A nested unresolved argument has no stable name in a cache entry.
+        Ty::Param(_) => false,
         Ty::Ref(_, t) | Ty::Ptr(_, t) | Ty::Slice(t) | Ty::Box(t) | Ty::Array(t, _) => fits_check_record(prog, *t, remaining),
         Ty::Assoc(a) => fits_check_record(prog, a.base, remaining),
         Ty::Fn(f) => f.params.iter().chain([&f.ret]).all(|&t| fits_check_record(prog, t, remaining)),
@@ -25364,20 +25366,20 @@ const CHECK_RECORD_NODES: usize = 4096;
 
 /// The instances' arguments name no type parameter. One that does (`Option<<T0>::Item>::unwrap` of a projection left
 /// unknown, #313) has no name the cache can write: the encoder has no code for a parameter, and panicked
-fn nameable(a: &Analysis, g: &Insts, ids: &[u32]) -> bool {
+fn nameable(a: &Analysis, g: &Insts, mut ids: impl Iterator<Item = u32>) -> bool {
     let mut remaining = CHECK_RECORD_NODES;
-    ids.iter().all(|&i| g.get(i).is_none_or(|inst| inst.args.iter().all(|&t| {
+    ids.all(|i| g.get(i).is_none_or(|inst| inst.args.iter().all(|&t| {
         fits_check_record(&a.prog, t, &mut remaining) && !a.prog.has_param(t)
     })))
 }
 
 /// Whether the instances ids (of a forked child's) can be sent to the parent: their type arguments have a written form
 /// the cache's encoding takes (types_enc: not a type parameter, not one only inference has)
-fn sendable(a: &Analysis, g: &Insts, ids: &[u32]) -> bool {
+fn sendable(a: &Analysis, g: &Insts, mut ids: impl Iterator<Item = u32>) -> bool {
     // (not a closure's fn-pointer instance (request_fnptr): the encoding writes it as the closure's own instance, which
     // the parent would request instead)
     let mut remaining = CHECK_RECORD_NODES;
-    ids.iter().all(|&i| g.get(i).is_none_or(|inst| !inst.fnptr && inst.args.iter().all(|&t| {
+    ids.all(|i| g.get(i).is_none_or(|inst| !inst.fnptr && inst.args.iter().all(|&t| {
         fits_check_record(&a.prog, t, &mut remaining) && syn_sendable(&a.prog.ty_syn(t))
     })))
 }
@@ -25464,7 +25466,7 @@ impl Session {
             {
                 let g = insts.lock().unwrap();
                 // (an instance it requested that the cache cannot name: not cached)
-                if !nameable(a, &*g, &req) {
+                if !nameable(a, &*g, req.iter().copied()) {
                     return Ok((req, None));
                 }
                 crate::build_cache::encode_blob(&b, &a.prog, &*g, &mut e);
@@ -25510,7 +25512,7 @@ impl Session {
                                 // it does not return in req)
                                 let mut all: Vec<u32> = g.pending[p0..].to_vec();
                                 all.extend(req.iter().filter(|i| !all.contains(i)).copied().collect::<Vec<u32>>());
-                                if sendable(a, &*g, &all) {
+                                if sendable(a, &*g, all.iter().copied()) {
                                     crate::build_cache::encode_blob(&check_blob(b, &all), &a.prog, &*g, &mut e);
                                 }
                             }
@@ -25532,7 +25534,7 @@ impl Session {
                             {
                                 let g = insts.lock().unwrap();
                                 let made = g.pending[p0..].to_vec();
-                                if sendable(a, &*g, &made) {
+                                if sendable(a, &*g, made.iter().copied()) {
                                     let b = Blob { clo_facts: g.facts_since(l0), ..acg::Compiled::empty_blob() };
                                     crate::build_cache::encode_blob(&check_blob(b, &made), &a.prog, &*g, &mut e);
                                 }
@@ -30590,7 +30592,7 @@ impl Session {
                         let g = insts.lock().unwrap();
                         // (an instance the record cannot name (nameable): no record is kept, and the next check checks
                         // everything again, as a check without one does)
-                        if !nameable(&a, &*g, &[id]) {
+                        if !nameable(&a, &*g, std::iter::once(id)) {
                             unnamed = true;
                             continue;
                         }
@@ -40516,7 +40518,7 @@ const GENERIC_SELF_CONST: &str = "generic `Self` types are currently not permitt
 /// Check restricted const arguments and references to const parameters in patterns.
 /// Compare the symbolic arguments before substitution. Two different
 /// const parameters can happen to be instantiated with the same value.
-fn const_signature_error(item: &crate::parse::Item, values: &[&str]) -> Option<(crate::parse::Pos, &'static str)> {
+fn const_signature_error(item: &crate::parse::Item, values: &[&str], prelude_drop: impl Fn() -> bool) -> Option<(crate::parse::Pos, &'static str)> {
     use crate::parse::{GArg, GParam, ItemKind as Parsed, Ty as Written, expr_pos};
     fn bare(e: &Expr) -> &Expr {
         if let Expr::Block(None, false, b) = e && let [Stmt::Expr(x, false)] = b.stmts.as_slice() { x } else { e }
@@ -40586,6 +40588,28 @@ fn const_signature_error(item: &crate::parse::Item, values: &[&str]) -> Option<(
     };
     generics.params.iter().find_map(|param| {
         let GParam::Const(_, _, Some(default)) = param else { return None };
+        // Const defaults are checked even when no instantiation needs the
+        // value. An explicit call to std::mem::drop is not const-stable.
+        let drop_call = |e: &Expr| {
+            let Expr::Call(f, _) = e else { return None };
+            let Expr::Path(None, path) = crate::acg::strip_paren(f) else { return None };
+            match path.segs.as_slice() {
+                [fun] if fun.name == "drop" && !path.global && !values.contains(&"drop") && prelude_drop() => {}
+                [root, module, fun] if matches!(root.name.as_str(), "core" | "std")
+                    && module.name == "mem" && fun.name == "drop" => {}
+                _ => return None,
+            }
+            Some((path.pos, "cannot call conditionally-const function `std::mem::drop` in constants (E0658)"))
+        };
+        if let Expr::Block(_, _, block) = default.as_ref() {
+            for stmt in &block.stmts {
+                match stmt {
+                    Stmt::Let(pat, ..) if crate::ast_closure::pat_binds_name_pub(pat, "drop") => break,
+                    Stmt::Expr(expr, _) => if let Some(issue) = drop_call(expr) { return Some(issue); },
+                    _ => {}
+                }
+            }
+        }
         let Expr::Call(f, _) = bare(default) else { return None };
         matches!(crate::acg::strip_paren(f), Expr::Closure(..))
             .then(|| (expr_pos(f), "cannot call non-const closure in constants (E0015)"))
@@ -40686,7 +40710,10 @@ fn check_const_arguments_and_patterns(
                 Fields::Unit => None,
             } { return Some(e); }
         }
-        if !values.is_empty() && let Some((at, message)) = const_signature_error(parsed, &values) {
+        if !values.is_empty() && let Some((at, message)) = const_signature_error(parsed, &values, || {
+            !sums.iter().any(|s| s.fns.iter().any(|(name, _)| name == "drop"))
+                && !written_use_of(original, "drop") && !written_glob_use(original)
+        }) {
             return Some(relocate(format!("{}:{}: {message}", at.line.max(1), at.col + 1), item, src));
         }
         // An unbraced ambiguous name in a generic argument resolves in
@@ -40963,8 +40990,8 @@ fn const_argument_in_expr(e: &Expr, names: ConstArgumentParameters<'_>) -> Optio
         // Repeat lengths use distinct inference rules, including the legacy
         // acceptance of repeat lengths such as `[0; Self::LEN]`.
         Expr::Repeat(_, len) if !names.self_type_only => {
-            if !names.types.is_empty() && let Some(at) = const_expr_type_parameter(len, names.types) {
-                return Some((at, GENERIC_REPEAT_LENGTH));
+            if !names.types.is_empty() && const_expr_type_parameter(len, names.types).is_some() {
+                return Some((crate::parse::expr_pos(len), GENERIC_REPEAT_LENGTH));
             }
             const_argument_expression(len, names)
         }

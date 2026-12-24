@@ -4391,6 +4391,21 @@ impl<'p> Solver<'p> {
         }
         let r = self.find(v);
         let prog = self.prog;
+        // An impl `impl<T: Bound> Adapter for T` forwards the same
+        // variable, including references like &mut Vec<_>. Only follow
+        // it if every other impl has an incompatible self type.
+        if matches!(self.shape[r as usize], Some(Shape::Ref(..)))
+            && prog.tdb.user.contains(tr)
+            && let Some(clauses) = prog.tdb.clauses.get(tr)
+            && let Some(clause) = clauses.iter().find(|c| c.self_ty == Some(Ty::Param(0)))
+            && clause.exact && clause.where_ok && clause.n == 1 && clause.args.as_deref() == Some(&[])
+            && let [bound] = clause.body.as_slice()
+            && bound.ty == Ty::Param(0) && bound.tr != tr && bound.args.as_deref() == Some(&[])
+            && bound.eqs_read && bound.eqs.is_empty()
+            && clauses.iter().all(|c| c.item == clause.item || c.self_ty.is_some_and(|ty| !self.fits(v, ty, 0)))
+        {
+            return self.hint_impl(v, &bound.tr, depth + 1);
+        }
         // (`copy_all(src, &mut out)` of a `let mut out = Vec::new()` for a `W: Write`: std's `impl<W: Write + ?Sized>
         // Write for &mut W` passes the bound on to what the reference points at, where `impl Write for Vec<u8>` is
         // the one impl that fits)

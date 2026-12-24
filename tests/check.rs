@@ -2,6 +2,17 @@
 use zustc::{Options, Session};
 
 #[test]
+fn os_str_extension_ambiguity_is_distinct_from_str() {
+    let src = include_str!("acg/os_str_extension_methods.rs");
+    let mut session = Session::new(Options::default());
+    let diagnostics = session.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let both = src.replace("impl Prefix for str", "impl Prefix for OsStr");
+    let diagnostics = session.check(&both);
+    assert!(diagnostics.iter().any(|error| error.msg.contains("E0034")), "{diagnostics:?}");
+}
+
+#[test]
 fn higher_ranked_reference_comparison_uses_the_exact_rhs() {
     let source = r#"
 fn compare<T>(left: &str, right: &T) -> bool
@@ -1516,6 +1527,40 @@ fn call(x: &dyn api::T) { x.get(); }
 fn main() {}"#;
     let errors = check(private);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn future_layout_checks_projected_static_bounds() {
+    let valid = include_str!("acg/future_static_projection.rs");
+    let mut session = Session::new(Options { edition: 2021, ..Options::default() });
+    let errors = session.check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+    let borrowed = valid.replace("let mut conn", "let n = 42; let mut conn")
+        .replace("Server(std::future::ready(()))", "Server(&n)");
+    assert_ne!(borrowed, valid);
+    assert!(!session.check(&borrowed).is_empty());
+    let empty = valid.replace("Server(std::future::ready(()))", "Server(|| 42)");
+    let errors = session.check(&empty);
+    assert!(errors.is_empty(), "{errors:?}");
+    let capture = borrowed.replace("Server(&n)", "Server(|| n)");
+    assert!(!session.check(&capture).is_empty());
+}
+
+#[test]
+fn projection_inference_checks_the_selected_impl_lifetimes() {
+    let valid = include_str!("acg/projection_unrelated_lifetime.rs");
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+    let invalid = valid.replace("impl<T> Service<u8>", "impl<T: 'static> Service<u8>");
+    assert!(!check(&invalid).is_empty());
+    // The other argument's borrow need not satisfy the bound on T.
+    let independent = valid.replace("Wrapper<T>", "Wrapper<T, U>").replace("(T);", "(T, U);")
+        .replace("impl<T> Service<u8>", "impl<T: 'static, U> Service<u8>")
+        .replace("Wrapper(text.as_str())", "Wrapper(3u32, text.as_str())");
+    let errors = check(&independent);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!check(&independent.replace("3u32, text.as_str()", "text.as_str(), 3u32")).is_empty());
 }
 
 #[test]
@@ -3894,6 +3939,30 @@ fn anonymous_constants_require_a_nongeneric_self_type() {
     ] {
         let diagnostics = check(&format!("{case}\nfn main() {{}}"));
         assert!(diagnostics.is_empty(), "{case}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn generic_array_length_and_default_diagnostics() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let generic = "generic parameters may not be used in const operations";
+    for (src, line, col, error) in [
+        ("fn bytes<const N:usize>() -> [u8; N + 1] { [0; N + 1] }\nfn main() {}", 1, 35, generic),
+        ("fn bytes<T>() -> [u8; std::mem::size_of::<T>()] { loop {} }\nfn main() {}", 1, 43, generic),
+        ("struct S<T>(T);\nimpl<T> S<T> {\n    const C: [u8; { std::mem::size_of::<T>() }] = [];\n}\nfn main() {}", 3, 41, generic),
+        ("fn run<T>() { let _ = [0u8; std::mem::size_of::<T>()]; }\nfn main() {}", 1, 29, "constant expression depends on a generic parameter"),
+        ("#![deny(non_upper_case_globals)]\nfn f<const n: usize>() {}\nfn main() {}", 2, 12, "upper case name"),
+        ("struct C<const N:usize = { let s = String::new(); let p = &s; drop(s); p.len() }>;\nfn main() {}", 1, 63, "E0658"),
+    ] {
+        let errors = session.check(src);
+        assert!(errors.iter().any(|e| (e.line, e.col) == (line, col) && e.msg.contains(error)), "{src}: {errors:?}");
+    }
+    for valid in [
+        "struct S(u32); impl S { fn bytes() -> [u8; std::mem::size_of::<Self>()] { [7; std::mem::size_of::<Self>()] } } fn main() {}",
+        "const fn drop(_: u8) {} struct C<const N:usize = { drop(1); 0 }>; fn main() {}",
+    ] {
+        let errors = session.check(valid);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
     }
 }
 
@@ -17936,6 +18005,42 @@ fn forwarded_const_args_and_cast_closure_results() {
 }
 
 #[test]
+fn boxed_task_callback_keeps_its_declared_fn_once_bound() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let valid = include_str!("acg/boxed_task_callback.rs");
+    let errors = session.check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+    let direct = "fn main() { let s = String::from(\"data\"); let mut f = Some(Box::new(move || drop(s))); f.take().unwrap()(); }";
+    let errors = session.check(direct);
+    assert!(errors.iter().any(|e| e.msg.contains("E0525")), "{errors:?}");
+}
+
+#[test]
+fn poll_fn_keeps_escaped_object_borrows() {
+    let mut session = Session::new(Options { jobs: 1, edition: 2024, ..Options::default() });
+    for valid in [include_str!("acg/poll_fn_pinned_branches.rs"), include_str!("acg/poll_projected_connection.rs")] {
+        let errors = session.check(valid);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    let src = r#"
+use std::{future::poll_fn, task::Poll, fmt::Display};
+async fn run() {
+    let result;
+    {
+        let s = String::from("local");
+        result = poll_fn(|_| Poll::Ready(Box::new(&s) as Box<dyn Display>)).await;
+    }
+    println!("{}", result);
+}
+fn main() { let _f = run(); }
+"#;
+    for invalid in [src.to_string(), src.replace("dyn Display", "dyn Display + '_")] {
+        let errors = session.check(&invalid);
+        assert!(errors.iter().any(|e| e.msg.contains("does not live long enough")), "{errors:?}");
+    }
+}
+
+#[test]
 fn owned_array_pattern_moves_non_copy_elements() {
     let src = "fn twice<F:Fn()>(_:F){} fn main(){let xs=[String::new()];let c=||{let [v]=xs;};twice(c);}";
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
@@ -19723,6 +19828,26 @@ fn main() {}
     reject(source, "not general enough");
     accept(&source.replace("for &'a u8", "for &u8"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn vec_inference_keeps_competing_sources_ambiguous() {
+    let source = include_str!("acg/forwarded_vec_inference.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for competing in [
+        "impl From<Vec<(String, String)>> for Value { fn from(_: Vec<(String, String)>) -> Self { panic!() } }",
+        "impl Into<Value> for Vec<(String, String)> { fn into(self) -> Value { panic!() } }",
+    ] {
+        let diagnostics = check(&format!("{source}\n{competing}"));
+        let line = source.lines().position(|s| s.contains("vec![(")).unwrap() + 1;
+        assert!(diagnostics.iter().any(|d| d.line == line), "{diagnostics:?}");
+    }
+    let two_writers = source.replace("impl<T: std::io::Write> Sink for T { type Error = std::io::Error; }",
+        "impl Sink for &mut Vec<u8> { type Error = (); } impl Sink for &mut Vec<u16> { type Error = (); }");
+    let diagnostics = check(&two_writers);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer")), "{diagnostics:?}");
 }
 
 #[test]

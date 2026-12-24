@@ -1634,23 +1634,26 @@ impl Cx<'_> {
         let coerced = match (expected, strip_paren(e)) {
             (Some(Ty::Ref(_, w)), Expr::Path(None, p)) if self.bk.on && self.bk.level >= 2 && !matches!(w, Ty::Ref(..) | Ty::Param(_)) => {
                 match ident_of(p).and_then(|n| self.bk_local_of(n)).map(|l| (l, self.bk.locals[l as usize].ty)) {
-                    Some((l, Ty::Ref(_, u @ Ty::Ref(false, i)))) if *i == w => self.bk.frames.last().map(|f| (self.bk.frames.len(), f.len(), l, *u)),
+                    // The copy also precedes a further coercion of the inner
+                    // reference, e.g. an item of &Vec<&String> returned as &str.
+                    Some((l, Ty::Ref(_, Ty::Ref(false, i)))) if *i == w
+                        || matches!(w, Ty::Str) && self.builtin_string(**i)
+                        || matches!((**i, *w), (Ty::Struct(s), Ty::Slice(item))
+                            if self.std_struct_name(s) == "Vec" && self.prog.structs[s as usize].args.as_slice() == [*item]) =>
+                    {
+                        self.bk.frames.last().map(|f| (self.bk.frames.len(), f.len(), l))
+                    }
                     _ => None,
                 }
             }
             _ => None,
         };
         let r = self.expr_inner(e, expected);
-        if let (Some((n, k, l, u)), true) = (coerced, self.bk_on()) {
+        if let (Some((n, k, l)), true) = (coerced, self.bk_on()) {
             if self.bk.frames.len() == n && self.bk.frames.last().is_some_and(|f| f[k..].contains(&borrowck::Src::Local(l))) {
-                let c = self.bk_copy_out_of(l, u);
-                if let Some(f) = self.bk.frames.last_mut() {
-                    for s in f[k..].iter_mut() {
-                        if *s == borrowck::Src::Local(l) {
-                            *s = borrowck::Src::Local(c);
-                        }
-                    }
-                }
+                // Return checking also reads the expression directly, so
+                // remember the copied local as well as updating this frame.
+                self.bk_autoderef(e, k);
             }
         }
         if let (Some((n, k)), Ok((_, t))) = (mark, &r) {
@@ -2636,7 +2639,9 @@ impl Cx<'_> {
                 if self.bk_on() {
                     self.bk.awaited.insert(e as *const Expr as usize, call);
                 }
+                let from = self.bk_mark();
                 let value = self.expr(call, expected)?;
+                self.bk_await_pinned_tuple(future, value.1, from);
                 if by_mut_ref && let Some((place, _)) = self.bk_place(future) {
                     // Polling the referent uses a borrow internally; the await operand still moves its reference.
                     self.bk_acc_place(place, borrowck::Acc::Move, err_pos(future));
@@ -2653,6 +2658,7 @@ impl Cx<'_> {
                         .or(expected),
                     _ => expected,
                 };
+                let from = self.bk_mark();
                 let (value, ty) = self.expr(future, want)?;
                 if let (Some(value), Ty::Struct(sid)) = (value, ty) {
                     if self.prog.is_std_ready(sid) {
@@ -2673,7 +2679,11 @@ impl Cx<'_> {
                             }
                             Ok(result)
                         }
-                        _ => self.call_named("__exr_await", vec![ty], &[(value, ty)], span.at),
+                        _ => {
+                            let result = self.call_named("__exr_await", vec![ty], &[(value, ty)], span.at)?;
+                            self.bk_await_pinned_tuple(future, result.1, from);
+                            Ok(result)
+                        }
                     };
                 }
                 if let Some(value) = value
