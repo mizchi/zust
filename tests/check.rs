@@ -2007,6 +2007,42 @@ fn main() {
 }
 
 #[test]
+fn a_comparison_generic_over_its_right_hand_side_asks_stds_bounds_and_its_where_clauses() {
+    // (`impl<Rhs: Copy> PartialEq<Rhs> for B` is a PartialEq of B by itself only where B is Copy, and
+    // `impl<Rhs> PartialEq<Rhs> for C where Vec<Rhs>: L` only where `Vec<C>: L`: std's derivable bounds and the where
+    // clauses on other than a parameter are asked of the solution, the program's traits' as before)
+    let source = r#"
+pub trait L {}
+#[derive(Clone, Copy)]
+pub struct B;
+impl<Rhs: Copy> PartialEq<Rhs> for B {
+    fn eq(&self, _: &Rhs) -> bool { true }
+}
+pub struct C;
+impl L for Vec<C> {}
+impl<Rhs> PartialEq<Rhs> for C where Vec<Rhs>: L {
+    fn eq(&self, _: &Rhs) -> bool { false }
+}
+fn need<T: PartialEq>(a: &T) -> bool { a == a }
+fn main() {
+    println!("{} {}", need(&B), need(&C));
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (B not Copy: rustc's E0277 "can't compare `B` with `B`"; no `impl L for Vec<C>`: rustc's E0277 "the trait bound
+    // `Vec<C>: L` is not satisfied")
+    let wrong = source.replace("#[derive(Clone, Copy)]", "#[derive(Clone)]");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 15 && d.msg.contains("`B: PartialEq`")), "{diagnostics:?}");
+    let wrong = source.replace("impl L for Vec<C> {}\n", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 14 && d.msg.contains("`C: PartialEq`")), "{diagnostics:?}");
+}
+
+#[test]
 fn an_iterators_chain_or_cmp_of_other_items_is_e0271_and_std_collections_chain() {
     // (std's `chain` / `cmp` take `U: IntoIterator<Item = Self::Item>`: an argument of other items is E0271 at it,
     // "type mismatch resolving `<[&str; 1] as IntoIterator>::Item == u8`". And std's other collections, `zip(&set)` /
