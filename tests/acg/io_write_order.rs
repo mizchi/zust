@@ -1,6 +1,10 @@
 use std::fmt;
 use std::io::{self, Write};
 
+// A trait for a shared reference must not change the prelude writer.
+trait HeaderName { fn as_str(&self) -> &str; }
+impl HeaderName for &String { fn as_str(&self) -> &str { "header" } }
+
 struct Fails;
 impl Write for Fails {
     fn write(&mut self, _: &[u8]) -> io::Result<usize> {
