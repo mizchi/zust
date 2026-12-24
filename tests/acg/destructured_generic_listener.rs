@@ -18,7 +18,8 @@ struct Server<L> {
 impl<L: Listen> Server<L> {
     async fn run(self) {
         let Self { mut listener } = self;
-        let (x, y) = listener.accept().await;
+        let pending = (listener.accept(),);
+        let (x, y) = std::future::IntoFuture::into_future(pending.0).await;
         println!("{x} {y}");
     }
 }
