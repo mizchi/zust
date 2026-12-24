@@ -1167,6 +1167,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cyclic_module_alias_keeps_glob_formatting_traits() {
+        // An alias can hide the root module it imports from. Its resolution
+        // oscillates while an unrelated formatting re-export stays in scope.
+        let mut src = String::from("pub mod x { pub mod y {} }\nmod traits { pub use std::fmt::Display; }\n");
+        for i in 0..24 {
+            src.push_str(&format!("pub trait T{i} {{}}\nuse std::fmt::Debug as D{i};\n"));
+        }
+        src.push_str("mod consumer {\nuse x::y as x;\nuse traits::*;\nfn f() {}\n}\n");
+        let line = src.lines().position(|l| l.contains("fn f")).unwrap() as u32 + 1;
+        let scopes = fmt_trait_scopes(&src, None);
+        assert!(scopes.iter().any(|&(start, end, flags)| start.0 <= line && line <= end.0 && flags & 1 != 0), "{scopes:?}");
+    }
+
+    #[test]
     fn crate_root_standard_aliases_do_not_leak_between_dependencies() {
         let src = "mod a { mod inside { type E = crate::sys::Error; } use std::io as sys; }\n                   mod b { use std::fs as sys; type F = crate::sys::File; }\n                   fn f() { use std::io as sys; let _ = crate::sys::Result; }";
         let out = qualify_crate_std_aliases(src, &["a".into(), "b".into()], &mut vec![]).unwrap();
@@ -7986,7 +8000,13 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     };
     // Recompute bindings at each step to account for named imports that shadow a glob's bindings.
     let max_passes = (uses.len() + 1) * (traits.len() + 1) + 1;
-    for _ in 0..max_passes {
+    // A glob can introduce the alias that changes its own resolution on
+    // the next pass. Detect cycles by comparing the complete ordered state
+    // with a checkpoint at powers of two. Skip whole periods only, so the
+    // final bindings are identical to running the original pass limit.
+    let mut checkpoint = None;
+    let mut pass = 0;
+    while pass < max_passes {
         let ix = index(&aliases, &type_imports, &imported);
         let mut next: Vec<Imported> = vec![];
         let mut next_at: LMap<(usize, Vec<u8>, String), usize> = LMap::default();
@@ -8085,6 +8105,16 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
             break;
         }
         drop(ix);
+        if pass >= 4 && pass.is_power_of_two() {
+            checkpoint = Some((pass, imported, aliases, type_imports));
+        }
+        pass += 1;
+        if let Some((start, old, old_aliases, old_types)) = &checkpoint
+            && *old == next && *old_aliases == next_aliases && *old_types == next_type_imports
+        {
+            let period = pass - start;
+            pass = max_passes - (max_passes - pass) % period;
+        }
         imported = next;
         aliases = next_aliases;
         type_imports = next_type_imports;
