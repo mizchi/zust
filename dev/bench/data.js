@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798070892633,
+  "lastUpdate": 1798070906696,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -594884,6 +594884,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 7529,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "45fc921022df93f82c6f818aec0da20c509a613d",
+          "message": "Infer projected tuples and opaque Fn inputs, check boxed borrows and preserve const constructors (#2534)\n\nPart of #2494, #2495, #2496 and #87. Combined with #2535, Rust 1.100.0 tests/ui passed 12,216 of 12,277 without regressions, crashes or timeouts.",
+          "timestamp": "2026-12-24T08:39:14+09:00",
+          "tree_id": "a6051361316f2df2e2c1da0b2d8567e73e9ade6b",
+          "url": "https://github.com/mizchi/zust/commit/45fc921022df93f82c6f818aec0da20c509a613d"
+        },
+        "date": 1798070905013,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 99.24,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2602,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.73,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1875,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 98.68,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 150,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.55,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7589,
             "unit": "tests"
           }
         ]
