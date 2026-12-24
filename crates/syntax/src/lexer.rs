@@ -8283,6 +8283,24 @@ pub fn borrow_mut_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Ve
     })
 }
 
+/// The scopes that import std's Borrow, `use std::borrow::Borrow;` (`.. as _` too) or std's borrow module's glob, as
+/// borrow_mut_scopes's: rustc's `x.borrow()` is Borrow's there only (env_logger's `writer.print(&self.buf.borrow())`
+/// of an `Rc<RefCell<Buffer>>` is the RefCell's, beside regex-automata's modules' `use core::borrow::Borrow;`)
+pub fn borrow_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
+    trait_import_scopes(src, tokens, |path, binding| {
+        // (and through the root's `extern crate std;`, uuid's `use crate::{std::{borrow::Borrow, fmt, str}, ..}`)
+        let path = match path {
+            [first, rest @ ..] if matches!(first.as_slice(), b"crate" | b"self" | b"super") => rest,
+            _ => path,
+        };
+        u8::from(match path {
+            [root, module, name] => matches!(root.as_slice(), b"std" | b"core" | b"alloc") && module == b"borrow" && name == b"Borrow",
+            [root, module] => matches!(root.as_slice(), b"std" | b"core" | b"alloc") && module == b"borrow" && binding == b"*",
+            _ => false,
+        })
+    })
+}
+
 pub fn borrow_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<TraitScope> {
     let has_raw_prefix = memchr::memmem::find(src.as_bytes(), b"r#").is_some();
     let own;

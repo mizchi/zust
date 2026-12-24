@@ -2770,7 +2770,7 @@ impl Cx<'_> {
         // Borrow's shared receiver therefore wins over a mutable method
         // and over a RefCell method reached through an Rc.
         if self.user_code && self.prog.borrow_imported && method == "borrow" && !self.prog.user_traits.contains("Borrow")
-            && let Some(Ty::Struct(sid)) = self.peek(recv)
+            && self.borrow_imported_at(msp.at) && let Some(Ty::Struct(sid)) = self.peek(recv)
         {
             if !margs.is_empty() && let Some(id) = self.prog.method(sid, method)
                 && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)))
@@ -4060,7 +4060,7 @@ impl Cx<'_> {
         //  str's methods through the deref, which would take the Box's own `Borrow<Box<str>>` for the str's)
         if method == "borrow" && margs.is_empty()
             && box_receiver.is_some_and(|t| self.strip_refs(t) == Ty::Box(intern(Ty::Str)))
-            && let Some((ne, _)) = self.borrow_rewrite(recv, expected, false)
+            && let Some((ne, _)) = self.borrow_rewrite(recv, expected, false, msp.at)
         {
             let ne = self.keep_expr(ne);
             return self.lower_borrow(ne, e, expected);
@@ -4476,7 +4476,7 @@ impl Cx<'_> {
         }
         // `x.borrow()` (std's Borrow impls): the target by the function's bound `K: Borrow<Q>` or the expected type
         if method == "borrow" && margs.is_empty() {
-            if let Some((ne, _)) = self.borrow_rewrite(recv, expected, false) {
+            if let Some((ne, _)) = self.borrow_rewrite(recv, expected, false, msp.at) {
                 let ne = self.keep_expr(ne);
                 return self.lower_borrow(ne, e, expected);
             }
@@ -9021,7 +9021,7 @@ impl Cx<'_> {
     /// (Program::borrow_imported), named by the call (`named`: `Borrow::borrow(&s)`), or by a bound of the type
     /// parameter the receiver is declared with (`K: std::borrow::Borrow<str>`, which rustc's lookup takes whatever is
     /// imported)
-    pub(crate) fn borrow_rewrite(&self, recv: &Expr, expected: Option<Ty>, named: bool) -> Option<(Expr, Ty)> {
+    pub(crate) fn borrow_rewrite(&self, recv: &Expr, expected: Option<Ty>, named: bool, pos: Sp) -> Option<(Expr, Ty)> {
         // (a local's type as it is bound, `key: &K`: a copy of the path made by a rewrite (`PartialEq::eq(self,
         // key.borrow())` as `==`) is not one peek knows in an inlined body)
         let name = match strip_paren(recv) {
@@ -9053,7 +9053,9 @@ impl Cx<'_> {
                 sg.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.split('<').next().is_some_and(|tr| matches!(tr.trim().rsplit("::").next(), Some("Borrow" | "BorrowMut")))))
             })
         };
-        if self.user_code && !named && !self.prog.borrow_imported && borrow_bound.is_none() && !any_bound() {
+        // (a named call's position may be none: the program's import, as before)
+        let imported = if named || !self.user_code { self.prog.borrow_imported } else { self.borrow_imported_at(pos) };
+        if self.user_code && !named && !imported && borrow_bound.is_none() && !any_bound() {
             return None;
         }
         // (and of a local dereferenced, `(*k).borrow()` with `k: &K`: the local's type as it is bound, one reference
@@ -9166,7 +9168,7 @@ impl Cx<'_> {
         // A local record without Deref or another Borrow impl has a
         // unique target even if the next method supplies no expected type.
         if let Ty::Struct(sid) = t && wanted.is_none() && bound.is_none()
-            && self.prog.borrow_imported
+            && imported
             && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i < self.prog.prelude_from)
             && !self.prog.has_deref(sid) && !self.prog.user_traits.contains("Borrow")
         {
@@ -9185,8 +9187,20 @@ impl Cx<'_> {
                 };
                 let reflexive = own.is_int() || own.is_float() || matches!(own, Ty::Bool | Ty::Char | Ty::Str | Ty::Unit)
                     || matches!(own, Ty::Struct(sid) if self.prog.is_tuple(self.prog.base_of(sid)) || self.prog.is_closure(self.prog.base_of(sid)));
-                (self.prog.borrow_imported && reflexive && !self.prog.tdb.user.contains("Borrow")).then(|| self.borrow_as(recv, t, base, own)).flatten()
+                (imported && reflexive && !self.prog.tdb.user.contains("Borrow")).then(|| self.borrow_as(recv, t, base, own)).flatten()
             })
+    }
+
+    /// std's Borrow is imported where the call at pos is (Program::borrow_scopes), or somewhere in the program where
+    /// no scope was read
+    pub(crate) fn borrow_imported_at(&self, pos: Sp) -> bool {
+        let prog = self.prog;
+        if !prog.borrow_imported || prog.borrow_scopes.is_empty() {
+            return prog.borrow_imported;
+        }
+        let (line, column) = self.origin.diagnostic_pos(pos);
+        let at = prog.trait_import_position(line, column.saturating_sub(1));
+        prog.borrow_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi).is_some_and(|&(_, _, mask)| mask != 0)
     }
 
     /// Lower a visible standard BorrowMut call to a mutable borrow or a standard view.

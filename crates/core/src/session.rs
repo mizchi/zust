@@ -976,6 +976,12 @@ impl Analysis {
                 h.add(named);
             }
         }
+        for (lo, hi, imported) in &self.prog.borrow_scopes {
+            if let Some(bounds) = relative(*lo, *hi) {
+                h.add(&bounds);
+                h.add(imported);
+            }
+        }
         self.prog.io_scope_key(Some((line_base, first, last)), &mut h);
         Some(h.finish())
     }
@@ -5654,6 +5660,10 @@ impl Session {
         if may_use(b"borrow") {
             let imports = borrow_imports(&src, decls());
             prog.borrow_imported = imports & 1 != 0;
+            if prog.borrow_imported {
+                prog.borrow_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow scopes", lexer::borrow_scopes);
+                prog.trait_import_hoists.clone_from(&marks);
+            }
             if imports & 2 != 0 && may_use(b"borrow_mut") {
                 prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow_mut scopes", lexer::borrow_mut_scopes);
                 prog.trait_import_hoists.clone_from(&marks);
@@ -6931,13 +6941,16 @@ impl Session {
         });
         let imported_try_into = legacy_try_into && prog.use_names.contains("TryInto");
         let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty() || !prog.borrow_mut_scopes.is_empty()
-            || !prog.borrow_name_scopes.is_empty() || deferred_trait_import_key.is_some() || scoped_io_methods
+            || !prog.borrow_scopes.is_empty() || !prog.borrow_name_scopes.is_empty() || deferred_trait_import_key.is_some() || scoped_io_methods
             || blanket_check_key.is_some() || imported_try_into).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.trait_import_scopes);
             if !prog.borrow_mut_scopes.is_empty() {
                 hash.add(&prog.borrow_mut_scopes);
+            }
+            if !prog.borrow_scopes.is_empty() {
+                hash.add(&prog.borrow_scopes);
             }
             if !prog.borrow_name_scopes.is_empty() {
                 hash.add(&prog.borrow_name_scopes);
@@ -23592,7 +23605,7 @@ impl Session {
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
-        let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty();
+        let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
             if !a.prog.fmt_write_scopes.is_empty() && item < pf
                 && a.src[a.items[item].start..a.items[item].end].contains("write")

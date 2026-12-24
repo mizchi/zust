@@ -2716,7 +2716,7 @@ impl Cx<'_> {
                 // autoderef can reach the RefCell method returning a guard.
                 if self.user_code && self.prog.borrow_imported && !self.prog.user_traits.contains("Borrow")
                     && let Expr::MethodCall(recv, method, _, args, span) = strip_paren(x)
-                    && method == "borrow" && args.is_empty()
+                    && method == "borrow" && args.is_empty() && self.borrow_imported_at(span.at)
                     && let Some(ty @ Ty::Struct(sid)) = self.peek(recv)
                     && matches!(self.std_struct_name(sid), "Rc" | "Arc") && self.is_refcell(ty)
                     && let Some(Ty::Ref(_, want)) = expected
@@ -11927,7 +11927,7 @@ impl Cx<'_> {
             && let [owner, method] = path.segs.as_slice()
             && owner.name == "Borrow" && method.name == "borrow" && owner.args.is_empty() && method.args.is_empty()
             && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow"))
-            && let Some((lowered, _)) = self.borrow_rewrite(receiver, expected, true)
+            && let Some((lowered, _)) = self.borrow_rewrite(receiver, expected, true, Sp::default())
         {
             let lowered = self.keep_expr(lowered);
             return self.lower_borrow(lowered, c, expected);
@@ -12182,7 +12182,7 @@ impl Cx<'_> {
                 // names it, whatever is imported: std's impls (borrow_rewrite))
                 if let Expr::MethodCall(r, ..) = m {
                     if p.segs[0].name == "Borrow" && p.segs[1].name == "borrow" && cargs.len() == 1 && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow")) {
-                        if let Some((ne, _)) = self.borrow_rewrite(r, expected, true) {
+                        if let Some((ne, _)) = self.borrow_rewrite(r, expected, true, Sp::default()) {
                             let ne = self.keep_expr(ne);
                             return self.lower_borrow(ne, c, expected);
                         }
