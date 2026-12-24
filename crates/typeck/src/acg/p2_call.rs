@@ -12107,6 +12107,16 @@ impl Cx<'_> {
                     // (trait_ngen counts Self)
                     want = (1..n as u8).map(Ty::Param).collect();
                 }
+                // A caller can know both the input and the associated response
+                // of a service even when the concrete impl alone leaves them open.
+                if !want.is_empty() && b.contains('=') && self.prog.tdb.user.contains(&tr) {
+                    let bindings = assoc_constraints(b);
+                    if !bindings.is_empty() && let Some(solution) = self.caller_binding_solution(
+                        &names, &cargs, st, &tr, &want, &bindings, sol,
+                    ) {
+                        sol.copy_from_slice(&solution);
+                    }
+                }
                 if want.is_empty() || !want.iter().any(|&w| self.prog.has_param(self.prog.partial_subst(w, sol))) {
                     continue;
                 }
@@ -12118,8 +12128,20 @@ impl Cx<'_> {
                     referent = *inner;
                     referents.push(referent);
                 }
-                for (&caller, (_, bs)) in cargs.iter().zip(cg) {
-                    if caller != st && !referents.contains(&caller) {
+                // Monomorphization can give distinct parameters the same type.
+                // A default method still uses the bound of its written receiver.
+                let owner = if gi == 0 && sig.has_self && sig.trait_of.as_deref() == Some(&tr)
+                    && self.bound_call != 0
+                    && let Expr::MethodCall(receiver, ..) = unsafe { &*(self.bound_call as *const Expr) }
+                    && let Some(Ty::Param(g)) = self.gen_ty(receiver, 0).map(|ty| self.strip_refs(ty))
+                    && cargs.get(g as usize) == Some(&st)
+                {
+                    Some(g as usize)
+                } else {
+                    None
+                };
+                for (index, (&caller, (_, bs))) in cargs.iter().zip(cg).enumerate() {
+                    if owner.is_some_and(|g| g != index) || (caller != st && !referents.contains(&caller)) {
                         continue;
                     }
                     for cb in bs {
@@ -12158,6 +12180,42 @@ impl Cx<'_> {
                 }
             }
         }
+    }
+
+    /// Match the complete predicate at once, including its positional
+    /// arguments. Two applicable caller predicates must agree on the solution.
+    #[cold]
+    fn caller_binding_solution(
+        &self, names: &[&str], caller_args: &[Ty], subject: Ty, tr: &str, want: &[Ty],
+        bindings: &[(String, crate::types::TySyn)], sol: &[Option<Ty>],
+    ) -> Option<Vec<Option<Ty>>> {
+        let caller = &self.prog.sigs[self.root as usize].generics;
+        let mut solution = None;
+        for (&ty, (_, bounds)) in caller_args.iter().zip(caller) {
+            if subject != ty { continue; }
+            for bound in bounds {
+                let Some((name, args)) = crate::ast_summary::bound_args(bound) else { continue };
+                if name != tr || args.len() != want.len() { continue; }
+                let mut candidate = sol.to_vec();
+                let mut fits = true;
+                for (&pattern, supplied) in want.iter().zip(&args) {
+                    let value = self.prog.resolve_env_bound_type(supplied, caller, &self.env).ok()?;
+                    fits &= self.prog.match_ty_exact(pattern, value, &mut candidate);
+                }
+                if !fits { continue; }
+                let given = assoc_constraints(bound);
+                for (member, pattern) in bindings {
+                    let (_, actual) = given.iter().find(|(name, _)| name == member)?;
+                    let value = self.prog.resolve_env_bound_type(actual, caller, &self.env).ok()?;
+                    let pattern = self.prog.resolve_g(pattern, names).ok()?;
+                    fits &= self.prog.match_ty_exact(pattern, value, &mut candidate);
+                }
+                if !fits { continue; }
+                if solution.as_ref().is_some_and(|other| other != &candidate) { return None; }
+                solution = Some(candidate);
+            }
+        }
+        solution
     }
 
     /// impl_args_from_caller_bound's candidates from the caller's where clauses on other than a parameter: the
@@ -13497,6 +13555,17 @@ impl Cx<'_> {
         }
         if sol.iter().any(|s| s.is_none()) {
             self.args_from_bounds(&sig, &mut sol);
+        }
+        if sig.trait_of.is_some() && sol.iter().any(|s| s.is_some_and(|t| has_hole(self.prog, t))) {
+            let mut inferred: Vec<_> = sol.iter().map(|&s| s.filter(|&t| !has_hole(self.prog, t))).collect();
+            self.args_from_caller_bounds(&sig, &mut inferred);
+            for (slot, inferred) in sol.iter_mut().zip(inferred) {
+                if let (Some(hint), Some(ty)) = (*slot, inferred)
+                    && has_hole(self.prog, hint) && crate::acg::hole_fits(self.prog, hint, ty)
+                {
+                    *slot = Some(ty);
+                }
+            }
         }
         if sol.iter().any(|s| s.is_none()) {
             self.args_from_caller_bounds(&sig, &mut sol);
