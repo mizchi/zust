@@ -4780,7 +4780,7 @@ impl Cx<'_> {
                 let recv = self.keep_expr(Expr::Ref(m, recv));
                 self.lets.insert(&**ix as *const Expr as usize, key);
                 let previous = self.keep_overload.replace(Some(method));
-                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), false, true, None, None, None);
+                let result = self.call_fn_mode(method, None, &[recv, ix], None, expected.filter(|t| matches!(t, Ty::Ref(..))), err_pos(rexpr), None, true, None, None, None);
                 self.keep_overload.set(previous);
                 return result;
             }
@@ -5697,8 +5697,20 @@ impl Cx<'_> {
             (None, None)
         };
         fn_only |= want_kind == Some("Fn");
+        let path_callback = self.texts.path_callbacks.contains(&(c as *const Expr as usize));
+        if path_callback {
+            let mut g = self.insts.lock().unwrap();
+            if g.path_callbacks.insert(cid) { g.fx_log.push(cid); }
+        }
         let param_bounds = self.texts.closure_param_bounds.get(&(c as *const Expr as usize)).cloned();
         let cd = &prog.closures[&cid];
+        if !prog.ref_dispatch.is_empty() && !prog.opaque.is_empty()
+            && let Expr::Call(callee, _) = strip_paren(body)
+            && let Some((id, _)) = self.callee(callee)
+            && prog.opaque.contains(&id)
+        {
+            self.opaque_closure_returns.push(cd.sid);
+        }
         let sig0 = &prog.sigs[cid as usize];
         let ng = sig0.generics.len();
         let mut sol: Vec<Option<Ty>> = vec![None; ng];
@@ -5978,6 +5990,7 @@ impl Cx<'_> {
                 &[],
                 None,
                 None,
+                path_callback,
             );
             if sol[ri].is_none() {
                 // A destructured input can require the closure body's own
@@ -7287,10 +7300,9 @@ impl Cx<'_> {
                         [Ty::Struct(receiver)]
                     }
                     Some(&receiver) if ds.has_self
-                        && let Some((base, Ty::Param(0))) = self.prog.rc_receiver(receiver) =>
+                        && let Some((_, Ty::Param(0))) = self.prog.dyn_owner(receiver) =>
                     {
-                        let receiver = self.prog.instantiate(base, vec![t]).or_else(|error| err(span, error))?;
-                        [Ty::Struct(receiver)]
+                        [self.prog.subst(receiver, &[t])]
                     }
                     _ => {
                         fns.push(u32::MAX);
@@ -7688,7 +7700,9 @@ impl Cx<'_> {
                 self.push_arg(&mut cv, v, pt);
             }
         }
-        if !tail.is_empty() && !self.push_variadic_args(tail, &mut cv, Some(&mut sig.params))? {
+        if variadic && self.prog.target.is_wasm() {
+            if !self.wasm_variadic_args(tail, &mut cv, &mut sig)? { return Ok(self.dead()); }
+        } else if !tail.is_empty() && !self.push_variadic_args(tail, &mut cv, Some(&mut sig.params))? {
             return Ok(self.dead());
         }
         if matches!(callee, Indirect::Ptr(_, true, _)) && (ret.is_agg() || params.iter().any(|t| t.is_agg())) {
@@ -8306,9 +8320,9 @@ impl Cx<'_> {
         let by_box = matches!(ds.params.first(), Some(Ty::Box(_)));
         let pin = ds.params.first().and_then(|&ty| self.prog.pinned_reference(ty))
             .filter(|&(_, target)| target == Ty::Param(0));
-        let rc = ds.params.first().and_then(|&ty| self.prog.rc_receiver(ty))
+        let owned_receiver = ds.params.first().and_then(|&ty| self.prog.dyn_owner(ty))
             .filter(|&(_, target)| target == Ty::Param(0));
-        if !ds.has_self || (pin.is_none() && rc.is_none() && !matches!(ds.params.first(), Some(Ty::Ref(..) | Ty::Box(_))))
+        if !ds.has_self || (pin.is_none() && owned_receiver.is_none() && !matches!(ds.params.first(), Some(Ty::Ref(..) | Ty::Box(_))))
             || ds.generics.len() > 1 + targs.len()
         {
             return err(SP, format!("`{}` cannot be called through `dyn` (it needs `&self`)", self.prog.names[decls[idx] as usize]));
@@ -8323,9 +8337,12 @@ impl Cx<'_> {
                 self.mark_moved(recv);
             }
         }
-        let (fat, receiver_drop) = if let Some((base, _)) = rc {
-            let Some(ty) = recv_ty.filter(|&ty| self.prog.rc_receiver(ty) == Some((base, Ty::Dyn(crate::types::intern_str(tr_full))))) else {
-                return err(span.at, format!("`{name}` requires an owned `{}<dyn {tr}>` receiver", self.prog.structs[base as usize].name));
+        let (fat, receiver_drop) = if let Some((kind, _)) = owned_receiver {
+            let Some(ty) = recv_ty.filter(|&ty| self.prog.dyn_owner(ty) == Some((kind, Ty::Dyn(crate::types::intern_str(tr_full))))) else {
+                if let crate::program::DynOwner::Shared(base) = kind {
+                    return err(span.at, format!("`{name}` requires an owned `{}<dyn {tr}>` receiver", self.prog.structs[base as usize].name));
+                }
+                return err(span.at, format!("`{name}` requires a pinned owning receiver"));
             };
             let value = self.consume_dyn_owner(recv, fat, ty, recv_temp)?;
             // An argument can return before the method takes this receiver.
@@ -8473,7 +8490,7 @@ impl Cx<'_> {
         // shared reservation while the arguments are evaluated, whose loans are held to the call; the `&mut` loan then)
         let mut two_phase = None;
         let mut hold = None;
-        if self.bk_on() && !by_box && rc.is_none() {
+        if self.bk_on() && !by_box && owned_receiver.is_none() {
             if let (Expr::MethodCall(recv, ..), Some(&Ty::Ref(m, _))) = (mc, self.prog.sigs[decl as usize].params.first()) {
                 let flows = self.bk_ret_from(decl, 0);
                 if m && borrowck::root_local(recv).is_some_and(|n| margs.iter().any(|a| borrowck::mentions(a, n))) {
@@ -8510,7 +8527,7 @@ impl Cx<'_> {
         let argument_temps = self.bk.call_temps.len();
         let r = self.indirect_call(
             Indirect::Vtable {
-                object: fat, index: slot, caller, receiver_by_address: pin.is_some() || rc.is_some(), receiver_drop,
+                object: fat, index: slot, caller, receiver_by_address: pin.is_some() || owned_receiver.is_some(), receiver_drop,
                 declaration: Some(decl),
             },
             &ps, ret, &args, SP,
@@ -9242,7 +9259,7 @@ impl Cx<'_> {
             }
         }
         let t0 = self.bk.call_temps.len();
-        let r = self.call_value_inner(c, expected);
+        let r = self.call_value_inner(c, expected, false);
         self.bk_call_temps_end(t0);
         r
     }
@@ -9459,7 +9476,7 @@ impl Cx<'_> {
     }
 
     /// A callee's value down to what is called: through references and Boxes, and, called without arguments, through
-    /// `AssertUnwindSafe` (std's `impl FnOnce<()> for AssertUnwindSafe<F>`). Also how many Boxes it went through, and
+    /// `AssertUnwindSafe` (std's `impl FnOnce<()> for AssertUnwindSafe<F>`). Keep each Box allocation with its layout, and
     /// whether through a reference
     /// A call of the fn's parameter `f: F` with `F: FnOnce(&X, ..) -> R` (R made of the fn's type parameters): the
     /// arguments of the bound's elided reference parameters, whose regions are the call's own (higher-ranked), so
@@ -9588,14 +9605,14 @@ impl Cx<'_> {
         })().unwrap_or_default()
     }
 
-    fn callee_peel(&mut self, mut v: Value, mut t: Ty, no_args: bool) -> (Value, Ty, u32, bool) {
-        let (mut boxes, mut refs) = (0, false);
+    fn callee_peel(&mut self, mut v: Value, mut t: Ty, no_args: bool) -> (Value, Ty, Vec<(Value, Ty)>, bool) {
+        let (mut boxes, mut refs) = (Vec::new(), false);
         loop {
             match t {
                 Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)) => break,
                 Ty::Ref(_, i) | Ty::Box(i) => {
                     if matches!(t, Ty::Box(_)) {
-                        boxes += 1;
+                        boxes.push((v, *i));
                     } else {
                         refs = true;
                     }
@@ -9644,7 +9661,7 @@ impl Cx<'_> {
         found
     }
 
-    fn call_value_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+    fn call_value_inner(&mut self, c: &Expr, expected: Option<Ty>, explicit_deref: bool) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
         // Hold a temporary callee while its arguments are evaluated.
         let outer_len = self.bk.frames.last().map(|f| f.len());
@@ -9851,16 +9868,23 @@ impl Cx<'_> {
                 if callee_refs && self.gives_capture_away(t) {
                     return err(err_pos(func), "cannot move out of a closure that only implements `FnOnce`, which is behind a reference (E0507)");
                 }
-                // (the call takes the closure where the callee is it, or one Box of it (freed after the call), each
-                // maybe inside `AssertUnwindSafe`, whose one field is at its start. Through two Boxes it does not)
-                let boxed_env = callee_boxes == 1 && !callee_refs;
-                let owns_env = owner.is_some() && !callee_refs && callee_boxes <= 1;
-                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, owns_env, false, None, None, None);
+                // A concrete Box call requires Fn, but a call through F: FnOnce
+                // selects the owning entry even for nested Box layers.
+                if !explicit_deref && callee_boxes.last().is_some_and(|&(_, inner)| inner == t)
+                    && self.gives_capture_away(t)
+                    && !self.gen_ty(func, 0).is_some_and(|ty| self.prog.has_param(ty))
+                    && !self.opaque_once_expr(func)
+                    && matches!(raw_callee.1, Ty::Box(_))
+                {
+                    return err(err_pos(func), "expected a closure that implements the `Fn` trait, but this closure only implements `FnOnce` (E0525)");
+                }
+                let owns_env = owner.is_some() && !callee_refs;
+                let once = owner.filter(|_| owns_env).map(|o| (o.flag, callee_boxes.as_slice()));
+                let r = self.call_fn_mode(cid, Some(recv), &args, None, expected, SP, once, false, None, None, None);
                 if let Some(o) = owner && matches!(&r, Ok((_, rt)) if *rt != Ty::Never) {
                     if owns_env {
-                        self.clear_flag(o.flag);
-                        if boxed_env {
-                            self.free(v, t, None);
+                        for (ptr, inner) in callee_boxes.into_iter().rev() {
+                            self.free(ptr, inner, None);
                         }
                     } else {
                         self.emit_owned_drop(o);
@@ -11367,6 +11391,16 @@ impl Cx<'_> {
         if let Expr::Unary(op, inner, _) = strip_paren(func) {
             if op == "*" && matches!(self.peek(inner), Some(Ty::Box(_) | Ty::Ref(..))) {
                 let ne = self.keep_expr(Expr::Call(inner.clone(), cargs.clone()));
+                // An explicit deref calls the closure itself, with the Box still
+                // responsible for cleanup until the arguments have been evaluated.
+                if let Some(Ty::Box(Ty::Struct(sid))) = self.peek(inner)
+                    && self.prog.closure_of_struct.contains_key(&self.prog.base_of(*sid))
+                {
+                    let t0 = self.bk.call_temps.len();
+                    let result = self.call_value_inner(ne, expected, true);
+                    self.bk_call_temps_end(t0);
+                    return result;
+                }
                 return self.expr(ne, expected);
             }
         }
@@ -11681,7 +11715,7 @@ impl Cx<'_> {
                                     && matches!(sig.params.as_slice(), [ty] if self.prog.match_ty_exact(*ty, source, &mut solved))
                             });
                             if let Some(id) = selected {
-                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, false, true, None, None, None);
+                                return self.call_fn_mode(id, None, &[x], None, Some(result), p.pos, None, true, None, None, None);
                             }
                             if Self::slice_to_array_ref(source, *target)
                                 && self.result_of(*target, "TryFromSliceError") == Some(result)
@@ -12818,7 +12852,7 @@ impl Cx<'_> {
         let inferred = self.texts.opaque_call_types.as_deref()
             .and_then(|calls| calls.iter().rev().find(|types| types.site == &**func as *const Expr as usize && types.callee == id))
             .cloned().map(Box::new);
-        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, false, fixed_trait_args, None, inferred, alias_owner);
+        let r = self.call_fn_mode(id, None, &args, tf, expected, SP, None, fixed_trait_args, None, inferred, alias_owner);
         if kept {
             self.keep_overload.set(None);
         }

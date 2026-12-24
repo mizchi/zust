@@ -7385,7 +7385,7 @@ pub fn selected_trait_places(
     if selected.is_empty() {
         return vec![];
     }
-    trait_scope_places::<true, false>(src, tokens, root_module, crates, selected)
+    trait_scope_places::<true, false, false>(src, tokens, root_module, crates, selected)
 }
 
 /// Places as the entries of their skeleton (trait_scope_skeleton's `at`), as bytes: None where one is at a token that
@@ -7621,11 +7621,11 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
             &own
         }
     };
-    let places = trait_scope_places::<LEXICAL, false>(src, Some(toks), root_module, crates, selected);
+    let places = trait_scope_places::<LEXICAL, false, false>(src, Some(toks), root_module, crates, selected);
     trait_place_positions(src, toks, places)
 }
 
-fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool>(
+fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: bool>(
     src: &str, src_toks: Option<&[(u8, usize, usize)]>, root_module: Option<&str>, crates: &[String], selected: &[&str],
 ) -> Vec<TraitPlace> {
     let s = src.as_bytes();
@@ -7705,7 +7705,7 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool>(
     let keys: Vec<_> = traits.iter().filter_map(|(name, scope, public)| {
         Some((name.as_slice(), *scope, *public, trait_key(name, *scope)?))
     }).collect();
-    if keys.is_empty() && !NAMED_BORROW {
+    if keys.is_empty() && !NAMED_BORROW && !FMT {
         return vec![];
     }
     // The lexical import fixed point resolves the same module paths repeatedly.
@@ -8009,6 +8009,15 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool>(
         };
         for import in &uses {
             let glob = import.name == b"*";
+            if FMT && matches!(import.path.as_slice(), [root, module] if matches!(root.as_slice(), b"std" | b"core") && module == b"fmt") {
+                for tr in ["Debug", "Display"] {
+                    if glob || tr.as_bytes() == import.name {
+                        let name = if glob { tr.as_bytes().to_vec() } else { import.binding.clone() };
+                        add(import, name, tr.to_owned(), glob);
+                    }
+                }
+                continue;
+            }
             if NAMED_BORROW && matches!(import.path.as_slice(),
                 [root, module] if matches!(root.as_slice(), b"std" | b"core") && module == b"borrow")
                 && (glob || import.name == b"Borrow")
@@ -8135,7 +8144,7 @@ pub fn fmt_write_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec
 pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
     // (1 Display, 2 Debug, 4 Pointer, 8 LowerHex, 16 UpperHex, 32 Binary, 64 Octal, 128 LowerExp or UpperExp:
     // Program::fmt_imports_at)
-    trait_import_scopes(src, tokens, |path, binding| {
+    let mut scopes = trait_import_scopes(src, tokens, |path, binding| {
         if binding == b"*" && path.last().is_some_and(|last| last == b"fmt") {
             255
         } else if let [.., module, name] = path && module == b"fmt" {
@@ -8153,7 +8162,26 @@ pub fn fmt_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec
         } else {
             0
         }
-    })
+    });
+    // Reuse lexical module resolution for a glob that can bring in a
+    // re-export. Keep the other formatting traits and direct imports.
+    if src.contains('*') && src.contains("pub") {
+        let owned;
+        let toks = match tokens {
+            Some(toks) => toks,
+            None => { owned = tokenize(src.as_bytes()); &owned }
+        };
+        let places = trait_scope_places::<true, false, true>(src, Some(toks), None, &[], &[]);
+        let direct = scopes.clone();
+        for (lo, hi, traits) in trait_place_positions(src, toks, places) {
+            let extra = traits.iter().fold(0, |mask, tr| mask | match tr.as_str() { "Display" => 1, "Debug" => 2, _ => 0 });
+            if extra == 0 { continue; }
+            let inherited = direct.iter().rev().find(|(start, end, _)| *start <= lo && lo <= *end).map_or(0, |s| s.2);
+            scopes.push((lo, hi, extra | inherited));
+        }
+        scopes.sort_by_key(|s| s.0);
+    }
+    scopes
 }
 
 pub fn future_import_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
@@ -8211,7 +8239,7 @@ pub fn borrow_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> V
             &*own
         }
     };
-    let places = trait_scope_places::<true, true>(src, Some(tokens), None, &[], &[]);
+    let places = trait_scope_places::<true, true, false>(src, Some(tokens), None, &[], &[]);
     trait_place_positions(src, tokens, places)
 }
 

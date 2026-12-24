@@ -12,7 +12,7 @@
 //!   value of a `let` or of the function, and an immediately called function otherwise.
 
 use crate::ast::*;
-use crate::check::{Aliases, Builtin, Callee, Info, Ty, anon_types, bound_types};
+use crate::check::{Builtin, Callee, Info, Ty, anon_types, bound_types};
 use crate::srcmap::Marks;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
@@ -2572,11 +2572,11 @@ pub fn ts(t: &Ty) -> String {
 /// How a type is written in the source: its aliases, and the names of the parameters of its functions, which [`Ty`] does
 /// not have
 #[derive(Clone, Copy, Default)]
-struct As<'a>(Option<(&'a TyS, &'a Aliases)>);
+struct As<'a>(Option<(&'a TyS, &'a Info)>);
 
 impl<'a> As<'a> {
     fn new(t: &'a TyS, info: &'a Info) -> As<'a> {
-        As(Some((t, &info.aliases)))
+        As(Some((t, info)))
     }
 
     /// The parts `f` finds
@@ -2591,15 +2591,24 @@ impl<'a> As<'a> {
 
     /// The alias it is written with, when `t` is what that stands for
     fn alias(self, t: &Ty) -> Option<String> {
-        let (TyS::Name(n, args, _), aliases) = self.0? else { return None };
-        let (params, def) = aliases.get(n).filter(|a| a.0.len() == args.len())?;
+        let (TyS::Name(n, args, _), info) = self.0? else { return None };
+        let (params, def) = info.aliases.get(n).filter(|a| a.0.len() == args.len())?;
+        // (TS's own may be `null`, which a function of ours does not take)
+        if null_alias(n, info) {
+            return None;
+        }
         let mut of = HashMap::new();
         if !fits(def, t, &mut of) || boxes(def, &of) {
             return None;
         }
-        let args: Option<Vec<String>> = params.iter().zip(args).map(|(p, a)| Some(ts_as(of.get(p.as_str())?, As(Some((a, aliases)))))).collect();
+        let args: Option<Vec<String>> = params.iter().zip(args).map(|(p, a)| Some(ts_as(of.get(p.as_str())?, As(Some((a, info)))))).collect();
         Some(if params.is_empty() { n.clone() } else { format!("{n}<{}>", args?.join(", ")) })
     }
+}
+
+/// Is `n` a TS file's name for a type with a `null` in it (`type Nick = string | null | undefined`)
+fn null_alias(n: &str, info: &Info) -> bool {
+    info.nulls.contains(&(n.into(), String::new(), String::new()))
 }
 
 /// Is `t` the type `def` with some types for its parameters (`of`)
@@ -3089,6 +3098,7 @@ pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn 
     let mut ts_imports: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for it in items {
         match it {
+            Item::Alias { from: Some(_), name, .. } if null_alias(name, info) => {}
             Item::Record { from: Some(f), name, .. } | Item::Enum { from: Some(f), name, .. } | Item::Alias { from: Some(f), name, .. } if f.exported => {
                 ts_imports.entry(spec(&f.path)).or_default().insert(name.clone());
             }

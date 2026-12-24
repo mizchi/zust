@@ -154,6 +154,35 @@ fn wasm_takes_an_opaque_address_of_an_aggregate_c_function() {
 }
 
 #[test]
+fn wasm_variadic_calls_pass_a_single_aligned_argument_area() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_variadic");
+    let module = dir.0.join("variadic.wasm");
+    build_wasm(Path::new("tests/wasm/c_variadic.rs"), &module).unwrap();
+    let output = Command::new("node").arg("-e").arg(r#"
+        const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+        const env = Object.fromEntries(WebAssembly.Module.imports(m).map(({ name }) => [name, () => { throw new Error(name) }]));
+        const seen = [];
+        env.sum = function(n, args) {
+            if (arguments.length !== 2 || typeof args !== 'number') throw new Error('expected a memory32 pointer');
+            seen.push(n);
+            if (n === 0) return 0;
+            const mem = new DataView(instance.exports.memory.buffer);
+            const i32 = p => mem.getInt32(p, true);
+            if (n === 2) return i32(args) + i32(args + 4);
+            if (n !== 4 || args % 8 !== 0) throw new Error('unaligned varargs');
+            return i32(args) + Number(mem.getBigInt64(args + 8, true))
+                + Math.trunc(mem.getFloat64(args + 16, true)) + i32(i32(args + 24));
+        };
+        const instance = new WebAssembly.Instance(m, {env});
+        if (instance.exports.check() !== 19 || seen.join() !== '2,4,0') throw new Error('wrong arguments');
+    "#).arg(&module).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
 fn wasm_c_scalar_abi() {
     if !ready() {
         return;
@@ -304,7 +333,7 @@ fn wasm_runs_like_rustc() {
             Some("literal_inference") => Reference::Diagnostic("literal out of range for `isize`"),
             _ => Reference::Native,
         };
-        progs.push(Prog { path: p, edition: None, args: vec![], safe: false, reference });
+        progs.push(Prog { path: p, edition: Some("2021"), args: vec![], safe: false, reference });
     }
     // the runtime cases of the security tests (the CVE cases among them), except the TODOs (a `todo(valgrind)` one is
     // run: its failure is a leak, which nothing here sees)
@@ -321,6 +350,13 @@ fn wasm_runs_like_rustc() {
         let args = src.lines().find_map(|l| l.strip_prefix("//@ args:")).map(|a| a.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
         progs.push(Prog { path: p, edition: Some("2024"), args, safe: expect == "safe", reference: Reference::Native });
     }
+    progs.push(Prog {
+        path: PathBuf::from("tests/wasm/float_decimal.rs"),
+        edition: Some("2021"),
+        args: vec![],
+        safe: false,
+        reference: Reference::Native,
+    });
     let dir = private_dir("wasm_cmp");
     let next = std::sync::atomic::AtomicUsize::new(0);
     let bad = std::sync::Mutex::new(vec![]);
@@ -570,12 +606,13 @@ fn wasm_module_shape() {
         return;
     }
     let dir = private_dir("wasm_shape");
-    for p in ["examples/hello.rs", "examples/collections.rs", "examples/floats.rs", "examples/dyn_trait.rs"] {
+    for p in ["examples/hello.rs", "examples/collections.rs", "examples/floats.rs", "tests/wasm/float_decimal.rs", "examples/dyn_trait.rs"] {
         let module = dir.0.join("m.wasm");
         build_wasm(Path::new(p), &module).unwrap();
         let (imports, exports, start) = interface(&std::fs::read(&module).unwrap());
         for (md, nm, kind) in &imports {
             assert!(md == "env" && *kind == 0, "{p}: imports {md}.{nm} (kind {kind}): only functions of `env`");
+            assert!(!matches!(nm.as_str(), "strtod" | "strtof"), "{p} needs host float conversion");
             let math = nm.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
             assert!(HOST.contains(&nm.as_str()) || math, "{p}: imports env.{nm}, which the sandbox's host does not give");
         }

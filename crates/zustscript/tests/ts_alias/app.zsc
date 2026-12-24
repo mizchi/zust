@@ -1,0 +1,34 @@
+// TS's own names for types: read where they are used, and here by the names imported (tests/examples.rs: ts_aliases)
+import type { Id, Nick } from "./ids.ts";
+import type { Figure, Ids, Label, OnPick, Owner, Props, Span, Step, User } from "./model.ts";
+import { each, find, load, name_of, named, same, twice } from "./model.ts";
+
+export type Entry = { id: Id, on: OnPick, span?: Span }
+
+export fn next(id: Id) -> Id { id + 1.0 }
+export fn ids(us: Array<User>) -> Ids { us.map((u) => u.id) }
+export fn nick(u: Owner) -> String { u.nick.unwrap_or(u.name) }
+export fn shown(n: Nick) -> Label { n.map((s) => s + "!") }
+export fn width(s: Span) -> f64 { s.1 - s.0 }
+export fn picked(e: Entry) { (e.on)(e.id, ["x"]) }
+export fn press(p: Props) -> f64 {
+  (p.onPick)(p.pair.0, [p.pair.1]);
+  match p.row.on { Some(f) => f(p.row.id, []), None => () };
+  p.row.steps.fold((p.step)(p.row.id), (n, f) => f(n))
+}
+export fn row_of(p: Props) -> Row { Row { ...p.row, label: Some("l"), nick: None } }
+export fn row_nick(p: Props) -> Nick { p.row.nick }
+export fn area(s: Figure) -> f64 { match s { Circle(r) => 3.0 * r * r, Empty(_) => 0.0 } }
+export fn stepped(f: Step, n: f64) -> f64 { twice(f)(n) }
+export fn names(us: Array<User>, id: Id) -> Array<String> {
+  let found = match find(us, id) { Some(u) => u.name, None => "nobody" };
+  [found, named(None, Some("n")).unwrap_or("-"), named(Some("m"), None).unwrap_or("-"), named(None, None).unwrap_or("-")]
+}
+export fn called(us: Array<User>, id: Id) -> Array<Option<String>> { [name_of(us, id, None), name_of(us, id, Some("no"))] }
+export async fn loaded(us: Array<User>, id: Id) -> String { (await load(us, id)).map((u) => u.name).unwrap_or("nobody") }
+export fn all(xs: Ids, f: OnPick) -> bool { each(xs, f); same("a", "a") }
+
+// across to wasm
+@wasm export fn next_w(id: Id) -> Id { id + 1.0 }
+@wasm export fn nick_w(u: User) -> Label { u.nick }
+@wasm export fn total_w(xs: Ids) -> f64 { let mut t = 0.0; for x in xs { t += x; } t }

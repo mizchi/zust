@@ -1406,7 +1406,7 @@ impl Checker {
         self.aliases(items);
         for it in items {
             self.note_item(it);
-            if let Item::Record { name, from: Some(f), .. } | Item::Enum { name, from: Some(f), .. } = it {
+            if let Item::Record { name, from: Some(f), .. } | Item::Enum { name, from: Some(f), .. } | Item::Alias { name, from: Some(f), .. } = it {
                 self.info.nulls.extend(f.nulls.iter().map(|(v, m)| (name.clone(), v.clone(), m.clone())));
             }
             match it {

@@ -371,7 +371,8 @@ pub struct TsFrom {
     /// each member as the TS file writes it (`readonly tags: string[]`): a type the file does not export is declared
     /// again in the `.d.ts` with these, so it is the same type to TS
     pub members: Vec<String>,
-    /// the fields TS may hold a `null` in (`zip?: string | null`): (the variant, or "" of a record; the field in JS)
+    /// the fields TS may hold a `null` in (`zip?: string | null`): (the variant, or "" of a record; the field in JS, or
+    /// "" of another name for a type)
     pub nulls: Vec<(String, String)>,
     /// an enum's union as the file writes it (`"draft" | "published"`), for the same
     pub text: String,

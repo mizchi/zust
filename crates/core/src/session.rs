@@ -214,7 +214,7 @@ pub struct Analysis {
     pub reflection_key: std::sync::OnceLock<Key>,
     /// 依存するクレートのテキストの範囲と、そこから見えるクレート (CrateCtx::dep_ranges)
     pub dep_ranges: Vec<(u32, u32, Vec<usize>, u32)>,
-    /// The definitions of the program's associated types (not the prelude's), for the functions' cache keys: all of
+    /// Trait headers, trait impl headers and associated type definitions for function cache keys: all of
     /// them, and those of each dependency crate (by dep_ranges' index). A function's types and region check read an
     /// associated type's value (`<() as Foo>::Out`, its lifetimes too), which its body and signatures do not show
     pub assoc_keys: (Key, Vec<Key>),
@@ -1040,6 +1040,20 @@ impl Analysis {
     fn assoc_keys(&self) -> (Key, Vec<Key>) {
         let mut all: Key = 0;
         let mut per = vec![0; self.dep_ranges.len()];
+        // An impl with no members can still change which blanket impl applies.
+        // There is no method signature in a caller's references to invalidate it.
+        // Include only headers so edits to method bodies retain their usual scope.
+        let headers = self.items.iter().take(self.prog.prelude_from as usize).enumerate()
+            .filter_map(|(i, it)| matches!(it.kind, ItemKind::TraitHeader).then_some(i));
+        let impls = self.prog.tdb.clauses.values().flatten().map(|c| c.item)
+            .filter(|&i| i < self.prog.prelude_from as usize && matches!(self.items[i].kind, ItemKind::ImplHeader));
+        for ii in headers.chain(impls) {
+            let k = self.items[ii].def_hash;
+            all ^= k;
+            if let Some(c) = self.crate_of_item(ii) {
+                per[c] ^= k;
+            }
+        }
         for (i, &ii) in self.prog.assoc_items.iter().enumerate() {
             if ii >= self.prog.prelude_from {
                 continue;
@@ -2294,7 +2308,9 @@ impl Session {
             }
             error
         })?;
-        if self.checking && has_bang && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some() {
+        if has_bang && (self.checking || src0.contains("unused_parens"))
+            && memchr::memmem::find(src0.as_bytes(), b"macro_rules").is_some()
+        {
             let mut h = KeyHasher::new();
             h.add(src.as_str());
             self.front_key = Some(h.finish());
@@ -4669,6 +4685,8 @@ impl Session {
             if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition(), &externs, &dyn_at) {
                 return Err(e);
             }
+        }
+        if standalone || self.ctx.standalone_path && self.ctx.map.inputs.len() == 1 && self.ctx.deps.is_empty() {
             if let Some(e) = unknown_item_type(&prog, &src, src0, &items, &sums, user) {
                 return Err(e);
             }
@@ -10846,7 +10864,7 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                 let sig = prog.sigs[id as usize].clone();
                 let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty.filter(|t| !prog.has_param(*t)) };
                 let _scope = prog.scope_guard(id);
-                let ((lets, _, _), _, texts, _) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &[], Some(sig.ret), Some((id, 0)), &[], None, f.sig.ret.as_ref());
+                let ((lets, _, _), _, texts, _) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &[], Some(sig.ret), Some((id, 0)), &[], None, f.sig.ret.as_ref(), false);
                 let mut env: FxMap<String, *const Expr> = FxMap::default();
                 let mut twice: Vec<String> = vec![];
                 fn lets_of<'b>(e: &'b Expr, env: &mut FxMap<String, *const Expr>, twice: &mut Vec<String>) {
@@ -20846,7 +20864,8 @@ fn outer_generics(src: &str, toks: &[(u8, usize, usize)]) -> Option<String> {
                 };
                 // (the header, then the body)
                 let head_end = if open != usize::MAX { open } else { end };
-                if let Some(e) = walk(k + 1, head_end, &ncx, 0, t, is_id, close, generics) {
+                // An item name introduces a binding. Only its generics and signature can use an outer parameter.
+                if let Some(e) = walk(lt, head_end, &ncx, 0, t, is_id, close, generics) {
                     return Some(e);
                 }
                 if open != usize::MAX {
@@ -25194,6 +25213,10 @@ fn sig_part(text: &str, part: &str) -> Option<usize> {
 
 /// compile_id と、コード生成が要求した (総称関数の) インスタンス
 fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u32>)> {
+    compile_body(a, insts, id, &a.inl)
+}
+
+fn compile_body(a: &Analysis, insts: &Mutex<Insts>, id: u32, mode: &acg::Inline) -> R<(Blob, Vec<u32>)> {
     let (body, virtual_method) = {
         let g = insts.lock().unwrap();
         let body = g.body_of(id);
@@ -25242,7 +25265,7 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
     };
     let l0 = insts.lock().unwrap().fx_log.len();
     let origin = acg::ItemOrigin { line_base: lb, first_col: a.item_cols.get(ii).copied().unwrap_or(0) };
-    let (c, req) = acg::compile(&a.prog, insts, id, f, origin, &a.inl)
+    let (c, req) = acg::compile(&a.prog, insts, id, f, origin, mode)
         .map_err(|e| {
             if let Some((part, message)) = e.strip_prefix('\u{6}').and_then(|parts| parts.split_once('\u{6}'))
                 && part.starts_with('m')
@@ -25261,7 +25284,7 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
                 let name = &a.prog.names[body as usize];
                 // Check mode also tries speculative instances with placeholder types.
                 // Keep their type errors out of source diagnostics as before.
-                let report = !a.inl.check_only || d.msg.starts_with("no method named");
+                let report = !mode.check_only || d.msg.starts_with("no method named");
                 if report && d.line > PRELUDE_LINE as usize {
                     return format!("in <zustc prelude>:{}:{} (`{name}`): {}", d.line - PRELUDE_LINE as usize, d.col, d.msg);
                 }
@@ -25289,7 +25312,7 @@ fn compile_id_req(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<(Blob, Vec<u
     // (what it told the closures it makes goes with its Blob: one read back (a cache, another process) tells them too)
     let clo_facts = insts.lock().unwrap().facts_since(l0);
     // (check は機械語にしない。ビルドは記録をバックエンドで機械語にする)
-    if a.inl.check_only {
+    if mode.check_only {
         return Ok((Blob { clo_facts, ..acg::Compiled::empty_blob() }, req));
     }
     lower_blob(a, c, req).map(|(b, req)| (Blob { clo_facts, ..b }, req))
@@ -30601,7 +30624,7 @@ impl Session {
                     fs.iter().any(|x| x == f)
                 })
             };
-            wave = placeholder_wave(&a, &insts, self.record_types.then_some(&want as &dyn Fn(usize) -> bool));
+            wave = placeholder_wave(&a, &insts, true, self.record_types.then_some(&want as &dyn Fn(usize) -> bool));
             wave.retain(|id| !done.contains(id));
             if wave.is_empty() {
                 break;
@@ -30625,6 +30648,8 @@ struct CheckedBodies {
 /// Check concrete constant initializers even if no function refers to them. An associated
 /// constant is evaluated when a non-generic use needs its value.
 fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>, standalone: bool) {
+    let mut failures = Vec::new();
+    let mut overflows = Vec::new();
     let named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from);
     let n_named = a.prog.consts.iter().take_while(|c| c.item < a.prog.prelude_from).count();
     for (ci, c) in named.chain(&a.prog.anonymous_consts).enumerate() {
@@ -30645,7 +30670,28 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>, stand
             if !errors.iter().any(|e| e == &error || e.contains(&used)) { errors.push(error); }
             continue;
         }
-        if c.name.contains("::") { continue; }
+        if c.name.contains("::") {
+            // Unused associated constants are not evaluated, but rustc lints
+            // arithmetic on literals even in a generic impl.
+            if c.ty.is_int() && c.expr.bytes().any(|b| matches!(b, b'+' | b'-' | b'*' | b'<' | b'>'))
+                && let Ok(expr) = crate::parse::parse_expr(&c.expr)
+                && let Expr::Binary(_, l, r, _) = crate::acg::strip_paren(&expr)
+                && matches!(crate::acg::strip_paren(l), Expr::Lit(..))
+                && matches!(crate::acg::strip_paren(r), Expr::Lit(..))
+                && let Err(msg) = a.prog.eval_const_placed(&expr, c.ty)
+                && msg.ends_with("which would overflow (E0080)")
+                && let Some(eq) = const_init_eq(src, &c.name, Some(a.items[c.item as usize].line), Some(&c.expr))
+                && let Some(error) = const_op_err(&a.prog, c.ty, src, eq)
+            {
+                let prefix = &src[..eq];
+                let pos = (prefix.lines().count() as u32, prefix.rsplit('\n').next().unwrap().chars().count() as u32);
+                let level = lint_source_scopes(src, "arithmetic_overflow", "").into_iter()
+                    .filter(|&(start, end, _, names)| start <= pos && pos < end && names & 1 != 0)
+                    .fold(1, |prev, (_, _, level, _)| if prev == 2 { prev } else { level });
+                if level > 0 { overflows.push(error); }
+            }
+            continue;
+        }
         if c.expr.contains('[') && c.expr.contains(';') && let Some(error) = const_initializer_diagnostic(a, src, c, huge_repeat) {
             errors.push(error);
             continue;
@@ -30712,7 +30758,63 @@ fn collect_const_errors(a: &Analysis, src: &str, errors: &mut Vec<String>, stand
         let root = root.unwrap_or(c);
         let msg = msg.split_once(": ").filter(|(p, _)| p.split(':').all(|x| x.parse::<usize>().is_ok())).map_or(msg.as_str(), |(_, m)| m);
         let diagnostic = place_const_error(a, src, root, msg);
-        if !errors.contains(&diagnostic) { errors.push(diagnostic); }
+        if !errors.contains(&diagnostic) { errors.push(diagnostic.clone()); }
+        failures.push((root, diagnostic));
+    }
+    if failures.len() > 1 {
+        suppress_dependent_const_errors(&failures, errors);
+    }
+    for overflow in overflows {
+        if let Some((pos, _)) = overflow.split_once(": ")
+            && !errors.iter().any(|e| e.starts_with(pos) && e[pos.len()..].starts_with(": "))
+        {
+            errors.push(format!("{pos}: this arithmetic operation will overflow"));
+        }
+    }
+}
+
+/// rustc checks the named constants in a body before executing its branches.
+/// A failure in an untaken arm can thus prevent a second operation from running.
+/// Inspect paths only on a failing compile, after collecting forward references.
+#[cold]
+fn suppress_dependent_const_errors(failures: &[(&crate::program::ConstDef, String)], errors: &mut Vec<String>) {
+    fn reads_failed(e: &Expr, failed: &FxSet<&str>, own: &str) -> bool {
+        match e {
+            Expr::Path(None, path) if path.segs.len() == 1 => {
+                let name = path.segs[0].name.as_str();
+                return name != own && failed.contains(name);
+            }
+            Expr::Closure(..) => return false,
+            _ => {}
+        }
+        let mut found = false;
+        crate::ast_closure::each_child_pub(e, &mut |x| found = found || reads_failed(x, failed, own));
+        found
+    }
+    let failed = failures.iter().filter(|(c, _)| c.stat.is_none() && c.name != "_")
+        .map(|(c, _)| c.name.as_str()).collect::<FxSet<_>>();
+    // Keep the original diagnostics for cycles. Only discard a dependent
+    // diagnostic if its cause is itself going to be reported.
+    let mut causes = FxSet::default();
+    let mut dependents = Vec::new();
+    for (c, diagnostic) in failures {
+        if let Ok(e) = crate::parse::parse_expr(&c.expr)
+            && reads_failed(&e, &failed, &c.name)
+        {
+            dependents.push((e, diagnostic, c.name.as_str()));
+        } else if failed.contains(c.name.as_str()) {
+            causes.insert(c.name.as_str());
+        }
+    }
+    loop {
+        let before = dependents.len();
+        dependents.retain(|(expr, diagnostic, name)| {
+            if !reads_failed(expr, &causes, name) { return true; }
+            errors.retain(|error| error != *diagnostic);
+            if failed.contains(name) { causes.insert(*name); }
+            false
+        });
+        if dependents.len() == before { break; }
     }
 }
 
@@ -32022,7 +32124,7 @@ fn literal_tail(text: &str) -> bool {
 ///
 /// With `record` (the editor's table of types): also the user's generic fns those leave out, made only for the table
 /// (Insts::record_only), so that a generic fn's types are shown with its parameters' names
-fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(usize) -> bool>) -> Vec<u32> {
+fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool, record: Option<&dyn Fn(usize) -> bool>) -> Vec<u32> {
     let p = &a.prog;
     let mut g = insts.lock().unwrap();
     g.lenient = true;
@@ -32171,6 +32273,10 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, record: Option<&dyn Fn(u
                 && p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(literal_tail)
         };
         let (recheck, mut recheck_static, recheck_env, recheck_ret) = match made.get(&(id as u32)) {
+            // A build only needs additional work for bodies which didn't
+            // produce an instance. A placeholder may lack information used
+            // by a real instance, such as an associated constant's layout.
+            Some(_) if !recheck_instances => continue,
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);

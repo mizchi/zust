@@ -52,3 +52,4 @@ export function renamed(p: Person): string { return p.name; }
 export function isUser(x: User): x is User { return true; }
 export function bare(this: User): string { return this.name; }
 export function cb(f: (n?: number) => void): void { f(); }
+export function indexed(x: User): User["name"] { return x.name; }

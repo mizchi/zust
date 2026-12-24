@@ -1,0 +1,2 @@
+// expect: the type of `Calls.on` is not one zsc reads: an optional parameter of a function
+import type { Calls } from "../ts/unsupported.ts";

@@ -256,7 +256,8 @@ pub struct Bk {
     /// Loans that are live for a call but do not reach its result, by call address.
     pub call_result_excluded_loans: HashMap<usize, Vec<u32>>,
     /// Returned calls of a pinned receiver's method, or of a reference receiver's whose result names no region, use
-    /// the sources produced by call lowering, including an empty result.
+    /// the sources produced by call lowering, including an empty result. For callback
+    /// arguments the key is the closure expression and the sources exclude confined captures.
     pub(crate) returned_calls: HashMap<usize, Vec<Src>>,
     /// The copies of what a place receiver's references point to (bk_referent_copies) that a call's result holds in
     /// place of the receiver, by call address: bk_direct's sources for it (`{ let f = v.first(); f.map(|s| *s) }`)
@@ -8849,7 +8850,11 @@ impl Cx<'_> {
                 if let Some(id) = self.fn_item(f) {
                     let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
                     for (i, a) in args.iter().enumerate() {
-                        if (user && self.bk_ret_from(id, i)) || (i == 0 && self.bk_cow_borrows_input(id)) || self.bk_param_flows(id, i) {
+                        if matches!(strip_paren(a), Expr::Closure(..))
+                            && let Some(sources) = self.bk.returned_calls.get(&(a as *const Expr as usize))
+                        {
+                            out.extend_from_slice(sources);
+                        } else if (user && self.bk_ret_from(id, i)) || (i == 0 && self.bk_cow_borrows_input(id)) || self.bk_param_flows(id, i) {
                             self.bk_direct(a, out);
                         }
                     }

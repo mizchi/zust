@@ -665,6 +665,15 @@ impl Cx<'_> {
             Expr::AssignOp(op, l, r, _) => (op.as_str(), &**l, &**r, true),
             _ => unreachable!(),
         };
+        if !self.texts.path_ops.is_empty() && let Expr::Binary(_, _, _, sp) = e
+            && self.texts.path_ops.contains(&(sp.at, crate::ast_infer::expr_hash(e)))
+        {
+            let callee = Expr::Path(None, crate::acg::path_of("__exr_path_cmp"));
+            let call = Expr::Call(Box::new(callee), vec![left.clone(), right.clone()]);
+            let zero = Expr::Lit("0i32".into(), Default::default());
+            let cmp = self.keep_expr(Expr::Binary(op.into(), Box::new(call), Box::new(zero), *sp));
+            return self.expr(cmp, expected);
+        }
         // (`s[r] == s[k]` with Range values: the operands as their written ranges (quick-xml, #304), so the comparison
         // sees the slices the type inference saw)
         if (matches!(left, Expr::Index(..)) || matches!(right, Expr::Index(..))) && crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
@@ -2526,6 +2535,10 @@ impl Cx<'_> {
             let Expr::Call(func, args) = c else { return None };
             let Expr::Path(qself, p) = &**func else { return None };
             let last = p.segs.last()?;
+            // User functions shadow the intrinsic even in conditions folded before codegen.
+            if last.name == "needs_drop" && (!args.is_empty() || qself.is_some() || self.fn_item(func).is_some()) {
+                return None;
+            }
             if last.name == "__exr_is_copy"
                 && (!args.is_empty() || qself.is_some() || p.global || p.segs.len() != 1 || self.user_code && self.fn_item(func).is_some())
             {
@@ -2572,6 +2585,11 @@ impl Cx<'_> {
                     }
                     let c @ Expr::Call(..) = strip_paren(l) else { return None };
                     let (name, t) = targ(c)?;
+                    // Select the memory32 decimal converter without instantiating
+                    // the prelude's native libc calls (or vice versa).
+                    if !self.user_code && name == "size_of" && t == Ty::Usize {
+                        return Some((self.prog.pointer_size() as i64 == int_of(r)?) == (op == "=="));
+                    }
                     if name != "__exr_int_kind" || self.prog.has_param(t) {
                         return None;
                     }

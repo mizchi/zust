@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn every_name_of_the_examples() {
         let run = || {
-            for dir in ["examples", "tests", "tests/modules", "tests/records", "tests/aliases"] {
+            for dir in ["examples", "tests", "tests/modules", "tests/records", "tests/aliases", "tests/ts_alias"] {
                 for f in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)).unwrap() {
                     let f = f.unwrap().path();
                     if f.extension().is_none_or(|e| e != "zsc") {
@@ -674,6 +674,14 @@ fn b(s: String) -> i32 { let n = a(); let m = n; s.len() }
             let n = got.iter().find(|n| n.pos == p).unwrap_or_else(|| panic!("{p}: {got:?}"));
             assert_eq!(n.text, "// On a deep one\ntype OnDeep = (d: Deep) => ()");
             assert!(matches!(&n.def, Some(Def::There(p, _, Pos { line: 3, col: 12 })) if p.ends_with("al.zsc")), "{n:?}");
+        }
+        // a TS file's
+        s.open(Path::new("/nonexistent/id.ts"), "type Id = number;\nexport type OnId = (id: Id) => void;\n".into());
+        let got = names("import { OnId } from \"./id.ts\";\nfn f(on: OnId) -> () { }\n", Path::new("/nonexistent/main.zsc"), &s);
+        for p in [Pos { line: 1, col: 9 }, Pos { line: 2, col: 9 }] {
+            let n = got.iter().find(|n| n.pos == p).unwrap_or_else(|| panic!("{p}: {got:?}"));
+            assert_eq!(n.text, "type OnId = (id: f64) => ()");
+            assert!(matches!(&n.def, Some(Def::There(p, _, Pos { line: 2, col: 12 })) if p.ends_with("id.ts")), "{n:?}");
         }
         // a TS file's function
         s.open(Path::new("/nonexistent/f.ts"), "export const pick = <T>(xs: T[], n?: number): T | null => null;\n".into());
