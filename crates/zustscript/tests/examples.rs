@@ -849,6 +849,70 @@ fn anonymous_records() {
     assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
+/// tests/aliases: `type OnPick = (id: Id, name: String) => ()` is another name for the type, in JS, in wasm and in a
+/// native program, from another module (which may have one of the same name), in JSX, and in the `.d.ts`
+#[test]
+fn aliases_and_function_types() {
+    let d = out_dir("aliases");
+    std::fs::create_dir_all(d.join("js")).unwrap();
+    let from = root().join("tests/aliases");
+    std::fs::copy(from.join("consumer.ts"), d.join("consumer.ts")).unwrap();
+    // (`--all-js` is given a copy of its file)
+    std::fs::copy(from.join("lib.zsc"), d.join("js/lib.zsc")).unwrap();
+    for (f, out, flags) in [
+        ("lib.zsc", d.clone(), &[][..]),
+        ("main.zsc", d.clone(), &[]),
+        ("wasm.zsc", d.clone(), &[]),
+        ("ui.zsc", d.clone(), &[]),
+        ("lib.zsc", d.join("js"), &["--all-js"]),
+        ("main.zsc", d.join("js"), &["--all-js"]),
+        ("wasm.zsc", d.join("js"), &["--all-js"]),
+        ("native/main.zsc", d.join("app"), &["--target", "native"]),
+    ] {
+        let o = compare_build(&from.join(f), &out, flags);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    for out in [d.clone(), d.join("js")] {
+        let o = Command::new("node").arg(from.join("run.mjs")).arg(&out).output().unwrap();
+        assert!(o.status.success(), "{}: {}", out.display(), String::from_utf8_lossy(&o.stderr));
+    }
+    let o = Command::new(d.join("app")).output().unwrap();
+    assert!(o.status.success(), "app: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), "3 3 5 4 -1 6 5 0\n");
+    let dts = |f: &str| std::fs::read_to_string(d.join(f)).unwrap();
+    for (f, want) in [
+        ("lib.d.ts", "export type OnPick = (id: Id, name: string) => void;"),
+        ("lib.d.ts", "export type Handler<E> = (event: E) => string | undefined;"),
+        ("lib.d.ts", "export type Entry = Pair<string, Id>;"),
+        ("lib.d.ts", "  readonly onPick?: OnPick | undefined;"),
+        ("lib.d.ts", "export declare function entries(ts: readonly Todo[]): readonly Entry[];"),
+        ("main.d.ts", "import type { Handler, Id, OnPick, Todo } from \"./lib.js\";"),
+        ("main.d.ts", "export type Kids = readonly Tree[];"),
+        ("main.d.ts", "export type Step = (n: i32) => (m: i32) => i32;"),
+        ("main.d.ts", "{ readonly TAG: \"Go\"; readonly _0: Handler<string>; readonly _1: Id };"),
+        ("main.d.ts", "export declare function picked(on: OnPick, ids: readonly Id[]): void;"),
+        ("main.d.ts", "export declare function handled<E>(h: Handler<E>, e: E): Maybe;"),
+        ("main.d.ts", "inner(x?: { readonly $some: true; readonly _0: undefined } | i32 | undefined): Opt<i32>;"),
+        ("main.d.ts", "export declare function later(f: () => Id): Promise<Env>;"),
+        ("main.d.ts", "export declare function parens(x: i32, f: (a0: i32) => i32): i32;"),
+        ("main.d.ts", "export declare function one_of(p: readonly [i32]): i32;"),
+        ("ui.d.ts", "List(props: { readonly initial: Id; readonly todos: readonly Todo[] }): $ReactElement;"),
+    ] {
+        assert!(dts(f).contains(want), "{f}: {want}\n{}", dts(f));
+    }
+    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
+    if Command::new(&tsc).arg("--version").output().is_err() {
+        eprintln!("skipped tsc: no tsc (set TSC)");
+        return;
+    }
+    let o = Command::new(&tsc)
+        .current_dir(&d)
+        .args(["--strict", "--noEmit", "--skipLibCheck", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "consumer.ts"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
 /// `{ x }` is a block. Where a value is written, it was likely meant as a record
 #[test]
 fn a_block_of_one_name_is_warned_of() {

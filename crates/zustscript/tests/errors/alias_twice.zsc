@@ -1,0 +1,3 @@
+// expect: the type `A` is defined twice
+type A = i32
+enum A { B }

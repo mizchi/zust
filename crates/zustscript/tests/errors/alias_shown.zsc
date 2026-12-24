@@ -1,0 +1,4 @@
+// expect: type mismatch: expected (i32) => (), found (String) => ()
+type OnPick = (id: i32) => ()
+fn f(g: OnPick) -> () { g(1) }
+fn h(g: (s: String) => ()) -> () { f(g) }

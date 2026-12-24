@@ -1,12 +1,12 @@
 // corpus: components and props (the current grammar). Every component needs a named props type, and function
-// types are written fn(A) -> B.
+// types are written (A) => B.
 
-extern "react" fn useState<T>(init: T) -> (T, fn(T) -> ()) = "useState";
+extern "react" fn useState<T>(init: T) -> (T, (next: T) => ()) = "useState";
 
 type Todo = { id: i32, title: String, done: bool }
 
-type TodoItemProps = { todo: Todo, onToggle: fn(i32) -> () }
-type TodoListProps = { todos: Array<Todo>, onToggle: fn(i32) -> (), title: String }
+type TodoItemProps = { todo: Todo, onToggle: (id: i32) => () }
+type TodoListProps = { todos: Array<Todo>, onToggle: (id: i32) => (), title: String }
 type AppProps = { initial: Array<Todo> }
 
 export fn TodoItem(props: TodoItemProps) -> Jsx {

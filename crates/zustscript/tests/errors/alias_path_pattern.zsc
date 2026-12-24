@@ -1,0 +1,4 @@
+// expect: `S` is another name for `Shape`: before `::`, write the type's own name
+enum Shape { Circle(f64), Dot }
+type S = Shape
+fn f(s: S) -> i32 { match s { S::Circle(_) => 1, _ => 0 } }

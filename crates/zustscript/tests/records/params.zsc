@@ -12,7 +12,7 @@ export fn note_of({ note, .. }: Todo) -> String { note.unwrap_or("-") }
 export fn first<T>({ v }: G<T>) -> T { v }
 export fn changed({ x, y }: Pt) -> Pt { let mut n = x; n += y; { x: n, y } }
 export fn stepped({ x, y }: Pt) -> i32 { fn_of(({ y }: Pt) => x * 10 + y, y) }
-fn fn_of(f: fn(Pt) -> i32, n: i32) -> i32 { f({ x: 0, y: n + 1 }) }
+fn fn_of(f: (Pt) => i32, n: i32) -> i32 { f({ x: 0, y: n + 1 }) }
 
 // closures: the type is that of what they are given
 export fn ids() -> Array<i32> { [todo(1, "a"), todo(2, "b")].map(({ id }) => id) }

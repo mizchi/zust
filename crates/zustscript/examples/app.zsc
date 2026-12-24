@@ -1,11 +1,11 @@
 // A small app: the UI in the JS layer (JSX, records, enums), the number crunching in the wasm layer (Rust,
 // compiled by zustc). The boundary is generated from the wasm fns' Rust signatures.
 
-extern "react" fn useState<T>(init: T) -> (T, fn(T) -> ()) = "useState";
+extern "react" fn useState<T>(init: T) -> (T, (next: T) => ()) = "useState";
 
 type Sample = { label: String, values: Array<f64> }
 type Stats = { mean: f64, stddev: f64, max: f64 }
-type RowProps = { sample: Sample, onPick: fn(String) -> () }
+type RowProps = { sample: Sample, onPick: (name: String) => () }
 type AppProps = { samples: Array<Sample> }
 
 // ---- the wasm layer: Rust as it is (slices, loops, mutation, ownership)

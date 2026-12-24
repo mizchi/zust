@@ -1,0 +1,2 @@
+// expect: two parameters are named `a`
+type F = (a: i32, a: String) => ()

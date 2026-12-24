@@ -33,7 +33,7 @@
 | 提案 | 状態 | 平均点の推移 |
 |---|---|---|
 | [001 バリアントの修飾と名前付きフィールド](evals/syntax/proposals/001-variants.md) | r5(評価前) | 3.67 → 3.54 → 3.71 → 3.79 |
-| [002 構造的なレコード型と TS 風の関数型](evals/syntax/proposals/002-anonymous-records.md) | r5(評価前)。値と型、`...t` は実装済み | 3.08 → 3.54 → 3.83 → 3.79 |
+| [002 構造的なレコード型と TS 風の関数型](evals/syntax/proposals/002-anonymous-records.md) | r5。実装済み(残り: 2 つ以上の `...`) | 3.08 → 3.54 → 3.83 → 3.79 |
 | [003 Option / Result、`?`、任意のフィールド](evals/syntax/proposals/003-option-result.md) | r2(評価前) | 3.38 |
 
 決めたことは、各提案の `results/<提案>/summary.md` の「決定(ユーザー)」の節にある。
@@ -44,7 +44,7 @@
 2. 004 を書く: or パターン(`A | B =>`)、match のガード(`if` つきの腕)、バリアントを関数の値として渡す(`xs.map(Some)`)
 3. 実装の順序を決める。003 は 001(候補つきの型変数)と 002(`Ty::Rec`)が前提
    - 001: パターンの Id と side table、候補つきの型変数、絞り込みのメタデータ、パターン行列の網羅性
-   - 002: 名前のないレコードの値と型は済み。引数での分解 `fn Row({ todo }: Props)` も済み。残りは、TS 風の関数型 `(id: i32) => ()`、関数型とタプルの `type`
+   - 002: 名前のないレコードの値と型は済み。引数での分解 `fn Row({ todo }: Props)`、TS 風の関数型 `(id: i32) => ()`、レコード以外の `type`(別名)も済み
    - 003: prelude、`?` の脱糖(型検査の後の AST の書き換え)、境界での `undefined` の変換
 
 ## 実用に向けて: 足りない機能の棚卸し(2026-11)
@@ -107,7 +107,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 8. **済: `return` と `loop`**(README の「ローカルな可変性とループ」)。JS では式の中の `return` を `?` と同じく文として前に書き出す。Rust でも `return` / `loop`
    - 残り: `break value`、ラベルつきの `break`、`handle` の中の `return`、`@wasm` のクロージャの中の `return`
 9. **プログラムを書いて見つかったもの**(電卓、Todo アプリ、CSV の集計、ライフゲーム、粒子のシミュレーション、3 モジュールの非同期アプリ)。上の 5 / 6 以外で
-   - 型: 型の別名(`type Env = Array<(String, f64)>`)、enum のレコード形のバリアント(`Eq` / `Ord` の bound と `impl` は済)
+   - 型: 済(`Eq` / `Ord` の bound、`impl`、enum の名前付きのフィールド、型の別名 `type Env = Array<(String, f64)>`)。残り: TS のファイルの別名(`type Id = number`、`type OnPick = (id: number) => void`)の取り込み
    - パターン: `for (i, x) in ..`、`while let`(`let P { x, y } = p` と引数の分解は済)。網羅性で漏れたときのメッセージ(タプルや入れ子では「`_` を足す」としか言わない)
    - 文法: トップレベルの `const`、入れ子の `fn` と自分を呼ぶクロージャ、ビット演算子(`& | ^ << >>`)、`unwrap` / `panic`
    - JSX: 子の `Option<Jsx>`、`{...props}`、`cond && <x />`
@@ -191,7 +191,8 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 ### 002 レコード
 
 - 公開関数の無名の戻り値の型に、`.d.ts` で名前を付けるか
-- `void` を `()` の別名として受け付けるか(型の位置だけ)
+- 総称のレコードのフィールド `v: Option<T>` は `.d.ts` で `v?: T | undefined` になるので、`T` が `Option` のとき(`Box<Option<i32>>`)、JS の箱 `{ $some, _0 }` が型に出ない。引数と別名では出る
+- `void` を `()` の別名として受け付けるか(型の位置だけ)。今はエラーで `()` を勧める
 - 総称的な別名に Rust の総称の別名を出すか
 - spread を 2 つ以上書けるようにするか(`{ ...defaults, ...props }`)
 - **決定: レコードと enum の値の `==` は中身で比べる**(JS は `$eq`、`@wasm` は `derive(PartialEq)`。README の「文字列と `==`」)

@@ -153,7 +153,7 @@ export fn sum<T: Num>(xs: Array<T>) -> T { xs.fold(T::zero(), (acc, x) => acc + 
 export fn Row(props: RowProps) -> Jsx { <li><button type="button" onClick={() => props.onPick(props.sample.label)}>{props.sample.label}</button></li> }
 
 // JS の関数を手書きで宣言して取り込む (関数の型の自動取り込みはまだない)
-extern "react" fn useState<T>(init: T) -> (T, fn(T) -> ()) = "useState";
+extern "react" fn useState<T>(init: T) -> (T, (next: T) => ()) = "useState";
 // JS の値の型と、そのプロパティ・メソッド (下の「JS の値」)
 extern type Url = "URL" { host: String, fn href() -> String = "toString"; }
 
@@ -181,7 +181,7 @@ export fn total(shapes: Array<Shape>) -> f64 { shapes.fold(0.0, (acc, s) => acc 
 ```
 
 - 取り込めるもの
-  - レコード型と enum。取り込んだ型が使う型(`Shape` の `Point`)も一緒に入る
+  - レコード型と enum、型の別名。取り込んだ型が使う型(`Shape` の `Point`)も一緒に入る
   - `export fn`。コンポーネントも、`@wasm export fn` も(その JS の export を呼ぶ)
   - `@native export fn` と `export native fn`。呼べるのはネイティブコードだけ
 - ネイティブコード(`--target native` と `--emit-rust`)では、取り込んだ関数も含めて 1 つの Rust にまとめる。共通の `export fn` は、`@native` の関数からは Rust、JS からは相手の JS を呼ぶ。同じ名前の型・関数・補助の Rust が別のファイルにあってもぶつからない
@@ -625,7 +625,39 @@ fn Label(p: { text: String }) -> Jsx { <b style={{ color: "red" }}>{p.text}</b> 
 - **更新 `...t`** は、最初に 1 つだけ書く。フィールドを足したり、型を変えたりはできない。`Todo { ...t, done: true }` とも書ける。前の書き方 `Todo { done: true, ..t }` はエラーになり、直し方が出る
 - **任意のフィールド**は、変数を通しても省略できる。`Some` を省けるのは、型が先に決まっている所(引数、`let t: Todo = ..`、フィールド)で書いたリテラルだけ
 - JS では、どれもただのオブジェクト。`.d.ts` では `{ readonly done: i32; readonly total: i32 }`(フィールドは名前の順)。`@wasm` と native では、フィールドの名前ごとに 1 つの Rust の struct になる
-- まだないもの: 関数型とタプルの `type`、名前のない型への `impl`、2 つ以上の `...`
+- まだないもの: 名前のない型への `impl`、2 つ以上の `...`
+
+### 関数の型と型の別名: `(id: i32) => ()`、`type Id = i32`
+
+関数の型は TS と同じ形で書き、`.d.ts` にもそのまま出ます。よく使う型には `type` で別の名前を付けられます。
+
+```zsc
+type Id = i32
+type OnPick = (id: Id, name: String) => ()
+type Handler<E> = (event: E) => Option<String>
+type Env = Array<(String, f64)>
+type Step = (n: i32) => (m: i32) => i32                  // 関数を返す関数
+
+type RowProps = { id: Id, onPick: OnPick }
+fn adder(k: i32) -> (x: i32) => i32 { (x) => x + k }     // 宣言は `->`、型と値は `=>`
+```
+
+```ts
+export type Id = i32;
+export type OnPick = (id: Id, name: string) => void;
+export interface RowProps { readonly id: Id; readonly onPick: OnPick; }
+```
+
+- **引数の名前**は省ける(`(i32) => ()`。`.d.ts` では `a0`)。付けるなら全部に付ける。名前は `.d.ts` とエディタの表示に使うだけで、`(id: i32) => ()` と `(i32) => ()` は同じ型
+- 前の書き方 `fn(i32) -> ()` はエラーになり、直した形が出る
+- **`(T)` は `T` と同じ**。1 要素のタプルは `(T,)`(パターンの `(x)` と `(x,)` も同じ)
+- **`type X = { .. }` は新しい型を作り、ほかの `type` は別の名前を付けるだけ**
+  - `type Id = i32` の `Id` は `i32` とどこでも入れ替えられる。`UserId` と `PostId` を取り違えないようにする区別はしない(1 フィールドのレコードか enum を使う)
+  - 別名を定義する順序は問わない。自分自身を含む別名(`type F = Array<F>`)はエラー(レコードか enum なら書ける)
+  - レコードの別名 `type M = Meters` は型を書く所でだけ使える。`M { .. }`、`M::f()`、`impl M` は、元の名前で書く
+  - エラーメッセージには、別名ではなく元の型が出る
+- 別名も `import { OnPick } from "./lib.zsc"` で取り込める。取り込んだ関数や型の中で使われているだけの別名は入らないので、2 つのファイルがそれぞれ `type Id` を持っていてもよい
+- まだないもの: 関数の型の省ける引数(`(a?: i32) => ()`)、TS のファイルの別名(`type Id = number`)の取り込み
 
 ### パターン: `|`、ガード、レコード
 
@@ -806,7 +838,7 @@ let who = handle greet() {
   - handler は 1 つの effect の操作をすべて受け持つ
   - effect の enum は型引数を持たない
   - コンポーネント(`-> Jsx`)は effect を持てない(描画は中断できない)
-- 将来の拡張: 関数型に effect 行 `fn(A) -> B / e` を足せば、`map` などに effect を通せる
+- 将来の拡張: 関数型に effect 行 `(A) => B / e` を足せば、`map` などに effect を通せる
   - 推論の不動点はそのまま使える
   - 生成側は「effect を持つクロージャはジェネレータ」「`map` は effect 付きの版」を足す形になる
   - 状態を `k` に通すスタイル(`(s) => k(x)(s)`)もここで書けるようになる

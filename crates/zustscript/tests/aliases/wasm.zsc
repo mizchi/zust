@@ -1,0 +1,11 @@
+// aliases in what crosses to wasm, and inside it
+type Weights = Array<f32>
+type Count = i32
+type Label = String
+type Row = { at: Count, name?: Label, size: Size }
+type Size = f64
+type Maybe<T> = Option<T>
+@wasm fn half(xs: Weights) -> Weights { xs.map((x) => x * 0.5) }
+@wasm export fn scaled(xs: Weights, by: f32) -> Weights { half(xs).map((x) => x * by) }
+@wasm export fn row(r: Row) -> Size { r.size * 2.0 + (r.at + match r.name { Some(_) => 3, None => 0 }) as Size }
+@wasm export fn named(at: Count) -> Maybe<Row> { let r: Row = { at, name: "n", size: 1.0 }; if at > 0 { Some(r) } else { None } }

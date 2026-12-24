@@ -52,6 +52,6 @@ export fn users() -> Array<User> { [User { id: 1, nick: Some("a") }, User { id: 
 export fn nick(u: User) -> String { match u { User { nick: Some(n), .. } => n, _ => "-" } }
 export fn deep() -> Deep { Deep { oo: Some(None), u: Some(()), xs: [Some(1), None] } }
 export fn enums() -> Array<E> { [E::A(None, 1), E::A(Some(1), 2), E::B] }
-export fn cb(f: fn(Option<i32>) -> Option<i32>) -> Option<i32> { f(Some(1)).and_then((x) => f(Some(x + 1))) }
+export fn cb(f: (Option<i32>) => Option<i32>) -> Option<i32> { f(Some(1)).and_then((x) => f(Some(x + 1))) }
 export fn last<T>(xs: Array<T>) -> Option<T> { xs.last() }
 export fn nested(x: Option<Option<i32>>) -> i32 { match x { Some(Some(n)) => n, Some(None) => -1, None => -2 } }

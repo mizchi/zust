@@ -133,7 +133,7 @@ export fn handler_twice() -> i32 {
 // ---- changes in place beyond the last use: each is told from the copying change by its result
 
 type S = { items: Array<i32>, other: Array<i32>, n: i32 }
-type Held = { f: fn() -> i32 }
+type Held = { f: () => i32 }
 
 // the argument reads the array it is pushed onto: evaluated before the push
 export fn arg_reads() -> Array<i32> {

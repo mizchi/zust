@@ -1,0 +1,3 @@
+// expect: `G` is another name for a type that has `G` in it
+type F = (G, i32)
+type G = () => F
