@@ -19108,6 +19108,16 @@ fn __exr_thread_end(c: *mut __ThreadCtx) {
             __exr_free(p);
         }
         __exr_thread_release((*c).th);
+        // Keys without drop glue stay accessible while other destructors
+        // run. Only their storage remains to be released.
+        let mut i = 0;
+        while i < (*c).tls.len() {
+            let p = (*c).tls[i];
+            if p as usize > 1 {
+                __exr_free(p);
+            }
+            i += 1;
+        }
         __exr_drop_in_place(c);
         __exr_free(c as *mut u8);
         __exr_pthread_setspecific(__EXR_TLS_KEY, 0usize as *mut u8);
@@ -19193,6 +19203,9 @@ pub fn __exr_tls_slot<T>(k: &__TlsKey) -> *mut Option<T> {
 // (the value of the key has been made on this thread: its drop is registered now, after its initializer, as std's
 // lazy thread-locals do, so a value another one's initializer made first is dropped after it)
 pub fn __exr_tls_made<T>(k: &__TlsKey) {
+    if !core::mem::needs_drop::<T>() {
+        return;
+    }
     let i = __exr_atomic_load(&k.__tk as *const usize as *mut usize);
     let c = __exr_thread_ctx();
     unsafe {

@@ -9843,7 +9843,7 @@ impl Cx<'_> {
                     if owns_env {
                         self.clear_flag(o.flag);
                         if boxed_env {
-                            self.free(v);
+                            self.free(v, t, None);
                         }
                     } else {
                         self.emit_owned_drop(o);
@@ -9952,7 +9952,7 @@ impl Cx<'_> {
                     self.vtable_drop_call(table, crate::types::dyn_autos(s).0, data);
                     self.b.ins().jump(release, &[]);
                     self.b.switch_to_block(release);
-                    self.free(data);
+                    self.free(data, Ty::Dyn(s), Some(table));
                     let null = self.b.ins().iconst(PTR, 0);
                     self.b.ins().store(mf(), null, v, 0);
                 }

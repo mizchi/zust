@@ -3573,6 +3573,53 @@ pub fn select_with(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCac
     select_with_in(user_src, user_items, cache, None)
 }
 
+/// Pick the configured static after cfg expansion. The session diagnoses
+/// duplicates, malformed attributes and invalid allocator types separately.
+#[cold]
+fn allocator_static<'a>(src: &'a str, items: &[SrcItem]) -> Option<&'a str> {
+    for item in items {
+        let text = &src[item.start..item.end];
+        if !text.contains("global_allocator") { continue; }
+        let tokens = crate::lexer::tokenize_shared(text.as_bytes());
+        let word = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &text[a..b]);
+        for i in 0..tokens.len() {
+            if word(i) == "#" && word(i + 1) == "[" && word(i + 2) == "global_allocator" && word(i + 3) == "]" {
+                let at = (i + 4..tokens.len()).find(|&k| word(k) == "static")?;
+                return Some(word(at + 1));
+            }
+        }
+    }
+    None
+}
+
+#[cold]
+fn with_global_allocator(mut out: String, name: &str) -> String {
+    if !out.contains("pub struct Vec<T>") { return out; }
+    out = out.replace("__exr_realloc_ok(self.ptr as *mut u8, bytes)", "__exr_global_resize::<T>(self.ptr as *mut u8, self.cap, c, true)")
+        .replace("__exr_realloc_ok(self.ptr as *mut u8, cap * sz)", "__exr_global_resize::<T>(self.ptr as *mut u8, self.cap, cap, true)")
+        .replace("__exr_realloc(self.ptr as *mut u8, capacity * size)", "__exr_global_resize::<T>(self.ptr as *mut u8, self.cap, capacity, false)")
+        // A boxed slice has no capacity word. Its deallocator must be
+        // given the same byte count as the original allocation.
+        .replace("let p = self.ptr;\n        let n = self.len;\n        __core_forget(self);",
+            "let n = self.len; let p = unsafe { __exr_global_resize::<T>(self.ptr as *mut u8, self.cap, n, true) as *mut T }; __core_forget(self);")
+        .replace("let p = self.vec.ptr;\n        let n = self.vec.len;\n        __core_forget(self);",
+            "let n = self.vec.len; let p = unsafe { __exr_global_resize::<u8>(self.vec.ptr, self.vec.cap, n, true) }; __core_forget(self);")
+        .replacen("__exr_free(self.ptr as *mut u8);", "__exr_global_release::<T>(self.ptr as *mut u8, self.cap);", 1);
+    // The allocator's System fallback must not dispatch back to itself.
+    for function in ["alloc", "alloc_zeroed", "dealloc", "realloc"] {
+        out = out.replace(&format!("__core_{function}("), &format!("__exr_system_raw_{function}("));
+    }
+    out.push_str(&include_str!("global_alloc.rs.in").replace("__EXR_ALLOCATOR", name));
+    if out.contains("struct __ThreadCtx {") {
+        for field in ["tls", "tls_drop", "tls_order"] {
+            out = out.replace(&format!("(*c).{field}.push("), &format!("__exr_tls_push(&mut (*c).{field}, "));
+        }
+        out = out.replace("__exr_drop_in_place(c);", "__exr_tls_free(&mut (*c).tls); __exr_tls_free(&mut (*c).tls_drop); __exr_tls_free(&mut (*c).tls_order); __exr_drop_in_place(c);");
+        out.push_str(include_str!("tls_alloc.rs.in"));
+    }
+    out
+}
+
 /// select_with, its texts looked for by part where deps has a dependencies' part (PreludeScan::by_part)
 pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCache, deps: Option<&mut crate::front::DepMemo>) -> String {
     let all = items();
@@ -4294,7 +4341,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             "allocate", "deallocate", "deref", "deref_mut", "__core_handle_alloc_error"]);
     }
     // An implementation can name GlobalAlloc without using System.
-    if sc.has_text("GlobalAlloc") {
+    let global_trait = sc.has_text("GlobalAlloc");
+    let custom_allocator = global_trait && sc.has_text("global_allocator");
+    if global_trait {
         need.extend(["GlobalAlloc", "System", "Layout", "alloc", "dealloc"]);
     }
     // A coercion to dyn Allocator also needs both vtable entries.
@@ -7248,6 +7297,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if open_impl {
         out.push_str("}\n");
+    }
+    if custom_allocator && let Some(name) = allocator_static(user_src, user_items) {
+        return with_global_allocator(out, name);
     }
     if whole && !out.is_empty() {
         cache.items = Some(picked);
