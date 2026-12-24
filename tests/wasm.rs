@@ -154,6 +154,35 @@ fn wasm_takes_an_opaque_address_of_an_aggregate_c_function() {
 }
 
 #[test]
+fn wasm_variadic_calls_pass_a_single_aligned_argument_area() {
+    if !ready() {
+        return;
+    }
+    let dir = private_dir("zust_wasm_variadic");
+    let module = dir.0.join("variadic.wasm");
+    build_wasm(Path::new("tests/wasm/c_variadic.rs"), &module).unwrap();
+    let output = Command::new("node").arg("-e").arg(r#"
+        const m = new WebAssembly.Module(require('node:fs').readFileSync(process.argv[1]));
+        const env = Object.fromEntries(WebAssembly.Module.imports(m).map(({ name }) => [name, () => { throw new Error(name) }]));
+        const seen = [];
+        env.sum = function(n, args) {
+            if (arguments.length !== 2 || typeof args !== 'number') throw new Error('expected a memory32 pointer');
+            seen.push(n);
+            if (n === 0) return 0;
+            const mem = new DataView(instance.exports.memory.buffer);
+            const i32 = p => mem.getInt32(p, true);
+            if (n === 2) return i32(args) + i32(args + 4);
+            if (n !== 4 || args % 8 !== 0) throw new Error('unaligned varargs');
+            return i32(args) + Number(mem.getBigInt64(args + 8, true))
+                + Math.trunc(mem.getFloat64(args + 16, true)) + i32(i32(args + 24));
+        };
+        const instance = new WebAssembly.Instance(m, {env});
+        if (instance.exports.check() !== 19 || seen.join() !== '2,4,0') throw new Error('wrong arguments');
+    "#).arg(&module).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[test]
 fn wasm_c_scalar_abi() {
     if !ready() {
         return;

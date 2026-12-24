@@ -1072,7 +1072,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     if a.target.is_wasm() && let Some(backend) = a.cl {
         let mut imports: Vec<_> = reach.iter().filter_map(|&id| {
             let sig = prog.sigs.get(id as usize)?;
-            (sig.is_extern && crate::ir::wasm_import_name(&sig.symbol).1 != sig.symbol).then_some((id, sig))
+            (sig.is_extern && (sig.variadic || crate::ir::wasm_import_name(&sig.symbol).1 != sig.symbol)).then_some((id, sig))
         }).collect();
         imports.sort_unstable_by_key(|(id, _)| *id);
         for (id, sig) in imports {
@@ -1861,7 +1861,15 @@ fn wasm_c_slot(prog: &Program, builder: &mut crate::ir::Recorder, ty: Ty) -> cra
 fn wasm_c_wrapper(prog: &Program, sig: &crate::program::FnSig, backend: Backend, opt: bool, boundary: WasmCBoundary) -> R<Option<WasmFn>> {
     use crate::ir::{Recorder, Type};
 
-    if !sig.foreign_abi || sig.is_main || sig.variadic || sig.ret.is_fat() || sig.params.iter().any(|ty| ty.is_fat()) {
+    // C variadic imports receive one extra memory32 pointer even for an empty tail.
+    let mut packed;
+    let sig = if sig.variadic {
+        if !matches!(boundary, WasmCBoundary::Import(_)) { return Ok(None); }
+        packed = sig.clone();
+        packed.params.push(Ty::Usize);
+        &packed
+    } else { sig };
+    if !sig.foreign_abi || sig.is_main || sig.ret.is_fat() || sig.params.iter().any(|ty| ty.is_fat()) {
         return Ok(None);
     }
     if !std::iter::once(&sig.ret).chain(&sig.params).any(|ty| ty.is_agg() || ty.is_pointer_sized()) {
