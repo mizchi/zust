@@ -4283,6 +4283,14 @@ fn wrap_expanded_expression(body: &str, editions: &mut OriginMarks) -> String {
         {
             return paren(editions);
         }
+        // (one expression that a block-like one only begins, `if .. { .. } else { .. } as libc::c_int` (unsafe-libyaml's
+        // AS_HEX_AT!): in a block that `if` would end a statement, and the `as` after it would not parse)
+        let first = trimmed.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
+        if matches!(first, "if" | "match" | "loop" | "while" | "for" | "unsafe")
+            && !matches!(expr, Expr::If(..) | Expr::Match(..) | Expr::While(..) | Expr::Loop(..) | Expr::For(..) | Expr::Block(..))
+        {
+            return paren(editions);
+        }
     }
     editions.iter_mut().for_each(|(at, _)| *at += 3);
     format!("({{ {body} }})")
