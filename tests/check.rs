@@ -19027,3 +19027,63 @@ fn main() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), "[\"ALPHABETIC\", \"DASH\"] true false\n");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn closure_captures_a_projection_of_one_of_several_bounds_of_a_generic_trait() {
+    // (brotli's `alloc_default::<u32, Alloc>()` captured by an immediately called closure in a generic fn no caller
+    // instantiates, with `impl<T> Allocator<T> for Std` written: each `<Alloc as Allocator<X>>::Mem` is its own
+    // placeholder, and the closure holds what it captures)
+    let source = r#"
+trait Wrap<T> { fn slice_mut(&mut self) -> &mut [T]; fn slice(&self) -> &[T]; }
+trait Allocator<T> {
+    type Mem: Wrap<T> + Default;
+    fn alloc_cell(&mut self, len: usize) -> Self::Mem;
+}
+#[derive(Default)]
+struct Cells<T>(Vec<T>);
+impl<T> Wrap<T> for Cells<T> {
+    fn slice_mut(&mut self) -> &mut [T] { &mut self.0 }
+    fn slice(&self) -> &[T] { &self.0 }
+}
+struct Std;
+impl<T: Default + Clone> Allocator<T> for Std {
+    type Mem = Cells<T>;
+    fn alloc_cell(&mut self, len: usize) -> Cells<T> { Cells(vec![T::default(); len]) }
+}
+#[derive(Default, Clone, Copy)]
+struct Pair { a: u32, b: u32 }
+fn alloc_default<T, A: Allocator<T>>() -> A::Mem { A::Mem::default() }
+fn try_alloc<T, A: Allocator<T>>(a: &mut A, n: usize) -> Result<A::Mem, ()> {
+    if n > 100 { Err(()) } else { Ok(a.alloc_cell(n)) }
+}
+fn cluster<H: Clone, Alloc: Allocator<u32> + Allocator<Pair> + Allocator<H>>(alloc: &mut Alloc, inp: &[H]) -> Result<usize, ()> {
+    let n = inp.len();
+    let mut sizes = alloc_default::<u32, Alloc>();
+    let mut pairs = alloc_default::<Pair, Alloc>();
+    let mut hs = alloc_default::<H, Alloc>();
+    let num = (|| -> Result<usize, ()> {
+        sizes = try_alloc::<u32, _>(alloc, n)?;
+        pairs = try_alloc::<Pair, _>(alloc, n)?;
+        hs = try_alloc::<H, _>(alloc, n)?;
+        for i in 0..n {
+            hs.slice_mut()[i] = inp[i].clone();
+            sizes.slice_mut()[i] = i as u32;
+            pairs.slice_mut()[i] = Pair { a: i as u32, b: sizes.slice()[i] };
+        }
+        Ok(pairs.slice().iter().filter(|p| p.b > 0).count())
+    })();
+    let total: u32 = sizes.slice().iter().sum();
+    num.map(|k| k + total as usize + pairs.slice().len() + hs.slice().len())
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (and with the bounds a supertrait writes, brotli's `Alloc: BrotliAlloc`)
+    let through_super = source
+        .replace("Alloc: Allocator<u32> + Allocator<Pair> + Allocator<H>>", "Alloc: Both + Allocator<H>>")
+        .replace("fn main() {}", "trait Both: Allocator<u32> + Allocator<Pair> {}\nfn main() {}");
+    let diagnostics = check(&through_super);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

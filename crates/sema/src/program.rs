@@ -20067,14 +20067,27 @@ impl Program {
     /// }`): a placeholder of its own, made once, bounded as the trait declares it. None where no bound's trait
     /// declares it, or the bound binds it (`T: Iterator<Item = u32>`)
     pub fn assoc_placeholder(&self, sid: u32, name: &str) -> Option<u32> {
-        if let Some(&s) = self.structs.assoc_placeholders.lock().unwrap().0.get(&(sid, name.to_string())) {
-            return Some(s);
-        }
+        self.assoc_placeholder_in(sid, name, None)
+    }
+
+    /// assoc_placeholder of the given bound of the placeholder (`<A as Allocator<HistogramPair>>::AllocatedMemory` of
+    /// `A: Allocator<u32> + Allocator<HistogramPair>`, which the first bound of the trait would not be), or of the
+    /// bound it finds first where none is given
+    fn assoc_placeholder_in(&self, sid: u32, name: &str, bound: Option<&str>) -> Option<u32> {
         let bs = self.structs[sid as usize].placeholder.as_ref()?;
         let short_of = |b: &str| {
             let tr = b.split('<').next().unwrap_or(b).trim();
             tr.path_tail().unwrap_or(tr).to_string()
         };
+        // (the bound found first keeps the member's own name as its key, so that both ways name one placeholder)
+        let first = || bs.iter().find(|b| self.assoc_bounds.contains_key(&(short_of(b), name.to_string())));
+        let key = match bound {
+            Some(b) if first().is_none_or(|f| f != b) => format!("{name}\u{0}{b}"),
+            _ => name.to_string(),
+        };
+        if let Some(&s) = self.structs.assoc_placeholders.lock().unwrap().0.get(&(sid, key.clone())) {
+            return Some(s);
+        }
         // (or a supertrait's, as the supertrait is written: `L: Item` with `trait Item: Link` and `Link`'s `type
         // Handle`, so that `L::Handle` is one type wherever it is written, tokio's `ShardedList<L: ShardedListItem>`
         // popping a `LinkedList<L>`'s `Option<L::Handle>`. Not where a supertrait on the way names it in its
@@ -20111,7 +20124,14 @@ impl Program {
             }
             found
         };
-        let (b, decl) = bs.iter().find_map(|b| self.assoc_bounds.get(&(short_of(b), name.to_string())).map(|d| (b, d))).or_else(sup)?;
+        let given;
+        let (b, decl) = match bound {
+            Some(b) => {
+                given = b.to_string();
+                (&given, self.assoc_bounds.get(&(short_of(b), name.to_string()))?)
+            }
+            None => bs.iter().find_map(|b| self.assoc_bounds.get(&(short_of(b), name.to_string())).map(|d| (b, d))).or_else(sup)?,
+        };
         // (a binding of it in the bound: its type is the bound's, not a placeholder)
         if b.split(|c: char| c == '<' || c == ',').any(|a| a.split('=').next().is_some_and(|x| x.trim() == name) && a.contains('=')) {
             return None;
@@ -20161,13 +20181,98 @@ impl Program {
         h.add(&("assoc placeholder", self.structs[sid as usize].deep, name));
         d.deep = h.finish();
         let mut g = self.structs.assoc_placeholders.lock().unwrap();
-        if let Some(&s) = g.0.get(&(sid, name.to_string())) {
+        if let Some(&s) = g.0.get(&(sid, key.clone())) {
             return Some(s);
         }
         let s = self.structs.push(d);
-        g.0.insert((sid, name.to_string()), s);
+        g.0.insert((sid, key), s);
         g.1.insert(s, (sid, b.clone(), name.to_string()));
         Some(s)
+    }
+
+    /// `<P as Tr<A..>>::Name` of a type parameter's placeholder P that no impl gives (assoc_of0's `#targs:` form, kept
+    /// where the program implements Tr with arguments): the placeholder of the associated type of P's bound of Tr
+    /// with these arguments, as an unqualified `P::Name` is of its one bound (brotli's `alloc_default::<u32, Alloc>()`
+    /// with `Alloc: Allocator<u32> + Allocator<HistogramPair>` beside `impl<T> Allocator<T> for StandardAlloc`)
+    fn placeholder_targs_projection(&self, t: Ty, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
+        let Ty::Struct(sid) = t else { return None };
+        if !self.is_placeholder(sid) {
+            return None;
+        }
+        let bs = self.structs[sid as usize].placeholder.as_ref()?;
+        let tr = tr.path_tail().unwrap_or(tr);
+        let compact = |x: &str| x.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let head = |b: &str| {
+            let h = b.split('<').next().unwrap_or(b).trim();
+            h.path_tail().unwrap_or(h).to_string()
+        };
+        let mut of_trait: Vec<&String> = bs.iter().filter(|b| head(b) == tr).collect();
+        // (and the supertraits of its bounds that write the trait with arguments, `trait BrotliAlloc: Allocator<u8> +
+        // Allocator<u32> + ..` of brotli's `Alloc: BrotliAlloc`, of a supertrait with no parameters of its own)
+        {
+            let mut seen: Vec<String> = vec![];
+            let mut todo: Vec<String> = bs.iter().map(|b| head(b)).collect();
+            while let Some(t) = todo.pop() {
+                if seen.contains(&t) || seen.len() > 64 {
+                    continue;
+                }
+                if let Some((params, written)) = self.trait_super_args.get(&t)
+                    && params.is_empty()
+                {
+                    of_trait.extend(written.iter().filter(|w| head(w) == tr));
+                }
+                todo.extend(self.trait_supers.get(&t).into_iter().flatten().map(|x| head(x)));
+                seen.push(t);
+            }
+        }
+        let written_args = |b: &str| -> Option<Vec<String>> {
+            let b = compact(b);
+            let inner = b.split_once('<')?.1.strip_suffix('>')?.to_string();
+            let mut out = vec![];
+            let (mut depth, mut cur) = (0i32, String::new());
+            for c in inner.chars() {
+                match c {
+                    '<' | '(' | '[' => depth += 1,
+                    '>' | ')' | ']' => depth -= 1,
+                    ',' if depth == 0 => {
+                        out.push(std::mem::take(&mut cur));
+                        continue;
+                    }
+                    _ => {}
+                }
+                cur.push(c);
+            }
+            out.push(cur);
+            Some(out.into_iter().filter(|a| !a.is_empty() && !a.starts_with('\'') && !a.contains('=')).collect())
+        };
+        // (a type's name by its last segment, as the bound writes it in scope: a dependency's types are named by their
+        // paths, `brotli__enc__histogram__HistogramLiteral`)
+        let last = |x: &str| -> String {
+            if x.contains('<') {
+                return x.to_string();
+            }
+            let x = x.rsplit("::").next().unwrap_or(x);
+            x.rsplit("__").find(|p| !p.is_empty()).unwrap_or(x).to_string()
+        };
+        let fits = |b: &str| written_args(b).is_some_and(|ws| ws.len() == args.len() && ws.iter().zip(args).all(|(w, &a)| {
+            last(w) == last(compact(&self.tn(a)).trim_end_matches('#'))
+        }));
+        let b = match of_trait.as_slice() {
+            [b] => *b,
+            _ => {
+                let mut fit = of_trait.iter().filter(|b| fits(b));
+                let b = fit.next()?;
+                if fit.next().is_some() {
+                    return None;
+                }
+                *b
+            }
+        };
+        // (a binding of it in the bound: that type, which assoc_of gives by the member's name)
+        if b.contains('=') {
+            return None;
+        }
+        self.assoc_placeholder_in(sid, name, Some(b)).map(Ty::Struct)
     }
 
     /// Whether the bounds of a placeholder's associated type (assoc_placeholder) are all that may make it implement a
@@ -24100,7 +24205,8 @@ impl Program {
             // (an operator trait's, kept with its arguments beside the program's impls that give the type by them
             // (targ_traits): std's impls, `<i32 as Add<i32>>::Output`, are not written out, and are by the self type)
             let std_tr = matches!(tr, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr" | "Deref" | "DerefMut");
-            return by_args.or_else(|| if std_tr { self.assoc_of_with(base, &format!("{}{tr}:{nm}", crate::ast_types::TRAIT_ASSOC), std_impls) } else { None });
+            return by_args.or_else(|| if std_tr { self.assoc_of_with(base, &format!("{}{tr}:{nm}", crate::ast_types::TRAIT_ASSOC), std_impls) } else { None })
+                .or_else(|| self.placeholder_targs_projection(base, tr, args, nm.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(nm)));
         }
         // (a trait object's own binding: `<dyn Y<F = u8> as Y>::F` is u8, and `dyn for<'x> X<'x, G = fn(&i32) -> &'x
         // i32>`'s G that fn pointer)
