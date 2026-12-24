@@ -9911,6 +9911,7 @@ pub trait Read {
     fn read_to_string(&mut self, buf: &mut String) -> Result<usize, IoError> { __exr_read_to_string(self, buf) }
     fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
     fn bytes(self) -> IoBytes<Self> where Self: Sized { IoBytes { inner: self } }
+    fn chain<U: Read>(self, next: U) -> IoChain<Self, U> where Self: Sized { IoChain { first: self, second: next, done_first: false } }
     fn take(self, limit: u64) -> __IoTake<Self> where Self: Sized { __IoTake { inner: self, remaining: limit } }
 }
 
@@ -37089,6 +37090,39 @@ impl<R: Read> Iterator for IoBytes<R> {
                 }
             }
         }
+    }
+}
+
+// std::io::Chain (Read's `chain(next)`): the first reader until it reads nothing into a buffer that has room, then the
+// second, as std's
+pub struct IoChain<T, U> {
+    first: T,
+    second: U,
+    done_first: bool,
+}
+
+impl<T, U> IoChain<T, U> {
+    pub fn into_inner(self) -> (T, U) {
+        (self.first, self.second)
+    }
+    pub fn get_ref(&self) -> (&T, &U) {
+        (&self.first, &self.second)
+    }
+    pub fn get_mut(&mut self) -> (&mut T, &mut U) {
+        (&mut self.first, &mut self.second)
+    }
+}
+
+impl<T: Read, U: Read> Read for IoChain<T, U> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        if !self.done_first {
+            let n = self.first.read(buf)?;
+            if n != 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            self.done_first = true;
+        }
+        self.second.read(buf)
     }
 }
 

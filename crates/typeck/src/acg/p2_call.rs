@@ -2788,6 +2788,58 @@ impl Cx<'_> {
                 ty = *inner;
             }
         }
+        // (Read's by-value methods of a Vec<u8> or a Cow<[u8]>, which is no reader: rustc's probe derefs it to `[u8]` and
+        // takes the `&[u8]`, whose Read they are: tar's `data.chain(io::repeat(0).take(1))` of a `data: Cow<[u8]>`)
+        if matches!(method.as_str(), "chain" | "bytes" | "take") && gargs.is_empty()
+            && self.explicit_trait.as_ref().is_none_or(|(m, tr)| m != method || tr == "Read")
+            && match method.as_str() {
+                "chain" => self.prog.struct_index.contains_key("IoChain"),
+                "bytes" => self.prog.struct_index.contains_key("IoBytes"),
+                _ => self.prog.index.contains_key("__exr_read_take"),
+            }
+            // (a local's own type: the type inference records the receiver as the `[u8]` it derefs to)
+            && let Some(rt) = match strip_paren(recv) {
+                Expr::Path(None, p) if p.segs.len() == 1 => self.lookup(&p.segs[0].name).map(|(_, t)| t).or_else(|| self.peek(recv)),
+                _ => self.peek(recv),
+            }
+        {
+            let (mut refs, mut owner) = (0usize, rt);
+            while let Ty::Ref(_, inner) = owner {
+                refs += 1;
+                owner = *inner;
+            }
+            let bytes = Ty::Slice(intern(Ty::U8));
+            let seq = match owner {
+                // (std's, which no program can give a Read)
+                Ty::Struct(sid) if self.prog.is_prelude_ty(owner) => {
+                    let args = &self.prog.structs[sid as usize].args;
+                    match self.std_struct_name(sid) {
+                        "Vec" => args.first() == Some(&Ty::U8),
+                        // (the prelude's slice Cow is `Cow<T>` of `&[T]` / `Vec<T>`: Cow<[u8]> is its `Cow<u8>`)
+                        "Cow" => args.first() == Some(&Ty::U8) || args.contains(&bytes),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            if seq {
+                let mut place: Expr = (**recv).clone();
+                for _ in 0..=refs {
+                    place = Expr::Unary("*".into(), Box::new(place), Default::default());
+                }
+                let call = self.keep_expr(Expr::MethodCall(Box::new(Expr::Ref(false, Box::new(place))), method.clone(), gargs.clone(), margs.clone(), *msp));
+                self.copy_lets(e, call);
+                if let Expr::MethodCall(receiver, ..) = call {
+                    self.lets.insert(&**receiver as *const Expr as usize, Ty::Ref(false, intern(bytes)));
+                    let mut inner: &Expr = receiver;
+                    while let Expr::Ref(_, x) | Expr::Unary(_, x, _) = inner {
+                        inner = x;
+                    }
+                    self.copy_lets(recv, inner);
+                }
+                return self.method_call(call, expected);
+            }
+        }
         // Read::by_ref hands take a mutable reference. The adapter must
         // own that reference and leave the reader available after the call.
         // Keep the helper out of unrelated method sets (Buf::take, Iterator::take).

@@ -5641,6 +5641,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
     }
+    // (Read's `chain(next)` and the IoChain it makes: beside a `chain`, which Iterator's is too, and an io path, as for
+    // `take` below (tar's `data.chain(io::repeat(0).take(1))`))
+    if need.contains("Read") && need.contains("chain") && sc.has("io::") {
+        need.insert("IoChain");
+    }
     // (Read's `take(limit)` and the __IoTake it makes: only beside a `take`, which Iterator's and Option's are too,
     // and an io path, which std's Read is named through: not for a `Perm::Read` variant beside an iterator's take)
     if need.contains("Read") && need.contains("take") && sc.has("io::") {
@@ -6916,6 +6921,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     if !wanted
                         || (tn == "Read" && name.as_deref() == Some("bytes") && !need.contains("IoBytes"))
                         || (tn == "Read" && name.as_deref() == Some("take") && !need.contains("__IoTake"))
+                        || (tn == "Read" && name.as_deref() == Some("chain") && !need.contains("IoChain"))
                     {
                         continue;
                     }
