@@ -5700,6 +5700,37 @@ struct Z;
 }
 
 #[test]
+fn an_item_through_a_mut_iterator_holds_what_the_iterator_borrows() {
+    // (tests/acg/items_through_mut_iterator.rs has the ones that are fine)
+    let check = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).first().map(|d| d.msg.clone())
+    };
+    let escape = "captured variable cannot escape `FnMut` closure body";
+    for (body, want) in [
+        // (the iterator itself, or an item made of a capture the closure owns)
+        ("let mut v = vec![1u8]; let mut it = v.iter_mut(); let mut f = || it.by_ref(); f();", escape),
+        ("let mut v = vec![1u8]; let mut f = || { for x in v.iter_mut() { return Some(x); } None }; f();", escape),
+        ("let mut it = vec![1u8].into_iter(); let mut k = 0u8; let mut f = || { for x in it.by_ref() { k = x; return Some(&mut k); } None }; f();", escape),
+        // (what the iterator borrows stays borrowed)
+        ("let mut v = vec![1u8, 2]; let mut it = v.iter_mut(); let x = it.by_ref().next(); v.push(3); println!(\"{x:?}\");", "cannot use `v` because it was mutably borrowed"),
+        ("let mut v = vec![1u8, 2]; let mut it = v.iter_mut(); let x = Some(1).and_then(|n| it.find(|x| **x > n)); v.push(1); println!(\"{x:?}\");", "cannot use `v` because it was mutably borrowed"),
+        ("let r; { let v = vec![1u8]; let mut it = v.iter(); let i = &mut it; r = i.next(); } println!(\"{r:?}\");", "`v` does not live long enough"),
+        ("let mut g = || { let mut c = vec![3u8]; let mut ci = c.iter_mut(); ci.by_ref().next() }; g();", "`c` is dropped when the function returns"),
+    ] {
+        let msg = check(&format!("fn main() {{ {body} }}"));
+        assert!(msg.as_ref().is_some_and(|msg| msg.contains(want)), "{body}: {msg:?}");
+    }
+    // (the lifetimes the function names still bound it)
+    let msg = check("fn a<'c>(it: &mut std::slice::IterMut<'_, u8>) -> Option<&'c mut u8> { it.next() }\nfn main() {}");
+    assert!(msg.as_ref().is_some_and(|msg| msg.contains("lifetime may not live long enough")), "{msg:?}");
+    // (an item that is itself a `&mut` of the iterator's type: what the iterator holds, not one step further)
+    let node = "struct N<'a> { cur: Option<&'a mut N<'a>> }\nimpl<'a> Iterator for N<'a> { type Item = &'a mut N<'a>; fn next(&mut self) -> Option<&'a mut N<'a>> { self.cur.take() } }\n";
+    let msg = check(&format!("{node}fn main() {{ let x; {{ let mut a = N {{ cur: None }}; let mut b = N {{ cur: Some(&mut a) }}; x = b.by_ref().next(); }} println!(\"{{}}\", x.is_some()); }}"));
+    assert!(msg.as_ref().is_some_and(|msg| msg.contains("`a` does not live long enough")), "{msg:?}");
+}
+
+#[test]
 fn a_borrow_that_ends_in_a_closure_is_not_in_its_result() {
     // (rustc accepts the first of each and rejects the second)
     let check = |src: &str| {

@@ -1565,6 +1565,78 @@ fn pin_poll_walk(e: &Expr, n: &str, ok: &mut bool, seen: &mut bool, d: u32) {
     }
 }
 
+/// The methods closure c's body calls on its capture n (an iterator), when it uses n only to take items out of it:
+/// `n.next()`, `n.by_ref().find(..)`, `(&mut n).skip(1).next()`, `for x in &mut n`. What the closure's result can hold of
+/// n is then only what its items hold, not a loan of n. The caller checks that the methods are Iterator's
+pub fn items_uses_only(c: &Expr, n: &str) -> Option<Vec<String>> {
+    let Expr::Closure(_, ps, _, body, _) = c else { return None };
+    if ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name(body, n, 0) {
+        return None;
+    }
+    let (mut ok, mut methods) = (true, vec![]);
+    items_walk(body, n, &mut ok, &mut methods, 0);
+    (ok && !methods.is_empty()).then_some(methods)
+}
+
+/// Whether e is `&mut n` or `n.by_ref()`, or n itself (named), or an adapter of one that gives its items
+/// (`n.by_ref().take(2)`): the adapters' arguments are walked
+fn items_source(e: &Expr, n: &str, named: bool, ok: &mut bool, methods: &mut Vec<String>, d: u32) -> bool {
+    match unparen(e) {
+        Expr::Ref(true, x) => is_name(x, n),
+        Expr::MethodCall(r, m, generics, args, _) if generics.is_empty() => {
+            let found = match m.as_str() {
+                "by_ref" => args.is_empty() && is_name(r, n),
+                "take" | "skip" | "step_by" | "rev" | "fuse" | "enumerate" | "filter" | "take_while" | "skip_while" | "inspect" => {
+                    items_source(r, n, false, ok, methods, d + 1)
+                }
+                _ => false,
+            };
+            if found {
+                methods.push(m.clone());
+                args.iter().for_each(|a| items_walk(a, n, ok, methods, d + 1));
+            }
+            found
+        }
+        x => named && is_name(x, n),
+    }
+}
+
+fn items_walk(e: &Expr, n: &str, ok: &mut bool, methods: &mut Vec<String>, d: u32) {
+    if !*ok {
+        return;
+    }
+    if d > 64 {
+        *ok = false;
+        return;
+    }
+    match e {
+        Expr::MethodCall(r, m, _, args, _)
+            if matches!(m.as_str(), "next" | "next_back" | "nth" | "nth_back" | "find" | "rfind" | "last" | "max" | "min" | "max_by" | "min_by"
+                | "max_by_key" | "min_by_key" | "reduce" | "count" | "any" | "all" | "position")
+                && items_source(r, n, true, ok, methods, d) =>
+        {
+            methods.push(m.clone());
+            args.iter().for_each(|a| items_walk(a, n, ok, methods, d + 1));
+        }
+        Expr::For(_, _, it, b) if items_source(it, n, false, ok, methods, d) => {
+            methods.push("next".into());
+            items_walk(&Expr::Block(None, false, b.clone()), n, ok, methods, d + 1);
+        }
+        Expr::Macro(_, g, _) => {
+            if g.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
+                *ok = false;
+            }
+        }
+        Expr::Closure(_, ps, _, body, _) => {
+            if !ps.iter().any(|(p, _)| pat_binds_name(p, n)) {
+                items_walk(body, n, ok, methods, d + 1);
+            }
+        }
+        x if is_name(x, n) => *ok = false,
+        _ => each_child(e, &mut |c| items_walk(c, n, ok, methods, d + 1)),
+    }
+}
+
 /// Whether closure c's body uses its capture n (a `Context`) only as the argument of polls, `x.poll(&mut n)` /
 /// `x.poll(n)` (in closures inside it too): the caller checks that no `poll` of the program has a result that borrows
 /// its context (a poll result then holds nothing of n)

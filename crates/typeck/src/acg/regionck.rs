@@ -241,6 +241,9 @@ pub struct RgSt {
     /// not before (Polonius Alpha's location-sensitive constraints, issue #1). A reborrow that must outlive a universal
     /// region only through them is live while what holds it is, not to the function's end (Rg::forever)
     pub ret_edges: Vec<(usize, usize)>,
+    /// The constraints from the region of the `&mut` an iterator is called through to its item's: they relate the
+    /// lifetimes the function names, but a borrow of the iterator is not in its items
+    pub item_edges: Vec<(u32, u32)>,
     /// A closure's body: the locals that are its captures, the region its environment is borrowed for, the regions
     /// from outside
     pub cap_locs: Vec<Loc>,
@@ -2479,7 +2482,7 @@ impl RgSt {
     /// (ret_edges): those hold at the return, after which nothing runs, so such a reborrow is live where what holds
     /// it is live, as Polonius Alpha has it (`let b = &mut *a; if c { b } else { a }`)
     pub fn forever(&self) -> Vec<usize> {
-        self.forever_by(self.kept_edges())
+        self.forever_by(self.loan_edges(self.kept_edges()))
     }
 
     /// forever through every constraint, the returned values' too: what must outlive a universal region by being
@@ -2488,7 +2491,7 @@ impl RgSt {
         if self.ret_edges.is_empty() || super::no_polonius() {
             return vec![];
         }
-        self.forever_by(vec![true; self.edges.len()])
+        self.forever_by(self.loan_edges(vec![true; self.edges.len()]))
     }
 
     fn forever_by(&self, keep: Vec<bool>) -> Vec<usize> {
@@ -2544,6 +2547,16 @@ impl RgSt {
         keep
     }
 
+    /// keep, less the constraints of an iterator's items (item_edges)
+    fn loan_edges(&self, mut keep: Vec<bool>) -> Vec<bool> {
+        if !self.item_edges.is_empty() {
+            for (k, e) in keep.iter_mut().zip(&self.edges) {
+                *k &= !self.item_edges.contains(&(e.0, e.1));
+            }
+        }
+        keep
+    }
+
     pub fn holders(&self) -> Vec<(usize, Vec<Loc>)> {
         if (self.reborrows.is_empty() && self.owned_borrows.is_empty()) || self.locals.is_empty() {
             return vec![];
@@ -2561,7 +2574,7 @@ impl RgSt {
         }
         // (not through a returned value's constraints, which hold at the return (Rg::forever): a reborrow returned is
         // not held by a parameter whose type names the region it is returned for)
-        let keep = self.kept_edges();
+        let keep = self.loan_edges(self.kept_edges());
         // (what each variable outlives, as one array (CSR))
         let mut start = vec![0u32; n + 1];
         for (i, &(a, b, _)) in self.edges.iter().enumerate() {
@@ -2874,7 +2887,7 @@ impl RgSt {
             let mut ret_at = None;
             while let Some(x) = st.pop() {
                 for &(y, esp) in &adj[x as usize] {
-                    if seen[y as usize] {
+                    if seen[y as usize] || self.item_edges.contains(&(x, y)) {
                         continue;
                     }
                     seen[y as usize] = true;
@@ -6623,6 +6636,18 @@ impl Cx<'_> {
                 || sig0.trait_of.is_some() && sig0.impl_of.is_none() && matches!(sig0.params.first(), Some(Ty::Ref(_, Ty::Param(0)))) && sig0.generics.first().is_some_and(|g| g.0 == "Self"));
         let self_r = if self_ref { ptrees.first().and_then(|t| t.as_ref()).and_then(|t| t.first().copied()).filter(|v| !substituted.contains(v)) } else { None };
         let other_self = sig0.has_self && !self_ref;
+        // (an item of a prelude iterator (`IterMut::next`): of what the iterator borrows, which the trees of the
+        // prelude's types do not name. Bounded by the receiver's region as any result of a `&mut self` method, but no
+        // borrow of the iterator is live for the item (item_edges): `let r = &mut it; r.next()` returned)
+        let self_r = match self_r {
+            Some(v) if prelude && matches!(sig0.params.first(), Some(Ty::Ref(true, _))) && super::p2_call::yields_item(prog, id) => {
+                let item = rg.var();
+                rg.edge(v, item, sp);
+                rg.item_edges.push((v, item));
+                Some(item)
+            }
+            v => v,
+        };
         inputs.dedup();
         let one = if inputs.len() == 1 { Some(inputs[0]) } else { None };
         let n = sig0.params.len();

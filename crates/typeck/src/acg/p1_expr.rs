@@ -5763,6 +5763,15 @@ impl Cx<'_> {
                             self.bk_confine_pin(c as *const Expr as usize, Some(ln), local, future, sid);
                             continue;
                         }
+                        // (an iterator the body only takes items out of, `|| it.by_ref().find(..)`: the result holds
+                        // what the iterator borrows, not the closure's borrow of it)
+                        if fs.is_empty() && mutable
+                            && crate::ast_closure::items_uses_only(c, &name).is_some_and(|methods| self.iterator_methods(lt, &methods))
+                        {
+                            self.bk.confined.insert(ln, sid);
+                            self.bk.confined_as.insert(ln, local);
+                            continue;
+                        }
                         // (a reference passed only where the fn's callable parameter takes an elided reference,
                         // `|| f(core, context)` with `F: FnOnce(Box<Core>, &Context) -> (Box<Core>, R)`: the call's
                         // result holds nothing of it)
@@ -7952,9 +7961,9 @@ impl Cx<'_> {
             let pinned = recv_ty.filter(|_| pin.is_some() && self.object_result_uses_type_arguments(ds.ret, 0))
                 .and_then(|ty| self.recv_apart(decl, ty).map(|split| (ty, split)));
             if let Some((ty, split)) = pinned {
-                self.recv_apart_begin(decl, ty, mark, true, Some(split))
+                self.recv_apart_begin(None, decl, ty, mark, true, Some(split))
             } else if self.static_result(ds) {
-                self.recv_apart_begin(decl, ds.params[0], mark, true, None)
+                self.recv_apart_begin(None, decl, ds.params[0], mark, true, None)
             } else {
                 None
             }

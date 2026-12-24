@@ -257,6 +257,9 @@ pub struct Bk {
     /// The copies of what a place receiver's references point to (bk_referent_copies) that a call's result holds in
     /// place of the receiver, by call address: bk_direct's sources for it (`{ let f = v.first(); f.map(|s| *s) }`)
     pub(crate) referent_copies: HashMap<usize, Vec<u32>>,
+    /// What the items an iterator reached through a `&mut` gives hold in place of the receiver's sources
+    /// (bk_item_source), by call address: bk_direct's sources for it (`it.by_ref().next()` returned)
+    pub(crate) item_sources: HashMap<usize, Vec<(Src, Src)>>,
     /// Closure captures evaluated by Result::map_err, which can flow only into Err.
     pub result_error_captures: HashMap<usize, Vec<u32>>,
     /// Confined callback loans of a standard FilterMap value, by the call that constructed it.
@@ -2584,13 +2587,31 @@ impl Bk {
                     if let Some((BorrowedContents::Pin, mask)) = self.copy_masks.get(l).map(|&i| &self.masks[i]) {
                         let mut contents = Vec::new();
                         let access = self.pin_access_loans.get(l).map_or(&[][..], Vec::as_slice);
+                        // (a reborrow `*r` of a local `r: &mut F` points to what r does: r's loan of it is unwrapped
+                        // in its place)
+                        let mut reborrowed: Vec<u32> = vec![];
+                        let mut at = 0;
+                        while let Some(&loan) = ls.get(at) {
+                            let place = &self.loans[loan as usize].place;
+                            let local = &self.locals[place.local as usize];
+                            if mask[loan as usize] && matches!(place.proj.as_slice(), [Proj::Deref(_)]) && !local.via_ref
+                                && matches!(local.ty, Ty::Ref(true, _)) && !reborrowed.contains(&loan)
+                            {
+                                reborrowed.push(loan);
+                                let held: Vec<u32> = st.held(place.local).iter().copied().filter(|l| !ls.contains(l)).collect();
+                                ls.extend(held);
+                            }
+                            at += 1;
+                        }
                         ls.retain(|&loan| {
                             if !mask[loan as usize] && !access.contains(&loan) {
                                 return true;
                             }
                             // A returned loan may point to another value of the future's type.
                             // Keep the loans held by the pointee without unwrapping them again.
-                            contents.extend_from_slice(st.held(self.loans[loan as usize].place.local));
+                            if !reborrowed.contains(&loan) {
+                                contents.extend_from_slice(st.held(self.loans[loan as usize].place.local));
+                            }
                             false
                         });
                         ls.extend(contents);
@@ -3837,10 +3858,10 @@ impl Cx<'_> {
             return;
         }
         let items: Vec<Src> = srcs.iter().copied().filter_map(|s| {
-            if let (Some(ty), Src::Loan(loan)) = (borrowed, s) {
-                let lo = &self.bk.loans[loan as usize];
-                if lo.mutable && lo.place.proj.is_empty() && self.bk.locals[lo.place.local as usize].ty == ty {
-                    return Some(Src::Local(lo.place.local));
+            if let (Some(ty), Src::Loan(_)) = (borrowed, s) {
+                let held = self.bk_item_source(s, &[ty]);
+                if held != s {
+                    return Some(held);
                 }
             }
             self.bk_unconfined(s)
@@ -3851,6 +3872,28 @@ impl Cx<'_> {
         let ty = self.bk.locals[it as usize].ty;
         let id = self.bk_scope_sources(ty, items);
         self.bk.iter_items.insert(it, id);
+    }
+
+    /// The type of the place a loan is of. A closure's capture by reference is the place its environment points to
+    /// (`via_ref`): its local's type is the variable's own, whatever the first deref of its places says
+    fn loan_place_ty(&self, bk: &Bk, lo: &Loan) -> Option<Ty> {
+        let local = bk.locals.get(lo.place.local as usize)?;
+        let captured = local.via_ref && lo.place.proj.first() == Some(&Proj::Deref(false));
+        self.place_ty(local.ty, &lo.place.proj[captured as usize..])
+    }
+
+    /// What the items of an iterator reached through a `&mut I` (I of bases) hold of its source s: `Iterator::Item` is
+    /// chosen before any call of `next(&mut self)`, so an item never holds the `&mut` of the iterator, only what the
+    /// iterator itself holds. A `&mut` loan of a place of type I stands for what that place holds
+    pub(crate) fn bk_item_source(&mut self, s: Src, bases: &[Ty]) -> Src {
+        let Src::Loan(loan) = s else { return s };
+        let lo = &self.bk.loans[loan as usize];
+        let (mutable, local) = (lo.mutable, lo.place.local);
+        let Some(ty) = self.loan_place_ty(&self.bk, lo).filter(|t| mutable && bases.contains(t)) else { return s };
+        // (`&mut *r` of a local `r: &mut I`: what the iterator r points to holds, not r's loan of it)
+        let reborrow = matches!(lo.place.proj.as_slice(), [Proj::Deref(_)]) && !self.bk.locals[local as usize].via_ref
+            && matches!(self.bk.locals[local as usize].ty, Ty::Ref(true, _));
+        if reborrow { Src::Local(self.bk_pinned_contents(local, ty)) } else { Src::Local(local) }
     }
 
     /// The iterator a std adapter iterates through a `&mut` (`I` of a `Take<&mut I>`, of `i.by_ref().take(2)`), also
@@ -8540,6 +8583,13 @@ impl Cx<'_> {
                     let tail: Vec<Src> = out.drain(n0..).filter_map(|s| self.bk_unconfined(s)).collect();
                     out.extend(tail);
                 }
+                if let Some(replaced) = self.bk.item_sources.get(&(e as *const Expr as usize)) {
+                    for s in &mut out[n0..] {
+                        if let Some(&(_, held)) = replaced.iter().find(|r| r.0 == *s) {
+                            *s = held;
+                        }
+                    }
+                }
                 if let Some(loans) = self.bk.call_result_excluded_loans.get(&(e as *const Expr as usize)) {
                     let tail: Vec<Src> = out.drain(n0..).filter(|s| !matches!(s, Src::Loan(id) if loans.contains(id))).collect();
                     out.extend(tail);
@@ -8710,8 +8760,7 @@ impl Cx<'_> {
                 Some(i) => i,
                 None => {
                     let m: Vec<bool> = bk.loans.iter().map(|lo| {
-                        let t = bk.locals.get(lo.place.local as usize).map(|l| l.ty);
-                        t.and_then(|t| self.place_ty(t, &lo.place.proj)).is_some_and(|t| match kind {
+                        self.loan_place_ty(&bk, lo).is_some_and(|t| match kind {
                             // (not a loan of what the reference may point at, `n` of `s = &n` with n: Node and
                             // Node holding a `&Node` itself: the copy still borrows n)
                             BorrowedContents::Dereference => self.ty_holds(t, u, 0) && !matches!(u, Ty::Ref(_, p) if *p == t),
