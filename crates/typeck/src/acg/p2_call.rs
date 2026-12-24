@@ -2490,6 +2490,23 @@ impl Cx<'_> {
         Some(Expr::Call(Box::new(Expr::Path(qualified, path)), args))
     }
 
+    /// A receiver that is a call given a generic fn by its name, `attr.parse_args_with(Punctuated::parse_terminated)
+    /// .map(Some)`: what inference found it to be, which alone tells the fn's type parameters where the call's result is
+    /// a projection of the argument's type (`Result<F::Output>` with `F: Parser`, projected_callable_hint)
+    fn fn_argument_receiver_hint(&self, recv: &Expr) -> Option<Ty> {
+        let recv = strip_paren(recv);
+        let (Expr::Call(_, args) | Expr::MethodCall(_, _, _, args, _)) = recv else { return None };
+        let generic_fn = |arg: &Expr| {
+            matches!(strip_paren(arg), Expr::Path(..))
+                && self.fn_item(strip_paren(arg)).is_some_and(|id| self.prog.sigs[id as usize].is_generic())
+        };
+        if !args.iter().any(generic_fn) {
+            return None;
+        }
+        self.lets.get(&(recv as *const Expr as usize)).copied()
+            .filter(|&ty| matches!(ty, Ty::Struct(_)) && !self.prog.has_param(ty) && !has_hole(self.prog, ty))
+    }
+
     /// The type expected from `MaybeUninit::uninit().assume_init()` also fixes the receiver's type.
     fn uninit_receiver_hint(&self, recv: &Expr, method: &str, expected: Option<Ty>) -> Option<Ty> {
         if method != "assume_init" {
@@ -5649,15 +5666,20 @@ impl Cx<'_> {
             }
             let hint = self.uninit_receiver_hint(recv, method, expected).or_else(|| {
                 if method == "map_err" && self.explicit_trait.is_none() && gargs.is_empty() && margs.len() == 1 {
-                    return self.result_map_err_receiver_hint(recv, expected);
+                    return self.result_map_err_receiver_hint(recv, expected).or_else(|| self.fn_argument_receiver_hint(recv));
                 }
                 if !matches!(method, "unwrap" | "unwrap_unchecked" | "unwrap_or" | "unwrap_or_else") {
-                    return None;
+                    return self.fn_argument_receiver_hint(recv);
                 }
                 let ty @ Ty::Struct(id) = self.peek(recv)? else { return None };
                 (matches!(self.std_struct_name(id), "Option" | "Result") && !self.prog.has_param(ty)
                     && !has_hole(self.prog, ty)).then_some(ty)
             });
+            // (what inference found, not a type written: its lifetimes are the call's to give)
+            self.bk.hint_next = hint.is_some() && hint == self.fn_argument_receiver_hint(recv);
+            if self.bk.hint_next {
+                self.bk.hint_ann_next = None;
+            }
             let map_hint = if self.explicit_trait.is_none() && gargs.is_empty() {
                 match (method, margs.as_slice()) {
                     ("as_ref", []) => self.option_as_ref_receiver_hint(recv, expected),

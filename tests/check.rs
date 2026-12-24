@@ -5652,6 +5652,33 @@ fn to_b(&mut self) -> Result<&mut Self, u8> {{ if let Self::A {{ c, n }} = self 
 }
 
 #[test]
+fn a_generic_fn_argument_takes_its_types_from_the_chain_only_where_they_are_told() {
+    // (tests/acg/generic_fn_argument_from_chain.rs has the ones that are)
+    let items = "trait Parse: Sized { fn parse(s: &u8) -> Option<Self>; }
+impl Parse for u8 { fn parse(s: &u8) -> Option<u8> { Some(*s) } }
+trait Parser: Sized { type Output; fn run(self, s: &u8) -> Option<Self::Output>; }
+impl<F: FnOnce(&u8) -> Option<T>, T> Parser for F { type Output = T; fn run(self, s: &u8) -> Option<T> { self(s) } }
+struct L<T>(T);
+impl<T: Parse> L<T> { fn parse_one(s: &u8) -> Option<Self> { Some(L(T::parse(s)?)) } }
+fn bound<X>(s: &u8, f: impl FnOnce(&u8) -> Option<X>) -> Option<X> { f(s) }
+fn parser<F: Parser>(s: &u8, f: F) -> Option<F::Output> { f.run(s) }
+fn main() {}
+";
+    let check = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).first().map(|d| d.msg.clone())
+    };
+    for f in ["bound", "parser"] {
+        assert_eq!(check(&format!("{items}fn f(s: &u8) -> Option<Option<L<u8>>> {{ {f}(s, L::parse_one).map(Some) }}")), None, "{f}");
+        for body in ["{ let _ = {f}(s, L::parse_one).map(Some); None }", "{f}(s, L::parse_one).map(|_| None)"] {
+            let body = body.replace("{f}", f);
+            let msg = check(&format!("{items}fn f(s: &u8) -> Option<Option<L<u8>>> {{ {body} }}"));
+            assert!(msg.as_ref().is_some_and(|msg| msg.contains("cannot infer type parameter `T`")), "{body}: {msg:?}");
+        }
+    }
+}
+
+#[test]
 fn a_borrow_that_ends_in_a_closure_is_not_in_its_result() {
     // (rustc accepts the first of each and rejects the second)
     let check = |src: &str| {

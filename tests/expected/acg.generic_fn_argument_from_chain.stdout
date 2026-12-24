@@ -1,0 +1,5 @@
+Ok(Some(List([7], Some(7)))) Ok(Some(List(["word"], None)))
+Ok(Some(List([7], Some("7")))) Err("not a u8: word")
+Ok(Some(List(["7"], Some(7)))) Err("not a u8: word")
+Ok(Some(List([7], Some("7")))) Err("not a u8: word!")
+Some(7) None Ok(("word", 4)) Ok([7]) Err("not a u8: word")

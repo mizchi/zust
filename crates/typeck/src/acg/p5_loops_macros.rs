@@ -4765,13 +4765,27 @@ impl Cx<'_> {
 
     /// Fn item to fn pointer value. Generic: type arguments from the turbofish or expected type (`fn(i64) -> i64`)
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
-        let expected = expected.or_else(|| {
-            if !self.prog.sigs[id as usize].is_generic() {
-                return None;
-            }
+        // (or a pointer type the call has not solved yet, `fn(&S) -> Result<X, E>` with the X of `fn with<X>(&self, f:
+        // impl FnOnce(&S) -> Result<X, E>)`: the instance inference gave the fn, `a.with(P::parse).map(Some)` where
+        // only what the whole chain is returned as tells P's parameters)
+        let open = |ty: Ty| self.prog.has_param(ty) || has_hole(self.prog, ty);
+        let expected = if self.prog.sigs[id as usize].is_generic()
+            && expected.is_none_or(|want| matches!(want, Ty::Fn(_)) && open(want))
+        {
             self.lets.get(&(e as *const Expr as usize)).copied()
                 .filter(|&ty| matches!(ty, Ty::Fn(_)) && !self.prog.has_param(ty))
-        });
+                .filter(|&ty| match (expected, ty) {
+                    (Some(Ty::Fn(want)), Ty::Fn(got)) => {
+                        let fits = |want: Ty, got: Ty| open(want) || want == got;
+                        want.params.len() == got.params.len() && fits(want.ret, got.ret)
+                            && want.params.iter().zip(&got.params).all(|(&want, &got)| fits(want, got))
+                    }
+                    _ => true,
+                })
+                .or(expected)
+        } else {
+            expected
+        };
         self.fn_value_with_owner(e, id, expected, None)
     }
 
