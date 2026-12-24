@@ -11655,6 +11655,17 @@ impl Cx<'_> {
                     let self_num = ts.name == "Self" && !self.prog.sigs.get(self.root as usize).is_some_and(|s| s.trait_of.is_some());
                     let t = if self_num { self.env.self_ty } else { Ty::prim(&ts.name) };
                     if let Some(t) = t.filter(|t| t.is_int() || t.is_float()) {
+                        // (a placeholder by the fn's where clause, `i32::from(a[i])` under `i32: From<T>` (zune-jpeg's
+                        // un_zig_zag): that bound's `from`, not one of the number's impls (`From<NonZero<i32>>`), as
+                        // `.into()` of one is (method_call))
+                        if !self_num
+                            && let Some(source) = self.peek(x).filter(|&a| self.prog.holds_placeholder(a, 0))
+                            && self.has_structured_bound("From", t, &[source])
+                            && self.insts.lock().unwrap().lenient
+                        {
+                            let (_, ty) = self.expr(x, Some(source))?;
+                            return Ok(self.zero_of(if ty == Ty::Never { ty } else { t }));
+                        }
                         if self_num
                             && self.peek_syn(strip_paren(x)).or_else(|| self.peek(x))
                                 .is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char))

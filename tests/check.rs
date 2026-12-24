@@ -18948,3 +18948,30 @@ fn method_self_bound_can_compete_with_the_enclosing_trait() {
         assert!(errors.is_empty(), "{generics} {bound}: {errors:?}");
     }
 }
+
+/// `i32::from(a[i])` in a generic fn under `where i32: From<T>`, never instantiated, in a program that also uses
+/// `NonZeroI32` (zune-jpeg's `un_zig_zag`): the where clause's From is the one, T's source. `zustc check` took the
+/// prelude's `From<NonZero<i32>> for i32` before ("mismatched types: expected `NonZero<i32>`, found `T`")
+#[test]
+fn from_of_a_where_clause_in_an_uninstantiated_generic() {
+    let source = r#"use core::num::NonZeroI32;
+pub fn un_zig_zag<T>(a: &[T]) -> [i32; 4]
+where
+    T: Default + Copy,
+    i32: core::convert::From<T>,
+{
+    let mut output = [i32::default(); 4];
+    for i in 0..4 {
+        output[3 - i] = i32::from(a[i]);
+    }
+    output
+}
+fn main() {
+    let n = NonZeroI32::new(5).unwrap();
+    let v: i32 = n.into();
+    println!("{}", v);
+}
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
