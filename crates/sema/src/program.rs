@@ -23394,6 +23394,9 @@ impl Program {
 
     /// A matching impl's remaining parameters can be determined by associated type equalities.
     fn infer_open_associated_type(&self, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
+        if op_trait_bit(tr) != 0 && !self.tdb.user.contains(tr) && name == "Output" && matches!(args, Some([_])) {
+            return self.tdb.normalize_open_projection(self, t, name, tr, args);
+        }
         if self.tdb.user.contains(tr) {
             if matches!(name, "Ok" | "Error") && args.is_none_or(<[Ty]>::is_empty)
                 && !self.has_param(t) && !self.names_placeholder(t, 0)

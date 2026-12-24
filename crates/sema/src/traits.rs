@@ -955,7 +955,7 @@ impl TraitDb {
         let mut standard_impls = false;
         for s in &sums[..user.min(sums.len())] {
             standard_impls |= s.impl_trait.as_deref().is_some_and(|name| {
-                matches!(trait_name(name), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Future" | "Unpin")
+                matches!(trait_name(name), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Future" | "Unpin") || crate::program::op_trait_bit(trait_name(name)) != 0
             });
             if let Some(tr) = &s.trait_decl {
                 db.user.insert(tr.clone());
@@ -1016,7 +1016,7 @@ impl TraitDb {
                 && defs.get(&ii).is_some_and(|defs| defs.iter().any(|def| def.name == "Output")))
                 .then(|| future_static_parameters(s)).flatten();
             let future_binding = future_static.is_some();
-            if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Unpin")
+            if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Unpin") || crate::program::op_trait_bit(&tr) != 0
                 || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr) || future_binding)
             {
                 continue;
@@ -1051,7 +1051,7 @@ impl TraitDb {
                         // (an associated type's binding of std's trait (`Iterator<Item = u8>`) is left out, and of one
                         // of the program's that was not read; arguments not read)
                         let user_trait = db.user.contains(&pr.tr);
-                        if b.contains('=') && !user_trait {
+                        if b.contains('=') && !user_trait && !(crate::program::op_trait_bit(&tr) != 0 && crate::program::op_trait_bit(&pr.tr) != 0) {
                             std_eqs = true;
                         } else if (b.contains('=') && !pr.eqs_read) || (user_trait && pr.args.is_none()) {
                             exact = false;
@@ -5117,6 +5117,21 @@ impl Cx<'_> {
             && w.eqs_read && args == Some(&[])
             && let [(name, expected)] = w.eqs.as_slice() && name == "Output"
             && let Some(actual) = self.normalize(w.ty, name, Some("Future"), args)
+        {
+            return if actual == *expected { Ans::Yes } else { Ans::No };
+        }
+        // An explicit RHS can determine a free parameter through a nested
+        // operator bound, e.g. Tail: Add<Rhs, Output = Rest>. Check the
+        // equality against the selected impl before accepting that solution.
+        if self.norm_depth > 0 && w.tr == "Sized" && !self.db.user.contains("Sized")
+            && w.raw.trim() == "Sized" && self.concrete(w.ty) && !self.p.maybe_unsized(w.ty)
+        {
+            return Ans::Yes;
+        }
+        if self.norm_depth > 0 && crate::program::op_trait_bit(&w.tr) != 0 && !self.db.user.contains(&w.tr)
+            && w.eqs_read && matches!(args, Some([_]))
+            && let [(name, expected)] = w.eqs.as_slice() && name == "Output"
+            && let Some(actual) = self.normalize(w.ty, name, Some(&w.tr), args)
         {
             return if actual == *expected { Ans::Yes } else { Ans::No };
         }

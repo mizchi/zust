@@ -6658,6 +6658,7 @@ compile-fail	macros/tokenstream-ice-issue-149954.rs
 check-pass	macros/trait-bound-not-parsed-as-matcher.rs
 run-pass	macros/try-macro.rs
 check-pass	macros/two-macro-use.rs
+run-pass	macros/type-macros-hlist.rs
 check-pass	macros/type-macros-simple.rs
 run-pass	macros/typeck-macro-interaction-issue-8852.rs
 compile-fail	macros/typo-in-norepeat-expr-2.rs
