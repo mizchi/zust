@@ -1771,6 +1771,43 @@ fn main() {}
 }
 
 #[test]
+fn a_where_clause_on_a_type_with_a_parameter_beside_an_impl_for_another_argument() {
+    // (`h.m()` of `h: &A<P>` with `A<P>: T` is the where clause's `T::m`, not `impl T for A<u8>`'s, which an `A<P>` is
+    // not: pkcs1's `self.hash.as_algo_ref()` with `AlgorithmIdentifier<Params>: AsAlgorithmIdentifierRef`. rustc
+    // checks these, uncalled)
+    let source = r#"
+pub struct A<P>(P);
+pub trait T {
+    fn m(&self) -> u32;
+}
+impl T for A<u8> {
+    fn m(&self) -> u32 { 1 }
+}
+impl T for A<u16> {
+    fn m(&self) -> u32 { 2 }
+}
+pub fn by_method<P>(h: &A<P>) -> u32 where A<P>: T { h.m() }
+pub fn by_value<P>(h: A<P>) -> u32 where A<P>: T { h.m() }
+pub fn by_trait<P>(h: &A<P>) -> u32 where A<P>: T { T::m(h) }
+pub fn by_qualified_path<P>(h: &A<P>) -> u32 where A<P>: T { <A<P> as T>::m(h) }
+pub struct W<P>(A<P>);
+impl<P> W<P> where A<P>: T {
+    pub fn by_field(&self) -> u32 { self.0.m() + A(3u8).m() }
+}
+
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (the method's own types still hold: its result, and its other arguments)
+    let wrong = source.replace("pub fn by_value<P>(h: A<P>) -> u32", "pub fn by_value<P>(h: A<P>) -> u8");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.msg.contains("mismatched types: expected `u8`, found `u32`")), "{diagnostics:?}");
+}
+
+#[test]
 fn bufreader_satisfies_a_bufread_bound_without_direct_method_calls() {
     let source = r#"
 use std::{fs::File, io::{BufRead, BufReader}};
