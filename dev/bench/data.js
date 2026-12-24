@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798137997548,
+  "lastUpdate": 1798138008767,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -603377,6 +603377,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/b775823072a2f21c6d7e23fb7ebb2dddf5a8e154"
         },
         "date": 1798134601538,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 99.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2621,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7613,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ebc4b2612eafe94b9876538a59247d8fbfb56673",
+          "message": "Resolve standard library renames through crate globs and root module aliases (#2564)\n\nPart of #2128. Restore flume and borsh builds.",
+          "timestamp": "2026-12-25T02:43:30+09:00",
+          "tree_id": "624635bb9f52d48d260d04cedb6ad30dd29893a3",
+          "url": "https://github.com/mizchi/zust/commit/ebc4b2612eafe94b9876538a59247d8fbfb56673"
+        },
+        "date": 1798138006724,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
