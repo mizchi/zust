@@ -866,6 +866,7 @@ name = "zust-core"
 version = "0.1.0"
 dependencies = [
  "memchr",
+ "object",
  "unicode-normalization",
  "unicode-security",
  "zust-codegen",

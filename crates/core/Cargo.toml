@@ -8,10 +8,11 @@ description = "zustc のドライバ (session: 解析・check・キャッシュ�
 [features]
 # Building (machine code, objects, linking). LSP / analysis use default-features = false and do not depend on the backend
 default = ["build"]
-build = ["dep:zust-codegen"]
+build = ["dep:zust-codegen", "dep:object"]
 
 [dependencies]
 memchr = "2"
+object = { version = "0.41", default-features = false, features = ["read_core", "elf"], optional = true }
 zust-typeck = { path = "../typeck" }
 zust-codegen = { path = "../codegen", optional = true }
 unicode-security = "0.1"

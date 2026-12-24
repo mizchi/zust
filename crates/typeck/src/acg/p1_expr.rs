@@ -3487,7 +3487,7 @@ impl Cx<'_> {
                             self.requested.push(iid);
                             let fr = self.fref(iid, &sig);
                             let v = self.b.ins().func_addr(PTR, fr);
-                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
+                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: sig.variadic, static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.pointer_params().to_vec(), ret: sig.ret }));
                             self.same(SP, t, to)?;
                             return Ok((Some(v), t));
                         }
@@ -3784,7 +3784,7 @@ impl Cx<'_> {
                         // (one variant: no tag is stored, the value is its discriminant)
                         if sd.variants.len() == 1 {
                             let d = sd.variants[0].discr;
-                            return Ok((Some(self.int_const(to, d as i128)), to));
+                            return Ok((Some(self.int_const(to, d)), to));
                         }
                         let tag = sd.tag;
                         let t = self.b.ins().load(clif_ty(tag).unwrap(), mf(), v.unwrap(), 0);
@@ -6111,7 +6111,7 @@ impl Cx<'_> {
             self.requested.push(iid);
             let fr = self.fref(iid, &sig);
             let v = self.b.ins().func_addr(PTR, fr);
-            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
+            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: sig.variadic, static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.pointer_params().to_vec(), ret: sig.ret }));
             return Ok((Some(v), t));
         }
         let sid = prog.instantiate(cd.sid, args.clone()).or_else(|e| err(SP, e))?;
@@ -7565,6 +7565,8 @@ impl Cx<'_> {
         if self.user_code && ret.is_unsized() {
             return err(span, format!("cannot move a value of type `{}` (E0161)", self.prog.tn(ret)));
         }
+        let variadic = matches!(callee, Indirect::Ptr(_, _, true));
+        let (args, tail) = if variadic && args.len() > params.len() { args.split_at(params.len()) } else { (args, &[][..]) };
         if params.len() != args.len() {
             return err(span, format!("expected {} arguments, found {}", params.len(), args.len()));
         }
@@ -7575,8 +7577,8 @@ impl Cx<'_> {
         sig.is_main = false;
         sig.is_extern = false;
         sig.extern_rust = false;
-        sig.foreign_abi = matches!(callee, Indirect::Ptr(_, true));
-        sig.variadic = false;
+        sig.foreign_abi = matches!(callee, Indirect::Ptr(_, true, _));
+        sig.variadic = variadic;
         let data = match callee {
             Indirect::Vtable { object, receiver_by_address, .. } => {
                 let pointer = self.load_pointer_word(object, 0);
@@ -7670,7 +7672,7 @@ impl Cx<'_> {
                 let vt = self.load_fat_metadata(object, 0);
                 self.b.ins().load(PTR, mf(), vt, 8 * index as i32)
             }
-            Indirect::Ptr(fp, _) => fp,
+            Indirect::Ptr(fp, _, _) => fp,
         };
         let mut cv = vec![];
         let sret = if is_sret(&sig) {
@@ -7686,7 +7688,10 @@ impl Cx<'_> {
                 self.push_arg(&mut cv, v, pt);
             }
         }
-        if matches!(callee, Indirect::Ptr(_, true)) && (ret.is_agg() || params.iter().any(|t| t.is_agg())) {
+        if !tail.is_empty() && !self.push_variadic_args(tail, &mut cv, Some(&mut sig.params))? {
+            return Ok(self.dead());
+        }
+        if matches!(callee, Indirect::Ptr(_, true, _)) && (ret.is_agg() || params.iter().any(|t| t.is_agg())) {
             return self.c_call(CCall::Pointer(fp), &sig, cv, sret, span);
         }
         let sr = self.b.import_signature(clif_sig(self.prog, &sig));
@@ -8903,7 +8908,7 @@ impl Cx<'_> {
         if !any_closure && !kinds.iter().any(|k| matches!(k, Some(Ty::Param(_)))) {
             return None;
         }
-        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe, params, ret })))
+        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe, params, ret })))
     }
 
     /// If t is a closure type (a struct instance), its argument and return types
@@ -9687,6 +9692,9 @@ impl Cx<'_> {
         let (callee_boxes, callee_refs) = (peeled.2, peeled.3);
         let args: Vec<&Expr> = cargs.iter().collect();
         // (an `FnOnce` closure called by name: the call takes it (E0382 when it is called again))
+        if let Ty::Struct(sid) = raw_callee.1 && let Some(id) = self.prog.function_item_target(sid) {
+            return self.call_fn(id, None, &args, None, None, err_pos(func));
+        }
         let consume = !matches!(raw_callee.1, Ty::Ref(..)) && self.consumes_closure(func, t);
         if consume && is_place_expr(func) && self.peek(func) == Some(raw_callee.1) {
             self.bk_acc(func, borrowck::Acc::Move);
@@ -9983,7 +9991,7 @@ impl Cx<'_> {
                 if f.is_unsafe && self.user_code && self.unsafe_ok == 0 {
                     return Err(self.at(expr_start(func), "call to unsafe function is unsafe and requires unsafe block (E0133)".into()));
                 }
-                let r = self.indirect_call(Indirect::Ptr(v, f.foreign_abi), &f.params, f.ret, &args, SP);
+                let r = self.indirect_call(Indirect::Ptr(v, f.foreign_abi, f.variadic), &f.params, f.ret, &args, SP);
                 self.rg_fnptr_call(func, t, &args);
                 self.rg_took_call(c);
                 // (a result that holds references may hold what the arguments of such types borrow, as an elided
@@ -10568,9 +10576,8 @@ impl Cx<'_> {
             let result = self.adt_value(sid, Some(left), &args, expected, SP, None, None)?;
             if let (Some(value), ty) = result {
                 self.rg_variants(ty, &[left, right], &args);
-                let tag = clif_ty(tag).unwrap();
-                let first = self.b.ins().iconst(tag, left_discr);
-                let second = self.b.ins().iconst(tag, right_discr);
+                let first = self.int_const(tag, left_discr);
+                let second = self.int_const(tag, right_discr);
                 let selected = self.b.ins().select(condition, first, second);
                 self.b.ins().store(mf(), selected, value, 0);
             }

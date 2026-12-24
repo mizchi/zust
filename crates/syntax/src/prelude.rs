@@ -4343,6 +4343,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // An implementation can name GlobalAlloc without using System.
     let global_trait = sc.has_text("GlobalAlloc");
     let custom_allocator = global_trait && sc.has_text("global_allocator");
+    let va_list = may_have_range && sc.has_text("...") && sc.has_text("extern");
     if global_trait {
         need.extend(["GlobalAlloc", "System", "Layout", "alloc", "dealloc"]);
     }
@@ -4352,7 +4353,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if need.contains("write") || need.contains("writeln") || need.contains("write_fmt") {
         if need.contains("Write") {
-            need.extend(["write_fmt", "write_all", "__exr_fmt_arguments"]);
+            need.extend(["write_fmt", "write_all", "__exr_fmt_arguments", "__exr_fmt_status", "__exr_io_piece", "__exr_io_start"]);
         } else if need.contains("__FWr") || need.contains("write_fmt") {
             need.extend(["write_fmt", "__exr_fmt_arguments"]);
         }
@@ -7298,10 +7299,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if open_impl {
         out.push_str("}\n");
     }
+    if va_list {
+        out.push_str(include_str!("va_list.rs.in"));
+    }
     if custom_allocator && let Some(name) = allocator_static(user_src, user_items) {
         return with_global_allocator(out, name);
     }
-    if whole && !out.is_empty() {
+    if whole && !va_list && !out.is_empty() {
         cache.items = Some(picked);
     }
     out

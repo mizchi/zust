@@ -622,6 +622,12 @@ fn prepare(
         None => pre,
     };
     let mut items = split_inc_in(&pre, &mut cache.split, &mut cache.deps)?;
+    let pre = if memchr::memmem::find(pre.as_bytes(), b"async").is_some()
+        && let Some(s) = crate::inline_future::lower(&pre, &items, spans.as_deref_mut())
+    {
+        items = split_inc_in(&s, &mut cache.split, &mut cache.deps)?;
+        s
+    } else { pre };
     // (the program's types named as the prelude's: renamed, and split again)
     let pre = match crate::prelude::rename_user_collisions_with_spans(&pre, &items, orig, crates, spans.as_deref_mut()) {
         Some(r) => {
@@ -663,19 +669,17 @@ fn prepare(
     // (the selection's items, unless the text is renamed below: what splitting it would give)
     let mut picked = cache.sel.items.take().filter(|_| defined.is_empty() && !wasm_stdout);
     let mut extra = crate::prelude::rename_shadowed(&defined, extra);
-    // The proc_macro API is scoped to a procedural macro crate here.
-    // Only add TokenStream when imported or used by its qualified path.
-    if memchr::memmem::find(orig.as_bytes(), b"proc-macro").is_some() && orig.contains("TokenStream")
-        && crate::cfg::leading_inner_attrs(orig).iter().any(|(_, attr)| {
-            attr.trim().strip_prefix("crate_type").and_then(|s| s.trim().strip_prefix('='))
-                .and_then(crate::cfg::str_value).as_deref() == Some("proc-macro")
-        })
-    {
+    // Ordinary crates can import proc_macro too. Only provide its stream
+    // for an explicit path, and never replace a local module or stream.
+    if memchr::memmem::find(orig.as_bytes(), b"proc_macro").is_some() && orig.contains("TokenStream") {
         let tokens = crate::lexer::tokenize_shared(orig.as_bytes());
         let word = |k: usize| tokens.get(k).map_or("", |&(_, a, b)| &orig[a..b]);
         let imported = (0..tokens.len()).any(|k| word(k) == "proc_macro" && word(k + 1) == ":" && word(k + 2) == ":"
             && (word(k + 3) == "TokenStream" || word(k + 3) == "*" && k > 0 && word(k - 1) == "use"));
-        if imported && !(0..tokens.len()).any(|k| matches!(word(k), "struct" | "type" | "enum" | "union") && word(k + 1) == "TokenStream") {
+        if imported && !(0..tokens.len()).any(|k|
+            word(k) == "mod" && word(k + 1) == "proc_macro"
+            || matches!(word(k), "struct" | "type" | "enum" | "union") && word(k + 1) == "TokenStream")
+        {
             picked = None;
             extra.push_str(r#"
 struct TokenStream { text: &'static str }

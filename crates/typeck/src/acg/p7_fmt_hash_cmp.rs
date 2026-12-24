@@ -833,7 +833,24 @@ impl Cx<'_> {
             ..Default::default()
         };
         let str_ref = Ty::Ref(false, intern(Ty::Str));
-        for pc in &pieces {
+        // The default io::Write::write_fmt stops at the first failed write.
+        // Flush each piece before invoking the next argument's formatter.
+        let stream = if let Some((wv, wt, id, true)) = writer
+            && self.prog.sigs[id as usize].trait_of.as_deref() == Some("Write")
+            && self.prog.index.contains_key("__exr_io_piece")
+        {
+            let (result, ty) = self.call_named("__exr_io_start", vec![Ty::Unit], &[], span)?;
+            let values = [(wv, Ty::Ref(true, intern(wt))), (f, fref), (result.unwrap(), Ty::Ref(true, intern(ty)))];
+            self.own_temp_at(owned_string.unwrap(), sty);
+            Some((wt, values, (result, ty), self.b.create_block()))
+        } else { None };
+        for (index, pc) in pieces.iter().enumerate() {
+            if index > 0 && let Some((wt, values, _, done)) = stream {
+                let (ok, _) = self.call_named("__exr_io_piece", vec![wt], &values, span)?;
+                let next = self.b.create_block();
+                self.b.ins().brif(ok.unwrap(), next, &[], done, &[]);
+                self.b.switch_to_block(next);
+            }
             match pc {
                 FmtPiece::Lit(s) => {
                     let l = if let Some(line) = slot.take() {
@@ -1108,6 +1125,12 @@ impl Cx<'_> {
                     self.call_named(g, vec![t], &[(v, Ty::Ref(false, intern(t))), (f, fref)], span)?;
                 }
             }
+        }
+        if let Some((wt, values, result, done)) = stream {
+            self.call_named("__exr_io_piece", vec![wt], &values, span)?;
+            self.b.ins().jump(done, &[]);
+            self.b.switch_to_block(done);
+            return Ok(result);
         }
         if let Some((dest, value, ty, object, trait_name)) = dyn_writer {
             let text = owned_string.unwrap();
@@ -1597,6 +1620,9 @@ impl Cx<'_> {
                     cv.push(x);
                     cv.push(f);
                     self.call_abi(fr, &fs, &cv);
+                    if is_sret(&fs) && self.prog.index.contains_key("__exr_fmt_status") {
+                        self.call_named("__exr_fmt_status", vec![Ty::Unit], &[(f, fref), (cv[0], fs.ret)], SP)?;
+                    }
                 } else if debug {
                     self.fmt_derived(sid, x, f)?;
                 } else {
@@ -1663,7 +1689,7 @@ impl Cx<'_> {
             _ => bname,
         };
         // The candidates of (name, fields (name, type, offset), whether named). Per discriminant for an enum
-        let shapes: Vec<(Option<i64>, String, Vec<(String, Ty, u32)>, bool)> = if sd.is_enum {
+        let shapes: Vec<(Option<i128>, String, Vec<(String, Ty, u32)>, bool)> = if sd.is_enum {
             sd.variants
                 .iter()
                 .map(|v| {
@@ -1689,7 +1715,7 @@ impl Cx<'_> {
             let next = self.b.create_block();
             if let (Some(d), Some(tag)) = (discr, tag) {
                 let yes = self.b.create_block();
-                let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, d);
+                let c = self.tag_eq(tag, d);
                 self.b.ins().brif(c, yes, &[], next, &[]);
                 self.b.switch_to_block(yes);
             }
@@ -1882,7 +1908,7 @@ impl Cx<'_> {
                 let is_enum = sd.is_enum;
                 let tag_ty = sd.tag;
                 let fields = sd.fields.clone();
-                let variants: Vec<(i64, Vec<(String, Ty, u32)>)> =
+                let variants: Vec<(i128, Vec<(String, Ty, u32)>)> =
                     sd.variants.iter().map(|v| (v.discr, v.fields.clone())).collect();
                 if is_enum {
                     let tag = self.load_tag(x, 0, sid);
@@ -1898,7 +1924,7 @@ impl Cx<'_> {
                     for (d, fs) in variants {
                         let yes = self.b.create_block();
                         let next = self.b.create_block();
-                        let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, d);
+                        let c = self.tag_eq(tag, d);
                         self.b.ins().brif(c, yes, &[], next, &[]);
                         self.b.switch_to_block(yes);
                         let mut h = h0;
@@ -2181,7 +2207,7 @@ impl Cx<'_> {
                 let is_enum = sd.is_enum;
                 let tag_ty = sd.tag;
                 let fields = sd.fields.clone();
-                let variants: Vec<(i64, Vec<(String, Ty, u32)>)> =
+                let variants: Vec<(i128, Vec<(String, Ty, u32)>)> =
                     sd.variants.iter().map(|v| (v.discr, v.fields.clone())).collect();
                 let done = self.b.create_block();
                 let res = self.b.append_block_param(done, types::I32);
@@ -2197,7 +2223,7 @@ impl Cx<'_> {
                         }
                         let yes = self.b.create_block();
                         let next = self.b.create_block();
-                        let is_v = self.b.ins().icmp_imm_s(IntCC::Equal, ta, d);
+                        let is_v = self.tag_eq(ta, d);
                         self.b.ins().brif(is_v, yes, &[], next, &[]);
                         self.b.switch_to_block(yes);
                         for (_, ft, off) in fs {

@@ -198,7 +198,14 @@ pub(crate) fn const_expr_text(e: &Expr) -> Option<String> {
             _ => return None,
         },
         Expr::Block(None, false, b) | Expr::Const(b) if b.stmts.len() == 1 => match &b.stmts[0] {
-            Stmt::Expr(x, false) => const_expr_text(x)?,
+            // A block turns a dereferenced place into a value. Its caller
+            // may auto-borrow a place, so keep this distinction for CTFE.
+            Stmt::Expr(x, false) => {
+                let mut tail = x;
+                while let Expr::Paren(inner) = tail { tail = inner; }
+                let value = const_expr_text(x)?;
+                if matches!(tail, Expr::Unary(op, ..) if op == "*") { format!("{{ {value} }}") } else { value }
+            }
             _ => return None,
         },
         // (`{ let x = 2; 5 }`: the `let`s and the value. Items and closures in it do not change the value)

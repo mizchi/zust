@@ -517,11 +517,11 @@ impl Cx<'_> {
                     [variant] => (0, &variant.fields),
                     variants => {
                         let discr = if sd.nullable_fn_pointer {
-                            (bits(Ty::Usize)? != 0) as i64
+                            (bits(Ty::Usize)? != 0) as i128
                         } else if let Some((offset, scalar, none, empty)) = sd.discriminant_niche() {
-                            i64::from(empty) ^ (bits_at(scalar, offset as usize)? != u128::from(none)) as i64
+                            i128::from(empty) ^ (bits_at(scalar, offset as usize)? != u128::from(none)) as i128
                         } else {
-                            bits(sd.tag)? as i64
+                            bits(sd.tag)? as i128
                         };
                         let (index, variant) = variants.iter().enumerate().find(|(_, v)| v.discr == discr).ok_or(Unknown)?;
                         (index, &variant.fields)

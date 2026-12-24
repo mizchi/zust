@@ -1149,6 +1149,10 @@ fn lift_bound_impls(g: &Generics) -> Option<Generics> {
     Some(g)
 }
 
+pub fn is_naked(attrs: &[String]) -> bool {
+    attrs.iter().any(|a| a.contains("naked") && a.split_whitespace().collect::<String>() == "#[unsafe(naked)]")
+}
+
 fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) -> R<SigSyn> {
     let lifted_sig;
     let sig = match lift_bound_impls(&sig.generics) {
@@ -1295,11 +1299,14 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
                 // (or an `impl Trait + '_` result: its `'_` elides as a reference's would, `fn f(x: u8) -> impl Sized + '_`)
                 if lifetime_positions(r).0 > 0 || anon_bound(r) {
                     // (the distinct input lifetimes: `x: &'a u8, y: &'a u8` has one)
-                    let ps: Vec<PTy> = sig.params.iter().map(|(_, t)| t.clone()).collect();
+                    // The synthetic VaList borrows the call frame. It cannot
+                    // supply an elided lifetime in the result.
+                    let mut ps: Vec<PTy> = sig.params.iter().map(|(_, t)| t.clone()).collect();
+                    if !is_extern && sig.quals.iter().any(|q| q == crate::parse::VARIADIC) { ps.pop(); }
                     let inputs = input_lifetimes(&ps).0;
                     // (none written, but a parameter's type may be a struct (or an alias) with lifetimes it leaves out:
                     // `fn f(s: S) -> &T` with `struct S<'a>`; the summary does not see it)
-                    let hidden = inputs == 0 && sig.params.iter().any(|(_, t)| may_hide_lifetimes(t));
+                    let hidden = inputs == 0 && ps.iter().any(may_hide_lifetimes);
                     if inputs != 1 && !hidden {
                         // (at the elided reference of the result)
                         let m = "missing lifetime specifier (E0106)";
@@ -1493,10 +1500,10 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         extern_rust: false,
         foreign_abi: sig.quals.iter().any(|qualifier| qualifier.starts_with("extern ") && qualifier != "extern \"Rust\""),
         target_features: None,
+        naked_win64: false,
         async_no_suspend: false,
-        // Foreign declarations use the variadic calling convention. Trait
-        // declarations also need this flag for dyn compatibility checks.
-        variadic: (is_extern || owner.is_some_and(|o| o.is_trait)) && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
+        // Both a declaration and a definition accept additional arguments.
+        variadic: sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
         is_main: is_main,
         impl_of: owner.filter(|o| !o.is_trait).map(|o| o.base.clone()),
         has_self: has_self,
@@ -6172,6 +6179,7 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
     concrete_tail(fs, body, Some(ow))?;
     let mut sig = parse_sig(fs, false, false, Some(ow))?;
     sig.target_features = target_features(&item.attrs);
+    sig.naked_win64 = fs.quals.iter().any(|q| q == "extern \"win64\"") && is_naked(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
     check_exported_generics(item, &sig)?;
     // Associated functions keep their qualified lookup key, but their
@@ -6257,7 +6265,11 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
         {
             note_const_fn(item, sm, fs, &format!("{name}#const-record"), sig.has_self);
         }
-        if (!sig.has_self && const_generic_result || const_generic_method || const_generic_tuple_constructor) && !sig.generics.is_empty()
+        if sig.has_self && sig.is_const && !sig.is_unsafe && sig.preds.is_empty()
+            && matches!(sig.ret, TySyn::FnPtr(..)) && sig.generics.len() == 1 && sig.params.as_slice() == std::slice::from_ref(&ow.self_ty)
+        {
+            note_const_fn(item, sm, fs, &format!("{name}#const-generic"), true);
+        } else if (!sig.has_self && const_generic_result || const_generic_method || const_generic_tuple_constructor) && !sig.generics.is_empty()
             && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC])
             || turbofish_constructor
         {
@@ -7164,6 +7176,7 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
     concrete_tail(fs, body, None)?;
     let mut sig = parse_sig(fs, false, (named_main && !generic) || entry, None)?;
     sig.target_features = target_features(&item.attrs);
+    sig.naked_win64 = fs.quals.iter().any(|q| q == "extern \"win64\"") && is_naked(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
     let const_array = sig.is_const && matches!(sig.ret, TySyn::Array(..)) && !sig.generics.is_empty();
     if const_array && sig.generics.iter().all(|(_, bounds)| bounds.as_slice() == [CONST_GENERIC]) {
@@ -7604,7 +7617,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
             None => None,
             // (a literal here; an expression with an operator or a cast is Program's typed evaluator's:
             // `A = (300u32 as u8) as u16` is 44, which an untyped fold would read as 300)
-            Some(e) => match if lit_discr(e) { const_int(e) } else { err("not a literal") } {
+            Some(e) => match if lit_discr(e) && !matches!(repr.as_deref(), Some("u128" | "i128")) { const_int(e) } else { err("not a literal") } {
                 Ok(v) => Some(v),
                 // (`Bar = QUUX` / `Y = Foo::X as isize - 3`: Program evaluates it with the constants)
                 Err(er) => {
@@ -7986,6 +7999,7 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
             ItemKind::Fn(fs, body) => {
                 let mut sig = parse_sig(fs, false, false, Some(ow))?;
                 sig.target_features = target_features(&item.attrs);
+                sig.naked_win64 = fs.quals.iter().any(|q| q == "extern \"win64\"") && is_naked(&item.attrs);
                 sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async")
                     && body.as_ref().is_some_and(|body| !crate::ast_closure::may_suspend(body));
                 sig.has_body = body.is_some();
@@ -8196,6 +8210,10 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>, s
 
 /// Owner::preds from a header's summary (hdr_assoc_preds)
 pub fn hdr_preds_of(hs: &Summary) -> Vec<(TySyn, String, Vec<String>)> {
+    header_predicates(hs, hs.impl_self_ty.as_ref())
+}
+
+pub fn header_predicates(hs: &Summary, self_ty: Option<&TySyn>) -> Vec<(TySyn, String, Vec<String>)> {
     let mut out = vec![];
     for (t, tr, bs) in &hs.assoc_bounds {
         if bs.first().is_none_or(|b| b != "#hdr") {
@@ -8203,7 +8221,7 @@ pub fn hdr_preds_of(hs: &Summary) -> Vec<(TySyn, String, Vec<String>)> {
         }
         let Ok(f) = crate::parse::parse_file(&format!("type __P = {t};")) else { continue };
         let Some(crate::parse::ItemKind::Type(_, _, _, Some(pt))) = f.items.first().map(|i| &i.kind) else { continue };
-        if let Ok(ts) = tysyn(pt, hs.impl_self_ty.as_ref()) {
+        if let Ok(ts) = tysyn(pt, self_ty) {
             out.push((ts, tr.clone(), bs[1..].to_vec()));
         }
     }

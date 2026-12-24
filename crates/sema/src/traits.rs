@@ -955,7 +955,7 @@ impl TraitDb {
         let mut standard_impls = false;
         for s in &sums[..user.min(sums.len())] {
             standard_impls |= s.impl_trait.as_deref().is_some_and(|name| {
-                matches!(trait_name(name), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Future" | "Unpin")
+                matches!(trait_name(name), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Future" | "Unpin") || crate::program::op_trait_bit(trait_name(name)) != 0
             });
             if let Some(tr) = &s.trait_decl {
                 db.user.insert(tr.clone());
@@ -1016,7 +1016,7 @@ impl TraitDb {
                 && defs.get(&ii).is_some_and(|defs| defs.iter().any(|def| def.name == "Output")))
                 .then(|| future_static_parameters(s)).flatten();
             let future_binding = future_static.is_some();
-            if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Unpin")
+            if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Unpin") || crate::program::op_trait_bit(&tr) != 0
                 || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr) || future_binding)
             {
                 continue;
@@ -1051,7 +1051,7 @@ impl TraitDb {
                         // (an associated type's binding of std's trait (`Iterator<Item = u8>`) is left out, and of one
                         // of the program's that was not read; arguments not read)
                         let user_trait = db.user.contains(&pr.tr);
-                        if b.contains('=') && !user_trait {
+                        if b.contains('=') && !user_trait && !(crate::program::op_trait_bit(&tr) != 0 && crate::program::op_trait_bit(&pr.tr) != 0) {
                             std_eqs = true;
                         } else if (b.contains('=') && !pr.eqs_read) || (user_trait && pr.args.is_none()) {
                             exact = false;
@@ -1069,7 +1069,7 @@ impl TraitDb {
                     && let Some(params) = params.iter().map(|ty| p.resolve_g(ty, &gn).ok()).collect()
                     && let Ok(ret) = p.resolve_g(&ret, &gn)
                 {
-                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
+                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
                 }
             }
             if matches!(self_ty, Some(Ty::Struct(_))) && args.is_some() {
@@ -1082,7 +1082,7 @@ impl TraitDb {
                     let resolve = |ty| p.resolve_callable_bound_type(ty, &gn, &s.impl_generics, self_ty).ok();
                     let params = params.iter().map(resolve).collect::<Option<Vec<_>>>()?;
                     let ret = resolve(&ret)?;
-                    Some((index, crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret })))
+                    Some((index, crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret })))
                 }).collect();
                 if !signatures.is_empty() {
                     db.nominal_callable_bounds.entry(tr.clone()).or_default().insert(ii, signatures);
@@ -2885,12 +2885,12 @@ impl TraitDb {
     }
 
     /// An anonymous closure's return can supply the associated type of an impl
-    /// whose only predicate is `F: FnOnce(A...) -> R`.
+    /// whose only predicate is a callable signature. Closure kind is checked separately.
     pub(crate) fn projects_callable_output(&self, tr: &str, arity: usize, member: &str) -> bool {
         let Some(clause) = self.callable_blanket(tr, arity) else { return false };
         let Some(signature) = self.callable_signatures.get(&clause.item) else { return false };
         let [predicate] = clause.body.as_slice() else { return false };
-        clause.head.is_none() && predicate.tr == "FnOnce" && Some(predicate.ty) == clause.self_ty
+        clause.head.is_none() && matches!(predicate.tr.as_str(), "Fn" | "FnMut" | "FnOnce") && Some(predicate.ty) == clause.self_ty
             && predicate.hr.is_none() && !predicate.raw.contains('\'')
             && clause.args.as_deref() == Some(&signature.params)
             && signature.params.iter().enumerate().all(|(i, arg)| {
@@ -5179,6 +5179,21 @@ impl Cx<'_> {
         {
             return if actual == *expected { Ans::Yes } else { Ans::No };
         }
+        // An explicit RHS can determine a free parameter through a nested
+        // operator bound, e.g. Tail: Add<Rhs, Output = Rest>. Check the
+        // equality against the selected impl before accepting that solution.
+        if self.norm_depth > 0 && w.tr == "Sized" && !self.db.user.contains("Sized")
+            && w.raw.trim() == "Sized" && self.concrete(w.ty) && !self.p.maybe_unsized(w.ty)
+        {
+            return Ans::Yes;
+        }
+        if self.norm_depth > 0 && crate::program::op_trait_bit(&w.tr) != 0 && !self.db.user.contains(&w.tr)
+            && w.eqs_read && matches!(args, Some([_]))
+            && let [(name, expected)] = w.eqs.as_slice() && name == "Output"
+            && let Some(actual) = self.normalize(w.ty, name, Some(&w.tr), args)
+        {
+            return if actual == *expected { Ans::Yes } else { Ans::No };
+        }
         let mut r = self.solve(fuel, w.ty, &w.tr, &w.raw, args);
         if r == Ans::No || w.eqs.is_empty() {
             return r;
@@ -5836,7 +5851,7 @@ impl Cx<'_> {
                     ps.push(self.isubst(x, sol, depth + 1)?);
                 }
                 let ret = self.isubst(f.ret, sol, depth + 1)?;
-                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: f.static_adt_output, foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: ps, ret }))
+                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: f.variadic, static_adt_output: f.static_adt_output, foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: ps, ret }))
             }
             Ty::Struct(sid) if self.p.has_param(t) || has_assoc(self.p, t, 0) => {
                 let sd = &self.p.structs[sid as usize];
@@ -6634,7 +6649,7 @@ mod tests {
     #[test]
     fn default_call_exclusion_requires_concrete_function_pointer_types() {
         let p = program("trait Choose<T> {} impl Choose<u8> for fn(u16) {} impl Choose<fn(u16)> for () {}");
-        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![param], ret: Ty::Unit }));
+        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![param], ret: Ty::Unit }));
         let generic = callback(Ty::Struct(p.placeholder(0, 0, "T", &[])));
         assert!(!p.tdb.excludes_default_call(&p, generic, "Choose", &[Ty::U8], true));
         assert!(!p.tdb.excludes_default_call(&p, Ty::Unit, "Choose", &[generic], true));

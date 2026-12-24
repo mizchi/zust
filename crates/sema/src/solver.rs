@@ -1309,7 +1309,7 @@ impl<'p> Solver<'p> {
                     params = sig.params.clone();
                 }
             }
-            let f = self.known(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params, ret })));
+            let f = self.known(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: sig.variadic, static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params, ret })));
             self.unify(v, f);
         }
     }
@@ -1353,6 +1353,21 @@ impl<'p> Solver<'p> {
     /// reconnect the selected associated type to their inference variables.
     pub(crate) fn projection_var(&mut self, var: u32, tr: &str, trait_args: &[Ty], name: &str) -> Option<u32> {
         let root = self.find(var);
+        // Keep the interior variables of a partially inferred receiver.
+        // Lowering its arguments to opaque parameters would sever the link
+        // through a forwarded projection such as Chain<L, R>::Input.
+        if trait_args.is_empty() && self.prog.user_traits.contains(tr)
+            && let Some(Shape::Adt(base, ..)) = self.shape[root as usize]
+            && !self.known_in_full(root, 0)
+        {
+            let mut defs = self.prog.assocs.iter().filter(|a| a.trait_name == tr && a.name == name
+                && matches!(a.self_ty, Ty::Struct(sid) if self.prog.base_of(sid) == base));
+            if let Some(def) = defs.next() && defs.next().is_none() && def.ngat == 0 && matches!(def.value, Ty::Assoc(_))
+                && let Some(out) = self.assoc_var(var, &format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC))
+            {
+                return Some(out);
+            }
+        }
         if tr == "Deref" && trait_args.is_empty() && name == "Target" && !self.prog.user_traits.contains(tr) {
             match self.shape[root as usize] {
                 Some(Shape::Ref(_, target) | Shape::Bx(target)) => return Some(target),
@@ -1696,6 +1711,55 @@ impl<'p> Solver<'p> {
                     }
                 }
                 let value = def.value;
+                // When an impl forwards a projection from one argument
+                // and equates a sibling's projection to it, keep both
+                // inference variables connected until the input is known.
+                if let Ty::Assoc(forward) = value
+                    && let Ty::Param(source) = forward.base
+                    && let Some(Some(left)) = pv.get(source as usize).copied()
+                    && prog.user_traits.contains(&def.trait_name)
+                    && defs.clone().next().is_none()
+                    && let Some(clauses) = prog.tdb.clauses.get(&def.trait_name)
+                    && let Some(clause) = clauses.iter().find(|c| c.self_ty == Some(def.self_ty) && c.args == def.trait_args && c.n == def.ngen)
+                {
+                    let result = self.known_g(value, &mut pv);
+                    for pred in &clause.body {
+                        let Ty::Param(target) = pred.ty else { continue };
+                        let Some(Some(right)) = pv.get(target as usize).copied() else { continue };
+                        if right == left || !pred.eqs_read || !matches!(pred.args.as_deref(), Some([])) { continue; }
+                        for (member, rhs) in &pred.eqs {
+                            if *rhs != value { continue; }
+                            let qualified = format!("{}{}:{member}", crate::ast_types::TRAIT_ASSOC, pred.tr);
+                            if let Some(other) = self.assoc_var_at(right, &qualified, depth + 1) {
+                                self.unify(result, other);
+                            }
+                        }
+                    }
+                    return Some(result);
+                }
+                // A free output parameter may be determined by the result
+                // of a future stored by the adapter, e.g. Fut: Future<Output = Option<T>>.
+                if let Ty::Param(output) = value
+                    && pv.get(output as usize) == Some(&None)
+                    && !prog.user_traits.contains("Future")
+                    && defs.clone().next().is_none()
+                    && let Some(clauses) = prog.tdb.clauses.get(&def.trait_name)
+                    && let Some(clause) = clauses.iter().find(|c| c.self_ty == Some(def.self_ty) && c.args == def.trait_args && c.n == def.ngen)
+                {
+                    for pred in &clause.body {
+                        if pred.tr != "Future" || !pred.eqs_read { continue; }
+                        let Ty::Param(index) = pred.ty else { continue };
+                        let Some(Some(input)) = pv.get(index as usize).copied() else { continue };
+                        for (member, pattern) in &pred.eqs {
+                            if member == "Output" && prog.names_param(*pattern, output)
+                                && let Some(actual) = self.assoc_var_at(input, FUTURE_OUTPUT, depth + 1)
+                            {
+                                let expected = self.known_g(*pattern, &mut pv);
+                                self.unify(actual, expected);
+                            }
+                        }
+                    }
+                }
                 // Match the input iterator's Item against its bound, which can wrap T in another type.
                 if let Ty::Param(output) = value
                     && pv.get(output as usize) == Some(&None)
@@ -1721,6 +1785,12 @@ impl<'p> Solver<'p> {
                     && let Some(Some(callback)) = pv.get(*input as usize).copied()
                     && let Some((args, result)) = self.callable(callback, parameters.len())
                     && parameters.iter().zip(args).all(|(&param, arg)| {
+                        // The impl may introduce an input parameter through
+                        // an equality on its source (S: Source<Item = A>).
+                        if let Ty::Param(i) = param && i != output && let Some(slot @ None) = pv.get_mut(i as usize) {
+                            *slot = Some(arg);
+                            return true;
+                        }
                         let expected = self.known_g(param, &mut pv);
                         self.find(expected) == self.find(arg)
                             || self.known_in_full(expected, 0) && self.known_in_full(arg, 0)
@@ -2853,7 +2923,7 @@ impl<'p> Solver<'p> {
                     ps.push(self.resolve(self.adt_args[(st + i) as usize])?);
                 }
                 let ret = self.resolve(self.adt_args[(st + n) as usize])?;
-                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: abi.static_adt_output, foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ps, ret })))
+                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: abi.variadic, static_adt_output: abi.static_adt_output, foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ps, ret })))
             }
             Some(Shape::Clo(st, n)) => {
                 // クロージャの struct: 親の型引数 + キャプチャ + 注釈のない引数 + 戻り値
@@ -3369,9 +3439,65 @@ impl<'p> Solver<'p> {
         self.apply_self(callee, args, skip, None)
     }
 
-    /// メソッド呼び出し: recv はレシーバ (auto-deref 済み) の型変数。`Self` (impl の self 型 / trait の Self) と単一化する
+    /// A projection can itself be callable. Link its signature to the
+    /// call's other projections before defaulting integer literals.
+    #[cold]
+    fn projected_fn_bounds(&mut self, id: u32, predicates: &[(crate::types::TySyn, String, Vec<String>)], pv: &mut Vec<Option<u32>>) {
+        use crate::types::TySyn;
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        for (subject, _, bounds) in predicates {
+            if !matches!(subject, TySyn::Assoc(..)) { continue; }
+            // A predicate on a projection can relate two outputs of the
+            // receiver, e.g. Self::Item: Stream<Error = Self::Error>.
+            if let TySyn::Assoc(root, member) = subject
+                && let TySyn::Named(param) = &**root
+                && let Some(slot) = sig.generics.iter().position(|(n, _)| n == param)
+                && let Some(Some(receiver)) = pv.get(slot).copied()
+                && !self.known_in_full(receiver, 0)
+            {
+                for bound in bounds.iter().filter(|b| b.contains('=')) {
+                    let tr = crate::traits::trait_name(bound);
+                    if !prog.user_traits.contains(tr)
+                        || !crate::ast_summary::bound_args(bound).is_some_and(|(_, args)| args.is_empty())
+                    {
+                        continue;
+                    }
+                    for (field, rhs) in crate::ast_summary::assoc_bindings(bound) {
+                        let TySyn::Assoc(ref base, ref other) = rhs else { continue };
+                        if base != root { continue; }
+                        let Some(item) = self.assoc_var(receiver, member) else { continue };
+                        let qualified = format!("{}{tr}:{field}", crate::ast_types::TRAIT_ASSOC);
+                        if let Some(actual) = self.assoc_var(item, &qualified)
+                            && let Some(expected) = self.assoc_var(receiver, other)
+                        {
+                            self.unify(actual, expected);
+                        }
+                    }
+                }
+            }
+            let Some((kind, inputs, result)) = bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)) else { continue };
+            if prog.user_traits.contains(&kind) { continue; }
+            let names: Vec<_> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+            let resolve = |t| prog.resolve_callable_bound_type(t, &names, &sig.generics, sig.self_ty).ok();
+            let Some(target) = resolve(subject) else { continue };
+            let Some(args) = inputs.iter().map(resolve).collect::<Option<Vec<_>>>() else { continue };
+            let Some(output) = resolve(&result) else { continue };
+            let v = self.known_g(target, pv);
+            let args = args.into_iter().map(|ty| self.known_g(ty, pv)).collect();
+            let ret = self.known_g(output, pv);
+            if self.fn_bound_waits.len() < 64 {
+                self.fn_bound_waits.push((v, args, ret));
+                self.finish_fn_bound_waits();
+            }
+        }
+    }
+
     /// 関連型の境界 (`U: __Flat<Item = B>`) は、クロージャの本体を推論した後でもう一度見る
-    pub fn late_bounds(&mut self, id: u32, pv: Vec<Option<u32>>) {
+    pub fn late_bounds(&mut self, id: u32, mut pv: Vec<Option<u32>>) {
+        if let Some(predicates) = self.prog.fn_preds.get(&id) {
+            self.projected_fn_bounds(id, predicates, &mut pv);
+        }
         let gs = &self.prog.sigs[id as usize].generics;
         let general = gs.iter().any(|g| g.1.iter().any(|b| (b.contains("Item") || is_future_bound(b)) && b.contains('=')));
         if general || self.prog.has_future_output_equalities()
@@ -3408,6 +3534,7 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// メソッド呼び出し: recv はレシーバ (auto-deref 済み) の型変数。`Self` (impl の self 型 / trait の Self) と単一化する
     pub fn apply_self(
         &mut self,
         callee: Option<u32>,
@@ -4826,6 +4953,19 @@ impl<'p> Solver<'p> {
                 }
                 _ => {}
             }
+        } else if !self.known_in_full(r, 0) && let Some(impls) = self.prog.impl_targs.get("FromIterator") {
+            // A single impl like FromIterator<T> for Container<T> links
+            // the element even when neither side has a concrete type yet.
+            let mut matches = impls.iter().filter(|(target, _, _)|
+                matches!(target, Ty::Struct(sid) if self.prog.base_of(*sid) == b));
+            let (Some((Ty::Struct(sid), arguments, _)), None) = (matches.next(), matches.next()) else { return false };
+            let slots = &self.prog.structs[*sid as usize].args;
+            let [element] = arguments.as_slice() else { return false };
+            if slots.len() != vars.len() || slots.iter().enumerate().any(|(i, a)|
+                !matches!(a, Ty::Param(_)) || slots[..i].contains(a)) { return false; }
+            let Some(index) = slots.iter().position(|a| a == element) else { return false };
+            self.unify(item, vars[index]);
+            self.finish_fn_bound_waits();
         } else if let Some(collection) = self.resolve(r) {
             let Some(element) = self.from_iter_element(collection, item) else { return false };
             let element = self.known(element);

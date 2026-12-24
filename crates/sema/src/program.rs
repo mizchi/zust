@@ -75,6 +75,7 @@ pub struct FnSig {
     pub foreign_abi: bool,
     /// One-based index into the program's target feature lists.
     pub target_features: Option<NonZeroU32>,
+    pub naked_win64: bool,
     /// SigSyn::async_no_suspend.
     pub async_no_suspend: bool,
     /// SigSyn::variadic
@@ -101,6 +102,16 @@ pub struct FnSig {
 }
 
 impl FnSig {
+    /// A variadic definition has a trailing local VaList binding absent
+    /// from the exposed function type.
+    pub fn pointer_params(&self) -> &[Ty] {
+        if self.variadic && self.has_body && !self.is_extern {
+            &self.params[..self.params.len().saturating_sub(1)]
+        } else {
+            &self.params
+        }
+    }
+
     pub fn pointer_is_unsafe(&self) -> bool {
         self.is_unsafe || self.target_features.is_some()
     }
@@ -182,7 +193,7 @@ pub struct VariantDef {
     pub kind: VariantKind,
     /// (name, type, offset from the start of the enum)
     pub fields: Vec<(String, Ty, u32)>,
-    pub discr: i64,
+    pub discr: i128,
 }
 
 /// The fields a module of the program may not read (E0616): the inline modules by their lines, and of each struct or
@@ -438,6 +449,9 @@ pub struct AdtTable {
     read: AdtReadTable,
     inst: Mutex<HashMap<(u32, Vec<Ty>), u32>>,
     tuples: Mutex<HashMap<usize, u32>>,
+    function_items: Mutex<HashMap<u32, u32>>,
+    // Derived from function_items. Most crates never materialize a function item type.
+    any_function_item: std::sync::atomic::AtomicBool,
     /// The placeholders made, by (fn, type parameter)
     placeholders: Mutex<HashMap<(u32, u32), u32>>,
     /// The placeholders of placeholders' associated types, by (placeholder, name), and what each is of: (placeholder,
@@ -544,6 +558,8 @@ impl Clone for AdtTable {
             read,
             inst: Mutex::new(self.inst.lock().unwrap().clone()),
             tuples: Mutex::new(self.tuples.lock().unwrap().clone()),
+            function_items: Mutex::new(self.function_items.lock().unwrap().clone()),
+            any_function_item: std::sync::atomic::AtomicBool::new(self.any_function_item.load(std::sync::atomic::Ordering::Relaxed)),
             placeholders: Mutex::new(self.placeholders.lock().unwrap().clone()),
             assoc_placeholders: Mutex::new(self.assoc_placeholders.lock().unwrap().clone()),
             any_placeholder: std::sync::atomic::AtomicBool::new(self.any_placeholder.load(std::sync::atomic::Ordering::Relaxed)),
@@ -562,6 +578,7 @@ impl crate::penc::PEnc for AdtTable {
         }
         self.inst.penc(w);
         self.tuples.penc(w);
+        self.function_items.penc(w);
         self.placeholders.penc(w);
         self.assoc_placeholders.penc(w);
         self.any_placeholder.penc(w);
@@ -574,6 +591,8 @@ impl crate::penc::PEnc for AdtTable {
         }
         t.inst = PEnc::pdec(r)?;
         t.tuples = PEnc::pdec(r)?;
+        t.function_items = PEnc::pdec(r)?;
+        *t.any_function_item.get_mut() = !t.function_items.get_mut().ok()?.is_empty();
         t.placeholders = PEnc::pdec(r)?;
         t.assoc_placeholders = PEnc::pdec(r)?;
         t.any_placeholder = PEnc::pdec(r)?;
@@ -589,6 +608,8 @@ impl AdtTable {
             read: AdtReadTable::new(),
             inst: Mutex::new(HashMap::default()),
             tuples: Mutex::new(HashMap::default()),
+            function_items: Mutex::new(HashMap::default()),
+            any_function_item: std::sync::atomic::AtomicBool::new(false),
             placeholders: Mutex::new(HashMap::default()),
             assoc_placeholders: Mutex::new((HashMap::default(), HashMap::default())),
             any_placeholder: std::sync::atomic::AtomicBool::new(false),
@@ -1922,6 +1943,8 @@ pub struct Program {
     wide_array_assocs: Vec<WideArrayAssoc>,
     /// (trait, associated type) -> the bounds of its declaration (`type Y: Clone;`)
     pub assoc_bounds: HashMap<(String, String), Vec<String>>,
+    /// Bounds on <<Self as A>::X as B>::Y apply only along that path.
+    pub nested_assoc_bounds: HashMap<(String, String), Vec<(String, String, Vec<String>)>>,
     /// The associated types of the program's traits that a where clause of their trait names with arguments (`trait
     /// Foo where for<'a> Self::Gat<'a>: Debug`): the summaries do not read the clause, so their bounds are not all
     /// their placeholders implement (assoc_placeholder_closed). (the trait whose where clause it is, the associated type)
@@ -2402,7 +2425,7 @@ fn param_projection_names(ty: &TySyn, names: &mut FxSet<String>) {
 
 
 /// Substitute the associated type's type and const parameters.
-pub(crate) fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySyn {
+pub fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySyn {
     if depth > 16 {
         return t.clone();
     }
@@ -3030,6 +3053,16 @@ impl Insts {
                 return Err(message);
             }
             for tr in bounds {
+                // A rigid parameter assumes its own declared callback bound.
+                // Comparing its unnormalized Self projection to the concrete
+                // impl's argument here would skip checking the body entirely.
+                if b.impl_trait.is_some() && tr.starts_with("Fn") && tr.contains("::") && let Ty::Struct(s) = t
+                    && prog.structs.placeholders.lock().unwrap().get(&(base, param as u32)) == Some(&s)
+                    && let Some((_, inputs, _)) = crate::ast_summary::parse_fn_bound(tr)
+                    && inputs.iter().any(|ty| matches!(ty, TySyn::Assoc(subject, _) if matches!(&**subject, TySyn::Named(n) if n == "Self")))
+                {
+                    continue;
+                }
                 // (`!` has core's impls of these: `impl Ord for !`, ..)
                 if t == Ty::Never && matches!(tr.as_str(), "Clone" | "Copy" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash" | "Send" | "Sync") {
                     continue;
@@ -3468,8 +3501,9 @@ impl Insts {
             extern_rust: false,
             foreign_abi: b.foreign_abi,
             target_features: b.target_features,
+            naked_win64: b.naked_win64,
             async_no_suspend: b.async_no_suspend,
-            variadic: false,
+            variadic: b.variadic,
             is_main: false,
             impl_of,
             has_self: b.has_self,
@@ -4946,6 +4980,7 @@ impl Program {
             assocs: vec![],
             wide_array_assocs: vec![],
             assoc_bounds: Default::default(),
+            nested_assoc_bounds: Default::default(),
             assoc_where_unread: Default::default(),
             gat_declared: Default::default(),
             opaque_generic: Default::default(),
@@ -5094,6 +5129,22 @@ impl Program {
                 p.const_fns.insert(key.clone(), (ps.clone(), body));
                 if let Some((_, parameters, result)) = sm.const_fn_tys.iter().find(|(name, _, _)| name == n) {
                     p.const_fn_tys.insert(key, (parameters.clone(), result.clone()));
+                }
+            }
+            if let Some(tr) = &sm.trait_decl
+                && sm.assoc_bounds.iter().any(|(_, _, bs)| bs.first().is_some_and(|b| b == "#hdr"))
+            {
+                let subject = TySyn::Named("Self".to_string());
+                for (t, _, bounds) in crate::ast_summary::header_predicates(sm, Some(&subject)) {
+                    let TySyn::Assoc(base, leaf) = t else { continue };
+                    let TySyn::Assoc(subject, root) = *base else { continue };
+                    if !matches!(*subject, TySyn::Named(ref n) if n == "Self") { continue; }
+                    let (field, owner) = crate::ast_types::split_trait_assoc(&root);
+                    let (name, Some(provider)) = crate::ast_types::split_trait_assoc(&leaf) else { continue };
+                    if owner == Some(tr.as_str()) {
+                        p.nested_assoc_bounds.entry((tr.clone(), field.to_string())).or_default()
+                            .push((provider.to_string(), name.to_string(), bounds));
+                    }
                 }
             }
             for (tr, n, bs) in &sm.assoc_bounds {
@@ -5696,7 +5747,7 @@ impl Program {
                 if !p.struct_index.contains_key(n) && !p.aliases.contains_key(n) && !p.traits.contains_key(n)
                     && crate::simd_sig::vector_name(n).is_none()
                 {
-                    return Err(format!("{}:1: cannot find type `{n}` in this scope", it.line));
+                    return Err(format!("{}:1: \u{6}where subject {n}\u{6}cannot find type `{n}` in this scope", it.line));
                 }
             }
         }
@@ -6987,6 +7038,7 @@ impl Program {
                     extern_rust: ss.extern_rust,
                     foreign_abi: ss.foreign_abi || ss.is_extern && !ss.extern_rust,
                     target_features,
+                    naked_win64: ss.naked_win64,
                     async_no_suspend: ss.async_no_suspend,
                     variadic: ss.variadic,
                     is_main: ss.is_main || resolved_entry,
@@ -9908,6 +9960,7 @@ impl Program {
             Ty::Struct(sid) => {
                 self.structs[sid as usize].placeholder.is_none()
                     && !self.closure_of_struct.contains_key(&self.base_of(sid))
+                    && self.function_item_target(sid).is_none()
                     && self.unwind_safe_inner(t).is_none()
             }
             _ => true,
@@ -10240,13 +10293,18 @@ impl Program {
         // (a placeholder implements the traits its parameter's bounds name, and the auto traits)
         if let Ty::Struct(sid) = t {
             if let Some(bs) = &self.structs[sid as usize].placeholder {
-                let name = |b: &str| b.split('<').next().unwrap_or(b).trim().to_string();
+                fn name(b: &str) -> &str { b.split_once('<').map_or(b, |(head, _)| head).trim() }
                 // (and those their supertraits give: `O: ByteOrder` with `trait ByteOrder: Copy + ..` is Copy, as
                 // zerocopy's `self.get()` of a `&U16<O>` with `#[derive(Copy)] struct U16<O>` needs)
                 return matches!(tr, "Sized" | "Send" | "Sync" | "Unpin")
                     || bs.iter().any(|b| b == tr || name(b) == name(tr))
                     || (!tr.contains('<') && bs.iter().any(|b| self.bound_implies(b, &[tr], false, 0)));
             }
+        }
+        if let Ty::Struct(sid) = t && let Some(id) = self.function_item_target(sid)
+            && self.function_item_bound(id, tr)
+        {
+            return true;
         }
         // (std's Pointer of references, raw pointers and Box, whose address the compiler writes itself; `__p_Pointer`
         // where the program has a Pointer of its own, which this is not)
@@ -14223,7 +14281,7 @@ impl Program {
             TySyn::FnPtr(v, abi) => {
                 let mut ts = v.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 let ret = ts.pop().unwrap_or(Ty::Unit);
-                Ty::Fn(intern_fn(FnTy { static_adt_output: abi.static_adt_output, foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ts, ret }))
+                Ty::Fn(intern_fn(FnTy { variadic: abi.variadic, static_adt_output: abi.static_adt_output, foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ts, ret }))
             }
             TySyn::Array(inner, len) => {
                 let n = match len {
@@ -14545,7 +14603,7 @@ impl Program {
                 self.const_error_origin(|| self.const_array_size(length).err())
                     .is_some_and(|(cause, origin)| cause == error && origin.is_none())
             } else {
-                error.starts_with("mismatched types:")
+                (error.starts_with("mismatched types:") || error.starts_with("cannot move a value of type"))
                     && self.const_array_size(length).is_err_and(|cause| cause == error)
             };
             if local {
@@ -17408,7 +17466,7 @@ impl Program {
         if item.regions.is_some() && static_return.is_none() {
             return None;
         }
-        let callback = Ty::Fn(intern_fn(FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
+        let callback = Ty::Fn(intern_fn(FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
         if self.has_param(callback) || ret.is_unsized() {
             return None;
         }
@@ -17735,7 +17793,7 @@ impl Program {
         } else {
             self.resolve(&item.ret).ok()?
         };
-        let actual = Ty::Fn(intern_fn(FnTy { static_adt_output: false, foreign_abi: item.foreign_abi, is_unsafe: item.is_unsafe || item.target_features.is_some(), params, ret }));
+        let actual = Ty::Fn(intern_fn(FnTy { variadic: false, static_adt_output: false, foreign_abi: item.foreign_abi, is_unsafe: item.is_unsafe || item.target_features.is_some(), params, ret }));
         let mut solved = [None; 2];
         if let (Some(index), Some(count)) = (layout.count, count) {
             solved[index] = Some(Ty::Array(intern(Ty::Unit), count));
@@ -17872,6 +17930,15 @@ impl Program {
             }
             // (`{ 3 }` / `{ let x = ..; }` is not: a block of one expression; `if c { a } else { b }`)
             Expr::Block(None, _, b) | Expr::Const(b) => match b.stmts.as_slice() {
+                // Unlike parentheses, a block returns its tail by value.
+                // The method on the block result cannot borrow the original place.
+                [.., crate::parse::Stmt::Expr(x, false)]
+                    if let Expr::Unary(op, operand, _) = strip_parens(x)
+                        && op == "*" && let Expr::Lit(text, _) = strip_parens(operand)
+                        && matches!(crate::lit::str_lit(text), Some((false, _))) =>
+                {
+                    Err("cannot move a value of type `str` (E0161)".into())
+                }
                 [crate::parse::Stmt::Expr(x, false)] => eval(x, depth, want),
                 _ => self.eval_block_env(b, &mut vec![], depth + 1, want, false, env),
             },
@@ -18636,7 +18703,7 @@ impl Program {
                 // (`Foo::Bar as usize`: a unit variant's discriminant)
                 if let Some((sid, vi)) = self.variant_by_p(&PPath::of(p), None) {
                     // (as a value of the repr type: `#[repr(u64)]`'s 2^63 is not negative)
-                    let d = self.structs[sid as usize].variants[vi].discr as i128;
+                    let d = self.structs[sid as usize].variants[vi].discr;
                     let rt = self.reprs.get(&self.structs[sid as usize].name).copied().and_then(It::of_ty);
                     return Ok(match rt {
                         Some(it) => (it.wrap(d), Some(it)),
@@ -18685,7 +18752,10 @@ impl Program {
                 if matches!(name.as_str(), "len" | "is_empty")
                     && types.is_empty()
                     && args.is_empty()
-                    && let Some((kind, contents)) = crate::ast_consteval::const_string_bytes(self, recv, depth + 1)
+                    && let Some((kind, contents)) = crate::ast_consteval::const_string_bytes(self, match strip_parens(recv) {
+                        Expr::Unary(op, operand, _) if op == "*" && matches!(strip_parens(operand), Expr::Lit(..)) => operand,
+                        _ => recv,
+                    }, depth + 1)
                     // A trait method on a byte array can take precedence over the slice method.
                     && kind != crate::ast_consteval::ConstStringKind::ByteArray =>
             {
@@ -19983,6 +20053,14 @@ impl Program {
         let mut d = StructDef::blank(format!("<{base} as {shown}>::{name}#"), false);
         let mut bounds: Vec<String> = decl.iter().filter(|x| !x.starts_with('\'')).cloned().collect();
         // (and what the owning fn's where clause asks of it: `where N::Err: Display` (syn's `base10_parse<N: FromStr>`))
+        if !self.nested_assoc_bounds.is_empty()
+            && let Some((_, parent, member)) = self.assoc_placeholder_of(sid)
+            && let Some(preds) = self.nested_assoc_bounds.get(&(parent, member))
+        {
+            for (provider, field, bs) in preds {
+                if provider == b && field == name { bounds.extend_from_slice(bs); }
+            }
+        }
         if !self.fn_preds.is_empty() {
             if let Some((id, k)) = self.placeholder_owner(sid) {
                 let gname = self.sigs.get(id as usize).and_then(|s| s.generics.get(k as usize)).map(|g| g.0.clone());
@@ -20763,13 +20841,46 @@ impl Program {
 
     /// A function's identity is independent of its signature. In particular
     /// the item can be returned without recursively constructing its result.
-    pub fn opaque_fn_item(&mut self, id: u32) -> Ty {
-        let mut def = StructDef::blank(format!("#fn_item:{}", self.names[id as usize]), false);
+    fn new_function_item(&self, id: u32, prefix: &str) -> u32 {
+        let mut def = StructDef::blank(format!("{prefix}{}", self.names[id as usize]), false);
         def.laid = true;
         let mut h = KeyHasher::new();
         h.add(&def.name);
         def.deep = h.finish();
-        let sid = self.structs.push(def);
+        self.structs.push(def)
+    }
+
+    // Keep the concrete identity separate from an opaque impl Trait result.
+    pub(crate) fn function_item_struct(&self, id: u32) -> u32 {
+        *self.structs.function_items.lock().unwrap().entry(id)
+            .or_insert_with(|| {
+                let sid = self.new_function_item(id, "#const_fn_item:");
+                self.structs.any_function_item.store(true, std::sync::atomic::Ordering::Relaxed);
+                sid
+            })
+    }
+
+    pub(crate) fn function_item_bound(&self, id: u32, tr: &str) -> bool {
+        if matches!(tr, "Copy" | "Clone" | "Sized") { return !self.user_traits.contains(tr); }
+        let sig = &self.sigs[id as usize];
+        if sig.is_unsafe || sig.variadic || sig.foreign_abi { return false; }
+        let Some((kind, params, result)) = parse_fn_bound(tr) else { return false };
+        !self.user_traits.contains(&kind) && params.len() == sig.params.len()
+            && params.iter().zip(&sig.params).all(|(p, t)| self.resolve(p) == Ok(*t))
+            && self.resolve(&result) == Ok(sig.ret)
+    }
+
+    #[inline(always)]
+    pub fn function_item_target(&self, sid: u32) -> Option<u32> {
+        if !self.structs.any_function_item.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let name = self.structs[sid as usize].name.strip_prefix("#const_fn_item:")?;
+        self.index.get(name).copied()
+    }
+
+    pub fn opaque_fn_item(&mut self, id: u32) -> Ty {
+        let sid = self.new_function_item(id, "#fn_item:");
         let traits = vec![String::from("Clone"), String::from("Copy")];
         self.impls.extend(traits.iter().map(|t| (sid, t.clone())));
         self.derived.insert(sid, traits);
@@ -21625,7 +21736,7 @@ impl Program {
                     continue;
                 }
                 if b.is_enum {
-                    let vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i64)> = b
+                    let vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i128)> = b
                         .variants
                         .iter()
                         .map(|v| (v.name.clone(), v.kind, v.fields.iter().map(|(n, t, _)| (n.clone(), *t)).collect::<Vec<(String, Ty)>>(), v.discr))
@@ -22146,7 +22257,7 @@ impl Program {
     fn enum_layout(
         &self,
         name: &str,
-        vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i64)>,
+        vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i128)>,
         tag: Ty,
     ) -> (Vec<VariantDef>, u32, u32, bool, Option<(u32, NonZeroU32, u64, u8)>) {
         // (an enum of no variants has no values: no tag, size 0, as rustc lays it out)
@@ -22179,7 +22290,7 @@ impl Program {
         for (index, (vn, kind, fields, discr)) in vs.into_iter().enumerate() {
             let (fields, sz, al) = self.struct_layout(fields);
             if can_use_niche {
-                can_use_niche = discr == index as i64 && (sz == 0 || payload.replace(index).is_none());
+                can_use_niche = discr == index as i128 && (sz == 0 || payload.replace(index).is_none());
             }
             payload_align = payload_align.max(al);
             size = size.max(sz);
@@ -23627,6 +23738,9 @@ impl Program {
 
     /// A matching impl's remaining parameters can be determined by associated type equalities.
     fn infer_open_associated_type(&self, t: Ty, name: &str, tr: &str, args: Option<&[Ty]>) -> Option<Ty> {
+        if op_trait_bit(tr) != 0 && !self.tdb.user.contains(tr) && name == "Output" && matches!(args, Some([_])) {
+            return self.tdb.normalize_open_projection(self, t, name, tr, args);
+        }
         if self.tdb.user.contains(tr) {
             if matches!(name, "Ok" | "Error") && args.is_none_or(<[Ty]>::is_empty)
                 && !self.has_param(t) && !self.names_placeholder(t, 0)
@@ -23792,6 +23906,20 @@ impl Program {
             && let Some(ty) = self.hash_map_iter_assoc(t, name)
         {
             return Some(ty);
+        }
+        // A nested where-clause supplies a projection only along its declared path.
+        // Other associated types (including Future::Output) keep their usual normalization.
+        if !self.nested_assoc_bounds.is_empty()
+            && let (Ty::Struct(sid), Some(owner)) = (t, tr)
+            && self.is_placeholder(sid)
+            && let Some((_, parent, member)) = self.assoc_placeholder_of(sid)
+            && self.nested_assoc_bounds.get(&(parent, member)).is_some_and(|preds|
+                preds.iter().any(|(provider, field, _)| provider == owner && field == name))
+            && self.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| b == owner))
+            && let Some(projection) = self.assoc_placeholder(sid, name)
+            && self.assoc_placeholder_of(projection).is_some_and(|(_, bound, _)| bound == owner)
+        {
+            return Some(Ty::Struct(projection));
         }
         // (of a type parameter's placeholder bounded by the trait: the where clause gives the projection, which rustc
         // prefers to an impl's (assoc_of0), not a blanket impl whose bounds the parameter does not meet. rayon's `Z:
@@ -24051,7 +24179,9 @@ impl Program {
     fn note_iterator_item_bounds(&mut self, items: &[SrcItem], sums: &[Summary], item: usize, names: &[&str]) {
         let Some(def) = self.assocs.last() else { return };
         let Ty::Param(output) = def.value else { return };
-        if def.name != "Item" || def.trait_name != "Iterator" || self.names_param(def.self_ty, output) {
+        // A wrapper can project a parameter out of Iterator::Item through
+        // another trait too (for example, the error of Result<T, E>).
+        if def.trait_name.is_empty() || self.names_param(def.self_ty, output) {
             return;
         }
         let crate::lexer::ItemKind::ImplMember(header) = items[item].kind else { return };
@@ -24283,7 +24413,7 @@ impl Program {
             if params.iter().chain([&ret]).any(|&ty| self.has_param(ty)) {
                 continue;
             }
-            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
+            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
             if inferred.is_some_and(|previous| previous != candidate) {
                 return None;
             }
@@ -24335,6 +24465,10 @@ impl Program {
             Ty::Fn(f) => Some((f.params.clone(), f.ret)),
             Ty::Box(i) if !matches!(i, Ty::Dyn(_)) => self.callable_sig(*i),
             Ty::Struct(sid) => {
+                if let Some(id) = self.function_item_target(sid) {
+                    let sig = &self.sigs[id as usize];
+                    return Some((sig.params.clone(), sig.ret));
+                }
                 if let Some(inner) = self.unwind_safe_inner(t) {
                     return self.callable_sig(inner).filter(|(ps, _)| ps.is_empty());
                 }
@@ -24412,7 +24546,7 @@ impl Program {
         let syn = crate::ast_types::tysyn(&written, None).ok()?;
         let Ty::Fn(expected) = self.resolve_env(&syn, env).ok()? else { return None };
         if params != expected.params {
-            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret: output }));
+            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret: output }));
             return Some(format!("type mismatch in closure arguments: expected `{}`, found `{}` (E0631)", self.tn(Ty::Fn(expected)), self.tn(got)));
         }
         (output != expected.ret).then(|| format!(
@@ -24747,7 +24881,7 @@ impl Program {
                 }
             }
             Ty::Fn(f) if self.has_param(t) => Ty::Fn(intern_fn(FnTy {
-                static_adt_output: f.static_adt_output,
+                variadic: f.variadic, static_adt_output: f.static_adt_output,
                 foreign_abi: f.foreign_abi,
                 is_unsafe: f.is_unsafe,
                 params: f.params.iter().map(|&p| self.subst(p, args)).collect(),
@@ -24990,7 +25124,7 @@ impl Program {
             Ty::Box(i) => Ty::Box(intern(self.dyn_unmarked(*i))),
             Ty::Slice(i) => Ty::Slice(intern(self.dyn_unmarked(*i))),
             Ty::Array(i, n) => Ty::Array(intern(self.dyn_unmarked(*i)), n),
-            Ty::Fn(f) => Ty::Fn(intern_fn(FnTy { static_adt_output: f.static_adt_output, foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: f.params.iter().map(|&p| self.dyn_unmarked(p)).collect(), ret: self.dyn_unmarked(f.ret) })),
+            Ty::Fn(f) => Ty::Fn(intern_fn(FnTy { variadic: f.variadic, static_adt_output: f.static_adt_output, foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: f.params.iter().map(|&p| self.dyn_unmarked(p)).collect(), ret: self.dyn_unmarked(f.ret) })),
             Ty::Struct(sid) => match self.structs[sid as usize].base {
                 Some(b) => {
                     let args: Vec<Ty> = self.structs[sid as usize].args.iter().map(|&a| self.dyn_unmarked(a)).collect();
@@ -25830,15 +25964,16 @@ impl Program {
                     let v = &vs[idx];
                     let next = || {
                         let Some(prev) = idx.checked_sub(1) else { return Some(0) };
-                        let d = discrs[prev] as i128;
-                        dit.map_or(d, |it| it.wrap(d)).checked_add(1)
+                        let d = discrs[prev];
+                        let d = dit.map_or(d, |it| it.wrap(d));
+                        if dt == Ty::U128 { (d as u128).checked_add(1).map(|n| n as i128) } else { d.checked_add(1) }
                     };
                     let d = if v.discr_src.is_empty() {
                         match v.discr {
-                            Some(x) => x,
+                            Some(x) => i128::from(x),
                             // (an implicit one past the repr type's range is E0370: `#[repr(u8)]`'s `A = 255, B`)
                             None => match next().filter(|&n| dit.is_none_or(|it| it.fits(n))) {
-                                Some(n) => n as i64,
+                                Some(n) => n,
                                 None => return Err(format!("{line}:1: enum discriminant overflowed (E0370): `{}`", v.name)),
                             },
                         }
@@ -25846,7 +25981,7 @@ impl Program {
                         // A same-enum dependency already has a value in env.
                         let e = crate::parse::parse_expr(&v.discr_src).map_err(|e| format!("{line}:1: {e}"))?;
                         let e = subst_consts(&e, &env);
-                        let x = match self.eval_enum_discriminant(&e, dt) {
+                        match self.eval_enum_discriminant(&e, dt) {
                             // (a value of another integer type, `A = F::V` of a `const V: i32` in an enum without a
                             // repr: E0308 at the discriminant, before the discriminants are compared (E0081). By the
                             // types' names: an isize is an i64 to It's `==`, and a target's isize can be of another
@@ -25862,20 +25997,19 @@ impl Program {
                                 dit.map_or(x, |it| it.wrap(x))
                             }
                             Err(m) => return Err(format!("{line}:1: \u{6}discriminant {}\u{6}{m}", v.name)),
-                        };
-                        i64::try_from(x).or_else(|_| u64::try_from(x).map(|u| u as i64)).map_err(|_| format!("{line}:1: discriminant out of range"))?
+                        }
                     };
                     if needs_env {
                         // (as a value of the repr type: `#[repr(u64)]`'s `1 << 63` is 2^63, not i64::MIN)
                         let it = It::of_ty(dt);
-                        let val = it.map_or(d as i128, |it| it.wrap(d as i128));
+                        let val = it.map_or(d, |it| it.wrap(d));
                         env.push((format!("{name}::{}", v.name), val, it, None));
                         env.push((format!("Self::{}", v.name), val, it, None));
                     }
                     discrs[idx] = d;
                 }
                 // (as values of the repr type: `#[repr(u8)]`'s `A = 0, B = 256` are both 0)
-                let values: Vec<i128> = discrs.iter().map(|&d| dit.map_or(d as i128, |it| it.wrap(d as i128))).collect();
+                let values: Vec<i128> = discrs.iter().map(|&d| dit.map_or(d, |it| it.wrap(d))).collect();
                 for (i, d) in values.iter().enumerate() {
                     if values[..i].contains(d) {
                         return Err(format!(
@@ -25891,14 +26025,7 @@ impl Program {
                 let tag = if let Some(t) = repr {
                     let t = self.target_integer_type(t);
                     // (`#[repr(u8)]`: the discriminants are values of that type, `!0 as u8` is 255)
-                    let bits = t.bits();
-                    if bits < 64 {
-                        for d in &mut discrs {
-                            let m = (1i64 << bits) - 1;
-                            let v = *d & m;
-                            *d = if t.signed() && v >> (bits - 1) == 1 { v - (1i64 << bits) } else { v };
-                        }
-                    }
+                    discrs = values;
                     t
                 } else {
                     // (the smallest integer type that holds every discriminant, as rustc picks)
@@ -25907,9 +26034,9 @@ impl Program {
                     // its variants carry data. An explicit integer repr wins above.
                     let c_enum = self.repr_c.contains(&self.structs[id as u32 as usize].name);
                     if c_enum && lo >= 0 {
-                        if hi <= u32::MAX as i64 { Ty::U32 } else { Ty::U64 }
+                        if hi <= u32::MAX as i128 { Ty::U32 } else { Ty::U64 }
                     } else if c_enum {
-                        if lo >= i32::MIN as i64 && hi <= i32::MAX as i64 { Ty::I32 } else { Ty::I64 }
+                        if lo >= i32::MIN as i128 && hi <= i32::MAX as i128 { Ty::I32 } else { Ty::I64 }
                     } else if lo >= 0 {
                         if hi <= 0xff { Ty::U8 } else if hi <= 0xffff { Ty::U16 } else if hi <= 0xffff_ffff { Ty::U32 } else { Ty::U64 }
                     } else if lo >= -0x80 && hi <= 0x7f {
@@ -27640,7 +27767,8 @@ impl Program {
                 }
             }
             Ty::Fn(f) => {
-                let ps: Vec<String> = f.params.iter().map(|&p| self.tn(p)).collect();
+                let mut ps: Vec<String> = f.params.iter().map(|&p| self.tn(p)).collect();
+                if f.variadic { ps.push("...".into()); }
                 let prefix = f.qualifiers().prefix();
                 match f.ret {
                     Ty::Unit => format!("{prefix}fn({})", ps.join(", ")),
@@ -27724,6 +27852,7 @@ impl Program {
             }
             Ty::Fn(f) => {
                 if f.static_adt_output { h.add(&113u8); }
+                if f.variadic { h.add(&114u8); }
                 h.add(&(109u8, f.params.len()));
                 for &p in f.params.iter().chain([&f.ret]) {
                     self.hash_ty(p, h);
