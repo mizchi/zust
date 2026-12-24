@@ -8426,6 +8426,8 @@ fn find_calls(
                             // (a braced const argument inside the head's `<..>`: stepped over)
                             TokenTree::Group(pg) if pg.delimiter() == proc_macro2::Delimiter::Brace && angle > 0 => {}
                             TokenTree::Group(pg) if pg.delimiter() == proc_macro2::Delimiter::Brace => break,
+                            // (not a fn pointer type's `fn(`, as item_scope: `impl<T> ValueTree for fn() -> T { .. }`)
+                            TokenTree::Ident(w) if w == "fn" && matches!(toks.get(k + 1), Some(TokenTree::Group(pg)) if pg.delimiter() == proc_macro2::Delimiter::Parenthesis) => {}
                             TokenTree::Ident(w) if matches!(w.to_string().as_str(), "fn" | "struct" | "enum" | "union" | "let") => break,
                             // (an `impl` that starts an item, as item_scope: not `-> impl Display`)
                             TokenTree::Ident(w) if w == "impl" && !(k == 0
