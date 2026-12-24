@@ -6,6 +6,7 @@ run-pass	abi/c-stack-returning-int64.rs
 run-pass	abi/cabi-int-widening.rs
 run-pass	abi/cross-crate/anon-extern-mod-cross-crate-2.rs
 run-pass	abi/cross-crate/duplicated-external-mods.rs
+run-pass	abi/custom.rs
 check-pass	abi/explicit_repr_rust.rs
 build-pass	abi/extern-c-two-doubles-x86_64-5754.rs
 build-pass	abi/extern/extern-c-method-return-struct.rs
@@ -224,6 +225,7 @@ compile-fail	associated-consts/no-assoc-item-bytes-on-usize.rs
 compile-fail	associated-consts/shadowed-const.rs
 check-pass	associated-consts/trait-associated-const-usage-43483.rs
 check-pass	associated-consts/trait-const-with-phantom-data-lifetime.rs
+build-pass	associated-consts/traits-associated-consts-ice-56870.rs
 compile-fail	associated-consts/wrong-projection-self-ty-invalid-bivariant-arg.rs
 compile-fail	associated-consts/wrong-projection-self-ty-invalid-bivariant-arg2.rs
 compile-fail	associated-inherent-types/dont-select-if-disabled.rs
@@ -617,6 +619,7 @@ compile-fail	async-await/async-drop/ex-ice1.rs
 compile-fail	async-await/async-error-span.rs
 check-pass	async-await/async-fn-elided-impl-lifetime-parameter.rs
 compile-fail	async-await/async-fn-path-elision.rs
+run-pass	async-await/async-fn-size-uninit-locals.rs
 run-pass	async-await/async-fn-size.rs
 compile-fail	async-await/async-fn/closure-arg-type-mismatch.rs
 compile-fail	async-await/async-fn/dyn-in-return-type.rs
@@ -1905,6 +1908,7 @@ run-pass	closures/fn-sugar-in-boxed-trait-object.rs
 compile-fail	closures/fnmut-shared-reference-requires-fn.rs
 compile-fail	closures/fnmut-shared-reference-suggestion-issue-118843.rs
 compile-fail	closures/fnonce-call-twice-error.rs
+compile-fail	closures/generic-typed-nested-closures-59494.rs
 compile-fail	closures/hrtb-closure-in-recursive-enum-type-error.rs
 compile-fail	closures/hrtb-closure-suggest-type-annotation.rs
 check-pass	closures/issue-101696.rs
@@ -4493,6 +4497,7 @@ compile-fail	generic-associated-types/static-lifetime-tip-with-default-type.rs
 run-pass	generic-associated-types/streaming_iterator.rs
 compile-fail	generic-associated-types/trait-objects.rs
 compile-fail	generic-associated-types/type-param-defaults.rs
+compile-fail	generic-associated-types/unknown-lifetime-ice-119827.rs
 compile-fail	generic-associated-types/unsatisfied-item-lifetime-bound.rs
 compile-fail	generic-associated-types/unsatisfied-outlives-bound.rs
 check-pass	generic-associated-types/variance_constraints.rs
@@ -4621,6 +4626,7 @@ compile-fail	higher-ranked/higher-ranked-invalid-bounds.rs
 compile-fail	higher-ranked/higher-ranked-lifetime-equality.rs
 compile-fail	higher-ranked/higher-ranked-lifetime-error.rs
 compile-fail	higher-ranked/hr-fn-ptr-trait-impl-mismatch-29061.rs
+compile-fail	higher-ranked/hrtb-associated-type-leak-check-55731.rs
 compile-fail	higher-ranked/hrtb-fn-ptr-impl-not-general-enough-57936.rs
 check-pass	higher-ranked/hrtb-projection-closure-62201.rs
 compile-fail	higher-ranked/hrtb-with-assoc-type-projection.rs
@@ -4645,6 +4651,7 @@ run-pass	higher-ranked/trait-bounds/hrtb-closure-lifetime-infer.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-conflate-regions.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-debruijn-in-receiver.rs
 run-pass	higher-ranked/trait-bounds/hrtb-debruijn-object-types-in-closures.rs
+compile-fail	higher-ranked/trait-bounds/hrtb-doesnt-borrow-self-1.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-fn.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-trait-contravariant.rs
 compile-fail	higher-ranked/trait-bounds/hrtb-exists-forall-trait-covariant.rs
@@ -4678,6 +4685,7 @@ check-pass	higher-ranked/trait-bounds/issue-57639.rs
 compile-fail	higher-ranked/trait-bounds/issue-58451.rs
 compile-fail	higher-ranked/trait-bounds/issue-59311.rs
 check-pass	higher-ranked/trait-bounds/issue-60283.rs
+compile-fail	higher-ranked/trait-bounds/issue-62203-hrtb-ice.rs
 check-pass	higher-ranked/trait-bounds/issue-88586-hr-self-outlives-in-trait-def.rs
 check-pass	higher-ranked/trait-bounds/issue-90177.rs
 compile-fail	higher-ranked/trait-bounds/issue-95230.rs
@@ -8362,6 +8370,7 @@ compile-fail	parser/recover/recover-parens-around-match-arm-head.rs
 compile-fail	parser/recover/recover-pat-exprs.rs
 compile-fail	parser/recover/recover-pat-issues.rs
 compile-fail	parser/recover/recover-pat-lets.rs
+compile-fail	parser/recover/recover-pat-range-macro-span-overlap.rs
 compile-fail	parser/recover/recover-pat-ranges.rs
 compile-fail	parser/recover/recover-pat-wildcards.rs
 compile-fail	parser/recover/recover-quantified-closure.rs
@@ -8914,6 +8923,7 @@ compile-fail	range/issue-54505-no-literals.rs
 compile-fail	range/issue-54505.rs
 compile-fail	range/issue-73553-misinterp-range-literal.rs
 compile-fail	range/misleading-field-access-hint.rs
+compile-fail	range/new_range_stability.rs
 compile-fail	range/range-1.rs
 run-pass	range/range-implement-clone.rs
 compile-fail	range/range-inclusive-pattern-precedence.rs
@@ -11219,6 +11229,7 @@ compile-fail	traits/param-without-lifetime-constraint.rs
 run-pass	traits/parameterized-with-bounds.rs
 compile-fail	traits/partialeq-ref-mismatch-diagnostic.rs
 check-pass	traits/polymorphic-trait-creation-7673.rs
+build-pass	traits/pred-known-to-hold-modulo-regions-unsized-tail.rs
 run-pass	traits/principal-less-objects.rs
 compile-fail	traits/projection-no-progress-cycle-issue-157516.rs
 compile-fail	traits/projection-no-progress-cycle-issue-159750.rs

@@ -49,6 +49,7 @@ pub(super) enum AsmEffect {
     LockedNot(clif::Type),
     ScalarSqrt(Ty),
     ScalarFma(Ty),
+    AccumulatorCall { width: u32, input: bool },
     LinuxSyscall { registers: Vec<usize>, output: Option<SyscallOutput> },
     X86Transfer { transfer: X86Transfer, width: u32 },
     ConditionalMove {
@@ -56,6 +57,38 @@ pub(super) enum AsmEffect {
         comparison_bits: Option<u32>,
         move_bits: u32,
     },
+}
+
+/// A single x86 call with a tied or split accumulator. All other register
+/// combinations fall through to the unsupported assembly diagnostic.
+fn parse_accumulator_call(parts: &[String], base: Sp) -> Option<(AsmEffect, Vec<AsmOperand>)> {
+    let [_, target, data] = parts else { return None };
+    let target = target.trim();
+    let parse = |text: &str| crate::parse::parse_expr_at(text.trim(), base).ok();
+    let callee = if let Some(path) = target.strip_prefix("sym ") {
+        let path = parse(path)?;
+        if !matches!(&path, Expr::Path(..)) { return None }
+        path
+    } else {
+        let tokens = tokenize(target).ok()?;
+        let [dir, open, reg, close, first, ..] = tokens.as_slice() else { return None };
+        if dir.text != "in" || open.text != "(" || reg.text != "reg" || close.text != ")" { return None }
+        parse(&target[first.lo as usize..])?
+    };
+    let tokens = tokenize(data).ok()?;
+    let [dir, open, reg, close, first, ..] = tokens.as_slice() else { return None };
+    if open.text != "(" || close.text != ")" { return None }
+    let input = match dir.text.as_str() { "inout" => true, "out" => false, _ => return None };
+    let width = match reg.text.as_str() { "\"rax\"" => 64, "\"al\"" => 8, _ => return None };
+    let tail = &data[first.lo as usize..];
+    let (value, split) = if let Some((src, dest)) = tail.split_once("=>") {
+        if !input { return None }
+        (parse(src)?, Some(Box::new(parse(dest)?)))
+    } else { (parse(tail)?, None) };
+    let operand = |value, inout, split| AsmOperand {
+        value, inout, split, name: None, discard: false, xmm_register: false, byte_register: false,
+    };
+    Some((AsmEffect::AccumulatorCall { width, input }, vec![operand(callee, false, None), operand(value, input, split)]))
 }
 
 fn parse_linux_syscall(
@@ -420,6 +453,9 @@ fn asm_comment(template: &str) -> bool {
 pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, Vec<AsmOperand>)> {
     let inner = strip_delims(g)?;
     let parts = split_top(inner, ",")?;
+    if parts.first().is_some_and(|template| template.trim() == "\"call {}\"") {
+        return parse_accumulator_call(&parts, base);
+    }
     if parts.first().is_some_and(|template| template.trim() == "\"syscall\"") {
         return parse_linux_syscall(&parts, g, g.find(inner)?, base);
     }
@@ -2997,6 +3033,9 @@ impl Cx<'_> {
                     let place = if self.const_fn { "constant functions" } else { "constant initializers" };
                     return err(self.mstart, format!("inline assembly is not allowed in {place} (E0015)"));
                 }
+                if let AsmEffect::AccumulatorCall { width, input } = effect {
+                    return self.accumulator_call(width, input, operands);
+                }
                 if let AsmEffect::LinuxSyscall { registers, output } = effect {
                     return self.linux_syscall_asm(registers, operands, output);
                 }
@@ -3143,6 +3182,37 @@ impl Cx<'_> {
             }
             _ => err(SP, format!("macro `{name}!` is not supported")),
         }
+    }
+
+    fn accumulator_call(&mut self, width: u32, input: bool, operands: Vec<AsmOperand>) -> R<V> {
+        if self.prog.target != crate::target::Target::X86_64Linux {
+            return err(self.mstart, "this inline assembly requires x86-64 Linux");
+        }
+        let [callee, data] = <[AsmOperand; 2]>::try_from(operands).ok().expect("call operands");
+        let target: &Expr = self.keep_expr(callee.value);
+        let (Some(address), Ty::Fn(_)) = self.expr(target, None)? else {
+            return err(self.mstart, "expected a function pointer as assembly call target");
+        };
+        let expr: &Expr = self.keep_expr(data.value);
+        let dest: &Expr = match data.split { Some(e) => self.keep_expr(*e), None => expr };
+        let place = self.asm_output_place(dest)?;
+        let valid = |t: Ty| t.is_int() && t.bits() == width;
+        if !valid(place.ty()) { return err(self.mstart, "invalid accumulator output type"); }
+        let initial = if input {
+            let (value, ty) = if std::ptr::eq(expr, dest) {
+                self.bk_acc(expr, borrowck::Acc::Modify);
+                self.read(place)
+            } else { self.expr(expr, Some(place.ty()))? };
+            let Some(value) = value.filter(|_| valid(ty)) else { return err(self.mstart, "invalid accumulator input type") };
+            if width == 8 { self.b.ins().uextend(PTR, value) } else { value }
+        } else { self.b.ins().iconst(PTR, 0) };
+        let function = self.b.import_function("__exr_x86_call_rax", vec![PTR]);
+        let call = self.b.ins().call(function, &[address, initial]);
+        let result = self.b.inst_results(call)[0];
+        let result = if width == 8 { self.b.ins().ireduce(types::I8, result) } else { result };
+        self.bk_assign(dest, &[]);
+        self.write(place, Some(result));
+        Ok((None, Ty::Unit))
     }
 
     fn linux_syscall_asm(&mut self, registers: Vec<usize>, operands: Vec<AsmOperand>, output: Option<SyscallOutput>) -> R<V> {
@@ -6208,15 +6278,24 @@ impl Cx<'_> {
             // (`<String as Default>::default` as a value, of a type whose Default is std's or a derive's, which has
             // no fn of the name (prost's `get_or_insert_with(::core::default::Default::default)`): the prelude's
             // `__exr_default::<String>`, as for `String::default`)
+            // The same applies to a qualified formatter function item of
+            // a derived or built-in type. Materialize the shim at the
+            // concrete owner, including inside a generic associated const.
             let owner: &crate::parse::Ty = q;
             if let [.., tr, member] = p.segs.as_slice()
-                && tr.name == "Default" && member.name == "default" && member.args.is_empty()
-                && !self.prog.user_traits.contains("Default")
+                && member.args.is_empty() && tr.args.is_empty()
+                && let Some(shim) = match (tr.name.as_str(), member.name.as_str()) {
+                    ("Default", "default") => Some("__exr_default"),
+                    ("Debug", "fmt") => Some("__exr_debug_fmt"),
+                    ("Display", "fmt") => Some("__exr_display_fmt"),
+                    _ => None,
+                }
+                && !self.prog.user_traits.contains(&tr.name)
                 && let Ok(t) = self.parse_ty(owner)
-                && !self.prog.has_param(t) && self.prog.implements(t, "Default")
-                && let Some(&id) = self.prog.index.get("__exr_default")
+                && !self.prog.has_param(t) && self.prog.implements(t, &tr.name)
+                && let Some(&id) = self.prog.index.get(shim)
             {
-                let mut np = crate::acg::path_of("__exr_default");
+                let mut np = crate::acg::path_of(shim);
                 np.segs[0].args = vec![crate::parse::GArg::Ty(owner.clone())];
                 let ne: &Expr = self.keep_expr(Expr::Path(None, np));
                 return self.fn_value(ne, id, _expected);

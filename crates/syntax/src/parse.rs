@@ -3016,6 +3016,11 @@ impl Parser<'_> {
         if !self.fragment && (is_str(&lo) || is_str(&hi)) {
             return Err(self.err("only `char` and numeric types are allowed in range patterns"));
         }
+        if !self.fragment && hi.is_some()
+            && self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "+" | "-" | "*" | "/" | "%" | "^"))
+        {
+            return Err(self.err_plain("expected a pattern range bound, found an expression"));
+        }
         Ok(Pat::Range(lo, hi, incl))
     }
 

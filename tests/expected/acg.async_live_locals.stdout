@@ -1,0 +1,33 @@
+make 1
+make 2
+start child
+drop child
+release 2
+release 1
+make 1
+make 2
+start child
+drop child
+resumed
+resumed
+release 1
+release 2
+assigned
+make 1
+make 2
+start child
+drop child
+release 2
+release 1
+make 1
+make 2
+start child
+drop child
+returned
+release 1
+release 2
+start child
+drop child
+make 1
+release 1
+deferred

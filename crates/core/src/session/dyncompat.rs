@@ -131,6 +131,16 @@ pub(crate) struct DynMemo {
     reason: crate::fxhash::FxMap<(crate::key::Key, crate::key::Key), (bool, Vec<String>)>,
 }
 
+fn object_receiver(t: &Ty, name: &str) -> bool {
+    match t {
+        Ty::Dyn(bounds) => matches!(bounds.first(), Some(Bound::Trait(_, p)) if last(p) == name),
+        Ty::Ref(_, _, inner) => object_receiver(inner, name),
+        Ty::Path(None, p) if last(p) == "Box" => matches!(p.segs.last().and_then(|s| s.args.first()),
+            Some(GArg::Ty(inner)) if object_receiver(inner, name)),
+        _ => false,
+    }
+}
+
 /// The first `dyn Trait` of a trait of the program's that is not dyn compatible: `line:1: msg`. `src` is the
 /// prepared text, `items` the program's own items. memo: what the last check found of the same traits' texts
 pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], external: &[bool], memo: &mut DynMemo) -> Option<String> {
@@ -306,6 +316,22 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], external: &[bool
                 }
             }
             if let Some(c) = bad.get(n) {
+                // Resolving this impl header needs the dyn trait's associated
+                // types. For a GAT the impl set is itself needed to decide
+                // which bounds apply, so the cycle starts at the declaration.
+                if it.kind == K::ImplHeader && *c == n
+                    && let Some(ItemKind::Impl(_, Some((false, tr)), ty, _)) = parse(&format!("{text}}}")).map(|i| i.kind)
+                    && last(&tr) == n && object_receiver(&ty, n)
+                {
+                    for ((_, text), header) in texts.iter().zip(items.iter().filter(|it| it.kind == K::TraitHeader)) {
+                        let Some(ItemKind::Trait(owner, _, _, members)) = parse(text).map(|i| i.kind) else { continue };
+                        if owner == n && members.iter().any(|item| matches!(&item.kind, ItemKind::Type(_, g, _, _)
+                            if !g.params.is_empty() && !self_sized(g, &sized)))
+                        {
+                            return Some(format!("{}:1: cycle detected when finding trait impls of `{n}` (E0391)", header.line));
+                        }
+                    }
+                }
                 // An unused free type alias does not require its RHS to be
                 // well formed. Keep checking associated types and uses.
                 if matches!(it.kind, crate::lexer::ItemKind::Normal)
