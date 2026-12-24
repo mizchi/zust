@@ -2822,7 +2822,26 @@ impl Cx<'_> {
                 }
                 _ => false,
             };
-            if seq {
+            // (unless the program's own trait gives the method to the receiver or a type it derefs to before `[u8]`,
+            // which the probe meets first: bytes' `impl<T: Buf> Buf for &mut T`, `v.payload_mut().take(3)` of a
+            // `&mut Vec<u8>`)
+            let earlier = || {
+                let prog = &self.prog;
+                prog.fns_named(method).into_iter().flatten().filter_map(|&id| {
+                    let sig = &prog.sigs[id as usize];
+                    sig.trait_of.as_deref().filter(|tr| sig.has_self && prog.tdb.user.contains(*tr))
+                }).any(|tr| {
+                    let mut t = rt;
+                    loop {
+                        if [t, Ty::Ref(false, intern(t)), Ty::Ref(true, intern(t))].into_iter().any(|t| self.prog.implements(t, tr)) {
+                            return true;
+                        }
+                        let Ty::Ref(_, inner) = t else { return false };
+                        t = *inner;
+                    }
+                })
+            };
+            if seq && !earlier() {
                 let mut place: Expr = (**recv).clone();
                 for _ in 0..=refs {
                     place = Expr::Unary("*".into(), Box::new(place), Default::default());
