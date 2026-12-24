@@ -9551,7 +9551,7 @@ impl Cx<'_> {
                     && prog.item_of.get(c as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)
                     && match s.self_ty {
                         // Consider extension methods only when their trait may hold for this receiver.
-                        Some(Ty::Param(_)) | None if m == "collect" => {
+                        Some(Ty::Param(_)) | None if matches!(m, "collect" | "filter_map") => {
                             s.trait_of.as_deref().or(s.impl_trait.as_deref()).is_none_or(|tr| {
                                 !prog.tdb.excludes_rigid(prog, base, tr)
                             })

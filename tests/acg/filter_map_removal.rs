@@ -1,3 +1,12 @@
+trait ParallelIterator: Sized {
+    fn filter_map<F, R>(self, f: F) -> Option<R>
+    where
+        F: Fn(i32) -> Option<R>,
+    {
+        f(1)
+    }
+}
+impl ParallelIterator for i32 {}
 use std::collections::HashMap;
 struct Link<'a> {
     name: &'a str,
@@ -20,5 +29,6 @@ fn rows<'a>(s: &'a str) -> Vec<Vec<Link<'a>>> {
     rows
 }
 fn main() {
+    assert_eq!(1i32.filter_map(|n| Some(n + 1)), Some(2));
     println!("{}", rows("a")[0][0].name);
 }
