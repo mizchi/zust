@@ -4672,6 +4672,20 @@ impl Cx<'_> {
             let bounds = bsig.trait_of.as_deref().or(bsig.impl_trait.as_deref()).and_then(|tr| self.prog.blanket_bounds.get(tr));
             let prog = self.prog;
             let holds = |t: Ty| bounds.is_none_or(|bs| blanket_impls_hold(prog, t, bs, &mut vec![], &mut vec![]));
+            // (a `&self` method of a blanket impl whose bounds hold of a reference to a type of the program's and not of
+            // the type: der's `OctetStringRef::new(b)?.encoded_len()` with `impl<T: EncodeValue + Tagged + ?Sized> Encode
+            // for T` and `impl EncodeValue for &OctetStringRef`. rustc's probe goes from Self = OctetStringRef, whose
+            // where clauses fail, to its autoref, Self = &OctetStringRef)
+            if !own
+                && let Some(r @ Ty::Ref(false, inner @ Ty::Struct(_))) = pt
+                && matches!(bsig.params.first(), Some(Ty::Ref(false, Ty::Param(k))) if bsig.self_ty == Some(Ty::Param(*k)))
+                && bounds.is_some()
+                && !holds(*inner) && holds(r)
+            {
+                let by_ref = paren(Expr::Ref(false, Box::new(recv.clone())));
+                let args: Vec<&Expr> = std::iter::once(&by_ref).chain(margs).collect();
+                return self.call_fn(bid, None, &args, tf, expected, msp.at);
+            }
             // A Sized blanket impl cannot take a possibly unsized referent.
             // Its &mut self borrows the reference binding itself instead.
             if let Some(r @ Ty::Ref(true, inner)) = pt

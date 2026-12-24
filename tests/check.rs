@@ -15776,6 +15776,64 @@ fn main() {
 }
 
 #[test]
+fn a_blanket_impls_method_takes_the_autoref_where_its_bounds_hold_of_the_reference() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (der's `OctetStringRef::new(b)?.encoded_len()` with `impl<T: EncodeValue + Tagged + ?Sized> Encode for T` and
+    // `impl EncodeValue for &OctetStringRef`: Self is the reference, rustc's autoref after the where clauses fail of
+    // the type itself; rustc prints `Ok(29)`)
+    let source = r#"
+pub trait Tagged { fn tag(&self) -> u8; }
+pub trait FixedTag { const TAG: u8; }
+impl<T: FixedTag + ?Sized> Tagged for T { fn tag(&self) -> u8 { T::TAG } }
+pub trait EncodeValue { fn value_len(&self) -> usize; }
+pub trait Writer { fn write(&mut self, b: &[u8]); }
+impl Writer for Vec<u8> { fn write(&mut self, b: &[u8]) { self.extend_from_slice(b) } }
+pub trait Encode { fn encoded_len(&self) -> usize; fn encode(&self, w: &mut impl Writer) -> Result<(), ()>; }
+impl<T: EncodeValue + Tagged + ?Sized> Encode for T { fn encoded_len(&self) -> usize { 2 + self.value_len() + self.tag() as usize } fn encode(&self, w: &mut impl Writer) -> Result<(), ()> { w.write(&[self.tag(), self.value_len() as u8]); Ok(()) } }
+#[repr(transparent)]
+pub struct OctetStringRef { inner: [u8] }
+impl OctetStringRef {
+    pub fn new(slice: &[u8]) -> Result<&Self, ()> { Ok(unsafe { &*(slice as *const [u8] as *const Self) }) }
+}
+impl FixedTag for OctetStringRef { const TAG: u8 = 4; }
+impl FixedTag for &OctetStringRef { const TAG: u8 = 4; }
+impl EncodeValue for &OctetStringRef { fn value_len(&self) -> usize { self.inner.len() } }
+fn g<T: Encode>(t: T) -> usize { t.encoded_len() }
+fn f(b: &[u8]) -> Result<usize, ()> {
+    let mut v = Vec::new();
+    OctetStringRef::new(b)?.encode(&mut v)?;
+    let o = OctetStringRef::new(b)?;
+    Ok(o.encoded_len() + g(o) + v.len() + OctetStringRef::new(b)?.encoded_len())
+}
+fn main() { println!("{:?}", f(&[1, 2, 3])); }
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (still an error in rustc (E0599) with no EncodeValue impl for the reference either)
+    let source = r#"
+pub trait Tagged { fn tag(&self) -> u8; }
+pub trait FixedTag { const TAG: u8; }
+impl<T: FixedTag + ?Sized> Tagged for T { fn tag(&self) -> u8 { T::TAG } }
+pub trait EncodeValue { fn value_len(&self) -> usize; }
+pub trait Writer { fn write(&mut self, b: &[u8]); }
+impl Writer for Vec<u8> { fn write(&mut self, b: &[u8]) { self.extend_from_slice(b) } }
+pub trait Encode { fn encoded_len(&self) -> usize; fn encode(&self, w: &mut impl Writer) -> Result<(), ()>; }
+impl<T: EncodeValue + Tagged + ?Sized> Encode for T { fn encoded_len(&self) -> usize { 2 + self.value_len() + self.tag() as usize } fn encode(&self, w: &mut impl Writer) -> Result<(), ()> { w.write(&[self.tag(), self.value_len() as u8]); Ok(()) } }
+#[repr(transparent)]
+pub struct OctetStringRef { inner: [u8] }
+impl OctetStringRef {
+    pub fn new(slice: &[u8]) -> Result<&Self, ()> { Ok(unsafe { &*(slice as *const [u8] as *const Self) }) }
+}
+impl FixedTag for OctetStringRef { const TAG: u8 = 4; }
+impl FixedTag for &OctetStringRef { const TAG: u8 = 4; }
+fn f(b: &[u8]) -> Result<usize, ()> { Ok(OctetStringRef::new(b)?.encoded_len()) }
+fn main() { println!("{:?}", f(&[1, 2, 3])); }
+"#;
+    let diagnostics = check(source);
+    assert!(!diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn scoped_local_lints_follow_the_binding_and_its_reads() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     for (src, message, line) in [
