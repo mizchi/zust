@@ -8143,10 +8143,21 @@ impl Cx<'_> {
             tree
         } else {
             // (a placeholder's region in the result is its own, not the receiver's: `v.iter()` of `&[T]` is `Iter<T>`)
-            match self.rg.fresh(prog, t).filter(|_| !self.rg.ph.is_empty()) {
+            let mut tree = match self.rg.fresh(prog, t).filter(|_| !self.rg.ph.is_empty()) {
                 Some(tr) => tr.into_iter().map(|v| if self.rg.ph.iter().any(|x| x.1 == v) { v } else { r }).collect(),
                 None => vec![r; n],
+            };
+            // (nor a fn pointer's signature's, which its caller gives it (fn_ptr_slots): `a.split(is_newline)` as a
+            // `Split<'e, u8, fn(&u8) -> bool>`, whose `&u8` the type binds; tar's `split(is_newline)` in pax.rs)
+            let mut fp = Vec::with_capacity(n);
+            if fn_ptr_slots(prog, t, 0, false, &mut fp).is_some() && fp.len() == tree.len() {
+                for (v, f) in tree.iter_mut().zip(fp) {
+                    if f {
+                        *v = self.rg.var();
+                    }
+                }
             }
+            tree
         };
         self.rg.calls.insert(e as *const Expr as usize, (t, tree));
     }
