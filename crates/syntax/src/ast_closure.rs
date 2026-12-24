@@ -75,13 +75,9 @@ fn macro_args_with_spans(g: &str, base: Pos, spans: Option<&MacroSpans>) -> Opti
     Some(out)
 }
 
-pub fn macro_tail_in(g: &MacroArguments) -> Option<MacroArguments> {
-    macro_tail_after(g, 1)
-}
-
 /// The arguments after the first n, as `(..)`: an argument does not end at a `,` inside `<..>`
 /// (`assert!(S::<A, B>::ok(n), "{}", n)`), as macro_args joins it
-pub fn macro_tail_after(g: &MacroArguments, n: usize) -> Option<MacroArguments> {
+pub fn macro_tail_after(g: &MacroArguments, n: usize, base: Pos) -> Option<(MacroArguments, Pos)> {
     let inner = strip_delims(g)?;
     let offset = g.find(inner)?;
     let parts = split_top_commas_at(inner)?;
@@ -94,7 +90,10 @@ pub fn macro_tail_after(g: &MacroArguments, n: usize) -> Option<MacroArguments> 
         start = end + 1;
     }
     let rest = parts.get(start)?.0;
-    Some(g.rewrap(offset + rest, offset + inner.len(), "(", ")"))
+    // Replace the preceding comma with the opening delimiter. Reparsed
+    // closures must retain the positions used when registering their bodies.
+    let at = pos_at(g, offset + rest - 1, base);
+    Some((g.rewrap(offset + rest, offset + inner.len(), "(", ")"), at))
 }
 
 fn strip_delims(g: &str) -> Option<&str> {

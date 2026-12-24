@@ -2,6 +2,17 @@
 use zustc::{Options, Session};
 
 #[test]
+fn os_str_extension_ambiguity_is_distinct_from_str() {
+    let src = include_str!("acg/os_str_extension_methods.rs");
+    let mut session = Session::new(Options::default());
+    let diagnostics = session.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let both = src.replace("impl Prefix for str", "impl Prefix for OsStr");
+    let diagnostics = session.check(&both);
+    assert!(diagnostics.iter().any(|error| error.msg.contains("E0034")), "{diagnostics:?}");
+}
+
+#[test]
 fn higher_ranked_reference_comparison_uses_the_exact_rhs() {
     let source = r#"
 fn compare<T>(left: &str, right: &T) -> bool
@@ -3932,6 +3943,30 @@ fn anonymous_constants_require_a_nongeneric_self_type() {
 }
 
 #[test]
+fn generic_array_length_and_default_diagnostics() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let generic = "generic parameters may not be used in const operations";
+    for (src, line, col, error) in [
+        ("fn bytes<const N:usize>() -> [u8; N + 1] { [0; N + 1] }\nfn main() {}", 1, 35, generic),
+        ("fn bytes<T>() -> [u8; std::mem::size_of::<T>()] { loop {} }\nfn main() {}", 1, 43, generic),
+        ("struct S<T>(T);\nimpl<T> S<T> {\n    const C: [u8; { std::mem::size_of::<T>() }] = [];\n}\nfn main() {}", 3, 41, generic),
+        ("fn run<T>() { let _ = [0u8; std::mem::size_of::<T>()]; }\nfn main() {}", 1, 29, "constant expression depends on a generic parameter"),
+        ("#![deny(non_upper_case_globals)]\nfn f<const n: usize>() {}\nfn main() {}", 2, 12, "upper case name"),
+        ("struct C<const N:usize = { let s = String::new(); let p = &s; drop(s); p.len() }>;\nfn main() {}", 1, 63, "E0658"),
+    ] {
+        let errors = session.check(src);
+        assert!(errors.iter().any(|e| (e.line, e.col) == (line, col) && e.msg.contains(error)), "{src}: {errors:?}");
+    }
+    for valid in [
+        "struct S(u32); impl S { fn bytes() -> [u8; std::mem::size_of::<Self>()] { [7; std::mem::size_of::<Self>()] } } fn main() {}",
+        "const fn drop(_: u8) {} struct C<const N:usize = { drop(1); 0 }>; fn main() {}",
+    ] {
+        let errors = session.check(valid);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+    }
+}
+
+#[test]
 fn stable_const_arguments_require_standalone_parameters() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let valid = r#"
@@ -4979,6 +5014,26 @@ fn rustc_splat_gates_parameters_in_definitions() {
         assert!(errors.iter().any(|d| d.line == line && d.col == column
             && d.msg.contains("the `rustc_splat` attribute is an experimental feature (E0658)")), "{errors:?}");
     }
+}
+
+#[test]
+fn encoding_custom_test_and_generic_const_gates() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for (feature, item, col) in [
+        ("cfi_encoding", r#"#[cfi_encoding = "3Bar"] pub struct Foo(i32);"#, 3),
+        ("custom_test_frameworks", "#[test_case] fn f() {}", 3),
+        ("custom_test_frameworks", "#![test_runner(main)]", 4),
+        ("custom_test_frameworks", r#"#![reexport_test_harness_main = "run"]"#, 4),
+        ("gca_min_const_items", "trait T { #[rustc_always_gca] const X: bool; }", 13),
+    ] {
+        let src = format!("{item}\nfn main() {{}}");
+        let errors = s.check(&src);
+        let error = &errors[0];
+        assert_eq!((error.line, error.col), (1, col), "{item}");
+        assert!(error.msg.contains("E0658"), "{item}: {}", error.msg);
+        assert!(s.check(&format!("#![feature({feature})]\n{src}")).is_empty(), "{item}");
+    }
+    assert!(s.check("fn main() { let _ = stringify!(#[rustc_always_gca]); }").is_empty());
 }
 
 #[test]
