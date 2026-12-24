@@ -7720,6 +7720,12 @@ impl Cx<'_> {
                 && matches!(strip_paren(recv), Expr::Path(None, _))
                 && self.bk_place(recv).is_some_and(|(p, t)| p.proj.is_empty() && matches!(t, Some(Ty::Ref(..))));
             let flows = flows && !referent_only;
+            // (a Copy `self` taken by value out of the local reference it is reached by (`temp.unwrap()` of `temp:
+            // &Option<&'a [i16]>`, zune-jpeg's mcu.rs): the copy holds what the referent holds, not the reference's
+            // loan, as `Option::unwrap(*temp)` does)
+            let copied_out = through_ref && !referent_only && !matches!(recv_ty, Ty::Ref(..) | Ty::Ptr(..)) && self.bk_ty(st).0
+                && matches!(strip_paren(recv), Expr::Path(None, _))
+                && self.bk_place(recv).is_some_and(|(p, t)| p.proj.is_empty() && matches!(t, Some(Ty::Ref(_, u)) if *u == st));
             // (a receiver a call made, borrowed by `&self` / `&mut self` for a result that borrows it, in a `let`'s
             // initializer: a temporary freed at the end of the statement (E0716 when the result is used after))
             if let (Ty::Ref(m, target), false, true) = (recv_ty, recv_is_place, flows) {
@@ -7768,7 +7774,7 @@ impl Cx<'_> {
                     }
                 }
             }
-            if referent_only && let Some((p, Some(Ty::Ref(_, u)))) = self.bk_place(recv)
+            if (referent_only || copied_out) && let Some((p, Some(Ty::Ref(_, u)))) = self.bk_place(recv)
                 && let Some(at) = recv_mark.0.checked_sub(1)
             {
                 let c = self.bk_copy_out_of(p.local, *u);
