@@ -7193,6 +7193,9 @@ impl Cx<'_> {
                             if let Some(e) = blk.stmts.get(i + 1).and_then(|st| self.deferred_result_error(&name, st)) {
                                 return Err(e);
                             }
+                            if let Some((first, untyped)) = self.texts.array_origin && first == *let_at {
+                                return Err(self.at(untyped, "type annotations needed (E0282)".into()));
+                            }
                             return err(SP, "cannot infer the type of this `let`; annotate it");
                         };
                         if self.check_unsized_assoc_locals {

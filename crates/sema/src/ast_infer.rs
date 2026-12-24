@@ -514,6 +514,7 @@ struct Inf<'p> {
     sums: Vec<(u32, u32, Option<(crate::parse::Pos, &'static str)>)>,
     /// Generic constructors and method owners not constrained by arguments.
     open_constructors: Vec<(u32, crate::parse::Pos)>,
+    deferred_locals: Vec<(u32, bool, crate::parse::Pos)>,
     marker_records: Vec<(u32, crate::parse::Pos)>,
     open_calls: Vec<(u32, crate::parse::Pos)>,
     pending_trait_calls: Vec<(u32, Vec<u32>)>,
@@ -653,6 +654,8 @@ pub struct TextTypes {
     /// Generic call and marker field that left its return type undetermined.
     /// Only refine an existing inference diagnostic at that call.
     pub marker_origin: Option<(crate::parse::Pos, crate::parse::Pos)>,
+    /// Prefer an unannotated local over a partial array annotation in the same inference class.
+    pub array_origin: Option<(crate::parse::Pos, crate::parse::Pos)>,
 }
 
 struct OpaqueReceiver {
@@ -871,6 +874,7 @@ fn infer_block(
         sums: vec![],
         ambiguity: None,
         open_constructors: Vec::new(),
+        deferred_locals: Vec::new(),
         marker_records: Vec::new(),
         open_calls: Vec::new(),
         pending_trait_calls: Vec::new(),
@@ -1223,6 +1227,16 @@ fn infer_block(
         if s.resolve(root).is_some() { return None; }
         s.open_calls.iter().find_map(|&(call, path)| s.s.occurs(root, call, 0).then_some((path, pos)))
     });
+    let mut partial = crate::fxhash::FxMap::default();
+    let array_origin = std::mem::take(&mut s.deferred_locals).into_iter().find_map(|(v, written, pos)| {
+        let root = s.find(v);
+        if written {
+            partial.entry(root).or_insert(pos);
+            return None;
+        }
+        let &first = partial.get(&root)?;
+        s.resolve(root).is_none().then_some((first, pos))
+    });
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
     let ps = pvars.into_iter().map(|v| s.resolve(v)).collect();
@@ -1295,6 +1309,7 @@ fn infer_block(
         ambiguity: s.ambiguity,
         recursive_closure,
         marker_origin,
+        array_origin,
     };
     ((out, r, ps), margs, texts, s.ambiguous_numeric)
 }
@@ -3412,10 +3427,10 @@ impl Inf<'_> {
                     matches!(pattern, Pat::Rest)
                         || matches!(pattern, Pat::Ident(_, _, _, Some(rest)) if matches!(&**rest, Pat::Rest))
                 });
-                // A fixed pattern determines the length of a Vec conversion through ? and map_err.
-                if exact && self.shape[root as usize].is_none()
-                    && (0..self.box_try_into.len()).any(|i| { let target = self.box_try_into[i].0; self.find(target) == root })
-                {
+                // A fixed slice pattern on an unconstrained scrutinee fixes its array length.
+                // Share the element variable across bindings, including the temporaries
+                // introduced by a destructuring assignment.
+                if exact && self.shape[root as usize].is_none() {
                     let element = self.var();
                     let array = self.with(Shape::Arr(element, elems.len() as u32));
                     self.unify(v, array);
@@ -3675,6 +3690,11 @@ impl Inf<'_> {
                     }
                     if self.no_record == 0 {
                         self.lets.push((stmt_key(st), v));
+                        if self.user && init.is_none() && (ann_ty.is_none() || ann_len.is_some())
+                            && let Stmt::Let(Pat::Ident(..), .., at) = st
+                        {
+                            self.deferred_locals.push((v, ann_len.is_some(), *at));
+                        }
                         if self.user && ann_ty.is_none() && let Some(Expr::Call(f, args)) = init
                             && args.is_empty() && let Expr::Path(None, path) = &**f
                         {
