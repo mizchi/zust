@@ -167,6 +167,10 @@ fn titles(ds: Array<Draft>) -> Result<Array<String>, FormError> {
 
 ### C. 任意のフィールド `note?: T`
 
+> **表現の決定(実装済み)**: `Option<T>` は zsc の中でも `T | undefined` で持つ(`Some(x)` は `x`、`Some(None)` と `Some(())` だけ箱に入れる)。
+> 下の「zsc の中では `{ TAG }` で持ち、境界で深く変換する」は、これで置き換えた。境界の変換はなく、値の同一性も保たれる。
+> 残りは、`note?: T` の文法と、リテラルでの省略。
+
 ```zsc
 type Todo = { id: i32, title: String, note?: String, done: bool }
 ```

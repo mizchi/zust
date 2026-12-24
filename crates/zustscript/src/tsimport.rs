@@ -2,8 +2,8 @@
 //! "./unit.ts";`: its functions, as `extern fn`s of the types it declares them with (tsfn.rs).
 //!
 //! zsc reads the subset of TS a zustscript record can be: an `interface` (or a `type X = { .. }`) without type
-//! parameters, `extends` or optional fields, whose fields are `string`, `number` (`f64`), `boolean`, `bigint`
-//! (`i64`), arrays of those (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`), and other such types of the
+//! parameters or `extends`, whose fields are `string`, `number` (`f64`), `boolean`, `bigint` (`i64`), optional ones
+//! (`x?: T` and `x: T | undefined`: `Option<T>`), arrays of those (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`), and other such types of the
 //! same file, or of one it imports them from. A type the import needs is read with it (and can be named in the zsc file too). Everything else in
 //! the file is skipped; a type the import needs that is not in the subset is an error at its place in the TS file.
 //!
@@ -440,7 +440,7 @@ impl TsFile {
             return Err(self.err(p, format!("`{name}` is declared more than once: {PLAIN} (TS merges the declarations; write them as one)")));
         }
         if d.generic {
-            return Err(self.err(d.pos, format!("`{name}` has type parameters: {PLAIN} (no type parameters, `extends`, optional fields)")));
+            return Err(self.err(d.pos, format!("`{name}` has type parameters: {PLAIN} (no type parameters, no `extends`)")));
         }
         if d.extends {
             return Err(self.err(d.pos, format!("`{name}` extends another type: {PLAIN} (write its fields out)")));
@@ -531,18 +531,21 @@ impl TsFile {
                 return Err(self.err(ft.pos, format!("`{owner}.__proto__`: a member named `__proto__` is the prototype in JS, not a field: zsc does not read it")));
             }
             k += 1;
+            let optional = self.toks[k].t == T::P('?');
+            if optional {
+                k += 1;
+            }
             match &self.toks[k].t {
                 T::P(':') => {}
-                T::P('?') => return Err(self.err(self.toks[k].pos, format!("`{owner}.{f}` is optional: {PLAIN} (an optional field needs `Option`)"))),
                 _ => return Err(self.err(self.toks[k].pos, format!("`{owner}.{f}` is not `field: type` (a method is not read): {PLAIN}"))),
             }
             k += 1;
             let from = self.toks[k].start;
             // (a string literal type: the tag of a union's member)
             let (ty, next) = match &self.toks[k].t {
-                T::Str(lit) if matches!(self.toks[k + 1].t, T::P(';' | ',' | '}')) || self.toks[k + 1].nl => (Fty::Lit(lit.clone(), self.toks[k].pos), k + 1),
+                T::Str(lit) if !optional && matches!(self.toks[k + 1].t, T::P(';' | ',' | '}')) || self.toks[k + 1].nl => (Fty::Lit(lit.clone(), self.toks[k].pos), k + 1),
                 _ => {
-                    let (t, next) = self.ty(k, uses, owner, f)?;
+                    let (t, next) = self.field_ty(k, optional, uses, owner, f)?;
                     (Fty::Ty(t), next)
                 }
             };
@@ -554,9 +557,41 @@ impl TsFile {
                 _ if self.toks[k].nl => {}
                 _ => return Err(self.err(self.toks[k].pos, format!("the type of `{owner}.{f}` is not one zsc reads: {PLAIN} ({TYPES})"))),
             }
-            members.push(Member { name: f.clone(), ty, text: format!("{}{f}: {text}", if ro { "readonly " } else { "" }) });
+            members.push(Member { name: f.clone(), ty, text: format!("{}{f}{}: {text}", if ro { "readonly " } else { "" }, if optional { "?" } else { "" }) });
         }
         Ok((members, k))
+    }
+
+    /// The type of a field at `k`, and the token after it. `x?: T` and `x: T | undefined` are an `Option<T>`, whose JS
+    /// value is just that. `null` beside them is `None` too
+    fn field_ty(&self, start: usize, optional: bool, uses: &mut Vec<(String, Pos)>, owner: &str, f: &str) -> Result<(TyS, usize), TsError> {
+        let (mut null, mut undefined, mut ty) = (None, optional, None);
+        let mut k = start;
+        loop {
+            match &self.toks[k].t {
+                T::Ident(n) if n == "undefined" => undefined = true,
+                T::Ident(n) if n == "null" => null = Some(self.toks[k].pos),
+                _ if ty.is_none() => {
+                    let (t, next) = self.ty(k, uses, owner, f)?;
+                    ty = Some(t);
+                    k = next - 1;
+                }
+                _ => return Err(self.err(self.toks[k].pos, format!("the type of `{owner}.{f}` is a union: {PLAIN} (of a field, `T | undefined`; a union of literals or objects by a name of its own)"))),
+            }
+            k += 1;
+            if self.toks[k].t != T::P('|') {
+                break;
+            }
+            k += 1;
+        }
+        let pos = self.toks[start].pos;
+        match (ty, undefined, null) {
+            (Some(t), false, None) => Ok((t, k)),
+            // (`None` is written as `undefined`)
+            (Some(_), false, Some(p)) => Err(self.err(p, format!("`{owner}.{f}` takes `null` but not `undefined`, which zsc writes for `None` (write `{f}: T | null | undefined`)"))),
+            (Some(t), true, _) => Ok((TyS::Name("Option".into(), vec![t], pos), k)),
+            (None, ..) => Err(self.err(pos, format!("the type of `{owner}.{f}` is not one zsc reads: {PLAIN} ({TYPES})"))),
+        }
     }
 
     /// `type X = "a" | "b"` (an enum without data: the strings are its values) or `type X = { kind: "a"; .. } | ..`
@@ -744,7 +779,8 @@ impl TsFile {
         if readonly && arrays == 0 {
             return Err(bad(&self.toks[k]));
         }
-        if matches!(self.toks[k].t, T::P('|' | '&' | '[' | '<' | '.')) {
+        // (a `|` after the whole of a field's type: see `field_ty`)
+        if matches!(self.toks[k].t, T::P('&' | '[' | '<' | '.')) || depth > 0 && self.toks[k].t == T::P('|') {
             return Err(bad(&self.toks[k]));
         }
         Ok((ty, k))

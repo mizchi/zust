@@ -1,0 +1,2 @@
+// expect: `Null.name` takes `null` but not `undefined`
+import type { Null } from "../ts/unsupported.ts";

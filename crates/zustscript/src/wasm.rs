@@ -33,8 +33,9 @@ fn ws_js(w: &WS) -> String {
         WS::Str => "\"str\"".into(),
         WS::Arr(e) => format!("[\"arr\", {}]", ws_js(e)),
         WS::Rec(_, fs) => format!("[\"rec\", [{}]]", fs.iter().map(|(f, t)| format!("[{f:?}, {}]", ws_js(t))).collect::<Vec<_>>().join(", ")),
-        WS::Enum { key, variants, .. } => {
-            let k = key.as_ref().map_or_else(|| "null".to_string(), |k| format!("{k:?}"));
+        WS::Enum { held: Held::Option, variants, .. } => format!("[\"opt\", {}]", ws_js(&variants[1].2[0].1)),
+        WS::Enum { held, variants, .. } => {
+            let k = if let Held::Key(k) = held { format!("{k:?}") } else { "null".to_string() };
             let vs: Vec<String> = variants
                 .iter()
                 .map(|(_, tag, fs)| format!("[{tag:?}, [{}]]", fs.iter().map(|(f, t)| format!("[{f:?}, {}]", ws_js(t))).collect::<Vec<_>>().join(", ")))
@@ -542,7 +543,7 @@ pub fn generate(items: &[Item], lowered: Vec<WFn>, raw: &str, wasm_file: &str) -
         let _ = writeln!(head, "  __zsc_cb_{k}: (id{}) => {body},", ps.iter().map(|p| format!(", {p}")).collect::<String>());
     }
     head.push_str(
-        "  // (what zustc's runtime imports: a panic prints to stderr and aborts)\n  write: (fd, p, n) => {\n    // (line-buffered: a panic message comes in pieces)\n    $lines[fd] = ($lines[fd] || \"\") + $dec.decode(new Uint8Array($w.memory.buffer, Number(p), Number(n)));\n    const k = $lines[fd].lastIndexOf(\"\\n\");\n    if (k >= 0) {\n      (fd === 2 ? console.error : console.log)($lines[fd].slice(0, k));\n      $lines[fd] = $lines[fd].slice(k + 1);\n    }\n    return n;\n  },\n  abort: () => {\n    throw new Error(\"zustscript: the wasm layer panicked\");\n  },\n  exit: (c) => {\n    throw new Error(\"zustscript: the wasm layer exited with \" + c);\n  },\n  fflush: () => 0,\n  sigaction: () => 0,\n  // (a float read as the JS layer reads it: `to_f64`)\n  zs_host_to_f64: (p, n, out) => {\n    const r = $glue_to_f64($dec.decode(new Uint8Array($w.memory.buffer, Number(p), Number(n))));\n    if (r.TAG !== \"Some\") return 0;\n    new DataView($w.memory.buffer).setFloat64(Number(out), r._0, true);\n    return 1;\n  },\n};\n",
+        "  // (what zustc's runtime imports: a panic prints to stderr and aborts)\n  write: (fd, p, n) => {\n    // (line-buffered: a panic message comes in pieces)\n    $lines[fd] = ($lines[fd] || \"\") + $dec.decode(new Uint8Array($w.memory.buffer, Number(p), Number(n)));\n    const k = $lines[fd].lastIndexOf(\"\\n\");\n    if (k >= 0) {\n      (fd === 2 ? console.error : console.log)($lines[fd].slice(0, k));\n      $lines[fd] = $lines[fd].slice(k + 1);\n    }\n    return n;\n  },\n  abort: () => {\n    throw new Error(\"zustscript: the wasm layer panicked\");\n  },\n  exit: (c) => {\n    throw new Error(\"zustscript: the wasm layer exited with \" + c);\n  },\n  fflush: () => 0,\n  sigaction: () => 0,\n  // (a float read as the JS layer reads it: `to_f64`)\n  zs_host_to_f64: (p, n, out) => {\n    const r = $glue_to_f64($dec.decode(new Uint8Array($w.memory.buffer, Number(p), Number(n))));\n    if (r === undefined) return 0;\n    new DataView($w.memory.buffer).setFloat64(Number(out), r, true);\n    return 1;\n  },\n};\n",
     );
     // (the libm functions zustc's runtime imports for `powf`, `sin`, ..: JS's Math, so the results are the JS layer's to
     // the bit. An f32 one (`sinf`) is the f64 one rounded, as the JS layer's `Math.fround(Math.sin(x))` is)
@@ -565,6 +566,11 @@ fn base(rt: &str) -> &str {
     rt.split('<').next().unwrap_or(rt)
 }
 
+/// An `Option`'s value of this shape may be `undefined` itself, and so be in a box
+fn boxed(v: &VTy) -> bool {
+    matches!(v, VTy::Enum(_, Held::Option, _))
+}
+
 /// The scalar slots of a record / enum argument: (Rust parameter, its type, the JS value)
 fn flat_params(v: &VTy, rn: &str, js: &str, out: &mut Vec<(String, String, String)>) {
     match v {
@@ -577,9 +583,22 @@ fn flat_params(v: &VTy, rn: &str, js: &str, out: &mut Vec<(String, String, Strin
                 flat_params(fv, &format!("{rn}__{f}"), &format!("{js}.{f}"), out);
             }
         }
-        VTy::Enum(_, key, vs) => {
+        // (0: `None`, 1: `Some`, as the prelude declares them. The value of a `Some` is read only when it is one)
+        VTy::Enum(_, Held::Option, vs) => {
+            out.push((format!("{rn}__tag"), "i32".into(), format!("{js} == null ? 0 : 1")));
+            let (vn, _, fs) = &vs[1];
+            let v = &fs[0].1;
+            let x = if boxed(v) { format!("({js}.$some === true ? {js}._0 : {js})") } else { js.to_string() };
+            let mut inner = vec![];
+            flat_params(v, &format!("{rn}__{vn}_0"), &x, &mut inner);
+            for (r, t, j) in inner {
+                let zero = if t == "i64" { "0n" } else { "0" };
+                out.push((r, t, format!("({js} == null ? {zero} : {j})")));
+            }
+        }
+        VTy::Enum(_, held, vs) => {
             let tags: Vec<String> = vs.iter().map(|v| format!("{:?}", v.1)).collect();
-            let held = key.as_ref().map_or(js.to_string(), |k| format!("{js}.{k}"));
+            let held = if let Held::Key(k) = held { format!("{js}.{k}") } else { js.to_string() };
             out.push((format!("{rn}__tag"), "i32".into(), format!("[{}].indexOf({held})", tags.join(", "))));
             for (vn, tag, fs) in vs {
                 for (k, (f, fv)) in fs.iter().enumerate() {
@@ -671,10 +690,18 @@ fn decode(v: &VTy, off: &mut usize) -> String {
             let parts: Vec<String> = fs.iter().map(|(f, fv)| format!("{f}: {}", decode(fv, off))).collect();
             format!("{{ {} }}", parts.join(", "))
         }
-        VTy::Enum(_, key, vs) => {
+        VTy::Enum(_, held, vs) => {
             let tag = format!("Number($o.getBigInt64({}, true))", 8 * *off);
             *off += 1;
-            let Some(key) = key else {
+            if *held == Held::Option {
+                let v = &vs[1].2[0].1;
+                let mut x = decode(v, off);
+                if boxed(v) {
+                    x = format!("((x) => x === undefined || x.$some === true ? {{ $some: true, _0: x }} : x)({x})");
+                }
+                return format!("({tag} === 0 ? undefined : {x})");
+            }
+            let Held::Key(key) = held else {
                 let tags: Vec<String> = vs.iter().map(|v| format!("{:?}", v.1)).collect();
                 return format!("[{}][{tag}]", tags.join(", "));
             };
