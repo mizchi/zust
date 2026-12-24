@@ -45,6 +45,7 @@ build-pass	abi/return-ref-as-immediate-in-codegen.rs
 run-pass	abi/statics/static-mut-foreign.rs
 run-pass	abi/struct-enums/struct-return.rs
 run-pass	abi/union/union-c-interop.rs
+run-pass	abi/variadic-ffi.rs
 compile-fail	allocator/allocator-args.rs
 run-pass	allocator/dyn-compatible.rs
 run-pass	allocator/empty-alloc-nonnull-guarantee.rs
@@ -1608,7 +1609,9 @@ compile-fail	builtin-superkinds/builtin-superkinds-simple.rs
 check-pass	builtin-superkinds/builtin-superkinds-simple2.rs
 compile-fail	builtin-superkinds/builtin-superkinds-typaram-not-send.rs
 check-pass	builtin-superkinds/builtin-superkinds-typaram.rs
+run-pass	c-variadic/copy.rs
 compile-fail	c-variadic/fn-item-diagnostic-issue-69232.rs
+run-pass	c-variadic/inherent-method.rs
 compile-fail	c-variadic/issue-32201.rs
 compile-fail	c-variadic/issue-86053-1.rs
 compile-fail	c-variadic/issue-86053-2.rs
@@ -1616,6 +1619,8 @@ compile-fail	c-variadic/no-closure.rs
 compile-fail	c-variadic/not-async.rs
 compile-fail	c-variadic/not-dyn-compatible.rs
 compile-fail	c-variadic/reject-varargs-without-pattern-post-expansion.rs
+run-pass	c-variadic/trait-method.rs
+run-pass	c-variadic/valid.rs
 compile-fail	c-variadic/variadic-ffi-4.rs
 compile-fail	c-variadic/variadic-ffi-6.rs
 build-pass	c-variadic/variadic-ffi-no-fixed-args.rs

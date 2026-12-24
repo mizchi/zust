@@ -1069,7 +1069,7 @@ impl TraitDb {
                     && let Some(params) = params.iter().map(|ty| p.resolve_g(ty, &gn).ok()).collect()
                     && let Ok(ret) = p.resolve_g(&ret, &gn)
                 {
-                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
+                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
                 }
             }
             if matches!(self_ty, Some(Ty::Struct(_))) && args.is_some() {
@@ -1082,7 +1082,7 @@ impl TraitDb {
                     let resolve = |ty| p.resolve_callable_bound_type(ty, &gn, &s.impl_generics, self_ty).ok();
                     let params = params.iter().map(resolve).collect::<Option<Vec<_>>>()?;
                     let ret = resolve(&ret)?;
-                    Some((index, crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret })))
+                    Some((index, crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret })))
                 }).collect();
                 if !signatures.is_empty() {
                     db.nominal_callable_bounds.entry(tr.clone()).or_default().insert(ii, signatures);
@@ -5756,7 +5756,7 @@ impl Cx<'_> {
                     ps.push(self.isubst(x, sol, depth + 1)?);
                 }
                 let ret = self.isubst(f.ret, sol, depth + 1)?;
-                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: f.static_adt_output, foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: ps, ret }))
+                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: f.variadic, static_adt_output: f.static_adt_output, foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: ps, ret }))
             }
             Ty::Struct(sid) if self.p.has_param(t) || has_assoc(self.p, t, 0) => {
                 let sd = &self.p.structs[sid as usize];
@@ -6545,7 +6545,7 @@ mod tests {
     #[test]
     fn default_call_exclusion_requires_concrete_function_pointer_types() {
         let p = program("trait Choose<T> {} impl Choose<u8> for fn(u16) {} impl Choose<fn(u16)> for () {}");
-        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![param], ret: Ty::Unit }));
+        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![param], ret: Ty::Unit }));
         let generic = callback(Ty::Struct(p.placeholder(0, 0, "T", &[])));
         assert!(!p.tdb.excludes_default_call(&p, generic, "Choose", &[Ty::U8], true));
         assert!(!p.tdb.excludes_default_call(&p, Ty::Unit, "Choose", &[generic], true));

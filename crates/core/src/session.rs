@@ -39856,6 +39856,9 @@ fn gated_declarations(
             const_items.push((i, false));
         }
         let (feature, message) = match item.kind {
+            _ if sums[i].fns.iter().any(|(_, f)| f.variadic && f.is_const && !f.is_extern) => {
+                ("const_c_variadic", "c-variadic const function definitions are unstable")
+            }
             ItemKind::TraitMember(_) if text.contains('=') => {
                 let (declaration, _) = after_attrs(text);
                 if after_word(declaration, "type").is_none() {
@@ -39875,10 +39878,8 @@ fn gated_declarations(
         if enabled().iter().any(|f| f == feature) {
             continue;
         }
-        let (declaration, skipped) = after_attrs(text);
-        let at = item.end - declaration.len();
-        let line = item.line + skipped;
-        let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() + 1;
+        let (declaration, _) = after_attrs(text);
+        let (line, col) = item_pos(src, original, marks, item, text.len() - declaration.len());
         return Some(format!("{line}:{col}: {message} (E0658)"));
     }
     collect_generic_self_const_items(src, items, sums, imported, &mut const_items);

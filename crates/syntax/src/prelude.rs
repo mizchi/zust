@@ -7231,10 +7231,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if open_impl {
         out.push_str("}\n");
     }
+    let va_list = user_src.contains("...") && user_src.contains("extern");
+    if va_list {
+        out.push_str(include_str!("va_list.rs.in"));
+    }
     if custom_allocator && let Some(name) = allocator_static(user_src, user_items) {
         return with_global_allocator(out, name);
     }
-    if whole && !out.is_empty() {
+    if whole && !va_list && !out.is_empty() {
         cache.items = Some(picked);
     }
     out

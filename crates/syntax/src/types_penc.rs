@@ -38,19 +38,21 @@ impl PEnc for AssocTy {
 
 impl PEnc for FnQualifiers {
     fn penc(&self, w: &mut Vec<u8>) {
-        let FnQualifiers { static_adt_output, foreign_abi, is_unsafe } = self;
+        let FnQualifiers { variadic, static_adt_output, foreign_abi, is_unsafe } = self;
+        PEnc::penc(variadic, w);
         PEnc::penc(static_adt_output, w);
         PEnc::penc(foreign_abi, w);
         PEnc::penc(is_unsafe, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(FnQualifiers { static_adt_output: PEnc::pdec(r)?, foreign_abi: PEnc::pdec(r)?, is_unsafe: PEnc::pdec(r)? })
+        Some(FnQualifiers { variadic: PEnc::pdec(r)?, static_adt_output: PEnc::pdec(r)?, foreign_abi: PEnc::pdec(r)?, is_unsafe: PEnc::pdec(r)? })
     }
 }
 
 impl PEnc for FnTy {
     fn penc(&self, w: &mut Vec<u8>) {
-        let FnTy { static_adt_output, foreign_abi, is_unsafe, params, ret } = self;
+        let FnTy { variadic, static_adt_output, foreign_abi, is_unsafe, params, ret } = self;
+        PEnc::penc(variadic, w);
         PEnc::penc(static_adt_output, w);
         PEnc::penc(foreign_abi, w);
         PEnc::penc(is_unsafe, w);
@@ -58,7 +60,7 @@ impl PEnc for FnTy {
         PEnc::penc(ret, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(FnTy { static_adt_output: PEnc::pdec(r)?, foreign_abi: PEnc::pdec(r)?, is_unsafe: PEnc::pdec(r)?, params: PEnc::pdec(r)?, ret: PEnc::pdec(r)? })
+        Some(FnTy { variadic: PEnc::pdec(r)?, static_adt_output: PEnc::pdec(r)?, foreign_abi: PEnc::pdec(r)?, is_unsafe: PEnc::pdec(r)?, params: PEnc::pdec(r)?, ret: PEnc::pdec(r)? })
     }
 }
 

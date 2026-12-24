@@ -2678,6 +2678,7 @@ impl Parser<'_> {
                 return Err(self.err("expected `fn`"));
             }
             self.expect_open("(")?;
+            let mut c_variadic = false;
             let mut ps = Vec::new();
             while !self.is_close() {
                 if self.is_punct("#") {
@@ -2691,6 +2692,7 @@ impl Parser<'_> {
                 }
                 // A variadic parameter's position is checked after configuration.
                 if variadic || self.fragment && named && self.punct_at(0, "...") {
+                    c_variadic = true;
                     self.i += 3;
                     if self.fragment && self.eat_punct(",") {
                         continue;
@@ -2711,7 +2713,7 @@ impl Parser<'_> {
             let static_adt_output = ps.iter().any(|t| matches!(t, Ty::Ref(lt, ..) if lt.as_deref() != Some("'static")))
                 && matches!(&ret, Ty::Path(None, path) if path.segs.last().is_some_and(|seg|
                     !seg.args.is_empty() && seg.args.iter().all(|a| matches!(a, GArg::Lifetime(lt) if lt == "'static"))));
-            return Ok(Ty::Fn(ps, Box::new(ret), crate::types::FnQualifiers { static_adt_output, foreign_abi, is_unsafe }));
+            return Ok(Ty::Fn(ps, Box::new(ret), crate::types::FnQualifiers { variadic: c_variadic, static_adt_output, foreign_abi, is_unsafe }));
         }
         if self.is_punct("<") {
             // `<T as Trait>::Name`
@@ -5083,7 +5085,7 @@ impl Parser<'_> {
                     self.eat_punct(",");
                     break;
                 }
-                Ty::Infer
+                Ty::Path(None, Path { global: false, call_origin: None, pos: self.pos(), segs: vec![Seg { name: "VaList".into(), args: vec![], fn_args: None, text: String::new() }] })
             } else {
                 let ty_at = self.i;
                 let t = self.ty()?;
@@ -5131,6 +5133,9 @@ impl Parser<'_> {
         // (regionck's nested_opaque_binder_capture). Marked with the trait's and the binding's names, `#ret_binding_impl:Tr:Assoc`)
         let mut quals = quals;
         if variadic {
+            if !self.fragment && quals.iter().any(|q| q == "async") {
+                return Err(self.err_plain("functions cannot be both `async` and C-variadic"));
+            }
             quals.push(VARIADIC.to_string());
         }
         if no_capture && !quals.iter().any(|q| q == "async") {
@@ -5362,7 +5367,7 @@ impl Parser<'_> {
                 // The argument list borrows the current call frame and
                 // cannot be returned with a caller-provided lifetime.
                 if !self.fragment && sig.quals.iter().any(|q| q == VARIADIC)
-                    && let Some((Pat::Ident(_, _, param, _), Ty::Infer)) = sig.params.last()
+                    && let Some((Pat::Ident(_, _, param, _), _)) = sig.params.last()
                     && let Some(Ty::Path(None, ret)) = &sig.ret
                     && ret.segs.last().is_some_and(|s| s.name == "VaList")
                     && let Some(Stmt::Expr(Expr::Path(None, p), false)) = b.stmts.last()

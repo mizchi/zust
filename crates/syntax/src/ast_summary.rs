@@ -1289,11 +1289,14 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
                 // (or an `impl Trait + '_` result: its `'_` elides as a reference's would, `fn f(x: u8) -> impl Sized + '_`)
                 if lifetime_positions(r).0 > 0 || anon_bound(r) {
                     // (the distinct input lifetimes: `x: &'a u8, y: &'a u8` has one)
-                    let ps: Vec<PTy> = sig.params.iter().map(|(_, t)| t.clone()).collect();
+                    // The synthetic VaList borrows the call frame. It cannot
+                    // supply an elided lifetime in the result.
+                    let mut ps: Vec<PTy> = sig.params.iter().map(|(_, t)| t.clone()).collect();
+                    if !is_extern && sig.quals.iter().any(|q| q == crate::parse::VARIADIC) { ps.pop(); }
                     let inputs = input_lifetimes(&ps).0;
                     // (none written, but a parameter's type may be a struct (or an alias) with lifetimes it leaves out:
                     // `fn f(s: S) -> &T` with `struct S<'a>`; the summary does not see it)
-                    let hidden = inputs == 0 && sig.params.iter().any(|(_, t)| may_hide_lifetimes(t));
+                    let hidden = inputs == 0 && ps.iter().any(may_hide_lifetimes);
                     if inputs != 1 && !hidden {
                         // (at the elided reference of the result)
                         let m = "missing lifetime specifier (E0106)";
@@ -1488,9 +1491,8 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         foreign_abi: sig.quals.iter().any(|qualifier| qualifier.starts_with("extern ") && qualifier != "extern \"Rust\""),
         target_features: None,
         async_no_suspend: false,
-        // Foreign declarations use the variadic calling convention. Trait
-        // declarations also need this flag for dyn compatibility checks.
-        variadic: (is_extern || owner.is_some_and(|o| o.is_trait)) && sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
+        // Both a declaration and a definition accept additional arguments.
+        variadic: sig.quals.iter().any(|q| q == crate::parse::VARIADIC),
         is_main: is_main,
         impl_of: owner.filter(|o| !o.is_trait).map(|o| o.base.clone()),
         has_self: has_self,

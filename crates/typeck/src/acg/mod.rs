@@ -872,7 +872,7 @@ fn compile_record_only(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn
             let s = g.sig(prog, id);
             let sig = s.params.iter().flat_map(|&t| if t.is_fat() { [Some(PTR), Some(PTR)] } else { [clif_ty(t), None] }).flatten().collect();
             drop(g);
-            (Compiled { rec: crate::ir::Recorder::new(sig, vec![]), late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base: origin.line_base }, vec![])
+            (Compiled { va_start: None, rec: crate::ir::Recorder::new(sig, vec![]), late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base: origin.line_base }, vec![])
         }
     })
 }
@@ -1698,7 +1698,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
                 .replace(RIGID_METHOD_AMBIGUITY, "(E0034)").replace(RIGID_OPERATOR, "(E0369)").replace(RIGID_CALLABLE, "(E0618)").replace(RIGID_FN_ARITY, "(E0593)"));
         }
         let b = cx.b;
-        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
+        return Ok((Compiled { va_start: None, rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
     }
     // (a placeholder's mismatch holds, unless a bound equates its parameter with another type (`Tr<X = T>`))
     let mut bound_eqs: Vec<&str> = vec![];
@@ -1935,7 +1935,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             eprintln!("regionck: placeholder instance of an unknown result not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
         let b = cx.b;
-        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
+        return Ok((Compiled { va_start: None, rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
     }
     // (and of those, one of a type with no placeholder in it (`n.nope()` of `n: u8`) is the same in each instance, unless
     // a where clause of the fn's gives it the method)
@@ -1965,7 +1965,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             eprintln!("regionck: placeholder instance not checked: {}", r.as_ref().err().map(|e| e.as_str()).unwrap_or(""));
         }
         let b = cx.b;
-        return Ok((Compiled { rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
+        return Ok((Compiled { va_start: None, rec: b.m, late: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], infos: vec![], loc_used: false, loc_trap: None, line_base }, vec![]));
     }
     // (a placeholder's type by its parameter's name: `T`, not `T#`)
     // (and a trait object's spaced arguments, `dyn Fn(& T #)`)
@@ -2003,13 +2003,33 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let infos = std::mem::take(&mut cx.traps);
     let loc_used = cx.loc_used;
     let loc_trap = cx.loc_trap;
+    let va_start = if sig.variadic {
+        let sret = abi_sret(&sig, c_scalar_result(prog, &sig));
+        let mut gp = sret as usize;
+        let mut aggregate = 0u8;
+        for &ty in sig.pointer_params() {
+            if ty.is_agg() {
+                // The body takes an address while the caller passes the
+                // aggregate's bits in a register, e.g. a transparent receiver.
+                if !matches!(cx.c_classes(ty).as_deref(), Some([Type::I64])) || gp >= 6 {
+                    return Err("unsupported by-value named variadic parameter".into());
+                }
+                aggregate |= 1 << gp;
+            }
+            if !matches!(ty, Ty::F32 | Ty::F64) && clif_ty(ty).is_some() { gp += 1; }
+        }
+        Some((aggregate, sret))
+    } else { None };
     let b = cx.b;
-    Ok((Compiled { rec: b.m, late, datas, data_relocs, data_syms, vtables, infos, loc_used, loc_trap, line_base }, requested))
+    Ok((Compiled { va_start, rec: b.m, late, datas, data_relocs, data_syms, vtables, infos, loc_used, loc_trap, line_base }, requested))
 }
 
 /// コード生成の結果: 記録した命令の列と、Blob を作るのに要るもの。機械語にするのはバックエンド
 /// (codegen の lower)、check はしない (empty_blob)
 pub struct Compiled {
+    /// Variadic entry adaptation: integer-register aggregate mask and
+    /// whether to return the hidden result pointer.
+    pub va_start: Option<(u8, bool)>,
     pub rec: crate::ir::Recorder,
     /// 入口で 0 にする drop フラグのスロット
     pub late: Vec<StackSlot>,
@@ -2947,7 +2967,7 @@ pub enum Indirect {
         object: Value, index: usize, caller: Option<Sp>, receiver_by_address: bool, receiver_drop: Option<StackSlot>,
         declaration: Option<u32>,
     },
-    Ptr(Value, bool),
+    Ptr(Value, bool, bool),
 }
 
 pub(crate) enum CCall {
@@ -8992,7 +9012,7 @@ fn fill_let_holes(prog: &Program, written: Ty, inferred: Ty) -> Ty {
         }
         (Ty::Fn(w), Ty::Fn(i)) if w.qualifiers() == i.qualifiers() && w.params.len() == i.params.len() => {
             let params = w.params.iter().zip(&i.params).map(|(&w, &i)| fill_let_holes(prog, w, i)).collect();
-            Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: w.static_adt_output, foreign_abi: w.foreign_abi, is_unsafe: w.is_unsafe, params, ret: fill_let_holes(prog, w.ret, i.ret) }))
+            Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: w.variadic, static_adt_output: w.static_adt_output, foreign_abi: w.foreign_abi, is_unsafe: w.is_unsafe, params, ret: fill_let_holes(prog, w.ret, i.ret) }))
         }
         _ => written,
     }

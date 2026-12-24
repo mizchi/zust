@@ -154,3 +154,64 @@ fn main() {
         assert!(Command::new(exe).status().unwrap().success(), "{backend}");
     }
 }
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[test]
+fn sysv_variadic_callbacks_cross_both_register_limits() {
+    let dir = directory("varargs");
+    std::fs::write(dir.join("varargs.c"), r#"
+#include <stdarg.h>
+typedef long (*callback)(long, double, ...);
+long invoke(callback f) {
+    return f(1L, 2.0, 3L, 4L, 5L, 6L, 7L, 8L, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17L);
+}
+long remaining(va_list ap) {
+    long x = va_arg(ap, long);
+    for (int i = 9; i <= 16; ++i)
+        if (va_arg(ap, double) != i) return -1;
+    return x + va_arg(ap, long);
+}
+"#).unwrap();
+    for (program, flags) in [
+        ("cc", &["-c", "varargs.c", "-o", "varargs.o"][..]),
+        ("ar", &["rcs", "libvarargs.a", "varargs.o"][..]),
+    ] {
+        assert!(Command::new(program).current_dir(&dir).args(flags).status().unwrap().success());
+    }
+    std::fs::write(dir.join("callback.rs"), r#"
+use std::ffi::VaList;
+#[link(name = "varargs", kind = "static")]
+unsafe extern "C" {
+    fn invoke(f: unsafe extern "C" fn(i64, f64, ...) -> i64) -> i64;
+    fn remaining(args: VaList) -> i64;
+}
+unsafe extern "C" fn collect(first: i64, second: f64, mut args: ...) -> i64 {
+    unsafe {
+        let mut sum = first + second as i64;
+        for i in 3..=7 {
+            let x = args.next_arg::<i64>();
+            assert_eq!(x, i);
+            sum += x;
+        }
+        let copy = args.clone();
+        assert_eq!(remaining(copy), 25);
+        assert_eq!(args.next_arg::<i64>(), 8);
+        for i in 9..=16 {
+            assert_eq!(args.next_arg::<f64>(), i as f64);
+        }
+        sum + args.next_arg::<i64>()
+    }
+}
+fn main() {
+    unsafe { assert_eq!(invoke(collect), 45); }
+}
+"#).unwrap();
+    for backend in ["minclif", "cranelift"] {
+        let exe = dir.join(backend);
+        let build = Command::new(ZUSTC).arg(dir.join("callback.rs"))
+            .args(["--edition=2024", "--no-cache", "-O", &format!("--backend={backend}"), "-L"])
+            .arg(&dir).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{backend}: {}", String::from_utf8_lossy(&build.stderr));
+        assert!(Command::new(exe).status().unwrap().success(), "{backend}");
+    }
+}

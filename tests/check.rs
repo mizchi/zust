@@ -14193,12 +14193,17 @@ fn variadic_declarations_and_definitions_have_distinct_rules() {
         (r#"unsafe extern "C" fn f(n: i32, ...) {} fn main() {}"#, "missing pattern"),
         (r#"unsafe extern "C" fn f(n: i32, ap: ...) -> core::ffi::VaList<'static> { ap } fn main() {}"#, "lifetime"),
         (r#"trait T { unsafe extern "C" fn f(&self, ap: ...); } fn bad(_: &dyn T) {} fn main() {}"#, "E0038"),
+        (r#"async unsafe extern "C" fn f(ap: ...) {} fn main() {}"#, "both `async` and C-variadic"),
+        (r#"unsafe extern "C" fn f(x: usize, ap: ...) -> &usize { &0 } fn main() {}"#, "E0106"),
+        (r#"fn main() { const unsafe extern "C" fn f(ap: ...) {} }"#, "const function definitions are unstable"),
+        (r#"unsafe extern "C" fn f(mut ap: ...) -> f32 { ap.next_arg() } fn main() {}"#, "VaArgSafe"),
     ] {
         let ds = check(src);
         assert!(ds.iter().any(|d| d.msg.contains(msg)), "{src} {ds:?}");
     }
     for src in [
         r#"extern "C" { fn f(n: i32, ap: ...); } fn main() { unsafe { f(1, 2); } }"#,
+        r#"unsafe extern "C" fn f(x: &usize, ap: ...) -> &usize { x } fn main() {}"#,
         r#"macro_rules! eat { ($i:item) => {} } eat!(unsafe extern "C" fn f(n: i32, ...) {}) fn main() {}"#,
     ] {
         let ds = check(src);

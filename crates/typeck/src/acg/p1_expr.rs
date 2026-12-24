@@ -3462,7 +3462,7 @@ impl Cx<'_> {
                             self.requested.push(iid);
                             let fr = self.fref(iid, &sig);
                             let v = self.b.ins().func_addr(PTR, fr);
-                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
+                            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: sig.variadic, static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.pointer_params().to_vec(), ret: sig.ret }));
                             self.same(SP, t, to)?;
                             return Ok((Some(v), t));
                         }
@@ -6080,7 +6080,7 @@ impl Cx<'_> {
             self.requested.push(iid);
             let fr = self.fref(iid, &sig);
             let v = self.b.ins().func_addr(PTR, fr);
-            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
+            let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: sig.variadic, static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.pointer_params().to_vec(), ret: sig.ret }));
             return Ok((Some(v), t));
         }
         let sid = prog.instantiate(cd.sid, args.clone()).or_else(|e| err(SP, e))?;
@@ -7523,6 +7523,8 @@ impl Cx<'_> {
         if self.user_code && ret.is_unsized() {
             return err(span, format!("cannot move a value of type `{}` (E0161)", self.prog.tn(ret)));
         }
+        let variadic = matches!(callee, Indirect::Ptr(_, _, true));
+        let (args, tail) = if variadic && args.len() > params.len() { args.split_at(params.len()) } else { (args, &[][..]) };
         if params.len() != args.len() {
             return err(span, format!("expected {} arguments, found {}", params.len(), args.len()));
         }
@@ -7533,8 +7535,8 @@ impl Cx<'_> {
         sig.is_main = false;
         sig.is_extern = false;
         sig.extern_rust = false;
-        sig.foreign_abi = matches!(callee, Indirect::Ptr(_, true));
-        sig.variadic = false;
+        sig.foreign_abi = matches!(callee, Indirect::Ptr(_, true, _));
+        sig.variadic = variadic;
         let data = match callee {
             Indirect::Vtable { object, receiver_by_address, .. } => {
                 let pointer = self.load_pointer_word(object, 0);
@@ -7628,7 +7630,7 @@ impl Cx<'_> {
                 let vt = self.load_fat_metadata(object, 0);
                 self.b.ins().load(PTR, mf(), vt, 8 * index as i32)
             }
-            Indirect::Ptr(fp, _) => fp,
+            Indirect::Ptr(fp, _, _) => fp,
         };
         let mut cv = vec![];
         let sret = if is_sret(&sig) {
@@ -7644,7 +7646,10 @@ impl Cx<'_> {
                 self.push_arg(&mut cv, v, pt);
             }
         }
-        if matches!(callee, Indirect::Ptr(_, true)) && (ret.is_agg() || params.iter().any(|t| t.is_agg())) {
+        if !tail.is_empty() && !self.push_variadic_args(tail, &mut cv, Some(&mut sig.params))? {
+            return Ok(self.dead());
+        }
+        if matches!(callee, Indirect::Ptr(_, true, _)) && (ret.is_agg() || params.iter().any(|t| t.is_agg())) {
             return self.c_call(CCall::Pointer(fp), &sig, cv, sret, span);
         }
         let sr = self.b.import_signature(clif_sig(self.prog, &sig));
@@ -8861,7 +8866,7 @@ impl Cx<'_> {
         if !any_closure && !kinds.iter().any(|k| matches!(k, Some(Ty::Param(_)))) {
             return None;
         }
-        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe, params, ret })))
+        distinct_closures.then(|| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe, params, ret })))
     }
 
     /// If t is a closure type (a struct instance), its argument and return types
@@ -9941,7 +9946,7 @@ impl Cx<'_> {
                 if f.is_unsafe && self.user_code && self.unsafe_ok == 0 {
                     return Err(self.at(expr_start(func), "call to unsafe function is unsafe and requires unsafe block (E0133)".into()));
                 }
-                let r = self.indirect_call(Indirect::Ptr(v, f.foreign_abi), &f.params, f.ret, &args, SP);
+                let r = self.indirect_call(Indirect::Ptr(v, f.foreign_abi, f.variadic), &f.params, f.ret, &args, SP);
                 self.rg_fnptr_call(func, t, &args);
                 self.rg_took_call(c);
                 // (a result that holds references may hold what the arguments of such types borrow, as an elided

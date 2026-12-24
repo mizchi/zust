@@ -18,9 +18,71 @@ pub(super) fn blob_fns(b: &Blob) -> Vec<u32> {
     v
 }
 
+// Enter a variadic definition with its last internal parameter pointing
+// to the SysV va_list. Save the entire register area before either backend
+// can reuse an argument register. The wrapped body uses the ordinary ABI.
+fn sysv_va_entry(params: &[crate::ir::Type], aggregate: u8, sret: bool) -> R<Vec<u8>> {
+    use crate::ir::Type;
+    let Some((&Type::I64, named)) = params.split_last() else { return Err("invalid VaList parameter".into()) };
+    let mut gp = 0usize;
+    let mut fp = 0usize;
+    for p in named {
+        match p {
+            Type::F32 | Type::F64 => fp += 1,
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 => gp += 1,
+            _ => return Err("unsupported named variadic parameter".into()),
+        }
+    }
+    let regs = [7u8, 6, 2, 1, 8, 9]; // rdi, rsi, rdx, rcx, r8, r9
+    if gp >= regs.len() || fp > 8 {
+        return Err("stack-passed named variadic parameters are not supported".into());
+    }
+    // 24 bytes of va_list, 8 bytes of padding, 176 register bytes,
+    // and 8 more to align rsp before the call.
+    let mut code = vec![0x48, 0x81, 0xec, 216, 0, 0, 0];
+    for (i, &reg) in regs.iter().enumerate() {
+        code.extend_from_slice(&[0x48 | ((reg >> 3) << 2), 0x89, 0x44 | ((reg & 7) << 3), 0x24, (32 + 8 * i) as u8]);
+    }
+    for (i, &reg) in regs.iter().enumerate().take(gp) {
+        if aggregate & (1 << i) != 0 {
+            // lea reg, [rsp + saved argument offset]
+            code.extend_from_slice(&[0x48 | ((reg >> 3) << 2), 0x8d, 0x44 | ((reg & 7) << 3), 0x24, (32 + 8 * i) as u8]);
+        }
+    }
+    for i in fp..8 {
+        // movaps [rsp + 32 + 48 + 16*i], xmm_i
+        code.extend_from_slice(&[0x0f, 0x29, 0x84 | ((i as u8) << 3), 0x24]);
+        code.extend_from_slice(&(80u32 + 16 * i as u32).to_le_bytes());
+    }
+    code.extend_from_slice(&[0xc7, 0x04, 0x24, (gp * 8) as u8, 0, 0, 0]);
+    code.extend_from_slice(&[0xc7, 0x44, 0x24, 4, (48 + fp * 16) as u8, 0, 0, 0]);
+    code.extend_from_slice(&[0x48, 0x8d, 0x84, 0x24, 224, 0, 0, 0, 0x48, 0x89, 0x44, 0x24, 8]);
+    code.extend_from_slice(&[0x48, 0x8d, 0x44, 0x24, 32, 0x48, 0x89, 0x44, 0x24, 16]);
+    let reg = regs[gp];
+    code.extend_from_slice(&[0x48 | (reg >> 3), 0x89, 0xe0 | (reg & 7)]); // mov arg, rsp
+    let epilogue = if sret { 13 } else { 8 };
+    while (code.len() + 5 + epilogue) % 16 != 0 { code.push(0x90); }
+    code.extend_from_slice(&[0xe8, epilogue as u8, 0, 0, 0]);
+    if sret { code.extend_from_slice(&[0x48, 0x8b, 0x44, 0x24, 32]); } // return saved rdi
+    code.extend_from_slice(&[0x48, 0x81, 0xc4, 216, 0, 0, 0, 0xc3]);
+    Ok(code)
+}
+
 /// Turns the record into machine code and makes a Blob
 pub(super) fn lower_blob(a: &Analysis, c: acg::Compiled, req: Vec<u32>) -> R<(Blob, Vec<u32>)> {
     let (code, relocs, traps) = crate::lower::lower(&c.rec, &c.late, a.prog.opt, a.cl)?;
+    let mut code = code;
+    let mut relocs = relocs;
+    let mut traps = traps;
+    if let Some((aggregate, sret)) = c.va_start {
+        if a.target != crate::target::Target::X86_64Linux { return Err("variadic definitions need x86-64 System V".into()); }
+        let mut entry = sysv_va_entry(&c.rec.params, aggregate, sret)?;
+        let prefix = entry.len() as u32;
+        for r in &mut relocs { r.offset += prefix; }
+        for (offset, _) in &mut traps { *offset += prefix; }
+        entry.append(&mut code);
+        code = entry;
+    }
     Ok((c.into_blob(code, relocs, traps)?, req))
 }
 

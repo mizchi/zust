@@ -101,6 +101,16 @@ pub struct FnSig {
 }
 
 impl FnSig {
+    /// A variadic definition has a trailing local VaList binding absent
+    /// from the exposed function type.
+    pub fn pointer_params(&self) -> &[Ty] {
+        if self.variadic && self.has_body && !self.is_extern {
+            &self.params[..self.params.len().saturating_sub(1)]
+        } else {
+            &self.params
+        }
+    }
+
     pub fn pointer_is_unsafe(&self) -> bool {
         self.is_unsafe || self.target_features.is_some()
     }
@@ -3454,7 +3464,7 @@ impl Insts {
             foreign_abi: b.foreign_abi,
             target_features: b.target_features,
             async_no_suspend: b.async_no_suspend,
-            variadic: false,
+            variadic: b.variadic,
             is_main: false,
             impl_of,
             has_self: b.has_self,
@@ -14084,7 +14094,7 @@ impl Program {
             TySyn::FnPtr(v, abi) => {
                 let mut ts = v.iter().map(r).collect::<R<Vec<Ty>>>()?;
                 let ret = ts.pop().unwrap_or(Ty::Unit);
-                Ty::Fn(intern_fn(FnTy { static_adt_output: abi.static_adt_output, foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ts, ret }))
+                Ty::Fn(intern_fn(FnTy { variadic: abi.variadic, static_adt_output: abi.static_adt_output, foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ts, ret }))
             }
             TySyn::Array(inner, len) => {
                 let n = match len {
@@ -17269,7 +17279,7 @@ impl Program {
         if item.regions.is_some() && static_return.is_none() {
             return None;
         }
-        let callback = Ty::Fn(intern_fn(FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
+        let callback = Ty::Fn(intern_fn(FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
         if self.has_param(callback) || ret.is_unsized() {
             return None;
         }
@@ -17596,7 +17606,7 @@ impl Program {
         } else {
             self.resolve(&item.ret).ok()?
         };
-        let actual = Ty::Fn(intern_fn(FnTy { static_adt_output: false, foreign_abi: item.foreign_abi, is_unsafe: item.is_unsafe || item.target_features.is_some(), params, ret }));
+        let actual = Ty::Fn(intern_fn(FnTy { variadic: false, static_adt_output: false, foreign_abi: item.foreign_abi, is_unsafe: item.is_unsafe || item.target_features.is_some(), params, ret }));
         let mut solved = [None; 2];
         if let (Some(index), Some(count)) = (layout.count, count) {
             solved[index] = Some(Ty::Array(intern(Ty::Unit), count));
@@ -24040,7 +24050,7 @@ impl Program {
             if params.iter().chain([&ret]).any(|&ty| self.has_param(ty)) {
                 continue;
             }
-            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
+            let candidate = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
             if inferred.is_some_and(|previous| previous != candidate) {
                 return None;
             }
@@ -24169,7 +24179,7 @@ impl Program {
         let syn = crate::ast_types::tysyn(&written, None).ok()?;
         let Ty::Fn(expected) = self.resolve_env(&syn, env).ok()? else { return None };
         if params != expected.params {
-            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret: output }));
+            let got = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret: output }));
             return Some(format!("type mismatch in closure arguments: expected `{}`, found `{}` (E0631)", self.tn(Ty::Fn(expected)), self.tn(got)));
         }
         (output != expected.ret).then(|| format!(
@@ -24474,7 +24484,7 @@ impl Program {
                 }
             }
             Ty::Fn(f) if self.has_param(t) => Ty::Fn(intern_fn(FnTy {
-                static_adt_output: f.static_adt_output,
+                variadic: f.variadic, static_adt_output: f.static_adt_output,
                 foreign_abi: f.foreign_abi,
                 is_unsafe: f.is_unsafe,
                 params: f.params.iter().map(|&p| self.subst(p, args)).collect(),
@@ -24717,7 +24727,7 @@ impl Program {
             Ty::Box(i) => Ty::Box(intern(self.dyn_unmarked(*i))),
             Ty::Slice(i) => Ty::Slice(intern(self.dyn_unmarked(*i))),
             Ty::Array(i, n) => Ty::Array(intern(self.dyn_unmarked(*i)), n),
-            Ty::Fn(f) => Ty::Fn(intern_fn(FnTy { static_adt_output: f.static_adt_output, foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: f.params.iter().map(|&p| self.dyn_unmarked(p)).collect(), ret: self.dyn_unmarked(f.ret) })),
+            Ty::Fn(f) => Ty::Fn(intern_fn(FnTy { variadic: f.variadic, static_adt_output: f.static_adt_output, foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: f.params.iter().map(|&p| self.dyn_unmarked(p)).collect(), ret: self.dyn_unmarked(f.ret) })),
             Ty::Struct(sid) => match self.structs[sid as usize].base {
                 Some(b) => {
                     let args: Vec<Ty> = self.structs[sid as usize].args.iter().map(|&a| self.dyn_unmarked(a)).collect();
@@ -27241,7 +27251,8 @@ impl Program {
                 }
             }
             Ty::Fn(f) => {
-                let ps: Vec<String> = f.params.iter().map(|&p| self.tn(p)).collect();
+                let mut ps: Vec<String> = f.params.iter().map(|&p| self.tn(p)).collect();
+                if f.variadic { ps.push("...".into()); }
                 let prefix = f.qualifiers().prefix();
                 match f.ret {
                     Ty::Unit => format!("{prefix}fn({})", ps.join(", ")),
@@ -27325,6 +27336,7 @@ impl Program {
             }
             Ty::Fn(f) => {
                 if f.static_adt_output { h.add(&113u8); }
+                if f.variadic { h.add(&114u8); }
                 h.add(&(109u8, f.params.len()));
                 for &p in f.params.iter().chain([&f.ret]) {
                     self.hash_ty(p, h);

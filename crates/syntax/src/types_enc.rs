@@ -74,6 +74,7 @@ impl Enc for TySyn {
                     (false, true) => 40,
                     (true, true) => 41,
                 };
+                let tag = if qualifiers.variadic { tag | 0x40 } else { tag };
                 out.push(if qualifiers.static_adt_output { tag | 0x80 } else { tag });
                 v.enc(out);
             }
@@ -98,8 +99,8 @@ impl Enc for TySyn {
             28 => TySyn::Str,
             c @ (29 | 30) => TySyn::Ptr(c == 30, Box::new(TySyn::dec(r)?)),
             31 => TySyn::Dyn(String::dec(r)?),
-            tag if matches!(tag & 0x7f, 32 | 39..=41) => TySyn::FnPtr(Vec::dec(r)?, FnQualifiers {
-                foreign_abi: matches!(tag & 0x7f, 39 | 41), is_unsafe: tag & 0x7f >= 40, static_adt_output: tag & 0x80 != 0,
+            tag if matches!(tag & 0x3f, 32 | 39..=41) => TySyn::FnPtr(Vec::dec(r)?, FnQualifiers {
+                variadic: tag & 0x40 != 0, foreign_abi: matches!(tag & 0x3f, 39 | 41), is_unsafe: tag & 0x3f >= 40, static_adt_output: tag & 0x80 != 0,
             }),
             33 => TySyn::Assoc(Box::new(TySyn::dec(r)?), String::dec(r)?),
             34 => TySyn::Infer,

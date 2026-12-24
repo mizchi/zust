@@ -1,0 +1,33 @@
+// x86-64 System V va_list. The register save area and overflow arguments
+// belong to the variadic caller's frame. A copy has independent offsets.
+#[repr(C)]
+pub struct VaList<'a> {
+    gp: u32,
+    fp: u32,
+    overflow: *const u8,
+    registers: *const u8,
+}
+impl<'a> VaList<'a> {
+    pub fn clone(&self) -> Self {
+        VaList { gp: self.gp, fp: self.fp, overflow: self.overflow, registers: self.registers }
+    }
+    pub unsafe fn next_arg<T>(&mut self) -> T {
+        unsafe {
+            let fp = core::any::type_name::<T>() == "f64";
+            let address = if fp && self.fp < 176 {
+                let p = self.registers.add(self.fp as usize);
+                self.fp += 16;
+                p
+            } else if !fp && self.gp < 48 {
+                let p = self.registers.add(self.gp as usize);
+                self.gp += 8;
+                p
+            } else {
+                let p = self.overflow;
+                self.overflow = self.overflow.add(8);
+                p
+            };
+            (address as *const T).read()
+        }
+    }
+}

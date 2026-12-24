@@ -4845,7 +4845,7 @@ impl Cx<'_> {
     /// `fn() {foo}`, the type of a fn item as rustc writes it
     pub(crate) fn fn_item_ty_shown(&self, item: u32) -> String {
         let sig = &self.prog.sigs[item as usize];
-        let ptr = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
+        let ptr = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: sig.variadic, static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.pointer_params().to_vec(), ret: sig.ret }));
         format!("{} {{{}}}", self.prog.tn(ptr), self.fn_item_shown(item))
     }
 
@@ -5096,20 +5096,21 @@ impl Cx<'_> {
         let wasm_address = self.prog.target.is_wasm()
             && matches!(expected, Some(Ty::Ptr(_, pointee)) if !pointee.is_unsized());
         if sig.is_extern != sig.foreign_abi
+            && !sig.variadic
             && !wasm_address
             && c_scalar_result(self.prog, &sig).is_none()
             && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg()))
         {
             return err(SP, "a pointer to an extern fn that takes or returns a struct by value is not supported");
         }
-        let f = self.fref(target, &sig);
+        let f = if sig.variadic { self.b.import_function(&sym_name('f', target), vec![]) } else { self.fref(target, &sig) };
         let v = self.b.ins().func_addr(PTR, f);
         let is_unsafe = if matches!(expected, Some(Ty::Fn(_))) {
             self.prog.pointer_is_unsafe_in(&sig, self.root)
         } else {
             sig.pointer_is_unsafe()
         };
-        let pointer = crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe, params: sig.params.clone(), ret: sig.ret });
+        let pointer = crate::types::intern_fn(crate::types::FnTy { variadic: sig.variadic, static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe, params: sig.pointer_params().to_vec(), ret: sig.ret });
         let t = match expected {
             Some(Ty::Fn(want)) if pointer.coerces_to(want) => Ty::Fn(want),
             _ => Ty::Fn(pointer),
@@ -5130,7 +5131,7 @@ impl Cx<'_> {
             return None;
         }
         let &identity = self.prog.index.get("__core_identity")?;
-        let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![source], ret: source }));
+        let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![source], ret: source }));
         let expression = self.keep_expr(path_expr("__core_identity"));
         Some(self.fn_value_with_owner(expression, identity, Some(signature), None))
     }
@@ -5467,7 +5468,7 @@ impl Cx<'_> {
             };
             if let Some(id) = function {
                 let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
-                    static_adt_output: false,
+                    variadic: false, static_adt_output: false,
                     foreign_abi: false,
                     is_unsafe: false,
                     params: vec![source], ret: target,
@@ -5867,7 +5868,7 @@ impl Cx<'_> {
                 glue.pos = p.pos;
                 let expected = if inferred.is_some() {
                     Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
-                        static_adt_output: false,
+                        variadic: false, static_adt_output: false,
                         foreign_abi: false, is_unsafe: false, params: vec![Ty::Ref(false, intern(ty))], ret: ty,
                     })))
                 } else {

@@ -61,7 +61,7 @@ impl<'p> Cx<'p> {
     /// Expands target instead of calling it with args (the arguments in ABI form). None if not expanded.
     /// If expanded, Some(return value) (for sret, a None return value: the caller holds the destination to write)
     pub(crate) fn try_inline(&mut self, target: u32, sig: &FnSig, args: &[Value]) -> R<Option<Option<Value>>> {
-        if !self.prog.opt || self.inline_depth >= 2 || self.inlined >= MAX_PER_FN || sig.ret == Ty::Never {
+        if sig.variadic || !self.prog.opt || self.inline_depth >= 2 || self.inlined >= MAX_PER_FN || sig.ret == Ty::Never {
             return Ok(None);
         }
         // A closure's inferred regions belong to its caller. Leave calls that pass

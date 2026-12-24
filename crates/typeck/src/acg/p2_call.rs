@@ -4651,7 +4651,7 @@ impl Cx<'_> {
             let pt = self.peek(recv).or_else(|| {
                 let sig = &self.prog.sigs[self.fn_item(strip_paren(recv))? as usize];
                 (!sig.is_generic() && !sig.is_unsafe && !sig.is_extern).then(|| {
-                    Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }))
+                    Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: sig.variadic, static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.pointer_params().to_vec(), ret: sig.ret }))
                 })
             });
             let prim = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char);
@@ -11289,6 +11289,51 @@ impl Cx<'_> {
         Ok(sol)
     }
 
+    pub(crate) fn push_variadic_args(&mut self, va_args: &[&Expr], cv: &mut Vec<Value>, mut types: Option<&mut Vec<Ty>>) -> R<bool> {
+        for a in va_args {
+            let sp = value_pos(a);
+            if matches!(strip_paren(a), Expr::Path(..)) && self.fn_item(strip_paren(a)).is_some() {
+                return Err(self.at(sp, "can't pass a function item to a variadic function (E0617)".to_string()));
+            }
+            // (the loan of a `&x` / `&mut x` lasts until the call, as a named argument's: `f(0, &mut x, &mut x)`
+            // conflicts. The result borrows from none of them)
+            let top_ref = self.bk_on() && matches!(strip_paren(a), Expr::Ref(..));
+            if top_ref {
+                self.bk_frame();
+            }
+            let r = self.expr(a, None);
+            if top_ref {
+                let srcs = self.bk_frame_end_quiet();
+                for &s in &srcs {
+                    if matches!(s, borrowck::Src::Local(_)) {
+                        self.bk.src(s);
+                    }
+                }
+                self.bk_call_temp(&srcs, true);
+            }
+            let (v, t) = r?;
+            let Some(v) = v else { return Ok(false) };
+            // There is no expected parameter type to reborrow a mutable reference.
+            // A rigid generic argument is also consumed, even though its C ABI
+            // can only be checked when the call is instantiated.
+            if self.bk_on() && matches!(t, Ty::Ref(true, _)) && is_place_expr(a) {
+                self.drop_move_check(a)?;
+                self.bk_acc(a, borrowck::Acc::Move);
+            }
+            if self.prog.is_placeholder_ty(t) {
+                continue;
+            }
+            // (C's default promotions are rustc's to ask for: a value C would promote is E0617)
+            if matches!(t, Ty::F32 | Ty::Bool | Ty::I8 | Ty::I16 | Ty::U8 | Ty::U16) || t.is_agg() || t.is_fat() {
+                let shown = crate::traits::display_ty(self.prog, t);
+                return Err(self.at(sp, format!("can't pass `{shown}` to variadic function (E0617)")));
+            }
+            if let Some(types) = types.as_deref_mut() { types.push(t); }
+            self.push_arg(cv, v, t);
+        }
+        Ok(true)
+    }
+
     /// A closure made without a signature hint cannot acquire a fresh
     /// lifetime per call by being wrapped in a struct. Check the callable
     /// requirements of the unique matching impl, just as for direct Fn args.
@@ -12610,7 +12655,7 @@ impl Cx<'_> {
                 let Ok(item) = self.prog.resolve_g(&syn, &names) else { continue };
                 let ret = self.prog.partial_subst(item, sol);
                 if !self.prog.has_param(ret) && !has_hole(self.prog, ret) {
-                    let hint = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![], ret }));
+                    let hint = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![], ret }));
                     self.lets.insert(strip_paren(factory) as *const Expr as usize, hint);
                 }
             }
@@ -14969,7 +15014,9 @@ impl Cx<'_> {
                 return err(span, format!("higher-ranked lifetime error (could not prove `{n}`)"));
             }
         }
-        let sig0 = self.prog.sigs[id as usize].clone();
+        let mut sig0 = self.prog.sigs[id as usize].clone();
+        // The final binding of a variadic definition is materialized by the entry shim.
+        if sig0.variadic && sig0.has_body && !sig0.is_extern { sig0.params.pop(); }
         if let Some(tf) = turbofish.filter(|tf| tf.iter().any(|a| matches!(a, GArg::Lifetime(_)))) {
             self.lifetime_args(&sig0, tf, recv.is_some())?;
         }
@@ -15237,7 +15284,7 @@ impl Cx<'_> {
                 Expr::Path(..) => match self.fn_item(a) {
                     Some(fid) if self.prog.sigs[fid as usize].generics.is_empty() => {
                         let fs = &self.prog.sigs[fid as usize];
-                        Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: fs.static_adt_output(), foreign_abi: fs.foreign_abi, is_unsafe: fs.pointer_is_unsafe(), params: fs.params.clone(), ret: fs.ret })))
+                        Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: fs.variadic, static_adt_output: fs.static_adt_output(), foreign_abi: fs.foreign_abi, is_unsafe: fs.pointer_is_unsafe(), params: fs.pointer_params().to_vec(), ret: fs.ret })))
                     }
                     Some(_) => None,
                     None => known_pointer(),
@@ -15250,7 +15297,7 @@ impl Cx<'_> {
                         let pts: Option<Vec<Ty>> = ps.iter().map(|(p, _)| self.lets.get(&(p as *const Pat as usize)).copied()).collect();
                         match (pts, self.peek(tail)) {
                             (Some(pts), Some(r)) if !pts.iter().chain([&r]).any(|&t| self.prog.has_param(t) || has_hole(self.prog, t)) => {
-                                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: pts, ret: r })))
+                                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params: pts, ret: r })))
                             }
                             _ => None,
                         }
@@ -16043,7 +16090,7 @@ impl Cx<'_> {
             // 関数アイテム (`or_insert_with(Vec::new)`) なら、境界を関数ポインタの期待型にして型引数を決める
             if let (Some((bps, bret)), None, Expr::Path(..)) = (&fb, exp, strip_paren(a)) {
                 let ft = crate::types::FnTy {
-                    static_adt_output: false,
+                    variadic: false, static_adt_output: false,
                     foreign_abi: false,
                     is_unsafe: false,
                     params: bps.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect(),
@@ -16064,7 +16111,7 @@ impl Cx<'_> {
                 if matches!(a_path, Expr::Path(..)) {
                     if let Some(ps) = self.blanket_fn_params(&sig0, pt) {
                         if self.fn_item(a_path).is_some_and(|f| self.prog.sigs[f as usize].is_generic()) {
-                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: ps, ret: Ty::Param(0) })));
+                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params: ps, ret: Ty::Param(0) })));
                         }
                     }
                 }
@@ -16218,7 +16265,7 @@ impl Cx<'_> {
                     if ps.is_empty() && exp.is_none() && ident_of(path).is_none_or(|name| self.lookup(name).is_none()) {
                         let ret = self.prog.partial_subst(*result, &sol);
                         if !self.prog.has_param(ret) && !has_hole(self.prog, ret) {
-                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![], ret })));
+                            exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![], ret })));
                         }
                     }
                     (!ps.iter().any(|&t| self.prog.has_param(t))).then_some(ps)
@@ -17132,7 +17179,14 @@ impl Cx<'_> {
         }
         let r = self.resolve_call_with_exprs(id, &arg_tys, sol0, expected, span, Some((args, skip, decided)));
         crate::traits::EXPLICIT_ARGS.with(|e| e.set(prev));
-        let (mut target, sig) = r?;
+        let (mut target, mut sig) = r?;
+        if sig.variadic && sig.has_body && !sig.is_extern { sig.params.pop(); }
+        if self.prog.names[id as usize] == "VaList::next_arg" && sig.impl_of.is_some_and(|sid| self.prog.is_prelude_struct(self.prog.base_of(sid)))
+            && !self.prog.is_placeholder_ty(sig.ret)
+            && !matches!(sig.ret, Ty::I32 | Ty::U32 | Ty::I64 | Ty::U64 | Ty::Isize | Ty::Usize | Ty::F64 | Ty::Ptr(..))
+        {
+            return err(span, format!("the trait bound `{}: VaArgSafe` is not satisfied (E0277)", self.prog.tn(sig.ret)));
+        }
         if let Some(alias) = alias_owner {
             self.check_alias_self(&sig, alias, if span.line == 0 { rg_sp } else { span })?;
         }
@@ -17355,46 +17409,7 @@ impl Cx<'_> {
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }
-        for a in va_args {
-            let sp = value_pos(a);
-            if matches!(strip_paren(a), Expr::Path(..)) && self.fn_item(strip_paren(a)).is_some() {
-                return Err(self.at(sp, "can't pass a function item to a variadic function (E0617)".to_string()));
-            }
-            // (the loan of a `&x` / `&mut x` lasts until the call, as a named argument's: `f(0, &mut x, &mut x)`
-            // conflicts. The result borrows from none of them)
-            let top_ref = self.bk_on() && matches!(strip_paren(a), Expr::Ref(..));
-            if top_ref {
-                self.bk_frame();
-            }
-            let r = self.expr(a, None);
-            if top_ref {
-                let srcs = self.bk_frame_end_quiet();
-                for &s in &srcs {
-                    if matches!(s, borrowck::Src::Local(_)) {
-                        self.bk.src(s);
-                    }
-                }
-                self.bk_call_temp(&srcs, true);
-            }
-            let (v, t) = r?;
-            let Some(v) = v else { return Ok(self.dead()) };
-            // There is no expected parameter type to reborrow a mutable reference.
-            // A rigid generic argument is also consumed, even though its C ABI
-            // can only be checked when the call is instantiated.
-            if self.bk_on() && matches!(t, Ty::Ref(true, _)) && is_place_expr(a) {
-                self.drop_move_check(a)?;
-                self.bk_acc(a, borrowck::Acc::Move);
-            }
-            if self.prog.is_placeholder_ty(t) {
-                continue;
-            }
-            // (C's default promotions are rustc's to ask for: a value C would promote is E0617)
-            if matches!(t, Ty::F32 | Ty::Bool | Ty::I8 | Ty::I16 | Ty::U8 | Ty::U16) || t.is_agg() || t.is_fat() {
-                let shown = crate::traits::display_ty(self.prog, t);
-                return Err(self.at(sp, format!("can't pass `{shown}` to variadic function (E0617)")));
-            }
-            self.push_arg(&mut cv, v, t);
-        }
+        if !va_args.is_empty() && !self.push_variadic_args(va_args, &mut cv, None)? { return Ok(self.dead()); }
         // A call after an unconditional divergence has no terminator to const-check.
         if self.user_code && (self.const_fn || self.const_initializer) && !self.dead_stmt
             && !sig0.is_const && sig0.impl_trait.is_none() && sig0.trait_of.is_none()
@@ -17404,7 +17419,7 @@ impl Cx<'_> {
         }
         let result = if dyn_bindings.is_empty() { sig.ret } else { super::dyn_call_result(self.prog, sig.ret, &dyn_bindings) };
         // (a foreign fn that takes or returns a struct by value: the C calling convention)
-        if sig.is_extern && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
+        if (sig.is_extern || sig.variadic) && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg())) {
             return self.c_call(CCall::Symbol(target), &sig, cv, sret, span).map(|(v, _)| (v, result));
         }
         // Preserve item identity for inferred arguments before inlining.
@@ -17576,7 +17591,7 @@ impl Cx<'_> {
     /// System V x86-64: how a struct of at most 16 bytes goes in registers (one scalar per eightbyte: SSE when every
     /// scalar in it is a float, else INTEGER). None: in memory (larger, or not C-shaped). On AArch64, AAPCS64's
     /// (c_classes_a64)
-    fn c_classes(&self, t: Ty) -> Option<Vec<Type>> {
+    pub(super) fn c_classes(&self, t: Ty) -> Option<Vec<Type>> {
         let (size, _) = self.prog.size_align(t);
         if self.prog.target.is_aarch64() {
             return self.c_classes_a64(t, size);
@@ -17703,6 +17718,11 @@ impl Cx<'_> {
                 continue;
             }
             let v = it.next().unwrap();
+            // SysV va_list is an array of one struct, passed by reference.
+            if sysv && matches!(pt, Ty::Struct(s) if self.prog.is_prelude_struct(self.prog.base_of(s)) && self.std_struct_name(s) == "VaList") {
+                if ngrn < gprs { args.push(v); ngrn += 1; } else { stack.push(v); }
+                continue;
+            }
             let tag = if imported_c { native_c_enum_scalar(self.prog, pt) } else { None };
             if !pt.is_agg() || tag.is_some() {
                 let v = if let Some(tag) = tag { self.b.ins().load(tag, mf(), v, 0) } else { v };
