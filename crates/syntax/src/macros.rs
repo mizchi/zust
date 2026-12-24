@@ -4020,7 +4020,10 @@ fn item_scope(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], depth: &[u
         if toks[k].0 == 0 && (t == b"mod" || (t == b"impl" && impl_head()) || t == b"trait" || t == b"extern") {
             return angle >= 0;
         }
-        if toks[k].0 == 0 && (t == b"fn" || t == b"struct" || t == b"enum" || t == b"union" || t == b"let") {
+        // (not a fn pointer type's `fn(`, the self type of `impl<T: Debug> ValueTree for fn() -> T { noshrink!(); }`
+        // (proptest): an impl whose `m!();` is an impl item)
+        let fn_pointer = t == b"fn" && toks.get(k + 1).is_some_and(|n| n.0 == 1 && &b[n.1..n.2] == b"(");
+        if toks[k].0 == 0 && ((t == b"fn" && !fn_pointer) || t == b"struct" || t == b"enum" || t == b"union" || t == b"let") {
             return false;
         }
         // (the `>` of `->` / `=>` is none)
