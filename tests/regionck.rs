@@ -26001,6 +26001,28 @@ fn run() {
 }
 
 #[test]
+fn extend_from_slice_keeps_element_borrows_after_moving_the_source() {
+    let src = r#"fn run() {
+    let mut values = Vec::new();
+    {
+        let text = String::from("hi");
+        let source = Some(vec![text.as_str()]);
+        if let Some(ref items) = source {
+            values.extend_from_slice(items);
+        }
+        drop(source);
+    }
+    println!("{}", values[0]);
+}
+"#;
+    let err = Some((5, "does not live long enough"));
+    part118_cases(&[
+        (src, err, err),
+        (&src.replace("text.as_str()", r#""hello""#), None, None),
+    ]);
+}
+
+#[test]
 fn compound_assignment_retains_borrows_from_moved_vec_elements() {
     let src = r#"use std::ops::AddAssign;
 struct Saved<'a>(Vec<&'a str>);

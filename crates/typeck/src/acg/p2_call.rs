@@ -8208,6 +8208,23 @@ impl Cx<'_> {
         }
         if into_recv {
             let mut srcs = self.bk_frame_end();
+            // Vec clones the slice's elements. Only their loans can
+            // escape the call, not the borrow used to read the slice.
+            if method == "extend_from_slice" && self.std_struct_name(sid) == "Vec"
+                && self.prog.sigs[id as usize].impl_trait.is_none()
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+                && let [arg] = margs.as_slice()
+                && let Some((place, _)) = self.bk_place(arg)
+                && place.proj.is_empty()
+                && matches!(self.bk.locals[place.local as usize].ty, Ty::Ref(..))
+                && let [elem] = self.prog.structs[sid as usize].args.as_slice()
+            {
+                for src in &mut srcs {
+                    if *src == borrowck::Src::Local(place.local) {
+                        *src = borrowck::Src::Local(self.bk_copy_out_of(place.local, *elem));
+                    }
+                }
+            }
             if matches!(recv_ty, Ty::Ref(true, _)) {
                 self.retain_receiver_sources(id, &args, &mut srcs);
             }
