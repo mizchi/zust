@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798070866752,
+  "lastUpdate": 1798070877762,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -365872,6 +365872,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 503.391,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "45fc921022df93f82c6f818aec0da20c509a613d",
+          "message": "Infer projected tuples and opaque Fn inputs, check boxed borrows and preserve const constructors (#2534)\n\nPart of #2494, #2495, #2496 and #87. Combined with #2535, Rust 1.100.0 tests/ui passed 12,216 of 12,277 without regressions, crashes or timeouts.",
+          "timestamp": "2026-12-24T08:39:14+09:00",
+          "tree_id": "a6051361316f2df2e2c1da0b2d8567e73e9ade6b",
+          "url": "https://github.com/mizchi/zust/commit/45fc921022df93f82c6f818aec0da20c509a613d"
+        },
+        "date": 1798070876079,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.495,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.54,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.685,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 79.442,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.762,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.428,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 7.171,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 797.48,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 529.996,
             "unit": "MiB"
           }
         ]
