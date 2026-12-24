@@ -121,7 +121,7 @@ fn types(path: &Path, text: &str) -> Types {
         ast::desugar_methods(&mut items, &mut info);
         errors.extend(crate::target::native_errors(a.linked.as_ref()));
         crate::target::select(&mut items, &info, &[], false, None);
-        let opts = emit::Options { jsx_runtime: "react/jsx-runtime", shared_runtime: false, all_js: false, no_simd: false };
+        let opts = emit::Options { jsx_runtime: "react/jsx-runtime", shared_runtime: false, all_js: false, no_simd: false, marks: false };
         if let Err(e) = emit::module(&items, &info, &opts) {
             errors.extend(e);
         }

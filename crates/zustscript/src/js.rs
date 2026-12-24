@@ -13,6 +13,7 @@
 
 use crate::ast::*;
 use crate::check::{Builtin, Callee, Info, Ty, bound_types};
+use crate::srcmap::Marks;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
@@ -49,6 +50,8 @@ pub struct Js<'a> {
     /// import the helpers from the shared `zsc-runtime.js` (the default), or write them into the module
     pub shared_runtime: bool,
     pub wasm_wanted: Vec<(String, Vec<Ty>)>,
+    /// for a source map: where each piece of the JS is from
+    pub marks: Option<Marks>,
     /// the `push` / `concat` calls of the function being written that append in place ([`crate::own::inplace_changes`])
     inplace: HashSet<Id>,
     /// the arrays copied where they are read or given ([`crate::own::Places`])
@@ -156,6 +159,24 @@ fn template_text(s: &str) -> String {
         }
     }
     o
+}
+
+/// Where the name is in `recv.name(..)`
+fn method_name(s: &str) -> Option<usize> {
+    let mut depth = 0;
+    let open = s.ends_with(')').then(|| {
+        s.char_indices().rev().find(|(_, c)| {
+            match c {
+                ')' | ']' | '}' => depth += 1,
+                '(' | '[' | '{' => depth -= 1,
+                _ => {}
+            }
+            depth == 0
+        })
+    });
+    let open = open.flatten()?.0;
+    let dot = s[..open].rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))?;
+    s[dot..].starts_with('.').then_some(dot + 1)
 }
 
 fn js_str(s: &str) -> String {
@@ -284,6 +305,7 @@ impl<'a> Js<'a> {
             wasm_fns: HashSet::new(),
             shared_runtime: true,
             wasm_wanted: vec![],
+            marks: None,
             inplace: HashSet::new(),
             copies: HashSet::new(),
             only_read: HashMap::new(),
@@ -441,7 +463,7 @@ impl<'a> Js<'a> {
     /// What TS code calls of an exported function with an `Option<T>` in its signature: `T | undefined` there. The
     /// function itself, whose values are zustscript's, goes to the other zustscript modules
     fn boundary(&mut self, it: &Item) {
-        let (Some(b), Item::Fn { name, generics, bounds, args, .. }) = (it.boundary(), it) else { return };
+        let (Some(b), Item::Fn { name, generics, bounds, args, pos, .. }) = (it.boundary(), it) else { return };
         let gen_ = self.generator(name);
         let names = if bounds.is_empty() { vec![ident(name)] } else { all_instances(generics, bounds).iter().map(|t| inst_name(name, t)).collect() };
         for n in names {
@@ -462,12 +484,13 @@ impl<'a> Js<'a> {
             }
             // (a numeric-bound or an effectful function is not imported by another module)
             let inner = if gen_ || !bounds.is_empty() { String::new() } else { format!(", {n} as {}", crate::ast::Boundary::inner(&n)) };
-            let _ = write!(self.out, "function{} $ts_{n}({}) {{\n  return {call};\n}}\nexport {{ $ts_{n} as {n}{inner} }};\n\n", if gen_ { "*" } else { "" }, ps.join(", "));
+            let (ts, call) = (self.mark_fn(&format!("$ts_{n}"), *pos), self.mark_fn(&call, *pos));
+            let _ = write!(self.out, "function{} {ts}({}) {{\n  return {call};\n}}\nexport {{ $ts_{n} as {n}{inner} }};\n\n", if gen_ { "*" } else { "" }, ps.join(", "));
         }
     }
 
     fn function(&mut self, it: &Item, js_name: &str, public: bool) {
-        let Item::Fn { name, args, body, .. } = it else { return };
+        let Item::Fn { name, args, body, pos, .. } = it else { return };
         let gen_ = self.generator(name);
         self.locals.clear();
         // (the module's own names: a local never takes one, so a call of a top-level function still reaches it)
@@ -479,6 +502,7 @@ impl<'a> Js<'a> {
         (self.inplace, self.copies) = (places.inplace, places.copies);
         let saved = std::mem::take(&mut self.out);
         let is_async = matches!(it, Item::Fn { is_async: true, .. });
+        let js_name = self.mark_fn(js_name, *pos);
         self.line(&format!("{}{}function{} {js_name}({}) {{", if export { "export " } else { "" }, if is_async { "async " } else { "" }, if gen_ { "*" } else { "" }, ps.join(", ")));
         self.ind += 1;
         self.gen_ = gen_;
@@ -1301,11 +1325,32 @@ impl<'a> Js<'a> {
         if s.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.') { s.to_string() } else { format!("({s})") }
     }
 
+    /// (`s`, the JS of `e`, with a mark where the engine says an error or a call in it is. What the emitter looks for at the
+    /// start of a piece of JS stays in front, and what cannot fail has none)
+    fn mark(&mut self, e: &Expr, s: String) -> String {
+        let Some(marks) = &mut self.marks else { return s };
+        if matches!(e.kind, EK::Lit(_) | EK::Var(_) | EK::Path(..)) {
+            return s;
+        }
+        let at = s.find(|c| !matches!(c, '(' | '-' | '!' | '[')).unwrap_or(s.len());
+        if s[at..].starts_with(['{', '"', '`']) || s[at..].starts_with("yield") || s[at..].starts_with("new ") {
+            return s;
+        }
+        let method = if matches!(e.kind, EK::Method(..)) { method_name(&s) } else { None };
+        marks.before(&s, method.unwrap_or(at), e.pos)
+    }
+
+    /// `s`, which the function at `pos` makes
+    fn mark_fn(&mut self, s: &str, pos: Pos) -> String {
+        self.marks.as_mut().map_or(s.to_string(), |m| m.before(s, 0, pos))
+    }
+
     pub fn expr(&mut self, e: &Expr) -> String {
         if Self::complex(e) {
             return self.iife(e);
         }
         let s = self.plain_expr(e);
+        let s = self.mark(e, s);
         if !self.copies.contains(&e.id) {
             s
         } else if self.js_prec(e, &s) >= 17 {

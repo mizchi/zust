@@ -252,7 +252,7 @@ fn from_module(here: &Path, file: &Path) -> TsFrom {
 }
 
 /// The specifier of `file` from the directory `here` (`./lib/x.zsc`, `../y.js`)
-fn relative(here: &Path, file: &Path) -> String {
+pub fn relative(here: &Path, file: &Path) -> String {
     let a: Vec<_> = here.components().collect();
     let b: Vec<_> = file.components().collect();
     let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();

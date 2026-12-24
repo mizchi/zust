@@ -5,13 +5,15 @@ use crate::analysis::{Diag, sorted};
 use crate::ast::Item;
 use crate::check::Info;
 use crate::wasm::WFn;
-use crate::{js, lower, simd};
+use crate::{js, lower, simd, srcmap};
 
 pub struct Options<'a> {
     pub jsx_runtime: &'a str,
     pub shared_runtime: bool,
     pub all_js: bool,
     pub no_simd: bool,
+    /// the body has marks in it: see [`crate::srcmap`]
+    pub marks: bool,
 }
 
 pub struct Output<'a> {
@@ -27,6 +29,9 @@ pub struct Output<'a> {
 pub fn module<'a>(items: &[Item], info: &'a Info, o: &Options) -> Result<Output<'a>, Vec<Diag>> {
     let mut j = js::Js::new(info, o.jsx_runtime);
     j.shared_runtime = o.shared_runtime;
+    if o.marks {
+        j.marks = srcmap::Marks::new(&(items, o.jsx_runtime));
+    }
     if !o.all_js {
         j.wasm_fns = items
             .iter()
