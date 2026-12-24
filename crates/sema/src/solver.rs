@@ -999,6 +999,20 @@ impl<'p> Solver<'p> {
                     let prog = self.prog;
                     let mut coerced = None;
                     for (j, &t) in prog.structs[i as usize].args.iter().enumerate().take(l as usize) {
+                        // (and to an object, `Arc<A>` where an `Arc<dyn Tr>` is expected, as a Box's (box_object_target):
+                        // the value keeps its type, opentelemetry_sdk's `Self { measure: inst.clone(), collect: inst }`
+                        // of an `Arc<A>` that two objects take. Not an argument nothing has typed yet, a signature's
+                        // `&Arc<T>` given an `Arc<dyn Tr>`, whose T is the object)
+                        if matches!(t, Ty::Dyn(_)) && may.contains(&j) {
+                            let k = self.known(t);
+                            let arg = self.adt_args[st as usize + j];
+                            let r = self.find(arg) as usize;
+                            if (self.shape[r].is_some() || self.int_lit[r] || self.float_lit[r]) && self.box_object_target(arg, k).is_some() {
+                                coerced = Some(j);
+                                break;
+                            }
+                            continue;
+                        }
                         if t.is_dst_struct() && may.contains(&j) {
                             let k = self.known(t);
                             let arg = self.adt_args[st as usize + j];
