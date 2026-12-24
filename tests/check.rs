@@ -18797,3 +18797,23 @@ fn main() { pass!([1, 2]); }"#;
     let errors = Session::new(Options::default()).check(source);
     assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("mismatched types")), "{errors:?}");
 }
+
+#[test]
+fn method_self_bound_can_compete_with_the_enclosing_trait() {
+    let check = |generics: &str, bound: &str| {
+        let source = format!("trait Other<'r> {{}}\ntrait Read{generics} {{\n    fn get(&self) where Self: {bound};\n}}\nfn main() {{}}");
+        Session::new(Options::default()).check(&source)
+    };
+    for bound in ["for<'b> Read<'b>", "Read<'static>"] {
+        let errors = check("<'a>", bound);
+        assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("cannot satisfy `Self: Read<'a>` (E0283)")), "{errors:?}");
+    }
+    for (generics, bound) in [
+        ("<'a>", "Read<'a>"),
+        ("<'a>", "for<'b> Other<'b>"),
+        ("<'a, T>", "for<'b> Read<'b, u8>"),
+    ] {
+        let errors = check(generics, bound);
+        assert!(errors.is_empty(), "{generics} {bound}: {errors:?}");
+    }
+}

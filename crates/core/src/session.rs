@@ -6013,6 +6013,15 @@ impl Session {
         for id in 0..prog.sigs.len() {
             let Some(ii) = prog.item_of[id].map(|i| i as usize).filter(|&i| i < user.min(items.len())) else { continue };
             let sig = &prog.sigs[id];
+            // A method of Trait<'a> already assumes Self: Trait<'a>.
+            // An additional Self: Trait<'b> can be a second candidate
+            // for that obligation, even when 'b is late-bound.
+            if let ItemKind::TraitMember(_) = items[ii].kind
+                && let Some((tr, lt)) = conflicting_self_bounds(&prog, sig)
+            {
+                let tr = crate::prelude::unrenamed(tr);
+                return Err(format!("{}:1: type annotations needed: cannot satisfy `Self: {tr}<{lt}>` (E0283)", items[ii].line));
+            }
             if sig.generics.is_empty() || sig.impl_of.is_some() || sig.trait_of.is_some() || sig.self_ty.is_some() {
                 continue;
             }
@@ -33647,6 +33656,25 @@ fn gat_binding_closure_error(sums: &[Summary], src: &str, items: &[SrcItem], use
         }
     }
     Ok(None)
+}
+
+/// Restrict the overlap check to a trait with a single lifetime
+/// parameter. Different type arguments may disambiguate the predicates.
+fn conflicting_self_bounds<'a>(prog: &Program, sig: &'a crate::program::FnSig) -> Option<(&'a str, &'a str)> {
+    let tr = sig.trait_of.as_deref()?;
+    let regions = sig.regions.as_ref()?;
+    if regions.outer != 1 || prog.trait_ngen.get(tr) != Some(&1) { return None }
+    let outer = regions.lts.first()?;
+    let (_, bounds) = sig.generics.first().filter(|(n, _)| n == "Self")?;
+    for b in bounds {
+        let Some((name, rest)) = b.split_once('<') else { continue };
+        if name.trim() != tr { continue }
+        let lt = rest.split([',', '>']).next()?.trim();
+        if lt.starts_with('\'') && lt != "'_" && lt != outer {
+            return Some((tr, outer));
+        }
+    }
+    None
 }
 
 /// The trait a bound's text names, its last segment (`for<'a> Tr<'a>`: `Tr`)
