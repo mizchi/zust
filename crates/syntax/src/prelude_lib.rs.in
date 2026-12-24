@@ -296,8 +296,9 @@ pub unsafe fn __core_write_unaligned<T>(p: *mut T, v: T) {
 pub unsafe fn __core_uninitialized<T>() -> T {
     unsafe { core::mem::zeroed::<T>() }
 }
-// (one thread: there is nothing to wait for)
-pub fn __core_sleep_ms(_ms: u32) {}
+pub fn __core_sleep_ms(ms: u32) {
+    __core_sleep(Duration::from_millis(ms as u64));
+}
 // An unqualified call after `use std::future::ready` has the same
 // concrete future type as the qualified function.
 pub fn __core_ready<T>(x: T) -> __FutReady<T> {
@@ -1256,6 +1257,55 @@ pub unsafe fn __core_dealloc(ptr: *mut u8, _layout: Layout) {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct System;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Global;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocError;
+
+pub unsafe trait Allocator {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError>;
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout);
+}
+
+// Both allocators use the same primitives. Method lookup on System here
+// could also see a downstream crate's own Allocator implementation.
+fn __exr_system_allocate(layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    // A zero-sized allocation still has a non-null aligned address.
+    let data = if layout.size() == 0 {
+        layout.align() as *mut u8
+    } else {
+        unsafe { __core_alloc(layout) }
+    };
+    match NonNull::new(data) {
+        Some(p) => Ok(NonNull::slice_from_raw_parts(p, layout.size())),
+        None => Err(AllocError),
+    }
+}
+unsafe fn __exr_system_deallocate(ptr: NonNull<u8>, layout: Layout) {
+    if layout.size() != 0 {
+        unsafe { __core_dealloc(ptr.as_ptr(), layout) }
+    }
+}
+
+unsafe impl Allocator for System {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        __exr_system_allocate(layout)
+    }
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        unsafe { __exr_system_deallocate(ptr, layout) }
+    }
+}
+
+unsafe impl Allocator for Global {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        __exr_system_allocate(layout)
+    }
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        unsafe { __exr_system_deallocate(ptr, layout) }
+    }
+}
+
 pub unsafe trait GlobalAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8;
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout);
@@ -1444,12 +1494,8 @@ impl<T> Vec<T> {
         }
         self.len = n;
         if core::mem::needs_drop::<T>() {
-            let mut i = n;
-            while i < old {
-                unsafe {
-                    __exr_drop_in_place(self.ptr.add(i));
-                }
-                i += 1;
+            unsafe {
+                __exr_drop_in_place(core::ptr::slice_from_raw_parts_mut(self.ptr.add(n), old - n));
             }
         }
     }
@@ -3807,6 +3853,51 @@ impl<T> Drop for Vec<T> {
 }
 
 // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values, `.map(Box::new)`: Box's own fns are the compiler's)
+// The allocation and allocator outlive the payload, including a move
+// out of the box. The field's destructor releases the allocation.
+pub struct __AllocOwner<T, A: Allocator> {
+    ptr: *mut T,
+    allocator: A,
+}
+impl<T, A: Allocator> Drop for __AllocOwner<T, A> {
+    fn drop(&mut self) {
+        let layout = Layout::new::<T>();
+        if layout.size() != 0 {
+            unsafe { self.allocator.deallocate(NonNull::new_unchecked(self.ptr as *mut u8), layout) }
+        }
+    }
+}
+pub struct __AllocBox<T, A: Allocator> {
+    owner: __AllocOwner<T, A>,
+    live: bool,
+}
+impl<T, A: Allocator> Drop for __AllocBox<T, A> {
+    fn drop(&mut self) {
+        if self.live {
+            unsafe { __exr_drop_in_place(self.owner.ptr) }
+        }
+    }
+}
+impl<T, A: Allocator> Deref for __AllocBox<T, A> {
+    type Target = T;
+    fn deref(&self) -> &T { unsafe { &*self.owner.ptr } }
+}
+impl<T, A: Allocator> DerefMut for __AllocBox<T, A> {
+    fn deref_mut(&mut self) -> &mut T { unsafe { &mut *self.owner.ptr } }
+}
+pub fn __exr_box_new_in<T, A: Allocator>(value: T, allocator: A) -> __AllocBox<T, A> {
+    let layout = Layout::new::<T>();
+    let ptr = if layout.size() == 0 {
+        layout.align() as *mut T
+    } else {
+        match allocator.allocate(layout) {
+            Ok(p) => p.as_ptr() as *mut T,
+            Err(_) => __core_handle_alloc_error(layout),
+        }
+    };
+    unsafe { ptr.write(value) };
+    __AllocBox { owner: __AllocOwner { ptr, allocator }, live: true }
+}
 pub fn __exr_box_new<T>(x: T) -> Box<T> {
     Box::new(x)
 }
@@ -3822,6 +3913,8 @@ pub fn __exr_box_into_raw<T: ?Sized>(b: Box<T>) -> *mut T {
 
 pub fn __exr_box_slice_into_vec<T>(boxed: Box<[T]>) -> Vec<T> {
     let (ptr, len) = unsafe { __core_transmute::<Box<[T]>, (*mut T, usize)>(boxed) };
+    // Vec uses null to represent absence of an allocation.
+    let ptr = if len == 0 && ptr as usize == core::mem::align_of::<T>() { 0 as *mut T } else { ptr };
     Vec { ptr, cap: len, len }
 }
 
@@ -11305,6 +11398,15 @@ impl<T: Clone> __CowSized<T> {
     }
 }
 
+impl<T> AsRef<T> for __CowSized<T> {
+    fn as_ref(&self) -> &T {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
 // (shown as the value it holds, as std's `Cow<B>`: clap's `write!(f, "{}", self.formatted())`, a `Cow<StyledStr>`)
 impl<T: Display> Display for __CowSized<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
@@ -11333,6 +11435,16 @@ impl<T: Debug> Debug for __CowSized<T> {
 impl<T> __CowSized<T> {
     pub fn is_borrowed(&self) -> bool {
         matches!(self, Self::Borrowed(_))
+    }
+
+    // (std's `impl<T: ?Sized + ToOwned> AsRef<T> for Cow<'_, T>`: the value it holds, `n.as_ref()` of a
+    // `Cow<BigUint>` (num-bigint-dig). Inherent as well, as Rc's: the compiler gives `as_ref()` of std's types its
+    // meaning itself)
+    pub fn as_ref(&self) -> &T {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => value,
+        }
     }
 
     pub fn is_owned(&self) -> bool {
@@ -21123,6 +21235,8 @@ struct __Coro {
     run: Option<Box<dyn FnOnce()>>,
     done: bool,
     prev: *mut __Coro,
+    catch: *mut __ExrCatch,
+    panic: Option<Box<dyn Any + Send>>,
 }
 // What a thread keeps for the async bodies: the body running on it (null: none), whether the next poll of an
 // `__AsyncFut` is an `.await`'s of it (the awaited future's address and type, then 1 for yes), and the freed stacks
@@ -21199,14 +21313,16 @@ fn __exr_coro_new(run: Box<dyn FnOnce()>) -> Result<*mut __Coro, Box<dyn FnOnce(
         *(co.add(16) as *mut *mut u8) = stack;
         *(co.add(32) as *mut usize) = __EXR_CORO_STACK;
         __exr_makecontext(co, __exr_coro_entry, 0);
-        Ok(Box::into_raw(Box::new(__Coro { uc: uc, stack: stack, cx: 0usize as *mut u8, run: Some(run), done: false, prev: 0usize as *mut __Coro })))
+        Ok(Box::into_raw(Box::new(__Coro { uc: uc, stack: stack, cx: 0usize as *mut u8, run: Some(run), done: false, prev: 0usize as *mut __Coro, catch: 0usize as *mut __ExrCatch, panic: None })))
     }
 }
 extern "C" fn __exr_coro_entry() {
     unsafe {
         let co = (*__exr_coro_tls()).coro;
         if let Some(run) = (*co).run.take() {
-            run();
+            if let Err(payload) = __exr_panic_catch_unwind(run) {
+                (*co).panic = Some(payload);
+            }
         }
         // (the body may have been resumed on another thread: this one's current body is still co)
         let co = (*__exr_coro_tls()).coro;
@@ -21221,8 +21337,18 @@ fn __exr_coro_resume(co: *mut __Coro, cx: &mut Context<'_>) -> bool {
         (*co).cx = cx as *mut Context<'_> as *mut u8;
         (*co).prev = (*tc).coro;
         (*tc).coro = co;
+        // A suspended stack must never refer to a catch frame from a previous poll.
+        if __exr_panic_pthread_once(&raw mut __EXR_CATCH_ONCE, __exr_init_catch) != 0 { __exr_abort(); }
+        let key = __EXR_CATCH_KEY;
+        let outer = __exr_pthread_getspecific(key);
+        if __exr_pthread_setspecific(key, (*co).catch as *mut u8) != 0 { __exr_abort(); }
         __exr_swapcontext((*co).uc, (*co).uc.add(__EXR_CORO_UC));
+        (*co).catch = __exr_current_catch();
+        if __exr_pthread_setspecific(key, outer) != 0 { __exr_abort(); }
         (*tc).coro = (*co).prev;
+        if let Some(payload) = (*co).panic.take() {
+            __core_resume_unwind(payload);
+        }
         (*co).done
     }
 }
@@ -21232,8 +21358,27 @@ fn __exr_coro_suspend(co: *mut __Coro) {
         __exr_swapcontext((*co).uc.add(__EXR_CORO_UC), (*co).uc);
     }
 }
-// A coroutine's owner, in the future's poll closure: dropping it frees the coroutine. The stack of a body that waits
-// is not freed (it holds the body's values, which are not dropped, and what they lent may still be reached)
+// Cancel without resuming the body. Cleanup flags and values are still live
+// on the suspended stack. Run their destructors in the dropping thread.
+fn __exr_coro_cancel(mut frame: *mut __ExrCatch) -> Option<Box<dyn Any + Send>> {
+    let mut panic = None;
+    unsafe {
+        while !frame.is_null() {
+            let head = (*frame).cleanups;
+            // Transfer the remaining records to a live catch frame so a
+            // panicking destructor still unwinds the rest of the stack.
+            if let Err(payload) = __exr_panic_catch_unwind(move || {
+                __exr_cleanup_restore(head);
+                __exr_drain_cleanups(__exr_current_catch());
+            }) {
+                if panic.is_some() { __exr_abort(); }
+                panic = Some(payload);
+            }
+            frame = (*frame).outer;
+        }
+    }
+    panic
+}
 struct __CoroOwner {
     co: *mut __Coro,
 }
@@ -21245,16 +21390,16 @@ impl Drop for __CoroOwner {
         }
         self.co = 0usize as *mut __Coro;
         unsafe {
-            if (*co).done || (*co).run.is_some() {
-                let tc = __exr_coro_tls();
-                if (*tc).stacks.len() < 16 {
-                    (*tc).stacks.push((*co).stack);
-                } else {
-                    __exr_munmap((*co).stack, __EXR_CORO_STACK);
-                }
+            let panic = __exr_coro_cancel((*co).catch);
+            let tc = __exr_coro_tls();
+            if (*tc).stacks.len() < 16 {
+                (*tc).stacks.push((*co).stack);
+            } else {
+                __exr_munmap((*co).stack, __EXR_CORO_STACK);
             }
             __exr_free((*co).uc);
             drop(Box::from_raw(co));
+            if let Some(payload) = panic { __core_resume_unwind(payload); }
         }
     }
 }
@@ -26077,6 +26222,16 @@ fn __exr_current_catch() -> *mut __ExrCatch {
     unsafe { __exr_pthread_getspecific(__EXR_CATCH_KEY) as *mut __ExrCatch }
 }
 
+// Install the new value if the destructor of a field or pointee unwinds.
+fn __exr_cleanup_replace<T>(pair: *mut *mut T) {
+    unsafe { (*pair).write((*pair.add(1)).read()); }
+}
+
+// Cleanup callbacks take one pointer, while slice drop glue takes two words.
+fn __exr_cleanup_slice<T>(tail: *mut *mut [T]) {
+    unsafe { __exr_drop_in_place(*tail); }
+}
+
 fn __exr_cleanup_head() -> *mut __ExrCleanup {
     let frame = __exr_current_catch();
     if frame.is_null() { return 0usize as *mut __ExrCleanup; }
@@ -26088,7 +26243,31 @@ fn __exr_cleanup_restore(head: *mut __ExrCleanup) {
     if !frame.is_null() { unsafe { (*frame).cleanups = head; } }
 }
 
-fn __exr_cleanup_push(item: *mut __ExrCleanup, flag: *mut u8, data: *mut u8, destroy: fn(*mut u8)) {
+// Keep a contiguous run of initialized operands ahead of the temporaries
+// introduced by the next field. The newest operand must still drop first.
+fn __exr_cleanup_prefix(newest: *mut u8, oldest: *mut u8) {
+    let frame = __exr_current_catch();
+    if frame.is_null() { return; }
+    unsafe {
+        if (*frame).unwinding { return; }
+        let mut link = &raw mut (*frame).cleanups;
+        while !(*link).is_null() && (**link).flag != newest {
+            link = &raw mut (**link).previous;
+        }
+        if (*link).is_null() || *link == (*frame).cleanups { return; }
+        let head = *link;
+        let mut tail = head;
+        while !tail.is_null() && (*tail).flag != oldest {
+            tail = (*tail).previous;
+        }
+        if tail.is_null() { return; }
+        *link = (*tail).previous;
+        (*tail).previous = (*frame).cleanups;
+        (*frame).cleanups = head;
+    }
+}
+
+fn __exr_cleanup_push(item: *mut __ExrCleanup, flag: *mut u8, data: *mut u8, destroy: fn(*mut u8), before: *mut u8) {
     let frame = __exr_current_catch();
     if frame.is_null() { return; }
     unsafe {
@@ -26102,11 +26281,17 @@ fn __exr_cleanup_push(item: *mut __ExrCleanup, flag: *mut u8, data: *mut u8, des
             }
             link = &raw mut (**link).previous;
         }
-        (*item).previous = (*frame).cleanups;
+        let mut insertion = &raw mut (*frame).cleanups;
+        if !before.is_null() {
+            while !(*insertion).is_null() && (**insertion).flag != before {
+                insertion = &raw mut (**insertion).previous;
+            }
+        }
+        (*item).previous = *insertion;
         (*item).flag = flag;
         (*item).data = data;
         (*item).destroy = destroy;
-        (*frame).cleanups = item;
+        *insertion = item;
     }
 }
 
@@ -26144,11 +26329,8 @@ fn __exr_catch_message(f: *const u8, n: usize, line: u64, col: u64, msg: &__Pani
     }
 }
 
-fn __exr_unwind_to(frame: *mut __ExrCatch, payload: Box<dyn Any + Send>) -> ! {
+fn __exr_drain_cleanups(frame: *mut __ExrCatch) {
     unsafe {
-        if (*frame).unwinding { __exr_abort(); }
-        (*frame).unwinding = true;
-        (*frame).payload = Some(payload);
         while !(*frame).cleanups.is_null() {
             let item = (*frame).cleanups;
             (*frame).cleanups = (*item).previous;
@@ -26158,6 +26340,15 @@ fn __exr_unwind_to(frame: *mut __ExrCatch, payload: Box<dyn Any + Send>) -> ! {
                 destroy((*item).data);
             }
         }
+    }
+}
+
+fn __exr_unwind_to(frame: *mut __ExrCatch, payload: Box<dyn Any + Send>) -> ! {
+    unsafe {
+        if (*frame).unwinding { __exr_abort(); }
+        (*frame).unwinding = true;
+        (*frame).payload = Some(payload);
+        __exr_drain_cleanups(frame);
         __exr_jump_catch((*frame).env.as_mut_ptr(), 1);
         __exr_abort();
         loop {}
@@ -26186,7 +26377,7 @@ fn __exr_panic_catch_unwind<F: FnOnce() -> R, R>(f: F) -> Result<R, Box<dyn Any 
 
 /// `std::panic::AssertUnwindSafe` (the value as it is: a type that wraps it, with its own impls, `impl Tr for
 /// AssertUnwindSafe<T>`, and derefs to it)
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct AssertUnwindSafe<T>(pub T);
 
 impl<T> AssertUnwindSafe<T> {
@@ -26765,10 +26956,10 @@ impl<K, V, S> HashMap<K, V, S> {
             i: 0,
         }
     }
-    pub fn keys(&self) -> HmKeys<K, V> {
+    pub fn keys(&self) -> HmKeys<'_, K, V> {
         HmKeys { it: self.iter() }
     }
-    pub fn values(&self) -> HmValues<K, V> {
+    pub fn values(&self) -> HmValues<'_, K, V> {
         HmValues { it: self.iter() }
     }
     pub fn values_mut(&mut self) -> HmValuesMut<K, V> {
@@ -27055,22 +27246,22 @@ impl<K, V> Iterator for HmIterMut<K, V> {
     }
 }
 
-pub struct HmKeys<K, V> {
+pub struct HmKeys<'a, K: 'a, V: 'a> {
     it: HmIter<K, V>,
 }
 
-impl<K, V> HmKeys<K, V> {
+impl<'a, K, V> HmKeys<'a, K, V> {
     pub fn clone(&self) -> Self {
         HmKeys { it: self.it.clone() }
     }
 }
 
-impl<K, V> Iterator for HmKeys<K, V> {
-    type Item = &K;
+impl<'a, K: 'a, V: 'a> Iterator for HmKeys<'a, K, V> {
+    type Item = &'a K;
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.it.size_hint()
     }
-    fn next(&mut self) -> Option<&K> {
+    fn next(&mut self) -> Option<&'a K> {
         match self.it.next() {
             Some((k, _)) => Some(k),
             None => None,
@@ -27078,22 +27269,22 @@ impl<K, V> Iterator for HmKeys<K, V> {
     }
 }
 
-pub struct HmValues<K, V> {
+pub struct HmValues<'a, K: 'a, V: 'a> {
     it: HmIter<K, V>,
 }
 
-impl<K, V> HmValues<K, V> {
+impl<'a, K, V> HmValues<'a, K, V> {
     pub fn clone(&self) -> Self {
         HmValues { it: self.it.clone() }
     }
 }
 
-impl<K, V> Iterator for HmValues<K, V> {
-    type Item = &V;
+impl<'a, K: 'a, V: 'a> Iterator for HmValues<'a, K, V> {
+    type Item = &'a V;
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.it.size_hint()
     }
-    fn next(&mut self) -> Option<&V> {
+    fn next(&mut self) -> Option<&'a V> {
         match self.it.next() {
             Some((_, v)) => Some(v),
             None => None,
@@ -27960,20 +28151,31 @@ impl<K, V> BtIter<K, V> {
     }
 }
 
-pub struct BtIterMut<K, V> {
+pub type __BtIMu<'a, K, V> = BtIterMut<'a, K, V>;
+
+pub struct __BtRMut<'a, K, V> {
+    inner: BtIterMut<'a, K, V>,
+}
+
+impl<'a, K, V> Iterator for __BtRMut<'a, K, V> {
+    type Item = (&'a K, &'a mut V);
+    fn next(&mut self) -> Option<(&'a K, &'a mut V)> { self.inner.next() }
+}
+
+pub struct BtIterMut<'a, K, V> {
     ks: *const K,
     vs: *mut V,
     i: usize,
     len: usize,
 }
 
-impl<K, V> Iterator for BtIterMut<K, V> {
-    type Item = (&K, &mut V);
+impl<'a, K, V> Iterator for BtIterMut<'a, K, V> {
+    type Item = (&'a K, &'a mut V);
     fn size_hint(&self) -> (usize, Option<usize>) {
         let n = self.len - self.i;
         (n, Some(n))
     }
-    fn next(&mut self) -> Option<(&K, &mut V)> {
+    fn next(&mut self) -> Option<(&'a K, &'a mut V)> {
         if self.i < self.len {
             self.i += 1;
             Some(unsafe { (&*self.ks.add(self.i - 1), &mut *self.vs.add(self.i - 1)) })
@@ -27983,12 +28185,12 @@ impl<K, V> Iterator for BtIterMut<K, V> {
     }
 }
 
-impl<K, V> ExactSizeIterator for BtIterMut<K, V> {
+impl<'a, K, V> ExactSizeIterator for BtIterMut<'a, K, V> {
     fn len(&self) -> usize { self.len - self.i }
 }
 
-impl<K, V> BtIterMut<K, V> {
-    pub fn next_back(&mut self) -> Option<(&K, &mut V)> {
+impl<'a, K, V> BtIterMut<'a, K, V> {
+    pub fn next_back(&mut self) -> Option<(&'a K, &'a mut V)> {
         if self.i < self.len {
             self.len -= 1;
             Some(unsafe { (&*self.ks.add(self.len), &mut *self.vs.add(self.len)) })

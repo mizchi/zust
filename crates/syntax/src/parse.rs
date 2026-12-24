@@ -2705,7 +2705,13 @@ impl Parser<'_> {
             }
             self.expect_close(")")?;
             let ret = if self.eat_punct("->") { self.ty_no_bounds()? } else { Ty::Tuple(Vec::new()) };
-            return Ok(Ty::Fn(ps, Box::new(ret), crate::types::FnQualifiers { foreign_abi, is_unsafe }));
+            // Preserve the difference between fn(&T) -> View and
+            // fn(&T) -> View<'static> through monomorphization. By
+            // TypeId::of::<T>(), the written type is no longer available.
+            let static_adt_output = ps.iter().any(|t| matches!(t, Ty::Ref(lt, ..) if lt.as_deref() != Some("'static")))
+                && matches!(&ret, Ty::Path(None, path) if path.segs.last().is_some_and(|seg|
+                    !seg.args.is_empty() && seg.args.iter().all(|a| matches!(a, GArg::Lifetime(lt) if lt == "'static"))));
+            return Ok(Ty::Fn(ps, Box::new(ret), crate::types::FnQualifiers { static_adt_output, foreign_abi, is_unsafe }));
         }
         if self.is_punct("<") {
             // `<T as Trait>::Name`

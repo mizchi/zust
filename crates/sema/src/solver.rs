@@ -83,6 +83,9 @@ pub struct Solver<'p> {
     pub env: &'p TyEnv,
     pub parent: Vec<u32>,
     pub shape: Vec<Option<Shape>>,
+    /// A refused recursive assignment. An open variable can still be
+    /// constrained by a later expression, so diagnose only after solving.
+    pub(crate) recursive_assignment: Option<(u32, u32)>,
     /// 整数リテラル由来 (決まらなければ i32 にしてよい) か
     pub int_lit: Vec<bool>,
     /// 接尾辞のない浮動小数点リテラルの型変数 (決まらなければ f64)
@@ -194,6 +197,7 @@ pub(crate) struct DeferredOpaque {
 impl<'p> Solver<'p> {
     pub fn new(prog: &'p Program, env: &'p TyEnv) -> Solver<'p> {
         Solver {
+            recursive_assignment: None,
             prog,
             self_sid: env.self_sid,
             env,
@@ -464,7 +468,7 @@ impl<'p> Solver<'p> {
 
     /// 型変数 v が t の形の中に現れるか (単一化で無限の型を作らないため)。形は共有された部分を持つ (DAG) ので、
     /// 見た型変数に印を付けて 1 度だけ辿る (印は世代の番号で、毎回消さない)
-    fn occurs(&mut self, v: u32, t: u32, _depth: u32) -> bool {
+    pub(crate) fn occurs(&mut self, v: u32, t: u32, _depth: u32) -> bool {
         self.occ_gen = self.occ_gen.wrapping_add(1);
         if self.occ_gen == 0 {
             self.occ_mark.iter_mut().for_each(|m| *m = 0);
@@ -711,18 +715,15 @@ impl<'p> Solver<'p> {
             (None, None) if (self.int_lit[a as usize] && self.float_lit[b as usize]) || (self.float_lit[a as usize] && self.int_lit[b as usize]) => {}
             // A unit-valued branch cannot settle the type of a numeric literal
             // in another branch, including a literal flowing through a pattern.
-            (None, other) => {
-                if !(matches!(other, Some(Shape::Known(Ty::Unit))) && (self.int_lit[a as usize] || self.float_lit[a as usize]))
-                    && !self.occurs(a, b, 0)
-                {
-                    self.link(a, b)
+            (None, other) | (other, None) => {
+                let (var, ty) = if self.shape[a as usize].is_none() { (a, b) } else { (b, a) };
+                if matches!(other, Some(Shape::Known(Ty::Unit))) && (self.int_lit[var as usize] || self.float_lit[var as usize]) {
+                    return;
                 }
-            }
-            (other, None) => {
-                if !(matches!(other, Some(Shape::Known(Ty::Unit))) && (self.int_lit[b as usize] || self.float_lit[b as usize]))
-                    && !self.occurs(b, a, 0)
-                {
-                    self.link(b, a)
+                if self.occurs(var, ty, 0) {
+                    self.recursive_assignment.get_or_insert((var, ty));
+                } else {
+                    self.link(var, ty);
                 }
             }
             (Some(Shape::Ref(ma, x)), Some(Shape::Ref(mb, y))) => {
@@ -1308,7 +1309,7 @@ impl<'p> Solver<'p> {
                     params = sig.params.clone();
                 }
             }
-            let f = self.known(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params, ret })));
+            let f = self.known(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params, ret })));
             self.unify(v, f);
         }
     }
@@ -2124,6 +2125,26 @@ impl<'p> Solver<'p> {
                 if bounds.iter().any(|b| b.starts_with("AsyncFn")) {
                     self.unify_async_fn_bound(generics, self_ty, pv, g);
                 }
+                // (or a bound of a trait that a blanket impl gives the callables of a signature, nom's `F: Parser<I,
+                // O, E>` of `impl<I, O, E, F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`: that signature with
+                // the bound's arguments, so a combinator's result passed for F (`opt(char('-'))`) takes I from it)
+                if let Some(signature) = self.blanket_callable_bound(generics, self_ty, &bounds[..]) {
+                    let ks: Vec<u32> = signature.params.iter().map(|&t| self.known_g(t, pv)).collect();
+                    let kr = self.known_g(signature.ret, pv);
+                    match pv.get(g).copied().flatten() {
+                        Some(v) => match self.callable(v, ks.len()) {
+                            Some((cps, cr)) => {
+                                for (c, k) in cps.into_iter().zip(ks) {
+                                    self.unify(c, k);
+                                }
+                                self.unify(cr, kr);
+                            }
+                            None if self.defer > 0 && self.fn_bound_waits.len() < 64 => self.fn_bound_waits.push((v, ks, kr)),
+                            None => {}
+                        },
+                        None => {}
+                    }
+                }
                 continue;
             }
             let Some((_, ps, r)) = implied.map_or_else(|| bounds.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)), |b| crate::ast_summary::parse_fn_bound(&b)) else {
@@ -2150,6 +2171,31 @@ impl<'p> Solver<'p> {
                 self.fn_bound_waits.push((v, ks, kr));
             }
         }
+    }
+    /// The signature of the callables a blanket impl gives one of bounds' traits (`Parser<I, O, E>` of nom's `impl<I, O,
+    /// E, F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`), in the type parameters of generics: the impl's
+    /// with the bound's arguments
+    fn blanket_callable_bound(&self, generics: &[(String, Vec<String>)], self_ty: Option<Ty>, bounds: &[String]) -> Option<crate::types::FnTy> {
+        let prog = self.prog;
+        if !prog.tdb.has_callable_signatures() {
+            return None;
+        }
+        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        let mut found = None;
+        for bound in bounds {
+            let name = bound.split('<').next().unwrap_or(bound).trim();
+            if !prog.blanket_traits.contains(name) || !bound.contains('<') {
+                continue;
+            }
+            let Some((tr, arguments)) = crate::ast_summary::bound_args(bound) else { continue };
+            let Some(arguments) = arguments.iter().map(|a| prog.resolve_callable_bound_type(a, &names, generics, self_ty).ok()).collect::<Option<Vec<Ty>>>() else { continue };
+            let Some(signature) = prog.tdb.partial_closure_signature(prog, &tr, &arguments) else { continue };
+            if found.is_some() {
+                return None;
+            }
+            found = Some(signature.clone());
+        }
+        found
     }
     /// The Fn bound (parameters ps, result r) of a type parameter whose value is a callable with parameters cps and
     /// result cr: one with the other
@@ -2747,7 +2793,7 @@ impl<'p> Solver<'p> {
                     ps.push(self.resolve(self.adt_args[(st + i) as usize])?);
                 }
                 let ret = self.resolve(self.adt_args[(st + n) as usize])?;
-                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ps, ret })))
+                Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: abi.static_adt_output, foreign_abi: abi.foreign_abi, is_unsafe: abi.is_unsafe, params: ps, ret })))
             }
             Some(Shape::Clo(st, n)) => {
                 // クロージャの struct: 親の型引数 + キャプチャ + 注釈のない引数 + 戻り値

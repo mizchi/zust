@@ -13,18 +13,38 @@ pub fn which(name: &str) -> Option<PathBuf> {
         return Some(name.into());
     }
     let p = std::env::var_os("PATH")?;
-    std::env::split_paths(&p)
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
+    find_in_path(&p, name)
+}
+
+#[cfg(unix)]
+fn find_in_path(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // Unix PATH entries are unquoted byte strings. Borrow each directory
+    // and reuse the candidate buffer when probing a long search path.
+    let mut candidate = PathBuf::new();
+    for dir in path.as_bytes().split(|&b| b == b':') {
+        candidate.clear();
+        candidate.push(std::ffi::OsStr::from_bytes(dir));
+        candidate.push(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(not(unix))]
+fn find_in_path(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(path).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
 /// The linker executable to use. The default is wild > mold > rustup's rust-lld > ld.lld > ld.
 pub fn pick(requested: Option<&str>) -> Result<PathBuf, String> {
-    let cands: Vec<&str> = match requested {
-        Some("lld") => vec!["rust-lld", "ld.lld"],
-        Some("bfd") => vec!["ld.bfd", "ld"],
-        Some(l) => vec![l],
-        None => vec!["wild", "mold", "rust-lld", "ld.lld", "ld"],
+    let cands: &[&str] = match &requested {
+        Some("lld") => &["rust-lld", "ld.lld"],
+        Some("bfd") => &["ld.bfd", "ld"],
+        Some(l) => std::slice::from_ref(l),
+        None => &["wild", "mold", "rust-lld", "ld.lld", "ld"],
     };
     cands
         .iter()
@@ -215,4 +235,18 @@ pub fn link_many_with(cc: &str, requested: Option<&str>, objs: &[&Path], out: &P
         return Err(format!("{cc} failed: {st}"));
     }
     Ok(cc.to_string())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn linker_search_preserves_path_components() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    for bytes in [b"missing::src".as_slice(), b"/missing/\xff:src/:other", b"src:src"] {
+        let path = OsStr::from_bytes(bytes);
+        for name in ["link.rs", "Cargo.toml", "missing.rs"] {
+            let expected = std::env::split_paths(path).map(|d| d.join(name)).find(|path| path.is_file());
+            assert_eq!(find_in_path(path, name), expected);
+        }
+    }
 }

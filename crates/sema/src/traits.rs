@@ -1069,7 +1069,7 @@ impl TraitDb {
                     && let Some(params) = params.iter().map(|ty| p.resolve_g(ty, &gn).ok()).collect()
                     && let Ok(ret) = p.resolve_g(&ret, &gn)
                 {
-                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret }));
+                    db.callable_signatures.insert(ii, crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
                 }
             }
             if matches!(self_ty, Some(Ty::Struct(_))) && args.is_some() {
@@ -1082,7 +1082,7 @@ impl TraitDb {
                     let resolve = |ty| p.resolve_callable_bound_type(ty, &gn, &s.impl_generics, self_ty).ok();
                     let params = params.iter().map(resolve).collect::<Option<Vec<_>>>()?;
                     let ret = resolve(&ret)?;
-                    Some((index, crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret })))
+                    Some((index, crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret })))
                 }).collect();
                 if !signatures.is_empty() {
                     db.nominal_callable_bounds.entry(tr.clone()).or_default().insert(ii, signatures);
@@ -1225,6 +1225,24 @@ impl TraitDb {
             let (subject, owner, member, args) = Self::written_projection(syn)?;
             if std::iter::once(subject).chain(args).any(crate::program::syn_has_assoc) {
                 return None;
+            }
+            // For an unqualified GAT the syntactic base packs Self followed
+            // by the member arguments. Only accept an unambiguous owner.
+            if let Some((name, 0)) = crate::ast_types::gat_name(member) {
+                let TySyn::Tuple(parts) = subject else { return None };
+                let (base, params) = parts.split_first()?;
+                let subject @ Ty::Param(_) = p.resolve_g(base, names).ok()? else { return None };
+                let mut bounds = body.iter().filter(|pred| pred.ty == subject);
+                let bound = bounds.next()?;
+                if bounds.next().is_some() || owner.is_some_and(|tr| tr != bound.tr)
+                    || !args.is_empty() || bound.args.as_deref() != Some(&[])
+                    || !self.user.contains(&bound.tr) || !p.gat_declared_of(&bound.tr, name)
+                {
+                    return None;
+                }
+                let args = params.iter().map(|arg| p.resolve_g(arg, names).ok()).collect::<Option<Vec<_>>>()?;
+                projections.push(OverlapProjection { index, subject, owner: bound.tr.clone(), member: member.to_string(), args });
+                continue;
             }
             let subject = p.resolve_g(subject, names).ok()?;
             if !matches!(subject, Ty::Param(_)) {
@@ -2199,7 +2217,14 @@ impl TraitDb {
         // (the callee's type parameters by what the call gives them: the caller's parameters' placeholders by name)
         let arg_text = |k: usize| -> Option<String> {
             match args.get(k)? {
-                Ty::Struct(a) if p.structs[*a as usize].placeholder.is_some() => Some(p.structs[*a as usize].name.clone()).filter(|n| !n.starts_with('<')),
+                // Use the caller's parameter name in the reconstructed
+                // bound. A diagnostic name such as `T#` cannot be parsed
+                // inside `FnOnce(&mut View<T>)`.
+                Ty::Struct(a) if p.structs[*a as usize].placeholder.is_some() => {
+                    let (parent, slot) = p.placeholder_owner(*a)?;
+                    if parent != owner { return None; }
+                    Some(p.sigs.get(parent as usize)?.generics.get(slot as usize)?.0.clone())
+                }
                 &a if !p.has_param(a) && !p.holds_placeholder(a, 0) => Some(p.tn(a)),
                 _ => None,
             }
@@ -2929,7 +2954,7 @@ impl TraitDb {
             .then(|| (signature.params.as_slice(), known(signature.ret).then_some(signature.ret)))
     }
 
-    fn partial_closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static crate::types::FnTy> {
+    pub(crate) fn partial_closure_signature(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<&'static crate::types::FnTy> {
         if self.callable_signatures.is_empty() {
             return None;
         }
@@ -3013,6 +3038,54 @@ impl TraitDb {
     pub fn infer_bound_args_for_nonsuspending_callable(&self, p: &Program, subject: Ty, name: &str, args: &[Ty]) -> Option<Vec<Ty>> {
         let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: true, norm_depth: 0 };
         cx.infer_bound_args(subject, name, args, 8, None, true).ok().flatten()
+    }
+
+    /// A partially known tuple can identify the subject of an impl bound.
+    /// Infer its trait arguments, then normalize the projected tuple elements
+    /// and check the complete predicate before returning a candidate.
+    #[cold]
+    pub fn projected_tuple_subject(&self, p: &Program, tr: &str, fields: &[Ty]) -> Option<Ty> {
+        let [clause] = self.clauses.get(tr)?.as_slice() else { return None };
+        let Ty::Struct(id) = clause.self_ty? else { return None };
+        if !p.is_tuple(id) || !clause.where_ok || clause.args.as_deref() != Some(&[])
+            || clause.head.is_some() || clause.alias.is_some() || !self.user.contains(tr)
+        { return None; }
+        let pattern = &p.structs[id as usize].args;
+        if pattern.len() != fields.len() || !pattern.iter().any(|t| matches!(t, Ty::Assoc(_))) {
+            return None;
+        }
+        let mut sol = vec![None; clause.n];
+        for (&formal, &actual) in pattern.iter().zip(fields) {
+            if ground(p, actual, 0) && !matches!(formal, Ty::Assoc(_))
+                && !mtch(p, formal, actual, &mut sol, false, 0)
+            { return None; }
+        }
+        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: true, rigid_env: false, norm_depth: 0 };
+        for pred in &clause.body {
+            if pred.hr.is_some() || !pred.eqs_read || !pred.eqs.is_empty() { return None; }
+            let args = pred.args.as_ref()?;
+            if args.is_empty() { continue; }
+            let receiver = cx.isubst(pred.ty, &sol, 0)?;
+            let partial = args.iter().map(|&arg| cx.isubst(arg, &sol, 0).unwrap_or(Ty::Param(crate::program::HOLE))).collect::<Vec<_>>();
+            let inferred = cx.infer_bound_args(receiver, &pred.tr, &partial, 8, None, false).ok()??;
+            if !args.iter().zip(inferred).all(|(&formal, actual)| mtch(p, formal, actual, &mut sol, false, 0)) {
+                return None;
+            }
+        }
+        if cx.body(FUEL, clause, &sol) != Ans::Yes { return None; }
+        let resolved = pattern.iter().map(|&field| {
+            let Ty::Assoc(projection) = field else { return cx.isubst(field, &sol, 0) };
+            let (member, owner) = crate::ast_types::split_trait_assoc(&projection.name);
+            let mut owners = clause.body.iter().filter(|pred| {
+                pred.ty == projection.base && owner.is_none_or(|tr| tr == pred.tr) && cx.declares_binding(&pred.tr, member)
+            });
+            let pred = owners.next()?;
+            if owners.next().is_some() { return None; }
+            let receiver = cx.isubst(projection.base, &sol, 0)?;
+            let args = pred.args.as_ref()?.iter().map(|&t| cx.isubst(t, &sol, 0)).collect::<Option<Vec<_>>>()?;
+            cx.normalize(receiver, member, Some(&pred.tr), Some(&args))
+        }).collect::<Option<Vec<_>>>()?;
+        Some(Ty::Struct(p.instantiate(p.base_of(id), resolved).ok()?))
     }
 
     /// Recover the arguments of a nominal self type from a trait goal with known arguments.
@@ -3190,9 +3263,29 @@ impl TraitDb {
     }
 
     /// Use an exact concrete impl as a witness. Match its ordinary arguments before normalizing projections.
+    /// In coherence a projection that reduces directly to itself cannot
+    /// establish disjointness. Verify the cycle under the same substitution
+    /// that proves the two impl bodies. Other failed normalizations stay unknown.
+    fn recursive_gat(p: &Program, receiver: Ty, owner: &str, member: &str, args: &[Ty]) -> Option<()> {
+        let mut definitions = p.assocs.iter().filter(|a| a.trait_name == owner && a.name == member
+            && a.ngen == 0 && a.ngat == args.len() && a.self_ty == receiver);
+        let def = definitions.next()?;
+        if definitions.next().is_some() || !p.trait_parameters(owner).is_empty() { return None; }
+        let Ty::Assoc(next) = def.value else { return None };
+        let (name, tr) = crate::ast_types::split_trait_assoc(&next.name);
+        if tr != Some(owner) || crate::ast_types::gat_name(name) != Some((member, 0)) { return None; }
+        let Ty::Struct(id) = next.base else { return None };
+        if !p.is_tuple(id) { return None; }
+        let parts = &p.structs[id as usize].args;
+        // Skip the GAT parameter marker. Substitute only the inputs, since
+        // substituting the entire projected result would enter the cycle.
+        let subst = std::iter::once(Ty::Unit).chain(args.iter().copied()).collect::<Vec<_>>();
+        parts.iter().map(|&t| p.subst(t, &subst)).eq(std::iter::once(receiver).chain(args.iter().copied())).then_some(())
+    }
+
     #[cold]
     fn projected_overlap(&self, p: &Program, projected: &Clause, concrete: &Clause) -> Option<ProjectedOverlap> {
-        if concrete.n != 0 || !concrete.where_ok || !projected.where_ok || concrete.alias.is_some()
+        if !concrete.where_ok || !projected.where_ok || concrete.alias.is_some()
             || projected.alias.is_some() || concrete.head.is_some() || projected.head.is_some()
         {
             return None;
@@ -3201,6 +3294,21 @@ impl TraitDb {
         let known = concrete.args.as_deref()?;
         let patterns = projected.args.as_deref()?;
         let projections = self.overlap_projections.get(&projected.item)?;
+        // A shared witness suffices even if a type argument is free. Failure
+        // at this witness never proves two generic heads disjoint.
+        let witness;
+        let known = if concrete.n == 0 {
+            known
+        } else {
+            if !concrete.body.is_empty() || !projections.iter().any(|pr| crate::ast_types::gat_name(&pr.member).is_some()) {
+                return None;
+            }
+            witness = known.iter().map(|&t| match t {
+                Ty::Param(_) => Ty::Unit,
+                other => other,
+            }).collect::<Vec<_>>();
+            &witness
+        };
         let projection_at = |index| projections.iter().find(|projection| projection.index == index);
         if patterns.len() != known.len()
             || std::iter::once(subject).chain(known.iter().copied()).any(|t| !ground(p, t, 0) || has_ref(p, t, 0) || has_dyn(p, t, 0))
@@ -3229,12 +3337,16 @@ impl TraitDb {
             let value = if let Some(projection) = projection_at(index) {
                 let receiver = cx.isubst(projection.subject, &sol, 0)?;
                 let args = projection.args.iter().map(|&arg| cx.isubst(arg, &sol, 0)).collect::<Option<Vec<_>>>()?;
+                if let Some((member, 0)) = crate::ast_types::gat_name(&projection.member) {
+                    Self::recursive_gat(p, receiver, &projection.owner, member, &args)?;
+                    continue;
+                }
                 cx.normalize_binding(receiver, &projection.member, &projection.owner, Some(&args))?.0
             } else {
                 cx.isubst(pattern, &sol, 0)?
             };
             if value != actual {
-                if ground(p, value, 0) && matches!((head(p, value), head(p, actual)), (Some(a), Some(b)) if a != b) {
+                if concrete.n == 0 && ground(p, value, 0) && matches!((head(p, value), head(p, actual)), (Some(a), Some(b)) if a != b) {
                     return Some(ProjectedOverlap::Disjoint);
                 }
                 return None;
@@ -3305,11 +3417,78 @@ impl TraitDb {
         if g != p.subst(sb, &fin) || aa.iter().zip(ba.iter()).any(|(&x, &y)| p.subst(x, &fin) != p.subst(y, &fin)) {
             return None;
         }
-        let sub_b: Vec<Ty> = (0..b.n).map(|i| fin[a.n + i]).collect();
-        // (an unsized type for a parameter: the implicit `T: Sized` may be what tells the impls apart, which the
-        // clauses do not hold, so only a goal proved counts there)
+        if let Some(shared) = self.overlap_at(p, a, b, &fin, g) {
+            return Some(shared);
+        }
+        // Head unification can leave an existential variable. A blanket
+        // conversion may apply only at a concrete impl of a nested bound.
+        // Find candidate substitutions there, then prove *both* original
+        // impls with the same substitution, including associated equalities.
+        if a.exact && b.exact && fin.iter().any(|t| matches!(t, Ty::Param(i) if *i >= FREE)) {
+            return self.overlap_witness(p, a, b, &fin);
+        }
+        None
+    }
+
+    #[cold]
+    fn overlap_witness(&self, p: &Program, a: &Clause, b: &Clause, fin: &[Ty]) -> Option<Option<Ty>> {
+        // Matching types here erases regions. Do not instantiate a
+        // universally bound lifetime as an existential witness.
+        if a.body.iter().chain(&b.body).any(|w| w.hr.is_some() || w.raw.contains("for<") || w.raw.contains("for <")) {
+            return None;
+        }
+        let mut goals = Vec::new();
+        let enqueue = |c: &Clause, sub: &[Ty], goals: &mut Vec<(Ty, String, Vec<Ty>)>| {
+            for w in &c.body {
+                let Some(args) = &w.args else { continue };
+                let t = p.subst(w.ty, sub);
+                let args: Vec<_> = args.iter().map(|&x| p.subst(x, sub)).collect();
+                if !ground(p, t, 0) || args.iter().any(|&x| !ground(p, x, 0)) {
+                    goals.push((t, w.tr.clone(), args));
+                }
+            }
+        };
+        enqueue(a, &fin[..a.n], &mut goals);
+        enqueue(b, &fin[a.n..], &mut goals);
+        let mut seen = FxSet::default();
+        let mut fuel = FUEL;
+        while let Some((t, tr, args)) = goals.pop() {
+            if !seen.insert((t, tr.clone(), args.clone())) { continue; }
+            let Some(clauses) = self.clauses.get(&tr) else { continue };
+            for c in clauses {
+                let (Some(subject), Some(params)) = (c.self_ty, &c.args) else { continue };
+                if !c.exact || args.len() != params.len() { continue; }
+                fuel = fuel.checked_sub(1)?;
+                if c.n != 0 {
+                    let mut sol = vec![None; c.n];
+                    if mtch(p, subject, t, &mut sol, false, 0)
+                        && params.iter().zip(&args).all(|(&x, &y)| mtch(p, x, y, &mut sol, false, 0))
+                        && let Some(sub) = sol.into_iter().collect::<Option<Vec<_>>>()
+                    {
+                        enqueue(c, &sub, &mut goals);
+                    }
+                    continue;
+                }
+                let mut sol = vec![None; FREE as usize + fin.len()];
+                if !mtch(p, t, subject, &mut sol, false, 0)
+                    || !args.iter().zip(params).all(|(&x, &y)| mtch(p, x, y, &mut sol, false, 0))
+                { continue; }
+                if sol.iter().flatten().any(|&ty| has_ref(p, ty, 0)) { continue; }
+                let sub: Vec<_> = sol.into_iter().enumerate().map(|(i, x)| x.unwrap_or(Ty::Param(i as u8))).collect();
+                let concrete: Vec<_> = fin.iter().map(|&x| p.subst(x, &sub)).collect();
+                if concrete.iter().all(|&x| ground(p, x, 0) && !matches!(x, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)))
+                    && let Some(shared) = self.overlap_at(p, a, b, &concrete, p.subst(a.self_ty?, &concrete))
+                {
+                    return Some(shared);
+                }
+            }
+        }
+        None
+    }
+
+    fn overlap_at(&self, p: &Program, a: &Clause, b: &Clause, fin: &[Ty], g: Ty) -> Option<Option<Ty>> {
         let sized = fin.iter().all(|t| !matches!(t, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)));
-        for (c, sub) in [(a, &fin[..a.n]), (b, &sub_b[..])] {
+        for (c, sub) in [(a, &fin[..a.n]), (b, &fin[a.n..])] {
             for w in &c.body {
                 let t = p.subst(w.ty, sub);
                 let args: Option<Vec<Ty>> = w.args.as_ref().map(|v| v.iter().map(|&x| p.subst(x, sub)).collect());
@@ -5577,7 +5756,7 @@ impl Cx<'_> {
                     ps.push(self.isubst(x, sol, depth + 1)?);
                 }
                 let ret = self.isubst(f.ret, sol, depth + 1)?;
-                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: ps, ret }))
+                Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: f.static_adt_output, foreign_abi: f.foreign_abi, is_unsafe: f.is_unsafe, params: ps, ret }))
             }
             Ty::Struct(sid) if self.p.has_param(t) || has_assoc(self.p, t, 0) => {
                 let sd = &self.p.structs[sid as usize];
@@ -6296,6 +6475,7 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
                 _ => false,
             }
         }
+        (Ty::Dyn(a), Ty::Dyn(b)) if Program::dyn_impl_elided(a, b) => true,
         (Ty::Dyn(a), Ty::Dyn(b)) if a != b && p.has_param(pt) => {
             let mut inferred = sol.to_vec();
             if !p.match_ty_exact(pt, t, &mut inferred) || !p.same_dyn_alias_type(p.partial_subst(pt, &inferred), t) {
@@ -6365,7 +6545,7 @@ mod tests {
     #[test]
     fn default_call_exclusion_requires_concrete_function_pointer_types() {
         let p = program("trait Choose<T> {} impl Choose<u8> for fn(u16) {} impl Choose<fn(u16)> for () {}");
-        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params: vec![param], ret: Ty::Unit }));
+        let callback = |param| Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![param], ret: Ty::Unit }));
         let generic = callback(Ty::Struct(p.placeholder(0, 0, "T", &[])));
         assert!(!p.tdb.excludes_default_call(&p, generic, "Choose", &[Ty::U8], true));
         assert!(!p.tdb.excludes_default_call(&p, Ty::Unit, "Choose", &[generic], true));

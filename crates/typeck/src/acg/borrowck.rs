@@ -3508,11 +3508,27 @@ impl Cx<'_> {
     /// The scrutinee of `match` / `if let` / `while let` / a destructuring `let`. A place is read only if a pattern
     /// looks at the value (`let (a, _) = t;` and `match x { _ => .. }` do not read t / x); what it holds flows into the
     /// bindings (see bind_srcs)
+    /// Borrowing part of a constant array in a pattern needs static storage
+    /// just as an explicit shared borrow of the same literal does.
+    fn pattern_place(&mut self, e: &Expr, expected: Option<Ty>, pats: &[&Pat]) -> super::R<(Option<super::Place>, bool)> {
+        let place = self.scrutinee_as(e, expected)?;
+        if let Some(super::Place::Mem(_, _, t @ Ty::Array(..))) = place
+            && let Some(literal) = self.array_literal(e)
+            && pats.iter().any(|p| pat_binds_ref(p)) && !pats.iter().any(|p| pat_binds_ref_mut(p))
+            && super::is_promotable(self, literal) && !self.needs_drop(t)
+            && let Some((Some(addr), Ty::Ref(false, ty))) = self.promote(literal, Some(t))
+            && *ty == t
+        {
+            return Ok((Some(super::Place::Mem(addr, 0, t)), true));
+        }
+        Ok((place, false))
+    }
+
     pub(crate) fn bk_scrutinee(&mut self, e: &Expr, expected: Option<Ty>, pats: &[&Pat]) -> super::R<Option<super::Place>> {
         // (read first: the scrutinee may hold matches of its own)
         let in_let = std::mem::take(&mut self.bk.let_scrut);
         if !self.bk_on() {
-            return self.scrutinee_as(e, expected);
+            return self.pattern_place(e, expected, pats).map(|(p, _)| p);
         }
         let st = if super::is_place_expr(e) { self.bk_place(e).and_then(|x| x.1) } else { None };
         let quiet = super::is_place_expr(e) && !pats.iter().any(|p| pat_reads_ty(self, p, st));
@@ -3526,7 +3542,9 @@ impl Cx<'_> {
             && !pats.iter().any(|pat| pat_binds_ref(pat));
         let enclosing_tuple = std::mem::replace(&mut self.bk.tuple_scrutinee,
             if track_fields { tuple as *const Expr as usize } else { 0 });
-        let r = self.scrutinee_as(e, expected);
+        let place = self.pattern_place(e, expected, pats);
+        let promoted = matches!(place, Ok((_, true)));
+        let r = place.map(|(p, _)| p);
         self.bk.tuple_scrutinee = enclosing_tuple;
         if !track_fields || !matches!(r, Ok(Some(_))) {
             self.bk.scrut_fields = None;
@@ -3580,7 +3598,7 @@ impl Cx<'_> {
         // lift_common_prefix): the pattern matches through it, and `ref xs` borrows what it points to, which outlives
         // the temporary)
         let through_ref = !of_temp && matches!(scrut_t, Some(Ty::Ref(..))) && !pats.iter().any(|p| binds_ref_mut(p));
-        if self.bk.level >= 2 && !in_let && !through_ref && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) && (pats.iter().any(|p| binds_ref_mut(p)) || made_temp(self.prog, e)) {
+        if self.bk.level >= 2 && !promoted && !in_let && !through_ref && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) && (pats.iter().any(|p| binds_ref_mut(p)) || made_temp(self.prog, e)) {
             let id = self.bk.locals.len() as u32;
             let (ty, refs) = match scrut_t {
                 Some(t) => (t, self.bk_ty(t).1),
@@ -3602,7 +3620,7 @@ impl Cx<'_> {
         }
         // (`let ref mut x = 5;` / `let ref x = f();`: a temporary the `let` extends, which goes away with the block's
         // locals (returning x is E0515). Not a constant one, as `let x = &5;` (`let ref x = 5;`))
-        if self.bk.level >= 2 && in_let && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) {
+        if self.bk.level >= 2 && !promoted && in_let && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) {
             let m = pats.iter().any(|p| binds_ref_mut(p));
             if m || made_temp(self.prog, e) {
                 let id = self.bk.locals.len() as u32;
@@ -3842,6 +3860,33 @@ impl Cx<'_> {
         self.bk.pat_path = None;
     }
 
+    /// A method of a higher-ranked reference bound can return Self::Item
+    /// without a nominal placeholder. For a unique reference projection,
+    /// use the bounds on both the declaration and the projected type.
+    fn reference_projection_moves(&self, t: Ty) -> bool {
+        use crate::types::TySyn;
+        let Ty::Assoc(a) = t else { return false };
+        if a.base != Ty::Param(0) { return false; }
+        let sig = &self.prog.sigs[self.root as usize];
+        if sig.impl_of.is_some() || sig.trait_of.is_some() || sig.generics.len() != 1 { return false; }
+        let Some(preds) = self.prog.fn_preds.get(&self.root) else { return false };
+        let mut found = false;
+        let copy = |b: &String| self.prog.bound_implies(b, &["Copy"], false, 0);
+        for (subject, tr, bounds) in preds {
+            let TySyn::Assoc(base, name) = subject else { continue };
+            if crate::ast_types::split_trait_assoc(name).0 != a.name { continue; }
+            if found || !matches!(&**base, TySyn::Ref(_, inner) if matches!(&**inner, TySyn::Named(n) if n == &sig.generics[0].0))
+                || tr.is_empty() || self.prog.assoc_where_unread.contains(&(tr.clone(), a.name.clone()))
+                || bounds.iter().any(copy) || self.prog.assoc_bounds_of(tr, &a.name).is_some_and(|bs| bs.iter().any(copy))
+            {
+                return false;
+            }
+            if !preds.iter().any(|(ty, _, bs)| ty == &**base && bs.iter().any(|b| b == tr)) { return false; }
+            found = true;
+        }
+        found && !preds.iter().any(|(_, _, bs)| bs.iter().any(|b| b.contains(&a.name)))
+    }
+
     /// (Copy, may hold references), cached
     pub(crate) fn bk_ty(&mut self, t: Ty) -> (bool, bool) {
         // (a number, a bool, a char: Copy, no reference, not worth a lookup)
@@ -3853,7 +3898,7 @@ impl Cx<'_> {
         }
         // A predicate on the entire wrapper permits copies even when its
         // derive's bounds on the individual parameters cannot be proved.
-        let copy = is_copy(self.prog, t, 0) || self.has_structured_bound("Copy", t, &[]);
+        let copy = (is_copy(self.prog, t, 0) && !self.reference_projection_moves(t)) || self.has_structured_bound("Copy", t, &[]);
         let r = (copy, has_refs(self.prog, t, 0));
         self.bk.ty_info.insert(t, r);
         r
@@ -5515,6 +5560,21 @@ impl Cx<'_> {
         }
     }
 
+    // A projected input is invariant in its lifetime arguments. Ordinary
+    // shared reference inputs are contravariant and may be shortened away.
+    pub(crate) fn bk_borrowing_fn_ptr(&self, e: &Expr, t: Ty) -> bool {
+        if !matches!(t, Ty::Fn(_)) { return false; }
+        match strip_paren(e) {
+            Expr::Call(f, _) => self.callee(f).is_some_and(|(_, sig)| {
+                matches!(sig.ret, Ty::Fn(ft) if ft.params.iter().any(|p| matches!(p, Ty::Assoc(_))))
+                    && sig.ret_from & !(1 << 63) != 0
+            }),
+            Expr::Path(None, p) => super::ident_of(p).and_then(|n| self.bk_local_of(n))
+                .is_some_and(|id| self.bk.locals[id as usize].refs),
+            _ => false,
+        }
+    }
+
     /// Whether init calls a function whose `impl Trait` result may borrow from some argument.
     pub(crate) fn bk_opaque_call(&self, init: &Expr) -> bool {
         self.bk_borrowing_opaque_call(init).is_some()
@@ -5749,9 +5809,23 @@ impl Cx<'_> {
             && !rs.outlives.iter().any(|&(a, b)| a == outer || b == outer)
     }
 
+    // The specialized prelude Cow forms erase the borrowed lifetime.
+    // Cloning a Cow (including ToOwned) preserves that lifetime.
+    fn bk_cow_borrows_input(&self, id: u32) -> bool {
+        let sig = &self.prog.sigs[id as usize];
+        matches!(sig.params.as_slice(), [Ty::Ref(false, _)])
+            && matches!(sig.ret, Ty::Struct(sid) if matches!(self.std_struct_name(sid), "__CowStr" | "Cow"))
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+            && self.prog.names[id as usize].split('#').next().and_then(|n| n.rsplit("::").next())
+                .is_some_and(|n| matches!(n, "from" | "from_utf8_lossy" | "to_string_lossy"))
+    }
+
     /// Whether the result of calling id may borrow from its argument i (self is 0).
     pub(crate) fn bk_ret_from(&self, id: u32, i: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
+        if i == 0 && self.bk_cow_borrows_input(id) {
+            return true;
+        }
         if i == 0 && super::regionck::pinned_result_borrows_receiver(self.prog, sig) {
             return true;
         }
@@ -6939,12 +7013,45 @@ impl Cx<'_> {
         found
     }
 
+    /// Passing a shared reference as an explicitly identical type needs
+    /// no reborrow. The closure then captures the binding itself. An
+    /// elided lifetime in the turbofish still permits a shorter reborrow.
+    fn capture_same_reference(&self, f: &Expr, arg: &Expr, n: &str, idx: usize) -> Option<(BPlace, Ty)> {
+        use crate::parse::{GArg, Ty as P};
+        let Expr::Path(None, path) = f else { return None };
+        let written = &path.segs.last()?.args;
+        if written.is_empty() || !matches!(strip_paren(arg), Expr::Path(None, p) if ident_of(p) == Some(n)) { return None; }
+        let (place, Some(ty @ Ty::Ref(false, _))) = self.bk_rooted_at(arg, n)? else { return None };
+        let sig = self.prog.sigs.get(self.root as usize)?;
+        let slot = self.bk.params.iter().position(|&l| l == place.local)?;
+        if self.bk.params.len() != sig.params.len() || sig.params[slot] != ty { return None; }
+        let rs = sig.regions.as_deref()?;
+        let [lt] = rs.slots.get(slot)?.as_slice() else { return None };
+        let name = rs.lts.get(*lt as usize)?;
+        let target = &self.prog.sigs[self.fn_item(f)? as usize];
+        let Ty::Param(k) = target.params.get(idx)? else { return None };
+        let GArg::Ty(w @ P::Ref(Some(lifetime), false, _)) = written.iter()
+            .filter(|a| !matches!(a, GArg::Lifetime(_))).nth(*k as usize)? else { return None };
+        (lifetime == name && self.parse_ty(w).ok()? == ty).then_some((place, ty))
+    }
+
     /// The places rooted at the variable n that the closure body uses
     pub(crate) fn bk_cap_paths(&self, e: &Expr, n: &str, out: &mut Vec<(BPlace, Option<Ty>, CapMode, Sp)>) {
         // (destructuring a captured place captures the parts the patterns use: `let (ref mut x, _) = a;`)
         // (a use that captures nothing (`match a { [_, ..] => .. }`) is marked by a place of no local)
         let seen = BPlace { local: u32::MAX, proj: vec![] };
         match e {
+            Expr::Call(f, args) if matches!(&**f, Expr::Path(None, p) if p.segs.last().is_some_and(|s| !s.args.is_empty())) => {
+                self.bk_cap_paths(f, n, out);
+                for (i, arg) in args.iter().enumerate() {
+                    if let Some((place, ty)) = self.capture_same_reference(f, arg, n, i) {
+                        out.push((place, Some(ty), CapMode::Ref, err_pos(arg)));
+                    } else {
+                        self.bk_cap_paths(arg, n, out);
+                    }
+                }
+                return;
+            }
             // Await consumes a named mutable reference. An explicit reborrow captures through it.
             Expr::Unary(op, x, _) if op == "await" && matches!(strip_paren(x), Expr::Path(..)) => {
                 if let Some((p, t @ Some(Ty::Ref(true, _)))) = self.bk_rooted_at(x, n) {
@@ -7391,6 +7498,17 @@ impl Cx<'_> {
         self.bk.frames.pop().unwrap_or_default()
     }
 
+    /// Stop collecting, passing on the sources but the loans taken since there were `from` (the reference an explicit
+    /// `(&mut f).parse(i)` receiver is, which a result that does not borrow self does not hold; what the place holds
+    /// still flows)
+    pub(crate) fn bk_frame_end_but_loans_from(&mut self, from: usize) {
+        for s in self.bk_frame_end_quiet() {
+            if !matches!(s, Src::Loan(l) if l as usize >= from) {
+                self.bk.src(s);
+            }
+        }
+    }
+
     /// Stop collecting (the sources also flow into the enclosing frame: `let a = { let b = &x; b };`)
     pub(crate) fn bk_frame_end(&mut self) -> Vec<Src> {
         if !self.bk_on() {
@@ -7562,6 +7680,9 @@ impl Cx<'_> {
             }
             // (a call's result `impl Trait` that captures its arguments' borrows (`let a = display_len(&x);`, edition
             //  2024) holds them whatever its hidden type is (`usize`))
+            if self.bk_borrowing_fn_ptr(init, self.bk.locals[l as usize].ty) {
+                self.bk.locals[l as usize].refs = true;
+            }
             if let Some(callee) = self.bk_borrowing_opaque_call(init) {
                 self.bk.locals[l as usize].refs = true;
                 let sig = &self.prog.sigs[callee as usize];
@@ -7611,15 +7732,26 @@ impl Cx<'_> {
                 if !direct.is_empty() {
                     self.bk_ev(Ev::Keep(l, direct));
                 }
-                self.bk_lit_shadows(l, init);
+                self.bk_lit_shadows(l, init, false);
             }
+        }
+    }
+
+    /// A delayed initializer can be in a narrower scope than its binding.
+    /// Only track groups with no loans, so exiting that scope cannot lose
+    /// a field's sources. A later write still invalidates the projection.
+    pub(crate) fn bk_delayed_lit(&mut self, left: &Expr, init: &Expr) {
+        let Expr::Path(None, p) = strip_paren(left) else { return };
+        let Some(l) = ident_of(p).and_then(|n| self.bk_local_of(n)) else { return };
+        if self.bk.locals[l as usize].mutable == Some(false) {
+            self.bk_lit_shadows(l, init, true);
         }
     }
 
     /// A local bound from a struct literal of a struct whose fields each name at most one of its lifetimes (and no
     /// type parameter, no outlives bound relates them): a hidden local per lifetime holds what the fields of that
     /// lifetime hold, and a copy read out of one (`p.inp`) holds that, not what the other fields borrow (Bk::shadows)
-    fn bk_lit_shadows(&mut self, l: u32, init: &Expr) {
+    fn bk_lit_shadows(&mut self, l: u32, init: &Expr, delayed: bool) {
         let lit = strip_paren(init) as *const Expr as usize;
         let Some((addr, order, sources)) = self.bk.lit_fields.take() else { return };
         let local = &self.bk.locals[l as usize];
@@ -7673,8 +7805,10 @@ impl Cx<'_> {
         let mut made: Vec<(u8, u32)> = vec![];
         for (i, &(_, ty, _)) in def.fields.iter().enumerate() {
             let Some(Some(code)) = lts[i] else { continue };
-            if !super::borrowck::is_copy(self.prog, ty, 0) {
-                continue;
+            if delayed || !super::borrowck::is_copy(self.prog, ty, 0) {
+                if !wild.is_empty() || !groups.iter().any(|(c, srcs)| *c == code && srcs.is_empty()) {
+                    continue;
+                }
             }
             let hidden = match made.iter().find(|m| m.0 == code) {
                 Some(m) => m.1,
@@ -8534,7 +8668,7 @@ impl Cx<'_> {
                 if let Some(id) = self.fn_item(f) {
                     let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
                     for (i, a) in args.iter().enumerate() {
-                        if (user && self.bk_ret_from(id, i)) || self.bk_param_flows(id, i) {
+                        if (user && self.bk_ret_from(id, i)) || (i == 0 && self.bk_cow_borrows_input(id)) || self.bk_param_flows(id, i) {
                             self.bk_direct(a, out);
                         }
                     }

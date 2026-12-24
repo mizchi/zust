@@ -18,33 +18,32 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-23 01:20 UTC on `465dc47`: 580 of 887 crates build (83.0% of their downloads); 8303 errors in 304 packages.
+Survey of 2026-12-24 03:48 UTC on `b1b479b`: 600 of 887 crates build (84.4% of their downloads); 8294 errors in 278 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 2.4% | 15 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 1.1% | 7 |
-| 3 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | none yet (closed [#254](https://github.com/mizchi/zust/issues/254)) | 1.1% | 11 |
-| 4 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 1.0% | 8 |
-| 5 | E0277: std impls the prelude lacks, found as a bound | none yet (closed [#661](https://github.com/mizchi/zust/issues/661)) | 0.6% | 2 |
-| 6 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | none yet (closed [#659](https://github.com/mizchi/zust/issues/659)) | 0.5% | 2 |
-| 7 | unsupported expression in constant | none yet | 0.5% | 3 |
-| 8 | false E0119: impls read as overlapping | none yet (closed [#657](https://github.com/mizchi/zust/issues/657)) | 0.4% | 7 |
-| 9 | a const fn without a value | none yet | 0.4% | 4 |
-| 10 | parser: syntax zustc does not parse | none yet (closed [#257](https://github.com/mizchi/zust/issues/257)) | 0.3% | 3 |
-| 11 | false E0277: a bound zustc does not see | none yet (closed [#261](https://github.com/mizchi/zust/issues/261)) | 0.3% | 3 |
-| 12 | type annotations needed for an empty array | none yet | 0.3% | 0 |
+| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 2.5% | 14 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 1.3% | 9 |
+| 3 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 1.1% | 9 |
+| 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | none yet (closed [#659](https://github.com/mizchi/zust/issues/659)) | 1.0% | 8 |
+| 5 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | none yet (closed [#254](https://github.com/mizchi/zust/issues/254)) | 0.6% | 6 |
+| 6 | unsupported expression in constant | none yet | 0.5% | 3 |
+| 7 | type annotations needed for an empty array | none yet | 0.4% | 0 |
+| 8 | false E0277: a bound zustc does not see | none yet (closed [#261](https://github.com/mizchi/zust/issues/261)) | 0.3% | 4 |
+| 9 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.3% | 1 |
+| 10 | x86_64 intrinsics zustc lacks | none yet (closed [#666](https://github.com/mizchi/zust/issues/666)) | 0.3% | 1 |
+| 11 | parser: syntax zustc does not parse | none yet (closed [#257](https://github.com/mizchi/zust/issues/257)) | 0.2% | 3 |
+| 12 | E0277: std impls the prelude lacks, found as a bound | none yet (closed [#661](https://github.com/mizchi/zust/issues/661)) | 0.2% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
 | tier | issue | holds back | fixes | the largest |
 |---|---|---:|---:|---|
-| T2 | [#2088](https://github.com/mizchi/zust/issues/2088) | 0.1% | 1 | a captured value moved out of a closure without `move` by `x.try_into(… |
 | T2 | [#144](https://github.com/mizchi/zust/issues/144) | 0.0% | 1 | `impl<T: Tr> Tr for &T` |
 
-The next tier of the ratchet, the top 400: 19 crates to make build, 29 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): constant_time_eq, aes, jiff, tokio-tungstenite, filetime, dirs, dirs-sys, brotli-decompressor, combine, crypto-bigint, ff, bstr, gimli, curve25519-dalek, prost-types, serde_with, tonic (+1), bindgen (+4), zip (+5).
+The next tier of the ratchet, the top 400: 15 crates to make build, 24 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): constant_time_eq, aes, filetime, dirs, dirs-sys, crypto-bigint, ff, bstr, gimli, curve25519-dalek, prost-types, serde_with, tonic (+1), bindgen (+3), zip (+5).
 
-No issue yet, the next to file: mismatched types (to sort by cause) (2.4%, closed #259); methods zustc does not find (std methods the prelude lacks; … (1.1%, closed #256); a crate's own item zustc cannot find (resolution, cfg, a mac… (1.1%, closed #254); value paths zustc cannot resolve (1.0%, closed #265); E0277: std impls the prelude lacks, found as a bound (0.6%, closed #661).
+No issue yet, the next to file: mismatched types (to sort by cause) (2.5%, closed #259); methods zustc does not find (std methods the prelude lacks; … (1.3%, closed #256); value paths zustc cannot resolve (1.1%, closed #265); type parameters left unsolved (const generics, `_` in turbof… (1.0%, closed #659); a crate's own item zustc cannot find (resolution, cfg, a mac… (0.6%, closed #254).
 
 <!-- /crate-priorities -->
 
