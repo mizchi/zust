@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798105592025,
+  "lastUpdate": 1798105602158,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -368836,6 +368836,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 545.965,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "72287809b7fd9785efe7576a7f2b245d31f685d8",
+          "message": "Improve Rust UI compatibility across projections, callbacks, async frames, macro scope and x86-64 calls (#2549)\n\nPart of #2494, #86 and #87. Includes #2543, #2544, #2546, #2548, #2552, #2554 and #2555.",
+          "timestamp": "2026-12-24T18:15:30+09:00",
+          "tree_id": "9472efa498eae62ad13aab2dc676389e7f99f6c3",
+          "url": "https://github.com/mizchi/zust/commit/72287809b7fd9785efe7576a7f2b245d31f685d8"
+        },
+        "date": 1798105600901,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.151,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.136,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.405,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 38.884,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.64,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.431,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.789,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 677.852,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 486.035,
             "unit": "MiB"
           }
         ]
