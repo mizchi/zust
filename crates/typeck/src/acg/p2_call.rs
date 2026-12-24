@@ -7816,10 +7816,19 @@ impl Cx<'_> {
                     }
                 }
             }
-            if referent_only && let Some((p, Some(Ty::Ref(_, u)))) = self.bk_place(recv)
+            // A by-value method can implicitly copy *r, e.g. r.map(f) on &Option<&str>.
+            // Only the references inside the copy can escape through the receiver.
+            let copied_self = ev.is_none() && !matches!(bk_recv_ty, Ty::Ref(..))
+                && matches!(strip_paren(recv), Expr::Path(None, _))
+                && matches!(self.peek(recv), Some(Ty::Ref(_, u)) if *u == bk_recv_ty)
+                && self.bk_ty(bk_recv_ty) == (true, true);
+            if (referent_only || copied_self) && let Some((p, Some(Ty::Ref(_, u)))) = self.bk_place(recv)
                 && let Some(at) = recv_mark.0.checked_sub(1)
             {
                 let c = self.bk_copy_out_of(p.local, *u);
+                if copied_self {
+                    self.bk.referent_copies.insert(e as *const Expr as usize, vec![c]);
+                }
                 if let Some(frame) = self.bk.frames.get_mut(at).filter(|f| f.len() >= recv_mark.1) {
                     for s in &mut frame[recv_mark.1..] {
                         if *s == borrowck::Src::Local(p.local) {
