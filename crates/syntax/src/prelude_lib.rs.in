@@ -18992,9 +18992,8 @@ impl<T> AtomicPtr<T> {
 // and leaves its value in a packet that it and the JoinHandle share; `join` waits for the thread (pthread_join) and
 // takes the value. A thread is never switched by the runtime: the kernel runs them in parallel, so everything they
 // share goes through atomic instructions and futexes (Arc, the atomics, park, Mutex, Condvar, RwLock, Once, OnceLock,
-// the channels), with std's state machines. A panic in a spawned thread prints its message (as thread '<unnamed>'),
-// runs the thread's thread_local! drops and ends the thread, whose `join` gives Err. There is no unwinding: the
-// thread's other values are not dropped, and a Mutex it holds stays locked (std's is unlocked, poisoned).
+// the channels), with std's state machines. A spawned thread catches panics at its boundary. Registered cleanups
+// release guards and poison exclusive locks before join returns the panic payload.
 // (formal/tla/ArcDrop.tla is the check Arc's count follows)
 // (one function per extern block: the prelude is cut down to what a program uses, block by block)
 unsafe extern "C" {
@@ -22360,12 +22359,15 @@ pub fn __exr_ptr_map_addr<F: FnOnce(usize) -> usize>(addr: usize, map: F) -> usi
 // value last: `Arc<Mutex<dyn Obs>>` from an `Arc<Mutex<Sum>>`)
 pub struct Mutex<T: ?Sized> {
     locked: u32,
+    poisoned: u32,
     val: T,
 }
 
 pub struct MutexGuard<T: ?Sized> {
     p: *mut T,
     m: *mut u32,
+    poisoned: *mut u32,
+    panicking: bool,
 }
 
 fn __exr_lock(m: *mut u32) {
@@ -22415,36 +22417,45 @@ impl<T: Debug> Debug for Mutex<T> {
         } else {
             d.field("data", &"<locked>");
         }
-        d.field("poisoned", &false);
+        d.field("poisoned", &self.is_poisoned());
         d.finish_non_exhaustive()
     }
 }
 
 impl<T> Mutex<T> {
     pub const fn new(v: T) -> Mutex<T> {
-        Mutex { val: v, locked: 0 }
+        Mutex { val: v, locked: 0, poisoned: 0 }
     }
     pub fn into_inner(self) -> Result<T, PoisonError<T>> {
-        Ok(self.val)
+        __exr_lock_result(self.is_poisoned(), self.val)
     }
 }
 
 impl<T: ?Sized> Mutex<T> {
+    pub fn is_poisoned(&self) -> bool {
+        __exr_atomic_load(&self.poisoned as *const u32 as *mut u32) != 0
+    }
+    pub fn clear_poison(&self) {
+        __exr_atomic_store(&self.poisoned as *const u32 as *mut u32, 0);
+    }
     fn __m(&self) -> *mut u32 {
         &self.locked as *const u32 as *mut u32
     }
     pub fn lock(&self) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> {
         let m = self.__m();
         __exr_lock(m);
-        Ok(MutexGuard { p: &self.val as *const T as *mut T, m: m })
+        __exr_lock_result(self.is_poisoned(), MutexGuard { p: &self.val as *const T as *mut T, m: m, poisoned: &self.poisoned as *const u32 as *mut u32, panicking: __core_panicking() })
     }
     pub fn get_mut(&mut self) -> Result<&mut T, PoisonError<&mut T>> {
-        Ok(&mut self.val)
+        __exr_lock_result(self.is_poisoned(), &mut self.val)
     }
 }
 
-// `std::sync::PoisonError`, the Err of a Mutex's lock: none comes here (a panic does not unwind, so no lock is
-// poisoned), but a program handles it, `Err(e) => e.into_inner()` (#256)
+// A poisoned lock still hands ownership of its guard to the caller for recovery.
+fn __exr_lock_result<T>(poisoned: bool, value: T) -> Result<T, PoisonError<T>> {
+    if poisoned { Err(PoisonError::new(value)) } else { Ok(value) }
+}
+
 pub struct PoisonError<T> {
     guard: T,
 }
@@ -22507,6 +22518,10 @@ impl<T: Display> Display for MutexGuard<T> {
 
 impl<T: ?Sized> Drop for MutexGuard<T> {
     fn drop(&mut self) {
+        // A guard acquired by a destructor during unwinding did not cross a panic.
+        if !self.panicking && __core_panicking() {
+            __exr_atomic_store(self.poisoned, 1);
+        }
         __exr_unlock(self.m);
     }
 }
@@ -22539,13 +22554,13 @@ impl Condvar {
         __exr_unlock(guard.m);
         __exr_futex_wait(self.__p(), n);
         __exr_lock(guard.m);
-        Ok(guard)
+        __exr_lock_result(__exr_atomic_load(guard.poisoned) != 0, guard)
     }
     pub fn wait_while<T, F: FnMut(&mut T) -> bool>(&self, guard: MutexGuard<T>, condition: F) -> Result<MutexGuard<T>, PoisonError<MutexGuard<T>>> {
         let mut g = guard;
         let mut condition = condition;
         while condition(unsafe { &mut *g.p }) {
-            g = self.wait(g).unwrap();
+            g = self.wait(g)?;
         }
         Ok(g)
     }
@@ -22558,7 +22573,7 @@ impl Condvar {
         // not a timeout)
         let timed_out = __exr_futex_wait_timed_out(self.__p(), n, &ts);
         __exr_lock(guard.m);
-        Ok((guard, WaitTimeoutResult(timed_out)))
+        __exr_lock_result(__exr_atomic_load(guard.poisoned) != 0, (guard, WaitTimeoutResult(timed_out)))
     }
     pub fn notify_one(&self) {
         __exr_atomic_xadd(self.__p(), 1);
@@ -22644,6 +22659,7 @@ struct __RwState {
     st: u32,
     seq: u32,
     waiting: u32,
+    poisoned: u32,
 }
 
 // (`T: ?Sized` as std's, the value last: `Arc<RwLock<dyn Obs + Send + Sync>>` from an `Arc<RwLock<Sum>>`)
@@ -22660,6 +22676,7 @@ pub struct RwLockReadGuard<T: ?Sized> {
 pub struct RwLockWriteGuard<T: ?Sized> {
     p: *mut T,
     l: *mut __RwState,
+    panicking: bool,
 }
 
 // (wait for the lock to be free for a reader (or a writer) once; the caller tries again)
@@ -22695,14 +22712,20 @@ impl<T: Default> Default for RwLock<T> {
 
 impl<T> RwLock<T> {
     pub const fn new(v: T) -> RwLock<T> {
-        RwLock { val: v, __rw: __RwState { st: 0, seq: 0, waiting: 0 } }
+        RwLock { val: v, __rw: __RwState { st: 0, seq: 0, waiting: 0, poisoned: 0 } }
     }
     pub fn into_inner(self) -> Result<T, PoisonError<T>> {
-        Ok(self.val)
+        __exr_lock_result(self.is_poisoned(), self.val)
     }
 }
 
 impl<T: ?Sized> RwLock<T> {
+    pub fn is_poisoned(&self) -> bool {
+        __exr_atomic_load(&self.__rw.poisoned as *const u32 as *mut u32) != 0
+    }
+    pub fn clear_poison(&self) {
+        __exr_atomic_store(&self.__rw.poisoned as *const u32 as *mut u32, 0);
+    }
     fn __l(&self) -> *mut __RwState {
         &self.__rw as *const __RwState as *mut __RwState
     }
@@ -22719,7 +22742,7 @@ impl<T: ?Sized> RwLock<T> {
             }
             __exr_rw_wait(l, false);
         }
-        Ok(RwLockReadGuard { p: &self.val as *const T, l: l })
+        __exr_lock_result(self.is_poisoned(), RwLockReadGuard { p: &self.val as *const T, l: l })
     }
     pub fn write(&self) -> Result<RwLockWriteGuard<T>, PoisonError<RwLockWriteGuard<T>>> {
         let l = self.__l();
@@ -22727,10 +22750,10 @@ impl<T: ?Sized> RwLock<T> {
         while __exr_atomic_cas(st, 0, 4294967295) != 0 {
             __exr_rw_wait(l, true);
         }
-        Ok(RwLockWriteGuard { p: &self.val as *const T as *mut T, l: l })
+        __exr_lock_result(self.is_poisoned(), RwLockWriteGuard { p: &self.val as *const T as *mut T, l: l, panicking: __core_panicking() })
     }
     pub fn get_mut(&mut self) -> Result<&mut T, PoisonError<&mut T>> {
-        Ok(&mut self.val)
+        __exr_lock_result(self.is_poisoned(), &mut self.val)
     }
 }
 
@@ -22766,6 +22789,9 @@ impl<T: ?Sized> RwLockWriteGuard<T> {
 impl<T: ?Sized> Drop for RwLockWriteGuard<T> {
     fn drop(&mut self) {
         unsafe {
+            if !self.panicking && __core_panicking() {
+                __exr_atomic_store(&mut (*self.l).poisoned as *mut u32, 1);
+            }
             __exr_atomic_store(&mut (*self.l).st as *mut u32, 0);
         }
         __exr_rw_wake(self.l);
@@ -38047,8 +38073,10 @@ impl<'a> dyn Any + Send + Sync + 'a {
     }
 }
 
-// `std::sync::LockResult` / `TryLockResult` / `TryLockError`: what lock / read / write and their try_ forms give. No
-// lock is ever poisoned here (a panic does not unwind), so the Err of a try_ form is WouldBlock: the lock is held
+fn __exr_try_lock_result<T>(poisoned: bool, guard: T) -> Result<T, TryLockError<T>> {
+    if poisoned { Err(TryLockError::Poisoned(PoisonError::new(guard))) } else { Ok(guard) }
+}
+
 pub type LockResult<Guard> = Result<Guard, PoisonError<Guard>>;
 pub type TryLockResult<Guard> = Result<Guard, TryLockError<Guard>>;
 
@@ -38090,12 +38118,8 @@ impl<T: ?Sized> Mutex<T> {
         if __exr_atomic_cas(m, 0, 1) != 0 {
             return Err(TryLockError::WouldBlock);
         }
-        Ok(MutexGuard { p: &self.val as *const T as *mut T, m: m })
+        __exr_try_lock_result(self.is_poisoned(), MutexGuard { p: &self.val as *const T as *mut T, m: m, poisoned: &self.poisoned as *const u32 as *mut u32, panicking: __core_panicking() })
     }
-    pub fn is_poisoned(&self) -> bool {
-        false
-    }
-    pub fn clear_poison(&self) {}
 }
 
 impl<T: ?Sized> RwLock<T> {
@@ -38112,7 +38136,7 @@ impl<T: ?Sized> RwLock<T> {
                 break;
             }
         }
-        Ok(RwLockReadGuard { p: &self.val as *const T, l: l })
+        __exr_try_lock_result(self.is_poisoned(), RwLockReadGuard { p: &self.val as *const T, l: l })
     }
     // (a writer or a reader holds it: WouldBlock)
     pub fn try_write(&self) -> Result<RwLockWriteGuard<T>, TryLockError<RwLockWriteGuard<T>>> {
@@ -38121,12 +38145,8 @@ impl<T: ?Sized> RwLock<T> {
         if __exr_atomic_cas(st, 0, 4294967295) != 0 {
             return Err(TryLockError::WouldBlock);
         }
-        Ok(RwLockWriteGuard { p: &self.val as *const T as *mut T, l: l })
+        __exr_try_lock_result(self.is_poisoned(), RwLockWriteGuard { p: &self.val as *const T as *mut T, l: l, panicking: __core_panicking() })
     }
-    pub fn is_poisoned(&self) -> bool {
-        false
-    }
-    pub fn clear_poison(&self) {}
 }
 
 // (a NUL inside a path would end it there: std's InvalidInput. A loop, not `p.iter().any(..)`: the slice's iterator is

@@ -41,6 +41,9 @@ pub struct Params<U> {
     pub mod_inv: U64,
 }
 fn main() {
+    const N: usize = const { 2 };
+    let bytes = [0u8; N];
+    assert_eq!(bytes.len(), 2);
     let p = Params { one: U256 { limbs: [Limb(1); 4] }, mod_inv: U64 { limbs: [Limb(7)] } };
     println!("{} {} {:?}", nlimbs(64), nlimbs(130), p);
 }

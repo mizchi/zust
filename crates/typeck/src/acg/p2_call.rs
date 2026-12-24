@@ -4867,6 +4867,15 @@ impl Cx<'_> {
             let bounds = bsig.trait_of.as_deref().or(bsig.impl_trait.as_deref()).and_then(|tr| self.prog.blanket_bounds.get(tr));
             let prog = self.prog;
             let holds = |t: Ty| bounds.is_none_or(|bs| blanket_impls_hold(prog, t, bs, &mut vec![], &mut vec![]));
+            // With an existing &&S the first receiver already has the
+            // &Self shape for Self = &S. Do not strip both references.
+            if !own && let Some(Ty::Ref(false, inner @ Ty::Ref(false, Ty::Struct(_)))) = pt
+                && matches!(bsig.params.first(), Some(Ty::Ref(false, Ty::Param(k))) if bsig.self_ty == Some(Ty::Param(*k)))
+                && bounds.is_some() && holds(*inner)
+            {
+                let args: Vec<&Expr> = std::iter::once(recv).chain(margs).collect();
+                return self.call_fn(bid, None, &args, tf, expected, msp.at);
+            }
             // (a `&self` method of a blanket impl whose bounds hold of a reference to a type of the program's and not of
             // the type: der's `OctetStringRef::new(b)?.encoded_len()` with `impl<T: EncodeValue + Tagged + ?Sized> Encode
             // for T` and `impl EncodeValue for &OctetStringRef`. rustc's probe goes from Self = OctetStringRef, whose

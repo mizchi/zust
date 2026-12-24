@@ -518,6 +518,9 @@ impl Session {
         {
             return Err(error);
         }
+        let mut mismatches = Vec::new();
+        super::const_literal_errors(&a, src, &mut mismatches);
+        if !mismatches.is_empty() { return Err(mismatches.join("\n")); }
         let obj = self.compile_object(&a, src, &mut rep, Some(tm)).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
         if let Some(e) = &a.late_err {
             return Err(super::unhoist_err(&a, e.clone()));

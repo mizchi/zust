@@ -43,6 +43,8 @@ impl_uint_concat_split_even! {
 }
 fn half<T: Split<1>>(_: T) -> usize where T::Output: Sized { std::mem::size_of::<T::Output>() }
 fn main() {
+    let part: Uint<{ U128::LIMBS / 2 }> = Uint { limbs: [5] };
+    assert_eq!((part.limbs.len(), part.limbs[0]), (1, 5));
     println!("{} {} {}", U128::LIMBS, U256::BITS, <U64>::LIMBS * 3);
     let z = U256::ZERO;
     let h: <U256 as Split<2>>::Output = Uint { limbs: [1, 2] };
