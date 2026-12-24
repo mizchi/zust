@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798153219669,
+  "lastUpdate": 1798153230568,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -371800,6 +371800,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 451.703,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9c95aa90b07de2a73cd1cb01126eb952b718c730",
+          "message": "Preserve generic slice bounds in iterator callbacks and restore the traits KPI build (#2597)\n\nPart of #2496. Verified both native backends on the generated traits benchmark before and after editing.\n\nBoth test shards passed. The only crate ratchet failure, tokio[full] E0525, reproduces unchanged on the CI base e8ed985725. Tracked by #2606.",
+          "timestamp": "2026-12-25T06:33:04+09:00",
+          "tree_id": "c2cb2f36aa68305782c484e5f2699735bf1f143c",
+          "url": "https://github.com/mizchi/zust/commit/9c95aa90b07de2a73cd1cb01126eb952b718c730"
+        },
+        "date": 1798153229035,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.388,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.713,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.143,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 44.585,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.581,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.317,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.888,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 738.559,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 451.688,
             "unit": "MiB"
           }
         ]
