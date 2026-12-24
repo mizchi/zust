@@ -6624,6 +6624,15 @@ impl Cx<'_> {
             };
             match sig.params.first().copied() {
                 Some(t @ Ty::Struct(s)) if prog.base_of(s) == pin => {
+                    // A blanket trait method on Pin must not hide a pointee's
+                    // inherent method taking that very Pin by value.
+                    if prog.base_of(owner) == pin && sig.impl_trait.is_some()
+                        && let Some((_, Ok(selected))) = pin_target_method
+                        && prog.sigs[selected as usize].impl_trait.is_none()
+                        && prog.sigs[selected as usize].trait_of.is_none()
+                    {
+                        return false;
+                    }
                     // The original Pin receiver step already checked concrete methods on this pointee.
                     if sig.trait_of.is_none() && pin_target.is_some_and(|(_, target)| target == owner || (sig.impl_trait.is_some() && pin_target_method.is_some() && prog.base_of(target) == pin))
                         && pin_target_method != Some((owner, Ok(id)))
