@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798094327745,
+  "lastUpdate": 1798094338943,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -367468,6 +367468,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 524.121,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dbf0343a1c1e8da3f468634547cd8e3e75804c7e",
+          "message": "zustscript: an exported Option<T> is T | undefined to TS code (#2520)\n\n* zustscript: run .zsc files in Node next to TypeScript, without a build\n\n`node --import zustscript/register app.ts`: a resolve and load hook that has\nzsc compile each .zsc file as it is imported, in its own place. TypeScript and\nzustscript files of one directory import each other. `--no-native-exports`\nleaves out what a JavaScript module cannot export, for loaders.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: the hook's TODO line after the content mapper's\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: import a TypeScript file's functions, with the types it declares\n\n`import { label } from \"./unit.ts\"` is the `extern \"./unit.js\" fn` that\nmatches the TS declaration: parameters that may be left out and nullable\nresults are `Option`, promises, callbacks, tuples and type parameters are\nread, and types that the TS file imports are followed. What cannot be read is\nan error at its place in the TS file. Completion, hover and definition know\nthese functions. `--check-externs` now writes a TS union by its own values.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: build a directory at once, next to what tsc writes\n\n`zsc src -o dist` compiles every .zsc file under src to its own place in dist,\nwith one runtime at the root, a few files at a time. With tsc's output in the\nsame directory, TypeScript and zustscript import each other's JavaScript. Two\nsources of one output, and imports that leave the directory and find nothing,\nare errors.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: plugins for Vite, Rollup, Rolldown and esbuild\n\nThey compile a .zsc file as it is imported, on the same code as the Node\nhook. Vite's dev server compiles a file again when one it reads changes, types\nonly included, and shows errors at their places. The new `--deps` prints the\nfiles zsc read. The wasm glue fetches a URL that is not a file, so a .wasm can\nbe inside the JavaScript in Node too, and the hook leaves no file on the disk.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: enums as TS discriminated unions: named fields, @tag(kind) and = \"circle\"\n\nA variant can name its fields (`Circle { r: f64 }`), an enum the property that\nholds the tag (`@tag(kind)`) and a variant its tag (`= \"circle\"`), so the JS and\nthe .d.ts are the union TS code writes. The members of a union read from TS go\nby their names too, and one of numbers crosses to wasm as slots.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: an exported function's Option<T> is T | undefined to TS code\n\nTS code calls an exported function with an `Option` through a function that\nconverts it, as an extern's result and arguments are; the zustscript modules\nimport the function itself. --check-externs no longer compares the functions of\nother zustscript modules, which failed on every one that takes a number.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zsc: plugins for Vite, Rollup, Rolldown and esbuild (#2507)\n\nThey compile a .zsc file as it is imported, on the same code as the Node\nhook. Vite's dev server compiles a file again when one it reads changes, types\nonly included, and shows errors at their places. The new `--deps` prints the\nfiles zsc read. The wasm glue fetches a URL that is not a file, so a .wasm can\nbe inside the JavaScript in Node too, and the hook leaves no file on the disk.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>\n\n* zustscript: a module whose variants have named fields can be imported\n\nAn imported module is checked on its own, without the pass that rewrites the\nnamed forms, so every use of one in it was an error.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T05:53:09Z",
+          "tree_id": "4d2b03efacfa0a5b59220eb8a923a5ebfd20d692",
+          "url": "https://github.com/mizchi/zust/commit/dbf0343a1c1e8da3f468634547cd8e3e75804c7e"
+        },
+        "date": 1798094337664,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.101,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.389,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.192,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 21.735,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.239,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.435,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.429,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 680.473,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 542.07,
             "unit": "MiB"
           }
         ]
