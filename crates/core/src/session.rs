@@ -4656,8 +4656,7 @@ impl Session {
         }
         // (one look at the program's own text for `dyn`, for E0038's check and, in a standalone file, every `dyn` for
         // the check below)
-        let standalone = (self.ctx.map.inputs.is_empty() || self.ctx.standalone_path && self.ctx.map.inputs.len() == 1)
-            && self.ctx.deps.is_empty();
+        let standalone = self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty();
         let user_text = items[..user].last().map_or(&b""[..], |l| &src.as_bytes()[..l.end.min(src.len())]);
         let dyn_at: Vec<usize> = if standalone {
             let mut at = Vec::with_capacity(64);
@@ -4672,6 +4671,8 @@ impl Session {
             if let Some(e) = unknown_trait_bound(&prog, &src, src0, &items, &sums, user, self.edition(), &externs, &dyn_at) {
                 return Err(e);
             }
+        }
+        if standalone || self.ctx.standalone_path && self.ctx.map.inputs.len() == 1 && self.ctx.deps.is_empty() {
             if let Some(e) = unknown_item_type(&prog, &src, src0, &items, &sums, user) {
                 return Err(e);
             }

@@ -875,6 +875,32 @@ fn shift_trap_lines(b: &mut Blob, from: u32, to: u32) -> bool {
     true
 }
 
+/// A body without a concrete caller is checked speculatively. Only
+/// propagate established obligations and ownership errors. A failed
+/// lowering, incomplete name resolution, or missing inference context
+/// here need not be a source error (e.g. asm or a DST coercion).
+fn definitive_body_error(error: &str) -> bool {
+    let message = error.split_once(": ").map_or(error, |(_, message)| message);
+    if let Some(types) = message.strip_prefix("mismatched types: expected `")
+        && let Some((expected, found)) = types.split_once("`, found `")
+    {
+        let found = found.split('`').next().unwrap_or("");
+        // Generic placeholders, region subtyping, unsizing and local
+        // aliases need the caller context before rejecting a coercion.
+        return ![expected, found].iter().any(|ty| ty.contains(['#', '\'', '[', '(', '*']))
+            && (expected.strip_prefix('&') == Some(found)
+                || expected.contains('<') && found.contains('<')
+                || crate::types::Ty::prim(expected).is_some());
+    }
+    ["(E0275)", "(E0277)", "(E0284)", "(E0373)", "(E0505)", "(E0512)", "(E0700)", "(E0716)", "(E0803)"]
+        .iter().any(|code| message.ends_with(code))
+        || message.starts_with("use of moved value")
+        || message.starts_with("cannot move out of")
+        || message.starts_with("lifetime may not live long enough")
+        || message.starts_with("implementation of `") && message.contains("is not general enough")
+        || message.starts_with("expected a `Fn") && message.contains("its bounds give it for one lifetime only")
+}
+
 /// Reachability controls what is linked. The rest of this crate still
 /// needs type and borrow checks. Reuse the build's instances so bodies
 /// which contributed code aren't checked twice, and use the same
@@ -896,7 +922,11 @@ fn check_unlinked(a: &Analysis, insts: Insts, emitted: &FxMap<u32, Blob>) -> R<(
         while !wave.is_empty() {
             for id in wave.drain(..) {
                 if checked.insert(id) && !emitted.contains_key(&id) {
-                    compile_body(a, &insts, id, &mode)?;
+                    if let Err(error) = compile_body(a, &insts, id, &mode)
+                        && definitive_body_error(&error)
+                    {
+                        return Err(error);
+                    }
                 }
             }
             let mut g = insts.lock().unwrap();
