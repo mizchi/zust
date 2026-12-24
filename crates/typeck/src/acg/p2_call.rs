@@ -16947,6 +16947,13 @@ impl Cx<'_> {
                         }
                         let source = if filter_callback_captures { self.bk_unconfined(source) } else { Some(source) };
                         if let Some(source) = source {
+                            // A returned call can carry the callback's output even though
+                            // the callback type itself does not occur in the result.
+                            if callback_output && !sig0.has_self
+                                && matches!(fb, Some((_, Ty::Param(k))) if names_param(self.prog, sig0.ret, k, 0))
+                            {
+                                self.bk.returned_calls.entry(*a as *const Expr as usize).or_default().push(source);
+                            }
                             self.bk.src(source);
                         }
                     }
