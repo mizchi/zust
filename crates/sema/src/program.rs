@@ -1110,7 +1110,7 @@ pub struct RefImplFn {
     pub mutable: bool,
     /// the impl's fn (`T::__ref_m`), or None for the trait's default
     pub f: Option<u32>,
-    /// how the method takes self: 0 `self`, 1 `&self`, 2 `&mut self`
+    /// how the method takes self: 0 `self`, 1 `&self`, 2 `&mut self`, 3 `Box<Self>`
     pub recv: u8,
     /// T's bounds in the impl's header (`Display`, `?Sized`); of a blanket impl's (`blanket`), Self's
     pub bounds: Vec<String>,
@@ -9754,6 +9754,7 @@ impl Program {
                 Some(Ty::Param(0)) => 0,
                 Some(Ty::Ref(false, Ty::Param(0))) => 1,
                 Some(Ty::Ref(true, Ty::Param(0))) => 2,
+                Some(Ty::Box(Ty::Param(0))) => 3,
                 _ => continue,
             };
             if !sg.has_self {
@@ -12181,7 +12182,7 @@ impl Program {
         // (the impls whose bounds the parameter's meet: of `b: &mut B` with `B: Buf + ?Sized`, bytes'
         // `impl<T: Buf + ?Sized> Buf for &mut T`, not std's `impl<R: Read + ?Sized> Read for &mut R` beside it (bytes'
         // `self.take(len)` in its defaults); two traits' impls that it meets are left to the lookup)
-        let cs: Vec<&RefImplFn> = all.iter().filter(|c| !c.blanket && named.map_or_else(|| self.ref_trait_in_scope(&c.tr), |t| t == c.tr) && meets(c)).collect();
+        let cs: Vec<&RefImplFn> = all.iter().filter(|c| c.recv != 3 && !c.blanket && named.map_or_else(|| self.ref_trait_in_scope(&c.tr), |t| t == c.tr) && meets(c)).collect();
         let first = cs.first()?;
         if cs.iter().any(|c| c.tr != first.tr) {
             return None;
@@ -12227,7 +12228,9 @@ impl Program {
             param.is_none_or(|i| i >= gens.len() || gens.get(i).is_some_and(|g| g.1.iter().any(|b| self.ref_bound_implies(b, tr))))
         };
         let named = |tr: &str| named.map_or_else(|| self.ref_trait_in_scope(tr), |t| t == tr);
-        let cs: Vec<&RefImplFn> = all.iter().filter(|c| (c.blanket || bound(&c.tr)) && named(&c.tr)).collect();
+        let boxed = matches!(rt, Ty::Box(Ty::Ref(..)));
+        let cs: Vec<&RefImplFn> = all.iter().filter(|c| (c.recv == 3) == boxed
+            && (c.blanket || bound(&c.tr)) && named(&c.tr)).collect();
         // (of a type of its own, the impls whose bounds what the references reach meets: of a `&mut Vec<u8>`, bytes'
         // `impl<T: Buf + ?Sized> Buf for &mut T`, not std's `impl<R: Read + ?Sized> Read for &mut R` beside it (h2's
         // `v.payload_mut().take(n)` and bytes' own `self.take(len)`, since Read's `take` is the prelude's))
@@ -12246,6 +12249,11 @@ impl Program {
         let first = cs.first()?;
         if cs.iter().any(|c| c.tr != first.tr) {
             return None;
+        }
+        // A default taking Box<Self> can take Box<&T> directly. Selecting
+        // it after dereferencing the Box would incorrectly infer Self = T.
+        if let Ty::Box(inner @ Ty::Ref(..)) = rt {
+            return self.ref_impl_fn(&cs, method, *inner).map(|id| (id, 0, None));
         }
         let kind = first.recv;
         if param.is_none() {

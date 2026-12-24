@@ -19005,6 +19005,21 @@ impl Cx<'_> {
                 Some(t) => Some(Ty::Ref(*m, intern(t))),
                 None => self.peek(e).filter(|t| matches!(t, Ty::Ref(..))),
             },
+            // Preserve the element type written in vec![...] before monomorphization.
+            Expr::Macro(path, args, _) if !self.prog.ref_dispatch.is_empty()
+                && path.segs.last().is_some_and(|seg| seg.name == "vec") =>
+            {
+                let base = *self.prog.struct_index.get("Vec")?;
+                if !self.prog.is_prelude_struct(base) { return None; }
+                let body = crate::ast_closure::vec_body_in(args, self.mbase)?;
+                let first = match &body {
+                    Expr::Array(items) => items.first()?,
+                    Expr::Repeat(item, _) => item,
+                    _ => return None,
+                };
+                let elem = self.gen_ty(first, depth + 1)?;
+                Some(Ty::Struct(self.prog.instantiate(base, vec![elem]).ok()?))
+            }
             // (an element of a slice or an array of them, `xs[0]` of `xs: &[T]`; not a range's part of it)
             // (or of std's Vec or VecDeque of them, `v[0]` of `v: Vec<T>`, and a value of std's HashMap or BTreeMap, `m[k]`
             // of `m: &HashMap<K, V>`: their Index impls' Output)
@@ -19044,6 +19059,12 @@ impl Cx<'_> {
                     {
                         return Some(Ty::Param(index as u8));
                     }
+                }
+                if !self.opaque_closure_returns.is_empty()
+                    && let Some(Ty::Struct(sid)) = self.peek(f)
+                    && self.opaque_closure_returns.contains(&self.prog.base_of(sid))
+                {
+                    return Some(Ty::Param(OPAQUE));
                 }
                 let (id, sig) = self.callee(f)?;
                 if self.prog.names[id as usize] == "__core_replace"
@@ -19129,6 +19150,13 @@ impl Cx<'_> {
                     && let Some(Ty::Struct(sid)) = self.gen_ty(r, depth + 1).map(|t| self.strip_refs(t))
                 {
                     return self.prog.std_collection_output(sid).map(|v| Ty::Ref(m == "index_mut", intern(v)));
+                }
+                if !self.prog.ref_dispatch.is_empty() && generic_args.is_empty()
+                    && matches!((m.as_str(), arguments.len()), ("unwrap", 0) | ("expect", 1))
+                    && let Some(Ty::Struct(sid)) = self.gen_ty(r, depth + 1)
+                    && matches!(self.std_struct_name(sid), "Option" | "Result")
+                {
+                    return self.prog.structs[sid as usize].args.first().copied();
                 }
                 // (`i.next().unwrap()` / `.expect(..)` of an iterator of a type parameter: its item as written, `I::Item`)
                 if matches!((m.as_str(), arguments.len()), ("unwrap" | "unwrap_or_default" | "unwrap_unchecked", 0) | ("expect" | "unwrap_or" | "unwrap_or_else", 1)) && generic_args.is_empty()
