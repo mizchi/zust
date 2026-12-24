@@ -2535,6 +2535,10 @@ impl Cx<'_> {
             let Expr::Call(func, args) = c else { return None };
             let Expr::Path(qself, p) = &**func else { return None };
             let last = p.segs.last()?;
+            // User functions shadow the intrinsic even in conditions folded before codegen.
+            if last.name == "needs_drop" && (!args.is_empty() || qself.is_some() || self.fn_item(func).is_some()) {
+                return None;
+            }
             if last.name == "__exr_is_copy"
                 && (!args.is_empty() || qself.is_some() || p.global || p.segs.len() != 1 || self.user_code && self.fn_item(func).is_some())
             {

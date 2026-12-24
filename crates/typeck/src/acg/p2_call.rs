@@ -12842,6 +12842,20 @@ impl Cx<'_> {
         let argument = strip_paren(argument);
         let (base, empty_option) = match argument {
             Expr::Tuple(items) if !items.is_empty() => (self.prog.tuple_base(items.len()), false),
+            // Resolve a tuple struct's arguments before the constructor defaults
+            // untyped integer fields. Explicit type arguments already fix them.
+            Expr::Call(callee, fields) if fields.iter().any(is_unsuffixed_int_lit) => {
+                let Expr::Path(None, path) = &**callee else { return None };
+                if path.segs.iter().any(|s| !s.args.is_empty()) || self.fn_item(callee).is_some()
+                    || ident_of(path).is_some_and(|name| self.lookup(name).is_some())
+                {
+                    return None;
+                }
+                let id = self.prog.struct_by_p(&PPath::of(path), self.self_sid)?;
+                let def = &self.prog.structs[id as usize];
+                if def.generics.is_empty() || def.fields.len() != fields.len() { return None; }
+                (id, false)
+            }
             Expr::Path(None, path)
                 if path.segs.iter().all(|segment| segment.args.is_empty())
                     && ident_of(path).is_none_or(|name| self.lookup(name).is_none()) =>
@@ -21097,7 +21111,7 @@ impl Cx<'_> {
         }
         if !self.const_fn && let [receiver, subscript] = cargs.as_slice()
             && let Some(mutable) = self.prog.std_index_call(p)
-            && matches!(self.peek(receiver), Some(Ty::Ref(m, Ty::Slice(_) | Ty::Array(..))) if m || !mutable)
+            && self.peek(receiver).is_some_and(|ty| self.prog.std_index_receiver(ty, mutable))
             // An explicit `[T]: Index<I>` bound can supply its own Output for an abstract I.
             && self.peek(subscript).is_none_or(|key| !self.prog.is_placeholder_ty(key) || self.prog.is_slice_index_placeholder(key))
         {
