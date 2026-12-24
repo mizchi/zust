@@ -11431,7 +11431,7 @@ impl Program {
     }
 
     /// An object binding has one declaring trait, including inherited members.
-    pub(crate) fn object_binding_owner<'a>(&'a self, principal: &'a str, member: &str) -> Option<&'a str> {
+    pub fn object_binding_owner<'a>(&'a self, principal: &'a str, member: &str) -> Option<&'a str> {
         let declares = |tr: &str| self.assoc_bounds.contains_key(&(tr.to_owned(), member.to_owned()))
             || tr == "Future" && member == "Output" && !self.user_traits.contains(tr);
         let traits = self.supertrait_repetitions(principal);

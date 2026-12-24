@@ -19774,7 +19774,9 @@ impl Cx<'_> {
         {
             return None;
         }
-        let mut g = self.gen_ty(recv, 0)?;
+        // (or a field's, opentelemetry_sdk's `self.value.store(value)` of a `value: T::AtomicTracker` whose type is an
+        // `AtomicU64`, with an inherent `store` of two arguments, in the instance)
+        let mut g = self.gen_ty(recv, 0).or_else(|| self.declared_field(recv))?;
         let mut declared_refs = 0;
         while let Ty::Ref(_, i) = g {
             g = *i;
@@ -19795,7 +19797,11 @@ impl Cx<'_> {
         let declared_bounds = pbounds.iter().filter_map(|bound| {
             let head = bound.split('<').next().unwrap_or(bound).trim();
             let (key, _) = self.trait_for_assoc_bound(head)?;
-            self.prog.assoc_bounds.get(&(key.clone(), a.name.clone()))
+            // (or by a supertrait of it, opentelemetry_sdk's `T: Number` with `trait Number: AtomicallyUpdate<Self>`)
+            self.prog.assoc_bounds.get(&(key.clone(), a.name.clone())).or_else(|| {
+                let owner = self.prog.object_binding_owner(key, &a.name)?;
+                self.prog.assoc_bounds.get(&(owner.to_owned(), a.name.clone()))
+            })
         }).flatten();
         let predicates = self.prog.fn_preds.get(&self.root);
         let names: Vec<_> = predicates.map(|_| gens.iter().map(|(name, _)| name.as_str()).collect()).unwrap_or_default();
@@ -19862,13 +19868,19 @@ impl Cx<'_> {
     /// returning Pin<&mut T> keeps the caller's bounds on T.
     fn declared_pinned_receiver(&self, receiver: &Expr) -> Option<Ty> {
         if let Some(ty) = self.gen_ty(receiver, 0) { return Some(self.strip_refs(ty)); }
+        Some(self.strip_refs(self.declared_field(receiver)?))
+    }
+
+    /// A field's type as the generic body declares it, `T::AtomicTracker` of `self.value` in an `impl<T> Assign<T>`
+    #[cold]
+    fn declared_field(&self, receiver: &Expr) -> Option<Ty> {
         let Expr::Field(base, field, _) = strip_paren(receiver) else { return None };
         let Ty::Struct(id) = self.strip_refs(self.gen_ty(base, 0)?) else { return None };
         let instance = &self.prog.structs[id as usize];
         let definition = &self.prog.structs[instance.base? as usize];
         let ty = definition.fields.iter().find(|(name, ..)| name == field)?.1;
         if instance.args.len() != definition.generics.len() { return None; }
-        Some(self.strip_refs(self.prog.subst(ty, &instance.args)))
+        Some(self.prog.subst(ty, &instance.args))
     }
 
     fn inherent_result_for(&self, declared: Ty, method: &str, arity: usize) -> Option<Ty> {
