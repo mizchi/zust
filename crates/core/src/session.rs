@@ -27,6 +27,7 @@ fn expansion_contexts(map: &crate::srcmap::SrcMap) -> Option<&crate::macro_spans
 }
 
 mod associated_names;
+mod drop_projections;
 mod bodies;
 mod const_argument_types;
 /// ビルド (機械語・オブジェクト・リンク・ワークスペース)。feature `build` (既定) のときだけ
@@ -5691,6 +5692,9 @@ impl Session {
             return Err(e);
         }
         if let Some(e) = hr_assoc_error(&prog, &sums, &src, &items, user, &ext_items) {
+            return Err(e);
+        }
+        if let Some(e) = drop_projections::check(&prog, &sums[..user], &src, &items[..user], &ext_items) {
             return Err(e);
         }
         if (!prog.user_traits.is_empty() || self.sel.sel.associated_trait)
@@ -35248,6 +35252,28 @@ fn global_clause_error(prog: &Program, sums: &[Summary], src: &str, items: &[Src
     None
 }
 
+fn forces_const(e: &crate::parse::Expr, used: &dyn Fn(&crate::parse::Path) -> bool) -> bool {
+    use crate::parse::{Expr, Pat, Stmt};
+    fn pattern(p: &Pat, used: &dyn Fn(&crate::parse::Path) -> bool) -> bool {
+        match p {
+            Pat::Path(path) => used(path),
+            Pat::Ref(_, inner) | Pat::Ident(_, _, _, Some(inner)) => pattern(inner, used),
+            Pat::Tuple(ps) | Pat::TupleStruct(_, ps) | Pat::Slice(ps) | Pat::Or(ps, _) => ps.iter().any(|p| pattern(p, used)),
+            Pat::Struct(_, fields, _) => fields.iter().any(|(_, p)| pattern(p, used)),
+            _ => false,
+        }
+    }
+    let mut found = match e {
+        Expr::Let(p, _) => pattern(p, used),
+        Expr::Match(_, arms) => arms.iter().any(|a| pattern(&a.pat, used)),
+        Expr::Block(_, _, b) | Expr::Const(b) => b.stmts.iter().any(|s| matches!(s, Stmt::Let(p, ..) if pattern(p, used))),
+        Expr::Repeat(_, n) => matches!(crate::acg::strip_paren(n), Expr::Path(None, p) if used(p)),
+        _ => false,
+    };
+    crate::ast_closure::each_child_pub(e, &mut |x| found = found || forces_const(x, used));
+    found
+}
+
 /// E0277 of a where clause that names none of its item's parameters (nor `Self`, nor a lifetime other than
 /// 'static) and does not hold: `fn f() where String: Copy`, `struct S where u8: Wf`, `impl T for S where i32:
 /// Iterator` (rustc's check_false_global_bounds, at the clause; a type alias's clauses are not checked, nor any
@@ -35395,6 +35421,36 @@ fn false_global_bound_error(prog: &Program, sums: &[Summary], src: &str, items: 
     // (a binder, `for<'a> Inherent: Clone`, even of a lifetime the clause does not use: rustc leaves such a clause
     // to its uses (late-bound-lifetimes/predicate-is-global.rs))
     let binder = |s: &str| s.contains("for<") || s.contains("for <");
+    // A higher-ranked bound can make an impl unreachable without making its
+    // declaration ill-formed. A pattern or a repeat count still forces CTFE,
+    // even when the containing function is never called.
+    if !prog.consts.is_empty() && !prog.user_traits.contains("Copy") && memchr::memmem::find(bytes, b"Copy").is_some() {
+        for def in &prog.consts {
+            let Some(item) = user_items.get(def.item as usize) else { continue };
+            let LK::ImplMember(h) = item.kind else { continue };
+            let h = h as usize;
+            if ext.get(h) == Some(&true) || !binder(text_of(h)) { continue; }
+            let Some(g) = header(h) else { continue };
+            if !g.predicate_subjects.iter().any(|&(i, _, late)| late &&
+                matches!(g.preds.get(i), Some((crate::parse::Ty::Ref(_, true, _), bs))
+                    if bs.iter().any(|b| matches!(b, Bound::Trait(false, p)
+                        if matches!(crate::parse::path_text(p).as_str(), "Copy" | "core::marker::Copy" | "std::marker::Copy")))))
+            { continue; }
+            let Some((owner, name)) = def.name.rsplit_once("::") else { continue };
+            let used = |p: &crate::parse::Path| {
+                matches!(p.segs.as_slice(), [ty, c] if ty.name == owner && c.name == name)
+                    && prog.const_index.get(&def.name).is_some_and(|&i| prog.consts[i as usize].item == def.item)
+            };
+            for (i, it) in user_items.iter().enumerate() {
+                if ext.get(i) == Some(&true) || !text_of(i).contains(name) { continue; }
+                if let Ok(Some(f)) = parse_fn(src, it)
+                    && forces_const(&crate::parse::Expr::Block(None, false, f.block), &used)
+                {
+                    return Some(format!("{}:1: entering unreachable code during evaluation of `{}` (E0080)", item.line, def.name));
+                }
+            }
+        }
+    }
     for ii in cands {
         let it = &user_items[ii];
         let text = text_of(ii);

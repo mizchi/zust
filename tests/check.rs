@@ -18074,3 +18074,66 @@ fn main() {
     let diagnostics = check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn unreachable_higher_ranked_const_is_checked_when_forced() {
+    let check = |reference: &str, body: &str| {
+        let src = format!("struct D;\nimpl D where for<'a> &'a {reference} i32: Copy {{\nconst N: usize = 1;\n}}\nfn f() where for<'a> &'a {reference} i32: Copy {{ {body} }}\nfn main() {{}}");
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&src)
+    };
+    for body in ["if let D::N = 1 {}", "match 1 { D::N => (), _ => () }", "let _ = [0; D::N];"] {
+        let ds = check("mut", body);
+        assert!(ds.iter().any(|d| d.line == 3 && d.msg.contains("E0080")), "{ds:?}");
+        let ds = check("", body);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    let ds = check("mut", "let _ = D::N;");
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn cow_drop_checks_owned_projection_only_for_moved_values() {
+    for (bounds, receiver, ambiguous) in [
+        ("Marker", "self", true),
+        ("Clone", "self", true),
+        ("Marker", "&self", false),
+        ("Marker + ToOwned<Owned = Vec<T>>", "self", false),
+        ("Sized", "self", false),
+    ] {
+        let src = format!("trait Marker: Clone {{}}
+struct Data<'a, T: Clone>(std::borrow::Cow<'a, [T]>);
+impl<T: Clone> Data<'_, T> where [T]: {bounds} {{
+    fn consume({receiver}) {{}}
+}}
+fn main() {{}}");
+        let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&src);
+        if ambiguous {
+            assert!(ds.iter().any(|d| d.line == 4 && d.msg.contains("E0284")), "{src}\n{ds:?}");
+        } else {
+            assert!(ds.is_empty(), "{src}\n{ds:?}");
+        }
+    }
+}
+
+#[test]
+fn nested_gat_drop_rechecks_bounds_after_projection_equality() {
+    for (bound, extra, ok) in [("Ord", "", false), ("Clone", "", true), ("Ord", ", A::Key: Clone", true)] {
+        let src = format!("trait Source {{ type Key: {bound}; }}
+trait Sink {{ type Input: Clone; }}
+trait Wrap {{ type Value<T: Clone>; }}
+struct Heap;
+impl Wrap for Heap {{ type Value<T: Clone> = Box<T>; }}
+struct Inner<U: Sink, W: Wrap>(W::Value<U::Input>);
+struct Outer<A: Source, B: Sink>(A, Inner<B, Heap>);
+impl<A: Source, B: Sink<Input = A::Key>> Outer<A, B> where A: Source{extra} {{
+    fn create() -> Self {{ todo!() }}
+}}
+fn main() {{}}");
+        let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&src);
+        if ok {
+            assert!(ds.is_empty(), "{src}\n{ds:?}");
+        } else {
+            assert!(ds.iter().any(|d| d.line == 9 && d.msg.contains("<A as Source>::Key: Clone")), "{src}\n{ds:?}");
+        }
+    }
+}

@@ -2390,7 +2390,7 @@ fn param_projection_names(ty: &TySyn, names: &mut FxSet<String>) {
 
 
 /// Substitute the associated type's type and const parameters.
-pub(crate) fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySyn {
+pub fn subst_names_syn(t: &TySyn, ns: &[String], args: &[TySyn], depth: u32) -> TySyn {
     if depth > 16 {
         return t.clone();
     }
