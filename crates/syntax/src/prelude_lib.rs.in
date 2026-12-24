@@ -17985,6 +17985,10 @@ pub const EXE_SUFFIX: &str = "";
 pub const EXE_EXTENSION: &str = "";
 pub const MAIN_SEPARATOR: char = '/';
 pub const MAIN_SEPARATOR_STR: &str = "/";
+// `std::path::is_separator(c)`: the one separator of the targets zustc builds for
+pub fn __core_is_separator(c: char) -> bool {
+    c == '/'
+}
 
 impl AtomicUsize {
     pub const fn new(v: usize) -> AtomicUsize {
