@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798153241140,
+  "lastUpdate": 1798153251649,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -604490,6 +604490,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/e8ed98572546f7c9ab53e1714808b32601d25227"
         },
         "date": 1798148045418,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 99.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2621,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7613,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9c95aa90b07de2a73cd1cb01126eb952b718c730",
+          "message": "Preserve generic slice bounds in iterator callbacks and restore the traits KPI build (#2597)\n\nPart of #2496. Verified both native backends on the generated traits benchmark before and after editing.\n\nBoth test shards passed. The only crate ratchet failure, tokio[full] E0525, reproduces unchanged on the CI base e8ed985725. Tracked by #2606.",
+          "timestamp": "2026-12-25T06:33:04+09:00",
+          "tree_id": "c2cb2f36aa68305782c484e5f2699735bf1f143c",
+          "url": "https://github.com/mizchi/zust/commit/9c95aa90b07de2a73cd1cb01126eb952b718c730"
+        },
+        "date": 1798153250210,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
