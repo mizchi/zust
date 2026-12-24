@@ -886,6 +886,31 @@ impl<'p> Solver<'p> {
                 self.link(a, b);
             }
             (Some(Shape::Known(x)), Some(Shape::Known(y))) if x == y => self.link(a, b),
+            // A generic callback used before a later assignment can still
+            // acquire its signature from the concrete destination.
+            (Some(Shape::Known(Ty::Dyn(x))), Some(Shape::Known(Ty::Dyn(y))))
+                if !self.dyn_fn_args.is_empty()
+                    && matches!(x.split_once('(').map(|p| p.0.trim()), Some("Fn" | "FnMut" | "FnOnce"))
+                    && x.split_once('(').map(|p| p.0.trim()) == y.split_once('(').map(|p| p.0.trim()) =>
+            {
+                let (generic, concrete, name) = if self.prog.has_param(Ty::Dyn(x)) { (a, b, y) } else { (b, a, x) };
+                let (_, send_x, sync_x) = crate::types::dyn_autos(x);
+                let (_, send_y, sync_y) = crate::types::dyn_autos(y);
+                if (send_x, sync_x) == (send_y, sync_y) && !self.prog.has_param(Ty::Dyn(name))
+                    && let Some((start, n)) = self.dyn_signature_vars(generic)
+                    && let Some((params, ret)) = self.closure_sig(Ty::Dyn(name))
+                    && params.len() == n as usize
+                    && params.iter().chain([&ret]).enumerate().all(|(i, &ty)| {
+                        self.fit_compat(FitBind::Var(self.adt_args[start as usize + i]), FitBind::Ty(ty), 0)
+                    })
+                {
+                    for (i, ty) in params.into_iter().chain([ret]).enumerate() {
+                        let known = self.known(ty);
+                        self.unify(self.adt_args[start as usize + i], known);
+                    }
+                    self.link(generic, concrete);
+                }
+            }
             // (a callee's `dyn clam<A>` given a `dyn clam<isize>`: A is isize, `f(d, c.x)` with `fn f<A>(x: Box<dyn
             // clam<A>>, a: A)` then types the literal of c.x)
             (Some(Shape::Known(Ty::Dyn(_))), Some(Shape::Known(Ty::Dyn(_)))) if !self.dyn_args.is_empty() => self.dyn_args_unify(a, b),

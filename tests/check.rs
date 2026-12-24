@@ -254,6 +254,21 @@ fn main() {
 }
 
 #[test]
+fn later_callback_hints_preserve_signature_mismatches() {
+    let source = include_str!("acg/callback_assignment_hint.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("Result<(), String>", "Result<bool, String>"),
+        source.replace("FnMut(T) -> Result<R, String>", "FnMut(T) -> Result<R, u8>"),
+        source.replace("FnMut(T) -> Result<R, String>", "Fn(T) -> Result<R, String>"),
+    ] {
+        assert!(!check(&invalid).is_empty(), "accepted {invalid}");
+    }
+}
+
+#[test]
 fn function_pointer_associated_types_infer_borrowed_tuple_arguments() {
     let source = r#"
 #[derive(Clone)]
