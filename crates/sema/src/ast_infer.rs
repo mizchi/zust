@@ -986,6 +986,10 @@ fn infer_block(
             && let Some(&receiver) = pvars.first()
         {
             s.set_os_text(receiver, crate::program::OsText::Owned);
+        } else if recv && root.is_some_and(|(id, _)| prog.os_str_receivers.contains(&id))
+            && let Some(&receiver) = pvars.first()
+        {
+            s.set_os_text(receiver, crate::program::OsText::Borrowed);
         }
         for ((pat, ty), &variable) in params.iter().zip(pvars.iter().skip(usize::from(recv))) {
             if matches!(pat, Pat::Ident(..)) {
@@ -6165,6 +6169,30 @@ impl Inf<'_> {
                         return self.adt(base, vec![receiver]);
                     }
                     self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
+                }
+                // A shared OsStr extension can have the same name as an
+                // inherent method of str, the type used for its storage.
+                if !self.prog.os_str_receivers.is_empty() && self.named_trait.is_none()
+                    && Program::std_inherent(Ty::Str, name)
+                    && !self.prog.user_trait_methods(name).is_empty()
+                {
+                    let receiver = self.expr(recv);
+                    self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
+                    if self.os_texts.as_ref().and_then(|hints| hints.values.get(&receiver)) == Some(&crate::program::OsText::Borrowed)
+                    {
+                        let selected = self.prog.os_str_extension(name);
+                        if selected != Ok(None) && (self.no_record == 0 || self.pos_record > 0)
+                            && let Some(hints) = self.os_texts.as_deref_mut()
+                        {
+                            hints.calls.push((sp.at, expr_hash(e)));
+                        }
+                        if let Ok(Some(id)) = selected && let Some(tr) = &self.prog.sigs[id as usize].impl_trait {
+                            self.named_trait = Some((name.clone(), tr.clone()));
+                            let result = self.method_call(recv, name, tf, args, sp.at);
+                            self.record_os_text_result(id, result);
+                            return result;
+                        }
+                    }
                 }
                 if let Some(push) = self.prog.os_string_push && self.named_trait.is_none() {
                     use crate::program::OsText;

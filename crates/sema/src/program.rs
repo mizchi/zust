@@ -1270,6 +1270,7 @@ pub struct Program {
     pub os_string_push: Option<u32>,
     pub os_string_into_vec: Option<u32>,
     pub os_string_receivers: FxSet<u32>,
+    pub os_str_receivers: FxSet<u32>,
     pub os_string_ext_scopes: Vec<crate::lexer::UseScope>,
     pub os_string_ext_hoists: Vec<(usize, usize)>,
     pub os_string_ext_item_cols: Vec<u32>,
@@ -4012,8 +4013,26 @@ impl Program {
             .is_some_and(|&(_, _, visible)| visible != 0)
     }
 
+    /// A borrowed OsStr is represented as str. Restrict a shared
+    /// receiver lookup to extensions whose impl actually named OsStr.
+    pub fn os_str_extension(&self, method: &str) -> Result<Option<u32>, ()> {
+        let traits = self.user_trait_methods(method);
+        let hidden = if self.own_src.is_empty() { 0 } else { self.traits_out_of_scope(traits) };
+        let mut answer = None;
+        for (i, (tr, kind)) in traits.iter().enumerate() {
+            if *kind != Some(false) || (i < 64 && hidden & (1 << i) != 0) { continue; }
+            if let Some(id) = self.trait_fn_for(tr, method, Ty::Str)
+                && self.os_str_receivers.contains(&id)
+            {
+                if answer.is_some() { return Err(()); }
+                answer = Some(id);
+            }
+        }
+        Ok(answer)
+    }
+
     pub(crate) fn track_os_text(&self) -> bool {
-        self.os_string_push.is_some() || self.os_string_into_vec.is_some()
+        self.os_string_push.is_some() || self.os_string_into_vec.is_some() || !self.os_str_receivers.is_empty()
     }
 
     pub fn denies_future_collision_at(&self, position: (u32, u32)) -> bool {
@@ -4810,6 +4829,7 @@ impl Program {
             os_string_push: None,
             os_string_into_vec: None,
             os_string_receivers: FxSet::default(),
+            os_str_receivers: FxSet::default(),
             os_string_ext_scopes: vec![],
             os_string_ext_hoists: vec![],
             os_string_ext_item_cols: vec![],
@@ -8801,7 +8821,9 @@ impl Program {
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
         p.os_string_push = p.index.get("String::__push_os").copied();
         p.os_string_into_vec = p.index.get("__exr_os_string_into_vec").copied();
-        if p.track_os_text() {
+        if p.track_os_text() || p.aliases.contains_key("OsStr") && sums.iter().take(user).any(|s| {
+            matches!(&s.impl_self_ty, Some(TySyn::Named(n)) if n == "OsStr" || n == "std::ffi::OsStr")
+        }) {
             p.std_os_string_alias = true;
             p.std_os_str_alias = true;
             for (name, _, _) in sums.iter().take(user).flat_map(|sm| &sm.aliases) {
@@ -8819,6 +8841,13 @@ impl Program {
             for (id, (item, sig)) in signatures.enumerate() {
                 if let Some(kind) = p.os_text_type(&sig.ret) {
                     p.os_text_returns.insert(id as u32, kind);
+                }
+                if item < user && sig.has_self
+                    && let ItemKind::ImplMember(header) = items[item].kind
+                    && let Some(owner) = &sums[header as usize].impl_self_ty
+                    && p.os_text_type(owner) == Some(OsText::Borrowed)
+                {
+                    p.os_str_receivers.insert(id as u32);
                 }
                 if p.os_string_into_vec.is_some() && sig.has_self
                     && let ItemKind::ImplMember(header) = items[item].kind
