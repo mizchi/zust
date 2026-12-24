@@ -278,18 +278,12 @@ pub(super) fn check(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIte
     {
         return Some(error);
     }
-    if !prog.struct_index.is_empty() && !prog.tdb.clauses.is_empty()
+    if !prog.assocs.is_empty() && !prog.tdb.clauses.is_empty()
         && let Some(error) = projection_cycle(prog, sums, src, items, ext)
     {
         return Some(error);
     }
-    // A slice anywhere in a method body (or an attribute on it) is common.
-    // Only a slice in predicate position can contribute a competing impl.
-    let slice_predicate = |s: &str| memchr::memchr_iter(b']', s.as_bytes()).any(|k| {
-        let tail = s[k + 1..].trim_start();
-        tail.starts_with(':') && !tail.starts_with("::") || tail.starts_with('/')
-    });
-    let cow = memchr::memmem::find(bytes, b"Cow").is_some() && slice_predicate(&src[..bytes.len()]);
+    let cow = memchr::memchr(b'[', bytes).is_some() && memchr::memmem::find(bytes, b"Cow").is_some();
     if !cow && prog.gat_declared.is_empty() { return None; }
     let text = |i: usize| &src[items[i].start..items[i].end];
     let mut fields = Fields { prog, adts: FxMap::default(), gat_bounds: FxMap::default() };
@@ -318,7 +312,12 @@ pub(super) fn check(prog: &Program, sums: &[Summary], src: &str, items: &[SrcIte
         for (_, sig) in &sm.fns {
             if !sig.has_body || sig.generics.is_empty() { continue; }
             let owner = if let ItemKind::ImplMember(h) = items[i].kind { Some(h as usize) } else { None };
-            let slice_bound = cow && [Some(i), owner].into_iter().flatten().any(|j| slice_predicate(text(j)) && text(j).contains("where"));
+            // The summary already records predicates on the function.
+            // An impl header can also introduce a slice predicate. Check
+            // the header before parsing the (potentially large) body.
+            let slice_bound = cow && (sig.preds.iter().any(|(t, ..)| matches!(t, T::Slice(_)))
+                || owner.is_some_and(|j| text(j).contains('[') && text(j).contains("where")
+                    && header(text(j)).is_some_and(|g| g.preds.iter().any(|(ty, _)| matches!(ty, parse::Ty::Slice(_))))));
             if !slice_bound && (fields.gat_bounds.is_empty() || !sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.contains('=')))) { continue; }
             let Ok(Some(f)) = super::parse_fn(src, &items[i]) else { continue };
             let outer = owner.and_then(|h| header(text(h)));
