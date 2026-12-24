@@ -3803,7 +3803,15 @@ impl Cx<'_> {
                     let target = match self.prog.sigs[did as usize].ret {
                         // Since 2021 an array's own IntoIterator takes precedence over the slice borrow.
                         Ty::Ref(_, Ty::Array(..)) if method == "into_iter" && self.edition() >= 2021 => None,
-                        Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str | Ty::Box(Ty::Slice(_) | Ty::Str))) => Some(*target),
+                        // (of a generic impl, the instance's: `&[T]` of `impl<T: Clone> Deref for Cow<'_, [T]>` is `&[u8]`
+                        // of a `Cow<[u8]>`, whose `[u8]` a trait of the program's may be implemented for, globset's
+                        // `self.path.as_bstr()`)
+                        Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str | Ty::Box(Ty::Slice(_) | Ty::Str))) => Some(
+                            self.prog.has_param(*target).then(|| self.deref_target(sid))
+                                .flatten()
+                                .filter(|t| std::mem::discriminant(t) == std::mem::discriminant(target) && !self.prog.has_param(*t))
+                                .unwrap_or(*target),
+                        ),
                         Ty::Ref(_, Ty::Param(_)) if self.explicit_trait.is_none() => referenced_sequence(self).or_else(|| owned_sequence(self)),
                         _ if self.explicit_trait.is_none() => referenced_sequence(self),
                         _ => None,
