@@ -43,6 +43,18 @@ impl Sub<Bit> for One {
         End
     }
 }
+// Decrementing an even value requires proving the inner operator and
+// then checking a bound on its result.
+impl<A: Unsigned> Sub<Bit> for N<A, Zero>
+where
+    A: Sub<Bit>,
+    Dec<A>: Unsigned,
+{
+    type Output = N<Dec<A>, Bit>;
+    fn sub(self, _: Bit) -> Self::Output {
+        loop {}
+    }
+}
 impl<A, B> Shl<End> for N<A, B> {
     type Output = Self;
     fn shl(self, _: End) -> Self {
@@ -61,6 +73,8 @@ where
 }
 type Ten = Left<Five, One>;
 fn main() {
+    type Four = N<N<One, Zero>, Zero>;
+    println!("{}", <Dec<Four> as Unsigned>::VALUE);
     println!("{}", <Dec<One> as Unsigned>::VALUE);
     println!("{}", <Left<Five, One> as Unsigned>::VALUE);
     println!("{}", <Left<Five, One> as Unsigned>::value());
