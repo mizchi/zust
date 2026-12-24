@@ -17836,6 +17836,31 @@ fn boxed_task_callback_keeps_its_declared_fn_once_bound() {
 }
 
 #[test]
+fn poll_fn_keeps_escaped_object_borrows() {
+    let mut session = Session::new(Options { jobs: 1, edition: 2024, ..Options::default() });
+    for valid in [include_str!("acg/poll_fn_pinned_branches.rs"), include_str!("acg/poll_projected_connection.rs")] {
+        let errors = session.check(valid);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    let src = r#"
+use std::{future::poll_fn, task::Poll, fmt::Display};
+async fn run() {
+    let result;
+    {
+        let s = String::from("local");
+        result = poll_fn(|_| Poll::Ready(Box::new(&s) as Box<dyn Display>)).await;
+    }
+    println!("{}", result);
+}
+fn main() { let _f = run(); }
+"#;
+    for invalid in [src.to_string(), src.replace("dyn Display", "dyn Display + '_")] {
+        let errors = session.check(&invalid);
+        assert!(errors.iter().any(|e| e.msg.contains("does not live long enough")), "{errors:?}");
+    }
+}
+
+#[test]
 fn owned_array_pattern_moves_non_copy_elements() {
     let src = "fn twice<F:Fn()>(_:F){} fn main(){let xs=[String::new()];let c=||{let [v]=xs;};twice(c);}";
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
