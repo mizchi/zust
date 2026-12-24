@@ -7569,6 +7569,14 @@ impl Cx<'_> {
                         Some(_) => {}
                         None => self.bk_direct(bp, &mut srcs),
                     }
+                } else if let Some((p, Some(Ty::Ref(_, u)))) = self.bk_place(strip_paren(b)).filter(|(p, _)| p.proj.is_empty())
+                    && self.bk.locals[p.local as usize].refs
+                {
+                    // (a reference local, what its referent holds: pest's `for node in &self.nodes { push_node(&mut
+                    // queue, self.input, node) }` with `node: &BuilderNode<'i, R>` stores into queue what the nodes hold,
+                    // not the loan of self.nodes)
+                    let c = self.bk_copy_out_of(p.local, *u);
+                    srcs.push(Src::Local(c));
                 } else {
                     self.bk_direct(b, &mut srcs);
                 }
