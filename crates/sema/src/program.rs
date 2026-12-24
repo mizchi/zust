@@ -12308,6 +12308,11 @@ impl Program {
             }
             return self.ref_impl_fn(&cs, method, rt).map(|f| (f, 0, None));
         }
+        // Clone and ToString can match a shared reference directly,
+        // before a mutable autoref to an extension trait on that reference.
+        if kind == 2 && param.is_none() && self.std_trait_at(rt, method) {
+            return None;
+        }
         let want_mut = kind == 2;
         loop {
             if builtin(cur) {
@@ -12506,7 +12511,29 @@ impl Program {
     /// (`impl<T> Tr for T`), or the trait's default the impl leaves out. None when st does not implement tr
     pub fn trait_fn_for(&self, tr: &str, m: &str, st: Ty) -> Option<u32> {
         let of_tr = |i: u32| self.sigs[i as usize].impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim() == tr);
-        let fits = |i: u32| self.self_fits(i, st, 0);
+        let fits = |i: u32| {
+            if !self.self_fits(i, st, 0) { return false; }
+            // Test impl projections before committing to the array step.
+            // A failed bound must let the probe continue to the slice.
+            if matches!(st, Ty::Array(..)) && let Some(preds) = self.fn_preds.get(&i) {
+                let sig = &self.sigs[i as usize];
+                let mut subs = vec![None; sig.generics.len()];
+                if sig.self_ty.is_some_and(|t| self.match_ty_exact(t, st, &mut subs))
+                    && let Some(args) = subs.into_iter().collect::<Option<Vec<_>>>()
+                {
+                    let names: Vec<_> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+                    for (ty, tr, bounds) in preds {
+                        if let Some(subject) = self.pred_subject(ty, tr, sig, &names, &args)
+                            && !self.has_param(subject)
+                            && bounds.iter().any(|b| self.tdb.holds_in(self, subject, b, &names, &args) == crate::traits::Ans::No)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+            true
+        };
         // (an impl for st itself: its fns are `X::m`, `X::__ref_m` for `&X`, `__slice::m` for `[T]`)
         let (mut pre, mut b) = (String::new(), st);
         while let Ty::Ref(_, i) = b {
@@ -12875,8 +12902,10 @@ impl Program {
                     cur = *i;
                     steps += 1;
                 }
-                // (an array's last step, its unsizing to a slice: the slice's own methods, the lookup's)
-                _ => return if matches!(cur, Ty::Array(..)) { Some(PrimPick::Own) } else { None },
+                // Array unsizing is the last step. A candidate at &[T]
+                // precedes a mutable slice method at &mut [T].
+                Ty::Array(elem, _) => cur = Ty::Slice(elem),
+                _ => return None,
             }
         }
     }
@@ -21395,6 +21424,72 @@ impl Program {
             return id;
         }
         self.structs[id as usize].base.unwrap_or(id)
+    }
+
+    pub fn has_receiver_competition(&self, name: &str) -> bool {
+        self.blanket.contains_key(name) || self.ref_dispatch.contains_key(name)
+            || !self.ref_impls.is_empty() && self.ref_fn_candidates(name).next().is_some()
+    }
+
+    pub fn derived_clone_first(&self, ty: Ty) -> bool {
+        matches!(ty, Ty::Ref(false, Ty::Struct(id))
+            if self.derived.get(&self.base_of(*id)).is_some_and(|d| d.iter().any(|t| t == "Clone"))
+                && self.method(*id, "clone").is_some_and(|m| self.recv_code(m) != 1))
+    }
+
+    /// When a concrete struct has an inherent method and a trait implements
+    /// the same name for references, rank the *adjusted receiver types*.
+    /// For example, for an expression of type &S, a trait's fn(&&S) comes
+    /// before an inherent fn(S). An inherent fn(&S) wins at the first step.
+    pub fn competing_receiver(&self, rt: Ty, name: &str) -> Option<(u32, usize, Option<bool>)> {
+        let mut base = rt;
+        while let Ty::Ref(_, i) = base { base = *i; }
+        let Ty::Struct(sid) = base else { return None };
+        if self.struct_item.get(sid as usize).is_none_or(|&i| i >= self.prelude_from) || self.has_param(base) { return None; }
+        let own = self.method(sid, name)?;
+        let sig = &self.sigs[own as usize];
+        if !sig.has_self || sig.impl_trait.is_some() || sig.self_ty != Some(base) || self.overloads.contains_key(&self.names[own as usize])
+            || self.inherent_method_hidden(sid, name)
+        {
+            return None;
+        }
+        let mut other = self.blanket_method(name);
+        if let Some(impls) = self.ref_dispatch.get(name) {
+            for c in impls {
+                let id = c.f?;
+                if other.is_some_and(|o| o != id) { return None; }
+                other = Some(id);
+            }
+        }
+        if !self.ref_impls.is_empty() && let Some(id) = self.method(sid, &format!("__ref_{name}")) {
+            if other.is_some_and(|o| o != id) { return None; }
+            other = Some(id);
+        }
+        let id = other?;
+        let alt = &self.sigs[id as usize];
+        if !alt.has_self || !self.ref_trait_in_scope(alt.impl_trait.as_deref()?) || self.multi_trait_methods.contains(name)
+            || alt.generics.iter().any(|(_, bs)| !bs.is_empty()) { return None; }
+        let matches = |pattern: Ty, actual: Ty| {
+            let (mut p, mut a) = (pattern, actual);
+            while let Ty::Ref(m, inner) = p {
+                let Ty::Ref(am, target) = a else { return false };
+                if m != am { return false; }
+                p = *inner;
+                a = *target;
+            }
+            matches!(p, Ty::Param(_)) || a == p
+        };
+        let mut step = rt;
+        for depth in 0..=8 {
+            for borrow in [None, Some(false), Some(true)] {
+                let recv = borrow.map_or(step, |m| Ty::Ref(m, intern(step)));
+                if *sig.params.first()? == recv { return Some((own, depth, borrow)); }
+                if matches(*alt.params.first()?, recv) { return Some((id, depth, borrow)); }
+            }
+            let Ty::Ref(_, inner) = step else { break };
+            step = *inner;
+        }
+        None
     }
 
     /// rustc's method probe over a receiver `&..&X` (X a struct, known in full) where trait impls of the method's name
