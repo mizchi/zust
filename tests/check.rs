@@ -1808,6 +1808,40 @@ fn main() {}
 }
 
 #[test]
+fn slice_methods_and_coercions_through_a_deref_to_an_array_or_a_box() {
+    // (zeroize's `impl<Z> Deref for Zeroizing<Z> { type Target = Z; }`, of a `[u8; 32]` or a `Box<[u8]>`: the slice's
+    // methods through the target, and `&W<Box<[u8]>>` → `&[u8]` through the Box's deref too, as rustc's autoderef
+    // takes them (rsa's `be_pad_into(&bytes, ..)`); a `&mut self` one without DerefMut is E0596)
+    let source = r#"
+use std::ops::Deref;
+pub struct W<Z: ?Sized>(Z);
+impl<Z: ?Sized> Deref for W<Z> {
+    type Target = Z;
+    fn deref(&self) -> &Z { &self.0 }
+}
+pub fn lengths(a: &W<[u8; 3]>, b: &W<Box<[u8]>>) -> usize {
+    a.len() + b.len() + a.iter().count() + usize::from(*b.first().unwrap_or(&0))
+}
+pub fn by_coercion(b: &W<Box<[u8]>>) -> &[u8] { b }
+pub fn by_argument(b: &W<Box<[u8]>>) -> usize { lengths(&W([1, 2, 3]), b) + by_coercion(b).len() }
+
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let wrong = source.replace("fn main() {}", "fn main() { let mut a = W([1u8, 2, 3]); a.reverse(); }");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.msg.contains("cannot borrow data in dereference of `W<[u8; 3]>` as mutable (E0596)")), "{diagnostics:?}");
+
+    // (the coercion is to the Box's contents only: another slice is still mismatched)
+    let wrong = source.replace("fn main() {}", "fn main() { let b = W(vec![1u8].into_boxed_slice()); let _: &[u16] = &b; }");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
+}
+
+#[test]
 fn bufreader_satisfies_a_bufread_bound_without_direct_method_calls() {
     let source = r#"
 use std::{fs::File, io::{BufRead, BufReader}};

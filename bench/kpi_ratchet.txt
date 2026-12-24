@@ -20,5 +20,5 @@ rw errors no-op	5.06	2	cdcc0198
 rw errors edit-app	209.168	0.5	cdcc0198
 rw errors edit-type	251.879	0.5	cdcc0198
 rw derive no-op	7.273	2	cdcc0198
-rw derive edit-app	6876.772	0.5	cdcc0198
+rw derive edit-app	6821.853	0.5	db2cc72e
 rw derive edit-type	1827.592	0.5	cdcc0198

@@ -2195,6 +2195,15 @@ impl Cx<'_> {
             if m && !rm {
                 return Ok(None);
             }
+            // (a target that is a Box, `Zeroizing<Box<[u8]>>`'s: the Box's own deref, to its contents. A `&Box` of an
+            // unsized one is the (pointer, length) pair, a `&[T]`'s value, as `&Box<[T]>` → `&[T]`; of a sized one, the
+            // pointer is loaded)
+            let (r, inner) = match *inner {
+                Ty::Box(b) if *b == want || matches!(*b, Ty::Struct(_)) && !b.is_unsized() => {
+                    (if b.is_unsized() { r } else { self.load_pointer_word(r, 0) }, b)
+                }
+                _ => (r, inner),
+            };
             let matched = if *inner == want {
                 Some(r)
             } else if let Ty::Struct(s2) = *inner && matches!(want, Ty::Str | Ty::Slice(_)) {
