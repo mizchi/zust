@@ -18275,3 +18275,32 @@ fn callback_argument_projection_does_not_identify_its_implementor() {
     let errors = check(&source.replace("apply(f", "apply::<(), _>(f"));
     assert!(errors.is_empty(), "{errors:?}");
 }
+
+#[test]
+fn nested_item_bound_is_local_to_the_declaring_trait() {
+    let source = r#"
+        trait Accept<T> {}
+        impl<T, U> Accept<T> for U {}
+        trait Link { type End; }
+        trait Outer where <<Self as Outer>::Node as Link>::End: Accept<u32> {
+            type Node: Link;
+        }
+        trait Other { type Node: Link; }
+        fn values<T: Accept<U>, U>() -> Vec<U> { vec![] }
+        fn use_it<X: Outer>() {
+            let xs = values::<<<X as Outer>::Node as Link>::End, _>();
+            drop::<Vec<u8>>(xs);
+        }
+        fn main() {}
+    "#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let errors = check(source);
+    assert!(errors.iter().any(|e| e.msg.contains("mismatched types")), "{errors:?}");
+    for valid in [
+        source.replace("Vec<u8>", "Vec<u32>"),
+        source.replace("X: Outer", "X: Other").replace("X as Outer", "X as Other"),
+    ] {
+        let errors = check(&valid);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+}

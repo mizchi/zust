@@ -278,6 +278,7 @@ check-pass	associated-type-bounds/issue-81193.rs
 check-pass	associated-type-bounds/issue-83017.rs
 compile-fail	associated-type-bounds/missing-trait-bound-for-assoc-fails.rs
 compile-fail	associated-type-bounds/name-same-as-generic-type-issue-128249.rs
+compile-fail	associated-type-bounds/nested-associated-type-bound-incompleteness.rs
 check-pass	associated-type-bounds/nested-bounds-dont-eliminate-alias-bounds.rs
 check-pass	associated-type-bounds/nested-gat-projection.rs
 compile-fail	associated-type-bounds/no-gat-position.rs

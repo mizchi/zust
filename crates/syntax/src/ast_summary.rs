@@ -8170,6 +8170,10 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>, s
 
 /// Owner::preds from a header's summary (hdr_assoc_preds)
 pub fn hdr_preds_of(hs: &Summary) -> Vec<(TySyn, String, Vec<String>)> {
+    header_predicates(hs, hs.impl_self_ty.as_ref())
+}
+
+pub fn header_predicates(hs: &Summary, self_ty: Option<&TySyn>) -> Vec<(TySyn, String, Vec<String>)> {
     let mut out = vec![];
     for (t, tr, bs) in &hs.assoc_bounds {
         if bs.first().is_none_or(|b| b != "#hdr") {
@@ -8177,7 +8181,7 @@ pub fn hdr_preds_of(hs: &Summary) -> Vec<(TySyn, String, Vec<String>)> {
         }
         let Ok(f) = crate::parse::parse_file(&format!("type __P = {t};")) else { continue };
         let Some(crate::parse::ItemKind::Type(_, _, _, Some(pt))) = f.items.first().map(|i| &i.kind) else { continue };
-        if let Ok(ts) = tysyn(pt, hs.impl_self_ty.as_ref()) {
+        if let Ok(ts) = tysyn(pt, self_ty) {
             out.push((ts, tr.clone(), bs[1..].to_vec()));
         }
     }

@@ -1920,6 +1920,8 @@ pub struct Program {
     wide_array_assocs: Vec<WideArrayAssoc>,
     /// (trait, associated type) -> the bounds of its declaration (`type Y: Clone;`)
     pub assoc_bounds: HashMap<(String, String), Vec<String>>,
+    /// Bounds on <<Self as A>::X as B>::Y apply only along that path.
+    pub nested_assoc_bounds: HashMap<(String, String), Vec<(String, String, Vec<String>)>>,
     /// The associated types of the program's traits that a where clause of their trait names with arguments (`trait
     /// Foo where for<'a> Self::Gat<'a>: Debug`): the summaries do not read the clause, so their bounds are not all
     /// their placeholders implement (assoc_placeholder_closed). (the trait whose where clause it is, the associated type)
@@ -4920,6 +4922,7 @@ impl Program {
             assocs: vec![],
             wide_array_assocs: vec![],
             assoc_bounds: Default::default(),
+            nested_assoc_bounds: Default::default(),
             assoc_where_unread: Default::default(),
             gat_declared: Default::default(),
             opaque_generic: Default::default(),
@@ -5068,6 +5071,22 @@ impl Program {
                 p.const_fns.insert(key.clone(), (ps.clone(), body));
                 if let Some((_, parameters, result)) = sm.const_fn_tys.iter().find(|(name, _, _)| name == n) {
                     p.const_fn_tys.insert(key, (parameters.clone(), result.clone()));
+                }
+            }
+            if let Some(tr) = &sm.trait_decl
+                && sm.assoc_bounds.iter().any(|(_, _, bs)| bs.first().is_some_and(|b| b == "#hdr"))
+            {
+                let subject = TySyn::Named("Self".to_string());
+                for (t, _, bounds) in crate::ast_summary::header_predicates(sm, Some(&subject)) {
+                    let TySyn::Assoc(base, leaf) = t else { continue };
+                    let TySyn::Assoc(subject, root) = *base else { continue };
+                    if !matches!(*subject, TySyn::Named(ref n) if n == "Self") { continue; }
+                    let (field, owner) = crate::ast_types::split_trait_assoc(&root);
+                    let (name, Some(provider)) = crate::ast_types::split_trait_assoc(&leaf) else { continue };
+                    if owner == Some(tr.as_str()) {
+                        p.nested_assoc_bounds.entry((tr.clone(), field.to_string())).or_default()
+                            .push((provider.to_string(), name.to_string(), bounds));
+                    }
                 }
             }
             for (tr, n, bs) in &sm.assoc_bounds {
@@ -19840,6 +19859,14 @@ impl Program {
         let mut d = StructDef::blank(format!("<{base} as {shown}>::{name}#"), false);
         let mut bounds: Vec<String> = decl.iter().filter(|x| !x.starts_with('\'')).cloned().collect();
         // (and what the owning fn's where clause asks of it: `where N::Err: Display` (syn's `base10_parse<N: FromStr>`))
+        if !self.nested_assoc_bounds.is_empty()
+            && let Some((_, parent, member)) = self.assoc_placeholder_of(sid)
+            && let Some(preds) = self.nested_assoc_bounds.get(&(parent, member))
+        {
+            for (provider, field, bs) in preds {
+                if provider == b && field == name { bounds.extend_from_slice(bs); }
+            }
+        }
         if !self.fn_preds.is_empty() {
             if let Some((id, k)) = self.placeholder_owner(sid) {
                 let gname = self.sigs.get(id as usize).and_then(|s| s.generics.get(k as usize)).map(|g| g.0.clone());
@@ -23572,6 +23599,14 @@ impl Program {
             && let Some(ty) = self.hash_map_iter_assoc(t, name)
         {
             return Some(ty);
+        }
+        if let (Ty::Struct(sid), Some(owner)) = (t, tr)
+            && self.is_placeholder(sid) && self.assoc_placeholder_of(sid).is_some()
+            && self.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| b == owner))
+            && let Some(projection) = self.assoc_placeholder(sid, name)
+            && self.assoc_placeholder_of(projection).is_some_and(|(_, bound, _)| bound == owner)
+        {
+            return Some(Ty::Struct(projection));
         }
         // (of a type parameter's placeholder bounded by the trait: the where clause gives the projection, which rustc
         // prefers to an impl's (assoc_of0), not a blanket impl whose bounds the parameter does not meet. rayon's `Z:

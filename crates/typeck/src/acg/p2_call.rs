@@ -15121,6 +15121,25 @@ impl Cx<'_> {
             return err(span, "selected trait implementation does not match its trait arguments (E0277)");
         }
         // (the type parameters a turbofish, an alias's or an impl's arguments decide, before the inference's)
+        // Prefer the item bound of a projected turbofish argument before
+        // downstream uses of the result can choose a blanket impl instead.
+        if turbofish.is_some() && initial_types.contains(&None) && !self.prog.nested_assoc_bounds.is_empty() {
+            for (index, (_, bounds)) in sig0.generics.iter().enumerate() {
+                let Some(Ty::Struct(sid)) = initial_types.get(index).copied().flatten() else { continue };
+                let Some((parent, _, _)) = self.prog.assoc_placeholder_of(sid) else { continue };
+                if self.prog.assoc_placeholder_of(parent).is_none() { continue; }
+                for bound in bounds {
+                    let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { continue };
+                    let [crate::types::TySyn::Named(name)] = args.as_slice() else { continue };
+                    let Some(k) = sig0.generics.iter().position(|(n, _)| n == name) else { continue };
+                    if let Some(values) = self.assoc_placeholder_bound_args(sid, &tr)
+                        && let [value] = values.as_slice()
+                    {
+                        initial_types[k].get_or_insert(*value);
+                    }
+                }
+            }
+        }
         let decided = initial_types.iter().take(64).enumerate().fold(0u64, |m, (i, s)| if s.is_some() { m | 1 << i } else { m });
         if let Some(types) = inferred.filter(|types| types.callee == id) {
             for (slot, ty) in initial_types.iter_mut().zip(types.arguments) {
