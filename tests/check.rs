@@ -19327,6 +19327,14 @@ fn main() {{}}");
 #[test]
 fn imported_traits_at_the_same_receiver_step_are_ambiguous() {
     for src in [
+        "trait ToPrimitive { fn to_int(&self) -> isize { 0 } }
+impl ToPrimitive for isize {}
+trait Add { fn to_int(&self) -> isize; fn sum(&self) -> isize; }
+impl Add for isize {
+    fn to_int(&self) -> isize { *self }
+    fn sum(&self) -> isize { self.to_int() }
+}
+fn main() {}",
         "mod t {
     pub trait A { fn val(&self) -> u8; }
     pub trait B { fn val(&self) -> u16; }
