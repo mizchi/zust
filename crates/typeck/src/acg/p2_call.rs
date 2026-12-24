@@ -2889,6 +2889,22 @@ impl Cx<'_> {
             self.rg_took_call(e);
             return Ok(r);
         }
+        if !self.prog.os_str_receivers.is_empty() && self.explicit_trait.is_none()
+            && !self.texts.os_string_calls.is_empty() && Program::std_inherent(Ty::Str, method)
+            && self.texts.os_string_calls.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
+        {
+            let id = match self.prog.os_str_extension(method) {
+                Ok(Some(id)) => id,
+                Ok(None) => return err(msp.at, format!("no method named `{method}` found for type `OsStr` in the current scope (E0599)")),
+                Err(()) => return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")),
+            };
+            let args: Vec<_> = std::iter::once(recv.as_ref()).chain(margs.iter()).collect();
+            let tf = (!gargs.is_empty()).then_some(gargs.as_slice());
+            let previous = self.keep_overload.replace(Some(id));
+            let result = self.call_fn(id, None, &args, tf, expected, msp.at);
+            self.keep_overload.set(previous);
+            return result;
+        }
         if matches!(method.as_str(), "push" | "into_vec") && self.explicit_trait.is_none()
             && !self.texts.os_string_calls.is_empty()
             && self.texts.os_string_calls.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
@@ -3394,6 +3410,13 @@ impl Cx<'_> {
                     Ty::Struct(sid) => Ty::Struct(self.prog.base_of(sid)),
                     k => k,
                 };
+                // OsStr extensions share str's primitive lookup key.
+                // A built-in str method at this receiver wins before them.
+                if k == Ty::Str && !self.prog.os_str_receivers.is_empty()
+                    && matches!(self.prog.prim_probe(t, method, None), Some(crate::program::PrimPick::Own))
+                {
+                    return None;
+                }
                 self.prog.ambiguous_for(method, k).then_some(t)
             }).flatten();
             if let Some(t) = maybe {
@@ -8216,6 +8239,23 @@ impl Cx<'_> {
         }
         if into_recv {
             let mut srcs = self.bk_frame_end();
+            // Vec clones the slice's elements. Only their loans can
+            // escape the call, not the borrow used to read the slice.
+            if method == "extend_from_slice" && self.std_struct_name(sid) == "Vec"
+                && self.prog.sigs[id as usize].impl_trait.is_none()
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+                && let [arg] = margs.as_slice()
+                && let Some((place, _)) = self.bk_place(arg)
+                && place.proj.is_empty()
+                && matches!(self.bk.locals[place.local as usize].ty, Ty::Ref(..))
+                && let [elem] = self.prog.structs[sid as usize].args.as_slice()
+            {
+                for src in &mut srcs {
+                    if *src == borrowck::Src::Local(place.local) {
+                        *src = borrowck::Src::Local(self.bk_copy_out_of(place.local, *elem));
+                    }
+                }
+            }
             if matches!(recv_ty, Ty::Ref(true, _)) {
                 self.retain_receiver_sources(id, &args, &mut srcs);
             }
@@ -19308,8 +19348,17 @@ impl Cx<'_> {
                 {
                     return self.prog.std_collection_output(sid).map(|v| Ty::Ref(m == "index_mut", intern(v)));
                 }
-                if !self.prog.ref_dispatch.is_empty() && generic_args.is_empty()
+                // A callback taken from Option<F> is still F in the generic
+                // body, even when monomorphization chooses Box<closure>.
+                if m == "take" && generic_args.is_empty() && arguments.is_empty()
+                    && let Some(Ty::Struct(sid)) = self.gen_ty(r, depth + 1).map(|t| self.strip_refs(t))
+                    && self.std_struct_name(sid) == "Option"
+                {
+                    return Some(Ty::Struct(sid));
+                }
+                if generic_args.is_empty()
                     && matches!((m.as_str(), arguments.len()), ("unwrap", 0) | ("expect", 1))
+                    && (!self.prog.ref_dispatch.is_empty() || matches!(strip_paren(r), Expr::MethodCall(_, name, ..) if name == "take"))
                     && let Some(Ty::Struct(sid)) = self.gen_ty(r, depth + 1)
                     && matches!(self.std_struct_name(sid), "Option" | "Result")
                 {
@@ -19406,7 +19455,9 @@ impl Cx<'_> {
         // field, when it is a type parameter of the definition under references, `inner: &'a mut T`)
         let base = &self.prog.structs[sd.base? as usize];
         let ft = base.fields.iter().find(|x| x.0 == f)?.1;
-        if self.tracks_associated_receiver() && sd.args.len() == base.generics.len() {
+        if sd.args.len() == base.generics.len()
+            && (self.tracks_associated_receiver() || matches!(ft, Ty::Struct(field) if self.std_struct_name(field) == "Option"))
+        {
             return Some(self.prog.subst(ft, &sd.args));
         }
         if !self.prog.has_param(ft) && !self.prog.mentions_assoc(ft) {
