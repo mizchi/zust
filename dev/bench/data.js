@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798148036833,
+  "lastUpdate": 1798148047267,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -604119,6 +604119,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/0ac0ab1811281b29b3397d67259c5308c8272dfb"
         },
         "date": 1798142182567,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 99.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2621,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7613,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e8ed98572546f7c9ab53e1714808b32601d25227",
+          "message": "Preserve reference and opaque receivers in indexed, closure and boxed default calls (#2584)\n\nCloses #144.",
+          "timestamp": "2026-12-25T04:42:05+09:00",
+          "tree_id": "f8268e2030b8e4e3cbd66f3c7b4c9e17a5c6a964",
+          "url": "https://github.com/mizchi/zust/commit/e8ed98572546f7c9ab53e1714808b32601d25227"
+        },
+        "date": 1798148045418,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
