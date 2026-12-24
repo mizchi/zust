@@ -832,6 +832,60 @@ fn main() {}
 }
 
 #[test]
+fn mapped_trait_object_lifetimes_keep_static_constraints_in_legacy_bounds() {
+    let valid = include_str!("acg/mapped_object_lifetimes.rs");
+    let invalid = r#"
+trait Arg<'a> { fn text(&self) -> &'a str; }
+struct Word<'a>(&'a str);
+impl<'a> Arg<'a> for Word<'a> { fn text(&self) -> &'a str { self.0 } }
+fn as_arg<'a, 'b>(t: &'b Word<'a>) -> &'b dyn Arg<'a> { t }
+fn show<'d, I: 'd>(args: I) where I: Iterator<Item = &'d dyn Arg<'static>> {
+    for arg in args { println!("{}", arg.text()); }
+}
+fn main() {
+    let s = String::from("abc");
+    show([Word(&s)].iter().map(as_arg));
+}
+"#;
+    for keyword in ["dyn ", ""] {
+        let check = |text: &str| Session::new(Options { edition: 2018, ..Options::default() }).check(&text.replace("dyn ", keyword));
+        let errors = check(valid);
+        assert!(errors.is_empty(), "{errors:?}");
+        let errors = check(invalid);
+        assert!(errors.iter().any(|d| d.msg.contains("E0271")), "{errors:?}");
+    }
+}
+
+#[test]
+fn impl_method_signatures_resolve_aliases_in_callable_objects() {
+    let source = r#"
+use std::rc::Rc;
+use std::result::Result as StdResult;
+trait Arg {
+    fn validator(&self) -> Option<&Rc<dyn Fn(String) -> Result<(), String>>>;
+}
+struct Flag;
+impl Arg for Flag {
+    fn validator(&self) -> Option<&Rc<dyn Fn(String) -> StdResult<(), String>>> { None }
+}
+fn main() { assert!(Flag.validator().is_none()); }
+"#;
+    let check = |text: &str| Session::new(Options::default()).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let borrowed = source.replace("Fn(String)", "Fn(&str)");
+    let diagnostics = check(&borrowed);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let different = borrowed.replacen("Fn(&str)", "Fn(&mut str)", 1);
+    assert!(check(&different).iter().any(|d| d.msg.contains("E0053")));
+    for wrong in ["StdResult<u8, String>", "StdResult<(), u8>"] {
+        let invalid = source.replace("StdResult<(), String>", wrong);
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0053")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn trait_object_bindings_resolve_closed_type_aliases() {
     let source = r#"
 use std::future::Future;

@@ -11809,9 +11809,14 @@ impl Inf<'_> {
             // (a supertrait's method takes the arguments the supertrait is written with: `trait Bar: Foo<u8>`)
             let sup = match own {
                 Some(_) => None,
-                None if self.prog.trait_super_args.is_empty() => None,
+                None if !self.prog.trait_supers.contains_key(trn) => None,
                 None => self.prog.dyn_methods(trn).into_iter().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(n)).and_then(|d| {
                     let dt = self.prog.sigs[d as usize].trait_of.as_deref()?;
+                    // A supertrait can declare the method without taking
+                    // type arguments. Its return type still constrains uses.
+                    if self.prog.trait_parameters(dt).is_empty() {
+                        return Some((d, String::new()));
+                    }
                     let oargs = crate::program::written_type_args(written.unwrap_or(""));
                     let w = self.prog.super_written(trn, &oargs, dt.rsplit("::").next().unwrap_or(dt))?;
                     let (_, rest) = w.split_once('<')?;
