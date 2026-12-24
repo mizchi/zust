@@ -19829,3 +19829,23 @@ fn main() {}
     accept(&source.replace("for &'a u8", "for &u8"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn vec_inference_keeps_competing_sources_ambiguous() {
+    let source = include_str!("acg/forwarded_vec_inference.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for competing in [
+        "impl From<Vec<(String, String)>> for Value { fn from(_: Vec<(String, String)>) -> Self { panic!() } }",
+        "impl Into<Value> for Vec<(String, String)> { fn into(self) -> Value { panic!() } }",
+    ] {
+        let diagnostics = check(&format!("{source}\n{competing}"));
+        let line = source.lines().position(|s| s.contains("vec![(")).unwrap() + 1;
+        assert!(diagnostics.iter().any(|d| d.line == line), "{diagnostics:?}");
+    }
+    let two_writers = source.replace("impl<T: std::io::Write> Sink for T { type Error = std::io::Error; }",
+        "impl Sink for &mut Vec<u8> { type Error = (); } impl Sink for &mut Vec<u16> { type Error = (); }");
+    let diagnostics = check(&two_writers);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer")), "{diagnostics:?}");
+}

@@ -507,8 +507,8 @@ struct Inf<'p> {
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
     /// decide it (finish_box_try_into)
     box_try_into: Vec<(u32, u32)>,
-    /// Vec element variables and the result variables of their Into calls.
-    vec_box_conversions: Vec<(u32, u32)>,
+    /// Vec receiver variables and the result variables of their Into calls.
+    vec_into_conversions: Vec<(u32, u32)>,
     /// Unsuffixed integer receivers and the result variables of their Into calls.
     int_into_conversions: Vec<(u32, u32)>,
     /// The prelude's `sum` / `product` of an iterator over numbers or references to them: (S's variable, the
@@ -879,7 +879,7 @@ fn infer_block(
         as_ref_text_results: Default::default(),
         os_texts: None,
         box_try_into: vec![],
-        vec_box_conversions: vec![],
+        vec_into_conversions: vec![],
         int_into_conversions: vec![],
         sums: vec![],
         ambiguity: None,
@@ -1099,7 +1099,7 @@ fn infer_block(
         }
     }
     s.finish_box_try_into();
-    s.finish_vec_box_conversions();
+    s.finish_vec_into_conversions();
     s.finish_unsize();
     s.finish_late_bounds();
     s.s.finish_bound_hints(s.gen_root);
@@ -2965,10 +2965,36 @@ impl Inf<'_> {
     }
 
     /// Equate the element types when the inferred result is a boxed slice.
-    fn finish_vec_box_conversions(&mut self) {
-        for (element, result) in std::mem::take(&mut self.vec_box_conversions) {
+    fn finish_vec_into_conversions(&mut self) {
+        for (receiver, result) in std::mem::take(&mut self.vec_into_conversions) {
+            let root = self.find(receiver);
+            let Some(Shape::Adt(base, start, 1)) = self.shape[root as usize] else { continue };
+            let element = self.adt_args[start as usize];
             if let Some(target) = self.box_slice_item(result) {
                 self.unify(element, target);
+                continue;
+            }
+            // In vec![(a.into(), b.into())].into(), the tuple shape can
+            // distinguish From<Vec<(V, V)>> from From<Vec<V>>.
+            let prog = self.prog;
+            if self.resolve(element).is_some() || prog.user_traits.contains("Into") {
+                continue;
+            }
+            let Some(dest @ Ty::Struct(_)) = self.resolve(result) else { continue };
+            if prog.impl_targs.get("Into").into_iter().flatten().any(|(input, args, count)| {
+                let [target] = args.as_slice() else { return true };
+                let mut types = vec![None; *count];
+                prog.match_ty_exact(*target, dest, &mut types)
+                    && self.fits(receiver, prog.partial_subst(*input, &types), 0)
+            }) {
+                continue;
+            }
+            if let Some(Ty::Struct(source)) = self.unique_from_source(receiver, dest)
+                && prog.base_of(source) == base
+                && let [item] = prog.structs[source as usize].args.as_slice()
+            {
+                let known = self.known(*item);
+                self.unify(element, known);
             }
         }
     }
@@ -3244,7 +3270,7 @@ impl Inf<'_> {
                 }
                 Some(Shape::Adt(..)) if self.resolve(error).is_none() => {
                     if let Some(dest) = self.resolve(result_error)
-                        && let Some(source) = self.try_error_source(error, dest)
+                        && let Some(source) = self.unique_from_source(error, dest)
                     {
                         let known = self.known(source);
                         self.unify(error, known);
@@ -3255,14 +3281,14 @@ impl Inf<'_> {
         }
     }
 
-    /// Select the only source of the conversion performed by `?` that fits
-    /// the partially known operand error type.
-    fn try_error_source(&mut self, error: u32, dest: Ty) -> Option<Ty> {
+    /// The sole From source compatible with a partially known operand,
+    /// including the reflexive conversion.
+    fn unique_from_source(&mut self, operand: u32, dest: Ty) -> Option<Ty> {
         let prog = self.prog;
         if prog.has_param(dest) || prog.user_traits.contains("From") {
             return None;
         }
-        let mut choice = self.fits(error, dest, 0).then_some(dest);
+        let mut choice = self.fits(operand, dest, 0).then_some(dest);
         for &(target, ref inputs, count) in prog.impl_targs.get("From").into_iter().flatten() {
             let &[source] = inputs.as_slice() else { continue };
             let mut args = vec![None; count];
@@ -3270,7 +3296,7 @@ impl Inf<'_> {
                 continue;
             }
             let source = prog.partial_subst(source, &args);
-            if !self.fits(error, source, 0) {
+            if !self.fits(operand, source, 0) {
                 continue;
             }
             if prog.has_param(source) || choice.is_some_and(|chosen| chosen != source) {
@@ -10027,13 +10053,28 @@ impl Inf<'_> {
                 self.int_into_conversions.push((receiver, result));
                 return result;
             }
-            if let Some(Shape::Adt(base, start, 1)) = self.shape[root as usize]
-                && self.is_vec(base) && self.prog.self_method(base, n).is_none()
-            {
-                let element = self.adt_args[start as usize];
-                let result = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
-                self.vec_box_conversions.push((element, result));
-                return result;
+            if let Some(Shape::Adt(base, _, 1)) = self.shape[root as usize] && self.is_vec(base) {
+                let method = self.prog.self_method(base, n);
+                if method.is_none() {
+                    let result = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
+                    self.vec_into_conversions.push((receiver, result));
+                    return result;
+                }
+                // An explicit Into must not fix an open Vec to its own
+                // input while a From conversion to the same target fits.
+                if let Some(id) = method
+                    && let sig = &self.prog.sigs[id as usize]
+                    && sig.impl_trait.as_deref().is_some_and(|tr| crate::traits::trait_name(tr) == "Into")
+                    && self.resolve(receiver).is_none()
+                    && let Some(input) = sig.self_ty && !self.prog.has_param(input)
+                    && self.fits(receiver, input, 0)
+                    && self.unique_from_source(receiver, sig.ret).is_some_and(|other| other != input)
+                {
+                    self.pre_recv = None;
+                    let result = self.var();
+                    self.vec_into_conversions.push((receiver, result));
+                    return result;
+                }
             }
             // (a struct of the program with a parameter left open, `pass_usize(x).into()` given where `ArgReg<'_, A2>`
             // is taken (rustix's syscall! arguments): finish_adt_into_conversions)
