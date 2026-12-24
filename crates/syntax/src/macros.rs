@@ -7839,10 +7839,20 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         let ts = TokenStream::from_str(&text).map_err(|e| format!("1:1: {e}"))?;
         let mut cut: Vec<(usize, usize)> = vec![];
         let std_calls = standard_code_alias_offsets(&text);
+        // The reference still discovers definitions via proc_macro2. Resolve
+        // their captured lets using the same lexical scopes as collect_defs.
+        struct Scopes {
+            tokens: Vec<(u8, usize, usize)>,
+            close: Vec<usize>,
+            depth: Vec<u32>,
+        }
+        let tokens = crate::lexer::tokenize(text.as_bytes());
+        let (close, depth) = brackets(text.as_bytes(), &tokens);
+        let scopes = Scopes { tokens, close, depth };
         fn collect(
             ts: TokenStream, text: &str, macros: &mut MacroRules,
             cut: &mut Vec<(usize, usize)>, std_calls: &[usize],
-            local: &mut LocalMacros, scope_end: usize, edit_count: usize,
+            local: &mut LocalMacros, scope_end: usize, edit_count: usize, scopes: &Scopes,
         ) {
             let toks: Vec<TokenTree> = ts.into_iter().collect();
             let mut i = 0;
@@ -7860,7 +7870,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                         let r = g.span().byte_range();
                         let inner = if r.start <= r.end && r.end <= text.len() { &text[r.start..r.end] } else { "" };
                         if inner.is_empty() || inner.contains("macro_rules") {
-                            collect(g.stream(), text, macros, cut, std_calls, local, r.end.saturating_sub(1), edit_count);
+                            collect(g.stream(), text, macros, cut, std_calls, local, r.end.saturating_sub(1), edit_count, scopes);
                         }
                     }
                     i += 1;
@@ -7886,9 +7896,16 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                     }
                 }
                 let name = name.to_string();
+                let start = toks[i].span().byte_range().start;
+                if let Ok(at) = scopes.tokens.binary_search_by_key(&start, |t| t.1)
+                    && scopes.depth[at] != 0
+                    && !item_scope(text.as_bytes(), &scopes.tokens, &scopes.close, &scopes.depth, at)
+                {
+                    local.captures.collect(&mut rules, text, &scopes.tokens, &scopes.depth, at, edit_count);
+                }
                 let rules = Rules::now(rules.into());
                 // `#[macro_export]` などの属性も消す
-                let mut st = toks[i].span().byte_range().start;
+                let mut st = start;
                 local.add(&name, st..scope_end, edit_count, rules.clone());
                 macros.insert(name, rules);
                 if i >= 2 {
@@ -7908,7 +7925,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                 i += 4;
             }
         }
-        collect(ts, &text, &mut macros, &mut cut, &std_calls, &mut local_macros, text.len(), origins.edits.len());
+        collect(ts, &text, &mut macros, &mut cut, &std_calls, &mut local_macros, text.len(), origins.edits.len(), &scopes);
         let mut b = text.into_bytes();
         for (a, e) in cut {
             for x in &mut b[a..e] {
@@ -7955,6 +7972,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
         };
         find_calls(ts, &macros, &local_macros, &origins, &text, &std_calls, scope, &mut reps)?;
         if reps.is_empty() {
+            local_macros.captures.finish(&mut text, &mut origins);
             blank_opaque_markers(&mut text);
             return Ok(Some(text));
         }
@@ -7977,7 +7995,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
             for _ in 0..nl {
                 r.push('\n');
             }
-            if again && round < depth_limit {
+            if !local_macros.captures.is_empty() || again && round < depth_limit {
                 origins.record(a, e - a, r.len());
             }
             if one_pass { edits.push((a, e, r)) } else { text.replace_range(a..e, &r) }
@@ -7989,6 +8007,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
             return Err("1:1: macro expansion is too large (a recursive macro that grows)".into());
         }
         if !again {
+            local_macros.captures.finish(&mut text, &mut origins);
             blank_opaque_markers(&mut text);
             return Ok(Some(text));
         }
@@ -8080,6 +8099,10 @@ fn find_calls(
                     let direct = || {
                         if !unqualified && aliases.is_some_and(|(aliases, _)| aliases.has_local_alias(key)) {
                             None
+                        } else if unqualified && local_macros.names.get(key).is_some_and(|defs| defs.len() > 1)
+                            && let Some(target) = local_macros.target(key, name.span().byte_range().start, &origins.edits)
+                        {
+                            local_macros.get(target)
                         } else {
                             macros.get(key)
                         }
