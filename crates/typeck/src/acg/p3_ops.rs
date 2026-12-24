@@ -1541,6 +1541,15 @@ impl Cx<'_> {
             let (ra, _) = self.ord_addr(r, rt);
             // A hand-written partial_cmp (no cmp): None makes all of them false
             if let Ty::Struct(sid) = t {
+                // Explicit PartialOrd<Rhs> impls live in the operator table
+                // even when Self and Rhs become equal after substitution.
+                if !self.prog.pord.is_empty() && self.prog.index.contains_key("__exr_pord_code") {
+                    let ids: Vec<_> = self.prog.cmp_impls_with_itself(sid, t, "PartialOrd").into_iter().map(|(id, _)| id).collect();
+                    if !ids.is_empty() && let Some((v, ret)) = self.trait_bin(&ids, la, t, ra, t, SP)? {
+                        let (c, _) = self.call_named("__exr_pord_code", vec![Ty::Unit], &[(v.unwrap(), Ty::Ref(false, intern(ret)))], SP)?;
+                        return Ok((Some(self.ord_code_test(c.unwrap(), op)), Ty::Bool));
+                    }
+                }
                 if !self.prog.is_tuple(self.prog.base_of(sid))
                     && self.prog.method(sid, "partial_cmp").is_some()
                     && self.prog.method(sid, "cmp").is_none()

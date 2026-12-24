@@ -11377,6 +11377,23 @@ impl Cx<'_> {
         {
             return self.expr_with_fixed_type(x, ty);
         }
+        // The qualified slice conversion names both types. Keep them
+        // when using the same allocation and clone path as Box::<[T]>::from.
+        if let (Expr::Path(Some(q), p), [x]) = (&**func, cargs.as_slice())
+            && let [tr, method] = p.segs.as_slice()
+            && tr.name == "From" && method.name == "from" && method.args.is_empty()
+            && !self.prog.tdb.user.contains("From")
+            && let [GArg::Ty(source)] = tr.args.as_slice()
+            && let Ok(target @ Ty::Box(Ty::Slice(element))) = self.parse_ty(q)
+            && let Ok(input @ Ty::Ref(false, Ty::Slice(src))) = self.parse_ty(source)
+            && src == element && self.peek(x) == Some(input)
+        {
+            let mut path = path_of("Box");
+            path.pos = p.pos;
+            path.segs.push(method.clone());
+            let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.clone()));
+            return self.expr(call, Some(target));
+        }
         // The reflexive std From impl, including `<T as From<T>>::from(x)` from an inherited bound.
         if let (Expr::Path(Some(q), p), [x]) = (&**func, cargs.as_slice())
             && let [tr, method] = p.segs.as_slice()

@@ -163,6 +163,9 @@ impl<'p> Cx<'p> {
         self.b.switch_to_block(entry);
         // Switch to the callee's state
         let s_scopes = std::mem::replace(&mut self.scopes, vec![vec![]]);
+        // Method items bound by let are local aliases. A callee's parameter
+        // must not remove a caller's alias, even if it has the same name.
+        let s_aliases = std::mem::take(&mut self.fn_aliases);
         let s_loops = std::mem::take(&mut self.loops);
         let s_label = self.pending_label.take();
         let s_ret = std::mem::replace(&mut self.ret, sig.ret);
@@ -228,6 +231,7 @@ impl<'p> Cx<'p> {
         self.inline_depth -= 1;
         // Restore
         self.scopes = s_scopes;
+        self.fn_aliases = s_aliases;
         self.loops = s_loops;
         self.pending_label = s_label;
         self.ret = s_ret;
