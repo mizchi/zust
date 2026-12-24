@@ -100,6 +100,11 @@ fn subst_ty(t: &Ty, m: &HashMap<String, Ty>) -> Ty {
     }
 }
 
+/// How JS tells the variants of the enum type `t` (`key`: the property holding the tag, if its values are objects)
+fn held(t: &Ty, key: Option<String>) -> Held {
+    if crate::js::is_option(t) { Held::Option } else { key.map_or(Held::Text, Held::Key) }
+}
+
 fn scalar(t: &Ty) -> Option<&'static str> {
     Some(match t {
         Ty::I32 => "i32",
@@ -692,7 +697,7 @@ impl Lower<'_> {
                         .enumerate()
                         .map(|(k, (v, fs))| Ok((v.clone(), js.tags[k].clone(), fs.iter().zip(&js.fields[k]).map(|(t, f)| Ok((f.clone(), self.vty(t, pos)?))).collect::<LResult<Vec<_>>>()?)))
                         .collect::<LResult<Vec<_>>>()?;
-                    Ok(VTy::Enum(rt, js.key, vs))
+                    Ok(VTy::Enum(rt, held(t, js.key), vs))
                 }
             }
             _ => Err((pos, format!("{} cannot be inside a record or enum that crosses to wasm (keep it inside the wasm side)", show(t)))),
@@ -756,7 +761,7 @@ impl Lower<'_> {
                 if let Some(x) = err {
                     return Err(x);
                 }
-                WS::Enum { rt, key: js.key, variants }
+                WS::Enum { rt, held: held(t, js.key), variants }
             }
             _ => {
                 let what = if let Ty::Typed(_) = t { "a typed array".to_string() } else { show(t) };
@@ -1761,6 +1766,12 @@ impl<'a> Lower<'a> {
                 let mut parts = fields.iter().map(|(f, x)| Ok(format!("{}: {}", local(f), self.expr(x)?))).collect::<LResult<Vec<_>>>()?;
                 if let Some(b) = base {
                     parts.push(format!("..{}", self.expr(b)?));
+                } else {
+                    let left: Vec<String> = self.info.records[n].optional.iter().filter(|f| !fields.iter().any(|x| x.0 == **f)).cloned().collect();
+                    for f in left {
+                        self.used.insert("Option".into());
+                        parts.push(format!("{}: {}::None", local(&f), rs_type("Option")));
+                    }
                 }
                 val(format!("{} {{ {} }}", rs_type(n), parts.join(", ")))
             }

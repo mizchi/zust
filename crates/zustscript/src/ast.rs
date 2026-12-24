@@ -274,10 +274,21 @@ pub enum WS {
     Arr(Box<WS>),
     /// (Rust type, fields)
     Rec(String, Vec<(String, WS)>),
-    /// An enum: its variant's index as a u32, then that variant's fields. `key`: the JS property holding the tag
-    /// (`TAG`, or a TS union's `kind`); None: the JS value is the tag string itself. Each variant: its Rust name, its
+    /// An enum: its variant's index as a u32, then that variant's fields. Each variant: its Rust name, its
     /// JS tag, and its fields by JS name
-    Enum { rt: String, key: Option<String>, variants: Vec<(String, String, Vec<(String, WS)>)> },
+    Enum { rt: String, held: Held, variants: Vec<(String, String, Vec<(String, WS)>)> },
+}
+
+/// How JS tells the variants of an enum that crosses to wasm
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// by the tag in this property
+    Key(String),
+    /// the value is the tag, a string
+    Text,
+    /// the prelude's `Option`: `None` is `undefined`, `Some(x)` is `x` (an `x` that may be one itself: in a box, see
+    /// `$some` in js.rs)
+    Option,
 }
 
 /// The shape of a value that crosses the boundary as slots
@@ -287,9 +298,9 @@ pub enum VTy {
     Scalar(WTy),
     /// (Rust type, fields)
     Record(String, Vec<(String, VTy)>),
-    /// (Rust type, the JS property holding the tag or None for a string, variants: Rust name, JS tag, fields by JS
+    /// (Rust type, how JS tells the variants, variants: Rust name, JS tag, fields by JS
     /// name): one i32 slot for the tag, then the slots of every variant's fields
-    Enum(String, Option<String>, Vec<(String, String, Vec<(String, VTy)>)>),
+    Enum(String, Held, Vec<(String, String, Vec<(String, VTy)>)>),
 }
 
 impl VTy {
@@ -354,6 +365,8 @@ pub struct TsFrom {
     /// each member as the TS file writes it (`readonly tags: string[]`): a type the file does not export is declared
     /// again in the `.d.ts` with these, so it is the same type to TS
     pub members: Vec<String>,
+    /// the fields TS may hold a `null` in (`zip?: string | null`): (the variant, or "" of a record; the field in JS)
+    pub nulls: Vec<(String, String)>,
     /// an enum's union as the file writes it (`"draft" | "published"`), for the same
     pub text: String,
     /// an enum's values in JS: TS's, not zustscript's `{ TAG, _0 }`
@@ -390,44 +403,7 @@ pub struct ZscFn {
     pub native: bool,
 }
 
-/// Where an exported function meets TS code with an `Option<T>`: there it is `T | undefined`
-pub struct Boundary {
-    /// each argument
-    pub args: Vec<bool>,
-    pub ret: bool,
-    /// (the result is a `Promise` of one)
-    pub promise: bool,
-}
-
-impl Boundary {
-    /// None: every value of the signature is the same on both sides. (An `Option` in a record, an array or a function
-    /// stays as it is, as in an `extern`; so do `Option<Option<T>>` and `Option<()>`, which `undefined` cannot tell)
-    pub fn of(args: &[(String, TyS)], ret: Option<&TyS>, is_async: bool) -> Option<Boundary> {
-        let option = |t: &TyS| matches!(t, TyS::Name(n, a, _) if n == "Option" && a.len() == 1 && !matches!(&a[0], TyS::Unit) && !matches!(&a[0], TyS::Name(m, ..) if m == "Option"));
-        let args: Vec<bool> = args.iter().map(|a| option(&a.1)).collect();
-        let (ret, promise) = match ret {
-            Some(TyS::Name(n, a, _)) if n == "Promise" && a.len() == 1 && option(&a[0]) && !is_async => (true, true),
-            Some(t) if option(t) => (true, is_async),
-            _ => (false, false),
-        };
-        (ret || args.contains(&true)).then_some(Boundary { args, ret, promise })
-    }
-
-    /// The name another zustscript module imports such a function by: its own values, not TS's
-    pub fn inner(name: &str) -> String {
-        format!("$z_{name}")
-    }
-}
-
 impl Item {
-    /// See [`Boundary::of`] (None for what TS code does not call)
-    pub fn boundary(&self) -> Option<Boundary> {
-        match self {
-            Item::Fn { public: true, only, args, ret, is_async, .. } if *only != Some(Only::Native) => Boundary::of(args, ret.as_ref(), *is_async),
-            _ => None,
-        }
-    }
-
     pub fn only(&self) -> Option<Only> {
         if let Item::Fn { only, .. } = self { *only } else { None }
     }
@@ -436,7 +412,8 @@ impl Item {
 #[derive(Clone, Debug)]
 pub enum Item {
     /// (`from`: read from a TS file by an `import type`, see tsimport.rs)
-    Record { name: String, params: Vec<String>, fields: Vec<(String, TyS)>, pos: Pos, from: Option<TsFrom> },
+    /// (`optional`: the fields written `note?: T`: an `Option<T>` a literal may leave out)
+    Record { name: String, params: Vec<String>, fields: Vec<(String, TyS)>, optional: Vec<String>, pos: Pos, from: Option<TsFrom> },
     /// `import type { User, Post } from "./model.ts";` (replaced by the records before checking, see tsimport.rs)
     /// `import { greet, Shape } from "./lib.zsc";` (`values`: functions too; replaced by the types and `extern`s of
     /// the other module before checking, see zscimport.rs)
@@ -597,7 +574,8 @@ fn jsx_mut(j: &mut Jsx, f: &mut dyn FnMut(&mut Expr)) {
 }
 
 /// After checking: a method call of an `impl`'s function, `p.len()`, becomes the call `Point$len(p)`, and
-/// `Point::origin` the name `Point$origin`, so the JS and the Rust write them as any call
+/// `Point::origin` the name `Point$origin`, so the JS and the Rust write them as any call. And a value given to an
+/// optional field as it is, `note: "x"`, becomes `Some("x")`
 pub fn desugar_methods(items: &mut [Item], info: &mut crate::check::Info) {
     let mut next = 0;
     for it in items.iter_mut() {
@@ -627,6 +605,16 @@ pub fn desugar_methods(items: &mut [Item], info: &mut crate::check::Info) {
                 && matches!(info.callee.get(&e.id), Some(crate::check::Callee::Fn))
             {
                 e.kind = EK::Var(format!("{tn}${c}"));
+            }
+            if info.implicit_some.remove(&e.id) {
+                let (id, some) = (next, next + 1);
+                next += 2;
+                let t = crate::check::Ty::Named("Option".into(), vec![info.ty[&e.id].clone()]);
+                info.ty.insert(id, t);
+                info.callee.insert(some, crate::check::Callee::Variant("Option".into()));
+                let pos = e.pos;
+                let x = std::mem::replace(e, Expr { id, pos, kind: EK::Break });
+                e.kind = EK::Call(Box::new(Expr { id: some, pos, kind: EK::Var("Some".into()) }), vec![x]);
             }
         });
     }

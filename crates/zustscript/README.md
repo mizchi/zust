@@ -223,10 +223,11 @@ import type { User, Post } from "./model.ts";   // model.ts の interface / type
 export fn display(u: User) -> String { u.name + " #" + (u.id as i32).to_string() }
 ```
 
-- **レコード型** (src/tsimport.rs): `interface X { .. }` か `type X = { .. }` で、型引数、`extends`、任意のフィールド(`?`)がないもの
+- **レコード型** (src/tsimport.rs): `interface X { .. }` か `type X = { .. }` で、型引数と `extends` がないもの
   - フィールドの型: `string` は `String`、`number` は `f64`(JS の number は倍精度。整数にするときは `as i32`)、`boolean` は `bool`、`bigint` は `i64`。配列(`T[]`、`readonly T[]`、`Array<T>`、`ReadonlyArray<T>`)と、同じファイルの別のレコード型
+  - 任意のフィールド `x?: T` と `x: T | undefined` は `Option<T>`。JS での値は同じなので変換はない。zustscript で作るときも、`x?: T` は TS と同じく省略できる(下の「任意のフィールド」)。`x: T | undefined` は `None` を書く。`null` は `undefined` と並んでいれば(`x?: T | null`)読める。`None` として読み、書くときは `undefined` になる。`None` と明示するとキーは残るので(`{ nick: undefined }`)、`exactOptionalPropertyTypes` の TS に渡す値では省略する。`T | null` だけのフィールドはエラー
   - 読み込む型が使う型(`Post` の `author: User`)も一緒に読む。export されていない型でもよい
-  - ファイルの残り(union、総称型など)は、import しない限り読まない。import した型が部分集合の外なら、TS のファイルのその位置でエラーになる(`` `Opt.name` is optional ``、tests/errors/ts_*.zsc)
+  - ファイルの残り(union、総称型など)は、import しない限り読まない。import した型が部分集合の外なら、TS のファイルのその位置でエラーになる(`` `Sub` extends another type ``、tests/errors/ts_*.zsc)
   - パスは zsc のファイルからの相対パス。パッケージ(`"react"`)からはまだ読まない
 - **union は enum として読む**(JS では TS の値そのまま)
   - 文字列リテラルの union `type Status = "draft" | "published"`: データのない enum。バリアントはタグの先頭を大文字にした名前(`Draft`、`Published`)で、JS の値は TS の文字列そのもの(`"draft"`)
@@ -371,7 +372,7 @@ fn find_pos(xs: Array<i32>, v: i32) -> i32 {
 }
 
 fn doubled(o: Option<i32>) -> i32 {
-  let n = match o { Some(n) => n, None => return 0 };   // JS: if (o.TAG === "Some") { n = o._0; } else { return 0; }
+  let n = match o { Some(n) => n, None => return 0 };   // JS: if (o != null) { n = o; } else { return 0; }
   n * 2
 }
 ```
@@ -465,7 +466,7 @@ fn first(todos: Array<Todo>) -> String {
 }
 ```
 
-- prelude: `enum Option<T> { None, Some(T) }` と `enum Result<T, E> { Ok(T), Err(E) }`。ふつうの enum と同じに扱う(JS は `{ TAG: "Some", _0: x }`、`.d.ts` は使うときだけ宣言する)
+- prelude: `enum Option<T> { None, Some(T) }` と `enum Result<T, E> { Ok(T), Err(E) }`。`match` などではふつうの enum と同じに扱う。JS では `Option<T>` は `T | undefined`(下)、`Result` は `{ TAG: "Ok", _0: x }`(`.d.ts` は使うときだけ宣言する)
   - 同じ形の宣言はそのまま通る(prelude より前に書いたファイルのため)。違う形の `Option` / `Result` はエラー
   - 別の enum が `None` / `Some` / `Ok` / `Err` という名前のバリアントを持つファイルでは、その prelude の型は入らない(バリアント名はファイルの中で一意)
   - `None` / `Some` / `Ok` / `Err` という名前の関数はエラー
@@ -482,7 +483,7 @@ fn first(todos: Array<Todo>) -> String {
     - `x |> f(a)?` は `f(x, a)?`
     - `await f()?` は `await (f()?)` なので、Promise の結果には `(await f())?` と書く
   - 予約: `?.`(`(e?).f` か `e.map((x) => x.f)` と書く)、`??`(`.unwrap_or(d)`)、三項演算子 `a ? b : c`(`if`)
-  - JS の出力は、文の前に書く `const $t = e; if ($t.TAG === "Err") return $t;`。`?` より左の被演算子は先に一時変数に置き、評価の順は書いたとおり
+  - JS の出力は、文の前に書く `const $t = e; if ($t.TAG === "Err") return $t;`(`Option` なら `if ($t == null) return undefined;`)。`?` より左の被演算子は先に一時変数に置き、評価の順は書いたとおり
   - `@wasm` では Rust の match(`Err` / `None` を返す)
 - `if let P = e { a } else { b }` は `match e { P => a, _ => b }`
 - メソッド(名前は Rust と同じ)
@@ -490,21 +491,39 @@ fn first(todos: Array<Todo>) -> String {
   - `Result`: `map` `and_then` `map_err` `unwrap_or` `unwrap_or_else` `ok` `is_ok` `is_err`
   - 配列の `try_map(f)`: `f` が `Result` を返すなら `Result<Array<U>, E>`、`Option` なら `Option<Array<U>>`。最初の `Err` / `None` で止まる
   - JS では小さなヘルパー(`$o_map` など)。`@wasm` ではまだ使えない
-- **TS との境界では `T | undefined`**: `export fn` の引数と戻り値(`Promise` の中身も)に `Option<T>` と書いたところは、TS からは `T | undefined` に見える。最後の引数なら省略もできる
+- **JS では `Option<T>` は `T | undefined`**: `Some(x)` は `x`、`None` は `undefined`。引数と戻り値だけでなく、レコードのフィールド、配列の要素、関数の引数の中でも同じ。変換はないので、TS の値と zustscript の値はどこでもそのまま行き来する
 
   ```zsc
+  export type User = { id: i32, nick: Option<String> }
   export fn find(users: Array<User>, id: Option<i32>) -> Option<User> { .. }
   ```
   ```ts
+  export interface User { readonly id: i32; readonly nick?: string | undefined }
   export declare function find(users: readonly User[], id?: i32 | undefined): User | undefined;
-  const u = find(users);
-  if (u) console.log(u.id);
+  const u = find([{ id: i32(1) }]);
+  if (u) console.log(u.nick ?? "-");
   ```
 
-  - 変換は export の外側だけ。モジュールの中と `.zsc` どうしの import では `Option` のまま(変換の手間もない)
-  - 変換するのは、そこに `Option<T>` と書いたときだけ。レコードのフィールド、配列の要素、関数の引数の中の `Option` は `{ TAG, _0 }` のまま。`Option<Option<T>>` と `Option<()>` も同じ(`undefined` では `None` と区別できない)
-  - `Result<T, E>` は変換しない。TS の `switch (r.TAG)` で絞り込め、エラーの型も残るため
-- まだないもの: `unwrap()` / `expect()`、任意のフィールド `x?: T`(提案 003 の C)、`zsc-prelude.d.ts`(今は `.d.ts` ごとに `Option` / `Result` を宣言する)
+  - `.d.ts` では、フィールドと最後の引数は省略もできる(`nick?:`)。`nick: undefined` とも書けるので、`exactOptionalPropertyTypes` の TS でこの値を自分の型に渡すときは、その型も `nick?: string | undefined` と書く
+  - zustscript が作るレコードでは、`None` のフィールドも `undefined` として書く(`"nick" in u` はいつも true)
+  - TS から来た `null` も `None` として読む
+  - **箱**: `Some(None)` と `Some(())` は、そのままでは `None` と区別できないので、`{ $some: true, _0: undefined }` に入れる。ほかの `Some` に箱はない。型引数の値の `Some(x)` は、入れるかどうかを実行時に調べる
+  - TS から総称の関数に `undefined` を渡すとき(`last([undefined])`)も箱が返る。`.d.ts` の `T | undefined` には現れない
+  - `Result<T, E>` は `{ TAG: "Ok", _0 }` / `{ TAG: "Err", _0 }` のまま。TS の `switch (r.TAG)` で絞り込め、エラーの型も残るため
+- **任意のフィールド `note?: T`**: `note: Option<T>` と同じ型で、作るときに省略できる
+
+  ```zsc
+  type Todo = { id: i32, title: String, note?: String }
+  fn a() -> Todo { Todo { id: 1, title: "a" } }                  // note は None (JS にはキーがない)
+  fn b() -> Todo { Todo { id: 2, title: "b", note: "memo" } }    // Some("memo") と書いたのと同じ
+  type RowProps = { todo: Todo, subtitle?: String }              // <Row todo={t} />、<Row todo={t} subtitle="x" />
+  ```
+
+  - 効くのは、レコードのリテラルのフィールドと JSX の属性だけ。変数、引数、印のない `note: Option<T>` では `Some(x)` / `None` を書く
+  - `Option<T>` の値(`Some(x)`、`None`、`t.note`、`Option` を返す呼び出し)は、そのまま渡せる
+  - 値をそのまま書けないもの: `x?: Option<U>` と、型引数の `x?: T`(値が `Option` かどうかが決まらないため)。省略はできる
+  - `if` / `match` の分岐では、片方が `Some(..)` / `None` なら、ほかの分岐も `Option` で書く
+- まだないもの: `unwrap()` / `expect()`、関数の引数とバリアントのフィールドの `x?: T`、`zsc-prelude.d.ts`(今は `.d.ts` ごとに `Result` を宣言する)
 
 ### JS の値: `extern type`、`null`、例外
 
@@ -541,11 +560,10 @@ export async fn load(url: String) -> Result<String, String> {
   - 代入: `fn set_label(s: String) = "label=";`(JS の名前が `=` で終わる)
 - `extern fn` の JS の名前が `new X` なら、コンストラクタの呼び出し
 - `extern` の関数とメンバーの境界での変換
-  - 結果の `Option<T>`: `null` / `undefined` は `None`、ほかは `Some`
-  - 引数の `Option<T>`: `None` は `undefined`
+  - `Option<T>` は `T | undefined`。JS から来た `null` も `None`
   - 結果の `Result<T, String>`: JS が throw したら `Err(メッセージ)`。エラーの型を extern type にすると、throw された値そのもの(`extern type JsError = "Error" { message: String }`)。ほかのエラーの型はエラー
   - 結果の `Promise<Result<T, E>>`: reject も `Err` になる
-  - 変換は、宣言に書いた型で決まる。型引数(`extern type Box<T> { value: T }` の `T`)に `Option` が入っても変換しない。JS の側は zustscript の値をそのまま持つため(`Box<Option<i32>>` に入れた `Some(1)` は `{ TAG: "Some", _0: 1 }` のまま返る)
+  - `Result` への変換は、宣言に書いた型で決まる。型引数(`extern type Box<T> { value: T }` の `T`)に `Result` が入っても変換しない。JS の側は zustscript の値をそのまま持つため
   - 例外を受ける呼び出しでは、引数は呼び出しの外で先に評価する(引数の `await` は囲む async 関数のもの)
 - `--check-externs` は、メンバーも TS の型と照合する(`Option` の結果は `T | null | undefined`、`Result` の結果は `T` として)
 - まだないもの: `@wasm` での extern type、`==`(同じ値かどうか)、型引数を持つメソッド、TS の `.d.ts` からの自動の取り込み
@@ -919,14 +937,14 @@ import { read_text } from "std:fs";
   - 引数: フィールドごとに wasm の引数にする。`p: Vec2` は `p__x: f64, p__y: f64` になる
     - enum は、i32 のタグと、全バリアントのフィールドのスロットになる。選ばれていないバリアントの分は 0 で埋める
     - Rust 側の wrapper が値に組み立て直す
-  - 戻り値: wrapper が glue の out 領域に、1 スロット 8 byte で書き込む。glue はそれを `DataView` で読み、`{ TAG: "Some", _0: { .. } }` を組み立てる
+  - 戻り値: wrapper が glue の out 領域に、1 スロット 8 byte で書き込む。glue はそれを `DataView` で読み、`{ TAG: "Circle", _0: .. }`(`Option` なら値か `undefined`)を組み立てる
   - 例: `nearest(xs, ys, p: Vec2, mode: Mode) -> Option<Hit>`
 - **バイト列で越える値**: 文字列や配列を含むレコード(`{ name: String, tags: Array<String> }`)、レコード・文字列・配列の配列(`Array<Person>`、`Array<Array<f64>>`)は、1 つの固定した形式のバイト列にして越える
   - 両側の補助: JS 側は npm のパッケージ **zustscript-helper**(helper/ts、`encode` / `decode` だけの約 100 行)、Rust 側は crate **zustscript_helper**(helper/rust、trait `Wire` と `to_bytes` / `from_bytes`)。zustc は 1 つのファイルをコンパイルするので、zsc は crate のソースを `mod zustscript_helper` として埋め込み、レコードごとの `impl Wire` を書く
   - 形式(第 1 版、helper/rust/src/lib.rs に表): little-endian、詰め物なし、型のタグなし(両側が型を知っている)。数値は 4 / 8 byte、bool は 1 byte、文字列は UTF-8 の長さ(u32)と UTF-8、配列は長さ(u32)と要素、レコードは宣言順のフィールド、enum はバリアントの番号(u32)とそのフィールド。両側の単体テストで、同じ値が同じバイト列になることを確かめている
   - glue は引数を `encode` して線形メモリに置き、Rust の wrapper が `from_bytes` で値に戻して参照で渡す。結果は `to_bytes` して返し、glue が `decode` する。JS の出力は `import { encode, decode } from "zustscript-helper"` を含むので、使う側はこのパッケージを入れる
   - 載る型: 数値、bool、文字列、配列、レコード、enum。スカラーだけのレコードと enum は、これまでどおりスロットで越える(速い)。スロットに収まらないもの(文字列を持つ enum など)がこの形式になる
-    - enum の JS の形はスキーマが持つ(`["enum", key, variants]`): zustscript の enum は `{ TAG, _0 }`、データのない enum は文字列、形を選んだ enum と TS の union はその形(`{ kind: "circle", r }`、`"draft"`)。Rust 側は zsc が `impl Wire` を書く
+    - enum の JS の形はスキーマが持つ(`["enum", key, variants]`): zustscript の enum は `{ TAG, _0 }`、データのない enum は文字列、形を選んだ enum と TS の union はその形(`{ kind: "circle", r }`、`"draft"`)。`Option` は `["opt", schema]` で、バイト列は `None` が 0、`Some` が 1 の enum と同じ。Rust 側は zsc が `impl Wire` を書く
   - typed array と関数は、まだこの形式に載せない(tests/errors/wasm_wire_typed.zsc)
   - 差分テスト `wire_same_in_js_and_wasm`(tests/wire.zsc): 文字列と配列を含むレコード、レコードの配列、入れ子の配列、i64 の結果が、JS と wasm で一致する。TS から読み込んだレコード(`User`)もそのまま越える(`ts_records` の `badge`)
 - 差分テスト `shapes_same_in_js_and_wasm`: examples/shapes.zsc で、レコード、enum、総称の `Option<T>`、ループ、可変のローカル変数の結果が、JS と wasm で一致することを確かめている

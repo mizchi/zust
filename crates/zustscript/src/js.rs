@@ -219,24 +219,43 @@ const HELPERS: &[(&str, &str)] = &[
     ("$arity1", "function $arity1(f) {\n  return (a) => f(a);\n}"),
     ("$arity2", "function $arity2(f) {\n  return (a, b) => f(a, b);\n}"),
     ("$round", "function $round(x) {\n  return x < 0 ? -Math.round(-x) : Math.round(x);\n}"),
-    // (the methods of the prelude's `Option` / `Result`: `None` / `Err` passes through as it is)
-    ("$o_map", "function $o_map(o, f) {\n  return o.TAG === \"None\" || o.TAG === \"Err\" ? o : { TAG: o.TAG, _0: f(o._0) };\n}"),
-    ("$o_then", "function $o_then(o, f) {\n  return o.TAG === \"None\" || o.TAG === \"Err\" ? o : f(o._0);\n}"),
-    ("$o_filter", "function $o_filter(o, f) {\n  return o.TAG === \"Some\" && !f(o._0) ? { TAG: \"None\" } : o;\n}"),
-    ("$o_map_err", "function $o_map_err(r, f) {\n  return r.TAG === \"Err\" ? { TAG: \"Err\", _0: f(r._0) } : r;\n}"),
-    ("$o_unwrap_or", "function $o_unwrap_or(o, d) {\n  return o.TAG === \"None\" || o.TAG === \"Err\" ? d : o._0;\n}"),
-    ("$o_unwrap_or_else", "function $o_unwrap_or_else(o, f) {\n  return o.TAG === \"None\" ? f() : o.TAG === \"Err\" ? f(o._0) : o._0;\n}"),
-    ("$o_ok_or", "function $o_ok_or(o, e) {\n  return o.TAG === \"Some\" ? { TAG: \"Ok\", _0: o._0 } : { TAG: \"Err\", _0: e };\n}"),
-    ("$o_ok_or_else", "function $o_ok_or_else(o, f) {\n  return o.TAG === \"Some\" ? { TAG: \"Ok\", _0: o._0 } : { TAG: \"Err\", _0: f() };\n}"),
-    ("$o_ok", "function $o_ok(r) {\n  return r.TAG === \"Ok\" ? { TAG: \"Some\", _0: r._0 } : { TAG: \"None\" };\n}"),
+    // (an `Option` is the value itself, or `undefined`. What may be `undefined` itself, an `Option` or `()`, and what a
+    // type parameter stands for, is put in a box where `None` would be mistaken for it: see `plain`)
+    ("$some", "function $some(x) {\n  return x == null || (typeof x === \"object\" && x.$some === true) ? { $some: true, _0: x } : x;\n}"),
+    ("$unsome", "function $unsome(o) {\n  return typeof o === \"object\" && o.$some === true ? o._0 : o;\n}"),
+    // (the methods of the prelude's `Option`; `$n_..`: of one whose value may be in a box)
+    ("$o_map", "function $o_map(o, f) {\n  return o == null ? undefined : f(o);\n}"),
+    ("$n_map", "function $n_map(o, f) {\n  return o == null ? undefined : $some(f($unsome(o)));\n}"),
+    ("$n_then", "function $n_then(o, f) {\n  return o == null ? undefined : f($unsome(o));\n}"),
+    ("$o_filter", "function $o_filter(o, f) {\n  return o == null || !f(o) ? undefined : o;\n}"),
+    ("$n_filter", "function $n_filter(o, f) {\n  return o == null || !f($unsome(o)) ? undefined : o;\n}"),
+    ("$o_unwrap_or", "function $o_unwrap_or(o, d) {\n  return o == null ? d : o;\n}"),
+    ("$n_unwrap_or", "function $n_unwrap_or(o, d) {\n  return o == null ? d : $unsome(o);\n}"),
+    ("$o_unwrap_or_else", "function $o_unwrap_or_else(o, f) {\n  return o == null ? f() : o;\n}"),
+    ("$n_unwrap_or_else", "function $n_unwrap_or_else(o, f) {\n  return o == null ? f() : $unsome(o);\n}"),
+    ("$o_ok_or", "function $o_ok_or(o, e) {\n  return o == null ? { TAG: \"Err\", _0: e } : { TAG: \"Ok\", _0: o };\n}"),
+    ("$n_ok_or", "function $n_ok_or(o, e) {\n  return o == null ? { TAG: \"Err\", _0: e } : { TAG: \"Ok\", _0: $unsome(o) };\n}"),
+    ("$o_ok_or_else", "function $o_ok_or_else(o, f) {\n  return o == null ? { TAG: \"Err\", _0: f() } : { TAG: \"Ok\", _0: o };\n}"),
+    ("$n_ok_or_else", "function $n_ok_or_else(o, f) {\n  return o == null ? { TAG: \"Err\", _0: f() } : { TAG: \"Ok\", _0: $unsome(o) };\n}"),
+    // (the methods of `Result`: `Err` passes through as it is)
+    ("$r_map", "function $r_map(r, f) {\n  return r.TAG === \"Err\" ? r : { TAG: \"Ok\", _0: f(r._0) };\n}"),
+    ("$r_then", "function $r_then(r, f) {\n  return r.TAG === \"Err\" ? r : f(r._0);\n}"),
+    ("$r_map_err", "function $r_map_err(r, f) {\n  return r.TAG === \"Err\" ? { TAG: \"Err\", _0: f(r._0) } : r;\n}"),
+    ("$r_unwrap_or", "function $r_unwrap_or(r, d) {\n  return r.TAG === \"Err\" ? d : r._0;\n}"),
+    ("$r_unwrap_or_else", "function $r_unwrap_or_else(r, f) {\n  return r.TAG === \"Err\" ? f(r._0) : r._0;\n}"),
+    ("$r_ok", "function $r_ok(r) {\n  return r.TAG === \"Ok\" ? r._0 : undefined;\n}"),
+    ("$n_ok", "function $n_ok(r) {\n  return r.TAG === \"Ok\" ? $some(r._0) : undefined;\n}"),
     // (the standard library: arrays, strings, numbers. Each as the `@wasm` layer's Rust means it: see lower.rs)
-    ("$get", "function $get(xs, i) {\n  return i >= 0 && i < xs.length ? { TAG: \"Some\", _0: xs[i] } : { TAG: \"None\" };\n}"),
-    ("$last", "function $last(xs) {\n  return xs.length > 0 ? { TAG: \"Some\", _0: xs[xs.length - 1] } : { TAG: \"None\" };\n}"),
+    ("$get", "function $get(xs, i) {\n  return i >= 0 && i < xs.length ? xs[i] : undefined;\n}"),
+    ("$n_get", "function $n_get(xs, i) {\n  return i >= 0 && i < xs.length ? $some(xs[i]) : undefined;\n}"),
+    ("$last", "function $last(xs) {\n  return xs.length > 0 ? xs[xs.length - 1] : undefined;\n}"),
+    ("$n_last", "function $n_last(xs) {\n  return xs.length > 0 ? $some(xs[xs.length - 1]) : undefined;\n}"),
     // (by `==`: `eq` compares by content, otherwise `===`, so NaN is never found, as in Rust)
-    ("$index_of", "function $index_of(xs, x, eq) {\n  for (let i = 0; i < xs.length; i++) if (eq ? eq(xs[i], x) : xs[i] === x) return { TAG: \"Some\", _0: i };\n  return { TAG: \"None\" };\n}"),
+    ("$index_of", "function $index_of(xs, x, eq) {\n  for (let i = 0; i < xs.length; i++) if (eq ? eq(xs[i], x) : xs[i] === x) return i;\n  return undefined;\n}"),
     ("$includes", "function $includes(xs, x, eq) {\n  for (let i = 0; i < xs.length; i++) if (eq ? eq(xs[i], x) : xs[i] === x) return true;\n  return false;\n}"),
-    ("$find", "function $find(xs, f) {\n  for (let i = 0; i < xs.length; i++) if (f(xs[i])) return { TAG: \"Some\", _0: xs[i] };\n  return { TAG: \"None\" };\n}"),
-    ("$find_index", "function $find_index(xs, f) {\n  for (let i = 0; i < xs.length; i++) if (f(xs[i])) return { TAG: \"Some\", _0: i };\n  return { TAG: \"None\" };\n}"),
+    ("$find", "function $find(xs, f) {\n  for (let i = 0; i < xs.length; i++) if (f(xs[i])) return xs[i];\n  return undefined;\n}"),
+    ("$n_find", "function $n_find(xs, f) {\n  for (let i = 0; i < xs.length; i++) if (f(xs[i])) return $some(xs[i]);\n  return undefined;\n}"),
+    ("$find_index", "function $find_index(xs, f) {\n  for (let i = 0; i < xs.length; i++) if (f(xs[i])) return i;\n  return undefined;\n}"),
     // (JSON, checked by the type: `json_decode`'s converters throw `{ $json }` where the value is not the type's)
     ("$json_fail", "function $json_fail(want, v, p) {\n  const found = v === null ? \"null\" : Array.isArray(v) ? \"an array\" : v === undefined ? \"nothing\" : typeof v === \"object\" ? \"an object\" : String(JSON.stringify(v) ?? typeof v).slice(0, 40);\n  throw { $json: \"expected \" + want + \" at \" + p + \", found \" + found };\n}"),
     ("$json_decode", "function $json_decode(s, dec) {\n  let v;\n  try {\n    v = JSON.parse(s);\n  } catch (e) {\n    return { TAG: \"Err\", _0: String(e.message) };\n  }\n  try {\n    return { TAG: \"Ok\", _0: dec(v, \"$\") };\n  } catch (e) {\n    if (e !== null && typeof e === \"object\" && \"$json\" in e) return { TAG: \"Err\", _0: e.$json };\n    throw e;\n  }\n}"),
@@ -246,17 +265,17 @@ const HELPERS: &[(&str, &str)] = &[
     ("$dj_f32", "function $dj_f32(v, p) {\n  if (typeof v !== \"number\") $json_fail(\"a number\", v, p);\n  return Math.fround(v);\n}"),
     ("$dj_str", "function $dj_str(v, p) {\n  if (typeof v !== \"string\") $json_fail(\"a string\", v, p);\n  return v;\n}"),
     ("$dj_bool", "function $dj_bool(v, p) {\n  if (typeof v !== \"boolean\") $json_fail(\"a bool\", v, p);\n  return v;\n}"),
-    ("$m_get", "function $m_get(m, k) {\n  return m.has(k) ? { TAG: \"Some\", _0: m.get(k) } : { TAG: \"None\" };\n}"),
+    ("$n_m_get", "function $n_m_get(m, k) {\n  return m.has(k) ? $some(m.get(k)) : undefined;\n}"),
     ("$m_remove", "function $m_remove(m, k) {\n  const r = new Map(m);\n  r.delete(k);\n  return r;\n}"),
     ("$s_remove", "function $s_remove(s, x) {\n  const r = new Set(s);\n  r.delete(x);\n  return r;\n}"),
     ("$cmp", "function $cmp(a, b) {\n  return a < b ? -1 : a > b ? 1 : 0;\n}"),
-    ("$s_index_of", "function $s_index_of(s, t) {\n  const i = s.indexOf(t);\n  return i < 0 ? { TAG: \"None\" } : { TAG: \"Some\", _0: i };\n}"),
+    ("$s_index_of", "function $s_index_of(s, t) {\n  const i = s.indexOf(t);\n  return i < 0 ? undefined : i;\n}"),
     // (Rust's `str::replace`: every match; an empty pattern matches at each character's boundary)
     ("$replace", "function $replace(s, a, b) {\n  return a === \"\" ? b + Array.from(s, (c) => c + b).join(\"\") : s.split(a).join(b);\n}"),
     // (Rust's `parse`: a sign and digits only (no white space, no `0x`), in range; for a float also `.5`, `1e3`,
     // `inf`, `NaN`)
-    ("$to_i32", "function $to_i32(s) {\n  if (!/^[+-]?[0-9]+$/.test(s)) return { TAG: \"None\" };\n  const n = Number(s);\n  return n >= -2147483648 && n <= 2147483647 ? { TAG: \"Some\", _0: n | 0 } : { TAG: \"None\" };\n}"),
-    ("$to_f64", "function $to_f64(s) {\n  if (!/^[+-]?(?:inf|infinity|nan|(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)$/i.test(s)) return { TAG: \"None\" };\n  const t = s.replace(/^[+-]/, \"\").toLowerCase();\n  const v = t === \"nan\" ? NaN : t.startsWith(\"inf\") ? Infinity : Number(t);\n  return { TAG: \"Some\", _0: s.startsWith(\"-\") ? -v : v };\n}"),
+    ("$to_i32", "function $to_i32(s) {\n  if (!/^[+-]?[0-9]+$/.test(s)) return undefined;\n  const n = Number(s);\n  return n >= -2147483648 && n <= 2147483647 ? n | 0 : undefined;\n}"),
+    ("$to_f64", "function $to_f64(s) {\n  if (!/^[+-]?(?:inf|infinity|nan|(?:[0-9]+\\.?[0-9]*|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)$/i.test(s)) return undefined;\n  const t = s.replace(/^[+-]/, \"\").toLowerCase();\n  const v = t === \"nan\" ? NaN : t.startsWith(\"inf\") ? Infinity : Number(t);\n  return s.startsWith(\"-\") ? -v : v;\n}"),
     // (Rust's `wrapping_pow`; a negative exponent is an error)
     ("$pow_i32", "function $pow_i32(a, e) {\n  if (e < 0) throw new RangeError(\"a negative exponent\");\n  let r = 1;\n  while (e > 0) {\n    if (e & 1) r = Math.imul(r, a);\n    a = Math.imul(a, a);\n    e >>>= 1;\n  }\n  return r;\n}"),
     ("$pow_i64", "function $pow_i64(a, e) {\n  if (e < 0) throw new RangeError(\"a negative exponent\");\n  let r = 1n;\n  while (e > 0) {\n    if (e & 1) r = BigInt.asIntN(64, r * a);\n    a = BigInt.asIntN(64, a * a);\n    e >>>= 1;\n  }\n  return r;\n}"),
@@ -264,16 +283,16 @@ const HELPERS: &[(&str, &str)] = &[
     ("$min_big", "function $min_big(a, b) {\n  return a < b ? a : b;\n}"),
     ("$max_big", "function $max_big(a, b) {\n  return a > b ? a : b;\n}"),
     // (what JS gives an extern: `null` / `undefined` is `None`; a `Result` catches what it throws, as its message or
-    // as the value thrown; a `Promise` of one, its rejection too. And an `Option` handed to JS: `undefined` for `None`)
-    ("$nullable", "function $nullable(x) {\n  return x == null ? { TAG: \"None\" } : { TAG: \"Some\", _0: x };\n}"),
-    ("$undef", "function $undef(o) {\n  return o.TAG === \"Some\" ? o._0 : undefined;\n}"),
+    // as the value thrown; a `Promise` of one, its rejection too)
+    ("$nullable", "function $nullable(x) {\n  return x ?? undefined;\n}"),
     // (the message of a value that cannot be made a string, `Object.create(null)`, is fixed: still an `Err`)
     ("$message", "function $message(e) {\n  try {\n    return e instanceof Error ? String(e.message) : String(e);\n  } catch {\n    return \"(a thrown value that has no string form)\";\n  }\n}"),
     ("$catch", "function $catch(f, message) {\n  try {\n    return { TAG: \"Ok\", _0: f() };\n  } catch (e) {\n    return { TAG: \"Err\", _0: message ? $message(e) : e };\n  }\n}"),
     ("$catchP", "async function $catchP(f, message) {\n  try {\n    return { TAG: \"Ok\", _0: await f() };\n  } catch (e) {\n    return { TAG: \"Err\", _0: message ? $message(e) : e };\n  }\n}"),
     // (`xs.try_map(f)`: one array, built once; the first `Err` / `None` is the result)
     ("$try_map_r", "function $try_map_r(xs, f) {\n  const out = [];\n  for (let i = 0; i < xs.length; i++) {\n    const r = f(xs[i]);\n    if (r.TAG === \"Err\") return r;\n    out.push(r._0);\n  }\n  return { TAG: \"Ok\", _0: out };\n}"),
-    ("$try_map_o", "function $try_map_o(xs, f) {\n  const out = [];\n  for (let i = 0; i < xs.length; i++) {\n    const r = f(xs[i]);\n    if (r.TAG === \"None\") return r;\n    out.push(r._0);\n  }\n  return { TAG: \"Some\", _0: out };\n}"),
+    ("$try_map_o", "function $try_map_o(xs, f) {\n  const out = [];\n  for (let i = 0; i < xs.length; i++) {\n    const r = f(xs[i]);\n    if (r == null) return undefined;\n    out.push(r);\n  }\n  return out;\n}"),
+    ("$n_try_map", "function $n_try_map(xs, f) {\n  const out = [];\n  for (let i = 0; i < xs.length; i++) {\n    const r = f(xs[i]);\n    if (r == null) return undefined;\n    out.push($unsome(r));\n  }\n  return out;\n}"),
     (
         "$handle",
         "// Deep handlers on generators (one-shot continuations), run by one loop that keeps the frames on a heap stack:\n// operations and resumptions do not grow the JS stack. A generator yields an operation (a variant) or an\n// instruction to the loop (`$i`): run a handled body, resume a continuation, or resume it as the arm's last act\nfunction $handle(body, ops, arm) {\n  return { $i: 1, body, ops, arm };\n}\n\nfunction $resume(k, v) {\n  return { $i: 2, k, v };\n}\n\nfunction $tail(k, v) {\n  return { $i: 3, k, v };\n}\n\n// The loop over the frames `st` (a frame: a generator, and for a handled body its operations and arm; a\n// continuation: the frames it cut off). An operation no frame handles is yielded to whoever drives the loop (a TS\n// caller of an exported function, or an outer loop), and its answer is sent back to the frame that performed it\nfunction* $drive(st) {\n  let v, e, thrown = false;\n  for (;;) {\n    const f = st[st.length - 1];\n    let r;\n    try {\n      r = thrown ? f.g.throw(e) : f.g.next(v);\n    } catch (x) {\n      st.pop();\n      if (st.length === 0) throw x;\n      thrown = true;\n      e = x;\n      continue;\n    }\n    thrown = false;\n    v = undefined;\n    if (r.done) {\n      st.pop();\n      if (st.length === 0) return r.value;\n      v = r.value;\n      continue;\n    }\n    const y = r.value;\n    if (y.$i === 1) {\n      st.push({ g: y.body(), ops: y.ops, arm: y.arm });\n    } else if (y.$i !== undefined) {\n      const seg = y.k.seg;\n      if (seg === null) {\n        thrown = true;\n        e = new Error(\"zustscript: a continuation was resumed twice\");\n        continue;\n      }\n      y.k.seg = null;\n      // (as the arm's last act, the arm's value is the continuation's: its frame goes)\n      if (y.$i === 3) st.pop();\n      for (let i = 0; i < seg.length; i++) st.push(seg[i]);\n      v = y.v;\n    } else {\n      // (the nearest handler of the operation: the frames from it up are the continuation, and its arm runs in\n      // their place, under the handlers outside it)\n      let i = st.length - 1;\n      while (i >= 0 && (st[i].ops === undefined || !st[i].ops.includes(y.TAG))) i--;\n      if (i < 0) {\n        try {\n          v = yield y;\n        } catch (x) {\n          thrown = true;\n          e = x;\n        }\n        continue;\n      }\n      const h = st[i];\n      const k = { seg: st.splice(i) };\n      st.push({ g: h.arm(y, k) });\n    }\n  }\n}\n\n// A `handle` outside any generator: nothing outside it can answer an operation it does not handle\nfunction $run(body, ops, arm) {\n  const r = $drive([{ g: body(), ops, arm }]).next();\n  if (!r.done) throw new Error(\"zustscript: unhandled effect \" + r.value.TAG);\n  return r.value;\n}",
@@ -412,7 +431,6 @@ impl<'a> Js<'a> {
             self.function(it, &inst_name(&name, &targs), *public);
             self.subst.clear();
         }
-        items.iter().for_each(|it| self.boundary(it));
         let eqs = std::mem::take(&mut self.eq_defs);
         self.out.push_str(&eqs);
         std::mem::take(&mut self.out)
@@ -460,35 +478,6 @@ impl<'a> Js<'a> {
         self.locals.iter().rev().find(|x| x.0 == n).map_or_else(|| ident(n), |x| x.1.clone())
     }
 
-    /// What TS code calls of an exported function with an `Option<T>` in its signature: `T | undefined` there. The
-    /// function itself, whose values are zustscript's, goes to the other zustscript modules
-    fn boundary(&mut self, it: &Item) {
-        let (Some(b), Item::Fn { name, generics, bounds, args, pos, .. }) = (it.boundary(), it) else { return };
-        let gen_ = self.generator(name);
-        let names = if bounds.is_empty() { vec![ident(name)] } else { all_instances(generics, bounds).iter().map(|t| inst_name(name, t)).collect() };
-        for n in names {
-            // (a parameter does not hide the function it is passed to)
-            let ps: Vec<String> = args.iter().map(|a| ident(&a.0)).map(|a| if a == n { a + "$" } else { a }).collect();
-            let vs: Vec<String> = ps.iter().zip(&b.args).map(|(p, o)| if *o { format!("$nullable({p})") } else { p.clone() }).collect();
-            let call = format!("{}{n}({})", if gen_ { "yield* " } else { "" }, vs.join(", "));
-            if b.args.contains(&true) {
-                self.helpers.insert("$nullable");
-            }
-            let call = match (b.ret, b.promise) {
-                (false, _) => call,
-                (_, true) => format!("{call}.then($undef)"),
-                _ => format!("$undef({call})"),
-            };
-            if b.ret {
-                self.helpers.insert("$undef");
-            }
-            // (a numeric-bound or an effectful function is not imported by another module)
-            let inner = if gen_ || !bounds.is_empty() { String::new() } else { format!(", {n} as {}", crate::ast::Boundary::inner(&n)) };
-            let (ts, call) = (self.mark_fn(&format!("$ts_{n}"), *pos), self.mark_fn(&call, *pos));
-            let _ = write!(self.out, "function{} {ts}({}) {{\n  return {call};\n}}\nexport {{ $ts_{n} as {n}{inner} }};\n\n", if gen_ { "*" } else { "" }, ps.join(", "));
-        }
-    }
-
     fn function(&mut self, it: &Item, js_name: &str, public: bool) {
         let Item::Fn { name, args, body, pos, .. } = it else { return };
         let gen_ = self.generator(name);
@@ -496,14 +485,13 @@ impl<'a> Js<'a> {
         // (the module's own names: a local never takes one, so a call of a top-level function still reaches it)
         self.declared.clear();
         let ps: Vec<String> = args.iter().map(|a| self.bind(&a.0)).collect();
-        let export = public && it.boundary().is_none();
         let params: Vec<String> = args.iter().map(|a| a.0.clone()).collect();
         let places = crate::own::inplace_changes(&params, body, self.info, &self.only_read);
         (self.inplace, self.copies) = (places.inplace, places.copies);
         let saved = std::mem::take(&mut self.out);
         let is_async = matches!(it, Item::Fn { is_async: true, .. });
         let js_name = self.mark_fn(js_name, *pos);
-        self.line(&format!("{}{}function{} {js_name}({}) {{", if export { "export " } else { "" }, if is_async { "async " } else { "" }, if gen_ { "*" } else { "" }, ps.join(", ")));
+        self.line(&format!("{}{}function{} {js_name}({}) {{", if public { "export " } else { "" }, if is_async { "async " } else { "" }, if gen_ { "*" } else { "" }, ps.join(", ")));
         self.ind += 1;
         self.gen_ = gen_;
         self.tmp = 0;
@@ -554,6 +542,10 @@ impl<'a> Js<'a> {
             h.push('\n');
         }
         let mut need: BTreeSet<&str> = self.helpers.clone();
+        // (`$n_..`: an `Option` whose value may be in a box)
+        if need.iter().any(|n| n.starts_with("$n_")) {
+            need.extend(["$some", "$unsome"]);
+        }
         if need.contains("$handle") {
             need.extend(["$resume", "$tail", "$drive", "$run"]);
         }
@@ -822,6 +814,7 @@ impl<'a> Js<'a> {
                 // (an arm's bindings get names of their own, so they never hide the subject)
                 // (a guard may assign the local: the arms after it test the value matched, kept first)
                 let guarded = arms.iter().any(|a| a.guard.is_some());
+                let sty = self.ty(s.id);
                 let subj = match &s.kind {
                     EK::Var(n) if matches!(self.info.callee.get(&s.id), Some(Callee::Local)) && !guarded && !self.copies.contains(&s.id) => self.local(n),
                     _ => {
@@ -841,7 +834,7 @@ impl<'a> Js<'a> {
                     self.line(&format!("{label}: {{"));
                     self.ind += 1;
                     for (k, a) in arms.iter().enumerate() {
-                        let conds = self.pat_cond(&a.pat, &subj);
+                        let conds = self.pat_cond(&a.pat, &subj, &sty);
                         // (the last arm without a guard needs no test: the match is exhaustive)
                         let open = !(conds.is_empty() || k + 1 == arms.len() && a.guard.is_none());
                         if open {
@@ -850,7 +843,7 @@ impl<'a> Js<'a> {
                         }
                         let mark = self.locals.len();
                         let mut binds = vec![];
-                        self.pat_binds(&a.pat, &subj, &mut binds);
+                        self.pat_binds(&a.pat, &subj, &sty, &mut binds);
                         for (n, v) in binds {
                             let js = self.bind(&n);
                             self.line(&format!("const {js} = {v};"));
@@ -889,7 +882,7 @@ impl<'a> Js<'a> {
                 let mut opened = false;
                 for (k, Arm { pat: p, body, .. }) in arms.iter().enumerate() {
                     let last = k + 1 == arms.len();
-                    let conds = self.pat_cond(p, &subj);
+                    let conds = self.pat_cond(p, &subj, &sty);
                     if k == 0 && !(conds.is_empty() || last) {
                         opened = true;
                     }
@@ -905,7 +898,7 @@ impl<'a> Js<'a> {
                     }
                     let mark = self.locals.len();
                     let mut binds = vec![];
-                    self.pat_binds(p, &subj, &mut binds);
+                    self.pat_binds(p, &subj, &sty, &mut binds);
                     for (n, v) in binds {
                         let js = self.bind(&n);
                         self.line(&format!("const {js} = {v};"));
@@ -946,33 +939,50 @@ impl<'a> Js<'a> {
             if let Pat::Bind(n, _) = p {
                 self.push_local(n, &t);
             } else {
-                let lhs = self.pat_lhs(p);
-                self.line(&format!("const {lhs} = {t};"));
+                self.destructure(p, &t);
             }
             return;
         }
         let v = self.expr(x);
         match p {
             Pat::Wild => self.line(&format!("{v};")),
-            _ => {
-                let lhs = self.pat_lhs(p);
-                self.line(&format!("const {lhs} = {v};"));
-            }
+            _ => self.destructure(p, &v),
         }
     }
 
-    /// An irrefutable pattern as a JS binding target (`[a, b]`)
-    fn pat_lhs(&mut self, p: &Pat) -> String {
+    /// `const { a, b } = v;`
+    fn destructure(&mut self, p: &Pat, v: &str) {
+        let mut nulls = vec![];
+        let lhs = self.pat_lhs(p, &mut nulls);
+        self.line(&format!("const {lhs} = {v};"));
+        for (n, t) in nulls {
+            self.line(&format!("const {n} = {t} ?? undefined;"));
+        }
+    }
+
+    /// `x`, the field `f` of a value of type `t`: a `null` TS may hold there is `undefined`
+    fn unnull(&self, x: String, t: &Ty, v: &str, f: &str) -> String {
+        let Ty::Named(n, _) = t else { return x };
+        if !self.info.nulls.is_empty() && self.info.nulls.contains(&(n.clone(), v.into(), f.into())) { format!("({x} ?? undefined)") } else { x }
+    }
+
+    /// An irrefutable pattern as a JS binding target (`[a, b]`). `nulls`: the names of fields TS may hold a `null` in,
+    /// and what holds each as it is
+    fn pat_lhs(&mut self, p: &Pat, nulls: &mut Vec<(String, String)>) -> String {
         match p {
             Pat::Bind(n, _) => self.bind(n),
-            Pat::Tuple(ps) => format!("[{}]", ps.iter().map(|p| if matches!(p, Pat::Wild) { String::new() } else { self.pat_lhs(p) }).collect::<Vec<_>>().join(", ")),
-            Pat::Record(_, fs, _, _) => {
+            Pat::Tuple(ps) => format!("[{}]", ps.iter().map(|p| if matches!(p, Pat::Wild) { String::new() } else { self.pat_lhs(p, nulls) }).collect::<Vec<_>>().join(", ")),
+            Pat::Record(rec, fs, _, _) => {
                 let plain = |f: &str| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') && !f.starts_with(|c: char| c.is_ascii_digit());
                 let parts: Vec<String> = fs
                     .iter()
                     .filter(|f| !matches!(f.1, Pat::Wild))
                     .map(|(f, p)| {
-                        let lhs = self.pat_lhs(p);
+                        let mut lhs = self.pat_lhs(p, nulls);
+                        if matches!(p, Pat::Bind(..)) && self.info.nulls.contains(&(rec.clone(), String::new(), f.clone())) {
+                            let t = self.fresh();
+                            nulls.push((std::mem::replace(&mut lhs, t.clone()), t));
+                        }
                         let key = if plain(f) { f.clone() } else { js_str(f) };
                         if lhs == key { lhs } else { format!("{key}: {lhs}") }
                     })
@@ -983,25 +993,57 @@ impl<'a> Js<'a> {
         }
     }
 
-    fn pat_cond(&self, p: &Pat, s: &str) -> Vec<String> {
+    /// `en` is the prelude's `Option` (see [`is_option`])
+    fn option_enum(&self, en: &str) -> bool {
+        en == "Option" && self.info.enums[en].params.len() == 1
+    }
+
+    /// The types of the fields of variant `v`, of a value of type `t`
+    fn variant_tys(&self, en: &str, v: &str, t: &Ty) -> Vec<Ty> {
+        let e = &self.info.enums[en];
+        let targs: &[Ty] = if let Ty::Named(_, a) = t { a } else { &[] };
+        let m: HashMap<String, Ty> = e.params.iter().cloned().zip(targs.iter().cloned()).collect();
+        e.variants.iter().find(|x| x.0 == v).map_or(vec![], |x| x.1.iter().map(|t| crate::check::subst_named(t, &m)).collect())
+    }
+
+    /// The type of field `f` of a value of the record type `t`
+    fn field_ty(&self, rec: &str, f: &str, t: &Ty) -> Ty {
+        let Some(r) = self.info.records.get(rec) else { return Ty::Unit };
+        let targs: &[Ty] = if let Ty::Named(_, a) = t { a } else { &[] };
+        let m: HashMap<String, Ty> = r.params.iter().cloned().zip(targs.iter().cloned()).collect();
+        r.fields.iter().find(|x| x.0 == f).map_or(Ty::Unit, |x| crate::check::subst_named(&x.1, &m))
+    }
+
+    /// The tests that say `s`, of type `t`, is `p`'s
+    fn pat_cond(&mut self, p: &Pat, s: &str, t: &Ty) -> Vec<String> {
         match p {
             Pat::Wild | Pat::Bind(..) => vec![],
             Pat::Lit(l, id) => vec![format!("{s} === {}", lit(l, self.num(*id)))],
-            Pat::Tuple(ps) => ps.iter().enumerate().flat_map(|(k, p)| self.pat_cond(p, &format!("{s}[{k}]"))).collect(),
+            Pat::Tuple(ps) => ps.iter().enumerate().flat_map(|(k, p)| self.pat_cond(p, &format!("{s}[{k}]"), &tuple_ty(t, k))).collect(),
             Pat::Variant(_, v, subs, _) => {
-                let en = &self.info.variant_of[v];
+                let en = &self.info.variant_of[v].clone();
+                let ts = self.variant_tys(en, v, t);
+                if self.option_enum(&en) {
+                    let [sub] = &subs[..] else { return vec![format!("{s} == null")] };
+                    let mut c = vec![format!("{s} != null")];
+                    if !matches!(sub, Pat::Wild | Pat::Bind(..)) {
+                        let x = self.unsome(s.to_string(), &ts[0]);
+                        c.extend(self.pat_cond(sub, &x, &ts[0]));
+                    }
+                    return c;
+                }
                 if self.string_enum(en) {
                     return vec![format!("{s} === {}", self.tag_js(en, v))];
                 }
                 let mut c = vec![format!("{s}.{} === {}", self.tag_key(en), self.tag_js(en, v))];
                 for (k, sp) in subs.iter().enumerate() {
-                    c.extend(self.pat_cond(sp, &format!("{s}.{}", self.field_key(en, v, k))));
+                    c.extend(self.pat_cond(sp, &format!("{s}.{}", self.field_key(en, v, k)), &ts[k]));
                 }
                 c
             }
-            Pat::Record(_, fs, _, _) => fs.iter().flat_map(|(f, p)| self.pat_cond(p, &format!("{s}{}", member(f)))).collect(),
+            Pat::Record(n, fs, _, _) => fs.iter().flat_map(|(f, p)| self.pat_cond(p, &format!("{s}{}", member(f)), &self.field_ty(n, f, t))).collect(),
             Pat::Or(alts) => {
-                let cs: Vec<Vec<String>> = alts.iter().map(|a| self.pat_cond(a, s)).collect();
+                let cs: Vec<Vec<String>> = alts.iter().map(|a| self.pat_cond(a, s, t)).collect();
                 if cs.iter().any(|c| c.is_empty()) {
                     return vec![];
                 }
@@ -1010,23 +1052,36 @@ impl<'a> Js<'a> {
         }
     }
 
-    fn pat_binds(&self, p: &Pat, s: &str, out: &mut Vec<(String, String)>) {
+    fn pat_binds(&mut self, p: &Pat, s: &str, t: &Ty, out: &mut Vec<(String, String)>) {
         match p {
             Pat::Bind(n, _) => out.push((n.clone(), s.to_string())),
             Pat::Tuple(ps) => {
                 for (k, p) in ps.iter().enumerate() {
-                    self.pat_binds(p, &format!("{s}[{k}]"), out);
+                    self.pat_binds(p, &format!("{s}[{k}]"), &tuple_ty(t, k), out);
                 }
             }
             Pat::Variant(_, v, subs, _) => {
                 let en = self.info.variant_of[v].clone();
+                let ts = self.variant_tys(&en, v, t);
+                if self.option_enum(&en) {
+                    if let [sub @ (Pat::Bind(..) | Pat::Tuple(_) | Pat::Variant(..) | Pat::Or(_) | Pat::Record(..))] = &subs[..] {
+                        let x = self.unsome(s.to_string(), &ts[0]);
+                        self.pat_binds(sub, &x, &ts[0], out);
+                    }
+                    return;
+                }
                 for (k, p) in subs.iter().enumerate() {
-                    self.pat_binds(p, &format!("{s}.{}", self.field_key(&en, v, k)), out);
+                    let key = self.field_key(&en, v, k);
+                    let x = format!("{s}.{key}");
+                    let x = if matches!(p, Pat::Bind(..)) { self.unnull(x, t, v, &key) } else { x };
+                    self.pat_binds(p, &x, &ts[k], out);
                 }
             }
-            Pat::Record(_, fs, _, _) => {
+            Pat::Record(n, fs, _, _) => {
                 for (f, p) in fs {
-                    self.pat_binds(p, &format!("{s}{}", member(f)), out);
+                    let x = format!("{s}{}", member(f));
+                    let x = if matches!(p, Pat::Bind(..)) { self.unnull(x, t, "", f) } else { x };
+                    self.pat_binds(p, &x, &self.field_ty(n, f, t), out);
                 }
             }
             // (a name of an `|` is where the alternative that matched has it: `s._0` for both of `A(x) | B(x)`, or
@@ -1036,7 +1091,7 @@ impl<'a> Js<'a> {
                     .iter()
                     .map(|a| {
                         let mut b = vec![];
-                        self.pat_binds(a, s, &mut b);
+                        self.pat_binds(a, s, t, &mut b);
                         b
                     })
                     .collect();
@@ -1048,7 +1103,7 @@ impl<'a> Js<'a> {
                     }
                     let mut v = paths.last().unwrap().clone();
                     for (a, p) in alts.iter().zip(&paths).rev().skip(1) {
-                        let c = self.pat_cond(a, s);
+                        let c = self.pat_cond(a, s, t);
                         let c = if c.is_empty() { "true".to_string() } else { c.join(" && ") };
                         v = format!("({c}) ? {p} : {v}");
                     }
@@ -1083,6 +1138,8 @@ impl<'a> Js<'a> {
             return 20;
         }
         match &e.kind {
+            // (`Some(x)` is `x`)
+            EK::Call(f, a) if matches!(self.info.callee.get(&f.id), Some(Callee::Variant(en)) if self.option_enum(en)) => self.js_prec(&a[0], s),
             EK::Var(_) | EK::Path(..) | EK::Call(..) | EK::Method(..) | EK::Field(..) | EK::Array(_) | EK::Tuple(_) | EK::Record(..) | EK::Jsx(_) | EK::Interp(..) => 17,
             EK::Lit(Lit::Int(n)) if *n < 0 => 14,
             EK::Lit(_) => 20,
@@ -1134,8 +1191,9 @@ impl<'a> Js<'a> {
             let mark = self.locals.len();
             let ps: Vec<String> = (0..a.pats.len()).map(|i| format!("$a{i}")).collect();
             let mut binds = vec![];
+            let ots = self.variant_tys(&self.info.variant_of[&a.variant], &a.variant, &Ty::Unit);
             for (i, p) in a.pats.iter().enumerate() {
-                self.pat_binds(p, &format!("$a{i}"), &mut binds);
+                self.pat_binds(p, &format!("$a{i}"), ots.get(i).unwrap_or(&Ty::Unit), &mut binds);
             }
             for (n, v) in binds {
                 let js = self.bind(&n);
@@ -1208,11 +1266,16 @@ impl<'a> Js<'a> {
         };
         let a: Vec<String> = self.seq(&args.iter().collect::<Vec<_>>());
         let t = self.num(e.id);
+        // (what an `Option` this gives holds, an element's or a map's value)
+        let el = match self.ty(e.id) {
+            Ty::Named(_, a) if is_option(&self.ty(e.id)) => a[0].clone(),
+            _ => Ty::Unit,
+        };
         let fround = |s: String| if t == Ty::F32 { format!("Math.fround({s})") } else { s };
         match (on, m) {
-            (On::Array, "get") => format!("{}({recv}, {})", h(self, "$get"), a[0]),
-            (On::Array, "first") => format!("{}({recv}, 0)", h(self, "$get")),
-            (On::Array, "last") => format!("{}({recv})", h(self, "$last")),
+            (On::Array, "get") => format!("{}({recv}, {})", self.option_helper(&el, "$get", "$n_get"), a[0]),
+            (On::Array, "first") => format!("{}({recv}, 0)", self.option_helper(&el, "$get", "$n_get")),
+            (On::Array, "last") => format!("{}({recv})", self.option_helper(&el, "$last", "$n_last")),
             (On::Array | On::Str, "is_empty") => format!("({recv}.length === 0)"),
             (On::Array | On::Str, "slice") => format!("{recv}.slice({}, {})", a[0], a[1]),
             (On::Array, "reverse") => format!("[...{recv}].reverse()"),
@@ -1225,7 +1288,7 @@ impl<'a> Js<'a> {
                 }
             }
             (On::Array, "find" | "find_index") => {
-                let name = h(self, if m == "find" { "$find" } else { "$find_index" });
+                let name = if m == "find" { self.option_helper(&el, "$find", "$n_find") } else { h(self, "$find_index") };
                 let f = self.adapt(&args[0], a[0].clone(), 1);
                 format!("{name}({recv}, {f})")
             }
@@ -1260,7 +1323,8 @@ impl<'a> Js<'a> {
             // (a new collection for each change, unless the local is not seen elsewhere: then in place, as `push`)
             (On::Map | On::Set, "len") => format!("{recv}.size"),
             (On::Map | On::Set, "is_empty") => format!("({recv}.size === 0)"),
-            (On::Map, "get") => format!("{}({recv}, {})", h(self, "$m_get"), a[0]),
+            (On::Map, "get") if plain(&el) => format!("{recv}.get({})", a[0]),
+            (On::Map, "get") => format!("{}({recv}, {})", h(self, "$n_m_get"), a[0]),
             (On::Map, "contains_key") | (On::Set, "contains") => format!("{recv}.has({})", a[0]),
             (On::Map, "insert") if self.inplace.contains(&e.id) => format!("{recv}.set({}, {})", a[0], a[1]),
             (On::Map, "insert") => format!("new Map({recv}).set({}, {})", a[0], a[1]),
@@ -1285,7 +1349,34 @@ impl<'a> Js<'a> {
         subst_ty(&self.info.num.get(&id).cloned().unwrap_or(Ty::F64), &self.subst)
     }
 
-    fn variant_value(&mut self, en: &str, v: &str, args: Vec<String>) -> String {
+    /// The type of expression `id` (in this instance). One the checker did not say is `Unit`: not [`plain`]
+    fn ty(&self, id: Id) -> Ty {
+        self.info.ty.get(&id).map_or(Ty::Unit, |t| subst_ty(t, &self.subst))
+    }
+
+    /// `Some(x)`, for an `x` of type `t`
+    fn some(&mut self, x: String, t: &Ty) -> String {
+        if plain(t) { x } else { self.help("$some", &x) }
+    }
+
+    /// The value in the `Option<t>` `o`, which is not `None`
+    fn unsome(&mut self, o: String, t: &Ty) -> String {
+        if plain(t) { o } else { self.help("$unsome", &o) }
+    }
+
+    /// The helper that reads or makes an `Option<t>`: `o`, or `n` for one whose value may be in a box
+    fn option_helper(&mut self, t: &Ty, o: &'static str, n: &'static str) -> &'static str {
+        self.helper_name(if plain(t) { o } else { n })
+    }
+
+    /// (`targs`: the types of the values `args`)
+    fn variant_value(&mut self, en: &str, v: &str, args: Vec<String>, targs: &[Ty]) -> String {
+        if self.option_enum(en) {
+            return match args.into_iter().next() {
+                Some(x) => self.some(x, targs.first().unwrap_or(&Ty::Unit)),
+                None => "undefined".into(),
+            };
+        }
         if self.string_enum(en) {
             return self.tag_js(en, v);
         }
@@ -1329,7 +1420,7 @@ impl<'a> Js<'a> {
     /// start of a piece of JS stays in front, and what cannot fail has none)
     fn mark(&mut self, e: &Expr, s: String) -> String {
         let Some(marks) = &mut self.marks else { return s };
-        if matches!(e.kind, EK::Lit(_) | EK::Var(_) | EK::Path(..)) {
+        if matches!(e.kind, EK::Lit(_) | EK::Var(_) | EK::Path(..)) || matches!(&e.kind, EK::Call(f, _) if matches!(self.info.callee.get(&f.id), Some(Callee::Variant(_)))) {
             return s;
         }
         let at = s.find(|c| !matches!(c, '(' | '-' | '!' | '[')).unwrap_or(s.len());
@@ -1368,11 +1459,12 @@ impl<'a> Js<'a> {
                 Some(Callee::Variant(en)) => {
                     let nf = self.info.enums[&en].variants.iter().find(|v| v.0 == *n).map_or(0, |v| v.1.len());
                     if nf == 0 {
-                        self.variant_value(&en, n, vec![])
+                        self.variant_value(&en, n, vec![], &[])
                     } else {
                         let ps: Vec<String> = (0..nf).map(|k| format!("a{k}")).collect();
-                        let v = self.variant_value(&en, n, ps.clone());
-                        format!("({}) => ({v})", ps.join(", "))
+                        let ts = if let Ty::Fn(ts, _) = self.ty(e.id) { ts } else { vec![] };
+                        let v = self.variant_value(&en, n, ps.clone(), &ts);
+                        if v.starts_with('{') { format!("({}) => ({v})", ps.join(", ")) } else { format!("({}) => {v}", ps.join(", ")) }
                     }
                 }
                 Some(Callee::Extern(js)) => {
@@ -1383,12 +1475,11 @@ impl<'a> Js<'a> {
                     // (a constructor is called with `new`: a function of its own)
                     let ctor = js.starts_with("new ");
                     let zsc = self.info.zsc_externs.contains_key(n);
-                    if !ctor && (zsc || (!args.iter().any(is_option) && !needs_js_result(&ret))) {
+                    if !ctor && (zsc || !needs_js_result(&ret)) {
                         return js;
                     }
                     let ps: Vec<String> = (0..args.len()).map(|k| format!("$a{k}")).collect();
-                    let a: Vec<String> = if zsc { ps.clone() } else { ps.iter().zip(&args).map(|(p, t)| self.js_arg(p.clone(), t)).collect() };
-                    let call = format!("{js}({})", a.join(", "));
+                    let call = format!("{js}({})", ps.join(", "));
                     let body = if zsc { call } else { self.js_result(call, &ret) };
                     format!("({}) => {body}", ps.join(", "))
                 }
@@ -1446,7 +1537,10 @@ impl<'a> Js<'a> {
                 }
                 if let EK::Var(n) | EK::Path(_, n) = &f.kind {
                     match self.info.callee.get(&f.id).cloned() {
-                        Some(Callee::Variant(en)) => return self.variant_value(&en, n, a),
+                        Some(Callee::Variant(en)) => {
+                            let ts: Vec<Ty> = args.iter().map(|x| self.ty(x.id)).collect();
+                            return self.variant_value(&en, n, a, &ts);
+                        }
                         Some(Callee::Fn) if self.generator(n) => {
                             let fname = self.fn_name(f.id, n);
                             return format!("(yield* {fname}({}))", a.join(", "));
@@ -1465,8 +1559,7 @@ impl<'a> Js<'a> {
                                 return format!("{js}({})", a.join(", "));
                             }
                             let (sig, _, _) = &self.info.externs[n];
-                            let (args, ret) = (sig.args.clone(), sig.ret.clone());
-                            let a: Vec<String> = a.into_iter().zip(&args).map(|(v, t)| self.js_arg(v, t)).collect();
+                            let ret = sig.ret.clone();
                             return self.extern_call(a, &ret, |a| format!("{js}({})", a.join(", ")));
                         }
                         _ => {}
@@ -1505,11 +1598,10 @@ impl<'a> Js<'a> {
                 }
                 let recv = self.operand(r);
                 let recv = self.pin_before(r, recv, &args.iter().collect::<Vec<_>>());
-                // (a method of an extern type: called as JS's, its arguments and result converted)
+                // (a method of an extern type: called as JS's, its result converted)
                 if let Some((tn, mn)) = self.info.member.get(&e.id).cloned() {
-                    let (_, ps, ret, js) = self.info.ext_types[&tn].methods.iter().find(|m| m.0 == mn).cloned().unwrap();
+                    let (_, _, ret, js) = self.info.ext_types[&tn].methods.iter().find(|m| m.0 == mn).cloned().unwrap();
                     let a: Vec<String> = self.seq(&args.iter().collect::<Vec<_>>());
-                    let a: Vec<String> = a.into_iter().zip(&ps).map(|(v, t)| self.js_arg(v, t)).collect();
                     if let Some(p) = js.strip_suffix('=') {
                         return format!("({}{} = {}, undefined)", recv, member(p), a[0]);
                     }
@@ -1562,28 +1654,30 @@ impl<'a> Js<'a> {
                         self.helpers.insert("$round");
                         format!("$round({})", unparen(&recv))
                     }
-                    Some(B::Opt(m @ ("is_some" | "is_none" | "is_ok" | "is_err"))) => {
-                        let tag = match m {
-                            "is_some" => "Some",
-                            "is_none" => "None",
-                            "is_ok" => "Ok",
-                            _ => "Err",
-                        };
-                        format!("({recv}.TAG === {})", js_str(tag))
-                    }
+                    Some(B::Opt("is_some")) => format!("({recv} != null)"),
+                    Some(B::Opt("is_none")) => format!("({recv} == null)"),
+                    Some(B::Opt(m @ ("is_ok" | "is_err"))) => format!("({recv}.TAG === {})", js_str(if m == "is_ok" { "Ok" } else { "Err" })),
                     Some(B::Opt(m)) => {
+                        let rt = self.ty(r.id);
+                        let inner = |t: &Ty| if let Ty::Named(_, a) = t { a[0].clone() } else { Ty::Unit };
+                        let t = inner(&rt);
                         let h = match m {
-                            "map" => "$o_map",
-                            "and_then" => "$o_then",
-                            "filter" => "$o_filter",
-                            "map_err" => "$o_map_err",
-                            "unwrap_or" => "$o_unwrap_or",
-                            "unwrap_or_else" => "$o_unwrap_or_else",
-                            "ok_or" => "$o_ok_or",
-                            "ok_or_else" => "$o_ok_or_else",
-                            _ => "$o_ok",
+                            // (`map` makes an `Option` of the function's result too)
+                            "map" if is_option(&rt) && plain(&inner(&self.ty(e.id))) => self.option_helper(&t, "$o_map", "$n_map"),
+                            "map" if is_option(&rt) => self.helper_name("$n_map"),
+                            "and_then" if is_option(&rt) => self.option_helper(&t, "$o_map", "$n_then"),
+                            "filter" => self.option_helper(&t, "$o_filter", "$n_filter"),
+                            "unwrap_or" if is_option(&rt) => self.option_helper(&t, "$o_unwrap_or", "$n_unwrap_or"),
+                            "unwrap_or_else" if is_option(&rt) => self.option_helper(&t, "$o_unwrap_or_else", "$n_unwrap_or_else"),
+                            "ok_or" => self.option_helper(&t, "$o_ok_or", "$n_ok_or"),
+                            "ok_or_else" => self.option_helper(&t, "$o_ok_or_else", "$n_ok_or_else"),
+                            "map" => self.helper_name("$r_map"),
+                            "and_then" => self.helper_name("$r_then"),
+                            "map_err" => self.helper_name("$r_map_err"),
+                            "unwrap_or" => self.helper_name("$r_unwrap_or"),
+                            "unwrap_or_else" => self.helper_name("$r_unwrap_or_else"),
+                            _ => self.option_helper(&t, "$r_ok", "$n_ok"),
                         };
-                        self.helpers.insert(h);
                         let a: Vec<String> = match m {
                             "map" | "and_then" | "filter" | "map_err" => vec![self.callback(&args[0], 1)],
                             _ => args.iter().map(|x| self.expr(x)).collect(),
@@ -1591,8 +1685,12 @@ impl<'a> Js<'a> {
                         format!("{h}({})", [recv].into_iter().chain(a).collect::<Vec<_>>().join(", "))
                     }
                     Some(B::TryMap(res)) => {
-                        let h = if res { "$try_map_r" } else { "$try_map_o" };
-                        self.helpers.insert(h);
+                        // (`Option<Array<U>>`)
+                        let u = match &self.ty(e.id) {
+                            Ty::Named(_, a) if let Some(Ty::Array(u)) = a.first() => (**u).clone(),
+                            _ => Ty::Unit,
+                        };
+                        let h = if res { self.helper_name("$try_map_r") } else { self.option_helper(&u, "$try_map_o", "$n_try_map") };
                         format!("{h}({recv}, {})", self.callback(&args[0], 1))
                     }
                     Some(B::Std(on, m)) => self.std_method(e, on, m, recv, args),
@@ -1616,7 +1714,7 @@ impl<'a> Js<'a> {
             }
             EK::Field(x, f) => {
                 let s = self.operand(x);
-                if f.parse::<usize>().is_ok() { format!("{s}[{f}]") } else { format!("{s}.{f}") }
+                if f.parse::<usize>().is_ok() { format!("{s}[{f}]") } else { self.unnull(format!("{s}.{f}"), &self.ty(x.id), "", f) }
             }
             EK::Bin(op, l, r) => self.binary(e.id, op, l, r),
             EK::Un("!", x) => format!("!{}", self.operand(x)),
@@ -1689,11 +1787,13 @@ impl<'a> Js<'a> {
                 let v = self.expr(x);
                 let t = self.fresh();
                 self.line(&format!("const {t} = {v};"));
-                let en = self.info.tries[&e.id].clone();
-                let bad = if en == "Result" { "Err" } else { "None" };
-                let tag = self.tag_key(&en);
-                self.line(&format!("if ({t}.{tag} === {}) return {t};", self.tag_js(&en, bad)));
-                format!("{t}.{}", self.field_key(&en, if en == "Result" { "Ok" } else { "Some" }, 0))
+                if self.info.tries[&e.id] == "Option" {
+                    self.line(&format!("if ({t} == null) return undefined;"));
+                    let ty = self.ty(e.id);
+                    return self.unsome(t, &ty);
+                }
+                self.line(&format!("if ({t}.TAG === \"Err\") return {t};"));
+                format!("{t}._0")
             }
             EK::Async(c) => format!("async {}", self.expr(c)),
             // (a template literal: a hole writes its value as `String(..)` does, which is `to_string`'s JS)
@@ -1742,7 +1842,7 @@ impl<'a> Js<'a> {
                     self.helpers.insert("$perform");
                     return format!("$perform({})", [js_str(v)].into_iter().chain(a).collect::<Vec<_>>().join(", "));
                 }
-                format!("(yield {})", self.variant_value(&en, v, a))
+                format!("(yield {})", self.variant_value(&en, v, a, &[]))
             }
             EK::Handle(body, arms) if arms.iter().all(|a| self.info.variant_of.get(&a.variant).is_some_and(|en| self.info.direct.contains(en))) => {
                 self.direct_handle(body, arms)
@@ -1764,8 +1864,9 @@ impl<'a> Js<'a> {
                     self.ind += 1;
                     let mark = self.locals.len();
                     let mut binds = vec![];
+                    let ots = self.variant_tys(&self.info.variant_of[&a.variant], &a.variant, &Ty::Unit);
                     for (i, p) in a.pats.iter().enumerate() {
-                        self.pat_binds(p, &format!("$op._{i}"), &mut binds);
+                        self.pat_binds(p, &format!("$op._{i}"), ots.get(i).unwrap_or(&Ty::Unit), &mut binds);
                     }
                     for (n, v) in binds {
                         let js = self.bind(&n);
@@ -1817,6 +1918,13 @@ impl<'a> Js<'a> {
             None => format!("{a} === {b}"),
         };
         let body = match t {
+            // (`None` on both sides, or the values)
+            t if is_option(t) => {
+                let Ty::Named(_, a) = t else { unreachable!() };
+                let (x, y) = (self.unsome("a".into(), &a[0]), self.unsome("b".into(), &a[0]));
+                let c = cmp(self, &a[0], &x, &y);
+                format!("  return a == null || b == null ? a == b : {c};\n")
+            }
             Ty::Array(e) | Ty::Typed(e) => {
                 let c = cmp(self, e, "a[i]", "b[i]");
                 format!("  if (a.length !== b.length) return false;\n  for (let i = 0; i < a.length; i++) if (!({c})) return false;\n  return true;\n")
@@ -1948,10 +2056,10 @@ impl<'a> Js<'a> {
             Ty::Named(n, a) if n == "Option" && a.len() == 1 => {
                 let c = conv(self, &a[0], "v", "p");
                 if dec {
-                    format!("  return v === null || v === undefined ? {{ TAG: \"None\" }} : {{ TAG: \"Some\", _0: {c} }};\n")
+                    format!("  return v == null ? undefined : {c};\n")
                 } else {
-                    let c = conv(self, &a[0], "v._0", "");
-                    format!("  return v.TAG === \"None\" ? null : {c};\n")
+                    let c = conv(self, &a[0], "v", "");
+                    format!("  return v == null ? null : {c};\n")
                 }
             }
             Ty::Named(n, a) if n == "Map" && a.len() == 2 && !self.info.records.contains_key(n) && !self.info.enums.contains_key(n) => {
@@ -2041,10 +2149,7 @@ impl<'a> Js<'a> {
     fn js_result(&mut self, call: String, r: &Ty) -> String {
         let message = |e: &Ty| if matches!(e, Ty::Str) { "true" } else { "false" };
         match r {
-            Ty::Named(n, a) if n == "Option" && a.len() == 1 => {
-                self.helpers.insert("$nullable");
-                format!("$nullable({call})")
-            }
+            t if is_option(t) => format!("({call} ?? undefined)"),
             Ty::Named(n, a) if n == "Result" && a.len() == 2 => {
                 let inner = self.js_result(call, &a[0]);
                 self.helpers.insert("$catch");
@@ -2088,24 +2193,6 @@ impl<'a> Js<'a> {
         let ps: Vec<String> = (0..vals.len()).map(|k| format!("$v{k}")).collect();
         let inner = self.js_result(make(&ps), ret);
         format!("(({}) => {inner})({})", ps.join(", "), vals.join(", "))
-    }
-
-    /// A value handed to JS (an extern's argument): `None` is `undefined`
-    fn js_arg(&mut self, v: String, t: &Ty) -> String {
-        if is_option(t) {
-            // (a literal: its JS value as it is)
-            if v == "{ TAG: \"None\" }" {
-                return "undefined".into();
-            }
-            if let Some(x) = v.strip_prefix("{ TAG: \"Some\", _0: ").and_then(|x| x.strip_suffix(" }"))
-                && balanced(x)
-            {
-                return x.to_string();
-            }
-            self.helpers.insert("$undef");
-            return format!("$undef({v})");
-        }
-        v
     }
 
     fn note_extern(&mut self, n: &str) {
@@ -2287,7 +2374,14 @@ fn unparen(s: &str) -> &str {
     }
 }
 
-fn is_option(t: &Ty) -> bool {
+/// A value of `t` is never `undefined`, so `Some` of it is the value itself. (An `Option` and `()` may be, and a type
+/// parameter may stand for one: those go through `$some`, which boxes what `None` would be mistaken for)
+fn plain(t: &Ty) -> bool {
+    !is_option(t) && !matches!(t, Ty::Unit | Ty::Param(_) | Ty::Var(_))
+}
+
+/// The prelude's `Option` (a file's own type of the name has no parameter)
+pub fn is_option(t: &Ty) -> bool {
     matches!(t, Ty::Named(n, a) if n == "Option" && a.len() == 1)
 }
 
@@ -2303,6 +2397,11 @@ fn needs_js_result(t: &Ty) -> bool {
 /// `.name` (or `["data-x"]` for a JS name that is not an identifier)
 fn member(js: &str) -> String {
     if !js.is_empty() && js.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') && !js.starts_with(|c: char| c.is_ascii_digit()) { format!(".{js}") } else { format!("[{}]", js_str(js)) }
+}
+
+/// The type of part `k` of a tuple of type `t`
+fn tuple_ty(t: &Ty, k: usize) -> Ty {
+    if let Ty::Tuple(ts) = t { ts.get(k).cloned().unwrap_or(Ty::Unit) } else { Ty::Unit }
 }
 
 /// An assignment of a local in `e` (not in a closure: one cannot assign a local outside it)
@@ -2444,6 +2543,7 @@ pub fn ts(t: &Ty) -> String {
         Ty::Array(a) => format!("readonly {}[]", ts_inner(a)),
         Ty::Tuple(ts_) => format!("readonly [{}]", ts_.iter().map(ts).collect::<Vec<_>>().join(", ")),
         Ty::Fn(a, r) => format!("({}) => {}", a.iter().enumerate().map(|(k, t)| format!("a{k}: {}", ts(t))).collect::<Vec<_>>().join(", "), ts(r)),
+        t if is_option(t) => ts_undefined(t, &ts),
         Ty::Named(n, a) if a.is_empty() => n.clone(),
         // (the built-in collections: JS's own, read-only to TS as they are immutable here)
         Ty::Named(n, a) if (n == "Map" && a.len() == 2) || (n == "Set" && a.len() == 1) => format!("Readonly{n}<{}>", a.iter().map(ts).collect::<Vec<_>>().join(", ")),
@@ -2453,35 +2553,45 @@ pub fn ts(t: &Ty) -> String {
     }
 }
 
-/// An `Option<T>` as TS code gives and takes it: `T | undefined`
-fn ts_undefined(t: &Ty) -> String {
+/// An `Option<T>` in TS: `T | undefined`. Where `Some` boxes, the box too (`Some(None)` and `Some(())` are boxes)
+fn ts_undefined(t: &Ty, ts: &dyn Fn(&Ty) -> String) -> String {
+    let Ty::Named(_, a) = t else { unreachable!("an Option") };
+    match &a[0] {
+        t if boxable(t) => {
+            let b = format!("{{ readonly $some: true; readonly _0: {} }}", ts_boxed(t));
+            if *t == Ty::Unit { format!("{b} | undefined") } else { format!("{b} | {}", ts(t)) }
+        }
+        t @ Ty::Fn(..) => format!("({}) | undefined", ts(t)),
+        t => format!("{} | undefined", ts(t)),
+    }
+}
+
+/// `Some` of every (`()`) or some (an `Option`) value of `t` is a box
+fn boxable(t: &Ty) -> bool {
+    *t == Ty::Unit || is_option(t)
+}
+
+/// What a box holds for a value of `t`: what `None` would be mistaken for
+fn ts_boxed(t: &Ty) -> String {
     match t {
-        Ty::Named(_, a) => format!("{} | undefined", ts_inner(&a[0])),
-        t => ts(t),
+        Ty::Named(_, a) if boxable(&a[0]) => format!("{{ readonly $some: true; readonly _0: {} }} | undefined", ts_boxed(&a[0])),
+        _ => "undefined".into(),
     }
 }
 
 /// Parameter `k` of an exported function. An `Option` can be left out, when what follows it can
-fn ts_arg(name: &str, t: &Ty, b: Option<&crate::ast::Boundary>, k: usize) -> String {
-    match b {
-        Some(b) if b.args[k..].iter().all(|o| *o) => format!("{name}?: {}", ts_undefined(t)),
-        Some(b) if b.args[k] => format!("{name}: {}", ts_undefined(t)),
-        _ => format!("{name}: {}", ts(t)),
-    }
+fn ts_arg(name: &str, args: &[Ty], k: usize) -> String {
+    format!("{name}{}: {}", if args[k..].iter().all(is_option) { "?" } else { "" }, ts(&args[k]))
 }
 
-/// The result of an exported function
-fn ts_ret(t: &Ty, b: Option<&crate::ast::Boundary>) -> String {
-    match (b, t) {
-        (Some(b), Ty::Named(_, a)) if b.promise => format!("Promise<{}>", ts_undefined(&a[0])),
-        (Some(b), t) if b.ret => ts_undefined(t),
-        _ => ts(t),
-    }
+/// A record's field. An `Option` can be left out
+fn ts_field(name: &str, t: &Ty, ts: String) -> String {
+    format!("readonly {name}{}: {ts}", if is_option(t) { "?" } else { "" })
 }
 
 fn ts_inner(t: &Ty) -> String {
     let s = ts(t);
-    if matches!(t, Ty::Fn(..)) { format!("({s})") } else { s }
+    if matches!(t, Ty::Fn(..)) || is_option(t) { format!("({s})") } else { s }
 }
 
 /// The numeric brands: (name, what it holds, the JS check of the constructor)
@@ -2516,12 +2626,16 @@ fn ts_plain(t: &Ty, named: &mut BTreeSet<String>) -> String {
         }
         Ty::Array(a) => {
             let s = ts_plain(a, named);
-            if matches!(**a, Ty::Fn(..)) { format!("readonly ({s})[]") } else { format!("readonly {s}[]") }
+            if matches!(**a, Ty::Fn(..)) || is_option(a) { format!("readonly ({s})[]") } else { format!("readonly {s}[]") }
         }
         Ty::Tuple(ts_) => format!("readonly [{}]", ts_.iter().map(|t| ts_plain(t, named)).collect::<Vec<_>>().join(", ")),
         Ty::Fn(a, r) => {
             let ps: Vec<String> = a.iter().enumerate().map(|(k, t)| format!("a{k}: {}", ts_plain(t, named))).collect();
             format!("({}) => {}", ps.join(", "), ts_plain(r, named))
+        }
+        t if is_option(t) => {
+            let named = std::cell::RefCell::new(named);
+            ts_undefined(t, &|t| ts_plain(t, &mut named.borrow_mut()))
         }
         // (a local copy of the record or enum with its numbers unbranded: TS's values carry no brands)
         Ty::Named(n, a) => {
@@ -2562,7 +2676,7 @@ fn ts_plain_def(n: &str, items: &[Item], info: &Info, named: &mut BTreeSet<Strin
             }
             Item::Record { name, params, .. } if name == n => {
                 let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
-                let fs: Vec<String> = info.records[n].fields.iter().map(|(f, t)| format!("readonly {f}: {}", ts_plain(t, named))).collect();
+                let fs: Vec<String> = info.records[n].fields.iter().map(|(f, t)| ts_field(f, t, ts_plain(t, named))).collect();
                 return Some(format!("type $P_{n}{g} = {{ {} }};", fs.join("; ")));
             }
             Item::Enum { name, params, .. } if name == n => {
@@ -2764,6 +2878,10 @@ fn enum_dts(name: &str, shown: &str, params: &[String], info: &Info) -> String {
     let e = &info.enums[name];
     let r = e.js();
     let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
+    // (a file that declares the prelude's type itself)
+    if name == "Option" && params.len() == 1 {
+        return format!("export type {shown}{g} = {} | undefined;\n\n", params[0]);
+    }
     let alts: Vec<String> = e
         .variants
         .iter()
@@ -2850,7 +2968,7 @@ pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn 
                 let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
                 let _ = writeln!(o, "export interface {}{g} {{", name_at(pos, name));
                 for (k, (f, t)) in r.fields.iter().enumerate() {
-                    let _ = writeln!(o, "  readonly {}: {};", member_at(pos, k, f), ts(t));
+                    let _ = writeln!(o, "  {};", ts_field(&member_at(pos, k, f), t, ts(t)));
                 }
                 o.push_str("}\n\n");
             }
@@ -2863,22 +2981,21 @@ pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn 
                 let Some(s) = info.fns.get(name) else { continue };
                 for targs in all_instances(generics, bounds) {
                     let m: HashMap<String, Ty> = generics.iter().cloned().zip(targs.iter().cloned()).collect();
-                    let b = it.boundary();
-                    let ps = args.iter().zip(&s.args).enumerate().map(|(k, ((n, _), t))| ts_arg(&member_at(pos, k, &ident(n)), &subst_ty(t, &m), b.as_ref(), k)).collect::<Vec<_>>();
-                    let _ = writeln!(o, "export declare function {}({}): {};", name_at(pos, &inst_name(name, &targs)), ps.join(", "), ts_ret(&subst_ty(&s.ret, &m), b.as_ref()));
+                    let ts_: Vec<Ty> = s.args.iter().map(|t| subst_ty(t, &m)).collect();
+                    let ps = args.iter().take(ts_.len()).enumerate().map(|(k, (n, _))| ts_arg(&member_at(pos, k, &ident(n)), &ts_, k)).collect::<Vec<_>>();
+                    let _ = writeln!(o, "export declare function {}({}): {};", name_at(pos, &inst_name(name, &targs)), ps.join(", "), ts(&subst_ty(&s.ret, &m)));
                 }
             }
             Item::Fn { name, public: true, generics, args, pos, .. } => {
                 let (Some(s), Some(effects)) = (info.fns.get(name), info.effects.get(name)) else { continue };
                 let g = if generics.is_empty() { String::new() } else { format!("<{}>", generics.join(", ")) };
-                let b = it.boundary();
-                let ps: Vec<String> = args.iter().zip(&s.args).enumerate().map(|(k, ((n, _), t))| ts_arg(&member_at(pos, k, &ident(n)), t, b.as_ref(), k)).collect();
+                let ps: Vec<String> = args.iter().take(s.args.len()).enumerate().map(|(k, (n, _))| ts_arg(&member_at(pos, k, &ident(n)), &s.args, k)).collect();
                 let r = if effects.is_empty() {
-                    ts_ret(&s.ret, b.as_ref())
+                    ts(&s.ret)
                 } else {
                     // (an effectful function is a generator of the effects' operations)
                     let ops: Vec<&String> = effects.iter().collect();
-                    format!("Generator<{}, {}, unknown>", ops.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | "), ts_ret(&s.ret, b.as_ref()))
+                    format!("Generator<{}, {}, unknown>", ops.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" | "), ts(&s.ret))
                 };
                 let _ = writeln!(o, "export declare function {}{g}({}): {r};", name_at(pos, &ident(name)), ps.join(", "));
             }

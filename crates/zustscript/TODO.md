@@ -80,8 +80,9 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
      - async の React コンポーネント(Server Components)は対象外
 3. **済: `Option` / `Result` と `?`**(README の「Option / Result と `?`」。提案 003 の A / B / D)。prelude、`?`、`if let`、メソッドと `try_map`
    - 残り
-     - 任意のフィールド `x?: T` と、TS との境界での `undefined` の変換(提案 003 の C)。`import type` で TS の任意のフィールドを読むのも、これが前提
-     - `zsc-prelude.d.ts`(今は `.d.ts` ごとに `Option` / `Result` を宣言するので、TS 側で 2 つのモジュールを `export *` すると衝突する)
+     - **済: `import type` で TS の任意のフィールド `x?: T` を `Option<T>` として読む**。残り: `T | null` だけのフィールド、`(T | undefined)[]`
+     - **済: `.zsc` での `note?: T`**(レコードのリテラルと JSX の属性で省略でき、`T` の値をそのまま書ける。提案 003 の C)
+     - `zsc-prelude.d.ts`(今は `.d.ts` ごとに `Result` を宣言するので、TS 側で 2 つのモジュールを `export *` すると衝突する)
      - `@wasm` での `Option` / `Result` のメソッド(今は Rust の enum `ZsOption`。std の `Option` に下ろすか)
      - `unwrap()` / `expect()`、`while let`、JSX の子の `Option<Jsx>`(提案 003 の E)
      - ユーザーの enum の `None` と prelude の `None` を同じファイルで使うこと(001 の修飾と一緒に)
@@ -174,7 +175,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 - **済: 判別キー、タグの文字列、フィールドの名前を enum ごとに選ぶ**(README の「enum の JS での形」)。`@tag(kind)`、`Circle { .. } = "circle"`。書かなければ今までの形
 - 既定の形(`TAG`、`_0`)を変えるか。別の enum の同名のバリアントが同じ TAG になること(`Parsed.None` と `Hit.None`)と、データなしの enum にデータつきのバリアントを足すと `.d.ts` の形が変わることは、`@tag` を書けば避けられる
 - TS 側でバリアントの値を作るコンストラクタ(`Shape.Circle(…)`、`Option` / `Result`)
-- **済: 公開関数の境界の `Option<T>` を `T | undefined` にする**(README の「Option / Result と `?`」)。`Result` は判別共用体のまま。JS の例外にする印(`@throws`。wasm_bindgen と同じ)は、要るとわかったら
+- **済: `Option<T>` の JS での表現を `T | undefined` にする**。境界だけの変換はやめた。レコードや配列の中でも TS と同じ値になる(README の「Option / Result と `?`」)。`Result` は判別共用体のまま。JS の例外にする印(`@throws`。wasm_bindgen と同じ)は、要るとわかったら
 
 ### 001 バリアント
 
@@ -203,14 +204,13 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 - `unwrap()` / `expect()`、`or` / `or_else` / `filter` / `flatten`
 - `handle` の本体と arm の中の `?` を、どの関数から返すことにするか
 - 関数の任意の引数(`fn f(x?: i32)`)と、バリアントの任意のフィールド
-- 境界で包んだ関数が、渡るたびに新しい関数になること(React の `memo`)
 - 例外を投げる `extern` の関数を `-> Result<T, String>` で受けること
 
 ### 文法の refine の残り(提案になっていないもの)
 
 - **済: 文字列の補間 `` `hi ${name}` ``**(README の「文字列と `==`」)。`@wasm` では `format!` を使わず `push_str` と `zs_push_int` で組み立てる。残り: `@wasm` の中の浮動小数点数の穴(下の P2)
 - モジュールと import(`import { a } from "./b.zsc"`、npm の型との接続)
-  - **済: TS のファイルのプレーンなレコード型を `import type` で読む**(README の「TS の型の取り込み」)。残り: 任意のフィールド(003 の `Option` と一緒に)、総称型、`extends`、union(**済: 文字列リテラルの union と判別キーつきの union を enum として読む**。**済: その enum を `@wasm` との境界で渡す**。**済: zustscript の enum の表現を `@tag` で選べるようにする**)、パッケージの .d.ts からの読み込み、関数の型(`extern` の代わり)
+  - **済: TS のファイルのプレーンなレコード型を `import type` で読む**(README の「TS の型の取り込み」)。**任意のフィールドも**。残り: 総称型、`extends`、union(**済: 文字列リテラルの union と判別キーつきの union を enum として読む**。**済: その enum を `@wasm` との境界で渡す**。**済: zustscript の enum の表現を `@tag` で選べるようにする**)、パッケージの .d.ts からの読み込み、関数の型(`extern` の代わり)
   - **済: 文字列や配列を含むレコードを `@wasm` との境界で渡す**: 補助のパッケージ zustscript-helper(TS)と crate zustscript_helper(Rust)の、1 つの固定したバイト列の形式で(README の「バイト列で越える値」)。**済: enum もこの形式に載せる**。残り: typed array をこの形式に載せる、zustscript-helper を npm に公開する(今は helper/ts をそのまま置く)
 - ML 用途の文法: [docs/plan.md](docs/plan.md) の「TODO: ML 用途」
 

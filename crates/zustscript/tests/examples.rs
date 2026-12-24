@@ -575,6 +575,38 @@ console.log(m.same_user(u, { ...u, tags: ["a"] }), m.same_user(u, m.promote(u)),
     assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
+/// tests/ts_optional: a TS field `x?: T` or `x: T | undefined` is an `Option<T>`, in records, a union's members, JSON,
+/// TS's own functions and across to wasm (consumer.ts runs, and is checked with tsc when it is available)
+#[test]
+fn ts_optional_fields() {
+    let d = out_dir("ts_optional");
+    for f in ["model.ts", "users.zsc", "nulls_types.ts", "nulls.zsc", "consumer.ts"] {
+        std::fs::copy(root().join("tests/ts_optional").join(f), d.join(f)).unwrap();
+    }
+    let o = zsc(&d.join("users.zsc"), &d, &[]);
+    assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    let o = zsc(&d.join("nulls.zsc"), &d, &[]);
+    assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    // (a type model.ts does not export, as it writes it)
+    let dts = std::fs::read_to_string(d.join("users.d.ts")).unwrap();
+    assert!(dts.contains("export interface Address {\n  city: string;\n  zip?: string | null;\n}"), "{dts}");
+    std::fs::write(d.join("model.js"), "export * from './model.ts';").unwrap();
+    std::fs::write(d.join("package.json"), "{ \"type\": \"module\" }\n").unwrap();
+    assert_eq!(node(&d, "await import('./consumer.ts');"), "ok\n");
+    std::fs::remove_file(d.join("model.js")).unwrap();
+    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
+    if Command::new(&tsc).arg("--version").output().is_err() {
+        eprintln!("skipped tsc: no tsc (set TSC)");
+        return;
+    }
+    let o = Command::new(&tsc)
+        .current_dir(&d)
+        .args(["--strict", "--noEmit", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "consumer.ts"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
 /// tests/shape: an enum with named fields, `@tag(kind)` and `= "circle"` is the discriminated union TS code writes, in
 /// the JS, the .d.ts (tests/shape/consumer.ts, checked with tsc when it is available), JSON, `==` and across to wasm.
 /// The members of a union read from TS go by their names
@@ -659,13 +691,13 @@ fn options_at_the_boundary() {
         assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
     }
     let js = std::fs::read_to_string(d.join("users.js")).unwrap();
-    assert!(js.contains("import { $z_half } from \"./lib.js\";"), "{js}");
+    assert!(js.contains("import { half } from \"./lib.js\";"), "{js}");
     let app = d.join("app");
     let o = zsc(&from.join("app.zsc"), &app, &["--target", "native"]);
     assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(String::from_utf8(Command::new(&app).output().unwrap().stdout).unwrap(), "3 -1 false\n");
     let dts = std::fs::read_to_string(d.join("users.d.ts")).unwrap();
-    assert!(dts.contains("export type Option<T> = { readonly TAG: \"None\" } | { readonly TAG: \"Some\"; readonly _0: T };"), "{dts}");
+    assert!(dts.contains("  readonly nick?: string | undefined;") && !dts.contains("type Option"), "{dts}");
     assert!(dts.contains("export declare function find(users: readonly User[], find?: i32 | undefined): User | undefined;"), "{dts}");
     // (the signature of `half` is read from lib.zsc: nothing to check against TS, so no checker is run)
     let o = Command::new(env!("CARGO_BIN_EXE_zsc")).env("TSRS", "/nonexistent").arg(from.join("half.zsc")).arg("-o").arg(d.join("checked")).arg("--check-externs").output().unwrap();
@@ -674,9 +706,9 @@ fn options_at_the_boundary() {
         &d,
         r#"
 const m = await import('./users.js');
-const u = [{ id: 1, nick: { TAG: "None" } }];
+const u = [{ id: 1, nick: undefined }];
 console.log(m.find(u) === u[0], m.find(u, 1) === u[0], m.find(u, 2), m.both(undefined, 3), m.both(null, 3), m.both(4, 3), await m.load(true), await m.load(false));
-console.log(m.call((x) => x + 1), m.call(), m.keep$i32(3, 2), m.keep$f64(3), m.nested({ TAG: "Some", _0: { TAG: "None" } }), m.quarter(8), m.quarter(6), m.quarter(3));
+console.log(m.call((x) => x + 1), m.call(), m.keep$i32(3, 2), m.keep$f64(3), m.nested({ $some: true, _0: undefined }), m.quarter(8), m.quarter(6), m.quarter(3));
 console.log(m.positive(2), m.positive(-1), m.or_zero(5), m.or_zero());
 const ends = [3, 0].map((n) => { const g = m.asks("q"); return [g.next(), g.next(n)]; });
 console.log(JSON.stringify(ends), ends[1][1].value);
@@ -699,6 +731,63 @@ console.log(JSON.stringify(ends), ends[1][1].value);
     let o = Command::new(&tsc)
         .current_dir(&d)
         .args(["--strict", "--noEmit", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "consumer.ts"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
+/// tests/option_repr: an `Option<T>` is `T | undefined` wherever it is, and `Some` of what may be `undefined` is in a box
+#[test]
+fn options_are_the_value_or_undefined() {
+    let d = out_dir("option-repr");
+    std::fs::create_dir_all(d.join("js")).unwrap();
+    let from = root().join("tests/option_repr");
+    std::fs::copy(from.join("js.mjs"), d.join("js.mjs")).unwrap();
+    for (f, out, flags) in [("lib.zsc", d.clone(), &[][..]), ("wasm.zsc", d.clone(), &[]), ("wasm.zsc", d.join("js"), &["--all-js"])] {
+        let o = compare_build(&from.join(f), &out, flags);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let dts = std::fs::read_to_string(d.join("lib.d.ts")).unwrap();
+    for want in [
+        "  readonly nick?: string | undefined;",
+        "  readonly oo?: { readonly $some: true; readonly _0: undefined } | i32 | undefined;",
+        "  readonly u?: { readonly $some: true; readonly _0: undefined } | undefined;",
+        "  readonly xs: readonly (i32 | undefined)[];",
+        "export declare function cb(f: (a0: i32 | undefined) => i32 | undefined): i32 | undefined;",
+    ] {
+        assert!(dts.contains(want), "{want}\n{dts}");
+    }
+    let o = Command::new("node").arg(from.join("driver.mjs")).arg(&d).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// tests/optional_fields: `note?: T` is an `Option<T>` a record literal and a JSX element may leave out, and that takes
+/// a `T` as it is, in JS, in wasm and in native code of two modules
+#[test]
+fn optional_fields() {
+    let d = out_dir("optional-fields");
+    std::fs::create_dir_all(d.join("js")).unwrap();
+    let from = root().join("tests/optional_fields");
+    for f in ["user.ts", "consumer.ts"] {
+        std::fs::copy(from.join(f), d.join(f)).unwrap();
+    }
+    for (f, out, flags) in [("todo.zsc", d.clone(), &[][..]), ("wasm.zsc", d.clone(), &[]), ("wasm.zsc", d.join("js"), &["--all-js"]), ("app.zsc", d.join("app"), &["--target", "native"])] {
+        let o = compare_build(&from.join(f), &out, flags);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let o = Command::new("node").arg(from.join("driver.mjs")).arg(&d).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8(Command::new(d.join("app")).output().unwrap().stdout).unwrap(), "- two two 3 -1 l\n");
+    let out = node(&d, "const m = await import('./todo.js'); const { render } = await import('react/jsx-runtime'); console.log(render(m.List()));");
+    assert_eq!(out, "<ul><li>t1: none</li><li>t2: two</li><li>full: n</li></ul>\n");
+    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
+    if Command::new(&tsc).arg("--version").output().is_err() {
+        eprintln!("skipped tsc: no tsc (set TSC)");
+        return;
+    }
+    let o = Command::new(&tsc)
+        .current_dir(&d)
+        .args(["--strict", "--noEmit", "--skipLibCheck", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "consumer.ts"])
         .output()
         .unwrap();
     assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
@@ -1090,7 +1179,7 @@ fn options_and_try() {
     let js = std::fs::read_to_string(d.join("options.js")).unwrap();
     // (`?` is statements before the one it is in; an argument before it is kept in a temporary first)
     assert!(js.contains("  const $t1 = non_empty(\"title\", d.title);\n  if ($t1.TAG === \"Err\") return $t1;\n  const t = $t1._0;\n"), "{js}");
-    assert!(js.contains("  const $t1 = logged(\"left\");\n  const $t2 = find(todos, a);\n  if ($t2.TAG === \"None\") return $t2;\n"), "{js}");
+    assert!(js.contains("  const $t1 = logged(\"left\");\n  const $t2 = find(todos, a);\n  if ($t2 == null) return undefined;\n"), "{js}");
     let dts = std::fs::read_to_string(d.join("options.d.ts")).unwrap();
     assert!(dts.contains("export declare function lookup(todos: readonly Todo[], id: i32): Todo | undefined;"), "{dts}");
     assert!(dts.contains("export type Result<T, E> = { readonly TAG: \"Ok\"; readonly _0: T } | { readonly TAG: \"Err\"; readonly _0: E };"), "{dts}");
@@ -1102,7 +1191,7 @@ fn options_and_try() {
     }
     assert_eq!(node(&d, "const m = await import('./optmain.js'); console.log(m.run());"), "2 -1 true hi,-,- 1 -1 2 3\n");
     let js = std::fs::read_to_string(d.join("optmain.js")).unwrap();
-    assert!(js.contains("  } else {\n    const $t1 = $z_half(n);\n    if ($t1.TAG === \"None\") return $t1;\n    if ($t1._0 > 2) {"), "{js}");
+    assert!(js.contains("  } else {\n    const $t1 = half(n);\n    if ($t1 == null) return undefined;\n    if ($t1 > 2) {"), "{js}");
     // (an extern type reached through two modules is one type; its relative module is rebased to the importer)
     // (ext/deep/leaf.zsc's `./tok.js` reaches extmain.zsc through ext/a.zsc: rebased at each step)
     let e = d.join("ext");
@@ -1170,7 +1259,7 @@ fn control_flow_in_js() {
     assert_eq!(out, "big small 10,0,30 [hi] [-] 6 -2 3 over none 3 -1 0 2 2 -1 | pos nonpos too big past 3 t1 t1 t2 | neg fine huge\n");
     let js = std::fs::read_to_string(d.join("control_js.js")).unwrap();
     // (a `return` in an operand: the operands before it are kept first, and the `match` is statements)
-    assert!(js.contains("  const $t1 = tick(1);\n  let $t2;\n  if (o.TAG === \"Some\") {"), "{js}");
+    assert!(js.contains("  const $t1 = tick(1);\n  let $t2;\n  if (o != null) {"), "{js}");
     assert!(js.contains("return xs.map((x) => {\n    if (x < 0) {\n      return 0;\n    }\n    return Math.imul(x, 10);\n  });"), "{js}");
 }
 
@@ -1243,7 +1332,7 @@ fn collections_in_js() {
     let out = node(&d, "const m = await import('./collections_js.js'); console.log(m.words('a b a  c b a'), '|', m.shared(), '|', m.grouped());");
     assert_eq!(out, "a=3,b=2,c=1 | 2 3 three - | a:apple/avocado b:banana/blueberry c:cherry 3,1,2\n");
     let js = std::fs::read_to_string(d.join("collections_js.js")).unwrap();
-    assert!(js.contains("counts = counts.set(w, ($o_unwrap_or($m_get(counts, w), 0) + 1) | 0);"), "{js}");
+    assert!(js.contains("counts = counts.set(w, ($o_unwrap_or(counts.get(w), 0) + 1) | 0);"), "{js}");
     assert!(js.contains("b = new Map(b).set(3, \"three\");"), "{js}");
 }
 
@@ -1420,7 +1509,7 @@ fn js_values_and_exceptions() {
     );
     let js = std::fs::read_to_string(d.join("js_values.js")).unwrap();
     assert!(js.contains("import { parse } from \"node:path\";"), "{js}");
-    assert!(js.contains("const $t1 = $catch(() => new URL(s), true);") && js.contains("$nullable(u.searchParams.get(k))"), "{js}");
+    assert!(js.contains("const $t1 = $catch(() => new URL(s), true);") && js.contains("(u.searchParams.get(k) ?? undefined)"), "{js}");
     assert!(js.contains("(await $catchP(() => globalThis.fakeFetch(url), true))") && js.contains("(c.label = \"x\", undefined);"), "{js}");
     assert!(js.contains("c.reset(undefined);") && js.contains("c.reset(7);"), "{js}");
     let dts = std::fs::read_to_string(d.join("js_values.d.ts")).unwrap();

@@ -17,7 +17,7 @@
 //! directory tree that mirrors the sources.
 
 use crate::analysis::{Expanded, Sources};
-use crate::ast::{Boundary, Item, Member, NTy, Only, Pos, TsFrom, TyS, WTy, ZscFn};
+use crate::ast::{Item, Member, NTy, Only, Pos, TsFrom, TyS, WTy, ZscFn};
 use crate::check::Info;
 use crate::tsimport::TsError;
 use std::collections::{BTreeSet, HashMap};
@@ -127,8 +127,7 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, read: &mut
                 Some(Item::Fn { name, .. }) if m.info.effects.get(name).is_some_and(|e| !e.is_empty()) => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` performs an effect (a generator in JS): it cannot be imported yet") });
                 }
-                Some(f @ Item::Fn { name, generics, args, ret, is_async, only, .. }) => {
-                    let boundary = f.boundary().is_some();
+                Some(Item::Fn { name, generics, args, ret, is_async, only, .. }) => {
                     let args: Vec<TyS> = args.iter().map(|(_, t)| t.clone()).collect();
                     let ret = ret.clone().unwrap_or(TyS::Unit);
                     // (an `async fn`'s callers get a `Promise` of its result)
@@ -136,7 +135,7 @@ fn expand_in(items: Vec<Item>, base: &Path, stack: &mut Vec<PathBuf>, read: &mut
                     for t in args.iter().chain([&ret]) {
                         uses(t, generics, &mut types);
                     }
-                    out.push(Item::Extern { name: name.clone(), module: Some(spec.clone()), generics: generics.clone(), args, ret, js: if boundary { Boundary::inner(&crate::js::ident(name)) } else { crate::js::ident(name) }, pos: *npos, zsc: Some(ZscFn { file: key.clone(), native: *only == Some(Only::Native) }) });
+                    out.push(Item::Extern { name: name.clone(), module: Some(spec.clone()), generics: generics.clone(), args, ret, js: crate::js::ident(name), pos: *npos, zsc: Some(ZscFn { file: key.clone(), native: *only == Some(Only::Native) }) });
                 }
                 Some(Item::WasmFn { .. }) => {
                     errs.push(TsError { file: None, pos: *npos, msg: format!("`{n}` is a Rust `wasm fn`: it cannot be imported yet (an `@wasm fn` can)") });
@@ -248,7 +247,7 @@ fn std_functions(names: &[(String, Pos)], from: &str, values: bool, pos: Pos, ou
 fn from_module(here: &Path, file: &Path) -> TsFrom {
     let rel = relative(here, file);
     let spec = format!("{}.js", rel.strip_suffix(".zsc").unwrap_or(&rel));
-    TsFrom { path: PathBuf::from(spec), exported: true, members: vec![], text: String::new(), repr: None, zsc: Some(file.to_path_buf()) }
+    TsFrom { path: PathBuf::from(spec), exported: true, members: vec![], nulls: vec![], text: String::new(), repr: None, zsc: Some(file.to_path_buf()) }
 }
 
 /// The specifier of `file` from the directory `here` (`./lib/x.zsc`, `../y.js`)

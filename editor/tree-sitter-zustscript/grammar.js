@@ -53,7 +53,8 @@ export default grammar({
       seq(optional($.visibility), 'type', field('name', $.type_identifier), optional($.type_parameters), '=', $.record_type),
 
     record_type: ($) => seq('{', commaSep($.field_declaration), '}'),
-    field_declaration: ($) => seq(field('name', $.field_identifier), ':', field('type', $._type)),
+    // (`note?: T`: an optional field)
+    field_declaration: ($) => seq(field('name', $.field_identifier), optional('?'), ':', field('type', $._type)),
 
     // `@tag(kind)`: the property that holds the variant in JS
     tag_attribute: ($) => seq('@', field('name', alias('tag', $.attribute_name)), '(', $.identifier, ')'),

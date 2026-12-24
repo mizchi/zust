@@ -1,0 +1,4 @@
+// expect: missing prop `title` of <Row>
+type P = { title: String, note?: String }
+fn Row(p: P) -> Jsx { <p>{p.title}</p> }
+export fn f() -> Jsx { <Row note="x" /> }

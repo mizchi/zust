@@ -1,0 +1,2 @@
+// expect: the type of `OptTagLines.kind` is not one zsc reads
+import type { OptTagLines } from "../ts/unsupported.ts";

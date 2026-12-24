@@ -1,0 +1,3 @@
+// expect: expected i32, found String
+type T = { a?: i32 }
+export fn f() -> T { T { a: "x" } }
