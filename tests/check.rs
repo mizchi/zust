@@ -17986,3 +17986,37 @@ fn main() {
     let diagnostics = check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn a_comments_mod_in_a_hoisted_item_does_not_bring_a_modules_imports_to_the_root() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (the fn-body `const` is hoisted with its doc comment, and the word `mod` in it is not a module to flatten:
+    // flattening the text once more read module a's `use core::fmt::Result` at the root, and len's
+    // `Result<usize, ()>` as `fmt::Result` (rustc: `S 2 11017`). der's `/// 2000-03-01 (mod 400 year, ..)`)
+    let source = r#"mod a {
+    use core::fmt::{Debug, Formatter, Result};
+    pub struct S;
+    impl Debug for S {
+        fn fmt(&self, f: &mut Formatter) -> Result {
+            write!(f, "S")
+        }
+    }
+}
+
+fn len(v: &[u8]) -> Result<usize, ()> {
+    Ok(v.len())
+}
+
+fn days() -> Result<i64, ()> {
+    /// 2000-03-01 (mod 400 year, immediately after Feb 29)
+    const LEAPOCH: i64 = 11017;
+    Ok(LEAPOCH)
+}
+
+fn main() {
+    println!("{:?} {} {}", a::S, len(&[1, 2]).unwrap(), days().unwrap());
+}
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}

@@ -4589,3 +4589,73 @@ pub fn route(_: TokenStream, _: TokenStream) -> TokenStream { panic!("unexpected
     assert!(ok, "{err}");
     assert_eq!(output, "42\n");
 }
+
+#[test]
+fn a_comments_mod_in_a_hoisted_item_does_not_bring_a_dependencys_root_imports_into_the_crate() {
+    // (a fn-body `const` is hoisted with its doc comment, here der's `/// 2000-03-01 (mod 400 year, ..)`: the word is
+    // not a module to flatten, and flattening the joined text once more read fs's root `use core::fmt::Result` as d's,
+    // its bare `Result<usize, Error>` then `fmt::Result` (rustc, cargo: `2 11017`))
+    let sc = Scratch::new("hoisted-mod-comment");
+    sc.write(&[
+        ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n[dependencies]\nd = { path = \"../d\" }\n"),
+        ("app/src/main.rs", r#"use d::EncodeValue;
+
+fn main() {
+    let a = d::AnyRef { value: &[1, 2] };
+    println!("{} {}", a.value_len().unwrap(), d::days().unwrap());
+}
+"#),
+        ("d/Cargo.toml", "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nfs = { path = \"../fs\" }\n"),
+        ("d/src/lib.rs", r#"#[derive(Debug)]
+pub struct Error;
+
+pub trait EncodeValue {
+    fn value_len(&self) -> Result<usize, Error>;
+}
+
+pub struct AnyRef<'a> {
+    pub value: &'a [u8],
+}
+
+impl EncodeValue for AnyRef<'_> {
+    fn value_len(&self) -> Result<usize, Error> {
+        Ok(self.value.len())
+    }
+}
+
+pub fn bits<F: fs::Flags>(s: fs::FlagSet<F>) -> F::Type {
+    s.bits()
+}
+
+pub fn days() -> Result<i64, Error> {
+    /// 2000-03-01 (mod 400 year, immediately after Feb 29)
+    const LEAPOCH: i64 = 11017;
+    Ok(LEAPOCH)
+}
+"#),
+        ("fs/Cargo.toml", "[package]\nname = \"fs\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("fs/src/lib.rs", r#"use core::fmt::{Debug, Formatter, Result};
+
+pub trait Flags: Copy {
+    type Type: Copy + Debug;
+}
+
+#[derive(Copy, Clone)]
+pub struct FlagSet<F: Flags>(F::Type);
+
+impl<F: Flags> FlagSet<F> {
+    pub fn bits(self) -> F::Type {
+        self.0
+    }
+}
+
+impl<F: Flags> Debug for FlagSet<F> {
+    fn fmt(&self, f: &mut Formatter) -> Result {
+        write!(f, "{:?}", self.0)
+    }
+}
+"#),
+    ]);
+    let (ok, out, err) = zago(&["run", "-q"], &sc.0.join("app/Cargo.toml"), &sc.0.join("t"));
+    assert!(ok && out == "2 11017\n", "{out}{err}");
+}
