@@ -6418,7 +6418,23 @@ impl Session {
                                                     let ign: Vec<&str> = ism.impl_generics.iter().map(|g| g.0.as_str()).collect();
                                                     matches!(prog.resolve_g(ist, &ign), Ok(Ty::Struct(x)) if prog.base_of(x) == base)
                                                 })
-                                        });
+                                        })
+                                        // (std's fallible conversions come of its infallible ones too: `impl<T, U: Into<T>>
+                                        // TryFrom<U> for T` and its TryInto. `trait SignatureEncoding: TryInto<Self::Repr>` of
+                                        // a type with `impl From<Signature> for Box<[u8]>` (rsa))
+                                        || matches!(sup.as_str(), "TryInto" | "TryFrom") && !prog.user_traits.contains(sup.as_str())
+                                            && sums.iter().take(user.min(items.len())).any(|ism| {
+                                                let Some(head) = ism.impl_trait.as_deref().map(|x| x.split('<').next().unwrap_or(x).trim()) else { return false };
+                                                let ign: Vec<&str> = ism.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                                                let is_t = |ty: &crate::types::TySyn| matches!(prog.resolve_g(ty, &ign), Ok(Ty::Struct(x)) if prog.base_of(x) == base);
+                                                // (`t: TryInto<X>` by `X: TryFrom<t>` or `X: From<t>`, or by `t: Into<X>`; `t:
+                                                // TryFrom<X>` by `t: From<X>`, or by `X: Into<t>`)
+                                                match (sup.as_str(), head) {
+                                                    ("TryInto", "TryFrom" | "From") | ("TryFrom", "Into") => ism.impl_trait_args.first().is_some_and(is_t),
+                                                    ("TryInto", "Into") | ("TryFrom", "From") => ism.impl_self_ty.as_ref().is_some_and(is_t),
+                                                    _ => false,
+                                                }
+                                            });
                                     if any { crate::traits::Ans::Overflow } else { prog.tdb.holds_rigid(&prog, t, sup) }
                                 }
                                 held => held,

@@ -4672,6 +4672,20 @@ impl Cx<'_> {
             let bounds = bsig.trait_of.as_deref().or(bsig.impl_trait.as_deref()).and_then(|tr| self.prog.blanket_bounds.get(tr));
             let prog = self.prog;
             let holds = |t: Ty| bounds.is_none_or(|bs| blanket_impls_hold(prog, t, bs, &mut vec![], &mut vec![]));
+            // (a `&self` method of a blanket impl whose bounds hold of a reference to a type of the program's and not of
+            // the type: der's `OctetStringRef::new(b)?.encoded_len()` with `impl<T: EncodeValue + Tagged + ?Sized> Encode
+            // for T` and `impl EncodeValue for &OctetStringRef`. rustc's probe goes from Self = OctetStringRef, whose
+            // where clauses fail, to its autoref, Self = &OctetStringRef)
+            if !own
+                && let Some(r @ Ty::Ref(false, inner @ Ty::Struct(_))) = pt
+                && matches!(bsig.params.first(), Some(Ty::Ref(false, Ty::Param(k))) if bsig.self_ty == Some(Ty::Param(*k)))
+                && bounds.is_some()
+                && !holds(*inner) && holds(r)
+            {
+                let by_ref = paren(Expr::Ref(false, Box::new(recv.clone())));
+                let args: Vec<&Expr> = std::iter::once(&by_ref).chain(margs).collect();
+                return self.call_fn(bid, None, &args, tf, expected, msp.at);
+            }
             // A Sized blanket impl cannot take a possibly unsized referent.
             // Its &mut self borrows the reference binding itself instead.
             if let Some(r @ Ty::Ref(true, inner)) = pt
@@ -5217,6 +5231,19 @@ impl Cx<'_> {
                     let converted = self.call_fn(id, None, &[recv], None, Some(result), msp.start);
                     self.keep_overload.set(overload);
                     return converted;
+                }
+                // (std's blanket `impl<T, U: Into<T>> TryFrom<U> for T` of the program's From or Into impl, never an
+                // error: `self.clone().try_into()` into a `Box<[u8]>` with `impl From<Signature> for Box<[u8]>` (rsa's
+                // signature encoding), `Ok(x.into())`)
+                if let Some(d) = destination
+                    && d != source
+                    && !["From", "Into", "TryFrom", "TryInto"].iter().any(|t| self.prog.user_traits.contains(*t))
+                    && self.prog.program_converts(source, d)
+                    && let Some(result) = self.result_of(d, "Infallible")
+                {
+                    let into = mcall(recv.clone(), "into", vec![]);
+                    let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![into]));
+                    return self.expr(ok, Some(result));
                 }
             }
             // (`let a: Alphabet = "x".try_into().unwrap()`: the target is the unwrap's, left in try_into_hint)

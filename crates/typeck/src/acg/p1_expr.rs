@@ -10628,6 +10628,21 @@ impl Cx<'_> {
                     return self.expr(ne, rt);
                 }
             }
+            // (and through an alias of an array, `SignatureBytes::try_from(bytes)` with `type SignatureBytes = [u8;
+            // Signature::BYTE_SIZE]` (ed25519) of a slice: its fallible conversion, whose error is TryFromSliceError)
+            if let (Expr::Path(None, p), [x]) = (&**f, &args[..])
+                && let [owner, method] = p.segs.as_slice()
+                && method.name == "try_from" && method.args.is_empty() && owner.args.is_empty()
+                && self.prog.aliases.get(&owner.name).is_some_and(|(params, _)| params.is_empty())
+                && !self.prog.tdb.user.contains("TryFrom")
+                && let Ok(array @ Ty::Array(element, _)) = self.parse_ty(&crate::parse::Ty::Path(None, Path { segs: vec![owner.clone()], ..p.clone() }))
+                && matches!(self.peek(x).map(|t| self.strip_refs(t)), Some(Ty::Slice(e)) if *e == *element)
+                && let Some(result) = self.result_of(array, "TryFromSliceError")
+            {
+                let ne: &Expr = self.keep_expr(mcall(x.clone(), "try_into", vec![]));
+                self.lets.insert(ne as *const Expr as usize, result);
+                return self.expr(ne, Some(result));
+            }
         }
         // (`<S as Tr>::m(..)`: Tr's impl among the overloads of `S::m`, as a call that named its trait; any other call
         // names none, also inside the arguments of one that did)

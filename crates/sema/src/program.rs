@@ -22969,6 +22969,16 @@ impl Program {
         matches.next().is_none().then_some(selected)
     }
 
+    /// Whether a written impl (the program's, or the prelude's) converts source into target: `impl From<Source> for
+    /// Target`, or `impl Into<Target> for Source`
+    pub fn program_converts(&self, source: Ty, target: Ty) -> bool {
+        let converts = |tr: &str, from: Ty, into: Ty| self.impl_targs.get(tr).into_iter().flatten().any(|(self_ty, args, generics)| {
+            let mut solved = vec![None; *generics];
+            matches!(args.as_slice(), [arg] if self.match_ty_exact(*self_ty, into, &mut solved) && self.match_ty_exact(*arg, from, &mut solved))
+        });
+        converts("From", source, target) || converts("Into", target, source)
+    }
+
     /// The integer source of a known Into destination when one From impl determines it.
     pub fn unique_integer_from_source(&self, target: Ty) -> Option<Ty> {
         let Ty::Struct(sid) = target else { return None };

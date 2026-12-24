@@ -15718,6 +15718,122 @@ fn main() {
 }
 
 #[test]
+fn std_fallible_conversions_come_of_the_programs_from_impls() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (signature's `trait SignatureEncoding: TryFrom<&[u8]> + TryInto<Self::Repr>` with rsa's `impl From<Signature>
+    // for Box<[u8]>`: std's `impl<T, U: Into<T>> TryFrom<U> for T` and its TryInto, also of the default method's
+    // `self.clone().try_into()`; and ed25519's `SignatureBytes::try_from(bytes)` through an alias of an array.
+    // rustc prints `[1, 2, 3] 3 7 7 true 1`)
+    let source = r#"
+pub trait SignatureEncoding: Clone + Sized + for<'a> TryFrom<&'a [u8]> + TryInto<Self::Repr> {
+    type Repr: 'static + AsRef<[u8]> + Clone + Send + Sync;
+    fn to_bytes(&self) -> Self::Repr { self.clone().try_into().ok().expect("signature encoding error") }
+    fn to_vec(&self) -> Vec<u8> { self.to_bytes().as_ref().to_vec() }
+}
+#[derive(Clone)]
+pub struct Signature { inner: Vec<u8> }
+impl TryFrom<&[u8]> for Signature { type Error = (); fn try_from(b: &[u8]) -> Result<Self, ()> { Ok(Signature { inner: b.to_vec() }) } }
+impl From<Signature> for Box<[u8]> { fn from(s: Signature) -> Box<[u8]> { s.inner.into_boxed_slice() } }
+impl SignatureEncoding for Signature { type Repr = Box<[u8]>; }
+pub struct Ed { r: [u8; 32], s: [u8; 32] }
+impl Ed { pub const BYTE_SIZE: usize = 64; }
+pub type SignatureBytes = [u8; Ed::BYTE_SIZE];
+impl From<SignatureBytes> for Ed {
+    fn from(b: SignatureBytes) -> Self {
+        let (mut r, mut s) = ([0u8; 32], [0u8; 32]);
+        r.copy_from_slice(&b[..32]);
+        s.copy_from_slice(&b[32..]);
+        Ed { r, s }
+    }
+}
+impl Ed {
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, ()> { SignatureBytes::try_from(bytes).map(Into::into).map_err(|_| ()) }
+}
+pub trait Narrow: TryInto<u32> {}
+#[derive(Clone, Copy)]
+struct N(u8);
+impl From<N> for u32 { fn from(n: N) -> u32 { n.0 as u32 } }
+impl Narrow for N {}
+fn main() {
+    let s = Signature::try_from(&[1u8, 2, 3][..]).unwrap();
+    let v = [7u8; 64];
+    let e = Ed::from_slice(&v).unwrap();
+    let n: Result<u32, _> = N(1).try_into();
+    println!("{:?} {} {} {} {} {}", s.to_vec(), s.to_bytes().len(), e.r[0], e.s[31], Ed::from_slice(&v[..3]).is_err(), n.unwrap());
+}
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (also in a program without TryFrom impls of its own: `n.try_into()` with `impl From<N> for W`, whose error is
+    // Infallible)
+    let source = "struct N(u8);\nstruct W(u32);\nimpl From<N> for W { fn from(n: N) -> W { W(n.0 as u32) } }\nfn main() { let w: Result<W, _> = N(1).try_into(); println!(\"{}\", w.ok().unwrap().0); }\n";
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (still E0277 in rustc: no conversion of the type into the supertrait's argument, beside a TryFrom impl of it)
+    let source = "pub trait Narrow: TryInto<u32> {}\nstruct N(u8);\nstruct O;\nimpl From<O> for u32 { fn from(_: O) -> u32 { 0 } }\nimpl TryFrom<&[u8]> for N { type Error = (); fn try_from(b: &[u8]) -> Result<Self, ()> { Ok(N(b[0])) } }\nimpl Narrow for N {}\nfn main() {}\n";
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0277")), "{diagnostics:?}");
+}
+
+#[test]
+fn a_blanket_impls_method_takes_the_autoref_where_its_bounds_hold_of_the_reference() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (der's `OctetStringRef::new(b)?.encoded_len()` with `impl<T: EncodeValue + Tagged + ?Sized> Encode for T` and
+    // `impl EncodeValue for &OctetStringRef`: Self is the reference, rustc's autoref after the where clauses fail of
+    // the type itself; rustc prints `Ok(29)`)
+    let source = r#"
+pub trait Tagged { fn tag(&self) -> u8; }
+pub trait FixedTag { const TAG: u8; }
+impl<T: FixedTag + ?Sized> Tagged for T { fn tag(&self) -> u8 { T::TAG } }
+pub trait EncodeValue { fn value_len(&self) -> usize; }
+pub trait Writer { fn write(&mut self, b: &[u8]); }
+impl Writer for Vec<u8> { fn write(&mut self, b: &[u8]) { self.extend_from_slice(b) } }
+pub trait Encode { fn encoded_len(&self) -> usize; fn encode(&self, w: &mut impl Writer) -> Result<(), ()>; }
+impl<T: EncodeValue + Tagged + ?Sized> Encode for T { fn encoded_len(&self) -> usize { 2 + self.value_len() + self.tag() as usize } fn encode(&self, w: &mut impl Writer) -> Result<(), ()> { w.write(&[self.tag(), self.value_len() as u8]); Ok(()) } }
+#[repr(transparent)]
+pub struct OctetStringRef { inner: [u8] }
+impl OctetStringRef {
+    pub fn new(slice: &[u8]) -> Result<&Self, ()> { Ok(unsafe { &*(slice as *const [u8] as *const Self) }) }
+}
+impl FixedTag for OctetStringRef { const TAG: u8 = 4; }
+impl FixedTag for &OctetStringRef { const TAG: u8 = 4; }
+impl EncodeValue for &OctetStringRef { fn value_len(&self) -> usize { self.inner.len() } }
+fn g<T: Encode>(t: T) -> usize { t.encoded_len() }
+fn f(b: &[u8]) -> Result<usize, ()> {
+    let mut v = Vec::new();
+    OctetStringRef::new(b)?.encode(&mut v)?;
+    let o = OctetStringRef::new(b)?;
+    Ok(o.encoded_len() + g(o) + v.len() + OctetStringRef::new(b)?.encoded_len())
+}
+fn main() { println!("{:?}", f(&[1, 2, 3])); }
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (still an error in rustc (E0599) with no EncodeValue impl for the reference either)
+    let source = r#"
+pub trait Tagged { fn tag(&self) -> u8; }
+pub trait FixedTag { const TAG: u8; }
+impl<T: FixedTag + ?Sized> Tagged for T { fn tag(&self) -> u8 { T::TAG } }
+pub trait EncodeValue { fn value_len(&self) -> usize; }
+pub trait Writer { fn write(&mut self, b: &[u8]); }
+impl Writer for Vec<u8> { fn write(&mut self, b: &[u8]) { self.extend_from_slice(b) } }
+pub trait Encode { fn encoded_len(&self) -> usize; fn encode(&self, w: &mut impl Writer) -> Result<(), ()>; }
+impl<T: EncodeValue + Tagged + ?Sized> Encode for T { fn encoded_len(&self) -> usize { 2 + self.value_len() + self.tag() as usize } fn encode(&self, w: &mut impl Writer) -> Result<(), ()> { w.write(&[self.tag(), self.value_len() as u8]); Ok(()) } }
+#[repr(transparent)]
+pub struct OctetStringRef { inner: [u8] }
+impl OctetStringRef {
+    pub fn new(slice: &[u8]) -> Result<&Self, ()> { Ok(unsafe { &*(slice as *const [u8] as *const Self) }) }
+}
+impl FixedTag for OctetStringRef { const TAG: u8 = 4; }
+impl FixedTag for &OctetStringRef { const TAG: u8 = 4; }
+fn f(b: &[u8]) -> Result<usize, ()> { Ok(OctetStringRef::new(b)?.encoded_len()) }
+fn main() { println!("{:?}", f(&[1, 2, 3])); }
+"#;
+    let diagnostics = check(source);
+    assert!(!diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn scoped_local_lints_follow_the_binding_and_its_reads() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     for (src, message, line) in [
