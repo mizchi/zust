@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798106942412,
+  "lastUpdate": 1798106953695,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -600078,6 +600078,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 7606,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f60a3bafd386119568c95ba4d792c282aa47b0ab",
+          "message": "Prelude: Debug of iter::Once and btree_map::IterMut again (#2558)\n\nTwo Debug impls of std's iterators stopped being chosen after later\nchanges on main (the dashboard of #2547 counts them as failing):\n\n- A program's `std::iter::Once` is renamed `__I1`, and\n  `btree_map::IterMut` `__BtIMu`, before the prelude is chosen\n  (STD_RENAMES). Their Debug impls are chosen only for a program that\n  writes the type's name (std_debug_names), which looked for `Once` and\n  `IterMut` alone. It looks for the renamed names too.\n- BtIterMut took a lifetime parameter; its Debug impl still named\n  `BtIterMut<K, V>` and so matched no type. It is\n  `impl<'a, K: Debug, V: Debug> Debug for BtIterMut<'a, K, V>` now.\n\ntests/acg/std_debug_of_renamed_paths.rs prints both, as rustc's build\nof it does; on main it does not compile.\n\n\nClaude-Session: https://claude.ai/code/session_01JroQ9fkGt4R1zeZayPK7Sm\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T09:27:25Z",
+          "tree_id": "e6dab49c490fda613558d0397f85fe45a8e1ea01",
+          "url": "https://github.com/mizchi/zust/commit/f60a3bafd386119568c95ba4d792c282aa47b0ab"
+        },
+        "date": 1798106952115,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 99.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2621,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7613,
             "unit": "tests"
           }
         ]
