@@ -6814,6 +6814,24 @@ impl Cx<'_> {
                     // (`let Some(a) = i.next() else { .. }` of `i: I` with `I: Iterator`: a is an `I::Item`, found before
                     // the pattern binds, which may shadow i)
                     let next_item = if ann_ty.is_none() && (self.prog.gen_tracked() || !self.gen_params.is_empty()) { self.next_item(pat, init) } else { None };
+                    // A by-value struct pattern binds the same written types
+                    // as individual field projections. Capture them before shadowing.
+                    let mut written_fields = Vec::new();
+                    if let Pat::Struct(_, fields, _) = pat
+                        && !self.gen_params.is_empty() && !assignment
+                        && let Some(Ty::Struct(sid)) = match ann_ty {
+                            Some(ty) => self.gen_ann(ty),
+                            None => self.gen_ty(init, 0),
+                        }
+                    {
+                        for (name, field) in fields {
+                            if let Some(ty) = self.written_field_ty(sid, name)
+                                && self.prog.has_param(ty)
+                            {
+                                written_fields.push((field, ty));
+                            }
+                        }
+                    }
                     // Resolve the initializer before any binding can shadow its path.
                     let mut fn_items = vec![];
                     if ann_ty.is_none() && self.user_code && !assignment
@@ -6843,6 +6861,9 @@ impl Cx<'_> {
                         self.record_concrete_pattern(start);
                     }
                     self.bind_next_item(pat, next_item);
+                    for (field, ty) in written_fields {
+                        self.bind_written_item(field, Some((ty, false)));
+                    }
                     for (name, f) in fn_items {
                         if let Some((loc, Ty::Fn(_))) = self.lookup(name) {
                             self.rg.fn_item_locals.push((loc, f, true));

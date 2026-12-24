@@ -19146,40 +19146,44 @@ impl Cx<'_> {
                 {
                     sid = *pointee;
                 }
-                let sd = &self.prog.structs[sid as usize];
-                if let Some(x) = sd.fields.iter().find(|x| x.0 == *f) {
-                    return Some(x.1);
-                }
-                // (an instance whose fields are not laid out (its arguments hold type parameters): the definition's
-                // field, when it is a type parameter of the definition under references, `inner: &'a mut T`)
-                let base = &self.prog.structs[sd.base? as usize];
-                let ft = base.fields.iter().find(|x| x.0 == *f)?.1;
-                if self.tracks_associated_receiver() && sd.args.len() == base.generics.len() {
-                    return Some(self.prog.subst(ft, &sd.args));
-                }
-                if !self.prog.has_param(ft) && !self.prog.mentions_assoc(ft) {
-                    return Some(ft);
-                }
-                // (one of std's collections of them, `items: Vec<T>`: with the instance's arguments, so its index is
-                // one of them (the Index arm))
-                if sd.args.len() == base.generics.len() && matches!(ft, Ty::Struct(field) if self.prog.std_collection_output(field).is_some()) {
-                    return Some(self.prog.subst(ft, &sd.args));
-                }
-                let mut refs = vec![];
-                let mut b = ft;
-                while let Ty::Ref(m, i) = b {
-                    refs.push(m);
-                    b = *i;
-                }
-                let Ty::Param(k) = b else { return None };
-                let mut out = *sd.args.get(k as usize)?;
-                for m in refs.into_iter().rev() {
-                    out = Ty::Ref(m, intern(out));
-                }
-                Some(out)
+                self.written_field_ty(sid, f)
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn written_field_ty(&self, sid: u32, f: &str) -> Option<Ty> {
+        let sd = &self.prog.structs[sid as usize];
+        if let Some(x) = sd.fields.iter().find(|x| x.0 == f) {
+            return Some(x.1);
+        }
+        // (an instance whose fields are not laid out (its arguments hold type parameters): the definition's
+        // field, when it is a type parameter of the definition under references, `inner: &'a mut T`)
+        let base = &self.prog.structs[sd.base? as usize];
+        let ft = base.fields.iter().find(|x| x.0 == f)?.1;
+        if self.tracks_associated_receiver() && sd.args.len() == base.generics.len() {
+            return Some(self.prog.subst(ft, &sd.args));
+        }
+        if !self.prog.has_param(ft) && !self.prog.mentions_assoc(ft) {
+            return Some(ft);
+        }
+        // (one of std's collections of them, `items: Vec<T>`: with the instance's arguments, so its index is
+        // one of them (the Index arm))
+        if sd.args.len() == base.generics.len() && matches!(ft, Ty::Struct(field) if self.prog.std_collection_output(field).is_some()) {
+            return Some(self.prog.subst(ft, &sd.args));
+        }
+        let mut refs = vec![];
+        let mut b = ft;
+        while let Ty::Ref(m, i) = b {
+            refs.push(m);
+            b = *i;
+        }
+        let Ty::Param(k) = b else { return None };
+        let mut out = *sd.args.get(k as usize)?;
+        for m in refs.into_iter().rev() {
+            out = Ty::Ref(m, intern(out));
+        }
+        Some(out)
     }
 
     /// Keep the declared type when every reachable match arm returns a variant field directly.
