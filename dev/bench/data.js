@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798097206785,
+  "lastUpdate": 1798098870868,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -256625,6 +256625,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 48.112,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f30ebbde62ba41bbad4c1297ed3ec2c03211f45b",
+          "message": "zustscript: an Option<T> is `T | undefined` in JS, everywhere (#2550)\n\n`Some(x)` is `x` and `None` is `undefined`: in records, arrays, callbacks\nand generics, as the arguments and results of exported functions were\nalready. TS and zustscript hold the same values, so nothing is converted\non the way: the `$ts_` / `$z_` wrappers and the conversions of an extern's\narguments are gone. `null` from JS reads as `None` too.\n\n`Some(None)` and `Some(())` would be mistaken for `None`: they are in a box,\n`{ $some: true, _0: undefined }`. A `Some` of a type parameter's value looks\nat run time whether it needs one.\n\nA record's `Option` field is `x?: T | undefined` in the `.d.ts`. To wasm an\n`Option` goes as before; the byte schema has an `[\"opt\", schema]` for it.\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T07:24:06Z",
+          "tree_id": "a594f5d2c6332e9b24fea79d5a9481520a9b9d54",
+          "url": "https://github.com/mizchi/zust/commit/f30ebbde62ba41bbad4c1297ed3ec2c03211f45b"
+        },
+        "date": 1798098868157,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 148.645,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.969,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.4,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 16.278,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 45.656,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.375,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.549,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 131.483,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 771.186,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 552.345,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.94,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 63.559,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 74.011,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 95.293,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.719,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.549,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 557.25,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3842.247,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 61.065,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 126.79,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 50.867,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 75.506,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 131.179,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 198.447,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 59.103,
             "unit": "ms"
           }
         ]
