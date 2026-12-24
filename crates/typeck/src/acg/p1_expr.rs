@@ -9242,7 +9242,7 @@ impl Cx<'_> {
             }
         }
         let t0 = self.bk.call_temps.len();
-        let r = self.call_value_inner(c, expected);
+        let r = self.call_value_inner(c, expected, false);
         self.bk_call_temps_end(t0);
         r
     }
@@ -9644,7 +9644,7 @@ impl Cx<'_> {
         found
     }
 
-    fn call_value_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
+    fn call_value_inner(&mut self, c: &Expr, expected: Option<Ty>, explicit_deref: bool) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
         // Hold a temporary callee while its arguments are evaluated.
         let outer_len = self.bk.frames.last().map(|f| f.len());
@@ -9853,7 +9853,8 @@ impl Cx<'_> {
                 }
                 // A concrete Box call requires Fn, but a call through F: FnOnce
                 // selects the owning entry even for nested Box layers.
-                if !callee_boxes.is_empty() && self.gives_capture_away(t)
+                if !explicit_deref && callee_boxes.last().is_some_and(|&(_, inner)| inner == t)
+                    && self.gives_capture_away(t)
                     && !self.gen_ty(func, 0).is_some_and(|ty| self.prog.has_param(ty))
                     && !self.opaque_once_expr(func)
                     && matches!(raw_callee.1, Ty::Box(_))
@@ -11348,6 +11349,16 @@ impl Cx<'_> {
         if let Expr::Unary(op, inner, _) = strip_paren(func) {
             if op == "*" && matches!(self.peek(inner), Some(Ty::Box(_) | Ty::Ref(..))) {
                 let ne = self.keep_expr(Expr::Call(inner.clone(), cargs.clone()));
+                // An explicit deref calls the closure itself, with the Box still
+                // responsible for cleanup until the arguments have been evaluated.
+                if let Some(Ty::Box(Ty::Struct(sid))) = self.peek(inner)
+                    && self.prog.closure_of_struct.contains_key(&self.prog.base_of(*sid))
+                {
+                    let t0 = self.bk.call_temps.len();
+                    let result = self.call_value_inner(ne, expected, true);
+                    self.bk_call_temps_end(t0);
+                    return result;
+                }
                 return self.expr(ne, expected);
             }
         }
