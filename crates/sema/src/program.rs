@@ -30492,6 +30492,9 @@ fn sig_incompatible(p: &Program, ds: &FnSig, ms: &FnSig, tr: &str, imp_header: O
         let a = ds.params.get(parameter).copied().unwrap_or(ds.ret);
         let b = ms.params.get(parameter).copied().unwrap_or(ms.ret);
         if a == b && header.is_none() || a != b && (p.has_param(a) || p.has_param(b)) { return false; }
+        // Closed trait objects retain the spelling of callable arguments and
+        // outputs. Resolve their aliases before comparing concrete signatures.
+        if a != b && p.same_dyn_alias_type(a, b) { return false; }
         let (an, bn) = (p.tn(a), p.tn(b));
         // Trait-object arguments retain their region spelling. The region
         // checker compares method lifetimes. Header lifetimes correspond to

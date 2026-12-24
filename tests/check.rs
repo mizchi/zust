@@ -810,6 +810,30 @@ fn main() {}
 }
 
 #[test]
+fn impl_method_signatures_resolve_aliases_in_callable_objects() {
+    let source = r#"
+use std::rc::Rc;
+use std::result::Result as StdResult;
+trait Arg {
+    fn validator(&self) -> Option<&Rc<dyn Fn(String) -> Result<(), String>>>;
+}
+struct Flag;
+impl Arg for Flag {
+    fn validator(&self) -> Option<&Rc<dyn Fn(String) -> StdResult<(), String>>> { None }
+}
+fn main() { assert!(Flag.validator().is_none()); }
+"#;
+    let check = |text: &str| Session::new(Options::default()).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for wrong in ["StdResult<u8, String>", "StdResult<(), u8>"] {
+        let invalid = source.replace("StdResult<(), String>", wrong);
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0053")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn trait_object_bindings_resolve_closed_type_aliases() {
     let source = r#"
 use std::future::Future;
