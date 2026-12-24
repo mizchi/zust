@@ -18137,3 +18137,51 @@ fn main() {{}}");
         }
     }
 }
+
+#[test]
+fn opaque_projection_layout_needs_impl_equalities_at_transmute() {
+    let src = r#"
+use std::marker::PhantomData;
+trait Key { type Value; }
+impl<T> Key for T { type Value = (); }
+trait Read { type Item; fn read(self) -> Self::Item; }
+impl<T: Key<Value = ()>> Read for PhantomData<T> {
+    type Item = ();
+    fn read(self) -> Self::Item {}
+}
+fn make<T>() -> impl Read { PhantomData::<T> }
+fn check<T: Key>() {
+    unsafe { std::mem::transmute::<_, ()>(make::<T>().read()); }
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 12 && d.msg.contains("cannot be normalized")), "{ds:?}");
+    for valid in [src.replace("check<T: Key>", "check<T>"),
+                  src.replace("check<T: Key>", "check<T: Key<Value = ()>>"),
+                  src.replace("-> impl Read", "-> impl Read<Item = ()>"),
+                  src.replace("Key<Value = ()>", "Key")] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{valid}\n{ds:?}");
+    }
+}
+
+#[test]
+fn wrapped_closure_needs_a_general_reference_input() {
+    let src = r#"struct Wrap<T>(T);
+trait Visit {}
+impl<F: Fn(&mut u8)> Visit for Wrap<F> {}
+fn require<T: Visit>(_: T) {}
+fn consume(_: &mut u8) {}
+fn main() {
+    require(Wrap(|x| consume(x)));
+}"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.iter().any(|d| d.line == 7 && d.msg.contains("not general enough")), "{ds:?}");
+    for valid in [src.replace("|x|", "|x: &mut u8|"), src.replace("&mut u8", "u8")] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{valid}\n{ds:?}");
+    }
+}

@@ -1353,6 +1353,21 @@ impl<'p> Solver<'p> {
     /// reconnect the selected associated type to their inference variables.
     pub(crate) fn projection_var(&mut self, var: u32, tr: &str, trait_args: &[Ty], name: &str) -> Option<u32> {
         let root = self.find(var);
+        // Keep the interior variables of a partially inferred receiver.
+        // Lowering its arguments to opaque parameters would sever the link
+        // through a forwarded projection such as Chain<L, R>::Input.
+        if trait_args.is_empty() && self.prog.user_traits.contains(tr)
+            && let Some(Shape::Adt(base, ..)) = self.shape[root as usize]
+            && !self.known_in_full(root, 0)
+        {
+            let mut defs = self.prog.assocs.iter().filter(|a| a.trait_name == tr && a.name == name
+                && matches!(a.self_ty, Ty::Struct(sid) if self.prog.base_of(sid) == base));
+            if let Some(def) = defs.next() && defs.next().is_none() && def.ngat == 0 && matches!(def.value, Ty::Assoc(_))
+                && let Some(out) = self.assoc_var(var, &format!("{}{tr}:{name}", crate::ast_types::TRAIT_ASSOC))
+            {
+                return Some(out);
+            }
+        }
         if tr == "Deref" && trait_args.is_empty() && name == "Target" && !self.prog.user_traits.contains(tr) {
             match self.shape[root as usize] {
                 Some(Shape::Ref(_, target) | Shape::Bx(target)) => return Some(target),
@@ -1636,6 +1651,32 @@ impl<'p> Solver<'p> {
                     }
                 }
                 let value = def.value;
+                // When an impl forwards a projection from one argument
+                // and equates a sibling's projection to it, keep both
+                // inference variables connected until the input is known.
+                if let Ty::Assoc(forward) = value
+                    && let Ty::Param(source) = forward.base
+                    && let Some(Some(left)) = pv.get(source as usize).copied()
+                    && prog.user_traits.contains(&def.trait_name)
+                    && defs.clone().next().is_none()
+                    && let Some(clauses) = prog.tdb.clauses.get(&def.trait_name)
+                    && let Some(clause) = clauses.iter().find(|c| c.self_ty == Some(def.self_ty) && c.args == def.trait_args && c.n == def.ngen)
+                {
+                    let result = self.known_g(value, &mut pv);
+                    for pred in &clause.body {
+                        let Ty::Param(target) = pred.ty else { continue };
+                        let Some(Some(right)) = pv.get(target as usize).copied() else { continue };
+                        if right == left || !pred.eqs_read || !matches!(pred.args.as_deref(), Some([])) { continue; }
+                        for (member, rhs) in &pred.eqs {
+                            if *rhs != value { continue; }
+                            let qualified = format!("{}{}:{member}", crate::ast_types::TRAIT_ASSOC, pred.tr);
+                            if let Some(other) = self.assoc_var_at(right, &qualified, depth + 1) {
+                                self.unify(result, other);
+                            }
+                        }
+                    }
+                    return Some(result);
+                }
                 // Match the input iterator's Item against its bound, which can wrap T in another type.
                 if let Ty::Param(output) = value
                     && pv.get(output as usize) == Some(&None)

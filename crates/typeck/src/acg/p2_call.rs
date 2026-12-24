@@ -11289,6 +11289,76 @@ impl Cx<'_> {
         Ok(sol)
     }
 
+    /// A closure made without a signature hint cannot acquire a fresh
+    /// lifetime per call by being wrapped in a struct. Check the callable
+    /// requirements of the unique matching impl, just as for direct Fn args.
+    fn check_wrapped_closures(&self, sig: &FnSig, args: &[Ty], span: Sp) -> R<()> {
+        let prog = self.prog;
+        for ((_, bounds), &ty) in sig.generics.iter().zip(args) {
+            let Ty::Struct(sid) = ty else { continue };
+            if !prog.structs[sid as usize].args.iter().any(|t| matches!(t, Ty::Struct(s)
+                if self.hr_lost.iter().any(|(base, _)| *base == prog.base_of(*s)))) { continue; }
+            for bound in bounds {
+                let Some(clauses) = prog.tdb.clauses.get(bound) else { continue };
+                let mut matches = clauses.iter().filter_map(|c| {
+                    let mut sol = vec![None; c.n];
+                    prog.match_ty_exact(c.self_ty?, ty, &mut sol).then_some((c, sol))
+                });
+                let (Some((clause, sol)), None) = (matches.next(), matches.next()) else { continue };
+                for pred in &clause.body {
+                    let Ty::Param(index) = pred.ty else { continue };
+                    let Some(Some(Ty::Struct(closure))) = sol.get(index as usize) else { continue };
+                    let Some((_, refs)) = self.hr_lost.iter().find(|h| h.0 == prog.base_of(*closure)) else { continue };
+                    if !pred.raw.contains('\'') && let Some((_, inputs, _)) = crate::ast_summary::parse_fn_bound(&pred.raw)
+                        && refs.iter().any(|&i| matches!(inputs.get(i), Some(crate::types::TySyn::Ref(..))))
+                    {
+                        return Err(self.at(span, format!("implementation of `FnOnce` is not general enough (the closure's parameter has one lifetime: write its reference type){}", super::RIGID_NO_BOUND)));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A projection on an opaque receiver may still be rigid at a transmute
+    /// site. Revealing the hidden type only gives a layout if the selected
+    /// impl's associated-type equalities follow from the caller's bounds.
+    fn opaque_layout_error(&self, value: &Expr) -> Option<String> {
+        let Expr::MethodCall(recv, method, _, _, _) = strip_paren(value) else { return None };
+        let Expr::Call(factory, _) = strip_paren(recv) else { return None };
+        let prog = self.prog;
+        let id = self.fn_item(strip_paren(factory))?;
+        let bounds = prog.opaque_return_bounds.get(&id)?;
+        let Ty::Struct(sid) = self.peek(recv)? else { return None };
+        let mid = prog.self_method(sid, method)?;
+        let implementation = &prog.sigs[mid as usize];
+        let tr = implementation.impl_trait.as_deref()?;
+        let bound = bounds.iter().find(|b| b.split('<').next().unwrap_or(b).trim() == tr)?;
+        let declaration = *prog.index.get(&format!("{tr}::{method}"))?;
+        let Ty::Assoc(assoc) = prog.sigs[declaration as usize].ret else { return None };
+        let (member, _) = crate::ast_types::split_trait_assoc(&assoc.name);
+        if crate::ast_summary::assoc_bindings(bound).iter().any(|(n, _)| n == member) {
+            return None;
+        }
+        let mut sol = vec![None; implementation.generics.len()];
+        if !prog.match_ty(implementation.self_ty?, Ty::Struct(sid), &mut sol) { return None; }
+        for ((_, required), actual) in implementation.generics.iter().zip(sol) {
+            let Some(Ty::Struct(arg)) = actual else { continue };
+            let Some((owner, k)) = prog.placeholder_owner(arg) else { continue };
+            let (_, known) = prog.sigs.get(owner as usize)?.generics.get(k as usize)?;
+            for need in required.iter().filter(|b| b.contains('=')) {
+                let head = need.split('<').next()?.trim();
+                if !known.iter().any(|b| b.split('<').next().is_some_and(|t| t.trim() == head)) { continue; }
+                for (name, _) in crate::ast_summary::assoc_bindings(need) {
+                    if !known.iter().flat_map(|b| crate::ast_summary::assoc_bindings(b)).any(|(n, _)| n == name) && prog.placeholder_binding(arg, &name).is_none() {
+                        return Some(format!("unable to determine layout for `<impl {tr} as {tr}>::{member}` because the associated type cannot be normalized (E0512)"));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// `transmute::<T, U>`: E0512 for types of different sizes, and `&T` to `&mut T` (deny lint)
     #[inline(never)]
     fn check_transmute(&self, from: Ty, to: Ty, span: Sp) -> R<()> {
@@ -13066,6 +13136,9 @@ impl Cx<'_> {
                 return err(span, format!("cannot infer type parameter `{}`", sig.generics[i].0));
             }
         };
+        if self.user_code && !self.hr_lost.is_empty() {
+            self.check_wrapped_closures(&sig, &args, span)?;
+        }
         // (a type parameter whose value is a closure that is no argument's, only what another's Fn bound gives (B of
         // `fn mk<U, B: FnMut(i32) -> Option<U>, F: FnMut(u8) -> B>`, the closure F returns): that closure against B's
         // own bound, of which rustc deduces its signature. Before, the mismatch was found in the callee's body)
@@ -17155,6 +17228,9 @@ impl Cx<'_> {
         }
         if self.prog.names[id as usize] == "__core_transmute" && sig.params.len() == 1 {
             let from = sig.params[0];
+            if self.user_code && self.prog.any_placeholder() && let [arg] = args && let Some(message) = self.opaque_layout_error(arg) {
+                return err(if span.line == 0 { rg_sp } else { span }, message);
+            }
             self.check_transmute(from, sig.ret, span)?;
             if self.user_code && !self.prog.unnecessary_transmute_lints.is_empty() {
                 let at = if span.line == 0 { rg_sp } else { span };

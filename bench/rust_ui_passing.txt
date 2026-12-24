@@ -954,6 +954,7 @@ compile-fail	autoref-autoderef/deref-ambiguity-becomes-nonambiguous.rs
 run-pass	autoref-autoderef/deref-chain-method-calls-13264.rs
 check-pass	autoref-autoderef/deref-into-array.rs
 check-pass	autoref-autoderef/reborrow-mut-self-to-ref-self-method.rs
+run-pass	bench/issue-32062.rs
 compile-fail	binding/ambiguity-item.rs
 run-pass	binding/bind-field-short-with-modifiers.rs
 run-pass	binding/borrowed-ptr-pattern-2.rs
@@ -5535,6 +5536,7 @@ run-pass	layout/issue-112048-unsizing-niche.rs
 run-pass	layout/issue-60431-unsized-tail-behind-projection.rs
 compile-fail	layout/issue-unsized-tail-restatic-ice-122488.rs
 compile-fail	layout/malformed-unsized-type-in-union.rs
+compile-fail	layout/normalization-failure.rs
 run-pass	layout/null-pointer-optimization-sizes.rs
 run-pass	layout/null-pointer-optimization.rs
 run-pass	layout/opt-repr-i32-min.rs
@@ -7192,6 +7194,7 @@ check-pass	nll/empty-type-predicate-2.rs
 check-pass	nll/empty-type-predicate.rs
 compile-fail	nll/enum-drop-access.rs
 compile-fail	nll/guarantor-issue-46974.rs
+compile-fail	nll/ice-106874.rs
 check-pass	nll/issue-21114-ebfull.rs
 check-pass	nll/issue-21114-kixunil.rs
 compile-fail	nll/issue-21232-partial-init-and-erroneous-use.rs
