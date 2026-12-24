@@ -1,0 +1,2 @@
+// expect: two variants of `Shape` have the tag "a" in JS
+enum Shape { A = "a", B = "a" }

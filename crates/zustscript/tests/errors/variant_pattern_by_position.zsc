@@ -1,0 +1,3 @@
+// expect: `Rect` has named fields: write the pattern `Rect { w, h }`
+enum Shape { Rect { w: f64, h: f64 } }
+export fn f(s: Shape) -> f64 { match s { Rect(w, h) => w * h } }

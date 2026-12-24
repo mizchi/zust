@@ -46,6 +46,7 @@ mod tree;
 mod tsimport;
 mod zscimport;
 mod parse;
+mod variants;
 mod rustcheck;
 mod wasm;
 

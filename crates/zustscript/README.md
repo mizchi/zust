@@ -133,7 +133,7 @@ zust を土台にした、フロントエンド向け言語の試作。目標は
 // データ: レコード、enum (代数的データ型)。class はなく、振る舞いは関数と match で書く
 type Todo = { id: i32, title: String, done: bool }
 enum Filter { All, Active, Done }          // データなし → "All" | "Active" | "Done"
-enum Shape { Circle(f64), Square(f64) }    // データあり → { TAG: "Circle", _0: r } (TS の判別共用体)
+enum Shape { Circle(f64), Square(f64) }    // データあり → { TAG: "Circle", _0: r } (TS の判別共用体。`{ kind: "circle", r }` にもできる: 下の「enum の JS での形」)
 // Option<T> / Result<T, E> は宣言せずに使える (下の「Option / Result と `?`」)
 
 // 関数: トップレベルのシグネチャは注釈必須、本体は推論。let は不変
@@ -228,7 +228,7 @@ export fn display(u: User) -> String { u.name + " #" + (u.id as i32).to_string()
   - 文字列リテラルの union `type Status = "draft" | "published"`: データのない enum。バリアントはタグの先頭を大文字にした名前(`Draft`、`Published`)で、JS の値は TS の文字列そのもの(`"draft"`)
   - 判別キーつきの union `type Shape = { kind: "circle"; r: number } | { kind: "rect"; w: number; h: number }`: 全メンバーが同じ文字列リテラルのフィールド(タグ)を持つもの。メンバーはファイルの別のオブジェクト型の名前でもよい(`Square | { kind: "empty" }`)。バリアントは `Circle(f64)`、`Rect(f64, f64)` で、フィールドは TS のメンバーの順。パターン `Circle(r)` は `s.kind === "circle"` と `s.r` になり、`Circle(2.0)` は `{ kind: "circle", r: 2.0 }` を作る。`==` もタグとメンバー名で比べる
   - 読まないもの(エラー): 文字列とオブジェクトが混ざった union、共通のタグがない union、名前にならないタグ(`"in-progress"`)、大文字にすると同じになるタグ
-  - TS から読んだ union も `@wasm` との境界を越える(下の「バイト列で越える値」、TS の形のまま)
+  - TS から読んだ union も `@wasm` との境界を越える(TS の形のまま。数値だけならスロット、ほかは下の「バイト列で越える値」)
 - 読み込んだ型は、zustscript のレコードと同じに使える(フィールドの読み出し、`{ ..u }` の更新、`==`、`@wasm` との境界)
 - JS の出力には何も足さない(レコードは素のオブジェクト)。`.d.ts` は自分で interface を書かず、`import type { User } from "./model.js"` で TS の型そのものを使う。TS 側は自分の値をそのまま渡せる(tests/ts/consumer.ts を tsc で検査)
   - export されていない型が `.d.ts` に出るときだけ、TS と同じ形(数値は素の `number`)の interface を書く。TS は構造で型を比べるので、同じ型として扱われる
@@ -586,6 +586,44 @@ fn greet(u: User) -> String { let User { name, .. } = u; name }
 - Rust では Rust の `|`、ガード、構造体のパターン(`@wasm` での `let` の分解はまだない)
 - まだないもの: バリアントの `..`(`Rect(..)`)、クロージャの引数と `for` の分解
 
+### enum の JS での形: 名前付きフィールドと `@tag`
+
+TypeScript でふつうに書く判別共用体と、同じ値、同じ型にできます。
+
+```zsc
+@tag(kind) export enum Shape {
+  Circle { r: f64 } = "circle",
+  Rect { w: f64, h: f64 } = "rect",
+  Empty = "empty",
+}
+
+export fn area(s: Shape) -> f64 {
+  match s { Circle { r } => 3.14 * r * r, Rect { w, h } => w * h, Empty => 0.0 }
+}
+export fn unit() -> Shape { Shape::Circle { r: 1.0 } }     // JS: { kind: "circle", r: 1.0 }
+```
+
+```ts
+// .d.ts。TS の `switch (s.kind)` で絞り込め、書き漏らしも検査できる
+export type Shape = { readonly kind: "circle"; readonly r: f64 } | { readonly kind: "rect"; readonly w: f64; readonly h: f64 } | { readonly kind: "empty" };
+```
+
+3 つは別々に使えます。どれも書かなければ、JS の形は今までと同じです。
+
+| 書き方 | 効果 | 書かないとき |
+|---|---|---|
+| `Circle { r: f64 }` | フィールドが名前のままプロパティになる | `Circle(f64)` は `_0`、`_1`、… |
+| `= "circle"` | そのバリアントのタグの文字列 | バリアントの名前(`"Circle"`) |
+| `@tag(kind)` | タグを持つプロパティの名前。データのない enum も `{ kind: "a" }` になる | `TAG`。データのない enum は文字列そのもの |
+
+- 生成もパターンも名前で書く。順は自由で、`Circle { r }` は `r: r` の省略、`Rect { w, .. }` は残りを見ない。修飾して `Shape::Rect { .. }` とも書ける
+  - 値は書いた順に評価する
+  - 名前で宣言したバリアントは、位置では書けない(`Circle(1.0)` はエラー)。1 つの enum に両方の書き方のバリアントを置ける
+  - `Rect { w: 1.0, ..s }` のような更新は、まだ書けない(バリアントでの絞り込みがないため。提案 001)
+- **TS から読んだ union も名前で書ける**: `Rect { w, h }`。TS の側でメンバーの順が変わっても意味が変わらない。位置での `Rect(w, h)` も今までどおり使える
+- `==`、`json_encode` / `json_decode`、`@wasm` との境界も、この形で読み書きする。数値と bool だけの enum は、どの形でもスロットで越える(速い)
+- フィールドの名前がタグのプロパティと同じもの、同じ文字列のタグが 2 つあるものはエラー。effect の enum と `Option` / `Result` には使えない
+
 ### `impl`: メソッドと関連関数
 
 ```zsc
@@ -661,7 +699,7 @@ fn save(ts: Array<Todo>) -> String { json_encode(ts) }
   - 数値(i32 / u32 は整数で範囲内のもの)、文字列、bool、配列、タプル(配列)
   - レコードはオブジェクト(宣言にないフィールドは読み捨てる)
   - `Option` は `null` か値(フィールドがなければ `None`)
-  - データのない enum は文字列、データのある enum は JS での値(`{ "TAG": "Circle", "_0": 1.5 }`、TS から読んだ union はその形)
+  - データのない enum は文字列、データのある enum は JS での値(`{ "TAG": "Circle", "_0": 1.5 }`、形を選んだ enum と TS から読んだ union はその形)
   - `Map<String, V>` はオブジェクト(他のキーは `[key, value]` の配列)、`Set` は配列
 - 使えない型: i64(JSON.parse が 2^53 を超える整数を丸める)、`Option<Option<T>>`(`None` と `Some(None)` がどちらも `null` になる)、関数、JSX、`extern type`、総称の型引数
 - JS 層だけ(`@wasm` ではエラー)
@@ -869,8 +907,8 @@ import { read_text } from "std:fs";
   - 両側の補助: JS 側は npm のパッケージ **zustscript-helper**(helper/ts、`encode` / `decode` だけの約 100 行)、Rust 側は crate **zustscript_helper**(helper/rust、trait `Wire` と `to_bytes` / `from_bytes`)。zustc は 1 つのファイルをコンパイルするので、zsc は crate のソースを `mod zustscript_helper` として埋め込み、レコードごとの `impl Wire` を書く
   - 形式(第 1 版、helper/rust/src/lib.rs に表): little-endian、詰め物なし、型のタグなし(両側が型を知っている)。数値は 4 / 8 byte、bool は 1 byte、文字列は UTF-8 の長さ(u32)と UTF-8、配列は長さ(u32)と要素、レコードは宣言順のフィールド、enum はバリアントの番号(u32)とそのフィールド。両側の単体テストで、同じ値が同じバイト列になることを確かめている
   - glue は引数を `encode` して線形メモリに置き、Rust の wrapper が `from_bytes` で値に戻して参照で渡す。結果は `to_bytes` して返し、glue が `decode` する。JS の出力は `import { encode, decode } from "zustscript-helper"` を含むので、使う側はこのパッケージを入れる
-  - 載る型: 数値、bool、文字列、配列、レコード、enum。スカラーだけのレコードと enum は、これまでどおりスロットで越える(速い)。スロットに収まらないもの(文字列を持つ enum など)と、TS から読んだ union がこの形式になる
-    - enum の JS の形はスキーマが持つ(`["enum", key, variants]`): zustscript の enum は `{ TAG, _0 }`、データのない enum は文字列、TS の union は TS の形(`{ kind: "circle", r }`、`"draft"`)。Rust 側は zsc が `impl Wire` を書く
+  - 載る型: 数値、bool、文字列、配列、レコード、enum。スカラーだけのレコードと enum は、これまでどおりスロットで越える(速い)。スロットに収まらないもの(文字列を持つ enum など)がこの形式になる
+    - enum の JS の形はスキーマが持つ(`["enum", key, variants]`): zustscript の enum は `{ TAG, _0 }`、データのない enum は文字列、形を選んだ enum と TS の union はその形(`{ kind: "circle", r }`、`"draft"`)。Rust 側は zsc が `impl Wire` を書く
   - typed array と関数は、まだこの形式に載せない(tests/errors/wasm_wire_typed.zsc)
   - 差分テスト `wire_same_in_js_and_wasm`(tests/wire.zsc): 文字列と配列を含むレコード、レコードの配列、入れ子の配列、i64 の結果が、JS と wasm で一致する。TS から読み込んだレコード(`User`)もそのまま越える(`ts_records` の `badge`)
 - 差分テスト `shapes_same_in_js_and_wasm`: examples/shapes.zsc で、レコード、enum、総称の `Option<T>`、ループ、可変のローカル変数の結果が、JS と wasm で一致することを確かめている

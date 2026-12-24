@@ -917,7 +917,7 @@ pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
                 Ok((Read::Enum(variants, repr, text), uses)) => {
                     todo.extend(more(uses));
                     let variants = variants.into_iter().map(|(v, ts)| (v, ts, None)).collect();
-                    recs.push(Item::Enum { name: n, params: vec![], variants, pos: at, from: Some(TsFrom { path: abs, exported, members: vec![], text, repr: Some(repr), zsc: None }) });
+                    recs.push(Item::Enum { name: n, params: vec![], variants, pos: at, from: Some(TsFrom { path: abs, exported, members: vec![], text, repr: Some(repr), zsc: None }), shape: None });
                 }
                 Err(e) => errs.push(e),
             }

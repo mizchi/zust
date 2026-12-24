@@ -1,0 +1,2 @@
+// expect: `Option` is the prelude's type
+enum Option<T> { None = "none", Some(T) }

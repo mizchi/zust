@@ -2,6 +2,7 @@
 //! text or a raw Rust body (`wasm fn`) at any point: it rewinds to the start of the peeked token and reads characters.
 
 use crate::ast::*;
+use crate::variants::Shape;
 use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -577,17 +578,29 @@ impl Parser {
         // `@wasm fn ..`: a zustscript function that runs as wasm
         // `@simd fn ..`: an array kernel vectorized with v128
         // `@js fn ..` / `@native fn ..`: runs only there (see target.rs)
+        let mut tagged = false;
         let (wasm, simd, only) = if self.eat("@")? {
             let (a, apos) = self.ident()?;
+            tagged = a == "tag";
             match a.as_str() {
                 "wasm" => (true, false, None),
                 "simd" => (false, true, None),
                 "js" => (false, false, Some(Only::Js)),
                 "native" => (false, false, Some(Only::Native)),
-                _ => return Err((apos, format!("unknown attribute `@{a}` (there are `@js`, `@native`, `@wasm` and `@simd`)"))),
+                "tag" => (false, false, None),
+                _ => return Err((apos, format!("unknown attribute `@{a}` (there are `@js`, `@native`, `@wasm`, `@simd`, and `@tag(kind)` on an `enum`)"))),
             }
         } else {
             (false, false, None)
+        };
+        // `@tag(kind)`: the property of the enum's JS values that holds the variant
+        let tag = if tagged {
+            self.expect("(")?;
+            let (k, _) = self.ident()?;
+            self.expect(")")?;
+            Some(k)
+        } else {
+            None
         };
         // `@simd(relaxed)`
         let relaxed = if simd && self.eat("(")? {
@@ -623,6 +636,7 @@ impl Parser {
         let (kw, pos) = self.ident()?;
         match kw.as_str() {
             _ if attr && kw != "fn" => Err((pos, "`@js` / `@native` / `@wasm` / `@simd` go on a `fn`".into())),
+            _ if tag.is_some() && kw != "enum" => Err((pos, "`@tag(..)` goes on an `enum`".into())),
             "type" => {
                 let (name, npos) = self.ident()?;
                 let params = self.generics()?;
@@ -646,22 +660,75 @@ impl Parser {
                 let mut at = ItemNames { name: npos, params: std::mem::take(&mut self.params), members: vec![] };
                 self.expect("{")?;
                 let mut variants = vec![];
+                let (mut tags, mut fields, mut named, mut own_tags) = (vec![], vec![], vec![], false);
                 while !self.eat("}")? {
                     let (v, vpos) = self.ident()?;
                     at.members.push(vpos);
                     let mut tys = vec![];
-                    if self.eat("(")? {
+                    let mut fs: Vec<String> = vec![];
+                    // `Circle { r: f64 }`
+                    let braces = self.eat("{")?;
+                    if braces {
+                        while !self.eat("}")? {
+                            let (f, fpos) = self.ident()?;
+                            if fs.contains(&f) {
+                                return Err((fpos, format!("the field `{f}` is declared twice")));
+                            }
+                            if f == tag.as_deref().unwrap_or("TAG") {
+                                return Err((fpos, format!("`{f}` is the property that holds the variant in JS: name the field otherwise, or choose another with `@tag(name)`")));
+                            }
+                            self.expect(":")?;
+                            tys.push(self.ty()?);
+                            fs.push(f);
+                            if !self.eat(",")? {
+                                self.expect("}")?;
+                                break;
+                            }
+                        }
+                        if fs.is_empty() {
+                            return Err((vpos, format!("`{v} {{}}` has no fields: write `{v}`")));
+                        }
+                    }
+                    if !braces && self.eat("(")? {
                         while !self.eat(")")? {
                             tys.push(self.ty()?);
                             self.eat(",")?;
                         }
                     }
                     let ret = if self.eat("->")? { Some(self.ty()?) } else { None };
+                    // `= "circle"`: the variant's tag in JS
+                    let js = if self.eat("=")? {
+                        own_tags = true;
+                        match self.next()? {
+                            Tok { t: T::Str(s), .. } => s,
+                            t => return Err((t.pos, format!("expected the variant's tag in JS, a string (`{v} = \"{}\"`)", v.to_lowercase()))),
+                        }
+                    } else {
+                        v.clone()
+                    };
+                    if tags.contains(&js) {
+                        return Err((vpos, format!("two variants of `{name}` have the tag {js:?} in JS")));
+                    }
+                    if ret.is_some() && (braces || own_tags || tag.is_some()) {
+                        return Err((vpos, "an effect's operations have no named fields and no tag of their own".into()));
+                    }
+                    if !braces {
+                        fs = (0..tys.len()).map(|k| format!("_{k}")).collect();
+                        if let Some(f) = fs.iter().find(|f| tag.as_ref() == Some(*f)) {
+                            return Err((vpos, format!("`{f}` holds a field of `{v}` in JS: choose another tag")));
+                        }
+                    }
+                    tags.push(js);
+                    fields.push(fs);
+                    named.push(braces);
                     variants.push((v, tys, ret));
                     self.eat(",")?;
                 }
                 self.names.item.insert(pos, at);
-                Ok(Item::Enum { name, params, variants, pos, from: None })
+                // (without data and without `@tag`, the value is the tag itself)
+                let strings = tag.is_none() && fields.iter().all(|f| f.is_empty());
+                let shape = (tag.is_some() || own_tags || named.contains(&true)).then(|| Shape { js: TsEnum { key: if strings { None } else { Some(tag.unwrap_or_else(|| "TAG".into())) }, tags, fields }, named });
+                Ok(Item::Enum { name, params, variants, pos, from: None, shape })
             }
             "fn" => {
                 let (name, npos) = self.ident()?;
@@ -1344,10 +1411,11 @@ impl Parser {
                 if !upper && en.is_none() {
                     return Ok(Pat::Bind(vn, t.pos));
                 }
-                // `Point { x, y: py, .. }`: a record's fields
-                if en.is_none() && self.eat("{")? {
+                // `Point { x, y: py, .. }`: the fields of a record, or of a variant (see variants.rs)
+                if self.eat("{")? {
                     let (mut fs, mut rest) = (vec![], false);
-                    let mut at = vec![];
+                    let mut at = self.names.pat.remove(&t.pos).filter(|_| en.is_some()).unwrap_or_default();
+                    let vn = en.map_or(vn.clone(), |e| format!("{e}::{vn}"));
                     while !self.eat("}")? {
                         if self.eat("..")? {
                             rest = true;
@@ -1377,6 +1445,32 @@ impl Parser {
             }
             o => return Err((t.pos, format!("expected a pattern, found {}", show(&o)))),
         })
+    }
+
+    /// `{ x, y: 1, ..base }` after a record's name, or a variant's (`Shape::Circle`). `at`: where its fields' names go
+    fn record(&mut self, pos: Pos, n: String, mut at: Vec<Pos>) -> PResult<Expr> {
+        self.expect("{")?;
+        let mut fields = vec![];
+        let mut base = None;
+        while !self.eat("}")? {
+            if self.eat("..")? {
+                base = Some(Box::new(self.expr(false)?));
+                self.eat(",")?;
+                continue;
+            }
+            let (f, fpos) = self.ident()?;
+            at.push(fpos);
+            let v = if self.eat(":")? {
+                self.expr(false)?
+            } else {
+                self.mk(fpos, EK::Var(f.clone()))
+            };
+            fields.push((f, v));
+            self.eat(",")?;
+        }
+        let e = self.mk(pos, EK::Record(n, fields, base));
+        self.names.expr.insert(e.id, at);
+        return Ok(e);
     }
 
     /// `no_rec`: a `Name {` does not start a record literal (the condition of `if`, the scrutinee of `match`)
@@ -1722,35 +1816,16 @@ impl Parser {
                 let n = self.self_name(n);
                 if self.eat("::")? {
                     let (v, vpos) = self.ident()?;
+                    if !no_rec && v.starts_with(|c: char| c.is_uppercase()) && self.is("{")? {
+                        return self.record(pos, format!("{n}::{v}"), vec![vpos]);
+                    }
                     let e = self.mk(pos, EK::Path(n, v));
                     self.names.expr.insert(e.id, vec![vpos]);
                     return Ok(e);
                 }
                 let upper = n.chars().next().is_some_and(|c| c.is_uppercase());
                 if upper && !no_rec && self.is("{")? {
-                    self.next()?;
-                    let mut fields = vec![];
-                    let mut at = vec![];
-                    let mut base = None;
-                    while !self.eat("}")? {
-                        if self.eat("..")? {
-                            base = Some(Box::new(self.expr(false)?));
-                            self.eat(",")?;
-                            continue;
-                        }
-                        let (f, fpos) = self.ident()?;
-                        at.push(fpos);
-                        let v = if self.eat(":")? {
-                            self.expr(false)?
-                        } else {
-                            self.mk(fpos, EK::Var(f.clone()))
-                        };
-                        fields.push((f, v));
-                        self.eat(",")?;
-                    }
-                    let e = self.mk(pos, EK::Record(n, fields, base));
-                    self.names.expr.insert(e.id, at);
-                    return Ok(e);
+                    return self.record(pos, n, vec![]);
                 }
                 self.mk(pos, EK::Var(n))
             }

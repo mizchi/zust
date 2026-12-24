@@ -1,0 +1,3 @@
+// expect: `Rect` has no field `x` (it has `w`, `h`)
+enum Shape { Rect { w: f64, h: f64 } }
+export fn f() -> Shape { Shape::Rect { w: 1.0, h: 2.0, x: 3.0 } }

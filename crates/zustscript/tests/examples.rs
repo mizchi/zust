@@ -575,6 +575,78 @@ console.log(m.same_user(u, { ...u, tags: ["a"] }), m.same_user(u, m.promote(u)),
     assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
+/// tests/shape: an enum with named fields, `@tag(kind)` and `= "circle"` is the discriminated union TS code writes, in
+/// the JS, the .d.ts (tests/shape/consumer.ts, checked with tsc when it is available), JSON, `==` and across to wasm.
+/// The members of a union read from TS go by their names
+#[test]
+fn enum_shapes() {
+    let d = out_dir("enum_shapes");
+    for f in ["shape.zsc", "uses.zsc", "event.ts", "consumer.ts"] {
+        std::fs::copy(root().join("tests/shape").join(f), d.join(f)).unwrap();
+    }
+    let o = zsc(&d.join("shape.zsc"), &d, &[]);
+    assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    // (another module writes and matches them by name too)
+    let o = zsc(&d.join("uses.zsc"), &d, &[]);
+    assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    let out = node(&d, r#"const m = await import('./uses.js'); console.log(m.total(4), JSON.stringify(m.wider({ kind: "rect", w: 2, h: 5 })), m.width({ kind: "rect", w: 9, h: 2 }), m.width({ kind: "empty" }));"#);
+    assert_eq!(out, "27 {\"kind\":\"rect\",\"w\":3,\"h\":5} 9 0\n");
+    // (and in native code made of the modules together)
+    let app = d.join("app");
+    let o = zsc(&root().join("tests/shape/app.zsc"), &app, &["--target", "native"]);
+    assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8(Command::new(&app).output().unwrap().stdout).unwrap(), "total\nwider\n");
+    let dts = std::fs::read_to_string(d.join("shape.d.ts")).unwrap();
+    for want in [
+        r#"export type Shape = { readonly kind: "circle"; readonly r: f64 } | { readonly kind: "rect"; readonly w: f64; readonly h: f64 } | { readonly kind: "empty" };"#,
+        r#"export type Color = "red" | "green";"#,
+        r#"export type Msg = { readonly TAG: "Move"; readonly x: i32; readonly y: i32 } | { readonly TAG: "Say"; readonly _0: string } | { readonly TAG: "Quit" };"#,
+        r#"export type Lamp = { readonly type: "On" } | { readonly type: "Off" };"#,
+    ] {
+        assert!(dts.contains(want), "{want}\n{dts}");
+    }
+    // (of numbers only: it crosses to wasm as slots, whatever its shape)
+    let js = std::fs::read_to_string(d.join("shape.js")).unwrap();
+    assert!(js.contains("$w.__zsc_w_area_w([\"circle\", \"rect\", \"empty\"].indexOf(__zsc_arg0.kind)"), "{js}");
+    // (each value where it is written, though `x` is first in the declaration)
+    let (y, x) = (js.find("= tick(a);").unwrap(), js.find("= tick((a + 1) | 0);").unwrap());
+    assert!(y < x, "{js}");
+    let out = node(
+        &d,
+        r#"
+const m = await import('./shape.js');
+const p = (...a) => console.log(...a.map((x) => JSON.stringify(x)));
+const c = { kind: "circle", r: 3 }, r = { kind: "rect", w: 2, h: 5 }, e = { kind: "empty" };
+p(m.area(c), m.area(r), m.area(e), m.grow(c), m.grow(r), m.grow(e), m.next("red"), m.toggle({ type: "On" }), m.unit());
+p(m.start(1), m.show({ TAG: "Move", x: 0, y: 1 }), m.show({ TAG: "Move", x: 1, y: 4 }), m.show({ TAG: "Say", _0: "hi" }), m.show({ TAG: "Quit" }));
+p(m.same(r, { h: 5, w: 2, kind: "rect" }), m.same(c, { kind: "circle", r: 4 }), m.write(r), m.read(m.write(r)), m.read('{"kind":"rect","w":1}'));
+p(m.size({ type: "resize", width: 6, height: 2 }), m.swap({ type: "resize", width: 6, height: 2 }), m.swap({ type: "close", code: 1 }));
+p([c, r, e].every((s) => m.area(s) === m.area_w(s)), m.grow_w(c), m.grow_w(r), m.grow_w(e), m.next_w("green"), m.toggle_w({ type: "Off" }), m.start_w(1));
+"#,
+    );
+    assert_eq!(
+        out,
+        r#"9 10 0 {"kind":"circle","r":6} {"kind":"rect","w":2,"h":5} {"kind":"empty"} "green" {"type":"Off"} {"kind":"circle","r":1}
+{"TAG":"Move","x":20,"y":10} "zero" "4" "hi" "quit"
+true false "{\"kind\":\"rect\",\"w\":2,\"h\":5}" {"TAG":"Ok","_0":{"kind":"rect","w":2,"h":5}} {"TAG":"Err","_0":"expected a number at $.h, found nothing"}
+3 {"type":"resize","height":6,"width":2} {"type":"close","code":1}
+true {"kind":"circle","r":6} {"kind":"rect","w":2,"h":5} {"kind":"empty"} "red" {"type":"On"} {"TAG":"Move","x":20,"y":10}
+"#
+    );
+    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
+    if Command::new(&tsc).arg("--version").output().is_err() {
+        eprintln!("skipped tsc: no tsc (set TSC)");
+        return;
+    }
+    std::fs::write(d.join("package.json"), "{ \"type\": \"module\" }\n").unwrap();
+    let o = Command::new(&tsc)
+        .current_dir(&d)
+        .args(["--strict", "--noEmit", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "consumer.ts"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
 /// tests/modules: app.zsc imports types, functions, an `@wasm fn` and a component from shapes.zsc. Each module is
 /// compiled on its own into one directory; the JS imports `./shapes.js`, the .d.ts imports its types, and TS code
 /// passes a type of one module to the other (tests/modules/consumer.ts, checked with tsc when it is available)

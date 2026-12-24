@@ -28,7 +28,7 @@
 
 ## 文法の提案の状態
 
-提案は [evals/syntax/](evals/syntax/README.md) の改善ループ(提案 → ルーブリックの評価 → 改訂)で進めている。**どれもまだ実装していない**(今の zsc の文法は README のとおり)。
+提案は [evals/syntax/](evals/syntax/README.md) の改善ループ(提案 → ルーブリックの評価 → 改訂)で進めている。実装したのは一部だけ(今の zsc の文法は README のとおり)。001 は名前付きフィールドの宣言、生成、パターン(残りは `..`)まで。絞り込み、更新、型 `Shape::Circle`、期待する型による解決はまだ。
 
 | 提案 | 状態 | 平均点の推移 |
 |---|---|---|
@@ -163,7 +163,6 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 - `@wasm` の中の浮動小数点数の `to_string` と補間の穴: JS の `Number#toString`(往復できる最短の桁)を、`core::fmt` を使わずに書く必要がある(`format!` は wasm を大きくする。README の「文字列と `==`」の表)。最短の桁を求める Ryu などの表も、サイズを測って決める
 - typed array をバイト列の形式に載せる
 - zustscript-helper を npm に公開する
-- enum の JS での表現を選べるようにする(`@tag`。下の「あとで決めること」)
 
 ## あとで決めること
 
@@ -171,9 +170,8 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 
 多くの未決事項がここに集まっている。001 / 003 はこの決定に依存しないように書いてある。
 
-- 判別キー(今は `TAG`)と、データなしのバリアントの形(文字列かオブジェクトか)。`@tag(kind)` のように enum ごとに選べるか
-- 別の enum の同名のバリアントが同じ TAG になること(`Parsed.None` と `Hit.None`)
-- データなしの enum にデータつきのバリアントを足すと `.d.ts` の形が変わること
+- **済: 判別キー、タグの文字列、フィールドの名前を enum ごとに選ぶ**(README の「enum の JS での形」)。`@tag(kind)`、`Circle { .. } = "circle"`。書かなければ今までの形
+- 既定の形(`TAG`、`_0`)を変えるか。別の enum の同名のバリアントが同じ TAG になること(`Parsed.None` と `Hit.None`)と、データなしの enum にデータつきのバリアントを足すと `.d.ts` の形が変わることは、`@tag` を書けば避けられる
 - TS 側でバリアントの値を作るコンストラクタ(`Shape.Circle(…)`、`Option` / `Result`)
 - 公開関数の境界の `Option<T>` を `T | undefined` にするか、`Result` を JS の例外にするか(`@throws` のような印。wasm_bindgen と同じ)
 
@@ -211,7 +209,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 
 - **済: 文字列の補間 `` `hi ${name}` ``**(README の「文字列と `==`」)。`@wasm` では `format!` を使わず `push_str` と `zs_push_int` で組み立てる。残り: `@wasm` の中の浮動小数点数の穴(下の P2)
 - モジュールと import(`import { a } from "./b.zsc"`、npm の型との接続)
-  - **済: TS のファイルのプレーンなレコード型を `import type` で読む**(README の「TS の型の取り込み」)。残り: 任意のフィールド(003 の `Option` と一緒に)、総称型、`extends`、union(**済: 文字列リテラルの union と判別キーつきの union を enum として読む**。**済: その enum を `@wasm` との境界で渡す**。残り: zustscript の enum の表現を `@tag` で選べるようにする)、パッケージの .d.ts からの読み込み、関数の型(`extern` の代わり)
+  - **済: TS のファイルのプレーンなレコード型を `import type` で読む**(README の「TS の型の取り込み」)。残り: 任意のフィールド(003 の `Option` と一緒に)、総称型、`extends`、union(**済: 文字列リテラルの union と判別キーつきの union を enum として読む**。**済: その enum を `@wasm` との境界で渡す**。**済: zustscript の enum の表現を `@tag` で選べるようにする**)、パッケージの .d.ts からの読み込み、関数の型(`extern` の代わり)
   - **済: 文字列や配列を含むレコードを `@wasm` との境界で渡す**: 補助のパッケージ zustscript-helper(TS)と crate zustscript_helper(Rust)の、1 つの固定したバイト列の形式で(README の「バイト列で越える値」)。**済: enum もこの形式に載せる**。残り: typed array をこの形式に載せる、zustscript-helper を npm に公開する(今は helper/ts をそのまま置く)
 - ML 用途の文法: [docs/plan.md](docs/plan.md) の「TODO: ML 用途」
 

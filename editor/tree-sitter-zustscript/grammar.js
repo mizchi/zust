@@ -21,6 +21,7 @@ export default grammar({
   conflicts: ($) => [
     [$._expression, $.closure_expression],
     [$.constructor, $.record_expression],
+    [$.path_expression, $.record_expression],
     [$.closure_parameter, $._expression],
     // (`A if () => ..`: the guard `()` and an arm, or a closure)
     [$.unit, $.closure_parameters],
@@ -54,10 +55,12 @@ export default grammar({
     record_type: ($) => seq('{', commaSep($.field_declaration), '}'),
     field_declaration: ($) => seq(field('name', $.field_identifier), ':', field('type', $._type)),
 
+    // `@tag(kind)`: the property that holds the variant in JS
+    tag_attribute: ($) => seq('@', field('name', alias('tag', $.attribute_name)), '(', $.identifier, ')'),
     enum_item: ($) =>
-      seq(optional($.visibility), 'enum', field('name', $.type_identifier), optional($.type_parameters), '{', commaSep($.variant), '}'),
+      seq(optional($.tag_attribute), optional($.visibility), 'enum', field('name', $.type_identifier), optional($.type_parameters), '{', commaSep($.variant), '}'),
     variant: ($) =>
-      seq(field('name', $._any_variant), optional(seq('(', commaSep($._type), ')')), optional(seq('->', field('result', $._type)))),
+      seq(field('name', $._any_variant), optional(choice(seq('(', commaSep($._type), ')'), $.record_type)), optional(seq('->', field('result', $._type))), optional(seq('=', field('tag', $.string)))),
 
     function_item: ($) =>
       seq(
@@ -199,7 +202,7 @@ export default grammar({
       ),
     wildcard: (_) => '_',
     record_pattern: ($) =>
-      seq(field('type', alias($._upper, $.type_identifier)), '{', commaSep(choice($.field_pattern, '..')), '}'),
+      seq(optional(seq(alias($._upper, $.type_identifier), '::')), field('type', alias($._upper, $.type_identifier)), '{', commaSep(choice($.field_pattern, '..')), '}'),
     field_pattern: ($) => seq(field('name', $.field_identifier), optional(seq(':', $.pattern))),
     tuple_pattern: ($) => seq('(', commaSep($.pattern), ')'),
     variant_pattern: ($) =>
@@ -249,7 +252,7 @@ export default grammar({
     tuple_expression: ($) => seq('(', $._expression, ',', commaSep($._expression), ')'),
     array_expression: ($) => seq('[', commaSep($._expression), ']'),
     record_expression: ($) =>
-      seq(field('name', alias($._upper, $.type_identifier)), '{', commaSep(choice($.field_initializer, $.base_initializer, alias($.identifier, $.shorthand_field))), '}'),
+      seq(optional(seq(alias($._upper, $.type_identifier), '::')), field('name', alias($._upper, $.type_identifier)), '{', commaSep(choice($.field_initializer, $.base_initializer, alias($.identifier, $.shorthand_field))), '}'),
     field_initializer: ($) => seq(field('name', $.field_identifier), ':', field('value', $._expression)),
     base_initializer: ($) => seq('..', $._expression),
 

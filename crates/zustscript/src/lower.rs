@@ -684,18 +684,15 @@ impl Lower<'_> {
                     Ok(VTy::Record(rt, fs))
                 } else {
                     let e = &self.info.enums[n];
-                    // (a union read from TS has TS's shape in JS, not the `{ TAG, _0 }` the glue reads)
-                    if e.ts.is_some() {
-                        return Err((pos, format!("{n} is a union read from TS: it does not cross to wasm yet (use it in the JS layer)")));
-                    }
                     let m: HashMap<String, Ty> = e.params.iter().cloned().zip(targs.iter().cloned()).collect();
-                    let string_enum = e.unit_only() && !e.is_effect();
+                    let js = e.js();
                     let vs: Vec<(String, Vec<Ty>)> = e.variants.iter().map(|(v, fs)| (v.clone(), fs.iter().map(|t| subst_ty(t, &m)).collect())).collect();
                     let vs = vs
                         .iter()
-                        .map(|(v, fs)| Ok((v.clone(), fs.iter().map(|t| self.vty(t, pos)).collect::<LResult<Vec<_>>>()?)))
+                        .enumerate()
+                        .map(|(k, (v, fs))| Ok((v.clone(), js.tags[k].clone(), fs.iter().zip(&js.fields[k]).map(|(t, f)| Ok((f.clone(), self.vty(t, pos)?))).collect::<LResult<Vec<_>>>()?)))
                         .collect::<LResult<Vec<_>>>()?;
-                    Ok(VTy::Enum(rt, string_enum, vs))
+                    Ok(VTy::Enum(rt, js.key, vs))
                 }
             }
             _ => Err((pos, format!("{} cannot be inside a record or enum that crosses to wasm (keep it inside the wasm side)", show(t)))),
@@ -738,19 +735,16 @@ impl Lower<'_> {
                 let e = &self.info.enums[n];
                 let m: HashMap<String, Ty> = e.params.iter().cloned().zip(targs.iter().cloned()).collect();
                 let vs: Vec<(String, Vec<Ty>)> = e.variants.iter().map(|(v, fs)| (v.clone(), fs.iter().map(|t| subst_ty(t, &m)).collect())).collect();
-                let ts = e.ts.clone();
-                // (the JS shape: TS's own for a union read from TS, else zustscript's `{ TAG, _0 }` or a string)
-                let string = e.unit_only() && ts.as_ref().is_none_or(|t| t.key.is_none());
-                let key = if string { None } else { Some(ts.as_ref().and_then(|t| t.key.clone()).unwrap_or_else(|| "TAG".into())) };
+                let js = e.js();
                 let rt = self.rty(t, pos, None)?;
                 open.push(t.clone());
                 let mut variants = vec![];
                 let mut err = None;
                 for (vi, (v, fs)) in vs.iter().enumerate() {
-                    let tag = ts.as_ref().map_or_else(|| v.clone(), |t| t.tags[vi].clone());
+                    let tag = js.tags[vi].clone();
                     let mut fields = vec![];
                     for (k, ft) in fs.iter().enumerate() {
-                        let name = ts.as_ref().map_or_else(|| format!("_{k}"), |t| t.fields[vi][k].clone());
+                        let name = js.fields[vi][k].clone();
                         match self.ws_in(ft, pos, open) {
                             Ok(w) => fields.push((name, w)),
                             Err(x) => err = err.or(Some(x)),
@@ -762,7 +756,7 @@ impl Lower<'_> {
                 if let Some(x) = err {
                     return Err(x);
                 }
-                WS::Enum { rt, key, variants }
+                WS::Enum { rt, key: js.key, variants }
             }
             _ => {
                 let what = if let Ty::Typed(_) = t { "a typed array".to_string() } else { show(t) };
