@@ -10036,7 +10036,7 @@ impl Cx<'_> {
         {
             let mut types = vec![t];
             types.extend(args);
-            let matched = self.overload_fitting(id, &types);
+            let matched = self.overload_fitting(id, &types, None);
             if self.prog.sigs[matched as usize].impl_trait == self.prog.sigs[id as usize].impl_trait {
                 matched
             } else {
@@ -14102,17 +14102,21 @@ impl Cx<'_> {
 
     /// Of the fns of id's overload group with id's self type, the one whose parameters the types fit (id when none or
     /// more than one does)
-    pub(crate) fn overload_fitting(&self, id: u32, tys: &[Ty]) -> u32 {
+    pub(crate) fn overload_fitting(&self, id: u32, tys: &[Ty], result: Option<Ty>) -> u32 {
         let gname = &self.prog.names[id as usize];
         let Some(cands) = self.prog.overloads.get(gname).or_else(|| self.prog.overloads.get(gname.split('#').next().unwrap_or(gname))) else {
             return id;
         };
         let own = &self.prog.sigs[id as usize];
+        let result = result.filter(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty));
         let fits = |c: u32| {
             let cs = &self.prog.sigs[c as usize];
+            // Each occurrence of T in fn(T, T) -> T must agree, including the output.
+            let mut sol = vec![None; cs.generics.len()];
             cs.self_ty == own.self_ty
                 && cs.params.len() == tys.len()
-                && cs.params.iter().zip(tys).all(|(&p, &t)| self.prog.match_ty(p, t, &mut vec![None; cs.generics.len()]))
+                && cs.params.iter().zip(tys).all(|(&p, &t)| self.prog.match_ty_exact(p, t, &mut sol))
+                && result.is_none_or(|ty| self.prog.match_ty_exact(cs.ret, ty, &mut sol))
         };
         // (an inherent fn that fits before a trait impl's, as rustc resolves the path: `map(Vec::as_slice)` with gimli's
         // `impl<T> ArrayLike for Vec<T> { fn as_slice(storage: &Self::Storage) }` indexed first)
@@ -16829,7 +16833,7 @@ impl Cx<'_> {
                             exp = Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![], ret })));
                         }
                     }
-                    (!ps.iter().any(|&t| self.prog.has_param(t))).then_some(ps)
+                    (!ps.iter().any(|&t| self.prog.has_param(t))).then(|| (ps, self.prog.partial_subst(*result, &sol)))
                 }
                 _ => None,
             };
@@ -17145,7 +17149,7 @@ impl Cx<'_> {
             // arguments solved it: `takes_mut` (`&mut isize`) for `F: FnOnce(T)` with T `&isize`
             // (mismatched_types/fn-variance-1.rs). Only the references' shape: an integer literal's type may be
             // settled later)
-            if let (Some((bps, _)), true) = (&fb, self.user_code) {
+            if let (Some((bps, output)), true) = (&fb, self.user_code) {
                 if let Ty::Fn(actual) = t && actual.params.len() != bps.len() && !actual.foreign_abi {
                     return Err(self.at(super::borrowck::pos(a), format!("function is expected to take {} argument{}, but takes {} {}", bps.len(), if bps.len() == 1 { "" } else { "s" }, actual.params.len(), super::RIGID_FN_ARITY)));
                 }
@@ -17153,7 +17157,7 @@ impl Cx<'_> {
                 // costs the traits KPI)
                 let item = self.fn_item(strip_paren(a)).map(|f| (f, bps.iter().map(|&b| self.prog.partial_subst(b, &sol)).collect::<Vec<Ty>>()));
                 if let Some((f, bs)) = item.filter(|(_, bs)| !matches!(bs.as_slice(), [t] if self.reflexive_from_value(strip_paren(a), *t))) {
-                    let f = if bs.iter().any(|&t| self.prog.has_param(t)) { f } else { self.overload_fitting(f, &bs) };
+                    let f = if bs.iter().any(|&t| self.prog.has_param(t)) { f } else { self.overload_fitting(f, &bs, Some(self.prog.partial_subst(*output, &sol))) };
                     let fs = &self.prog.sigs[f as usize];
                     if !fs.is_generic() && fs.params.len() == bps.len() {
                         fn shape_differs(p: &crate::program::Program, a: Ty, b: Ty) -> bool {
