@@ -19323,3 +19323,25 @@ fn main() {{}}");
         assert!(errors.iter().any(|e| e.line == 4 && e.msg.contains("E0034")), "{src}\n{errors:?}");
     }
 }
+
+#[test]
+fn imported_traits_at_the_same_receiver_step_are_ambiguous() {
+    for src in [
+        "mod t {
+    pub trait A { fn val(&self) -> u8; }
+    pub trait B { fn val(&self) -> u16; }
+    impl A for u32 { fn val(&self) -> u8 { 1 } }
+    impl B for u32 { fn val(&self) -> u16 { 1000 } }
+}
+use t::{A, B};
+fn main() { let _ = 5u32.val(); }",
+        "mod a { pub trait ExtA { fn pick(&self) -> u8 { 1 } } impl<T> ExtA for T {} }
+mod b { pub trait ExtB { fn pick(&self) -> u32 { 1000 } } impl<T> ExtB for T {} }
+use a::ExtA;
+use b::ExtB;
+fn main() { let _ = 5u8.pick(); }",
+    ] {
+        let errors = Session::new(Options { edition: 2021, ..Options::default() }).check(src);
+        assert!(errors.iter().any(|e| e.msg.contains("E0034")), "{src}\n{errors:?}");
+    }
+}

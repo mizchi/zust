@@ -8719,7 +8719,6 @@ impl Program {
                 .filter(|(t, tr)| scalar_extension_receiver(*t) && p.user_traits.contains(tr))
                 .map(|(_, tr)| tr.as_str())
                 .collect();
-            let cross_crate = dependency_items.contains(&true);
             let mut amb: FxMap<String, Vec<Ty>> = FxMap::default();
             for (n, trs) in &declaring {
                 let mut seen: FxMap<Ty, u32> = FxMap::default();
@@ -8733,14 +8732,15 @@ impl Program {
                         *seen.entry(*t).or_default() += 1;
                     }
                 }
-                if !scalar_traits.is_empty()
-                    && trs.iter().any(|tr| scalar_traits.contains(tr))
-                    && (p.blanket.contains_key(*n)
-                        && trs.iter().any(|tr| p.blanket_traits.contains(*tr) && p.user_traits.contains(*tr))
-                        // Two concrete impls in different crates also compete
-                        // when both traits are in scope at the call.
-                        || cross_crate && seen.iter().any(|(&ty, &count)| count > 1 && scalar_extension_receiver(ty)))
-                    && !p.builtin_named(n)
+                // Two local traits can compete just like cross-crate
+                // implementations. A pair of unconstrained blanket impls
+                // need not have an explicit primitive impl at all.
+                let competing_blankets = trs.iter().filter(|&&tr| p.user_traits.contains(tr)
+                    && unbounded_blankets.iter().any(|(u, _, _)| u == tr)).take(2).count() == 2;
+                let competing_concrete = seen.iter().any(|(&ty, &count)| count > 1 && scalar_extension_receiver(ty));
+                if competing_concrete || !p.builtin_named(n) && (competing_blankets ||
+                    trs.iter().any(|tr| scalar_traits.contains(tr)) && p.blanket.contains_key(*n)
+                        && trs.iter().any(|tr| p.blanket_traits.contains(*tr) && p.user_traits.contains(*tr)))
                 {
                     let mut methods = Vec::new();
                     for &tr in trs {
@@ -12721,10 +12721,13 @@ impl Program {
         while let Ty::Ref(_, inner) = base {
             base = *inner;
         }
-        if !scalar_extension_receiver(base) {
-            return Ok(None);
-        }
         let Some(traits) = self.scalar_extension_methods.get(method) else { return Ok(None) };
+        if !scalar_extension_receiver(base) {
+            let Ty::Struct(sid) = base else { return Ok(None) };
+            if self.method(sid, method).is_some() || !traits.iter().all(|(tr, _)| self.unbounded_blankets.contains(tr)) {
+                return Ok(None);
+            }
+        }
         let Some(visible) = self.traits_imported_at(position) else { return Ok(None) };
         let mut current = receiver;
         let mut derefs = 0;
@@ -12732,7 +12735,7 @@ impl Program {
             for adjustment in [None, Some(false), Some(true)] {
                 let actual = adjustment.map_or(current, |mutable| Ty::Ref(mutable, intern(current)));
                 // (a std prelude trait's method taken at this try (`x.into()` by value): the ordinary lookup's)
-                if self.std_trait_at(actual, method) {
+                if self.builtin_at_receiver(actual, method) || self.std_trait_at(actual, method) {
                     return Ok(None);
                 }
                 let mut found = None;
