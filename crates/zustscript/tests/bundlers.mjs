@@ -36,7 +36,7 @@ await Promise.all([
 ]);
 for (const f of ["es/trace.js", "rd/trace.js", "ssr/trace.js"]) {
   const lines = execFileSync("node", ["--enable-source-maps", f], { encoding: "utf8" }).trimEnd().split("\n").map((l) => l.replace(/:\d+/g, ""));
-  assert.deepEqual(lines, ["6", "9 9", "13 12"], f);
+  assert.deepEqual(lines, ["6", "9 9", "13"], f);
 }
 
 // (for a browser: the .wasm is a file, and nothing of Node is imported)

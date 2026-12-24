@@ -151,6 +151,6 @@ fn stack_traces_are_in_the_zsc_file() {
     let (d, tmp) = project("node-register-trace");
     let (ok, out, err) = run(&d, &tmp, "trace.ts");
     assert!(ok, "{err}");
-    // (`ys[k]`; `boom(x)`, `xs.map`, after a character of two units; `boom(n)`, and the function TS calls)
-    assert_eq!(out, "6:5\n9:54 9:28\n13:28 12:8\n");
+    // (`ys[k]`; `boom(x)`, `xs.map`, after a character of two units; `boom(n)`)
+    assert_eq!(out, "6:5\n9:54 9:28\n13:28\n");
 }

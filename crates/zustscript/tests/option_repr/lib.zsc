@@ -1,0 +1,57 @@
+// An `Option<T>` in JS is `T | undefined`, everywhere: in records, arrays, callbacks, generics. `Some` of a value that
+// may be `undefined` itself (an `Option`, `()`) is in a box
+export type User = { id: i32, nick: Option<String> }
+export enum E { A(Option<i32>, i32), B }
+export type Deep = { oo: Option<Option<i32>>, u: Option<()>, xs: Array<Option<i32>> }
+export type Wire = { s: Option<String>, k: Option<Option<f64>> }
+extern "./js.mjs" fn js_find(k: i32) -> Option<String>;
+extern "./js.mjs" fn js_users() -> Array<User>;
+extern "./js.mjs" fn js_show(x: Option<String>) -> String;
+extern "./js.mjs" fn js_later(k: i32) -> Promise<Option<String>>;
+
+fn pick<T>(xs: Array<T>, i: i32) -> Option<T> { xs.get(i) }
+fn wrap<T>(x: T) -> Option<T> { Some(x) }
+fn or<T>(o: Option<T>, d: T) -> T { match o { Some(x) => x, None => d } }
+fn name(o: Option<Option<i32>>) -> String { match o { Some(Some(n)) => `${n}`, Some(None) => "some none", None => "none" } }
+fn tri(o: Option<Option<Option<i32>>>) -> String { match o { Some(Some(Some(n))) => `${n}`, Some(Some(None)) => "ssn", Some(None) => "sn", None => "n" } }
+fn unit(ok: bool) -> Option<()> { if ok { Some(()) } else { None } }
+fn twice(o: Option<Option<i32>>) -> Option<i32> { let x = o?; let y = x?; Some(y + 1) }
+fn tup(o: Option<(i32, Option<i32>)>) -> i32 { match o { Some((a, Some(b))) => a + b, Some((a, None)) => a, None => -1 } }
+fn alts(o: Option<i32>) -> i32 { match o { Some(1) | Some(2) => 12, Some(n) if n > 5 => n, Some(_) => 0, None => -1 } }
+
+export fn all() -> Array<String> {
+  let a: Array<Option<i32>> = [Some(1), None];
+  let nn: Option<Option<i32>> = None;
+  let deep: Option<Option<Option<i32>>> = Some(Some(None));
+  let less: Option<Option<Option<i32>>> = Some(None);
+  let m = Map::new().insert("a", Some(1)).insert("b", None);
+  let eqs = [Some(1) == Some(1), Some(1) == None, a.first() == Some(Some(1)), a.last() == Some(None), a.last() == None, nn == None, deep == less, unit(true) == Some(()), unit(true) == None];
+  let r: Result<Option<i32>, String> = Ok(None);
+  let e: Result<Option<i32>, String> = Err("e");
+  let made = a.map(Some);
+  let all: Option<Array<Option<i32>>> = a.try_map((x) => Some(x));
+  let stop: Option<Array<i32>> = a.try_map((x) => x);
+  [
+    name(pick(a, 0)), name(pick(a, 1)), name(pick(a, 2)), name(wrap(None)), name(Some(or(Some(Some(3)), None))),
+    tri(deep), tri(less), tri(wrap(wrap(wrap(4)))), tri(wrap(wrap(None))), `${unit(true).is_some()} ${unit(false).is_some()} ${wrap(()).is_some()}`,
+    `${twice(Some(Some(4))).unwrap_or(0)} ${twice(Some(None)).unwrap_or(0)} ${twice(None).unwrap_or(0)}`,
+    `${tup(Some((1, Some(2))))} ${tup(Some((1, None)))} ${tup(None)}`, `${alts(Some(2))} ${alts(Some(9))} ${alts(Some(3))} ${alts(None)}`,
+    eqs.map((b) => `${b}`).join(" "), made.map((x) => name(x)).join(","), `${all.map((xs) => xs.len()).unwrap_or(-1)} ${stop.is_none()}`,
+    name(m.get("a")), name(m.get("b")), name(m.get("c")), name(r.ok()), name(e.ok()),
+    name(a.first().filter((x) => x.is_some())), name(a.last().map((x) => x)), name(a.last().and_then((x) => Some(x))), name(a.find((x) => x.is_none())),
+    name(Some(a.last().unwrap_or(Some(7)))), name(Some(nn.unwrap_or_else(() => Some(8)))), name(Some(a.last().ok_or("no").unwrap_or(Some(9)))),
+  ]
+}
+export fn strings() -> Array<String> {
+  [js_find(0).unwrap_or("none"), js_find(1).unwrap_or("none"), js_users().map((u) => u.nick.unwrap_or("-")).join(","), js_show(None), js_show(Some("x"))]
+}
+export async fn later() -> String { let a = await js_later(0); let b = await js_later(1); `${a.is_none()} ${b.unwrap_or("?")}` }
+export fn json() -> Array<String> { [json_encode(User { id: 1, nick: None }), json_encode([Some(1), None])] }
+export fn parse(s: String) -> Result<User, String> { json_decode(s) }
+export fn users() -> Array<User> { [User { id: 1, nick: Some("a") }, User { id: 2, nick: None }] }
+export fn nick(u: User) -> String { match u { User { nick: Some(n), .. } => n, _ => "-" } }
+export fn deep() -> Deep { Deep { oo: Some(None), u: Some(()), xs: [Some(1), None] } }
+export fn enums() -> Array<E> { [E::A(None, 1), E::A(Some(1), 2), E::B] }
+export fn cb(f: fn(Option<i32>) -> Option<i32>) -> Option<i32> { f(Some(1)).and_then((x) => f(Some(x + 1))) }
+export fn last<T>(xs: Array<T>) -> Option<T> { xs.last() }
+export fn nested(x: Option<Option<i32>>) -> i32 { match x { Some(Some(n)) => n, Some(None) => -1, None => -2 } }
