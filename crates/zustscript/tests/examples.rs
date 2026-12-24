@@ -793,6 +793,85 @@ fn optional_fields() {
     assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
+/// tests/records: records without a name, as values and as types, in JS, in wasm and in a native program, from another
+/// module, in JSX, and what TS sees of them
+#[test]
+fn anonymous_records() {
+    let d = out_dir("records");
+    std::fs::create_dir_all(d.join("js")).unwrap();
+    let from = root().join("tests/records");
+    std::fs::copy(from.join("consumer.ts"), d.join("consumer.ts")).unwrap();
+    // (`--all-js` is given a copy of its file)
+    std::fs::copy(from.join("shapes.zsc"), d.join("js/shapes.zsc")).unwrap();
+    for (f, out, flags) in [
+        ("main.zsc", d.clone(), &[][..]),
+        ("shapes.zsc", d.clone(), &[]),
+        ("params.zsc", d.clone(), &[]),
+        ("wasm.zsc", d.clone(), &[]),
+        ("ui.zsc", d.clone(), &[]),
+        ("main.zsc", d.join("js"), &["--all-js"]),
+        ("shapes.zsc", d.join("js"), &["--all-js"]),
+        ("params.zsc", d.join("js"), &["--all-js"]),
+        ("wasm.zsc", d.join("js"), &["--all-js"]),
+        ("native/app.zsc", d.join("app"), &["--target", "native"]),
+    ] {
+        let o = compare_build(&from.join(f), &out, flags);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    for out in [d.clone(), d.join("js")] {
+        let o = Command::new("node").arg(from.join("run.mjs")).arg(&out).output().unwrap();
+        assert!(o.status.success(), "{}: {}", out.display(), String::from_utf8_lossy(&o.stderr));
+    }
+    assert_eq!(String::from_utf8(Command::new(d.join("app")).output().unwrap().stdout).unwrap(), "k3 1k3 mz 12s 12 k\n2/3 1 ann 62\n");
+    let js = std::fs::read_to_string(d.join("ui.js")).unwrap();
+    assert!(js.contains("note: \"n\"") && js.contains("title: { a: p.text }.a"), "{js}");
+    assert!(js.contains("style: { color, padding: 4 }"), "{js}");
+    assert!(js.contains("style: { color }"), "{js}");
+    // a component's parameter is `props`, another function's `arg0`; a closure's pattern is in the parameter's place
+    assert!(js.contains("function Row(props) {\n  const { todo: { title }, onPick, n } = props;"), "{js}");
+    let js = std::fs::read_to_string(d.join("params.js")).unwrap();
+    assert!(js.contains("function title_of(arg0) {\n  const { title } = arg0;"), "{js}");
+    assert!(js.contains(".map(({ id }) => id)") && js.contains(".map(([n, s]) => "), "{js}");
+    let dts = std::fs::read_to_string(d.join("params.d.ts")).unwrap();
+    assert!(dts.contains("add(arg0: Pt, arg1: readonly [i32, i32], n: i32): i32;"), "{dts}");
+    let dts = std::fs::read_to_string(d.join("shapes.d.ts")).unwrap();
+    assert!(dts.contains("count(xs: readonly boolean[]): { readonly done: i32; readonly total: i32 };"), "{dts}");
+    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
+    if Command::new(&tsc).arg("--version").output().is_err() {
+        eprintln!("skipped tsc: no tsc (set TSC)");
+        return;
+    }
+    let o = Command::new(&tsc)
+        .current_dir(&d)
+        .args(["--strict", "--noEmit", "--skipLibCheck", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "consumer.ts"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
+/// `{ x }` is a block. Where a value is written, it was likely meant as a record
+#[test]
+fn a_block_of_one_name_is_warned_of() {
+    let d = out_dir("record-block");
+    let f = d.join("w.zsc");
+    let build = |src: &str| {
+        std::fs::write(&f, src).unwrap();
+        let o = zsc(&f, &d, &[]);
+        assert!(o.status.success(), "{src}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stderr).unwrap()
+    };
+    let e = build("export fn g(x: i32) -> i32 { let y = { x }; y }");
+    assert!(e.contains("a block with only `x` is `x`: write `x`, or `{ x, }` for a record"), "{e}");
+    // (with the error it leads to)
+    std::fs::write(&f, "fn k(r: { x: i32 }) -> i32 { r.x }\nexport fn g(x: i32) -> i32 { k({ x }) }").unwrap();
+    let e = String::from_utf8(zsc(&f, &d, &[]).stderr).unwrap();
+    assert!(e.contains("warning: a block with only `x`") && e.contains("expected { x: i32 }, found i32"), "{e}");
+    for src in ["export fn g(x: i32) -> i32 { if x > 0 { x } else { x } }", "export fn g(x: i32) -> { x: i32 } { let y = { x, }; y }"] {
+        let e = build(src);
+        assert!(!e.contains("warning"), "{e}");
+    }
+}
+
 /// tests/modules: app.zsc imports types, functions, an `@wasm fn` and a component from shapes.zsc. Each module is
 /// compiled on its own into one directory; the JS imports `./shapes.js`, the .d.ts imports its types, and TS code
 /// passes a type of one module to the other (tests/modules/consumer.ts, checked with tsc when it is available)

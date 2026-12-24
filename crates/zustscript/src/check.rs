@@ -12,7 +12,7 @@
 //! What the emitter needs from the checker is kept in side tables keyed by expression id ([`Info`]).
 
 use crate::ast::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
@@ -206,6 +206,10 @@ pub struct Info {
     pub nulls: HashSet<(String, String, String)>,
     /// each `?`: the enum of its value (`Option` / `Result`)
     pub tries: HashMap<Id, String>,
+    /// `Stats { ...s }` where `s` is a record without a name: the fields it takes from it
+    pub spread: HashMap<Id, Vec<(String, Ty)>>,
+    /// the record types of the patterns that name none, `{ x, y }`, by where they are
+    pub pat_rec: HashMap<Pos, String>,
     /// `==` / `!=` that compare values with parts (arrays, records, enums with data, tuples): by content, in JS with
     /// `$eq`, in Rust with `derive(PartialEq)`. Values are immutable, so equal contents are equal values
     pub deep_eq: HashMap<Id, Ty>,
@@ -343,6 +347,17 @@ pub struct Checker {
     generics: Vec<String>,
     /// type variables that only integer types may fill (from integer literals)
     intv: HashSet<u32>,
+    /// record literals without a name: a variable that a record type with their fields may fill (one of the fields
+    /// alone when nothing decides), and the literals it is the type of
+    lits: BTreeMap<u32, Vec<RecLit>>,
+    /// see [`Info::pat_rec`]
+    pat_recs: Vec<(Pos, Ty)>,
+    /// in the pattern of a `let` or a parameter: it need not name all the fields
+    partial: bool,
+    /// see [`Info::spread`]
+    spreads: Vec<(Id, Vec<(String, Ty)>)>,
+    /// what is behind the last mismatch of a record
+    why: Option<String>,
     /// (id, type) to resolve into `Info::num` when the function is done
     nums: Vec<(Id, Ty)>,
     jsons: Vec<(Id, Ty)>,
@@ -505,6 +520,30 @@ pub(crate) fn promised(t: &Ty) -> Option<Ty> {
     }
 }
 
+/// A record literal without a name, whose type is not decided
+#[derive(Clone)]
+struct RecLit {
+    pos: Pos,
+    fields: Vec<(String, Ty)>,
+}
+
+/// The fields of a record type without a name, and which are optional, from what it is in [`Ty::Named`] (`{done,note?}`)
+pub fn anon_fields(n: &str) -> Option<Vec<(&str, bool)>> {
+    let fs = n.strip_prefix('{')?.strip_suffix('}')?;
+    Some(fs.split(',').map(|f| f.strip_suffix('?').map_or((f, false), |f| (f, true))).collect())
+}
+
+/// Its fields' types too (of an optional one, its `T`)
+pub fn anon_types(t: &Ty) -> Option<Vec<(String, Ty, bool)>> {
+    let Ty::Named(n, a) = t else { return None };
+    Some(anon_fields(n)?.into_iter().zip(a).map(|((f, o), t)| (f.to_string(), t.clone(), o)).collect())
+}
+
+/// `{ done: bool, note?: String }`
+pub fn anon_text(fs: &[(String, Ty, bool)], show: impl Fn(&Ty) -> String) -> String {
+    format!("{{ {} }}", fs.iter().map(|(f, t, o)| format!("{f}{}: {}", if *o { "?" } else { "" }, show(t))).collect::<Vec<_>>().join(", "))
+}
+
 /// Can a `T` be told from an `Option<T>` (`t`, the type of an optional field), whatever the inference decides later
 fn takes_value(t: &Ty) -> bool {
     matches!(t, Ty::Named(n, a) if n == "Option" && match &a[0] {
@@ -562,6 +601,11 @@ impl Checker {
             deferred: vec![],
             generics: vec![],
             intv: HashSet::new(),
+            lits: BTreeMap::new(),
+            why: None,
+            spreads: vec![],
+            pat_recs: vec![],
+            partial: false,
             nums: vec![],
             jsons: vec![],
             method_fns: vec![],
@@ -653,6 +697,7 @@ impl Checker {
         let mut out = vec![];
         match t {
             Ty::Tuple(ts) => return ts.iter().enumerate().map(|(k, t)| (k.to_string(), t.clone(), MemberOf::Field)).collect(),
+            Ty::Var(v) if self.lits.contains_key(v) => return self.lit_fields(*v).into_iter().map(|(f, t, _)| (f, t, MemberOf::Field)).collect(),
             Ty::Named(n, targs) => {
                 if let Some(x) = self.info.ext_types.get(n) {
                     let m: HashMap<String, Ty> = x.params.iter().cloned().zip(targs.iter().cloned()).collect();
@@ -834,9 +879,125 @@ impl Checker {
         }
     }
 
+    /// The type of the records with these fields (in any order), each with its type and whether it is optional: one
+    /// generic record for each set of names
+    fn anon(&mut self, mut fs: Vec<(String, Ty, bool)>) -> Ty {
+        fs.sort_by(|a, b| a.0.cmp(&b.0));
+        let n = format!("{{{}}}", fs.iter().map(|(f, _, o)| format!("{f}{}", if *o { "?" } else { "" })).collect::<Vec<_>>().join(","));
+        self.info.records.entry(n.clone()).or_insert_with(|| {
+            let params: Vec<String> = (0..fs.len()).map(|k| format!("T{k}")).collect();
+            let field = |(f, _, o): &(String, Ty, bool), p: &String| (f.clone(), if *o { Ty::Named("Option".into(), vec![Ty::Param(p.clone())]) } else { Ty::Param(p.clone()) });
+            let fields = fs.iter().zip(&params).map(|(f, p)| field(f, p)).collect();
+            RecordDef { fields, optional: fs.iter().filter(|f| f.2).map(|f| f.0.clone()).collect(), params }
+        });
+        Ty::Named(n, fs.into_iter().map(|f| f.1).collect())
+    }
+
+    /// The type of a record literal without a name
+    fn rec_lit(&mut self, id: Id, pos: Pos, fields: &[(String, Expr)]) -> Ty {
+        let mut fs: Vec<(String, Ty)> = vec![];
+        for (f, x) in fields {
+            let t = self.infer(x, None);
+            // (one that is there twice was told of)
+            if !fs.iter().any(|g| g.0 == *f) {
+                fs.push((f.clone(), t));
+            }
+        }
+        let t = self.fresh();
+        for (nth, (f, _)) in fields.iter().enumerate() {
+            let Some((_, ft)) = fs.iter().find(|g| g.0 == *f) else { continue };
+            let ft = ft.clone();
+            self.note(self.at(id, nth), f, || What::Member(t.clone(), ft));
+        }
+        if let Ty::Var(v) = t {
+            self.lits.insert(v, vec![RecLit { pos, fields: fs }]);
+        }
+        t
+    }
+
+    /// The fields that the literals of `v` have
+    fn lit_fields(&self, v: u32) -> Vec<(String, Ty, bool)> {
+        let mut out: Vec<(String, Ty, bool)> = vec![];
+        for (f, t) in self.lits[&v].iter().flat_map(|l| &l.fields) {
+            if !out.iter().any(|g| g.0 == *f) {
+                out.push((f.clone(), t.clone(), false));
+            }
+        }
+        out
+    }
+
+    /// Is `t` in a field of a literal of `x`
+    fn occurs_in_lit(&self, x: u32, t: &Ty) -> bool {
+        let Ty::Var(y) = t else { return false };
+        self.lits.get(&x).is_some_and(|ls| ls.iter().any(|l| l.fields.iter().any(|f| self.occurs(*y, &f.1))))
+    }
+
+    /// The literals of `x` are of type `t`
+    fn fill_lit(&mut self, x: u32, t: &Ty) -> bool {
+        match t {
+            Ty::Var(y) if self.intv.contains(y) || self.floatv.contains(y) => false,
+            Ty::Var(y) if self.lits.contains_key(y) => {
+                let (a, b) = (self.lit_fields(x), self.lit_fields(*y));
+                let more = self.lits[&x].clone();
+                // (one with the names of another says no more than it: their fields' types are the same from here on)
+                let have = self.lits.get_mut(y).unwrap();
+                let same = |a: &RecLit, b: &RecLit| a.fields.len() == b.fields.len() && a.fields.iter().all(|f| b.fields.iter().any(|g| g.0 == f.0));
+                for l in more {
+                    if !have.iter().any(|h| same(h, &l)) {
+                        have.push(l);
+                    }
+                }
+                self.subst[x as usize] = Some(t.clone());
+                a.iter().all(|(f, t, _)| b.iter().find(|g| g.0 == *f).is_none_or(|g| self.unify_inner(t, &g.1)))
+            }
+            Ty::Var(y) => {
+                self.subst[*y as usize] = Some(Ty::Var(x));
+                true
+            }
+            Ty::Named(n, targs) if self.info.records.contains_key(n) => {
+                let r = &self.info.records[n];
+                let m = r.params.iter().cloned().zip(targs.iter().cloned()).collect();
+                let want: Vec<(String, Ty)> = r.fields.iter().map(|(f, t)| (f.clone(), Self::subst_params(t, &m))).collect();
+                let optional = r.optional.clone();
+                for l in self.lits[&x].clone() {
+                    for (f, t) in &l.fields {
+                        let Some((_, w)) = want.iter().find(|g| g.0 == *f) else {
+                            self.why = Some(format!("no field `{f}` there"));
+                            return false;
+                        };
+                        if !self.unify_inner(t, w) {
+                            let (g, w) = (self.show(t), self.show(w));
+                            let some = if optional.contains(f) { format!("; write `Some(..)`, or say the record's type where it is made: `let r: {} = ..`", self.show(&self.resolve(&Ty::Named(n.clone(), targs.clone())))) } else { String::new() };
+                            self.why = Some(format!("`{f}`: expected {w}, found {g}{some}"));
+                            return false;
+                        }
+                    }
+                    if let Some((f, _)) = want.iter().find(|(f, _)| !optional.contains(f) && !l.fields.iter().any(|g| g.0 == *f)) {
+                        self.why = Some(format!("missing `{f}`"));
+                        return false;
+                    }
+                }
+                self.subst[x as usize] = Some(t.clone());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The literals of `v` are of no type with a name: of one of their fields
+    fn settle_lit(&mut self, v: u32) {
+        let fs = self.lit_fields(v);
+        if let Some(l) = self.lits[&v].iter().find(|l| l.fields.len() != fs.len()) {
+            let f = fs.iter().find(|f| !l.fields.iter().any(|g| g.0 == f.0)).unwrap().0.clone();
+            self.err(l.pos, format!("this record has no `{f}`, which another it is used with has: say which type they are (`let r: Todo = ..`)"));
+        }
+        let t = self.anon(fs);
+        self.subst[v as usize] = Some(t);
+    }
+
     fn occurs(&self, v: u32, t: &Ty) -> bool {
         match self.resolve(t) {
-            Ty::Var(w) => v == w,
+            Ty::Var(w) => v == w || self.lits.get(&w).is_some_and(|ls| ls.iter().any(|l| l.fields.iter().any(|f| self.occurs(v, &f.1)))),
             Ty::Array(a) => self.occurs(v, &a),
             Ty::Tuple(ts) | Ty::Named(_, ts) => ts.iter().any(|t| self.occurs(v, t)),
             Ty::Fn(a, r) => a.iter().any(|t| self.occurs(v, t)) || self.occurs(v, &r),
@@ -849,7 +1010,16 @@ impl Checker {
         match (&a, &b) {
             (Ty::Var(x), Ty::Var(y)) if x == y => true,
             (Ty::Var(x), t) | (t, Ty::Var(x)) => {
-                if self.occurs(*x, t) {
+                if self.occurs(*x, t) || self.occurs_in_lit(*x, t) {
+                    return false;
+                }
+                if self.lits.contains_key(x) {
+                    return self.fill_lit(*x, t);
+                }
+                if let Ty::Var(y) = t
+                    && self.lits.contains_key(y)
+                    && (self.intv.contains(x) || self.floatv.contains(x))
+                {
                     return false;
                 }
                 if self.floatv.contains(x) {
@@ -879,6 +1049,18 @@ impl Checker {
             }
             (Ty::Array(x), Ty::Array(y)) | (Ty::Typed(x), Ty::Typed(y)) => self.unify_inner(x, y),
             (Ty::Tuple(xs), Ty::Tuple(ys)) => xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.unify_inner(x, y)),
+            (Ty::Named(n, _), Ty::Named(m, _)) if n != m => {
+                // (a record without a name does not become one with: it is written)
+                let names = |n: &str| self.info.records.get(n).map(|r| r.fields.iter().map(|f| f.0.as_str()).collect::<BTreeSet<_>>());
+                if names(n) == names(m) {
+                    self.why = match (anon_fields(n), anon_fields(m)) {
+                        (Some(_), None) => Some(format!("a value of a type without a name is made a `{m}` with `{m} {{ ...x }}`")),
+                        (None, Some(fs)) => Some(format!("a `{n}` is not one without a name: write its fields, `{{ {} }}`", fs.iter().map(|(f, _)| format!("{f}: x.{f}")).collect::<Vec<_>>().join(", "))),
+                        _ => None,
+                    };
+                }
+                false
+            }
             (Ty::Named(n, xs), Ty::Named(m, ys)) => n == m && xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.unify_inner(x, y)),
             (Ty::Fn(xa, xr), Ty::Fn(ya, yr)) => {
                 xa.len() == ya.len() && xa.iter().zip(ya).all(|(x, y)| self.unify_inner(x, y)) && self.unify_inner(xr, yr)
@@ -899,9 +1081,11 @@ impl Checker {
 
     /// Unifies `got` with `want`; on a mismatch reports "expected want, found got"
     fn unify(&mut self, pos: Pos, got: &Ty, want: &Ty) {
+        self.why = None;
         if !self.unify_inner(got, want) {
             let (g, w) = (self.show(got), self.show(want));
-            self.err(pos, format!("type mismatch: expected {w}, found {g}"));
+            let why = self.why.take().map_or(String::new(), |w| format!(" ({w})"));
+            self.err(pos, format!("type mismatch: expected {w}, found {g}{why}"));
         }
     }
 
@@ -921,7 +1105,9 @@ impl Checker {
             Ty::Tuple(ts) => format!("({})", ts.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(", ")),
             Ty::Fn(a, r) => format!("fn({}) -> {}", a.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(", "), self.show(&r)),
             Ty::Named(n, a) if a.is_empty() => n,
+            t if let Some(fs) = anon_types(&t) => anon_text(&fs, |t| self.show(t)),
             Ty::Named(n, a) => format!("{n}<{}>", a.iter().map(|t| self.show(t)).collect::<Vec<_>>().join(", ")),
+            Ty::Var(v) if self.lits.contains_key(&v) => anon_text(&self.lit_fields(v), |t| self.show(t)),
             Ty::Param(p) => p,
             Ty::Var(v) if self.intv.contains(&v) => "{integer}".into(),
             Ty::Var(v) if self.floatv.contains(&v) => "{float}".into(),
@@ -934,6 +1120,18 @@ impl Checker {
         match t {
             TyS::Unit => Ty::Unit,
             TyS::Tuple(ts) => Ty::Tuple(ts.iter().map(|t| self.ty_of(t, params)).collect()),
+            TyS::Rec(fs) => {
+                let given = fs.iter().map(|(f, t, o, _)| (f.clone(), self.ty_of(t, params), *o)).collect();
+                let of = self.anon(given);
+                if self.notes.is_some() {
+                    for (f, t, _) in anon_types(&of).unwrap() {
+                        let (_, _, optional, pos) = fs.iter().find(|x| x.0 == f).unwrap();
+                        let t = if *optional { Ty::Named("Option".into(), vec![t]) } else { t };
+                        self.note(Some(*pos), &f, || What::Member(of.clone(), t));
+                    }
+                }
+                of
+            }
             TyS::Fn(a, r) => Ty::Fn(a.iter().map(|t| self.ty_of(t, params)).collect(), Box::new(self.ty_of(r, params))),
             TyS::Name(n, args, pos) => {
                 if self.notes.is_some() {
@@ -1346,6 +1544,12 @@ impl Checker {
         // (comparability depends on this function's bounds: no answer from another function's)
         self.eq_memo.borrow_mut().clear();
         *self.eq_pending.borrow_mut() = Default::default();
+        for v in self.lits.keys().copied().collect::<Vec<_>>() {
+            if self.subst[v as usize].is_none() {
+                self.settle_lit(v);
+            }
+        }
+        self.lits.clear();
         // integer literals nothing constrained are i32
         let mut intv: Vec<u32> = self.intv.iter().copied().collect();
         intv.sort();
@@ -1361,6 +1565,15 @@ impl Checker {
             if let Ty::Var(w) = self.shallow(&Ty::Var(v)) {
                 self.subst[w as usize] = Some(Ty::F64);
             }
+        }
+        for (pos, t) in std::mem::take(&mut self.pat_recs) {
+            if let Ty::Named(n, _) = self.resolve(&t) {
+                self.info.pat_rec.insert(pos, n);
+            }
+        }
+        for (id, fs) in std::mem::take(&mut self.spreads) {
+            let fs = fs.into_iter().map(|(f, t)| (f, self.resolve(&t))).collect();
+            self.info.spread.insert(id, fs);
         }
         for (id, t) in std::mem::take(&mut self.typed_lits) {
             let r = self.resolve(&t);
@@ -1671,7 +1884,60 @@ impl Checker {
                 }
                 binds.extend(first.unwrap_or_default());
             }
-            Pat::Record(n, fs, rest, rpos) => {
+            Pat::Record(written, fs, rest, rpos) => {
+                // (one without a name takes apart the record that is there)
+                let there = self.resolve(t);
+                if written.is_empty() {
+                    match &there {
+                        Ty::Named(n, _) if self.info.records.contains_key(n) => {}
+                        Ty::Var(v) if self.lits.contains_key(v) => {}
+                        Ty::Var(_) => {
+                            self.err(*rpos, "cannot infer the type of the record taken apart here: write it (`(p: Todo) => ..`, `({ id }: Todo) => ..`)");
+                            for (_, p) in fs {
+                                let t = self.fresh();
+                                self.check_pat(p, &t, *rpos, binds);
+                            }
+                            return;
+                        }
+                        _ => {
+                            let s = self.show(&there);
+                            return self.err(*rpos, format!("`{{ .. }}` takes a record apart, found {s}"));
+                        }
+                    }
+                    self.pat_recs.push((*rpos, t.clone()));
+                }
+                // (a literal whose type is not decided: the fields it has)
+                if let Ty::Var(v) = &there
+                    && written.is_empty()
+                {
+                    let have = self.lit_fields(*v);
+                    for (nth, (f, p)) in fs.iter().enumerate() {
+                        if self.wanted(f) {
+                            self.found(Place::Field(Some(there.clone()), fs.iter().map(|f| f.0.clone()).collect(), false));
+                        }
+                        if fs[..nth].iter().any(|x| x.0 == *f) {
+                            self.err(*rpos, format!("the field `{f}` is named twice in the pattern"));
+                        }
+                        let ft = match have.iter().find(|h| h.0 == *f) {
+                            Some((_, ft, _)) => ft.clone(),
+                            None => {
+                                let s = self.show(&there);
+                                self.err(*rpos, format!("{s} has no field `{f}`"));
+                                self.fresh()
+                            }
+                        };
+                        self.note(self.pat_at(*rpos, nth), f, || What::Member(there.clone(), ft.clone()));
+                        self.check_pat(p, &ft, *rpos, binds);
+                    }
+                    if !rest && !self.partial && have.iter().any(|h| !fs.iter().any(|f| f.0 == h.0)) {
+                        self.err(*rpos, "the pattern leaves out fields of the record: name them, or end with `..`");
+                    }
+                    return;
+                }
+                let n = match &there {
+                    Ty::Named(n, _) if written.is_empty() => n,
+                    _ => written,
+                };
                 let Some(r) = self.info.records.get(n) else {
                     return self.unknown(*rpos, n, format!("`{n}` is not a record type"));
                 };
@@ -1682,8 +1948,11 @@ impl Checker {
                 let inst = self.instantiate(&params, &all);
                 let (ftys, targs) = inst.split_at(fields.len());
                 let owner = Ty::Named(n.clone(), targs.to_vec());
-                self.note(Some(*rpos), n, || What::Type(n.clone()));
+                if !written.is_empty() {
+                    self.note(Some(*rpos), n, || What::Type(n.clone()));
+                }
                 self.unify(*rpos, t, &owner);
+                let label = if anon_fields(n).is_some() { self.show(&owner) } else { n.clone() };
                 for (nth, (f, p)) in fs.iter().enumerate() {
                     if self.wanted(f) {
                         self.found(Place::Field(Some(owner.clone()), fs.iter().map(|f| f.0.clone()).collect(), false));
@@ -1697,12 +1966,16 @@ impl Checker {
                             self.note(self.pat_at(*rpos, nth), f, || What::Member(owner.clone(), ft.clone()));
                             self.check_pat(p, &ft, *rpos, binds);
                         }
-                        None => self.err(*rpos, format!("`{n}` has no field `{f}`")),
+                        None => {
+                            self.err(*rpos, format!("`{label}` has no field `{f}`"));
+                            let t = self.fresh();
+                            self.check_pat(p, &t, *rpos, binds);
+                        }
                     }
                 }
                 let missing: Vec<&str> = fields.iter().filter(|x| !fs.iter().any(|f| f.0 == x.0)).map(|x| x.0.as_str()).collect();
-                if !rest && !missing.is_empty() {
-                    self.err(*rpos, format!("the pattern leaves out the field(s) {} of `{n}`: name them, or end with `..`", missing.join(", ")));
+                if !rest && !self.partial && !missing.is_empty() {
+                    self.err(*rpos, format!("the pattern leaves out the field(s) {} of `{label}`: name them, or end with `..`", missing.join(", ")));
                 }
             }
         }
@@ -2082,12 +2355,16 @@ impl Checker {
                     return *ret;
                 }
                 // `props.onPick(x)`: a call of a record's function-typed field
-                if let Ty::Named(n, targs) = &rt
-                    && let Some(r) = self.info.records.get(n)
-                    && let Some((_, ft)) = r.fields.iter().find(|f| f.0 == *name)
-                {
-                    let m = r.params.iter().cloned().zip(targs.iter().cloned()).collect();
-                    if let Ty::Fn(params, ret) = Self::subst_params(ft, &m) {
+                let field = match &rt {
+                    Ty::Named(n, targs) => self.info.records.get(n).and_then(|r| {
+                        let m = r.params.iter().cloned().zip(targs.iter().cloned()).collect();
+                        r.fields.iter().find(|f| f.0 == *name).map(|f| Self::subst_params(&f.1, &m))
+                    }),
+                    Ty::Var(v) if self.lits.contains_key(v) => self.lit_fields(*v).into_iter().find(|f| f.0 == *name).map(|f| self.resolve(&f.1)),
+                    _ => None,
+                };
+                if let Some(ft) = field {
+                    if let Ty::Fn(params, ret) = ft {
                         self.note(Some(pos), name, || What::Member(rt.clone(), Ty::Fn(params.clone(), ret.clone())));
                         if params.len() != args.len() {
                             self.err(pos, format!("`{name}` takes {} argument(s), found {}", params.len(), args.len()));
@@ -2100,7 +2377,12 @@ impl Checker {
                     }
                 }
                 let Some((params, ret, b)) = self.method_sig(&rt, name) else {
-                    if matches!(rt, Ty::Var(_)) {
+                    if let Ty::Var(v) = &rt
+                        && self.lits.contains_key(v)
+                    {
+                        let s = self.show(&rt);
+                        self.err(pos, format!("no method `{name}` on {s}: for the one of a type with a name, say the type (`let r: Todo = {{ .. }}`)"));
+                    } else if matches!(rt, Ty::Var(_)) {
                         self.err(pos, format!("cannot infer the type of the receiver of `.{name}()`; add an annotation"));
                     } else {
                         let s = self.show(&rt);
@@ -2210,6 +2492,14 @@ impl Checker {
                         self.note(Some(pos), f, || What::Member(owner, t.clone()));
                         t
                     }
+                    Ty::Var(v) if self.lits.contains_key(&v) => match self.lit_fields(v).into_iter().find(|g| g.0 == *f) {
+                        Some((_, t, _)) => t,
+                        None => {
+                            let s = self.show(&owner);
+                            self.err(pos, format!("{s} has no field `{f}`"));
+                            self.fresh()
+                        }
+                    },
                     Ty::Var(_) => {
                         self.err(pos, format!("cannot infer the type of the value of `.{f}`; add an annotation"));
                         self.fresh()
@@ -2541,13 +2831,15 @@ impl Checker {
                                 self.unify(x.pos, &t, a);
                             }
                             if !irrefutable(p) {
-                                self.err(x.pos, "a `let` pattern must always match (use `match`)");
+                                self.err(x.pos, "the pattern of a `let` or a parameter must always match (use `match`)");
                             } else if crate::ast::has_or(p) {
                                 self.err(x.pos, "an `|` pattern in a `let`: use `match`");
                             }
                             let mut binds = vec![];
                             self.always(true);
+                            self.partial = true;
                             self.check_pat(p, &t, x.pos, &mut binds);
+                            self.partial = false;
                             self.always(false);
                             let k = self.scopes.len() - 1;
                             self.note_bound(k);
@@ -2671,7 +2963,53 @@ impl Checker {
                     o => o,
                 }
             }
-            EK::Record(n, fields, base) => {
+            EK::Record(written, fields, base) => {
+                for (k, (f, x)) in fields.iter().enumerate() {
+                    if fields[..k].iter().any(|g| g.0 == *f) {
+                        self.err(x.pos, format!("the field `{f}` is there twice"));
+                    }
+                }
+                // (one without a name is of the type wanted there, or that of what it starts from)
+                let mut known = None;
+                if written.is_empty() {
+                    let t = match base {
+                        Some(b) => {
+                            let t = self.infer(b, expect);
+                            self.resolve(&t)
+                        }
+                        None => expect.map_or(Ty::Unit, |t| self.resolve(t)),
+                    };
+                    known = match &t {
+                        Ty::Named(n, _) if self.info.records.contains_key(n) => Some(t),
+                        _ if base.is_none() => return self.rec_lit(e.id, pos, fields),
+                        Ty::Var(v) if self.lits.contains_key(v) => {
+                            let fs = self.lit_fields(*v);
+                            for (f, x) in fields {
+                                let Some((_, ft, _)) = fs.iter().find(|g| g.0 == *f) else {
+                                    let s = self.show(&t);
+                                    self.err(x.pos, format!("{s} has no field `{f}`"));
+                                    continue;
+                                };
+                                let xt = self.infer(x, Some(ft));
+                                self.unify(x.pos, &xt, ft);
+                            }
+                            return t;
+                        }
+                        Ty::Var(_) => {
+                            self.err(pos, "cannot infer the type of the record after `...`; add an annotation");
+                            return self.fresh();
+                        }
+                        _ => {
+                            let s = self.show(&t);
+                            self.err(pos, format!("`...` takes a record, found {s}"));
+                            return self.fresh();
+                        }
+                    };
+                }
+                let n = match &known {
+                    Some(Ty::Named(n, _)) => n,
+                    _ => written,
+                };
                 let Some(r) = self.info.records.get(n) else {
                     self.unknown(pos, n, format!("unknown record type `{n}`"));
                     return self.fresh();
@@ -2685,28 +3023,38 @@ impl Checker {
                 let inst = self.instantiate(&params, &all);
                 let (ftys, targs) = inst.split_at(names.len());
                 let rt = Ty::Named(n.clone(), targs.to_vec());
-                self.note(Some(pos), n, || What::Type(n.clone()));
+                let label = self.type_label(n, &rt, known.as_ref());
+                if known.is_none() {
+                    self.note(Some(pos), n, || What::Type(n.clone()));
+                }
                 for (nth, (f, x)) in fields.iter().enumerate() {
                     if self.wanted(f) {
                         self.found(Place::Field(Some(rt.clone()), fields.iter().map(|f| f.0.clone()).collect(), false));
                     }
                     let Some(k) = names.iter().position(|m| m == f) else {
-                        self.err(x.pos, format!("`{n}` has no field `{f}`"));
+                        self.err(x.pos, format!("`{label}` has no field `{f}`"));
                         continue;
                     };
                     self.note(self.at(e.id, nth), f, || What::Member(rt.clone(), ftys[k].clone()));
-                    self.field_value(x, &ftys[k], takes[k]);
+                    // (of a type without a name: by the type written there)
+                    let takes = takes[k] || known.is_some() && optional.contains(f) && anon_fields(n).is_some() && takes_value(&self.resolve(&ftys[k]));
+                    self.field_value(x, &ftys[k], takes);
                 }
                 match base {
+                    Some(_) if known.is_some() => {}
                     Some(b) => {
                         let bt = self.infer(b, Some(&rt));
-                        self.unify(b.pos, &bt, &rt);
+                        match self.resolve(&bt) {
+                            // `Stats { ...s }` of a record without a name
+                            Ty::Named(m, targs) if m != *n && anon_fields(&m).is_some() => self.named_from(e.id, b, (&m, &targs), &rt, fields),
+                            _ => self.unify(b.pos, &bt, &rt),
+                        }
                     }
                     None => {
                         let missing: Vec<&String> = names.iter().filter(|m| !optional.contains(m) && !fields.iter().any(|f| f.0 == **m)).collect();
                         if !missing.is_empty() {
                             let m = missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("`, `");
-                            self.err(pos, format!("missing field(s) `{m}` of `{n}`"));
+                            self.err(pos, format!("missing field(s) `{m}` of `{label}`"));
                         }
                     }
                 }
@@ -2884,6 +3232,46 @@ impl Checker {
         if nf == 0 { rt } else { Ty::Fn(inst[..nf].to_vec(), Box::new(rt)) }
     }
 
+    /// How messages name the record type `t` of a literal: `n`, or its fields. `known`: the type wanted there, which it
+    /// is made of when the literal has no name
+    fn type_label(&mut self, n: &str, t: &Ty, known: Option<&Ty>) -> String {
+        if let Some(k) = known {
+            self.unify_inner(t, k);
+        }
+        if anon_fields(n).is_some() { self.show(t) } else { n.to_string() }
+    }
+
+    /// `N { ...b, <given> }` where `b` is a record without a name (`from`): its other fields are N's
+    fn named_from(&mut self, id: Id, b: &Expr, from: (&str, &[Ty]), rt: &Ty, given: &[(String, Expr)]) {
+        if !matches!(b.kind, EK::Var(_)) {
+            let s = self.show(rt);
+            return self.err(b.pos, format!("a record of a type without a name is made a `{s}` from a variable: `let r = ..; {s} {{ ...r }}`"));
+        }
+        let fields_of = |c: &Checker, n: &str, targs: &[Ty]| -> Vec<(String, Ty)> {
+            let r = &c.info.records[n];
+            let m = r.params.iter().cloned().zip(targs.iter().cloned()).collect();
+            r.fields.iter().map(|(f, t)| (f.clone(), Self::subst_params(t, &m))).collect()
+        };
+        let Ty::Named(n, targs) = rt else { unreachable!() };
+        let (have, want) = (fields_of(self, from.0, from.1), fields_of(self, n, targs));
+        let optional = self.info.records[n].optional.clone();
+        if let Some((f, _)) = have.iter().find(|h| !want.iter().any(|w| w.0 == h.0)) {
+            self.err(b.pos, format!("`{n}` has no field `{f}`"));
+        }
+        let mut taken = vec![];
+        for (f, w) in want.iter().filter(|w| !given.iter().any(|g| g.0 == w.0)) {
+            match have.iter().find(|h| h.0 == *f) {
+                Some((_, t)) => {
+                    self.unify(b.pos, t, w);
+                    taken.push((f.clone(), w.clone()));
+                }
+                None if optional.contains(f) => {}
+                None => self.err(b.pos, format!("missing field(s) `{f}` of `{n}`")),
+            }
+        }
+        self.spreads.push((id, taken));
+    }
+
     /// The value `x` of a field of type `ft`. `takes`: the field is `note?: T`, and takes a `T` as `Some` of it
     fn field_value(&mut self, x: &Expr, ft: &Ty, takes: bool) {
         let Ty::Named(_, a) = ft else {
@@ -2939,7 +3327,9 @@ impl Checker {
                             let r = &self.info.records[n];
                             let m: HashMap<String, Ty> = r.params.iter().cloned().zip(targs.iter().cloned()).collect();
                             optional = r.optional.clone();
-                            takes = r.fields.iter().filter(|(f, t)| optional.contains(f) && takes_value(t)).map(|f| f.0.clone()).collect();
+                            // (of a type without a name: by the type written there)
+                            let anon = anon_fields(n).is_some();
+                            takes = r.fields.iter().filter(|(f, t)| optional.contains(f) && if anon { takes_value(&Self::subst_params(t, &m)) } else { takes_value(t) }).map(|f| f.0.clone()).collect();
                             r.fields.iter().map(|(f, t)| (f.clone(), Self::subst_params(t, &m))).collect()
                         }
                         None => vec![],
@@ -3491,7 +3881,7 @@ fn tail_resumes(e: &Expr, k: &str) -> bool {
     }
 }
 
-fn mentions(e: &Expr, k: &str) -> bool {
+pub fn mentions(e: &Expr, k: &str) -> bool {
     matches!(&e.kind, EK::Var(n) if n == k) || subexprs(e).into_iter().any(|c| mentions(c, k))
 }
 

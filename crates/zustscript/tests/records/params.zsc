@@ -1,0 +1,32 @@
+// parameters that are taken apart
+type Todo = { id: i32, title: String, done: bool, note?: String }
+type Pt = { x: i32, y: i32 }
+type G<T> = { v: T, n: i32 }
+fn todo(id: i32, title: String) -> Todo { { id, title, done: id > 1 } }
+
+export fn title_of({ title }: Todo) -> String { title }
+export fn add({ x, y: py }: Pt, (a, b): (i32, i32), n: i32) -> i32 { x * 1000 + py * 100 + a * 10 + b + n }
+export fn free({ a, b }: { a: i32, b: i32 }) -> i32 { let arg0 = a; arg0 * b }
+export fn nested({ p: { x, y }, k }: { p: Pt, k: i32 }) -> i32 { (x + y) * k }
+export fn note_of({ note, .. }: Todo) -> String { note.unwrap_or("-") }
+export fn first<T>({ v }: G<T>) -> T { v }
+export fn changed({ x, y }: Pt) -> Pt { let mut n = x; n += y; { x: n, y } }
+export fn stepped({ x, y }: Pt) -> i32 { fn_of(({ y }: Pt) => x * 10 + y, y) }
+fn fn_of(f: fn(Pt) -> i32, n: i32) -> i32 { f({ x: 0, y: n + 1 }) }
+
+// closures: the type is that of what they are given
+export fn ids() -> Array<i32> { [todo(1, "a"), todo(2, "b")].map(({ id }) => id) }
+export fn open() -> Array<String> {
+  [todo(1, "a"), todo(2, "b")].filter(({ done }) => !done).map(({ id, title }) => { let s = `${id}`; s + title })
+}
+export fn notes(ts: Array<Todo>) -> Array<String> { ts.map(({ note }) => note.unwrap_or("-")) }
+export fn pairs() -> Array<String> { [(1, "a"), (2, "b")].map(((n, s)) => `${n}${s}`) }
+export fn typed() -> i32 { let f = ({ x, y }: Pt, k) => (x - y) * k; f({ x: 5, y: 2 }, 3) }
+
+// a `let` need not name all the fields either
+export fn some() -> i32 { let p = { x: 1, y: 2, z: 4 }; let { x } = p; let { z, .. } = p; x + z }
+export fn matched(p: Pt) -> i32 { match p { { x: 0, y } => y, { x, .. } => 0 - x } }
+
+@wasm export fn len2({ x, y }: { x: f64, y: f64 }) -> f64 { x * x + y * y }
+@wasm export fn products(ps: Array<Pt>) -> i32 { let mut s = 0; for p in ps { let { x, y } = p; s += x * y; } s }
+@wasm export fn text({ title, id }: Todo) -> String { title + `${id}` }

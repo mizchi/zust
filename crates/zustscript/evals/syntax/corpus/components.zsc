@@ -23,7 +23,7 @@ export fn TodoList(props: TodoListProps) -> Jsx {
 }
 
 fn toggle(todos: Array<Todo>, id: i32) -> Array<Todo> {
-  todos |> .map((t) => if t.id == id { Todo { done: !t.done, ..t } } else { t })
+  todos |> .map((t) => if t.id == id { Todo { ...t, done: !t.done } } else { t })
 }
 
 export fn App(props: AppProps) -> Jsx {

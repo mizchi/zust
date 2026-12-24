@@ -1,0 +1,3 @@
+// expect: `S` has no field `c`
+type S = { a: i32, b: i32 }
+export fn g(s: S) -> S { { ...s, c: 1 } }

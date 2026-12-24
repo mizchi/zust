@@ -1,0 +1,6 @@
+// records without a name, from a module
+export fn count(xs: Array<bool>) -> { total: i32, done: i32 } {
+  let done = xs.filter((x) => x).len();
+  { total: xs.len(), done }
+}
+export fn label(r: { done: i32, total: i32 }) -> String { `${r.done}/${r.total}` }

@@ -1,0 +1,2 @@
+// expect: two parameters are named `a`
+export fn f({ a }: { a: i32 }, a: i32) -> i32 { a }

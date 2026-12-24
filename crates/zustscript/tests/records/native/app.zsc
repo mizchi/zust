@@ -1,0 +1,23 @@
+import { count, label } from "../shapes.zsc";
+type Stats = { done: i32, total: i32, note?: String }
+type User = { name: String, age?: i32 }
+fn twice(s: Stats) -> Stats { { ...s, total: s.total * 2 } }
+fn who(u: User) -> String { u.name }
+native fn say(s: &str) { println!("{s}") }
+type Todo = { id: i32, title: String, tags: Array<String> }
+fn label2({ title, id }: Todo) -> String { `${title}${id}` }
+// (what a parameter lends is read, not moved)
+fn both(t: Todo) -> String { let { tags, title } = t; let { id } = t; `${tags.len()}${title}${id}` }
+fn moved() -> String { let { title, tags } = Todo { id: 1, title: "m", tags: ["z"] }; title + tags[0] }
+fn deep({ p: { x: a, y }, s }: { p: { x: i32, y: i32 }, s: String }) -> String { `${a}${y}${s}` }
+fn again(p: { x: i32, y: i32 }) -> i32 { let { x: p, y } = p; p * 10 + y }
+@native export fn main() -> () {
+  let u = { name: "ann" };
+  let c = count([true, false, true]);
+  let d = { ...c, done: c.total - c.done };
+  let s = Stats { ...c };
+  let t = twice(s);
+  let k = Todo { id: 3, title: "k", tags: ["q"] };
+  say(`${label2(k)} ${both(k)} ${moved()} ${deep({ p: { x: 1, y: 2 }, s: "s" })} ${again({ x: 1, y: 2 })} ${[k].map(({ title }) => title)[0]}`);
+  say(`${label(c)} ${d.done} ${who(u)} ${t.total}${t.done}`);
+}

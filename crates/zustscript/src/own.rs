@@ -266,6 +266,32 @@ pub fn pat_names(p: &Pat) -> Vec<String> {
     out
 }
 
+/// Is the `base` of a record literal evaluated before its fields in Rust too, as it is written: when it does something,
+/// or a field does. (Else it is read last, which leaves its other fields to move from it)
+pub fn base_first(fs: &[(String, Expr)], base: &Expr) -> bool {
+    fn place(e: &Expr) -> bool {
+        match &e.kind {
+            EK::Var(_) => true,
+            EK::Field(x, _) => place(x),
+            _ => false,
+        }
+    }
+    fn assigns(e: &Expr) -> bool {
+        // (not by [`children`], which asks this of each record in it)
+        matches!(e.kind, EK::Assign(..)) || crate::check::subexprs(e).into_iter().any(assigns)
+    }
+    !place(base) || fs.iter().any(|f| assigns(&f.1))
+}
+
+/// The parts of a record literal, in evaluation order
+fn record_parts<'e>(fs: &'e [(String, Expr)], base: Option<&'e Expr>) -> Vec<&'e Expr> {
+    let vs = fs.iter().map(|f| &f.1);
+    match base {
+        Some(b) if base_first(fs, b) => std::iter::once(b).chain(vs).collect(),
+        b => vs.chain(b).collect(),
+    }
+}
+
 /// The operands of an expression, in evaluation order (for the kinds without bindings or control flow)
 fn children(e: &Expr) -> Vec<&Expr> {
     match &e.kind {
@@ -273,7 +299,7 @@ fn children(e: &Expr) -> Vec<&Expr> {
         EK::Method(r, _, args) => std::iter::once(&**r).chain(args).collect(),
         EK::Field(x, _) | EK::Un(_, x) | EK::Cast(x, _) | EK::Await(x) | EK::Async(x) | EK::Try(x) => vec![x],
         EK::Bin(_, l, r) | EK::Index(l, r) => vec![l, r],
-        EK::Record(_, fs, base) => fs.iter().map(|f| &f.1).chain(base.as_deref()).collect(),
+        EK::Record(_, fs, base) => record_parts(fs, base.as_deref()),
         EK::Array(xs) | EK::Tuple(xs) | EK::Perform(_, _, xs) | EK::Interp(_, xs) => xs.iter().collect(),
         EK::If(c, t, el) => std::iter::once(&**c).chain(std::iter::once(&**t)).chain(el.as_deref()).collect(),
         EK::While(c, b) => vec![c, b],
@@ -633,7 +659,7 @@ impl Lv<'_> {
             }
             EK::Bin(_, a, b) | EK::Index(a, b) => self.operands(&[a, b], live),
             EK::SetAt(a, i, v) => self.operands(&[i, v, a], live),
-            EK::Record(_, fs, base) => self.operands(&fs.iter().map(|f| &f.1).chain(base.as_deref()).collect::<Vec<_>>(), live),
+            EK::Record(_, fs, base) => self.operands(&record_parts(fs, base.as_deref()), live),
             EK::Array(xs) | EK::Tuple(xs) | EK::Interp(_, xs) => self.operands(&xs.iter().collect::<Vec<_>>(), live),
             _ => {
                 for c in children(e).into_iter().rev() {
@@ -726,7 +752,7 @@ type Place = (usize, Option<String>);
 /// *place*: a `let mut` local, the accumulator of a `fold` whose function is written there, or a field of a record or
 /// tuple in one of these. A place qualifies when
 /// - every value it is given is new: a literal, `range(..)`, the result of a method that makes one. For a field: a
-///   record or tuple written there, whose field is new or the place's own, `S { items: s.items.push(x), ..s }` (not a
+///   record or tuple written there, whose field is new or the place's own, `S { ...s, items: s.items.push(x) }` (not a
 ///   parameter or a call's result, which someone else may hold);
 /// - every use reads it without keeping it ([`reads`], an index, a `for`, an operator), or is its last use (then it may
 ///   go anywhere: it is dead here).

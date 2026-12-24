@@ -1,0 +1,4 @@
+// expect: no method `len` on { a: {integer} }
+type S = { a: i32 }
+impl S { fn len(self) -> i32 { self.a } }
+export fn g() -> i32 { let s = { a: 1 }; s.len() }

@@ -1,3 +1,3 @@
-// expect: `Rect { ..x }`: a variant is written with all its fields
+// expect: `Rect { ...x }`: a variant is written with all its fields
 enum Shape { Rect { w: f64, h: f64 } }
-export fn f(s: Shape) -> Shape { Rect { w: 1.0, ..s } }
+export fn f(s: Shape) -> Shape { Rect { ...s, w: 1.0 } }

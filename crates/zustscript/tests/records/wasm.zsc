@@ -1,0 +1,32 @@
+// records without a name in Rust, and across the boundary
+type P = { x: f64, y: f64 }
+@wasm fn minmax(xs: Array<f64>) -> { min: f64, max: f64 } {
+  let mut r = { min: 1.0e9, max: 0.0 - 1.0e9 };
+  for i in range(0, xs.len()) { r = { min: r.min.min(xs[i]), max: r.max.max(xs[i]) }; }
+  r
+}
+@wasm export fn span(xs: Array<f64>) -> { min: f64, max: f64 } { minmax(xs) }
+@wasm export fn width(r: { min: f64, max: f64 }) -> f64 { r.max - r.min }
+@wasm export fn named(s: String) -> { name: String, tags: Array<{ k: String, n: i32 }>, note?: String } {
+  { name: s, tags: [{ k: "a", n: s.len() }] }
+}
+@wasm export fn sum() -> f64 { let p = { x: 1.0, y: 2.0 }; let q: P = p; let r = { ...q, x: 5.0 }; r.x + q.x + r.y }
+@wasm export fn from() -> f64 { let a = { x: 1.0, y: 2.0 }; let b = a.x; let c = minmax([b, 4.0]); let d = { max: 1.0, min: 2.0 }; if c == d { 1.0 } else { c.max } }
+type Log = { a: i32, b: i32, s: String }
+@wasm fn mk(n: i32) -> Log { { a: n, b: n, s: "s" } }
+// what `...` starts from is evaluated first
+@wasm export fn order() -> String {
+  let mut n = 0;
+  let r = Log { ...{ n = n * 10 + 1; mk(n) }, b: { n = n * 10 + 2; n } };
+  let s = Log { ...r, a: { n = n * 10 + 3; n } };
+  `${n} ${r.a} ${r.b} ${s.a}${s.s}${r.s}`
+}
+type Stats = { total: i32, done: i32, name: String }
+// what `...` starts from is read before the fields written are evaluated
+@wasm export fn read_first() -> String {
+  let mut s = { total: 1, done: 2, name: "a" };
+  let r: { total: i32, done: i32, name: String } = s;
+  s = r;
+  let t = Stats { ...s, total: { s = { total: 3, done: 4, name: "b" }; 5 } };
+  `${t.total}${t.done}${t.name}${s.name}`
+}

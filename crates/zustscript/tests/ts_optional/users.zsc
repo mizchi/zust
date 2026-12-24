@@ -6,7 +6,7 @@ export fn nick(u: User) -> String { u.nick.unwrap_or("-") }
 export fn zip(u: User) -> String {
   match u.address { Some(Address { zip: Some(z), .. }) => z, Some(a) => a.city, None => "nowhere" }
 }
-export fn rename(u: User, nick: Option<String>) -> User { User { nick, ..u } }
+export fn rename(u: User, nick: Option<String>) -> User { User { ...u, nick } }
 export fn fresh(id: f64) -> User { User { id, nick: None, address: Some(Address { city: "x", zip: None }), tags: Some(["new"]), age: None } }
 export fn tags(us: Array<User>) -> i32 { us.fold(0, (n, u) => n + u.tags.map((t) => t.len()).unwrap_or(0)) }
 export fn same(a: User, b: User) -> bool { a == b }

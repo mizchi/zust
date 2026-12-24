@@ -21,7 +21,7 @@ enum Tree { Leaf(Array<f64>), Node(Poly, Array<f64>), Nil }
 @wasm fn field_then_whole(n: i32) -> f64 {
   let p = mk(n);
   let pts = p.pts;
-  let q = Poly { weight: 3.0, ..p };
+  let q = Poly { ...p, weight: 3.0 };
   sum(pts) + total(q)
 }
 

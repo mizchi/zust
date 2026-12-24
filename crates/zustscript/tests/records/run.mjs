@@ -1,0 +1,57 @@
+// node run.mjs <the built module's directory>: what the records' modules give
+import assert from "node:assert/strict";
+const dir = process.argv[2];
+const m = await import(`${dir}/main.js`);
+assert.equal(m.direct(), "1:a:n");
+assert.equal(m.through(), "2:b:- 3");
+assert.equal(m.list(), 14);
+assert.deepEqual(m.typed(), { title: "c", id: 3 });
+assert.deepEqual(m.returned(4), { id: 4, title: "d" });
+assert.deepEqual(m.pair(), { a: 1, b: { x: 1, y: 2 } });
+assert.equal(m.free(), "n1");
+assert.deepEqual(m.grouped([1, 2]), [{ value: 1, double: 2 }, { value: 2, double: 4 }]);
+assert.deepEqual(m.stats([true, false]), { total: 2, done: 1 });
+assert.deepEqual(m.stats_plus([true, false]), { total: 3, done: 1 });
+assert.equal(m.counted([true, false]), "1/2");
+assert.deepEqual(m.opt({ x: 1, note: "k" }), { x: 2, note: "k" });
+assert.deepEqual(m.opt_new(), { x: 1, id: 2 });
+assert.deepEqual(m.opt_some(), { x: 1, note: "s" });
+assert.deepEqual([m.same({ x: 1, y: 2 }, { y: 2, x: 1 }), m.same({ x: 1, y: 2 }, { y: 1, x: 1 })], [true, false]);
+assert.deepEqual(m.tree(1), { value: 1, kids: [{ name: "k", tree: { value: 0, kids: [] } }] });
+assert.deepEqual(m.swapped(), { a: "s", b: 1 });
+assert.deepEqual(m.renamed({ id: 1, title: "a", note: "n" }, "b"), { id: 1, title: "b", note: "n" });
+assert.equal(m.literal_update(), "1:u:-");
+assert.deepEqual([m.branch(true), m.branch(false)], [3, 7]);
+assert.deepEqual([m.matched(5), m.matched(undefined)], [{ x: 5 }, { x: 0 }]);
+assert.equal(m.called(), 3);
+assert.equal(m.made([1, 2]), 7);
+assert.equal(m.added(), 6.5);
+assert.deepEqual([m.tried(4), m.tried(0)], [4, -1]);
+assert.deepEqual(await m.later(), { a: 1 });
+assert.equal(m.counted_up(true), 3);
+
+const w = await import(`${dir}/wasm.js`);
+assert.deepEqual(w.span([2, 1, 3]), { min: 1, max: 3 });
+assert.equal(w.width({ min: 1, max: 3 }), 2);
+// (an optional field left out: not there in JS, `undefined` from wasm)
+assert.deepEqual(JSON.parse(JSON.stringify(w.named("abc"))), { name: "abc", tags: [{ k: "a", n: 3 }] });
+assert.equal(w.sum(), 8);
+assert.equal(w.from(), 4);
+assert.equal(w.read_first(), "52ab");
+assert.equal(w.order(), "123 1 12 123ss");
+
+const p = await import(`${dir}/params.js`);
+const todo = { id: 7, title: "t", done: false };
+assert.equal(p.title_of(todo), "t");
+assert.equal(p.add({ x: 1, y: 2 }, [3, 4], 5), 1239);
+assert.equal(p.free({ a: 3, b: 4 }), 12);
+assert.equal(p.nested({ p: { x: 1, y: 2 }, k: 3 }), 9);
+assert.deepEqual([p.note_of(todo), p.note_of({ ...todo, note: "n" })], ["-", "n"]);
+assert.equal(p.first({ v: "v", n: 1 }), "v");
+assert.deepEqual(p.changed({ x: 1, y: 2 }), { x: 3, y: 2 });
+assert.equal(p.stepped({ x: 1, y: 2 }), 13);
+assert.deepEqual([p.ids(), p.open(), p.pairs()], [[1, 2], ["1a"], ["1a", "2b"]]);
+assert.deepEqual(p.notes([todo, { ...todo, note: "n" }]), ["-", "n"]);
+assert.deepEqual([p.typed(), p.some()], [9, 5]);
+assert.deepEqual([p.matched({ x: 0, y: 3 }), p.matched({ x: 2, y: 3 })], [3, -2]);
+assert.deepEqual([p.len2({ x: 3, y: 4 }), p.products([{ x: 2, y: 3 }, { x: 1, y: 1 }]), p.text(todo)], [25, 7, "t7"]);

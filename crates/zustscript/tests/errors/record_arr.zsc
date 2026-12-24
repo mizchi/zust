@@ -1,0 +1,2 @@
+// expect: this record has no `b`, which another it is used with has
+export fn g() -> i32 { let s = [{ a: 1 }, { a: 1, b: 2 }]; s.len() }

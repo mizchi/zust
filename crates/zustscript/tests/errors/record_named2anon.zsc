@@ -1,0 +1,4 @@
+// expect: write its fields, `{ a: x.a, b: x.b }`
+type S = { a: i32, b: i32 }
+fn k(r: { a: i32, b: i32 }) -> i32 { r.a }
+export fn g(s: S) -> i32 { k(s) + k({ ...s }) }

@@ -1,0 +1,2 @@
+// expect: a record as the value of a block has braces of its own
+export fn g() -> { a: i32 } { a: 1 }

@@ -204,6 +204,7 @@ pub fn ty(t: &TyS) -> String {
         TyS::Name(n, a, _) if a.is_empty() => n.clone(),
         TyS::Name(n, a, _) => format!("{n}<{}>", tys(a)),
         TyS::Tuple(ts) => format!("({})", tys(ts)),
+        TyS::Rec(fs) => format!("{{ {} }}", fs.iter().map(|(f, t, o, _)| format!("{f}{}: {}", if *o { "?" } else { "" }, ty(t))).collect::<Vec<_>>().join(", ")),
         TyS::Fn(a, r) => format!("fn({}) -> {}", tys(a), ty(r)),
         TyS::Unit => "()".into(),
     }
@@ -484,7 +485,7 @@ mod tests {
     #[test]
     fn every_name_of_the_examples() {
         let run = || {
-            for dir in ["examples", "tests", "tests/modules"] {
+            for dir in ["examples", "tests", "tests/modules", "tests/records"] {
                 for f in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)).unwrap() {
                     let f = f.unwrap().path();
                     if f.extension().is_none_or(|e| e != "zsc") {
@@ -498,7 +499,7 @@ mod tests {
                     let got = a.index.0;
                     let at: std::collections::HashSet<Pos> = got.iter().map(|n| n.pos).collect();
                     for n in &got {
-                        assert!(!n.text.contains('?') || n.text.contains("//"), "{}:{}: {}", f.display(), n.pos.line, n.text);
+                        assert!(!n.text.split('?').skip(1).any(|t| t.starts_with(|c: char| c.is_ascii_digit())) || n.text.contains("//"), "{}:{}: {}", f.display(), n.pos.line, n.text);
                         if let Some(Def::Here(p)) = &n.def {
                             assert!(got.iter().any(|d| d.pos == *p && d.def == n.def), "{}:{}: {} is declared at {p}", f.display(), n.pos.line, n.text);
                         }
