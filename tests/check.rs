@@ -2,6 +2,28 @@
 use zustc::{Options, Session};
 
 #[test]
+fn find_predicate_borrows_end_at_the_call() {
+    let source = r#"
+fn first(xs: &[i32]) -> Option<&i32> {
+    let found;
+    {
+        let c = 3;
+        found = xs.iter().find(|s| **s == c);
+    }
+    found
+}
+fn main() { assert_eq!(first(&[1, 3]), Some(&3)); }
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let escaping = "fn leak<'a>() -> Option<&'a i32> { let xs = vec![1, 3]; xs.iter().find(|s| **s == 3) }
+        fn main() { let _ = leak(); }";
+    let diagnostics = check(escaping);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot return a reference")), "{diagnostics:?}");
+}
+
+#[test]
 fn higher_ranked_reference_comparison_uses_the_exact_rhs() {
     let source = r#"
 fn compare<T>(left: &str, right: &T) -> bool
