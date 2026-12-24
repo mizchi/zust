@@ -11309,6 +11309,8 @@ impl Inf<'_> {
                 Some(Ty::Struct(s)) => {
                     let id = Some(self.prog.base_of(s));
                     id == vec_id || id == opt_id || (!is_mut && id == deque_id)
+                        // (std's other collections, `zip(&set)` / `chain(&map)` / `chain(heap)`)
+                        || self.prog.std_collection_with(s, if !is_ref { "into_iter" } else if is_mut { "iter_mut" } else { "iter" })
                 }
                 _ => open_option,
             };

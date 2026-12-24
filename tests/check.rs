@@ -1891,6 +1891,58 @@ fn main() {
 }
 
 #[test]
+fn an_iterators_chain_or_cmp_of_other_items_is_e0271_and_std_collections_chain() {
+    // (std's `chain` / `cmp` take `U: IntoIterator<Item = Self::Item>`: an argument of other items is E0271 at it,
+    // "type mismatch resolving `<[&str; 1] as IntoIterator>::Item == u8`". And std's other collections, `zip(&set)` /
+    // `chain(&map)` / `chain(heap)`, iterate as `&C`, `&mut C` and `C` do, not "`&HashSet<u8>: Iterator` is not
+    // satisfied")
+    let source = r#"
+use std::collections::*;
+fn main() {
+    let v = vec![1u8, 2];
+    let hs: HashSet<u8> = [3u8].into_iter().collect();
+    let bs: BTreeSet<u8> = [4u8, 5].into_iter().collect();
+    let mut hm: HashMap<u8, u8> = [(1u8, 2u8)].into_iter().collect();
+    let mut bm: BTreeMap<u8, u8> = [(3u8, 4u8)].into_iter().collect();
+    let bh: BinaryHeap<u8> = [6u8].into_iter().collect();
+    let ll: LinkedList<u8> = [8u8].into_iter().collect();
+    let n = (0..3u8).chain([1]).count()
+        + (0..3).chain([1u16]).count()
+        + v.iter().chain(&v).count()
+        + v.iter().copied().chain(Some(3)).count()
+        + "ab".chars().chain("cd".chars()).count()
+        + v.iter().chain(&hs).count()
+        + v.iter().zip(&bs).count()
+        + v.clone().into_iter().chain(hs.clone()).count()
+        + hm.iter().chain(&bm).count()
+        + v.iter().chain(&bh).count()
+        + v.iter().chain(&ll).count();
+    for (k, x) in hm.iter_mut().chain(&mut bm) {
+        *x += *k;
+    }
+    let o = (0..3u8).cmp([1, 2]).then(v.iter().cmp(&v)).then(v.iter().eq(&hs).cmp(&true));
+    println!("{n} {o:?} {bm:?}");
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    for (call, col, item) in [
+        ("(0..3u8).chain([\"a\"]).count()", 28, "<[&str; 1] as IntoIterator>::Item == u8"),
+        ("(0..3u8).chain(vec![1u16]).count()", 28, "<Vec<u16> as IntoIterator>::Item == u8"),
+        ("(0..3u8).chain(0..2u16).count()", 28, "<Range<u16> as IntoIterator>::Item == u8"),
+        ("(0..3u8).cmp([1u16])", 26, "<[u16; 1] as IntoIterator>::Item == u8"),
+        ("v.iter().chain([2u8]).count()", 28, "<[u8; 1] as IntoIterator>::Item == &u8"),
+        ("v.iter().chain(&hs).count()", 28, "<&HashSet<u16> as IntoIterator>::Item == &u8"),
+    ] {
+        let wrong = format!("fn main() {{\n    let v = vec![1u8];\n    let hs: std::collections::HashSet<u16> = Default::default();\n    let _ = {call};\n}}\n");
+        let diagnostics = session.check(&wrong);
+        assert!(diagnostics.first().is_some_and(|d| d.line == 4 && d.col == col && d.msg.contains(item) && d.msg.contains("E0271")), "{call}: {diagnostics:?}");
+    }
+}
+
+#[test]
 fn bufreader_satisfies_a_bufread_bound_without_direct_method_calls() {
     let source = r#"
 use std::{fs::File, io::{BufRead, BufReader}};

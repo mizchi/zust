@@ -24563,6 +24563,16 @@ impl Program {
     /// IntoIterator is a name only): the iterator acg makes of `t.into_iter()` and that iterator's Item. `&[T]` /
     /// `&[T; N]` give the slice's `Iter<T>` (`&mut` ones `IterMut<T>`), `&Vec<T>` its `iter()`, a collection its
     /// `into_iter()`, an array `iter().copied()`, and an iterator itself (#313: fastrand's `choice(&[u8])`, `I::Item`)
+    /// Whether sid is one of std's collections beside Vec, VecDeque and Option that `&C`, `&mut C` and `C` iterate as
+    /// its iter, iter_mut and into_iter (m) do, with the prelude's m: HashSet, BTreeSet, HashMap, BTreeMap, BinaryHeap
+    /// and LinkedList, given to an Iterator-bounded parameter of the prelude's (`zip(&set)`, `chain(&map)`)
+    pub fn std_collection_with(&self, sid: u32, m: &str) -> bool {
+        let b = self.base_of(sid);
+        ["HashSet", "BTreeSet", "HashMap", "BTreeMap", "BinaryHeap", "LinkedList"].iter().any(|n| self.struct_index.get(*n) == Some(&b))
+            && self.struct_item.get(b as usize).is_some_and(|&item| item >= self.prelude_from)
+            && self.self_method(sid, m).is_some()
+    }
+
     pub fn std_into_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
         // An array's item is known before its IntoIter adapter is selected.
         if name == "Item" && let Ty::Array(element, _) = t {
