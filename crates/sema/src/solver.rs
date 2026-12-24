@@ -4199,7 +4199,7 @@ impl<'p> Solver<'p> {
     }
 
     /// Infer the subject or trait arguments from the only impl that can satisfy the bound.
-    fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32], caller: Option<u32>, depth: u32) -> bool {
+    pub(crate) fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32], caller: Option<u32>, depth: u32) -> bool {
         if depth >= 4 {
             return false;
         }

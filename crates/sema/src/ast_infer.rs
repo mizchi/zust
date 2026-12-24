@@ -3111,8 +3111,12 @@ impl Inf<'_> {
             let Some(Shape::Adt(base, _, _)) = self.shape[root] else { continue };
             let Some(Ty::Struct(sid)) = self.resolve(result) else { continue };
             if self.prog.base_of(sid) != base {
-                if self.prog.is_tuple(base) && let Some(from) = self.prog.method(sid, "from") {
-                    self.constrain_tuple_conversion(from, receiver);
+                if self.prog.is_tuple(base) {
+                    if let Some(from) = self.prog.method(sid, "from") {
+                        self.constrain_tuple_conversion(from, receiver);
+                    }
+                } else if self.resolve(receiver).is_none() {
+                    self.constrain_blanket_from(receiver, sid);
                 }
                 continue;
             }
@@ -3144,6 +3148,40 @@ impl Inf<'_> {
             });
             if !other {
                 self.unify(receiver, result);
+            }
+        }
+    }
+
+    /// `x.into()` of a struct with a parameter left open into another struct of the program whose one `From` impl is a
+    /// blanket one, `impl<A, T> From<A> for AggregateFns<T> where A: Measure<T> + ComputeAggregation`
+    /// (opentelemetry_sdk's `LastValue::new(limit).into()`): the bound at the destination's arguments, `Measure<T>`,
+    /// picks the receiver's impl, `impl<T: Number> Measure<T> for LastValue<T>`, and its parameter
+    #[cold]
+    fn constrain_blanket_from(&mut self, receiver: u32, sid: u32) {
+        let prog = self.prog;
+        let name = format!("{}::from", prog.structs[prog.base_of(sid) as usize].name);
+        let mut froms = prog.index.get(&name).into_iter().chain(prog.overloads.get(&name).into_iter().flatten())
+            .filter(|&&id| prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|tr| tr.split('<').next() == Some("From")));
+        let (Some(&id), None) = (froms.next(), froms.next()) else { return };
+        let sig = &prog.sigs[id as usize];
+        let [Ty::Param(k)] = sig.params[..] else { return };
+        let mut types = vec![None; sig.generics.len()];
+        if !prog.match_ty_exact(sig.ret, Ty::Struct(sid), &mut types) {
+            return;
+        }
+        let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let mut vars: Vec<Option<u32>> = types.into_iter().map(|ty| ty.map(|ty| self.known(ty))).collect();
+        vars[k as usize] = Some(receiver);
+        for bound in &sig.generics[k as usize].1 {
+            let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { continue };
+            if args.is_empty() || !prog.user_traits.contains(&tr) || !prog.impl_targs.contains_key(&tr) {
+                continue;
+            }
+            let Some(args) = args.iter().map(|arg| prog.resolve_impl_bound_ty(arg, &names, &sig.generics, None).ok())
+                .collect::<Option<Vec<_>>>() else { continue };
+            let arguments: Vec<_> = args.into_iter().map(|arg| self.known_g(arg, &mut vars)).collect();
+            if self.hint_impl_args(receiver, &tr, &arguments, None, 0) {
+                return;
             }
         }
     }
