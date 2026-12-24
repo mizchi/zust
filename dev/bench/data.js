@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798112851902,
+  "lastUpdate": 1798112864427,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -369976,6 +369976,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 493.984,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "699a482f5d8baf4b9df6732c4f81654786a6d7d7",
+          "message": "zustscript: parameters that are taken apart, `fn Row({ todo }: Props)` (#2562)\n\n* zustscript: records without a name, `{ x: 1 }`, `{ ...t, done: true }`\n\n- A record literal without a name is of the type it is used as, also through a\n  variable (a type variable, as a number literal's), or of a type without a name\n- `{ total: i32, done?: i32 }` as a type: one generic record for each set of\n  field names, in JS, wasm, native, `==` and the `.d.ts`\n- An update is `{ ...t, done: true }` (also `Todo { ...t, .. }`); `..t` is an error\n  that says so\n- `style={{ color }}` in JSX is a record. `{ x }` elsewhere is a block, warned of\n- `Stats { ...s }` makes a named record of one without a name\n- What an update starts from is evaluated first in Rust too, as in JS\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: review of records without a name\n\n- Nested updates are checked for assignments once: 24 levels took 27 s, now 2 ms\n- `Stats { ...s, x: e }` of a record without a name reads `s` before `e` runs\n- An optional field of a component's props without a name takes a plain value\n- A field twice in a literal of a known type is an error too\n- `title={{ a: x }.a}`: an attribute's value goes on after the record\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: parameters that are taken apart\n\n`fn Row({ todo, onPick }: Props)`, `ps.map(({ id }) => id)`, `(a, b): (i32, i32)`. A pattern need not name the\nrecord's type, and that of a `let` or a parameter need not name all the fields. The parameter is `props` (a\ncomponent) or `arg0` in JS and in the `.d.ts`; a closure's pattern stays in the parameter's place. In Rust a record\nis read field by field, so a `let` that takes one apart works in `@wasm` and native code too.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T11:10:04Z",
+          "tree_id": "33546ea7ae4a6275d326ba274b7875ed85c75c91",
+          "url": "https://github.com/mizchi/zust/commit/699a482f5d8baf4b9df6732c4f81654786a6d7d7"
+        },
+        "date": 1798112862550,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.457,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.459,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.962,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 63.652,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.552,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.714,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.886,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 907.896,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 558.117,
             "unit": "MiB"
           }
         ]
