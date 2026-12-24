@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798110928469,
+  "lastUpdate": 1798112851902,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -257897,6 +257897,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 33.313,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "699a482f5d8baf4b9df6732c4f81654786a6d7d7",
+          "message": "zustscript: parameters that are taken apart, `fn Row({ todo }: Props)` (#2562)\n\n* zustscript: records without a name, `{ x: 1 }`, `{ ...t, done: true }`\n\n- A record literal without a name is of the type it is used as, also through a\n  variable (a type variable, as a number literal's), or of a type without a name\n- `{ total: i32, done?: i32 }` as a type: one generic record for each set of\n  field names, in JS, wasm, native, `==` and the `.d.ts`\n- An update is `{ ...t, done: true }` (also `Todo { ...t, .. }`); `..t` is an error\n  that says so\n- `style={{ color }}` in JSX is a record. `{ x }` elsewhere is a block, warned of\n- `Stats { ...s }` makes a named record of one without a name\n- What an update starts from is evaluated first in Rust too, as in JS\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: review of records without a name\n\n- Nested updates are checked for assignments once: 24 levels took 27 s, now 2 ms\n- `Stats { ...s, x: e }` of a record without a name reads `s` before `e` runs\n- An optional field of a component's props without a name takes a plain value\n- A field twice in a literal of a known type is an error too\n- `title={{ a: x }.a}`: an attribute's value goes on after the record\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: parameters that are taken apart\n\n`fn Row({ todo, onPick }: Props)`, `ps.map(({ id }) => id)`, `(a, b): (i32, i32)`. A pattern need not name the\nrecord's type, and that of a `let` or a parameter need not name all the fields. The parameter is `props` (a\ncomponent) or `arg0` in JS and in the `.d.ts`; a closure's pattern stays in the parameter's place. In Rust a record\nis read field by field, so a `let` that takes one apart works in `@wasm` and native code too.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T11:10:04Z",
+          "tree_id": "33546ea7ae4a6275d326ba274b7875ed85c75c91",
+          "url": "https://github.com/mizchi/zust/commit/699a482f5d8baf4b9df6732c4f81654786a6d7d7"
+        },
+        "date": 1798112848498,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 137.974,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.902,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 18.947,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 17.415,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 46.922,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.375,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.547,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 131.705,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 771.667,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 545.814,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.927,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 63.452,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 74.495,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 97.656,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.719,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.547,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 558.305,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3845.353,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 68.084,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 117.919,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 52.493,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 65.041,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 127.595,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 183.014,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 46.672,
             "unit": "ms"
           }
         ]
