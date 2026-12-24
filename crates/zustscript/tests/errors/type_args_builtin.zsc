@@ -1,0 +1,2 @@
+// expect: `i32` takes 0 type argument(s), found 2
+type D<T> = i32<T, T>

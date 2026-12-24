@@ -1,0 +1,2 @@
+// expect: `Option` is the prelude's type
+type Option<T> = (T, i32)

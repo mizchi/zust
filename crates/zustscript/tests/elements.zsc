@@ -86,7 +86,7 @@ export fn operands() -> Array<i32> {
 fn best(dp: Array<i32>, n: i32) -> i32 { range(0, n).fold(0, (m, i) => m.max(dp[i])) }
 fn through(dp: Array<i32>, n: i32) -> i32 { best(dp, n) + dp.len() }
 fn same(dp: Array<i32>) -> Array<i32> { dp }
-fn later(dp: Array<i32>) -> fn(i32) -> i32 { (i) => dp[i] }
+fn later(dp: Array<i32>) -> (i32) => i32 { (i) => dp[i] }
 export fn calls(n: i32) -> Array<i32> {
   let mut dp = range(0, n).map((i) => 0);
   for i in range(1, n) { dp[i] = through(dp, i) - n + 1; }

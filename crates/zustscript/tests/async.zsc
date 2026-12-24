@@ -22,7 +22,7 @@ export async fn summary(n: i32) -> String {
 }
 
 // a closure that is async: its callers get a Promise
-export fn loader(prefix: String) -> fn(i32) -> Promise<String> {
+export fn loader(prefix: String) -> (i32) => Promise<String> {
   async (id) => prefix + (await fetch_title(id))
 }
 
@@ -48,7 +48,7 @@ export fn lens(xs: Array<String>) -> Array<Promise<i32>> {
 }
 
 // an async closure whose body gives a Promise gives that Promise (JS adopts it), not a Promise of it
-export fn passthrough() -> fn() -> Promise<String> {
+export fn passthrough() -> () => Promise<String> {
   async () => fetch_title(9)
 }
 

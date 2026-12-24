@@ -53,6 +53,8 @@ pub struct Parser {
     /// the text ends in the middle of a declaration, at the place an editor asks about: everything open there ends
     /// with it (its brackets close, and an expression or a name that is missing is [`HOLE`])
     ends_open: bool,
+    /// in a function's type as it was written before, `fn(i32) -> ()`
+    in_old_fn: bool,
 }
 
 /// The name of what is not written yet. No source can have it
@@ -82,6 +84,8 @@ pub struct Segment {
 /// The parameters of a closure, and where their names are
 type ArrowParams = (Vec<(String, Option<TyS>)>, Vec<Pos>, Vec<(usize, Pat, Pos)>);
 
+const UNION: &str = "a type that is one of several is an `enum` (`enum Shape { Circle(f64), Dot }`; one of some texts: `enum Color { Red, Blue }`)";
+
 pub type PResult<X> = Result<X, (Pos, String)>;
 
 // The sign is a separate token. Convert the magnitude after the grammar supplies its sign.
@@ -98,7 +102,7 @@ const PUNCTS: &[&str] = &[
 
 impl Parser {
     pub fn new(src: &str) -> Parser {
-        Parser { src: src.chars().collect(), i: 0, line: 1, col: 0, peeked: None, next_id: 0, names: Names::default(), #[cfg(test)] idents: vec![], params: vec![], self_ty: None, depth: 0, heights: vec![], too_deep: None, in_raw: false, in_body: false, attr_record: false, ends_open: false }
+        Parser { src: src.chars().collect(), i: 0, line: 1, col: 0, peeked: None, next_id: 0, names: Names::default(), #[cfg(test)] idents: vec![], params: vec![], self_ty: None, depth: 0, heights: vec![], too_deep: None, in_raw: false, in_body: false, attr_record: false, in_old_fn: false, ends_open: false }
     }
 
     /// The items of `src`, then those of `rest` (from the start of a line on). The last declaration of `src` may stop
@@ -644,6 +648,22 @@ impl Parser {
                 let params = self.generics()?;
                 let mut at = ItemNames { name: npos, params: std::mem::take(&mut self.params), members: vec![] };
                 self.expect("=")?;
+                // (`type Id = i32`, `type OnToggle = (id: i32) => ()`: another name)
+                if !self.is("{")? {
+                    let t = self.peek()?;
+                    let (tpos, text) = (t.pos, matches!(t.t, T::Str(_)));
+                    if text || self.is("|")? {
+                        return Err((tpos, UNION.into()));
+                    }
+                    let ty = self.ty()?;
+                    let end = self.peek()?.pos;
+                    if self.is("|")? {
+                        return Err((end, UNION.into()));
+                    }
+                    self.eat(";")?;
+                    self.names.item.insert(pos, at);
+                    return Ok(Item::Alias { name, params, ty, pos, from: None });
+                }
                 self.expect("{")?;
                 let mut fields = vec![];
                 let mut optional = vec![];
@@ -661,6 +681,10 @@ impl Parser {
                     fields.push((f, t));
                     self.eat(",")?;
                 }
+                if self.is("|")? {
+                    return Err((self.peek()?.pos, UNION.into()));
+                }
+                self.eat(";")?;
                 self.names.item.insert(pos, at);
                 Ok(Item::Record { name, params, fields, optional, pos, from: None })
             }
@@ -705,7 +729,7 @@ impl Parser {
                             self.eat(",")?;
                         }
                     }
-                    let ret = if self.eat("->")? { Some(self.ty()?) } else { None };
+                    let ret = if self.arrow()? { Some(self.ty()?) } else { None };
                     // `= "circle"`: the variant's tag in JS
                     let js = if self.eat("=")? {
                         own_tags = true;
@@ -774,7 +798,7 @@ impl Parser {
                     args.push((a, self.ty()?));
                     self.eat(",")?;
                 }
-                let ret = if self.eat("->")? { Some(self.ty()?) } else { None };
+                let ret = if self.arrow()? { Some(self.ty()?) } else { None };
                 self.names.item.insert(pos, at);
                 self.in_body = true;
                 let mut body = self.block()?;
@@ -841,7 +865,7 @@ impl Parser {
                     args.push(self.ty()?);
                     self.eat(",")?;
                 }
-                let ret = if self.eat("->")? { self.ty()? } else { TyS::Unit };
+                let ret = if self.arrow()? { self.ty()? } else { TyS::Unit };
                 let js = if self.eat("=")? {
                     match self.next()? {
                         Tok { t: T::Str(s), .. } => s,
@@ -888,7 +912,7 @@ impl Parser {
                     self.eat(",")?;
                 }
                 self.expect(")")?;
-                let ret = if self.eat("->")? {
+                let ret = if self.arrow()? {
                     let rpos = self.peek()?.pos;
                     let t = self.wty(&["{"])?;
                     if matches!(t, WTy::Slice(_) | WTy::Str | WTy::Callback(..)) {
@@ -936,7 +960,7 @@ impl Parser {
                         break;
                     }
                 }
-                let ret = if self.eat("->")? {
+                let ret = if self.arrow()? {
                     let rpos = self.peek()?.pos;
                     let t = self.nty()?;
                     if t.borrowed() {
@@ -996,7 +1020,7 @@ impl Parser {
                     args.push(self.ty()?);
                     self.eat(",")?;
                 }
-                let ret = if self.eat("->")? { self.ty()? } else { TyS::Unit };
+                let ret = if self.arrow()? { self.ty()? } else { TyS::Unit };
                 let js = js_name(self, &m)?;
                 if js.ends_with('=') && (args.len() != 1 || !matches!(ret, TyS::Unit)) {
                     return Err((mpos, format!("`{m}` assigns `{}`: it takes one argument and gives `()`", &js[..js.len() - 1])));
@@ -1236,14 +1260,89 @@ impl Parser {
         self.nested(|p| p.ty_inner())
     }
 
-    fn ty_inner(&mut self) -> PResult<TyS> {
-        if self.eat("(")? {
-            let mut ts = vec![];
-            while !self.eat(")")? {
-                ts.push(self.ty()?);
-                self.eat(",")?;
+    /// The `->` before a declaration's result
+    fn arrow(&mut self) -> PResult<bool> {
+        if self.is("=>")? {
+            return Err((self.peek()?.pos, "a declaration's result is written after `->` (`=>` is a function's type, or a function without a name)".into()));
+        }
+        self.eat("->")
+    }
+
+    /// Is one of `ps` after the next token?
+    fn after(&mut self, ps: &[&str]) -> PResult<bool> {
+        self.peek()?;
+        let (t, at) = (self.peeked.take(), (self.i, self.line, self.col));
+        let is = matches!(&self.peek()?.t, T::P(p) if ps.contains(p));
+        self.peeked = t;
+        (self.i, self.line, self.col) = at;
+        Ok(is)
+    }
+
+    fn old_fn_ty(&mut self) -> PResult<TyS> {
+        self.expect("(")?;
+        let mut ts = vec![];
+        while !self.eat(")")? {
+            ts.push((String::new(), self.ty()?));
+            self.eat(",")?;
+        }
+        let r = if self.eat("->")? { self.ty()? } else { TyS::Unit };
+        Ok(TyS::Fn(ts, Box::new(r)))
+    }
+
+    /// `()`, `(i32)` (that is `i32`), `(i32,)`, `(i32, String)`, and with `=>` after it (`function`) a function's type:
+    /// `(i32) => ()`, `(id: i32) => ()`
+    fn paren_ty(&mut self, function: bool) -> PResult<TyS> {
+        self.expect("(")?;
+        let mut ts: Vec<(String, TyS)> = vec![];
+        let (mut comma, mut named, mut bare) = (false, None, None);
+        while !self.eat(")")? {
+            let t = self.peek()?;
+            let (pos, n) = (t.pos, if let T::Ident(n) = &t.t { n.clone() } else { String::new() });
+            let name = !n.is_empty() && self.after(&[":", "?"])?;
+            if name {
+                self.next()?;
+                if self.is("?")? {
+                    return Err((pos, format!("a parameter of a function's type cannot be left out: write `{n}: Option<..>`")));
+                }
+                self.expect(":")?;
+                if ts.iter().any(|t| t.0 == n) {
+                    return Err((pos, format!("two parameters are named `{n}`")));
+                }
+                named.get_or_insert(pos);
+            } else {
+                bare.get_or_insert(pos);
             }
-            return Ok(if ts.is_empty() { TyS::Unit } else { TyS::Tuple(ts) });
+            ts.push((if name { n } else { String::new() }, self.ty()?));
+            comma = self.eat(",")?;
+            if !comma && !self.is(")")? {
+                self.expect(")")?;
+            }
+        }
+        if let (Some(_), Some(at)) = (named, bare) {
+            return Err((at, "name all the parameters of a function's type, or none".into()));
+        }
+        if function && self.eat("=>")? {
+            return Ok(TyS::Fn(ts, Box::new(self.ty()?)));
+        }
+        if function && self.is("->")? {
+            let pos = self.next()?.pos;
+            let t = TyS::Fn(ts, Box::new(self.ty()?));
+            return Err((pos, format!("a function's type is written `{}`", crate::symbols::ty(&t))));
+        }
+        if let Some(pos) = named.filter(|_| !self.ends_open) {
+            return Err((pos, "a tuple's fields have no names (a function's type goes on after the `)`: `(id: i32) => ()`)".into()));
+        }
+        let mut ts: Vec<TyS> = ts.into_iter().map(|t| t.1).collect();
+        Ok(match ts.len() {
+            0 => TyS::Unit,
+            1 if !comma => ts.remove(0),
+            _ => TyS::Tuple(ts),
+        })
+    }
+
+    fn ty_inner(&mut self) -> PResult<TyS> {
+        if self.is("(")? {
+            return self.paren_ty(true);
         }
         // `{ x: f64, note?: String }`
         if self.is("{")? {
@@ -1264,16 +1363,14 @@ impl Parser {
             }
             return Ok(TyS::Rec(fs));
         }
+        // (how it was written before: read, to say how it is now)
         if self.is_kw("fn")? {
-            self.next()?;
-            self.expect("(")?;
-            let mut ts = vec![];
-            while !self.eat(")")? {
-                ts.push(self.ty()?);
-                self.eat(",")?;
-            }
-            let r = if self.eat("->")? { self.ty()? } else { TyS::Unit };
-            return Ok(TyS::Fn(ts, Box::new(r)));
+            let pos = self.next()?.pos;
+            let outer = std::mem::replace(&mut self.in_old_fn, true);
+            let t = self.old_fn_ty();
+            self.in_old_fn = outer;
+            let t = t?;
+            return if outer { Ok(t) } else { Err((pos, format!("a function's type is written `{}`", crate::symbols::ty(&t)))) };
         }
         let (n, pos) = self.ident()?;
         if n == "Self"
@@ -1455,11 +1552,17 @@ impl Parser {
             T::P("{") => self.fields_pat(String::new(), t.pos, vec![])?,
             T::P("(") => {
                 let mut ps = vec![];
+                let mut comma = false;
                 while !self.eat(")")? {
                     ps.push(self.pat()?);
-                    self.eat(",")?;
+                    comma = self.eat(",")?;
                 }
-                if ps.is_empty() { Pat::Lit(Lit::Unit, self.fresh_id()) } else { Pat::Tuple(ps) }
+                match ps.len() {
+                    0 => Pat::Lit(Lit::Unit, self.fresh_id()),
+                    // (`(p)` is `p`; a tuple of one is `(p,)`)
+                    1 if !comma => ps.remove(0),
+                    _ => Pat::Tuple(ps),
+                }
             }
             T::P("-") => match self.next()?.t {
                 T::Int(n) => Pat::Lit(Lit::Int(signed_int(n, true, t.pos)?), self.fresh_id()),
@@ -1591,7 +1694,8 @@ impl Parser {
                     break;
                 }
                 self.next()?;
-                let ty = self.ty()?;
+                // (`n if n == x as (i32) => ..`: the arm's `=>`)
+                let ty = if self.is("(")? { self.paren_ty(false)? } else { self.ty()? };
                 l = self.mk(t.pos, EK::Cast(Box::new(l), ty));
                 continue;
             }
@@ -2202,7 +2306,7 @@ impl Parser {
 /// The names an item declares for the rest of the file (a method's is its name after the type's)
 fn declared(it: &Item) -> Vec<String> {
     match it {
-        Item::Record { name, .. } | Item::Extern { name, .. } | Item::ExternType { name, .. } | Item::WasmFn { name, .. } | Item::NativeFn { name, .. } => vec![name.clone()],
+        Item::Record { name, .. } | Item::Alias { name, .. } | Item::Extern { name, .. } | Item::ExternType { name, .. } | Item::WasmFn { name, .. } | Item::NativeFn { name, .. } => vec![name.clone()],
         Item::Fn { name, .. } => vec![name.rsplit('$').next().unwrap().to_string()],
         Item::Enum { name, variants, .. } => std::iter::once(name).chain(variants.iter().map(|v| &v.0)).cloned().collect(),
         Item::ImportType { names, .. } => names.iter().map(|n| n.0.clone()).collect(),
@@ -2303,6 +2407,20 @@ mod tests {
         assert_eq!(items.len(), 2);
         let Item::WasmFn { text, .. } = &items[0] else { panic!("expected embedded Rust") };
         assert!(text.ends_with(body));
+    }
+
+    #[test]
+    fn types_in_parentheses() {
+        for (src, want) in [
+            ("(x /* : */ : i32, // the y\n y\n: (String)) => ()", "(x: i32, y: String) => ()"),
+            ("(x /* : */, y) => (z) => w", "(x, y) => (z) => w"),
+            ("((i32), (i32,), ()) => ((n: i32) => i32)", "(i32, (i32,), ()) => (n: i32) => i32"),
+            ("(Array<(a: i32,) => ()>, i32)", "(Array<(a: i32) => ()>, i32)"),
+        ] {
+            let mut parser = Parser::new(src);
+            assert_eq!(crate::symbols::ty(&parser.ty().unwrap()), want);
+            assert_eq!(parser.peek().unwrap().t, T::Eof);
+        }
     }
 
     #[test]

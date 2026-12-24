@@ -3,7 +3,7 @@ import type { User } from "./user.ts";
 
 export enum Kind { Home, Work(String) }
 export type Place = { city: String, zip?: String }
-export type Todo = { id: i32, title: String, note?: String, tags?: Array<String>, due?: i32, kind?: Kind, at?: Place, on?: fn(i32) -> i32, twice?: Option<i32>, seen: Option<bool> }
+export type Todo = { id: i32, title: String, note?: String, tags?: Array<String>, due?: i32, kind?: Kind, at?: Place, on?: (i32) => i32, twice?: Option<i32>, seen: Option<bool> }
 type Box<T> = { name: String, value?: T }
 
 fn todo(id: i32) -> Todo { Todo { id, title: `t${id}`, seen: None } }

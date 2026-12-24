@@ -189,7 +189,7 @@ impl TsFile {
             _ => return Err(self.err(d.pos, format!("`{name}` does not say what it returns: write its result type (`: string`), {HINT}"))),
         };
         let (ret, _) = r.ty(from, At::Ret, 0)?;
-        Ok(Sig { generics: r.generics, args, ret, uses: r.uses })
+        Ok(Sig { generics: r.generics, args: args.into_iter().map(|a| a.1).collect(), ret, uses: r.uses })
     }
 }
 
@@ -221,7 +221,7 @@ impl Reader<'_> {
     }
 
     /// The parameters whose `(` is at `k`, and the token after the `)`. `own`: the function's, not of one it takes
-    fn params(&mut self, k: usize, own: bool, depth: usize) -> Res<(Vec<TyS>, usize)> {
+    fn params(&mut self, k: usize, own: bool, depth: usize) -> Res<(Vec<(String, TyS)>, usize)> {
         if *self.t(k) != T::P('(') {
             return self.bad(k, "");
         }
@@ -254,6 +254,7 @@ impl Reader<'_> {
                 T::Ident(n) => format!("`{n}`"),
                 _ => format!("{}", args.len() + 1),
             };
+            let written = if let T::Ident(n) = self.t(k) { n.clone() } else { String::new() };
             k = if matches!(self.t(k), T::P('{' | '[')) { matching(&self.f.toks, k) + 1 } else { k + 1 };
             if own {
                 self.what = format!("parameter {label}");
@@ -277,7 +278,7 @@ impl Reader<'_> {
             if (optional || default) && !matches!(&ty, TyS::Name(n, ..) if n == "Option") {
                 ty = TyS::Name("Option".into(), vec![ty], pos);
             }
-            args.push(ty);
+            args.push((written, ty));
             if !matches!(self.t(next), T::P(',' | ')')) {
                 return self.bad(next, "");
             }

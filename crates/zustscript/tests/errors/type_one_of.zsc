@@ -1,0 +1,2 @@
+// expect: a type that is one of several is an `enum`
+type Id = i32 | String

@@ -1,0 +1,2 @@
+// expect: a declaration's result is written after `->`
+export fn f(x: i32) => i32 { x }

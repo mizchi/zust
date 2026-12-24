@@ -1,0 +1,2 @@
+// expect: `i32` is a built-in type: name the type parameter of `A` otherwise
+type A<i32> = Array<i32>
