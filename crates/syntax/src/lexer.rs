@@ -1533,6 +1533,19 @@ fn main() { dep::ready.run(); }
         assert!(out.contains("    use crate::io::Error;\n}"), "{out}");
     }
 
+    /// `super::sys::` from a module at a crate's top, and `self::sys::` at the top, of the top's `use std::io as sys;`
+    /// (borsh's `pub mod io { pub use super::io_impl::{..}; }`): std's io. Not from a module one level further in, whose
+    /// `super` is a module of the crate
+    #[test]
+    fn crate_std_alias_through_super_and_self() {
+        let src = "mod dep {\n    use std::io as sys;\n    pub mod io {\n        pub use super::sys::{Error, Read};\n        mod inner {\n            use super::sys::Read;\n        }\n    }\n    use self::sys::Cursor;\n    fn f() { let _ = crate::sys::empty(); }\n}\nfn main() {}\n";
+        let out = qualify_crate_std_aliases(src, &["dep".to_string()], &mut vec![]).unwrap();
+        assert!(out.contains("pub use std::io::{Error, Read};"), "{out}");
+        assert!(out.contains("use super::sys::Read;"), "{out}");
+        assert!(out.contains("use std::io::Cursor;"), "{out}");
+        assert!(out.contains("let _ = std::io::empty();"), "{out}");
+    }
+
     /// `use crate::io;` of a crate whose root has `use std::{error, io};` (flate2's zio.rs, whose `io::Error::new` names
     /// it), beside another crate's `mod io` (zopfli's, in zip's graph): std's io, as the module itself
     #[test]
@@ -3015,7 +3028,10 @@ fn qualify_crate_std_aliases_with_spans(
     // only where some `crate::m::` names one of them are the tokens read)
     let b = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    if !memchr::memmem::find_iter(b, b"crate::").any(|i| i == 0 || !word(b[i - 1])) {
+    // (also `super::m::` from a module at the crate's top, and `self::m::` at the top: borsh's `use std::io as io_impl;`
+    // beside `pub mod io { pub use super::io_impl::{Error, ..}; }`)
+    const HEADS: [&str; 3] = ["crate::", "super::", "self::"];
+    if !HEADS.iter().any(|h| memchr::memmem::find_iter(b, h.as_bytes()).any(|i| i == 0 || !word(b[i - 1]))) {
         return None;
     }
     let mut names: Vec<&str> = vec![];
@@ -3041,13 +3057,15 @@ fn qualify_crate_std_aliases_with_spans(
             }
         }
     }
-    // (one pass over the `crate::`s: the name after one, followed by `::`)
+    // (one pass over the `crate::`s (and `super::`s, `self::`s): the name after one, followed by `::`)
     let used = !names.is_empty()
-        && match_indices_mm(src, "crate::").any(|(i, m)| {
-            let r = &src[i + m.len()..];
-            let n = r.bytes().take_while(|&c| word(c)).count();
-            let after = r[n..].trim_start();
-            (after.starts_with("::") || after.starts_with([';', ',', '}']) || after.starts_with("as ")) && names.contains(&&r[..n])
+        && HEADS.iter().any(|h| {
+            match_indices_mm(src, h).any(|(i, m)| {
+                let r = &src[i + m.len()..];
+                let n = r.bytes().take_while(|&c| word(c)).count();
+                let after = r[n..].trim_start();
+                (after.starts_with("::") || after.starts_with([';', ',', '}']) || after.starts_with("as ")) && names.contains(&&r[..n])
+            })
         });
     if !used {
         return None;
@@ -3070,12 +3088,18 @@ fn qualify_crate_std_aliases_with_spans(
     // (the modules each crate declares: one of another crate's, zopfli's `mod io` beside flate2 in zip's graph, is
     // none of this crate's `crate::io`)
     let mut mods: Vec<(usize, &[u8])> = vec![];
+    // (the depths of the bodies of the modules a token is in, below its crate's top: `super::` of one at the top, and
+    // `self::` at the top itself, name the top's)
+    let mut bodies: Vec<i32> = vec![];
     let mut depth = 0i32;
     let mut k = 0;
     while k < toks.len() {
         if is_sym(k, b'{') {
             depth += 1;
         } else if is_sym(k, b'}') {
+            if bodies.last() == Some(&depth) {
+                bodies.pop();
+            }
             depth -= 1;
             if depth == 0 {
                 root = usize::MAX;
@@ -3085,8 +3109,13 @@ fn qualify_crate_std_aliases_with_spans(
                 root = k;
             } else {
                 mods.push((root, tok(k + 1)));
+                if is_sym(k + 2, b'{') {
+                    bodies.push(depth + 1);
+                }
             }
-        } else if is_id(k, b"crate") && colons(k + 1) && ident(k + 3) && path_end(k + 4) && !(k >= 2 && colons(k - 2)) {
+        } else if (is_id(k, b"crate") || is_id(k, b"super") && bodies.len() == 1 || is_id(k, b"self") && bodies.is_empty())
+            && colons(k + 1) && ident(k + 3) && path_end(k + 4) && !(k >= 2 && colons(k - 2))
+        {
             paths.push((k, root));
         } else if depth == i32::from(root != usize::MAX) && is_id(k, b"use") && (is_id(k + 1, b"std") || is_id(k + 1, b"core") || is_id(k + 1, b"alloc")) && colons(k + 2) {
             // (the prefix's segments, then either `name [as a];` or `{ a, b as c, .. };`)
