@@ -25349,6 +25349,8 @@ fn fits_check_record(prog: &Program, ty: Ty, remaining: &mut usize) -> bool {
     }
     *remaining -= 1;
     match ty {
+        // A nested unresolved argument has no stable name in a cache entry.
+        Ty::Param(_) => false,
         Ty::Ref(_, t) | Ty::Ptr(_, t) | Ty::Slice(t) | Ty::Box(t) | Ty::Array(t, _) => fits_check_record(prog, *t, remaining),
         Ty::Assoc(a) => fits_check_record(prog, a.base, remaining),
         Ty::Fn(f) => f.params.iter().chain([&f.ret]).all(|&t| fits_check_record(prog, t, remaining)),
@@ -25364,20 +25366,20 @@ const CHECK_RECORD_NODES: usize = 4096;
 
 /// The instances' arguments name no type parameter. One that does (`Option<<T0>::Item>::unwrap` of a projection left
 /// unknown, #313) has no name the cache can write: the encoder has no code for a parameter, and panicked
-fn nameable(a: &Analysis, g: &Insts, ids: &[u32]) -> bool {
+fn nameable(a: &Analysis, g: &Insts, mut ids: impl Iterator<Item = u32>) -> bool {
     let mut remaining = CHECK_RECORD_NODES;
-    ids.iter().all(|&i| g.get(i).is_none_or(|inst| inst.args.iter().all(|&t| {
+    ids.all(|i| g.get(i).is_none_or(|inst| inst.args.iter().all(|&t| {
         fits_check_record(&a.prog, t, &mut remaining) && !a.prog.has_param(t)
     })))
 }
 
 /// Whether the instances ids (of a forked child's) can be sent to the parent: their type arguments have a written form
 /// the cache's encoding takes (types_enc: not a type parameter, not one only inference has)
-fn sendable(a: &Analysis, g: &Insts, ids: &[u32]) -> bool {
+fn sendable(a: &Analysis, g: &Insts, mut ids: impl Iterator<Item = u32>) -> bool {
     // (not a closure's fn-pointer instance (request_fnptr): the encoding writes it as the closure's own instance, which
     // the parent would request instead)
     let mut remaining = CHECK_RECORD_NODES;
-    ids.iter().all(|&i| g.get(i).is_none_or(|inst| !inst.fnptr && inst.args.iter().all(|&t| {
+    ids.all(|i| g.get(i).is_none_or(|inst| !inst.fnptr && inst.args.iter().all(|&t| {
         fits_check_record(&a.prog, t, &mut remaining) && syn_sendable(&a.prog.ty_syn(t))
     })))
 }
@@ -25464,7 +25466,7 @@ impl Session {
             {
                 let g = insts.lock().unwrap();
                 // (an instance it requested that the cache cannot name: not cached)
-                if !nameable(a, &*g, &req) {
+                if !nameable(a, &*g, req.iter().copied()) {
                     return Ok((req, None));
                 }
                 crate::build_cache::encode_blob(&b, &a.prog, &*g, &mut e);
@@ -25510,7 +25512,7 @@ impl Session {
                                 // it does not return in req)
                                 let mut all: Vec<u32> = g.pending[p0..].to_vec();
                                 all.extend(req.iter().filter(|i| !all.contains(i)).copied().collect::<Vec<u32>>());
-                                if sendable(a, &*g, &all) {
+                                if sendable(a, &*g, all.iter().copied()) {
                                     crate::build_cache::encode_blob(&check_blob(b, &all), &a.prog, &*g, &mut e);
                                 }
                             }
@@ -25532,7 +25534,7 @@ impl Session {
                             {
                                 let g = insts.lock().unwrap();
                                 let made = g.pending[p0..].to_vec();
-                                if sendable(a, &*g, &made) {
+                                if sendable(a, &*g, made.iter().copied()) {
                                     let b = Blob { clo_facts: g.facts_since(l0), ..acg::Compiled::empty_blob() };
                                     crate::build_cache::encode_blob(&check_blob(b, &made), &a.prog, &*g, &mut e);
                                 }
@@ -30590,7 +30592,7 @@ impl Session {
                         let g = insts.lock().unwrap();
                         // (an instance the record cannot name (nameable): no record is kept, and the next check checks
                         // everything again, as a check without one does)
-                        if !nameable(&a, &*g, &[id]) {
+                        if !nameable(&a, &*g, std::iter::once(id)) {
                             unnamed = true;
                             continue;
                         }
