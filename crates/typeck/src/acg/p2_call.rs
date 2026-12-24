@@ -16949,8 +16949,11 @@ impl Cx<'_> {
                         if let Some(source) = source {
                             // A returned call can carry the callback's output even though
                             // the callback type itself does not occur in the result.
+                            // With callback parameters a borrow may instead come
+                            // from the caller of the closure (enter guards, etc.).
                             if callback_output && !sig0.has_self
-                                && matches!(fb, Some((_, Ty::Param(k))) if names_param(self.prog, sig0.ret, k, 0))
+                                && fb.as_ref().is_some_and(|(params, out)| params.is_empty()
+                                    && matches!(*out, Ty::Param(k) if names_param(self.prog, sig0.ret, k, 0)))
                             {
                                 self.bk.returned_calls.entry(*a as *const Expr as usize).or_default().push(source);
                             }
