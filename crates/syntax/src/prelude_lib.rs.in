@@ -2132,7 +2132,9 @@ impl<T: Ord> Vec<T> {
 impl<T> Vec<T> {
     // (the buffer becomes the Box's: a Box<[T]> is its (pointer, length) and frees the pointer)
     pub fn into_boxed_slice(self) -> Box<[T]> {
-        let p = self.ptr;
+        // A null pointer is the None niche, even inside a tuple.
+        // Match the aligned dangling pointer used by Box<[T]>::default.
+        let p = if self.ptr.is_null() { core::mem::align_of::<T>() as *mut T } else { self.ptr };
         let n = self.len;
         __core_forget(self);
         unsafe { __core_transmute::<(*mut T, usize), Box<[T]>>((p, n)) }
@@ -4026,6 +4028,7 @@ pub fn __exr_box_slice_into_vec<T>(boxed: Box<[T]>) -> Vec<T> {
 // (`Box<str>::into_string` (zustc lowers the call to it): the bytes back as a String, their length its capacity)
 pub fn __exr_boxstr_into_string(b: Box<str>) -> String {
     let (p, n) = unsafe { __core_transmute::<Box<str>, (*mut u8, usize)>(b) };
+    let p = if n == 0 && p as usize == 1 { 0 as *mut u8 } else { p };
     String { vec: Vec { ptr: p, cap: n, len: n } }
 }
 
@@ -4415,7 +4418,7 @@ impl String {
     }
     // (the bytes as a `Box<str>`: its pointer and length, as `Vec::into_boxed_slice` makes a `Box<[T]>`)
     pub fn into_boxed_str(self) -> Box<str> {
-        let p = self.vec.ptr;
+        let p = if self.vec.ptr.is_null() { 1 as *mut u8 } else { self.vec.ptr };
         let n = self.vec.len;
         __core_forget(self);
         unsafe { __core_transmute::<(*mut u8, usize), Box<str>>((p, n)) }
