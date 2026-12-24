@@ -65,6 +65,8 @@ fn mark(body: &mut [Pt], name: &str, marker: &str) -> bool {
 }
 
 impl Captures {
+    pub(super) fn is_empty(&self) -> bool { self.0.is_empty() }
+
     pub(super) fn collect(&mut self, rules: &mut [Rule], text: &str, tokens: &[(u8, usize, usize)], depth: &[u32], at: usize, edit: usize) {
         let token = |i: usize| &text[tokens[i].1..tokens[i].2];
         let mut seen = Vec::new();

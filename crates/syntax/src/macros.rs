@@ -6488,9 +6488,11 @@ fn expand_joined(
                         return None;
                     }
                     let direct = macros.get(key)?;
-                    // A dependency's definition can share a name with a textual macro.
+                    // A generated local macro can be defined at several sites. Its
+                    // literal references belong to the definition visible here.
                     if !qualified
-                        && local_macros.dependency_collisions.iter().any(|name| name == key)
+                        && (local_macros.dependency_collisions.iter().any(|name| name == key)
+                            || local_macros.names.get(key).is_some_and(|defs| defs.len() > 1))
                         && let Some(target) = local_macros.target(key, ident_start, &origins.edits)
                     {
                         return local_macros.get(target);
@@ -7224,7 +7226,7 @@ fn expand_joined(
             for _ in preserved..nl {
                 r.push('\n');
             }
-            if origins.spans.is_some() || again && round < depth_limit {
+            if origins.spans.is_some() || !local_macros.captures.is_empty() || again && round < depth_limit {
                 if located.is_some() {
                     let (mut own, mut occurrences) = (Vec::new(), Vec::new());
                     editions.retain(|&(at, mark)| match mark {

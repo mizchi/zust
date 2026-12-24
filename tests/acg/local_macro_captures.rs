@@ -22,5 +22,16 @@ fn main() {
     let tag = 99;
     assert_eq!(early!(), (11, 12));
     assert_eq!(late!(), (13, 12));
+    macro_rules! generated {
+        ($value:expr) => {
+            let local = $value;
+            macro_rules! get_local { () => { local } }
+            let local = 0;
+            assert_eq!(get_local!(), $value);
+            assert_eq!(local, 0);
+        };
+    }
+    generated!(23);
+    generated!(42);
     println!("{}", tag);
 }
