@@ -2563,6 +2563,11 @@ impl Cx<'_> {
                     }
                     let c @ Expr::Call(..) = strip_paren(l) else { return None };
                     let (name, t) = targ(c)?;
+                    // Select the memory32 decimal converter without instantiating
+                    // the prelude's native libc calls (or vice versa).
+                    if !self.user_code && name == "size_of" && t == Ty::Usize {
+                        return Some((self.prog.pointer_size() as i64 == int_of(r)?) == (op == "=="));
+                    }
                     if name != "__exr_int_kind" || self.prog.has_param(t) {
                         return None;
                     }

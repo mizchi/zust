@@ -350,6 +350,13 @@ fn wasm_runs_like_rustc() {
         let args = src.lines().find_map(|l| l.strip_prefix("//@ args:")).map(|a| a.split_whitespace().map(str::to_string).collect()).unwrap_or_default();
         progs.push(Prog { path: p, edition: Some("2024"), args, safe: expect == "safe", reference: Reference::Native });
     }
+    progs.push(Prog {
+        path: PathBuf::from("tests/wasm/float_decimal.rs"),
+        edition: Some("2021"),
+        args: vec![],
+        safe: false,
+        reference: Reference::Native,
+    });
     let dir = private_dir("wasm_cmp");
     let next = std::sync::atomic::AtomicUsize::new(0);
     let bad = std::sync::Mutex::new(vec![]);
@@ -599,12 +606,13 @@ fn wasm_module_shape() {
         return;
     }
     let dir = private_dir("wasm_shape");
-    for p in ["examples/hello.rs", "examples/collections.rs", "examples/floats.rs", "examples/dyn_trait.rs"] {
+    for p in ["examples/hello.rs", "examples/collections.rs", "examples/floats.rs", "tests/wasm/float_decimal.rs", "examples/dyn_trait.rs"] {
         let module = dir.0.join("m.wasm");
         build_wasm(Path::new(p), &module).unwrap();
         let (imports, exports, start) = interface(&std::fs::read(&module).unwrap());
         for (md, nm, kind) in &imports {
             assert!(md == "env" && *kind == 0, "{p}: imports {md}.{nm} (kind {kind}): only functions of `env`");
+            assert!(!matches!(nm.as_str(), "strtod" | "strtof"), "{p} needs host float conversion");
             let math = nm.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
             assert!(HOST.contains(&nm.as_str()) || math, "{p}: imports env.{nm}, which the sandbox's host does not give");
         }
