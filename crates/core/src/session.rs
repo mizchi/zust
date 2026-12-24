@@ -23792,7 +23792,11 @@ impl Session {
         // (and std's operator traits in scope, which a body calling one's method by name (`m.shr(k)` beside an inherent
         // `shr`) takes its candidates by (Program::op_scope_key): a `use core::ops::Shr;` changed elsewhere changes the
         // call, the body the same)
-        let op_scope = || a.src.get(a.items[ii].start..a.items[ii].end).and_then(|t| a.prog.op_scope_key(ii, t));
+        let op_scope = || if a.prog.op_imports | a.prog.op_assign_imports == 0 {
+            None
+        } else {
+            a.src.get(a.items[ii].start..a.items[ii].end).and_then(|t| a.prog.op_scope_key(ii, t))
+        };
         let hash_item_imports = |id: usize, h: &mut KeyHasher| {
             let item = a.prog.item_of[id].unwrap() as usize;
             if item >= pf { return; }

@@ -27450,7 +27450,7 @@ impl Program {
         // (and one of a std operator trait that another module of the program imports and the call's module surely does
         // not: crypto-bigint's `modulus.shr(k)` of the inherent `BoxedUint::shr(&self, u32)` in a module that does not
         // name `Shr`, beside the `impl Shr<u32> for BoxedUint` of the module that does)
-        let hidden = if inherent_self && !self.own_src.is_empty() && group.iter().any(|&c| self.imported_std_op(c)) {
+        let hidden = if inherent_self && self.op_imports | self.op_assign_imports != 0 && !self.own_src.is_empty() && group.iter().any(|&c| self.imported_std_op(c)) {
             hidden | self.hidden_traits(&self.op_trait_scopes, || self.op_named_traits(), group.iter().map(|&c| self.sigs[c as usize].impl_trait.as_deref().unwrap_or("")))
         } else {
             hidden
