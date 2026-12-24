@@ -524,7 +524,11 @@ pub(super) fn parse_asm(g: &str, base: crate::parse::Pos) -> Option<(AsmEffect, 
         }
         effect
     } else {
-        if operands.iter().any(|operand| operand.discard || operand.byte_register) || options.iter().any(|x| x == "pure") {
+        // (`pure` only of a comment that writes back what it reads, constant_time_eq's optimizer_hide, `asm!("/* {0} */",
+        // inlateout(reg) value, options(pure, nomem, ..))`: the value as it was. rustc wants an output of a pure one)
+        let pure = options.iter().any(|x| x == "pure");
+        let pure_barrier = templates.iter().all(|template| asm_comment(template)) && operands.iter().any(|operand| operand.inout);
+        if operands.iter().any(|operand| operand.discard || operand.byte_register) || pure && !pure_barrier {
             return None;
         }
         if let [template] = templates.as_slice()
@@ -2630,7 +2634,9 @@ impl Cx<'_> {
                     let cmp = Expr::Binary(op.to_string(), Box::new(deref("__exr_l")), Box::new(deref("__exr_r")), crate::parse::Span::default());
                     let fail_src = if args.len() > 2 {
                         let fmt = format!("assertion `left {op} right` failed: {{}}\n  left: {{:?}}\n right: {{:?}}");
-                        let rest = macro_arg_texts(g)[2..].join(",");
+                        let rest = crate::ast_closure::macro_tail_after(g, 2)
+                            .and_then(|tail| tail.get(1..tail.len().saturating_sub(1)).map(str::to_string))
+                            .unwrap_or_else(|| macro_arg_texts(g)[2..].join(","));
                         format!("{{ let __exr_m = format!({rest}); __exr_panic_fmt::<()>(\"\", &format!({fmt:?}, __exr_m, __exr_l, __exr_r), {l}u32, {c}u32); }}")
                     } else {
                         let fmt = format!("assertion `left {op} right` failed\n  left: {{:?}}\n right: {{:?}}");
@@ -2942,8 +2948,9 @@ impl Cx<'_> {
                 Ok((Some(v), Ty::Bool))
             }
             // (x86's unsigned `div` with the dividend in rdx:rax, num-bigint's div_wide: as Rust, a block that divides
-            //  the wide value and assigns the quotient and remainder places, which inference read too)
-            "asm" if let Some(src) = crate::ast_closure::asm_div(g) => {
+            //  the wide value and assigns the quotient and remainder places, which inference read too; likewise an SSE2
+            //  instruction on xmm registers, constant_time_eq's `pcmpeqb {a}, {b}`: the intrinsic's call, asm_sse2)
+            "asm" if let Some(src) = crate::ast_closure::asm_rust(g) => {
                 if self.user_code && self.unsafe_ok == 0 && self.mstart.line != 0 {
                     return err(self.mstart, "use of inline assembly is unsafe and requires unsafe function or block (E0133)");
                 }
@@ -4060,14 +4067,23 @@ impl Cx<'_> {
                     }
                 }
             }
-            // A concrete Box::<T> supplies the target even when an outer
-            // overloaded call cannot yet supply the expected type.
-            let expected = named.filter(|&t| !has_hole(self.prog, t)).or(expected);
-            let arg = self.peek(&cargs[0]).or(match expected { Some(Ty::Box(i)) => Some(*i), _ => None });
+            // (the Box the path names, `Box::<str>::from(s)`, over what is expected of it: an overloaded `S::from(..)`
+            // whose parameter was guessed before the argument's type was known (jiff-core, #2137))
+            let target = named.filter(|t| !self.prog.has_param(*t) && !has_hole(self.prog, *t)).or(expected);
+            let arg = self.peek(&cargs[0]).or(match target { Some(Ty::Box(i)) => Some(*i), _ => None });
             // (`Box::from(b)` of a Box of that type: `From<T> for T`, the Box itself)
-            if let (Some(a @ Ty::Box(_)), Some(e)) = (arg, expected) {
+            if let (Some(a @ Ty::Box(_)), Some(e)) = (arg, target) {
                 if a == e {
-                    return self.expr(&cargs[0], expected).map(Some);
+                    return self.expr(&cargs[0], target).map(Some);
+                }
+            }
+            // (`Box::<String>::from(s)` of a String: std's `From<T> for Box<T>`, `Box::new(s)`)
+            if let (Some(a @ Ty::Struct(_)), Some(Ty::Box(&t))) = (arg, named) {
+                if a == t {
+                    let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
+                    let bn = crate::parse::Path { call_origin: None, global: false, segs: vec![p.segs[n - 2].clone(), seg("new")], pos: p.pos };
+                    let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, bn)), cargs.to_vec()));
+                    return self.expr(ne, target).map(Some);
                 }
             }
             // (not when the program has its own `impl From<S> for Box<T>` (S a struct or a Box): that impl is the conversion)
@@ -4079,21 +4095,21 @@ impl Cx<'_> {
             // (`Box::from(s)` of a `&str` into a `Box<str>`: a copy, `s.to_string().into_boxed_str()`; of a String, its
             //  bytes, `s.into_boxed_str()` (#315))
             let string_arg = matches!(arg, Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "String");
-            let to_str = matches!(expected, Some(Ty::Box(Ty::Str)));
-            if !user_from && ((matches!(arg, Some(Ty::Ref(_, Ty::Str))) && (to_str || expected.is_none())) || (string_arg && to_str)) {
+            let to_str = matches!(target, Some(Ty::Box(Ty::Str)));
+            if !user_from && ((matches!(arg, Some(Ty::Ref(_, Ty::Str))) && (to_str || target.is_none())) || (string_arg && to_str)) {
                 let sp = crate::parse::Span { start: p.pos, at: p.pos };
                 let owned = if string_arg { cargs[0].clone() } else { Expr::MethodCall(Box::new(cargs[0].clone()), "to_string".into(), vec![], vec![], sp) };
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(owned), "into_boxed_str".into(), vec![], vec![], sp));
                 return self.expr(ne, expected).map(Some);
             }
             // (`Box::from(s)` of a `&[T]` into a `Box<[T]>`: a copy, `s.to_vec().into_boxed_slice()`)
-            let to_slice = matches!(expected, Some(Ty::Box(Ty::Slice(_))));
+            let to_slice = matches!(target, Some(Ty::Box(Ty::Slice(_))));
             // (of a Vec: its buffer, `v.into_boxed_slice()`, std's `From<Vec<T>> for Box<[T]>`)
             let vec_arg = matches!(arg, Some(Ty::Struct(sid)) if self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec");
             if !user_from && to_slice && vec_arg {
                 let sp = crate::parse::Span { start: p.pos, at: p.pos };
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(cargs[0].clone()), "into_boxed_slice".into(), vec![], vec![], sp));
-                return self.expr(ne, expected).map(Some);
+                return self.expr(ne, target).map(Some);
             }
             // An owned array moves into the allocation. Only a shared
             // slice needs to clone its elements.
@@ -4293,6 +4309,14 @@ impl Cx<'_> {
         }
         // (nor a trait's or a type's fn of the name, `<JsValue as NullableIntoWasmAbi>::null()` / `S::null()`)
         if matches!(&**func, Expr::Path(Some(_), _)) || (p.segs.len() >= 2 && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some()) {
+            return Ok(None);
+        }
+        // (nor a trait's default of the name through a type, `Block::zeroed()` of zip's `unsafe trait Pod { fn
+        // zeroed() -> Self { .. } }`, which no `Block::zeroed` of the index names: the type's own path, not mem's)
+        if p.segs.len() >= 2 && {
+            let q = p.segs[p.segs.len() - 2].name.as_str();
+            q == "Self" || q != "MaybeUninit" && (self.prog.struct_index.contains_key(q) || self.prog.aliases.contains_key(q))
+        } {
             return Ok(None);
         }
         if matches!(name.as_str(), "size_of" | "align_of") {
@@ -4924,6 +4948,30 @@ impl Cx<'_> {
     }
 
     /// Fn item to fn pointer value. Generic: type arguments from the turbofish or expected type (`fn(i64) -> i64`)
+    /// The Self of `Tr::m` as a value, m a fn of the trait without self whose only type parameter is Self (`fn
+    /// broadcast(k: u16) -> Self`): from the expected fn pointer's types, else from the fn type inference gave the path
+    /// (the uses of its results, Infer::gen_fn_value), where Tr has an impl for it
+    fn static_trait_fn_self(&self, e: &Expr, tr: &str, m: &str, expected: Option<Ty>) -> Option<Ty> {
+        let decl = self.prog.traits.get(tr)?.iter().copied().find(|&id| self.prog.names[id as usize].rsplit("::").next() == Some(m))?;
+        let sig = &self.prog.sigs[decl as usize];
+        if sig.has_self || sig.trait_of.is_none() || sig.generics.len() != 1 {
+            return None;
+        }
+        let self_of = |t: Ty| {
+            let Ty::Fn(f) = t else { return None };
+            if f.params.len() != sig.params.len() {
+                return None;
+            }
+            let mut sol = vec![None];
+            let fits = sig.params.iter().zip(&f.params).all(|(&want, &got)| self.prog.has_param(got) || has_hole(self.prog, got) || self.prog.match_ty(want, got, &mut sol))
+                && (self.prog.has_param(f.ret) || has_hole(self.prog, f.ret) || self.prog.match_ty(sig.ret, f.ret, &mut sol));
+            sol[0].filter(|&t| fits && !self.prog.has_param(t) && !has_hole(self.prog, t))
+        };
+        let recorded = || self.lets.get(&(e as *const Expr as usize)).copied().and_then(self_of);
+        let st = expected.and_then(self_of).or_else(recorded)?;
+        self.trait_candidate(&format!("{}::{}", self.ty_key(st), m), tr).is_some().then_some(st)
+    }
+
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
         if let Some(Ty::Struct(sid)) = expected
             && self.prog.sigs[id as usize].ret == Ty::Struct(sid)
@@ -5089,6 +5137,7 @@ impl Cx<'_> {
         if sig.is_extern != sig.foreign_abi
             && !wasm_address
             && c_scalar_result(self.prog, &sig).is_none()
+            && !super::c_entry(self.prog, &sig)
             && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg()))
         {
             return err(SP, "a pointer to an extern fn that takes or returns a struct by value is not supported");
@@ -6109,10 +6158,35 @@ impl Cx<'_> {
             if let Some(result) = self.qualified_ord_value(q, p, _expected) {
                 return result;
             }
+            // (`<String as Default>::default` as a value, of a type whose Default is std's or a derive's, which has
+            // no fn of the name (prost's `get_or_insert_with(::core::default::Default::default)`): the prelude's
+            // `__exr_default::<String>`, as for `String::default`)
+            let owner: &crate::parse::Ty = q;
+            if let [.., tr, member] = p.segs.as_slice()
+                && tr.name == "Default" && member.name == "default" && member.args.is_empty()
+                && !self.prog.user_traits.contains("Default")
+                && let Ok(t) = self.parse_ty(owner)
+                && !self.prog.has_param(t) && self.prog.implements(t, "Default")
+                && let Some(&id) = self.prog.index.get("__exr_default")
+            {
+                let mut np = crate::acg::path_of("__exr_default");
+                np.segs[0].args = vec![crate::parse::GArg::Ty(owner.clone())];
+                let ne: &Expr = self.keep_expr(Expr::Path(None, np));
+                return self.fn_value(ne, id, _expected);
+            }
         }
         // (`Tr::m` as a value of an expected `fn(&S, ..) -> R`: the impl's method of the first parameter's type, as
         // `<S as Tr>::m`)
         if q.is_none() && segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && self.prog.traits.contains_key(&segs[0]) {
+            // (a fn of the trait without self, `Word::broadcast` of `fn broadcast(k: u16) -> Self`: Self is where its
+            // result goes, as rustc infers it, not the first parameter's type (aes's `rk.map(Word::broadcast)` into a
+            // `[u64; 88]`, #2142)
+            if let Some(st) = self.static_trait_fn_self(e, &segs[0], &segs[1], _expected)
+                && let Ok(ne) = crate::parse::parse_expr(&format!("<{} as {}>::{}", self.prog.tn(st), segs[0], segs[1]))
+            {
+                let ne: &Expr = self.keep_expr(ne);
+                return self.expr(ne, _expected);
+            }
             if let Some(Ty::Fn(f)) = _expected {
                 // (past its reference, but not for `Ord::max` / `Ord::min`, which take self by value: the `&i32` of
                 // `fn(&'a i32, &'a i32) -> &'a i32` is theirs, for the comparison traits' arm below)
@@ -6780,9 +6854,33 @@ impl Cx<'_> {
         if self.prog.has_param(base) {
             return None;
         }
-        let a = self.prog.assoc_of(base, &p.segs[1].name).filter(|&a| !self.prog.has_param(a))?;
+        // (Self's in an impl of a trait that declares it: the impl's own, `<Self as Mul<Complex<usize>>>::Output`, not
+        // another impl's of the self type (num-complex's `Self::Output::new(..)` in `impl Mul<Complex<usize>> for
+        // usize`, beside std's `impl Mul for usize`))
+        let own = (head == "Self").then(|| {
+            let sig = self.prog.sigs.get(self.root as usize)?;
+            let tr = sig.impl_trait.as_deref()?;
+            let args = match self.prog.impl_fn_targs.get(&self.root) {
+                Some(args) => args.clone(),
+                None => {
+                    let pattern = self.prog.generic_impl_fn_targs.get(&self.root)?;
+                    let actual = sig.generics.iter().map(|(name, _)| self.env.params.iter().find(|(n, _)| n == name).map(|p| p.1)).collect::<Option<Vec<Ty>>>()?;
+                    pattern.iter().map(|&t| self.prog.subst(t, &actual)).collect()
+                }
+            };
+            self.prog.assoc_of_targs(base, tr, &args, &p.segs[1].name).filter(|&a| !self.prog.has_param(a))
+        }).flatten();
+        let a = match own {
+            Some(a) => a,
+            None => self.prog.assoc_of(base, &p.segs[1].name).filter(|&a| !self.prog.has_param(a))?,
+        };
         let rest: Vec<String> = p.segs[2..].iter().map(|s| s.text.clone()).collect();
-        let Ok(Expr::Path(None, np)) = crate::parse::parse_expr(&format!("{}::{}", self.prog.tn(a), rest.join("::"))) else { return None };
+        // (a generic struct's instance by its turbofish in an expression's path, `Complex::<usize>::new`)
+        let mut owner = self.prog.tn(a);
+        if matches!(a, Ty::Struct(_)) && let Some(i) = owner.find('<').filter(|&i| i > 0) {
+            owner.insert_str(i, "::");
+        }
+        let Ok(Expr::Path(None, np)) = crate::parse::parse_expr(&format!("{owner}::{}", rest.join("::"))) else { return None };
         Some(Path { call_origin: None, pos: p.pos, ..np })
     }
 

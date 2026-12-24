@@ -8875,11 +8875,17 @@ fn hr_proj_targ(prog: &Program, rg: &mut Rg, pt: &PTy, t: Ty, sp: Sp) -> Option<
 }
 
 /// Whether the function of placeholder s bounds its parameter by 'static (`P: 'static`)
+/// (or, s an associated type of one of its parameters' placeholders, that associated type: `S::Stream: 'static`, which
+/// an `async fn`'s body asks of a call's `B: 'static` (tonic's `Grpc::server_streaming`))
 fn placeholder_static_bound(prog: &Program, s: u32) -> bool {
-    prog.placeholder_owner(s).is_some_and(|(f, k)| {
+    let static_of = |s: u32, assoc: Option<&str>| prog.placeholder_owner(s).is_some_and(|(f, k)| {
         let sig = &prog.sigs[f as usize];
-        sig.generics.get(k as usize).is_some_and(|(n, bs)| bs.iter().any(|b| b.trim() == "'static") || sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == n && *c == R_STATIC)))
-    })
+        sig.generics.get(k as usize).is_some_and(|(n, bs)| match assoc {
+            None => bs.iter().any(|b| b.trim() == "'static") || sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == n && *c == R_STATIC)),
+            Some(name) => sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| *c == R_STATIC && g.strip_prefix(n.as_str()).and_then(|g| g.strip_prefix("::")) == Some(name))),
+        })
+    });
+    static_of(s, None) || prog.assoc_placeholder_of(s).is_some_and(|(base, _, name)| static_of(base, Some(&name)))
 }
 
 /// The tag in the low bit of a region-check key (an `Expr`'s address, which is aligned) that marks the borrow of a

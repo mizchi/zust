@@ -1,0 +1,6 @@
+2
+data provided contains a nul byte | Error { kind: InvalidInput, message: "data provided contains a nul byte" } | InvalidInput
+data provided contains a nul byte
+created before now: true
+same birth time: true
+same as lstat: true
