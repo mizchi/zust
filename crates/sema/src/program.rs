@@ -5814,8 +5814,10 @@ impl Program {
                 p.targ_traits.insert(tr.to_string());
             }
         }
-        // (or with two impls for one type, `impl Mul<u8> for S` beside `impl Mul<S> for S`: the arguments choose)
-        let mut heads: FxMap<&str, Vec<(&TySyn, &[TySyn])>> = FxMap::default();
+        // (or with two impls for one type, `impl Mul<u8> for S` beside `impl Mul<S> for S`: the arguments choose. So
+        // too for two whose types overlap, rustix's `impl<T> Buffer<T> for &mut [T]` beside `impl<T> Buffer<T> for &mut
+        // [MaybeUninit<T>]`, both for a `&mut [MaybeUninit<u8>]` (xattr's `B: Buffer<u8>`'s `B::Output`))
+        let mut heads: FxMap<&str, Vec<(&TySyn, &[TySyn], Vec<&str>)>> = FxMap::default();
         for sm in &sums[..user.min(sums.len())] {
             let (Some(tr), Some(st)) = (sm.impl_trait.as_deref().filter(|_| !sm.impl_trait_args.is_empty()), sm.impl_self_ty.as_ref()) else { continue };
             let tr = tr.split('<').next().unwrap_or(tr).trim();
@@ -5823,11 +5825,18 @@ impl Program {
             if p.targ_traits.contains(tr) {
                 continue;
             }
+            let generics: Vec<&str> = sm.impl_generics.iter().map(|(name, _)| name.as_str()).collect();
             let of = heads.entry(tr).or_default();
-            if of.iter().any(|(t, a)| *t == st && *a != sm.impl_trait_args.as_slice()) {
+            if of.iter().any(|(t, a, g)| {
+                if *t == st {
+                    *a != sm.impl_trait_args.as_slice()
+                } else {
+                    syn_may_overlap(t, g, st, &generics)
+                }
+            }) {
                 p.targ_traits.insert(tr.to_string());
             } else {
-                of.push((st, &sm.impl_trait_args));
+                of.push((st, &sm.impl_trait_args, generics));
             }
         }
         if !p.targ_traits.is_empty() {
@@ -29216,6 +29225,24 @@ struct WideArrayAssoc {
     value: Ty,
 }
 
+
+/// Whether two impls' self types, a's with the generics ga and b's with gb, may be one type: a generic of either
+/// matches any type (`&mut [T]` and `&mut [MaybeUninit<T>]`)
+fn syn_may_overlap(a: &TySyn, ga: &[&str], b: &TySyn, gb: &[&str]) -> bool {
+    let generic = |t: &TySyn, g: &[&str]| matches!(t, TySyn::Named(n) if g.contains(&n.as_str()));
+    if generic(a, ga) || generic(b, gb) {
+        return true;
+    }
+    let all = |xs: &[TySyn], ys: &[TySyn]| xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| syn_may_overlap(x, ga, y, gb));
+    match (a, b) {
+        (TySyn::Ref(m, x), TySyn::Ref(n, y)) | (TySyn::Ptr(m, x), TySyn::Ptr(n, y)) => m == n && syn_may_overlap(x, ga, y, gb),
+        (TySyn::Slice(x), TySyn::Slice(y)) | (TySyn::Array(x, _), TySyn::Array(y, _)) => syn_may_overlap(x, ga, y, gb),
+        (TySyn::App(n, xs), TySyn::App(m, ys)) => n == m && all(xs, ys),
+        (TySyn::Tuple(xs), TySyn::Tuple(ys)) => all(xs, ys),
+        (TySyn::Assoc(..), _) | (_, TySyn::Assoc(..)) => true,
+        _ => a == b,
+    }
+}
 
 /// t names n: the type parameter, a path's first segment or an associated type's base
 fn syn_names(t: &TySyn, n: &str) -> bool {

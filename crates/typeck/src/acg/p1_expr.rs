@@ -12420,12 +12420,19 @@ impl Cx<'_> {
                         } else if let Some(st) = self.seg_self
                             && !(self.is_prelude_sub_declaration(id) && matches!(wa.as_slice(), [rhs] if self.has_structured_sub_bound(st, *rhs)))
                         {
-                            let owner = match st {
+                            // (an impl for a reference type, `impl<T> Buf<T> for &mut [MaybeUninit<T>]`, is the
+                            // referent's `__ref_m`, as a method call's)
+                            let (mut referent, mut refs) = (st, 0);
+                            while let Ty::Ref(_, inner) = referent {
+                                referent = *inner;
+                                refs += 1;
+                            }
+                            let owner = match referent {
                                 Ty::Array(..) => "__array".into(),
                                 Ty::Slice(_) => "__slice".into(),
-                                _ => self.ty_key(st),
+                                ty => self.ty_key(ty),
                             };
-                            let name = format!("{owner}::{}", p.segs[1].name);
+                            let name = format!("{owner}::{}{}", "__ref_".repeat(refs), p.segs[1].name);
                             let text_target = if tr == "AsRef" && !self.prog.as_ref_text_targets.is_empty()
                                 && wa.as_slice() == [Ty::Str]
                                 && let [GArg::Ty(written)] = p.segs[0].args.as_slice()
