@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798103286535,
+  "lastUpdate": 1798103297616,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -368608,6 +368608,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 550.145,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f26556ae4e312fabf7fab721bae2b65b6cccb079",
+          "message": "feat(zustscript): optional fields `note?: T` (#2553)\n\n* zustscript: an Option<T> is `T | undefined` in JS, everywhere\n\n`Some(x)` is `x` and `None` is `undefined`: in records, arrays, callbacks\nand generics, as the arguments and results of exported functions were\nalready. TS and zustscript hold the same values, so nothing is converted\non the way: the `$ts_` / `$z_` wrappers and the conversions of an extern's\narguments are gone. `null` from JS reads as `None` too.\n\n`Some(None)` and `Some(())` would be mistaken for `None`: they are in a box,\n`{ $some: true, _0: undefined }`. A `Some` of a type parameter's value looks\nat run time whether it needs one.\n\nA record's `Option` field is `x?: T | undefined` in the `.d.ts`. To wasm an\n`Option` goes as before; the byte schema has an `[\"opt\", schema]` for it.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* zustscript: read TS's optional fields as Option\n\n`import type` reads a field `x?: T` or `x: T | undefined` as `Option<T>`,\nwhose JS value is the same, in records and in a union's members. It was an\nerror that made the whole type unusable. `null` beside `undefined` reads as\n`None`. A field that takes only `null` is still an error: zsc writes\n`undefined` for `None`.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* feat(zustscript): optional fields `note?: T`\n\n`note?: T` in a record type is an `Option<T>` that a record literal or a JSX element may leave out, and that takes a\n`T` as it is (`note: \"x\"` is `Some(\"x\")`). A TS field `x?: T` read with `import type` may be left out too.\n\nAlso: an optional tag of a TS union (`kind?: \"a\"`) at the end of a line was read as a required one.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n* fix(zustscript): a TS field's `null` is read as `undefined`\n\nA field `zip?: string | null` returned as it is gave TS a `null` under the type `string | undefined`.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-24T08:40:48Z",
+          "tree_id": "935a0fd8448cb2986c89c47f2dd8134d87cd966b",
+          "url": "https://github.com/mizchi/zust/commit/f26556ae4e312fabf7fab721bae2b65b6cccb079"
+        },
+        "date": 1798103296169,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 0.94,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.184,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.222,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 47.531,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.372,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.498,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.743,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 676.97,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 545.965,
             "unit": "MiB"
           }
         ]
