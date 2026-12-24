@@ -28708,9 +28708,10 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
                 _ => break,
             }
         }
-        let x = x.as_str();
+        // (an instance, `Into<JObject<'local>>` (jni): the type's impls of From, whatever its arguments)
+        let x = x.split('<').next().unwrap_or(&x);
         let local = sums[..user].iter().any(|s| s.structs.iter().any(|d| d.0 == x) || s.enums.iter().any(|d| d.0 == x));
-        if !local || matches!(c, TySyn::Named(n) if n == x) {
+        if !local || matches!(c, TySyn::Named(n) | TySyn::App(n, _) if n == x) {
             return false;
         }
         return !sums.iter().any(|s| match s.impl_trait.as_deref() {
