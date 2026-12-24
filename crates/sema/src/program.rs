@@ -25650,8 +25650,6 @@ impl Program {
             TySyn::App(n, a) => (n, a),
             _ => return None,
         };
-        // (not a module's trait (`m__Bar` flattened), whose privacy is not checked here: a private one named through a
-        // glob import is an error)
         if !self.is_bare_dyn_trait(n, names) {
             return None;
         }
@@ -25681,7 +25679,7 @@ impl Program {
         {
             return true;
         }
-        !name.contains("__") && (self.traits.contains_key(name) || self.trait_decls.contains(name))
+        (self.traits.contains_key(name) || self.trait_decls.contains(name))
             && !self.struct_index.contains_key(name) && !self.aliases.contains_key(name) && names(name).is_none()
     }
 

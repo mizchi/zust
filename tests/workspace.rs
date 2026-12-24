@@ -3075,6 +3075,13 @@ fn workspace_uses_the_edition_of_each_crate() {
     let ws = dir.join("ws.txt");
     std::fs::write(&ws, "lib legacy legacy.rs edition=2015\nbin app app.rs legacy edition=2024\n").unwrap();
     std::fs::write(dir.join("legacy.rs"), r#"
+mod args {
+    trait DisplayArg {}
+    impl DisplayArg for u8 {}
+    fn as_base(s: &u8) -> &DisplayArg { s }
+    pub fn check() { let _ = as_base(&1); }
+}
+pub fn legacy_object() { args::check(); }
 pub type Object<'a> = &'a std::fmt::Debug;
 pub type ObjectWithDefault<T = &'static std::fmt::Debug> = (T,);
 pub struct WrapperWithDefault<T = &'static std::fmt::Debug>(pub T);
@@ -3127,6 +3134,7 @@ emit_item!();
 fn with_defaults(_: legacy::ObjectWithDefault, _: legacy::WrapperWithDefault) -> u8 { 4 }
 
 fn main() {
+    legacy::legacy_object();
     let debug: &'static dyn std::fmt::Debug = &0u8;
     println!("{} {} {}", legacy::one(debug), legacy::two(debug), legacy::count_patterns!(Some(_) | None));
     println!("{} {} {}", with_defaults((debug,), legacy::WrapperWithDefault(debug)),
