@@ -1926,6 +1926,8 @@ impl Cx<'_> {
     }
 
     fn fmt_imports_at(&self, pos: Sp) -> u16 {
+        // The program's imports do not extend into the injected standard library.
+        if !self.user_code { return 0; }
         let (line, column) = self.origin.diagnostic_pos(pos);
         self.prog.fmt_imports_at((line, column - 1))
     }
@@ -1939,7 +1941,7 @@ impl Cx<'_> {
         let visible_debug = debug && (imports & 2 != 0 || inside == Some("Debug"));
         // Both traits may have been imported by different modules. In an
         // impl the trait itself is known to be in the current scope.
-        if visible_display && visible_debug && !matches!(inside, Some("Display" | "Debug")) {
+        if visible_display && visible_debug {
             return err(pos, "multiple applicable items in scope (E0034)");
         }
         let pick = |d, g| match (d, g) {
@@ -2849,6 +2851,25 @@ impl Cx<'_> {
             && self.prog.multi_trait_methods.contains(method) && self.ambiguous_bound_method(recv, method)
         {
             return err(msp.at, format!("multiple applicable items in scope {}", super::RIGID_METHOD_AMBIGUITY));
+        }
+        if self.user_code && self.explicit_trait.is_none()
+            && self.prog.has_receiver_competition(method)
+            && let Some(rt) = self.peek(recv)
+            && let Some((id, derefs, borrow)) = self.prog.competing_receiver(rt, method)
+        {
+            self.check_unsafe_call(id, msp.at)?;
+            let mut t = rt;
+            for _ in 0..derefs {
+                let Ty::Ref(m, inner) = t else { break };
+                if !m && borrow == Some(true) {
+                    return err(msp.at, "cannot borrow data in a shared reference as mutable (E0596)");
+                }
+                t = *inner;
+            }
+            if derefs != 0 && borrow.is_none() && !self.prog.implements(t, "Copy") && !self.has_structured_bound("Copy", t, &[]) {
+                return err(msp.at, format!("cannot move out of borrowed content of type `{}` (E0507)", self.prog.tn(t)));
+            }
+            return self.ref_impl_call(recv, id, derefs, borrow, gargs, margs, expected, msp);
         }
         // (a method of an impl for a reference of two levels or more, `x.foo()` of `x: &&&Foo` with `impl Tr for &&&Foo`
         // beside Foo's own `fn foo(self)`: rustc's probe takes the step whose self type the receiver is first
@@ -11084,7 +11105,19 @@ impl Cx<'_> {
                     self.rg_prim_recv(x, recv, 0);
                 }
                 let args: Vec<&Expr> = margs.iter().collect();
-                return self.call_fn(id, Some((r, Ty::Ref(true, intern(t)))), &args, tf, expected, SP).map(Some);
+                let receiver = Ty::Ref(true, intern(t));
+                let temps = self.bk.call_temps.len();
+                // A primitive autoref is reserved during argument evaluation
+                // and activated while borrows from those arguments are live.
+                if self.bk_on() && !args.is_empty() && through == 0
+                    && let Some(ev) = self.bk_recv_ev(recv, receiver, false)
+                    && let Some(temp) = self.reserve_method_receiver(&ev)
+                {
+                    self.bk.activate = Some((ev, temp));
+                }
+                let result = self.call_fn(id, Some((r, receiver)), &args, tf, expected, msp.at);
+                self.bk_call_temps_end(temps);
+                return result.map(Some);
             }
         }
         // (`a.loan()` / `id(&a).loan()` with `fn loan(&self) -> &Self`: the address of a itself, not of a copy, so the
@@ -19634,6 +19667,13 @@ impl Cx<'_> {
             Some(start)
         } else {
             None
+        };
+        // At the final unsizing step the autoref still addresses the array.
+        // Supply slice metadata only to a method taking a slice receiver.
+        let (v, vt) = match (vt, self.prog.sigs[f as usize].params.first()) {
+            (Ty::Ref(m, Ty::Array(elem, n)), Some(Ty::Ref(_, Ty::Slice(_)))) =>
+                (self.make_fat(v, *n as i64), Ty::Ref(m, intern(Ty::Slice(elem)))),
+            _ => (v, vt),
         };
         let result = self.call_fn(f, Some((v, vt)), &args, tf, expected, call_pos);
         if let Some(start) = temps {

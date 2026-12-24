@@ -9946,6 +9946,16 @@ impl Inf<'_> {
             }
             matches!(g, Some(Ty::Param(_)))
         };
+        if self.user && named.is_none() && self.prog.has_receiver_competition(n) && !of_param(self) {
+            let receiver = self.expr(recv);
+            self.pre_recv = Some((recv as *const Expr as usize, receiver));
+            if let Some(ty) = self.resolve(receiver)
+                && let Some((id, derefs, borrow)) = self.prog.competing_receiver(ty, n)
+                && let Some(result) = self.apply_pick(ty, id, derefs, borrow, tf, args, expected)
+            {
+                return result;
+            }
+        }
         if self.user && named.is_none() && self.prog.has_scoped_scalar_method(n) && !of_param(self)
             && let Some((line_base, first_col)) = self.source_origin
             && at.line != 0
@@ -10183,6 +10193,9 @@ impl Inf<'_> {
         }
         if let Some(m) = autoref {
             st = Ty::Ref(m, intern(st));
+        }
+        if let (Ty::Ref(m, Ty::Array(elem, _)), Some(Ty::Ref(_, Ty::Slice(_)))) = (st, prog.sigs[f as usize].params.first()) {
+            st = Ty::Ref(m, intern(Ty::Slice(elem)));
         }
         if matches!(prog.recv_code(f), 1 | 2) {
             st = match st {
@@ -11084,6 +11097,7 @@ impl Inf<'_> {
         if n == "clone" && args.is_empty() {
             if let Some(t @ Ty::Ref(..)) = self.resolve(r) {
                 let declared = self.gen_root.zip(self.gen_ty(recv, 0));
+                if self.prog.derived_clone_first(t) && let Ty::Ref(_, inner) = t { return self.known(*inner); }
                 if let Some(t) = self.prog.ref_clone(t, declared) {
                     return self.known(t);
                 }

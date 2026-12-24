@@ -549,6 +549,8 @@ impl Cx<'_> {
             return Ok(None);
         }
         let receiver_ty = self.peek(receiver);
+        // A derived Clone takes &S before autoderef can reach S::clone(self).
+        let derived_first = receiver_ty.is_some_and(|ty| self.prog.derived_clone_first(ty));
         // (a where clause of the fn's or of its impl's header gives the referent Clone, `impl<T> P<T> where P<T>:
         // Clone`: the value's clone, a `P<T>`, below)
         let by_where = matches!(receiver_ty, Some(Ty::Ref(false, i @ Ty::Struct(_))) if self.prog.where_clone(self.root, *i));
@@ -681,7 +683,7 @@ impl Cx<'_> {
                 t = *i;
             }
             if let Ty::Struct(sid) = t {
-                if self.prog.method(sid, "clone").is_some() || user_clone(sid) {
+                if !derived_first && (self.prog.method(sid, "clone").is_some() || user_clone(sid)) {
                     return Ok(None);
                 }
             }
@@ -702,7 +704,7 @@ impl Cx<'_> {
         let (a, t) = self.ord_addr(v, vt);
         // (when, after evaluating without knowing the type, it turns out to be a type with its own clone)
         if let Ty::Struct(sid) = t {
-            if let Some(id) = self.prog.method(sid, "clone") {
+            if !derived_first && let Some(id) = self.prog.method(sid, "clone") {
                 for source in sources {
                     self.bk.src(source);
                 }

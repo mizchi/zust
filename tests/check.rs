@@ -19339,3 +19339,67 @@ fn item_errors_match_in_check_and_build() {
     assert!(errors.iter().any(|d| (d.line, d.col) == (9, 15) && d.msg.contains("E0276")), "{errors:?}");
     assert!(errors.iter().any(|d| (d.line, d.col) == (9, 9) && d.msg.contains("E0277")), "{errors:?}");
 }
+
+#[test]
+fn receiver_steps_preserve_borrow_errors_and_fmt_ambiguity() {
+    let check = |src: &str| Session::new(Options { edition: 2021, ..Options::default() }).check(src);
+    let src = "trait Tc { fn abs(&mut self, x: &u8) -> u8; }
+impl Tc for u8 { fn abs(&mut self, x: &u8) -> u8 { *self + *x } }
+fn main() { let mut n = 3u8; n.abs(&n); }";
+    let errors = check(src);
+    assert!(errors.iter().any(|e| e.msg.contains("also borrowed as immutable")), "{errors:?}");
+    let copy = src.replace("x: &u8", "x: u8").replace("+ *x", "+ x").replace("abs(&n)", "abs(n)");
+    assert!(check(&copy).is_empty());
+    for (inherent, ext, target, code) in [
+        ("self", "&self", "&mut S", "E0507"),
+        ("self", "&mut self", "&S", "E0596"),
+    ] {
+        let src = format!("struct S(u32);
+trait Tr {{ fn m({ext}) -> u32; }}
+impl S {{ fn m({inherent}) -> u32 {{ 50 }} }}
+impl Tr for {target} {{ fn m({ext}) -> u32 {{ 1 }} }}
+fn main() {{ let s = S(7); (&&s).m(); }}");
+        let errors = check(&src);
+        assert!(errors.iter().any(|e| e.msg.contains(code)), "{src}\n{errors:?}");
+    }
+    for imports in ["Debug", "Debug, Display"] {
+        let src = format!("use std::fmt::{{self, {imports}}};
+struct W(&'static str);
+impl fmt::Display for W {{
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {{ self.0.fmt(f) }}
+}}
+fn main() {{}}");
+        let errors = check(&src);
+        assert!(errors.iter().any(|e| e.line == 4 && e.msg.contains("E0034")), "{src}\n{errors:?}");
+    }
+}
+
+#[test]
+fn imported_traits_at_the_same_receiver_step_are_ambiguous() {
+    for src in [
+        "trait ToPrimitive { fn to_int(&self) -> isize { 0 } }
+impl ToPrimitive for isize {}
+trait Add { fn to_int(&self) -> isize; fn sum(&self) -> isize; }
+impl Add for isize {
+    fn to_int(&self) -> isize { *self }
+    fn sum(&self) -> isize { self.to_int() }
+}
+fn main() {}",
+        "mod t {
+    pub trait A { fn val(&self) -> u8; }
+    pub trait B { fn val(&self) -> u16; }
+    impl A for u32 { fn val(&self) -> u8 { 1 } }
+    impl B for u32 { fn val(&self) -> u16 { 1000 } }
+}
+use t::{A, B};
+fn main() { let _ = 5u32.val(); }",
+        "mod a { pub trait ExtA { fn pick(&self) -> u8 { 1 } } impl<T> ExtA for T {} }
+mod b { pub trait ExtB { fn pick(&self) -> u32 { 1000 } } impl<T> ExtB for T {} }
+use a::ExtA;
+use b::ExtB;
+fn main() { let _ = 5u8.pick(); }",
+    ] {
+        let errors = Session::new(Options { edition: 2021, ..Options::default() }).check(src);
+        assert!(errors.iter().any(|e| e.msg.contains("E0034")), "{src}\n{errors:?}");
+    }
+}
