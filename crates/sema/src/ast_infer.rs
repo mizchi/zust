@@ -631,6 +631,7 @@ pub type MacroArgs = crate::fxhash::FxMap<usize, Vec<Expr>>;
 
 #[derive(Default)]
 struct OsTextHints {
+    options: crate::fxhash::FxMap<u32, crate::program::OsText>,
     values: crate::fxhash::FxMap<u32, crate::program::OsText>,
     calls: Vec<(crate::parse::Pos, u64)>,
 }
@@ -3521,19 +3522,25 @@ impl Inf<'_> {
             }
             Pat::TupleStruct(p, elems) => {
                 let option_path = self.path_values.get(&v).and_then(|path| path.unwrap(PathWrapper::Option));
+                let option_text = self.os_texts.as_deref().and_then(|h| h.options.get(&v)).copied();
                 let (v, mode) = self.auto_deref(v, mode);
                 let fts: Vec<u32> = if let Some((sid, vi)) = self.variant_by(p).or_else(|| self.variant_of_value(p, v)) {
                     let value = self.resolve(v);
                     let sid = self.prog.specialized_cow_variant(sid, value).unwrap_or(sid);
                     self.pat_turbofish(v, p, sid);
                     let fields = self.pat_fields(v, sid, Some(vi));
-                    if let Some(path) = option_path
+                    if (option_path.is_some() || option_text.is_some())
                         && let [(_, payload)] = fields.as_slice()
                         && self.prog.structs[sid as usize].variants[vi].name == "Some"
                         && self.prog.struct_index.get("Option") == Some(&self.prog.base_of(sid))
                         && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&item| item >= self.prog.std_items_from)
                     {
-                        self.path_values.insert(*payload, path);
+                        if let Some(path) = option_path {
+                            self.path_values.insert(*payload, path);
+                        }
+                        if let Some(kind) = option_text {
+                            self.set_os_text(*payload, kind);
+                        }
                     }
                     fields.into_iter().map(|f| f.1).collect()
                 } else if let Some(sid) = self.struct_by(p).or_else(|| self.struct_by_turbofish(p)) {
@@ -9542,10 +9549,15 @@ impl Inf<'_> {
     }
 
     fn record_written_os_text(&mut self, variable: u32, ty: &PTy) {
-        if let Ok(ty) = crate::ast_types::tysyn(ty, None)
-            && let Some(kind) = self.prog.os_text_type(&ty)
-        {
+        let Ok(ty) = crate::ast_types::tysyn(ty, None) else { return };
+        if let Some(kind) = self.prog.os_text_type(&ty) {
             self.set_os_text(variable, kind);
+        } else if let TySyn::App(name, args) = &ty
+            && matches!(name.as_str(), "Option" | "std::option::Option" | "core::option::Option")
+            && let [inner] = args.as_slice()
+            && let Some(kind) = self.prog.os_text_type(inner)
+        {
+            self.os_texts.get_or_insert_with(Box::default).options.insert(variable, kind);
         }
     }
 

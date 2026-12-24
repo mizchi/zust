@@ -27,7 +27,15 @@ fn flag(s: &OsStr) -> (bool, bool) {
     let trimmed = s.trim_left_matches(b'-');
     (s.starts_with(b"--"), trimmed.starts_with(b"af"))
 }
+fn equals(value: Option<&OsStr>) -> bool {
+    if let Some(s) = value {
+        return s.starts_with(&[b'=']) && s.trim_left_matches(b'=').starts_with(b"af");
+    }
+    false
+}
 fn main() {
+    assert!(equals(Some(OsStr::new("=test"))));
+    assert!(!equals(None));
     println!(
         "{:?} {:?} {}",
         flag(OsStr::new("--test")),
