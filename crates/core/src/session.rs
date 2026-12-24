@@ -214,7 +214,7 @@ pub struct Analysis {
     pub reflection_key: std::sync::OnceLock<Key>,
     /// 依存するクレートのテキストの範囲と、そこから見えるクレート (CrateCtx::dep_ranges)
     pub dep_ranges: Vec<(u32, u32, Vec<usize>, u32)>,
-    /// The definitions of the program's associated types (not the prelude's), for the functions' cache keys: all of
+    /// Trait headers, trait impl headers and associated type definitions for function cache keys: all of
     /// them, and those of each dependency crate (by dep_ranges' index). A function's types and region check read an
     /// associated type's value (`<() as Foo>::Out`, its lifetimes too), which its body and signatures do not show
     pub assoc_keys: (Key, Vec<Key>),
@@ -1040,6 +1040,20 @@ impl Analysis {
     fn assoc_keys(&self) -> (Key, Vec<Key>) {
         let mut all: Key = 0;
         let mut per = vec![0; self.dep_ranges.len()];
+        // An impl with no members can still change which blanket impl applies.
+        // There is no method signature in a caller's references to invalidate it.
+        // Include only headers so edits to method bodies retain their usual scope.
+        let headers = self.items.iter().take(self.prog.prelude_from as usize).enumerate()
+            .filter_map(|(i, it)| matches!(it.kind, ItemKind::TraitHeader).then_some(i));
+        let impls = self.prog.tdb.clauses.values().flatten().map(|c| c.item)
+            .filter(|&i| i < self.prog.prelude_from as usize && matches!(self.items[i].kind, ItemKind::ImplHeader));
+        for ii in headers.chain(impls) {
+            let k = self.items[ii].def_hash;
+            all ^= k;
+            if let Some(c) = self.crate_of_item(ii) {
+                per[c] ^= k;
+            }
+        }
         for (i, &ii) in self.prog.assoc_items.iter().enumerate() {
             if ii >= self.prog.prelude_from {
                 continue;

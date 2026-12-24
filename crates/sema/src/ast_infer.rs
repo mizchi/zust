@@ -3678,6 +3678,18 @@ impl Inf<'_> {
                     }
                 }
             }
+            (Pat::Struct(_, patterns, _), Ty::Struct(id)) => {
+                let base = &self.prog.structs[self.prog.base_of(id) as usize];
+                let args = &self.prog.structs[id as usize].args;
+                if base.variants.is_empty() && base.generics.len() == args.len() {
+                    for (name, pat) in patterns {
+                        if let Some((_, field, _)) = base.fields.iter().find(|(n, _, _)| n == name) {
+                            let ty = self.prog.subst(*field, args);
+                            self.written_pattern_bindings(pat, ty, start);
+                        }
+                    }
+                }
+            }
             (Pat::TupleStruct(path, patterns), Ty::Struct(id)) => {
                 let base = self.prog.base_of(id);
                 let Some((owner, variant)) = self.variant_by(path) else { return };
