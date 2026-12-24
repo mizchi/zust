@@ -12410,7 +12410,7 @@ fn validate_doc_comments(s: &[u8], docs: Vec<(usize, usize)>) -> Result<(), Stri
 }
 
 /// Whether n is a primitive type's name (`u8`, `char`, `str`, ..)
-fn is_primitive_name(n: &[u8]) -> bool {
+pub(crate) fn is_primitive_name(n: &[u8]) -> bool {
     matches!(
         n,
         b"bool" | b"char" | b"str" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize" | b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize" | b"f16" | b"f32" | b"f64" | b"f128"
