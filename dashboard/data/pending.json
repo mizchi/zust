@@ -1,1 +1,1 @@
-[{"pr": 2561, "title": "zustscript: records without a name (`{ x: 1 }`, `{ ...t, done: true }`)", "head": "claude/zsc-anon-records", "base": "main", "draft": false, "commit": "710d1182", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
+[{"pr": 2562, "title": "zustscript: parameters that are taken apart, `fn Row({ todo }: Props)`", "head": "claude/zsc-param-patterns", "base": "main", "draft": false, "commit": "7c1df2ce", "run_pass_gain": 0, "check_pass_gain": 0, "build_pass_gain": 0, "compile_fail_gain": 0}]
