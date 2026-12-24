@@ -7293,10 +7293,9 @@ impl Cx<'_> {
                         [Ty::Struct(receiver)]
                     }
                     Some(&receiver) if ds.has_self
-                        && let Some((base, Ty::Param(0))) = self.prog.rc_receiver(receiver) =>
+                        && let Some((_, Ty::Param(0))) = self.prog.dyn_owner(receiver) =>
                     {
-                        let receiver = self.prog.instantiate(base, vec![t]).or_else(|error| err(span, error))?;
-                        [Ty::Struct(receiver)]
+                        [self.prog.subst(receiver, &[t])]
                     }
                     _ => {
                         fns.push(u32::MAX);
@@ -8312,9 +8311,9 @@ impl Cx<'_> {
         let by_box = matches!(ds.params.first(), Some(Ty::Box(_)));
         let pin = ds.params.first().and_then(|&ty| self.prog.pinned_reference(ty))
             .filter(|&(_, target)| target == Ty::Param(0));
-        let rc = ds.params.first().and_then(|&ty| self.prog.rc_receiver(ty))
+        let owned_receiver = ds.params.first().and_then(|&ty| self.prog.dyn_owner(ty))
             .filter(|&(_, target)| target == Ty::Param(0));
-        if !ds.has_self || (pin.is_none() && rc.is_none() && !matches!(ds.params.first(), Some(Ty::Ref(..) | Ty::Box(_))))
+        if !ds.has_self || (pin.is_none() && owned_receiver.is_none() && !matches!(ds.params.first(), Some(Ty::Ref(..) | Ty::Box(_))))
             || ds.generics.len() > 1 + targs.len()
         {
             return err(SP, format!("`{}` cannot be called through `dyn` (it needs `&self`)", self.prog.names[decls[idx] as usize]));
@@ -8329,9 +8328,12 @@ impl Cx<'_> {
                 self.mark_moved(recv);
             }
         }
-        let (fat, receiver_drop) = if let Some((base, _)) = rc {
-            let Some(ty) = recv_ty.filter(|&ty| self.prog.rc_receiver(ty) == Some((base, Ty::Dyn(crate::types::intern_str(tr_full))))) else {
-                return err(span.at, format!("`{name}` requires an owned `{}<dyn {tr}>` receiver", self.prog.structs[base as usize].name));
+        let (fat, receiver_drop) = if let Some((kind, _)) = owned_receiver {
+            let Some(ty) = recv_ty.filter(|&ty| self.prog.dyn_owner(ty) == Some((kind, Ty::Dyn(crate::types::intern_str(tr_full))))) else {
+                if let crate::program::DynOwner::Shared(base) = kind {
+                    return err(span.at, format!("`{name}` requires an owned `{}<dyn {tr}>` receiver", self.prog.structs[base as usize].name));
+                }
+                return err(span.at, format!("`{name}` requires a pinned owning receiver"));
             };
             let value = self.consume_dyn_owner(recv, fat, ty, recv_temp)?;
             // An argument can return before the method takes this receiver.
@@ -8479,7 +8481,7 @@ impl Cx<'_> {
         // shared reservation while the arguments are evaluated, whose loans are held to the call; the `&mut` loan then)
         let mut two_phase = None;
         let mut hold = None;
-        if self.bk_on() && !by_box && rc.is_none() {
+        if self.bk_on() && !by_box && owned_receiver.is_none() {
             if let (Expr::MethodCall(recv, ..), Some(&Ty::Ref(m, _))) = (mc, self.prog.sigs[decl as usize].params.first()) {
                 let flows = self.bk_ret_from(decl, 0);
                 if m && borrowck::root_local(recv).is_some_and(|n| margs.iter().any(|a| borrowck::mentions(a, n))) {
@@ -8516,7 +8518,7 @@ impl Cx<'_> {
         let argument_temps = self.bk.call_temps.len();
         let r = self.indirect_call(
             Indirect::Vtable {
-                object: fat, index: slot, caller, receiver_by_address: pin.is_some() || rc.is_some(), receiver_drop,
+                object: fat, index: slot, caller, receiver_by_address: pin.is_some() || owned_receiver.is_some(), receiver_drop,
                 declaration: Some(decl),
             },
             &ps, ret, &args, SP,

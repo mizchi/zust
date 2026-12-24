@@ -178,6 +178,14 @@ impl FnSig {
     }
 }
 
+/// An owning receiver passed as an aggregate when calling a trait object.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DynOwner {
+    Shared(u32),
+    PinnedBox,
+    PinnedShared(u32),
+}
+
 /// The environment for resolving type names in a fn body (`Self` and the type parameters)
 #[derive(Clone, Debug, Default)]
 pub struct TyEnv {
@@ -21304,6 +21312,22 @@ impl Program {
                 None => path == field || self.moved_by_name(place),
             }
         })).then_some(ty)
+    }
+
+    /// Owning pointer receivers passed by address through a vtable. A
+    /// plain Box<Self> has its own ABI and is passed directly instead.
+    pub fn dyn_owner(&self, ty: Ty) -> Option<(DynOwner, Ty)> {
+        let Ty::Struct(id) = ty else { return None };
+        let base = self.base_of(id);
+        if !self.is_prelude_ty(Ty::Struct(base)) { return None; }
+        if self.structs[base as usize].name != "Pin" {
+            return self.rc_receiver(ty).map(|(id, t)| (DynOwner::Shared(id), t));
+        }
+        match self.structs[id as usize].args.as_slice() {
+            [Ty::Box(t)] => Some((DynOwner::PinnedBox, **t)),
+            [pointer] => self.rc_receiver(*pointer).map(|(id, t)| (DynOwner::PinnedShared(id), t)),
+            _ => None,
+        }
     }
 
     pub fn pinned_reference(&self, ty: Ty) -> Option<(bool, Ty)> {

@@ -6389,7 +6389,7 @@ impl Cx<'_> {
             }
         }
         if let Place::Mem(address, offset, receiver @ Ty::Struct(sid)) = p
-            && let Some((base, Ty::Dyn(object))) = self.prog.rc_receiver(receiver)
+            && let Some((base, Ty::Dyn(object))) = self.prog.dyn_owner(receiver)
             && self.prog.method(sid, method).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.is_some())
         {
             let (principal, _) = self.dyn_trait_args(object);
@@ -6398,7 +6398,7 @@ impl Cx<'_> {
                 let decl = &self.prog.sigs[id as usize];
                 decl.has_self && self.prog.names[id as usize].path_tail() == Some(method)
                     && forced.is_none_or(|tr| decl.trait_of.as_deref() == Some(tr))
-                    && decl.params.first().and_then(|&ty| self.prog.rc_receiver(ty)) == Some((base, Ty::Param(0)))
+                    && decl.params.first().and_then(|&ty| self.prog.dyn_owner(ty)) == Some((base, Ty::Param(0)))
             });
             if let Some(id) = matching {
                 self.check_unsafe_call(id, msp.start)?;
