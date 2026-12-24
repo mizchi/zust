@@ -7688,7 +7688,9 @@ impl Cx<'_> {
                 self.push_arg(&mut cv, v, pt);
             }
         }
-        if !tail.is_empty() && !self.push_variadic_args(tail, &mut cv, Some(&mut sig.params))? {
+        if variadic && self.prog.target.is_wasm() {
+            if !self.wasm_variadic_args(tail, &mut cv, &mut sig)? { return Ok(self.dead()); }
+        } else if !tail.is_empty() && !self.push_variadic_args(tail, &mut cv, Some(&mut sig.params))? {
             return Ok(self.dead());
         }
         if matches!(callee, Indirect::Ptr(_, true, _)) && (ret.is_agg() || params.iter().any(|t| t.is_agg())) {

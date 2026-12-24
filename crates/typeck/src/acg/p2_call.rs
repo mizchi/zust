@@ -11705,6 +11705,38 @@ impl Cx<'_> {
         Ok(sol)
     }
 
+    // wasm32 C passes the unnamed arguments in linear memory. Use their
+    // target layout, including padding before 64-bit values and 32-bit pointers.
+    pub(crate) fn wasm_variadic_args(&mut self, tail: &[&Expr], cv: &mut Vec<Value>, sig: &mut FnSig) -> R<bool> {
+        let mut values = Vec::new();
+        let mut types = Vec::new();
+        if !self.push_variadic_args(tail, &mut values, Some(&mut types))? {
+            return Ok(false);
+        }
+        let mut size = 0u32;
+        let mut align = 4u32;
+        let fields: Vec<_> = types.into_iter().map(|ty| {
+            let (bytes, alignment) = self.prog.size_align(ty);
+            align = align.max(alignment);
+            let offset = size.next_multiple_of(alignment);
+            size = offset + bytes;
+            (ty, offset)
+        }).collect();
+        let data = if size == 0 {
+            self.b.ins().iconst(PTR, 0)
+        } else {
+            let slot = self.b.create_stack_slot(size, align);
+            let addr = self.b.ins().stack_addr(PTR, slot, 0);
+            for ((ty, offset), value) in fields.into_iter().zip(values) {
+                self.store_scalar(ty, value, addr, offset as i32);
+            }
+            addr
+        };
+        cv.push(data);
+        sig.params.push(Ty::Usize);
+        Ok(true)
+    }
+
     pub(crate) fn push_variadic_args(&mut self, va_args: &[&Expr], cv: &mut Vec<Value>, mut types: Option<&mut Vec<Ty>>) -> R<bool> {
         for a in va_args {
             let sp = value_pos(a);
@@ -18034,7 +18066,11 @@ impl Cx<'_> {
             self.same(sp, t, pt)?;
             self.push_arg(&mut cv, v, pt);
         }
-        if !va_args.is_empty() && !self.push_variadic_args(va_args, &mut cv, None)? { return Ok(self.dead()); }
+        if sig.variadic && self.prog.target.is_wasm() && sig.is_extern {
+            if !self.wasm_variadic_args(va_args, &mut cv, &mut sig)? { return Ok(self.dead()); }
+        } else if !va_args.is_empty() && !self.push_variadic_args(va_args, &mut cv, None)? {
+            return Ok(self.dead());
+        }
         // A call after an unconditional divergence has no terminator to const-check.
         if self.user_code && (self.const_fn || self.const_initializer) && !self.dead_stmt
             && !sig0.is_const && sig0.impl_trait.is_none() && sig0.trait_of.is_none()
@@ -18229,8 +18265,8 @@ impl Cx<'_> {
     pub(crate) fn c_call(&mut self, target: CCall, sig: &FnSig, cv: Vec<Value>, sret: Option<Value>, span: Sp) -> R<V> {
         // Qualified Wasm imports are called through a boundary wrapper. Function
         // pointers refer to this wrapper or a local function with the same internal ABI.
-        if self.prog.target.is_wasm() && sig.foreign_abi && !sig.variadic
-            && (matches!(target, CCall::Pointer(_)) || crate::ir::wasm_import_name(&sig.symbol).1 != sig.symbol)
+        if self.prog.target.is_wasm() && sig.foreign_abi
+            && (sig.variadic || matches!(target, CCall::Pointer(_)) || crate::ir::wasm_import_name(&sig.symbol).1 != sig.symbol)
         {
             let signature = clif_sig(self.prog, sig);
             let args = self.abi_args(sig, &cv);

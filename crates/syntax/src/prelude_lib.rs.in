@@ -8899,7 +8899,187 @@ fn __exr_round_digits<G>(d: &mut Vec<u8>, n: usize, dp: &mut i32, half_up: bool)
     }
 }
 
-// 元に戻せるいちばん短い桁 (strtod / strtof で確かめる)
+// Little-endian base 2^32, with no high zero limbs. Only positive
+// magnitudes occur here. The caller has checked the decimal syntax.
+fn __exr_decimal_mul<G>(v: &mut Vec<u32>, factor: u32, add: u32) {
+    let mut carry = add as u64;
+    let mut i = 0usize;
+    while i < v.len() {
+        carry += v[i] as u64 * factor as u64;
+        v[i] = carry as u32;
+        carry >>= 32;
+        i += 1;
+    }
+    if carry != 0 { v.push(carry as u32); }
+}
+
+fn __exr_decimal_scale<G>(v: &mut Vec<u32>, mut n: i32, binary: bool) {
+    let chunk = if binary { 31 } else { 9 };
+    let factor = if binary { 2147483648u32 } else { 1000000000u32 };
+    while n >= chunk {
+        __exr_decimal_mul::<()>(v, factor, 0);
+        n -= chunk;
+    }
+    if n != 0 {
+        let mut p = 1u32;
+        while n > 0 {
+            p *= if binary { 2 } else { 10 };
+            n -= 1;
+        }
+        __exr_decimal_mul::<()>(v, p, 0);
+    }
+}
+
+fn __exr_decimal_bits<G>(v: &Vec<u32>) -> i32 {
+    let mut top = v[v.len() - 1];
+    let mut n = (v.len() as i32 - 1) * 32;
+    while top != 0 {
+        n += 1;
+        top >>= 1;
+    }
+    n
+}
+
+fn __exr_decimal_ge<G>(a: &Vec<u32>, b: &Vec<u32>) -> bool {
+    if a.len() != b.len() { return a.len() > b.len(); }
+    let mut i = a.len();
+    while i != 0 {
+        i -= 1;
+        if a[i] != b[i] { return a[i] > b[i]; }
+    }
+    true
+}
+
+fn __exr_decimal_sub<G>(a: &mut Vec<u32>, b: &Vec<u32>) {
+    let mut borrow = 0u64;
+    let mut i = 0usize;
+    while i < a.len() {
+        let rhs = if i < b.len() { b[i] as u64 } else { 0 };
+        let diff = (1u64 << 32) + a[i] as u64 - rhs - borrow;
+        a[i] = diff as u32;
+        borrow = 1 - (diff >> 32);
+        i += 1;
+    }
+    while a.len() != 0 && a[a.len() - 1] == 0 { a.pop(); }
+}
+
+// Round the ratio directly at the requested precision, including the
+// subnormal interval. Rounding f64 first would double-round some f32s.
+fn __exr_decimal_ratio<G>(mut a: Vec<u32>, scale: i32, sticky: bool, single: bool) -> f64 {
+    let mut b: Vec<u32> = Vec::new();
+    b.push(1);
+    if scale < 0 {
+        __exr_decimal_scale::<()>(&mut b, -scale, false);
+    } else {
+        __exr_decimal_scale::<()>(&mut a, scale, false);
+    }
+    let mut e = __exr_decimal_bits::<()>(&a) - __exr_decimal_bits::<()>(&b);
+    if e < 0 {
+        __exr_decimal_scale::<()>(&mut a, -e, true);
+    } else {
+        __exr_decimal_scale::<()>(&mut b, e, true);
+    }
+    if !__exr_decimal_ge::<()>(&a, &b) {
+        __exr_decimal_mul::<()>(&mut a, 2, 0);
+        e -= 1;
+    }
+    let bias = if single { 127i32 } else { 1023i32 };
+    let fraction = if single { 23i32 } else { 52i32 };
+    if e > bias { return f64::INFINITY; }
+    let mut count = fraction + 1;
+    if e < 1 - bias {
+        count -= 1 - bias - e;
+        if count < 0 { return 0.0; }
+        e = 1 - bias;
+    }
+    // 1 <= a/b < 2. Extract one guard bit beyond the significand.
+    let mut bits = 0u64;
+    while count >= 0 {
+        bits <<= 1;
+        if __exr_decimal_ge::<()>(&a, &b) {
+            __exr_decimal_sub::<()>(&mut a, &b);
+            bits += 1;
+        }
+        __exr_decimal_mul::<()>(&mut a, 2, 0);
+        count -= 1;
+    }
+    let up = bits & 1 != 0 && (sticky || a.len() != 0 || bits & 2 != 0);
+    bits >>= 1;
+    if up { bits += 1; }
+    // Adding the implicit bit to the exponent handles a rounding carry.
+    bits += ((e + bias - 1) as u64) << fraction;
+    if single { f32::from_bits(bits as u32) as f64 } else { f64::from_bits(bits) }
+}
+
+fn __exr_decimal<G>(bytes: &[u8], single: bool) -> f64 {
+    let mut n: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    let mut point = false;
+    let mut scale = 0i64;
+    let mut kept = 0i32;
+    let mut sticky = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        i += 1;
+        if c == b'e' || c == b'E' { break; }
+        if c == b'.' {
+            point = true;
+        } else {
+            if point { scale -= 1; }
+            let d = (c - b'0') as u32;
+            if d != 0 || kept != 0 {
+                // Even the smallest binary64 midpoint is a multiple of
+                // 2^-1075. Its decimal expansion needs at most 768 significant
+                // digits (54 bits times 5^1075). Keep a sticky tail after 800.
+                if kept < 800 {
+                    __exr_decimal_mul::<()>(&mut n, 10, d);
+                    kept += 1;
+                } else {
+                    scale += 1;
+                    if d != 0 { sticky = true; }
+                }
+            }
+        }
+    }
+    if kept == 0 { return 0.0; }
+    if i < bytes.len() {
+        let negative = bytes[i] == b'-';
+        if negative || bytes[i] == b'+' { i += 1; }
+        let mut exponent = 0i64;
+        while i < bytes.len() && exponent < 10000000000i64 {
+            exponent = exponent * 10 + (bytes[i] - b'0') as i64;
+            i += 1;
+        }
+        scale += if negative { -exponent } else { exponent };
+    }
+    if scale + (kept as i64) > 309 { return f64::INFINITY; }
+    if scale + (kept as i64) < -323 { return 0.0; }
+    // For small inputs both operands are exact, so one operation at
+    // the destination precision gives the correctly rounded result.
+    let limit = if single { 10i64 } else { 22i64 };
+    if n.len() <= 2 && scale >= -limit && scale <= limit {
+        let mut m = n[0] as u64;
+        if n.len() == 2 { m += (n[1] as u64) << 32; }
+        if m <= (if single { 16777216u64 } else { 9007199254740992u64 }) {
+            let mut power = 1.0f64;
+            let mut steps = if scale < 0 { -scale } else { scale };
+            while steps > 0 {
+                power *= 10.0;
+                steps -= 1;
+            }
+            if single {
+                let x = m as f32;
+                let p = power as f32;
+                return (if scale < 0 { x / p } else { x * p }) as f64;
+            }
+            let x = m as f64;
+            return if scale < 0 { x / power } else { x * power };
+        }
+    }
+    __exr_decimal_ratio::<()>(n, scale as i32, sticky, single)
+}
+
+// 元に戻せるいちばん短い桁
 fn __exr_float_digits<G>(x: f64, is32: bool, out: &mut Vec<u8>) -> i32 {
     let mut exact: Vec<u8> = Vec::new();
     let dp0 = __exr_exact_digits::<()>(x, &mut exact);
@@ -8944,7 +9124,9 @@ fn __exr_float_digits<G>(x: f64, is32: bool, out: &mut Vec<u8>) -> i32 {
             t.push(ds[nds]);
         }
         t.push(0);
-        let ok = if is32 {
+        let ok = if core::mem::size_of::<usize>() == 4 {
+            __exr_decimal::<()>(&t[..t.len - 1], is32) == x
+        } else if is32 {
             unsafe { __exr_strtof(t.ptr as *const u8, 0usize as *mut *mut u8) == x as f32 }
         } else {
             unsafe { __exr_strtod(t.ptr as *const u8, 0usize as *mut *mut u8) == x }
@@ -9230,7 +9412,7 @@ fn __exr_fmt_float<G>(f: &mut Formatter, x: f64, is32: bool, debug: bool) {
     }
 }
 
-// `s.parse::<f64>()` (Rust の文法を確かめてから strtod で読む)
+// `s.parse::<f64>()`
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseFloatError {
     kind: __FloatErrorKind,
@@ -9295,15 +9477,22 @@ fn __exr_parse_float<G>(s: &str, is32: bool) -> Result<f64, ParseFloatError> {
             return Err(ParseFloatError { kind: __FloatErrorKind::Invalid });
         }
     }
-    let mut t = Vec::with_capacity(b.len() + 1);
-    t.__extend_copy(b);
-    t.push(0u8);
-    let v = if is32 {
-        unsafe { __exr_strtof(t.ptr as *const u8, 0usize as *mut *mut u8) as f64 }
+    if core::mem::size_of::<usize>() == 4 {
+        let v = if !word { __exr_decimal::<()>(rest.as_bytes(), is32) }
+            else if __exr_ieq::<()>(rest, "nan") { f64::NAN }
+            else { f64::INFINITY };
+        Ok(if b[0] == b'-' { -v } else { v })
     } else {
-        unsafe { __exr_strtod(t.ptr as *const u8, 0usize as *mut *mut u8) }
-    };
-    Ok(v)
+        let mut t = Vec::with_capacity(b.len() + 1);
+        t.__extend_copy(b);
+        t.push(0u8);
+        let v = if is32 {
+            unsafe { __exr_strtof(t.ptr as *const u8, 0usize as *mut *mut u8) as f64 }
+        } else {
+            unsafe { __exr_strtod(t.ptr as *const u8, 0usize as *mut *mut u8) }
+        };
+        Ok(v)
+    }
 }
 
 fn __exr_ieq<G>(a: &str, b: &str) -> bool {
