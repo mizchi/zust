@@ -2240,7 +2240,7 @@ impl Cx<'_> {
                 if plain {
                     let mut any = self.b.ins().iconst(types::I8, 0);
                     for (discr, fields) in variants {
-                        let is_v = self.b.ins().icmp_imm_s(IntCC::Equal, ta, discr);
+                        let is_v = self.tag_eq(ta, discr);
                         let mut acc = is_v;
                         for (_, ft, off) in fields {
                             let (x, y) = self.load_field(a, b, ft, off);
@@ -2261,14 +2261,14 @@ impl Cx<'_> {
                 self.b.switch_to_block(start);
                 for (discr, fields) in variants {
                     if fields.is_empty() {
-                        let is_v = self.b.ins().icmp_imm_s(IntCC::Equal, ta, discr);
+                        let is_v = self.tag_eq(ta, discr);
                         let one_v = self.b.ins().iconst(types::I8, 1);
                         let next = self.b.create_block();
                         self.b.ins().brif(is_v, done, &[one_v], next, &[]);
                         self.b.switch_to_block(next);
                         continue;
                     }
-                    let is_v = self.b.ins().icmp_imm_s(IntCC::Equal, ta, discr);
+                    let is_v = self.tag_eq(ta, discr);
                     let vb = self.b.create_block();
                     let next = self.b.create_block();
                     self.b.ins().brif(is_v, vb, &[], next, &[]);

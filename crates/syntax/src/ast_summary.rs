@@ -7578,7 +7578,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
             None => None,
             // (a literal here; an expression with an operator or a cast is Program's typed evaluator's:
             // `A = (300u32 as u8) as u16` is 44, which an untyped fold would read as 300)
-            Some(e) => match if lit_discr(e) { const_int(e) } else { err("not a literal") } {
+            Some(e) => match if lit_discr(e) && !matches!(repr.as_deref(), Some("u128" | "i128")) { const_int(e) } else { err("not a literal") } {
                 Ok(v) => Some(v),
                 // (`Bar = QUUX` / `Y = Foo::X as isize - 3`: Program evaluates it with the constants)
                 Err(er) => {

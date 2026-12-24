@@ -3753,7 +3753,7 @@ impl Cx<'_> {
                         // (one variant: no tag is stored, the value is its discriminant)
                         if sd.variants.len() == 1 {
                             let d = sd.variants[0].discr;
-                            return Ok((Some(self.int_const(to, d as i128)), to));
+                            return Ok((Some(self.int_const(to, d)), to));
                         }
                         let tag = sd.tag;
                         let t = self.b.ins().load(clif_ty(tag).unwrap(), mf(), v.unwrap(), 0);
@@ -10531,9 +10531,8 @@ impl Cx<'_> {
             let result = self.adt_value(sid, Some(left), &args, expected, SP, None, None)?;
             if let (Some(value), ty) = result {
                 self.rg_variants(ty, &[left, right], &args);
-                let tag = clif_ty(tag).unwrap();
-                let first = self.b.ins().iconst(tag, left_discr);
-                let second = self.b.ins().iconst(tag, right_discr);
+                let first = self.int_const(tag, left_discr);
+                let second = self.int_const(tag, right_discr);
                 let selected = self.b.ins().select(condition, first, second);
                 self.b.ins().store(mf(), selected, value, 0);
             }

@@ -1663,7 +1663,7 @@ impl Cx<'_> {
             _ => bname,
         };
         // The candidates of (name, fields (name, type, offset), whether named). Per discriminant for an enum
-        let shapes: Vec<(Option<i64>, String, Vec<(String, Ty, u32)>, bool)> = if sd.is_enum {
+        let shapes: Vec<(Option<i128>, String, Vec<(String, Ty, u32)>, bool)> = if sd.is_enum {
             sd.variants
                 .iter()
                 .map(|v| {
@@ -1689,7 +1689,7 @@ impl Cx<'_> {
             let next = self.b.create_block();
             if let (Some(d), Some(tag)) = (discr, tag) {
                 let yes = self.b.create_block();
-                let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, d);
+                let c = self.tag_eq(tag, d);
                 self.b.ins().brif(c, yes, &[], next, &[]);
                 self.b.switch_to_block(yes);
             }
@@ -1882,7 +1882,7 @@ impl Cx<'_> {
                 let is_enum = sd.is_enum;
                 let tag_ty = sd.tag;
                 let fields = sd.fields.clone();
-                let variants: Vec<(i64, Vec<(String, Ty, u32)>)> =
+                let variants: Vec<(i128, Vec<(String, Ty, u32)>)> =
                     sd.variants.iter().map(|v| (v.discr, v.fields.clone())).collect();
                 if is_enum {
                     let tag = self.load_tag(x, 0, sid);
@@ -1898,7 +1898,7 @@ impl Cx<'_> {
                     for (d, fs) in variants {
                         let yes = self.b.create_block();
                         let next = self.b.create_block();
-                        let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, d);
+                        let c = self.tag_eq(tag, d);
                         self.b.ins().brif(c, yes, &[], next, &[]);
                         self.b.switch_to_block(yes);
                         let mut h = h0;
@@ -2181,7 +2181,7 @@ impl Cx<'_> {
                 let is_enum = sd.is_enum;
                 let tag_ty = sd.tag;
                 let fields = sd.fields.clone();
-                let variants: Vec<(i64, Vec<(String, Ty, u32)>)> =
+                let variants: Vec<(i128, Vec<(String, Ty, u32)>)> =
                     sd.variants.iter().map(|v| (v.discr, v.fields.clone())).collect();
                 let done = self.b.create_block();
                 let res = self.b.append_block_param(done, types::I32);
@@ -2197,7 +2197,7 @@ impl Cx<'_> {
                         }
                         let yes = self.b.create_block();
                         let next = self.b.create_block();
-                        let is_v = self.b.ins().icmp_imm_s(IntCC::Equal, ta, d);
+                        let is_v = self.tag_eq(ta, d);
                         self.b.ins().brif(is_v, yes, &[], next, &[]);
                         self.b.switch_to_block(yes);
                         for (_, ft, off) in fs {

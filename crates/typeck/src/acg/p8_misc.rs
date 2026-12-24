@@ -796,7 +796,7 @@ impl Cx<'_> {
                     return Ok(());
                 }
                 // enum: copy the discriminant and clone that variant's fields
-                let variants: Vec<(i64, Vec<(String, Ty, u32)>)> = sd.variants.iter().map(|v| (v.discr, v.fields.clone())).collect();
+                let variants: Vec<(i128, Vec<(String, Ty, u32)>)> = sd.variants.iter().map(|v| (v.discr, v.fields.clone())).collect();
                 let tag = self.load_tag(src, 0, sid);
                 // (first copy bitwise, then overwrite the fields that need it with clones)
                 self.copy(dst, src, t);
@@ -809,7 +809,7 @@ impl Cx<'_> {
                     }
                     let yes = self.b.create_block();
                     let next = self.b.create_block();
-                    let c = self.b.ins().icmp_imm_s(IntCC::Equal, tag, d);
+                    let c = self.tag_eq(tag, d);
                     self.b.ins().brif(c, yes, &[], next, &[]);
                     self.b.switch_to_block(yes);
                     self.clone_fields(src, dst, fs)?;

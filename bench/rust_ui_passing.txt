@@ -3578,6 +3578,7 @@ run-pass	enum-discriminant/issue-41394-rpass.rs
 compile-fail	enum-discriminant/issue-41394.rs
 run-pass	enum-discriminant/issue-50689.rs
 run-pass	enum-discriminant/issue-61696.rs
+run-pass	enum-discriminant/issue-70509-partial_eq.rs
 compile-fail	enum-discriminant/issue-72554.rs
 run-pass	enum-discriminant/issue-90038.rs
 run-pass	enum-discriminant/niche-prefer-zero.rs

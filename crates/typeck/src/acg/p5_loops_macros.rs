@@ -3353,10 +3353,19 @@ impl Cx<'_> {
         self.b.switch_to_block(ok);
     }
 
+    pub(crate) fn tag_eq(&mut self, tag: Value, discr: i128) -> Value {
+        if self.b.value_type(tag) == types::I128 {
+            let value = self.int_const(Ty::I128, discr);
+            self.b.ins().icmp(IntCC::Equal, tag, value)
+        } else {
+            self.b.ins().icmp_imm_s(IntCC::Equal, tag, discr as i64)
+        }
+    }
+
     pub(crate) fn load_tag(&mut self, addr: Value, offset: i32, inst: u32) -> Value {
         let sd = &self.prog.structs[inst as usize];
         if self.prog.tagless_enum(inst) {
-            return self.b.ins().iconst(clif_ty(sd.tag).unwrap(), sd.variants[0].discr);
+            return self.int_const(sd.tag, sd.variants[0].discr);
         }
         if sd.nullable_fn_pointer {
             let pointer = self.load_pointer_word(addr, offset);
@@ -3379,7 +3388,7 @@ impl Cx<'_> {
         let discr = sd.variants[vi].discr;
         if self.prog.tagless_enum(inst) { return; }
         if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
-            if discr == i64::from(empty) {
+            if discr == i128::from(empty) {
                 let ct = clif_ty(scalar).unwrap();
                 let value = self.b.ins().iconst(ct, none as i64);
                 self.b.ins().store(mf(), value, addr, at as i32);
@@ -3395,7 +3404,7 @@ impl Cx<'_> {
         } else {
             clif_ty(sd.tag).unwrap()
         };
-        let value = self.b.ins().iconst(tag, discr);
+        let value = if tag == types::I128 { self.int_const(sd.tag, discr) } else { self.b.ins().iconst(tag, discr as i64) };
         self.b.ins().store(mf(), value, addr, 0);
     }
 

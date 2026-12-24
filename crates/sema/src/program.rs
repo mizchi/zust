@@ -192,7 +192,7 @@ pub struct VariantDef {
     pub kind: VariantKind,
     /// (name, type, offset from the start of the enum)
     pub fields: Vec<(String, Ty, u32)>,
-    pub discr: i64,
+    pub discr: i128,
 }
 
 /// The fields a module of the program may not read (E0616): the inline modules by their lines, and of each struct or
@@ -18499,7 +18499,7 @@ impl Program {
                 // (`Foo::Bar as usize`: a unit variant's discriminant)
                 if let Some((sid, vi)) = self.variant_by_p(&PPath::of(p), None) {
                     // (as a value of the repr type: `#[repr(u64)]`'s 2^63 is not negative)
-                    let d = self.structs[sid as usize].variants[vi].discr as i128;
+                    let d = self.structs[sid as usize].variants[vi].discr;
                     let rt = self.reprs.get(&self.structs[sid as usize].name).copied().and_then(It::of_ty);
                     return Ok(match rt {
                         Some(it) => (it.wrap(d), Some(it)),
@@ -21412,7 +21412,7 @@ impl Program {
                     continue;
                 }
                 if b.is_enum {
-                    let vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i64)> = b
+                    let vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i128)> = b
                         .variants
                         .iter()
                         .map(|v| (v.name.clone(), v.kind, v.fields.iter().map(|(n, t, _)| (n.clone(), *t)).collect::<Vec<(String, Ty)>>(), v.discr))
@@ -21933,7 +21933,7 @@ impl Program {
     fn enum_layout(
         &self,
         name: &str,
-        vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i64)>,
+        vs: Vec<(String, VariantKind, Vec<(String, Ty)>, i128)>,
         tag: Ty,
     ) -> (Vec<VariantDef>, u32, u32, bool, Option<(u32, NonZeroU32, u64, u8)>) {
         // (an enum of no variants has no values: no tag, size 0, as rustc lays it out)
@@ -21966,7 +21966,7 @@ impl Program {
         for (index, (vn, kind, fields, discr)) in vs.into_iter().enumerate() {
             let (fields, sz, al) = self.struct_layout(fields);
             if can_use_niche {
-                can_use_niche = discr == index as i64 && (sz == 0 || payload.replace(index).is_none());
+                can_use_niche = discr == index as i128 && (sz == 0 || payload.replace(index).is_none());
             }
             payload_align = payload_align.max(al);
             size = size.max(sz);
@@ -25506,15 +25506,16 @@ impl Program {
                     let v = &vs[idx];
                     let next = || {
                         let Some(prev) = idx.checked_sub(1) else { return Some(0) };
-                        let d = discrs[prev] as i128;
-                        dit.map_or(d, |it| it.wrap(d)).checked_add(1)
+                        let d = discrs[prev];
+                        let d = dit.map_or(d, |it| it.wrap(d));
+                        if dt == Ty::U128 { (d as u128).checked_add(1).map(|n| n as i128) } else { d.checked_add(1) }
                     };
                     let d = if v.discr_src.is_empty() {
                         match v.discr {
-                            Some(x) => x,
+                            Some(x) => i128::from(x),
                             // (an implicit one past the repr type's range is E0370: `#[repr(u8)]`'s `A = 255, B`)
                             None => match next().filter(|&n| dit.is_none_or(|it| it.fits(n))) {
-                                Some(n) => n as i64,
+                                Some(n) => n,
                                 None => return Err(format!("{line}:1: enum discriminant overflowed (E0370): `{}`", v.name)),
                             },
                         }
@@ -25522,7 +25523,7 @@ impl Program {
                         // A same-enum dependency already has a value in env.
                         let e = crate::parse::parse_expr(&v.discr_src).map_err(|e| format!("{line}:1: {e}"))?;
                         let e = subst_consts(&e, &env);
-                        let x = match self.eval_enum_discriminant(&e, dt) {
+                        match self.eval_enum_discriminant(&e, dt) {
                             // (a value of another integer type, `A = F::V` of a `const V: i32` in an enum without a
                             // repr: E0308 at the discriminant, before the discriminants are compared (E0081). By the
                             // types' names: an isize is an i64 to It's `==`, and a target's isize can be of another
@@ -25538,20 +25539,19 @@ impl Program {
                                 dit.map_or(x, |it| it.wrap(x))
                             }
                             Err(m) => return Err(format!("{line}:1: \u{6}discriminant {}\u{6}{m}", v.name)),
-                        };
-                        i64::try_from(x).or_else(|_| u64::try_from(x).map(|u| u as i64)).map_err(|_| format!("{line}:1: discriminant out of range"))?
+                        }
                     };
                     if needs_env {
                         // (as a value of the repr type: `#[repr(u64)]`'s `1 << 63` is 2^63, not i64::MIN)
                         let it = It::of_ty(dt);
-                        let val = it.map_or(d as i128, |it| it.wrap(d as i128));
+                        let val = it.map_or(d, |it| it.wrap(d));
                         env.push((format!("{name}::{}", v.name), val, it, None));
                         env.push((format!("Self::{}", v.name), val, it, None));
                     }
                     discrs[idx] = d;
                 }
                 // (as values of the repr type: `#[repr(u8)]`'s `A = 0, B = 256` are both 0)
-                let values: Vec<i128> = discrs.iter().map(|&d| dit.map_or(d as i128, |it| it.wrap(d as i128))).collect();
+                let values: Vec<i128> = discrs.iter().map(|&d| dit.map_or(d, |it| it.wrap(d))).collect();
                 for (i, d) in values.iter().enumerate() {
                     if values[..i].contains(d) {
                         return Err(format!(
@@ -25567,14 +25567,7 @@ impl Program {
                 let tag = if let Some(t) = repr {
                     let t = self.target_integer_type(t);
                     // (`#[repr(u8)]`: the discriminants are values of that type, `!0 as u8` is 255)
-                    let bits = t.bits();
-                    if bits < 64 {
-                        for d in &mut discrs {
-                            let m = (1i64 << bits) - 1;
-                            let v = *d & m;
-                            *d = if t.signed() && v >> (bits - 1) == 1 { v - (1i64 << bits) } else { v };
-                        }
-                    }
+                    discrs = values;
                     t
                 } else {
                     // (the smallest integer type that holds every discriminant, as rustc picks)
@@ -25583,9 +25576,9 @@ impl Program {
                     // its variants carry data. An explicit integer repr wins above.
                     let c_enum = self.repr_c.contains(&self.structs[id as u32 as usize].name);
                     if c_enum && lo >= 0 {
-                        if hi <= u32::MAX as i64 { Ty::U32 } else { Ty::U64 }
+                        if hi <= u32::MAX as i128 { Ty::U32 } else { Ty::U64 }
                     } else if c_enum {
-                        if lo >= i32::MIN as i64 && hi <= i32::MAX as i64 { Ty::I32 } else { Ty::I64 }
+                        if lo >= i32::MIN as i128 && hi <= i32::MAX as i128 { Ty::I32 } else { Ty::I64 }
                     } else if lo >= 0 {
                         if hi <= 0xff { Ty::U8 } else if hi <= 0xffff { Ty::U16 } else if hi <= 0xffff_ffff { Ty::U32 } else { Ty::U64 }
                     } else if lo >= -0x80 && hi <= 0x7f {

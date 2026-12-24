@@ -3470,6 +3470,14 @@ fn discriminants_and_nested_constants() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let d = s.check(src);
     assert_eq!(d.iter().map(|d| d.line).collect::<Vec<_>>(), vec![2, 9, 11], "{d:?}");
+    for (variants, msg) in [
+        ("A = u128::MAX, B", "enum discriminant overflowed"),
+        ("A = 1u128 << 100, B = 1u128 << 100", "assigned more than once"),
+    ] {
+        let src = format!("#[repr(u128)] enum Wide {{ {variants} }} fn main() {{}}");
+        let errors = Session::new(Options::default()).check(&src);
+        assert!(errors.iter().any(|e| e.msg.contains(msg)), "{errors:?}");
+    }
 }
 
 /// A generic fn nothing calls is checked with placeholders for its type parameters: a mismatch of types written out,

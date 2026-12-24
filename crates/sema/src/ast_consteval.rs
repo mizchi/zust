@@ -750,7 +750,7 @@ fn const_byte_enum_array(prog: &Program, pointer: &Expr, ty: Ty, depth: u32) -> 
     }
     Some((|| {
         let value = eval_at(prog, bytes, source_ty, depth)?;
-        if value.bytes.iter().any(|&byte| !def.variants.iter().any(|variant| variant.discr == i64::from(byte))) {
+        if value.bytes.iter().any(|&byte| !def.variants.iter().any(|variant| variant.discr == i128::from(byte))) {
             return Err("invalid enum discriminant in a constant (E0080)".into());
         }
         Ok(value.bytes)
@@ -1786,11 +1786,11 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                         put_int(value, off, prog.size_align(Ty::Usize).0, 0);
                     }
                 } else if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
-                    if discr == i64::from(empty) {
+                    if discr == i128::from(empty) {
                         put_int(value, off + at, scalar.bits() / 8, none as i128);
                     }
                 } else {
-                    put_int(value, off, sd.tag.bits() / 8, discr as i128);
+                    put_int(value, off, sd.tag.bits() / 8, discr);
                 }
             };
             match e {
@@ -3041,7 +3041,7 @@ fn array_view_value(prog: &Program, array: &Expr, ty: Ty, depth: u32) -> R<CVal>
             && prog.reprs.get(&definition.name) == Some(&Ty::U8)
         {
             let items = packed.bytes.iter().map(|&byte| {
-                let variant = definition.variants.iter().find(|variant| variant.discr == i64::from(byte))
+                let variant = definition.variants.iter().find(|variant| variant.discr == i128::from(byte))
                     .ok_or("invalid discriminant in a constant array")?;
                 crate::parse::parse_expr(&format!("{}::{}", definition.name, variant.name))
             }).collect::<R<Vec<_>>>()?;
