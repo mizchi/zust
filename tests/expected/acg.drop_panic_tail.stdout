@@ -1,0 +1,15 @@
+drop 0 false
+drop 1 false
+drop 2 true
+drop 1 false
+drop 2 true
+drop 3 true
+drop 1 false
+drop 2 true
+drop 3 true
+replacing 1
+drop 1 false
+drop 2 true
+drop 1 false
+drop 2 false
+drop 3 false

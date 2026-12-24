@@ -955,6 +955,18 @@ impl Cx<'_> {
                 }
             }
         }
+        // Moving a Vec into a loop transfers borrows stored in its
+        // elements. The iterator does not borrow the Vec itself.
+        if self.bk_on() && items.is_none() && let Expr::For(_, _, expr, _) = f
+            && let Expr::Path(None, _) = strip_paren(expr)
+            && let Some(Ty::Struct(sid)) = self.peek(expr)
+            && let Some((_, _, elem)) = self.vec_fields(sid)
+            && self.bk_ty(elem).1
+        {
+            let mut srcs = vec![];
+            self.bk_direct_pub(expr, &mut srcs);
+            items = Some(srcs);
+        }
         // (an entry for every loop, empty for one over a value: its items hold nothing of an enclosing loop's)
         self.bk.for_items.push(items.unwrap_or_default());
         self.bk.for_temps.push(temp);
@@ -1266,7 +1278,13 @@ impl Cx<'_> {
             self.bind("__exr_it".into(), t, v);
             self.bk_def_named("__exr_it", &srcs, src_e);
             self.bk_iter_items("__exr_it", &srcs);
-            let call: &Expr = self.keep_expr(mcall(path_expr("__exr_it"), "next", vec![]));
+            // Give diagnostics on the synthesized next call the loop
+            // pattern's position, with the iterable as a fallback.
+            let mut iter = path_expr("__exr_it");
+            if let Expr::Path(_, p) = &mut iter {
+                p.pos = fbody.spos.for_header().map_or_else(|| expr_start(fexpr), |(pattern, _)| pattern);
+            }
+            let call: &Expr = self.keep_expr(mcall(iter, "next", vec![]));
             // (the loop takes Iterator's `next`, not an inherent one of the iterator's type beside it: object's
             // `for node in &mut self.node_iter` with `NodeIterator::next(&mut self) -> Result<Option<..>>`)
             if let Ty::Struct(s) | Ty::Ref(true, &Ty::Struct(s)) = t
@@ -2357,23 +2375,61 @@ impl Cx<'_> {
                 let texts = macro_arg_texts(g);
                 let one = |e: &Expr, t: &str| {
                     let head = format!("[src/main.rs:{sl}:{sc}] {} = ", tokens_text(t));
-                    Expr::Block(
+                    let mut body = Expr::Block(
                         None,
                         false,
                         PBlock {
                             stmts: vec![
-                                let_stmt("__exr_dbg", e.clone()),
                                 Stmt::Expr(Expr::Macro(path_of("eprintln"), format!("(\"{{}}{{:#?}}\", {head:?}, &__exr_dbg)").into(), crate::parse::Span::default()), true),
                                 Stmt::Expr(path_expr("__exr_dbg"), false),
                             ],
                             spos: Default::default(),
                         },
-                    )
+                    );
+                    // A borrowed temporary must live until the surrounding
+                    // statement ends. Match on that borrow. For other values
+                    // keep the let binding, which records moves of places.
+                    if !matches!(strip_paren(e), Expr::Ref(..)) && let Expr::Block(_, _, b) = &mut body {
+                        b.stmts.insert(0, let_stmt("__exr_dbg", e.clone()));
+                        return body;
+                    }
+                    let arm = crate::parse::Arm {
+                        pat: Pat::Ident(false, false, "__exr_dbg".into(), None),
+                        pos: expr_start(e), guard: None, body,
+                    };
+                    Expr::Match(Box::new(e.clone()), vec![arm])
                 };
                 let blocks: Vec<Expr> = args.iter().enumerate().map(|(i, e)| one(e, texts.get(i).map(|s| s.as_str()).unwrap_or(""))).collect();
                 let ex = if blocks.len() == 1 { blocks.into_iter().next().unwrap() } else { Expr::Tuple(blocks) };
                 let ex: &Expr = self.keep_expr(ex);
-                self.expr(ex, expected)
+                // Cloning the operand into the expansion changes its address.
+                // Register temporary borrows on the expanded expressions so
+                // a result stored past this statement still gets E0716.
+                let mark = self.bk.direct.len();
+                let extended = self.bk.extended.len();
+                if self.bk_on() {
+                    let items = match ex { Expr::Tuple(items) => &items[..], _ => std::slice::from_ref(ex) };
+                    for item in items {
+                        if let Expr::Match(operand, _) = item {
+                            let temps = if self.bk.macro_let { &mut self.bk.extended } else { &mut self.bk.direct };
+                            borrowck::direct_ref(self.prog, operand, temps);
+                        }
+                    }
+                }
+                let result = if let Expr::Match(operand, arms) = ex && expected.is_some() {
+                    self.bk_frame();
+                    let place = self.scrut_place(operand, expected, &[&arms[0].pat]);
+                    let sources = self.bk_frame_end_quiet();
+                    place.and_then(|p| match p {
+                        Some(place) => self.match_with_scrutinee(ex, expected, Some((place, sources))),
+                        None => Ok((None, Ty::Never)),
+                    })
+                } else {
+                    self.expr(ex, expected)
+                };
+                self.bk.direct.truncate(mark);
+                self.bk.extended.truncate(extended);
+                result
             }
             "panic" | "unreachable" | "todo" | "unimplemented" => {
                 if self.prog.panic_handler.is_none() {
@@ -3827,56 +3883,6 @@ impl Cx<'_> {
         }
     }
 
-    /// Format the reflection name separately from diagnostics and TypeId.
-    #[cold]
-    fn runtime_type_name(&self, t: Ty) -> String {
-        let nested = |ty| self.runtime_type_name(ty);
-        match t {
-            Ty::Ref(m, ty) => format!("&{}{}", if m { "mut " } else { "" }, nested(*ty)),
-            Ty::Ptr(m, ty) => format!("*{} {}", if m { "mut" } else { "const" }, nested(*ty)),
-            Ty::Slice(ty) => format!("[{}]", nested(*ty)),
-            Ty::Array(ty, n) => format!("[{}; {n}]", nested(*ty)),
-            Ty::Box(ty) => format!("alloc::boxed::Box<{}>", nested(*ty)),
-            Ty::Struct(sid) => {
-                let base = self.prog.base_of(sid);
-                let def = &self.prog.structs[sid as usize];
-                if self.prog.is_tuple(base) {
-                    let fields: Vec<_> = def.fields.iter().map(|f| nested(f.1)).collect();
-                    return format!("({}{})", fields.join(", "), if fields.len() == 1 { "," } else { "" });
-                }
-                let name = &self.prog.structs[base as usize].name;
-                let mut path = if self.prog.is_prelude_ty(t) {
-                    match crate::prelude::unrenamed(name) {
-                        "Vec" => "alloc::vec::Vec".to_owned(),
-                        "String" => "alloc::string::String".to_owned(),
-                        "Cow" => "alloc::borrow::Cow".to_owned(),
-                        "Result" => "core::result::Result".to_owned(),
-                        "Option" => "core::option::Option".to_owned(),
-                        _ => return self.prog.tn(t),
-                    }
-                } else if let Some(root) = &self.prog.type_name_crate {
-                    format!("{root}::{name}")
-                } else {
-                    name.clone()
-                };
-                let lifetimes = self.prog.adt_regions.get(&base).map_or(0, |r| r.lts.len());
-                let mut args = vec!["'_".to_owned(); lifetimes];
-                for (i, &arg) in def.args.iter().enumerate() {
-                    if let Some((_, kind)) = self.prog.const_param_tys.get(&base).and_then(|xs| xs.iter().find(|e| e.0 == i))
-                        && let Some(value) = arg.const_argument_bits()
-                    {
-                        args.push(if kind == "bool" { (value != 0).to_string() } else { value.to_string() });
-                    } else {
-                        args.push(nested(arg));
-                    }
-                }
-                if !args.is_empty() { path.push_str(&format!("<{}>", args.join(", "))); }
-                path
-            }
-            _ => self.prog.tn(t),
-        }
-    }
-
     /// Functions the compiler handles itself: `size_of::<T>()` / `align_of::<T>()` / `ptr::null::<T>()` / `null_mut`
     pub(crate) fn intrinsic_call(&mut self, c: &Expr, expected: Option<Ty>) -> R<Option<V>> {
         let Expr::Call(func, cargs) = c else {
@@ -4010,7 +4016,10 @@ impl Cx<'_> {
                 }
                 let t = self.parse_ty(t)?;
                 let e = if name == "type_name" {
-                    let tn = self.runtime_type_name(t);
+                    let tn = match &last.args[0] {
+                        GArg::Ty(written @ crate::parse::Ty::Fn(..)) => self.reflected_signature(t, written),
+                        _ => self.runtime_type_name(t),
+                    };
                     // (a program's type renamed against the prelude's: its own name, crate::prelude::rename_user_collisions)
                     Expr::Lit(format!("{:?}", tn.replace("__u_", "")), Default::default())
                 } else {
@@ -4101,6 +4110,17 @@ impl Cx<'_> {
                 let sp = crate::parse::Span { start: p.pos, at: p.pos };
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(cargs[0].clone()), "into_boxed_slice".into(), vec![], vec![], sp));
                 return self.expr(ne, target).map(Some);
+            }
+            // An owned array moves into the allocation. Only a shared
+            // slice needs to clone its elements.
+            if !user_from && to_slice && matches!(arg, Some(Ty::Array(..))) {
+                let mut path = p.clone();
+                let last = path.segs.last_mut().unwrap();
+                last.name = "new".into();
+                last.text = "new".into();
+                path.segs[n - 2].args.clear();
+                let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, path)), cargs.to_vec()));
+                return self.expr(call, expected).map(Some);
             }
             if !user_from && (to_slice || matches!(arg, Some(Ty::Ref(_, Ty::Slice(_))))) && !matches!(arg, Some(Ty::Box(_) | Ty::Struct(_))) {
                 let sp = crate::parse::Span { start: p.pos, at: p.pos };
@@ -4840,7 +4860,7 @@ impl Cx<'_> {
     /// `fn() {foo}`, the type of a fn item as rustc writes it
     pub(crate) fn fn_item_ty_shown(&self, item: u32) -> String {
         let sig = &self.prog.sigs[item as usize];
-        let ptr = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
+        let ptr = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.params.clone(), ret: sig.ret }));
         format!("{} {{{}}}", self.prog.tn(ptr), self.fn_item_shown(item))
     }
 
@@ -4953,6 +4973,13 @@ impl Cx<'_> {
     }
 
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
+        if let Some(Ty::Struct(sid)) = expected
+            && self.prog.sigs[id as usize].ret == Ty::Struct(sid)
+            && self.prog.structs[sid as usize].name.strip_prefix("#fn_item:") == Some(self.prog.names[id as usize].as_str())
+        {
+            let ty = Ty::Struct(sid);
+            return Ok((Some(self.temp(ty)), ty));
+        }
         let expected = expected.or_else(|| {
             if !self.prog.sigs[id as usize].is_generic() {
                 return None;
@@ -5122,7 +5149,7 @@ impl Cx<'_> {
         } else {
             sig.pointer_is_unsafe()
         };
-        let pointer = crate::types::intern_fn(crate::types::FnTy { foreign_abi: sig.foreign_abi, is_unsafe, params: sig.params.clone(), ret: sig.ret });
+        let pointer = crate::types::intern_fn(crate::types::FnTy { static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe, params: sig.params.clone(), ret: sig.ret });
         let t = match expected {
             Some(Ty::Fn(want)) if pointer.coerces_to(want) => Ty::Fn(want),
             _ => Ty::Fn(pointer),
@@ -5143,7 +5170,7 @@ impl Cx<'_> {
             return None;
         }
         let &identity = self.prog.index.get("__core_identity")?;
-        let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params: vec![source], ret: source }));
+        let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params: vec![source], ret: source }));
         let expression = self.keep_expr(path_expr("__core_identity"));
         Some(self.fn_value_with_owner(expression, identity, Some(signature), None))
     }
@@ -5480,6 +5507,7 @@ impl Cx<'_> {
             };
             if let Some(id) = function {
                 let signature = Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
+                    static_adt_output: false,
                     foreign_abi: false,
                     is_unsafe: false,
                     params: vec![source], ret: target,
@@ -5879,6 +5907,7 @@ impl Cx<'_> {
                 glue.pos = p.pos;
                 let expected = if inferred.is_some() {
                     Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
+                        static_adt_output: false,
                         foreign_abi: false, is_unsafe: false, params: vec![Ty::Ref(false, intern(ty))], ret: ty,
                     })))
                 } else {
@@ -6458,7 +6487,10 @@ impl Cx<'_> {
     /// Select a constant for an impl indexed under a synthetic type name.
     #[cold]
     fn unnamed_owner_const(&self, ty: Ty, name: &str, qualifier: Option<&crate::parse::Seg>, bounds: Option<(&[String], &TyEnv)>) -> Option<u32> {
-        if !matches!(self.strip_refs(ty), Ty::Slice(_) | Ty::Array(..) | Ty::Dyn(_)) {
+        let base = self.strip_refs(ty);
+        if !matches!(base, Ty::Unit | Ty::Slice(_) | Ty::Array(..) | Ty::Dyn(_))
+            && !matches!(base, Ty::Struct(sid) if self.prog.is_tuple(sid))
+        {
             return None;
         }
         let candidates = self.prog.const_by_last.get(name)?;
@@ -6481,8 +6513,19 @@ impl Cx<'_> {
             self.prog.const_impl_matches(ci, Some(ty), None, None).then_some(())
         };
         let mut matching = candidates.iter().copied().filter(|&ci| matches(ci).is_some());
-        let one = matching.next()?;
-        matching.next().is_none().then_some(one)
+        if let Some(one) = matching.next() {
+            return matching.next().is_none().then_some(one);
+        }
+        // An impl can inherit a trait constant without defining its own item.
+        // Only resolve an unqualified default if exactly one trait provides it.
+        if qualifier.is_some() || bounds.is_some() { return None; }
+        let mut defaults = candidates.iter().copied().filter(|&ci| {
+            self.prog.consts[ci as usize].name.rsplit_once("::").is_some_and(|(tr, _)| {
+                self.prog.trait_decls.contains(tr) && self.prog.implements(ty, tr)
+            })
+        });
+        let one = defaults.next()?;
+        defaults.next().is_none().then_some(one)
     }
 
     /// The bounds of the associated type that a qualified type alias names.

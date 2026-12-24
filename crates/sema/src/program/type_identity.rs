@@ -37,6 +37,7 @@ impl Program {
                 }
             }
             Ty::Fn(f) => {
+                if f.static_adt_output { h.add(&113u8); }
                 h.add(&(109u8, f.is_unsafe, f.foreign_abi, f.params.len()));
                 for &p in f.params.iter().chain([&f.ret]) {
                     self.hash_identity(p, h);

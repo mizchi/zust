@@ -742,6 +742,13 @@ impl MacroSpans {
         origin.context.expansion != 0 && origin.metavariable.is_none()
     }
 
+    /// The context of the token itself, including a token forwarded through
+    /// another macro's metavariable.
+    pub fn token_origin(&self, offset: usize) -> CallOrigin {
+        let context = self.at(offset).context;
+        CallOrigin { edition: context.edition, external: context.external }
+    }
+
     pub(crate) fn at(&self, offset: usize) -> TokenOrigin {
         let end = self.changes.partition_point(|&(at, _)| at <= offset);
         end.checked_sub(1).map_or(self.root, |i| self.changes[i].1)

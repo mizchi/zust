@@ -519,17 +519,19 @@ fn bindings_only(bp: &Path) -> bool {
     bp.segs.len() == 1 && bp.segs[0].fn_args.is_none() && bp.segs[0].args.iter().all(|a| matches!(a, crate::parse::GArg::Bind(..)))
 }
 
-/// A struct's or enum's closure-trait bounds on its type parameters, inline or in its where clause (`F: Fn() -> u8`):
-/// (the parameter, the bound's text)
-fn adt_fn_bounds(g: &Generics) -> Vec<(String, String)> {
-    let fn_bound = |b: &Bound| match b {
-        Bound::Trait(false, bp) => bp.segs.last().filter(|s| s.fn_args.is_some() && matches!(s.name.as_str(), "Fn" | "FnMut" | "FnOnce")).map(|s| s.text.clone()),
-        _ => None,
+/// Bounds relating an input to an output type, on the parameter or in
+/// its where clause. Preserve associated type equalities as well as callable bounds.
+fn adt_signature_bounds(g: &Generics) -> Vec<(String, String)> {
+    let signature = |b: &Bound| {
+        let Bound::Trait(false, bp) = b else { return None };
+        let seg = bp.segs.last()?;
+        let callable = seg.fn_args.is_some() && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce");
+        (callable || !seg.args.is_empty() && bindings_only(bp)).then(|| seg.text.clone())
     };
     let mut v = Vec::new();
     for p in &g.params {
         if let GParam::Ty(n, bs, _) = p {
-            v.extend(bs.iter().filter_map(fn_bound).map(|b| (n.clone(), b)));
+            v.extend(bs.iter().filter_map(signature).map(|b| (n.clone(), b)));
         }
     }
     for (t, bs) in &g.preds {
@@ -538,7 +540,7 @@ fn adt_fn_bounds(g: &Generics) -> Vec<(String, String)> {
             && s.args.is_empty()
             && g.params.iter().any(|p| matches!(p, GParam::Ty(pn, ..) if *pn == s.name))
         {
-            v.extend(bs.iter().filter_map(fn_bound).map(|b| (s.name.clone(), b)));
+            v.extend(bs.iter().filter_map(signature).map(|b| (s.name.clone(), b)));
         }
     }
     v
@@ -573,6 +575,15 @@ fn adt_bounds(g: &Generics) -> Vec<(String, Vec<String>)> {
             continue;
         }
         let n = &tp.segs[0].name;
+        if n == "Self" {
+            let traits: Vec<_> = bs.iter().filter_map(|b| {
+                let Bound::Trait(false, path) = b else { return None };
+                let [seg] = path.segs.as_slice() else { return None };
+                (seg.args.is_empty() && seg.fn_args.is_none()).then(|| seg.name.clone())
+            }).collect();
+            if !traits.is_empty() { v.push((n.clone(), traits)); }
+            continue;
+        }
         if !g.params.iter().any(|p| matches!(p, GParam::Ty(pn, ..) if pn == n)) {
             continue;
         }
@@ -4882,7 +4893,7 @@ fn local_ty_syn(b: &Block, n: &str, int_hint: Option<Ty>) -> Option<TySyn> {
 }
 
 /// A type from literal text (integers: suffix → context → i32)
-fn lit_ty(t: &str, int_hint: Option<Ty>) -> Option<TySyn> {
+pub fn lit_ty(t: &str, int_hint: Option<Ty>) -> Option<TySyn> {
     if t == "true" || t == "false" {
         return Some(TySyn::Prim(Ty::Bool));
     }
@@ -5919,6 +5930,10 @@ fn projection_error(item: &Item) -> Option<String> {
 
 /// The summary of one item (front.rs's summarize)
 pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
+    summarize_with_projection(item, owner, false)
+}
+
+fn summarize_with_projection(item: &Item, owner: Option<&Owner>, projected_self: bool) -> R<Summary> {
     if item_elision_err(item) {
         return err("missing lifetime specifier (E0106)");
     }
@@ -5953,7 +5968,7 @@ pub fn summarize(item: &Item, owner: Option<&Owner>) -> R<Summary> {
         ItemKind::Type(_, _, _, Some(PTy::Impl(_))) => return err("`impl Trait` in type aliases is unstable (E0658)"),
         ItemKind::Type(n, g, _, Some(t)) => summarize_type_alias(&mut sm, n, g, t)?,
         ItemKind::Trait(n, g, supers, _) => summarize_trait(&mut sm, n, g, supers)?,
-        ItemKind::Impl(g, tr, self_ty, _) => summarize_impl(&mut sm, g, tr, self_ty)?,
+        ItemKind::Impl(g, tr, self_ty, _) => summarize_impl(&mut sm, g, tr, self_ty, projected_self)?,
         ItemKind::Fn(fs, Some(body)) => summarize_fn(item, &mut sm, fs, body)?,
         ItemKind::Fn(_, None) if has_attr(&item.attrs, "rustc_intrinsic") => {
             return err("the `rustc_intrinsic` attribute is used to declare intrinsics as function items (E0658)");
@@ -6099,10 +6114,16 @@ fn concrete_tail(fs: &PSig, body: &Block, owner: Option<&Owner>) -> R<()> {
             }
         }
     }
-    let Some(PTy::Dyn(_)) = &fs.ret else { return Ok(()) };
+    let object_owner = owner.is_some_and(|o| matches!(o.self_ty, TySyn::Dyn(_)));
+    match &fs.ret {
+        Some(PTy::Dyn(_)) => {}
+        Some(PTy::Path(None, path)) if object_owner && !path.global
+            && matches!(path.segs.as_slice(), [seg] if seg.name == "Self" && seg.args.is_empty()) => {}
+        _ => return Ok(()),
+    }
     let sized = fs.generics.preds.iter().any(|(ty, bounds)| matches!(ty, PTy::Dyn(_))
         && bounds.iter().any(|b| matches!(b, Bound::Trait(false, p) if p.segs.last().is_some_and(|s| s.name == "Sized"))));
-    if !sized && !owner.is_some_and(|o| matches!(o.self_ty, TySyn::Dyn(_))) { return Ok(()); }
+    if !sized && !object_owner { return Ok(()); }
     let Some(Stmt::Expr(tail, false)) = body.stmts.last() else { return Ok(()) };
     let concrete = |x: &Expr| matches!(x, Expr::Lit(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Struct(..))
         || matches!(x, Expr::Path(None, p) if p.segs.last().is_some_and(|s| s.name == "None"));
@@ -6153,6 +6174,12 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
     sig.target_features = target_features(&item.attrs);
     sig.async_no_suspend = fs.quals.iter().any(|qualifier| qualifier == "async") && !crate::ast_closure::may_suspend(body);
     check_exported_generics(item, &sig)?;
+    // Associated functions keep their qualified lookup key, but their
+    // exported symbol is the unqualified Rust name unless explicitly renamed.
+    if let Some(symbol) = export_name(&item.attrs).or_else(|| has_attr(&item.attrs, "no_mangle").then(|| fs.name.clone())) {
+        sig.export = true;
+        sig.symbol = symbol;
+    }
     // (E0106: a method with no receiver elides as a free fn; the program's, not the prelude's, which writes no
     // lifetimes: the driver reports it of the program's items)
     if fs.recv_ty.is_none() && !fs.name.starts_with("__") {
@@ -6720,7 +6747,7 @@ pub fn concrete_impl_projections(src: &str, items: &[SrcItem]) -> crate::fxhash:
         }
         let (normalized, parent, index) = selected?;
         *ty = normalized;
-        Some((summarize(&item, None).ok()?, parent, index))
+        Some((summarize_with_projection(&item, None, true).ok()?, parent, index))
     }
     fn type_mentions(ty: &PTy, name: &str) -> bool {
         crate::parse::ty_text(ty).split(|c: char| !c.is_alphanumeric() && c != '_').any(|s| s == name || s == "Self")
@@ -6808,14 +6835,14 @@ fn projected_impl_self(generics: &Generics, ty: &PTy) -> Option<(Generics, PTy)>
 }
 
 /// [`summarize`] of an impl: inherent or of a trait, with the checks its header needs (E0207, coherence's inputs)
-fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, self_ty: &PTy) -> R<()> {
+fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, self_ty: &PTy, projected_self: bool) -> R<()> {
     if has_infer(self_ty) {
         return err("the placeholder `_` is not allowed within types on item signatures for implementations (E0121)");
     }
     if tr.is_some() && (matches!(self_ty, PTy::Path(Some(_), _)) || matches!(self_ty, PTy::Path(None, path) if path.segs.len() == 2))
         && let Some((generics, self_ty)) = projected_impl_self(g, self_ty)
     {
-        return summarize_impl(sm, &generics, tr, &self_ty);
+        return summarize_impl(sm, &generics, tr, &self_ty, true);
     }
     sm.hdr_regions = crate::regions::hdr_regions(g, Some(self_ty));
     // (the lifetimes the trait path writes as its arguments, as codes of the header's)
@@ -6966,7 +6993,9 @@ fn summarize_impl(sm: &mut Summary, g: &Generics, tr: &Option<(bool, Path)>, sel
         }
         if let (Some(t), Some(p)) = (sm.impl_trait.as_deref(), principal.as_deref()) {
             // (the object type itself, not a reference to it: `impl Tr for &mut (dyn Tr + 'a)` is an impl of its own)
-            if t == p && std::ptr::eq(self_path, self_ty) {
+            // E0371 checks the written object self type. A projection
+            // that normalizes to it still uses ordinary vtable dispatch.
+            if !projected_self && t == p && std::ptr::eq(self_path, self_ty) {
                 return Err(format!("the object type `{}` automatically implements the trait `{t}` (E0371)", object_type_display(p, bs)));
             }
             if t == "Drop" {
@@ -7226,13 +7255,24 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
         None => n.clone(),
     };
     // (an impl's whose type names the impl's lifetimes: its codes against them)
-    if let Some(r) = owner.and_then(|o| o.regions.as_deref()).filter(|r| !r.lts.is_empty() && crate::regions::names_lt(t)) {
+    // Self carries the impl's lifetime arguments even without a lifetime token in the declaration.
+    if let Some(r) = owner.and_then(|o| o.regions.as_deref()).filter(|r| !r.lts.is_empty()
+        && (crate::regions::names_lt(t) || crate::regions::mentions_ty(t, "Self"))) {
         let tps: Vec<&str> = owner.map(|o| o.generics.iter().map(|g| g.0.as_str()).collect()).unwrap_or_default();
         let mut s = crate::regions::Slots { lts: r.lts.clone(), tparams: tps, self_slots: &r.self_slots, self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
         let mut v = vec![];
         s.slots(t, false, &mut v);
         if s.any && !v.contains(&crate::types::R_UNKNOWN) && v.iter().any(|&c| (c as usize) < r.lts.len()) {
             sm.const_regions.push((name.clone(), v));
+        }
+    }
+    // A function pointer can require a static input even outside a generic impl.
+    if matches!(t, PTy::Fn(..)) && sm.const_regions.is_empty() {
+        let mut slots = crate::regions::Slots { lts: vec![], tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+        let mut codes = vec![];
+        slots.slots(t, false, &mut codes);
+        if codes.contains(&crate::types::R_STATIC) && !codes.contains(&crate::types::R_UNKNOWN) {
+            sm.const_regions.push((name.clone(), codes));
         }
     }
     if owner.is_some_and(|o| o.impl_trait.is_some()) {
@@ -7262,6 +7302,10 @@ fn summarize_const(item: &Item, owner: Option<&Owner>, sm: &mut Summary, n: &Str
             let hidden = if self_ty.is_some() { hidden } else { std::iter::once("Self").chain(hidden).collect() };
             let identity = format!("{:?} {:?}", o.self_ty, o.impl_trait).bytes().fold(text_hash(), |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
             initializer_callbacks(&format!("{}${n}${identity:x}", o.base), &item.init_text, sm, self_ty, &hidden)
+        }
+        Some(o) if matches!(t, PTy::Fn(..)) => {
+            let hidden: Vec<_> = std::iter::once("Self").chain(o.generics.iter().map(|g| g.0.as_str())).collect();
+            initializer_callbacks(&name, &item.init_text, sm, None, &hidden)
         }
         Some(_) => item.init_text.clone(),
     };
@@ -7503,7 +7547,7 @@ fn summarize_enum(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, vars
     sm.adt_generics = adt_params(g)?;
     sm.adt_defaults = adt_defaults(g, &sm.adt_generics, None)?;
     sm.adt_bounds = adt_bounds(g);
-    sm.adt_fn_bounds = adt_fn_bounds(g);
+    sm.adt_signature_bounds = adt_signature_bounds(g);
     sm.adt_unsized = adt_unsized(g);
     {
         let tys: Vec<&PTy> = vars.iter().flat_map(|(_, f, _)| match f {
@@ -7687,7 +7731,7 @@ fn summarize_struct(item: &Item, sm: &mut Summary, sn: &String, g: &Generics, fi
     sm.adt_generics = adt_params(g)?;
     sm.adt_defaults = adt_defaults(g, &sm.adt_generics, None)?;
     sm.adt_bounds = adt_bounds(g);
-    sm.adt_fn_bounds = adt_fn_bounds(g);
+    sm.adt_signature_bounds = adt_signature_bounds(g);
     sm.adt_unsized = adt_unsized(g);
     {
         let tys: Vec<&PTy> = match fields {
@@ -7778,6 +7822,7 @@ pub fn const_layout_intrinsic<'a>(body: &'a Block, source: &str) -> Option<(&'a 
     let Expr::Path(None, path) = callee.as_ref() else { return None };
     let (query, bare) = match path.segs.as_slice() {
         [query] if !path.global => (query, true),
+        [module, query] if module.name == "mem" && module.args.is_empty() && !path.global => (query, true),
         // The parser normalizes core/std paths. Require the absolute path in the source.
         [root, module, query] if matches!(root.name.as_str(), "core" | "std") && module.name == "mem"
             && root.args.is_empty() && module.args.is_empty()
@@ -7791,12 +7836,20 @@ pub fn const_layout_intrinsic<'a>(body: &'a Block, source: &str) -> Option<(&'a 
     Some((ty, query.name == "align_of", bare))
 }
 
-/// The two array parameters and the operation of a const layout helper.
-pub fn fn_pointer_array_layout<'a>(body: &'a Block, source: &str) -> Option<(&'a str, &'a str, bool)> {
-    let (PTy::Array(element, length), align, false) = const_layout_intrinsic(body, source)? else { return None };
-    let (PTy::Path(None, element), Expr::Path(None, length)) = (element.as_ref(), length.as_ref()) else { return None };
+/// The result type parameter, optional array length, operation and shadowing check.
+pub fn fn_pointer_layout<'a>(body: &'a Block, source: &str) -> Option<(&'a str, Option<&'a str>, bool, bool)> {
+    let (ty, align, bare) = const_layout_intrinsic(body, source)?;
     let name = |path: &Path| !path.global && matches!(path.segs.as_slice(), [segment] if segment.args.is_empty());
-    (name(element) && name(length)).then(|| (&*element.segs[0].name, &*length.segs[0].name, align))
+    let (element, count) = match ty {
+        PTy::Array(element, length) => {
+            let Expr::Path(None, length) = length.as_ref() else { return None };
+            if !name(length) { return None; }
+            (element.as_ref(), Some(length.segs[0].name.as_str()))
+        }
+        ty => (ty, None),
+    };
+    let PTy::Path(None, element) = element else { return None };
+    name(element).then(|| (&*element.segs[0].name, count, align, bare))
 }
 
 /// The inherent constructor called by a single-expression const forwarding function.
@@ -7922,7 +7975,11 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                     sm.const_slots = const_slots(Some(ow), t);
                 }
                 if let (Some(t), Some(_)) = (t, e) {
-                    sm.consts.push((format!("{}::{}", ow.base, n), tysyn(t, None)?, item.init_text.clone()));
+                    if matches!(t, PTy::Fn(..)) {
+                        summarize_const(item, Some(ow), &mut sm, n, t)?;
+                    } else {
+                        sm.consts.push((format!("{}::{}", ow.base, n), tysyn(t, None)?, item.init_text.clone()));
+                    }
                 }
                 return Ok(sm);
             }
@@ -7986,17 +8043,26 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
         }
     }
     let mut sm = summarize(item, owner)?;
+    // Field lengths can require the layout before opaque return inference runs.
+    if owner.is_none()
+        && let ItemKind::Fn(sig, Some(body)) = &item.kind
+        && matches!(sig.ret, Some(PTy::Impl(..))) && sig.generics.params.is_empty()
+        && let [Stmt::Expr(Expr::Lit(literal, _), false)] = body.stmts.as_slice()
+    {
+        sm.const_fns.push((format!("{}#opaque-literal", sig.name), vec![], literal.clone()));
+    }
     if owner.is_none()
         && let ItemKind::Fn(sig, Some(body)) = &item.kind
         && !sig.generics.params.is_empty()
         && sig.quals.iter().any(|qualifier| qualifier == "const")
-        && let [(Pat::Wild, param)] = sig.params.as_slice()
+        && let [(pattern, param)] = sig.params.as_slice()
     {
-        if matches!(param, PTy::Fn(..)) && fn_pointer_array_layout(body, &item.init_text).is_some()
+        if matches!(pattern, Pat::Wild | Pat::Ident(false, _, _, None))
+            && matches!(param, PTy::Fn(..)) && fn_pointer_layout(body, &item.init_text).is_some()
             && fn_quals(&text).split(',').all(|qualifier| matches!(qualifier, "p" | "eRust"))
         {
             sm.const_fns.push((format!("{}#const-pointer-layout", sig.name), vec![], item.init_text.clone()));
-        } else if matches!(param, PTy::Path(None, path) if !path.global && path.segs.len() == 1)
+        } else if matches!(pattern, Pat::Wild) && matches!(param, PTy::Path(None, path) if !path.global && path.segs.len() == 1)
             && (const_layout_intrinsic(body, &item.init_text).is_some() || const_forwarded_constructor(body).is_some())
         {
             sm.const_fns.push((format!("{}#const-callable-fn", sig.name), vec![], item.init_text.clone()));

@@ -69,6 +69,9 @@ pub struct Rg {
     /// With member_lts, bounds that name no lifetime, written or elided (`-> impl Tr`): the hidden type's regions are
     /// none the signature's elision gives, of `&self` (`fn f(&self, b: &u8) -> impl Tr { b }`)
     pub member_unwritten: bool,
+    /// Keep this flag outside the lazy region state. Every body sets it,
+    /// including functions with no regions to check.
+    pub erased_future: bool,
     /// The bounds of an `impl Trait` result that bind lifetimes of their own (`-> impl for<'a> MyTrait<&'a str>`), of a
     /// trait an impl of which relates regions (TraitDb::lt_traits): its hidden type must implement each for every such
     /// lifetime (rg_opaque_obligations)
@@ -212,6 +215,8 @@ pub struct RgSt {
     /// Constraints a: b, with where they come from
     pub edges: Vec<(u32, u32, Sp)>,
     pub locals: HashMap<Loc, RT>,
+    /// Invariant reborrows from parameter patterns, keyed by binding.
+    pub ref_mut_params: Vec<(Loc, Sp)>,
     /// The trees of call results (by the address of the call expression)
     pub calls: HashMap<usize, (Ty, RT)>,
     /// The result of the last call lowered (at the depth of call_fn it was made at)
@@ -808,6 +813,16 @@ fn params_in_fn(prog: &Program, t: Ty, inside: bool, out: &mut [bool], depth: u3
     }
 }
 
+pub(crate) fn has_dyn_reference_binding(args: &[GArg]) -> bool {
+    args.iter().any(|a| {
+        let GArg::Ty(PTy::Dyn(bounds)) = a else { return false };
+        bounds.iter().any(|b| {
+            let crate::parse::Bound::Trait(_, path) = b else { return false };
+            path.segs.last().is_some_and(|t| t.args.iter().any(|arg| matches!(arg, GArg::Bind(_, PTy::Ref(..)))))
+        })
+    })
+}
+
 /// A bound's trait, by its last name (`a::Foo<&'x u8>`: `Foo`)
 pub(crate) fn bound_trait(b: &str) -> &str {
     let n = b.split('<').next().unwrap_or(b).split('(').next().unwrap_or(b).trim();
@@ -968,6 +983,32 @@ pub fn impl_method_wf(prog: &Program) -> Option<(u32, bool, String)> {
     for (mi, ms) in prog.sigs.iter().enumerate() {
         let (Some(tr), Some(isid), Some(r), true) = (ms.impl_trait.as_deref(), ms.impl_of, ms.regions.as_deref(), ms.has_body) else { continue };
         let Some(ii) = prog.item_of.get(mi).copied().flatten().filter(|&ii| ii < prog.prelude_from) else { continue };
+        // Elision in a method result refers to the borrow of self. A
+        // nested view cannot be required to outlive an independent impl
+        // lifetime, even when type parameters remain symbolic.
+        if ms.has_self && matches!(ms.params.as_slice(), [Ty::Ref(..)]) && r.outer != 0
+            && r.slots.first().and_then(|s| s.first()) == Some(&R_ELIDED)
+            && let Some(result) = r.slots.get(1)
+            && result.iter().any(|&c| c < r.outer) && result.iter().any(|&c| matches!(c, R_ELIDED | R_ELIDED_ADT))
+            && let Some(decl) = prog.traits.get(tr).and_then(|decls| decls.iter().copied().find(|&id|
+                id as usize != mi && last(&prog.names[id as usize]) == last(&prog.names[mi]).split('#').next().unwrap_or("")))
+            && let ds = &prog.sigs[decl as usize]
+            && matches!((ds.ret, ms.ret), (Ty::Struct(a), Ty::Struct(b)) if prog.base_of(a) == prog.base_of(b))
+            && let Some(dr) = ds.regions.as_deref()
+            && dr.slots.first().and_then(|s| s.first()) == Some(&R_ELIDED)
+            && dr.slots.get(1).is_some_and(|slots| !slots.is_empty() && slots.iter().all(|&c| matches!(c, R_ELIDED | R_ELIDED_ADT)))
+        {
+            let mut check = RgSt::default();
+            let lts: Vec<_> = r.lts.iter().map(|_| check.var()).collect();
+            let receiver = check.var();
+            let ret = check.instantiate(prog, ms.ret, Some(result), &lts, &[], &mut |_| receiver);
+            if let Some(tree) = &ret {
+                check.wf(prog, ms.ret, tree, Sp::default());
+                if check.edges.iter().any(|edge| edge.0 == receiver && lts[..r.outer as usize].contains(&edge.1)) {
+                    return Some((ii, false, "cannot infer an appropriate lifetime for lifetime parameter '_ in generic type due to conflicting requirements (E0803)".into()));
+                }
+            }
+        }
         if ms.params.iter().chain([&ms.ret]).any(|&t| prog.has_param(t)) {
             continue;
         }
@@ -2688,7 +2729,12 @@ impl RgSt {
                     // as dashmap's set::Iter, around its map::Iter, of an `Arc<RwLockReadGuard<'a, ..>>`, does K: 'a)
                     if depth < 5 && !self.wf_no_fields {
                         let nf = bd.fields.len() + bd.variants.iter().map(|v| v.fields.len()).sum::<usize>();
-                        let fts: Vec<Ty> = prog.structs[sid as usize].fields.iter().map(|f| f.1).chain(prog.structs[sid as usize].variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
+                        let instance = &prog.structs[sid as usize];
+                        // Symbolic instances do not have a field layout yet.
+                        // Their definitions still impose outlives bounds.
+                        let def = if instance.symbolic { bd } else { instance };
+                        let fts: Vec<Ty> = def.fields.iter().chain(def.variants.iter().flat_map(|v| &v.fields))
+                            .map(|f| if instance.symbolic { prog.subst(f.1, &instance.args) } else { f.1 }).collect();
                         for i in 0..nf {
                             let n0 = self.n;
                             if let (Some(ft), Some(fr)) = (fts.get(i).copied(), self.field(prog, sid, i, &me)) {
@@ -3653,6 +3699,13 @@ impl Cx<'_> {
                 let vs: Vec<&Expr> = arms.iter().map(|a| &a.body).collect();
                 self.rt_branches(&vs)
             }
+            // An inline const is checked independently. Reuse the tree
+            // of a named constant but never borrow temporaries from the block
+            // again in the surrounding function.
+            Expr::Const(b) => match b.stmts.last() {
+                Some(Stmt::Expr(t, false)) if matches!(strip(t), Expr::Path(..)) => self.rg.calls.get(&(strip(t) as *const Expr as usize)).cloned(),
+                _ => None,
+            },
             // (a block's value (an `unsafe` one's too): its tail's, kept while the block's locals were in scope)
             Expr::Block(None, _, b) => match b.stmts.last() {
                 Some(Stmt::Expr(t, false)) => self.rt_expr(t),
@@ -3967,6 +4020,9 @@ impl Cx<'_> {
 
     /// `let name[: ann] = init;` (after name is bound)
     pub(crate) fn rg_let(&mut self, name: &str, ann: Option<&PTy>, init: &Expr, init_tree: Option<(Ty, RT)>) {
+        let qualified = matches!(strip(init), Expr::Path(Some(q), p) if p.segs.len() == 2
+            && (crate::regions::names_lt(q) || p.segs[0].args.iter().any(|a| matches!(a, GArg::Ty(t) if crate::regions::names_lt(t)))));
+        if qualified { self.rg_late_on(); }
         if !self.rg_on() {
             return;
         }
@@ -3975,7 +4031,9 @@ impl Cx<'_> {
             self.rg_constrain_dyn_local(init, t, epos(init));
         }
         let prog = self.prog;
-        let fn_item_init = self.fn_item(super::strip_paren(init)).is_some();
+        let item = if qualified { self.rt_fn_item_as(init, t) } else { None };
+        let fn_item_init = item.is_some() || self.fn_item(super::strip_paren(init)).is_some();
+        let init_tree = item.or(init_tree);
         let mut ann_codes: Option<Vec<u8>> = None;
         // (an annotation names the function's lifetimes; its elided ones are fresh)
         let tree = match ann {
@@ -4155,11 +4213,18 @@ impl Cx<'_> {
     /// The tree of a generic fn item's instance whose type is want (a fn pointer type it is coerced to): its type
     /// arguments solved from want, their regions fresh
     fn rt_fn_item_as(&mut self, e: &Expr, want: Ty) -> Option<(Ty, RT)> {
-        let id = self.fn_item(strip(e))?;
+        let Ty::Fn(ft) = want else { return None };
+        let (id, written) = match strip(e) {
+            Expr::Path(Some(owner), p) if p.segs.len() == 2 => {
+                let (id, _) = self.callee(strip(e))?;
+                let args = p.segs[0].args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None });
+                (id, std::iter::once(&**owner).chain(args).collect::<Vec<_>>())
+            }
+            other => (self.fn_item(other)?, vec![]),
+        };
         let prog = self.prog;
         let sig = &prog.sigs[id as usize];
-        let Ty::Fn(ft) = want else { return None };
-        if sig.generics.is_empty() || sig.trait_of.is_some() || sig.params.len() != ft.params.len() {
+        if sig.generics.is_empty() || sig.trait_of.is_none() != written.is_empty() || sig.params.len() != ft.params.len() {
             return None;
         }
         let mut sol = vec![None; sig.generics.len()];
@@ -4169,7 +4234,15 @@ impl Cx<'_> {
             }
         }
         let sol: Vec<Ty> = sol.into_iter().collect::<Option<Vec<Ty>>>()?;
-        let targs: Vec<Option<RT>> = sol.iter().map(|&t| self.rg.fresh(prog, t)).collect();
+        let mut targs: Vec<Option<RT>> = sol.iter().map(|&t| self.rg.fresh(prog, t)).collect();
+        for (i, pt) in written.into_iter().take(sol.len()).enumerate() {
+            if !crate::regions::names_lt(pt) { continue; }
+            let mut slots = crate::regions::Slots { lts: self.rg.lt_names.clone(), tparams: vec![], self_slots: &[], self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![] };
+            let mut codes = vec![];
+            slots.slots(pt, false, &mut codes);
+            let lts = self.rg.lts.clone();
+            targs[i] = self.rg.instantiate(prog, sol[i], Some(&codes), &lts, &[], &mut |me| me.var());
+        }
         self.rt_fn_sig(id, &sol, &targs, super::borrowck::pos(e))
     }
 
@@ -4561,7 +4634,7 @@ impl Cx<'_> {
         if params.iter().any(|&t| prog.has_param(t)) || prog.has_param(ret) {
             return None;
         }
-        let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { foreign_abi: false, is_unsafe: false, params, ret }));
+        let t = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
         (count(prog, t, 0) == Some(tree.len())).then_some((t, tree))
     }
 
@@ -5804,7 +5877,16 @@ impl Cx<'_> {
         }
         let (Some((t, ptr, _)), Some((vt, vtr))) = (self.rt_place(place), self.rt_expr(value)) else { return };
         let prog = self.prog;
-        self.rg.flow(prog, vt, t, &vtr, &ptr, super::borrowck::pos(value));
+        // For a write through a destructured ref mut parameter, it was the
+        // binding that required an invariant lifetime for the referent.
+        let binding = if !self.rg.ref_mut_params.is_empty()
+            && let Expr::Unary(op, target, _) = strip(place) && op == "*"
+            && let Expr::Path(None, path) = strip(target) && path.segs.len() == 1
+            && let Some((loc, _)) = self.lookup(&path.segs[0].name)
+        {
+            self.rg.ref_mut_params.iter().find(|p| p.0 == loc).map(|p| p.1)
+        } else { None };
+        self.rg.flow(prog, vt, t, &vtr, &ptr, binding.unwrap_or_else(|| super::borrowck::pos(value)));
     }
 
     /// The value e is returned
@@ -5867,6 +5949,19 @@ impl Cx<'_> {
         self.rg_constrain_dyn_local(e, t, sp);
         // (an `async fn`'s body's result, its `impl Trait` hidden type: at the fn's body (Rg::opaque_at))
         let fsp = self.rg.opaque_at.unwrap_or(sp);
+        if self.rg.erased_future && rt.is_empty() && !tr.is_empty()
+            && let Ty::Struct(id) = et
+            && prog.structs[prog.base_of(id) as usize].name == "Pin"
+            && matches!(prog.structs[id as usize].args.first(), Some(Ty::Box(Ty::Dyn(_))))
+        {
+            if self.rg.members.is_empty() {
+                self.rg.member_choices = self.rg.univ.iter().filter(|u| u.1.starts_with('\'')).map(|u| u.0).collect();
+                self.rg.member_choices.push(STATIC);
+                self.rg.members = (0..tr.len()).map(|_| self.rg.var()).collect();
+            }
+            let members = self.rg.members.clone();
+            self.rg.flow(prog, et, et, &tr, &members, fsp);
+        }
         self.rg.flow(prog, et, t, &tr, &rt, fsp);
         for k in 0..self.rg.opaque_lt_r.len() {
             let a = self.rg.opaque_lt_r[k];
@@ -5968,6 +6063,73 @@ impl Cx<'_> {
         }
     }
 
+    /// For a dyn binding to a shared primitive reference, From<&'a str>
+    /// and Into<&'static str> can only both use identity conversion if
+    /// the trait lifetime outlives 'static.
+    fn dyn_conversion_regions(&mut self, sig: &crate::program::FnSig, args: &[GArg], lts: &[u32]) {
+        let Some(rs) = &sig.regions else { return };
+        for (arg, (_, bounds)) in args.iter().filter(|a| matches!(a, GArg::Ty(_))).zip(&sig.generics) {
+            let GArg::Ty(PTy::Dyn(bs)) = arg else { continue };
+            for b in bs {
+                let crate::parse::Bound::Trait(_, p) = b else { continue };
+                let Some(tr) = p.segs.last() else { continue };
+                for binding in &tr.args {
+                    let GArg::Bind(member, PTy::Ref(_, false, inner)) = binding else { continue };
+                    let Ok(pointee) = crate::ast_types::tysyn(inner, None) else { continue };
+                    if !matches!(pointee, crate::types::TySyn::Str | crate::types::TySyn::Prim(_)) { continue; }
+                    let Some(reqs) = self.prog.assoc_bounds_of(&tr.name, member) else { continue };
+                    let mut from = false;
+                    let mut into_static = false;
+                    for req in reqs {
+                        let Some((name, args)) = crate::ast_summary::bound_args(req) else { continue };
+                        if !matches!(args.as_slice(), [crate::types::TySyn::Ref(false, t)] if **t == pointee) { continue; }
+                        if self.prog.user_traits.contains(&name) { continue; }
+                        from |= name == "From" && req.contains('\'') && !req.contains("'static");
+                        into_static |= name == "Into" && req.contains("'static");
+                    }
+                    if !from || !into_static { continue; }
+                    for bound in bounds.iter().filter(|b| bound_trait(b) == tr.name) {
+                        let [name] = &bound_lts(bound)[..] else { continue };
+                        if let Some(i) = rs.lts.iter().position(|l| l == name) && let Some(&lt) = lts.get(i) {
+                            self.rg.edge(lt, STATIC, p.pos);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// In `T::take(&v)` with `take<'x>(_: &'x Self::Item<'x>)`, using
+    /// `T: Family<Item<'a> = [u8]>` to normalize the pointee fixes the
+    /// input borrow to 'a, even though the slice has no regions left.
+    pub(crate) fn rg_bound_projection_inputs(&mut self, id: u32, owner: &str, args: &[&Expr]) {
+        let sig = &self.prog.sigs[id as usize];
+        let (Some(tr), Some(rs)) = (&sig.trait_of, &sig.regions) else { return };
+        let Some(caller) = self.prog.sigs.get(self.rg.base as usize) else { return };
+        let Some((_, bounds)) = caller.generics.iter().find(|(n, _)| n == owner) else { return };
+        for ((ty, slots), arg) in sig.params.iter().zip(&rs.slots).zip(args) {
+            let (Ty::Ref(_, Ty::Assoc(proj)), [borrow, input]) = (ty, slots.as_slice()) else { continue };
+            if borrow != input || *borrow as usize >= rs.lts.len() || proj.base != Ty::Param(0) { continue; }
+            let (member, _) = crate::ast_types::split_trait_assoc(&proj.name);
+            let mut bindings = bounds.iter().filter_map(|bound| {
+                if !bound.contains('=') || bound.split('<').next()?.trim() != tr { return None; }
+                let tokens = crate::parse::tokenize(bound).ok()?;
+                let binding = tokens.windows(5).find(|w| w[0].text == member && w[1].text == "<"
+                    && w[2].text.starts_with('\'') && w[3].text == ">" && w[4].text == "=")?;
+                let lt = &binding[2].text;
+                if lt == "'static" { return Some(STATIC); }
+                let i = self.rg.lt_names.iter().position(|l| l == lt)?;
+                self.rg.lts.get(i).copied()
+            });
+            if let Some(region) = bindings.next() && bindings.next().is_none()
+                && let Some((Ty::Ref(..), tree)) = self.rt_expr(arg)
+                && let Some(&r) = tree.first()
+            {
+                self.rg.edge(r, region, super::borrowck::pos(arg));
+            }
+        }
+    }
+
     /// Relate the lifetime arguments of a trait object to the regions used in
     /// the callee's result. The ordinary object tree holds its bound, not its trait arguments.
     fn dyn_result_inputs(&mut self, sig: &crate::program::FnSig, args: &[&Expr], skip: usize, trees: &[(Option<(Option<Ty>, RT)>, Sp)], lts: &[u32]) {
@@ -6024,6 +6186,64 @@ impl Cx<'_> {
                 self.rg.edge(actual, lts[code], trees[index].1);
             }
         }
+    }
+
+    /// A callback can write a borrow of a capture through an argument.
+    /// In F: FnOnce(S, T), T = &mut &'a U, this requires the capture to
+    /// outlive 'a. The closure body alone cannot know which lifetime the
+    /// caller chose for T.
+    fn callback_writes(rg: &mut RgSt, prog: &Program, sig: &crate::program::FnSig, sol: &[Option<Ty>],
+        targs: &[Option<RT>], param: Ty, expr: &Expr)
+    {
+        use crate::parse::Pat;
+        use crate::types::TySyn;
+        let Ty::Param(k) = param else { return };
+        let Expr::Closure(false, inputs, _, body, _) = expr else { return };
+        let Some((Ty::Struct(sid), tree)) = rg.calls.get(&(expr as *const Expr as usize)) else { return };
+        let Some((fields, moved)) = captures(prog, *sid) else { return };
+        let Some(cd) = prog.closure_of_struct.get(&prog.base_of(*sid)).and_then(|id| prog.closures.get(id)) else { return };
+        let Some((_, bs)) = sig.generics.get(k as usize) else { return };
+        let Some((_, types, _)) = bs.iter().find_map(|b| crate::ast_summary::parse_fn_bound(b)) else { return };
+        if inputs.len() != types.len() { return; }
+        let mut edges = Vec::new();
+        let mut store = |e: &Expr| {
+            let Expr::Assign(dst, value, _) = strip(e) else { return };
+            let Expr::Unary(op, slot, _) = strip(dst) else { return };
+            if op != "*" { return; }
+            let Expr::Path(None, p) = strip(slot) else { return };
+            let Some(i) = inputs.iter().position(|(pat, _)|
+                matches!(pat, Pat::Ident(false, _, n, None) if super::ident_of(p) == Some(n.as_str()))) else { return };
+            let TySyn::Named(name) = &types[i] else { return };
+            let Some(j) = sig.generics.iter().position(|g| g.0 == *name) else { return };
+            if !matches!(sol.get(j), Some(Some(Ty::Ref(true, Ty::Ref(..))))) { return; }
+            let Some(&dest) = targs.get(j).and_then(|t| t.as_ref()?.get(1)) else { return };
+            let Expr::Ref(_, value) = strip(value) else { return };
+            let Expr::Path(None, p) = strip(value) else { return };
+            let Some(index) = cd.captures.iter().position(|n| super::ident_of(p) == Some(n.as_str())) else { return };
+            let mut offset = 0;
+            for (idx, &field) in fields.iter().enumerate() {
+                let by_ref = !moved.get(idx).copied().unwrap_or(false) && matches!(field, Ty::Ptr(..));
+                if idx == index {
+                    if by_ref && let Some(&source) = tree.get(offset) {
+                        edges.push((source, dest, super::borrowck::pos(value)));
+                    }
+                    break;
+                }
+                let Some(size) = count(prog, field, 0) else { return };
+                offset += size + usize::from(by_ref);
+            }
+        };
+        match strip(body) {
+            Expr::Block(_, _, block) => for stmt in &block.stmts {
+                match stmt {
+                    Stmt::Expr(e, _) => store(e),
+                    Stmt::Let(..) => break,
+                    _ => {}
+                }
+            },
+            e => store(e),
+        }
+        for (source, dest, pos) in edges { rg.edge(source, dest, pos); }
     }
 
     /// A call of id (generic signature sig0, type arguments sol, instance's parameter types params) with these
@@ -6401,6 +6621,9 @@ impl Cx<'_> {
             }
             atrees.push((t.map(|x| (Some(x.0), x.1)), super::borrowck::pos(a)));
         }
+        if let Some(tf) = turbofish && sig0.trait_of.is_none() && sig0.impl_of.is_none() && !lts.is_empty() {
+            self.dyn_conversion_regions(sig0, tf, &lts);
+        }
         self.dyn_result_inputs(sig0, args, has_recv as usize, &atrees, &lts);
         if defer_obligations {
             let mut targs2 = targs.clone();
@@ -6442,6 +6665,13 @@ impl Cx<'_> {
         // The lowered future's type argument describes its output. A direct async block
         // holding values uses its captured regions instead. Keep the existing loan checks
         // for by-reference captures, whose regions may depend on a reborrow through the local.
+        if !prelude {
+            for (&param, &arg) in sig0.params.iter().skip(has_recv as usize).zip(args) {
+                if matches!(arg, Expr::Closure(false, ..)) {
+                    Self::callback_writes(rg, prog, sig0, sol, &targs, param, arg);
+                }
+            }
+        }
         let async_captures = |rg: &RgSt, g: usize| {
             let Ty::Struct(sid) = sol.get(g).copied().flatten()? else { return None };
             if !prog.is_async_fut(sid) {
@@ -7474,8 +7704,9 @@ impl Cx<'_> {
     /// A use of an impl's constant whose type names the impl's lifetimes (`<Foo<'a>>::C` with `impl<'a> Foo<'a> {
     /// const C: &'a u32 = &22; }`): its value is of the regions the path writes on the self type for them, a fresh one
     /// where it writes none (returned as `&'static u32`: "lifetime may not live long enough")
-    pub(crate) fn rg_const_regions(&mut self, e: &Expr, ci: u32) {
+    pub(crate) fn rg_const_regions(&mut self, e: &Expr, ci: u32, t: Ty) {
         let Some((codes, self_slots, trait_lts)) = self.prog.const_regions.get(&ci) else { return };
+        if codes.contains(&R_STATIC) && codes.first() == Some(&R_FN) { self.rg_late_on(); }
         if !self.rg_on() {
             return;
         }
@@ -7536,7 +7767,6 @@ impl Cx<'_> {
             };
             lts.push(v);
         }
-        let t = prog.consts[ci as usize].ty;
         let codes = codes.clone();
         if let Some(tree) = self.rg.instantiate(prog, t, Some(&codes), &lts, &[], &mut |me| me.var()) {
             self.rg.calls.insert(e as *const Expr as usize, (t, tree));
@@ -8021,7 +8251,18 @@ impl Cx<'_> {
     /// The constant value must be usable at the scrutinee's type. A
     /// qualified path can supply lifetimes shorter than the scrutinee's.
     pub(crate) fn rg_const_pattern(&mut self, e: &Expr) {
-        if !self.rg_on() { return; }
+        if !self.rg_on() {
+            // A qualified constant may be the first explicit region in the
+            // function. Its scrutinee has already been lowered, so collect
+            // the loan and its variance edges from the start of the body.
+            if self.rg.eligible && !self.rg.force && self.inline_depth == 0
+                && let Expr::Path(Some(_), path) = e
+                && path.segs.iter().flat_map(|s| &s.args).any(|arg| matches!(arg, GArg::Lifetime(l) if l != "'_"))
+            {
+                self.rg.rerun = true;
+            }
+            return;
+        }
         let Some((ty, scrut)) = self.rg.pat.clone() else { return };
         let Some((ct, value)) = self.rt_expr(e) else { return };
         if ct == ty {
@@ -8092,6 +8333,14 @@ impl Cx<'_> {
     pub(crate) fn rg_pat_bind(&mut self, name: &str, by_ref: bool) {
         let Some((_, tr)) = self.rg.pat.clone() else { return };
         let Some((loc, t)) = self.lookup(name) else { return };
+        if by_ref && matches!(t, Ty::Ref(true, _)) && self.rg.pat_ref.is_none()
+            && let Some(path) = &self.bk.pat_path
+            && self.bk.params.contains(&path.local)
+            && self.bk.locals[path.local as usize].name.starts_with("__exr_arg")
+            && let Some(at) = self.at_pat_at
+        {
+            self.rg.ref_mut_params.push((loc, at));
+        }
         let tree = if by_ref {
             // (by the reference matched through, or a `ref` binding's own borrow: a region of its own, a loan of the
             // place matched when the function owns it (`|ref line: String| ..`, `let ref r = s;`))

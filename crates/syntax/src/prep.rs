@@ -288,7 +288,7 @@ pub(crate) fn prep_to_flatten(
         let _ = std::fs::write(p, s2);
     }
     // (`mod r#ref` (zerocopy, #374): its raw name as a plain one throughout, which the modules' flattening can prefix)
-    let unraw = if has_raw_mod(s2) { lexer::rename_raw_mods_with_spans(s2, spans.as_deref_mut()) } else { None };
+    let unraw = if has_raw_mod(s2) { lexer::rename_raw_mods_with_spans(s2, spans.as_deref_mut(), cfg.is_some_and(|cfg| cfg.edition == 2015)) } else { None };
     let s2: &str = unraw.as_deref().unwrap_or(s2);
     lap.lap("raw mods");
     // (a block's glob of an enum, whose variant another enum shares: hoisting moves the `use` out of the block)
@@ -2100,7 +2100,7 @@ pub(crate) fn std_renames_edits(
     let has_atomic = has("atomic");
     let has_mpsc = has("mpsc");
     let has_fmt_write = has("Write") && has("fmt");
-    let has_bt_entry = has("btree_map") && has("Entry");
+    let has_bt_entry = has("btree_map") && (has("Entry") || has("IterMut") || has("RangeMut"));
     let has_env = has("env") && (has("vars_os") || has("var_os"));
     let has_iter_once = has("Once") && has("iter");
     if !has_atomic && !has_mpsc && !has_fmt_write && !has_bt_entry && !has_env && !has_iter_once {
