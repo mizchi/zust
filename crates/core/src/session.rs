@@ -4506,8 +4506,8 @@ impl Session {
                         let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() + 1;
                         return format!("{line}:{col}: cannot find type `{ret}` in this scope (E0412)");
                     }
-                    // Layout can encounter a generic Self before the const-argument checks.
-                    if e.contains("cannot find constant `Self::")
+                    // Layout can encounter a generic length before the const-argument checks.
+                    if (e.contains("cannot find constant `") || e.contains("cannot evaluate `") && e.contains("in a constant"))
                         && let Some(error) = gated_declarations(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks, self.edition())
                     {
                         return error;
@@ -40516,7 +40516,7 @@ const GENERIC_SELF_CONST: &str = "generic `Self` types are currently not permitt
 /// Check restricted const arguments and references to const parameters in patterns.
 /// Compare the symbolic arguments before substitution. Two different
 /// const parameters can happen to be instantiated with the same value.
-fn const_signature_error(item: &crate::parse::Item, values: &[&str]) -> Option<(crate::parse::Pos, &'static str)> {
+fn const_signature_error(item: &crate::parse::Item, values: &[&str], prelude_drop: impl Fn() -> bool) -> Option<(crate::parse::Pos, &'static str)> {
     use crate::parse::{GArg, GParam, ItemKind as Parsed, Ty as Written, expr_pos};
     fn bare(e: &Expr) -> &Expr {
         if let Expr::Block(None, false, b) = e && let [Stmt::Expr(x, false)] = b.stmts.as_slice() { x } else { e }
@@ -40586,6 +40586,28 @@ fn const_signature_error(item: &crate::parse::Item, values: &[&str]) -> Option<(
     };
     generics.params.iter().find_map(|param| {
         let GParam::Const(_, _, Some(default)) = param else { return None };
+        // Const defaults are checked even when no instantiation needs the
+        // value. An explicit call to std::mem::drop is not const-stable.
+        let drop_call = |e: &Expr| {
+            let Expr::Call(f, _) = e else { return None };
+            let Expr::Path(None, path) = crate::acg::strip_paren(f) else { return None };
+            match path.segs.as_slice() {
+                [fun] if fun.name == "drop" && !path.global && !values.contains(&"drop") && prelude_drop() => {}
+                [root, module, fun] if matches!(root.name.as_str(), "core" | "std")
+                    && module.name == "mem" && fun.name == "drop" => {}
+                _ => return None,
+            }
+            Some((path.pos, "cannot call conditionally-const function `std::mem::drop` in constants (E0658)"))
+        };
+        if let Expr::Block(_, _, block) = default.as_ref() {
+            for stmt in &block.stmts {
+                match stmt {
+                    Stmt::Let(pat, ..) if crate::ast_closure::pat_binds_name_pub(pat, "drop") => break,
+                    Stmt::Expr(expr, _) => if let Some(issue) = drop_call(expr) { return Some(issue); },
+                    _ => {}
+                }
+            }
+        }
         let Expr::Call(f, _) = bare(default) else { return None };
         matches!(crate::acg::strip_paren(f), Expr::Closure(..))
             .then(|| (expr_pos(f), "cannot call non-const closure in constants (E0015)"))
@@ -40686,7 +40708,10 @@ fn check_const_arguments_and_patterns(
                 Fields::Unit => None,
             } { return Some(e); }
         }
-        if !values.is_empty() && let Some((at, message)) = const_signature_error(parsed, &values) {
+        if !values.is_empty() && let Some((at, message)) = const_signature_error(parsed, &values, || {
+            !sums.iter().any(|s| s.fns.iter().any(|(name, _)| name == "drop"))
+                && !written_use_of(original, "drop") && !written_glob_use(original)
+        }) {
             return Some(relocate(format!("{}:{}: {message}", at.line.max(1), at.col + 1), item, src));
         }
         // An unbraced ambiguous name in a generic argument resolves in
@@ -40963,8 +40988,8 @@ fn const_argument_in_expr(e: &Expr, names: ConstArgumentParameters<'_>) -> Optio
         // Repeat lengths use distinct inference rules, including the legacy
         // acceptance of repeat lengths such as `[0; Self::LEN]`.
         Expr::Repeat(_, len) if !names.self_type_only => {
-            if !names.types.is_empty() && let Some(at) = const_expr_type_parameter(len, names.types) {
-                return Some((at, GENERIC_REPEAT_LENGTH));
+            if !names.types.is_empty() && const_expr_type_parameter(len, names.types).is_some() {
+                return Some((crate::parse::expr_pos(len), GENERIC_REPEAT_LENGTH));
             }
             const_argument_expression(len, names)
         }
