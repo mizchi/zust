@@ -1016,8 +1016,12 @@ impl TraitDb {
                 && defs.get(&ii).is_some_and(|defs| defs.iter().any(|def| def.name == "Output")))
                 .then(|| future_static_parameters(s)).flatten();
             let future_binding = future_static.is_some();
+            // Projection inference needs the predicates of generic Clone impls.
+            // Registering concrete Clone impls outside layout queries can make
+            // an unrelated blanket impl look mandatory for a rigid parameter.
             if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Unpin") || crate::program::op_trait_bit(&tr) != 0
-                || tr == "Clone" || layout_markers && tr == "Default" || db.user.contains(&tr) || future_binding)
+                || tr == "Clone" && !s.impl_generics.is_empty()
+                || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr) || future_binding)
             {
                 continue;
             }
