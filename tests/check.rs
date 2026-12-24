@@ -19788,3 +19788,25 @@ fn main() {
     let diagnostics = check(&explicit, 2021);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
+
+#[test]
+fn filter_map_removal_preserves_the_stored_values_loans() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = include_str!("acg/filter_map_removal.rs");
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let escaping = source.replace("let keys = vec!", "let local = String::from(\"held\"); let keys = vec!")
+        .replace("Link { name: s }", "Link { name: local.as_str() }");
+    let diagnostics = check(&escaping);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("local")), "{diagnostics:?}");
+    let borrowed = r#"
+fn main() {
+    let items = vec![1u32];
+    let refs = items.iter().filter_map(|n| Some(n)).collect::<Vec<_>>();
+    drop(items);
+    println!("{}", refs[0]);
+}
+"#;
+    let diagnostics = check(borrowed);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("borrowed")), "{diagnostics:?}");
+}

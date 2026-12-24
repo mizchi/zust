@@ -204,7 +204,9 @@ impl Cx<'_> {
             _ => None,
         });
         let Expr::MethodCall(iter, method, _, args, _) = strip_paren(recv) else { return vec![] };
-        if method != "map" || prelude(recv) != Some("Map") || self.own_collect(iter, "map") {
+        if !matches!((method.as_str(), prelude(recv)), ("map", Some("Map")) | ("filter_map", Some("FilterMap")))
+            || self.own_collect(iter, method)
+        {
             return vec![];
         }
         let [closure] = args.as_slice() else { return vec![] };
@@ -232,13 +234,47 @@ impl Cx<'_> {
             }
             let Ty::Struct(sid) = self.peek(vector)? else { return None };
             let [item] = self.prog.structs[sid as usize].args.as_slice() else { return None };
-            if !copied && !(matches!(item, Ty::Ref(false, _)) && self.map_copies_shared_ref(pattern, body, *item)) {
+            if !copied && !(matches!(item, Ty::Ref(false, _)) && self.map_copies_shared_ref(pattern, body, *item))
+                && !(borrowck::is_proven_copy(self.prog, *item) && self.map_removes_by_key(pattern, body))
+            {
                 return None;
             }
             let (place, _) = self.bk_place(vector)?;
             let pos = err_pos(vector);
             (pos.line != 0).then_some((place, pos))
         }).collect()
+    }
+
+    /// Standard map removal returns the stored value. A key made of
+    /// local reads and copies cannot contribute a loan to that value.
+    pub(super) fn removal_receiver<'b>(&self, body: &'b Expr) -> Option<&'b str> {
+        let Expr::MethodCall(map, method, _, args, _) = strip_paren(body) else { return None };
+        let [key] = args.as_slice() else { return None };
+        let Expr::Path(None, path) = strip_paren(map) else { return None };
+        let receiver = ident_of(path)?;
+        let Expr::Ref(false, value) = strip_paren(key) else { return None };
+        let read = |arg: &Expr| {
+            let arg = match strip_paren(arg) {
+                Expr::Unary(op, item, _) if op == "*" => strip_paren(item),
+                other => other,
+            };
+            matches!(arg, Expr::Path(None, p) if ident_of(p).is_some_and(|n| n != receiver))
+        };
+        if !match strip_paren(value) {
+            Expr::Tuple(items) => items.iter().all(read),
+            other => read(other),
+        } {
+            return None;
+        }
+        (method == "remove" && !self.own_collect(map, method)
+            && matches!(self.peek(map), Some(Ty::Struct(sid))
+                if matches!(crate::prelude::unrenamed(self.std_struct_name(sid)), "HashMap" | "BTreeMap")))
+            .then_some(receiver)
+    }
+
+    fn map_removes_by_key(&self, pattern: &Pat, body: &Expr) -> bool {
+        let Pat::Ident(false, _, name, None) = pattern else { return false };
+        self.removal_receiver(body).is_some_and(|receiver| receiver != name)
     }
 
     /// The callback reads an `&&T` only by copying the inner `&T`.
