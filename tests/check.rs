@@ -13705,6 +13705,21 @@ fn main() { require_hash::<std::collections::LinkedList<fn()>>(); }
 }
 
 #[test]
+fn indexing_an_empty_array_uses_the_expected_element_type() {
+    let source = r#"
+pub const fn fail(i: usize) -> ! { [][i] }
+pub const fn warn(o: Option<usize>) { if let Some(i) = o { [][i] } }
+pub fn number(i: usize) -> i32 { [][i] }
+fn main() { warn(None); }
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(!check("fn main() { let i = 0usize; let _ = [][i]; }").is_empty());
+    assert!(!check("fn f(i: bool) -> u8 { [][i] } fn main() { let _ = f(false); }").is_empty());
+}
+
+#[test]
 fn standard_wrappers_default_empty_arrays_without_default_elements() {
     let source = r#"
 use std::num::{Saturating, Wrapping};
