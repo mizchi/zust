@@ -10289,6 +10289,32 @@ impl Program {
     }
 
     /// implements, not counting a blanket impl of tr (`impl<T: Marker> Other for T`): an impl for t's type itself
+    /// A program's `impl<Rhs: B> PartialEq<Rhs> for S` / `PartialOrd<Rhs>` whose Rhs can be S itself: S is a
+    /// `PartialEq` by it (crypto-bigint's `impl<Rhs: AsRef<UintRef> + ?Sized> PartialEq<Rhs> for BoxedUint`, of a derived
+    /// `Odd<BoxedUint>`'s bound). `impls` has the trait by name alone, from the impls for the type itself only; `peq` /
+    /// `pord` hold the rest. The bounds of the program's traits are asked, and std's derivable ones, which the
+    /// program's types decide (`impl<Rhs: Copy> PartialEq<Rhs> for B` of a B not Copy: rustc's E0277); std's others
+    /// (`AsRef<UintRef>`) taken to hold, as a blanket impl's. And its where clauses on other than a parameter
+    /// (`where Vec<Rhs>: L`, fn_pred_error), of a solution with every parameter solved
+    #[cold]
+    #[inline(never)]
+    fn cmp_impl_with_itself(&self, sid: u32, t: Ty, tr: &str) -> bool {
+        const DECIDED: [&str; 6] = ["Copy", "Clone", "Debug", "Default", "Hash", "Display"];
+        if if tr == "PartialEq" { self.peq.is_empty() } else { self.pord.is_empty() } {
+            return false;
+        }
+        self.cmp_impls_with_itself(sid, t, tr).into_iter().any(|(id, sol)| {
+            let bounds_hold = self.sigs[id as usize].generics.iter().zip(&sol).all(|((_, bs), x)| {
+                x.is_none_or(|x| bs.iter().all(|b| {
+                    let name = b.split('<').next().unwrap_or(b).trim();
+                    let decided = self.user_traits.contains(name) || DECIDED.contains(&name.path_tail().unwrap_or(name));
+                    !decided || self.implements(x, b)
+                }))
+            });
+            bounds_hold && sol.iter().copied().collect::<Option<Vec<Ty>>>().is_none_or(|args| self.fn_pred_error(id, &args).is_none())
+        })
+    }
+
     pub fn implements_concrete(&self, t: Ty, tr: &str) -> bool {
         // (a placeholder implements the traits its parameter's bounds name, and the auto traits)
         if let Ty::Struct(sid) = t {
@@ -10931,7 +10957,8 @@ impl Program {
             // ask their bounds of the arguments, `BTreeMap<u8, f64>` is no Hash)
             Ty::Struct(sid) => match self.std_holder_impl(sid, tr) {
                 Some(holds) => holds,
-                None => self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr),
+                None => self.impls.contains(&(self.base_of(sid), tr.to_string())) && self.impl_applies_noted(t, tr)
+                    || matches!(tr, "PartialEq" | "PartialOrd") && self.cmp_impl_with_itself(sid, t, tr),
             },
             // (arrays / slices: comparison, Debug and Hash when the element implements them. core's Default is for
             // arrays of up to 32 elements, `[T; 0]` whatever T is: `[u8; 33]` has none. Lengths just under
