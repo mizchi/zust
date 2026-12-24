@@ -23473,6 +23473,17 @@ impl Program {
                 // (an impl for the type itself beside a blanket impl of the trait for any type, `impl<P> FilterDsl<P>
                 // for Qy` beside `impl<T: Table, P> FilterDsl<P> for T`: coherence lets both be only where the blanket's
                 // where clauses do not hold of the type, so the type's own impl is the one (project-recursion-limit-non-fatal))
+                // A generic RHS can match the operator head but fail its
+                // bounds. Resolve the complete predicate before falling back
+                // to a projection that only considers Self.
+                if name == "Output" && !self.user_traits.contains(tr)
+                    && matches!(tr, "Sub" | "Add" | "Mul" | "Div" | "Rem" | "Shl" | "Shr" | "BitAnd" | "BitOr" | "BitXor")
+                    && let Some((clause, solution)) = self.tdb.select(self, t, tr, Some(args))
+                    && let Some((_, value)) = clause.assocs.iter().find(|(member, _)| member == name)
+                    && let Some(types) = solution.into_iter().collect::<Option<Vec<_>>>()
+                {
+                    return Some(self.subst(*value, &types));
+                }
                 return if unique { None } else { self.own_impl_over_blanket(t, tr, args, name) };
             }
             found = Some(v);
@@ -31984,7 +31995,15 @@ impl Program {
                 }
                 // Associated functions belong to the underlying type, even
                 // when the path reaches it through several aliases.
-                self.alias_base(&ty)
+                // A concrete alias can end in an associated projection.
+                // Its nominal owner is only known after normalization.
+                let owner = self.alias_base(&ty).or_else(|| {
+                    let (params, _) = self.aliases.get(&ty)?;
+                    if !params.is_empty() { return None; }
+                    let Ty::Struct(sid) = self.resolve(&TySyn::Named(ty.clone())).ok()? else { return None };
+                    Some(self.structs[self.base_of(sid) as usize].name.clone())
+                });
+                owner
                     .filter(|owner| owner != &ty)
                     .and_then(|owner| self.index.get(&format!("{owner}::{m}")).copied())
             }
