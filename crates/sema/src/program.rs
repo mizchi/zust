@@ -9974,11 +9974,35 @@ impl Program {
                     self.goal(t, name)
                 } else if b.trim_start().starts_with("Fn") && (parse_fn_bound(b).is_some() || matches!(name, "Fn" | "FnMut" | "FnOnce")) && self.never_callable(t, 0) {
                     Certainty::No
+                } else if let Some(object) = self.forwarded_object(t, name) {
+                    // (an Rc or Arc of a trait object has std's trait where the object has it, as std's impl for the
+                    // pointer asks: `Arc<dyn SelfPipeWrite>` is no AsFd, so signal-hook's `impl<W: AsFd + ..>
+                    // SelfPipeWrite for W` is not its, and `self.write.wake_readers()` calls the object's method)
+                    self.goal(object, name)
                 } else {
                     Certainty::Yes
                 }
             }))
         }))
+    }
+
+    /// The trait object of an Rc or Arc of one (`Arc<dyn SelfPipeWrite>`) whose std impl of tr asks tr of what it
+    /// points to (the prelude's `impl<T: AsFd + ?Sized> AsFd for Arc<T>`)
+    fn forwarded_object(&self, t: Ty, tr: &str) -> Option<Ty> {
+        let (base, object) = self.rc_receiver(t)?;
+        if !self.own_object(object) {
+            return None;
+        }
+        let heads = self.impl_selfs.get(&(base, tr.to_string()))?;
+        heads.iter().any(|(_, _, bounds)| bounds.iter().any(|(i, b)| *i == 0 && b.path_tail().unwrap_or(b) == tr)).then_some(object)
+    }
+
+    /// A trait object of a trait of the program's (`dyn SelfPipeWrite`): std's traits it has are those its trait's
+    /// supertraits give, the auto traits written in it and the program's impls for it, which implements_concrete reads
+    fn own_object(&self, t: Ty) -> bool {
+        let Ty::Dyn(d) = t else { return false };
+        let first = dyn_first(d);
+        self.user_traits.contains(first.split('<').next().unwrap_or(&first))
     }
 
     /// No value of type t can be called, whatever its parameters turn out to be: not a fn pointer, closure, parameter or
@@ -10100,9 +10124,12 @@ impl Program {
                 if !(self.match_ty(*st, t, &mut sol) && self.refs_agree(*st, t, 0)) {
                     return Certainty::No;
                 }
-                // (a bound of a trait of the program's holds by its impls; std's are not checked)
+                // (a bound of a trait of the program's holds by its impls; std's are not checked, but for tr itself
+                // of a trait object of the program's trait: `Arc<dyn SelfPipeWrite>` is no AsFd by std's `impl<T: AsFd
+                // + ?Sized> AsFd for Arc<T>`, where the object is none)
                 Certainty::all(bounds.iter().map(|(i, b)| match sol.get(*i).copied().flatten() {
                     Some(a) if self.user_traits.contains(b) => self.goal(a, b),
+                    Some(a) if b.path_tail().unwrap_or(b) == tr && self.own_object(a) => self.goal(a, tr),
                     _ => Certainty::Yes,
                 }))
             })),
