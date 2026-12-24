@@ -15389,6 +15389,43 @@ impl Cx<'_> {
         Ok(())
     }
 
+    /// std's `Iterator::chain` / `cmp` given an argument whose items are another type than the receiver's: rustc's E0271
+    /// of their bound `U: IntoIterator<Item = Self::Item>`, "type mismatch resolving `<[&str; 1] as IntoIterator>::Item ==
+    /// u8`", at the argument. The prelude's bound is the same, but a call's bindings of std's are no goals of their own
+    /// (Session::request_call): a build's error was in the prelude's Chain::next, and check had none. Of types written
+    /// of primitives, references, arrays, slices and named types over them (plain_item), with no i32 or f64, which may
+    /// be an untyped literal's default where rustc's inference takes the receiver's item
+    #[cold]
+    #[inline(never)]
+    fn iterator_item_mismatch(&self, id: u32, recv: Ty, arg: &Expr) -> Option<String> {
+        let prog = self.prog;
+        if !matches!(prog.names[id as usize].as_str(), "Iterator::chain" | "Iterator::cmp")
+            || prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i < prog.prelude_from)
+            || ["Iterator", "IntoIterator"].iter().any(|n| prog.tdb.user.contains(*n))
+            || !prog.sigs[id as usize].generics.get(1).is_some_and(|(_, b)| b.iter().any(|b| b.replace(' ', "").ends_with("<Item=Self::Item>")))
+        {
+            return None;
+        }
+        // (an iterator's own Item; the receiver's, or that of the iterator a `&mut` receiver is to)
+        let own = |t: Ty| match t {
+            Ty::Struct(sid) if prog.method(sid, "next").is_some() => prog.assoc_of_trait(t, "Item", "Iterator").or_else(|| prog.assoc_of(t, "Item")),
+            _ => None,
+        };
+        let want = own(self.strip_refs(recv))?;
+        // (the argument as written: an iterator, a collection of std's, an array, or a reference to one of these)
+        let at = self.peek(arg)?;
+        let got = match at {
+            Ty::Struct(_) => own(at).or_else(|| prog.std_into_iter_assoc(at, "Item"))?,
+            Ty::Array(..) | Ty::Ref(_, Ty::Array(..) | Ty::Slice(_) | Ty::Struct(_)) => prog.std_into_iter_assoc(at, "Item")?,
+            _ => return None,
+        };
+        if got == want || ![want, got, at].iter().all(|&t| plain_item(prog, t, 0)) {
+            return None;
+        }
+        let shown = |t: Ty| crate::traits::hide_default_hasher(&crate::traits::display_ty(prog, t));
+        Some(self.at(written_start(arg), format!("type mismatch resolving `<{} as IntoIterator>::Item == {}` (E0271)", shown(at), shown(want))))
+    }
+
     fn call_fn_inner(&mut self, id: u32, recv: Option<(Value, Ty)>, args: &[&Expr], turbofish: Option<&[GArg]>, expected: Option<Ty>, span: Sp, once: bool, moved_field: Option<StackSlot>, inferred: Option<Box<crate::ast_infer::OpaqueCallTypes>>, alias_owner: Option<(Ty, usize)>) -> R<V> {
         // (this call's: not the calls in its arguments')
         let store_args = std::mem::take(&mut self.bk.store_args);
@@ -15432,6 +15469,12 @@ impl Cx<'_> {
         let mut sig0 = self.prog.sigs[id as usize].clone();
         // The final binding of a variadic definition is materialized by the entry shim.
         if sig0.variadic && sig0.has_body && !sig0.is_extern { sig0.params.pop(); }
+        // (std's `chain` / `cmp` of an argument whose items are another type than the receiver's: E0271 at it)
+        if self.user_code && let (Some((_, rt)), [arg]) = (recv, args) && sig0.trait_of.as_deref() == Some("Iterator")
+            && let Some(e) = self.iterator_item_mismatch(id, rt, arg)
+        {
+            return Err(e);
+        }
         if let Some(tf) = turbofish.filter(|tf| tf.iter().any(|a| matches!(a, GArg::Lifetime(_)))) {
             self.lifetime_args(&sig0, tf, recv.is_some())?;
         }
@@ -15947,7 +15990,11 @@ impl Cx<'_> {
                 // (Option も 0 個か 1 個のイテレータ: `it.chain(Some(x))`)
                 let is_opt = matches!(base, Ty::Struct(sid) if self.prog.structs[self.prog.base_of(sid) as usize].name == "Option")
                     && self.prog.index.contains_key("Option::into_iter");
-                let seq = is_vec || is_opt || is_deque || matches!(base, Ty::Array(..) | Ty::Ref(_, Ty::Slice(_)));
+                // (std's other collections, `zip(&set)` / `chain(&map)` / `chain(heap)`: as ast_infer's)
+                // (of a value or one reference: `&&C` is no IntoIterator, E0277)
+                let is_collection = !matches!(t, Ty::Ref(_, Ty::Ref(..))) && matches!(base, Ty::Struct(sid)
+                    if self.prog.std_collection_with(sid, match t { Ty::Ref(true, _) => "iter_mut", Ty::Ref(..) => "iter", _ => "into_iter" }));
+                let seq = is_vec || is_opt || is_deque || is_collection || matches!(base, Ty::Array(..) | Ty::Ref(_, Ty::Slice(_)));
                 if !seq {
                     return None;
                 }
@@ -22639,4 +22686,36 @@ fn pointer_of_self(prog: &Program, declared: Ty, is_self: impl Fn(Ty) -> bool) -
         }),
         other => prog.rc_receiver(other).is_some_and(|(_, inner)| is_self(inner)),
     }
+}
+
+/// expr_start of an expression, also of those that have no position of their own: `[a, b]`, `[x; n]` and `&x` / `&mut x`
+/// begin before their first part's, as rustfmt writes them (`[`, `&`, `&mut `), where rustc's span begins (on the first
+/// part's line: an array whose `[` ends the line before is placed at its first element, the parser keeps no span of it)
+fn written_start(e: &Expr) -> Sp {
+    let back = |p: Sp, n: u32| if p.line != 0 && p.col > n { Sp { line: p.line, col: p.col - n } } else { p };
+    match e {
+        Expr::Ref(m, x) => back(written_start(x), if *m { 5 } else { 1 }),
+        Expr::Array(es) if !es.is_empty() => back(written_start(&es[0]), 1),
+        Expr::Repeat(x, _) => back(written_start(x), 1),
+        _ => expr_start(e),
+    }
+}
+
+/// An iterator's item type to compare with another's (Cx::iterator_item_mismatch): of primitives, references, slices,
+/// arrays and the program's or std's named types over them, as written (no closure, trait object, fn pointer,
+/// placeholder or zustc's own types), and no i32 or f64, a literal's default
+fn plain_item(prog: &crate::program::Program, t: Ty, depth: u32) -> bool {
+    depth < 16
+        && match t {
+            Ty::I8 | Ty::I16 | Ty::I64 | Ty::Isize | Ty::I128 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 | Ty::Usize | Ty::U128
+            | Ty::Bool | Ty::Unit | Ty::Char | Ty::F32 | Ty::Str => true,
+            Ty::Ref(_, t) | Ty::Array(t, _) | Ty::Slice(t) => plain_item(prog, *t, depth + 1),
+            Ty::Struct(sid) => {
+                // (by its definition's name: an instance's is its type's, `Option<u8>`)
+                let name = &prog.structs[prog.base_of(sid) as usize].name;
+                (prog.is_tuple(sid) || !name.contains(['{', '#']) && !name.starts_with("__"))
+                    && prog.structs[sid as usize].args.iter().all(|&a| plain_item(prog, a, depth + 1))
+            }
+            _ => false,
+        }
 }

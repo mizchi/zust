@@ -1891,6 +1891,120 @@ fn main() {
 }
 
 #[test]
+fn eq_beside_another_fn_named_eq_is_partial_eqs() {
+    // (`a == b` of a type with an associated `eq(a: &Self, b: &Self) -> Choice` beside its PartialEq impl, as
+    // crypto-bigint's SignedInt has, or an inherent `eq(&self, ..) -> Choice`, calls PartialEq's eq: it panicked on
+    // "index out of bounds", taking the first fn of the name)
+    let source = r#"
+#[derive(Clone, Copy, Debug)]
+pub struct Choice(u8);
+impl Choice {
+    pub const fn to_bool(self) -> bool { self.0 != 0 }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct S<const N: usize> { m: [u64; N] }
+impl<const N: usize> S<N> {
+    pub const fn eq(a: &Self, b: &Self) -> Choice { Choice((a.m[0] == b.m[0]) as u8) }
+}
+impl<const N: usize> PartialEq<u64> for S<N> {
+    fn eq(&self, _other: &u64) -> bool { false }
+}
+impl<const N: usize> PartialEq for S<N> {
+    fn eq(&self, other: &Self) -> bool { Self::eq(self, other).to_bool() }
+}
+impl<const N: usize> Eq for S<N> {}
+#[derive(Debug, PartialEq, Eq)]
+enum E { A(S<1>), B }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct D { m: u8 }
+impl D {
+    pub fn eq(&self, b: &Self) -> Choice { Choice((self.m != b.m) as u8) }
+}
+fn main() {
+    let a = S::<1> { m: [1] };
+    let b = S::<1> { m: [1] };
+    let c = S::<1> { m: [2] };
+    println!("{} {} {} {}", a == b, a == c, a == 5u64, S::eq(&a, &c).to_bool());
+    println!("{} {}", E::A(a) == E::A(c), E::A(a) == E::B);
+    println!("{} {} {}", vec![a, c] == vec![a, c], (a, 1) == (b, 1), Some(a) == None);
+    assert_eq!(a, b);
+    assert_ne!(a, c);
+    let x = D { m: 1 };
+    let y = D { m: 2 };
+    println!("{} {} {:?} {}", x == x, x == y, x.eq(&x), [x, y] == [x, y]);
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn an_iterators_chain_or_cmp_of_other_items_is_e0271_and_std_collections_chain() {
+    // (std's `chain` / `cmp` take `U: IntoIterator<Item = Self::Item>`: an argument of other items is E0271 at it,
+    // "type mismatch resolving `<[&str; 1] as IntoIterator>::Item == u8`". And std's other collections, `zip(&set)` /
+    // `chain(&map)` / `chain(heap)`, iterate as `&C`, `&mut C` and `C` do, not "`&HashSet<u8>: Iterator` is not
+    // satisfied")
+    let source = r#"
+use std::collections::*;
+fn main() {
+    let v = vec![1u8, 2];
+    let hs: HashSet<u8> = [3u8].into_iter().collect();
+    let bs: BTreeSet<u8> = [4u8, 5].into_iter().collect();
+    let mut hm: HashMap<u8, u8> = [(1u8, 2u8)].into_iter().collect();
+    let mut bm: BTreeMap<u8, u8> = [(3u8, 4u8)].into_iter().collect();
+    let bh: BinaryHeap<u8> = [6u8].into_iter().collect();
+    let ll: LinkedList<u8> = [8u8].into_iter().collect();
+    let n = (0..3u8).chain([1]).count()
+        + (0..3).chain([1u16]).count()
+        + v.iter().chain(&v).count()
+        + v.iter().copied().chain(Some(3)).count()
+        + "ab".chars().chain("cd".chars()).count()
+        + v.iter().chain(&hs).count()
+        + v.iter().zip(&bs).count()
+        + v.clone().into_iter().chain(hs.clone()).count()
+        + hm.iter().chain(&bm).count()
+        + v.iter().chain(&bh).count()
+        + v.iter().chain(&ll).count();
+    for (k, x) in hm.iter_mut().chain(&mut bm) {
+        *x += *k;
+    }
+    let o = (0..3u8).cmp([1, 2]).then(v.iter().cmp(&v)).then(v.iter().eq(&hs).cmp(&true));
+    println!("{n} {o:?} {bm:?}");
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    for (call, col, item) in [
+        ("(0..3u8).chain([\"a\"]).count()", 28, "<[&str; 1] as IntoIterator>::Item == u8"),
+        ("(0..3u8).chain(vec![1u16]).count()", 28, "<Vec<u16> as IntoIterator>::Item == u8"),
+        ("(0..3u8).chain(0..2u16).count()", 28, "<Range<u16> as IntoIterator>::Item == u8"),
+        ("(0..3u8).cmp([1u16])", 26, "<[u16; 1] as IntoIterator>::Item == u8"),
+        ("v.iter().chain([2u8]).count()", 28, "<[u8; 1] as IntoIterator>::Item == &u8"),
+        ("v.iter().chain(&hs).count()", 28, "<&HashSet<u16> as IntoIterator>::Item == &u8"),
+        ("(0..3u8).chain([1u16; 2]).count()", 28, "<[u16; 2] as IntoIterator>::Item == u8"),
+    ] {
+        let wrong = format!("fn main() {{\n    let v = vec![1u8];\n    let hs: std::collections::HashSet<u16> = Default::default();\n    let _ = {call};\n}}\n");
+        let diagnostics = session.check(&wrong);
+        assert!(diagnostics.first().is_some_and(|d| d.line == 4 && d.col == col && d.msg.contains(item) && d.msg.contains("E0271")), "{call}: {diagnostics:?}");
+    }
+
+    // (`&&C` is no IntoIterator, nor `&mut HashSet` by a trait of the program's with an `iter_mut` for it: rustc's
+    // E0277, as the bound's error)
+    let items = "    let v = vec![1u8];\n    let s: std::collections::HashSet<u8> = Default::default();\n    let r = &s;\n";
+    for call in ["v.iter().chain(&r).count()", "v.iter().zip(&r).count()"] {
+        let wrong = format!("fn main() {{\n{items}    let _ = {call};\n}}\n");
+        let diagnostics = session.check(&wrong);
+        assert!(diagnostics.first().is_some_and(|d| d.line == 5 && d.msg.contains("is not satisfied")), "{call}: {diagnostics:?}");
+    }
+    let wrong = "trait M { fn iter_mut(&mut self) -> std::vec::IntoIter<&mut u8>; }\nimpl M for std::collections::HashSet<u8> {\n    fn iter_mut(&mut self) -> std::vec::IntoIter<&mut u8> { Vec::new().into_iter() }\n}\nfn main() {\n    let mut v = vec![1u8];\n    let mut s: std::collections::HashSet<u8> = Default::default();\n    let _ = v.iter_mut().zip(&mut s).count();\n}\n";
+    let diagnostics = session.check(wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 8 && d.msg.contains("is not satisfied")), "{diagnostics:?}");
+}
+
+#[test]
 fn bufreader_satisfies_a_bufread_bound_without_direct_method_calls() {
     let source = r#"
 use std::{fs::File, io::{BufRead, BufReader}};
