@@ -180,6 +180,23 @@ impl Cx<'_> {
             || self.prog.structs[sid as usize].args.iter().any(|&a| matches!(a, Ty::Struct(x) if self.copies_items(x, depth + 1)))
     }
 
+    /// A collected item can contain a closure, but it cannot contain
+    /// the predicate of a Filter in the consumed adapter chain.
+    fn collected_predicates(&self, mut recv: &Expr) -> Vec<usize> {
+        let mut predicates = Vec::new();
+        while let Expr::MethodCall(inner, method, _, args, _) = strip_paren(recv) {
+            let Some(Ty::Struct(sid)) = self.peek(recv) else { break };
+            let adapter = crate::prelude::unrenamed(self.std_struct_name(sid));
+            match (method.as_str(), adapter, args.as_slice()) {
+                ("filter", "Filter", [callback]) => predicates.push(strip_paren(callback) as *const Expr as usize),
+                ("map", "Map", [_]) | ("filter_map", "FilterMap", [_]) => {}
+                _ => break,
+            }
+            recv = inner;
+        }
+        predicates
+    }
+
     /// Locate the vector storage borrows from which this map only copies items.
     fn collected_map_slots(&self, recv: &Expr) -> Vec<(borrowck::BPlace, Sp)> {
         let prelude = |e| self.peek(e).and_then(|ty| match ty {
@@ -862,17 +879,22 @@ impl Cx<'_> {
         } else {
             None
         };
-        let map_slots = if self.bk_on()
+        let (map_slots, predicates) = if self.bk_on()
             && let Expr::MethodCall(recv, method, _, args, _) = e
             && method == "collect" && args.is_empty()
         {
             let slots = self.collected_map_slots(recv);
-            if !slots.is_empty() && self.own_collect(recv, method) { vec![] } else { slots }
+            let predicates = self.collected_predicates(recv);
+            if (!slots.is_empty() || !predicates.is_empty()) && self.own_collect(recv, method) {
+                (vec![], vec![])
+            } else {
+                (slots, predicates)
+            }
         } else {
-            vec![]
+            (vec![], vec![])
         };
         let map_first_loan = self.bk.loans.len();
-        if copy_out.is_some() || drained_from.is_some() || !map_slots.is_empty() {
+        if copy_out.is_some() || drained_from.is_some() || !map_slots.is_empty() || !predicates.is_empty() {
             self.bk_frame();
         }
         // (a method call is a value: a `&mut` place around it (`&mut *s.0.borrow_mut()`) does not make its receiver a
@@ -913,8 +935,15 @@ impl Cx<'_> {
                 }
                 self.bk.src(source);
             }
-        } else if copy_out.is_some() || !map_slots.is_empty() {
+        } else if copy_out.is_some() || !map_slots.is_empty() || !predicates.is_empty() {
             let mut srcs = self.bk.frames.pop().unwrap_or_default();
+            let mut loans = Vec::new();
+            if !predicates.is_empty() && r.as_ref().is_ok_and(|&(_, ty)| matches!(ty, Ty::Struct(sid)
+                if matches!(crate::prelude::unrenamed(self.std_struct_name(sid)), "Vec" | "BTreeMap" | "HashMap")))
+            {
+                loans.extend(predicates.iter().filter_map(|key| self.bk.cap_loans.get(key)).flatten()
+                    .copied().filter(|&id| id as usize >= map_first_loan));
+            }
             let collected_vec = |ty| {
                 let Ty::Struct(sid) = ty else { return false };
                 let sid = match crate::prelude::unrenamed(self.std_struct_name(sid)) {
@@ -928,17 +957,17 @@ impl Cx<'_> {
                 crate::prelude::unrenamed(self.std_struct_name(sid)) == "Vec"
             };
             if !map_slots.is_empty() && r.as_ref().is_ok_and(|&(_, ty)| collected_vec(ty)) {
-                let loans: Vec<u32> = map_slots.iter().filter_map(|(place, pos)| {
+                loans.extend(map_slots.iter().filter_map(|(place, pos)| {
                     let mut candidates = self.bk.loans.iter().enumerate().skip(map_first_loan).filter(|(_, loan)| {
                         !loan.mutable && !loan.capture && *place == loan.place && *pos == loan.sp
                     });
                     let (id, _) = candidates.next()?;
                     candidates.next().is_none().then_some(id as u32)
-                }).collect();
+                }));
+            }
+            if !loans.is_empty() {
                 srcs.retain(|src| !matches!(src, borrowck::Src::Loan(id) if loans.contains(id)));
-                if !loans.is_empty() {
-                    self.bk.call_result_excluded_loans.insert(e as *const Expr as usize, loans);
-                }
+                self.bk.call_result_excluded_loans.insert(e as *const Expr as usize, loans);
             }
             // (an iterator's item: the result's type, or what its `Option` holds, when it is not the iterator itself)
             let u = copy_out.and_then(|u| u.or_else(|| match r.as_ref().ok().map(|x| x.1) {

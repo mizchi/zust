@@ -19724,3 +19724,40 @@ fn main() {}
     accept(&source.replace("for &'a u8", "for &u8"));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn filter_predicates_are_dropped_when_collected_even_if_items_can_hold_closures() {
+    let check = |src: &str| Session::new(Options { edition: 2015, jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(r#"
+struct Entry<'a> { name: &'a str, callback: Option<Box<dyn Fn() + 'a>> }
+fn selected<'a>(items: &'a [Entry<'a>]) -> Vec<&'a Entry<'a>> {
+    let result;
+    {
+        let key = String::from("x");
+        result = items.iter().filter(|row| row.name == key.as_str()).collect::<Vec<_>>();
+    }
+    result
+}
+fn main() { assert_eq!(selected(&[Entry { name: "x", callback: None }]).len(), 1); }
+"#);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let lazy = check(r#"
+fn main() {
+    let result;
+    {
+        let key = String::from("x");
+        result = ["x"].iter().filter(|row| **row == key.as_str());
+    }
+    println!("{}", result.count());
+}
+"#);
+    assert!(lazy.iter().any(|d| d.msg.contains("does not live long enough")), "{lazy:?}");
+    let escaping = check(r#"
+fn leak<'a>() -> Vec<&'a str> {
+    let key = String::from("x");
+    ["x"].iter().filter(|row| **row == key.as_str()).map(|_| key.as_str()).collect::<Vec<_>>()
+}
+fn main() { let _ = leak(); }
+"#);
+    assert!(escaping.iter().any(|d| d.msg.contains("E0373")), "{escaping:?}");
+}
