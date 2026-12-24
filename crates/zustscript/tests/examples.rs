@@ -580,10 +580,12 @@ console.log(m.same_user(u, { ...u, tags: ["a"] }), m.same_user(u, m.promote(u)),
 #[test]
 fn ts_optional_fields() {
     let d = out_dir("ts_optional");
-    for f in ["model.ts", "users.zsc", "consumer.ts"] {
+    for f in ["model.ts", "users.zsc", "nulls_types.ts", "nulls.zsc", "consumer.ts"] {
         std::fs::copy(root().join("tests/ts_optional").join(f), d.join(f)).unwrap();
     }
     let o = zsc(&d.join("users.zsc"), &d, &[]);
+    assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
+    let o = zsc(&d.join("nulls.zsc"), &d, &[]);
     assert!(o.status.success(), "zsc failed:\n{}", String::from_utf8_lossy(&o.stderr));
     // (a type model.ts does not export, as it writes it)
     let dts = std::fs::read_to_string(d.join("users.d.ts")).unwrap();

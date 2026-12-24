@@ -201,6 +201,9 @@ pub struct Info {
     /// the values given to an optional field `note?: T` that are a `T`, not an `Option<T>` (ast::desugar_methods puts
     /// each in a `Some`)
     pub implicit_some: HashSet<Id>,
+    /// the fields of TS types that may hold a `null`: (the type, the variant or "", the field in JS). Read, it is a
+    /// `None` like another: `undefined`
+    pub nulls: HashSet<(String, String, String)>,
     /// each `?`: the enum of its value (`Option` / `Result`)
     pub tries: HashMap<Id, String>,
     /// `==` / `!=` that compare values with parts (arrays, records, enums with data, tuples): by content, in JS with
@@ -1078,6 +1081,9 @@ impl Checker {
         }
         for it in items {
             self.note_item(it);
+            if let Item::Record { name, from: Some(f), .. } | Item::Enum { name, from: Some(f), .. } = it {
+                self.info.nulls.extend(f.nulls.iter().map(|(v, m)| (name.clone(), v.clone(), m.clone())));
+            }
             match it {
                 Item::Record { name, params, fields, optional, .. } => {
                     let fs = fields.iter().map(|(f, t)| (f.clone(), self.ty_of(t, params))).collect();

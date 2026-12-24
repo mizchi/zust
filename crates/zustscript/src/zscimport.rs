@@ -247,7 +247,7 @@ fn std_functions(names: &[(String, Pos)], from: &str, values: bool, pos: Pos, ou
 fn from_module(here: &Path, file: &Path) -> TsFrom {
     let rel = relative(here, file);
     let spec = format!("{}.js", rel.strip_suffix(".zsc").unwrap_or(&rel));
-    TsFrom { path: PathBuf::from(spec), exported: true, members: vec![], text: String::new(), repr: None, zsc: Some(file.to_path_buf()) }
+    TsFrom { path: PathBuf::from(spec), exported: true, members: vec![], nulls: vec![], text: String::new(), repr: None, zsc: Some(file.to_path_buf()) }
 }
 
 /// The specifier of `file` from the directory `here` (`./lib/x.zsc`, `../y.js`)
