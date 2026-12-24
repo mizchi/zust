@@ -18,22 +18,22 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-24 01:21 UTC on `45fc921`: 598 of 887 crates build (84.2% of their downloads); 8302 errors in 280 packages.
+Survey of 2026-12-24 03:48 UTC on `b1b479b`: 600 of 887 crates build (84.4% of their downloads); 8294 errors in 278 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
 | 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 2.5% | 14 |
 | 2 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 1.3% | 9 |
 | 3 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 1.1% | 9 |
-| 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | none yet (closed [#659](https://github.com/mizchi/zust/issues/659)) | 0.8% | 6 |
+| 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | none yet (closed [#659](https://github.com/mizchi/zust/issues/659)) | 1.0% | 8 |
 | 5 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | none yet (closed [#254](https://github.com/mizchi/zust/issues/254)) | 0.6% | 6 |
 | 6 | unsupported expression in constant | none yet | 0.5% | 3 |
-| 7 | false E0277: a bound zustc does not see | none yet (closed [#261](https://github.com/mizchi/zust/issues/261)) | 0.5% | 5 |
-| 8 | type annotations needed for an empty array | none yet | 0.4% | 0 |
-| 9 | E0277: std impls the prelude lacks, found as a bound | none yet (closed [#661](https://github.com/mizchi/zust/issues/661)) | 0.3% | 0 |
-| 10 | false E0277 from recursive impls (typenum) | none yet (closed [#660](https://github.com/mizchi/zust/issues/660)) | 0.3% | 0 |
-| 11 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.3% | 1 |
-| 12 | x86_64 intrinsics zustc lacks | none yet (closed [#666](https://github.com/mizchi/zust/issues/666)) | 0.3% | 1 |
+| 7 | type annotations needed for an empty array | none yet | 0.4% | 0 |
+| 8 | false E0277: a bound zustc does not see | none yet (closed [#261](https://github.com/mizchi/zust/issues/261)) | 0.3% | 4 |
+| 9 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.3% | 1 |
+| 10 | x86_64 intrinsics zustc lacks | none yet (closed [#666](https://github.com/mizchi/zust/issues/666)) | 0.3% | 1 |
+| 11 | parser: syntax zustc does not parse | none yet (closed [#257](https://github.com/mizchi/zust/issues/257)) | 0.2% | 3 |
+| 12 | E0277: std impls the prelude lacks, found as a bound | none yet (closed [#661](https://github.com/mizchi/zust/issues/661)) | 0.2% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -43,7 +43,7 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 
 The next tier of the ratchet, the top 400: 15 crates to make build, 24 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): constant_time_eq, aes, filetime, dirs, dirs-sys, crypto-bigint, ff, bstr, gimli, curve25519-dalek, prost-types, serde_with, tonic (+1), bindgen (+3), zip (+5).
 
-No issue yet, the next to file: mismatched types (to sort by cause) (2.5%, closed #259); methods zustc does not find (std methods the prelude lacks; … (1.3%, closed #256); value paths zustc cannot resolve (1.1%, closed #265); type parameters left unsolved (const generics, `_` in turbof… (0.8%, closed #659); a crate's own item zustc cannot find (resolution, cfg, a mac… (0.6%, closed #254).
+No issue yet, the next to file: mismatched types (to sort by cause) (2.5%, closed #259); methods zustc does not find (std methods the prelude lacks; … (1.3%, closed #256); value paths zustc cannot resolve (1.1%, closed #265); type parameters left unsolved (const generics, `_` in turbof… (1.0%, closed #659); a crate's own item zustc cannot find (resolution, cfg, a mac… (0.6%, closed #254).
 
 <!-- /crate-priorities -->
 
