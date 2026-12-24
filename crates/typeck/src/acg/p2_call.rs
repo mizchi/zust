@@ -7749,7 +7749,12 @@ impl Cx<'_> {
             let referent_only = self.bk_ret_skips_self_region(id)
                 && matches!(strip_paren(recv), Expr::Path(None, _))
                 && self.bk_place(recv).is_some_and(|(p, t)| p.proj.is_empty() && matches!(t, Some(Ty::Ref(..))));
-            let flows = flows && !referent_only;
+            // (and of a receiver a call gave as a reference, pest's `self.stack.peek().expect("..").as_borrowed_or_rc()`
+            // of `fn as_borrowed_or_rc(&self) -> BorrowedOrArc<'i>`: what its referent holds, not the loans the
+            // reference is)
+            let referent_temp = !referent_only && !recv_is_place && self.bk_ret_skips_self_region(id)
+                && matches!(self.peek(recv), Some(Ty::Ref(..)));
+            let flows = flows && !referent_only && !referent_temp;
             // (a Copy `self` taken by value out of the local reference it is reached by (`temp.unwrap()` of `temp:
             // &Option<&'a [i16]>`, zune-jpeg's mcu.rs): the copy holds what the referent holds, not the reference's
             // loan, as `Option::unwrap(*temp)` does)
@@ -7815,6 +7820,14 @@ impl Cx<'_> {
                         }
                     }
                 }
+            }
+            if referent_temp && let Some(Ty::Ref(_, u)) = self.peek(recv)
+                && let Some(at) = recv_mark.0.checked_sub(1)
+                && self.bk.frames.get(at).is_some_and(|f| f.len() > recv_mark.1)
+            {
+                let srcs: Vec<borrowck::Src> = self.bk.frames[at].drain(recv_mark.1..).collect();
+                let c = self.bk_copy_out_srcs(srcs, *u);
+                self.bk.frames[at].push(borrowck::Src::Local(c));
             }
             // (a receiver reached through the shared reference its local points to (bk_recv_ev): its read holds what
             // that reference holds, not the outer reference's loan)
