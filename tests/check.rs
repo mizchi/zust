@@ -1940,6 +1940,109 @@ fn main() {
 }
 
 #[test]
+fn a_boxed_slices_as_mut_and_an_integer_aliass_constant_are_receivers() {
+    // (crypto-bigint's `self.limbs.as_mut().fill(Limb::ZERO)` of a `Box<[Limb]>`: the slice's method through `&mut *b`
+    // (no method `fill` on type `[Limb]`), so that a `b` not declared mutable is rustc's E0596 at the receiver; and
+    // `Word::MAX.ilog(radix.into())` of `type Word = u64` (no method `ilog` on type `u64`))
+    let source = r#"
+#[derive(Clone, Copy, Debug)]
+pub struct Limb(pub u64);
+pub type Word = u64;
+fn main() {
+    let mut b: Box<[Limb]> = vec![Limb(1), Limb(2)].into_boxed_slice();
+    b.as_mut().fill(Limb(0));
+    b.as_mut().reverse();
+    let n = b.as_ref().len();
+    let radix: u32 = 10;
+    println!("{:?} {} {}", b, n, Word::MAX.ilog(radix.into()));
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (one mutable use, which rustc points at: with two, it points at the declaration)
+    let wrong = source.replace("let mut b", "let b").replace("    b.as_mut().reverse();\n", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 7 && d.col == 5 && d.msg.contains("cannot borrow `*b` as mutable")), "{diagnostics:?}");
+}
+
+#[test]
+fn a_comparison_generic_over_its_right_hand_side_compares_the_type_with_itself() {
+    // (`impl<Rhs: L + ?Sized> PartialEq<Rhs> for B`, crypto-bigint's BoxedUint's: B is a PartialEq of itself by it,
+    // `a.eq(&a)` is that impl's eq (no method named `eq` found for `B`), and a derived `Odd<B>` compares, as a Vec of
+    // them does (the trait bound `Odd<B>: PartialEq` is not satisfied))
+    let source = r#"
+pub trait L { fn l(&self) -> &[u64]; }
+#[derive(Clone, Debug, PartialEq)]
+pub struct Odd<T>(T);
+#[derive(Clone, Debug)]
+pub struct B { l: Vec<u64> }
+impl L for B { fn l(&self) -> &[u64] { &self.l } }
+impl<Rhs: L + ?Sized> PartialEq<Rhs> for B {
+    fn eq(&self, o: &Rhs) -> bool { self.l.as_slice() == o.l() }
+}
+impl PartialEq<Odd<B>> for B {
+    fn eq(&self, o: &Odd<B>) -> bool { self.eq(&o.0) }
+}
+pub struct Key { primes: Vec<Odd<B>>, n: B }
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool { self.n == other.n && self.primes == other.primes }
+}
+fn need<T: PartialEq>(a: &T, b: &T) -> bool { a == b }
+fn main() {
+    let a = B { l: vec![1] };
+    let k = Key { primes: vec![Odd(a.clone())], n: a.clone() };
+    println!("{} {} {} {}", k == k, a.eq(&a), need(&a, &a), a == Odd(a.clone()));
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (without `B: L`, the impl is not for B: `self.eq(&o.0)` is rustc's E0277, "can't compare `B` with `B`")
+    let wrong = source.replace("impl L for B { fn l(&self) -> &[u64] { &self.l } }\n", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 11 && d.msg.contains("E0277")), "{diagnostics:?}");
+}
+
+#[test]
+fn a_comparison_generic_over_its_right_hand_side_asks_stds_bounds_and_its_where_clauses() {
+    // (`impl<Rhs: Copy> PartialEq<Rhs> for B` is a PartialEq of B by itself only where B is Copy, and
+    // `impl<Rhs> PartialEq<Rhs> for C where Vec<Rhs>: L` only where `Vec<C>: L`: std's derivable bounds and the where
+    // clauses on other than a parameter are asked of the solution, the program's traits' as before)
+    let source = r#"
+pub trait L {}
+#[derive(Clone, Copy)]
+pub struct B;
+impl<Rhs: Copy> PartialEq<Rhs> for B {
+    fn eq(&self, _: &Rhs) -> bool { true }
+}
+pub struct C;
+impl L for Vec<C> {}
+impl<Rhs> PartialEq<Rhs> for C where Vec<Rhs>: L {
+    fn eq(&self, _: &Rhs) -> bool { false }
+}
+fn need<T: PartialEq>(a: &T) -> bool { a == a }
+fn main() {
+    println!("{} {}", need(&B), need(&C));
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (B not Copy: rustc's E0277 "can't compare `B` with `B`"; no `impl L for Vec<C>`: rustc's E0277 "the trait bound
+    // `Vec<C>: L` is not satisfied")
+    let wrong = source.replace("#[derive(Clone, Copy)]", "#[derive(Clone)]");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 15 && d.msg.contains("`B: PartialEq`")), "{diagnostics:?}");
+    let wrong = source.replace("impl L for Vec<C> {}\n", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 14 && d.msg.contains("`C: PartialEq`")), "{diagnostics:?}");
+}
+
+#[test]
 fn an_iterators_chain_or_cmp_of_other_items_is_e0271_and_std_collections_chain() {
     // (std's `chain` / `cmp` take `U: IntoIterator<Item = Self::Item>`: an argument of other items is E0271 at it,
     // "type mismatch resolving `<[&str; 1] as IntoIterator>::Item == u8`". And std's other collections, `zip(&set)` /
