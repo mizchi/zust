@@ -1325,6 +1325,30 @@ fn callable_blankets_require_unique_applicable_impl() {
 }
 
 #[test]
+fn passing_a_bare_object_to_a_function_preserves_the_mapped_type() {
+    let source = r#"
+trait Arg<'a, 'b> { fn name(&self) -> &'b str; }
+struct Key<'a, 'b>(&'a str, &'b str);
+impl<'a, 'b> Arg<'a, 'b> for Key<'a, 'b> { fn name(&self) -> &'b str { self.1 } }
+fn missing(a: &Arg) -> bool { a.name() == "a" }
+fn main() {
+    fn as_obj<'a, 'b, T: Arg<'a, 'b>>(x: &T) -> &Arg<'a, 'b> { x }
+    let args = vec![Key("x", "a")];
+    if let Some(first) = args.iter().find(|k| k.0 == "x").map(as_obj)
+        .or(args.iter().find(|k| k.0 == "a").map(as_obj)) {
+        if missing(first) { println!("{}", first.name()); }
+    }
+}
+"#;
+    for edition in [2015, 2018] {
+        let check = |src: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{edition}: {diagnostics:?}");
+        assert!(!check(&source.replace("a: &Arg", "a: &mut Arg")).is_empty());
+    }
+}
+
+#[test]
 fn each_mut_requires_exclusive_array_access() {
     for source in [
         "fn main() { let v = [0u8]; let refs = v.each_mut(); *refs[0] += 1; }",

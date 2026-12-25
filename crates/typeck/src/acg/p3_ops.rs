@@ -1668,7 +1668,9 @@ impl Cx<'_> {
         if matches!(op, "==" | "!=") && lt == rt && matches!(lt, Ty::Ref(..)) {
             let (mut l, mut r, mut t) = (l, r, lt);
             while let Ty::Ref(_, i) = t {
-                if i.is_fat() || !matches!(i, Ty::Ref(..)) && !i.is_agg() {
+                // At the last step of `&&&str`, the address already points to
+                // the wide pair. Compare that aggregate just like a struct.
+                if !matches!(i, Ty::Ref(..)) && !i.is_agg() {
                     break;
                 }
                 if !i.is_agg() {

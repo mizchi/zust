@@ -2924,7 +2924,13 @@ impl Cx<'_> {
                 Ok(None) => return err(msp.at, format!("no method named `{method}` found for type `OsStr` in the current scope (E0599)")),
                 Err(()) => return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")),
             };
-            let args: Vec<_> = std::iter::once(recv.as_ref()).chain(margs.iter()).collect();
+            // Autoref before coercing an owned OsString to the shared OsStr receiver.
+            let receiver = if matches!(self.peek(recv), Some(Ty::Struct(_))) {
+                self.keep_expr(Expr::Ref(false, recv.clone()))
+            } else {
+                recv.as_ref()
+            };
+            let args: Vec<_> = std::iter::once(receiver).chain(margs.iter()).collect();
             let tf = (!gargs.is_empty()).then_some(gargs.as_slice());
             let previous = self.keep_overload.replace(Some(id));
             let result = self.call_fn(id, None, &args, tf, expected, msp.at);

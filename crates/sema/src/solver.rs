@@ -682,7 +682,23 @@ impl<'p> Solver<'p> {
             let to = self.find(to);
             let from = self.find(from);
             match (self.shape[to as usize], self.shape[from as usize]) {
-                (Some(Shape::Known(Ty::Dyn(_))), Some(Shape::Known(Ty::Dyn(_)))) => {}
+                (Some(Shape::Known(Ty::Dyn(target))), Some(Shape::Known(Ty::Dyn(source)))) => {
+                    // An elided lifetime on a trait argument does not replace
+                    // the explicit lifetimes on the object supplied by the caller.
+                    let (formal, target_send, target_sync) = crate::types::dyn_autos(target);
+                    let (actual, send, sync) = crate::types::dyn_autos(source);
+                    if (target_send, target_sync) == (send, sync)
+                        && let Some(args) = actual.strip_prefix(formal)
+                            .and_then(|s| s.trim().strip_prefix('<')?.strip_suffix('>'))
+                        && args.split(',').all(|arg| {
+                            arg.trim().strip_prefix('\'').is_some_and(|name| {
+                                !name.is_empty() && name.chars().all(|c| c == '_' || c.is_alphanumeric())
+                            })
+                        })
+                    {
+                        return true;
+                    }
+                }
                 (Some(Shape::Known(Ty::Dyn(bound))), Some(actual)) => {
                     if matches!(actual, Shape::Clo(..)) {
                         self.unify(to, from);

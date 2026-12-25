@@ -11177,6 +11177,24 @@ fn rename_module_collisions_pass(
         // the capture names the item as a path would. Only a name in upper case: a lower-case capture is far more often
         // a local, which this pass does not see inside the string)
         if toks[k].0 == 2 && !skip[k] && matches!(s[toks[k].1], b'"' | b'r') && format_string_arg(&toks, s, k) {
+            // In format!("{item}", item = item()) only the call names a
+            // module item. Explicit labels also shadow implicit captures.
+            let mut labels = Vec::new();
+            let mut depth = 0;
+            for j in k + 1..toks.len() {
+                match tok(j) {
+                    b"(" | b"[" | b"{" => depth += 1,
+                    b")" | b"]" | b"}" if depth == 0 => break,
+                    b")" | b"]" | b"}" => depth -= 1,
+                    b"," if depth == 0 && j + 3 < toks.len() && toks[j + 1].0 == 0
+                        && is_sym(j + 2, b'=') && !is_sym(j + 3, b'=') =>
+                    {
+                        skip[j + 1] = true;
+                        labels.push(tok(j + 1));
+                    }
+                    _ => {}
+                }
+            }
             let lit = tok(k);
             let mut out: Vec<u8> = Vec::with_capacity(lit.len());
             let (mut i, mut changed) = (0, false);
@@ -11192,7 +11210,9 @@ fn rename_module_collisions_pass(
                     while e < lit.len() && is_ident_cont(lit[e]) {
                         e += 1;
                     }
-                    if matches!(lit.get(e), Some(b'}') | Some(b':')) && interest.contains(&name_hash(&lit[st..e])) {
+                    if matches!(lit.get(e), Some(b'}') | Some(b':')) && interest.contains(&name_hash(&lit[st..e]))
+                        && !labels.contains(&&lit[st..e])
+                    {
                         // (a block's import of the name first, the nearest, as for a name written as a path)
                         let (sc, name) = (scope_of(k), &lit[st..e]);
                         let local = local_value_block(name, k, sc);

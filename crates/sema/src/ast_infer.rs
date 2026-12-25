@@ -341,14 +341,21 @@ fn item_call<'e>(prog: &Program, e: &'e Expr) -> Option<&'e Expr> {
         .then_some(&**iterator)
 }
 
-fn into_bound_target(prog: &Program, bounds: &[String], env: &TyEnv, edition: u16) -> Option<Ty> {
+// Retain the spelling alongside the resolved type: OsString and String
+// share their representation but have different method sets.
+fn resolved_into_bound(prog: &Program, bounds: &[String], env: &TyEnv, edition: u16) -> Option<(Ty, TySyn)> {
     let mut candidates = bounds.iter().filter(|bound| crate::traits::trait_name(bound) == "Into");
     let (_, args) = crate::ast_summary::bound_args(candidates.next()?)?;
-    let [target] = &args[..] else { return None };
-    if candidates.next().is_some() {
+    if args.len() != 1 || candidates.next().is_some() {
         return None;
     }
-    prog.resolve_env_edition(target, env, edition).ok().filter(|ty| !prog.has_param(*ty))
+    let written = args.into_iter().next()?;
+    let target = prog.resolve_env_edition(&written, env, edition).ok()?;
+    (!prog.has_param(target)).then_some((target, written))
+}
+
+fn into_bound_target(prog: &Program, bounds: &[String], env: &TyEnv, edition: u16) -> Option<Ty> {
+    Some(resolved_into_bound(prog, bounds, env, edition)?.0)
 }
 
 fn path1(name: &str) -> Path {
@@ -6211,7 +6218,7 @@ impl Inf<'_> {
                 {
                     let receiver = self.expr(recv);
                     self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
-                    if self.os_texts.as_ref().and_then(|hints| hints.values.get(&receiver)) == Some(&crate::program::OsText::Borrowed)
+                    if self.os_texts.as_ref().is_some_and(|hints| hints.values.contains_key(&receiver))
                     {
                         let selected = self.prog.os_str_extension(name);
                         if selected != Ok(None) && (self.no_record == 0 || self.pos_record > 0)
@@ -6977,7 +6984,7 @@ impl Inf<'_> {
 
     /// The target of the `Into<X>` bound of the one type parameter of the generic fn's whose instance type the
     /// receiver's is, other than that type (found from the bindings the body writes with the parameter, gen_vars)
-    fn param_into_target(&mut self, receiver: u32) -> Option<Ty> {
+    fn param_into_target(&mut self, receiver: u32) -> Option<(Ty, TySyn)> {
         let root = self.gen_root?;
         let generics = &self.prog.sigs.get(root as usize)?.generics;
         if self.gen_vars.is_empty() || !generics.iter().any(|(_, bounds)| bounds.iter().any(|b| b.contains("Into"))) {
@@ -6999,7 +7006,7 @@ impl Inf<'_> {
             }
         }
         let mut targets = generics.iter().zip(&instance).filter(|&(_, it)| *it == Some(t))
-            .filter_map(|((_, bounds), _)| into_bound_target(self.prog, bounds, self.env, self.edition));
+            .filter_map(|((_, bounds), _)| resolved_into_bound(self.prog, bounds, self.env, self.edition));
         let target = targets.next()?;
         // (the bound's target the receiver's own type too: std's `impl<T> From<T> for T`, as rustc's body takes it,
         // `(*self).into()` of `T: Into<ItemId>` with T = ItemId, not a `From<_> for ItemId` impl's source)
@@ -10025,9 +10032,13 @@ impl Inf<'_> {
             // (in a generic fn's instance, a receiver of the type its one parameter with an `Into<X>` bound is: X, as
             // rustc's body takes the bound before std's `impl<T> Into<T> for T`, `xs.iter().map(|&x| x.into())
             // .sum::<f64>()` of `T: Into<f64>` with T = f32)
-            if let Some(target) = self.param_into_target(receiver) {
+            if let Some((target, written)) = self.param_into_target(receiver) {
                 let _ = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
-                return self.known(target);
+                let result = self.known(target);
+                if self.prog.track_os_text() && let Some(kind) = self.prog.os_text_type(&written) {
+                    self.set_os_text(result, kind);
+                }
+                return result;
             }
             // (or of a type a where clause bounds with one `Into<X>`: X, the where clause before the other impls
             // (`fut.await.map_err(|e| e.into())?` of `C::Error: Into<BoxError>`); for a receiver not known yet, at
@@ -10591,6 +10602,16 @@ impl Inf<'_> {
         let mut written = self.gen_ty(e, depth + 1)?;
         if let Ty::Ref(true, inner) = written {
             written = *inner;
+        }
+        // A parameter written as &mut Peekable<I> yields I::Item,
+        // just as the expression it.peekable() does.
+        if let Ty::Struct(id) = written {
+            let base = prog.base_of(id);
+            if prog.structs[base as usize].name == "Peekable"
+                && prog.struct_item.get(base as usize).is_some_and(|&item| item >= prog.prelude_from)
+            {
+                written = *prog.structs[id as usize].args.first()?;
+            }
         }
         let Ty::Param(k) = written else { return None };
         let generics = &prog.sigs.get(self.gen_root? as usize)?.generics;
