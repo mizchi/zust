@@ -216,6 +216,8 @@ pub struct RgSt {
     pub edges: Vec<(u32, u32, Sp)>,
     /// Argument and call sites where a reference parameter requires 'static.
     static_args: Vec<(Sp, Sp)>,
+    /// Input regions required to be static by an invariant mutable argument.
+    invariant_static: Vec<u32>,
     pub locals: HashMap<Loc, RT>,
     /// Invariant reborrows from parameter patterns, keyed by binding.
     pub ref_mut_params: Vec<(Loc, Sp)>,
@@ -2522,7 +2524,13 @@ impl RgSt {
     /// (ret_edges): those hold at the return, after which nothing runs, so such a reborrow is live where what holds
     /// it is live, as Polonius Alpha has it (`let b = &mut *a; if c { b } else { a }`)
     pub fn forever(&self) -> Vec<usize> {
-        self.forever_by(self.kept_edges())
+        let mut loans = self.forever_by(self.kept_edges(), false);
+        // Only an actual call with an invariant static argument extends a
+        // local loan here. Returned loans have separate diagnostics at return.
+        if !self.invariant_static.is_empty() && !self.owned_borrows.is_empty() {
+            loans.extend(self.forever_by(self.kept_edges(), true));
+        }
+        loans
     }
 
     /// forever through every constraint, the returned values' too: what must outlive a universal region by being
@@ -2531,11 +2539,12 @@ impl RgSt {
         if self.ret_edges.is_empty() || super::no_polonius() {
             return vec![];
         }
-        self.forever_by(vec![true; self.edges.len()])
+        self.forever_by(vec![true; self.edges.len()], false)
     }
 
-    fn forever_by(&self, keep: Vec<bool>) -> Vec<usize> {
-        if self.reborrows.is_empty() && self.owned_borrows.is_empty() {
+    fn forever_by(&self, keep: Vec<bool>, owned: bool) -> Vec<usize> {
+        let loans = if owned { &self.owned_borrows } else { &self.reborrows };
+        if loans.is_empty() {
             return vec![];
         }
         let n = self.n as usize + 1;
@@ -2558,7 +2567,11 @@ impl RgSt {
             }
         }
         let mut seen = vec![false; n];
-        let mut st: Vec<u32> = std::iter::once(STATIC).chain(self.univ.iter().map(|u| u.0)).filter(|&v| (v as usize) < n).collect();
+        let mut st: Vec<u32> = if owned {
+            self.invariant_static.iter().copied().filter(|&v| v != STATIC && (v as usize) < n).collect()
+        } else {
+            std::iter::once(STATIC).chain(self.univ.iter().map(|u| u.0)).filter(|&v| (v as usize) < n).collect()
+        };
         for &v in &st {
             seen[v as usize] = true;
         }
@@ -2570,7 +2583,7 @@ impl RgSt {
                 }
             }
         }
-        self.reborrows.iter().chain(&self.owned_borrows).filter(|&&(_, r)| seen.get(r as usize).copied().unwrap_or(false)).map(|&(p, _)| p).collect()
+        loans.iter().filter(|&&(_, r)| seen.get(r as usize).copied().unwrap_or(false)).map(|&(p, _)| p).collect()
     }
 
     /// The locals whose types' regions the reborrows (and borrows of receivers) must outlive, by the reborrow's
@@ -6662,6 +6675,13 @@ impl Cx<'_> {
         let rg = &mut self.rg;
         for (i, ((at, asp), pt)) in atrees.iter().zip(&ptrees).enumerate() {
             if let (Some((aty, at)), Some(pt), Some(&ty)) = (at, pt, params.get(i)) {
+                if matches!(ty, Ty::Ref(true, _)) && at.len() == pt.len() {
+                    for (&actual, &required) in at.iter().zip(pt).skip(1) {
+                        if required == STATIC && actual != STATIC {
+                            rg.invariant_static.push(actual);
+                        }
+                    }
+                }
                 if !prelude && !has_recv && matches!(ty, Ty::Ref(..)) && pt.first() == Some(&STATIC)
                     && asp.line != 0 && sp.line != 0
                 {
