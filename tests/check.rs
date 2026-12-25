@@ -5731,6 +5731,27 @@ fn an_item_through_a_mut_iterator_holds_what_the_iterator_borrows() {
 }
 
 #[test]
+fn trait_objects_written_by_aliases_keep_their_references_apart() {
+    // (tests/acg/dyn_alias_with_references.rs has the ones that are one type)
+    let items = "use std::io; use std::io::Result as Q; type S8 = &'static u8;";
+    for (want, got) in [
+        // (an alias's own reference is not the caller's)
+        ("Fn(&u8) -> bool", "Fn(S8) -> bool"),
+        ("Fn(&u8) -> Option<S8>", "Fn(&u8) -> Option<&u8>"),
+        ("Fn(&u8) -> Q<()>", "Fn(&'static u8) -> io::Result<()>"),
+        // (other types)
+        ("Fn(&u8) -> Q<&u8>", "Fn(&u8) -> io::Result<&u16>"),
+        ("Fn(&u8) -> Q<()>", "Fn(&mut u8) -> io::Result<()>"),
+        ("Fn(&u8) -> Q<()>", "Fn(&u8) -> std::fmt::Result"),
+        ("Fn(&u8, &u16) -> Q<()>", "Fn(&u8) -> io::Result<()>"),
+    ] {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        let msg = s.check(&format!("{items} fn g(_: &dyn {want}) {{}} fn h(f: &dyn {got}) {{ g(f) }} fn main() {{ let _ = h; }}")).first().map(|d| d.msg.clone());
+        assert!(msg.as_ref().is_some_and(|msg| msg.contains("mismatched types")), "{want} / {got}: {msg:?}");
+    }
+}
+
+#[test]
 fn a_borrow_that_ends_in_a_closure_is_not_in_its_result() {
     // (rustc accepts the first of each and rejects the second)
     let check = |src: &str| {

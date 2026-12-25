@@ -23914,9 +23914,92 @@ impl Program {
         if a.global != b.global || !a.segs.iter().map(|seg| &seg.name).eq(b.segs.iter().map(|seg| &seg.name)) {
             return false;
         }
-        let (Some(a), Some(b)) = (self.dyn_trait_parts(&a), self.dyn_trait_parts(&b)) else { return false };
-        a.len() == b.len() && a.into_iter().zip(b).all(|((ak, at), (bk, bt))| {
-            ak == bk && self.same_dyn_alias_type_at(at, bt, true, depth + 1)
+        let resolved = self.dyn_trait_parts(&a).zip(self.dyn_trait_parts(&b)).is_some_and(|(a, b)| {
+            a.len() == b.len() && a.into_iter().zip(b).all(|((ak, at), (bk, bt))| {
+                ak == bk && self.same_dyn_alias_type_at(at, bt, true, depth + 1)
+            })
+        });
+        resolved || self.same_written_arguments(&a, &b, depth + 1)
+    }
+
+    /// Whether two types written in trait objects (with no lifetime named in either) are one, with their references.
+    /// A resolved type has no regions, so a reference is compared where both write it at the same place, `&T` and
+    /// `&T`: the elision of each is then the same. What an alias's own text holds (`type A = &'static u8`) has no
+    /// such place, and must hold none (same_dyn_alias_type_at)
+    fn same_written_type(&self, a: &crate::parse::Ty, b: &crate::parse::Ty, depth: u32) -> bool {
+        use crate::parse::{Bound, GArg, Ty as PTy};
+        if depth > 24 {
+            return false;
+        }
+        let ty = |t: &PTy| self.resolve_with(&crate::ast_types::tysyn(t, None).ok()?, &|_| None).ok();
+        if ty(a).zip(ty(b)).is_some_and(|(a, b)| self.same_dyn_alias_type_at(a, b, true, depth + 1)) {
+            return true;
+        }
+        let same = |a: &PTy, b: &PTy| self.same_written_type(a, b, depth + 1);
+        match (a, b) {
+            (PTy::Ref(None, m, a), PTy::Ref(None, n, b)) => m == n && same(a, b),
+            (PTy::Ptr(m, a), PTy::Ptr(n, b)) => m == n && same(a, b),
+            (PTy::Slice(a), PTy::Slice(b)) => same(a, b),
+            (PTy::Tuple(a), PTy::Tuple(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
+            (PTy::Dyn(a), PTy::Dyn(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| match (a, b) {
+                (Bound::Trait(m, a), Bound::Trait(n, b)) => m == n && Self::same_written_head(a, b) && self.same_written_arguments(a, b, depth + 1),
+                _ => false,
+            }),
+            (PTy::Path(None, p), PTy::Path(None, q)) => {
+                if Self::same_written_head(p, q) {
+                    return self.same_written_arguments(p, q, depth + 1);
+                }
+                // (`io::Result<&T>` and `std::io::Result<&T>`: the aliases are one for any arguments, each its own
+                // here, and so for these)
+                const PROBES: [&str; 6] = ["u8", "u16", "u32", "u64", "i8", "i16"];
+                let arguments = |p: &crate::parse::Path| -> Option<Vec<PTy>> {
+                    let (last, qualifiers) = p.segs.split_last()?;
+                    if last.fn_args.is_some() || qualifiers.iter().any(|s| !s.args.is_empty() || s.fn_args.is_some()) {
+                        return None;
+                    }
+                    last.args.iter().map(|a| if let GArg::Ty(t) = a { Some(t.clone()) } else { None }).collect()
+                };
+                let (Some(x), Some(y)) = (arguments(p), arguments(q)) else { return false };
+                if x.is_empty() || x.len() != y.len() || x.len() > PROBES.len() || !x.iter().zip(&y).all(|(x, y)| same(x, y)) {
+                    return false;
+                }
+                let probed = |p: &crate::parse::Path| {
+                    let mut p = p.clone();
+                    for (a, probe) in p.segs.last_mut()?.args.iter_mut().zip(PROBES) {
+                        let Ok(crate::parse::Expr::Cast(_, t)) = crate::parse::parse_expr(&format!("0 as {probe}")) else { return None };
+                        *a = GArg::Ty(*t);
+                    }
+                    ty(&PTy::Path(None, p))
+                };
+                probed(p).zip(probed(q)).is_some_and(|(a, b)| self.same_dyn_alias_type_at(a, b, true, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    /// The same path but for the arguments of its last segment, the only one with any
+    fn same_written_head(a: &crate::parse::Path, b: &crate::parse::Path) -> bool {
+        let plain = |p: &crate::parse::Path| p.segs.split_last().is_some_and(|(_, s)| s.iter().all(|s| s.args.is_empty() && s.fn_args.is_none()));
+        a.global == b.global && a.segs.iter().map(|s| &s.name).eq(b.segs.iter().map(|s| &s.name)) && plain(a) && plain(b)
+    }
+
+    /// same_written_type of each argument of two paths' last segments
+    fn same_written_arguments(&self, a: &crate::parse::Path, b: &crate::parse::Path, depth: u32) -> bool {
+        use crate::parse::{GArg, Ty as PTy};
+        let (Some(a), Some(b)) = (a.segs.last(), b.segs.last()) else { return false };
+        let same = |a: &PTy, b: &PTy| self.same_written_type(a, b, depth);
+        let called = match (&a.fn_args, &b.fn_args) {
+            (None, None) => true,
+            (Some((x, xr)), Some((y, yr))) => {
+                let unit = PTy::Tuple(vec![]);
+                x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same(x, y)) && same(xr.as_deref().unwrap_or(&unit), yr.as_deref().unwrap_or(&unit))
+            }
+            _ => false,
+        };
+        called && a.args.len() == b.args.len() && a.args.iter().zip(&b.args).all(|(x, y)| match (x, y) {
+            (GArg::Ty(x), GArg::Ty(y)) => same(x, y),
+            (GArg::Bind(m, x), GArg::Bind(n, y)) => m == n && same(x, y),
+            _ => false,
         })
     }
 
