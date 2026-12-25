@@ -22899,3 +22899,130 @@ fn jni_item_checks_hold_where_rustc_does_and_fail_where_it_does_not() {
     let diagnostics = check(e2);
     assert!(diagnostics.len() == 1 && diagnostics[0].msg.ends_with("(E0195)"), "{e2}\n{diagnostics:?}");
 }
+
+#[test]
+fn qualified_call_of_a_supertrait_bound_takes_the_projection_of_its_trait_arguments() {
+    // (brotli's LogMetaBlock, a generic fn no caller instantiates: `<Alloc as Allocator<u8>>::free_cell(alloc, best)`
+    // of `Alloc: BrotliAlloc` takes `Allocator<u8>`'s `AllocatedMemory`, the type of `alloc_default::<u8, Alloc>()`,
+    // not that of the first `Allocator<_>` BrotliAlloc's supertraits write)
+    let source = r#"
+pub trait SliceWrapper<T> { fn slice(&self) -> &[T]; }
+pub trait SliceWrapperMut<T>: SliceWrapper<T> { fn slice_mut(&mut self) -> &mut [T]; }
+pub trait Allocator<T> {
+    type AllocatedMemory: Default + SliceWrapperMut<T> + SliceWrapper<T>;
+    fn alloc_cell(&mut self, n: usize) -> Self::AllocatedMemory;
+    fn free_cell(&mut self, m: Self::AllocatedMemory);
+}
+pub struct V<T>(Vec<T>);
+impl<T> Default for V<T> { fn default() -> Self { V(Vec::new()) } }
+impl<T> SliceWrapper<T> for V<T> { fn slice(&self) -> &[T] { &self.0 } }
+impl<T> SliceWrapperMut<T> for V<T> { fn slice_mut(&mut self) -> &mut [T] { &mut self.0 } }
+pub trait BrotliAlloc: Allocator<u8> + Allocator<u16> + Allocator<u32> {}
+#[derive(Debug)]
+pub struct AllocError;
+fn alloc_default<T, A: Allocator<T>>() -> A::AllocatedMemory {
+    A::AllocatedMemory::default()
+}
+fn try_alloc_cell<T, A: Allocator<T>>(alloc: &mut A, len: usize) -> Result<A::AllocatedMemory, AllocError> {
+    if len == 0 {
+        return Ok(alloc_default::<T, A>());
+    }
+    let m = alloc.alloc_cell(len);
+    if m.slice().len() < len { alloc.free_cell(m); return Err(AllocError); }
+    Ok(m)
+}
+struct Sel<'a, Alloc: Allocator<u16> + Allocator<u32> + 'a> {
+    alloc: &'a mut Alloc,
+    n: usize,
+}
+impl<'a, Alloc: Allocator<u16> + Allocator<u32> + 'a> Sel<'a, Alloc> {
+    fn alloc(&mut self) -> &mut Alloc { self.alloc }
+    fn num_types(&self) -> usize { self.n }
+    fn choose_stride(&self, s: &mut [u8]) { for (i, x) in s.iter_mut().enumerate() { *x = i as u8; } }
+}
+pub fn write<Alloc: BrotliAlloc>(alloc: &mut Alloc, n: usize) -> usize {
+    let mut best = alloc_default::<u8, Alloc>();
+    if n > 2 {
+        let chosen = (|| -> Result<_, AllocError> {
+            let mut sel = Sel { alloc: &mut *alloc, n };
+            let ntypes = sel.num_types();
+            let mut strides = try_alloc_cell::<u8, _>(sel.alloc(), ntypes)?;
+            sel.choose_stride(strides.slice_mut());
+            Ok(strides)
+        })();
+        match chosen {
+            Ok(s) => best = s,
+            Err(AllocError) => {}
+        }
+    }
+    let other: Result<u32, AllocError> = if n == 7 { Err(AllocError) } else { Ok(1) };
+    let _o = match other {
+        Ok(o) => o,
+        Err(AllocError) => {
+            <Alloc as Allocator<u8>>::free_cell(alloc, best);
+            return 0;
+        }
+    };
+    let r = best.slice().iter().map(|&x| x as usize).sum();
+    <Alloc as Allocator<u8>>::free_cell(alloc, best);
+    r
+}
+struct Heap;
+impl Allocator<u8> for Heap {
+    type AllocatedMemory = V<u8>;
+    fn alloc_cell(&mut self, n: usize) -> V<u8> { V(vec![0; n]) }
+    fn free_cell(&mut self, _m: V<u8>) {}
+}
+impl Allocator<u16> for Heap {
+    type AllocatedMemory = V<u16>;
+    fn alloc_cell(&mut self, n: usize) -> V<u16> { V(vec![0; n]) }
+    fn free_cell(&mut self, _m: V<u16>) {}
+}
+impl Allocator<u32> for Heap {
+    type AllocatedMemory = V<u32>;
+    fn alloc_cell(&mut self, n: usize) -> V<u32> { V(vec![0; n]) }
+    fn free_cell(&mut self, _m: V<u32>) {}
+}
+impl BrotliAlloc for Heap {}
+fn main() {
+    let mut h = Heap;
+    let _ = &mut h;
+    println!("ok");
+}
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn where_clause_on_a_qualified_projection_bounds_the_projection_of_those_trait_arguments() {
+    // (brotli's CompressMultiSlice: `where <Alloc as Allocator<u8>>::AllocatedMemory: Send + Sync` of `Alloc:
+    // Allocator<u8> + Allocator<u16>` makes `Allocator<u8>`'s projection Send, and `Allocator<u16>`'s its own clause)
+    let source = r#"
+pub trait Allocator<T> {
+    type AllocatedMemory: Default;
+}
+fn alloc_default<T, A: Allocator<T>>() -> A::AllocatedMemory {
+    A::AllocatedMemory::default()
+}
+fn needs<S: Send + Sync>(s: S) -> S { s }
+pub fn two<Alloc: Allocator<u8> + Allocator<u16>>() -> usize
+where
+    <Alloc as Allocator<u8>>::AllocatedMemory: Send + Sync,
+    <Alloc as Allocator<u16>>::AllocatedMemory: Send + Sync,
+{
+    let bytes = needs(alloc_default::<u8, Alloc>());
+    let words = needs(alloc_default::<u16, Alloc>());
+    std::mem::size_of_val(&bytes) + std::mem::size_of_val(&words)
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (without the clause on `Allocator<u8>`'s, rustc's E0277: the other bound's clause does not give it)
+    let without = source.replace("    <Alloc as Allocator<u8>>::AllocatedMemory: Send + Sync,\n", "");
+    assert_ne!(without, source);
+    let diagnostics = check(&without);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.ends_with("(E0277)"), "{diagnostics:?}");
+}

@@ -20534,8 +20534,35 @@ impl Program {
                         let q = q.split('<').next().unwrap_or(q).trim();
                         q.is_empty() || q.path_tail() == Some(bshort)
                     };
+                    // (`<T as Tr<A..>>::Out: Bound`, kept as `#targs:Tr#Out` of the tuple (T, A..): of the bound of Tr
+                    // with those arguments, brotli's `where <Alloc as Allocator<u8>>::AllocatedMemory: Send` of
+                    // `Allocator<u8>`'s, as the bound writes them in scope (a dependency's types by their paths))
+                    let last = |x: &str| -> String {
+                        let x = x.rsplit("::").next().unwrap_or(x);
+                        x.rsplit("__").find(|p| !p.is_empty()).unwrap_or(x).to_string()
+                    };
+                    let written: Option<Vec<String>> = b.split_once('<').and_then(|(_, r)| r.trim_end().strip_suffix('>'))
+                        .map(|inner| written_type_args(inner).into_iter().map(|w| last(&w.replace(' ', ""))).collect());
+                    let targs_fit = |args: &[crate::types::TySyn]| written.as_ref().is_some_and(|ws| ws.len() == args.len()
+                        && ws.iter().zip(args).all(|(w, a)| match a {
+                            crate::types::TySyn::Prim(p) => *w == self.tn(*p),
+                            crate::types::TySyn::Named(x) => *w == last(x),
+                            _ => false,
+                        }));
                     for (t, q, bs) in ps {
                         let crate::types::TySyn::Assoc(base, a) = t else { continue };
+                        if let crate::types::TySyn::Tuple(parts) = &**base
+                            && let Some((tr, an)) = a.strip_prefix("#targs:").and_then(|x| x.rsplit_once('#'))
+                        {
+                            if an.trim_start_matches(crate::ast_types::NO_STD_ASSOC) == name
+                                && matches!(parts.first(), Some(crate::types::TySyn::Named(x)) if *x == gname)
+                                && tr.path_tail().unwrap_or(tr) == bshort
+                                && targs_fit(&parts[1..])
+                            {
+                                bounds.extend(bs.iter().filter(|x| !x.starts_with('\'')).cloned());
+                            }
+                            continue;
+                        }
                         let (an, atr) = crate::ast_types::split_trait_assoc(a);
                         if an.trim_start_matches(crate::ast_types::NO_STD_ASSOC) == name
                             && matches!(&**base, crate::types::TySyn::Named(x) if *x == gname)
@@ -25798,9 +25825,13 @@ impl Program {
     pub fn subst_self_projections(&self, t: Ty, args: &[Ty], tr: &str, targs: &[Ty]) -> Ty {
         let go = |x: Ty| self.subst_self_projections(x, args, tr, targs);
         match t {
+            // (of a type parameter's placeholder, its bound's with these arguments: `<Alloc as Allocator<u8>>::free_cell(
+            //  alloc, m)` of brotli's `Alloc: BrotliAlloc`, whose `Self::AllocatedMemory` is `Allocator<u8>`'s, not that
+            //  of the first `Allocator<_>` its supertraits write)
             Ty::Assoc(a) if a.base == Ty::Param(0) => args.first().copied()
                 .filter(|&owner| !self.has_param(owner))
-                .and_then(|owner| self.unique_assoc_of_targs(owner, tr, targs, &a.name))
+                .and_then(|owner| self.placeholder_targs_projection(owner, tr, targs, &a.name)
+                    .or_else(|| self.unique_assoc_of_targs(owner, tr, targs, &a.name)))
                 .unwrap_or_else(|| self.subst(t, args)),
             Ty::Ref(m, i) => Ty::Ref(m, intern(go(*i))),
             Ty::Ptr(m, i) => Ty::Ptr(m, intern(go(*i))),

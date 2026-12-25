@@ -8715,24 +8715,30 @@ impl Inf<'_> {
                     }
                     if sol.iter().skip(1).any(|x| x.is_some()) && sig.params.len() == args.len() {
                         let (ps, ret) = (sig.params.clone(), sig.ret);
+                        // (Self's associated types of the impl these trait arguments select, where they are all known,
+                        //  in the parameters as in the result)
+                        let prog = self.prog;
+                        let count = prog.trait_ngen.get(&tseg.name).copied().unwrap_or(0);
+                        let all: Option<Vec<Ty>> = match sol.get(..count) {
+                            Some(head) if count > 1 && head.iter().all(Option::is_some) => {
+                                Some((0..sol.len()).map(|i| sol[i].unwrap_or(Ty::Param(i as u8))).collect())
+                            }
+                            _ => None,
+                        };
+                        let subst = |t: Ty| match &all {
+                            Some(args) => prog.subst_self_projections(t, args, &tseg.name, &args[1..count]),
+                            None => prog.partial_subst(t, &sol),
+                        };
                         let avs: Vec<u32> = args.iter().map(|a| self.expr(a)).collect();
                         for (a, pt) in avs.into_iter().zip(ps) {
-                            let pt = self.prog.partial_subst(pt, &sol);
-                            if !self.prog.has_param(pt) {
+                            let pt = subst(pt);
+                            if !prog.has_param(pt) {
                                 let k = self.known(pt);
                                 self.unify(a, k);
                             }
                         }
-                        // (Self's associated types of the impl these trait arguments select, where they are all known)
-                        let count = self.prog.trait_ngen.get(&tseg.name).copied().unwrap_or(0);
-                        let ret = match sol.get(..count) {
-                            Some(head) if count > 1 && head.iter().all(Option::is_some) => {
-                                let args: Vec<Ty> = (0..sol.len()).map(|i| sol[i].unwrap_or(Ty::Param(i as u8))).collect();
-                                self.prog.subst_self_projections(ret, &args, &tseg.name, &args[1..count])
-                            }
-                            _ => self.prog.partial_subst(ret, &sol),
-                        };
-                        return if self.prog.has_param(ret) { self.var() } else { self.known(ret) };
+                        let ret = subst(ret);
+                        return if prog.has_param(ret) { self.var() } else { self.known(ret) };
                     }
                 }
             }
