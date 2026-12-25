@@ -16896,8 +16896,20 @@ impl Cx<'_> {
                 // (a `&mut` one, `zip(dst)` with dst: &mut [u32]: its iter_mut, as IntoIterator for &mut [T] gives)
                 let it = if matches!(t, Ty::Ref(true, _)) { "iter_mut" } else { "iter" };
                 Some(match (t, strip_paren(a)) {
-                    (Ty::Ref(..), Expr::Ref(_, inner)) => mcall(paren((**inner).clone()), it, vec![]),
-                    (Ty::Ref(..), _) => mcall(paren((*a).clone()), it, vec![]),
+                    (Ty::Ref(..), expr) => {
+                        // The synthetic .iter() receiver still needs inferred types from
+                        // the argument, e.g. the empty array in chain(if b { &[][..] } else { xs }).
+                        let src = if let Expr::Ref(_, inner) = expr { &**inner } else { *a };
+                        let receiver = paren(src.clone());
+                        if let Expr::Paren(copy) = &receiver {
+                            let (mut original, mut copied) = (Vec::new(), Vec::new());
+                            crate::acg::p3_ops::expr_type_keys(src, &mut original);
+                            crate::acg::p3_ops::expr_type_keys(copy, &mut copied);
+                            self.temp_lets.extend_from_slice(&copied);
+                            crate::acg::p3_ops::copy_types(&mut self.lets, original, copied);
+                        }
+                        mcall(receiver, it, vec![])
+                    }
                     _ => {
                         // (the copy given the argument's own type, which a literal in it takes: `it.chain(Some(4))` of
                         // a u8 iterator, Option<u8>, where the copy alone would be an Option<i32>)

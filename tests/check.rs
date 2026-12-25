@@ -2711,6 +2711,22 @@ fn main() {
 }
 
 #[test]
+fn conditional_iterator_arguments_and_string_comparisons_remain_typed() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let source = include_str!("acg/iterator_branch_arguments.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    for invalid in [
+        source.replace("&[] }", "&[0u16] }"),
+        source.replace(r#"matches(0, "first")"#, "matches(0, 42)"),
+        source.replace(r#"skip("last")"#, r#"skip("last") && skip(String::new())"#),
+    ] {
+        let ds = check(&invalid);
+        assert!(ds.iter().any(|d| d.msg.contains("mismatched types")), "{ds:?}");
+    }
+}
+
+#[test]
 fn an_iterators_chain_or_cmp_of_other_items_is_e0271_and_std_collections_chain() {
     // (std's `chain` / `cmp` take `U: IntoIterator<Item = Self::Item>`: an argument of other items is E0271 at it,
     // "type mismatch resolving `<[&str; 1] as IntoIterator>::Item == u8`". And std's other collections, `zip(&set)` /
