@@ -162,6 +162,17 @@
       "target": {
         "source": "docs_reports_2026-12-25-07-trait-check-304.ja"
       }
+    },
+    {
+      "id": "docs_reports_2026-12-25-08-trait-check-305",
+      "topic": "The Japanese file docs/ja/reports/2026-12-25-08-trait-check-305.md is a faithful translation of docs/reports/2026-12-25-08-trait-check-305.md",
+      "mode": "translation",
+      "reference": {
+        "source": "docs_reports_2026-12-25-08-trait-check-305.en"
+      },
+      "target": {
+        "source": "docs_reports_2026-12-25-08-trait-check-305.ja"
+      }
     }
   ]
 }
