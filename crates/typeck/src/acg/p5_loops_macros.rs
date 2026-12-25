@@ -6311,8 +6311,10 @@ impl Cx<'_> {
         // (`Info::default` as a value, of a type whose Default is a derive's or std's, which has no fn of the name
         // (`repeat_with(Info::default)`, `unwrap_or_else(Vec::default)`): the prelude's `__exr_default::<Info>`, whose
         // body the code generator makes for the type, as a call `Info::default()` is)
-        if q.is_none() && segs.len() == 2 && segs[1] == "default" && p.segs[1].args.is_empty() && self.lookup(&segs[0]).is_none() {
-            let syn = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[..1].to_vec(), pos: p.pos });
+        if q.is_none() && segs.len() >= 2 && segs.last().is_some_and(|s| s == "default")
+            && p.segs.last().unwrap().args.is_empty() && self.lookup(&segs[0]).is_none()
+        {
+            let syn = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: p.global, segs: p.segs[..p.segs.len() - 1].to_vec(), pos: p.pos });
             if let (Some(_), Some(&id)) = (self.parse_ty(&syn).ok().filter(|&t| self.prog.implements(t, "Default")), self.prog.index.get("__exr_default")) {
                 let mut np = crate::acg::path_of("__exr_default");
                 np.segs[0].args = vec![crate::parse::GArg::Ty(syn)];

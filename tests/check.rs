@@ -3378,6 +3378,21 @@ fn main() {}
 }
 
 #[test]
+fn qualified_derived_default_as_function_item() {
+    let src = r#"
+mod inner { #[derive(Default)] pub struct U { pub x: u8 } }
+fn main() { let _: u8 = true.then(inner::U::default).unwrap().x; }
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [src.replace("#[derive(Default)]", ""), src.replace("then(inner", "then(missing")] {
+        let diagnostics = check(&invalid);
+        assert!(!diagnostics.is_empty(), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn reference_receiver_overloads_use_the_argument_type() {
     let src = include_str!("acg/reference_compare.rs");
     let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
