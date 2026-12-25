@@ -27178,3 +27178,13 @@ fn call(r: &mut Reader<'static>) { run(r, only_static); }";
     let restricted = Some((4, "lifetime may not live long enough"));
     part118_cases(&[(loan, borrowed, borrowed), (callback, restricted, restricted)]);
 }
+
+#[test]
+fn slice_comparison_requires_a_unique_rhs_for_empty_arrays() {
+    let ambiguous = "#[derive(PartialEq)]
+enum Val { A }
+impl PartialEq<u8> for Val { fn eq(&self, _: &u8) -> bool { false } }
+fn f(x: &[Val]) -> bool { x == [] }";
+    let err = Some((4, "type annotations needed"));
+    part118_cases(&[(ambiguous, err, err)]);
+}
