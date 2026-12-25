@@ -239,6 +239,69 @@ fn main() { accept(None); }
 }
 
 #[test]
+fn borrowed_tuple_infers_a_function_pointer_input_from_an_associated_type() {
+    let source = r#"
+trait Promising {
+    type Resolution;
+}
+struct Value;
+impl Promising for Value {
+    type Resolution = Value;
+}
+struct Function<F>(F);
+trait Callable { type Ret; }
+trait Unary: Callable { type A; }
+impl<T, R> Callable for fn(T) -> R { type Ret = R; }
+impl<T, R> Unary for fn(T) -> R { type A = T; }
+impl<T, B, R> Callable for fn(T, B) -> R { type Ret = R; }
+impl<T, B, R> Unary for fn(T, B) -> R { type A = T; }
+trait Args<F: Callable> {}
+impl<A, R, F: Unary<Ret = R, A = A>> Args<F> for (&A,) {}
+impl<F: Callable> Function<F> {
+    fn call<A: Args<F>>(&self, _: A) {}
+}
+struct Promise<T = Value>(Option<T>);
+impl Promise {
+    fn new_typed<T: Promising>(
+        cb: &mut dyn FnMut(Function<fn(T)>, Function<fn(Value)>),
+    ) -> Promise<T::Resolution> {
+        fn take<T>(_: T) {}
+        cb(Function(take::<T>), Function(take::<Value>));
+        Promise(None)
+    }
+}
+fn main() {
+    let p: Promise = Promise::new_typed(&mut |resolve, reject| {
+        resolve.call((&Value,));
+        reject.call((&Value,));
+    });
+    println!("{}", p.0.is_none());
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let wrong = source.replace("Unary for fn(T) -> R { type A = T;", "Unary for fn(T) -> R { type A = R;");
+    let diagnostics = check(&wrong);
+    assert!(!diagnostics.is_empty(), "the argument cannot be the unit return type");
+}
+
+#[test]
+fn later_callback_hints_preserve_signature_mismatches() {
+    let source = include_str!("acg/callback_assignment_hint.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("Result<(), String>", "Result<bool, String>"),
+        source.replace("FnMut(T) -> Result<R, String>", "FnMut(T) -> Result<R, u8>"),
+        source.replace("FnMut(T) -> Result<R, String>", "Fn(T) -> Result<R, String>"),
+    ] {
+        assert!(!check(&invalid).is_empty(), "accepted {invalid}");
+    }
+}
+
+#[test]
 fn function_pointer_associated_types_infer_borrowed_tuple_arguments() {
     let source = r#"
 #[derive(Clone)]
@@ -667,6 +730,17 @@ fn main() { assert_eq!(twice(Counter(21)), 42); }
     let still_borrowed = source.replace("*result", "value.count(); *result");
     let diagnostics = check(&still_borrowed);
     assert!(diagnostics.iter().any(|d| d.msg.contains("mutably borrowed")), "{diagnostics:?}");
+}
+
+#[test]
+fn inherent_as_ref_precedes_slice_deref() {
+    let source = include_str!("acg/deref_slice_as_ref.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let own = format!("{source}\nimpl<A> Sample<A> {{ fn as_ref(&self) -> bool {{ false }} }}");
+    let diagnostics = check(&own);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("bool: IntoIterator")), "{diagnostics:?}");
 }
 
 #[test]

@@ -11007,6 +11007,15 @@ impl Inf<'_> {
             {
                 return self.known(Ty::Ref(false, intern(target)));
             }
+            // A wrapper that dereferences to [T] can use the slice's AsRef<[T]>.
+            // An as_ref method on the wrapper itself takes precedence.
+            if tf.is_empty() && !self.prog.user_traits.contains("AsRef")
+                && let Some(t @ Ty::Struct(sid)) = self.resolve(rv)
+                && self.prog.has_deref(sid) && self.prog.method(sid, "as_ref").is_none()
+                && let Some(slice @ Ty::Slice(_)) = self.prog.own_deref_target(t)
+            {
+                return self.known(Ty::Ref(false, intern(slice)));
+            }
         }
         // The owning iterator's type carries the array length, including when the element type is still inferred.
         if n == "into_iter" && args.is_empty() && self.prog.struct_index.contains_key("IntoIter") {
