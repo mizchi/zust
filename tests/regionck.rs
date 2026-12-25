@@ -1291,6 +1291,21 @@ fn casts() {
     assert_eq!(check("fn main() {\n    let y = (&5u32) as &'static u32;\n    let s = \"a\" as &'static str;\n    let _ = (y, s);\n}\n"), vec![]);
 }
 
+#[test]
+fn tuple_match_after_a_closure_keeps_the_two_input_loans_separate() {
+    let source = r#"fn pick(s: &str) -> &str {
+    let n = 1;
+    let f = |x: u8| x + n;
+    let _ = f(0);
+    let tmp = String::from("x");
+    match (&tmp[..], Some(s)) { (first, Some(second)) => second, _ => "" }
+}
+fn main() {}"#;
+    errors_at(source, &[], "the second field keeps only the parameter");
+    errors_at(&source.replace("=> second", "=> first"), &[(6, "tmp")], "the first field borrows the local");
+    errors_at(&source.replace("&tmp[..], Some(s)", "s, Some(&tmp[..])"), &[(6, "tmp")], "the second field now borrows the local");
+}
+
 /// Tuple literals, and `ref` / `ref mut` bindings (a `&mut` keeps what it points to invariant)
 #[test]
 fn tuples_and_ref_bindings() {
@@ -12678,6 +12693,32 @@ fn part129_projections_of_traits_nothing_implements_and_earliest_import_errors()
         ("trait Tr { type A; }\nimpl Tr for u8 { type A = u16; }\nfn f(x: <u8 as Tr>::A) -> u16 { x }\n", None, None),
         ("use bar::Foo;\nmod bar {\n    use Foo;\n}\n", Some((1, "unresolved import `bar::Foo` (E0432)")), Some((1, "unresolved import `bar::Foo` (E0432)"))),
     ]);
+}
+
+#[test]
+fn and_then_static_collections_do_not_keep_the_input_alive() {
+    let source = r#"fn label(_: &str) -> Option<&'static str> { Some("key") }
+fn names(s: &str) -> Vec<&str> {
+    let kept = Some(s.to_owned().into_bytes());
+    let part = kept.as_deref().and_then(|b| {
+        let (a, c) = std::str::from_utf8(b).ok()?.split_once('\t')?;
+        let read = |t: &str| t.split('\n').map(label).collect::<Option<Vec<&'static str>>>();
+        Some((read(a)?, read(c)?))
+    });
+    let Some((names, extra)) = part else { return vec![] };
+    let mut defined = vec![s];
+    for w in names.into_iter().chain(extra) { defined.push(w); }
+    defined
+}
+fn main() {}"#;
+    errors_at(source, &[], "only static strings reach the output");
+    for borrowed in [
+        source.replace("let read", "if a.is_empty() { return Some((vec![a], vec![c])) } let read"),
+        source.replace("let read", "let label = |_: &str| Some(a); let read").replace("Vec<&'static str>", "Vec<&str>"),
+        source.replace("Some((read", "let read = |_: &str| Some(vec![a]); Some((read"),
+    ] {
+        errors_at(&borrowed, &[(12, "kept")], "a result can still borrow from the input");
+    }
 }
 
 #[test]
