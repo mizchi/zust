@@ -1,1 +1,2 @@
 9:10: cannot borrow `this.path` as mutable because it is also borrowed as immutable (at 8:30) (E0502)
+10:5: `v` does not live long enough (dropped while still borrowed) (E0597)

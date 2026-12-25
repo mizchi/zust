@@ -4343,11 +4343,11 @@ fn part17_non_place_array_moves() {
 #[test]
 fn part17_shared_receiver_stores() {
     let d = check("struct C<'c> { v: std::cell::RefCell<Vec<&'c mut i32>> }\nimpl<'c> C<'c> {\n    fn push<'f: 'c>(&self, r: &'f mut i32) { self.v.borrow_mut().push(r) }\n}\nfn main() {\n    let mut y = 1;\n    let c = C { v: std::cell::RefCell::new(vec![]) };\n    c.push(&mut y);\n    c.push(&mut y);\n}\n");
-    assert!(d.len() == 1 && d[0].0 == 9 && d[0].1.contains("mutably borrowed"), "{d:?}");
+    assert!(d.len() == 1 && d[0].0 == 9 && d[0].1.contains("E0499"), "{d:?}");
     let d = check("struct C<'c> { v: std::cell::RefCell<Vec<&'c mut i32>> }\nimpl<'c> C<'c> {\n    fn push(&self, r: &'c mut i32) { self.v.borrow_mut().push(r) }\n}\nfn main() {\n    let mut y = 1;\n    let c = C { v: std::cell::RefCell::new(vec![]) };\n    c.push(&mut y);\n    c.push(&mut y);\n}\n");
-    assert!(d.len() == 1 && d[0].0 == 9 && d[0].1.contains("mutably borrowed"), "{d:?}");
+    assert!(d.len() == 1 && d[0].0 == 9 && d[0].1.contains("E0499"), "{d:?}");
     let d = check("trait Push<'c> {\n    fn push(&self, r: &'c mut i32);\n}\nimpl<'c> Push<'c> for std::cell::RefCell<Vec<&'c mut i32>> {\n    fn push(&self, r: &'c mut i32) { self.borrow_mut().push(r) }\n}\nfn main() {\n    let mut y = 1;\n    let c = std::cell::RefCell::new(vec![]);\n    c.push(&mut y);\n    c.push(&mut y);\n}\n");
-    assert!(d.len() == 1 && d[0].0 == 11 && d[0].1.contains("mutably borrowed"), "{d:?}");
+    assert!(d.len() == 1 && d[0].0 == 11 && d[0].1.contains("E0499"), "{d:?}");
     let d = check("use std::cell::RefCell;\nstruct C<'c> { v: RefCell<Vec<&'c i32>> }\nimpl<'c> C<'c> {\n    fn push(&self, r: &'c i32) { self.v.borrow_mut().push(r) }\n    fn len(&self) -> usize { self.v.borrow().len() }\n}\nfn main() {\n    let mut y = 1;\n    let c = C { v: RefCell::new(vec![]) };\n    c.push(&y);\n    y = 2;\n    println!(\"{} {}\", c.len(), y);\n}\n");
     assert!(d.len() == 1 && d[0].0 == 11 && d[0].1.contains("because it is borrowed"), "{d:?}");
     assert_eq!(check("struct C<'c> { v: Vec<&'c i32> }\nimpl<'c> C<'c> {\n    fn look(&self, r: &'c i32) -> usize { self.v.len() + *r as usize }\n}\nfn main() {\n    let mut y = 1;\n    let c = C { v: vec![] };\n    c.look(&y);\n    y = 2;\n    c.look(&y);\n}\n"), vec![]);
@@ -4373,7 +4373,7 @@ fn part17_values_with_no_references() {
     assert_eq!(check("use std::cell::Cell;\nuse std::mem;\ntype Log<'a> = &'a Cell<u32>;\nstruct GaspA<'a>(for<'b> fn(u32, &'b str, Log<'a>), u32, Log<'a>);\nenum E<'a> { A(GaspA<'a>, bool) }\nfn f_a(_x: u32, _c: &str, _l: Log) {}\nimpl<'a> Drop for E<'a> {\n    fn drop(&mut self) {\n        let (do_drop, log) = match *self {\n            E::A(GaspA(ref f, ref mut val_a, log), ref mut do_drop) => {\n                f(0xA1A0, &format!(\"a={:x}\", val_a), log);\n                *val_a += 1;\n                (mem::replace(do_drop, false), log)\n            }\n        };\n        if do_drop {\n            mem::replace(self, E::A(GaspA(f_a, 0xA3A0, log), true));\n        }\n    }\n}\nfn main() {}\n"), vec![]);
     assert_eq!(check("fn main() {\n    let mut x = 1;\n    let v = {\n        let n = x + 1;\n        let _ = &x;\n        n\n    };\n    x = 2;\n    println!(\"{} {}\", v, x);\n}\n"), vec![]);
     let d = check("use std::cell::Cell;\nstruct G<'a>(u32, &'a Cell<u32>);\nfn go<'a>(e: &mut (G<'a>, bool)) {\n    let (b, log) = match *e {\n        (G(_, log), ref mut d) => (d, log),\n    };\n    let r = &mut *e;\n    let _ = r;\n    *b = true;\n    log.set(1);\n}\nfn main() {}\n");
-    assert!(d.len() == 1 && d[0].0 == 7 && d[0].1.contains("mutably borrowed"), "{d:?}");
+    assert!(d.len() == 1 && d[0].0 == 7 && d[0].1.contains("E0499"), "{d:?}");
     let d = check("fn main() {\n    let mut x = 1;\n    let r = loop {\n        let t = &x;\n        if true { break t; }\n    };\n    x = 2;\n    println!(\"{} {}\", r, x);\n}\n");
     assert!(d.len() == 1 && d[0].0 == 7 && d[0].1.contains("because it is borrowed"), "{d:?}");
     let d = check("fn main() {\n    let mut x = vec![1];\n    let v = {\n        x.push(2);\n        &x\n    };\n    x.push(3);\n    println!(\"{:?}\", v);\n}\n");
@@ -4987,8 +4987,7 @@ fn polonius_alpha() {
     err("fn f<'a>(x: &'a mut i32) -> Option<(&'a mut i32, &'a i32)> {\n    Some((&mut *x, &*x))\n}\nfn main() {}\n");
     // (the two reborrows are E0499 where rustc reports it, at the second)
     let d = check_ed("fn f<'a>(x: &'a mut i32) -> (&'a mut i32, &'a mut i32) {\n    (&mut *x, &mut *x)\n}\nfn main() {}\n", 2021);
-    // (the second `&mut *x` reads `*x` first, which is where zustc reports the conflict with the first, at 2:11)
-    assert!(d.len() == 1 && d[0].0 == 2 && d[0].1.contains("`*x` because it was mutably borrowed (at 2:11)"), "{d:?}");
+    assert!(d.len() == 1 && d[0].0 == 2 && d[0].1.contains("E0499"), "{d:?}");
     // (accepted by Alpha: the returned reborrow made in a loop, which goes on with a new borrow when it does not return)
     ok("fn f<'a>(x: &'a mut i32, n: i32) -> &'a mut i32 {\n    let mut i = 0;\n    loop {\n        let b = &mut *x;\n        if i == n {\n            return b;\n        }\n        i += 1;\n    }\n}\nfn main() {}\n");
 }
@@ -8869,10 +8868,10 @@ fn part75_unsized_elements_under_binders_mut_self_loans_and_fn_pointer_projectio
     errors_at("fn f(_: Box<dyn Fn(&[[u8]])>) {}\nfn main() {}\n", &[(1, "cannot be known at compilation time (E0277)")], "a slice of slices in Fn sugar");
     errors_at("fn g(_: &dyn Fn([u8; 2]) -> [str; 1]) {}\nfn main() {}\n", &[(1, "the size for values of type `str` cannot be known at compilation time (E0277)")], "an array of str in Fn sugar's result");
     errors_at("fn g(_: fn(&[dyn Send])) {}\nfn h(_: Box<fn(&[[&u8]])>) {}\nfn k(_: fn(&mut [&dyn Send])) {}\nfn i(_: impl Fn(&[str])) {}\ntype A = fn(&[str]);\nfn main() {}\n", &[], "elements that name the binder's region, an impl Trait's bound, an alias");
-    errors_at("trait X { fn static_mut(&'static mut self) -> &'static mut u8; }\nimpl X for u8 { fn static_mut(&'static mut self) -> &'static mut u8 { self } }\nfn repeat(x: &'static mut u8) {\n    x.static_mut();\n    x.static_mut();\n}\nfn main() {}\n", &[(5, "cannot use `*x` because it was mutably borrowed")], "&'static mut self twice");
-    errors_at("trait X { fn m(&mut self) -> &mut u8; fn n(&mut self, v: u8); }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } fn n(&mut self, v: u8) { *self = v; } }\nfn f(x: &mut u8) { let p = x.m(); x.n(1); *p = 2; }\nfn main() {}\n", &[(3, "cannot use `*x` because it was mutably borrowed")], "through a &mut");
-    errors_at("trait X { fn m(&mut self) -> &mut u8; fn n(&mut self, v: u8); }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } fn n(&mut self, v: u8) { *self = v; } }\nfn g(x: &mut &mut u8) { let p = x.m(); x.n(1); *p = 2; }\nfn main() {}\n", &[(3, "cannot use `**x` because it was mutably borrowed")], "through two &mut");
-    errors_at("trait X { fn m(&mut self) -> &mut u8; fn n(&mut self, v: u8); }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } fn n(&mut self, v: u8) { *self = v; } }\nstruct W<'a>(&'a mut u8);\nfn w(s: &mut W) { let p = s.0.m(); s.0.n(2); *p = 1; }\nfn main() {}\n", &[(4, "cannot use `*s.0` because it was mutably borrowed")], "through a field");
+    errors_at("trait X { fn static_mut(&'static mut self) -> &'static mut u8; }\nimpl X for u8 { fn static_mut(&'static mut self) -> &'static mut u8 { self } }\nfn repeat(x: &'static mut u8) {\n    x.static_mut();\n    x.static_mut();\n}\nfn main() {}\n", &[(5, "E0499")], "&'static mut self twice");
+    errors_at("trait X { fn m(&mut self) -> &mut u8; fn n(&mut self, v: u8); }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } fn n(&mut self, v: u8) { *self = v; } }\nfn f(x: &mut u8) { let p = x.m(); x.n(1); *p = 2; }\nfn main() {}\n", &[(3, "E0499")], "through a &mut");
+    errors_at("trait X { fn m(&mut self) -> &mut u8; fn n(&mut self, v: u8); }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } fn n(&mut self, v: u8) { *self = v; } }\nfn g(x: &mut &mut u8) { let p = x.m(); x.n(1); *p = 2; }\nfn main() {}\n", &[(3, "E0499")], "through two &mut");
+    errors_at("trait X { fn m(&mut self) -> &mut u8; fn n(&mut self, v: u8); }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } fn n(&mut self, v: u8) { *self = v; } }\nstruct W<'a>(&'a mut u8);\nfn w(s: &mut W) { let p = s.0.m(); s.0.n(2); *p = 1; }\nfn main() {}\n", &[(4, "E0499")], "through a field");
     errors_at("trait X { fn m(&mut self) -> &mut u8; fn n(&mut self, v: u8); }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } fn n(&mut self, v: u8) { *self = v; } }\nfn d2<'a>(x: &mut &'a mut u8) -> &'a mut u8 { x.m() }\nfn main() {}\n", &[(3, "lifetime may not live long enough")], "through a shorter &mut");
     errors_at("trait X { fn m(&mut self) -> &mut u8; fn n(&mut self, v: u8); }\nimpl X for u8 { fn m(&mut self) -> &mut u8 { self } fn n(&mut self, v: u8) { *self = v; } }\nfn a(x: &mut u8) { let p = x.m(); *p = 1; let q = x.m(); *q = 2; }\nfn b(x: &mut u8) { x.n(*x); }\nfn c(x: &mut &mut u8) { let p = x.m(); *p = 1; x.n(3); }\nfn e(mut v: u8) { v.n(v); }\nfn h<'a>(x: &'a mut &'a mut u8) -> &'a mut u8 { x.m() }\nfn k(x: &mut u8) -> &mut u8 { let p = x.m(); p }\nfn l(x: &mut u8) { for _ in 0..3 { x.n(1); } let r = &mut *x; r.n(2); x.n(3); }\nstruct W<'a>(&'a mut u8);\nfn w(s: &mut W) { let p = s.0.m(); *p = 1; s.0.n(2); }\nfn main() {}\n", &[], "loans that end in time");
     errors_at("trait X { fn m(&self) -> &u8; }\nimpl X for u8 { fn m(&self) -> &u8 { self } }\nfn h(x: &&mut u8) -> &'static u8 { x.m() }\nfn k(x: &mut &mut u8) -> &'static u8 { x.m() }\nfn main() {}\n", &[(3, "lifetime may not live long enough"), (4, "lifetime may not live long enough")], "&self through references to &mut");
@@ -9625,7 +9624,7 @@ fn part97_two_phase_reborrows_in_generic_impls_and_nonnull_as_ref() {
     // 1.97 accepts each))
     errors_at("use core::ptr::NonNull;\npub struct List<T> {\n    head: Option<NonNull<T>>,\n}\npub struct CursorMut<'a, T> {\n    list: &'a mut List<T>,\n    cur: Option<NonNull<T>>,\n    i: usize,\n}\nimpl<'a, T> CursorMut<'a, T> {\n    fn new(list: &'a mut List<T>, cur: Option<NonNull<T>>, i: usize) -> Self {\n        Self { list, cur, i }\n    }\n}\nimpl<T> List<T> {\n    pub fn cursor_front_mut(&mut self) -> CursorMut<'_, T> {\n        CursorMut::new(self, self.head, 0)\n    }\n    pub fn front(&self) -> Option<&T> {\n        let head = self.head?;\n        let r = unsafe { head.as_ref() };\n        Some(r)\n    }\n}\nfn main() {}\n", &[], "two-phase");
     // (a write or a `&mut` of the place while it is reserved still conflicts (E0506, E0499))
-    errors_at("pub struct L1<T> {\n    head: Option<T>,\n    n: usize,\n}\npub struct C1<'a, T> {\n    l: &'a mut L1<T>,\n    h: usize,\n}\nimpl<'a, T> C1<'a, T> {\n    fn new(l: &'a mut L1<T>, h: usize) -> Self {\n        C1 { l, h }\n    }\n    fn two(l: &'a mut L1<T>, _m: &mut usize) -> Self {\n        C1 { l, h: 0 }\n    }\n}\nimpl<T> L1<T> {\n    pub fn a(&mut self) -> C1<'_, T> {\n        C1::new(self, { self.n = 1; 0 })\n    }\n    pub fn b(&mut self) -> C1<'_, T> {\n        C1::two(self, &mut self.n)\n    }\n}\nfn main() {}\n", &[(19, "cannot assign to `self.n` because it is borrowed"), (22, "cannot borrow `*self` as mutable more than once at a time")], "reserved");
+    errors_at("pub struct L1<T> {\n    head: Option<T>,\n    n: usize,\n}\npub struct C1<'a, T> {\n    l: &'a mut L1<T>,\n    h: usize,\n}\nimpl<'a, T> C1<'a, T> {\n    fn new(l: &'a mut L1<T>, h: usize) -> Self {\n        C1 { l, h }\n    }\n    fn two(l: &'a mut L1<T>, _m: &mut usize) -> Self {\n        C1 { l, h: 0 }\n    }\n}\nimpl<T> L1<T> {\n    pub fn a(&mut self) -> C1<'_, T> {\n        C1::new(self, { self.n = 1; 0 })\n    }\n    pub fn b(&mut self) -> C1<'_, T> {\n        C1::two(self, &mut self.n)\n    }\n}\nfn main() {}\n", &[(19, "cannot assign to `self.n` because it is borrowed"), (22, "cannot borrow `*self` as mutable more than once at a time"), (22, "cannot borrow `self.n` as mutable more than once")], "reserved");
 }
 
 #[test]
@@ -12569,7 +12568,7 @@ fn part127_review_cases() {
         ("fn cmp<T: Into<String>>(s: String, x: T) -> bool { s == x.into() }\nfn f() -> bool { cmp(String::new(), String::new()) }\n", None, None),
         ("fn call<F: Fn()>(f: F) { f() }\nfn f() {\n    let v = vec![1];\n    call(move || {\n        {\n            let v = vec![2];\n            for _ in v {}\n        }\n        for _ in v {}\n    });\n}\n", Some((9, "cannot move out of `v`")), Some((9, "cannot move out of `v`"))),
         ("fn g(x: Vec<\n_>) {}\n", Some((2, "the placeholder `_` is not allowed")), Some((2, "the placeholder `_` is not allowed"))),
-        ("macro_rules! m {\n    () => {\n        fn helper() {\n            let mut v = vec![1];\n            let a = &mut v;\n            let b = &mut v;\n            a.push(1);\n            b.push(2);\n        }\n    };\n}\nfn g() {\n    m!();\n    helper();\n}\n", Some((6, "mutably borrowed (at 5:")), Some((6, "mutably borrowed (at 5:"))),
+        ("macro_rules! m {\n    () => {\n        fn helper() {\n            let mut v = vec![1];\n            let a = &mut v;\n            let b = &mut v;\n            a.push(1);\n            b.push(2);\n        }\n    };\n}\nfn g() {\n    m!();\n    helper();\n}\n", Some((6, "E0499")), Some((6, "E0499"))),
         ("macro_rules! q {\n    ($v:ident) => {\n        // $v:expr\n        $v.push(1)\n    };\n}\npub fn f(v: &Vec<u8>) {\n    q!(v);\n}\n", Some((4, "cannot borrow")), Some((4, "cannot borrow"))),
     ]);
 }
@@ -12803,7 +12802,7 @@ fn part129_blanket_mut_self_methods_through_mut_references_to_references() {
     // it ("expected `&mut str`, found `&str`", or E0596 behind `&`). As rustc 1.97)
     part118_cases(&[
         ("trait Fake { fn use_mut(&mut self) {} }\nimpl<T> Fake for T {}\nfn f() {\n    let mut x = \"foo\";\n    let z = &mut x;\n    z.use_mut();\n}\n", None, None),
-        ("trait Fake { fn use_mut(&mut self) {} }\nimpl<T> Fake for T {}\nfn f() {\n    let mut x = \"foo\";\n    let y = &mut x;\n    let z = &mut x;\n    z.use_mut();\n    y.use_mut();\n}\n", Some((6, "cannot use `x` because it was mutably borrowed")), Some((6, "cannot use `x` because it was mutably borrowed"))),
+        ("trait Fake { fn use_mut(&mut self) {} }\nimpl<T> Fake for T {}\nfn f() {\n    let mut x = \"foo\";\n    let y = &mut x;\n    let z = &mut x;\n    z.use_mut();\n    y.use_mut();\n}\n", Some((6, "E0499")), Some((6, "E0499"))),
         ("trait Fake { fn use_mut(&mut self) {} }\nimpl<T> Fake for T {}\nfn f(v: Vec<u8>) {\n    let mut w: &Vec<u8> = &v;\n    let q = &mut w;\n    q.use_mut();\n}\n", None, None),
         ("trait Fake { fn use_mut(&mut self) {} }\nimpl<T: ?Sized> Fake for T {}\nfn f() {\n    let mut x: &[u8] = &[1];\n    let z = &mut x;\n    z.use_mut();\n}\n", None, None),
     ]);
@@ -14586,19 +14585,19 @@ fn part146_items_of_iterators_through_by_ref_and_mutable_references() {
         ("fn main_() {\n    let v = vec![vec![1], vec![2]];\n    let mut it = v.iter();\n    let f: Vec<&i32> = it.by_ref().take(1).flatten().collect();\n    let n: usize = it.by_ref().count();\n    let m = it.by_ref().map(|x| x.len()).max();\n    println!(\"{:?} {} {:?}\", f, n, m);\n}\n", None, None),
         ("fn main_() {\n    let s = String::from(\"a,b,c\");\n    let mut parts = s.split(',');\n    let head: Vec<&str> = parts.by_ref().take(1).collect();\n    let tail: String = parts.collect::<Vec<_>>().join(\"+\");\n    println!(\"{:?} {}\", head, tail);\n}\n", None, None),
         ("fn main_() {\n    let v = vec![1, 2, 3, 4, 5];\n    let mut it = v.iter().peekable();\n    let mut out = vec![];\n    while let Some(x) = it.next() { if let Some(&&n) = it.peek() { out.push(x + n); } }\n    let w: Vec<i32> = v.windows(2).map(|w| w[0] * w[1]).collect();\n    let c: Vec<i32> = v.chunks(2).map(|c| c.iter().sum()).collect();\n    let f: Vec<char> = vec![\"ab\", \"cd\"].iter().flat_map(|s| s.chars()).collect();\n    let mut it2 = v.iter();\n    let firsts: Vec<_> = it2.by_ref().take(2).collect();\n    let rest: Vec<_> = it2.chain(std::iter::once(&9)).collect();\n    println!(\"{:?} {:?} {:?} {:?} {:?} {:?}\", out, w, c, f, firsts, rest);\n}\n", None, None),
-        ("struct W { x: i32 }\nimpl W {\n    fn me(&mut self) -> &mut Self { self }\n    fn get(&mut self) -> &i32 { &self.x }\n}\nfn main_() {\n    let mut w = W { x: 1 };\n    let a = w.me().get();\n    w.me();\n    println!(\"{}\", a);\n}\n", Some((9, "cannot use `w` because it was mutably borrowed")), Some((9, "cannot use `w` because it was mutably borrowed"))),
+        ("struct W { x: i32 }\nimpl W {\n    fn me(&mut self) -> &mut Self { self }\n    fn get(&mut self) -> &i32 { &self.x }\n}\nfn main_() {\n    let mut w = W { x: 1 };\n    let a = w.me().get();\n    w.me();\n    println!(\"{}\", a);\n}\n", Some((9, "E0499")), Some((9, "E0499"))),
         ("fn main_() {\n    let v = vec![1, 2, 3];\n    let mut it = v.iter();\n    let r = it.by_ref();\n    it.next();\n    r.next();\n}\n", Some((5, "cannot use `it` because it was mutably borrowed")), Some((5, "cannot use `it` because it was mutably borrowed"))),
         ("fn main_() {\n    let v = vec![1, 2, 3];\n    let mut it = v.iter();\n    let mut t = it.by_ref().take(2);\n    it.next();\n    t.next();\n}\n", Some((5, "cannot use `it` because it was mutably borrowed")), Some((5, "cannot use `it` because it was mutably borrowed"))),
         ("fn main_() {\n    let mut v = vec![1, 2, 3];\n    let mut it = v.iter();\n    let a = it.by_ref().next();\n    v.push(4);\n    println!(\"{:?}\", a);\n}\n", Some((5, "cannot borrow `v` as mutable because it is also borrowed as immutable")), Some((5, "cannot borrow `v` as mutable because it is also borrowed as immutable"))),
         ("fn main_() {\n    let mut v = vec![String::new()];\n    let mut it = v.iter_mut();\n    let a = it.by_ref().next().unwrap();\n    let b = it.by_ref().next();\n    a.push('x');\n    drop(v);\n    println!(\"{:?}\", b);\n}\n", Some((7, "cannot use `v` because it was mutably borrowed")), Some((7, "cannot use `v` because it was mutably borrowed"))),
-        ("struct W { x: Vec<i32> }\nimpl W {\n    fn me(&mut self) -> &mut Self { self }\n    fn first(&mut self) -> Option<&mut i32> { self.x.first_mut() }\n}\nfn main_() {\n    let mut w = W { x: vec![1] };\n    let a = w.me().first();\n    let b = w.me().first();\n    println!(\"{:?} {:?}\", a, b);\n}\n", Some((9, "cannot use `w` because it was mutably borrowed")), Some((9, "cannot use `w` because it was mutably borrowed"))),
+        ("struct W { x: Vec<i32> }\nimpl W {\n    fn me(&mut self) -> &mut Self { self }\n    fn first(&mut self) -> Option<&mut i32> { self.x.first_mut() }\n}\nfn main_() {\n    let mut w = W { x: vec![1] };\n    let a = w.me().first();\n    let b = w.me().first();\n    println!(\"{:?} {:?}\", a, b);\n}\n", Some((9, "E0499")), Some((9, "E0499"))),
         ("fn main_() {\n    let mut s = String::from(\"a b\");\n    let mut it = s.split(' ');\n    let a = it.by_ref().next();\n    s.push('c');\n    println!(\"{:?}\", a);\n}\n", Some((5, "cannot borrow `s` as mutable because it is also borrowed as immutable")), Some((5, "cannot borrow `s` as mutable because it is also borrowed as immutable"))),
         ("fn main_() {\n    let v = vec![1, 2, 3];\n    let mut it = v.iter();\n    let w: Vec<&mut std::slice::Iter<i32>> = std::iter::once(&mut it).collect();\n    it.next();\n    println!(\"{}\", w.len());\n}\n", Some((5, "cannot use `it` because it was mutably borrowed")), Some((5, "cannot use `it` because it was mutably borrowed"))),
         ("fn main_() {\n    let mut v = vec![1, 2, 3];\n    let mut it = v.iter();\n    let x: Vec<_> = it.by_ref().take(2).collect();\n    v.push(4);\n    println!(\"{:?}\", x);\n}\n", Some((5, "cannot borrow `v` as mutable because it is also borrowed as immutable")), Some((5, "cannot borrow `v` as mutable because it is also borrowed as immutable"))),
         ("fn main_() {\n    let mut a = vec![1, 2];\n    let mut ia = a.iter_mut();\n    let firsts: Vec<&mut i32> = ia.by_ref().take(1).collect();\n    drop(a);\n    println!(\"{:?}\", firsts);\n}\n", Some((5, "cannot use `a` because it was mutably borrowed")), Some((5, "cannot use `a` because it was mutably borrowed"))),
         ("fn main_() {\n    let v = vec![1, 2, 3];\n    let mut it = v.iter();\n    let w: Vec<_> = vec![&mut it].into_iter().collect();\n    it.next();\n    println!(\"{}\", w.len());\n}\n", Some((5, "cannot use `it` because it was mutably borrowed")), Some((5, "cannot use `it` because it was mutably borrowed"))),
         ("fn main_() {\n    let v = vec![1, 2, 3];\n    let mut it = v.iter();\n    let w: Vec<_> = std::iter::once(&mut it).chain(std::iter::empty()).collect();\n    it.next();\n    println!(\"{}\", w.len());\n}\n", Some((5, "cannot use `it` because it was mutably borrowed")), Some((5, "cannot use `it` because it was mutably borrowed"))),
-        ("fn main_() {\n    let v = vec![1, 2, 3];\n    let mut it = v.iter();\n    let t = it.by_ref().take(2);\n    let x: Vec<_> = it.by_ref().collect();\n    let y: Vec<_> = t.collect();\n    println!(\"{:?} {:?}\", x, y);\n}\n", Some((5, "cannot use `it` because it was mutably borrowed")), Some((5, "cannot use `it` because it was mutably borrowed"))),
+        ("fn main_() {\n    let v = vec![1, 2, 3];\n    let mut it = v.iter();\n    let t = it.by_ref().take(2);\n    let x: Vec<_> = it.by_ref().collect();\n    let y: Vec<_> = t.collect();\n    println!(\"{:?} {:?}\", x, y);\n}\n", Some((5, "E0499")), Some((5, "E0499"))),
         ("fn main_() {\n    let v = vec![1, 2, 3];\n    let mut it = v.iter();\n    let last = it.by_ref().last();\n    drop(v);\n    println!(\"{:?}\", last);\n}\n", Some((5, "cannot move out of `v` because it is borrowed")), Some((5, "cannot move out of `v` because it is borrowed"))),
         ("fn main_() {\n    let mut v = vec![1, 2, 3];\n    let mut it = v.iter_mut();\n    let a: Vec<&mut i32> = it.by_ref().take(1).collect();\n    let b = it.next();\n    v.push(1);\n    println!(\"{:?} {:?}\", a, b);\n}\n", Some((6, "cannot use `v` because it was mutably borrowed")), Some((6, "cannot use `v` because it was mutably borrowed"))),
         ("fn main_() {\n    let mut v = vec![1, 2, 3];\n    let mut it = v.iter();\n    let a = it.by_ref().max();\n    v.clear();\n    println!(\"{:?}\", a);\n}\n", Some((5, "cannot borrow `v` as mutable because it is also borrowed as immutable")), Some((5, "cannot borrow `v` as mutable because it is also borrowed as immutable"))),
@@ -26724,4 +26723,37 @@ fn collected_slices_borrow_captured_storage_not_offsets() {
     tokens.clear();
     println!("{}", words[0]);
 }"#, &[(5, "E0502")], "the parameter shadows the outer text");
+}
+
+#[test]
+fn mixed_borrow_diagnostics_are_ordered_and_distinguish_shadowed_locals() {
+    let source = r#"fn main() {
+    let mut x = 1;
+    let a = &x;
+    x = 2;
+    println!("{}", a);
+    let mut y = vec![2];
+    let b = &y[0];
+    y.push(3);
+    println!("{}", b);
+    let mut z = 3;
+    let c = &mut z;
+    let d = &mut z;
+    println!("{} {}", c, d);
+    let q;
+    { let w = String::new(); q = &w; }
+    println!("{}", q);
+    let mut x = 4;
+    let a = &x;
+    x = 5;
+    println!("{}", a);
+}"#;
+    let mut session = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() });
+    let diagnostics = session.check(source);
+    let expected = [(4, 5, "E0506"), (8, 5, "E0502"), (12, 13, "E0499"), (15, 34, "E0597"), (19, 5, "E0506")];
+    assert_eq!(diagnostics.len(), expected.len(), "{diagnostics:?}");
+    for (d, (line, col, code)) in diagnostics.iter().zip(expected) {
+        assert_eq!((d.line, d.col), (line, col), "{d:?}");
+        assert!(d.msg.contains(code), "{d:?}");
+    }
 }

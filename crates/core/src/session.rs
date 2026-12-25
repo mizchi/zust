@@ -30968,7 +30968,7 @@ impl Session {
                                         }
                                     }
                                 }
-                                None if e.ends_with("(E0408)") || e.ends_with("(E0506)") || e.ends_with("(E0597)") || e.ends_with("(E0502)") => errs.extend(e.lines().map(str::to_owned)),
+                                None if e.ends_with("(E0408)") || e.ends_with("(E0506)") || e.ends_with("(E0597)") || e.ends_with("(E0502)") || e.ends_with("(E0499)") => errs.extend(e.lines().map(str::to_owned)),
                                 None => errs.push(const_err_line(e, src, &a)),
                             }
                             ok = false;
@@ -31060,6 +31060,12 @@ struct CheckedBodies {
 // when the region error concerns the enclosing expression.
 fn borrow_expression_position(src: &str, d: &Diagnostic) -> Option<(usize, usize)> {
     let col = d.col.checked_sub(1)?;
+    if d.msg.ends_with("(E0499)") || d.msg.ends_with("(E0502)") {
+        let start = if d.line <= 1 { 0 } else { src.match_indices('\n').nth(d.line - 2)?.0 + 1 };
+        let before = src.get(..start + col)?.trim_end();
+        let prefix = before.strip_suffix("mut").unwrap_or(before).trim_end().strip_suffix('&')?;
+        return Some((prefix.matches('\n').count() + 1, prefix.rsplit('\n').next()?.len() + 1));
+    }
     if d.msg.ends_with("(E0597)") || d.msg.starts_with("cannot return reference to function parameter") {
         return amp_before(src, d.line, col);
     }
