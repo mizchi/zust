@@ -27152,3 +27152,29 @@ fn f(v: &Cow<'_, Item>) { pass(v) }";
     let missing_error = Some((7, "Print` is not satisfied"));
     part118_cases(&[(moved, moved_error, moved_error), (missing, missing_error, missing_error)]);
 }
+
+#[test]
+fn reader_iter_retaining_mutable_borrow_and_restricted_callback() {
+    let loan = "struct Reader<'a>(&'a str);
+struct Items<'a,'me>(&'me mut Reader<'a>);
+impl<'a,'me> Iterator for Items<'a,'me> {
+    type Item = Result<&'me str,()>;
+    fn next(&mut self) -> Option<Self::Item> { None }
+}
+impl<'a> Reader<'a> {
+    fn iter<'me>(&'me mut self) -> Result<Items<'a,'me>,()> { Ok(Items(self)) }
+    fn read(&mut self) -> &'a str { self.0 }
+}
+fn collect<'a>(r: &'a mut Reader<'a>) -> Result<(Vec<&'a str>, &'a str),()> {
+    let xs = r.iter()?.collect::<Result<_,_>>()?;
+    let y = r.read();
+    Ok((xs,y))
+}";
+    let callback = "struct Reader<'a>(&'a str);
+fn run<'a>(r: &mut Reader<'a>, f: fn(&mut Reader<'a>)) { f(r); }
+fn only_static(r: &'static mut Reader<'static>) {}
+fn call(r: &mut Reader<'static>) { run(r, only_static); }";
+    let borrowed = Some((13, "mutably borrowed"));
+    let restricted = Some((4, "lifetime may not live long enough"));
+    part118_cases(&[(loan, borrowed, borrowed), (callback, restricted, restricted)]);
+}
