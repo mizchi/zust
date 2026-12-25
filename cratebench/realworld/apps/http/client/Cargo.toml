@@ -1,0 +1,11 @@
+[package]
+name = "client"
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+messages.workspace = true
+tokio.workspace = true
+clap = { version = "=4.6.10", default-features = false, features = ["std", "derive", "error-context"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["json"] }

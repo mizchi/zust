@@ -1,0 +1,10 @@
+[package]
+name = "service"
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+[dependencies]
+messages.workspace = true
+tokio.workspace = true
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio"] }

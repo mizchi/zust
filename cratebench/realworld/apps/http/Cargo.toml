@@ -1,0 +1,7 @@
+[workspace]
+members = ["messages", "service", "client"]
+resolver = "2"
+
+[workspace.dependencies]
+messages = { path = "messages" }
+tokio = { version = "=1.54.1", features = ["rt", "net", "time", "sync", "macros"] }
