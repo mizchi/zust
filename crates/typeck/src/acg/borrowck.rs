@@ -6531,6 +6531,50 @@ impl Cx<'_> {
         }) && !has_macro(tail) && !mentions(tail, name)
     }
 
+    /// A token table can determine the range of a returned slice without
+    /// supplying its storage. Check every exit and keep the slice owner's loan.
+    pub(super) fn bk_slice_of_other_capture(&self, callback: &Expr, name: &str) -> bool {
+        let Expr::Closure(_, _, _, body, _) = callback else { return false };
+        let slice = |value: &Expr| {
+            let Expr::Ref(false, place) = strip_paren(value) else { return false };
+            let Expr::Index(base, range, _) = strip_paren(place) else { return false };
+            if !matches!(strip_paren(range), Expr::Range(..)) { return false; }
+            let Expr::Path(None, path) = strip_paren(base) else { return false };
+            let Some(owner) = ident_of(path) else { return false };
+            owner != name && matches!(self.lookup(owner), Some((_, Ty::Ref(false, Ty::Str | Ty::Slice(_)))))
+                && !crate::ast_closure::binds_name(callback, owner, 0)
+        };
+        let empty = |value: &Expr| match value_tail(value) {
+            Expr::Lit(..) => true,
+            Expr::Ref(false, place) => match strip_paren(place) {
+                Expr::Array(items) => items.is_empty(),
+                Expr::Index(base, range, _) => matches!(strip_paren(base), Expr::Lit(..))
+                    && matches!(strip_paren(range), Expr::Range(None, None, _)),
+                _ => false,
+            },
+            _ => false,
+        };
+        let independent = match strip_paren(body) {
+            Expr::If(_, then, Some(other)) if empty(other) || slice(value_tail(other)) => {
+                matches!(then.stmts.as_slice(), [crate::parse::Stmt::Expr(value, false)] if slice(value))
+            }
+            Expr::MethodCall(recv, method, _, args, _) if method == "map_or" => {
+                // A Vec lookup passes offsets to the inner closure. Its exits
+                // need a separate check as may_exit stops at nested closures.
+                matches!(args.as_slice(), [default, Expr::Closure(_, _, _, value, _)]
+                    if empty(default) && slice(value) && !may_exit(value, 0, true))
+                    && matches!(strip_paren(recv), Expr::MethodCall(table, get, _, _, _)
+                        if get == "get" && matches!(strip_paren(table), Expr::Path(None, p) if ident_of(p) == Some(name)))
+                    && matches!(self.lookup(name), Some((_, Ty::Struct(id))) if self.std_struct_name(id) == "Vec")
+                    && !crate::ast_closure::binds_name(callback, name, 0)
+                    && self.prog.user_trait_methods(method).is_empty()
+                    && self.prog.user_trait_methods("get").is_empty()
+            }
+            other => slice(other),
+        };
+        independent && !may_exit(body, 0, true)
+    }
+
     /// A callable taken out of an Option by value can pass on its
     /// contents, but no borrow of the slot it was removed from.
     pub(crate) fn bk_calls_taken_value(&self, c: &Expr, name: &str, ty: Ty) -> bool {
