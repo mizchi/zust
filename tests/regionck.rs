@@ -4568,13 +4568,13 @@ fn main() {{}}"#);
         let ds = check(&src);
         assert!(ds.is_empty(), "{call}: {ds:?}");
         let local = src.replace("let x:", r#"let local = String::from("l"); let x:"#);
-        for (invalid, code) in [
-            (local.replace("Some(s)", "Some(local.as_str())"), "E0373"),
+        for (invalid, expected) in [
+            (local.replace("Some(s)", "Some(local.as_str())"), "`local`"),
             (local.replace("let x:", "let r = local.as_str(); let x:").replace("Some(s)", "Some(r)"), "E0515"),
-            (src.replace(");\n    }", "); flag = false; get();\n    }"), "E0506"),
+            (src.replace(");\n    }", "); flag = false; get();\n    }"), "cannot assign to `flag`"),
         ] {
             let ds = check(&invalid);
-            assert!(ds.iter().any(|(_, msg)| msg.contains(code)), "{invalid}: {ds:?}");
+            assert!(ds.iter().any(|(_, msg)| msg.contains(expected)), "{invalid}: {ds:?}");
         }
     }
 
