@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798158107613,
+  "lastUpdate": 1798158118332,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -372028,6 +372028,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 451.688,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "baecfa1cf37ac3ae863c5ef22f12239def56d25b",
+          "message": "Skip object cache writes for unresolved and oversized call arguments (#2608)\n\nPart of #2496 and #2497.\n\nBoth test shards passed. The only crate ratchet failure, tokio[full] E0525, reproduces unchanged on the CI base c67edaaaf0. Tracked by #2606.",
+          "timestamp": "2026-12-25T07:55:07+09:00",
+          "tree_id": "46fe31abaea6a34a411829aa1f571221540c0d31",
+          "url": "https://github.com/mizchi/zust/commit/baecfa1cf37ac3ae863c5ef22f12239def56d25b"
+        },
+        "date": 1798158116631,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.148,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.132,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.639,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 69.352,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 5.36,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.236,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.826,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 655.457,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 557.863,
             "unit": "MiB"
           }
         ]
