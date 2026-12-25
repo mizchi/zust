@@ -4354,6 +4354,20 @@ fn wrap_expanded_expression(body: &str, editions: &mut OriginMarks) -> String {
         {
             return paren(editions);
         }
+        // An expression that starts with a block-like one, `if c { a } else { b } as c_int` (unsafe-libyaml's
+        // AS_HEX_AT): in a block its `if` would end a statement, so it is parenthesized there too.
+        let mut first = place;
+        while let Expr::Cast(x, _) | Expr::Binary(_, x, ..) | Expr::MethodCall(x, ..) | Expr::Field(x, ..) | Expr::Index(x, ..)
+            | Expr::Try(x) | Expr::Call(x, _) = first
+        {
+            first = x;
+        }
+        if !std::ptr::eq(first, place)
+            && matches!(first, Expr::If(..) | Expr::Match(..) | Expr::Block(..) | Expr::Loop(..) | Expr::While(..) | Expr::For(..))
+        {
+            editions.iter_mut().for_each(|(at, _)| *at += 4);
+            return format!("({{ ({body}) }})");
+        }
     }
     editions.iter_mut().for_each(|(at, _)| *at += 3);
     format!("({{ {body} }})")
