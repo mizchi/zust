@@ -169,6 +169,25 @@ Compiles the whole compiler with both zustc and rustc and checks that the two re
 `.o` files. It also compiles the compiler again with the zustc-built version and checks that the result is the same
 (a fixed point).
 
+The separate **Self-host (full)** workflow runs daily, on dispatch and on PRs labeled `selfhost`.
+Its workspace job limits the diagnostic count per crate, tracks crates blocked by dependencies and builds
+every member listed in `tests/selfhost/workspace.json`. The independent bundle job records the last passing
+step in `tests/selfhost/bundle.json`. It generates the source, checks it with rustc and zustc, builds stage 1
+with minclif, runs `--bootstrap-only` and finally runs the full script above. Logs go to `out/selfhost/full`
+and are uploaded on CI failure.
+
+Run both checks from the repository root on Linux.
+
+```bash
+cargo build --locked --release -p zustc --bin zustc -p zago --bin zago
+python3 tests/selfhost/ratchet.py workspace --check
+python3 tests/selfhost/ratchet.py bundle --check
+```
+
+When a job improves, repeat its command with `--write` in place of `--check` and commit the JSON diff.
+To protect a newly building package, add its name to `build` and rerun the workspace check.
+Neither mode accepts regressions.
+
 ### rustc's own test suite
 
 `bench/rust_ui.py` runs zustc against rustc's UI tests (rust-lang/rust `tests/ui`, pinned to the commit of rustc

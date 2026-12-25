@@ -162,6 +162,25 @@ tests/selfhost_compiler.sh
 コンパイラ全体を zustc と rustc の両方でコンパイルする。できた 2 つのコンパイラが同じ `.o` を出すかを確かめる。zustc 版で
 自分自身をもう一度コンパイルし、同じものになるか (不動点) も見る。
 
+別のワークフロー **Self-host (full)** は毎日、手動実行時、および `selfhost` ラベルを付けた PR で動く。
+workspace ジョブではクレートごとのエラー数と依存先の失敗で検査できなかったクレートを追跡し、
+`tests/selfhost/workspace.json` に列挙したメンバーもビルドする。独立した bundle ジョブはソース生成、
+rustc による検査、zustc による検査、minclif での第 1 世代のビルド、`--bootstrap-only`、上記スクリプトの
+全実行の順に進み、最後に通った段階を `tests/selfhost/bundle.json` の値と比較する。
+ログは `out/selfhost/full` に保存し、CI 失敗時は成果物としてアップロードする。
+
+Linux ではリポジトリのルートで次のコマンドを実行する。
+
+```bash
+cargo build --locked --release -p zustc --bin zustc -p zago --bin zago
+python3 tests/selfhost/ratchet.py workspace --check
+python3 tests/selfhost/ratchet.py bundle --check
+```
+
+改善があれば該当するコマンドの `--check` を `--write` に替えて再実行し、JSON の差分をコミットする。
+新たにビルドできたパッケージを保護するには、名前を `build` に追加して workspace の検査を再実行する。
+どちらのモードでも後退があれば失敗する。
+
 ### rustc 自身のテスト集
 
 `bench/rust_ui.py` は、rustc の UI テスト (rust-lang/rust の `tests/ui`。rustc 1.100.0 のコミットに固定) を zustc で

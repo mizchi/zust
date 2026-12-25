@@ -1,0 +1,21 @@
+{
+  "blocked": [],
+  "build": [
+    "zust-base",
+    "zust-ir",
+    "minclif"
+  ],
+  "errors": {
+    "arbitrary": 2,
+    "regalloc2": 4,
+    "wasmparser": 96,
+    "wasmtime_internal_core": 1,
+    "zust-fuzz": 1,
+    "zust_core": 1,
+    "zust_ide": 6,
+    "zust_sema": 1,
+    "zust_syntax": 37,
+    "zust_typeck": 1,
+    "zust_wasm": 1
+  }
+}
