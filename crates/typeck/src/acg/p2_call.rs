@@ -9562,15 +9562,7 @@ impl Cx<'_> {
             // itself, autoref'd) has std's reflexive impl alone, a scalar, `str`, `()`, a tuple or a closure: `x.borrow()`
             // of `x: u8` is a `&u8` with no type expected, rustc's lookup finding one candidate. Not a String, a Vec or
             // an array, which borrow as more (E0283 without a type))
-            .or_else(|| {
-                let own = match t {
-                    Ty::Ref(_, i) => *i,
-                    _ => t,
-                };
-                let reflexive = own.is_int() || own.is_float() || matches!(own, Ty::Bool | Ty::Char | Ty::Str | Ty::Unit)
-                    || matches!(own, Ty::Struct(sid) if self.prog.is_tuple(self.prog.base_of(sid)) || self.prog.is_closure(self.prog.base_of(sid)));
-                (self.prog.borrow_imported && reflexive && !self.prog.tdb.user.contains("Borrow")).then(|| self.borrow_as(recv, t, base, own)).flatten()
-            })
+            .or_else(|| self.prog.reflexive_borrow_target(t).and_then(|own| self.borrow_as(recv, t, base, own)))
     }
 
     /// Lower a visible standard BorrowMut call to a mutable borrow or a standard view.

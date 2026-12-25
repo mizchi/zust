@@ -21220,6 +21220,20 @@ impl Program {
         id
     }
 
+    /// The standard Borrow method on these receivers has a single
+    /// borrowed view. A reference can use the impl on its referent.
+    pub fn reflexive_borrow_target(&self, receiver: Ty) -> Option<Ty> {
+        if !self.borrow_imported || self.tdb.user.contains("Borrow") {
+            return None;
+        }
+        let t = match receiver {
+            Ty::Ref(_, inner) => *inner,
+            _ => receiver,
+        };
+        (t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Unit)
+            || matches!(t, Ty::Struct(sid) if self.is_tuple(self.base_of(sid)) || self.is_closure(self.base_of(sid)))).then_some(t)
+    }
+
     /// Whether a type consists only of prelude and primitive types (no struct / enum of the user or a dependency)
     pub fn is_prelude_ty(&self, t: Ty) -> bool {
         match t {

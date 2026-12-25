@@ -11235,6 +11235,14 @@ impl Inf<'_> {
             None
         };
         let r = receiver.unwrap_or_else(|| self.expr(recv));
+        // Match the view used by lowering before primitive method
+        // inference can assign its fallback result to a closure body.
+        if n == "borrow" && args.is_empty() && tf.is_empty()
+            && let Some(receiver) = self.resolve(r)
+            && let Some(target) = self.prog.reflexive_borrow_target(receiver)
+        {
+            return self.known(Ty::Ref(false, intern(target)));
+        }
         // A method or function can also return an array. Use the receiver
         // inferred above so a nested method chain is visited only once.
         if n == "into_iter" && args.is_empty() && self.prog.struct_index.contains_key("IntoIter") {
