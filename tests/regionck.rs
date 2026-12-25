@@ -695,7 +695,7 @@ fn main() {}
     for (bad, msg) in [
         (src.replace("self.v.push(1)", "self.tree = Tree([Node { n: 0 }, Node { n: 1 }])"), "E0506"),
         (src.replace("self.v.push(1)", "self.n += 2"), "mutably borrowed"),
-        (src.replace("tree[0]", "tree[self.v.len()]"), "E0502"),
+        (src.replace("tree[0]", "tree[self.v.len()]"), "cannot borrow `self.v` as mutable because it is also borrowed as immutable"),
     ] {
         let ds = check(&bad, 2021);
         assert!(ds.iter().any(|d| d.msg.contains(msg)), "{ds:?}");
