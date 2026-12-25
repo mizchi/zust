@@ -3,6 +3,30 @@
 use zustc::{Options, Session};
 
 #[test]
+fn copied_slice_keeps_the_element_lifetimes_and_loans() {
+    for src in [
+        r#"fn f<'a>(s: &[&'a str]) -> Vec<&'a str> { s.to_vec() }"#,
+        r#"fn f<'a>(s: &[&'a str]) -> Vec<&'a str> { s.to_owned() }"#,
+        r#"fn f<'a>(s: &[&'a str], out: &mut Vec<Vec<&'a str>>) { let v = s.to_vec(); out.push(v); }"#,
+        r#"fn f<'a>(s: &'a str) -> Vec<&'a str> { let a = [s]; let r = &a[..]; r.to_vec() }"#,
+        r#"fn f() { let mut a = ["x"]; let v = a.to_vec(); a[0] = "y"; assert_eq!(v[0], "x"); }"#,
+    ] {
+        let ds = check(&format!("{src}\nfn main() {{}}"));
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+    for (src, msg) in [
+        (r#"fn f<'a>(s: &[&'a str]) -> Vec<&'static str> { s.to_vec() }"#, "must outlive"),
+        (r#"fn f<'a, 'b>(s: &[(&'a str, &'b str)]) -> Vec<(&'b str, &'a str)> { s.to_vec() }"#, "must outlive"),
+        (r#"fn f<'a>() -> Vec<&'a str> { let s = String::from("x"); let a = [s.as_str()]; (&a[..]).to_vec() }"#, "E0515"),
+        (r#"fn f<'a>() -> Vec<&'a str> { let s = String::from("x"); let r: &[&str] = &[s.as_str()]; r.to_vec() }"#, "E0515"),
+        (r#"fn f() { let v; { let s = String::from("x"); v = [s.as_str()].to_vec(); } assert_eq!(v[0], "x"); }"#, "E0597"),
+    ] {
+        let ds = check(&format!("{src}\nfn main() {{}}"));
+        assert!(ds.iter().any(|(_, m)| m.contains(msg)), "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn temporary_receiver_keeps_only_the_result_fields_loan_after_the_call() {
     let source = include_str!("acg/temporary_receiver_loans.rs");
     let valid = check(source);
