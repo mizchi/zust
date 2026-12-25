@@ -710,6 +710,24 @@ impl Cx<'_> {
                     return err(span.at, "type annotations needed for the borrowed key (E0283)");
                 }
             }
+            // A slice returned by e.g. strip_prefix(prefix)? may only have
+            // a concrete type after lowering the call. Bind the receiver once
+            // so get sees the slice before selecting its range overload.
+            if m == "get" && g.is_empty() && matches!(a.as_slice(), [Expr::Range(..)])
+                && matches!(strip_paren(r), Expr::Try(_)) && self.peek(r).is_none()
+            {
+                let tmp = "get#receiver";
+                let call = Expr::MethodCall(Box::new(path_expr(tmp)), m.clone(), vec![], a.clone(), *sp);
+                let stmts = vec![let_stmt(tmp, (**r).clone()), Stmt::Expr(call, false)];
+                let block = self.keep_expr(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }));
+                let result = self.expr(block, expected)?;
+                if self.bk_on() {
+                    let mut sources = vec![];
+                    self.bk_direct_pub(block, &mut sources);
+                    self.bk.returned_calls.insert(e as *const Expr as usize, sources);
+                }
+                return Ok(result);
+            }
             if matches!(m.as_str(), "get" | "get_mut") && g.is_empty()
                 && let [index] = a.as_slice()
                 && let Some((mut stmts, base, range)) = self.call_range_parts(r, index)
@@ -5122,6 +5140,7 @@ impl Cx<'_> {
             && (matches!(margs.first(), Some(Expr::Range(..))) || margs.first().is_some_and(|a| self.range_of_value(a).is_some()))
             && matches!(self.peek(recv).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.vec_fields(sid).is_some())
         {
+            self.bk_slice_view(e, recv, method == "get_mut");
             let r: Expr = if matches!(self.peek(recv), Some(Ty::Ref(..))) {
                 paren(Expr::Unary("*".into(), Box::new(recv.clone()), crate::parse::Span::default()))
             } else {

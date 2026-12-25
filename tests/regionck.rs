@@ -26869,3 +26869,19 @@ fn collected_nested_maps_forward_references_from_copied_options() {
         .replace("s.trim()", "&other").replace("v.clear()", "other = 1");
     errors_at(&extra, &[(7, "E0506")], "the nested map borrows another local");
 }
+
+#[test]
+fn checked_subslices_borrow_the_original_storage() {
+    for view in ["get(..2)", "strip_prefix(b\"a\")", "strip_suffix(b\"b\")", "as_slice().get(..2)"] {
+        let returned = format!("fn f() -> Option<&'static [u8]> {{ let v = vec![97u8, 98]; v.{view} }} fn main() {{}}");
+        errors_at(&returned, &[(1, "E0515")], view);
+        let temp = format!(r#"fn main() {{ let x = vec![97u8, 98].{view}; println!("{{:?}}", x); }}"#);
+        errors_at(&temp, &[(1, "E0716")], view);
+    }
+    errors_at(r#"fn ok(v: &[u8]) -> Option<&[u8]> { v.strip_prefix(b"a")?.get(..2) }
+fn bad() -> Option<&'static [u8]> { let v = vec![97u8, 98]; v.strip_prefix(b"a")?.get(..2) }
+fn wrapped() -> Option<&'static [u8]> { let v = vec![97u8, 98]; Some(v.strip_prefix(b"a")?) }
+fn changed(mut v: Vec<u8>) { let row = |n: usize| n..n+2; let x = &v[row(0)]; v.clear(); println!("{:?}", x); }
+fn main() {}
+"#, &[(2, "E0515"), (3, "E0515"), (4, "E0502")], "the receiver survives range and try lowering");
+}

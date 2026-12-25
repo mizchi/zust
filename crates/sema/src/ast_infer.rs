@@ -6832,7 +6832,9 @@ impl Inf<'_> {
         }
         // (a Range value, `s[r.clone()]` with `r: Range<usize>` (quick-xml, #304), indexes as the written range does)
         // (of a sequence or a string only: a type of the program's indexed by a Range is its own Index impl's)
-        let range_val = matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..))
+        let mut pre_i = None;
+        let maybe_range = matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::Call(..) | Expr::Block(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..));
+        let range_val = maybe_range
             && {
                 let d = self.deref_expr(b);
                 let r = self.find(d);
@@ -6845,6 +6847,7 @@ impl Inf<'_> {
             }
             && {
                 let v = self.expr(ix);
+                pre_i = Some(v);
                 self.is_range_value(v)
             };
         if matches!(ix, Expr::Range(..)) || range_val {
@@ -6916,7 +6919,6 @@ impl Inf<'_> {
         }
         let d = self.deref_expr(b);
         let r = self.find(d);
-        let mut pre_i = None;
         // A tuple of Bound values is also an index of collections such as IndexMap that implement Index themselves.
         if let Some(&helper) = self.prog.index.get("__exr_slice_bound_pair")
             && let Some(base @ Ty::Struct(_)) = self.resolve(d)
@@ -6925,7 +6927,7 @@ impl Inf<'_> {
             if let Some((_, _, output)) = self.prog.index_method(base, key, "index")
                 && !self.prog.has_param(output) && self.only_bound_pair_index(base, key)
             {
-                let i = self.expr(ix);
+                let i = pre_i.unwrap_or_else(|| self.expr(ix));
                 if self.infer_slice_bound_pair(i) {
                     return self.known(output);
                 }
@@ -7026,7 +7028,7 @@ impl Inf<'_> {
             }
         }
         // A range can index a slice reached through the receiver's Deref.
-        if matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..))
+        if maybe_range
             && let Some(Ty::Struct(sid)) = self.resolve(d)
             && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
             && self.is_range_value(i)
@@ -7037,7 +7039,7 @@ impl Inf<'_> {
         }
         // (a Range value indexing a base whose type is not known yet, `(**self)[index]` through a Deref impl in an
         // instance of `impl<I: SliceIndex<[T]>> Index<I>` (smallvec): not a usize; the base's type decides later)
-        if matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..)) && self.resolve(d).is_none() && self.is_range_value(i) {
+        if maybe_range && self.resolve(d).is_none() && self.is_range_value(i) {
             return self.var();
         }
         // (an index of a type parameter bounded by std's SliceIndex, in the generic body itself: a usize or a range,

@@ -9753,6 +9753,11 @@ impl Cx<'_> {
             Expr::Call(f, args) if args.len() == 1 && matches!(&**f, Expr::Path(None, p) if p.segs.len() == 2 && p.segs[0].name == "Box" && p.segs[1].name == "new") => {
                 self.bk_direct(&args[0], out)
             }
+            Expr::Try(x) if matches!(strip_paren(x), Expr::MethodCall(_, m, ..)
+                if matches!(m.as_str(), "strip_prefix" | "strip_suffix" | "get" | "get_mut")) =>
+            {
+                self.bk_direct(strip_paren(x), out);
+            }
             Expr::Macro(..) => {
                 if let Some(srcs) = self.bk.returned_calls.get(&(e as *const Expr as usize)) {
                     out.extend_from_slice(srcs);
