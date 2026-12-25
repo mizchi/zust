@@ -8967,6 +8967,45 @@ impl Cx<'_> {
         false
     }
 
+    /// In offsets.iter().map(|&i| &text[i..]).collect(), the collected
+    /// slices borrow the captured text. Keep its loans apart from the
+    /// iterator's loans before the collect call consumes the adapter.
+    pub(crate) fn bk_slice_capture(&self, adapter: &Expr) -> Option<Vec<Src>> {
+        let Expr::MethodCall(_, method, _, args, _) = strip_paren(adapter) else { return None };
+        let [callback] = args.as_slice() else { return None };
+        if method != "map" { return None; }
+        let callback = strip_paren(callback);
+        let Expr::Closure(_, params, _, body, _) = callback else { return None };
+        let [(pat, _)] = params.as_slice() else { return None };
+        let Expr::Ref(false, place) = strip_paren(body) else { return None };
+        let Expr::Index(base, range, _) = strip_paren(place) else { return None };
+        let Expr::Path(None, path) = strip_paren(base) else { return None };
+        let name = ident_of(path)?;
+        let mut bindings = vec![];
+        crate::ast_closure::pat_idents(pat, &mut bindings);
+        if bindings.iter().any(|n| n == name) || !matches!(strip_paren(range), Expr::Range(..))
+            || may_exit(range, 0, true) || has_macro(range)
+        {
+            return None;
+        }
+        let Ty::Struct(map) = self.peek(adapter)? else { return None };
+        if self.std_struct_name(map) != "Map" { return None; }
+        let (loc, owner) = self.lookup(name)?;
+        match self.strip_refs(owner) {
+            Ty::Str | Ty::Array(..) | Ty::Slice(_) => {}
+            Ty::Struct(sid) if matches!(self.std_struct_name(sid), "String" | "Vec") => {}
+            _ => return None,
+        }
+        let local = *self.bk.by_loc.get(&loc)?;
+        let mut sources = vec![];
+        if self.bk.locals[local as usize].refs { sources.push(Src::Local(local)); }
+        let key = callback as *const Expr as usize;
+        if let Some(loans) = self.bk.cap_loans.get(&key) {
+            sources.extend(loans.iter().copied().filter(|&ln| self.bk.loans[ln as usize].place.local == local).map(Src::Loan));
+        }
+        (!sources.is_empty()).then_some(sources)
+    }
+
     /// A standard Map can replace the iterator's item entirely or copy its referent into its output.
     /// Some(true) keeps the referent's sources. Some(false) needs no sources from the input items.
     pub(crate) fn bk_mapped_items(&self, adapter: &Expr) -> Option<bool> {

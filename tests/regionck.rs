@@ -26399,3 +26399,25 @@ fn main() {
         errors_at(&src.replace("impl<T> Drop for Guard<T> { fn drop(&mut self) {} }", ""), &[], "no element destructor");
     }
 }
+
+#[test]
+fn collected_slices_borrow_captured_storage_not_offsets() {
+    let source = r#"fn main() {
+    let mut text = String::from("hello");
+    let mut tokens = vec![(1usize, 3usize)];
+    let words: Vec<_> = tokens.iter().map(|&(a,b)| &text[a..b]).collect();
+    tokens.clear();
+    println!("{}", words[0]);
+}"#;
+    for program in [source.to_string(), source.replace("String::from(\"hello\")", "vec![1u8, 2, 3]").replace("{}", "{:?}")] {
+        errors_at(&program, &[], "offsets can change");
+        errors_at(&program.replace("tokens.clear", "text.clear"), &[(5, "E0502")], "storage is borrowed");
+    }
+    errors_at(r#"fn main() {
+    let mut text = String::from("hello");
+    let mut tokens = vec![String::from("x")];
+    let words: Vec<_> = tokens.iter().map(|text| &text[0..]).collect();
+    tokens.clear();
+    println!("{}", words[0]);
+}"#, &[(5, "E0502")], "the parameter shadows the outer text");
+}

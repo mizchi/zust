@@ -8452,10 +8452,10 @@ impl Cx<'_> {
         // (and an iterator's items collected, or the last or greatest of them, of a `map` that copies out of what its
         // items point to: `v.iter().map(|p| p.1).collect()` of a `Vec<(u8, &str)>`)
         let referent = referent || self.bk_on() && self.items_of_iterated(id) && !recv_is_place && self.bk_iter_copies_referent(recv);
-        let detached_collect = if self.bk_on() && self.prog.names[id as usize] == "Iterator::collect"
-            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
-            && let Some(copies_referent) = self.bk_mapped_items(recv)
-        {
+        let collect = self.bk_on() && self.prog.names[id as usize] == "Iterator::collect"
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from);
+        let captured_slice = collect.then(|| self.bk_slice_capture(recv)).flatten();
+        let detached_collect = if collect && let Some(copies_referent) = captured_slice.as_ref().map(|_| false).or_else(|| self.bk_mapped_items(recv)) {
             self.bk.mapped_collections.insert(e as *const Expr as usize, copies_referent);
             !copies_referent
         } else {
@@ -8491,6 +8491,9 @@ impl Cx<'_> {
             }
             apart
         };
+        if let Some(sources) = captured_slice {
+            for source in sources { self.bk.src(source); }
+        }
         let zip_receiver = if method == "zip"
             && self.bk.zip_for_sources.as_ref().is_some_and(|(expr, _)| *expr == e as *const Expr as usize)
             && self.prog.names[id as usize] == "Iterator::zip"
