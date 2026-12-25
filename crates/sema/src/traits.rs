@@ -953,9 +953,15 @@ impl TraitDb {
         let mut db = TraitDb::default();
         let layout_markers = p.has_layout_projections();
         let mut standard_impls = false;
+        // Keep the equalities that link the inputs of an iterator adapter,
+        // e.g. B: Iterator<Item = A::Item> in impl Iterator for Either<A, B>.
+        let iterator_binding = |s: &Summary| s.impl_generics.iter().any(|(_, bounds)| {
+            bounds.iter().any(|b| trait_name(b) == "Iterator" && b.contains('='))
+        });
         for s in &sums[..user.min(sums.len())] {
             standard_impls |= s.impl_trait.as_deref().is_some_and(|name| {
                 matches!(trait_name(name), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Future" | "Unpin") || crate::program::op_trait_bit(trait_name(name)) != 0
+                    || trait_name(name) == "Iterator" && iterator_binding(s)
             });
             if let Some(tr) = &s.trait_decl {
                 db.user.insert(tr.clone());
@@ -1020,6 +1026,7 @@ impl TraitDb {
             // Registering concrete Clone impls outside layout queries can make
             // an unrelated blanket impl look mandatory for a rigid parameter.
             if !(matches!(tr.as_str(), "AsRef" | "Borrow" | "BorrowMut" | "TryFrom" | "Unpin") || crate::program::op_trait_bit(&tr) != 0
+                || tr == "Iterator" && iterator_binding(s)
                 || tr == "Clone" && !s.impl_generics.is_empty()
                 || layout_markers && matches!(tr.as_str(), "Clone" | "Default") || db.user.contains(&tr) || future_binding)
             {

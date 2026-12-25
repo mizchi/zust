@@ -792,6 +792,21 @@ fn main() {
 }
 
 #[test]
+fn nested_iterator_infers_the_other_branch_and_checks_inherited_items() {
+    let source = include_str!("acg/nested_iterator_return.rs");
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("None.into_iter()", "Some(1u16).into_iter()"),
+        source.replace("Values<Item = u8>", "Values<Item = u16>"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(format!("{diagnostics:?}").contains("E0271"), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn opaque_future_infers_inherited_output_binding() {
     let source = r#"
 use std::{future::{self, Future}, pin::Pin, task::{Context, Poll}};

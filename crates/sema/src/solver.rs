@@ -1445,7 +1445,7 @@ impl<'p> Solver<'p> {
         // Keep the interior variables of a partially inferred receiver.
         // Lowering its arguments to opaque parameters would sever the link
         // through a forwarded projection such as Chain<L, R>::Input.
-        if trait_args.is_empty() && self.prog.user_traits.contains(tr)
+        if trait_args.is_empty() && (self.prog.user_traits.contains(tr) || tr == "Iterator" && name == "Item")
             && let Some(Shape::Adt(base, ..)) = self.shape[root as usize]
             && !self.known_in_full(root, 0)
         {
@@ -1807,7 +1807,7 @@ impl<'p> Solver<'p> {
                 if let Ty::Assoc(forward) = value
                     && let Ty::Param(source) = forward.base
                     && let Some(Some(left)) = pv.get(source as usize).copied()
-                    && prog.user_traits.contains(&def.trait_name)
+                    && (prog.user_traits.contains(&def.trait_name) || def.trait_name == "Iterator" && name == "Item")
                     && defs.clone().next().is_none()
                     && let Some(clauses) = prog.tdb.clauses.get(&def.trait_name)
                     && let Some(clause) = clauses.iter().find(|c| c.self_ty == Some(def.self_ty) && c.args == def.trait_args && c.n == def.ngen)
@@ -1818,7 +1818,14 @@ impl<'p> Solver<'p> {
                         let Some(Some(right)) = pv.get(target as usize).copied() else { continue };
                         if right == left || !pred.eqs_read || !matches!(pred.args.as_deref(), Some([])) { continue; }
                         for (member, rhs) in &pred.eqs {
-                            if *rhs != value { continue; }
+                            // The impl can spell the same projection as A::Item
+                            // and <A as Iterator>::Item in its where clause.
+                            if *rhs != value && !(def.trait_name == "Iterator" && forward.name == "Item"
+                                && matches!(rhs, Ty::Assoc(a) if a.base == forward.base
+                                    && crate::ast_types::split_trait_assoc(&a.name) == ("Item", Some("Iterator"))))
+                            {
+                                continue;
+                            }
                             let qualified = format!("{}{}:{member}", crate::ast_types::TRAIT_ASSOC, pred.tr);
                             if let Some(other) = self.assoc_var_at(right, &qualified, depth + 1) {
                                 self.unify(result, other);
@@ -3670,13 +3677,10 @@ impl<'p> Solver<'p> {
             self_ty,
             params: original.generics.iter().map(|g| g.0.clone()).zip(types).collect(),
         };
-        let (written, nested) = match body.3.as_ref() {
-            Some(ty @ crate::parse::Ty::Impl(_)) => (Some(ty), None),
-            nested => (None, nested.and_then(|ty| prog.opaque_decl(ty, &env))),
-        };
+        let written = body.3.as_ref();
         // Generic opaque functions can call other opaque functions, including each other.
         OPAQUE_DEPTH.with(|d| d.set(d.get() + 1));
-        let result = crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, written), &body.1, &sig, &env, nested, id);
+        let result = crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, written), &body.1, &sig, &env, None, id);
         OPAQUE_DEPTH.with(|d| d.set(d.get() - 1));
         result.filter(|&ty| !prog.has_param(ty))
     }
