@@ -1368,6 +1368,41 @@ fn casts() {
 }
 
 #[test]
+fn find_map_predicate_reborrows_end_before_the_result_is_used() {
+    let source = r#"struct S { field: Vec<i32> }
+impl S {
+    fn kind(&self, x: &i32) -> Option<i32> { Some(*x) }
+    fn differ(&self, a: &Option<i32>, b: &Option<i32>) -> bool { a != b }
+    fn first(&self) -> &i32 { &self.field[0] }
+    fn update(&mut self) {}
+    fn f(&mut self, xs: &[i32]) {
+        if let Some(y) = xs.iter().find_map(|x| {
+            let k = self.kind(x);
+            self.differ(&Some(0), &k).then(|| (x, k.unwrap()))
+        }) {
+            self.update();
+            println!("{:?}", y);
+        }
+    }
+}
+fn main() {}"#;
+    errors_at(source, &[], "the receiver does not supply a reference");
+    for borrow in ["self.first()", "&self.field"] {
+        errors_at(&source.replace("k.unwrap()", borrow), &[(12, "E0502")], borrow);
+    }
+    let keys = r#"use std::collections::HashMap;
+fn visit<'a>(mut bad: HashMap<&'a str, &'a str>, names: Vec<&'a str>) {
+    if let Some(c) = names.iter().find_map(|s| bad.contains_key(*s).then(|| *s)) {
+        bad.clear();
+        println!("{}", c);
+    }
+}
+fn main() {}"#;
+    errors_at(keys, &[], "membership test");
+    errors_at(&keys.replace("|| *s", "|| bad.get(*s).unwrap()"), &[(4, "E0502")], "lookup in then");
+}
+
+#[test]
 fn matches_guards_capture_only_the_fields_they_read() {
     let source = r#"
 struct Context { text: String, count: i32 }

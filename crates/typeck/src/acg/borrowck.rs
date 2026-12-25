@@ -6477,6 +6477,12 @@ impl Cx<'_> {
     /// result has no regions, or every region of its result is explicitly static.
     /// With keep_held, the caller propagates references inside the receiver.
     pub(crate) fn bk_short_shared_receiver(&self, call: &Expr, receiver: Ty, keep_held: bool) -> bool {
+        if let Ty::Struct(map) = receiver
+            && matches!(self.std_struct_name(map), "HashMap" | "BTreeMap")
+            && matches!(call, Expr::MethodCall(_, method, _, args, _) if method == "contains_key" && args.len() == 1)
+        {
+            return true;
+        }
         // (a scalar's method with no arguments whose result holds no reference (`offset.into()`, `n.to_be()`): it
         // has nowhere to keep a borrow of the scalar; object's `names(..).map(|name| Sym { name, off: offset.into() })`)
         if (receiver.is_int() || receiver.is_float() || matches!(receiver, Ty::Bool | Ty::Char))
