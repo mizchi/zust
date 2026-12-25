@@ -7,8 +7,6 @@ compile-fail	borrowck/cannot-return-ref-to-temporary-format-args.rs
 compile-fail	wf/wf-misc-methods-issue-28609.rs
 compile-fail	associated-types/hr-associated-type-projection-1.rs
 compile-fail	impl-trait/in-trait/default-body-type-err.rs
-compile-fail	lint/unused/must_use-tuple.rs
-compile-fail	lint/issue-17718-const-naming.rs
 compile-fail	imports/unresolved-imports-used.rs
 compile-fail	imports/redundant-import-lang-prelude-attr.rs
 compile-fail	keyword/extern/keyword-extern-as-identifier-use.rs
@@ -47,7 +45,6 @@ compile-fail	impl-trait/return-never-type.rs
 compile-fail	lifetimes/lifetime-elision-return-type-trait.rs
 compile-fail	wf/wf-fn-def-check-sig-1.rs
 compile-fail	dyn-compatibility/assoc_type_bounds_sized_used.rs
-compile-fail	lint/suspicious-double-ref-op.rs
 compile-fail	rfcs/rfc-2294-if-let-guard/parens.rs
 compile-fail	errors/traits/blame-trait-error-spans-on-exprs.rs
 compile-fail	associated-types/issue-43784-associated-type.rs

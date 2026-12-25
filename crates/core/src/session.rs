@@ -4174,8 +4174,9 @@ impl Session {
             if standalone && ol == 0 && let Some(e) = expr_lints::check(&src, src0, &items[..user_src], &marks) {
                 return Err(e);
             }
-            if let Some(around) = parens::levels_around(own0, offset, "unused_parens", true) {
-                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, ol, parens::crate_levels(own0), &around,
+            for lint in ["unused_parens", "unused_braces"] {
+                let Some(around) = parens::levels_around(own0, offset, lint, true) else { continue };
+                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, ol, lint, parens::crate_levels(own0, lint), &around,
                     &|| self.expansion_locations(src0).map(|(_, spans)| spans)) {
                     return Err(e);
                 }
@@ -4347,7 +4348,9 @@ impl Session {
                         let Some(&start) = starts.get((pos.line as usize).wrapping_sub(1)) else { continue };
                         if denied(start + pos.col as usize, &levels, true, false) {
                             let line = it.line + pos.line as usize - 1;
-                            return Err(format!("{line}:{}: value assigned to `{name}` is never read (unused_assignments)", pos.col as usize + 1));
+                            let first = if start == 0 { it.start - src[..it.start].rfind('\n').map_or(0, |p| p + 1) } else { 0 };
+                            let col = first + pos.col as usize + 1;
+                            return Err(format!("{line}:{col}: value assigned to `{name}` is never read (unused_assignments)"));
                         }
                     }
                 }
@@ -15776,7 +15779,7 @@ fn attrs_on_inline_module(
 fn lint_forbid_group(name: &str) -> Option<&'static str> {
     match name {
         "dead_code" | "unused_attributes" | "unused_imports" | "unused_variables" | "unused_mut"
-        | "unused_parens" | "unused_must_use" | "unused_allocation" | "unreachable_code" | "unreachable_patterns" => Some("unused"),
+        | "unused_parens" | "unused_braces" | "unused_unsafe" | "unused_assignments" | "unused_must_use" | "unused_allocation" | "unreachable_code" | "unreachable_patterns" => Some("unused"),
         "non_snake_case" | "non_camel_case_types" | "non_upper_case_globals" => Some("nonstandard_style"),
         "deprecated" | "while_true" | "forbidden_lint_groups" | "improper_ctypes" | "improper_ctypes_definitions"
         | "bare_trait_objects" | "overflowing_literals" | "unused_lifetimes" | "trivial_casts" | "trivial_numeric_casts"
