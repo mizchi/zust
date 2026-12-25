@@ -3423,6 +3423,24 @@ fn generic_body_errors_with_cached_callers() {
 /// Errors in a closure's body are reported on the right line (even if it is not called), and disappear once fixed.
 /// Even after the checked mark is set, only the edited closure body is checked again
 #[test]
+fn callable_objects_require_compatible_arguments_and_output() {
+    for setup in [
+        "let f = |x: usize| x == 0;",
+        "fn is_zero(x: usize) -> bool { x == 0 } let f: fn(usize) -> bool = is_zero;",
+    ] {
+        let check = |target: &str| {
+            let src = format!("fn main() {{ {setup} let _ = &f as &dyn {target}; }}");
+            Session::new(Options { jobs: 1, ..Options::default() }).check(&src)
+        };
+        assert!(check("Fn(usize) -> bool").is_empty());
+        for (target, code) in [("Fn(u32) -> bool", "E0631"), ("Fn(usize) -> u64", "E0271")] {
+            let errors = check(target);
+            assert!(errors.iter().any(|d| d.msg.contains(code)), "{setup} {target}: {errors:?}");
+        }
+    }
+}
+
+#[test]
 fn closure_and_dyn_errors() {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/closures.rs"))
         .unwrap();
