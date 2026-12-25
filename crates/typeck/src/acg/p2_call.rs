@@ -3911,7 +3911,10 @@ impl Cx<'_> {
                 fits(id) || prog.overloads.get(&prog.names[id as usize])
                     .is_some_and(|group| group.iter().copied().any(fits))
             });
-            if !derived_clone && !has_own() && self.prog.self_default_method(sid, method).is_none_or(|id| !default_applies(id)) {
+            // On a shared reference, Clone for &S precedes the sequence
+            // reached by dereferencing S. Let clone_call pick the receiver.
+            let reference_clone = method == "clone" && margs.is_empty() && matches!(receiver_ty, Ty::Ref(false, _));
+            if !reference_clone && !derived_clone && !has_own() && self.prog.self_default_method(sid, method).is_none_or(|id| !default_applies(id)) {
                 // Resolve a generic receiver from its bound before falling back to the Deref target.
                 if !self.env.params.is_empty() && matches!(receiver_ty, Ty::Ref(..)) && self.explicit_trait.is_none()
                     && let Some(call) = self.bound_method_call(recv, method, gargs, margs, true)

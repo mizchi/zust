@@ -3446,6 +3446,38 @@ fn main() {
 }
 
 #[test]
+fn clone_of_a_shared_slice_wrapper_preserves_the_wrapper_type() {
+    let source = r#"
+struct View([u8]);
+impl std::ops::Deref for View {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.0 }
+}
+struct Located<I> { initial: I, input: I }
+impl<I: Clone> Located<I> {
+    fn new(input: I) -> Self {
+        let initial = input.clone();
+        Self { initial, input }
+    }
+}
+fn read(view: &View) {
+    let _: &View = view.clone();
+    let _: Located<&View> = Located::new(view);
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    let sized = source.replace("struct View([u8]);", "struct View([u8; 2]);");
+    let ds = check(&sized.replace("let _: &View", "let _: View"));
+    assert!(ds.iter().any(|d| d.msg.contains("expected `View`, found `&View`")), "{ds:?}");
+    let derived = sized.replace("struct View", "#[derive(Clone)] struct View");
+    let ds = check(&derived.replace("let _: &View", "let _: View"));
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
 fn reference_trait_method_precedes_deref_to_a_slice() {
     let source = r#"
 use std::ops::Deref;
