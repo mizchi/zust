@@ -4659,8 +4659,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if sc.has("strip_prefix") {
             need.extend(["__PathStripPrefix", "__exr_path_strip_prefix", "StripPrefixError", "Error", "Formatter", "__FmtError", "__exr_path_trim_end"]);
         }
-        if sc.has("Path") && sc.any("Path", &|src| names_word(src, "Path")) {
-            need.insert("__exr_path_cmp");
+        if sc.has("Path") && sc.any("Path", &|src| names_word(src, "Path"))
+            || sc.has("PathBuf") && (sc.has("starts_with") || sc.has("ends_with") || sc.has("sort") || sc.has("sort_unstable"))
+        {
+            need.extend(["__exr_path_cmp", "as_path"]);
+            if sc.has("sort") || sc.has("sort_unstable") {
+                need.extend(["sort_by", "__exr_path_order", "__exr_path_buf_order"]);
+            }
             if sc.has("starts_with") { need.insert("__exr_path_starts_with"); }
             if sc.has("ends_with") { need.insert("__exr_path_ends_with"); }
         }

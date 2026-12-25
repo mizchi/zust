@@ -3151,13 +3151,37 @@ impl Cx<'_> {
             let call = self.keep_expr(Expr::MethodCall(recv.clone(), "to_path_buf".into(), Vec::new(), Vec::new(), msp));
             return self.method_call_inner(call, expected);
         }
-        if matches!(method.as_str(), "starts_with" | "ends_with") && self.explicit_trait.is_none()
-            && let [other] = margs.as_slice() && !self.texts.path_ops.is_empty()
-            && self.texts.path_ops.contains(&(msp.at, crate::ast_infer::expr_hash(e)))
+        if matches!(method.as_str(), "sort" | "sort_unstable") && gargs.is_empty() && margs.is_empty()
+            && self.explicit_trait.is_none() && self.prog.index.contains_key("__exr_path_order")
+            && let Some(ty) = self.peek(recv)
+            && let Some(element) = (match self.strip_refs(ty) {
+                Ty::Array(el, _) | Ty::Slice(el) => Some(*el),
+                Ty::Struct(id) if self.std_struct_name(id) == "Vec" => self.prog.structs[id as usize].args.first().copied(),
+                _ => None,
+            })
         {
-            let helper = if method == "starts_with" { "__exr_path_starts_with" } else { "__exr_path_ends_with" };
+            let order = if self.is_path_buf(element) {
+                Some("__exr_path_buf_order")
+            } else if matches!(element, Ty::Ref(false, Ty::Str)) && self.texts.path_ops.contains(&(msp.at, crate::ast_infer::expr_hash(e))) {
+                Some("__exr_path_order")
+            } else {
+                None
+            };
+            if let Some(order) = order {
+                let call = self.keep_expr(Expr::MethodCall(recv.clone(), "sort_by".into(), vec![], vec![path_expr(order)], msp));
+                return self.method_call_inner(call, expected);
+            }
+        }
+        if matches!(method.as_str(), "starts_with" | "ends_with") && self.explicit_trait.is_none()
+            && let [other] = margs.as_slice()
+            && let helper = if method == "starts_with" { "__exr_path_starts_with" } else { "__exr_path_ends_with" }
+            && self.prog.index.contains_key(helper)
+            && let owned = self.peek(recv).is_some_and(|ty| self.is_path_buf(self.strip_refs(ty)))
+            && (owned || self.texts.path_ops.contains(&(msp.at, crate::ast_infer::expr_hash(e))))
+        {
+            let path = if owned { mcall(paren((**recv).clone()), "as_path", vec![]) } else { (**recv).clone() };
             let callee = with_targs(helper, gargs, msp.at);
-            let call = self.keep_expr(Expr::Call(Box::new(callee), vec![(**recv).clone(), other.clone()]));
+            let call = self.keep_expr(Expr::Call(Box::new(callee), vec![path, other.clone()]));
             return self.expr(call, expected);
         }
         if self.prog.path_strip_prefix.is_some() && method == "strip_prefix" && self.explicit_trait.is_none()

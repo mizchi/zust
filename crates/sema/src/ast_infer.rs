@@ -992,7 +992,7 @@ fn infer_block(
         s.scopes[0].push((name, v));
     }
     if prog.track_path_values {
-        // Option::map's one input follows the optional closure environment.
+        // The Option callback's one input follows the optional closure environment.
         if path_callback && let Some(&input) = pvars.last() {
             s.path_values.insert(input, PathNesting::PATH);
         }
@@ -2976,6 +2976,9 @@ impl Inf<'_> {
             {
                 self.unify_written(v, ty);
             }
+            if self.prog.track_path_values && let Some(path) = annotation.as_ref().and_then(|ty| self.written_path_type(ty)) {
+                self.path_values.insert(v, path);
+            }
             self.pat(p, v, None);
             let inferred = || self.closure_param_bounds.get(&(c as *const Expr as usize))?
                 .iter().find(|&&(input, _)| (input & crate::program::CLOSURE_INPUT) as usize == i).copied();
@@ -4003,6 +4006,12 @@ impl Inf<'_> {
                     // (a written type's Path, also for a pattern that takes the value apart: `let Some(p):
                     // Option<Arc<Path>> = ..` binds a path behind the Arc)
                     if self.prog.track_path_values {
+                        if matches!(pat, Pat::Ident(false, _, _, None)) && match ann_ty {
+                            Some(ty) => self.written_path_slice_type(ty),
+                            None => init.as_ref().is_some_and(|e| self.path_slice_value(e)),
+                        } {
+                            self.path_slice_vars.insert(v);
+                        }
                         let path = match ann_ty {
                             Some(ty) => self.written_path_type(ty),
                             None if matches!(pat, Pat::Ident(false, _, _, None))
@@ -6415,6 +6424,12 @@ impl Inf<'_> {
                         self.path_values.insert(result, path);
                     }
                     return result;
+                }
+                if self.prog.track_path_values && matches!(name.as_str(), "sort" | "sort_unstable")
+                    && args.is_empty() && tf.is_empty() && self.named_trait.is_none()
+                    && (self.no_record == 0 || self.pos_record > 0) && self.path_slice_value(recv)
+                {
+                    self.path_ops.push((sp.at, expr_hash(e)));
                 }
                 if self.prog.track_path_values && matches!(name.as_str(), "starts_with" | "ends_with")
                     && args.len() == 1 && self.named_trait.is_none()
@@ -9723,6 +9738,10 @@ impl Inf<'_> {
     fn path_slice_value(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Paren(inner) | Expr::Ref(_, inner) => self.path_slice_value(inner),
+            Expr::Macro(p, g, _) if macro_name(p) == "vec" => self.margs.get(&(g.as_ptr() as usize))
+                .and_then(|&key| self.keep[key].first()).is_some_and(|body| self.path_slice_value(body)),
+            Expr::Array(items) => !items.is_empty() && items.iter().all(|item| self.path_value(item)),
+            Expr::Repeat(value, _) => self.path_value(value),
             Expr::Path(None, path) if path.segs.len() == 1 => {
                 self.lookup(&path.segs[0].name).is_some_and(|v| self.path_slice_vars.contains(&v))
             }
@@ -12005,7 +12024,9 @@ impl Inf<'_> {
             let prog = self.prog;
             self.note_iterator_callback_bounds(recv, &prog.sigs[id as usize], args);
         }
-        if self.prog.path_option_map.is_some_and(|map| callee == Some(map))
+        if self.prog.track_path_values && (self.prog.path_option_map.is_some_and(|map| callee == Some(map))
+            || n == "and_then" && callee.is_some_and(|id| self.prog.names[id as usize] == "Option::and_then"
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)))
             && let ([argument], [callback]) = (args, avs.as_slice())
             && matches!(crate::program::strip_parens(argument), Expr::Closure(..))
             && let Some(path) = self.path_values.get(&r).or_else(|| self.path_values.get(&rv))
