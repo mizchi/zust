@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798234531718,
+  "lastUpdate": 1798239542252,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -262190,6 +262190,165 @@ window.BENCHMARK_DATA = {
           {
             "name": "rt/strings run (-O)",
             "value": 65.537,
+            "unit": "ms"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "394c0d98283548daced9f1b815108cdc09d1a991",
+          "message": "Trait checks, parts 304–305: std's text types' impls, Borrow's scope, a Vec's slice methods, and impls for a pointer to a sized parameter (#2779)\n\n* Trait checks, part 296: serde_yaml and unsafe-libyaml\n\nserde_yaml's survey probe gave 15 errors (14 in serde_yaml, 1 syntax error\nin unsafe-libyaml) and gives 2 now:\n\n- a `Deref` target's fields through a generic impl's base type\n- `addr_of!` / `addr_of_mut!` of a place, kept as a raw reference\n- an `if` / `match` at the left of an expanded expression, parenthesized\n- `ptr::null` / `ptr::null_mut` as values, `core::primitive::<prim>::X`\n- `ExactSizeIterator` for a char's escape\n- a temporary receiver autoref'd once for a `&self` method\n- `Debug::fmt(&string, f)` keeps the named trait through the str forward\n- a derived Hash through Box / Rc / Arc, `.into()` of a Clone struct\n\nReport in docs/reports/2026-12-24-17-trait-check-296.md.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 296 report: measured on main 749889db8\n\nThe KPIs again on main with mizchi/zust#2597 (traits measured), and the\nno-op / crates differences traced to libc at process start.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, parts 297-299: fmt's builders, RPITIT through a type parameter, and adapters from the back\n\nPart 297: fmt's DebugStruct, DebugTuple, DebugList, DebugSet and DebugMap\ntake `&dyn Debug`, so a `match` or an `if` whose arms are of different types\nis one value of the builder's argument.\n\nPart 298: a trait's `-> impl Tr` method with type parameters of its own gets\nthe hidden associated type that a method without them gets, so its result\nthrough a type parameter has the declaration's bounds (bigdecimal's\n`E::iter_slice`).\n\nPart 299: next_back of Skip, StepBy, Fuse, Inspect and Peekable, with std's\nbounds, Iterator's rfold and DoubleEndedIterator's nth_back, taken by the\nprelude's selection only for a program that goes from the back through one\nof these adapters (bigdecimal's `iter().enumerate().skip(n).rev()`).\n\nReports: docs/reports/2026-12-24-18-trait-check-297.md,\n2026-12-25-01-trait-check-298.md and 2026-12-25-02-trait-check-299.md, with\ntheir Japanese versions.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, part 300: E0599 for a method a type parameter's bounds do not give\n\n`fn h<I: Clone>(it: I) -> usize { it.len() }` is now rustc's E0599 at the call, whether nothing calls h or its\ninstances' types have the method. Also raises three cache sizes of bench/budget.txt that part 297's Debug builders\ngo past in CI (binary_heap, hashmap, text_more), with the reason in part 297's report.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, part 300: E0599 for `max` / `min` the bounds do not give, after main's Ord glue\n\nSince main keeps the prelude's Ord glue (`__exr_max`) for every program that calls `max` or `min`,\n`a.max(b)` of `T: PartialOrd` went to it and was accepted. acg's `max` / `min` now reports a type\nparameter's E0599 first, as for its other methods, where the bounds surely do not give it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, part 301: write! into a &mut [u8], and std's modules and consts through a module of the program\n\nbigdecimal reaches std through its own `stdlib` module (`pub use std::{f64, str, ..}`):\n`use self::stdlib::f64::consts::LOG2_10`, `stdlib::str::from_utf8(..)`, and `super::LOG2_10`\nthrough `use crate::*`. Its to_f64 writes into a byte buffer, `write!(&mut buf[..], ..)`. All four\nnow build and run as rustc's, and the rejected forms stay errors (E0433, E0603 in check, E0425).\nSix more std::f64::consts are known, by their names only where a `use` names them.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, part 302: bounds' methods in Option's callbacks, and bigdecimal's fn-local aliases\n\nbigdecimal 0.4.11 now builds, and `zago check` reports nothing. Its 10 errors had 8 causes:\n\n- A trait's provided method called through a type path, `R::put(..)` of a fn-local `type R = ..;`, now has a\n  callee in the inference, so `Self::Base` resolves at the call.\n- The lexer's hoisting of fn-local items keeps a name after `>::` (`<X as Tr>::BaseDouble`) as the trait's\n  associated type, and a path through an alias of a projection that names a primitive is the primitive's.\n- An associated const through an alias of the type is the type's const.\n- A compound assignment whose left side has no type yet is unified after the body, only if nothing else typed it.\n- `neg` and `not` with no arguments, of a scalar, are the scalar's type.\n- A match arm's pattern does not take the renaming of a type-only import (`Normal | Zero =>` beside a trait Zero).\n- A block's glob of std's enum (`use std::num::FpCategory::*;`) is a use leaf, so `Normal` is FpCategory's beside\n  std's Component.\n- A callback of std's Option or Result whose receiver's written type is an Option or Result of a type parameter,\n  and a capture of an enclosing callback's input, get the written type in acg, so `b.checked_mul(&p)` is the\n  bound's method, not u64's inherent one.\n\nui tests: the same test by test. KPIs: within 0.04% but rw derive no-op, which moves as much between runs.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, part 303: jni's items, and the impl a trait's arguments select\n\njni 0.22.5 stopped at a false item error (E0276), with three more behind it (E0119, E0117, E0195). This part\nremoves them and 39 of the 55 body errors that then showed; `zago check` of jni now gives 16 errors, all in\nfunction bodies.\n\n- E0276: an impl's GAT where clause that the trait's declaration of the associated type gives\n  (`<E as Reference>::Kind<'env>: 'env` with `type Kind<'local>: .. + 'local`) asks nothing more.\n- E0119: a primitive is no `Into<JObject<'local>>` of the program's JObject (the bound's lifetime argument).\n- E0117: a std trait for a raw pointer whose trait argument names a local type first is allowed.\n- E0195: the `__ref_` prefix of an impl for `&T` no longer matches `kind_from_raw` to the trait's `raw`.\n- Body checks: the impl a call's trait arguments select through a type parameter's bound, Self projections of a\n  generic trait's method, a let's type for a partially inferred return, and std's AsRef of a Cow whose owned type\n  is another.\n\nIt also fixes part 302's regression that the crate ratchet found: icu_locale_core 2.4.0 (and the 7 crates over\nit) failed with \"cannot find value `..HijriCalendarAlgorithm`\". A match arm's pattern keeps a name unrenamed only\nwhen it is an import, not the scope's own type.\n\nui tests: the same test by test. Compile-fail gains 0, regressions 0.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, part 304: std's text types' impls, Borrow's scope, and the fd traits' forwarding impls\n\nFour crates of the survey stopped at a false error that rustc does not give:\n\n- typed-path: impls of one trait for OsStr and str were taken as two impls for one type (E0119). The overlap check\n  now counts str, OsStr, Path, String and OsString as the types written in the impls' headers.\n- env_logger: a `use std::borrow::Borrow;` of one module put Borrow in scope in every module, so RefCell's\n  `borrow` through an Rc was taken for Borrow's (E0277). Borrow is now in scope only where it is imported, as\n  BorrowMut is. A binding named like a std module that a `use` gives (`fmt`) was renamed to the module's path.\n- whoami: a `Cow<'static, str>` is now an `Into<Box<dyn Error + Send + Sync>>`, and `l == Some(&lang)` of an\n  `Option<&[u8]>` and an array unifies only the elements.\n- signal-hook: the prelude's `impl<T: AsFd + ?Sized> AsFd for Arc<T>` (and AsRawFd's, and Rc's) now holds only\n  where T has the trait, so `w.wake()` of an `Arc<dyn Wake>` is the object's method. zustc now also reports the\n  E0277 of `f(&w)` for `fn f<T: AsFd>` that rustc gives.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, part 305: a Vec's slice methods, ranges through a Deref, and impls for a pointer to a sized parameter\n\nFour crates of the survey stopped at false errors that rustc does not give:\n\n- whoami: `split` of a Vec is the slice's, through the Vec's Deref, so its items are `&[u8]`. Type inference now\n  gives a Vec's call of a slice method that the prelude writes as `__exr_slice_<name>` the slice method's type.\n- blake3 and globset: a range index of a struct whose Deref target is an array or a Vec is a slice of the element,\n  in type inference and in the checker's own inference of a borrow.\n- metrics: `Self::f(..)` in an impl for a slice (and `<[T] as Tr>::f(..)`) is the impl's fn. A program's impl for\n  `Box<T>`, `&T`, `Rc<T>` or `Arc<T>` whose T is not `?Sized` is no impl for a trait object, a slice or str: method\n  lookup passes over it to the object's method, as rustc's does, and zustc now reports the E0277 of `f(&a)` for\n  `fn f<X: Tr>` of an `Arc<dyn Tr>` or a `Box<dyn Tr>` that rustc gives.\n\nA program's own `next_back` no longer brings the prelude's methods of the impls of DoubleEndedIterator and\nExactSizeIterator without the traits (\"cannot find trait `ExactSizeIterator`\").\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Give main's new Borrow-bound probe the call's place, as part 304's borrow_rewrite takes\n\nMain's probe of a receiver whose type parameter is bounded by Borrow (`borrow_rewrite` before autoderef) was written\nfor the three-argument borrow_rewrite. Part 304 added the call's place, so that std's Borrow is in scope only where\nit is imported.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 305's report: its KPIs\n\nAll of them are within 0.05% of part 304's or below them. check was +0.17% with a second table of the prelude's\nitems, which part 305's commit already makes one with is_iterator_trait's.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Read Borrow's import paths by their last segments, and keep a known slice's borrow through `x?.get(..n)`\n\n- Part 304's Borrow scopes took only `std::borrow::Borrow` (and core's, alloc's), so the scoped check rejected\n  `s.borrow()` under `use crate::{std::{borrow::Borrow, ..}}` with the root's `extern crate std;`\n  (tests/acg/crate_std_path_beside_module.rs: \"no method `borrow` on `&str`\"). The scopes now read a path by its last\n  segments, as the crate's flag Program::borrow_imported does.\n- Main's binding of the receiver of `x?.get(..n)` (`get#receiver`) kept the slice's borrow of the receiver's storage\n  only where the receiver's type was not known. Part 305 gives a Vec's `v.strip_prefix(p)` the slice method's type,\n  so main's `checked_subslices_borrow_the_original_storage` lost its E0515. The binding is now also for a receiver\n  known to be a shared slice, which also gives the E0515 of a slice's `s.strip_prefix(p)?.get(..2)` that rustc gives.\n\nThe reports of parts 304 and 305 say so, and correct what they said of run_examples.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* The docs manifest: part 305's report's translation comparison\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-25T22:39:27Z",
+          "tree_id": "f33f627e6f2020a7893afebfe1beccaf92b01768",
+          "url": "https://github.com/mizchi/zust/commit/394c0d98283548daced9f1b815108cdc09d1a991"
+        },
+        "date": 1798239538833,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "gen1000 build cold",
+            "value": 113.5,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build noop",
+            "value": 0.871,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build edit 1 fn",
+            "value": 17.288,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 check",
+            "value": 1.675,
+            "unit": "ms"
+          },
+          {
+            "name": "gen1000 build cold peak RSS",
+            "value": 45.148,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen1000 binary",
+            "value": 322.375,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 cache",
+            "value": 409.5,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen1000 build noop instructions",
+            "value": 0.549,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 build edit 1 fn instructions",
+            "value": 131.787,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen1000 check instructions",
+            "value": 782.739,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build cold",
+            "value": 466.189,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build noop",
+            "value": 0.893,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build edit 1 fn",
+            "value": 54.458,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 check",
+            "value": 3.94,
+            "unit": "ms"
+          },
+          {
+            "name": "gen5000 build cold peak RSS",
+            "value": 94.992,
+            "unit": "MiB"
+          },
+          {
+            "name": "gen5000 binary",
+            "value": 1556.719,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 cache",
+            "value": 2014.969,
+            "unit": "KiB"
+          },
+          {
+            "name": "gen5000 build noop instructions",
+            "value": 0.549,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 build edit 1 fn instructions",
+            "value": 557.761,
+            "unit": "M instr"
+          },
+          {
+            "name": "gen5000 check instructions",
+            "value": 3905.411,
+            "unit": "M instr"
+          },
+          {
+            "name": "rt/fib run (-O)",
+            "value": 63.86,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/hashmap run (-O)",
+            "value": 100.841,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/matmul run (-O)",
+            "value": 37.883,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/nbody run (-O)",
+            "value": 66.52,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sieve run (-O)",
+            "value": 77.196,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/sort run (-O)",
+            "value": 163.412,
+            "unit": "ms"
+          },
+          {
+            "name": "rt/strings run (-O)",
+            "value": 48.408,
             "unit": "ms"
           }
         ]
