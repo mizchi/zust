@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798224775577,
+  "lastUpdate": 1798224785947,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -375220,6 +375220,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 486.734,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d2aaef352283ec8f34095d2a7d4757e77ca2736d",
+          "message": "Reuse registry host libraries across native proc macro workers in one target (#2752)\n\nPart of #1667 and #29.",
+          "timestamp": "2026-12-26T02:18:55+09:00",
+          "tree_id": "9931c7f8ef0905d7090e6b1593a0e3e31c4d867a",
+          "url": "https://github.com/mizchi/zust/commit/d2aaef352283ec8f34095d2a7d4757e77ca2736d"
+        },
+        "date": 1798224784327,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.236,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.514,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.364,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 113.963,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 2.206,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.33,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 6.362,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 709.457,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 506.637,
             "unit": "MiB"
           }
         ]
