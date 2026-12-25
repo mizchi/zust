@@ -13,7 +13,7 @@ impl<D, C> Lines<D, C> {
         Lines(PhantomData, i.into_iter().collect())
     }
 }
-trait Draw<D> {
+trait Draw<D, Mapper = ()> {
     fn get(&self) -> i32;
 }
 impl<D> Draw<D> for Element<D, i32> {

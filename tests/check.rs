@@ -2979,6 +2979,24 @@ impl IntoPointer<*mut Other> for *mut Whole {
 }
 
 #[test]
+fn infer_subject_arguments_through_partial_trait_defaults() {
+    let src = "use std::marker::PhantomData;
+        trait Draw<D, B = ()> { fn code(&self) -> usize; }
+        struct Series<D>(PhantomData<D>);
+        impl<D> Draw<D> for Series<D> { fn code(&self) -> usize { 7 } }
+        fn run<D, E: Draw<D>>(_d: D, elem: E) -> usize { elem.code() }
+        fn main() { assert_eq!(run(4u32, Series(PhantomData)), 7); }";
+    for default in ["()", "D", "Self", "Vec<D>"] {
+        let good = src.replace("B = ()", &format!("B = {default}"));
+        let ds = Session::new(Options { jobs: 1, ..Options::default() }).check(&good);
+        assert!(ds.is_empty(), "{default}: {ds:?}");
+    }
+    let bad = src.replace("Draw<D> for", "Draw<D, bool> for").replace("Series(PhantomData)", "Series::<u32>(PhantomData)");
+    let ds = Session::new(Options { jobs: 1, ..Options::default() }).check(&bad);
+    assert!(ds.iter().any(|d| d.msg.contains("Draw") && d.msg.contains("E0277")), "{ds:?}");
+}
+
+#[test]
 fn trait_argument_inference_preserves_omitted_defaults() {
     let source = r#"
 use std::mem::MaybeUninit;

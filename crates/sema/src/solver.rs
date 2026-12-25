@@ -4107,14 +4107,25 @@ impl<'p> Solver<'p> {
                         } else if b.contains('<') && prog.user_traits.contains(tr) && prog.impl_targs.contains_key(tr)
                             && let Some((_, args)) = crate::ast_summary::bound_args(b)
                             && !args.is_empty()
-                            && prog.trait_ngen.get(tr) == Some(&(args.len() + 1))
+                            && let Some(&count) = prog.trait_ngen.get(tr)
+                            && (count == args.len() + 1 || count > args.len() + 1 && prog.has_trait_type_defaults(tr))
                         {
                             let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
                             // (a projection of another parameter by the trait its bound names: tower's `impl<S, Inner,
                             // Outer> Layer<S> for Stack<Inner, Outer> where Inner: Layer<S>, Outer: Layer<Inner::Service>`,
                             // `<Inner as Layer<S>>::Service`, which the impl the outer layer picks then passes on to a
                             // `layer_fn` closure's parameter, tonic's `ServiceBuilder::new().layer_fn(|s| ..)`)
-                            args.iter().map(|arg| prog.resolve_callable_bound_type(arg, &names, generics, None).ok().map(|ty| self.known_g(ty, &mut pv))).collect()
+                            let written = args.iter().map(|arg| prog.resolve_callable_bound_type(arg, &names, generics, None).ok());
+                            if count == args.len() + 1 {
+                                written.map(|ty| ty.map(|t| self.known_g(t, &mut pv))).collect()
+                            } else {
+                                // Impl headers include defaulted arguments. Expand
+                                // the bound with the same parameters before matching.
+                                written.collect::<Option<Vec<_>>>().and_then(|mut types| {
+                                    prog.fill_trait_type_defaults(tr, Ty::Param(g as u8), &mut types).ok()?;
+                                    Some(types.into_iter().map(|t| self.known_g(t, &mut pv)).collect())
+                                })
+                            }
                         } else {
                             None
                         };
