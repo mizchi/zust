@@ -5815,6 +5815,10 @@ impl Session {
         }
         if may_use(b"type_id") && may_use(b"any") && prog.has_receiver_competition("type_id") {
             prog.any_import_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "any import scopes", lexer::any_import_scopes);
+            prog.trait_import_item_cols.clone_from(&item_cols);
+            if prog.item_lines.is_empty() {
+                prog.item_lines = items.iter().map(|it| it.line as u32).collect();
+            }
             prog.trait_import_hoists.clone_from(&marks);
         }
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program

@@ -988,7 +988,12 @@ impl Cx<'_> {
                     temp = Some(t0);
                 }
             }
-            if let (true, Expr::Ref(m, inner)) = (self.bk_on(), strip_paren(fexpr)) {
+            // for_inner lowers a borrowed map to iter_mut(). The iterator
+            // already holds the exclusive loan of the map through the loop.
+            if let (true, Expr::Ref(m, inner)) = (self.bk_on(), strip_paren(fexpr))
+                && !(*m && matches!(self.peek(inner), Some(Ty::Struct(sid))
+                    if matches!(self.std_struct_name(sid), "HashMap" | "BTreeMap")))
+            {
                 // A subslice's bounds and address are evaluated before the loop holds its loan.
                 let t0 = self.bk.call_temps.len();
                 if let Some(ln) = self.bk_loan_only(inner, *m) {

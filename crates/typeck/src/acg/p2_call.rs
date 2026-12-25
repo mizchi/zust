@@ -3136,14 +3136,9 @@ impl Cx<'_> {
         if self.user_code && self.explicit_trait.is_none()
             && self.prog.has_receiver_competition(method)
             && let Some(rt) = self.peek(recv)
-            && let Some((id, derefs, borrow)) = self.prog.competing_receiver(rt, method)
-            // Any is outside the standard prelude. Its blanket &self method
-            // precedes an inherent &mut self only if Any is in scope here.
-            && !(method == "type_id" && matches!(self.prog.sigs[id as usize].impl_trait.as_deref(), Some("Any" | "__p_Any")) && {
+            && let Some((id, derefs, borrow)) = self.prog.competing_receiver(rt, method, || {
                 let (line, col) = self.origin.scope_pos(msp.at);
-                let at = self.prog.trait_import_position(line, col.saturating_sub(1));
-                !self.prog.any_import_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi)
-                    .is_some_and(|&(_, _, mask)| mask != 0)
+                Some(self.prog.trait_import_position(line, col.saturating_sub(1)))
             })
         {
             self.check_unsafe_call(id, msp.at)?;
@@ -9797,6 +9792,10 @@ impl Cx<'_> {
         // parameter's that has the same type in this instance)
         let inst = |pn: &str| self.env.params.iter().find(|(n, _)| n == pn).map(|p| p.1);
         let resolve_target = |text: &str| {
+            // In a method bound Borrow<Self>, use the instantiated impl owner.
+            if text == "Self" && let Some(sid) = self.self_sid {
+                return Some(Ty::Struct(sid));
+            }
             inst(text).or_else(|| self.resolve_body_ty(&crate::ast_summary::ty_of_text(text, None)?).ok())
         };
         let bound = borrow_bound.as_deref().and_then(resolve_target);

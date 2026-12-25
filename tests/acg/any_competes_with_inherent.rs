@@ -14,7 +14,7 @@ fn imported() {
 
 fn main() {
     let mut c = Cloner(5);
-    let mut id = 1u32;
+    let mut id = 1;
     c.type_id(&mut id);
     println!("{}", id);
     imported();

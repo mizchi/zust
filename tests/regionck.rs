@@ -27210,3 +27210,22 @@ fn collecting_stripped_lines_releases_only_the_consumed_pattern_borrow() {
     println!("{}", iter.count());
 }"#, &[(5, "E0502")], "an unconsumed adapter still borrows the pattern");
 }
+
+#[test]
+fn mutable_map_field_iterators_borrow_the_map_once() {
+    let src = r#"use std::collections::HashMap;
+struct State { map: HashMap<usize, u32>, count: usize }
+impl State {
+    fn update(&mut self) {
+        for (_, value) in &mut self.map {
+            self.count += 1;
+            *value += 1;
+        }
+    }
+}
+fn main() {}"#;
+    for code in [src.to_string(), src.replace("HashMap", "BTreeMap")] {
+        errors_at(&code, &[], "a disjoint field can change");
+        errors_at(&code.replace("self.count += 1", "self.map.clear()"), &[(6, "borrow")], "the iterator holds the map");
+    }
+}

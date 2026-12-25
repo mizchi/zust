@@ -12971,7 +12971,7 @@ impl Program {
 
     /// The source origin (line base, first column) of fn id's item, for inference outside its compilation.
     pub fn trait_import_origin(&self, id: u32) -> Option<(u32, u32)> {
-        if !self.has_scoped_scalar_methods() && self.io_trait_scopes.is_none() {
+        if !self.has_scoped_scalar_methods() && self.io_trait_scopes.is_none() && self.any_import_scopes.is_empty() {
             return None;
         }
         let item = self.item_of.get(id as usize).copied().flatten()? as usize;
@@ -21765,7 +21765,7 @@ impl Program {
     /// the same name for references, rank the *adjusted receiver types*.
     /// For example, for an expression of type &S, a trait's fn(&&S) comes
     /// before an inherent fn(S). An inherent fn(&S) wins at the first step.
-    pub fn competing_receiver(&self, rt: Ty, name: &str) -> Option<(u32, usize, Option<bool>)> {
+    pub fn competing_receiver(&self, rt: Ty, name: &str, position: impl FnOnce() -> Option<(u32, u32)>) -> Option<(u32, usize, Option<bool>)> {
         let mut base = rt;
         while let Ty::Ref(_, i) = base { base = *i; }
         let Ty::Struct(sid) = base else { return None };
@@ -21791,6 +21791,16 @@ impl Program {
         }
         let id = other?;
         let alt = &self.sigs[id as usize];
+        // Any is outside the prelude. Its blanket &self method can precede
+        // an inherent &mut self only where the caller has imported the trait.
+        if name == "type_id" && matches!(alt.impl_trait.as_deref(), Some("Any" | "__p_Any")) {
+            let at = position()?;
+            if !self.any_import_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi)
+                .is_some_and(|&(_, _, mask)| mask != 0)
+            {
+                return None;
+            }
+        }
         if !alt.has_self || !self.ref_trait_in_scope(alt.impl_trait.as_deref()?) || self.multi_trait_methods.contains(name)
             || alt.generics.iter().any(|(_, bs)| !bs.is_empty()) { return None; }
         let matches = |pattern: Ty, actual: Ty| {

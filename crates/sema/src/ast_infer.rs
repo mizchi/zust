@@ -10355,7 +10355,11 @@ impl Inf<'_> {
             let receiver = self.expr(recv);
             self.pre_recv = Some((recv as *const Expr as usize, receiver));
             if let Some(ty) = self.resolve(receiver)
-                && let Some((id, derefs, borrow)) = self.prog.competing_receiver(ty, n)
+                && let Some((id, derefs, borrow)) = self.prog.competing_receiver(ty, n, || {
+                    let (line_base, first_col) = self.source_origin?;
+                    let col = at.col + if at.line == 1 { first_col } else { 0 };
+                    Some(self.prog.trait_import_position(line_base + at.line, col))
+                })
                 && let Some(result) = self.apply_pick(ty, id, derefs, borrow, tf, args, expected)
             {
                 return result;
