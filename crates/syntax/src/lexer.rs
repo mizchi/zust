@@ -5329,6 +5329,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             let body = b < toks.len() && is_sym(b, b'{') && close[b] != usize::MAX;
             let be = if body { close[b] } else { b.min(toks.len() - 1) };
             let mut loop_bindings = vec![];
+            let mut closure_parameters = vec![];
             for q in pattern_names(p + 1, pe, &parameter_binding) {
                 bound.push((tok(q), q, q));
                 if body { bound.push((tok(q), b + 1, be)); }
@@ -5411,6 +5412,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                         }
                         c += 1;
                     }
+                    closure_parameters.push(q + 1..c);
                     // (most closures' parameters have no such name: nothing more to read of them)
                     if !(q + 1..c.min(be)).any(|j| toks[j].0 == 0 && is_renamed(tok(j))) {
                         continue;
@@ -5450,6 +5452,14 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 // (only a type comes after `*mut` / `*const` and `->`: `fn mktime(tm: *mut tm)` names the struct tm there,
                 //  not the parameter)
                 let type_only = |q: usize| {
+                    // In a function body, `field: &name` may borrow a local.
+                    // A let annotation is marked separately in type_ctx.
+                    let amp = if q > 0 && is_id(q - 1, b"mut") { q.checked_sub(2) } else { q.checked_sub(1) };
+                    if amp.is_some_and(|i| i > b + 1 && is_sym(i, b'&') && annotation_colon(i - 1)
+                        && toks[i - 2].0 == 0 && hoist_field_label(toks, s, i - 2)
+                        && !closure_parameters.iter().any(|r| r.contains(&q))) {
+                        return false;
+                    }
                     q >= 2 && (is_id(q - 1, b"mut") || is_id(q - 1, b"const")) && is_sym(q - 2, b'*')
                         || q >= 2 && is_sym(q - 1, b'>') && is_sym(q - 2, b'-')
                         // (`fn f(t: &t)` / `&'a t` / `&mut t`: a reference type after a `:`)

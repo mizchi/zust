@@ -11781,6 +11781,21 @@ impl Inf<'_> {
         {
             callee = Some(pick);
         }
+        // As in method_call_inner, a hidden trait impl must not determine
+        // the result of a visible blanket method in a generic argument.
+        if self.named_trait.is_none() && prog.blanket.contains_key(n)
+            && let (Some(sid), Some(id)) = (sid, callee)
+            && let Some(tr) = prog.sigs[id as usize].impl_trait.as_deref()
+            && prog.tdb.user.contains(tr) && prog.struct_trait_hidden(tr)
+            && !self.body_root().is_some_and(|root| prog.sigs[root as usize].impl_trait.as_deref() == Some(tr))
+            && let Some(visible) = prog.self_default_method_matching(sid, n, |other| {
+                let sig = &prog.sigs[other as usize];
+                other != id && sig.impl_trait.as_deref().or(sig.trait_of.as_deref())
+                    .is_some_and(|name| prog.struct_trait_named(name) && !prog.struct_trait_hidden(name))
+            })
+        {
+            callee = Some(visible);
+        }
         // Tuple impls share a method table even when their element types differ.
         // Ignore an out-of-scope trait and let the visible impl infer an integer
         // literal in the receiver before the literal defaults to i32.

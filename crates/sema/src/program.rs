@@ -7130,6 +7130,14 @@ impl Program {
                     }
                 }
                 p.add_to_group(last);
+                // The source spells both Cow<[T]> and Cow<T> as Cow. Index a
+                // user method under its resolved prelude representation too.
+                if ii < user && name.starts_with("Cow::") && p.cow_slice_base.is_some()
+                    && let Some(Ty::Struct(id)) = self_ty
+                    && p.cow_sized_base == Some(p.base_of(id))
+                {
+                    p.index.entry(format!("__CowSized::{}", &name[5..])).or_insert(p.names.len() as u32);
+                }
                 p.index.insert(name.clone(), p.names.len() as u32);
                 p.names.push(name.clone());
                 p.item_of.push((!ss.is_extern).then_some(ii as u32));
@@ -7979,6 +7987,13 @@ impl Program {
                 let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                 let resolved = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok());
                 p.record_impl_head(sid, tr, sm, resolved);
+                if p.is_prelude_cow_slice(sid) && let Some(Ty::Struct(id)) = resolved {
+                    let base = p.base_of(id);
+                    if p.cow_sized_base == Some(base) {
+                        p.impls.insert((base, tr.clone()));
+                        p.record_impl_head(base, tr, sm, resolved);
+                    }
+                }
             }
             // (all of its lifetimes 'static: `impl Copy for Foo<'static>`, `impl Copy for Foo<&'static u32>` (a path
             // written without lifetimes is no lifetime of its own). One with others (`impl<'b> Copy for Foo<'static,
