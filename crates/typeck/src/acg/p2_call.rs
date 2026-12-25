@@ -8691,6 +8691,7 @@ impl Cx<'_> {
         let referent = referent || self.bk_on() && self.items_of_iterated(id) && !recv_is_place && self.bk_iter_copies_referent(recv);
         let collect = self.bk_on() && self.prog.names[id as usize] == "Iterator::collect"
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from);
+        let referent = referent || collect && self.collect_reborrows_reader(recv, recv_ty);
         let captured_slice = collect.then(|| self.bk_slice_capture(recv)).flatten();
         let detached_collect = if collect && let Some(copies_referent) = captured_slice.as_ref().map(|_| false).or_else(|| self.bk_mapped_items(recv)) {
             self.bk.mapped_collections.insert(e as *const Expr as usize, copies_referent);
@@ -11919,6 +11920,44 @@ impl Cx<'_> {
             item.is_some_and(|i| i < prog.prelude_from)
                 && sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr))
         })
+    }
+
+    /// A lending iterator can keep a reader borrowed for the duration of
+    /// collect while yielding references to the reader's backing data.
+    /// Only separate a fresh receiver loan from an independent Item.
+    fn collect_reborrows_reader(&self, recv: &Expr, recv_ty: Ty) -> bool {
+        use crate::types::R_ELIDED_ADT;
+        let Expr::Try(call) = strip_paren(recv) else { return false };
+        let Expr::MethodCall(reader, method, _, _, _) = strip_paren(call) else { return false };
+        let Ty::Struct(iter) = recv_ty else { return false };
+        let Some(Ty::Ref(true, &Ty::Struct(owner))) = self.peek(reader) else { return false };
+        let Some(id) = self.prog.self_method(owner, method) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        let Some(r) = sig.regions.as_deref() else { return false };
+        let Some(&[loan, data]) = r.slots.first().map(Vec::as_slice) else { return false };
+        if !matches!(sig.params.first(), Some(Ty::Ref(true, _))) || sig.impl_trait.is_some()
+            || !r.outlives.is_empty() || !r.ty_outlives.is_empty() || data >= r.outer || loan < r.outer
+            || loan as usize >= r.lts.len() || r.slots.last().is_none_or(|v| v.as_slice() != [R_ELIDED_ADT, data, loan])
+        {
+            return false;
+        }
+        let Ty::Struct(result) = sig.ret else { return false };
+        let Some(Ty::Struct(output)) = self.prog.structs[result as usize].args.first() else { return false };
+        if self.std_struct_name(result) != "Result" || self.prog.base_of(*output) != self.prog.base_of(iter) {
+            return false;
+        }
+        let mut defs = self.prog.assocs.iter().enumerate().filter(|(_, a)| {
+            a.trait_name == "Iterator" && a.name == "Item" && matches!(a.self_ty, Ty::Struct(s) if self.prog.base_of(s) == self.prog.base_of(iter))
+        });
+        let Some((i, def)) = defs.next() else { return false };
+        if defs.next().is_some() { return false; }
+        if let Some((codes, slots, constraints, _)) = self.prog.assoc_regions.get(&(i as u32)) {
+            return slots.len() == 2 && slots[0] != slots[1] && constraints.is_empty()
+                && codes.iter().all(|&c| c == R_ELIDED_ADT || c == slots[0]) && codes.contains(&slots[0]);
+        }
+        let Ty::Struct(item) = def.value else { return false };
+        let args = &self.prog.structs[item as usize].args;
+        self.std_struct_name(item) == "Result" && matches!(args.as_slice(), [Ty::Param(_), err] if !borrowck::has_refs(self.prog, *err, 0))
     }
 
     /// The receiver's sources (from recv_mark) of an iterator's items (items_of_iterated) when it iterates `&mut X` of
