@@ -4432,12 +4432,33 @@ impl Cx<'_> {
         // Lower unchecked indexing of arrays, slices, strings and Vecs through
         // ordinary indexing, while requiring an unsafe context.
         if matches!(method, "get_unchecked" | "get_unchecked_mut") && margs.len() == 1 {
-            let seq = match self.peek(recv).map(|t| self.strip_refs(t)) {
+            // Indexing already follows Box and Pin. Pin<&mut T> also has its
+            // own zero-argument get_unchecked_mut, so leave that name to method lookup.
+            let receiver = self.peek(recv).map(|t| self.strip_refs(t));
+            let target = match receiver {
+                Some(Ty::Box(inner)) => Some(*inner),
+                Some(Ty::Struct(pin)) if self.prog.is_prelude_pin(pin) => {
+                    match self.prog.structs[pin as usize].args.as_slice() {
+                        [Ty::Box(inner)] => Some(**inner),
+                        [Ty::Ref(_, inner)] if method == "get_unchecked" => Some(**inner),
+                        _ => None,
+                    }
+                }
+                other => other,
+            };
+            let seq = match target {
                 Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
                 Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
                 _ => false,
             };
             if seq {
+                if method == "get_unchecked_mut"
+                    && let Some(ty @ Ty::Struct(pin)) = receiver
+                    && self.prog.is_prelude_pin(pin)
+                    && target.is_some_and(|inner| self.prog.not_unpin(inner, 0).is_some())
+                {
+                    return err(msp.start, format!("cannot borrow data in dereference of `{}` as mutable (E0596)", self.prog.tn(ty)));
+                }
                 self.check_unsafe_op(method, msp.at)?;
                 let ix = Expr::Index(Box::new(paren(recv.clone())), Box::new(margs[0].clone()), Default::default());
                 let ne = Expr::Ref(method == "get_unchecked_mut", Box::new(ix));
