@@ -3287,7 +3287,12 @@ impl Insts {
                     }
                     prog.tdb.holds_in(prog, t, bound, &gn, &args)
                 };
-                if own && !prog.has_param(t) && !prog.names_placeholder(t, 0) && !args.iter().any(|&a| prog.names_placeholder(a, 0) && tr.contains('<')) {
+                // The name-only check for AsRef accepts any slice element.
+                // Ask the solver with the actual arguments for a known view.
+                let slice_view = !own && tr.contains('[') && crate::traits::trait_name(tr) == "AsRef"
+                    && prog.item_of[base as usize].is_some_and(|i| i < prog.prelude_from)
+                    && crate::traits::standard_as_ref_slice_element(prog, t).is_some();
+                if (own || slice_view) && !prog.has_param(t) && !prog.names_placeholder(t, 0) && !args.iter().any(|&a| prog.names_placeholder(a, 0) && tr.contains('<')) {
                     let h = holds(tr);
                     held = Some(h);
                     match h {

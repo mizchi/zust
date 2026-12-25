@@ -95,19 +95,25 @@ impl Cx<'_> {
         let iter_e: Option<&'static Expr> = iter_e.map(|e| self.keep_expr(e));
         self.scopes.push(vec![]);
         // An array is first put in a local and then iter() is called (since a literal `[1, 2].iter()` is not a place)
-        match (at, strip_paren(arg)) {
-            (Some(Ty::Array(..)), _) => {
-                let (v, t) = self.expr(arg, None)?;
-                self.bind("__exr_arr".into(), t, v);
-            }
+        let array = match (at, strip_paren(arg)) {
+            (Some(Ty::Array(..)), _) => Some(arg),
             (Some(Ty::Ref(_, Ty::Array(e, _))), Expr::Ref(_, inner)) => {
                 if self.needs_drop(**e) {
                     return err(SP, "`extend` with an array of values that need drop is not supported");
                 }
-                let (v, t) = self.expr(inner, None)?;
-                self.bind("__exr_arr".into(), t, v);
+                Some(inner.as_ref())
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(array) = array {
+            // The iterator borrows the temporary, but a copied element
+            // still holds any references from the array expression.
+            self.bk_frame();
+            let value = self.expr(array, None);
+            let srcs = self.bk_frame_end();
+            let (v, t) = value?;
+            self.bind("__exr_arr".into(), t, v);
+            self.bk_def_named("__exr_arr", &srcs, array);
         }
         // (what the iterator holds (`v.iter()` of `v.extend(&v)`): the `__exr_ext` local holds it until the call)
         self.bk_frame();
