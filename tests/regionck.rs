@@ -4524,6 +4524,33 @@ fn part19_fn_item_subtyping() {
 }
 
 #[test]
+fn vector_splits_borrow_the_container_and_preserve_element_lifetimes() {
+    for method in ["split_last", "split_first"] {
+        let src = format!(r#"
+fn f<'a>(v: &Vec<&'a str>) -> &'a str {{
+    let Some((&x, rest)) = v.{method}() else {{ panic!() }};
+    let path = if x == "self" {{ rest }} else {{ v.as_slice() }};
+    *path.last().unwrap()
+}}
+fn main() {{}}"#);
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{ds:?}");
+        let ds = check(&src.replace("-> &'a str", "-> &'static str"));
+        assert!(ds.iter().any(|(_, msg)| msg.contains("must outlive")), "{ds:?}");
+        let view = format!(r#"
+fn f<'a, 'b>(v: &'b Vec<&'a str>) -> &'b [&'a str] {{
+    let Some((_, rest)) = v.{method}() else {{ panic!() }};
+    rest
+}}
+fn main() {{}}"#);
+        let ds = check(&view);
+        assert!(ds.is_empty(), "{ds:?}");
+        let ds = check(&view.replace("-> &'b", "-> &'a"));
+        assert!(ds.iter().any(|(_, msg)| msg.contains("must outlive")), "{ds:?}");
+    }
+}
+
+#[test]
 fn named_closure_calls_only_propagate_captures_in_the_result() {
     for call in ["get()", "None.or_else(|| get())", "true.then(|| get()).flatten()"] {
         let src = format!(r#"
