@@ -3299,6 +3299,38 @@ fn copied_receivers_preserve_borrows_of_the_payload_and_callback() {
 }
 
 #[test]
+fn taking_an_item_through_and_then_releases_only_the_queue_slot() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (queue, method) in [
+        ("std::vec::IntoIter<&'a str>", "next"),
+        ("Vec<&'a str>", "pop"),
+        ("std::collections::VecDeque<&'a str>", "pop_front"),
+    ] {
+        let src = format!("fn take<'a>(v: &mut Vec<{queue}>) -> Option<&'a str> {{
+            let e = v.get_mut(0).and_then(|q| q.{method}());
+            v.clear();
+            e
+        }} fn main() {{}}");
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+    let ds = check(r#"fn leak<'a>() -> Option<&'a str> {
+        let s = String::from("abc");
+        let mut v = vec![vec![s.as_str()].into_iter()];
+        v.get_mut(0).and_then(|q| q.next())
+    } fn main() {}"#);
+    assert!(ds.iter().any(|d| d.msg.contains("`s`") && d.msg.contains("E0515")), "{ds:?}");
+    let ds = check("struct IntoIter(String);
+        impl IntoIter { fn next(&mut self) -> Option<&str> { Some(&self.0) } }
+        fn take(v: &mut Vec<IntoIter>) -> Option<&str> {
+            let e = v.get_mut(0).and_then(|q| q.next());
+            v.clear();
+            e
+        } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("mutably borrowed")), "{ds:?}");
+}
+
+#[test]
 fn loop_loans_end_at_break_and_ref_patterns_copy_out_referents() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     // (the iterated loan is used where the loop asks for its next item: still live through a `continue`, a later
