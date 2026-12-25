@@ -21411,3 +21411,25 @@ fn main() {}
         .replace("let first = opt.clone()", "let first = None::<&Font>");
     assert!(!check(&own_method).is_empty());
 }
+
+#[test]
+fn borrowed_set_membership_does_not_force_unsized_keys() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+use std::collections::HashSet;
+fn main() {
+    let words = vec![String::from("word")];
+    let mut cache = None;
+    let found = cache.get_or_insert_with(|| {
+        words.iter().map(|s| s.as_str()).collect::<HashSet<_>>()
+    }).contains("word");
+    assert!(found);
+}
+"#;
+    for set in ["HashSet", "BTreeSet"] {
+        let source = source.replace("HashSet", set);
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(!check(&source.replace("s.as_str()", "7u32")).is_empty());
+    }
+}
