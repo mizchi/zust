@@ -14062,18 +14062,15 @@ impl Cx<'_> {
             && !bounds.iter().any(|b| self.prog.bound_implies_sized(b))
     }
 
-    /// Complete the expected Vec type from Extend's item when only one standard impl can apply.
+    /// Complete a collection type from a unique FromIterator or Extend item bound.
     #[cold]
-    fn vec_type_from_extend_bound(&self, hint: Ty, sig: &FnSig, index: usize, sol: &[Option<Ty>]) -> Option<Ty> {
+    fn collection_from_bound(&self, hint: Ty, sig: &FnSig, index: usize, sol: &[Option<Ty>]) -> Option<Ty> {
         let Ty::Struct(collection) = hint else { return None };
-        if self.std_struct_name(collection) != "Vec" || self.prog.user_traits.contains("Extend") {
-            return None;
-        }
         let mut inputs = sig.generics[index].1.iter().filter_map(|bound| {
             let (name, inputs) = crate::ast_summary::bound_args(bound)?;
-            (name == "Extend").then_some(inputs)
+            (name == "FromIterator" || name == "Extend").then_some((name, inputs))
         });
-        let (Some(inputs), None) = (inputs.next(), inputs.next()) else { return None };
+        let (Some((bound, inputs)), None) = (inputs.next(), inputs.next()) else { return None };
         let [input] = inputs.as_slice() else { return None };
         let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
         let inst: Vec<_> = sol.iter().enumerate()
@@ -14083,6 +14080,28 @@ impl Cx<'_> {
             return None;
         }
         let base = self.prog.base_of(collection);
+        if bound == "FromIterator" {
+            // The prelude models these collections with __FromIter, which
+            // does not write an item argument. Keep the annotated hasher.
+            let mut args = self.prog.structs[collection as usize].args.clone();
+            match self.std_struct_name(collection) {
+                "HashMap" | "BTreeMap" => {
+                    let Ty::Struct(pair) = item else { return None };
+                    if !self.prog.is_tuple(pair) {
+                        return None;
+                    }
+                    let [key, value] = self.prog.structs[pair as usize].args.as_slice() else { return None };
+                    args.get_mut(..2)?.copy_from_slice(&[*key, *value]);
+                }
+                "Vec" | "HashSet" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "LinkedList" => *args.first_mut()? = item,
+                _ => return self.collection_type_from_item(hint, base, item, "FromIterator"),
+            }
+            let inferred = Ty::Struct(self.prog.instantiate(base, args).ok()?);
+            return (!has_hole(self.prog, inferred) && hole_fits(self.prog, hint, inferred)).then_some(inferred);
+        }
+        if self.std_struct_name(collection) != "Vec" || self.prog.user_traits.contains("Extend") {
+            return None;
+        }
         let matching_vec = |element| {
             let vec = Ty::Struct(self.prog.instantiate(base, vec![element]).ok()?);
             hole_fits(self.prog, hint, vec).then_some(vec)
@@ -14392,7 +14411,7 @@ impl Cx<'_> {
                     for (index, hinted) in s2.into_iter().enumerate() {
                         if sol[index].is_none() && let Some(ty) = hinted {
                             sol[index] = if has_hole(self.prog, ty) {
-                                self.vec_type_from_extend_bound(ty, &sig, index, &sol)
+                                self.collection_from_bound(ty, &sig, index, &sol)
                             } else {
                                 Some(ty)
                             };
@@ -14513,7 +14532,7 @@ impl Cx<'_> {
             }
             for index in 0..sol.len() {
                 let Some(hint) = sol[index].filter(|&ty| has_hole(self.prog, ty)) else { continue };
-                let Some(collection) = self.vec_type_from_extend_bound(hint, &sig, index, &sol)
+                let Some(collection) = self.collection_from_bound(hint, &sig, index, &sol)
                     .or_else(|| self.prog.tuple_from_projection(hint, &sig, index, &sol)) else {
                     return err(span, format!("cannot infer type parameter `{}`; annotate the type", sig.generics[index].0));
                 };
