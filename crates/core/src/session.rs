@@ -4787,6 +4787,10 @@ impl Session {
         // evaluation cannot; rustc's E0133 is on the same line)
         if let Some((ci, n)) = extern_static_in_value(&prog) {
             let line = items.get(prog.consts[ci].item as usize).map_or(0, |it| it.line);
+            // A runtime call is invalid before evaluating its arguments.
+            if let Some(error) = non_const_initializer_call(&prog, &prog.consts[ci], src0, line) {
+                return Err(error);
+            }
             return Err(format!("{line}:1: cannot access extern static `{n}` (E0080)"));
         }
         // For traits of one name in two modules, lookup uses the crate's own source before module flattening.
@@ -30364,6 +30368,7 @@ impl Session {
         // (a name a macro call's argument writes, reported at the call (`foo!(\n    x\n)` of `($id:ident) => { $id }`):
         // at the argument, as rustc)
         for x in d.iter_mut().zip(&placed).filter(|&(_, &placed)| !placed).map(|(x, _)| x) {
+            (x.line, x.col) = const_error_position(src, x.line, x.col, &x.msg);
             // Pattern positions are measured after qualifying imported variants.
             if x.msg.ends_with("(E0408)") {
                 x.col = self.ctx.map.fix_col(x.line as u32, x.col.saturating_sub(1) as u32) as usize + 1;
@@ -30731,6 +30736,37 @@ struct CheckedBodies {
     memo: Option<ChkMemo>,
     n_memo: usize,
     rec_missed: Vec<String>,
+}
+
+// Loan checking records the start of a let statement. Point a const
+// destructor error at its binding, even when separated by a comment.
+fn const_error_position(src: &str, line: usize, col: usize, diagnostic: &str) -> (usize, usize) {
+    let original = (line, col);
+    if !diagnostic.ends_with("(E0493)") && !diagnostic.starts_with("pointers cannot be cast to integers") {
+        return original;
+    }
+    let Some(row) = src.lines().nth(line.saturating_sub(1)) else { return original };
+    let Some((offset, _)) = row.char_indices().nth(col.saturating_sub(1)) else { return original };
+    if diagnostic.ends_with("(E0493)") && row[offset..].starts_with("let") {
+        let start = row.as_ptr().addr() - src.as_ptr().addr() + offset;
+        let text = &src[start..];
+        let mut i = skip_space(text.as_bytes(), 3);
+        for modifier in ["ref", "mut"] {
+            if text[i..].strip_prefix(modifier).is_some_and(|rest| rest.starts_with(char::is_whitespace)) {
+                i = skip_space(text.as_bytes(), i + modifier.len());
+            }
+        }
+        if text[i..].starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            let pos = crate::parse::pos_at(text, i, crate::parse::Pos { line: line as u32, col: col.saturating_sub(1) as u32 });
+            return (pos.line as usize, pos.col as usize + 1);
+        }
+    } else if diagnostic.starts_with("pointers cannot be cast to integers") {
+        // Expr::Ref stores only the operand's position.
+        if let Some(prefix) = row[..offset].trim_end().strip_suffix('&') {
+            return (line, prefix.chars().count() + 1);
+        }
+    }
+    original
 }
 
 /// Check concrete constant initializers even if no function refers to them. An associated
@@ -41503,6 +41539,36 @@ fn attr_gate(name: &str, args: &[&str]) -> Option<(&'static str, String)> {
         }
         _ => None,
     }
+}
+
+fn non_const_initializer_call(prog: &Program, c: &crate::program::ConstDef, src: &str, line: usize) -> Option<String> {
+    use crate::parse::{Expr, Pos, parse_expr_at, pos_at};
+    let start = const_init_eq(src, &c.name, Some(line), Some(&c.expr))? + 1;
+    let end = const_expression_end(src, start, b';');
+    let at = pos_at(src, start, Pos { line: 1, col: 0 });
+    let expr = parse_expr_at(&src[start..end], at).ok()?;
+    fn direct_call(expr: &Expr) -> Option<&crate::parse::Path> {
+        let mut value = expr;
+        while let Expr::Paren(x) | Expr::Cast(x, _) | Expr::Unary(_, x, _) | Expr::Ref(_, x) | Expr::RawRef(_, x) = value {
+            value = x;
+        }
+        let Expr::Call(callee, _) = value else { return None };
+        let Expr::Path(None, path) = crate::acg::strip_paren(callee) else { return None };
+        Some(path)
+    }
+    // Resolve in the prepared, module-qualified source. Keep the
+    // written call for its spelling and diagnostic position.
+    let path = direct_call(&expr)?;
+    let prepared = crate::parse::parse_expr(&c.expr).ok()?;
+    let resolved = direct_call(&prepared)?;
+    let id = prog.fn_by_p(&crate::program::PPath::of(resolved), None)? as usize;
+    let sig = prog.sigs.get(id)?;
+    if sig.is_const || sig.self_ty.is_some() || prog.item_of.get(id).copied().flatten()? >= prog.prelude_from {
+        return None;
+    }
+    let name = path.segs.iter().map(|seg| seg.name.as_str()).collect::<Vec<_>>().join("::");
+    let context = if c.stat.is_some() { "statics" } else { "constants" };
+    Some(format!("{}:{}: cannot call non-const function `{name}` in {context} (E0015)", path.pos.line, path.pos.col + 1))
 }
 
 /// A const or a static of the program's whose value names an extern block's static: (its index, the static's name).
