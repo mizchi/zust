@@ -1712,7 +1712,7 @@ pub struct Program {
     /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
     /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
     /// be in scope (bit i for the i-th name)
-    pub prim_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    pub prim_trait_scopes: OnceLock<(Vec<String>, Vec<crate::lexer::TraitNameScope>)>,
     /// The same of the traits whose impl gives a type a method taking `self` beside an inherent one of the name
     /// (method_named_traits), for self_method_at
     pub method_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
@@ -4108,7 +4108,8 @@ impl Program {
     /// (scope_guard): the module there never names them, nor imports a glob (prim_trait_scopes). rustc's probe passes
     /// over a trait not in scope, so a primitive's own method of the name is the call's
     fn traits_out_of_scope(&self, traits: &[(String, Option<bool>)]) -> u64 {
-        self.hidden_traits(&self.prim_trait_scopes, || self.prim_named_traits(), traits.iter().map(|(tr, _)| tr.as_str()))
+        let Some((names, bits)) = self.trait_bits_at_item(&self.prim_trait_scopes, || self.prim_named_traits()) else { return 0 };
+        Self::hidden_trait_bits(names, bits, traits.iter().map(|(tr, _)| tr.as_str()))
     }
 
     /// Whether the program's trait tr, one a `()` receiver's method call may use (unit_traits), is surely not in scope at
@@ -4201,6 +4202,10 @@ impl Program {
         }
         let Some(ii) = SCOPE_ITEM.with(|c| c.get()) else { return 0 };
         let Some((names, bits)) = self.trait_names_at(table, names, ii as usize) else { return 0 };
+        Self::hidden_trait_bits(names, bits, traits)
+    }
+
+    fn hidden_trait_bits<'a>(names: &[String], bits: u64, traits: impl Iterator<Item = &'a str>) -> u64 {
         if bits & 1 << 63 != 0 {
             return 0;
         }
@@ -4503,21 +4508,29 @@ impl Program {
     }
 
     fn pin_trait_hidden(&self, tr: &str) -> bool {
+        let Some((names, bits)) = self.trait_bits_at_item(&self.pin_trait_scopes, || self.pin_named_traits()) else { return false };
+        Self::hidden_trait_bits(names, bits, std::iter::once(tr)) != 0
+    }
+
+    // Two modules can end on the same line as a caller outside both.
+    // Use the item's position in the same text as the scope boundaries.
+    fn trait_bits_at_item<'a>(
+        &self, table: &'a OnceLock<(Vec<String>, Vec<crate::lexer::TraitNameScope>)>, names: impl FnOnce() -> Vec<String>,
+    ) -> Option<(&'a [String], u64)> {
         let source = self.expanded_struct_trait_source.as_deref().unwrap_or(&self.own_src);
-        let Some(position) = SCOPE_ITEM.with(|item| item.get())
-            .and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied() else { return false };
+        let position = SCOPE_ITEM.with(|item| item.get())
+            .and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied()?;
         if source.is_empty() || position.0 == 0 || position.0 > self.own_last_line {
-            return false;
+            return None;
         }
-        let (names, scopes) = self.pin_trait_scopes.get_or_init(|| {
-            let names = self.pin_named_traits();
+        let (names, scopes) = table.get_or_init(|| {
+            let names = names();
             let refs: Vec<_> = names.iter().take(63).map(String::as_str).collect();
             let scopes = if refs.is_empty() { vec![] } else { crate::lexer::trait_name_position_scopes(source, &refs) };
             (names, scopes)
         });
-        let Ok(bit) = names.binary_search_by(|name| name.as_str().cmp(trait_short_name(tr))) else { return false };
-        bit < 63 && scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
-            .is_some_and(|&(_, _, bits)| bits & ((1 << 63) | (1 << bit)) == 0)
+        let &(_, _, bits) = scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)?;
+        Some((names, bits))
     }
 
     /// The program's traits that declare a method of a name some primitive also has (user_trait_methods), by their own

@@ -3447,10 +3447,18 @@ impl Cx<'_> {
         }
         let scoped_traits = !self.prog.trait_scopes.is_empty();
         if self.user_code && !self.prog.user_trait_methods(method).is_empty() && !of_param() {
-            if let Some(rt) = receiver_type.filter(|&ty| !scoped_traits || Program::std_inherent(ty, method)) {
+            // Numeric builtins also participate when unrelated modules
+            // introduce traits with the same name. Probe before taking a
+            // blanket method on a reference to the number.
+            let numeric = scoped_traits && receiver_type.is_some_and(|ty| crate::acg::p8_misc::prim_builtin(self.strip_refs(ty), method));
+            if let Some(rt) = receiver_type.filter(|&ty| !scoped_traits || numeric || Program::std_inherent(ty, method)) {
                 let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, t)| t.clone());
                 match self.prog.prim_probe(rt, method, named.as_deref()) {
-                    Some(crate::program::PrimPick::Fn(f, derefs, autoref)) if !scoped_traits => return self.ref_impl_call(recv, f, derefs, autoref, gargs, margs, expected, msp),
+                    Some(crate::program::PrimPick::Fn(f, derefs, autoref)) if !scoped_traits || numeric
+                        && !self.prog.trait_scopes.iter().any(|(_, _, names)| self.prog.user_trait_methods(method).iter().any(|(tr, _)| names.contains(tr))) =>
+                    {
+                        return self.ref_impl_call(recv, f, derefs, autoref, gargs, margs, expected, msp);
+                    }
                     Some(crate::program::PrimPick::Own) => prim_own = true,
                     _ => {}
                 }
