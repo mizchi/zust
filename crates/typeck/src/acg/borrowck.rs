@@ -1393,11 +1393,11 @@ fn at(origin: super::ItemOrigin, sp: Sp) -> String {
     format!("{line}:{col}")
 }
 
-/// Each block's position in the reverse postorder rustc's MIR borrow check visits blocks in, as far as the blocks
-/// show it: of a loop's test, the way out comes before the body (the successor that leads back to the test is explored
+/// Each block's reverse postorder position. For diagnostics, approximate rustc's MIR traversal:
+/// of a loop's test, the way out comes before the body (the successor that leads back to the test is explored
 /// first, so it comes after); of an `if`, the `else` before the `then` (the first successor is explored first).
 /// Unreachable blocks: last
-fn rustc_rpo<'s>(n: usize, succ: &dyn Fn(usize) -> &'s [usize]) -> Vec<usize> {
+fn block_rpo<'s>(n: usize, diagnostics: bool, succ: &dyn Fn(usize) -> &'s [usize]) -> Vec<usize> {
     let reaches = |from: usize, to: usize| -> bool {
         let (mut seen, mut q) = (vec![false; n], vec![from]);
         while let Some(b) = q.pop() {
@@ -1414,7 +1414,7 @@ fn rustc_rpo<'s>(n: usize, succ: &dyn Fn(usize) -> &'s [usize]) -> Vec<usize> {
     };
     let order = |b: usize| -> Vec<usize> {
         let mut s = succ(b).to_vec();
-        if s.len() == 2 && reaches(s[1], b) && !reaches(s[0], b) {
+        if diagnostics && s.len() == 2 && reaches(s[1], b) && !reaches(s[0], b) {
             s.swap(0, 1);
         }
         s
@@ -1667,7 +1667,7 @@ fn add_sorted(v: &mut Vec<u32>, x: u32) -> bool {
 }
 
 impl State {
-    fn join(&mut self, o: &State) -> bool {
+    fn join(&mut self, o: &State, slots: &mut [usize]) -> bool {
         let mut ch = false;
         for x in &o.inited {
             if let Err(i) = self.inited.binary_search(x) {
@@ -1690,8 +1690,22 @@ impl State {
                 ch = true;
             }
         }
+        // Use a scratch index for large joins. Slots from earlier joins
+        // are harmless: check the local as well as the position. Keep the
+        // insertion order of holds (including locals with no loans).
+        let indexed = self.holds.len() >= 16 && o.holds.len() >= 16;
+        if indexed {
+            for (i, (l, _)) in self.holds.iter().enumerate() {
+                slots[*l as usize] = i;
+            }
+        }
         for (l, ls) in &o.holds {
-            match self.holds.iter_mut().find(|h| h.0 == *l) {
+            let entry = if indexed {
+                self.holds.get_mut(slots[*l as usize]).filter(|h| h.0 == *l)
+            } else {
+                self.holds.iter_mut().find(|h| h.0 == *l)
+            };
+            match entry {
                 Some(h) => {
                     for x in ls {
                         if let Err(i) = h.1.binary_search(x) {
@@ -2173,6 +2187,11 @@ impl Bk {
         // ---- moves and loans (forward)
         let mut st_in: Vec<Option<State>> = vec![None; n];
         st_in[0] = Some(State::default());
+        // For large CFGs visit acyclic predecessors before their join.
+        // A LIFO stack can otherwise walk the entire tail of a function
+        // for each arm of a match. Back edges still requeue as usual.
+        let rank = if n >= 32 { block_rpo(n, false, &succ) } else { vec![] };
+        let mut slots = if nl >= 16 { vec![0; nl] } else { vec![] };
         let mut work: Vec<usize> = vec![0];
         let mut on_work = vec![false; n];
         on_work[0] = true;
@@ -2198,7 +2217,7 @@ impl Bk {
             let ns = succ(b).len();
             for (i, &s) in succ(b).iter().enumerate() {
                 let ch = match &mut st_in[s] {
-                    Some(x) => x.join(&st),
+                    Some(x) => x.join(&st, &mut slots),
                     slot @ None => {
                         // (the last successor takes the state: it is not used after)
                         *slot = Some(if i + 1 == ns { std::mem::take(&mut st) } else { st.clone() });
@@ -2207,7 +2226,12 @@ impl Bk {
                 };
                 if ch && !on_work[s] {
                     on_work[s] = true;
-                    work.push(s);
+                    if rank.is_empty() {
+                        work.push(s);
+                    } else {
+                        let i = work.partition_point(|&b| rank[b] > rank[s]);
+                        work.insert(i, s);
+                    }
                 }
             }
         }
@@ -2266,7 +2290,7 @@ impl Bk {
         if dup {
             // (the loops a block is in: a use in fewer of the loops the move is in comes first, as rustc's MIR has the
             // way out of a loop before its body, where zustc's loops over a range test at their end)
-            let pos = rustc_rpo(n, &succ);
+            let pos = block_rpo(n, true, &succ);
             let loops = natural_loops(n, &succ);
             let origin = self.origin;
             let move_block = |at: &str| (0..n).find(|&b| evs[b].iter().any(|e| matches!(e, Ev::Acc(_, Acc::Move, sp) if self::at(origin, *sp) == at)));
@@ -2673,7 +2697,19 @@ impl Bk {
                             }
                             // A returned loan may point to another value of the future's type.
                             // Keep the loans held by the pointee without unwrapping them again.
-                            contents.extend_from_slice(st.held(self.loans[loan as usize].place.local));
+                            let held = st.held(self.loans[loan as usize].place.local);
+                            if access.len() > 1 && access.contains(&loan) {
+                                // A second projection can carry the first access loan.
+                                for &inner in held {
+                                    if access.contains(&inner) {
+                                        contents.extend_from_slice(st.held(self.loans[inner as usize].place.local));
+                                    } else {
+                                        contents.push(inner);
+                                    }
+                                }
+                            } else {
+                                contents.extend_from_slice(held);
+                            }
                             false
                         });
                         ls.extend(contents);
@@ -4690,6 +4726,23 @@ impl Cx<'_> {
     /// The loans held by a pinned future's value, as seen by its poll result.
     pub(crate) fn bk_pinned_contents(&mut self, pin: u32, future: Ty) -> u32 {
         let copy = self.bk_borrowed_contents(pin, future, BorrowedContents::Pin);
+        // In a Future::poll with an owned result, a projected pin can hold
+        // several Pin::as_mut access loans. Follow the handles back to the
+        // original owner while preserving what the pinned value borrows.
+        if !self.bk.pin_reborrows.is_empty()
+            && self.prog.sigs[self.root as usize].impl_trait.as_deref() == Some("Future")
+            && !self.prog.user_traits.contains("Future")
+            && !has_refs_with(self.prog, self.ret, true)
+        {
+            for &(loan, _) in &self.bk.pin_reborrows {
+                let place = &self.bk.loans[loan as usize].place;
+                let local = &self.bk.locals[place.local as usize];
+                if self.place_ty(local.ty, &place.proj).is_some_and(|ty| matches!(self.prog.pinned_reference(ty), Some((true, _))))
+                {
+                    self.bk.pin_access_loans.entry(copy).or_default().push(loan);
+                }
+            }
+        }
         if !self.bk.pin_reborrows.is_empty()
             && let Some(regions) = self.bk.by_loc.iter().find_map(|(loc, &local)| {
                 (local == pin).then(|| self.rg.locals.get(loc)).flatten()
@@ -4699,6 +4752,53 @@ impl Cx<'_> {
             self.bk.pin_copy_regions.push((copy, regions.clone()));
         }
         copy
+    }
+
+    /// A poll_fn can reborrow a tuple of pinned futures to poll each
+    /// branch. After the await, retain loans held by the futures, without
+    /// extending the temporary mutable access to their pins.
+    pub(crate) fn bk_await_pinned_tuple(&mut self, future: &Expr, output: Ty, from: usize) {
+        if !self.bk_on() || self.bk_mark() <= from { return; }
+        let Expr::Call(callee, args) = super::strip_paren(future) else { return };
+        let [closure] = args.as_slice() else { return };
+        let Some(id) = self.fn_item(callee) else { return };
+        if self.prog.names[id as usize] != "__exr_future_poll_fn"
+            || !self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.std_items_from)
+        {
+            return;
+        }
+        if !self.bk_ty(output).1 || has_refs_with(self.prog, output, true) { return; }
+        let Some(frame) = self.bk.frames.last() else { return };
+        let sources = frame[from..].to_vec();
+        for (k, src) in sources.into_iter().enumerate() {
+            let id = match src {
+                Src::Loan(loan) if self.bk.loans[loan as usize].capture => self.bk.loans[loan as usize].place.local,
+                Src::Loan(_) => continue,
+                Src::Local(l) => l,
+            };
+            let local = &self.bk.locals[id as usize];
+            let Ty::Ref(true, Ty::Struct(tuple)) = local.ty else { continue };
+            if !self.prog.is_tuple(*tuple)
+                || !crate::ast_closure::deref_uses_only_by(closure, &local.name, Some(&|_| false))
+            {
+                continue;
+            }
+            let mut pins = Vec::new();
+            for &ty in &self.prog.structs[*tuple as usize].args {
+                let pin = if let Ty::Ref(true, inner) = ty { *inner } else { ty };
+                if !matches!(self.prog.pinned_reference(pin), Some((true, _))) {
+                    pins.clear();
+                    break;
+                }
+                if !pins.contains(&pin) { pins.push(pin); }
+            }
+            if pins.is_empty() { continue; }
+            let mut contents = self.bk_copy_out_of(id, Ty::Struct(*tuple));
+            for pin in pins {
+                contents = self.bk_pinned_contents(contents, pin);
+            }
+            self.bk.frames.last_mut().unwrap()[from + k] = Src::Local(contents);
+        }
     }
 
     pub(crate) fn bk_pin_reborrow(&mut self, call: &Expr) {
@@ -6987,7 +7087,7 @@ impl Cx<'_> {
                 _ => None,
             },
             Expr::MethodCall(r, m, _, args, _) => match self.bk_rooted_at(r, n).and_then(|x| x.1).or_else(|| self.peek(r)).map(|t| self.strip_refs(t)) {
-                Some(Ty::Struct(sid)) => self.prog.self_method_of(sid, m).or_else(|| self.prog.self_default_method(sid, m)).map(|id| (&args[..], self.prog.sigs[id as usize].params.get(1..).unwrap_or(&[]))),
+                Some(Ty::Struct(sid)) => self.prog.self_method_of(sid, m).or_else(|| self.prog.applicable_self_default_method(sid, m)).map(|id| (&args[..], self.prog.sigs[id as usize].params.get(1..).unwrap_or(&[]))),
                 _ => None,
             },
             _ => None,
@@ -7039,7 +7139,7 @@ impl Cx<'_> {
                         sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(true, _)))
                     };
                     if let Ty::Struct(sid) = t
-                        && self.prog.self_method_of(sid, m).or_else(|| self.prog.self_default_method(sid, m)).is_some_and(mut_self)
+                        && self.prog.self_method_of(sid, m).or_else(|| self.prog.applicable_self_default_method(sid, m)).is_some_and(mut_self)
                     {
                         calls.push(p);
                     } else if let Ty::Ref(true, Ty::Struct(sid)) = t
@@ -9009,9 +9109,11 @@ impl Cx<'_> {
                     if !closure_value_uses(body, &crate::ast_closure::free_vars(c), 0));
                 for a in args.iter().filter(|a| holds && !value_apart(a)) {
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
-                        let eager_map = !self.bk.eager_callback_loans.is_empty() && option_map;
-                        if eager_map {
-                            out.extend(ls.iter().copied().filter(|loan| !self.bk.eager_callback_loans.contains(loan)).map(Src::Loan));
+                        if option_map {
+                            // The callback itself cannot escape. A copied reference
+                            // still carries the loans of the captured value.
+                            out.extend(ls.iter().copied().filter(|loan| !self.bk.eager_callback_loans.contains(loan))
+                                .filter_map(|loan| self.bk_unconfined(Src::Loan(loan))));
                         } else {
                             out.extend(ls.iter().copied().map(Src::Loan));
                         }

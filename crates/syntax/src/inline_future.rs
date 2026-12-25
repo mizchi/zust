@@ -344,6 +344,241 @@ fn suspended_locals(
     ))
 }
 
+// Track a source binding across calls that can unwind. Once transferred
+// to a record or await slot the guard no longer owns its value.
+fn move_guard(guard: &str) -> String {
+    format!(
+        "struct {guard}<'a, T> {{ value: core::mem::MaybeUninit<T>, live: &'a mut bool }}
+        impl<'a, T> {guard}<'a, T> {{
+            fn take(&mut self) -> T {{ *self.live = false; unsafe {{ self.value.assume_init_read() }} }}
+        }}
+        impl<'a, T> Drop for {guard}<'a, T> {{
+            fn drop(&mut self) {{ if *self.live {{ unsafe {{ self.value.assume_init_drop(); }} }} }}
+        }}"
+    )
+}
+
+// Straight-line construction followed by an await of the last binding.
+// Every earlier binding must be moved exactly once into the record or
+// awaited in declaration order. Reject borrows, shadowing and side exits.
+fn moved_frame(name: &str, body: &[Stmt], known: &HashMap<String, String>) -> Option<String> {
+    let at = body.iter().position(|s| !matches!(s, Stmt::Let(..)))?;
+    let first = body
+        .iter()
+        .position(|s| matches!(s, Stmt::Expr(e, _) if awaited(e).is_some()))?;
+    let before = calls(&body[at..first], None)?;
+    let result = if matches!(body.last(), Some(Stmt::Expr(_, true))) {
+        "_"
+    } else {
+        "()"
+    };
+    let mut awaits = Vec::new();
+    for stmt in &body[first..] {
+        let Stmt::Expr(e, _) = stmt else { return None };
+        awaits.push(variable(awaited(e)?)?);
+    }
+    let mut bindings = Vec::new();
+    let mut consumed = Vec::new();
+    let mut aggregate = false;
+    for (i, stmt) in body[..at].iter().enumerate() {
+        let Stmt::Let(Pat::Ident(false, false, local, None), None, Some(e), None, _) = stmt else {
+            return None;
+        };
+        if matches!(local.as_str(), "cx" | "me" | "self")
+            || local.starts_with("__zust")
+            || bindings.iter().any(|&(n, _, _)| n == local.as_str())
+        {
+            return None;
+        }
+        let (ty, make) = if let Expr::Struct(p, fields, None) = e {
+            if i + 1 != at || p.global || p.segs.len() != 1 || !p.segs[0].args.is_empty() {
+                return None;
+            }
+            aggregate = true;
+            for (_, value) in fields {
+                let source = match value {
+                    Expr::Call(f, args) if variable(f) == Some("Some") && args.len() == 1 => {
+                        &args[0]
+                    }
+                    e => e,
+                };
+                consumed.push(variable(source)?);
+            }
+            (parse::path_text(p), resume_value(e, &consumed, known)?)
+        } else {
+            constructor(e, known)?
+        };
+        bindings.push((local.as_str(), ty, make));
+    }
+    if bindings
+        .iter()
+        .map(|b| b.0)
+        .ne(consumed.iter().chain(&awaits).copied())
+        || bindings.last()?.0 != *awaits.last()?
+    {
+        return None;
+    }
+    let frame = format!("__ZustFrame_{name}");
+    let (last, child, _) = bindings.last()?;
+    let mut prepare = String::new();
+    for (local, _, make) in &bindings {
+        prepare.push_str(&format!("let {local} = {make};"));
+    }
+    if awaits.len() != 1 {
+        return (aggregate && before.is_empty() && !consumed.is_empty())
+            .then(|| successive_moves(name, &bindings, consumed.len(), result));
+    }
+    // A call can unwind between construction and moving the local into
+    // the await slot. One flag tracks the initialized value in this case.
+    let (field, init, guards, start) = if !before.is_empty() && !aggregate {
+        let guard = format!("{frame}_Guard");
+        (", live: bool", ", live: false", move_guard(&guard),
+            format!("let mut __zust_g = {guard} {{ value: core::mem::MaybeUninit::new({last}), live: &mut me.live }};
+                *__zust_g.live = true; {before} me.child.write(__zust_g.take());"))
+    } else {
+        (
+            "",
+            "",
+            String::new(),
+            format!("{before} me.child.write({last});"),
+        )
+    };
+    Some(format!(
+        "{guards}
+        fn {name}() -> {frame} {{ {frame} {{ state: 0, child: core::mem::MaybeUninit::uninit(){init} }} }}
+        struct {frame} {{ state: u8, child: core::mem::MaybeUninit<{child}>{field} }}
+        impl Drop for {frame} {{
+            fn drop(&mut self) {{ if self.state == 1 {{ unsafe {{ self.child.assume_init_drop(); }} }} }}
+        }}
+        impl core::future::Future for {frame} {{
+            type Output = ();
+            {POLL} {{
+                let me = unsafe {{ self.get_unchecked_mut() }};
+                if me.state == 0 {{
+                    me.state = 255; {prepare} {start} me.state = 1;
+                }}
+                if me.state != 1 {{ panic!(\"poll after completion\"); }}
+                let {result} = unsafe {{ {POLL_CHILD} }};
+                me.state = 255;
+                unsafe {{ me.child.assume_init_drop(); }}
+                core::task::Poll::Ready(())
+            }}
+        }}"
+    ))
+}
+
+// The early futures are all live together. Once they finish, the last
+// local can move from its saved slot into the same storage they occupied.
+// No child changes address between polls.
+fn successive_moves(
+    name: &str,
+    bindings: &[(&str, String, String)],
+    inputs: usize,
+    output: &str,
+) -> String {
+    let frame = format!("__ZustFrame_{name}");
+    let phase = format!("{frame}_Phase");
+    let guard = format!("{frame}_Guard");
+    let guards = move_guard(&guard);
+    let last = bindings.len() - 1;
+    let (result, ty, make) = &bindings[last];
+    let mut fields = String::new();
+    let mut init = String::new();
+    let mut prepare = String::new();
+    let mut args = String::new();
+    let mut slots = String::new();
+    let mut pattern = String::new();
+    let mut poll = String::new();
+    let mut active = String::new();
+    let mut waiting = String::new();
+    for (i, (local, ty, make)) in bindings.iter().enumerate() {
+        fields.push_str(&format!(", live{i}: bool"));
+        init.push_str(&format!(", live{i}: false"));
+        if i < inputs {
+            // Source locals have separate unwind edges until they move
+            // into the record. Keep the drop flags across constructor calls.
+            prepare.push_str(&format!(
+                "let mut __zust_g{i} = {guard} {{ value: core::mem::MaybeUninit::new({make}), live: &mut me.live{i} }};
+                *__zust_g{i}.live = true;"
+            ));
+            continue;
+        }
+        if i == last {
+            break;
+        }
+        prepare.push_str(&format!("let {local} = {make};"));
+        args.push_str(&format!("core::mem::MaybeUninit::new({local}),"));
+        slots.push_str(&format!("core::mem::MaybeUninit<{ty}>,"));
+        pattern.push_str(&format!("__zust_s{i},"));
+        let child = POLL_CHILD.replace("me.child", &format!("__zust_s{i}"));
+        poll.push_str(&format!(
+            "if me.live{i} {{
+                unsafe {{ {child} }};
+                me.live{i} = false;
+                unsafe {{ __zust_s{i}.assume_init_drop(); }}
+            }}"
+        ));
+        active.push_str(&format!(
+            "if self.live{i} {{ self.live{i} = false; __zust_s{i}.assume_init_drop(); }} else "
+        ));
+        waiting.insert_str(
+            0,
+            &format!("if self.live{i} {{ __zust_s{i}.assume_init_drop(); }}"),
+        );
+    }
+    for (i, (local, _, _)) in bindings[..inputs].iter().enumerate() {
+        prepare.push_str(&format!("let {local} = __zust_g{i}.take();"));
+    }
+    prepare.push_str(&format!(
+        "let {result} = {make}; me.saved.write({result});
+        me.phase = {phase}::Early({args});"
+    ));
+    for i in inputs..=last {
+        prepare.push_str(&format!("me.live{i} = true;"));
+    }
+    let child = POLL_CHILD.replace("me.child", "__zust_child");
+    format!(
+        "{guards}
+        fn {name}() -> {frame} {{ {frame} {{ phase: {phase}::Start, saved: core::mem::MaybeUninit::uninit(){init} }} }}
+        enum {phase} {{ Start, Early({slots}), Last(core::mem::MaybeUninit<{ty}>), Done }}
+        struct {frame} {{ phase: {phase}, saved: core::mem::MaybeUninit<{ty}>{fields} }}
+        impl Drop for {frame} {{
+            fn drop(&mut self) {{ unsafe {{
+                if let {phase}::Early({pattern}) = &mut self.phase {{
+                    {active} {{}}
+                    if self.live{last} {{ self.saved.assume_init_drop(); }}
+                    {waiting}
+                }}
+                if let {phase}::Last(__zust_child) = &mut self.phase {{
+                    if self.live{last} {{ __zust_child.assume_init_drop(); }}
+                }}
+            }} }}
+        }}
+        impl core::future::Future for {frame} {{
+            type Output = ();
+            {POLL} {{
+                let me = unsafe {{ self.get_unchecked_mut() }};
+                if let {phase}::Start = &me.phase {{
+                    me.phase = {phase}::Done; {prepare}
+                }}
+                if let {phase}::Early({pattern}) = &mut me.phase {{
+                    {poll}
+                    me.phase = {phase}::Last(core::mem::MaybeUninit::new(unsafe {{ me.saved.assume_init_read() }}));
+                }}
+                if let {phase}::Last(__zust_child) = &mut me.phase {{
+                    if !me.live{last} {{ panic!(\"poll after completion\"); }}
+                    let {output} = unsafe {{ {child} }};
+                    me.live{last} = false;
+                    unsafe {{ __zust_child.assume_init_drop(); }}
+                    me.phase = {phase}::Done;
+                    return core::task::Poll::Ready(());
+                }}
+                panic!(\"poll after completion\")
+            }}
+        }}"
+    )
+}
+
 fn frame(sig: &FnSig, body: &[Stmt], known: &HashMap<String, String>) -> Option<String> {
     let name = &sig.name;
     let frame = format!("__ZustFrame_{name}");
@@ -369,6 +604,11 @@ fn frame(sig: &FnSig, body: &[Stmt], known: &HashMap<String, String>) -> Option<
         ));
     }
     if sig.params.is_empty() && matches!(body.first(), Some(Stmt::Let(..))) {
+        if matches!(out, Ty::Tuple(ts) if ts.is_empty())
+            && let Some(code) = moved_frame(name, body, known)
+        {
+            return Some(code);
+        }
         return suspended_locals(name, body, out, known);
     }
     if let ([], [Stmt::Expr(e, false)]) = (&sig.params[..], body)

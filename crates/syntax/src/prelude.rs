@@ -5959,6 +5959,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("IntoIterator") {
         need.insert("into_iter");
     }
+    // FnOnce is a built-in bound, so it need not occur among prelude names.
+    let boxed_once = need.contains("Box") && sc.has("FnOnce");
     // An iterator trait used only by a concrete adapter does not need object slots.
     if need.contains("dyn") && mentions_iterator_object(&sc, user_items) {
         for &(tr, _) in ITERATOR_VTABLE_METHODS {
@@ -7317,8 +7319,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     && (need.contains("Iterator") || sc.has("..")))
                 || (matches!(name.as_deref(), Some(BOX_FREE) | Some(DROP_GLUE))
                     && (need.contains("Box") || need.contains("Drop")))
+                // Forwarding a consuming object needs a second Box.
+                // Keep these shims out of ordinary &dyn Fn programs.
                 || (name.as_deref().is_some_and(|n| n.starts_with("__exr_fnptr") || n.starts_with("__exr_fnref"))
-                    && need.contains("dyn"));
+                    && need.contains("dyn")
+                    && (boxed_once || !name.as_deref().is_some_and(|n| n.starts_with("__exr_fnref_once"))));
             if wanted {
                 chosen[i] = true;
                 changed = true;
@@ -7888,6 +7893,19 @@ fn selects_core_byte_helpers_for_no_std_crates() {
 }
 
 #[cfg(test)]
+#[test]
+fn selects_consuming_forwarders_only_for_boxed_callables() {
+    for (source, expected) in [
+        ("fn f<F: FnOnce()>(_: F, _: &dyn Fn()) {}", false),
+        ("fn f(_: Box<dyn Fn()>) {}", false),
+        ("fn f(_: Box<dyn FnOnce()>) {}", true),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        let prelude = select(source, &items);
+        assert_eq!(prelude.contains("fn __exr_fnref_once0"), expected, "{source}");
+    }
+}
+
 #[test]
 fn selects_split_terminator_only_for_its_callers() {
     for (source, expected) in [

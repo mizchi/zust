@@ -51,4 +51,12 @@ fn main() {
     let x = String::from("ok").into_boxed_str();
     drop(x);
     assert_eq!(TOTAL.load(Ordering::Relaxed), before);
+    for capacity in [0, 13] {
+        let words = Some(Vec::<u32>::with_capacity(capacity).into_boxed_slice());
+        let text = Some(String::with_capacity(capacity).into_boxed_str());
+        assert!(words.is_some() && text.is_some());
+        drop(words);
+        drop(text);
+        assert_eq!(TOTAL.load(Ordering::Relaxed), before);
+    }
 }

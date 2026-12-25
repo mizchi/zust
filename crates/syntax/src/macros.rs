@@ -4079,6 +4079,11 @@ fn item_scope(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], depth: &[u
         if toks[k].0 == 1 && (t == b";" || t == b"{" || t == b"}") {
             return false;
         }
+        // The lexer separates the raw prefix. In `mod r#struct` the
+        // identifier must not hide the enclosing item list's keyword.
+        if toks[k].0 == 0 && b[..toks[k].1].ends_with(b"r#") {
+            continue;
+        }
         // (`extern "C" { .. }`: foreign items. `extern "C" fn f() {` meets `fn` first, going back)
         // (an `impl` that starts an item: not `impl Trait` in a type, `fn f() -> impl Display { m!() * 3 }`)
         let impl_head = || k == 0 || (toks[k - 1].0 == 1 && matches!(tk(k - 1), b";" | b"{" | b"}" | b"]")) || (toks[k - 1].0 == 0 && matches!(tk(k - 1), b"unsafe" | b"default"));
@@ -9799,6 +9804,20 @@ macro_rules! install { () => { macro_rules! example { () => {} } } }
         let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(out.contains("fn before() -> u32 { 1 }"), "{out}");
         assert!(out.contains("fn after() -> u32 { 41 }"), "{out}");
+    }
+
+    #[test]
+    fn raw_identifiers_do_not_change_macro_item_scope() {
+        let src = "macro_rules! emit { () => { fn f() {} }; }
+            mod r#struct { emit!(); }
+            mod r#enum { emit!(); }
+            macro_rules! value { () => { 7 }; }
+            fn r#mod() -> i32 { value!() }";
+        let out = expand(src).unwrap().unwrap();
+        let compact: String = out.split_whitespace().collect();
+        assert!(compact.contains("modr#struct{fnf(){}}"), "{out}");
+        assert!(compact.contains("modr#enum{fnf(){}}"), "{out}");
+        assert!(compact.contains("fnr#mod()->i32{7}"), "{out}");
     }
 
     /// A macro invoked in an `extern` block expands to items there (foreign fns), not to an expression: libc 0.2

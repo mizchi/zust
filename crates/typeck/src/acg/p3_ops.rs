@@ -1435,6 +1435,16 @@ impl Cx<'_> {
         }
         let str_ref = Ty::Ref(false, intern(Ty::Str));
         if matches!(op, "==" | "!=") && lt != rt {
+            // PartialEq forwards a shared reference on each side of
+            // String == &str. The String's address and the str pair are
+            // already the representations needed by the text comparison.
+            if let (Ty::Ref(false, a), Ty::Ref(false, b)) = (lt, rt)
+                && matches!((*a, *b), (Ty::Struct(id), t) | (t, Ty::Struct(id))
+                    if t == str_ref && self.std_struct_name(id) == "String")
+            {
+                lt = *a;
+                rt = *b;
+            }
             // (`&String == &str` / `&&str == &str` too: after removing the reference)
             if let (Ty::Ref(_, Ty::Struct(_) | Ty::Ref(..)), true) = (lt, rt == str_ref) {
                 if let Ty::Ref(_, i) = lt {
@@ -1668,7 +1678,9 @@ impl Cx<'_> {
         if matches!(op, "==" | "!=") && lt == rt && matches!(lt, Ty::Ref(..)) {
             let (mut l, mut r, mut t) = (l, r, lt);
             while let Ty::Ref(_, i) = t {
-                if i.is_fat() || !matches!(i, Ty::Ref(..)) && !i.is_agg() {
+                // At the last step of `&&&str`, the address already points to
+                // the wide pair. Compare that aggregate just like a struct.
+                if !matches!(i, Ty::Ref(..)) && !i.is_agg() {
                     break;
                 }
                 if !i.is_agg() {
@@ -3949,7 +3961,11 @@ impl Cx<'_> {
             let fresh = own
                 && matches!(strip_paren(e), Expr::Array(_) | Expr::Repeat(..) | Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Struct(..) | Expr::Tuple(_));
             let block = own && matches!(strip_paren(e), Expr::Block(None, ..) | Expr::If(..) | Expr::Match(..));
-            let expected = expected_element.and_then(|element| self.indexed_method_result(e, element));
+            let expected = expected_element.and_then(|element| match strip_paren(e) {
+                // The result of [][index] supplies its otherwise unknown element type.
+                Expr::Array(values) if values.is_empty() => Some(Ty::Array(intern(element), 0)),
+                _ => self.indexed_method_result(e, element),
+            });
             match self.expr(e, expected)? {
                 (None, Ty::Never) => return Ok(None),
                 (Some(a), t) if t.is_agg() => {

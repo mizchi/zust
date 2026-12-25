@@ -417,6 +417,20 @@ impl<'a> Body<'a> {
         }
         Ok(())
     }
+    /// Push argument values in call order and encode the flattened wasm signature.
+    fn emit_call_args(&mut self, args: &[Value], rets: &[Type]) -> Result<i64, String> {
+        let mut params = Vec::<u8>::new();
+        for &arg in args {
+            self.get(arg)?;
+            params.extend_from_slice(wtys(self.ty(arg)));
+        }
+        let mut results = Vec::<u8>::new();
+        for &ret in rets {
+            results.extend_from_slice(wtys(ret));
+        }
+        sig_enc(&params, &results)
+    }
+
     fn call_reloc(&mut self, name: &str, sig: i64) {
         self.op(0x10);
         let at = self.code.len();
@@ -1984,6 +1998,11 @@ fn lower_op(b: &mut Body, op: &Op, res: &[u32]) -> Result<(), String> {
         Op::Call(f, args, rets) => {
             let name = b.fname.get(f.0 as usize).cloned().unwrap_or_default();
             match name.as_str() {
+                minclif::WASM_MEMORY_SIZE if args.is_empty() && res.len() == 1 => {
+                    // memory.size 0 returns i32. The IR keeps usize in i64.
+                    b.ops(&[0x3F, 0, 0xAD]);
+                    b.set_id(res[0])?;
+                }
                 // (bulk memory, for acg's own calls by name (struct copies): in place. Calls through the prelude's
                 // extern declarations are named only when the module is written, and go to the built-in functions)
                 "memcpy" | "memmove" | "memset" if args.len() == 3 => {
@@ -2012,16 +2031,7 @@ fn lower_op(b: &mut Body, op: &Op, res: &[u32]) -> Result<(), String> {
                     }
                 }
                 _ => {
-                    let mut pw = vec![];
-                    for &a in args {
-                        b.get(a)?;
-                        pw.extend_from_slice(wtys(b.ty(a)));
-                    }
-                    let mut rw = vec![];
-                    for &t in rets {
-                        rw.extend_from_slice(wtys(t));
-                    }
-                    let sig = sig_enc(&pw, &rw)?;
+                    let sig = b.emit_call_args(args, rets)?;
                     b.call_reloc(&name, sig);
                     for &r in res.iter().rev() {
                         b.set_id(r)?;
@@ -2030,16 +2040,7 @@ fn lower_op(b: &mut Body, op: &Op, res: &[u32]) -> Result<(), String> {
             }
         }
         Op::CallIndirect(p, args, rets) => {
-            let mut pw = vec![];
-            for &a in args {
-                b.get(a)?;
-                pw.extend_from_slice(wtys(b.ty(a)));
-            }
-            let mut rw = vec![];
-            for &t in rets {
-                rw.extend_from_slice(wtys(t));
-            }
-            let sig = sig_enc(&pw, &rw)?;
+            let sig = b.emit_call_args(args, rets)?;
             // (a function pointer is a table index: one past 32 bits would wrap onto another entry. A trap)
             let t = b.tmp64(9);
             b.get(*p)?;

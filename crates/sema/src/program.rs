@@ -26,7 +26,28 @@ pub const TEST_ENTRY: &str = "__zust_test_entry";
 
 /// A pre-2021 bare trait path keeps its lifetime arguments in the region summary.
 /// Once its name resolves to a trait, use the same type and slots as an explicit dyn object.
-fn bare_sig_lifetimes(aliases: &FxMap<String, (Vec<String>, TySyn)>, syn: &TySyn, ty: &mut Ty, slots: &mut Vec<u8>, lts: &[String]) {
+fn bare_sig_lifetimes(prog: &Program, syn: &TySyn, ty: &mut Ty, slots: &mut Vec<u8>, lts: &[String]) {
+    // Option has an elided ADT slot before its sole argument. Resolve
+    // the inner pointer as in a direct signature and preserve that slot.
+    if let (TySyn::App(path, args), Ty::Struct(sid)) = (syn, *ty)
+        && path == "Option" && let [arg] = args.as_slice()
+        && slots.first() == Some(&crate::types::R_ELIDED_ADT)
+        && let base = prog.base_of(sid)
+        && prog.struct_index.get("Option") == Some(&base)
+        && prog.struct_item.get(base as usize).is_some_and(|&item| item >= prog.std_items_from)
+        && let &[item] = prog.structs[sid as usize].args.as_slice()
+        && matches!(item, Ty::Ref(_, Ty::Dyn(_)) | Ty::Ptr(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)))
+    {
+        let mut resolved = item;
+        let mut inner_slots = slots[1..].to_vec();
+        bare_sig_lifetimes(prog, arg, &mut resolved, &mut inner_slots, lts);
+        if resolved != item && let Ok(id) = prog.instantiate(base, vec![resolved]) {
+            *ty = Ty::Struct(id);
+            slots.truncate(1);
+            slots.extend(inner_slots);
+        }
+        return;
+    }
     let (name, inner, offset) = match (syn, *ty) {
         (TySyn::Ref(_, inner), Ty::Ref(_, Ty::Dyn(n))) => (n, inner.as_ref(), 1),
         (TySyn::Ptr(_, inner), Ty::Ptr(_, Ty::Dyn(n))) => (n, inner.as_ref(), 0),
@@ -36,7 +57,7 @@ fn bare_sig_lifetimes(aliases: &FxMap<String, (Vec<String>, TySyn)>, syn: &TySyn
     let TySyn::Named(written) = inner else { return };
     // An alias already resolves to a complete type. Its written lifetime
     // arguments belong to the alias and must not be appended to the object.
-    if aliases.contains_key(written) || name.contains(['<', '+', ' ']) { return; }
+    if prog.aliases.contains_key(written) || name.contains(['<', '+', ' ']) { return; }
     let Some(codes) = slots.get(offset..).filter(|c| !c.is_empty()) else { return };
     let names: Option<Vec<&str>> = codes.iter().map(|&c| match c {
         R_STATIC => Some("'static"), R_ELIDED => Some("'_"), _ => lts.get(c as usize).map(String::as_str),
@@ -1270,6 +1291,7 @@ pub struct Program {
     pub os_string_push: Option<u32>,
     pub os_string_into_vec: Option<u32>,
     pub os_string_receivers: FxSet<u32>,
+    pub os_str_receivers: FxSet<u32>,
     pub os_string_ext_scopes: Vec<crate::lexer::UseScope>,
     pub os_string_ext_hoists: Vec<(usize, usize)>,
     pub os_string_ext_item_cols: Vec<u32>,
@@ -4019,8 +4041,26 @@ impl Program {
             .is_some_and(|&(_, _, visible)| visible != 0)
     }
 
+    /// A borrowed OsStr is represented as str. Restrict a shared
+    /// receiver lookup to extensions whose impl actually named OsStr.
+    pub fn os_str_extension(&self, method: &str) -> Result<Option<u32>, ()> {
+        let traits = self.user_trait_methods(method);
+        let hidden = if self.own_src.is_empty() { 0 } else { self.traits_out_of_scope(traits) };
+        let mut answer = None;
+        for (i, (tr, kind)) in traits.iter().enumerate() {
+            if *kind != Some(false) || (i < 64 && hidden & (1 << i) != 0) { continue; }
+            if let Some(id) = self.trait_fn_for(tr, method, Ty::Str)
+                && self.os_str_receivers.contains(&id)
+            {
+                if answer.is_some() { return Err(()); }
+                answer = Some(id);
+            }
+        }
+        Ok(answer)
+    }
+
     pub(crate) fn track_os_text(&self) -> bool {
-        self.os_string_push.is_some() || self.os_string_into_vec.is_some()
+        self.os_string_push.is_some() || self.os_string_into_vec.is_some() || !self.os_str_receivers.is_empty()
     }
 
     pub fn denies_future_collision_at(&self, position: (u32, u32)) -> bool {
@@ -4817,6 +4857,7 @@ impl Program {
             os_string_push: None,
             os_string_into_vec: None,
             os_string_receivers: FxSet::default(),
+            os_str_receivers: FxSet::default(),
             os_string_ext_scopes: vec![],
             os_string_ext_hoists: vec![],
             os_string_ext_item_cols: vec![],
@@ -7275,13 +7316,17 @@ impl Program {
                     });
                     f.ret_from = f.ret_from & !crate::types::SELF_PROJ_FROM | borrows as u64;
                 }
-                if p.edition < 2021 {
-                    let f = p.sigs.last_mut().unwrap();
-                    if let Some(r) = f.regions.as_mut().and_then(std::sync::Arc::get_mut) {
-                        for ((syn, ty), slots) in ss.params.iter().zip(&mut f.params).chain(std::iter::once((&ss.ret, &mut f.ret))).zip(&mut r.slots) {
-                            bare_sig_lifetimes(&p.aliases, syn, ty, slots, &r.lts);
+                if p.edition < 2021 && let Some(mut regions) = p.sigs.last_mut().unwrap().regions.take() {
+                    if let Some(r) = std::sync::Arc::get_mut(&mut regions) {
+                        for (i, (syn, slots)) in ss.params.iter().chain([&ss.ret]).zip(&mut r.slots).enumerate() {
+                            let f = p.sigs.last().unwrap();
+                            let mut ty = f.params.get(i).copied().unwrap_or(f.ret);
+                            bare_sig_lifetimes(&p, syn, &mut ty, slots, &r.lts);
+                            let f = p.sigs.last_mut().unwrap();
+                            *f.params.get_mut(i).unwrap_or(&mut f.ret) = ty;
                         }
                     }
+                    p.sigs.last_mut().unwrap().regions = Some(regions);
                 }
                 if ss.panic_handler {
                     p.panic_handler = Some(p.names.len() as u32 - 1);
@@ -8808,7 +8853,9 @@ impl Program {
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
         p.os_string_push = p.index.get("String::__push_os").copied();
         p.os_string_into_vec = p.index.get("__exr_os_string_into_vec").copied();
-        if p.track_os_text() {
+        if p.track_os_text() || p.aliases.contains_key("OsStr") && sums.iter().take(user).any(|s| {
+            matches!(&s.impl_self_ty, Some(TySyn::Named(n)) if n == "OsStr" || n == "std::ffi::OsStr")
+        }) {
             p.std_os_string_alias = true;
             p.std_os_str_alias = true;
             for (name, _, _) in sums.iter().take(user).flat_map(|sm| &sm.aliases) {
@@ -8826,6 +8873,13 @@ impl Program {
             for (id, (item, sig)) in signatures.enumerate() {
                 if let Some(kind) = p.os_text_type(&sig.ret) {
                     p.os_text_returns.insert(id as u32, kind);
+                }
+                if item < user && sig.has_self
+                    && let ItemKind::ImplMember(header) = items[item].kind
+                    && let Some(owner) = &sums[header as usize].impl_self_ty
+                    && p.os_text_type(owner) == Some(OsText::Borrowed)
+                {
+                    p.os_str_receivers.insert(id as u32);
                 }
                 if p.os_string_into_vec.is_some() && sig.has_self
                     && let ItemKind::ImplMember(header) = items[item].kind
@@ -10937,7 +10991,12 @@ impl Program {
                 .or_else(|| self.struct_index.get(x).filter(|&&xs| self.structs[xs as usize].generics.is_empty()).copied().map(Ty::Struct))
                 .or_else(|| Ty::prim(x))
                 .or_else(|| {
-                    if !x.contains('<') { return None; }
+                    // A bare generic name can still be a complete target, e.g.
+                    // Into<Maybe> for enum Maybe<T = Value>. Resolve its defaults
+                    // before matching From, Into or the reflexive conversion.
+                    if !x.contains('<') && !self.struct_index.get(x).is_some_and(|id| self.struct_defaults.contains_key(id)) {
+                        return None;
+                    }
                     let (_, args) = crate::ast_summary::bound_args(tr)?;
                     let [arg] = args.as_slice() else { return None };
                     self.resolve(arg).ok()
@@ -17900,10 +17959,18 @@ impl Program {
     }
 
     pub(crate) fn types_without_lifetimes(&self, ty: Ty, depth: u32) -> bool {
+        self.types_without_lifetimes_inner(ty, depth, false)
+    }
+
+    pub(crate) fn future_bound_is_static(&self, ty: Ty) -> bool {
+        self.types_without_lifetimes_inner(ty, 0, true)
+    }
+
+    fn types_without_lifetimes_inner(&self, ty: Ty, depth: u32, allow_empty_closure: bool) -> bool {
         if depth > 24 {
             return false;
         }
-        let recur = |ty| self.types_without_lifetimes(ty, depth + 1);
+        let recur = |ty| self.types_without_lifetimes_inner(ty, depth + 1, allow_empty_closure);
         match ty {
             Ty::Unit | Ty::Never | Ty::Bool | Ty::Char => true,
             Ty::Array(inner, _) | Ty::Slice(inner) | Ty::Box(inner) | Ty::Ptr(_, inner) => recur(*inner),
@@ -17911,7 +17978,9 @@ impl Program {
                 let decl = &self.structs[id as usize];
                 let base = self.base_of(id);
                 // These synthetic types can hide regions in their arguments or captures.
-                decl.placeholder.is_none() && !self.is_async_fut(id) && !self.is_closure(base)
+                decl.placeholder.is_none() && !self.is_async_fut(id)
+                    && (!self.is_closure(base) || allow_empty_closure && self.closure_of_struct.get(&base)
+                        .is_some_and(|id| self.closures[id].captures.is_empty()))
                     && self.adt_regions.get(&base).is_none_or(|regions| regions.lts.is_empty())
                     && decl.args.iter().all(|&ty| recur(ty))
                     // A declared nominal type cannot acquire a free region from a
@@ -24132,7 +24201,10 @@ impl Program {
                 return Some(value);
             }
             return self.tdb.normalize_open_projection(self, t, name, tr, args).or_else(|| {
-                if args.is_some_and(|args| !args.is_empty()) { return None; }
+                if let Some(args @ [_, ..]) = args {
+                    if self.has_param(t) || args.iter().any(|&arg| self.has_param(arg)) { return None; }
+                    return self.tdb.normalize_layout_projection(self, t, name, tr, Some(args));
+                }
                 self.wrapper_item_projection(t, tr, name)
             });
         }
@@ -24979,6 +25051,20 @@ impl Program {
     pub fn is_prelude_pin(&self, sid: u32) -> bool {
         let base = self.base_of(sid);
         self.structs[base as usize].name == "Pin" && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
+    }
+
+    /// A boxed sequence reached by unchecked indexing. Pin<&mut T>
+    /// has its own get_unchecked_mut and must use ordinary method lookup.
+    pub fn unchecked_index_pointee(&self, receiver: Ty, mutable: bool) -> Option<Ty> {
+        match receiver {
+            Ty::Box(inner) => Some(*inner),
+            Ty::Struct(pin) if self.is_prelude_pin(pin) => match self.structs[pin as usize].args.as_slice() {
+                [Ty::Box(inner)] => Some(**inner),
+                [Ty::Ref(_, inner)] if !mutable => Some(**inner),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// The pointee of a reference or an implementation of std's `Deref`.

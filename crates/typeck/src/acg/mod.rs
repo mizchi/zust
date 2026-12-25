@@ -7196,6 +7196,25 @@ impl Cx<'_> {
                             .copied()
                             .filter(|t| !t.is_unsized()),
                     };
+                    // A by-value local must have a known size, even when
+                    // the initializer denotes a place, such as s[..] or *s.
+                    if self.user_code && let_at.line != 0 && let Some(expr) = init {
+                        let unsized_ty = match strip_paren(expr) {
+                            Expr::Unary(op, _, _) if op == "*" => ann.filter(|t| t.is_unsized()),
+                            Expr::Index(base, key, _) if ann_ty.is_none() && matches!(strip_paren(key), Expr::Range(..)) => {
+                                match self.peek(base).map(|t| self.strip_refs(t)) {
+                                    Some(Ty::Slice(e) | Ty::Array(e, _)) => Some(Ty::Slice(e)),
+                                    Some(Ty::Str) => Some(Ty::Str),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(ty) = unsized_ty {
+                            let at = Sp { line: let_at.line, col: let_at.col + 4 };
+                            return Err(self.at(at, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(ty))));
+                        }
+                    }
                     // (assert_eq! の展開: 右の値の型は左と同じ)
                     // (nor a `vec!` of string literals: `assert_eq!(v, vec!["a"])` of a `v: Vec<String>` compares with
                     // a `Vec<&str>`, by `impl PartialEq<Vec<U>> for Vec<T>`)
@@ -7337,6 +7356,11 @@ impl Cx<'_> {
                     let ann = match ann {
                         Some(Ty::Ref(m, Ty::Slice(e))) if has_hole(self.prog, **e) => match self.peek(init) {
                             Some(Ty::Ref(_, Ty::Array(ae, _))) => Some(Ty::Ref(m, intern(Ty::Slice(*ae)))),
+                            // Keep the annotated slice type through the box deref, including for &mut [_].
+                            Some(Ty::Ref(_, Ty::Box(Ty::Slice(element)))) => {
+                                let element = fill_let_holes(self.prog, **e, **element);
+                                Some(Ty::Ref(m, intern(Ty::Slice(intern(element)))))
+                            }
                             _ => ann,
                         },
                         a => a,
