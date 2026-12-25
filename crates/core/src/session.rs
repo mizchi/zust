@@ -4153,6 +4153,25 @@ impl Session {
             }
             ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"].iter().any(|k| c.contains(&format!("#![crate_type=\"{k}\"]")))
         } else { false };
+        // Only a bare object with extra bounds was parsed as Dyn. An
+        // explicit dyn is valid in every edition, including dependencies.
+        for (i, it) in items[..user_src].iter().enumerate() {
+            if !matches!(it.kind, ItemKind::ImplHeader) || ext_items.get(i) == Some(&true)
+                || sums[i].impl_trait.is_none() || !matches!(sums[i].impl_self_ty, Some(crate::types::TySyn::Dyn(_))) { continue; }
+            if let Some((offset, name)) = dyncompat::bare_impl_target(&src[it.start..it.end]) {
+                let message = if item_edition(i) >= 2021 {
+                    "expected a type, found a trait (E0782)"
+                } else if sums[..user_src].iter().any(|sm| sm.structs.iter().any(|s| s.0 == name)) {
+                    "expected trait, found struct (E0404)"
+                } else if deny_bare {
+                    "trait objects without an explicit `dyn` are deprecated (bare_trait_objects)"
+                } else {
+                    continue;
+                };
+                let (line, col) = item_pos(&src, src0, &marks, it, offset);
+                return Err(format!("{line}:{col}: {message}"));
+            }
+        }
         // (unused_parens: the first parentheses rustc finds unnecessary in the crate's own fns and consts (not its
         // dependencies', after its own lines), where the lint is denied; an early lint, reported before the others.
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the

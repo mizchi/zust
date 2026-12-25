@@ -18221,6 +18221,56 @@ fn main() {{
 }
 
 #[test]
+fn generic_index_output_still_constrains_the_key() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let src = r#"
+        #[derive(Copy, Clone)]
+        struct Key(usize);
+        struct Tree<T>([T; 2]);
+        struct Node { next: Option<Key> }
+        impl<T> std::ops::Index<Key> for Tree<T> {
+            type Output = T;
+            fn index(&self, key: Key) -> &T { &self.0[key.0] }
+        }
+        impl<T> std::ops::IndexMut<Key> for Tree<T> {
+            fn index_mut(&mut self, key: Key) -> &mut T { &mut self.0[key.0] }
+        }
+        fn link(tree: &mut Tree<Node>, start: Key) {
+            let mut last = None;
+            let mut next = Some(start);
+            while let Some(i) = next {
+                if let Some(k) = last { tree[k].next = Some(i); }
+                last = Some(i);
+                next = tree[i].next;
+            }
+        }
+        fn main() {}
+    "#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&src.replace("last = Some(i)", "last = Some(0usize)"));
+    assert!(ds.iter().any(|d| d.msg.contains("expected `Key`, found `usize`")), "{ds:?}");
+}
+
+#[test]
+fn bare_impl_target_with_bounds_respects_edition() {
+    let check = |edition, src: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+    let source = "trait W { type Text: ?Sized; }\nimpl<'a> W for std::fmt::Write + 'a { type Text = str; }\nfn main() {}";
+    for edition in [2015, 2018] {
+        let ds = check(edition, source);
+        assert!(ds.is_empty(), "{edition}: {ds:?}");
+        let ds = check(edition, &format!("#![deny(bare_trait_objects)]\n{source}"));
+        assert!(ds.iter().any(|d| d.msg.contains("bare_trait_objects")), "{edition}: {ds:?}");
+    }
+    for edition in [2021, 2024] {
+        let ds = check(edition, source);
+        assert!(ds.iter().any(|d| d.line == 2 && d.col == 16 && d.msg.contains("E0782")), "{edition}: {ds:?}");
+        let ds = check(edition, &source.replace("std::fmt::Write", "dyn std::fmt::Write"));
+        assert!(ds.is_empty(), "{edition}: {ds:?}");
+    }
+}
+
+#[test]
 fn bare_callable_objects_respect_edition_and_extension_traits_infer_float_receivers() {
     let check = |src: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
     let bare = "fn invoke(f: &mut FnMut(u32)) { f(5); } fn main() {}";

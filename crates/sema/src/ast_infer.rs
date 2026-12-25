@@ -6850,9 +6850,9 @@ impl Inf<'_> {
                 // beside `impl Index<usize> for S` is the usize one's, whichever is written first; an unsuffixed integer
                 // literal is the one integer key's)
                 let mut id = first;
-                if let Some(group) = prog.overloads.get(&prog.names[first as usize])
-                    && group.iter().filter(|&&c| prog.sigs[c as usize].has_self).nth(1).is_some()
-                {
+                let overloads = prog.overloads.get(&prog.names[first as usize])
+                    .filter(|group| group.iter().filter(|&&c| prog.sigs[c as usize].has_self).nth(1).is_some());
+                if let Some(group) = overloads {
                     let i = pre_i.unwrap_or_else(|| self.expr(ix));
                     pre_i = Some(i);
                     let key = |c: u32| prog.sigs[c as usize].params.get(1).copied();
@@ -6871,8 +6871,21 @@ impl Inf<'_> {
                     }
                 }
                 if let Ty::Ref(_, out) = self.prog.sigs[id as usize].ret {
+                    let pt = self.prog.sigs[id as usize].params.get(1).copied().filter(|&pt| !self.prog.has_param(pt));
+                    // A unique Index<K> for Tree<T> constrains the key even when
+                    // Output depends on T. Resolve it before defaulting to usize.
+                    if self.prog.has_param(*out) && !base_prelude
+                        && let Some(key) = pt
+                        && overloads.is_none()
+                        && let Some((found, _, output)) = prog.index_method(Ty::Struct(sid), key, "index")
+                        && found == id && !prog.has_param(output) && !prog.mentions_assoc(output)
+                    {
+                        let i = pre_i.unwrap_or_else(|| self.expr(ix));
+                        let k = self.known(key);
+                        self.unify(i, k);
+                        return self.known(output);
+                    }
                     if !self.prog.has_param(*out) {
-                        let pt = self.prog.sigs[id as usize].params.get(1).copied().filter(|&pt| !self.prog.has_param(pt));
                         let i = pre_i.unwrap_or_else(|| self.expr(ix));
                         // (a usize index of the prelude type's own: not unified with the impl's key)
                         let own_index = base_prelude && own_impl(id) && self.resolve(i).is_none_or(|it| Some(it) != pt);
