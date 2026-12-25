@@ -12846,6 +12846,17 @@ impl Cx<'_> {
                 {
                     continue;
                 }
+                if tr == "AsRef" && !self.prog.tdb.user.contains(&tr)
+                    && let [Ty::Slice(formal)] = want.as_slice()
+                    && let Some(element) = crate::traits::standard_as_ref_slice_element(self.prog, st)
+                {
+                    let formal = self.prog.partial_subst(**formal, sol);
+                    let mut candidate = sol.to_vec();
+                    if self.prog.match_ty_exact(formal, element, &mut candidate) {
+                        sol.copy_from_slice(&candidate);
+                    }
+                    continue;
+                }
                 let candidates = self.impl_args_for_bound(&tr, st);
                 let array_conversion = tr == "From" && matches!(want.as_slice(), [Ty::Array(..)])
                     && !self.prog.tdb.user.contains(&tr);

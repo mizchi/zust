@@ -784,6 +784,29 @@ fn inherent_as_ref_precedes_slice_deref() {
 }
 
 #[test]
+fn infer_the_element_of_a_standard_as_ref_slice() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+        struct Chart;
+        impl Chart {
+            fn split<T, X: AsRef<[T]>>(&self, xs: X) -> usize { xs.as_ref().len() }
+        }
+        fn main() {
+            let items = [1i32, 2, 3, 4];
+            let c = Chart;
+            assert_eq!(c.split(&items[2..4]), 2);
+            assert_eq!(c.split(&items), 4);
+            assert_eq!(c.split(items), 4);
+            assert_eq!(c.split(vec![1i32, 2]), 2);
+        }
+    "#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&src.replace("c.split(&items[2..4])", "c.split::<u8, _>(&items[2..4])"));
+    assert!(ds.iter().any(|d| d.msg.contains("AsRef") && d.msg.contains("E0277")), "{ds:?}");
+}
+
+#[test]
 fn boxed_slice_as_ref_matches_its_element_type() {
     let source = r#"
 fn accept<T: AsRef<[u8]>>(_value: T) {}
