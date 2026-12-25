@@ -1,1 +1,1 @@
-7:5: cannot borrow `s` as mutable because it is also borrowed as immutable (at 4:18)
+7:5: cannot borrow `s` as mutable because it is also borrowed as immutable (at 4:18) (E0502)

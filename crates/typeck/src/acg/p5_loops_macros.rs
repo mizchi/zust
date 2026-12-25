@@ -3935,7 +3935,7 @@ impl Cx<'_> {
             {
                 let returned: Vec<_> = loans.iter().filter_map(|&loan| self.bk_unconfined(borrowck::Src::Loan(loan))).collect();
                 if !returned.is_empty() {
-                    self.bk_ev(borrowck::Ev::Ret(returned, borrowck::pos(texpr)));
+                    self.bk_ev(borrowck::Ev::Ret(returned, borrowck::pos(texpr), matches!(strip_paren(texpr), Expr::Ref(..))));
                 }
             }
         }

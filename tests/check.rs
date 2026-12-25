@@ -21689,3 +21689,38 @@ fn main() {
         assert!(!check(&source.replace("s.as_str()", "7u32")).is_empty());
     }
 }
+
+#[test]
+fn map_preserves_associated_errors_and_checks_explicit_types() {
+    let source = include_str!("acg/map_associated_error.rs");
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("7u8.convert()", "Number::<u16>(7, std::marker::PhantomData)"),
+        source.replace("Result<Option<u8>, String>", "Result<Option<u16>, String>"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn bare_return_in_a_loop_constrains_the_thread_result() {
+    let source = r#"
+fn main() {
+    let mut workers = vec![];
+    for _ in 0..2 {
+        workers.push(std::thread::spawn(move || {
+            loop { if true { return; } }
+        }));
+    }
+    for worker in workers { worker.join().unwrap(); }
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let invalid = source.replace("worker.join().unwrap()", "let _: u32 = worker.join().unwrap()");
+    assert!(!check(&invalid).is_empty());
+}

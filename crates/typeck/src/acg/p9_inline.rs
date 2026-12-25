@@ -136,7 +136,7 @@ impl<'p> Cx<'p> {
         let (lets, margs, texts) = match cached {
             Some(x) => x,
             None => {
-                let origin = self.inl.user_origins.get(&body_id).map(|origin| (origin.line_base, origin.first_col));
+                let origin = self.inl.user_origins.get(&body_id).map(|origin| (origin.scope_line_base, origin.first_col));
                 let ((lets, _, _), margs, texts, ambiguous) =
                     crate::ast_infer::infer_ctx_margs(self.prog, f.sig.recv.is_some(), &f.sig.params, &f.block, sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, origin, f.sig.ret.as_ref(), path_callback, &path_captures);
                 if ambiguous.is_some() {
