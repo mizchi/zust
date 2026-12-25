@@ -3590,6 +3590,12 @@ impl Cx<'_> {
             return false;
         }
 
+        self.declared_from_bound(target, source)
+    }
+
+    /// A standard From<Source> bound on the caller's target type.
+    pub(super) fn declared_from_bound(&self, target: Ty, source: Ty) -> bool {
+        let prog = self.prog;
         let matches_source = |bound: &str, env: &crate::program::TyEnv| {
             let Some((head, _)) = bound.split_once('<') else { return false };
             let head = head.trim().trim_start_matches("::");

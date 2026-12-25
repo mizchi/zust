@@ -1716,6 +1716,18 @@ fn generic_operators_require_bounds_even_when_a_concrete_call_works() {
 }
 
 #[test]
+fn mapped_from_calls_use_the_declared_source_type() {
+    let source = include_str!("acg/closure_from_bound.rs");
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for bound in ["From<OsString>", "for<'s> From<&'s OsStr>"] {
+        let diagnostics = session.check(&source.replace(bound, "From<u32>"));
+        assert!(!diagnostics.is_empty(), "{bound}");
+    }
+}
+
+#[test]
 fn generic_ordering_uses_the_rhs_from_its_bound() {
     let source = r#"use std::cmp::Ordering;
 struct Score(i32);

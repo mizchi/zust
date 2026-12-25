@@ -6046,8 +6046,37 @@ impl Cx<'_> {
                 return Err(self.at(borrowck::pos(c), format!("type mismatch in closure arguments: expected `{}`, found `{}` (E0631)", prog.tn(written), prog.tn(resolved))));
             }
         }
-        // (a body that ends by diverging (`panic!()`, `loop { .. }`, `return`), with no value to say otherwise: `()`,
-        // rustc's fallback for `!`)
+        // In |x| T::from(x), the enclosing T: From<Input> fixes the
+        // output even when the adapter only stores the callback itself.
+        if sol[ri].is_none() && !self.env.params.is_empty()
+            && let [(0, slot)] = pslots.as_slice() && let Some(input) = sol[*slot]
+            && let Expr::Call(func, args) = strip_paren(body)
+            && let Expr::Path(None, path) = func.as_ref()
+            && let [owner, method] = path.segs.as_slice()
+            && owner.args.is_empty() && method.name == "from" && method.args.is_empty()
+            && let [argument] = args.as_slice()
+            && let Some((_, target)) = self.env.params.iter().rev().find(|(n, _)| *n == owner.name)
+        {
+            let (argument, borrowed) = match strip_paren(argument) {
+                Expr::Ref(false, inner) => (strip_paren(inner), true),
+                value => (value, false),
+            };
+            if let Expr::Path(None, arg) = argument
+                && matches!(&inputs[0].0, Pat::Ident(_, _, n, None) if ident_of(arg) == Some(n.as_str()))
+            {
+                let accepts = |source| self.declared_from_bound(*target, Ty::Ref(false, intern(source)));
+                let fits = if borrowed {
+                    // String's coercion to str is built in, without a Deref impl.
+                    accepts(input) || self.builtin_string(input) && accepts(Ty::Str)
+                        || prog.std_deref_target(input).is_some_and(accepts)
+                } else {
+                    self.declared_from_bound(*target, input)
+                };
+                if fits {
+                    sol[ri] = Some(*target);
+                }
+            }
+        }
         // Into::into as a callback is lowered to |v| Into::into(v).
         // The caller can constrain the input directly or through an associated type.
         if sol[ri].is_none() && !self.env.params.is_empty()
@@ -6070,6 +6099,8 @@ impl Cx<'_> {
                 }
             }
         }
+        // (a body that ends by diverging (`panic!()`, `loop { .. }`, `return`), with no value to say otherwise: `()`,
+        // rustc's fallback for `!`)
         if sol[ri].is_none() && diverging_tail(&c_body(c)) {
             sol[ri] = Some(Ty::Unit);
         }
