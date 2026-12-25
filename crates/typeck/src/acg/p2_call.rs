@@ -17531,8 +17531,12 @@ impl Cx<'_> {
                 && self.prog.names[id as usize].rsplit_once("::").is_some_and(|(owner, method)| {
                     method == "unwrap_or_else" && matches!(owner, "Option" | "Result" | "__p_Option" | "__p_Result")
                 });
+            let named_then = self.bk_on() && self.prog.names[id as usize] == "bool::then"
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                && matches!(strip_paren(a), Expr::Path(None, p) if ident_of(p).and_then(|n| self.bk_local_of(n))
+                    .is_some_and(|l| self.bk.closure_results.contains_key(&l)));
             let takes_callback = self.bk_on() && !top_ref && !ref_result
-                && fb.is_some() && matches!(strip_paren(a), Expr::Closure(..))
+                && fb.is_some() && (named_then || matches!(strip_paren(a), Expr::Closure(..)))
                 && !store_args.contains(&(i + skip))
                 && !self.bk_ret_from(id, i + skip)
                 && sig0.ret_from & crate::types::OPAQUE_FROM == 0
