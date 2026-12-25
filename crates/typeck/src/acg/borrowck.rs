@@ -7063,7 +7063,7 @@ impl Cx<'_> {
                 _ => None,
             },
             Expr::MethodCall(r, m, _, args, _) => match self.bk_rooted_at(r, n).and_then(|x| x.1).or_else(|| self.peek(r)).map(|t| self.strip_refs(t)) {
-                Some(Ty::Struct(sid)) => self.prog.self_method_of(sid, m).or_else(|| self.prog.self_default_method(sid, m)).map(|id| (&args[..], self.prog.sigs[id as usize].params.get(1..).unwrap_or(&[]))),
+                Some(Ty::Struct(sid)) => self.prog.self_method_of(sid, m).or_else(|| self.prog.applicable_self_default_method(sid, m)).map(|id| (&args[..], self.prog.sigs[id as usize].params.get(1..).unwrap_or(&[]))),
                 _ => None,
             },
             _ => None,
@@ -7115,7 +7115,7 @@ impl Cx<'_> {
                         sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(true, _)))
                     };
                     if let Ty::Struct(sid) = t
-                        && self.prog.self_method_of(sid, m).or_else(|| self.prog.self_default_method(sid, m)).is_some_and(mut_self)
+                        && self.prog.self_method_of(sid, m).or_else(|| self.prog.applicable_self_default_method(sid, m)).is_some_and(mut_self)
                     {
                         calls.push(p);
                     } else if let Ty::Ref(true, Ty::Struct(sid)) = t
