@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798200689844,
+  "lastUpdate": 1798200699410,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -608571,6 +608571,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6eeb11840aa14166117b2fe3bc443ebca0b6b794"
         },
         "date": 1798195493684,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3813efa335ffc53a1209569367202285f4cafe4e",
+          "message": "Track copied collection elements separately from filters and iterator storage (#2695)\n\nPart of #1604, #2262 and #170.",
+          "timestamp": "2026-12-25T19:40:28+09:00",
+          "tree_id": "556d27e4a1dcd8be7e60cb5792d6c9eb0bb251c8",
+          "url": "https://github.com/mizchi/zust/commit/3813efa335ffc53a1209569367202285f4cafe4e"
+        },
+        "date": 1798200698072,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
