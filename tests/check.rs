@@ -18155,6 +18155,24 @@ fn main() {{
 }
 
 #[test]
+fn bare_impl_target_with_bounds_respects_edition() {
+    let check = |edition, src: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+    let source = "trait W { type Text: ?Sized; }\nimpl<'a> W for std::fmt::Write + 'a { type Text = str; }\nfn main() {}";
+    for edition in [2015, 2018] {
+        let ds = check(edition, source);
+        assert!(ds.is_empty(), "{edition}: {ds:?}");
+        let ds = check(edition, &format!("#![deny(bare_trait_objects)]\n{source}"));
+        assert!(ds.iter().any(|d| d.msg.contains("bare_trait_objects")), "{edition}: {ds:?}");
+    }
+    for edition in [2021, 2024] {
+        let ds = check(edition, source);
+        assert!(ds.iter().any(|d| d.line == 2 && d.col == 16 && d.msg.contains("E0782")), "{edition}: {ds:?}");
+        let ds = check(edition, &source.replace("std::fmt::Write", "dyn std::fmt::Write"));
+        assert!(ds.is_empty(), "{edition}: {ds:?}");
+    }
+}
+
+#[test]
 fn bare_callable_objects_respect_edition_and_extension_traits_infer_float_receivers() {
     let check = |src: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
     let bare = "fn invoke(f: &mut FnMut(u32)) { f(5); } fn main() {}";

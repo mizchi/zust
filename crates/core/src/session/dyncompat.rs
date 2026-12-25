@@ -599,6 +599,19 @@ fn shown_async_once(text: &str, t: &[(u8, usize, usize)], binder: Option<(usize,
     format!("{binder}AsyncFnOnce({})", args.join(", "))
 }
 
+/// The start of a bare object in a trait impl header already known to
+/// target a trait object. Skip higher-ranked binders and parentheses.
+pub(super) fn bare_impl_target(text: &str) -> Option<(usize, &str)> {
+    if !text.contains('+') { return None; }
+    let tokens = crate::lexer::tokenize(text.as_bytes());
+    let word = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &text[a..b]);
+    let mut i = (0..tokens.len()).find(|&i| word(i) == "for" && word(i + 1) != "<")? + 1;
+    while word(i) == "(" { i += 1; }
+    let start = tokens.get(i)?.1;
+    if word(i) == "dyn" { return None; }
+    Some((start, word(i)))
+}
+
 /// In editions accepting bare trait objects a bound on an associated
 /// type does not give that type a value for a qualified projection.
 pub(super) fn bare_projection_error(src: &str, it: &crate::lexer::SrcItem) -> Option<String> {
