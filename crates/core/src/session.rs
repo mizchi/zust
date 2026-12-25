@@ -18428,6 +18428,13 @@ fn private_path(
                 let what = if last { "type " } else { "" };
                 return Some((segs[i], format!("cannot find {what}`{raw}{}` in the crate root (E0433)", String::from_utf8_lossy(name))));
             }
+            if defs.is_empty() && standalone && !in_use && !last && i > s && closed(cur, name) && !opaque[cur]
+                && items.iter().skip(1).flatten().any(|it| it.name == name
+                    && matches!(it.kind, "struct" | "tuple struct" | "unit struct" | "enum"))
+            {
+                return Some((segs[i], format!("cannot find `{}` in `{}` (E0433)",
+                    String::from_utf8_lossy(name), String::from_utf8_lossy(t(segs[i - 1])))));
+            }
             if defs.is_empty() && anchored && own_end == usize::MAX && (closed(cur, name) || own_self) {
                 return Some(unresolved(segs, i));
             }
@@ -19143,7 +19150,13 @@ fn private_path(
             if is_id(k) && t(k + 1) == b":" && t(k + 2) == b":" && (is_id(k + 3) || t(k + 3) == b"<") && !(after_colons(k) || matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"'")) {
                 // (a path can reach a module of the program only from one of their names, `crate`, `self` or `super`)
                 let first = t(raw(k));
-                if standalone && matches!(first, b"env" | b"fs") && closed(m, first) && !opaque[m]
+                // After flattening, an unknown prefix on `module::Type::member`
+                // could otherwise resolve to a type declared in a different module.
+                let inner_member = named_types && t(k + 4) == b":" && t(k + 5) == b":" && is_id(k + 6)
+                    && inner_types.contains(t(k + 3)) && first.first().is_some_and(u8::is_ascii_lowercase)
+                    && !matches!(first, b"std" | b"core" | b"alloc" | b"crate" | b"self" | b"super")
+                    && !mod_names.contains_key(first);
+                if standalone && (inner_member || matches!(first, b"env" | b"fs")) && closed(m, first) && !opaque[m]
                     && !items[m].iter().any(|it| it.name == first)
                     && !extern_names(externs).any(|name| name.as_bytes() == first)
                     && !bound.contains(first) && free!(make_resolver(), k)
