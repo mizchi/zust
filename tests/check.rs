@@ -1470,6 +1470,38 @@ fn main() { let _: u32 = Unit(); }
 }
 
 #[test]
+fn btree_set_get_borrows_the_stored_value() {
+    let source = r#"
+use std::collections::BTreeSet;
+fn main() {
+    let mut set = BTreeSet::new();
+    set.insert(1u32);
+    let entry = set.get(&1u32).unwrap();
+    set.remove(&1u32);
+    println!("{}", entry);
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{diagnostics:?}");
+}
+
+#[test]
+fn pinned_array_indexing_requires_unsafe_and_respects_unpin() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let valid = include_str!("acg/pinned_array_unchecked.rs");
+    let diagnostics = session.check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for method in ["get_unchecked", "get_unchecked_mut"] {
+        let source = format!("fn main() {{ let mut p = Box::pin([0u32]); let _ = p.{method}(0); }}");
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0133")), "{diagnostics:?}");
+    }
+    let immovable = "fn main() { let mut p = Box::pin([std::marker::PhantomPinned]); unsafe { let _ = p.get_unchecked_mut(0); } }";
+    let diagnostics = session.check(immovable);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0596")), "{diagnostics:?}");
+}
+
+#[test]
 fn constant_initializers_preserve_unsafe_call_errors() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let source = "const unsafe fn flip(x: u32) -> u32 { !x }\nconst VALUE: u32 = {\n    flip(1)\n};\nfn main() {}";

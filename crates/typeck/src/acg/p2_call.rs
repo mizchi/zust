@@ -330,11 +330,20 @@ impl Cx<'_> {
     /// references) whose K is a program's type with an `impl Borrow<Q> for K`, and those impls' `borrow`s with their Q
     /// (#304). Only where m is a lookup or removal method of that collection.
     fn borrow_key_fns(&self, r: &Expr, m: &str) -> Option<(Ty, Vec<(u32, Ty)>)> {
-        let Ty::Struct(ms) = self.strip_refs(self.peek(r)?) else { return None };
+        let receiver = self.strip_refs(self.peek(r)?);
+        let Ty::Struct(mut ms) = receiver else { return None };
+        // Resolve a pure guard place before its later rewrite to (&*guard).
+        // That expression is no longer a pure place for the Borrow lookup.
+        if matches!(m, "get" | "remove" | "contains") && let Some((_, Ty::Struct(target), _)) = self.guard_of(receiver)
+            && self.prog.self_method(ms, m).is_none() && self.prog.self_default_method(ms, m).is_none()
+        {
+            ms = target;
+        }
         let base = self.prog.base_of(ms);
         let lookup = match self.prog.structs[base as usize].name.as_str() {
             "HashMap" => matches!(m, "get" | "get_mut" | "get_key_value" | "contains_key" | "remove"),
-            "HashSet" | "BTreeSet" => matches!(m, "contains" | "remove"),
+            "HashSet" => matches!(m, "contains" | "remove"),
+            "BTreeSet" => matches!(m, "get" | "contains" | "remove"),
             _ => false,
         };
         if !lookup || self.prog.struct_item.get(base as usize).is_none_or(|&i| i < self.prog.prelude_from) {
@@ -730,6 +739,23 @@ impl Cx<'_> {
                 self.lets.insert(ne as *const Expr as usize, t);
             }
             return self.method_call(ne, expected);
+        }
+        // A temporary guard must be acquired before evaluating the lookup key.
+        // When the borrowed type is known, rewrite the call without evaluating
+        // either operand here. This keeps the guard alive for the whole call.
+        if let Expr::MethodCall(r, m, g, args, sp) = e
+            && matches!(m.as_str(), "get" | "contains" | "remove") && g.is_empty()
+            && let [key] = args.as_slice()
+            && let Some(receiver) = self.peek(r)
+            && self.guard_of(self.strip_refs(receiver)).is_some()
+            && let Some((kt, fs)) = self.borrow_key_fns(r, m)
+            && let Some(Ty::Ref(_, q)) = self.peek(key)
+            && *q != kt
+            && let Some((f, _)) = fs.iter().find(|(_, x)| *x == *q)
+        {
+            let fp = Expr::Path(None, path_of(&self.prog.names[*f as usize].clone()));
+            let call = self.keep_expr(Expr::MethodCall(r.clone(), format!("__{m}_by_borrow"), vec![], vec![key.clone(), fp], *sp));
+            return self.method_call(call, expected);
         }
         // (`m.get(q)` (`get_mut`, `contains_key`, `remove`, a set's `contains`) with `q: &Q` of a prelude HashMap,
         // HashSet or BTreeSet keyed by a program's K with `impl Borrow<Q> for K` (#304): the
@@ -4517,12 +4543,21 @@ impl Cx<'_> {
         // Lower unchecked indexing of arrays, slices, strings and Vecs through
         // ordinary indexing, while requiring an unsafe context.
         if matches!(method, "get_unchecked" | "get_unchecked_mut") && margs.len() == 1 {
-            let seq = match self.peek(recv).map(|t| self.strip_refs(t)) {
+            let receiver = self.peek(recv).map(|t| self.strip_refs(t));
+            let target = receiver.map(|t| self.prog.unchecked_index_pointee(t, method == "get_unchecked_mut").unwrap_or(t));
+            let seq = match target {
                 Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
                 Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
                 _ => false,
             };
             if seq {
+                if method == "get_unchecked_mut"
+                    && let Some(ty @ Ty::Struct(pin)) = receiver
+                    && self.prog.is_prelude_pin(pin)
+                    && target.is_some_and(|inner| self.prog.not_unpin(inner, 0).is_some())
+                {
+                    return err(msp.start, format!("cannot borrow data in dereference of `{}` as mutable (E0596)", self.prog.tn(ty)));
+                }
                 self.check_unsafe_op(method, msp.at)?;
                 let ix = Expr::Index(Box::new(paren(recv.clone())), Box::new(margs[0].clone()), Default::default());
                 let ne = Expr::Ref(method == "get_unchecked_mut", Box::new(ix));

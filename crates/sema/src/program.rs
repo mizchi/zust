@@ -25048,6 +25048,20 @@ impl Program {
         self.structs[base as usize].name == "Pin" && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
     }
 
+    /// A boxed sequence reached by unchecked indexing. Pin<&mut T>
+    /// has its own get_unchecked_mut and must use ordinary method lookup.
+    pub fn unchecked_index_pointee(&self, receiver: Ty, mutable: bool) -> Option<Ty> {
+        match receiver {
+            Ty::Box(inner) => Some(*inner),
+            Ty::Struct(pin) if self.is_prelude_pin(pin) => match self.structs[pin as usize].args.as_slice() {
+                [Ty::Box(inner)] => Some(**inner),
+                [Ty::Ref(_, inner)] if !mutable => Some(**inner),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The pointee of a reference or an implementation of std's `Deref`.
     pub fn std_deref_target(&self, pointer: Ty) -> Option<Ty> {
         if let Ty::Ref(_, target) | Ty::Box(target) = pointer {
