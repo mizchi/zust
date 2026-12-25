@@ -6376,6 +6376,15 @@ impl Cx<'_> {
         }
         let Some((receiver, id)) = self.bk_short_receiver_method(sid, name) else { return false };
         let sig = &self.prog.sigs[id as usize];
+        // An inherent by-value conversion of a reference-free Copy value
+        // takes a copy, e.g. opt.map(|url| (kind.to_unknown(), url)).
+        if receiver == Ty::Struct(sid) && args.is_empty() && sig.params.as_slice() == [receiver]
+            && sig.impl_trait.is_none() && sig.trait_of.is_none() && !sig.is_generic()
+            && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            && is_copy(self.prog, receiver, 0) && !has_refs(self.prog, receiver, 0) && !has_refs(self.prog, sig.ret, 0)
+        {
+            return true;
+        }
         !sig.is_generic() && !sig.is_extern && !sig.is_unsafe && sig.impl_trait.is_none()
             && sig.trait_of.is_none() && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
             // (and arguments that hold no reference, which have nowhere to keep the borrow either: bindgen's
@@ -7525,16 +7534,24 @@ impl Cx<'_> {
             _ => {}
         }
         let mut root = e;
+        let mut index = None;
         loop {
             match root {
-                Expr::Paren(x) | Expr::Field(x, _, _) | Expr::Index(x, _, _) => root = x,
+                Expr::Paren(x) | Expr::Field(x, _, _) => root = x,
+                Expr::Index(x, _, _) => {
+                    index = Some(root);
+                    root = x;
+                }
                 Expr::Unary(op, x, _) if op == "*" => root = x,
                 _ => break,
             }
         }
         if let Expr::Path(_, p) = root {
             if ident_of(p) == Some(n) {
-                if let Some(x) = self.bk_place(e) {
+                // Captures stop at the first index. For an overloaded Index,
+                // later fields of its output may have no known place type,
+                // but the indexed place itself still identifies the field.
+                if let Some(x) = self.bk_place(index.unwrap_or(e)) {
                     out.push((x.0, x.1, CapMode::Use, err_pos(e)));
                 } else if let Some(x) = self.bk_place(root) {
                     out.push((x.0, x.1, CapMode::Use, err_pos(e)));

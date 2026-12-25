@@ -1281,6 +1281,9 @@ impl Cx<'_> {
                     _ => None,
                 })
                 .or(rhint),
+            "==" | "!=" if !self.prog.peq.is_empty()
+                && let Some(rt) = self.peek(right)
+                && self.prog.cross_instance_eq(lt, rt) => Some(rt),
             "==" | "!=" => self.rhs_hint_from_impls(&self.prog.peq, lt, right).or(rhint),
             _ => rhint,
         };

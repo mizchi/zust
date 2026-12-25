@@ -20953,6 +20953,22 @@ impl Program {
         false
     }
 
+    /// A PartialEq<Wrapper<B>> for Wrapper<A> can compare two known
+    /// instantiations without equating A and B. The ordinary comparison
+    /// dispatch still checks the impl's bounds.
+    pub fn cross_instance_eq(&self, mut lhs: Ty, mut rhs: Ty) -> bool {
+        while let (Ty::Ref(_, a), Ty::Ref(_, b)) = (lhs, rhs) {
+            (lhs, rhs) = (*a, *b);
+        }
+        let (Ty::Struct(a), Ty::Struct(b)) = (lhs, rhs) else { return false };
+        a != b && self.base_of(a) == self.base_of(b) && self.peq.iter().any(|&id| {
+            let sig = &self.sigs[id as usize];
+            let [Ty::Ref(_, x), Ty::Ref(_, y)] = sig.params.as_slice() else { return false };
+            let mut args = vec![None; sig.generics.len()];
+            x != y && self.match_ty_exact(**x, lhs, &mut args) && self.match_ty_exact(**y, rhs, &mut args)
+        })
+    }
+
     /// The builtin scalar equality impl determines an unknown sequence element
     /// on the right if no heterogeneous impl supplies another type.
     #[cold]
