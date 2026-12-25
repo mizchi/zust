@@ -3902,6 +3902,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let range_default = ["Default", "default", "unwrap_or_default", "take"].iter().any(|name| need.contains(name));
     let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
         && (need.contains("next_back") || need.contains("rev"));
+    // Reuse the sum/product scan for a named output. An Option alias or
+    // a separate annotation can also select the collection at a distance.
+    if need.contains("collect") && (sc.any_at_by_part("optional collection", "collect", &|src, at| sum_into_option_at(src, at, 7))
+        || sc.any_at_by_part("possible optional collection type", "Option", &|src, at| {
+            src[at + 6..].trim_start().strip_prefix('<').is_some_and(|s| !s.trim_start().starts_with('&'))
+        }))
+    {
+        need.insert("__option_from_iter");
+    }
     // Other prelude helpers can introduce Result even when user collects are infallible.
     if need.contains("collect") && (need.contains("Result") || need.contains("Ok") || need.contains("Err")
         || sc.has_text("?") && sc.any("result_collect_try_token", &|src| {
@@ -4659,8 +4668,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if sc.has("strip_prefix") {
             need.extend(["__PathStripPrefix", "__exr_path_strip_prefix", "StripPrefixError", "Error", "Formatter", "__FmtError", "__exr_path_trim_end"]);
         }
-        if sc.has("Path") && sc.any("Path", &|src| names_word(src, "Path")) {
-            need.insert("__exr_path_cmp");
+        if sc.has("Path") && sc.any("Path", &|src| names_word(src, "Path"))
+            || sc.has("PathBuf") && (sc.has("starts_with") || sc.has("ends_with") || sc.has("sort") || sc.has("sort_unstable"))
+        {
+            need.extend(["__exr_path_cmp", "as_path"]);
+            if sc.has("sort") || sc.has("sort_unstable") {
+                need.extend(["sort_by", "__exr_path_order", "__exr_path_buf_order"]);
+            }
             if sc.has("starts_with") { need.insert("__exr_path_starts_with"); }
             if sc.has("ends_with") { need.insert("__exr_path_ends_with"); }
         }
@@ -4890,6 +4904,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         need.contains("String")
             || sc.has(&format!("\".{n}("))
+            // A string returned by replace may never be named. Option and
+            // Cell only take one argument, and mem::replace is a free function.
+            || n == "replace" && !no_std && crate::lexer::match_indices_mm(sc.src, n).any(|(i, name)| {
+                str_method_call_at(sc.src, i, name, false)
+                    && skip_trivia(&sc.src[i + name.len()..]).strip_prefix('(').and_then(past_first_arg)
+                        .is_some_and(|rest| !skip_trivia(rest).starts_with(')'))
+            })
             || matches!(n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case") && (sc.has("&str") || sc.has("&'static str")) && !no_std
     };
     let found: Vec<&'static str> = need
@@ -4996,6 +5017,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("split") && sc.has("split") && sc.any_text_match("split", |i| split_by_str_at(src, i)) {
         need.extend(["__exr_str_split_str", "Iterator"]);
     }
+    if need.contains("split") && (need.contains("next_back") || need.contains("rev") || need.contains("DoubleEndedIterator")) {
+        need.extend(["CharIndices", "DoubleEndedIterator", "next_back"]);
+    }
     if need.contains("Split") || need.contains("split") && sc.any_pre("split_char_set", &["split"], &|src| may_use_char_set(src, "split")) {
         need.extend(["__exr_str_split_chars", "Iterator", "next"]);
     }
@@ -5026,6 +5050,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if need.contains("match_indices") {
         need.extend(["__exr_str_match_indices", "__exr_str_match_indices_fn", "__MatchIndicesFn", "Iterator", "next"]);
+    }
+    if need.contains("__MatchIndicesFn") && (need.contains("next_back") || need.contains("rev") || need.contains("DoubleEndedIterator")) {
+        need.extend(["CharIndices", "DoubleEndedIterator", "next_back"]);
     }
     if need.contains("split_inclusive") {
         need.extend(["__exr_str_split_inclusive", "__exr_str_split_inclusive_char", "__exr_str_split_inclusive_fn", "__SplitInclusiveStr", "__SplitInclusiveFn", "Iterator", "next"]);
@@ -5192,8 +5219,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("drain") && need.contains("VecDeque") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound", "DqIntoIter"]);
     }
-    // (String::replace_range and Vec::splice take any range of usize)
-    if need.contains("replace_range") || need.contains("splice") {
+    if need.contains("extract_if") {
+        need.extend(["__VecExtractIf", "__std_slice_range", "__std_slice_index_fail", "Iterator", "next", "Drop"]);
+    }
+    // These methods accept any range of usize.
+    if need.contains("replace_range") || need.contains("splice") || need.contains("extract_if") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
     cache.vec_drain = sc.has("vec::Drain");
@@ -6329,7 +6359,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("__rc_as_deref");
     }
     if need.contains("as_deref") {
-        need.extend(["Deref", "deref", "__exr_option_as_deref"]);
+        need.extend(["Deref", "deref", "__exr_option_as_deref", "__exr_result_as_deref"]);
     }
     if need.contains("__pin_from_box") {
         op_impls.push("From");
@@ -7485,6 +7515,15 @@ fn full_ranges_select_the_unit_struct_without_a_type_name() {
 
 #[cfg(test)]
 #[test]
+fn optional_collection_helper_follows_the_collection_target() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap()).contains("struct __ExrOptionValues");
+    assert!(!picked("fn f() { let _: Option<&str> = Some(\"s\"); let _: Vec<_> = (0..3).collect(); }"));
+    assert!(picked("fn f() { let s = [Some('c')].into_iter().collect::<Option<String>>(); }"));
+    assert!(picked("type Maybe<T> = Option<T>; fn f() -> Maybe<String> { [Some('c')].into_iter().collect() }"));
+}
+
+#[cfg(test)]
+#[test]
 fn range_default_selects_its_trait_with_the_impl() {
     let impl_header = "impl<T: Default> Default for Range<T>";
     let ordinary = "fn f() { let values: Vec<_> = (1..3).collect(); }";
@@ -7952,6 +7991,19 @@ fn selects_str_matches_and_split_terminator_str_only_for_their_callers() {
         assert_eq!(prelude.contains("fn __exr_str_matches_char"), matches, "{source}");
         assert_eq!(prelude.contains("fn __exr_str_split_terminator_str"), terminator_str, "{source}");
         assert_eq!(prelude.contains("impl Iterator for __SplitTerminatorStr"), terminator_str, "{source}");
+    }
+}
+
+#[test]
+fn selects_str_replace_for_two_argument_methods() {
+    for (source, expected) in [
+        (r#"fn f(t: &str) -> bool { t.replace(",", "").is_empty() }"#, true),
+        ("fn f(t: &str, a: &str, b: &str) { t.replace /* gap */ (a, b); }", true),
+        ("fn f(t: &mut Option<(i32, i32)>) { t.replace((1, 2), /* trailing */); }", false),
+        ("fn f(t: &mut i32) { std::mem::replace(t, 1); }", false),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        assert_eq!(select(source, &items).contains("fn __exr_str_replace<"), expected, "{source}");
     }
 }
 

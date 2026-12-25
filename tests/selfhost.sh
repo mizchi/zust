@@ -7,8 +7,7 @@
 #            fns is the same bytes as the rustc version's; the .o the zustc version writes is linked with a C main and run
 #   enc:     crates/syntax/src/enc.rs (cache serialization; macros, static trait calls) and crates/base/src/fxhash.rs
 #            (FxHasher / FxMap)
-# The steps that compiled slices of the syntax crate (lexer, prelude, macros, parse, ast_*, program) were removed: its
-# modules now depend on one another, and the whole crate is to be self-hosted as one step (#1604).
+#   syntax:  the full syntax crate, compared with rustc on probes, examples and crate sources, both with and without -O
 # CI runs this script (.github/workflows/selfhost.yml).
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -49,4 +48,5 @@ for opt in "" -O; do
     echo "DIFF enc $opt"; diff <("$out/enc_rustc") <("$out/enc_zustc") | head; fail=1
   fi
 done
+tests/selfhost_syntax.sh || fail=1
 exit $fail
