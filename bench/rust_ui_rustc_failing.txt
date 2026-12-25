@@ -12,8 +12,6 @@ wrong-line	compile-fail	lifetimes/conflicting-bounds.rs
 fail	compile-fail	macros/non-fmt-panic.rs
 crash	compile-fail	parallel-rustc/default-trait-shadow-cycle-issue-151358.rs
 wrong-line	compile-fail	parallel-rustc/variances-cycle-ice-154560.rs
-wrong-line	compile-fail	parser/circular_modules_main.rs
-wrong-line	compile-fail	parser/issues/circular-module-with-doc-comment-issue-97589/circular-module-with-doc-comment-issue-97589.rs
 wrong-line	compile-fail	parser/issues/issue-10636-1.rs
 wrong-line	compile-fail	parser/issues/issue-10636-2.rs
 wrong-line	compile-fail	parser/issues/issue-108242-semicolon-recovery.rs

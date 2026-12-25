@@ -3162,7 +3162,12 @@ impl TraitDb {
         for e in pr.eqs.iter_mut() {
             e.1 = p.subst(e.1, inst);
         }
-        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        // Compare the same application as the inferred bound. An impl
+        // with a different trailing argument does not meet the default.
+        let expand_trait_defaults = pr.args.as_ref().is_some_and(|args| !args.is_empty())
+            && p.has_trait_type_defaults(&pr.tr);
+        let search = Search { expand_trait_defaults, ..Search::default() };
+        let mut cx = Cx { db: self, p, search, steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
         cx.solve_pred(FUEL, &pr)
     }
 }
@@ -4802,16 +4807,7 @@ impl Cx<'_> {
             if matches!(source, Ty::Box(inner) if inner == want) {
                 return Ans::Yes;
             }
-            let element = match source {
-                Ty::Slice(item) | Ty::Array(item, _) => Some(*item),
-                Ty::Str => Some(Ty::U8),
-                Ty::Struct(s) => match prelude_struct_name(self.p, s) {
-                    "String" => Some(Ty::U8),
-                    "Vec" | "Cow" => self.p.structs[s as usize].args.first().copied(),
-                    _ => None,
-                },
-                _ => None,
-            };
+            let element = standard_as_ref_slice_element(self.p, source);
             if let (Ty::Slice(want), Some(element)) = (want, element) {
                 return if element == **want { Ans::Yes } else { Ans::No };
             }
@@ -6515,6 +6511,25 @@ pub fn standard_borrow_view(p: &Program, key: Ty) -> Option<Ty> {
         StandardBorrowView::SliceOf(element) => Some(Ty::Slice(crate::types::intern(element))),
         StandardBorrowView::CStr => p.struct_index.get("CStr").copied()
             .filter(|&id| prelude_struct_name(p, id) == "CStr").map(Ty::Struct),
+    }
+}
+
+/// The element selected by std's AsRef<[T]> impls, including the
+/// forwarding impls on references. Other AsRef targets are independent.
+pub fn standard_as_ref_slice_element(p: &Program, mut source: Ty) -> Option<Ty> {
+    while let Ty::Ref(_, inner) = source {
+        source = *inner;
+    }
+    match source {
+        Ty::Slice(item) | Ty::Array(item, _) => Some(*item),
+        Ty::Box(&Ty::Slice(item)) => Some(*item),
+        Ty::Str => Some(Ty::U8),
+        Ty::Struct(s) => match prelude_struct_name(p, s) {
+            "String" => Some(Ty::U8),
+            "Vec" | "Cow" => p.structs[s as usize].args.first().copied(),
+            _ => None,
+        },
+        _ => None,
     }
 }
 

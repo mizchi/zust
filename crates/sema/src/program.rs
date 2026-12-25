@@ -2684,6 +2684,7 @@ pub struct Insts {
     /// of the function it is in that its captures hold (typeck's regionck)
     pub closure_rg: HashMap<u32, Box<CloRg>>,
     pub path_callbacks: FxSet<u32>,
+    pub path_captures: FxMap<u32, Vec<String>>,
     pub closure_param_bounds: HashMap<u32, Vec<(u8, u8)>>,
     /// The region check's implied relations of struct types, by position (typeck's Rg::imp_cache): kept between
     /// the functions of a build
@@ -2808,6 +2809,7 @@ pub struct CloFact {
     pub once: bool,
     pub rg: Option<Box<CloRg>>,
     pub path_callback: bool,
+    pub path_captures: Vec<String>,
     pub param_bounds: Vec<(u8, u8)>,
     /// Insts::kind_want: `Fn` or `FnMut`
     pub want: Option<&'static str>,
@@ -3003,6 +3005,7 @@ impl Insts {
             pending: vec![],
             closure_rg: HashMap::default(),
             path_callbacks: FxSet::default(),
+            path_captures: FxMap::default(),
             closure_param_bounds: HashMap::default(),
             imp_cache: HashMap::default(),
             lenient: false,
@@ -3289,7 +3292,12 @@ impl Insts {
                     }
                     prog.tdb.holds_in(prog, t, bound, &gn, &args)
                 };
-                if own && !prog.has_param(t) && !prog.names_placeholder(t, 0) && !args.iter().any(|&a| prog.names_placeholder(a, 0) && tr.contains('<')) {
+                // The name-only check for AsRef accepts any slice element.
+                // Ask the solver with the actual arguments for a known view.
+                let slice_view = !own && tr.contains('[') && crate::traits::trait_name(tr) == "AsRef"
+                    && prog.item_of[base as usize].is_some_and(|i| i < prog.prelude_from)
+                    && crate::traits::standard_as_ref_slice_element(prog, t).is_some();
+                if (own || slice_view) && !prog.has_param(t) && !prog.names_placeholder(t, 0) && !args.iter().any(|&a| prog.names_placeholder(a, 0) && tr.contains('<')) {
                     let h = holds(tr);
                     held = Some(h);
                     match h {
@@ -3706,6 +3714,7 @@ impl Insts {
             once: self.fnonce_clo.contains(&b),
             rg: self.closure_rg.get(&b).cloned(),
             path_callback: self.path_callbacks.contains(&b),
+            path_captures: self.path_captures.get(&b).cloned().unwrap_or_default(),
             param_bounds: self.closure_param_bounds.get(&b).cloned().unwrap_or_default(),
             want: self.kind_want.get(&b).copied(),
             made: self.kind_made.contains(&b),
@@ -3728,6 +3737,7 @@ impl Insts {
                 self.closure_rg.insert(f.body, rg.clone());
             }
             if f.path_callback { self.path_callbacks.insert(f.body); }
+            if !f.path_captures.is_empty() { self.path_captures.insert(f.body, f.path_captures.clone()); }
             if !f.param_bounds.is_empty() {
                 self.closure_param_bounds.insert(f.body, f.param_bounds.clone());
             }
@@ -11033,26 +11043,7 @@ impl Program {
                 }
             }
             if let Some(xt) = xt {
-                // (an impl whose parameters' bounds hold of what they matched: `impl<T: Marker> From<W<T>> for J` is
-                // not `W<u8>`'s without `u8: Marker`)
-                let hit = |trn: &str, st: Ty, arg: Ty| {
-                    let bounds = self.impl_targ_bounds.get(trn);
-                    self.impl_targs.get(trn).is_some_and(|v| {
-                        v.iter().enumerate().any(|(k, (s, a, n))| {
-                            let mut sol = vec![None; *n];
-                            a.len() == 1
-                                && self.match_ty_exact(*s, st, &mut sol)
-                                && self.match_ty_exact(a[0], arg, &mut sol)
-                                && bounds.and_then(|b| b.get(k)).is_none_or(|bs| {
-                                    bs.iter().zip(&sol).all(|(bs, a)| match a {
-                                        Some(a) if !self.has_param(*a) => bs.iter().all(|b| relaxed_bound(b) || self.implements(*a, b)),
-                                        _ => true,
-                                    })
-                                })
-                        })
-                    })
-                };
-                if t == xt || hit("From", xt, t) || hit("Into", t, xt) {
+                if t == xt || self.conversion_impl_applies("From", xt, t) || self.conversion_impl_applies("Into", t, xt) {
                     return true;
                 }
             }
@@ -12699,6 +12690,14 @@ impl Program {
         // (the trait's default, of an impl that leaves m out: one for st, or a blanket one that holds of st)
         let d = self.traits.get(tr)?.iter().copied().find(|&d| self.sigs[d as usize].has_body && self.names[d as usize].path_tail() == Some(m))?;
         (self.implements_concrete(st, tr) || blanket_holds()).then_some(d)
+    }
+
+    /// Sized iterator receivers covered by IntoIterator's identity impl.
+    pub fn is_dyn_iterator_wrapper(&self, ty: Ty) -> bool {
+        let (Ty::Ref(true, Ty::Dyn(object)) | Ty::Box(Ty::Dyn(object))) = ty else { return false };
+        let principal = crate::types::dyn_autos(object).0.split('<').next().unwrap_or("").trim();
+        !self.user_traits.contains("IntoIterator") && !self.user_traits.contains("Iterator")
+            && self.trait_or_super(principal.path_tail().unwrap_or(principal), "Iterator")
     }
 
     pub fn boxed_dyn_iterator_method(&self, ty: Ty, method: &str) -> Option<u32> {
@@ -21773,6 +21772,41 @@ impl Program {
         None
     }
 
+    /// Match the target and the source with the same substitution, then
+    /// check the bounds of the impl's parameters against it.
+    fn conversion_impl_applies(&self, trn: &str, st: Ty, arg: Ty) -> bool {
+        let bounds = self.impl_targ_bounds.get(trn);
+        self.impl_targs.get(trn).is_some_and(|v| {
+            v.iter().enumerate().any(|(k, (s, a, n))| {
+                let mut sol = vec![None; *n];
+                a.len() == 1
+                    && self.match_ty_exact(*s, st, &mut sol)
+                    && self.match_ty_exact(a[0], arg, &mut sol)
+                    && bounds.and_then(|b| b.get(k)).is_none_or(|bs| {
+                        bs.iter().zip(&sol).all(|(bs, a)| match a {
+                            Some(a) if !self.has_param(*a) => bs.iter().all(|b| relaxed_bound(b) || self.implements(*a, b)),
+                            _ => true,
+                        })
+                    })
+            })
+        })
+    }
+
+    /// An unrelated From impl for a number must not make a more specific
+    /// receiver applicable before autoderef reaches a fallback method.
+    fn numeric_from_bound(&self, target: Ty, bound: &str, names: &[&str], solved: &[Option<Ty>]) -> Option<bool> {
+        if !bound.strip_prefix("From")?.trim_start().starts_with('<') || self.user_traits.contains("From") {
+            return None;
+        }
+        let (_, args) = crate::ast_summary::bound_args(bound)?;
+        let [source] = args.as_slice() else { return None };
+        let source = self.partial_subst(self.resolve_g(source, names).ok()?, solved);
+        if self.has_param(source) || self.names_placeholder(source, 0) || self.mentions_assoc(source) {
+            return None;
+        }
+        Some(prim_from(source, target) || self.conversion_impl_applies("From", target, source))
+    }
+
     /// Check a standard Borrow bound once its target is known, even when
     /// some of the method's other type arguments are still being inferred.
     #[inline]
@@ -21933,6 +21967,13 @@ impl Program {
         let names = std::cell::OnceCell::new();
         sg.generics.iter().zip(&sol).all(|(g, a)| match a {
             Some(a) if !self.has_param(*a) => g.1.iter().all(|b| {
+                if b.starts_with("From") && (a.is_int() || a.is_float())
+                    && let Some(holds) = self.numeric_from_bound(*a, b, names.get_or_init(|| {
+                        sg.generics.iter().map(|g| g.0.as_str()).collect::<Vec<_>>()
+                    }), &sol)
+                {
+                    return holds;
+                }
                 if b.starts_with("Borrow")
                     && let Some(holds) = self.standard_borrow_bound(*a, b, names.get_or_init(|| {
                         sg.generics.iter().map(|g| g.0.as_str()).collect::<Vec<_>>()

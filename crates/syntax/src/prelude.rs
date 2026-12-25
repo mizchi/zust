@@ -6434,15 +6434,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (trait names are not among the prelude name candidates, so derive(Ord) is found in the source text)
     if ORD_NAMES.iter().any(|n| need.contains(n))
-        || (iter_lib && (need.contains("max") || need.contains("min")))
-        || (sc.has("Ord)") || sc.has("Ord,") || sc.has("Ord for"))
-            && (need.contains("max") || need.contains("min") || need.contains("clamp"))
-        // (or `Ord::max` / `<i32 as Ord>::min` as a value, whose glue is __exr_max's)
-        || (need.contains("max") || need.contains("min"))
-            && (sc.has("Ord::max") || sc.has("Ord::min") || sc.has("Ord>::max") || sc.has("Ord>::min"))
-        // (or a string's, `"b".max("a")` / `s.as_str().min(t)`, which is Ord's. Not `v[i].max(x)`, mostly a number's)
-        || (need.contains("max") || need.contains("min"))
-            && (sc.has("\".max(") || sc.has("\".min(") || sc.has("str().max(") || sc.has("str().min("))
+        // A shared reference to a scalar also selects Ord, even without a
+        // named Ord bound or collection in the source.
+        || need.contains("max") || need.contains("min")
+        || (sc.has("Ord)") || sc.has("Ord,") || sc.has("Ord for")) && need.contains("clamp")
     {
         need.insert("__exr_cmp");
         // (turns Ordering into i32 when the glue calls a hand-written impl)
@@ -6520,8 +6515,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (`extern crate std;`, gone from the text by now, and `std::` paths: either's tests, `assert_eq!(buf, mockdata[..n])`)
     // or alloc, whose Vec has them: serde without its `std` feature, `value == self.name.as_bytes()` of a `Vec<u8>`;
     // and a VecDeque's with a Vec, `d == v`, which writes no bracket)
-    if (uses_std || sc.has("alloc::")) && (sc.has("[") || need.contains("VecDeque"))
+    // Byte string literals also have array type, even with no written brackets.
+    if (uses_std || sc.has("alloc::"))
         && (sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!"))
+        && (sc.has("[") || need.contains("VecDeque")
+            || need.contains("Vec") && (sc.has("b\"") || sc.has("br\"") || sc.has("br#")))
     {
         need.insert("__exr_seq_eq");
     }

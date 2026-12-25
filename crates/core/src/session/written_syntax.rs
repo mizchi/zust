@@ -41,6 +41,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool, has_
     if has_use && edition >= 2018 && (has(b"as cfg") || attrs && (has(b"use inline") || has(b"use ignore") || has(b"use rustfmt") || has(b"use clippy"))) {
         return true;
     }
+    if has_bang && has(b"macro_export") && has(b"crate") { return true; }
     if has_bang && has_use && has(b"use ") && (has(b"macro_export") || has(b"::*") && (has(b"macro_rules") || has(b"prelude"))) {
         return true;
     }
@@ -73,7 +74,8 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool, has_
         if let Some(rest) = input.strip_prefix("allow") {
             let args = rest.trim_start();
             return args.starts_with(['[', '{', ':']) || args.strip_prefix('(').is_some_and(|args| {
-                args.split(')').next().is_some_and(|list| list.contains(['-', ':', '=', '(']))
+                args.split(')').next().is_some_and(|list| list.contains(['-', ':', '=', '(', '/'])
+                    || list.split(',').any(|entry| entry.trim().contains(char::is_whitespace)))
             });
         }
         input.starts_with("deny") || input.starts_with("forbid") || input.starts_with("warn")
@@ -202,6 +204,8 @@ fn macro_glob_error(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize]) ->
             "!" if k > 0 && tokens[k - 1].0 == 0 && matches!(word(i), "(" | "[" | "{") => {
                 if k < 2 || word(k - 2) != ":" {
                     calls.push((k - 1, scope.clone()));
+                } else if k >= 4 && word(k - 4) == "crate" && word(k - 3) == ":" {
+                    explicit.push((current, vec!["crate", word(k - 1)], k - 4));
                 }
                 i = ends[i].checked_add(1)?;
             }
@@ -215,8 +219,8 @@ fn macro_glob_error(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize]) ->
         if prefix == ["crate"] && generated_exports.iter().any(|&(outer, inner)| {
             inner == *name && calls.iter().any(|(idx, _)| word(*idx) == outer)
         }) && level(src, tokens[at].1, "macro_expanded_macro_exports_accessed_by_absolute_paths", "future_incompatible", 2) {
-            let line = src[..tokens[at].1].matches('\n').count() + 1;
-            return Some(format!("{line}:1: macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths"));
+            let pos = crate::parse::pos_at(src, tokens[at].1, crate::parse::Pos { line: 1, col: 0 });
+            return Some(format!("{}:{}: macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths", pos.line, pos.col + 1));
         }
         if !exports.iter().any(|(_, n)| n == name) { continue; }
         let target = match prefix {
@@ -289,6 +293,10 @@ fn entry_point(src: &str) -> bool {
     })
 }
 
+pub(super) fn prelude_attribute(name: &str) -> bool {
+    matches!(name, "allow" | "warn" | "deny" | "forbid" | "expect" | "ignore" | "inline" | "deprecated")
+}
+
 pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Option<String> {
     let migration = edition < 2024 && (src.contains("keyword_idents") || src.contains("_compatibility"));
     let paths = edition < 2018 && (src.contains("absolute_paths_not_starting_with_crate") || src.contains("rust_2018_compatibility"));
@@ -310,7 +318,7 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
     if src.contains("missing_copy_implementations") && let Some(issue) = missing_copy(src) {
         return Some(issue);
     }
-    let unused_unsafe = src.contains("unused_unsafe");
+    let unused_unsafe = src.contains("unsafe") && (src.contains("unused") || src.contains("warnings"));
     let has_imports = src.contains("use ");
     let shadows_derive = src.contains("as derive");
     let snake_modules = src.contains("non_snake_case") || src.contains("nonstandard_style");
@@ -318,8 +326,8 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
     let redundant = src.contains("redundant_imports");
     let shorthand = src.contains("non_shorthand_field_patterns");
     let mut close = None;
-    if src.contains('!') && src.contains("use ")
-        && (src.contains("macro_export") || src.contains("::*") && (src.contains("prelude") || src.contains("macro_rules")))
+    if src.contains('!') && (src.contains("macro_export") && (src.contains("use ") || src.contains("crate"))
+        || src.contains("use ") && src.contains("::*") && (src.contains("prelude") || src.contains("macro_rules")))
         && let Some(msg) = macro_glob_error(src, &tokens, close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens)))
     {
         return Some(msg);
@@ -498,6 +506,19 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                 }
                 if attr == "inline" && matches!(word(i), "struct" | "enum" | "union") {
                     return issue(k, &format!("the `inline` attribute cannot be used on {}s", word(i)));
+                }
+                // A lint list takes paths, with an optional trailing reason.
+                // Check the tokens before whitespace is removed from lint names.
+                if matches!(attr, "allow" | "warn" | "deny" | "forbid" | "expect") && word(k + 2) == "(" {
+                    let mut j = k + 3;
+                    while j + 1 < ends[k + 2] {
+                        if matches!(word(j), "(" | "{" | "[") { j = ends[j].saturating_add(1); continue; }
+                        if tokens[j].0 == 0 && tokens[j + 1].0 == 0 {
+                            let pos = crate::parse::pos_at(src, tokens[j + 1].1, crate::parse::Pos { line: 1, col: 0 });
+                            return Some(format!("{}:{}: expected one of `(`, `,`, `::`, or `=`, found `{}`", pos.line, pos.col + 1, word(j + 1)));
+                        }
+                        j += 1;
+                    }
                 }
                 if matches!(attr, "deprecated" | "link") && word(k + 2) == "(" {
                     let mut j = k + 3;
@@ -900,6 +921,14 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                 }
                 declared && j > k
             };
+            if edition >= 2018 && word(k + 2) == ";"
+                && prelude_attribute(next)
+                && !(0..tokens.len()).any(|j| matches!(word(j), "mod" | "crate" | "macro" | "fn" | "struct" | "enum" | "trait" | "type") && word(j + 1) == next)
+                && level(src, pos, "redundant_imports", "", 1)
+            {
+                let at = crate::parse::pos_at(src, tokens[k + 1].1, crate::parse::Pos { line: 1, col: 0 });
+                return Some(format!("{}:{}: the item `{next}` is imported redundantly", at.line, at.col + 1));
+            }
             if (primitive || local) && level(src, pos, "redundant_imports", "", 1) {
                 let imported = if primitive { word(k + 7) } else { next };
                 return error(&format!("the item `{imported}` is imported redundantly"));
@@ -1184,6 +1213,12 @@ fn unsafe_block_lint(src: &str, toks: &[(u8, usize, usize)], ends: &[usize], k: 
             }
             "set_len" | "get_unchecked" | "get_unchecked_mut" | "unwrap_unchecked"
                 if word(j - 1) == "." && word(j + 1) == "(" => required = true,
+            "let" if toks[j + 1].0 == 0 && word(j + 2) == "=" => {
+                // Still inspect the initializer for operations requiring unsafe.
+                j += 3;
+                continue;
+            }
+            _ if toks[j].0 == 1 && src.as_bytes()[toks[j].1].is_ascii_digit() => {}
             "async" | "await" | "{" | "}" | ";" | "(" | ")" | "," | "true" | "false" => {}
             "." if word(j + 1) == "await" => {}
             _ if toks[j].0 == 2 => {}
@@ -1198,7 +1233,8 @@ fn unsafe_block_lint(src: &str, toks: &[(u8, usize, usize)], ends: &[usize], k: 
         else { return None };
     if !level(src, toks[at].1, "unused_unsafe", "unused", 1) { return None; }
     let line = src[..toks[at].1].matches('\n').count() + 1;
-    Some(format!("{line}:1: unnecessary `unsafe` block"))
+    let col = src[..toks[at].1].rsplit_once('\n').map_or(&src[..toks[at].1], |(_, row)| row).chars().count() + 1;
+    Some(format!("{line}:{col}: unnecessary `unsafe` block"))
 }
 
 /// Resolve imports against modules introduced by expansion. A written

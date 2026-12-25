@@ -508,6 +508,7 @@ struct Inf<'p> {
     path_slice_vars: crate::fxhash::FxSet<u32>,
     path_to_owned_calls: Vec<u64>,
     path_callbacks: Vec<usize>,
+    path_captures: crate::fxhash::FxMap<usize, Vec<String>>,
     path_ops: Vec<(crate::parse::Pos, u64)>,
     as_ref_text_results: crate::fxhash::FxMap<usize, crate::program::TextTarget>,
     os_texts: Option<Box<OsTextHints>>,
@@ -550,6 +551,8 @@ struct Inf<'p> {
     /// (`x.as_()` of num-traits' `AsPrimitive<u8> for u32`, `AsPrimitive<f32> for u32`, ..): the candidates and the
     /// result variable, which a later use decides (finish_result_overloads)
     result_overloads: Vec<(Vec<u32>, u32, Option<crate::parse::Pos>)>,
+    /// Overload group, receiver, arguments and result of a call awaiting a receiver type.
+    pending_methods: Vec<(u32, u32, Vec<u32>, u32)>,
     array_receivers: Vec<(u32, String)>,
     diverging_arguments: Vec<u32>,
     extend_map_items: Vec<(u32, u32)>,
@@ -650,6 +653,7 @@ pub struct TextTypes {
     pub types: crate::fxhash::FxMap<u64, Option<Ty>>,
     pub path_to_owned: Vec<u64>,
     pub path_callbacks: Vec<usize>,
+    pub path_captures: crate::fxhash::FxMap<usize, Vec<String>>,
     pub path_ops: Vec<(crate::parse::Pos, u64)>,
     pub as_ref_text_results: crate::fxhash::FxMap<usize, crate::program::TextTarget>,
     pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
@@ -700,7 +704,7 @@ pub fn infer_ctx(
     ret: Option<Ty>,
     root: Option<(u32, u32)>,
 ) -> Full {
-    infer_ctx_margs(prog, recv, params, body, sig, env, extra, ret, root, &[], None, None, false).0
+    infer_ctx_margs(prog, recv, params, body, sig, env, extra, ret, root, &[], None, None, false, &[]).0
 }
 
 /// infer_ctx of a fn whose result is written as an `impl Trait` (`written`): the bindings of its bounds constrain the
@@ -717,7 +721,7 @@ pub fn infer_ctx_opaque(
     written: Option<&PTy>,
     root: Option<(u32, u32)>,
 ) -> Full {
-    infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, &[], (ret, written), root, &[], false, None, false).0
+    infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, &[], (ret, written), root, &[], false, None, false, &[]).0
 }
 
 /// infer_ctx と同じで、読んだマクロの引数も返す
@@ -736,12 +740,13 @@ pub fn infer_ctx_margs(
     source_origin: Option<(u32, u32)>,
     written: Option<&PTy>,
     path_callback: bool,
+    path_captures: &[String],
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
     // (a result written with an `impl Trait` in it, `-> Option<impl Iterator<Item = u32>>` too: its bindings
     // constrain the body's types, as the hidden type's inference has them, infer_ctx_opaque. The program's own fns
     // only: the prelude's are written with their literals' types)
     let written = written.filter(|ty| crate::ast_summary::has_impl(ty, 0) && root.is_some_and(|(fn_id, _)| prog.is_user_fn(fn_id)));
-    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, (ret, written), root, gen_params, ordered, source_origin, path_callback);
+    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, (ret, written), root, gen_params, ordered, source_origin, path_callback, path_captures);
     let mut result = run(false);
     if result.3.is_some() { result.3 = run(true).3; }
     result
@@ -756,13 +761,13 @@ pub fn const_pointee(prog: &Program, e: &Expr) -> Option<Ty> {
 
 /// Infer the types within a constant initializer, with its own local bindings and expected type.
 pub fn infer_const(prog: &Program, env: &TyEnv, body: &Block, want: Option<Ty>) -> (Full, MacroArgs, TextTypes) {
-    let (inferred, margs, texts, _) = infer_block(prog, false, &[], body, (&[], &[]), env, &[], (want, None), None, &[], false, None, false);
+    let (inferred, margs, texts, _) = infer_block(prog, false, &[], body, (&[], &[]), env, &[], (want, None), None, &[], false, None, false, &[]);
     (inferred, margs, texts)
 }
 
 /// Infer local types for the interpreter of an already instantiated const function.
 pub(crate) fn const_fn_locals(prog: &Program, env: &TyEnv, body: &Block, args: &[(String, Ty)], result: Ty) -> LetTypes {
-    let ((locals, _, _), _, _, _) = infer_block(prog, false, &[], body, (&[], &[]), env, args, (Some(result), None), None, &[], false, None, false);
+    let ((locals, _, _), _, _, _) = infer_block(prog, false, &[], body, (&[], &[]), env, args, (Some(result), None), None, &[], false, None, false, &[]);
     locals
 }
 
@@ -788,7 +793,7 @@ pub fn infer_opaque_return(
     infer_block(
         prog, recv, params, body,
         (&sig.params, &sig.generics), env, &[], (expected, written),
-        Some((root, 0)), &[], false, None, false,
+        Some((root, 0)), &[], false, None, false, &[],
     ).0.1
 }
 
@@ -807,6 +812,7 @@ fn infer_block(
     ordered_arguments: bool,
     source_origin: Option<(u32, u32)>,
     path_callback: bool,
+    path_captures: &[String],
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
     let clo_root = root.map(|(r, base)| (r, base, body as *const Block));
     // (inference outside the fn's compilation (an opaque return's) sees the trait imports its compilation sees)
@@ -888,6 +894,7 @@ fn infer_block(
         path_slice_vars: Default::default(),
         path_to_owned_calls: Vec::new(),
         path_callbacks: Vec::new(),
+        path_captures: Default::default(),
         path_ops: Vec::new(),
         as_ref_text_results: Default::default(),
         os_texts: None,
@@ -908,6 +915,7 @@ fn infer_block(
         unary_sum: None,
         sum_lets: vec![],
         adt_into_conversions: vec![],
+        pending_methods: vec![],
         result_overloads: vec![],
         array_receivers: vec![],
         diverging_arguments: vec![],
@@ -943,6 +951,9 @@ fn infer_block(
     for (n, t) in extra {
         let v = s.known(*t);
         s.scopes[0].push((n.clone(), v));
+        if path_captures.contains(n) {
+            s.path_values.insert(v, PathNesting::PATH);
+        }
     }
     if prog.track_path_values
         && !extra.is_empty()
@@ -1114,6 +1125,7 @@ fn infer_block(
     s.finish_box_try_into();
     s.finish_vec_into_conversions();
     s.finish_unsize();
+    s.finish_pending_methods();
     s.finish_late_bounds();
     s.s.finish_bound_hints(s.gen_root);
     s.finish_cow_borrows();
@@ -1131,6 +1143,7 @@ fn infer_block(
     s.finish_int_into_conversions();
     s.finish_adt_into_conversions();
     s.finish_result_overloads();
+    s.finish_pending_methods();
     for (item, element) in std::mem::take(&mut s.extend_map_items) {
         s.extend_map_item(item, element);
     }
@@ -1352,6 +1365,7 @@ fn infer_block(
         types: texts,
         path_to_owned: s.path_to_owned_calls,
         path_callbacks: s.path_callbacks,
+        path_captures: s.path_captures,
         path_ops: s.path_ops,
         as_ref_text_results: s.as_ref_text_results,
         os_string_calls: s.os_texts.map_or_else(Box::default, |hints| hints.calls.into_boxed_slice()),
@@ -2689,7 +2703,7 @@ impl Inf<'_> {
         if ret == Ty::Param(crate::program::HOLE) && self.defer != 0 {
             self.queue_opaque_call(id, r, &mut pv);
         }
-        if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) {
+        if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) || prog.fn_preds.contains_key(&id) {
             self.bound_hints.push((id, pv.clone()));
         }
         if self.prog.path_result_ok == Some(id)
@@ -5128,7 +5142,9 @@ impl Inf<'_> {
                         } else if seqish(&self.shape[fx as usize]) && seqish(&self.shape[fy as usize]) {
                             self.seq_unify(x, y)
                         } else {
-                            self.unify(l, r)
+                            // PartialEq for references compares the referents.
+                            // A borrowed Vec and a byte string share only their element.
+                            self.seq_unify(l, r)
                         }
                     }
                     _ => self.seq_unify(l, r),
@@ -8908,6 +8924,15 @@ impl Inf<'_> {
                     let caps: Option<Vec<u32>> = cd.captures.iter().map(|n| self.lookup(n)).collect();
                     let free: Vec<usize> = ps.iter().enumerate().filter(|(_, p)| p.1.as_ref().is_none_or(crate::ast_summary::has_infer)).map(|(i, _)| i).collect();
                     if let Some(caps) = caps {
+                        // Path is lowered to str. Record the lexical binding before
+                        // the closure environment loses that distinction.
+                        if !self.path_values.is_empty() {
+                            let paths: Vec<_> = cd.captures.iter().zip(&caps)
+                                .filter(|(_, v)| self.is_path(**v)).map(|(name, _)| name.clone()).collect();
+                            if !paths.is_empty() {
+                                self.path_captures.insert(c as *const Expr as usize, paths);
+                            }
+                        }
                         self.clo_info.insert(st, (fid, caps, free, c as *const Expr));
                         captures_registered = true;
                     }
@@ -9254,6 +9279,28 @@ impl Inf<'_> {
             }
         }
         self.known(t)
+    }
+
+    /// A later use can identify a method's receiver. Link the result back
+    /// to the original call, which may in turn settle another receiver.
+    fn finish_pending_methods(&mut self) {
+        let mut pending = std::mem::take(&mut self.pending_methods);
+        while !pending.is_empty() {
+            let before = pending.len();
+            pending.retain_mut(|(group, recv, args, result)| {
+                if !self.known_in_full(*recv, 0) { return true; }
+                let Some(id) = self.pick_inherent_overload(*group, *recv) else { return true };
+                let sig = &self.prog.sigs[id as usize];
+                if sig.params.len() != args.len() + 1 || !sig.self_ty.is_some_and(|ty| self.fits(*recv, ty, 0)) {
+                    return false;
+                }
+                let inferred = self.apply_recv(Some(id), std::mem::take(args), *recv);
+                self.unify(*result, inferred);
+                false
+            });
+            if pending.len() == before { break; }
+        }
+        self.pending_methods = pending;
     }
 
     /// apply_recv of id, or of the impls result_overloads_of gives, whose result a later use decides
@@ -11303,6 +11350,11 @@ impl Inf<'_> {
         // Self, by std's `impl<I: Iterator + ?Sized> Iterator for &mut I` (cc))
         let boxed = matches!(self.shape[root as usize], Some(Shape::Known(Ty::Dyn(_) | Ty::Box(Ty::Dyn(_)))))
             .then(|| if matches!(self.resolve(r), Some(Ty::Ref(true, Ty::Dyn(_)))) { r } else { self.auto_deref(r, None).0 });
+        if n == "into_iter" && args.is_empty() && tf.is_empty() && named_trait.is_none()
+            && boxed == Some(r) && self.resolve(r).is_some_and(|ty| self.prog.is_dyn_iterator_wrapper(ty))
+        {
+            return r;
+        }
         if let Some(boxed) = boxed
             && let Some(t @ (Ty::Box(Ty::Dyn(_)) | Ty::Ref(true, Ty::Dyn(_)))) = self.resolve(boxed)
             && let Some(id) = self.prog.boxed_dyn_iterator_method(t, n)
@@ -11784,6 +11836,12 @@ impl Inf<'_> {
         // A partially known receiver can select an impl when its shape rules out all others.)
         if let Some(id) = callee {
             callee = self.pick_inherent_overload(id, rv);
+            if callee.is_none() && tf.is_empty() && !self.known_in_full(rv, 0) {
+                let avs = self.argument_vars(args, None, Some(rv), tf, None, expected);
+                let result = self.var();
+                self.pending_methods.push((id, rv, avs, result));
+                return result;
+            }
         }
         // (`b.clone()` of a Box or an array: the receiver's own type, its variables kept (`Box::new(22).clone()`
         // where a `Box<isize>` is wanted: the literal is not settled to i32 here))
@@ -11835,6 +11893,18 @@ impl Inf<'_> {
             return self.adt(base, vec![r, element]);
         }
         let mut avs = self.argument_vars(args, callee, Some(rv), tf, None, expected);
+        // The prelude's direct lookup methods take &K. For std's
+        // borrowed lookup the query instead has type &Q with K: Borrow<Q>.
+        // An unsized Q cannot be the stored key. Leave K to insertions
+        // and other uses, while retaining the method's result constraints.
+        if avs.len() == 1 && matches!(n, "get" | "get_mut" | "get_key_value" | "contains_key" | "remove")
+            && let Some(base) = sid.map(|s| self.prog.base_of(s))
+            && self.prog.structs[base as usize].name == "HashMap"
+            && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+            && matches!(self.resolve(avs[0]), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_))))
+        {
+            avs[0] = self.var();
+        }
         // (std's Rc / Arc's Ord `max` / `min`, at the pointer's step (above): the receiver's type, and the argument one
         // of it, so a field of the result is reached through the deref, `p.max(q).tag`)
         if callee.is_none() && tf.is_empty() && matches!(n, "max" | "min") && avs.len() == 1
@@ -12983,6 +13053,13 @@ impl Inf<'_> {
 
     /// 整数 / &str / 生ポインタの組み込みメソッドの型
     fn scalar_method(&mut self, name: &str, tf: &[GArg], args: &[Expr], r: u32, rv: u32, avs: Vec<u32>) -> u32 {
+        if matches!(name, "min" | "max") && let [other] = avs.as_slice()
+            && let Some(Ty::Ref(false, inner)) = self.resolve(r)
+            && (inner.is_int() || matches!(*inner, Ty::Bool | Ty::Char))
+        {
+            self.unify(*other, r);
+            return r;
+        }
         let root = self.find(rv);
         let recv_ty = match self.shape[root as usize] {
             Some(Shape::Known(t)) => Some(t),

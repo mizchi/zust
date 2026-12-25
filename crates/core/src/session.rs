@@ -1037,14 +1037,21 @@ impl Analysis {
 
     /// Analysis::assoc_keys: of each associated type the program defines, its impl member's text (which holds its
     /// impl's header's), combined independently of their order
-    fn assoc_keys(&self) -> (Key, Vec<Key>) {
+    fn assoc_keys(&self, sums: &[Summary]) -> (Key, Vec<Key>) {
         let mut all: Key = 0;
         let mut per = vec![0; self.dep_ranges.len()];
         // An impl with no members can still change which blanket impl applies.
         // There is no method signature in a caller's references to invalidate it.
         // Include only headers so edits to method bodies retain their usual scope.
+        // Standard conversion impls can be absent from the clause table.
+        // Adding one can make an unchanged caller's .into() ambiguous.
         let headers = self.items.iter().take(self.prog.prelude_from as usize).enumerate()
-            .filter_map(|(i, it)| matches!(it.kind, ItemKind::TraitHeader).then_some(i));
+            .filter_map(|(i, it)| match it.kind {
+                ItemKind::TraitHeader => Some(i),
+                ItemKind::ImplHeader if sums[i].impl_trait.as_deref().is_some_and(|tr|
+                    matches!(tr, "From" | "Into") && !self.prog.tdb.clauses.contains_key(tr)) => Some(i),
+                _ => None,
+            });
         let impls = self.prog.tdb.clauses.values().flatten().map(|c| c.item)
             .filter(|&i| i < self.prog.prelude_from as usize && matches!(self.items[i].kind, ItemKind::ImplHeader));
         for ii in headers.chain(impls) {
@@ -2401,8 +2408,15 @@ impl Session {
         // alongside local glob imports before module flattening.
         let workspace_privacy = self.ctx.own_lines > 0 && !self.ctx.deps.is_empty() && self.ctx.lib.is_none()
             && !self.ctx.map.externs.is_empty();
-        let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy || workspace_privacy)
-            && ((modules || aliased_modules) && (src0.contains("::") || has_use && src0.contains("use self")) || has_restricted_visibility(src0)
+        // The prelude supplies unqualified std helpers. A bare module path
+        // still has to resolve in the source before flattening.
+        let std_paths = standalone && self.ctx.map.inputs.len() <= 1 && ["env", "fs"].iter().any(|name| {
+            src0.match_indices(name).any(|(at, _)| src0[at + name.len()..].trim_start().starts_with("::")
+                && !src0[..at].trim_end().ends_with("::")
+                && !src0[..at].ends_with(|c: char| c == '_' || c.is_alphanumeric()))
+        });
+        let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy || workspace_privacy || std_paths)
+            && (std_paths || (modules || aliased_modules) && (src0.contains("::") || has_use && src0.contains("use self")) || has_restricted_visibility(src0)
                 || workspace_privacy && src0.contains("type ")
                 || standalone && !modules && has_use && memchr::memmem::find(src0.as_bytes(), b"trait ").is_some()
                     && memchr::memmem::find_iter(src0.as_bytes(), b"use ").any(|at| src0.as_bytes().get(at + 4).is_some_and(u8::is_ascii_uppercase))
@@ -2551,8 +2565,8 @@ impl Session {
                 }
             }
             // (a fragment followed by a token rustc does not allow after it, `$e:expr +`)
-            if let Some((frag, msg)) = crate::macros::BAD_FOLLOW.with(|c| c.borrow_mut().take()) {
-                if let Some(e) = crate::macros::follow_err(src0, &frag, &msg) {
+            if let Some((frag, msg, shown)) = crate::macros::BAD_FOLLOW.with(|c| c.borrow_mut().take()) {
+                if let Some(e) = crate::macros::follow_err(src0, &frag, &msg, &shown) {
                     return Err(e);
                 }
             }
@@ -4174,8 +4188,9 @@ impl Session {
             if standalone && ol == 0 && let Some(e) = expr_lints::check(&src, src0, &items[..user_src], &marks) {
                 return Err(e);
             }
-            if let Some(around) = parens::levels_around(own0, offset, "unused_parens", true) {
-                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, ol, parens::crate_levels(own0), &around,
+            for lint in ["unused_parens", "unused_braces"] {
+                let Some(around) = parens::levels_around(own0, offset, lint, true) else { continue };
+                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, ol, lint, parens::crate_levels(own0, lint), &around,
                     &|| self.expansion_locations(src0).map(|(_, spans)| spans)) {
                     return Err(e);
                 }
@@ -4347,7 +4362,9 @@ impl Session {
                         let Some(&start) = starts.get((pos.line as usize).wrapping_sub(1)) else { continue };
                         if denied(start + pos.col as usize, &levels, true, false) {
                             let line = it.line + pos.line as usize - 1;
-                            return Err(format!("{line}:{}: value assigned to `{name}` is never read (unused_assignments)", pos.col as usize + 1));
+                            let first = if start == 0 { it.start - src[..it.start].rfind('\n').map_or(0, |p| p + 1) } else { 0 };
+                            let col = first + pos.col as usize + 1;
+                            return Err(format!("{line}:{col}: value assigned to `{name}` is never read (unused_assignments)"));
                         }
                     }
                 }
@@ -4787,6 +4804,10 @@ impl Session {
         // evaluation cannot; rustc's E0133 is on the same line)
         if let Some((ci, n)) = extern_static_in_value(&prog) {
             let line = items.get(prog.consts[ci].item as usize).map_or(0, |it| it.line);
+            // A runtime call is invalid before evaluating its arguments.
+            if let Some(error) = non_const_initializer_call(&prog, &prog.consts[ci], src0, line) {
+                return Err(error);
+            }
             return Err(format!("{line}:1: cannot access extern static `{n}` (E0080)"));
         }
         // For traits of one name in two modules, lookup uses the crate's own source before module flattening.
@@ -7031,7 +7052,7 @@ impl Session {
             hash.finish()
         });
         let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
-        a.assoc_keys = a.assoc_keys();
+        a.assoc_keys = a.assoc_keys(&sums);
         #[cfg(feature = "build")]
         if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
             && self.ctx.own_lines > 0 && !self.ctx.deps.is_empty() {
@@ -10889,7 +10910,7 @@ fn future_send_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool])
                 let sig = prog.sigs[id as usize].clone();
                 let env = TyEnv { self_sid: sig.impl_of, params: vec![], self_ty: sig.self_ty.filter(|t| !prog.has_param(*t)) };
                 let _scope = prog.scope_guard(id);
-                let ((lets, _, _), _, texts, _) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &[], Some(sig.ret), Some((id, 0)), &[], None, f.sig.ret.as_ref(), false);
+                let ((lets, _, _), _, texts, _) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &[], Some(sig.ret), Some((id, 0)), &[], None, f.sig.ret.as_ref(), false, &[]);
                 let mut env: FxMap<String, *const Expr> = FxMap::default();
                 let mut twice: Vec<String> = vec![];
                 fn lets_of<'b>(e: &'b Expr, env: &mut FxMap<String, *const Expr>, twice: &mut Vec<String>) {
@@ -13538,6 +13559,10 @@ fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], ma
 /// An error of an item's own text at its place in src: its line, and on its first line its column too (an impl's member
 /// starts after its indentation)
 fn relocate(e: String, it: &SrcItem, src: &str) -> String {
+    // The parser can recover several bad labels in the same item.
+    if e.contains(": labels cannot use keyword names\n") {
+        return e.lines().map(|line| relocate(line.to_string(), it, src)).collect::<Vec<_>>().join("\n");
+    }
     // Signature errors raised while summarizing an item can point to the
     // complete parameter type even when its AST only records the inner path.
     if e.starts_with('\u{6}') {
@@ -15896,7 +15921,7 @@ fn attrs_on_inline_module(
 fn lint_forbid_group(name: &str) -> Option<&'static str> {
     match name {
         "dead_code" | "unused_attributes" | "unused_imports" | "unused_variables" | "unused_mut"
-        | "unused_parens" | "unused_must_use" | "unused_allocation" | "unreachable_code" | "unreachable_patterns" => Some("unused"),
+        | "unused_parens" | "unused_braces" | "unused_unsafe" | "unused_assignments" | "unused_must_use" | "unused_allocation" | "unreachable_code" | "unreachable_patterns" => Some("unused"),
         "non_snake_case" | "non_camel_case_types" | "non_upper_case_globals" => Some("nonstandard_style"),
         "deprecated" | "while_true" | "forbidden_lint_groups" | "improper_ctypes" | "improper_ctypes_definitions"
         | "bare_trait_objects" | "overflowing_literals" | "unused_lifetimes" | "trivial_casts" | "trivial_numeric_casts"
@@ -18671,7 +18696,8 @@ fn private_path(
     };
     let restricted_globs = !unknown_mods && imps.iter().skip(1).flatten()
         .any(|x| x.glob == 2 && !matches!(x.vis, PVis::Pub | PVis::Crate));
-    let reexp_on = !unknown_mods && mods.len() > 1 && imps.iter().flatten().any(|x| x.glob <= 1 && !matches!(x.vis, PVis::Priv));
+    let reexp_on = !unknown_mods && mods.len() > 1 && (imps.iter().flatten().any(|x| x.glob <= 1 && !matches!(x.vis, PVis::Priv))
+        || (1..own_tokens).any(|k| t(k) == b"use" && matches!(t(k - 1), b"pub" | b")")));
     // (E0603 / E0423 / E0532: the tuple structs of modules other than the crate root with a field that is not `pub`,
     // whose constructor is as visible as that field)
     let ctor_names: FxSet<&[u8]> = if unknown_mods {
@@ -18728,6 +18754,9 @@ fn private_path(
             }
         }
         amb_names.extend(imps.iter().flatten().map(|x| x.name).filter(|x| !x.is_empty()));
+    }
+    if standalone {
+        amb_names.extend([b"env".as_slice(), b"fs"]);
     }
     let mut constructors = FxSet::default();
     let mut variant_defs = FxSet::default();
@@ -19137,10 +19166,30 @@ fn private_path(
                 }
                 // Block-scoped imports have no entry in the module table,
                 // but the visibility of each segment is still checked.
-                if !imp_at.contains_key(&k) && !imp_priv_names.is_empty() && let Some(a) = amb.as_mut() {
+                if !imp_at.contains_key(&k) && let Some(a) = amb.as_mut() {
+                    let vis = if !reexp_on {
+                        PVis::Priv
+                    } else if t(k.wrapping_sub(1)) == b"pub" {
+                        PVis::Pub
+                    } else if t(k.wrapping_sub(1)) == b")"
+                        && let Some(open) = (1..k).rev().find(|&j| matches!(t(j), b"(" | b"{" | b";"))
+                        && t(open - 1) == b"pub" && close[open] == k - 1
+                    {
+                        match t(open + 1) {
+                            b"super" => PVis::Super,
+                            b"crate" => PVis::Crate,
+                            b"in" => PVis::In((open + 2..k - 1).filter(|&j| is_id(j)).map(t).collect()),
+                            _ => PVis::Priv,
+                        }
+                    } else {
+                        PVis::Priv
+                    };
                     for leaf in &leaves {
-                        if leaf.segs.len() > 1 && leaf.segs.iter().any(|&idx| imp_priv_names.contains(t(idx))) {
+                        if !imp_priv_names.is_empty() && leaf.segs.len() > 1 && leaf.segs.iter().any(|&idx| imp_priv_names.contains(t(idx))) {
                             keep(a.import_privacy(m, &leaf.segs, injected || lead, false));
+                        }
+                        if leaf.glob == 0 && !leaf.segs.is_empty() && !matches!(vis, PVis::Priv) {
+                            keep(a.reexport(m, &leaf.segs, injected || lead, &vis));
                         }
                     }
                 }
@@ -19214,6 +19263,13 @@ fn private_path(
             if is_id(k) && t(k + 1) == b":" && t(k + 2) == b":" && (is_id(k + 3) || t(k + 3) == b"<") && !(after_colons(k) || matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"'")) {
                 // (a path can reach a module of the program only from one of their names, `crate`, `self` or `super`)
                 let first = t(raw(k));
+                if standalone && matches!(first, b"env" | b"fs") && closed(m, first) && !opaque[m]
+                    && !items[m].iter().any(|it| it.name == first)
+                    && !extern_names(externs).any(|name| name.as_bytes() == first)
+                    && !bound.contains(first) && free!(make_resolver(), k)
+                {
+                    keep(Some((k, format!("cannot find module or crate `{}` in this scope (E0433)", String::from_utf8_lossy(first)))));
+                }
                 let reads = matches!(first, b"crate" | b"self" | b"super") || mod_names.contains_key(first) || m == 0 && dependency_aliases.contains_key(first);
                 let mut segs = if reads { vec![raw(k)] } else { vec![] };
                 let mut j = k;
@@ -19484,6 +19540,18 @@ fn private_path(
                         None => {}
                     }
                 }
+            }
+            // A glob cannot extend a function's visibility. Require a
+            // resolved source and a missing local value before diagnosing.
+            if standalone && !private_functions.is_empty() && t(k + 1) == b"(" && private_functions.contains(t(k))
+                && !after_colons(k) && !matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"fn" | b"!" | b"#")
+                && !opaque[m] && !binds[m].contains(t(k)) && let Some(a) = amb.as_mut()
+                && free!(a, k) && a.restricted_glob_function(m, t(k))
+                // A callable local or parameter shadows any glob. Only
+                // inspect enclosing blocks for the otherwise missing name.
+                && !a.local_callable(lo, k)
+            {
+                keep(Some((k, format!("cannot find function `{}` in this scope (E0425)", String::from_utf8_lossy(t(k))))));
             }
             // (E0659: a name a glob of the module brings, where a path of one segment names it)
             if has_glob && is_id(k) && amb_names.contains(t(k)) && amb.as_ref().is_some_and(|a| free!(a, k)) {
@@ -20305,6 +20373,47 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
             None
         }
     }
+    fn local_callable(&self, lo: usize, call: usize) -> bool {
+        let mut depth = 0;
+        for k in (lo..call).rev() {
+            match self.t(k) {
+                b"}" => depth += 1,
+                b"{" if depth > 0 => depth -= 1,
+                b"fn" if depth == 0 && self.is_id(k + 1) => break,
+                _ => {}
+            }
+            if depth > 0 { continue; }
+            if self.t(k) == self.t(call) && (matches!(self.t(k.wrapping_sub(1)), b"let" | b"|" | b"mut" | b"ref")
+                || self.t(k + 1) == b":" && self.t(k + 2) != b":"
+                || matches!(self.t(k.wrapping_sub(1)), b"(" | b",") && matches!(self.t(k + 1), b"," | b")" | b"|"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn restricted_glob_function(&mut self, viewer: usize, name: &'a [u8]) -> bool {
+        if !self.imps[viewer].iter().any(|imp| imp.glob == 2) { return false; }
+        self.unknown = false;
+        if !self.lookup(viewer, name, viewer, 2).is_some_and(|defs| defs.is_empty()) || self.unknown {
+            return false;
+        }
+        for j in 0..self.imps[viewer].len() {
+            if self.imps[viewer][j].glob != 2 { continue; }
+            let Some((source, None)) = self.glob_target(viewer, j) else { continue };
+            if let Some(defs) = self.lookup(source, name, source, 2)
+                && let [(_, d)] = defs.as_slice()
+                && self.items[d.m as usize][d.i as usize].kind == "function"
+                && matches!(self.items[d.m as usize][d.i as usize].vis, PVis::Super | PVis::In(_))
+                && !self.def_visible(*d, viewer)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Flattening can make a private function visible to its own module
     /// through a sibling's glob. Check the glob at its declaration site.
     fn hidden_glob_function(&mut self, viewer: usize, path: &[usize]) -> bool {
@@ -20715,6 +20824,15 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
         // `if`, `in` or a parameter's `:`)
         let after = self.t(e + 1);
         let pattern = matches!(after, b"|" | b"if" | b"in" | b":") || after == b"=" && self.t(e + 2) != b"=";
+        // External non-exhaustive structs cannot be constructed even
+        // when the supplied fields are all public. This precedes E0451.
+        if !pattern && it.kind == "struct" && self.toks[it.at].1 >= self.own_end
+            && (0..it.at).rev().take_while(|&i| !matches!(self.t(i), b";" | b"{" | b"}")).any(|i| {
+                i >= 2 && self.t(i) == b"non_exhaustive" && self.t(i - 1) == b"[" && self.t(i - 2) == b"#"
+            })
+        {
+            return Some((segs[0], "cannot create non-exhaustive struct using struct expression (E0639)".into(), false));
+        }
         let mut named: Vec<&[u8]> = vec![];
         let mut first: Option<(usize, String, bool)> = None;
         let mut rest = false;
@@ -22107,6 +22225,9 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String],
         let t = t.strip_prefix("pub ").unwrap_or(t);
         let Some(rest) = t.strip_prefix("use ") else { continue };
         let rest = rest.trim_start().trim_start_matches("::");
+        if edition >= 2018 && written_syntax::prelude_attribute(rest.trim_end_matches(';').trim_end()) {
+            continue;
+        }
         if edition == 2015 && (rest.trim_end_matches(';') == "core" || rest.starts_with("core as "))
             && !src.contains("extern crate core") && !src.contains("mod core") && !src.contains("as core")
             && !src.contains("no_std") && !deps.iter().any(|d| d == "core")
@@ -22232,7 +22353,16 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String],
         let named = named(&f) || original != f && named(original)
             || body.contains('*') || body.contains('$') || body.contains("include!");
         if !named {
-            return Some(format!("{line}:1: unresolved import `{m}::{f}` (E0432)"));
+            let col = src.lines().nth(line.saturating_sub(1)).and_then(|row| {
+                let toks = crate::lexer::tokenize(row.as_bytes());
+                let word = |i| toks.get(i).map_or("", |&(_, a, b)| &row[a..b]);
+                let root = (1..toks.len()).find(|&k| word(k - 1) == "use" && word(k) == m)?;
+                let at = if word(root + 3) == "{" {
+                    (root + 4..toks.len()).take_while(|&k| word(k) != "}").find(|&k| word(k) == f)?
+                } else { root };
+                Some(row[..toks[at].1].chars().count() + 1)
+            }).unwrap_or(1);
+            return Some(format!("{line}:{col}: unresolved import `{m}::{f}` (E0432)"));
         }
     }
     first_err.map(first_msg)
@@ -30406,6 +30536,11 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    fn delimiter_errors(src: &str) -> Option<Vec<Self>> {
+        let error = crate::lexer::delimiter_error(src.as_bytes(), &crate::lexer::tokenize_shared(src.as_bytes()))?;
+        Some(error.lines().map(Self::parse).collect())
+    }
+
     /// 内部の "L:C: msg" (か "L: msg") の形の文字列から作る
     pub fn parse(s: &str) -> Diagnostic {
         let b = s.as_bytes();
@@ -30460,8 +30595,8 @@ impl Session {
         let mut a = match r {
             Ok(a) => a,
             Err(e) => {
-                let e = crate::lexer::delimiter_error(src.as_bytes(), &crate::lexer::tokenize_shared(src.as_bytes()))
-                    .unwrap_or_else(|| diff_marker_first(src, e));
+                if let Some(errors) = Diagnostic::delimiter_errors(src) { return errors; }
+                let e = diff_marker_first(src, e);
                 let mut placed = Diagnostic::parse(&e);
                 let d = if self.place_in_expansions(src, std::slice::from_mut(&mut placed), &hoisted_err_holds)[0] {
                     placed
@@ -30471,6 +30606,11 @@ impl Session {
                 // (a std collection named with no `use` of it, at an earlier line: rustc reports it first)
                 if let Some(u) = undeclared_std_collection(src).map(|u| Diagnostic::parse(&u)).filter(|u| (u.line, u.col) < (d.line, d.col)) {
                     return vec![u, d];
+                }
+                if let Some((first, rest)) = d.msg.split_once('\n') && first == "labels cannot use keyword names" {
+                    let mut labels = vec![Diagnostic { msg: first.to_owned(), ..d }];
+                    labels.extend(rest.lines().map(Diagnostic::parse));
+                    return labels;
                 }
                 if let Some((first, second)) = d.msg.split_once('\n') && first.ends_with("(E0276)") && second.ends_with("(E0277)") {
                     return vec![Diagnostic { msg: first.to_string(), ..d }, Diagnostic::parse(second)];
@@ -30530,8 +30670,8 @@ impl Session {
         }
         // A macro left for body checking may consume an unexpected closer.
         // Prefer the original lexer's diagnostic without rescanning successful builds.
-        if !errs.is_empty() && let Some(error) = crate::lexer::delimiter_error(src.as_bytes(), &crate::lexer::tokenize_shared(src.as_bytes())) {
-            return vec![Diagnostic::parse(&error)];
+        if !errs.is_empty() && let Some(errors) = Diagnostic::delimiter_errors(src) {
+            return errors;
         }
         let mut d: Vec<Diagnostic> = errs.iter().map(|e| Diagnostic::parse(e)).collect();
         let placed = self.place_in_expansions(src, &mut d, &|m| {
@@ -30540,6 +30680,7 @@ impl Session {
         // (a name a macro call's argument writes, reported at the call (`foo!(\n    x\n)` of `($id:ident) => { $id }`):
         // at the argument, as rustc)
         for x in d.iter_mut().zip(&placed).filter(|&(_, &placed)| !placed).map(|(x, _)| x) {
+            (x.line, x.col) = const_error_position(src, x.line, x.col, &x.msg);
             // Pattern positions are measured after qualifying imported variants.
             if x.msg.ends_with("(E0408)") {
                 x.col = self.ctx.map.fix_col(x.line as u32, x.col.saturating_sub(1) as u32) as usize + 1;
@@ -30843,7 +30984,7 @@ impl Session {
                                         }
                                     }
                                 }
-                                None if e.ends_with("(E0408)") => errs.extend(e.lines().map(str::to_owned)),
+                                None if e.ends_with("(E0408)") || e.ends_with("(E0506)") || e.ends_with("(E0597)") => errs.extend(e.lines().map(str::to_owned)),
                                 None => errs.push(const_err_line(e, src, &a)),
                             }
                             ok = false;
@@ -30929,6 +31070,37 @@ struct CheckedBodies {
     memo: Option<ChkMemo>,
     n_memo: usize,
     rec_missed: Vec<String>,
+}
+
+// Loan checking records the start of a let statement. Point a const
+// destructor error at its binding, even when separated by a comment.
+fn const_error_position(src: &str, line: usize, col: usize, diagnostic: &str) -> (usize, usize) {
+    let original = (line, col);
+    if !diagnostic.ends_with("(E0493)") && !diagnostic.starts_with("pointers cannot be cast to integers") {
+        return original;
+    }
+    let Some(row) = src.lines().nth(line.saturating_sub(1)) else { return original };
+    let Some((offset, _)) = row.char_indices().nth(col.saturating_sub(1)) else { return original };
+    if diagnostic.ends_with("(E0493)") && row[offset..].starts_with("let") {
+        let start = row.as_ptr().addr() - src.as_ptr().addr() + offset;
+        let text = &src[start..];
+        let mut i = skip_space(text.as_bytes(), 3);
+        for modifier in ["ref", "mut"] {
+            if text[i..].strip_prefix(modifier).is_some_and(|rest| rest.starts_with(char::is_whitespace)) {
+                i = skip_space(text.as_bytes(), i + modifier.len());
+            }
+        }
+        if text[i..].starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            let pos = crate::parse::pos_at(text, i, crate::parse::Pos { line: line as u32, col: col.saturating_sub(1) as u32 });
+            return (pos.line as usize, pos.col as usize + 1);
+        }
+    } else if diagnostic.starts_with("pointers cannot be cast to integers") {
+        // Expr::Ref stores only the operand's position.
+        if let Some(prefix) = row[..offset].trim_end().strip_suffix('&') {
+            return (line, prefix.chars().count() + 1);
+        }
+    }
+    original
 }
 
 /// Check concrete constant initializers even if no function refers to them. An associated
@@ -41843,6 +42015,36 @@ fn attr_gate(name: &str, args: &[&str]) -> Option<(&'static str, String)> {
         }
         _ => None,
     }
+}
+
+fn non_const_initializer_call(prog: &Program, c: &crate::program::ConstDef, src: &str, line: usize) -> Option<String> {
+    use crate::parse::{Expr, Pos, parse_expr_at, pos_at};
+    let start = const_init_eq(src, &c.name, Some(line), Some(&c.expr))? + 1;
+    let end = const_expression_end(src, start, b';');
+    let at = pos_at(src, start, Pos { line: 1, col: 0 });
+    let expr = parse_expr_at(&src[start..end], at).ok()?;
+    fn direct_call(expr: &Expr) -> Option<&crate::parse::Path> {
+        let mut value = expr;
+        while let Expr::Paren(x) | Expr::Cast(x, _) | Expr::Unary(_, x, _) | Expr::Ref(_, x) | Expr::RawRef(_, x) = value {
+            value = x;
+        }
+        let Expr::Call(callee, _) = value else { return None };
+        let Expr::Path(None, path) = crate::acg::strip_paren(callee) else { return None };
+        Some(path)
+    }
+    // Resolve in the prepared, module-qualified source. Keep the
+    // written call for its spelling and diagnostic position.
+    let path = direct_call(&expr)?;
+    let prepared = crate::parse::parse_expr(&c.expr).ok()?;
+    let resolved = direct_call(&prepared)?;
+    let id = prog.fn_by_p(&crate::program::PPath::of(resolved), None)? as usize;
+    let sig = prog.sigs.get(id)?;
+    if sig.is_const || sig.self_ty.is_some() || prog.item_of.get(id).copied().flatten()? >= prog.prelude_from {
+        return None;
+    }
+    let name = path.segs.iter().map(|seg| seg.name.as_str()).collect::<Vec<_>>().join("::");
+    let context = if c.stat.is_some() { "statics" } else { "constants" };
+    Some(format!("{}:{}: cannot call non-const function `{name}` in {context} (E0015)", path.pos.line, path.pos.col + 1))
 }
 
 /// A const or a static of the program's whose value names an extern block's static: (its index, the static's name).

@@ -1,1 +1,1 @@
-6:24: `s` does not live long enough (dropped while still borrowed)
+6:24: `s` does not live long enough (dropped while still borrowed) (E0597)

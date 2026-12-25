@@ -1,0 +1,2 @@
+// expect: `Nest` is another name for a type that has `Nest` in it
+import type { Nest } from "../ts/unsupported.ts";

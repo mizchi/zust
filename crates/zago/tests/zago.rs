@@ -3410,7 +3410,7 @@ fn check_reports_every_error() {
     let (ok, _, err) = zago(&["check"], &m, &t);
     let other = d.join("other/src/lib.rs").display().to_string();
     for want in [
-        format!("error: crate `util`: {lib}:4:1: no rules of `m!` matched this call"),
+        format!("error: crate `util`: {lib}:4:4: no rules expected `x`"),
         format!("error: crate `other`: {other}:2:5: mismatched types: expected `u32`, found `bool`"),
         "warning: crate `app` not checked: its dependency `util` could not be read or expanded".to_string(),
         "error: 2 errors in 2 crates".to_string(),

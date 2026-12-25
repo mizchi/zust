@@ -1,1 +1,1 @@
-9:22: `n` does not live long enough (dropped while still borrowed)
+9:22: `n` does not live long enough (dropped while still borrowed) (E0597)

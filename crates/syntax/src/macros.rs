@@ -216,7 +216,7 @@ thread_local! {
 thread_local! {
     /// A matcher's fragment that a token rustc does not allow after it follows (`$e:expr +`): the fragment as
     /// written, `$e:expr`, and rustc's message; the driver finds its place in the source
-    pub static BAD_FOLLOW: std::cell::RefCell<Option<(String, String)>> = const { std::cell::RefCell::new(None) };
+    pub static BAD_FOLLOW: std::cell::RefCell<Option<(String, String, String)>> = const { std::cell::RefCell::new(None) };
 }
 
 thread_local! {
@@ -1504,13 +1504,16 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str, in_pat
                     // These positions require a token, not an opaque parsed
                     // fragment whose printed text happens to look like one.
                     let field = i > 0 && punct(i - 1, '.') && (i == 1 || !punct(i - 2, '.'));
-                    let block = i > 0 && word(i - 1, "unsafe");
+                    let block = i > 0 && word(i - 1, "unsafe")
+                        || i >= 3 && punct(i - 3, '\'') && matches!(body[i - 2], Pt::Tok(TokenTree::Ident(_))) && punct(i - 1, ':');
                     let variant = variants && (i == 0 || punct(i - 1, ','));
-                    if field || block || variant {
+                    let declared = i > 0 && matches!(&body[i - 1], Pt::Tok(TokenTree::Ident(id))
+                        if matches!(id.to_string().as_str(), "struct" | "enum" | "fn" | "mod" | "trait" | "type"));
+                    if field || block || variant || declared {
                         let issue = match fragment(pat, n) {
                             Some("expr" | "expr_2021" | "literal") if field => Some("unexpected token: metavariable after `.`"),
                             Some("block") if block => Some("cannot use a `block` macro fragment here"),
-                            Some("ty" | "expr" | "path") if variant => Some("expected identifier, found metavariable"),
+                            Some("ty" | "expr" | "expr_2021" | "path" | "literal") if variant || declared => Some("expected identifier, found metavariable"),
                             _ => None,
                         };
                         if let Some(msg) = issue {
@@ -1965,7 +1968,7 @@ fn literal_reach(pat: &[Pt], toks: &[TokenTree], edition: u16) -> usize {
 }
 
 /// "no rules expected `X`" at the token of a call's arguments (text[a..b]) past the furthest any rule's literal
-/// tokens reach, when one reaches past the first: None when none does, or the arguments do not tokenize
+/// tokens reach. None when the arguments do not tokenize or a fragment fails at the start.
 #[cold]
 #[inline(never)]
 fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>, spans: Option<&MacroSpans>) -> Option<String> {
@@ -1979,8 +1982,10 @@ fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>, spa
     if arguments.contains(OPAQUE_FRAGMENT) && opaque_read() {
         args = opaque_fragments(&args, false);
     }
-    let best = rules?.iter().map(|r| literal_reach(&r.pat, &args, r.edition)).max()?;
-    let t = args.get(best).filter(|_| best > 0)?;
+    let (best, rule) = rules?.iter().map(|r| (literal_reach(&r.pat, &args, r.edition), r)).max_by_key(|&(n, _)| n)?;
+    // Even a mismatch at the first literal belongs to the argument.
+    // Preserve the fragment parser's own errors for non-literal matchers.
+    let t = args.get(best).filter(|_| best > 0 || !matches!(rule.pat.first(), Some(Pt::Var(..) | Pt::Rep(..))))?;
     let what = match t {
         TokenTree::Group(g) => match g.delimiter() {
             Delimiter::Parenthesis => "(".to_string(),
@@ -1990,15 +1995,25 @@ fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>, spa
         },
         x => x.to_string(),
     };
+    // A path keyword followed by parentheses looks like an item with
+    // a missing introducer. The item parser rejects the name itself.
+    let msg = if matches!(rule.pat.get(best), Some(Pt::Var(_, k, _)) if k == "item")
+        && matches!(what.as_str(), "Self" | "self" | "super" | "crate")
+        && matches!(args.get(best + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+    {
+        format!("expected identifier, found keyword `{what}`")
+    } else {
+        format!("no rules expected `{what}`")
+    };
     if let Some((line, col)) = spans.and_then(|spans| spans.proc_location(a + span_start(t.span())?)) {
-        return Some(format!("{line}:{}: no rules expected `{what}`", col + 1));
+        return Some(format!("{line}:{}: {msg}", col + 1));
     }
     let lc = t.span().start();
     let base_line = text[..a].matches('\n').count() + 1;
     let base_col = a - text[..a].rfind('\n').map_or(0, |k| k + 1);
     let line = base_line + lc.line - 1;
     let col = if lc.line == 1 { base_col + lc.column } else { lc.column };
-    Some(format!("{line}:{}: no rules expected `{what}`", col + 1))
+    Some(format!("{line}:{}: {msg}", col + 1))
 }
 
 /// The rule expansion selects, used to locate a parse error in the selected transcriber.
@@ -3742,7 +3757,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
 }
 
 #[cold]
-fn bad_follow(e: (String, String)) {
+fn bad_follow(e: (String, String, String)) {
     BAD_FOLLOW.with(|c| {
         if c.borrow().is_none() {
             *c.borrow_mut() = Some(e);
@@ -3831,7 +3846,7 @@ fn in_follow(t: &Ft, k: &str, pat_with_or: bool) -> bool {
 
 /// rustc's check_matcher: each fragment of seq against what can follow it (follow: what follows seq). Ok(the
 /// fragments that can end seq, whether seq can match nothing), or Err((the fragment, rustc's message))
-fn check_follow<'a>(seq: &'a [Pt], follow: &[Ft], pat_with_or: bool) -> Result<(Vec<(&'a str, &'a str)>, bool), (String, String)> {
+fn check_follow<'a>(seq: &'a [Pt], follow: &[Ft], pat_with_or: bool) -> Result<(Vec<(&'a str, &'a str)>, bool), (String, String, String)> {
     let mut last: Vec<(&str, &str)> = vec![];
     let mut empty = true;
     for i in 0..seq.len() {
@@ -3874,23 +3889,34 @@ fn check_follow<'a>(seq: &'a [Pt], follow: &[Ft], pat_with_or: bool) -> Result<(
                     Ft::Frag(m, mk) => format!("${m}:{mk}"),
                     Ft::Close => String::new(),
                 };
-                return Err((format!("${n}:{k}"), format!("`${n}:{k}` is followed by `{shown}`, which is not allowed for `{k}` fragments")));
+                return Err((format!("${n}:{k}"), format!("`${n}:{k}` is followed by `{shown}`, which is not allowed for `{k}` fragments"), shown));
             }
         }
     }
     Ok((last, empty))
 }
 
-/// Where a fragment `$name:kind` rustc rejects what follows is (BAD_FOLLOW): `line:col: msg` at its first such
-/// fragment in src
+/// Locate the illegal follower in the matcher, including the first token
+/// inside a repetition and a separator following a repeated fragment.
 #[cold]
-pub fn follow_err(src: &str, frag: &str, msg: &str) -> Option<String> {
+pub fn follow_err(src: &str, frag: &str, msg: &str, shown: &str) -> Option<String> {
     let (n, k) = frag.strip_prefix('$')?.split_once(':')?;
     let b = src.as_bytes();
     let toks = crate::lexer::tokenize(b);
     let tx = |q: usize| &b[toks[q].1..toks[q].2];
     let q = (0..toks.len().saturating_sub(3)).find(|&q| tx(q) == b"$" && tx(q + 1) == n.as_bytes() && tx(q + 2) == b":" && tx(q + 3) == k.as_bytes())?;
-    let off = toks[q].1;
+    let follower = crate::lexer::tokenize(shown.as_bytes());
+    let mut j = q + 4;
+    while j < toks.len() {
+        if !follower.is_empty() && j + follower.len() <= toks.len()
+            && follower.iter().enumerate().all(|(i, &(_, a, e))| tx(j + i) == &shown.as_bytes()[a..e])
+        {
+            break;
+        }
+        if !matches!(tx(j), b"$" | b"(" | b")" | b"*" | b"+" | b"?") { j = q; break; }
+        j += 1;
+    }
+    let off = toks.get(j).unwrap_or(&toks[q]).1;
     let line = 1 + b[..off].iter().filter(|&&c| c == b'\n').count();
     let col = src[..off].chars().rev().take_while(|&c| c != '\n').count() + 1;
     Some(format!("{line}:{col}: {msg}"))
@@ -4516,7 +4542,7 @@ fn collect_defs(
                     && let Some((_, location)) = &usage
                 {
                     for rule in &rules {
-                        if let Err((fragment, _)) = check_follow(&rule.pat, &[], true)
+                        if let Err((fragment, _, _)) = check_follow(&rule.pat, &[], true)
                             && fragment.ends_with(":pat") && check_follow(&rule.pat, &[], false).is_ok()
                             && let Some((line, col)) = location(toks[i].1)
                         {
@@ -6168,7 +6194,7 @@ fn expand_with_alias_hint(
 
 #[cold]
 fn macro_expansion_error(src: &str, error: String) -> String {
-    if BAD_DEF.with(|bad| bad.get()) && error.contains(": no rules ")
+    if BAD_DEF.with(|bad| bad.get()) && (error.contains(": no rules ") || error.ends_with(": unexpected end of macro invocation"))
         && let Some(definition_error) = macro_def_err(src)
     {
         return definition_error;
@@ -6985,7 +7011,9 @@ fn expand_joined(
                                 });
                             }
                             let template_error = |span, message: &str| {
-                                let (line, col) = span_start(span).and_then(template_location).unwrap_or_else(|| {
+                                let (line, col) = span_start(span).and_then(|at| {
+                                    r.site.as_ref()?.locate(at, lines.as_ref().unwrap_or_else(|| error_lines.get_or_init(|| LineIndex::new(src))))
+                                }).unwrap_or_else(|| {
                                     let (l, c) = pos();
                                     (l as u32, c as u32)
                                 });
@@ -7022,6 +7050,23 @@ fn expand_joined(
                                     (line as u32, col as u32)
                                 });
                                 return Err(format!("{line}:{}: {msg} (E0658)", col + 1));
+                            }
+                            // An invocation in item position consumes its own
+                            // semicolon. It cannot lend it to the invocation
+                            // emitted by the selected transcriber.
+                            if let [Pt::Var(..) | Pt::Tok(TokenTree::Ident(_)), Pt::Tok(TokenTree::Punct(bang)),
+                                Pt::Group(Delimiter::Parenthesis | Delimiter::Bracket, _, span)] = r.body.as_slice()
+                                && bang.as_char() == '!' && (i == 0 || matches!(tk(i - 1), b"{" | b"}" | b";" | b"]"))
+                                // Preserve an explicit diagnostic from the selected arm.
+                                && !matches!(&r.body[0], Pt::Tok(TokenTree::Ident(name)) if name == "compile_error")
+                                && in_items()
+                            {
+                                let msg = "macros that expand to items must be delimited with braces or followed by a semicolon";
+                                if r.external {
+                                    let (line, col) = pos();
+                                    return Err(format!("{line}:{}: {msg}", col + 1));
+                                }
+                                return Err(template_error(*span, msg));
                             }
                             if !r.external && let [Pt::Var(name, _, span)] = r.body.as_slice() {
                                 let diagnostic = if matches!(binds.get(name), Some(Bind::Many(_))) {
@@ -7065,6 +7110,25 @@ fn expand_joined(
                                 {
                                     let at = crate::parse::pos_at(&text, toks[start].1, crate::parse::Pos { line: 1, col: 0 });
                                     return Err(format!("{}:{}: trailing semicolon in macro used in expression position", at.line, at.col + 1));
+                                }
+                            }
+                            // Wrapping an expression expansion in a block would
+                            // silently accept additional statements. Diagnose the
+                            // first ignored token before constructing that block.
+                            // A braced invocation in statement position can
+                            // expand to items followed by a tail expression.
+                            if !r.external && i > 0 && (sym(i - 1, b'=') || sym(i - 1, b'(')
+                                || tk(i - 1) == b"return" || i > 1 && sym(i - 2, b'=') && sym(i - 1, b'>')
+                                || !sym(ge, b'}') && sym(ge + 1, b'}') && matches!(tk(i - 1), b"{" | b";" | b"}") && !in_items())
+                                && !matches!(r.body.first(), Some(Pt::Tok(TokenTree::Ident(id))) if id == "let")
+                            {
+                                for pair in r.body.windows(2) {
+                                    if let [Pt::Tok(prev), Pt::Tok(next)] = pair
+                                        && (matches!(prev, TokenTree::Punct(p) if p.as_char() == ';')
+                                            || matches!((prev, next), (TokenTree::Literal(_), TokenTree::Literal(_))))
+                                    {
+                                        return Err(template_error(next.span(), &format!("macro expansion ignores `{next}` and any tokens following")));
+                                    }
                                 }
                             }
                             if !r.external && sym(ge, b')') && i > 0
@@ -7214,6 +7278,9 @@ fn expand_joined(
                     return Err(e);
                 }
                 let (line, col) = pos();
+                if ge == i + 3 {
+                    return Err(format!("{line}:{}: unexpected end of macro invocation", col + 1));
+                }
                 return Err(format!("{line}:{}: no rules of `{}!` matched this call", col + 1, String::from_utf8_lossy(tk(i))));
             };
             // 式の位置は `({ .. })`、トップレベルと `mod` / `impl` / `trait` の中はアイテムとしてそのまま

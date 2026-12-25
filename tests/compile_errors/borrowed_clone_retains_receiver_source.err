@@ -1,1 +1,1 @@
-33:26: `certificate` does not live long enough (dropped while still borrowed)
+33:26: `certificate` does not live long enough (dropped while still borrowed) (E0597)
