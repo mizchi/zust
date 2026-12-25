@@ -380,7 +380,7 @@ impl Cx<'_> {
                             let b = self.prog.base_of(sid);
                             if self.prog.struct_item.get(b as usize).is_some_and(|&i| i < self.prog.prelude_from) {
                                 let what = if self.prog.structs[sid as usize].is_enum { "enum" } else { "struct" };
-                                self.lifetime_arity(sid, p, what)?;
+                                self.lifetime_arity(sid, p, what).map_err(|e| self.at(p.pos, e))?;
                             }
                         } else if let Some(&n) = self.prog.alias_lts.get(&s.name) {
                             // (an alias of the program's: `Alias<'a, 'a, T>` of `type Alias<'a, T>`)

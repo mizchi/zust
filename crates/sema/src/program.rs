@@ -14718,7 +14718,7 @@ impl Program {
                 // adapters, which std_adapter_args reads)
                 let np = self.structs[id as usize].generics.len();
                 if args.len() > np && !matches!(n.as_str(), "Map" | "FilterMap" | "Scan" | "MapWhile" | "Peekable" | "Copied" | "Cloned" | "Flatten" | "FlatMap" | "Split" | "MatchIndices" | "Bytes" | "Cow") {
-                    return Err(format!("`{}` takes {np} type arguments, but {} were given", self.structs[id as usize].name, args.len()));
+                    return Err(self.type_arity_error(id, args.len()));
                 }
                 if let Some(declarations) = self.const_param_tys.get(&id) {
                     self.check_named_const_arguments(args, declarations, names)?;
@@ -22534,15 +22534,24 @@ impl Program {
         syn_unsized(self, gens, last, &may, param_unsized, depth)
     }
 
+    #[cold]
+    fn type_arity_error(&self, base: u32, given: usize) -> String {
+        let def = &self.structs[base as usize];
+        let n = def.generics.len();
+        // Prelude stand-ins may omit optional parameters (e.g. Vec's allocator).
+        if self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from) {
+            return format!("`{}` takes {n} type arguments, but {given} were given", def.name);
+        }
+        let kind = if def.is_enum { "enum" } else if self.unions.contains(&def.name) { "union" } else { "struct" };
+        let plural = |k| if k == 1 { "argument" } else { "arguments" };
+        let verb = if given == 1 { "was" } else { "were" };
+        format!("{kind} takes {n} generic {} but {given} generic {} {verb} supplied (E0107)", plural(n), plural(given))
+    }
+
     fn instantiate_inner(&self, base: u32, args: Vec<Ty>) -> R<StructDef> {
         let b = &self.structs[base as usize];
         if b.generics.len() != args.len() {
-            return Err(format!(
-                "`{}` takes {} type arguments, but {} were given",
-                b.name,
-                b.generics.len(),
-                args.len()
-            ));
+            return Err(self.type_arity_error(base, args.len()));
         }
         let symbolic = args.iter().any(|&t| self.has_param(t));
         let name = self.inst_name(&b.name, &args);

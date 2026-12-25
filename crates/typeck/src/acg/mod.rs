@@ -4270,7 +4270,18 @@ impl Cx<'_> {
             let elem = fill_let_holes(self.prog, elem, *inferred_element);
             return Ok(Ty::Array(intern(elem), n));
         }
-        self.parse_ty(written)
+        self.parse_ty(written).map_err(|e| {
+            if let crate::parse::Ty::Path(None, p) = written
+                && let Some(seg) = p.segs.last()
+                && let Some(name) = e.strip_prefix("missing generics for `").and_then(|m| m.strip_suffix('`'))
+                && name == seg.name && seg.args.is_empty()
+                && let Some(&id) = self.prog.struct_index.get(name)
+            {
+                let kind = if self.prog.structs[id as usize].is_enum { "enum" } else if self.prog.unions.contains(name) { "union" } else { "struct" };
+                return self.at(p.pos, format!("missing generics for {kind} `{name}` (E0107)"));
+            }
+            e
+        })
     }
 
     #[cold]
@@ -6930,7 +6941,7 @@ impl Cx<'_> {
                     let Some(init) = init else {
                         // (`let _: T;`: T must name a type (a well-formed one); nothing else happens)
                         if let Some(t) = ann_ty {
-                            let a = self.parse_ty(t)?;
+                            let a = self.parse_let_ty(t, st)?;
                             if self.user_code && let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
                                 return Err(self.at(*let_at, self.unmet_adt_message(x, &tr)));
                             }
@@ -6967,7 +6978,7 @@ impl Cx<'_> {
                         Some((_, Err(e))) if e.contains(crate::traits::SOLVED_NO) || e.contains("(E0284)") => return Err(e),
                         // (and another number of type arguments than the type's parameters, as of a named binding:
                         // `let _: Cell<&str, "a">` (E0107))
-                        Some((_, Err(e))) if e.contains(" type arguments, but ") || e.starts_with("missing generics for `") => return Err(e),
+                        Some((_, Err(e))) if e.ends_with("(E0107)") || e.contains(" type arguments, but ") || e.starts_with("missing generics for `") => return Err(e),
                         _ => None,
                     };
                     // (a written type that names a struct of the program's whose parameter's bound does not hold, as of a
