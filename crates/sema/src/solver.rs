@@ -2134,7 +2134,16 @@ impl<'p> Solver<'p> {
                 if let Some(x) = b.trim_start().strip_prefix("Into").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>')) {
                     let r = self.find(v);
                     let want = crate::ast_summary::ty_of_text(x.trim(), None).map(|ts| self.prog.resolve_g(&ts, &names));
-                    if let Some(Shape::Adt(bs, _, _)) = self.shape[r as usize]
+                    // A number converts to Option<N> through From<N>; a
+                    // Some(number) uses the identity conversion instead.
+                    if let Some(Ok(target @ Ty::Struct(sid))) = want
+                        && self.prog.struct_index.get("Option") == Some(&self.prog.base_of(sid))
+                        && !self.prog.user_traits.contains("Into") && !self.prog.user_traits.contains("From")
+                        && let [inner] = self.prog.structs[sid as usize].args.as_slice()
+                        && (inner.is_int() || inner.is_float())
+                    {
+                        self.literals_as(v, if self.shape[r as usize].is_none() { *inner } else { target }, 0);
+                    } else if let Some(Shape::Adt(bs, _, _)) = self.shape[r as usize]
                         && self.is_vec(bs)
                         && let Some(Ok(want @ Ty::Struct(ws))) = want
                         && bs == self.prog.base_of(ws)
@@ -4548,7 +4557,7 @@ impl<'p> Solver<'p> {
         // An impl `impl<T: Bound> Adapter for T` forwards the same
         // variable, including references like &mut Vec<_>. Only follow
         // it if every other impl has an incompatible self type.
-        if matches!(self.shape[r as usize], Some(Shape::Ref(..)))
+        if matches!(self.shape[r as usize], Some(Shape::Ref(..) | Shape::Adt(..)))
             && prog.tdb.user.contains(tr)
             && let Some(clauses) = prog.tdb.clauses.get(tr)
             && let Some(clause) = clauses.iter().find(|c| c.self_ty == Some(Ty::Param(0)))
