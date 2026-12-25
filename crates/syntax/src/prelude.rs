@@ -6350,12 +6350,20 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         cmp_impl = true;
     }
-    // (String's TryFrom of bytes / of a CString, for a program that converts to a String by TryFrom / TryInto)
+    // (String's TryFrom of bytes / of a CString, for a program that converts to a String so: one that names
+    // `String::try_from`, a try_into to a String or a TryFrom bound of the source type. Not for every program with a
+    // TryFrom and a String: zerocopy-derive's repr parsing (its generic `T::try_from(u)` of its own impls) then freed a
+    // bad pointer in its proc-macro worker)
     if ["try_from", "try_into", "TryFrom", "TryInto"].iter().any(|n| need.contains(n)) && sc.has("String") {
-        if sc.has("u8") {
+        let named = sc.has("String::try_from")
+            || sc.has("String as TryFrom")
+            || sc.has("String as std::convert::TryFrom")
+            || sc.any_pre("try_into_string", &["try_into"], &has_try_into_string);
+        let bound = |sc: &mut PreludeScan, src: &str| ["TryFrom<", "TryFrom<std::", "TryFrom<alloc::"].iter().any(|p| sc.has(&format!("{p}{src}>")));
+        if sc.has("u8") && (named || bound(&mut sc, "Vec<u8>") || bound(&mut sc, "vec::Vec<u8>")) {
             need.extend(["__string_try_from_bytes", "FromUtf8Error", "from_utf8"]);
         }
-        if need.contains("CString") {
+        if need.contains("CString") && (named || bound(&mut sc, "CString") || bound(&mut sc, "ffi::CString")) {
             need.extend(["__string_try_from_cstring", "IntoStringError", "into_string"]);
         }
     }
@@ -6614,6 +6622,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut as_mut_gate = false;
     // (whether the program writes `thread` / `Layout`: asked once one of the functions below is wanted)
     let mut thread_text: Option<bool> = None;
+    let mut read_in_scope: Option<bool> = None;
     // (the text the gates of the prelude's methods of common names look for, below: `Option<`, `IntoIter`, a `&mut
     // str`, `CString`, `Weak`, NonNull's `addr`. Each looked for once)
     let mut member_text: [Option<bool>; 6] = [None; 6];
@@ -7075,6 +7084,16 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     let hd = &items()[h as usize].0;
                     hd.kind == ItemKind::TraitHeader && hd.idents.iter().any(|&(a, b)| &PRELUDE[a as usize..b as usize] == "RangeBounds")
                 } {
+                    continue;
+                }
+                // (io::Read's `chain` only for a program that has Read in scope or names it: a `.chain(..)` resolves to
+                // it only so. h2's `(&mut buf).chain(..)` of a Cursor is bytes' Buf::chain, with no Read in scope: with
+                // Read's taken, the call went to tokio's AsyncReadExt::chain, whose bound the argument does not meet)
+                if name.as_deref() == Some("chain") && {
+                    let hd = &items()[h as usize].0;
+                    hd.kind == ItemKind::TraitHeader
+                        && hd.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).skip_while(|&w| w != "trait").nth(1) == Some("Read")
+                } && !*read_in_scope.get_or_insert_with(|| sc.any_pre("io_read_in_scope", &["Read"], &has_io_read_in_scope)) {
                     continue;
                 }
                 // (but ExactSizeIterator's own declaration for the ranges' `len`, whose impls are taken alone)
@@ -8065,6 +8084,35 @@ fn selects_as_str_for_str_methods_of_strings_the_source_never_names() {
     let source = "fn main() { let a = std::env::args().nth(0).unwrap(); std::process::exit(a.trim().len() as i32); }";
     let items = crate::lexer::split(source).unwrap();
     assert!(select(source, &items).contains("fn as_str"), "{source}");
+}
+
+/// Whether std's io::Read is in scope or named: `io::Read` (`use std::io::Read`, `R: std::io::Read`), a `use`
+/// of it with others (`use std::io::{self, Read}`) or of io's prelude or all of io. (Not tokio's `io::ReadBuf`)
+fn has_io_read_in_scope(src: &str) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let ends_word = |at: usize| !src.as_bytes().get(at).is_some_and(word);
+    src.contains("io::prelude")
+        || src.contains("io::*")
+        || crate::lexer::match_indices_mm(src, "io::Read").any(|(at, n)| ends_word(at + n.len()))
+        || crate::lexer::match_indices_mm(src, "io::{").any(|(at, _)| {
+            let list = &src[at..at + src[at..].find('}').unwrap_or(src.len() - at)];
+            crate::lexer::match_indices_mm(list, "Read").any(|(i, n)| {
+                !list.as_bytes()[..i].last().is_some_and(word) && !list.as_bytes().get(i + n.len()).is_some_and(word)
+            })
+        })
+}
+
+/// Whether a `try_into` converts to a String, its statement naming the String (`let s: String = v.try_into()?`,
+/// `let r: Result<String, _> = c.try_into()`). (Not zerocopy-derive's `try_into_safe`)
+fn has_try_into_string(src: &str) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    crate::lexer::match_indices_mm(src, "try_into").any(|(at, n)| {
+        if src.as_bytes()[..at].last().is_some_and(word) || src.as_bytes().get(at + n.len()).is_some_and(word) {
+            return false;
+        }
+        let stmt = &src[src[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1)..at];
+        stmt.contains(": String") || stmt.contains("Result<String")
+    })
 }
 
 /// Whether an array is written as the argument of a `.chain(..)` / `.zip(..)` (x509-cert's `find(s, b).chain([s.len()])`):
