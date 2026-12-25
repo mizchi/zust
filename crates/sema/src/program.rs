@@ -1492,6 +1492,8 @@ pub struct Program {
     pub any_import_scopes: Vec<crate::lexer::UseScope>,
     /// Source scopes that import the standard BorrowMut trait.
     pub borrow_mut_scopes: Vec<crate::lexer::UseScope>,
+    /// The scopes std's Borrow is imported in, where borrow_imported (lexer::borrow_scopes): borrow_imported_at
+    pub borrow_scopes: Vec<crate::lexer::UseScope>,
     /// Source scopes that bind the standard trait under the name `Borrow`.
     pub borrow_name_scopes: Vec<crate::lexer::TraitScope>,
     /// a constant with a lowercase name exists (`const or: usize`): an identifier pattern of any case may name one;
@@ -5217,6 +5219,7 @@ impl Program {
             borrow_imported: false,
             any_import_scopes: vec![],
             borrow_mut_scopes: vec![],
+            borrow_scopes: vec![],
             borrow_name_scopes: vec![],
             impl_selfs: FxMap::default(),
             user_traits: FxSet::default(),
@@ -7539,6 +7542,18 @@ impl Program {
                 let sz: Vec<usize> = (0..owner.min(generics.len()))
                     .filter(|&k| !h.adt_unsized.contains(&generics[k].0) && !generics[k].0.starts_with('\'') && !generics[k].1.iter().any(|b| b.starts_with(crate::types::CONST_GENERIC)))
                     .collect();
+                // (and one that a pointer's or a reference's self type holds, `impl<T: CounterFn> CounterFn for Arc<T>`:
+                // asked by the probe, which passes over the impl for an unsized T (impl_bounds_fail_of))
+                // (a program's impl: the prelude's declare their `?Sized`s, but for internal traits)
+                if (ii as u32) < p.std_items_from
+                    && p.sigs.get(fid as usize).and_then(|sig| sig.self_ty).and_then(|t| p.pointer_param(t)).is_some_and(|k| sz.contains(&k))
+                {
+                    let i = fid as usize;
+                    if p.probe_mask.len() <= i / 64 {
+                        p.probe_mask.resize(i / 64 + 1, 0);
+                    }
+                    p.probe_mask[i / 64] |= 1 << (i % 64);
+                }
                 if !sz.is_empty() {
                     p.impl_sized_gens.insert(fid, sz);
                 }
@@ -10429,20 +10444,34 @@ impl Program {
     fn impl_certainty(&self, t: Ty, tr: &str) -> Certainty {
         let Ty::Struct(sid) = t else { return Certainty::Yes };
         let b = self.base_of(sid);
+        let b_sid = b;
         match self.impl_selfs.get(&(b, tr.to_string())) {
             Some(v) if b != sid => Certainty::any(v.iter().map(|(st, n, bounds)| {
                 let mut sol = vec![None; *n];
                 if !(self.match_ty(*st, t, &mut sol) && self.refs_agree(*st, t, 0)) {
                     return Certainty::No;
                 }
-                // (a bound of a trait of the program's holds by its impls; std's are not checked)
+                // (a bound of a trait of the program's holds by its impls; std's are not checked, but for std's fd
+                // traits of the prelude's impls that forward them, whose impls the prelude has all of: `impl<T: AsFd +
+                // ?Sized> AsFd for Arc<T>` is no `Arc<dyn Wake>`'s, so `w.wake()` of an `Arc<dyn Wake>` with `impl<W:
+                // AsFd> Wake for W` is the object's (signal-hook's `write.wake_readers()`))
                 Certainty::all(bounds.iter().map(|(i, b)| match sol.get(*i).copied().flatten() {
                     Some(a) if self.user_traits.contains(b) => self.goal(a, b),
+                    Some(a) if matches!(tr.as_bytes(), [.., b'F', b'd']) && b == tr && self.fd_forwarding_bound(tr, b_sid, a) => self.goal(a, b),
                     _ => Certainty::Yes,
                 }))
             })),
             _ => Certainty::Yes,
         }
+    }
+
+    /// Whether a bound of impl_certainty's is the where clause of a prelude impl of AsFd or AsRawFd for a std type
+    /// that asks its parameter's type a of the same trait (`impl<T: AsFd + ?Sized> AsFd for Arc<T>`), which is checked
+    #[inline(never)]
+    fn fd_forwarding_bound(&self, tr: &str, base: u32, a: Ty) -> bool {
+        (tr.ends_with("AsFd") || tr.ends_with("AsRawFd")) && matches!(crate::prelude::unrenamed(tr), "AsFd" | "AsRawFd")
+            && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
+            && !self.has_param(a) && !self.names_placeholder(a, 0)
     }
 
     /// Whether the where clauses of the program's Copy impl for t's type that the nominal impl table does not read
@@ -10749,6 +10778,12 @@ impl Program {
             && let Ok(src) = self.resolve(arg)
             && self.std_box_from(*inner, src)
         {
+            return true;
+        }
+        // (and a Cow of str's Into, by std's `impl<T, U: From<T>> Into<U> for T`: `E: Into<Box<dyn Error + Send +
+        // Sync>>` of `io::Error::new(kind, message)` with a `Cow<'static, str>` message, whoami's. Not an error type's,
+        // whose `'static` the object asks: `Borrowed<'a>` of a local is none)
+        if let Ty::Struct(s) = t && tr.starts_with("Into") && self.cow_str_into_box(s, tr) {
             return true;
         }
         if let Some(r) = self.implements_std(t, tr) {
@@ -13075,6 +13110,27 @@ impl Program {
         Some((line.checked_sub(1)?, self.trait_import_item_cols.get(item).copied().unwrap_or_default()))
     }
 
+    /// implements_concrete's `Cow<str>: Into<Box<X>>`, where `Box<X>: From<Cow<str>>` holds (std_box_from)
+    #[inline(never)]
+    fn cow_str_into_box(&self, s: u32, tr: &str) -> bool {
+        let name = &self.structs[self.base_of(s) as usize].name;
+        if name.ends_with("__CowStr") && self.is_prelude_struct(s) && crate::prelude::unrenamed(name) == "__CowStr"
+            && let Some((name, args)) = crate::ast_summary::bound_args(tr) && name == "Into" && let [arg] = args.as_slice()
+            && let Ok(Ty::Box(inner)) = self.resolve(arg)
+        {
+            return self.std_box_from(*inner, Ty::Struct(s));
+        }
+        false
+    }
+
+    /// Whether std's Borrow is in scope at a position (trait_import_position's): borrow_imported, by the scopes of its
+    /// imports where they are known. A `use std::borrow::Borrow;` of one module is not another's: env_logger's
+    /// `writer.print(&self.buf.borrow())` of an `Rc<RefCell<Buffer>>` is RefCell's `borrow`
+    pub fn borrow_imported_at(&self, at: (u32, u32)) -> bool {
+        self.borrow_imported && (self.borrow_scopes.is_empty()
+            || self.borrow_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi).is_some_and(|&(_, _, mask)| mask != 0))
+    }
+
     pub fn trait_import_position(&self, line: u32, column: u32) -> (u32, u32) {
         let line = crate::prep::hoisted_at(&self.trait_import_hoists, line as usize).map_or(line, |original| original as u32);
         (line, column)
@@ -13677,6 +13733,13 @@ impl Program {
             // of std's traits implements takes to hold: futures' `impl<T: Future + ?Sized> FutureExt for T` is not a
             // `Box<dyn Iterator<Item = SocketAddr> + Send>`'s, whose `map` is Iterator's (hyper-util's call_async))
             if !self.implements_concrete(t, tr) {
+                continue;
+            }
+            // (nor by a program's `impl<T: Tr> Tr for Box<T>` with a sized T, of a Box of an unsized type: the object's
+            // default method, then, as an Arc's (default_method_inner))
+            if matches!(t, Ty::Box(Ty::Dyn(_) | Ty::Slice(_) | Ty::Str)) && self.tdb.user.contains(tr.as_str())
+                && self.tdb.holds(self, t, tr) == crate::traits::Ans::No
+            {
                 continue;
             }
             if found.is_some_and(|f| f != d) {
@@ -14399,10 +14462,22 @@ impl Program {
                 &scanned
             }
         };
+        // (an Rc or Arc of an unsized type, whose program's impls for `Rc<T>` / `Arc<T>` with a sized T are none of its:
+        // `inner.record_many(v, n)` of an `Arc<dyn HistogramFn + Send + Sync>` beside metrics' `impl<T: HistogramFn>
+        // HistogramFn for Arc<T>` is the object's default method, not the Arc's)
+        let unsized_pointer = instance != sid
+            && matches!(self.structs[instance as usize].args.first(), Some(Ty::Dyn(_) | Ty::Slice(_) | Ty::Str))
+            && matches!(self.structs[sid as usize].name.as_str(), "Rc" | "Arc")
+            && self.struct_item.get(sid as usize).is_some_and(|&i| i >= self.std_items_from);
         for tr in traits {
             let Some(decls) = self.traits.get(tr) else {
                 continue;
             };
+            if unsized_pointer && self.tdb.user.contains(tr.split('<').next().unwrap_or(tr).trim())
+                && self.tdb.holds(self, Ty::Struct(instance), tr) == crate::traits::Ans::No
+            {
+                continue;
+            }
             for &d in decls {
                 if self.sigs[d as usize].has_body
                     && (!self_only || self.sigs[d as usize].has_self)
@@ -22188,13 +22263,25 @@ impl Program {
     }
 
     fn impl_bounds_fail_of(&self, i: u32, t: Ty) -> bool {
-        let Some(bounds) = self.probe_bounds.get(&i) else { return false };
         let sg = &self.sigs[i as usize];
         let Some(st) = sg.self_ty else { return false };
+        // (a parameter the impl's header leaves sized, of an unsized type: `impl<T: CounterFn> CounterFn for Arc<T>` at
+        // an `Arc<dyn CounterFn + Send + Sync>`, whose `c.increment(v)` is the object's (metrics' handles). Only of an
+        // impl for a pointer: one for a struct of the parameter is the method's E0599 still, `x.show()` of an `x:
+        // &V<dyn Debug>` with `impl<T: Debug> V<T>`, as rustc's)
+        let pointer = self.pointer_param(st).filter(|k| self.impl_sized_gens.get(&i).is_some_and(|ks| ks.contains(k)));
+        let bounds = self.probe_bounds.get(&i);
+        if pointer.is_none() && bounds.is_none() {
+            return false;
+        }
         let mut sol = vec![None; sg.generics.len().max(1)];
         if !self.match_ty(st, t, &mut sol) {
             return false;
         }
+        if pointer.is_some_and(|k| matches!(sol.get(k).copied().flatten(), Some(Ty::Dyn(_) | Ty::Slice(_) | Ty::Str))) {
+            return true;
+        }
+        let Some(bounds) = bounds else { return false };
         let mut done = usize::MAX;
         bounds.iter().any(|&(k, j, kind)| {
             let k = k as usize;
@@ -27968,6 +28055,25 @@ impl Program {
     }
 
     /// Whether the struct base is the prelude's `Rc` / `Arc` (not a program's own of the name)
+    /// The parameter that an impl's self type points to, `T` of `Box<T>`, `&T`, `Rc<T>` and `Arc<T>` (std's Rc and Arc,
+    /// by std_items_from, which is known while the program is built)
+    pub fn pointer_param(&self, t: Ty) -> Option<usize> {
+        match t {
+            Ty::Box(Ty::Param(k)) | Ty::Ref(_, Ty::Param(k)) => Some(*k as usize),
+            Ty::Struct(s) => {
+                let base = self.base_of(s);
+                if !matches!(self.structs[base as usize].name.as_str(), "Rc" | "Arc") || !self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from) {
+                    return None;
+                }
+                match self.structs[s as usize].args.first() {
+                    Some(Ty::Param(k)) => Some(*k as usize),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn is_prelude_rc(&self, base: u32) -> bool {
         matches!(self.structs[base as usize].name.as_str(), "Rc" | "Arc") && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.prelude_from)
     }

@@ -317,6 +317,9 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "__IterOnceWith" | "__ProcOutput" | "c_void" | "Context" => Some(w),
             // (and their Debug / Display / Error / io impls: not with every program that formats or reads)
             "AllocError" | "__IoChain" | "__DbgPathList" | "__IterRepeatWith" => Some(w),
+            // (`iter::once`'s: its `next_back` and its ExactSizeIterator only with it, not with a program's own `next_back`,
+            // which would bring the impl without the trait's declaration)
+            "__IterOnce" => Some(w),
             // (an async body's stack and its thread's coroutine state: only with async)
             "__CoroOwner" | "__CoroTls" => Some(w),
             // (std::num's NonZero types: their impls only with them)

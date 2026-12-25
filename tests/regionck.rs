@@ -27109,6 +27109,16 @@ fn main() {}
 }
 
 #[test]
+fn checked_subslices_of_typed_slices_borrow_the_original_storage() {
+    // (the receiver of `x?.get(..n)` whose type is known, a slice's or a Vec's, keeps its borrow as an unknown one's)
+    errors_at(r#"fn slice() -> Option<&'static [u8]> { let v = vec![97u8, 98]; let s: &[u8] = &v; s.strip_prefix(b"a")?.get(..2) }
+fn suffix() -> Option<&'static [u8]> { let v = vec![97u8, 98]; v.as_slice().strip_suffix(b"b")?.get(..1) }
+fn ok(s: &[u8]) -> Option<&[u8]> { s.strip_prefix(b"a")?.get(..1) }
+fn main() {}
+"#, &[(1, "E0515"), (2, "E0515")], "a known slice's receiver");
+}
+
+#[test]
 fn let_ref_field_through_call_borrows_the_referent() {
     let source = r#"
 struct Record { value: String }

@@ -8388,6 +8388,19 @@ pub fn os_string_ext_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) ->
     })
 }
 
+/// The scopes that std's Borrow is imported in (`use std::borrow::Borrow;`, `.. as _`, a glob of `std::borrow`), as
+/// borrow_mut_scopes (Program::borrow_scopes). A path is read by its last segments, as borrow_imports reads it:
+/// `crate::std::borrow::Borrow` through the root's `extern crate std;` (uuid), `alloc::borrow::Borrow`
+pub fn borrow_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
+    trait_import_scopes(src, tokens, |path, binding| {
+        u8::from(if binding == b"*" {
+            path.last().is_some_and(|module| module == b"borrow")
+        } else {
+            matches!(path, [.., module, name] if module == b"borrow" && name == b"Borrow")
+        })
+    })
+}
+
 pub fn any_import_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
     trait_import_scopes(src, tokens, |path, binding| {
         u8::from(match path {
@@ -12028,6 +12041,16 @@ fn rename_module_collisions_pass(
             });
             // (not a macro's name: `use core::panic as p;` then `p!()` stays as it is written)
             let std_path = |nn: &[u8]| [&b"std::"[..], b"core::", b"alloc::"].iter().any(|p| nn.starts_with(p));
+            // (nor a std module's name by itself, not a path's head: a module is named only at one, so the name is a
+            //  binding's or a value's, env_logger's `if let Some(fmt) = built.custom_format { fmt }` with `use std::{fmt,
+            //  io, mem};` in its module `fmt` beside a renamed item)
+            let std_module = |nn: &[u8]| {
+                let nn = nn.strip_prefix(b"::").unwrap_or(nn);
+                [&b"std::"[..], b"core::", b"alloc::"].iter().find_map(|p| nn.strip_prefix(*p)).is_some_and(|m| {
+                    m.first().is_some_and(u8::is_ascii_lowercase) && m.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+                })
+            };
+            let nn = nn.filter(|nn| !(j == k && !is_def && !leading && (k + 1 >= toks.len() || !is_sym(k + 1, b':') && !is_sym(k + 1, b'!')) && std_module(nn)));
             // (a name before a `:` only when it is no field: the walk back to a `where` is for a name that is renamed)
             if let Some(nn) = nn.filter(|nn| !(std_path(nn) && k + 1 < toks.len() && is_sym(k + 1, b'!'))) {
                 if !next_colon || is_def || in_where() {
