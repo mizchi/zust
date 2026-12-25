@@ -3010,6 +3010,18 @@ impl Cx<'_> {
         // Rust probes &T before &mut T and before dereferencing T.
         // Borrow's shared receiver therefore wins over a mutable method
         // and over a RefCell method reached through an Rc.
+        // A generic key can deref to a different type. Resolve its
+        // declared Borrow<Q> before autoderef rewrites the receiver and
+        // loses the parameter whose bound selects the borrowed view.
+        if method == "borrow" && margs.is_empty() && gargs.is_empty()
+            && !self.prog.user_traits.contains("Borrow")
+            && self.parameter_bounds(recv).is_some_and(|bounds| bounds.iter().any(|b|
+                b.split_once('<').is_some_and(|(tr, _)| tr.trim().rsplit("::").next() == Some("Borrow"))))
+            && let Some((ne, _)) = self.borrow_rewrite(recv, expected, false)
+        {
+            let ne = self.keep_expr(ne);
+            return self.lower_borrow(ne, e, expected);
+        }
         if self.user_code && self.prog.borrow_imported && method == "borrow" && !self.prog.user_traits.contains("Borrow")
             && let Some(Ty::Struct(sid)) = self.peek(recv)
         {
@@ -20462,7 +20474,18 @@ impl Cx<'_> {
                 // (the impl's parameter is implicitly Sized unless declared `?Sized`: `impl<T> Ext for T` is not
                 //  `dyn Base`'s, only the pointer's, by autoref)
                 let applies = |ty: Ty| {
-                    prog.tdb.select_by_self(prog, ty, tr).is_some_and(|(clause, _)| match clause.self_ty {
+                    let selected = prog.tdb.select_by_self(prog, ty, tr).map(|(clause, _)| clause);
+                    // A bound on the receiver can name a trait whose other
+                    // parameter is inferred from a method argument. Selecting
+                    // by Self alone cannot solve its obligations. Probe the
+                    // unique blanket impl and check those bounds at the call.
+                    let clause = selected.or_else(|| {
+                        if !matches!(ty, Ty::Dyn(_)) || !by_bound.contains(&id) { return None; }
+                        let [clause] = prog.tdb.clauses.get(tr)?.as_slice() else { return None };
+                        let Ty::Param(k) = clause.self_ty? else { return None };
+                        clause.args.as_deref()?.iter().any(|a| matches!(a, Ty::Param(i) if *i != k)).then_some(clause)
+                    });
+                    clause.is_some_and(|clause| match clause.self_ty {
                         Some(Ty::Param(k)) => !ty.is_unsized() || (k < 64 && clause.maybe_unsized & 1 << k != 0),
                         _ => false,
                     }) && prog.impl_bounds_hold(id, ty)
