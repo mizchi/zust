@@ -6370,6 +6370,10 @@ impl Cx<'_> {
                             continue;
                         }
                         let (copy, refs) = self.bk_ty(lt);
+                        if !mutable && fs.is_empty() && !refs && self.bk_slice_of_other_capture(c, &name) {
+                            self.bk.confined.insert(ln, sid);
+                            continue;
+                        }
                         // Mapping a captured Option or Result by value can pass
                         // on the references it holds, but cannot return the
                         // borrow of the slot that the callback reads it from.

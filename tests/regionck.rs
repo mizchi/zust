@@ -42,6 +42,46 @@ fn temporary_receiver_keeps_only_the_result_fields_loan_after_the_call() {
 }
 
 #[test]
+fn a_named_slice_lookup_keeps_the_source_loan_and_releases_the_offsets() {
+    let text = r#"
+fn word(text: &str) -> &str {
+    let mut tokens = vec![(0u8, 1usize, 3usize)];
+    let get = |k: usize| if k < tokens.len() && tokens[k].0 == 0 {
+        &text[tokens[k].1..tokens[k].2]
+    } else { "" };
+    let result = get(0);
+    tokens.clear();
+    result
+}
+fn main() { println!("{}", word("abcd")); }
+"#;
+    let bytes = r#"
+fn word(text: &[u8]) -> &[u8] {
+    let tokens = vec![(0u8, 1usize, 3usize)];
+    let get = |k: usize| tokens.get(k).map_or(&b""[..], |&(_, a, b)| &text[a..b]);
+    let result = get(0);
+    result
+}
+fn main() { println!("{:?}", word(b"abcd")); }
+"#;
+    for source in [text, bytes] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for invalid in [
+        text.replace("tokens.clear();", "tokens.clear(); let _ = get(0);"),
+        text.replace("let get =", "let owned = text.to_string(); let text = owned.as_str(); let get ="),
+        bytes.replace("let get =", "let owned = text.to_vec(); let text = owned.as_slice(); let get ="),
+        bytes.replace("let get =", "let owned = text.to_vec(); let get =")
+            .replace("&text[a..b]", "&text[a..{ if b > 0 {return &owned[..]} b }]"),
+        "fn word(text: &[u8]) -> &[u8] {let tokens = vec![1u8,2,3]; let get=|k:usize| if k<tokens.len(){&tokens[k..]}else{&text[..0]};let result=get(0); result}fn main(){}".to_owned(),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|(_, d)| d.contains("borrow") || d.contains("local variable") || d.contains("outlive")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn returned_collections_keep_loans_of_their_elements() {
     let program = |value: &str| format!(r#"
 fn f<'a>() -> Vec<&'a str> {{
