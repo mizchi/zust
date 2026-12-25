@@ -9380,6 +9380,41 @@ impl Cx<'_> {
         false
     }
 
+    /// An inline Vec drain moves elements, and copied iteration reads
+    /// them by value. A captureless map of those values can only pass on
+    /// references stored in the Vec, never the borrow of its allocation.
+    pub(super) fn bk_extend_values(&self, arg: &Expr) -> Option<u32> {
+        let mut it = strip_paren(arg);
+        let mut copied = false;
+        if let Expr::MethodCall(recv, method, _, args, _) = it && method == "map" {
+            let [f @ Expr::Closure(..)] = args.as_slice() else { return None };
+            if has_macro(f) || !crate::ast_closure::free_vars(f).is_empty()
+                || !matches!(self.peek(it), Some(Ty::Struct(s)) if self.std_struct_name(s) == "Map")
+            {
+                return None;
+            }
+            copied = Self::clo_copies_out(f);
+            it = strip_paren(recv);
+        }
+        if let Expr::MethodCall(recv, method, _, args, _) = it
+            && matches!(method.as_str(), "copied" | "cloned") && args.is_empty()
+            && matches!(self.peek(it), Some(Ty::Struct(s)) if matches!(self.std_struct_name(s), "Copied" | "Cloned"))
+        {
+            copied = true;
+            it = strip_paren(recv);
+        }
+        let Expr::MethodCall(source, method, _, args, _) = it else { return None };
+        let (place, Some(Ty::Struct(vec))) = self.bk_place(source)? else { return None };
+        if self.std_struct_name(vec) != "Vec" || !place.proj.iter().all(|p| matches!(p, Proj::Field(_))) {
+            return None;
+        }
+        match (method.as_str(), args.as_slice()) {
+            ("drain", [_]) => Some(place.local),
+            ("iter", []) if copied => Some(place.local),
+            _ => None,
+        }
+    }
+
     /// In offsets.iter().map(|&i| &text[i..]).collect(), the collected
     /// slices borrow the captured text. Keep its loans apart from the
     /// iterator's loans before the collect call consumes the adapter.
