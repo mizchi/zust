@@ -1324,7 +1324,9 @@ impl Cx<'_> {
             if let Some(previous) = previous {
                 self.keep_overload.set(previous);
             }
-            let srcs = self.bk_frame_end();
+            // The iterator holds these loans for the loop. A for expression
+            // returns (), so they cannot flow into an enclosing block's tail.
+            let srcs = self.bk_frame_end_quiet();
             // Keep the full iterator holder. Only the two bindings of a Zip item get narrower sources.
             let zip_sources = zip_sources.filter(|fields| srcs.iter().all(|src| fields.iter().any(|field| field.contains(src))));
             let (v, t) = r?;

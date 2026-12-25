@@ -27229,3 +27229,27 @@ fn main() {}"#;
         errors_at(&code.replace("self.count += 1", "self.map.clear()"), &[(6, "borrow")], "the iterator holds the map");
     }
 }
+
+#[test]
+fn for_iterator_borrows_only_escape_through_saved_items() {
+    let src = r#"use std::collections::HashMap;
+fn values(text: &str, flag: bool) -> Vec<&str> {
+    let mut output = Vec::new();
+    let mut map = HashMap::new();
+    map.insert(1, "key".to_string());
+    let item = if flag {
+        text
+    } else {
+        for (_, value) in map.iter() {
+            assert_eq!(value.len(), 3);
+        }
+        "other"
+    };
+    output.push(item);
+    output
+}
+fn main() { println!("{:?}", values("hello", false)); }"#;
+    errors_at(src, &[], "the block returns a string independent of the iterator");
+    errors_at(&src.replace("assert_eq!(value.len(), 3)", "output.push(value.as_str())"),
+        &[(15, "E0515")], "references stored in the loop still borrow the map");
+}
