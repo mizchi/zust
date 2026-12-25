@@ -2267,6 +2267,20 @@ impl Inf<'_> {
             && !self.prog.has_param(owner)
     }
 
+    /// The type a call's path names and the trait's default fn `member` that it calls (Program::default_assoc_fn)
+    fn default_fn_of_path(&self, q: Option<&PTy>, p: &Path, member: &str) -> Option<(Ty, u32)> {
+        let (owner, tr) = match (q, p.segs.as_slice()) {
+            (Some(q), [_]) => (self.parse_ty(q)?, None),
+            (Some(q), [tr, _]) if tr.args.is_empty() => (self.parse_ty(q)?, Some(tr.name.as_str())),
+            (None, [_, _, ..]) => (self.prog.path_self(p, self.env)?, None),
+            _ => return None,
+        };
+        if self.prog.has_param(owner) || matches!(owner, Ty::Struct(sid) if self.prog.is_placeholder(sid)) {
+            return None;
+        }
+        Some((owner, self.prog.default_assoc_fn(owner, member, tr)?))
+    }
+
     /// An associated function supplied by a parameter's bound may have no method
     /// entry on its concrete type because the impl uses the trait's default.
     fn bound_static_fn(&self, path: &Path) -> Option<(u32, Ty, Vec<Ty>)> {
@@ -9350,6 +9364,35 @@ impl Inf<'_> {
                 self.adt(base, parameters)
             };
             return self.apply_with(Some(id), arguments, 0, None, vec![Some(owner)]);
+        }
+        // (`H::parse(data, &mut offset)`, also `m::H::parse` / `<H>::parse` / `<H as Fh>::parse`, a trait's default fn
+        // that H's impl leaves out: its parameters type the arguments, `let mut offset = 0;` a u64 (object's
+        // `xcoff::FileHeader64::parse`))
+        if callee.is_none()
+            && let Expr::Path(q, p) = f
+            && !p.global
+            && let Some(member) = p.segs.last()
+            && let Some((owner, id)) = self.default_fn_of_path(q.as_deref(), p, &member.name)
+            && self.prog.sigs[id as usize].params.len() == args.len()
+        {
+            let arguments = self.argument_vars(args, Some(id), None, &[], None, expected);
+            let mut pre = vec![Some(self.known(owner))];
+            let tr = self.prog.sigs[id as usize].trait_of.as_deref().unwrap_or("");
+            let own_from = self.prog.trait_ngen.get(tr).copied().unwrap_or(1);
+            // (`impl P<u8> for H`'s u8, for the trait's own parameter)
+            if let Some(args) = self.prog.only_impl_args(owner, tr).filter(|args| args.len() + 1 == own_from) {
+                pre.extend(args.iter().map(|&t| Some(self.known(t))));
+            }
+            if member.args.iter().any(|a| matches!(a, GArg::Ty(_))) {
+                pre.resize(own_from.max(1), None);
+                for a in &member.args {
+                    let GArg::Ty(t) = a else { continue };
+                    let t = self.parse_ty(t).filter(|&t| !self.prog.has_param(t));
+                    let v = t.map(|t| self.known(t));
+                    pre.push(v);
+                }
+            }
+            return self.apply_with(Some(id), arguments, 0, None, pre);
         }
         if callee.is_none()
             && let Expr::Path(q, p) = f
