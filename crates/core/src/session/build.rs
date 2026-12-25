@@ -4288,6 +4288,99 @@ fn unwrap_workspace_lib<'a>(src: &'a str, spec: &CrateSpec) -> &'a str {
     src
 }
 
+/// The public interface omits private declarations. Only after lookup
+/// fails, check the defining crate's own expansion for an exact match.
+/// This must never make a hidden declaration a candidate for lookup.
+struct DependencyDiagnostics<'a> {
+    crates: &'a [CrateSpec],
+    loaded: &'a [Option<(String, crate::srcmap::SrcMap)>],
+    deps: &'a [usize],
+    files: HashMap<usize, Option<crate::parse::File>>,
+}
+
+impl DependencyDiagnostics<'_> {
+    fn scope(&mut self, lib: &str, modules: &[&str], name: &str) -> Option<&[crate::parse::Item]> {
+        let dep = *self.deps.iter().find(|&&k| self.crates[k].name == lib)?;
+        let (source, _) = self.loaded.get(dep)?.as_ref()?;
+        if !source.contains(name) { return None; }
+        let file = self.files.entry(dep).or_insert_with(|| {
+            crate::parse::parse_file(unwrap_workspace_lib(source, &self.crates[dep])).ok()
+        }).as_ref()?;
+        let mut scope = file.items.as_slice();
+        for &module in modules {
+            scope = scope.iter().find_map(|it| match &it.kind {
+                crate::parse::ItemKind::Mod(name, Some(body)) if name == module => Some(body.as_slice()),
+                _ => None,
+            })?;
+        }
+        Some(scope)
+    }
+
+    fn explain(&mut self, d: &Diagnostic, source: &str, map: &crate::srcmap::SrcMap) -> Option<(usize, String)> {
+        use crate::parse::ItemKind;
+        let message = d.msg.as_str();
+        if let Some(rest) = message.strip_prefix("no method named `") {
+            let (member, rest) = rest.split_once("` found for `")?;
+            let owner = rest.split_once('`')?.0;
+            return Some((d.col, self.method(owner, member, true)?));
+        }
+        let (path, is_trait) = if let Some(name) = message.strip_prefix("cannot find trait `").and_then(|s| s.strip_suffix('`')) {
+            let line = source.lines().nth(d.line.checked_sub(1)?)?;
+            let path = line.trim_start().strip_prefix("impl ")?.split_whitespace().next()?;
+            if path.rsplit_once("::")?.1 != name { return None; }
+            (path, true)
+        } else {
+            let path = message.strip_prefix("cannot find value `")?.strip_suffix("` (unsupported path)")?;
+            let (owner, member) = path.rsplit_once("::")?;
+            if owner.contains("__") {
+                return Some((d.col, self.method(owner, member, false)?));
+            }
+            (owner, false)
+        };
+        let (root, rest) = path.split_once("::")?;
+        let lib = map.externs.iter().find_map(|(_, item)| {
+            let (original, alias) = item.trim().trim_end_matches(';').split_once(" as ")?;
+            (alias == root).then(|| original.split_whitespace().next_back()).flatten()
+        }).unwrap_or(root);
+        let mut parts: Vec<_> = rest.split("::").collect();
+        let name = parts.pop()?;
+        let scope = self.scope(lib, &parts, name)?;
+        let kind = scope.iter().filter(|it| !it.vis).find_map(|it| match &it.kind {
+            ItemKind::Trait(n, ..) if is_trait && n == name => Some("trait"),
+            ItemKind::Enum(n, ..) if !is_trait && n == name => Some("enum"),
+            _ => None,
+        })?;
+        let line = source.lines().nth(d.line.checked_sub(1)?)?;
+        let col = line[..line.find(path)? + path.len() - name.len()].chars().count() + 1;
+        Some((col, format!("{kind} `{name}` is private (E0603)")))
+    }
+
+    fn method(&mut self, owner: &str, member: &str, dot: bool) -> Option<String> {
+        use crate::parse::{ItemKind, Ty};
+        let (lib, path) = owner.split_once("__")?;
+        let mut parts: Vec<_> = path.split("__").collect();
+        let ty = parts.pop()?;
+        let scope = self.scope(lib, &parts, member)?;
+        // Require the type and the inherent impl in the same module. Leave
+        // aliases, trait methods and conflicting specialized impls alone.
+        if !scope.iter().any(|it| matches!(&it.kind, ItemKind::Struct(n, ..) | ItemKind::Enum(n, ..) | ItemKind::Union(n, ..) if n == ty)) {
+            return None;
+        }
+        let mut found = None;
+        for item in scope {
+            let ItemKind::Impl(_, None, Ty::Path(None, path), items) = &item.kind else { continue };
+            if path.segs.len() != 1 || path.segs[0].name != ty { continue; }
+            for method in items {
+                let ItemKind::Fn(sig, _) = &method.kind else { continue };
+                if sig.name != member { continue; }
+                if method.vis || found.is_some() || dot && sig.recv.is_none() { return None; }
+                found = Some(if sig.recv.is_some() { "method" } else { "associated function" });
+            }
+        }
+        Some(format!("{} `{member}` is private (E0624)", found?))
+    }
+}
+
 /// In 2015 a dependency provided by the workspace is not in the extern
 /// prelude. A use path starts at the crate root even in a nested block.
 fn legacy_import_error(src: &str, map: &crate::srcmap::SrcMap, c: &CrateSpec) -> Option<String> {
@@ -4857,6 +4950,15 @@ impl Session {
                 let mut kept = bodies::BodyRecord::read(keeps_path.as_path());
                 kept.add_keeps(&needed);
                 kept.write(keeps_path.as_path());
+            }
+        }
+        if !diags.is_empty() && !deps.is_empty() {
+            let mut lookup = DependencyDiagnostics { crates, loaded, deps, files: HashMap::default() };
+            for d in &mut diags {
+                if d.line <= own_lines && let Some((col, message)) = lookup.explain(d, &src, &self.ctx.map) {
+                    d.col = col;
+                    d.msg = message;
+                }
             }
         }
         if let Some(p) = &marks {

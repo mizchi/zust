@@ -74,16 +74,8 @@ compile-fail	macros/cross-crate-nested-macro-rules-span.rs
 compile-fail	methods/method-on-ambiguous-numeric-type.rs
 compile-fail	modules/issue-1920-1.rs
 compile-fail	modules/issue-1920-3.rs
-compile-fail	privacy/imported-enum-is-private.rs
-compile-fail	privacy/issue-11593.rs
-compile-fail	privacy/issue-119463.rs
 compile-fail	privacy/non-exhaustive-with-private-fields-147513.rs
 compile-fail	privacy/private-fields-diagnostic-issue-151408.rs
-compile-fail	privacy/private-method-cross-crate.rs
-compile-fail	privacy/restricted/test.rs
-compile-fail	privacy/ufcs-cross-crate.rs
-compile-fail	privacy/xc-private-method.rs
-compile-fail	privacy/xc-private-method2.rs
 compile-fail	resolve/enums-are-namespaced-xc.rs
 compile-fail	resolve/issue-30535.rs
 compile-fail	resolve/issue-3907.rs

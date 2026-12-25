@@ -18503,7 +18503,8 @@ fn private_path(
     };
     let restricted_globs = !unknown_mods && imps.iter().skip(1).flatten()
         .any(|x| x.glob == 2 && !matches!(x.vis, PVis::Pub | PVis::Crate));
-    let reexp_on = !unknown_mods && mods.len() > 1 && imps.iter().flatten().any(|x| x.glob <= 1 && !matches!(x.vis, PVis::Priv));
+    let reexp_on = !unknown_mods && mods.len() > 1 && (imps.iter().flatten().any(|x| x.glob <= 1 && !matches!(x.vis, PVis::Priv))
+        || (1..own_tokens).any(|k| t(k) == b"use" && matches!(t(k - 1), b"pub" | b")")));
     // (E0603 / E0423 / E0532: the tuple structs of modules other than the crate root with a field that is not `pub`,
     // whose constructor is as visible as that field)
     let ctor_names: FxSet<&[u8]> = if unknown_mods {
@@ -18969,10 +18970,30 @@ fn private_path(
                 }
                 // Block-scoped imports have no entry in the module table,
                 // but the visibility of each segment is still checked.
-                if !imp_at.contains_key(&k) && !imp_priv_names.is_empty() && let Some(a) = amb.as_mut() {
+                if !imp_at.contains_key(&k) && let Some(a) = amb.as_mut() {
+                    let vis = if !reexp_on {
+                        PVis::Priv
+                    } else if t(k.wrapping_sub(1)) == b"pub" {
+                        PVis::Pub
+                    } else if t(k.wrapping_sub(1)) == b")"
+                        && let Some(open) = (1..k).rev().find(|&j| matches!(t(j), b"(" | b"{" | b";"))
+                        && t(open - 1) == b"pub" && close[open] == k - 1
+                    {
+                        match t(open + 1) {
+                            b"super" => PVis::Super,
+                            b"crate" => PVis::Crate,
+                            b"in" => PVis::In((open + 2..k - 1).filter(|&j| is_id(j)).map(t).collect()),
+                            _ => PVis::Priv,
+                        }
+                    } else {
+                        PVis::Priv
+                    };
                     for leaf in &leaves {
-                        if leaf.segs.len() > 1 && leaf.segs.iter().any(|&idx| imp_priv_names.contains(t(idx))) {
+                        if !imp_priv_names.is_empty() && leaf.segs.len() > 1 && leaf.segs.iter().any(|&idx| imp_priv_names.contains(t(idx))) {
                             keep(a.import_privacy(m, &leaf.segs, injected || lead, false));
+                        }
+                        if leaf.glob == 0 && !leaf.segs.is_empty() && !matches!(vis, PVis::Priv) {
+                            keep(a.reexport(m, &leaf.segs, injected || lead, &vis));
                         }
                     }
                 }
