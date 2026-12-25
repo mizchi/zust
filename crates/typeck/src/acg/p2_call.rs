@@ -17116,6 +17116,30 @@ impl Cx<'_> {
             .collect();
         let conv_refs: Vec<&Expr> = args.iter().zip(&conv).map(|(a, c)| c.as_ref().unwrap_or(*a)).collect();
         let args: &[&Expr] = &conv_refs;
+        // For map[&None] the borrowed lookup parameter Q is still open.
+        // Q: Equivalent<K> supplies the option key type from the receiver.
+        if let [arg] = args && let Expr::Ref(false, key) = strip_paren(arg)
+            && let Expr::Path(None, path) = strip_paren(key)
+            && ident_of(path) == Some("None") && path.segs[0].args.is_empty()
+            && self.lookup("None").is_none()
+            && matches!(sig0.impl_trait.as_deref(), Some("Index" | "IndexMut"))
+            && let Some(Ty::Ref(false, Ty::Param(q))) = sig0.params.get(skip)
+            && sol[*q as usize].is_none()
+        {
+            for bound in &sig0.generics[*q as usize].1 {
+                let Some((tr, key)) = bound.split_once('<') else { continue };
+                if crate::program::trait_short_name(tr) == "Equivalent"
+                    && self.prog.has_user_blanket_impl(tr.trim())
+                    && let Some(key) = key.strip_suffix('>')
+                    && let Some(k) = sig0.generics.iter().position(|(name, _)| name == key.trim())
+                    && let Some(ty @ Ty::Struct(id)) = sol[k]
+                    && self.std_struct_name(id) == "Option" && !self.prog.has_param(ty)
+                {
+                    sol[*q as usize] = Some(ty);
+                    break;
+                }
+            }
+        }
         // (`f(&[], &[1, 2])` with `fn f<T>(a: &[T], b: &[T])`: an empty array (or `None`) tells nothing of T, so the other
         // arguments' recorded types solve it first)
         let empty_arr = |e: &Expr| match strip_paren(e) {
