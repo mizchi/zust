@@ -684,6 +684,14 @@ impl Cx<'_> {
                     return err(span.at, "type annotations needed for the borrowed key (E0283)");
                 }
             }
+            if matches!(m.as_str(), "get" | "get_mut") && g.is_empty()
+                && let [index] = a.as_slice()
+                && let Some((mut stmts, base, range)) = self.call_range_parts(r, index)
+            {
+                stmts.push(Stmt::Expr(Expr::MethodCall(base, m.clone(), vec![], vec![range], *sp), false));
+                let block = self.keep_expr(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }));
+                return self.expr(block, expected);
+            }
             if matches!(&**r, Expr::Index(..) | Expr::Paren(..)) {
                 if let Some(nr) = self.range_value_index(strip_paren(r)) {
                     let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(nr), m.clone(), g.clone(), a.clone(), *sp));
