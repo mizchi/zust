@@ -1838,15 +1838,20 @@ impl Bk {
         let ok = self.shadows.iter().map(|&(_, p)| {
             let defs = self.evs.iter().filter(|(_, e)| matches!(e, Ev::Def(l, s) if *l == p && !s.is_empty())).count();
             let flows = self.evs.iter().any(|(_, e)| matches!(e, Ev::Flow(l, s) if *l == p && !s.is_empty()));
-            !stores && defs == 1 && !flows && !self.held_by.iter().any(|h| h.1.contains(&p)) && !self.copy_masks.contains_key(&p)
+            // A loan held through a region that already occurs in the
+            // initializer is covered by its field's shadow. A new loan
+            // entering through the region still invalidates the split.
+            let extra = self.held_by.iter().any(|&(loan, ref holders)| holders.contains(&p)
+                && !self.evs.iter().any(|(_, e)| matches!(e, Ev::Def(l, s) if *l == p && s.contains(&Src::Loan(loan)))));
+            !stores && defs == 1 && !flows && !extra && !self.copy_masks.contains_key(&p)
         }).collect();
         *self.shadow_ok.borrow_mut() = ok;
     }
 
     /// Run the analyses. `nblocks` is the number of blocks of the function (block 0 is the entry)
-    pub fn check(&self, nblocks: usize, has_written_parameters: bool) -> Option<BkError> {
+    pub fn check(&self, nblocks: usize, has_written_parameters: bool) -> Vec<BkError> {
         if self.level == 0 || self.evs.is_empty() {
-            return None;
+            return vec![];
         }
         self.shadow_validity();
         if bk_debug() {
@@ -1963,7 +1968,7 @@ impl Bk {
             self.unused_mut(&used, has_written_parameters, &mut errs);
             // (the borrows of a local not `mut` reported as one error at its declaration: rustc reports them after the rest)
         errs.sort_by_key(|e| (e.msg.contains("is not declared as mutable") && self.locals.iter().any(|l| l.decl.line != 0 && l.decl == e.sp), e.sp.line, e.sp.col));
-            return errs.into_iter().next();
+            return errs;
         }
         let n = nblocks.max(1 + self.evs.iter().map(|e| e.0 .0 as usize).max().unwrap_or(0)).max(1 + self.edges.iter().map(|e| e.0 .0.max(e.1 .0) as usize).max().unwrap_or(0));
         // (each block's events, in order: counted first, so each block's list is allocated once)
@@ -2210,7 +2215,7 @@ impl Bk {
             rounds += 1;
             if rounds > max_rounds {
                 debug_assert!(false, "borrow check: no fixpoint after {rounds} rounds");
-                return Some(BkError { sp: super::SP, msg: "internal: the borrow check did not reach a fixpoint".to_string() });
+                return vec![BkError { sp: super::SP, msg: "internal: the borrow check did not reach a fixpoint".to_string() }];
             }
             let mut st = st_in[b].clone().unwrap();
             self.run_block(&evs[b], &mut st, None, &live_out[row(b)], loans_on, &mut vec![], None, &drop_moved);
@@ -2318,7 +2323,7 @@ impl Bk {
         }
         // (the borrows of a local not `mut` reported as one error at its declaration: rustc reports them after the rest)
         errs.sort_by_key(|e| (e.msg.contains("is not declared as mutable") && self.locals.iter().any(|l| l.decl.line != 0 && l.decl == e.sp), e.sp.line, e.sp.col));
-        errs.into_iter().next()
+        errs
     }
 
     /// Report bindings that never need to be mutable, using the sorted set of bindings that do.
@@ -2568,7 +2573,15 @@ impl Bk {
                         if let Some(ln) = own {
                             let name = path_str(&self.locals, &BPlace { local: p.local, proj: vec![] });
                             if name != TEMP {
-                                errs.push(BkError { sp: self.loans[ln as usize].sp, msg: format!("`{name}` does not live long enough (dropped while still borrowed)") });
+                                let loan = &self.loans[ln as usize];
+                                let msg = if !loan.place.proj.is_empty()
+                                    && self.drop_owners.iter().any(|(l, path)| *l == p.local && path.is_empty())
+                                {
+                                    "borrow may still be in use when destructor runs (E0713)".to_string()
+                                } else {
+                                    format!("`{name}` does not live long enough (dropped while still borrowed)")
+                                };
+                                errs.push(BkError { sp: loan.sp, msg });
                             }
                         }
                     }
@@ -7773,16 +7786,120 @@ impl Cx<'_> {
         }
     }
 
+    /// Get the cell behind a temporary write guard. A named guard
+    /// instead reaches the cell through its definition.
+    fn bk_guard_owner<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+        let guard = strip_paren(e);
+        let acquire = match guard {
+            Expr::MethodCall(r, name, _, _, _) if matches!(name.as_str(), "unwrap" | "expect") => strip_paren(r),
+            _ => guard,
+        };
+        if let Expr::MethodCall(cell, method, _, args, _) = acquire
+            && matches!(method.as_str(), "borrow_mut" | "try_borrow_mut") && args.is_empty()
+            && self.peek(cell).is_some_and(|t| self.is_refcell(t))
+        {
+            return Some(cell);
+        }
+        matches!(self.peek(guard), Some(Ty::Struct(sid)) if self.std_struct_name(sid) == "RefMut")
+            .then_some(guard)
+    }
+
+    /// The contents of Cell and RefCell are invariant. Storing through
+    /// a clone, a reference or a write guard constrains the original
+    /// cell's contents too. Follow definitions by local id so unrelated
+    /// cells with the same type stay separate.
+    fn bk_cell_store(&mut self, local: u32, srcs: &[Src]) {
+        let ty = |l: u32| self.strip_refs(self.bk.locals[l as usize].ty);
+        let kind = |l: u32| match ty(l) {
+            Ty::Struct(id) => self.std_struct_name(id),
+            _ => "",
+        };
+        let cell = |l: u32| match ty(l) {
+            Ty::Struct(id) if matches!(kind(l), "Rc" | "Arc") =>
+                matches!(self.prog.structs[id as usize].args.first(),
+                    Some(Ty::Struct(c)) if matches!(self.std_struct_name(*c), "RefCell" | "Cell")),
+            _ => matches!(kind(l), "RefCell" | "Cell"),
+        };
+        if !cell(local) && kind(local) != "RefMut" { return; }
+        let mut handles = vec![local];
+        let mut i = 0;
+        while let Some(&at) = handles.get(i) {
+            i += 1;
+            for (_, ev) in &self.bk.evs {
+                let Ev::Def(to, from) = ev else { continue };
+                for source in from {
+                    let Src::Local(src) = *source else { continue };
+                    if *to != at && src != at { continue; }
+                    let other = if *to == at { src } else { *to };
+                    if handles.contains(&other) { continue; }
+                    let guard = *to == at && kind(at) == "RefMut" && (cell(src) || kind(src) == "RefMut");
+                    if guard || cell(at) && ty(at) == ty(other) {
+                        handles.push(other);
+                    }
+                }
+            }
+        }
+        if handles.iter().any(|l| self.bk.params.contains(l)) {
+            self.bk_ev(Ev::Escape(srcs.to_vec()));
+        }
+        for &alias in &handles[1..] {
+            self.bk_ev(Ev::Flow(alias, srcs.to_vec()));
+        }
+    }
+
+    /// Storing &'a D<'a> into a Cell in D<'a> ties the borrow to
+    /// the region of the borrowed D itself. Its destructor must be
+    /// able to use that region even if the receiving D dies first.
+    fn bk_recursive_cell_store(&mut self, p: &BPlace, srcs: &[Src]) {
+        let [Proj::Field(name)] = p.proj.as_slice() else { return };
+        let ty @ Ty::Struct(id) = self.bk.locals[p.local as usize].ty else { return };
+        let Some(regions) = self.prog.adt_regions.get(&self.prog.base_of(id)) else { return };
+        if regions.lts.len() != 1 || !self.bk.drop_owners.iter().any(|(l, path)| *l == p.local && path.is_empty()) {
+            return;
+        }
+        let Some((index, (_, Ty::Struct(cell), _))) = self.prog.structs[id as usize].fields.iter()
+            .enumerate().find(|(_, f)| &f.0 == name) else { return };
+        if self.std_struct_name(*cell) != "Cell"
+            || !regions.fields.get(index).is_some_and(|slots| slots.ends_with(&[0, 0]))
+        {
+            return;
+        }
+        let [inner] = self.prog.structs[*cell as usize].args.as_slice() else { return };
+        let inner = match *inner {
+            Ty::Struct(opt) if self.std_struct_name(opt) == "Option" => self.prog.structs[opt as usize].args.first(),
+            _ => Some(inner),
+        };
+        if !matches!(inner, Some(Ty::Ref(_, t)) if **t == ty) { return; }
+        for &src in srcs {
+            let Src::Loan(ln) = src else { continue };
+            let target = &self.bk.loans[ln as usize].place;
+            if target.local != p.local && target.proj.is_empty() && self.bk.locals[target.local as usize].ty == ty {
+                self.bk_ev(Ev::Flow(target.local, vec![src]));
+            }
+        }
+    }
+
     /// What srcs borrow is stored into the local the place e is rooted at
     pub(crate) fn bk_flow_into(&mut self, e: &Expr, srcs: &[Src]) {
         if !self.bk_on() || srcs.is_empty() {
             return;
         }
+        // Calling a method through a write guard lowers the receiver
+        // to (&mut *guard). Route the method's stores to the cell.
+        let e = match strip_paren(e) {
+            Expr::Ref(true, inner) => match strip_paren(inner) {
+                Expr::Unary(op, guard, _) if op == "*" => self.bk_guard_owner(guard).unwrap_or(e),
+                _ => e,
+            },
+            _ => e,
+        };
         let place = self.bk_place(e).or_else(|| self.bk_chain_root(e));
         if let Some((p, _)) = place {
             let l = p.local;
             if self.bk.locals[l as usize].refs {
                 let srcs: Vec<Src> = srcs.iter().filter(|s| **s != Src::Local(l)).copied().collect();
+                self.bk_cell_store(l, &srcs);
+                self.bk_recursive_cell_store(&p, &srcs);
                 self.bk_ev(Ev::Flow(l, srcs));
             }
         }
@@ -8195,6 +8312,13 @@ impl Cx<'_> {
     pub(crate) fn bk_assign(&mut self, left: &Expr, srcs: &[Src]) {
         if !self.bk_on() {
             return;
+        }
+        if !srcs.is_empty() && self.bk.level >= 2
+            && let Expr::Unary(op, guard, _) = strip_paren(left)
+            && op == "*"
+            && let Some(owner) = self.bk_guard_owner(guard)
+        {
+            self.bk_flow_into(owner, srcs);
         }
         // A store through a temporary write guard flows into the lock.
         // The borrow of the stored value can outlive the guard itself.
@@ -9304,6 +9428,20 @@ impl Cx<'_> {
                 // (`V { r: x, ..s }` of `V<'a>`, not of `V<'a, 'b>`: rustc relates s's regions to the result's by
                 // the fields it gives))
                 if let Some(b) = base {
+                    if let Some(fields) = self.bk_value_fields(b).filter(|f| f.shadow && !f.option) {
+                        let def = &self.prog.structs[fields.owner as usize];
+                        let before = out.len();
+                        for (index, (name, ty, _)) in def.fields.iter().enumerate() {
+                            if fs.iter().any(|(n, _)| n == name) || !has_refs(self.prog, *ty, 0) { continue; }
+                            let Some((_, source)) = fields.fields.iter().find(|(i, _)| *i == index) else {
+                                out.truncate(before);
+                                self.bk_direct(b, out);
+                                return;
+                            };
+                            out.push(*source);
+                        }
+                        return;
+                    }
                     let kept = sid.is_none_or(|s| {
                         let sd = &self.prog.structs[s as usize];
                         let (mut given, mut written) = (vec![], false);
@@ -9439,7 +9577,8 @@ impl Cx<'_> {
             bk.held_by = hb;
         }
         let nblocks = self.b.n_blocks();
-        let r = bk.check(nblocks, self.rg.closure.is_none()).or_else(|| {
+        let mut errors = bk.check(nblocks, self.rg.closure.is_none()).into_iter();
+        let r = errors.next().or_else(|| {
             if self.const_fn && !self.prog.const_trait_impl {
                 let probe = self.origin.line_base as usize >= super::CONST_CHECK_LINE - 1;
                 return super::const_drop::check(self.prog, &bk, nblocks, probe);
@@ -9448,7 +9587,26 @@ impl Cx<'_> {
         });
         self.bk = bk;
         match r {
-            Some(e) => Err(self.at(e.sp, e.msg)),
+            Some(e) => {
+                // Preserve the first diagnostic for cascades. Independent
+                // writes and live-at-drop errors name distinct places.
+                let code = |m: &str| {
+                    if m.starts_with("cannot assign to `") && m.contains("because it is borrowed") { Some("E0506") }
+                    else if m.ends_with("does not live long enough (dropped while still borrowed)") { Some("E0597") }
+                    else { None }
+                };
+                let Some(kind) = code(&e.msg) else { return Err(self.at(e.sp, e.msg)); };
+                let mut messages = vec![];
+                let mut seen = vec![];
+                for e in std::iter::once(e).chain(errors) {
+                    if code(&e.msg) != Some(kind) { continue; }
+                    let Some(name) = e.msg.split('`').nth(1) else { continue; };
+                    if seen.iter().any(|n| n == name) { continue; }
+                    seen.push(name.to_string());
+                    messages.push(self.at(e.sp, format!("{} ({kind})", e.msg)));
+                }
+                Err(messages.join("\n"))
+            }
             None => Ok(()),
         }
     }

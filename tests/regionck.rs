@@ -18,6 +18,106 @@ fn temporary_receiver_keeps_only_the_result_fields_loan_after_the_call() {
 }
 
 #[test]
+fn stores_across_cell_handles_constrain_the_same_contents() {
+    let program = |make: &str, store: &str, read: &str| format!(r#"
+use std::cell::RefCell;
+use std::rc::Rc;
+fn main() {{
+    let c = Rc::new(RefCell::new(None::<&String>));
+    let d = {make};
+    {{
+        let local = String::new();
+        {store}
+    }}
+    {read}
+}}"#);
+    let read = r#"println!("{:?}", c.borrow());"#;
+    let write = "*d.borrow_mut() = Some(&local);";
+    for (make, store) in [
+        ("c.clone()", write),
+        ("Rc::clone(&c)", "let mut guard = d.borrow_mut(); *guard = Some(&local);"),
+        ("c.clone().clone()", "*d.try_borrow_mut().unwrap() = Some(&local);"),
+        ("c.clone()", "d.borrow_mut().replace(&local);"),
+        ("c.clone()", "d.replace(Some(&local));"),
+        ("&c", write),
+    ] {
+        let ds = check(&program(make, store, read));
+        assert!(ds.iter().any(|(line, msg)| *line == 9 && msg.contains("`local` does not live long enough")), "{make}, {store}: {ds:?}");
+    }
+    let reversed = program("c.clone()", "*c.borrow_mut() = Some(&local);", "drop(d.borrow());");
+    let ds = check(&reversed);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("`local` does not live long enough")), "{ds:?}");
+    let push = program("c.clone()", "d.borrow_mut().push(&local);", read).replace("None::<&String>", "Vec::new()");
+    let ds = check(&push);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("`local` does not live long enough")), "{ds:?}");
+    let ds = check("fn f<'a>(c: &std::cell::RefCell<Option<&'a String>>) {
+        let local = String::new();
+        *c.borrow_mut() = Some(&local);
+    } fn main() {}");
+    assert!(ds.iter().any(|(_, msg)| msg.contains("`local` does not live long enough")), "{ds:?}");
+    for valid in [
+        program("Rc::new(RefCell::new(None::<&String>))", write, read),
+        program("c.clone()", write, ""),
+        program("c.clone()", &format!("{write} {read}"), ""),
+    ] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{valid}: {ds:?}");
+    }
+}
+
+#[test]
+fn recursive_cell_loans_and_independent_writes_report_each_place() {
+    let cycle = r#"use std::cell::Cell;
+struct D<'a>(Cell<Option<&'a D<'a>>>);
+impl Drop for D<'_> { fn drop(&mut self) {} }
+fn main() {
+    let d1 = D(Cell::new(None));
+    let d2 = D(Cell::new(None));
+    d1.0.set(Some(&d2));
+    d2.0.set(Some(&d1));
+}"#;
+    errors_at(cycle, &[(7, "`d2` does not live long enough"), (8, "`d1` does not live long enough")], "cycle");
+    errors_at(&cycle.replace("d1.0.set(Some(&d2));", ""), &[(8, "(E0597)")], "only the later drop");
+    errors_at(&cycle.replace("impl Drop for D<'_> { fn drop(&mut self) {} }", ""), &[], "no destructor");
+    errors_at(r#"fn main() {
+    let mut x = 1;
+    let a = &x;
+    x = 2;
+    println!("{}", a);
+    let mut y = 1;
+    let b = &y;
+    y = 2;
+    println!("{}", b);
+}"#, &[(4, "(E0506)"), (8, "(E0506)")], "independent assignments");
+    errors_at(r#"use std::cell::Cell;
+struct V<'a> { cell: Cell<Option<&'a String>>, text: String }
+impl Drop for V<'_> { fn drop(&mut self) {} }
+fn main() {
+    let d = V { cell: Cell::new(None), text: String::new() };
+    d.cell.set(Some(&d.text));
+}"#, &[(6, "destructor runs (E0713)")], "field still borrowed at drop");
+}
+
+#[test]
+fn struct_update_keeps_only_the_inherited_regions() {
+    let program = |init: &str, result: &str| format!("struct V<'a, 'b> {{ r: &'a String, q: &'b String }}
+fn f<'a>(a: &'a String) -> V<'a, 'a> {{
+    let local = String::new();
+    let mut s = V {{ {init} }};
+    {result}
+}}
+fn main() {{}}");
+    for result in ["V { r: a, ..s }", "let v = V { r: a, ..s }; v"] {
+        let valid = check(&program("r: &local, q: a", result));
+        assert!(valid.is_empty(), "{valid:?}");
+        for init in ["r: a, q: &local", "r: &local, q: &local"] {
+            errors_at(&program(init, result), &[(5, "(E0515)")], "inherited field");
+        }
+        errors_at(&program("r: &local, q: a", &format!("s.q = &local; {result}")), &[(5, "(E0515)")], "mutated base");
+    }
+}
+
+#[test]
 fn named_variant_pattern_preserves_field_regions() {
     let src = r#"
 enum Ticket<'a, 'b> {
@@ -12513,9 +12613,15 @@ fn part131_ranges_as_values() {
     part118_cases(&[
         ("fn f() -> u8 {\n    let r = 0..3u8;\n    let s = 1..=4u8;\n    r.start + r.end + *s.start() + *s.end() + (0..5usize).len() as u8\n}\n", None, None),
         ("fn f() -> u32 {\n    let range = 0..1;\n    let r = range;\n    let x = range.start;\n    x + r.end\n}\n", Some((4, "use of moved value")), Some((4, "use of moved value"))),
-        ("fn f() -> i32 {\n    let r = {\n        let a = 42;\n        let b = 42;\n        &a..&b\n    };\n    *r.start + *r.end\n}\n", Some((5, "`a` does not live long enough")), Some((5, "`a` does not live long enough"))),
         ("fn f(v: &[u8]) -> &[u8] {\n    let r = 1..v.len();\n    &v[r]\n}\n", None, None),
     ]);
+    for edition in [2021, 2024] {
+        let ds = check_ed("fn f() -> i32 {\n    let r = {\n        let a = 42;\n        let b = 42;\n        &a..&b\n    };\n    *r.start + *r.end\n}\nfn main() {}", edition);
+        assert_eq!(ds.len(), 2, "{ds:?}");
+        for ((line, msg), name) in ds.iter().zip(["a", "b"]) {
+            assert!(*line == 5 && msg.contains(&format!("`{name}` does not live long enough")) && msg.contains("(E0597)"), "{ds:?}");
+        }
+    }
 }
 
 #[test]

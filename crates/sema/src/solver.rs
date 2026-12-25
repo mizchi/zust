@@ -2325,8 +2325,43 @@ impl<'p> Solver<'p> {
                     };
                     if let Some(actual) = actual {
                         self.unify(w, actual);
+                        if an == "Item" && let Ty::Param(index) = want
+                            && let Some((_, bounds)) = generics.get(index as usize)
+                            && bounds.iter().any(|b| b.contains("Borrow"))
+                        {
+                            self.unify_borrowed_item(w, bounds, &names, pv);
+                        }
                     }
                 }
+            }
+        }
+    }
+
+    /// In S: IntoIterator<Item = R>, R: Borrow<E>, the item can still
+    /// have open type arguments. If only reflexive Borrow applies, bounds
+    /// on E can determine those arguments before R is fully known.
+    fn unify_borrowed_item(&mut self, item: u32, bounds: &[String], names: &[&str], pv: &mut Vec<Option<u32>>) {
+        let root = self.find(item);
+        let Some(Shape::Adt(base, _, _)) = self.shape[root as usize] else { return };
+        let p = self.prog;
+        // Keep standard containers with borrowed views, and any user
+        // type with a potentially competing Borrow impl, independent.
+        if p.user_traits.contains("Borrow") || p.is_placeholder(base)
+            || p.struct_item.get(base as usize).is_none_or(|&i| i >= p.prelude_from)
+            || p.impl_targs.get("Borrow").into_iter().flatten().any(|&(subject, _, _)|
+                matches!(subject, Ty::Param(_) | Ty::Assoc(_))
+                || matches!(subject, Ty::Struct(s) if p.base_of(s) == base))
+        {
+            return;
+        }
+        for bound in bounds {
+            if !bound.contains("Borrow") { continue; }
+            let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { continue };
+            if tr == "Borrow" && let [query] = args.as_slice()
+                && let Ok(pattern) = p.resolve_g(query, names)
+            {
+                let target = self.known_g(pattern, pv);
+                self.unify(item, target);
             }
         }
     }

@@ -2965,6 +2965,37 @@ impl Cx<'_> {
         r
     }
 
+    /// A field such as Decoder<R> can determine the target of reader.into()
+    /// before R is known. Infer only a unique concrete target from From impls.
+    fn field_into_target(&mut self, field: Ty, expr: &Expr, sol: &[Option<Ty>]) -> Option<Ty> {
+        let Ty::Struct(sid) = field else { return None };
+        let Expr::MethodCall(receiver, method, generics, args, _) = strip_paren(expr) else { return None };
+        if method != "into" || !generics.is_empty() || !args.is_empty() { return None; }
+        let prog = self.prog;
+        if prog.user_traits.contains("From") || prog.user_traits.contains("Into") { return None; }
+        let source = self.peek(receiver)?;
+        if prog.has_param(source) || self.inherent_into_on(source) { return None; }
+        let base = prog.base_of(sid);
+        let fits = |ty| prog.match_ty_exact(field, ty, &mut sol.to_vec());
+        let mut choice = (matches!(source, Ty::Struct(s) if prog.base_of(s) == base) && fits(source)).then_some(source);
+        // Include explicit Into impls as well as the blanket impl via From.
+        for tr in ["From", "Into"] {
+            for &(owner, ref args, count) in prog.impl_targs.get(tr).into_iter().flatten() {
+                let &[arg] = args.as_slice() else { continue };
+                let (input, target) = if tr == "From" { (arg, owner) } else { (owner, arg) };
+                if !matches!(target, Ty::Struct(s) if prog.base_of(s) == base) { continue; }
+                let mut params = vec![None; count];
+                if !prog.match_ty_exact(input, source, &mut params) { continue; }
+                let dest = prog.partial_subst(target, &params);
+                if prog.has_param(dest) { return None; }
+                if !fits(dest) { continue; }
+                if choice.is_some_and(|prev| prev != dest) { return None; }
+                choice = Some(dest);
+            }
+        }
+        choice
+    }
+
     /// Builds a struct (vi = None) / enum variant (vi = Some) value in a temporary. args is (field index,
     /// expression). A generic definition gets its instance from the expected type, then from the argument types
     pub(crate) fn adt_value(
@@ -3117,6 +3148,7 @@ impl Cx<'_> {
                         }
                     }
                     Some(self.prog.dyn_unmarked(self.prog.partial_subst(field, &sol))).filter(|&t| !self.prog.has_param(t))
+                        .or_else(|| self.field_into_target(field, e, &sol))
                 }
             };
             // (a field whose type is a type parameter not known yet (`P(v)`, `Some(v)`, `(v, 1)`, `P { t: v }` with

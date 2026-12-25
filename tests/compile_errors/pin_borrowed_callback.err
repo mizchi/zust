@@ -1,1 +1,1 @@
-17:31: `current` does not live long enough (dropped while still borrowed)
+17:31: `current` does not live long enough (dropped while still borrowed) (E0597)

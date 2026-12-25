@@ -7751,6 +7751,35 @@ fn duplicate_items_in_an_impl() {
 }
 
 #[test]
+fn infer_into_for_a_nested_field_only_with_a_unique_target() {
+    let session = || Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let header = "struct Input; struct Wrap<T>(T); struct Outer<T> { field: Wrap<T> }
+        impl From<Input> for Wrap<u8> { fn from(_: Input) -> Self { Wrap(7) } }";
+    let second = "impl From<Input> for Wrap<u16> { fn from(_: Input) -> Self { Wrap(9) } }";
+    for (extra, body, pass) in [
+        ("", "let _ = Outer { field: Input.into() };", true),
+        ("", "let _ = Outer { field: Wrap(1u8).into() };", true),
+        ("", "let _: Outer<u16> = Outer { field: Input.into() };", false),
+        ("", "let _ = Outer { field: 3u32.into() };", false),
+        (second, "let _ = Outer { field: Input.into() };", false),
+        (second, "let _: Outer<u16> = Outer { field: Input.into() };", true),
+        ("impl Input { fn into(self) -> Wrap<u16> { Wrap(9) } }", "let o = Outer { field: Input.into() }; let _: u16 = o.field.0;", true),
+    ] {
+        let src = format!("{header}\n{extra}\nfn main() {{ {body} }}");
+        let ds = session().check(&src);
+        assert_eq!(ds.is_empty(), pass, "{src}: {ds:?}");
+    }
+
+    // Recheck an unchanged caller when a conversion becomes ambiguous.
+    let mut warm = session();
+    for extra in ["", second, "", second] {
+        let src = format!("{header}\n{extra}\nfn main() {{ let _ = Outer {{ field: Input.into() }}; }}");
+        let ds = warm.check(&src);
+        assert_eq!(ds.is_empty(), extra.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn into_alias_preserves_nested_reference_mutability() {
     let src = r#"
 struct W<T>(T);
@@ -11229,7 +11258,7 @@ fn mut_self_method_stores_only_what_its_signature_lets() {
         let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
         s.check(src).first().map(|d| (d.line, d.msg.clone()))
     };
-    assert_eq!(check("struct H<'a> {\n    v: Vec<&'a u8>,\n}\nimpl<'a> H<'a> {\n    fn add(&mut self, x: &'a u8) {\n        self.v.push(x);\n    }\n}\nfn main() {\n    let mut h = H { v: vec![] };\n    {\n        let y = 1;\n        h.add(&y);\n    }\n    println!(\"{}\", h.v.len());\n}\n"), Some((13, "`y` does not live long enough (dropped while still borrowed)".to_string())));
+    assert_eq!(check("struct H<'a> {\n    v: Vec<&'a u8>,\n}\nimpl<'a> H<'a> {\n    fn add(&mut self, x: &'a u8) {\n        self.v.push(x);\n    }\n}\nfn main() {\n    let mut h = H { v: vec![] };\n    {\n        let y = 1;\n        h.add(&y);\n    }\n    println!(\"{}\", h.v.len());\n}\n"), Some((13, "`y` does not live long enough (dropped while still borrowed) (E0597)".to_string())));
     assert_eq!(check("struct H<'a> {\n    v: Vec<&'a u8>,\n    n: usize,\n}\nimpl<'a> H<'a> {\n    fn look(&mut self, x: &u8) -> usize {\n        self.n += *x as usize;\n        self.n\n    }\n}\nfn main() {\n    let z = 2;\n    let mut h = H { v: vec![&z], n: 0 };\n    {\n        let y = 1;\n        h.look(&y);\n    }\n    println!(\"{} {}\", h.v.len(), h.n);\n}\n"), None);
 }
 
@@ -20719,6 +20748,32 @@ fn main() {}
     reject(source, "not general enough");
     accept(&source.replace("for &'a u8", "for &u8"));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn iterator_borrow_bounds_preserve_distinct_query_types() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let source = include_str!("acg/borrowed_series.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    let bad = source.replace("Lines::new", "Lines::<u64, _>::new");
+    let ds = check(&bad);
+    assert!(ds.iter().any(|d| d.msg.contains("Draw") && d.msg.contains("not satisfied")), "{ds:?}");
+
+    let custom = r#"
+        use std::borrow::Borrow;
+        struct Item<T>(T);
+        impl<T> Borrow<T> for Item<T> { fn borrow(&self) -> &T { &self.0 } }
+        fn sum<R: Borrow<i32>, S: IntoIterator<Item = R>>(s: S) -> i32 {
+            s.into_iter().map(|e| *e.borrow()).sum()
+        }
+        fn main() { assert_eq!(sum(vec![Item(2i32), Item(3i32)]), 5); }
+    "#;
+    let ds = check(custom);
+    assert!(ds.is_empty(), "{ds:?}");
+    let no_impl = custom.lines().filter(|l| !l.contains("impl<T>")).collect::<Vec<_>>().join("\n");
+    let ds = check(&no_impl);
+    assert!(ds.iter().any(|d| d.msg.contains("Borrow<i32>") && d.msg.contains("not satisfied")), "{ds:?}");
 }
 
 #[test]

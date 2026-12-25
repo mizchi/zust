@@ -1037,14 +1037,21 @@ impl Analysis {
 
     /// Analysis::assoc_keys: of each associated type the program defines, its impl member's text (which holds its
     /// impl's header's), combined independently of their order
-    fn assoc_keys(&self) -> (Key, Vec<Key>) {
+    fn assoc_keys(&self, sums: &[Summary]) -> (Key, Vec<Key>) {
         let mut all: Key = 0;
         let mut per = vec![0; self.dep_ranges.len()];
         // An impl with no members can still change which blanket impl applies.
         // There is no method signature in a caller's references to invalidate it.
         // Include only headers so edits to method bodies retain their usual scope.
+        // Standard conversion impls can be absent from the clause table.
+        // Adding one can make an unchanged caller's .into() ambiguous.
         let headers = self.items.iter().take(self.prog.prelude_from as usize).enumerate()
-            .filter_map(|(i, it)| matches!(it.kind, ItemKind::TraitHeader).then_some(i));
+            .filter_map(|(i, it)| match it.kind {
+                ItemKind::TraitHeader => Some(i),
+                ItemKind::ImplHeader if sums[i].impl_trait.as_deref().is_some_and(|tr|
+                    matches!(tr, "From" | "Into") && !self.prog.tdb.clauses.contains_key(tr)) => Some(i),
+                _ => None,
+            });
         let impls = self.prog.tdb.clauses.values().flatten().map(|c| c.item)
             .filter(|&i| i < self.prog.prelude_from as usize && matches!(self.items[i].kind, ItemKind::ImplHeader));
         for ii in headers.chain(impls) {
@@ -7038,7 +7045,7 @@ impl Session {
             hash.finish()
         });
         let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
-        a.assoc_keys = a.assoc_keys();
+        a.assoc_keys = a.assoc_keys(&sums);
         #[cfg(feature = "build")]
         if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
             && self.ctx.own_lines > 0 && !self.ctx.deps.is_empty() {
@@ -30782,7 +30789,7 @@ impl Session {
                                         }
                                     }
                                 }
-                                None if e.ends_with("(E0408)") => errs.extend(e.lines().map(str::to_owned)),
+                                None if e.ends_with("(E0408)") || e.ends_with("(E0506)") || e.ends_with("(E0597)") => errs.extend(e.lines().map(str::to_owned)),
                                 None => errs.push(const_err_line(e, src, &a)),
                             }
                             ok = false;
