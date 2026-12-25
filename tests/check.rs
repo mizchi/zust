@@ -804,6 +804,21 @@ fn main() {
 }
 
 #[test]
+fn nested_iterator_infers_the_other_branch_and_checks_inherited_items() {
+    let source = include_str!("acg/nested_iterator_return.rs");
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("None.into_iter()", "Some(1u16).into_iter()"),
+        source.replace("Values<Item = u8>", "Values<Item = u16>"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(format!("{diagnostics:?}").contains("E0271"), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn opaque_future_infers_inherited_output_binding() {
     let source = r#"
 use std::{future::{self, Future}, pin::Pin, task::{Context, Poll}};
@@ -3435,6 +3450,24 @@ fn generic_body_errors_with_cached_callers() {
 /// Errors in a closure's body are reported on the right line (even if it is not called), and disappear once fixed.
 /// Even after the checked mark is set, only the edited closure body is checked again
 #[test]
+fn callable_objects_require_compatible_arguments_and_output() {
+    for setup in [
+        "let f = |x: usize| x == 0;",
+        "fn is_zero(x: usize) -> bool { x == 0 } let f: fn(usize) -> bool = is_zero;",
+    ] {
+        let check = |target: &str| {
+            let src = format!("fn main() {{ {setup} let _ = &f as &dyn {target}; }}");
+            Session::new(Options { jobs: 1, ..Options::default() }).check(&src)
+        };
+        assert!(check("Fn(usize) -> bool").is_empty());
+        for (target, code) in [("Fn(u32) -> bool", "E0631"), ("Fn(usize) -> u64", "E0271")] {
+            let errors = check(target);
+            assert!(errors.iter().any(|d| d.msg.contains(code)), "{setup} {target}: {errors:?}");
+        }
+    }
+}
+
+#[test]
 fn closure_and_dyn_errors() {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/closures.rs"))
         .unwrap();
@@ -5708,6 +5741,32 @@ fn review100_capture_visibility_dyn_gat() {
 }
 
 #[test]
+fn attribute_values_and_crate_placement_report_the_original_error() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (src, line, col, message) in [
+        ("#![crate_type = make!()]\nmacro_rules! make { () => {\"lib\"} }\nfn main() {}", 1, 17, "attribute value must be a literal"),
+        ("#![crate_name =\n    concat!(\"a\", \"b\")]\nfn main() {}", 2, 5, "attribute value must be a literal"),
+        ("#![inline = \"\"]\nfn main() {}", 1, 4, "the `inline` attribute cannot be used on crates"),
+        ("#[my_attr = !]\nfn main() {}", 1, 14, "expected expression, found `]`"),
+        ("#[w = { extern crate alloc; }]\nfn main() {}", 1, 7, "attribute value must be a literal"),
+        ("#[crate_type = make!()]\nmacro_rules! make { () => {\"lib\"} }\nfn main() {}", 1, 1, "cannot find macro `make` in this scope"),
+    ] {
+        let errors = session.check(src);
+        assert!(errors.iter().any(|d| (d.line, d.col, d.msg.as_str()) == (line, col, message)), "{src}: {errors:?}");
+    }
+    for (src, message) in [
+        ("#![recursion_limit = concat!(\"1\", \"2\")]\nfn main() {}", "attribute value must be a literal"),
+        ("use ignore as cfg;\nfn main() {}", "name `cfg` is reserved in attribute namespace"),
+        ("#[must_not_suspend] struct No;\nfn main() {}", "the `must_not_suspend` attribute is an experimental feature"),
+    ] {
+        let errors = session.check(src);
+        assert!(errors.iter().any(|d| d.msg.contains(message)), "{src}: {errors:?}");
+    }
+    let valid = "#![crate_name = \"name\"]\n#![crate_type = \"lib\"]\n#[inline] pub fn f() {}";
+    assert!(session.check(valid).is_empty());
+}
+
+#[test]
 fn malformed_attribute_input() {
     // (a built-in attribute in a shape rustc cannot read, as rustc 1.100 reports it; a `cfg` predicate is read from
     // the source as written, as the configuring takes the attributes away)
@@ -5800,6 +5859,33 @@ fn crate_attribute_values() {
         Some((3, 15, "invalid `crate_type` value".into())),
     );
     assert_eq!(first("#![crate_name=\"valid\"]\n#![crate_type=\"bin\"]\nfn main() {}\n"), None);
+}
+
+#[test]
+fn generic_argument_errors_point_at_the_bad_path_or_argument() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
+    let missing = "missing generics for associated type `Tr::A` (E0107)";
+    for arg in ["T", "'a"] {
+        let src = format!("trait Tr {{ type A<{arg}>; }}\nfn f<X: Tr>(_x: X::A) {{}}\nfn main() {{}}");
+        assert_eq!(first(&src), Some((2, 20, missing.into())));
+    }
+    let message = "trait takes 0 generic arguments but 1 generic argument was supplied (E0107)";
+    for (sig, col) in [("fn f(_x: &dyn Tr<u8>)", 15), ("fn f(_x: impl Tr<u8>)", 15), ("fn f<X: Tr<u8>>()", 9)] {
+        assert_eq!(first(&format!("trait Tr {{}}\n{sig} {{}}\nfn main() {{}}")), Some((2, col, message.into())));
+    }
+    for (src, line, col, msg) in [
+        ("type X = u32<i32>;", 1, 14, "type arguments are not allowed on builtin type `u32` (E0109)"),
+        ("struct Bar;\ntrait Foo { type A; }\nfn baz<I: Foo>(_x: &<I as Foo<A = Bar>>::A) {}", 3, 31, "associated item constraints are not allowed here (E0229)"),
+        ("struct S<T>(T);\nimpl<T> S<T> { fn m() {} }\nfn main() { S::<u8, u8>::m(); }", 3, 13, "struct takes 1 generic argument but 2 generic arguments were supplied (E0107)"),
+        ("struct S<'a>(&'a u8);\nfn f<'a>(_x: S<'a, 'a>) {}\nfn main() {}", 2, 14, "struct takes 1 lifetime argument but 2 lifetime arguments were supplied (E0107)"),
+        ("struct S<T, U = u8>(T, U);\nfn main() { let _: S; }", 2, 20, "missing generics for struct `S` (E0107)"),
+    ] {
+        assert_eq!(first(src), Some((line, col, msg.into())), "{src}");
+    }
+    assert_eq!(first("trait Tr { type A<T>; } fn f<X: Tr>(_: X::A<u8>) {} fn main() {}"), None);
+    assert_eq!(first("trait Tr { type A; } fn f(_: impl Tr<A::<>: Copy>) {} fn main() {}"), None);
+    assert_eq!(first("trait Tr { type A; } fn f<X: Tr<A = u8>>(_: X::A) {} fn main() {}"), None);
 }
 
 #[test]
@@ -18429,6 +18515,21 @@ fn lifetime_dependent_self_predicates_and_private_uninhabited_fields() {
     for (src, code) in [(stream.replace("where Self:Source", ""), "cannot find associated type"), (hidden.to_owned(),"E0004"), (pin.to_owned(),"E0004")] {
         let ds = check(&src);
         assert!(ds.iter().any(|d| d.msg.contains(code)), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn inferred_callable_cast_requires_the_closures_signature() {
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let src = include_str!("acg/callable_cast_output.rs");
+    assert!(check(src).is_empty());
+    for bad in [
+        src.replace("|at| data.get(at).copied()", "|_: usize| 0u8"),
+        src.replace("|at| data.get(at).copied()", "|_: u8| Some((1u32, 2u32))")
+            .replace("as &dyn Fn(usize)", "as &dyn Fn(u8)"),
+    ] {
+        let errors = check(&bad);
+        assert!(errors.iter().any(|d| d.msg.contains("mismatched types")), "{errors:?}");
     }
 }
 

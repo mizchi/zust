@@ -38,7 +38,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool, has_
     {
         return true;
     }
-    if attrs && has_use && edition >= 2018 && (has(b"use inline") || has(b"use rustfmt") || has(b"use clippy")) {
+    if has_use && edition >= 2018 && (has(b"as cfg") || attrs && (has(b"use inline") || has(b"use ignore") || has(b"use rustfmt") || has(b"use clippy"))) {
         return true;
     }
     if has_bang && has_use && has(b"use ") && (has(b"macro_export") || has(b"::*") && (has(b"macro_rules") || has(b"prelude"))) {
@@ -82,7 +82,8 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool, has_
             || input.starts_with('/') || input.starts_with("cfg_attr")
             || input.starts_with("doc") && input[3..].trim_start().strip_prefix('=').is_some_and(|s| s.trim_start().starts_with('$'))
             || input.starts_with("macro_use") || input.starts_with("target_feature") || input.starts_with("track_caller")
-            || input.starts_with("deprecated") || input.starts_with("link(") || input.starts_with("crate_type")
+            || input.starts_with("deprecated") || input.starts_with("link(") || input.starts_with("crate_type") || input.starts_with("crate_name")
+            || input.starts_with("recursion_limit") || input.starts_with("type_length_limit")
             || input.starts_with("inline") && input.split_once(']').is_some_and(|(_, tail)| {
                 let tail = tail.trim_start();
                 tail.starts_with("struct") || tail.starts_with("enum") || tail.starts_with("union")
@@ -351,12 +352,18 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
         }
         // Built-in attributes and tool modules can be named in imports,
         // but invoking them through an alias is not allowed.
-        if name == "use" && edition >= 2018 && matches!(next, "inline" | "rustfmt" | "clippy") && word(k + 2) == "as"
+        if name == "use" && edition >= 2018 && matches!(next, "inline" | "ignore" | "cfg_attr" | "non_exhaustive" | "rustfmt" | "clippy") && word(k + 2) == "as"
             && !(0..tokens.len()).any(|j| matches!(word(j), "mod" | "crate" | "macro") && word(j + 1) == next)
         {
+            let attr = !matches!(next, "rustfmt" | "clippy");
+            let alias = word(k + 3);
+            if attr && matches!(alias, "cfg" | "cfg_attr") && alias != next {
+                let pos = crate::parse::pos_at(src, tokens[k + 3].1, crate::parse::Pos { line: 1, col: 0 });
+                return Some(format!("{}:{}: name `{alias}` is reserved in attribute namespace", pos.line, pos.col + 1));
+            }
             let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
             let end = (0..k).rev().find(|&j| word(j) == "{" && ends[j] > k).map_or(tokens.len(), |j| ends[j]);
-            builtin_imports.push((word(k + 3), end, next == "inline"));
+            builtin_imports.push((alias, end, attr));
         }
         if name == "[" && prev == "#" {
             for &(alias, end, attr) in &builtin_imports {
@@ -506,11 +513,18 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                         j += 1;
                     }
                 }
-                if matches!(attr, "crate_type" | "crate_name") && word(k + 2) == "="
-                    && word(k + 4) == "!" && word(i) == "macro_rules" && word(i + 2) == word(k + 3)
-                    && !src[..tokens[k].1].contains("macro_rules")
-                {
-                    return issue(k, &format!("cannot find macro `{}` in this scope", word(k + 3)));
+                if matches!(attr, "crate_type" | "crate_name" | "recursion_limit" | "type_length_limit") && word(k + 2) == "=" && word(k + 4) == "!" {
+                    // Crate identity must be a literal even if a macro of
+                    // this name would otherwise be available for expansion.
+                    if prev == "!" {
+                        let pos = crate::parse::pos_at(src, tokens[k + 3].1, crate::parse::Pos { line: 1, col: 0 });
+                        return Some(format!("{}:{}: attribute value must be a literal", pos.line, pos.col + 1));
+                    }
+                    if word(i) == "macro_rules" && word(i + 2) == word(k + 3)
+                        && !src[..tokens[k].1].contains("macro_rules")
+                    {
+                        return issue(k, &format!("cannot find macro `{}` in this scope", word(k + 3)));
+                    }
                 }
                 // A macro definition is gone by the time gated_attr checks other items.
                 if word(i) == "macro_rules" && word(k + 1).starts_with("rustc_") && !src.contains("rustc_attrs") {

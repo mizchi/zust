@@ -380,7 +380,7 @@ impl Cx<'_> {
                             let b = self.prog.base_of(sid);
                             if self.prog.struct_item.get(b as usize).is_some_and(|&i| i < self.prog.prelude_from) {
                                 let what = if self.prog.structs[sid as usize].is_enum { "enum" } else { "struct" };
-                                self.lifetime_arity(sid, p, what)?;
+                                self.lifetime_arity(sid, p, what).map_err(|e| self.at(p.pos, e))?;
                             }
                         } else if let Some(&n) = self.prog.alias_lts.get(&s.name) {
                             // (an alias of the program's: `Alias<'a, 'a, T>` of `type Alias<'a, T>`)
@@ -3336,6 +3336,25 @@ impl Cx<'_> {
                 // (nll/closure-requirements/propagate-multiple-requirements.rs))
                 let to = match (to, expected) {
                     (Ty::Param(h), Some(e @ Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_)))) if h == crate::program::HOLE => e,
+                    // In `&f as &dyn Fn(A) -> _` the enclosing expression
+                    // may supply the output. Preserve all explicit bounds.
+                    (Ty::Ref(m, Ty::Dyn(written)), Some(target @ Ty::Ref(n, Ty::Dyn(want))))
+                        if m == n && written.contains('_') => {
+                        let (a, send, sync) = crate::types::dyn_autos(written);
+                        let (b, send2, sync2) = crate::types::dyn_autos(want);
+                        if send == send2 && sync == sync2
+                            && let Some((kind, args, crate::types::TySyn::Infer)) = crate::ast_summary::parse_fn_bound(a)
+                            && let Some((other, inputs, _)) = crate::ast_summary::parse_fn_bound(b)
+                            && kind == other && args == inputs
+                            && let Some(source) = self.peek(x)
+                            && let Some(actual) = self.closure_sig(self.strip_refs(source))
+                            && self.dyn_fn_sig(want).is_ok_and(|required| required == actual)
+                        {
+                            target
+                        } else {
+                            to
+                        }
+                    }
                     (Ty::Ref(mutable, Ty::Slice(Ty::Param(crate::program::HOLE))), _) => {
                         // Later match arms or uses can determine an earlier `&[] as &[_]`.
                         let inferred = self.lets.get(&(e as *const Expr as usize)).copied();
@@ -7218,6 +7237,24 @@ impl Cx<'_> {
                 else { None };
             if let Some(actual) = actual {
                 return Err(self.at(*at, format!("expected a closure that implements the `{want}` trait, but this closure only implements `{actual}` (E0525)")));
+            }
+        }
+        // The callable vtable below points directly at the closure or
+        // function-pointer shim. Its concrete signature must agree with the
+        // object, even when the source was typed before the coercion.
+        if self.user_code && callable.is_some()
+            && let Some((inputs, result)) = self.closure_sig(t)
+            && let Ok((params, output)) = self.dyn_fn_sig(tr)
+        {
+            let concrete = |ty| !has_hole(self.prog, ty) && !self.prog.has_param(ty)
+                && !self.prog.holds_placeholder(ty, 0) && !self.prog.mentions_assoc(ty);
+            if inputs.len() != params.len() || inputs.iter().zip(&params).any(|(&got, &want)|
+                got != want && concrete(got) && concrete(want) && self.same(span, got, want).is_err())
+            {
+                return err(span, "type mismatch in callable arguments (E0631)");
+            }
+            if result != output && concrete(result) && concrete(output) && self.same(span, result, output).is_err() {
+                return err(span, format!("expected callable to return `{}`, but it returns `{}` (E0271)", self.prog.tn(output), self.prog.tn(result)));
             }
         }
         let owns_closure = callable.as_ref().is_some_and(|(kind, _, _)| *kind == "FnOnce");
@@ -11256,9 +11293,9 @@ impl Cx<'_> {
         if let Expr::Path(None, p) = &**func {
             if let Some(np) = self.prog.prim_alias_path(p, &self.env) {
                 let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), cargs.clone()));
-                if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
-                    self.lets.insert(ne as *const Expr as usize, t);
-                }
+                // The call's arguments are clones too. A nested try_into
+                // can depend on the inferred array length at its own site.
+                self.copy_lets(c, ne);
                 return self.call(ne, expected);
             }
         }

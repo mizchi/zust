@@ -8402,7 +8402,13 @@ impl Cx<'_> {
             self.ref_recv_apart_begin(recv_mark)
         } else {
             let split = (detached_collect || detached_enum_map).then_some(true).or_else(|| referent.then_some(false));
-            let apart = self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, split);
+            let apart = self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, split).or_else(|| {
+                if self.bk_on() && !via_deref && let Expr::Struct(_, fields, None) = strip_paren(recv) {
+                    self.bk_literal_receiver_loans(id, sid, fields, recv_mark)
+                } else {
+                    None
+                }
+            });
             if apart.is_some() && copies_referent && !detached_enum_map && recv_is_place && self.bk.frames.len() == recv_mark.0 {
                 self.bk_referent_copies(e, recv_ty, recv_mark.1);
             }

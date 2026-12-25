@@ -4288,6 +4288,63 @@ fn unwrap_workspace_lib<'a>(src: &'a str, spec: &CrateSpec) -> &'a str {
     src
 }
 
+/// A public alias can be imported like an ordinary name, but it cannot
+/// be invoked as an attribute or tool path. Limit this check to direct
+/// root imports and skip nested items and macro input token trees.
+fn imported_attribute_error(source: &str, dependency: &str, lib: &str) -> Option<String> {
+    if !["ignore as", "inline as", "rustfmt as", "clippy as"].iter().any(|s| dependency.contains(s))
+    {
+        return None;
+    }
+    fn root_tokens(text: &str) -> Vec<(usize, &str)> {
+        let tokens = crate::lexer::tokenize(text.as_bytes());
+        let ends = delimiter_ends(text.as_bytes(), &tokens);
+        let mut result = Vec::new();
+        let mut i = 0;
+        while i < tokens.len() {
+            let (_, a, b) = tokens[i];
+            let s = &text[a..b];
+            result.push((a, s));
+            if matches!(s, "{" | "[" | "(") {
+                if s == "[" && i > 0 && &text[tokens[i - 1].1..tokens[i - 1].2] == "#" {
+                    for &(_, a, b) in tokens.iter().take(ends[i]).skip(i + 1).take(3) {
+                        result.push((a, &text[a..b]));
+                    }
+                }
+                i = ends[i].saturating_add(1);
+            } else {
+                i += 1;
+            }
+        }
+        result
+    }
+    let exports = root_tokens(dependency);
+    let mut own = None;
+    for export in exports.windows(6) {
+        let &[(_, "pub"), (_, "use"), (_, name), (_, "as"), (_, alias), (_, ";")] = export else { continue };
+        let tool = matches!(name, "rustfmt" | "clippy");
+        if (!tool && !matches!(name, "inline" | "ignore")) || !source.contains(alias)
+            || exports.windows(2).any(|w| matches!(w[0].1, "mod" | "crate" | "macro") && w[1].1 == name)
+        {
+            continue;
+        }
+        let tokens = own.get_or_insert_with(|| root_tokens(source));
+        if !tokens.windows(6).any(|w| matches!(w, &[(_, "use"), (_, root), (_, ":"), (_, ":"), (_, item), (_, ";")] if root == lib && (item == alias || item == "*"))) {
+            continue;
+        }
+        for (i, &(_, token)) in tokens.iter().enumerate() {
+            if token == "#" && tokens.get(i + 1)?.1 == "[" && tokens.get(i + 2)?.1 == alias
+                && (!tool || tokens.get(i + 3)?.1 == ":" && tokens.get(i + 4)?.1 == ":")
+            {
+                let pos = crate::parse::pos_at(source, tokens[i + 2].0, crate::parse::Pos { line: 1, col: 0 });
+                let kind = if tool { "tool module" } else { "built-in attribute" };
+                return Some(format!("{}:{}: cannot use a {kind} through an import", pos.line, pos.col + 1));
+            }
+        }
+    }
+    None
+}
+
 /// In 2015 a dependency provided by the workspace is not in the extern
 /// prelude. A use path starts at the crate root even in a nested block.
 fn legacy_import_error(src: &str, map: &crate::srcmap::SrcMap, c: &CrateSpec) -> Option<String> {
@@ -6021,6 +6078,18 @@ impl Session {
                         }
                     }
                 }
+                if edition >= 2018 && text.contains("#[") && text.contains("use ") && text.contains("::")
+                    && let Some(error) = dependencies.iter().find_map(|&j| {
+                        let name = &crates[j].name;
+                        if !crates[i].deps.contains(name) || !text.contains(name) { return None; }
+                        let dep = &loaded[j].as_ref()?.0;
+                        imported_attribute_error(unwrap_workspace_lib(&text, &crates[i]), unwrap_workspace_lib(dep, &crates[j]), name)
+                    })
+                {
+                    let error = map.relocate_err(&error);
+                    if checking { prep_err[i] = Some(error); continue; }
+                    return Err(format!("crate `{}`: {error}", crates[i].name));
+                }
                 // (a local crate's text changed in one place its expansion copies as it is: the last expansion with the edit
                 // made in it (macros::splice_expansion), from the last text, kept beside it under the key of all but the
                 // text. ZUSTC_SPLICE_VERIFY: expanded again too, and compared. With proc macros, an edit outside the items
@@ -6113,6 +6182,23 @@ impl Session {
                     }
                     crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
                     let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
+                    let items = (can_splice && splice_check.is_none() && !pms.is_empty()).then(|| {
+                        let path = out_dir.join(format!("{}.pm-items", crates[i].name));
+                        // The splice key also covers absolute macro definition
+                        // offsets and line tables. Those move on an unrelated
+                        // edit. Individual calls use relative locations and
+                        // receive the expanded input and environment directly.
+                        let mut context = KeyHasher::new();
+                        context.add(&self.cid);
+                        context.add(&self.opts.backend_id());
+                        add_crate_cfg(&mut context, &crates[i], &self.opts, true);
+                        for &j in &dependencies {
+                            if crates[j].proc_macro.is_some() {
+                                add_crate_cfg(&mut context, &crates[j], &self.opts, true);
+                            }
+                        }
+                        (crate::pm::ItemCache::load(&mut pms, &path, &key_hex(context.finish())), path)
+                    });
                     let expanded = crate::macros::expand_workspace(&full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports).and_then(|expanded| {
                         let own = match expanded {
                             Some(mut result) => {
@@ -6143,7 +6229,10 @@ impl Session {
                         Ok(own)
                     });
                     match expanded {
-                        Ok(own) => own,
+                        Ok(own) => {
+                            if let Some((cache, path)) = items { cache.save(path); }
+                            own
+                        }
                         Err(e) if checking => {
                             prep_err[i] = Some(map.relocate_err(&e));
                             continue;
