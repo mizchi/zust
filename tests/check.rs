@@ -20932,3 +20932,24 @@ fn main() {{}}
         assert!(diagnostics.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("local")), "{diagnostics:?}");
     }
 }
+
+#[test]
+fn reference_ord_and_iterator_require_matching_types() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for source in [
+        "fn main() { let x = 1i32; let y = 2; let a = &x; let b = &y; let _: &i32 = a.min(b); }",
+        "fn main() { let x = 1i32; let _: &i32 = (&x).max(&2); }",
+        "fn main() { let _: f32 = (&1f32).max(2.0); }",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for source in [
+        "fn main() { let _ = (&1i32).max(2); }",
+        "fn main() { let _: i32 = (&1i32).min(&2); }",
+        "fn f(x: &dyn Iterator<Item = u8>) { let _ = x.into_iter(); } fn main() {}",
+        "trait Other {} fn f(x: &mut dyn Other) { let _ = x.into_iter(); } fn main() {}",
+    ] {
+        assert!(!check(source).is_empty(), "accepted {source}");
+    }
+}

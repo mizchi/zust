@@ -12696,6 +12696,14 @@ impl Program {
         (self.implements_concrete(st, tr) || blanket_holds()).then_some(d)
     }
 
+    /// Sized iterator receivers covered by IntoIterator's identity impl.
+    pub fn is_dyn_iterator_wrapper(&self, ty: Ty) -> bool {
+        let (Ty::Ref(true, Ty::Dyn(object)) | Ty::Box(Ty::Dyn(object))) = ty else { return false };
+        let principal = crate::types::dyn_autos(object).0.split('<').next().unwrap_or("").trim();
+        !self.user_traits.contains("IntoIterator") && !self.user_traits.contains("Iterator")
+            && self.trait_or_super(principal.path_tail().unwrap_or(principal), "Iterator")
+    }
+
     pub fn boxed_dyn_iterator_method(&self, ty: Ty, method: &str) -> Option<u32> {
         // (and of a `&mut dyn Iterator`, std's `impl<I: Iterator + ?Sized> Iterator for &mut I`: its by-value
         // adapters take the reference itself, `objs.chain(..)` with `objs: &mut dyn Iterator<Item = &Path>` (cc))
