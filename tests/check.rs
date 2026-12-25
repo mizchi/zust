@@ -866,6 +866,20 @@ fn infer_the_element_of_a_standard_as_ref_slice() {
 }
 
 #[test]
+fn boxed_uninit_preserves_type_and_safety_requirements() {
+    for (body, reason) in [
+        ("let b = Box::<u8>::new_uninit(); drop(Box::write(b, 42u32));", "mismatched types"),
+        ("drop(Box::write(Box::new(1u32), 2));", "mismatched types"),
+        ("let b = Box::<u32>::new_uninit(); drop(Box::<u32>::write(b, 2));", "E0599"),
+        ("let b = Box::new(std::mem::MaybeUninit::new(5u8)); drop(b.assume_init());", "unsafe"),
+    ] {
+        let source = format!("fn main() {{ {body} }}");
+        let diagnostics = Session::new(Options::default()).check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(reason)), "{body} {diagnostics:?}");
+    }
+}
+
+#[test]
 fn boxed_slice_as_ref_matches_its_element_type() {
     let source = r#"
 fn accept<T: AsRef<[u8]>>(_value: T) {}

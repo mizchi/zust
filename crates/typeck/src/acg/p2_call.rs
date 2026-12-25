@@ -2912,6 +2912,16 @@ impl Cx<'_> {
 
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
+        // Box<MaybeUninit<T>>::assume_init consumes the box itself,
+        // before deref can reach MaybeUninit<T>::assume_init.
+        if method == "assume_init" && gargs.is_empty() && margs.is_empty() && self.explicit_trait.is_none()
+            && let Some(Ty::Box(Ty::Struct(sid))) = self.peek(recv)
+            && self.std_struct_name(*sid) == "MaybeUninit"
+            && let Some(&id) = self.prog.index.get("__exr_box_assume_init")
+        {
+            self.check_unsafe_op("Box::assume_init", msp.at)?;
+            return self.call_fn(id, None, &[recv], None, expected, msp.at);
+        }
         // Rust probes &T before &mut T and before dereferencing T.
         // Borrow's shared receiver therefore wins over a mutable method
         // and over a RefCell method reached through an Rc.
@@ -9591,15 +9601,7 @@ impl Cx<'_> {
             // itself, autoref'd) has std's reflexive impl alone, a scalar, `str`, `()`, a tuple or a closure: `x.borrow()`
             // of `x: u8` is a `&u8` with no type expected, rustc's lookup finding one candidate. Not a String, a Vec or
             // an array, which borrow as more (E0283 without a type))
-            .or_else(|| {
-                let own = match t {
-                    Ty::Ref(_, i) => *i,
-                    _ => t,
-                };
-                let reflexive = own.is_int() || own.is_float() || matches!(own, Ty::Bool | Ty::Char | Ty::Str | Ty::Unit)
-                    || matches!(own, Ty::Struct(sid) if self.prog.is_tuple(self.prog.base_of(sid)) || self.prog.is_closure(self.prog.base_of(sid)));
-                (self.prog.borrow_imported && reflexive && !self.prog.tdb.user.contains("Borrow")).then(|| self.borrow_as(recv, t, base, own)).flatten()
-            })
+            .or_else(|| self.prog.reflexive_borrow_target(t).and_then(|own| self.borrow_as(recv, t, base, own)))
     }
 
     /// Lower a visible standard BorrowMut call to a mutable borrow or a standard view.

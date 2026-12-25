@@ -4423,6 +4423,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("Iter") && sc.has("result::Iter") {
         need.extend(["__ResultIter", "Iterator", "next"]);
     }
+    if sc.has("Box") && sc.has("new_uninit") {
+        need.extend(["__exr_box_new_uninit", "MaybeUninit", "uninit"]);
+    }
+    if sc.has("Box") && sc.has("assume_init") {
+        need.extend(["__exr_box_assume_init", "MaybeUninit"]);
+    }
+    if sc.has("Box") && sc.has("write") && type_function_path(&mut sc, "Box", "write") {
+        need.extend(["__exr_box_write", "MaybeUninit"]);
+    }
     // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values: the prelude's fns that call them)
     if sc.has("Box::") && sc.any("prelude: a Box of a fn value", &box_fn_value) {
         need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut", "__exr_box_into_raw"]);

@@ -21239,6 +21239,20 @@ impl Program {
         id
     }
 
+    /// The standard Borrow method on these receivers has a single
+    /// borrowed view. A reference can use the impl on its referent.
+    pub fn reflexive_borrow_target(&self, receiver: Ty) -> Option<Ty> {
+        if !self.borrow_imported || self.tdb.user.contains("Borrow") {
+            return None;
+        }
+        let t = match receiver {
+            Ty::Ref(_, inner) => *inner,
+            _ => receiver,
+        };
+        (t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Unit)
+            || matches!(t, Ty::Struct(sid) if self.is_tuple(self.base_of(sid)) || self.is_closure(self.base_of(sid)))).then_some(t)
+    }
+
     /// Whether a type consists only of prelude and primitive types (no struct / enum of the user or a dependency)
     pub fn is_prelude_ty(&self, t: Ty) -> bool {
         match t {
@@ -22857,6 +22871,14 @@ impl Program {
                         | "LazyLock" | "Mutex" | "RwLock"))
                 {
                     return None;
+                }
+                // The prelude stores NonNull as a raw pointer. Only the
+                // standard wrapper guarantees a non-null data address.
+                if std_name == "NonNull" && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+                    && let [(_, Ty::Ptr(..), offset)] = sd.fields.as_slice()
+                {
+                    let bits = self.pointer_size() * 8;
+                    return Some((*offset, unsigned_of_bits(bits)?, 1, bits_mask(bits)));
                 }
                 // As in RawVec, a non-ZST allocation is at most isize::MAX
                 // bytes. Empty Vec uses a null pointer here, so use capacity.
@@ -31853,9 +31875,14 @@ impl Program {
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
         let resolved = self.fn_by_p_inner(p, self_sid);
         if resolved.is_none() && let [owner, method] = p.segs.as_slice()
-            && owner.name == "Box" && method.name == "new_in" && !self.struct_index.contains_key("Box")
+            && owner.name == "Box" && !self.struct_index.contains_key("Box")
         {
-            return self.index.get("__exr_box_new_in").copied();
+            match method.name.as_str() {
+                "new_in" => return self.index.get("__exr_box_new_in").copied(),
+                "new_uninit" => return self.index.get("__exr_box_new_uninit").copied(),
+                "write" => return self.index.get("__exr_box_write").copied(),
+                _ => {}
+            }
         }
         if resolved.is_none() && self.std_os_string_alias
             && let [prefix @ .., owner, method] = p.segs.as_slice()
