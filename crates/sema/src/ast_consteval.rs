@@ -1950,6 +1950,17 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     let Expr::Path(None, p) = strip_parens(f) else {
                         return Err("unsupported constant".to_string());
                     };
+                    if let [arg] = args.as_slice()
+                        && p.segs.len() >= 2 && p.segs.last().is_some_and(|s| s.name == "new" && s.args.is_empty())
+                        && matches!(sd.discriminant_niche(), Some((0, _, 0, 0)))
+                        && prog.is_prelude_struct(prog.base_of(sid))
+                        && crate::prelude::unrenamed(&prog.structs[prog.base_of(sid) as usize].name) == "Option"
+                        && let [payload] = sd.args.as_slice()
+                        && let Some(bits) = prog.const_nonzero_new(p, arg, *payload, depth)
+                    {
+                        put_int(v, off, sd.size, bits?);
+                        return Ok(());
+                    }
                     if matches!(sd.name.as_str(), "Layout" | "__p_Layout")
                         && prog.is_prelude_ty(ty)
                         && let Some(method) = p.segs.last().filter(|method| method.name == "new")
