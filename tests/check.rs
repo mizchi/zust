@@ -12711,6 +12711,8 @@ fn opaque_parser_items_keep_their_own_input_and_error_types() {
     let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
     let ds = check(src);
     assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&src.replace("t: &I::Token| *t >= min", "t: &u16| *t >= min as u16"));
+    assert!(ds.iter().any(|d| d.msg.contains("u8: Borrow<")), "{ds:?}");
     for item in ["any::<I, u8>", "any::<u32, E>"] {
         let ds = check(&src.replace(", any)", &format!(", {item})")));
         assert!(ds.iter().any(|d| d.msg.contains("mismatched types")), "{item}: {ds:?}");

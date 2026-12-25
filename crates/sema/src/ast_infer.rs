@@ -4474,6 +4474,33 @@ impl Inf<'_> {
         Some(result)
     }
 
+    // Only adapters whose result implements the same trait with unchanged
+    // arguments can pass a callable hint on to their receiver. A mapping
+    // adapter can have a different output type.
+    #[cold]
+    fn forwards_callable_bound(&self, tr: &str, name: &str) -> bool {
+        let prog = self.prog;
+        let Some(id) = prog.blanket_method(name) else { return false };
+        let method = &prog.sigs[id as usize];
+        if method.trait_of.as_deref() != Some(tr) || method.params.first() != Some(&Ty::Param(0)) {
+            return false;
+        }
+        let Ty::Struct(result) = method.ret else { return false };
+        let Some(clauses) = prog.tdb.clauses.get(tr) else { return false };
+        let mut matches = clauses.iter().filter_map(|clause| {
+            let Ty::Struct(subject) = clause.self_ty? else { return None };
+            if prog.base_of(subject) != prog.base_of(result) { return None; }
+            let mut sol = vec![None; clause.n];
+            if !prog.match_ty_exact(Ty::Struct(subject), method.ret, &mut sol) { return None; }
+            Some(clause.args.as_ref().is_some_and(|args| {
+                prog.trait_ngen.get(tr) == Some(&(args.len() + 1)) && args.iter().enumerate().all(|(i, t)| {
+                    matches!(*t, Ty::Param(k) if sol.get(k as usize) == Some(&Some(Ty::Param((i + 1) as u8))))
+                })
+            }))
+        });
+        matches.next() == Some(true) && matches.next().is_none()
+    }
+
     #[cold]
     fn opaque_bound_call(&mut self, callee: &Expr, id: u32, args: &[Expr], written: &[GArg], tr: &str, expected: &[Ty]) -> Option<u32> {
         let prog = self.prog;
@@ -4506,10 +4533,19 @@ impl Inf<'_> {
                         let ty = prog.partial_subst(prog.resolve_g(arg, &names).ok()?, &types);
                         (!prog.has_param(ty)).then_some(ty)
                     }).collect::<Option<Vec<_>>>()?;
-                    prog.tdb.closure_signature(prog, &tr, &args)
+                    prog.tdb.closure_signature(prog, &tr, &args).map(|hint| (tr, hint))
                 });
-                if let (Some(hint), None) = (hints.next(), hints.next()) {
+                if let (Some((tr, hint)), None) = (hints.next(), hints.next()) {
                     let var = self.known(hint);
+                    if let Expr::MethodCall(recv, method, _, _, _) = crate::program::strip_parens(arg)
+                        && let Expr::Path(None, path) = crate::program::strip_parens(recv)
+                        && self.fn_by(path).is_some()
+                        && self.forwards_callable_bound(&tr, method)
+                    {
+                        let receiver = self.expr(recv);
+                        self.hint_opaque_fn_item(receiver, hint);
+                        self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
+                    }
                     let actual = self.expr_expected_var(arg, Some(var));
                     if matches!(crate::program::strip_parens(arg), Expr::Path(..)) {
                         self.hint_opaque_fn_item(actual, hint);
@@ -10056,6 +10092,9 @@ impl Inf<'_> {
                     let k = self.known_g(p, &mut pv);
                     self.unify_argument(a, k);
                 }
+                // Method parameters can occur only in a callback bound, e.g.
+                // verify<F, T> with F: FnMut(&T) -> bool.
+                self.unify_fn_bounds(&method.generics, method.self_ty, &mut pv);
                 return self.known_g(method.ret, &mut pv);
             }
             self.pre_recv = Some((recv as *const Expr as usize, receiver));
