@@ -16,8 +16,9 @@ name: KPI
 #
 # The base's numbers are cached by what they depend on (the trees of the code and the benchmarks at the base, the
 # toolchain and valgrind's versions), so a push whose base was measured before builds and measures the head
-# only. Every push to main measures main and keeps it there, for the pull requests based on it (a cache
-# saved on main is read by every pull request; one saved by a pull request only by that one).
+# only. A push to main measures main and keeps it there, for the pull requests based on it (a cache
+# saved on main is read by every pull request; one saved by a pull request only by that one). While a run on main is
+# under way, only the newest of the pushes after it is measured next.
 #
 # The sections are measured in three parts on runners side by side, the base's beside the head's (`plan` lists the parts,
 # a `measure` job measures one, `report` puts them together): an instruction count is the same on any runner of the image, so a part's numbers do not depend on where
@@ -32,10 +33,12 @@ on:
   push:
     branches: [main]
 
-# (a new push replaces the run of the one before)
+# (a new push to a pull request replaces the run of the one before. Not on main: it moves more often than a run takes
+# with its wait for runners, so each push cancelled the run before it and none measured main (84 in a row on
+# 2026-12-24 and 25). A run on main goes to its end, as kpi-realworld.yml's; GitHub keeps one pending at most, the newest)
 concurrency:
   group: kpi-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # (read only, but for the job that comments: the measuring jobs run the pull request's code and tools)
 permissions:

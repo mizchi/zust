@@ -323,13 +323,14 @@ pub fn bits_mask(bits: u32) -> u128 {
 // Keep both successful and empty results local to this layout walk.
 type NicheCache = FxMap<u32, Option<(u32, Ty, u128, u128)>>;
 
-/// (none of 128 bits: the niche's value is a 64-bit constant in the code)
+/// Unsigned storage for a niche, including the all-zero value of NonZeroU128.
 fn unsigned_of_bits(bits: u32) -> Option<Ty> {
     Some(match bits {
         8 => Ty::U8,
         16 => Ty::U16,
         32 => Ty::U32,
         64 => Ty::U64,
+        128 => Ty::U128,
         _ => return None,
     })
 }
@@ -1424,6 +1425,8 @@ pub struct Program {
     /// The program's inline modules and the fields of its structs and unions it may not see everywhere, for E0616
     /// (set by the driver where it reads the modules)
     pub field_priv: Option<Box<FieldPriv>>,
+    /// Non-public inherent dependency methods competing with reference impls.
+    pub private_dep_methods: FxSet<u32>,
     /// Tuple field visibility from the combined source of a workspace crate.
     pub tuple_field_priv: Option<Box<FieldPriv>>,
     /// Lines of prepared items in that source, before hoisting.
@@ -1712,7 +1715,7 @@ pub struct Program {
     /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
     /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
     /// be in scope (bit i for the i-th name)
-    pub prim_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
+    pub prim_trait_scopes: OnceLock<(Vec<String>, Vec<crate::lexer::TraitNameScope>)>,
     /// The same of the traits whose impl gives a type a method taking `self` beside an inherent one of the name
     /// (method_named_traits), for self_method_at
     pub method_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
@@ -3923,6 +3926,7 @@ impl Program {
             && self.own_src.is_empty()
             && self.field_priv.as_deref().is_none_or(|privacy| privacy.methods.is_empty() && privacy.fields.is_empty())
             && self.tuple_field_priv.is_none()
+            && self.private_dep_methods.is_empty()
         {
             return None;
         }
@@ -4108,7 +4112,8 @@ impl Program {
     /// (scope_guard): the module there never names them, nor imports a glob (prim_trait_scopes). rustc's probe passes
     /// over a trait not in scope, so a primitive's own method of the name is the call's
     fn traits_out_of_scope(&self, traits: &[(String, Option<bool>)]) -> u64 {
-        self.hidden_traits(&self.prim_trait_scopes, || self.prim_named_traits(), traits.iter().map(|(tr, _)| tr.as_str()))
+        let Some((names, bits)) = self.trait_bits_at_item(&self.prim_trait_scopes, || self.prim_named_traits()) else { return 0 };
+        Self::hidden_trait_bits(names, bits, traits.iter().map(|(tr, _)| tr.as_str()))
     }
 
     /// Whether the program's trait tr, one a `()` receiver's method call may use (unit_traits), is surely not in scope at
@@ -4201,6 +4206,10 @@ impl Program {
         }
         let Some(ii) = SCOPE_ITEM.with(|c| c.get()) else { return 0 };
         let Some((names, bits)) = self.trait_names_at(table, names, ii as usize) else { return 0 };
+        Self::hidden_trait_bits(names, bits, traits)
+    }
+
+    fn hidden_trait_bits<'a>(names: &[String], bits: u64, traits: impl Iterator<Item = &'a str>) -> u64 {
         if bits & 1 << 63 != 0 {
             return 0;
         }
@@ -4503,21 +4512,29 @@ impl Program {
     }
 
     fn pin_trait_hidden(&self, tr: &str) -> bool {
+        let Some((names, bits)) = self.trait_bits_at_item(&self.pin_trait_scopes, || self.pin_named_traits()) else { return false };
+        Self::hidden_trait_bits(names, bits, std::iter::once(tr)) != 0
+    }
+
+    // Two modules can end on the same line as a caller outside both.
+    // Use the item's position in the same text as the scope boundaries.
+    fn trait_bits_at_item<'a>(
+        &self, table: &'a OnceLock<(Vec<String>, Vec<crate::lexer::TraitNameScope>)>, names: impl FnOnce() -> Vec<String>,
+    ) -> Option<(&'a [String], u64)> {
         let source = self.expanded_struct_trait_source.as_deref().unwrap_or(&self.own_src);
-        let Some(position) = SCOPE_ITEM.with(|item| item.get())
-            .and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied() else { return false };
+        let position = SCOPE_ITEM.with(|item| item.get())
+            .and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied()?;
         if source.is_empty() || position.0 == 0 || position.0 > self.own_last_line {
-            return false;
+            return None;
         }
-        let (names, scopes) = self.pin_trait_scopes.get_or_init(|| {
-            let names = self.pin_named_traits();
+        let (names, scopes) = table.get_or_init(|| {
+            let names = names();
             let refs: Vec<_> = names.iter().take(63).map(String::as_str).collect();
             let scopes = if refs.is_empty() { vec![] } else { crate::lexer::trait_name_position_scopes(source, &refs) };
             (names, scopes)
         });
-        let Ok(bit) = names.binary_search_by(|name| name.as_str().cmp(trait_short_name(tr))) else { return false };
-        bit < 63 && scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
-            .is_some_and(|&(_, _, bits)| bits & ((1 << 63) | (1 << bit)) == 0)
+        let &(_, _, bits) = scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)?;
+        Some((names, bits))
     }
 
     /// The program's traits that declare a method of a name some primitive also has (user_trait_methods), by their own
@@ -5117,6 +5134,7 @@ impl Program {
             has_mods: false,
             has_dyn: false,
             field_priv: None,
+            private_dep_methods: FxSet::default(),
             tuple_field_priv: None,
             tuple_field_item_lines: Vec::new(),
             trait_clone_fns: false,
@@ -7807,6 +7825,11 @@ impl Program {
                     if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok()) {
                         if !matches!(t, Ty::Ref(_, Ty::Param(_))) {
                             p.ref_impl_pats.push((t, tr.clone(), gn.len(), sm.impl_generics.iter().map(|g| g.1.clone()).collect()));
+                            // The base name of &&T (or &mut &T) is an impl
+                            // parameter, so there is no nominal type to look up.
+                            if matches!(t, Ty::Ref(_, Ty::Ref(..))) && gn.contains(&sn.as_str()) {
+                                continue;
+                            }
                         }
                     }
                 }
@@ -9396,6 +9419,7 @@ impl Program {
             && let [other] = args.as_slice()
             && let Ok(other) = self.resolve(other)
             && let Some(error) = self.std_reflexive_try_error(t, head, &[other]).or_else(|| self.std_fallible_int_try_error(t, head, &[other]))
+                .or_else(|| self.std_array_try_error(t, head, &[other]))
                 .or_else(|| self.std_lossless_try_error(t, head, &[other])).or_else(|| {
                 if head == "TryInto" {
                     self.std_try_into_via_try_from(t, other).map(|(_, _, error)| error)
@@ -15955,13 +15979,34 @@ impl Program {
         }
     }
 
+    fn check_nonzero_constructor(&self, path: &crate::parse::Path, ty: Ty) -> R<()> {
+        let Ty::Struct(id) = ty else { return Err("expected NonZero in constant".into()) };
+        let base = self.base_of(id);
+        let mut owner = path.clone();
+        owner.segs.pop();
+        let syntax = crate::parse::Ty::Path(None, owner.clone());
+        let owner_is_expected = crate::ast_types::tysyn(&syntax, None).ok()
+            .and_then(|syntax| self.resolve(&syntax).ok()) == Some(ty);
+        let owner_is_generic = owner.segs.last().is_some_and(|owner| owner.args.is_empty())
+            && self.struct_by_p(&PPath::of(&owner), None) == Some(base);
+        if !owner_is_expected && !owner_is_generic {
+            return Err("mismatched NonZero constructor in constant".into());
+        }
+        Ok(())
+    }
+
+    /// In Option<NonZero<T>> both Some(n) and None have the bits passed to new.
+    pub(crate) fn const_nonzero_new(&self, path: &crate::parse::Path, arg: &crate::parse::Expr, ty: Ty, depth: u32) -> Option<R<i128>> {
+        let kind = self.const_nonzero_kind(ty)?;
+        self.check_nonzero_constructor(path, ty).ok()?;
+        Some(self.typed_const_argument(arg, kind, depth + 1, "mismatched NonZero payload in constant", None))
+    }
+
     fn const_nonzero_payload(&self, expr: &crate::parse::Expr, ty: Ty, kind: It, depth: u32) -> R<i128> {
-        use crate::parse::{Expr, Ty as SyntaxTy};
+        use crate::parse::Expr;
         let (value, _) = self.const_part(expr, depth, &|expr| {
             matches!(expr, Expr::Call(..) | Expr::Struct(..)).then(|| expr.clone())
         })?;
-        let Ty::Struct(id) = ty else { return Err("expected NonZero in constant".into()) };
-        let base = self.base_of(id);
         let field = match &value {
             Expr::Struct(_, fields, None) if self.const_ty_of(&value) == Some(ty)
                 && let [(name, field)] = fields.as_slice() && name == "0" => field,
@@ -15970,16 +16015,7 @@ impl Program {
                 && !owners.is_empty() && constructor.name == "new_unchecked" && constructor.args.is_empty()
                 && let [field] = fields.as_slice() =>
             {
-                let mut owner = path.clone();
-                owner.segs.pop();
-                let syntax = SyntaxTy::Path(None, owner.clone());
-                let owner_is_expected = crate::ast_types::tysyn(&syntax, None).ok()
-                    .and_then(|syntax| self.resolve(&syntax).ok()) == Some(ty);
-                let owner_is_generic = owners.last().is_some_and(|owner| owner.args.is_empty())
-                    && self.struct_by_p(&PPath::of(&owner), None) == Some(base);
-                if !owner_is_expected && !owner_is_generic {
-                    return Err("mismatched NonZero constructor in constant".into());
-                }
+                self.check_nonzero_constructor(path, ty)?;
                 field
             }
             _ => return Err("unsupported NonZero initializer in constant".into()),
@@ -20930,6 +20966,22 @@ impl Program {
         false
     }
 
+    /// A PartialEq<Wrapper<B>> for Wrapper<A> can compare two known
+    /// instantiations without equating A and B. The ordinary comparison
+    /// dispatch still checks the impl's bounds.
+    pub fn cross_instance_eq(&self, mut lhs: Ty, mut rhs: Ty) -> bool {
+        while let (Ty::Ref(_, a), Ty::Ref(_, b)) = (lhs, rhs) {
+            (lhs, rhs) = (*a, *b);
+        }
+        let (Ty::Struct(a), Ty::Struct(b)) = (lhs, rhs) else { return false };
+        a != b && self.base_of(a) == self.base_of(b) && self.peq.iter().any(|&id| {
+            let sig = &self.sigs[id as usize];
+            let [Ty::Ref(_, x), Ty::Ref(_, y)] = sig.params.as_slice() else { return false };
+            let mut args = vec![None; sig.generics.len()];
+            x != y && self.match_ty_exact(**x, lhs, &mut args) && self.match_ty_exact(**y, rhs, &mut args)
+        })
+    }
+
     /// The builtin scalar equality impl determines an unknown sequence element
     /// on the right if no heterogeneous impl supplies another type.
     #[cold]
@@ -21218,6 +21270,20 @@ impl Program {
         let id = self.structs.push(d);
         g.insert(n, id);
         id
+    }
+
+    /// The standard Borrow method on these receivers has a single
+    /// borrowed view. A reference can use the impl on its referent.
+    pub fn reflexive_borrow_target(&self, receiver: Ty) -> Option<Ty> {
+        if !self.borrow_imported || self.tdb.user.contains("Borrow") {
+            return None;
+        }
+        let t = match receiver {
+            Ty::Ref(_, inner) => *inner,
+            _ => receiver,
+        };
+        (t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Unit)
+            || matches!(t, Ty::Struct(sid) if self.is_tuple(self.base_of(sid)) || self.is_closure(self.base_of(sid)))).then_some(t)
     }
 
     /// Whether a type consists only of prelude and primitive types (no struct / enum of the user or a dependency)
@@ -21672,7 +21738,7 @@ impl Program {
         }
         levels.push(cur);
         levels.reverse();
-        let Ty::Struct(sid) = cur else { return None };
+        let sid = if let Ty::Struct(sid) = cur { Some(sid) } else { None };
         let n = levels.len() - 1;
         if n > 8 || self.has_param(t) {
             return None;
@@ -21680,14 +21746,26 @@ impl Program {
         // (one more where an impl of the name is for `&&X` or deeper, the receiver autoref'd: a `self` method of an
         // impl for `&R`)
         let deep_names = self.has_deep_ref_impl(method);
+        if sid.is_none() && !deep_names { return None; }
         if deep_names {
             levels.push(Ty::Ref(false, intern(t)));
         }
         // (the trait impl methods of the name for X under j references, `X::__ref_..m`: each overload)
         let of_level = |j: usize| -> Vec<u32> {
             let name = format!("{}{method}", "__ref_".repeat(j));
-            let Some(id) = self.method(sid, &name) else { return vec![] };
-            let group = self.overloads.get(&self.names[id as usize]).cloned().unwrap_or_else(|| vec![id]);
+            let mut group = sid.and_then(|s| self.method(s, &name))
+                .map(|id| self.overloads.get(&self.names[id as usize]).cloned().unwrap_or_else(|| vec![id])).unwrap_or_default();
+            // An impl for &&T is indexed under T, not the receiver's concrete base.
+            if j >= 2 && deep_names {
+                for &id in self.fns_named(&name).into_iter().flatten() {
+                    let sig = &self.sigs[id as usize];
+                    if sig.self_ty.is_some_and(|st| self.has_param(st)
+                        && self.match_ty_exact(st, levels[j], &mut vec![None; sig.generics.len()])) && !group.contains(&id)
+                    {
+                        group.push(id);
+                    }
+                }
+            }
             group.into_iter().filter(|&c| self.sigs[c as usize].impl_trait.is_some() && self.sigs[c as usize].has_self).collect()
         };
         let by_level: Vec<Vec<u32>> = (0..=n + usize::from(deep_names)).map(of_level).collect();
@@ -21706,7 +21784,7 @@ impl Program {
         }
         // (X's own methods of the name, by the self type each takes)
         let own: Vec<u32> = if deep {
-            self.method(sid, method).map(|id| self.overloads.get(&self.names[id as usize]).cloned().unwrap_or_else(|| vec![id])).unwrap_or_default()
+            sid.and_then(|s| self.method(s, method)).map(|id| self.overloads.get(&self.names[id as usize]).cloned().unwrap_or_else(|| vec![id])).unwrap_or_default()
                 .into_iter().filter(|&c| self.sigs[c as usize].impl_trait.is_none() && self.sigs[c as usize].has_self).collect()
         } else {
             vec![]
@@ -22827,6 +22905,22 @@ impl Program {
                 {
                     return None;
                 }
+                // Only the standard NonZero forbids the all-zero bit pattern.
+                // Use the target layout for isize and usize.
+                if std_name == "NonZero" && self.const_nonzero_kind(ty).is_some()
+                    && let [(_, inner, offset)] = sd.fields.as_slice()
+                {
+                    let bits = self.size_align(*inner).0 * 8;
+                    return Some((*offset, unsigned_of_bits(bits)?, 1, bits_mask(bits)));
+                }
+                // The prelude stores NonNull as a raw pointer. Only the
+                // standard wrapper guarantees a non-null data address.
+                if std_name == "NonNull" && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+                    && let [(_, Ty::Ptr(..), offset)] = sd.fields.as_slice()
+                {
+                    let bits = self.pointer_size() * 8;
+                    return Some((*offset, unsigned_of_bits(bits)?, 1, bits_mask(bits)));
+                }
                 // As in RawVec, a non-ZST allocation is at most isize::MAX
                 // bytes. Empty Vec uses a null pointer here, so use capacity.
                 if std_name == "Vec" && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
@@ -22870,6 +22964,8 @@ impl Program {
                         if sd.nullable_fn_pointer {
                             return None;
                         }
+                        // A general 128-bit discriminant may exceed the stored u64 niche.
+                        if sd.tag.bits() > 64 { return None; }
                         let scalar = unsigned_of_bits(sd.tag.bits())?;
                         let mask = bits_mask(scalar.bits());
                         let min = variants.iter().map(|variant| variant.discr).min()?;
@@ -23651,7 +23747,7 @@ impl Program {
         }
         found.or_else(|| {
             if name == "Error" {
-                if let Some(error) = self.std_fallible_int_try_error(t, tr, args) {
+                if let Some(error) = self.std_fallible_int_try_error(t, tr, args).or_else(|| self.std_array_try_error(t, tr, args)) {
                     return Some(error);
                 }
                 if tr == "TryInto" && let [target] = args {
@@ -23737,6 +23833,30 @@ impl Program {
         }
         let &sid = self.struct_index.get("Infallible")?;
         self.struct_item.get(sid as usize).is_some_and(|&i| i >= self.std_items_from).then_some(Ty::Struct(sid))
+    }
+
+    /// Slice conversions borrow the array or copy its elements. A failed
+    /// Vec conversion instead returns the original vector.
+    fn std_array_try_error(&self, ty: Ty, tr: &str, args: &[Ty]) -> Option<Ty> {
+        let [other] = args else { return None };
+        let (source, target) = match tr {
+            "TryFrom" => (*other, ty),
+            "TryInto" => (ty, *other),
+            _ => return None,
+        };
+        if self.user_traits.contains(tr) {
+            return None;
+        }
+        match (source, target) {
+            (Ty::Ref(_, Ty::Slice(a)), Ty::Array(b, _)) if *a == b && self.implements(**a, "Copy") => {}
+            (Ty::Ref(m, Ty::Slice(a)), Ty::Ref(n, Ty::Array(b, _))) if m == n && a == b => {}
+            (Ty::Struct(id), Ty::Array(b, _)) if self.struct_item.get(self.base_of(id) as usize).is_some_and(|&i| i >= self.std_items_from)
+                && self.structs[self.base_of(id) as usize].name == "Vec"
+                && self.structs[id as usize].args.first() == Some(b) => return Some(source),
+            _ => return None,
+        }
+        let &id = self.struct_index.get("TryFromSliceError")?;
+        self.struct_item.get(id as usize).is_some_and(|&item| item >= self.std_items_from).then_some(Ty::Struct(id))
     }
 
     /// Standard integer conversions that can fail use `TryFromIntError` in either direction.
@@ -24550,6 +24670,16 @@ impl Program {
         } else {
             None
         };
+        // std forwards Iterator for &mut I. Select I's Iterator::Item
+        // before an unrelated blanket implementation's Item can win.
+        // In particular, a method named next alone is not sufficient.
+        if name == "Item" && tr.is_none_or(|tr| tr == "Iterator") && !self.user_traits.contains("Iterator")
+            && let Ty::Ref(true, inner @ Ty::Struct(_)) = t
+            && self.assoc_defs_named(name).any(|a| a.trait_name == "Iterator" && a.ngat == 0
+                && self.match_ty_exact(a.self_ty, *inner, &mut vec![None; a.ngen]))
+        {
+            return self.assoc_of_trait(*inner, name, "Iterator").or_else(|| self.assoc_of(*inner, name));
+        }
         // (an impl for the type itself before a blanket one, `impl WasmAbi for WasmSlice` before `impl<T: WasmPrimitive>
         // WasmAbi for T`: when both are written, the blanket impl's bounds leave the type out, or they would overlap)
         // (and first one whose self type is the type with no coercion: `impl Tr for &J` before `impl<T> Tr for *const T`)
@@ -27671,10 +27801,10 @@ impl Program {
     fn build_ref_impl_defaults(&self) -> FxMap<String, Vec<(Ty, String)>> {
         {
             let mut map: FxMap<String, Vec<(Ty, String)>> = FxMap::default();
-            let slice_patterns = self.ref_impl_pats.iter().filter_map(|(receiver, tr, _, _)| {
-                matches!(receiver, Ty::Ref(_, Ty::Slice(_))).then_some((receiver, tr))
+            let patterns = self.ref_impl_pats.iter().filter_map(|(receiver, tr, _, _)| {
+                matches!(receiver, Ty::Ref(_, Ty::Slice(_) | Ty::Ref(..))).then_some((receiver, tr))
             });
-            for (r, tr) in self.ref_impls.iter().chain(&self.dyn_ref_impls).map(|(r, tr)| (r, tr)).chain(slice_patterns) {
+            for (r, tr) in self.ref_impls.iter().chain(&self.dyn_ref_impls).map(|(r, tr)| (r, tr)).chain(patterns) {
                 if !self.user_traits.contains(tr) {
                     continue;
                 }
@@ -28024,6 +28154,12 @@ impl Program {
 
     /// Whether the inherent method is private at the item being compiled.
     pub fn inherent_method_hidden(&self, sid: u32, method: &str) -> bool {
+        if !self.private_dep_methods.is_empty()
+            && self.method_scope_line(None).is_some_and(|line| line != 0 && line <= self.own_last_line)
+            && self.method(sid, method).is_some_and(|id| self.private_dep_methods.contains(&id))
+        {
+            return true;
+        }
         let Some(privacy) = self.field_priv.as_deref() else { return false };
         let base = self.base_of(sid);
         let owner = self.structs[base as usize].name.as_str();
@@ -31788,9 +31924,14 @@ impl Program {
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
         let resolved = self.fn_by_p_inner(p, self_sid);
         if resolved.is_none() && let [owner, method] = p.segs.as_slice()
-            && owner.name == "Box" && method.name == "new_in" && !self.struct_index.contains_key("Box")
+            && owner.name == "Box" && !self.struct_index.contains_key("Box")
         {
-            return self.index.get("__exr_box_new_in").copied();
+            match method.name.as_str() {
+                "new_in" => return self.index.get("__exr_box_new_in").copied(),
+                "new_uninit" => return self.index.get("__exr_box_new_uninit").copied(),
+                "write" => return self.index.get("__exr_box_write").copied(),
+                _ => {}
+            }
         }
         if resolved.is_none() && self.std_os_string_alias
             && let [prefix @ .., owner, method] = p.segs.as_slice()

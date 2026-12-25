@@ -3902,6 +3902,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let range_default = ["Default", "default", "unwrap_or_default", "take"].iter().any(|name| need.contains(name));
     let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
         && (need.contains("next_back") || need.contains("rev"));
+    // Reuse the sum/product scan for a named output. An Option alias or
+    // a separate annotation can also select the collection at a distance.
+    if need.contains("collect") && (sc.any_at_by_part("optional collection", "collect", &|src, at| sum_into_option_at(src, at, 7))
+        || sc.any_at_by_part("possible optional collection type", "Option", &|src, at| {
+            src[at + 6..].trim_start().strip_prefix('<').is_some_and(|s| !s.trim_start().starts_with('&'))
+        }))
+    {
+        need.insert("__option_from_iter");
+    }
     // Other prelude helpers can introduce Result even when user collects are infallible.
     if need.contains("collect") && (need.contains("Result") || need.contains("Ok") || need.contains("Err")
         || sc.has_text("?") && sc.any("result_collect_try_token", &|src| {
@@ -4423,6 +4432,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("Iter") && sc.has("result::Iter") {
         need.extend(["__ResultIter", "Iterator", "next"]);
     }
+    if sc.has("Box") && sc.has("new_uninit") {
+        need.extend(["__exr_box_new_uninit", "MaybeUninit", "uninit"]);
+    }
+    if sc.has("Box") && sc.has("assume_init") {
+        need.extend(["__exr_box_assume_init", "MaybeUninit"]);
+    }
+    if sc.has("Box") && sc.has("write") && type_function_path(&mut sc, "Box", "write") {
+        need.extend(["__exr_box_write", "MaybeUninit"]);
+    }
     // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values: the prelude's fns that call them)
     if sc.has("Box::") && sc.any("prelude: a Box of a fn value", &box_fn_value) {
         need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut", "__exr_box_into_raw"]);
@@ -4650,8 +4668,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if sc.has("strip_prefix") {
             need.extend(["__PathStripPrefix", "__exr_path_strip_prefix", "StripPrefixError", "Error", "Formatter", "__FmtError", "__exr_path_trim_end"]);
         }
-        if sc.has("Path") && sc.any("Path", &|src| names_word(src, "Path")) {
-            need.insert("__exr_path_cmp");
+        if sc.has("Path") && sc.any("Path", &|src| names_word(src, "Path"))
+            || sc.has("PathBuf") && (sc.has("starts_with") || sc.has("ends_with") || sc.has("sort") || sc.has("sort_unstable"))
+        {
+            need.extend(["__exr_path_cmp", "as_path"]);
+            if sc.has("sort") || sc.has("sort_unstable") {
+                need.extend(["sort_by", "__exr_path_order", "__exr_path_buf_order"]);
+            }
             if sc.has("starts_with") { need.insert("__exr_path_starts_with"); }
             if sc.has("ends_with") { need.insert("__exr_path_ends_with"); }
         }
@@ -5018,6 +5041,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("match_indices") {
         need.extend(["__exr_str_match_indices", "__exr_str_match_indices_fn", "__MatchIndicesFn", "Iterator", "next"]);
     }
+    if need.contains("__MatchIndicesFn") && (need.contains("next_back") || need.contains("rev") || need.contains("DoubleEndedIterator")) {
+        need.extend(["CharIndices", "DoubleEndedIterator", "next_back"]);
+    }
     if need.contains("split_inclusive") {
         need.extend(["__exr_str_split_inclusive", "__exr_str_split_inclusive_char", "__exr_str_split_inclusive_fn", "__SplitInclusiveStr", "__SplitInclusiveFn", "Iterator", "next"]);
     }
@@ -5183,8 +5209,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("drain") && need.contains("VecDeque") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound", "DqIntoIter"]);
     }
-    // (String::replace_range and Vec::splice take any range of usize)
-    if need.contains("replace_range") || need.contains("splice") {
+    if need.contains("extract_if") {
+        need.extend(["__VecExtractIf", "__std_slice_range", "__std_slice_index_fail", "Iterator", "next", "Drop"]);
+    }
+    // These methods accept any range of usize.
+    if need.contains("replace_range") || need.contains("splice") || need.contains("extract_if") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
     cache.vec_drain = sc.has("vec::Drain");
@@ -5612,6 +5641,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // Socket address resolution also constructs a custom error.
     let socket_error_payload = need.contains("ToSocketAddrs");
     if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error") || sc.has("ToString"))
+        || (sc.has("field") || sc.has("entry")) && (sc.has("debug_struct") || sc.has("debug_tuple") || sc.has("debug_map") || sc.has("debug_list") || sc.has("debug_set")) && (sc.has("if") || sc.has("match"))
         || user_io_new && need.contains("IoError") || socket_error_payload
     {
         need.extend(["__exr_dyn_display", "__exr_dyn_debug"]);
@@ -5758,10 +5788,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("fmt") && sc.has("write") && sc.any("fmt_write", &has_fmt_write) {
         need.insert("__fwr");
     }
-    // A fallible integer trait projection can name the error without calling the conversion.
+    // A fallible conversion projection can name the error without calling the conversion.
     // (and a bound `T: TryFrom<i64>` holds of `i64` by std's reflexive impl, whose error is Infallible)
     if need.contains("TryFrom") || need.contains("TryInto") || sc.has("TryFrom") || sc.has("TryInto") {
-        need.extend(["TryFromIntError", "Infallible"]);
+        need.extend(["TryFromIntError", "TryFromSliceError", "Infallible"]);
     }
     // (`i32::try_from(x)` is `x.try_into()`)
     if sc.has("try_into") || sc.has("try_from") {
@@ -6319,7 +6349,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("__rc_as_deref");
     }
     if need.contains("as_deref") {
-        need.extend(["Deref", "deref", "__exr_option_as_deref"]);
+        need.extend(["Deref", "deref", "__exr_option_as_deref", "__exr_result_as_deref"]);
     }
     if need.contains("__pin_from_box") {
         op_impls.push("From");
@@ -7471,6 +7501,15 @@ fn full_ranges_select_the_unit_struct_without_a_type_name() {
     let src = "fn accept(_: impl std::fmt::Debug) {} fn f() { accept(..); }";
     let items = crate::lexer::split(src).unwrap();
     assert!(select(src, &items).contains("impl Debug for RangeFull"));
+}
+
+#[cfg(test)]
+#[test]
+fn optional_collection_helper_follows_the_collection_target() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap()).contains("struct __ExrOptionValues");
+    assert!(!picked("fn f() { let _: Option<&str> = Some(\"s\"); let _: Vec<_> = (0..3).collect(); }"));
+    assert!(picked("fn f() { let s = [Some('c')].into_iter().collect::<Option<String>>(); }"));
+    assert!(picked("type Maybe<T> = Option<T>; fn f() -> Maybe<String> { [Some('c')].into_iter().collect() }"));
 }
 
 #[cfg(test)]

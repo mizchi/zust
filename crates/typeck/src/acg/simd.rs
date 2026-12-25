@@ -648,6 +648,20 @@ fn x86_emit(m: &mut crate::ir::Recorder, x: X86, imm: u32, v: &[Value]) -> R<Opt
     let both = |m: &mut crate::ir::Recorder, a: Value| m.simd(Shape::new(Lane::I8, VBits::B256), VOp::Concat, &[a, a]);
     let r = match x.op {
         "loadu" | "load" | "lddqu" => m.load(Type::Vec(w), v[0], 0),
+        // The intrinsic takes the high address first. The two halves
+        // need not be adjacent, aligned or in increasing address order.
+        "loadu2" => {
+            let lo = m.load(Type::Vec(VBits::B128), v[1], 0);
+            let hi = m.load(Type::Vec(VBits::B128), v[0], 0);
+            m.simd(sh, VOp::Concat, &[lo, hi])
+        }
+        "storeu2" => {
+            let lo = half(m, v[2], false);
+            let hi = half(m, v[2], true);
+            m.store(lo, v[1], 0);
+            m.store(hi, v[0], 0);
+            return Ok(None);
+        }
         "storeu" | "store" => {
             m.store(v[1], v[0], 0);
             return Ok(None);

@@ -176,7 +176,10 @@ pub fn compact_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> String {
     let marks: Vec<(usize, usize)> = memchr::memmem::find_iter(s, b"/*zust:")
         .filter(|&at| {
             let k = toks.partition_point(|t| t.2 <= at);
-            k >= n || toks[k].1 > at
+            // A doc example inside another comment must not turn into
+            // a standalone source location directive during compaction.
+            let from = if k == 0 { 0 } else { toks[k - 1].2 };
+            (k >= n || toks[k].1 > at) && find_comment(s, from, at + 2, |start, _| start == at) == at
         })
         .map(|at| (at, memchr::memmem::find(&s[at + 2..], b"*/").map_or(s.len(), |e| at + 2 + e + 2)))
         .collect();
@@ -426,11 +429,17 @@ pub fn member_position(s: &[u8], toks: &[(u8, usize, usize)], q: usize) -> bool 
 
 /// The first outer doc comment between two code tokens, if present. A comment's
 /// contents can themselves contain text that looks like a doc comment.
-fn doc_start(src: &[u8], mut at: usize, end: usize) -> usize {
+fn doc_start(src: &[u8], at: usize, end: usize) -> usize {
+    find_comment(src, at, end, |_, rest| {
+        rest.starts_with(b"///") && !rest.starts_with(b"////")
+            || rest.starts_with(b"/**") && !rest.starts_with(b"/***") && !rest.starts_with(b"/**/")
+    })
+}
+
+fn find_comment(src: &[u8], mut at: usize, end: usize, matches: impl Fn(usize, &[u8]) -> bool) -> usize {
     while at < end {
         let rest = &src[at..end];
-        if rest.starts_with(b"///") && !rest.starts_with(b"////")
-            || rest.starts_with(b"/**") && !rest.starts_with(b"/***") && !rest.starts_with(b"/**/") { return at; }
+        if matches(at, rest) { return at; }
         if rest.starts_with(b"//") {
             at += rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
         } else if rest.starts_with(b"/*") {
@@ -1872,6 +1881,20 @@ mod tests {
         // (nothing to take out: the same text)
         let plain = "fn a() {}\n    fn b() {}\n";
         assert_eq!(compact_with_spans(plain, None), plain);
+    }
+
+    #[test]
+    fn compact_does_not_promote_examples_to_source_directives() {
+        let src = concat!(
+            "/// A marker looks like `/*zust:line=12*/`.\n",
+            "/* example /*zust:line=34*/ still a comment */\n",
+            "fn f() {} // /*zust:pm*/\n",
+            "/*zust:line=56*/fn g() {}\n",
+            "const S: &str = \"/*zust:line=78*/\";\n",
+        );
+        let out = compact_with_spans(src, None);
+        assert_eq!(out, "\n\nfn f() {}\n/*zust:line=56*/fn g() {}\nconst S: &str = \"/*zust:line=78*/\";\n");
+        assert_eq!(crate::prep::hoist_marks(&out), vec![(4, 56)]);
     }
 
     /// A pruned item takes its outer doc comments with it: one left before the end of a module documents nothing

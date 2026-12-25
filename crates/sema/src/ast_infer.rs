@@ -861,7 +861,7 @@ fn infer_block(
                     match crate::program::strip_parens(expr) {
                         Expr::Block(None, false, inner) => block = inner,
                         Expr::Call(callee, _) => break Some((&**callee as *const Expr, id)),
-                        closure @ Expr::Closure(..) => break Some((closure as *const Expr, id)),
+                        tail @ (Expr::Closure(..) | Expr::Path(..)) => break Some((tail as *const Expr, id)),
                         _ => break None,
                     }
                 }
@@ -992,7 +992,7 @@ fn infer_block(
         s.scopes[0].push((name, v));
     }
     if prog.track_path_values {
-        // Option::map's one input follows the optional closure environment.
+        // The Option callback's one input follows the optional closure environment.
         if path_callback && let Some(&input) = pvars.last() {
             s.path_values.insert(input, PathNesting::PATH);
         }
@@ -2976,6 +2976,9 @@ impl Inf<'_> {
             {
                 self.unify_written(v, ty);
             }
+            if self.prog.track_path_values && let Some(path) = annotation.as_ref().and_then(|ty| self.written_path_type(ty)) {
+                self.path_values.insert(v, path);
+            }
             self.pat(p, v, None);
             let inferred = || self.closure_param_bounds.get(&(c as *const Expr as usize))?
                 .iter().find(|&&(input, _)| (input & crate::program::CLOSURE_INPUT) as usize == i).copied();
@@ -4003,6 +4006,12 @@ impl Inf<'_> {
                     // (a written type's Path, also for a pattern that takes the value apart: `let Some(p):
                     // Option<Arc<Path>> = ..` binds a path behind the Arc)
                     if self.prog.track_path_values {
+                        if matches!(pat, Pat::Ident(false, _, _, None)) && match ann_ty {
+                            Some(ty) => self.written_path_slice_type(ty),
+                            None => init.as_ref().is_some_and(|e| self.path_slice_value(e)),
+                        } {
+                            self.path_slice_vars.insert(v);
+                        }
                         let path = match ann_ty {
                             Some(ty) => self.written_path_type(ty),
                             None if matches!(pat, Pat::Ident(false, _, _, None))
@@ -4316,11 +4325,29 @@ impl Inf<'_> {
         bounds.next().is_none().then_some(bound)
     }
 
+    // A generic function returned as impl Parser can take its inputs and
+    // result from the unique callable blanket impl. Materialize this item
+    // before trying to infer a forwarding wrapper's hidden return type.
+    #[cold]
+    fn hint_opaque_fn_item(&mut self, value: u32, hint: Ty) {
+        let Ty::Fn(f) = hint else { return };
+        if self.gen_fns.last().is_none_or(|&(v, _, _)| v != value) {
+            return;
+        }
+        let Some((params, result)) = self.callable(value, f.params.len()) else { return };
+        for (var, ty) in params.into_iter().zip(f.params.iter().copied()).chain([(result, f.ret)]) {
+            let expected = self.known(ty);
+            self.unify(var, expected);
+        }
+        let start = self.gen_fns.len() - 1;
+        self.finish_gen_fns_from(start);
+    }
+
     /// A call in an opaque return position can infer its type arguments from
-    /// the trait it promises to its caller before checking a closure argument.
+    /// the trait it promises to its caller before checking a callable argument.
     #[cold]
     fn opaque_tail_call(&mut self, callee: &Expr, id: u32, args: &[Expr], written: &[GArg]) -> Option<u32> {
-        if !args.iter().any(|arg| matches!(crate::program::strip_parens(arg), Expr::Closure(..))) {
+        if !args.iter().any(|arg| matches!(crate::program::strip_parens(arg), Expr::Closure(..) | Expr::Path(..) | Expr::MethodCall(..))) {
             return None;
         }
         let (tr, expected, _) = self.opaque_closure_bound(callee)?;
@@ -4456,6 +4483,33 @@ impl Inf<'_> {
         Some(result)
     }
 
+    // Only adapters whose result implements the same trait with unchanged
+    // arguments can pass a callable hint on to their receiver. A mapping
+    // adapter can have a different output type.
+    #[cold]
+    fn forwards_callable_bound(&self, tr: &str, name: &str) -> bool {
+        let prog = self.prog;
+        let Some(id) = prog.blanket_method(name) else { return false };
+        let method = &prog.sigs[id as usize];
+        if method.trait_of.as_deref() != Some(tr) || method.params.first() != Some(&Ty::Param(0)) {
+            return false;
+        }
+        let Ty::Struct(result) = method.ret else { return false };
+        let Some(clauses) = prog.tdb.clauses.get(tr) else { return false };
+        let mut matches = clauses.iter().filter_map(|clause| {
+            let Ty::Struct(subject) = clause.self_ty? else { return None };
+            if prog.base_of(subject) != prog.base_of(result) { return None; }
+            let mut sol = vec![None; clause.n];
+            if !prog.match_ty_exact(Ty::Struct(subject), method.ret, &mut sol) { return None; }
+            Some(clause.args.as_ref().is_some_and(|args| {
+                prog.trait_ngen.get(tr) == Some(&(args.len() + 1)) && args.iter().enumerate().all(|(i, t)| {
+                    matches!(*t, Ty::Param(k) if sol.get(k as usize) == Some(&Some(Ty::Param((i + 1) as u8))))
+                })
+            }))
+        });
+        matches.next() == Some(true) && matches.next().is_none()
+    }
+
     #[cold]
     fn opaque_bound_call(&mut self, callee: &Expr, id: u32, args: &[Expr], written: &[GArg], tr: &str, expected: &[Ty]) -> Option<u32> {
         let prog = self.prog;
@@ -4478,7 +4532,7 @@ impl Inf<'_> {
             }
         }
         let arguments = args.iter().zip(&sig.params).map(|(arg, &param)| {
-            if matches!(crate::program::strip_parens(arg), Expr::Closure(..))
+            if matches!(crate::program::strip_parens(arg), Expr::Closure(..) | Expr::Path(..) | Expr::MethodCall(..))
                 && let Ty::Param(index) = param
                 && let Some((_, bounds)) = sig.generics.get(index as usize)
             {
@@ -4488,11 +4542,24 @@ impl Inf<'_> {
                         let ty = prog.partial_subst(prog.resolve_g(arg, &names).ok()?, &types);
                         (!prog.has_param(ty)).then_some(ty)
                     }).collect::<Option<Vec<_>>>()?;
-                    prog.tdb.closure_signature(prog, &tr, &args)
+                    prog.tdb.closure_signature(prog, &tr, &args).map(|hint| (tr, hint))
                 });
-                if let (Some(hint), None) = (hints.next(), hints.next()) {
+                if let (Some((tr, hint)), None) = (hints.next(), hints.next()) {
                     let var = self.known(hint);
-                    return self.expr_expected_var(arg, Some(var));
+                    if let Expr::MethodCall(recv, method, _, _, _) = crate::program::strip_parens(arg)
+                        && let Expr::Path(None, path) = crate::program::strip_parens(recv)
+                        && self.fn_by(path).is_some()
+                        && self.forwards_callable_bound(&tr, method)
+                    {
+                        let receiver = self.expr(recv);
+                        self.hint_opaque_fn_item(receiver, hint);
+                        self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
+                    }
+                    let actual = self.expr_expected_var(arg, Some(var));
+                    if matches!(crate::program::strip_parens(arg), Expr::Path(..)) {
+                        self.hint_opaque_fn_item(actual, hint);
+                    }
+                    return actual;
                 }
             }
             self.expr(arg)
@@ -4753,6 +4820,7 @@ impl Inf<'_> {
                 | Expr::Call(..)
                 | Expr::MethodCall(..)
                 | Expr::Match(..)
+                | Expr::If(..)
                 | Expr::Path(..)
                 | Expr::Macro(..)
                 | Expr::Try(_)
@@ -5091,6 +5159,12 @@ impl Inf<'_> {
                 k
             }
             "==" | "!=" => {
+                if adt && !self.prog.peq.is_empty()
+                    && let (Some(lhs), Some(rhs)) = (self.resolve(l), self.resolve(r))
+                    && self.prog.cross_instance_eq(lhs, rhs)
+                {
+                    return self.known(Ty::Bool);
+                }
                 let (fl, fr) = (self.find(l), self.find(r));
                 // (an object against a value of another type, `*a == 1` of an `a: &dyn Foo` with `trait Foo:
                 // PartialEq<i32>`: the supertrait's right-hand side, not one type)
@@ -5098,6 +5172,15 @@ impl Inf<'_> {
                 let dynish = |s: Option<Shape>| matches!(s, Some(Shape::Known(Ty::Dyn(_))));
                 let known = |this: &Self, f: u32| this.shape[f as usize].is_some() || this.int_lit[f as usize] || this.float_lit[f as usize];
                 let (sl, sr) = (self.shape[fl as usize], self.shape[fr as usize]);
+                // String has heterogeneous PartialEq impls. Leave an open closure
+                // argument for its call sites, e.g. |name| field.name == name.
+                if self.clo_depth != 0 && known(self, fl) != known(self, fr)
+                    && let Some(Shape::Known(Ty::Struct(id))) = sl.or(sr)
+                    && self.prog.structs[id as usize].name == "String"
+                    && self.prog.is_prelude_ty(Ty::Struct(id))
+                {
+                    return self.known(Ty::Bool);
+                }
                 if known(self, fl) && known(self, fr) && dynish(sl) != dynish(sr) {
                     if dynish(sl) {
                         self.object_literal(l, r, "PartialEq");
@@ -5912,7 +5995,15 @@ impl Inf<'_> {
                         None => self.adt_ctor(sid, None, vec![]),
                     }
                 }
-                None => self.fn_path_value(p),
+                None => {
+                    let value = self.fn_path_value(p);
+                    if self.opaque_tail.is_some_and(|(site, _)| std::ptr::eq(site, e))
+                        && let Some((_, _, hint)) = self.opaque_closure_bound(e)
+                    {
+                        self.hint_opaque_fn_item(value, hint);
+                    }
+                    value
+                }
             },
             Expr::Unary(op, x, span) => {
                 let v = self.expr(x);
@@ -6145,6 +6236,12 @@ impl Inf<'_> {
                     let v = self.expr_expected(x, expected);
                     let ret = self.ret;
                     self.unify(v, ret);
+                } else if self.clo_depth != 0 {
+                    // A bare return determines the closure's result even
+                    // inside a loop whose tail expression diverges.
+                    let unit = self.known(Ty::Unit);
+                    let ret = self.ret;
+                    self.unify(unit, ret);
                 }
                 self.known(Ty::Never)
             }
@@ -6337,6 +6434,12 @@ impl Inf<'_> {
                         self.path_values.insert(result, path);
                     }
                     return result;
+                }
+                if self.prog.track_path_values && matches!(name.as_str(), "sort" | "sort_unstable")
+                    && args.is_empty() && tf.is_empty() && self.named_trait.is_none()
+                    && (self.no_record == 0 || self.pos_record > 0) && self.path_slice_value(recv)
+                {
+                    self.path_ops.push((sp.at, expr_hash(e)));
                 }
                 if self.prog.track_path_values && matches!(name.as_str(), "starts_with" | "ends_with")
                     && args.len() == 1 && self.named_trait.is_none()
@@ -6850,9 +6953,9 @@ impl Inf<'_> {
                 // beside `impl Index<usize> for S` is the usize one's, whichever is written first; an unsuffixed integer
                 // literal is the one integer key's)
                 let mut id = first;
-                if let Some(group) = prog.overloads.get(&prog.names[first as usize])
-                    && group.iter().filter(|&&c| prog.sigs[c as usize].has_self).nth(1).is_some()
-                {
+                let overloads = prog.overloads.get(&prog.names[first as usize])
+                    .filter(|group| group.iter().filter(|&&c| prog.sigs[c as usize].has_self).nth(1).is_some());
+                if let Some(group) = overloads {
                     let i = pre_i.unwrap_or_else(|| self.expr(ix));
                     pre_i = Some(i);
                     let key = |c: u32| prog.sigs[c as usize].params.get(1).copied();
@@ -6871,8 +6974,21 @@ impl Inf<'_> {
                     }
                 }
                 if let Ty::Ref(_, out) = self.prog.sigs[id as usize].ret {
+                    let pt = self.prog.sigs[id as usize].params.get(1).copied().filter(|&pt| !self.prog.has_param(pt));
+                    // A unique Index<K> for Tree<T> constrains the key even when
+                    // Output depends on T. Resolve it before defaulting to usize.
+                    if self.prog.has_param(*out) && !base_prelude
+                        && let Some(key) = pt
+                        && overloads.is_none()
+                        && let Some((found, _, output)) = prog.index_method(Ty::Struct(sid), key, "index")
+                        && found == id && !prog.has_param(output) && !prog.mentions_assoc(output)
+                    {
+                        let i = pre_i.unwrap_or_else(|| self.expr(ix));
+                        let k = self.known(key);
+                        self.unify(i, k);
+                        return self.known(output);
+                    }
                     if !self.prog.has_param(*out) {
-                        let pt = self.prog.sigs[id as usize].params.get(1).copied().filter(|&pt| !self.prog.has_param(pt));
                         let i = pre_i.unwrap_or_else(|| self.expr(ix));
                         // (a usize index of the prelude type's own: not unified with the impl's key)
                         let own_index = base_prelude && own_impl(id) && self.resolve(i).is_none_or(|it| Some(it) != pt);
@@ -9632,6 +9748,10 @@ impl Inf<'_> {
     fn path_slice_value(&self, expr: &Expr) -> bool {
         match expr {
             Expr::Paren(inner) | Expr::Ref(_, inner) => self.path_slice_value(inner),
+            Expr::Macro(p, g, _) if macro_name(p) == "vec" => self.margs.get(&(g.as_ptr() as usize))
+                .and_then(|&key| self.keep[key].first()).is_some_and(|body| self.path_slice_value(body)),
+            Expr::Array(items) => !items.is_empty() && items.iter().all(|item| self.path_value(item)),
+            Expr::Repeat(value, _) => self.path_value(value),
             Expr::Path(None, path) if path.segs.len() == 1 => {
                 self.lookup(&path.segs[0].name).is_some_and(|v| self.path_slice_vars.contains(&v))
             }
@@ -10013,6 +10133,9 @@ impl Inf<'_> {
                     let k = self.known_g(p, &mut pv);
                     self.unify_argument(a, k);
                 }
+                // Method parameters can occur only in a callback bound, e.g.
+                // verify<F, T> with F: FnMut(&T) -> bool.
+                self.unify_fn_bounds(&method.generics, method.self_ty, &mut pv);
                 return self.known_g(method.ret, &mut pv);
             }
             self.pre_recv = Some((recv as *const Expr as usize, receiver));
@@ -11235,6 +11358,14 @@ impl Inf<'_> {
             None
         };
         let r = receiver.unwrap_or_else(|| self.expr(recv));
+        // Match the view used by lowering before primitive method
+        // inference can assign its fallback result to a closure body.
+        if n == "borrow" && args.is_empty() && tf.is_empty()
+            && let Some(receiver) = self.resolve(r)
+            && let Some(target) = self.prog.reflexive_borrow_target(receiver)
+        {
+            return self.known(Ty::Ref(false, intern(target)));
+        }
         // A method or function can also return an array. Use the receiver
         // inferred above so a nested method chain is visited only once.
         if n == "into_iter" && args.is_empty() && self.prog.struct_index.contains_key("IntoIter") {
@@ -11873,9 +12004,13 @@ impl Inf<'_> {
         // borrowed lookup the query instead has type &Q with K: Borrow<Q>.
         // An unsized Q cannot be the stored key. Leave K to insertions
         // and other uses, while retaining the method's result constraints.
-        if avs.len() == 1 && matches!(n, "get" | "get_mut" | "get_key_value" | "contains_key" | "remove")
+        if avs.len() == 1 && matches!(n, "get" | "get_mut" | "get_key_value" | "contains_key" | "contains" | "remove" | "take")
             && let Some(base) = sid.map(|s| self.prog.base_of(s))
-            && self.prog.structs[base as usize].name == "HashMap"
+            && match self.prog.structs[base as usize].name.as_str() {
+                "HashMap" | "BTreeMap" => !matches!(n, "contains" | "take"),
+                "HashSet" | "BTreeSet" => matches!(n, "get" | "contains" | "remove" | "take"),
+                _ => false,
+            }
             && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from)
             && matches!(self.resolve(avs[0]), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_))))
         {
@@ -11899,7 +12034,9 @@ impl Inf<'_> {
             let prog = self.prog;
             self.note_iterator_callback_bounds(recv, &prog.sigs[id as usize], args);
         }
-        if self.prog.path_option_map.is_some_and(|map| callee == Some(map))
+        if self.prog.track_path_values && (self.prog.path_option_map.is_some_and(|map| callee == Some(map))
+            || n == "and_then" && callee.is_some_and(|id| self.prog.names[id as usize] == "Option::and_then"
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)))
             && let ([argument], [callback]) = (args, avs.as_slice())
             && matches!(crate::program::strip_parens(argument), Expr::Closure(..))
             && let Some(path) = self.path_values.get(&r).or_else(|| self.path_values.get(&rv))

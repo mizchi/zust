@@ -2637,6 +2637,44 @@ pub fn read() -> u32 {
 }
 
 #[test]
+fn private_dependency_method_does_not_hide_reference_impl() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_ws_ref_visibility_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = dir.join("workspace.txt");
+    std::fs::write(&workspace, "lib arena arena.rs\nbin app app.rs arena\n").unwrap();
+    std::fs::write(dir.join("arena.rs"), r#"
+pub struct B;
+impl B {
+    fn grow(&self) -> u8 { 1 }
+    #[inline]
+    pub fn size(&self) -> u8 { 3 }
+}
+pub trait Alloc { fn grow(&self) -> u32; fn size(&self) -> u32; }
+impl Alloc for &B {
+    fn grow(&self) -> u32 { 2 }
+    fn size(&self) -> u32 { 4 }
+}
+pub fn inside(b: &B) -> u8 { b.grow() }
+"#).unwrap();
+    std::fs::write(dir.join("app.rs"), r#"
+use arena::Alloc;
+fn main() {
+    let b = &arena::B;
+    let outside: u32 = b.grow();
+    let size: u8 = b.size();
+    println!("{} {} {}", arena::inside(b), outside, size);
+}
+"#).unwrap();
+    let target = dir.join("target");
+    let crates = read_workspace(&workspace).unwrap();
+    let mut session = Session::new(Options { no_cache: true, edition: 2021, ..Options::default() });
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!(run(&target.join("app"), &dir, 0), ("1 2 3\n".to_string(), String::new(), Some(0)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn inherent_and_consumer_trait_methods_keep_distinct_symbols() {
     use zustc::session::{Options, Session, read_workspace};
 
@@ -4810,4 +4848,33 @@ fn main() {
     session.build_workspace(&crates, &target).unwrap();
     let (_, err, code) = run(&target.join("app"), &dir, 0);
     assert_eq!(code, Some(0), "{err}");
+}
+
+#[test]
+fn dependency_instance_uses_its_local_trait_import_with_tagged_lines() {
+    // The app's glob would shadow the extension if we looked up the call
+    // using the crate-relative line encoded for the dependency's object.
+    let (actual, expected) = zustc_and_rustc(
+        "dep_local_trait_import",
+        &[
+            ("ws.txt", "lib ext ext.rs edition=2021\nlib dep dep.rs ext edition=2021\nbin app app.rs dep edition=2021\n"),
+            ("ext.rs", r#"
+pub trait ByteExt { fn extend_byte(self) -> u32; }
+impl ByteExt for u8 { fn extend_byte(self) -> u32 { self as u32 + 10 } }
+"#),
+            ("dep.rs", r#"
+pub fn decode<T>(byte: u8, _: T) -> u32 {
+    use ext::ByteExt;
+    byte.extend_byte()
+}
+"#),
+            ("app.rs", r#"
+mod extra { pub trait ByteExt {} }
+use extra::*;
+fn main() { println!("{}", dep::decode(4, 1u32)); }
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "14\n");
 }

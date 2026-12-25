@@ -2945,6 +2945,19 @@ impl TraitDb {
             && clause.assocs.iter().any(|(name, value)| name == member && *value == signature.ret)
     }
 
+    /// A function item may use a method through the Fn blanket impl only
+    /// if its complete signature matches, even for a trait with no arguments.
+    pub fn callable_blanket_matches(&self, p: &Program, receiver: Ty, tr: &str) -> bool {
+        let arity = p.trait_ngen.get(tr).copied().unwrap_or(1).saturating_sub(1);
+        let Some(clause) = self.callable_blanket(tr, arity) else { return false };
+        let Some(signature) = self.callable_signatures.get(&clause.item) else { return false };
+        let Some((params, ret)) = p.callable_sig(receiver) else { return false };
+        let mut solution = vec![None; clause.n];
+        params.len() == signature.params.len()
+            && signature.params.iter().copied().zip(params).chain([(signature.ret, ret)])
+                .all(|(formal, actual)| p.match_ty_exact(formal, actual, &mut solution))
+    }
+
     /// Recover arguments of a callable blanket impl from the concrete closure's signature.
     #[cold]
     pub fn callable_receiver_trait_args(&self, p: &Program, receiver: Ty, tr: &str, known: &[Option<Ty>]) -> Option<Vec<Ty>> {

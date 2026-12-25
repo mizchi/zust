@@ -3,4 +3,5 @@ adler2
 cfg-if
 either
 fnv
+itoa
 rustc-hash

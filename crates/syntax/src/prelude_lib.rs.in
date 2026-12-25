@@ -504,6 +504,13 @@ pub fn __exr_option_as_deref<T: Deref>(option: &Option<T>) -> Option<&T::Target>
     }
 }
 
+pub fn __exr_result_as_deref<T: Deref, E>(result: &Result<T, E>) -> Result<&T::Target, &E> {
+    match result {
+        Ok(value) => Ok(Deref::deref(value)),
+        Err(error) => Err(error),
+    }
+}
+
 // (`r.as_deref()` / `r.as_deref_mut()` of a Result: what its Ok value derefs to, the error by reference
 // (parking_lot_core's build script, `match env::var("..").as_deref() { Ok("1") => .. }`). An overload for each
 // kind of Ok value, as an Option's above)
@@ -1837,6 +1844,14 @@ impl<T> Vec<T> {
         self.len -= hi - lo;
         __VecDrain { inner: r.into_iter(), borrow: PhantomData }
     }
+    pub fn extract_if<R: RangeBounds<usize>, F: FnMut(&mut T) -> bool>(&mut self, range: R, pred: F) -> __VecExtractIf<'_, T, F> {
+        let len = self.len;
+        let (start, end) = __std_slice_range(&range, len);
+        // Keep only the initialized prefix visible if the iterator is forgotten.
+        self.len = start;
+        __VecExtractIf { vec: self, index: start, end, len, pred }
+    }
+
     // `v.splice(a..b, it)`: the range's elements as an iterator; `it` is put in their place when that is dropped, as
     // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
     // (any range of usize, `v.splice(..0, it)` too, as std's `R: RangeBounds<usize>`)
@@ -4036,6 +4051,21 @@ pub fn __exr_box_new_in<T, A: Allocator>(value: T, allocator: A) -> __AllocBox<T
 pub fn __exr_box_new<T>(x: T) -> Box<T> {
     Box::new(x)
 }
+pub fn __exr_box_new_uninit<T>() -> Box<MaybeUninit<T>> {
+    Box::new(MaybeUninit::uninit())
+}
+pub fn __exr_box_write<T>(boxed: Box<MaybeUninit<T>>, value: T) -> Box<T> {
+    let ptr = Box::into_raw(boxed) as *mut T;
+    // MaybeUninit<T> has T's layout. Keep the allocation and initialize
+    // the slot before transferring ownership to the typed box.
+    unsafe {
+        ptr.write(value);
+        Box::from_raw(ptr)
+    }
+}
+pub unsafe fn __exr_box_assume_init<T>(boxed: Box<MaybeUninit<T>>) -> Box<T> {
+    unsafe { Box::from_raw(Box::into_raw(boxed) as *mut T) }
+}
 pub fn __exr_box_as_ref<T: ?Sized>(b: &Box<T>) -> &T {
     &**b
 }
@@ -5127,18 +5157,28 @@ impl<T> __FromIter for Vec<T> {
     }
 }
 
-// `Option<Vec<T>>` stops at the first None.
-impl<T> __FromIter for Option<Vec<T>> {
-    fn __from_iter<I: Iterator>(it: I) -> Option<Vec<T>> {
-        let mut it = it;
-        let mut v = Vec::new();
-        while let Some(x) = it.next() {
-            match x {
-                Some(y) => v.push(y),
-                None => return None,
+struct __ExrOptionValues<'a, I>(I, &'a mut bool);
+
+impl<I: Iterator<Item = Option<T>>, T> Iterator for __ExrOptionValues<'_, I> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        if *self.1 { return None; }
+        match self.0.next()? {
+            Some(value) => Some(value),
+            None => {
+                *self.1 = true;
+                None
             }
         }
-        Some(v)
+    }
+}
+
+impl<C> __FromIter for Option<C> {
+    fn __from_iter<I: Iterator>(input: I) -> Option<C> {
+        let mut missing = false;
+        let value: C = __ExrOptionValues(input, &mut missing).collect();
+        if missing { None } else { Some(value) }
     }
 }
 
@@ -7449,6 +7489,51 @@ impl<'a, T> ExactSizeIterator for __VecDrain<'a, T> {
 }
 
 impl<'a, T> FusedIterator for __VecDrain<'a, T> {}
+
+// The prefix up to vec.len is retained. The tail from index onwards
+// has not yet been visited. Each retained element moves at most once.
+pub struct __VecExtractIf<'a, T, F> {
+    vec: &'a mut Vec<T>,
+    index: usize,
+    end: usize,
+    len: usize,
+    pred: F,
+}
+
+impl<'a, T, F: FnMut(&mut T) -> bool> Iterator for __VecExtractIf<'a, T, F> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        while self.index < self.end {
+            let i = self.index;
+            let ptr = unsafe { self.vec.ptr.add(i) };
+            let take = (self.pred)(unsafe { &mut *ptr });
+            self.index += 1;
+            if take {
+                return Some(unsafe { ptr.read() });
+            }
+            if self.vec.len < i {
+                unsafe { self.vec.ptr.add(self.vec.len).write(ptr.read()); }
+            }
+            self.vec.len += 1;
+        }
+        None
+    }
+}
+
+impl<'a, T, F> Drop for __VecExtractIf<'a, T, F> {
+    fn drop(&mut self) {
+        // On early drop keep the unvisited part without running pred.
+        if self.vec.len < self.index {
+            while self.index < self.len {
+                unsafe { self.vec.ptr.add(self.vec.len).write(self.vec.ptr.add(self.index).read()); }
+                self.index += 1;
+                self.vec.len += 1;
+            }
+        } else {
+            self.vec.len = self.len;
+        }
+    }
+}
 
 // `Vec::splice`'s iterator: the removed elements. On its drop the ones not taken are dropped, then the replacement
 // and the tail go back into the Vec
@@ -13994,6 +14079,14 @@ pub fn __exr_path_ends_with<P: __AsPathStr>(path: &str, child: P) -> bool {
         if remaining.next_back() != Some(part) { return false; }
     }
     true
+}
+
+pub fn __exr_path_order(left: &&str, right: &&str) -> Ordering {
+    __exr_ordering::<()>(__exr_path_cmp(*left, *right))
+}
+
+pub fn __exr_path_buf_order(left: &PathBuf, right: &PathBuf) -> Ordering {
+    __exr_ordering::<()>(__exr_path_cmp(left.as_path(), right.as_path()))
 }
 
 pub fn __exr_path_cmp(left: &str, right: &str) -> i32 {
@@ -31709,6 +31802,24 @@ impl<F: FnMut(char) -> bool> Iterator for __MatchIndicesFn<F> {
     }
 }
 
+impl<F: FnMut(char) -> bool> DoubleEndedIterator for __MatchIndicesFn<F> {
+    fn next_back(&mut self) -> Option<(usize, &str)> {
+        let mut it = CharIndices { ptr: self.p, i: self.i, len: self.len };
+        while let Some((k, c)) = it.next_back() {
+            let n = self.len - k;
+            self.len = k;
+            let hit = match &self.set {
+                Some(set) => set.contains(&c),
+                None => (self.f)(c),
+            };
+            if hit {
+                return Some((k, __exr_sub::<()>(unsafe { self.p.add(k) }, n)));
+            }
+        }
+        None
+    }
+}
+
 fn __exr_str_match_indices_fn<G, F: FnMut(char) -> bool>(s: &str, f: F) -> __MatchIndicesFn<F> {
     __MatchIndicesFn { p: s.as_ptr(), len: s.len(), i: 0, f: f, set: None }
 }
@@ -31758,6 +31869,15 @@ impl<F: FnMut(char) -> bool> Iterator for __MatchesFn<F> {
     type Item = &str;
     fn next(&mut self) -> Option<&str> {
         match self.0.next() {
+            Some((_, m)) => Some(m),
+            None => None,
+        }
+    }
+}
+
+impl<F: FnMut(char) -> bool> DoubleEndedIterator for __MatchesFn<F> {
+    fn next_back(&mut self) -> Option<&str> {
+        match self.0.next_back() {
             Some((_, m)) => Some(m),
             None => None,
         }

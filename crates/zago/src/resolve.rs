@@ -66,6 +66,8 @@ pub struct GraphData {
     pub default_members: Vec<usize>,
     pub root: Option<usize>,
     pub ws_dir: PathBuf,
+    /// Cargo takes profiles only from the workspace root, even for a member invocation.
+    pub(crate) profiles: crate::toml::Table,
     /// "1", "2" or "3"
     pub resolver: String,
     /// the members `-p` (or `--workspace`) selected, in their order: what a build, check or test builds in place of
@@ -252,14 +254,17 @@ fn load_inner(manifest_path: &Path, locked: bool, action: &mut Option<&'static s
     let start_dir = manifest::normalize(manifest_path.parent().unwrap());
     // (the workspace first: this manifest's, or a parent's that has this package as a member; then the package,
     //  whose fields may be inherited from it)
-    let mut ws: Option<Workspace> = manifest::workspace_of(&manifest::read(manifest_path)?, &start_dir);
+    let mut root_table = manifest::read(manifest_path)?;
+    let mut ws: Option<Workspace> = manifest::workspace_of(&root_table, &start_dir);
     if ws.is_none() {
         let mut d = start_dir.clone();
         while d.pop() {
             let c = d.join("Cargo.toml");
             if c.is_file() {
-                if let Some(w) = manifest::workspace_of(&manifest::read(&c)?, &d) {
+                let parent = manifest::read(&c)?;
+                if let Some(w) = manifest::workspace_of(&parent, &d) {
                     if ws_members(&w)?.contains(&start_dir) {
+                        root_table = parent;
                         ws = Some(w);
                     }
                     break;
@@ -298,7 +303,11 @@ fn load_inner(manifest_path: &Path, locked: bool, action: &mut Option<&'static s
             Some("2021") => "2".into(),
             _ => "1".into(),
         });
-    let mut g = GraphData { pkgs: vec![], edges: vec![], members: vec![], default_members: vec![], root: None, ws_dir: ws_dir.clone(), resolver, packages: vec![] };
+    let profiles = match root_table.remove("profile") {
+        Some(crate::toml::Value::Table(table)) => table,
+        _ => Default::default(),
+    };
+    let mut g = GraphData { profiles, pkgs: vec![], edges: vec![], members: vec![], default_members: vec![], root: None, ws_dir: ws_dir.clone(), resolver, packages: vec![] };
     // (locked package → loaded package)
     let mut of_lock: BTreeMap<usize, usize> = BTreeMap::new();
     // (path packages: the directory of each name and version, found through the members' path dependencies)

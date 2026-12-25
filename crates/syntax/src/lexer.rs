@@ -2653,6 +2653,27 @@ mod aliased {
     }
 
     #[test]
+    fn pattern_paths_follow_prelude_reexports_in_a_wrapped_dependency() {
+        let src = "mod d {
+    pub mod exports {
+        pub use core::{option::Option::{Some, None}, result::Result::{Ok, Err}, ops::Range};
+    }
+}
+fn run(value: Option<u32>) -> Result<u32, u32> {
+    let ::d::exports::Range { start, end } = 0..10;
+    match value {
+        ::d::exports::Some(n) => ::d::exports::Ok(n + start),
+        ::d::exports::None => ::d::exports::Err(end),
+    }
+}
+";
+        let out = ren(src);
+        for path in ["ops::Range", "option::Option::Some", "option::Option::None", "result::Result::Ok", "result::Result::Err"] {
+            assert!(out.contains(&format!("core::{path}")), "{out}");
+        }
+    }
+
+    #[test]
     fn each_glob_is_limited_by_the_importers_visibility() {
         let src = "mod d {
     pub mod p {
@@ -2694,27 +2715,6 @@ fn main() {}
     /// A path to a module's private item still names it (the test harness calls `b::foo()` for a private
     /// `#[test] fn foo`; whether it may is E0603's check); a glob still brings only what is visible
     /// (tests/ui test-attrs/issue-52557.rs: `use a::*; use b::*;` with b's `foo` private is a's `foo`)
-    #[test]
-    fn pattern_paths_follow_prelude_reexports_in_a_wrapped_dependency() {
-        let src = "mod d {
-    pub mod exports {
-        pub use core::{option::Option::{Some, None}, result::Result::{Ok, Err}, ops::Range};
-    }
-}
-fn run(value: Option<u32>) -> Result<u32, u32> {
-    let ::d::exports::Range { start, end } = 0..10;
-    match value {
-        ::d::exports::Some(n) => ::d::exports::Ok(n + start),
-        ::d::exports::None => ::d::exports::Err(end),
-    }
-}
-";
-        let out = ren(src);
-        for path in ["ops::Range", "option::Option::Some", "option::Option::None", "result::Result::Ok", "result::Result::Err"] {
-            assert!(out.contains(&format!("core::{path}")), "{out}");
-        }
-    }
-
     #[test]
     fn a_path_names_a_private_item() {
         let src = "mod a {\n    pub fn foo() -> bool { true }\n}\nmod b {\n    fn foo() {}\n}\nuse a::*;\nuse b::*;\npub fn conflict() { let _: bool = foo(); }\nfn run() { b::foo(); }\nfn main() {}\n";
@@ -8889,7 +8889,7 @@ fn renames_std(src: &str) -> bool {
             let r = r.strip_prefix("::").unwrap_or(r);
             let r = r.trim_start();
             let root_tail = ["std", "core", "alloc"].iter().find_map(|root| r.strip_prefix(root)).map(str::trim_start);
-            if root_tail.is_some_and(|tail| tail.starts_with(';')) {
+            if root_tail.is_some_and(|tail| tail.starts_with(';') || tail.starts_with("as ")) {
                 return true;
             }
             let standard_root = r.starts_with("Option::") || r.starts_with("Result::")
@@ -9819,6 +9819,10 @@ fn rename_module_collisions_pass(
     let mut alias_pub: Vec<(usize, Vec<u8>)> = vec![];
     // (a `use` in a block (a fn body) names the module in that block only: (its `{`, its `}`, the name, the module))
     let mut block_alias: Vec<(usize, usize, Vec<u8>, usize, usize)> = vec![];
+    // cfg lowers renamed standard crates to absolute imports. Resolve
+    // later uses through them without changing the spelling checked by
+    // import diagnostics, including imports in child modules.
+    let mut standard_roots = LMap::default();
     let mut atomic_module_aliases = LSet::default();
     let mut explicit_atomic_imports = Vec::new();
     let mut sync_uses = Vec::new();
@@ -9847,6 +9851,13 @@ fn rename_module_collisions_pass(
         let block = block_of[k];
         let lead = use_lead(k);
         for (i, (path, local)) in items.iter().enumerate() {
+            if lead && block == own && sc == crate_root(sc)
+                && let [name] = path.as_slice()
+                && matches!(name.as_slice(), b"std" | b"core" | b"alloc")
+                && local != name && local != b"_"
+            {
+                standard_roots.insert((sc, local.clone()), name.clone());
+            }
             if local.as_slice() == b"*" {
                 glob_uses.push((sc, k, path.clone(), pub_before(&toks, s, k), lead));
                 continue;
@@ -10579,6 +10590,17 @@ fn rename_module_collisions_pass(
     let use_names = names_with!(&final_globs, &no_imports);
     for (&(k, _), (mut items, selfs)) in use_ranges.iter().zip(std::mem::take(&mut walked)) {
         let sc = scope_of(k);
+        if !standard_roots.is_empty() {
+            let root = crate_root(sc);
+            for (path, _) in &mut items {
+                if let [first, _, ..] = path.as_mut_slice()
+                    && let Some(name) = standard_roots.get(&(root, first.clone()))
+                    && (use_lead(k) || resolve_path(sc, std::slice::from_ref(first), k, &use_names, false).is_none())
+                {
+                    first.clone_from(name);
+                }
+            }
+        }
         if !sync_aliases.is_empty() {
             for (path, _) in &mut items {
                 if let Some(full) = resolve_sync(k, path, use_lead(k), &use_names, &sync_aliases) {
@@ -11487,6 +11509,19 @@ fn rename_module_collisions_pass(
         } else {
             NS_ANY
         };
+        // The extern prelude exposes a root crate alias in child
+        // modules too. Preserve the full standard path for types like
+        // alloc::vec::Drain, unless a nearer binding shadows that alias.
+        if !standard_roots.is_empty() && !leading && segs.len() > 1
+            && let Some(root) = standard_roots.get(&(crate_root(sc), segs[0].clone()))
+            && resolve_path(sc, &segs[..1], k, &names, false).is_none()
+            && !block_imports_of(&segs[0]).any(|b| b.0 < k && k < b.1 && b.2 == segs[0] && b.4 == sc && b.5 & NS_TYPE != 0)
+            && (sc == crate_root(sc) || !explicit_module_imports.contains(&(sc, segs[0].clone())))
+        {
+            repl.push((k, k, root.clone()));
+            k = j + 1;
+            continue;
+        }
         // An imported standard module has no source module ID. Honor its lexical
         // binding before falling back to a same-named module at the crate root.
         if !leading && segs.len() == 2 && (matches!(segs[1].as_slice(), b"spin_loop_hint" | b"write" | b"replace")

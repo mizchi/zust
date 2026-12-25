@@ -266,6 +266,8 @@ fn x86_sig(x: X86) -> Option<(Vec<SArg>, Ty)> {
         // (shifts by the low 64 bits of a 128-bit count; by each lane's own count)
         "sll" | "srl" | "sra" if lane_suffix => Some((vec![V(x.bits), V(128)], Ty::Vec(x.bits))),
         "sllv" | "srlv" | "srav" | "mulhi" | "mulhrs" | "sad" | "maddubs" | "dp" => vs(2),
+        "storeu2" if x.bits == 256 && x.suffix == "m128i" => Some((vec![pm(Ty::Vec(128)), pm(Ty::Vec(128)), V(256)], Ty::Unit)),
+        "loadu2" if x.bits == 256 && x.suffix == "m128i" => Some((vec![pc(Ty::Vec(128)), pc(Ty::Vec(128))], Ty::Vec(256))),
         "storeu" | "store" if lane_suffix => Some((vec![pm(mem), V(x.bits)], Ty::Unit)),
         // (`_mm_storel_epi64(p, a)` / `_mm_loadl_epi64(p)`: the low 64 bits, through a `*mut __m128i` / `*const __m128i`;
         // the load zeroes the high half (base64's)

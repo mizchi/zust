@@ -150,7 +150,7 @@ impl Known {
         }
     }
 
-    fn imply_outlives(&mut self, ty: &PTy, region: &str) {
+    pub(crate) fn imply_outlives(&mut self, ty: &PTy, region: &str) {
         let (mut lifetimes, mut params, mut vague) = (vec![], vec![], false);
         self.components(ty, &mut lifetimes, &mut params, &mut vague, 0);
         self.pairs.extend(lifetimes.into_iter().chain(params).map(|component| (component, region.to_string())));
@@ -393,7 +393,7 @@ impl Known {
             return None;
         }
         let args = last.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.clone()) } else { None }).collect();
-        Some(WfObl { tr: last.name.clone(), args, sub, known: self.pairs.clone(), vague: self.vague.clone(), line })
+        Some(WfObl { tr: last.name.clone(), args, sub, known: self.pairs.clone(), vague: self.vague.clone(), line, col: 0 })
     }
 
     /// The trait objects in t: each object's lifetime (written, else the default: the reference around it, else

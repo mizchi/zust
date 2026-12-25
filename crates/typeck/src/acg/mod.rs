@@ -96,11 +96,18 @@ pub const SP: Sp = crate::parse::Pos { line: 0, col: 0 };
 /// Offsets from the parsed item's coordinates to the file's coordinates.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ItemOrigin {
+    /// Diagnostics and emitted locations may use tagged crate-relative lines.
     pub line_base: u32,
+    /// Import scopes always index the combined source.
+    pub scope_line_base: u32,
     pub first_col: u32,
 }
 
 impl ItemOrigin {
+    fn scope_pos(self, sp: Sp) -> (u32, u32) {
+        Self { line_base: self.scope_line_base, ..self }.diagnostic_pos(sp)
+    }
+
     pub fn diagnostic_pos(self, sp: Sp) -> (u32, u32) {
         let col = sp.col + 1 + if sp.line == 1 { self.first_col } else { 0 };
         (self.line_base + sp.line, col)
@@ -1630,7 +1637,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     if let (Some(closure), Some(bounds)) = (prog.closures.get(&body_id), closure_param_bounds) {
         add_inferred_closure_params(prog, &mut gen_params, f, &sig, &env, closure.n_parent, fnptr, &bounds);
     }
-    let ((lets, _, _), margs, mut texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.line_base, origin.first_col)), f.sig.ret.as_ref(), path_callback, &path_captures);
+    let ((lets, _, _), margs, mut texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.scope_line_base, origin.first_col)), f.sig.ret.as_ref(), path_callback, &path_captures);
     // (an inference E0689 at a method call, `5.abs()`: rustc's type check reports it at the call, so an error the check
     // finds before the call comes first, `W(3)` of a `struct W<A: Tr>` that no impl of Tr for an integer meets (E0277))
     let ambiguous = ambiguous.map(|(pos, message)| {
