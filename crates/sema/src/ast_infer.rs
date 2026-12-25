@@ -9397,6 +9397,14 @@ impl Inf<'_> {
         // Self, by std's `impl<I: Iterator + ?Sized> Iterator for &mut I` (cc))
         let boxed = matches!(self.shape[root as usize], Some(Shape::Known(Ty::Dyn(_) | Ty::Box(Ty::Dyn(_)))))
             .then(|| if matches!(self.resolve(r), Some(Ty::Ref(true, Ty::Dyn(_)))) { r } else { self.auto_deref(r, None).0 });
+        // (`b.as_ref()` of a `Box<dyn AsRef<[u8]>>` is the Box's, `&dyn AsRef<[u8]>`: the object's own comes after it,
+        // `b.as_ref().as_ref()`)
+        if let Some(boxed) = boxed
+            && matches!(n, "as_ref" | "as_mut") && args.is_empty() && tf.is_empty() && self.prog.user_trait_methods(n).is_empty()
+            && let Some(Ty::Box(object @ Ty::Dyn(_))) = self.resolve(boxed)
+        {
+            return self.known(Ty::Ref(n == "as_mut", object));
+        }
         if let Some(boxed) = boxed
             && let Some(t @ (Ty::Box(Ty::Dyn(_)) | Ty::Ref(true, Ty::Dyn(_)))) = self.resolve(boxed)
             && let Some(id) = self.prog.boxed_dyn_iterator_method(t, n)

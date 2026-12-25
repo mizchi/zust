@@ -6754,6 +6754,12 @@ impl Cx<'_> {
                 // through the glue of the entries below)
                 let program = matches!(t, Ty::Struct(s) if self.std_struct_name(s).is_empty());
                 supers && program && self.cmp_impl(tr, t, r).is_none()
+            } else if tr == "AsRef" {
+                // (std's AsRef by its target, `Vec<u8>` to `dyn AsRef<[u8]>` and not to `dyn AsRef<str>`)
+                let bound = crate::types::dyn_autos(tr0).0;
+                !self.prog.implements(t, bound)
+                    || !self.prog.has_param(t) && self.prog.tdb.holds(self.prog, t, bound) == crate::traits::Ans::No
+                    || targs.first().is_some_and(|&target| self.prog.as_ref_of_others(t, target))
             } else {
                 !self.prog.implements(t, tr)
             };
@@ -6835,6 +6841,20 @@ impl Cx<'_> {
                     }
                 }
                 let ds = &self.prog.sigs[d as usize];
+                // (std's AsRef, whose impls for std's types the compiler has without a fn: the glue that calls as_ref)
+                if ds.trait_of.as_deref() == Some("AsRef") && !self.prog.is_user_fn(d)
+                    && let (&[target], Some(&glue), Some(&text)) = (targs.as_slice(), self.prog.index.get("__exr_dyn_as_ref"), self.prog.index.get("__exr_dyn_as_ref_text"))
+                {
+                    // (a PathBuf's to a Path, which the prelude has as str: checked above by the names)
+                    let path = matches!(self.strip_refs(t), Ty::Struct(s) if self.std_struct_name(s) == "PathBuf");
+                    let (fid, _) = if path && target == Ty::Str {
+                        self.resolve_call(text, &recv, vec![Some(t)], None, span)?
+                    } else {
+                        self.resolve_call(glue, &recv, vec![Some(t), Some(target)], None, span)?
+                    };
+                    fns.push(fid);
+                    continue;
+                }
                 // (generics of its own past those of its trait's: a supertrait's `position<P>` of Iterator through a
                 // `dyn IterTrait<'a, T>` has none, whatever the object's arguments are)
                 let own_from = ds.trait_of.as_deref().and_then(|dt| self.prog.trait_ngen.get(dt).or_else(|| self.prog.trait_ngen.get(dt.rsplit("::").next().unwrap_or(dt)))).copied();

@@ -5785,6 +5785,24 @@ fn a_default_fn_checks_the_arguments_it_types() {
 }
 
 #[test]
+fn an_as_ref_object_is_made_of_types_with_that_target() {
+    // (tests/acg/dyn_as_ref.rs has the ones that are accepted)
+    let items = "struct S; impl AsRef<str> for S { fn as_ref(&self) -> &str { \"\" } }";
+    for (body, want) in [
+        ("let _b: Box<dyn AsRef<[u8]>> = Box::new(5u8);", "the trait `AsRef` is not implemented for `u8`"),
+        ("let _b: Box<dyn AsRef<str>> = Box::new(vec![1u8]);", "the trait `AsRef` is not implemented for `Vec<u8>`"),
+        ("let _b: Box<dyn AsRef<[u8]>> = Box::new(vec![1u16]);", "the trait `AsRef` is not implemented for `Vec<u16>`"),
+        ("let _b: &dyn AsRef<[u8]> = &S;", "the trait `AsRef` is not implemented for `S`"),
+        // (what the object refers to is borrowed as long as it is)
+        ("let b: Box<dyn AsRef<[u8]>> = { let v = vec![1u8]; Box::new(&v[..]) }; b.as_ref().as_ref().len();", "`v` does not live long enough"),
+    ] {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        let msg = s.check(&format!("{items} fn main() {{ {body} }}")).first().map(|d| d.msg.clone());
+        assert!(msg.as_ref().is_some_and(|msg| msg.contains(want)), "{body}: {msg:?}");
+    }
+}
+
+#[test]
 fn a_borrow_that_ends_in_a_closure_is_not_in_its_result() {
     // (rustc accepts the first of each and rejects the second)
     let check = |src: &str| {

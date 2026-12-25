@@ -21505,6 +21505,13 @@ impl AsRef<str> for String {
         self.as_str()
     }
 }
+// (`&v as &dyn AsRef<[u8]>`: the vtable entry, also for a type whose as_ref the compiler makes itself)
+fn __exr_dyn_as_ref<S: AsRef<X>, X: ?Sized>(s: &S) -> &X {
+    s.as_ref()
+}
+fn __exr_dyn_as_ref_text<S>(s: &S) -> &str {
+    s.as_ref()
+}
 pub trait AsMut {
     fn as_mut(&mut self) -> &mut Self;
 }

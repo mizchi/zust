@@ -9831,6 +9831,12 @@ impl Program {
             while let Ty::Ref(_, i) = b {
                 b = *i;
             }
+            // (`dyn AsRef<[u8]>` itself, `f(&*b)` of a `f<T: AsRef<[u8]> + ?Sized>(t: &T)`)
+            if let Ty::Dyn(object) = b && !self.user_traits.contains("AsRef")
+                && crate::types::dyn_autos(object).0.strip_prefix("AsRef").is_some_and(|x| x.chars().filter(|c| !c.is_whitespace()).eq(inner.chars()))
+            {
+                return true;
+            }
             // Box<T> implements AsRef<T>, including unsized slices.
             if let Ty::Box(target) = b && !self.user_traits.contains("AsRef")
                 && inner.strip_prefix('<').and_then(|want| want.strip_suffix('>'))
@@ -12973,6 +12979,25 @@ impl Program {
             self.implements(t, tr).then_some(id)
         });
         found.next().filter(|_| found.next().is_none())
+    }
+
+    /// Whether the program's impls of std's AsRef for t (or what it refers to) are all for other targets than `target`
+    pub fn as_ref_of_others(&self, t: Ty, target: Ty) -> bool {
+        let mut t = t;
+        while let Ty::Ref(_, inner) = t {
+            t = *inner;
+        }
+        let mut other = false;
+        for (of, args, generics) in self.impl_targs.get("AsRef").into_iter().flatten() {
+            let mut sol = vec![None; *generics];
+            if self.match_ty(*of, t, &mut sol) {
+                if args.first().is_none_or(|&a| self.match_ty(a, target, &mut sol)) {
+                    return false;
+                }
+                other = true;
+            }
+        }
+        other && !matches!(t, Ty::Struct(sid) if self.is_prelude_struct(sid))
     }
 
     /// The arguments of the trait tr's one impl for t, `u8` of `impl P<u8> for H` (none where it has several, or a

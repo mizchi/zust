@@ -5653,6 +5653,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("reduce") {
         need.insert("fold");
     }
+    // (an object of std's AsRef, `Box<dyn AsRef<[u8]>>` (ar_archive_writer): the declaration its table is built from,
+    // and the glue of the table's entry)
+    if sc.has("dyn AsRef") || sc.has("dyn std::convert::AsRef") || sc.has("dyn core::convert::AsRef") {
+        op_impls.push("AsRef");
+        need.extend(["AsRef", "as_ref", "__exr_dyn_as_ref", "__exr_dyn_as_ref_text"]);
+    }
     if need.contains("__CowOsStr") || need.contains("__BoxPath") {
         op_impls.push("AsRef");
         need.extend(["AsRef", "as_ref"]);
