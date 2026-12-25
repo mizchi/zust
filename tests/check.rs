@@ -1421,6 +1421,29 @@ fn main() {
 }
 
 #[test]
+fn pinned_iteration_borrows_the_owner_and_preserves_element_lifetimes() {
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let valid = r#"
+use std::pin::Pin;
+fn from_owner(p: &Pin<Box<[u8; 2]>>) -> &u8 { p.iter().next().unwrap() }
+fn element<'a>(p: &Pin<Box<[&'a u8; 2]>>) -> &'a u8 { *p.iter().next().unwrap() }
+fn main() {}
+"#;
+    let diagnostics = check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for body in [
+        "let p = Box::pin([1u8, 2]); p",
+        "let p = Box::pin([1u8, 2]); let r = &p; r",
+        "Box::pin([1u8, 2])",
+    ] {
+        let diagnostics = check(&format!("fn bad() -> &'static u8 {{ {body}.iter().next().unwrap() }} fn main() {{}}"));
+        assert!(format!("{diagnostics:?}").contains("E0515"), "{diagnostics:?}");
+    }
+    let diagnostics = check("fn main() { let p = Box::pin([1u8]); let mut it = p.iter(); drop(p); let _ = it.next(); }");
+    assert!(format!("{diagnostics:?}").contains("cannot move out"), "{diagnostics:?}");
+}
+
+#[test]
 fn pinned_array_indexing_requires_unsafe_and_respects_unpin() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let valid = include_str!("acg/pinned_array_unchecked.rs");
