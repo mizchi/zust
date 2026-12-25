@@ -9279,6 +9279,43 @@ fn copying_a_shared_receiver_field_does_not_borrow_the_deref_wrapper() {
 }
 
 #[test]
+fn copying_a_shared_field_through_deref_mut_releases_the_receiver() {
+    let src = r#"
+struct Data { v: Vec<u8> }
+struct State<'a> { data: &'a Data, n: u8 }
+struct Wrapper<'a>(State<'a>);
+impl<'a> std::ops::Deref for Wrapper<'a> {
+    type Target = State<'a>;
+    fn deref(&self) -> &State<'a> { &self.0 }
+}
+impl<'a> std::ops::DerefMut for Wrapper<'a> {
+    fn deref_mut(&mut self) -> &mut State<'a> { &mut self.0 }
+}
+impl State<'_> { fn change(&mut self) { self.n += 1; } }
+impl Wrapper<'_> {
+    fn read(&mut self) -> u8 {
+        let x = &self.data.v[0];
+        self.change();
+        *x
+    }
+}
+fn main() {}
+"#;
+    for good in [src.to_string(), src.replace("let x = &self.data", "let data = self.data; let x = &data")] {
+        let diagnostics = check(&good);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for bad in [
+        src.replace("&'a Data", "&'a mut Data"),
+        src.replace("&self.data.v[0]", "&self.data").replace("*x", "x.v[0]"),
+        src.replace("&'a Data", "Data, other: &'a u8"),
+    ] {
+        let diagnostics = check(&bad);
+        assert!(diagnostics.iter().any(|(_, message)| message.contains("also borrowed as immutable")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn part97_moves_of_values_whose_shared_references_are_borrowed() {
     // (a borrow through a shared reference a value holds is not of the value: the value may be moved while it lives
     // (lock_api's `let raw = &s.mutex.raw; mem::forget(s);`, rustc's ignore_borrow))
