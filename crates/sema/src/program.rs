@@ -1244,6 +1244,8 @@ pub(crate) enum PathWrapper {
 
 impl PathNesting {
     pub(crate) const PATH: Self = Self(0);
+    // A distinct leaf for impl Iterator<Item = &Path>. No wrapper has tag 00.
+    pub(crate) const PATH_ITERATOR: Self = Self(4);
 
     pub(crate) fn wrap(self, wrapper: PathWrapper) -> Option<Self> {
         // Each wrapper uses two bits. The outermost wrapper is in the low bits.
@@ -1486,6 +1488,8 @@ pub struct Program {
     /// `borrow::*`; fn bodies' too; of the whole program, not each scope's): `x.borrow()` by std's impls of it
     /// (borrow_rewrite), else rustc's E0599 where no bound of the receiver's type parameter names it
     pub borrow_imported: bool,
+    /// Imports of Any where its blanket type_id competes with an inherent method.
+    pub any_import_scopes: Vec<crate::lexer::UseScope>,
     /// Source scopes that import the standard BorrowMut trait.
     pub borrow_mut_scopes: Vec<crate::lexer::UseScope>,
     /// Source scopes that bind the standard trait under the name `Borrow`.
@@ -2188,6 +2192,36 @@ pub struct AssocDef {
     pub fn_bound: Option<(Vec<Ty>, Ty)>,
 }
 
+/// Spell the subset of associated definitions that can be inserted
+/// into a textual object binding without losing qualifiers or binders.
+fn object_assoc_text(value: &TySyn, depth: usize) -> Option<String> {
+    if depth > 16 { return None; }
+    match value {
+        TySyn::Named(name) => Some(name.clone()),
+        TySyn::Prim(Ty::Unit) => Some("()".into()),
+        TySyn::Prim(ty) => {
+            let name = format!("{ty:?}").to_ascii_lowercase();
+            (Ty::prim(&name) == Some(*ty)).then_some(name)
+        }
+        TySyn::App(name, args) if !args.is_empty() => {
+            let args = args.iter().map(|arg| object_assoc_text(arg, depth + 1)).collect::<Option<Vec<_>>>()?;
+            Some(format!("{name}<{}>", args.join(", ")))
+        }
+        TySyn::Assoc(base, assoc) => {
+            let TySyn::Named(param) = base.as_ref() else { return None };
+            let (assoc, owner) = crate::ast_types::split_trait_assoc(assoc);
+            let assoc = assoc.trim_start_matches(crate::ast_types::NO_STD_ASSOC);
+            if assoc.contains([':', '#']) || param == "Self" { return None; }
+            Some(match owner {
+                Some(tr) if !tr.contains(['<', ':', '#']) => format!("<{param} as {tr}>::{assoc}"),
+                Some(_) => return None,
+                None => format!("{param}::{assoc}"),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// t with `Self::X` (the impl's self type's X) replaced by the impl's own definition of X (own), recursively
 fn own_assoc_syn(t: &TySyn, self_ty: &TySyn, own: &[(String, Vec<String>, TySyn)], depth: u32) -> TySyn {
     if depth > 8 {
@@ -2211,6 +2245,20 @@ fn own_assoc_syn(t: &TySyn, self_ty: &TySyn, own: &[(String, Vec<String>, TySyn)
                 }
                 None => t.clone(),
             }
+        }
+        // Forwarding impls often bind an object to Self::Output where the
+        // associated value is T::Output. Keep T visible to dyn_canon so
+        // the projection is instantiated with the impl's type argument.
+        TySyn::Dyn(bounds) => {
+            let receiver = match self_ty {
+                TySyn::Named(name) => name.as_str(),
+                _ => "Self",
+            };
+            let text = crate::ast_types::rewrite_object_projections(bounds, receiver, |member| {
+                let (_, _, value) = own.iter().find(|(name, params, _)| name == member && params.is_empty())?;
+                object_assoc_text(value, 0)
+            });
+            text.map_or_else(|| t.clone(), TySyn::Dyn)
         }
         TySyn::Ref(m, i) => TySyn::Ref(*m, Box::new(r(i))),
         TySyn::Ptr(m, i) => TySyn::Ptr(*m, Box::new(r(i))),
@@ -3931,6 +3979,7 @@ impl Program {
     /// its fn's). None when no blanket method's name is given twice, where nothing depends on it
     pub fn scope_guard(&self, body: u32) -> Option<ScopeGuard> {
         if self.hoisted_traits.is_empty()
+            && self.deferred_blanket_imports.is_none()
             && (self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty()))
             && self.blanket_item_crate.is_empty()
             && self.own_src.is_empty()
@@ -5166,6 +5215,7 @@ impl Program {
             op_imports: 0,
             index_imports: 0,
             borrow_imported: false,
+            any_import_scopes: vec![],
             borrow_mut_scopes: vec![],
             borrow_name_scopes: vec![],
             impl_selfs: FxMap::default(),
@@ -7141,6 +7191,14 @@ impl Program {
                     }
                 }
                 p.add_to_group(last);
+                // The source spells both Cow<[T]> and Cow<T> as Cow. Index a
+                // user method under its resolved prelude representation too.
+                if ii < user && name.starts_with("Cow::") && p.cow_slice_base.is_some()
+                    && let Some(Ty::Struct(id)) = self_ty
+                    && p.cow_sized_base == Some(p.base_of(id))
+                {
+                    p.index.entry(format!("__CowSized::{}", &name[5..])).or_insert(p.names.len() as u32);
+                }
                 p.index.insert(name.clone(), p.names.len() as u32);
                 p.names.push(name.clone());
                 p.item_of.push((!ss.is_extern).then_some(ii as u32));
@@ -7995,6 +8053,13 @@ impl Program {
                 let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                 let resolved = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok());
                 p.record_impl_head(sid, tr, sm, resolved);
+                if p.is_prelude_cow_slice(sid) && let Some(Ty::Struct(id)) = resolved {
+                    let base = p.base_of(id);
+                    if p.cow_sized_base == Some(base) {
+                        p.impls.insert((base, tr.clone()));
+                        p.record_impl_head(base, tr, sm, resolved);
+                    }
+                }
             }
             // (all of its lifetimes 'static: `impl Copy for Foo<'static>`, `impl Copy for Foo<&'static u32>` (a path
             // written without lifetimes is no lifetime of its own). One with others (`impl<'b> Copy for Foo<'static,
@@ -10070,6 +10135,21 @@ impl Program {
             name = alias;
         }
         false
+    }
+
+    /// Remember the written item type before resolving an opaque iterator to its concrete adapter.
+    pub fn record_path_iterator(&mut self, id: u32, bounds: &[crate::parse::Bound]) {
+        use crate::parse::{Bound, GArg};
+        if self.track_path_values && bounds.iter().any(|bound| {
+            let Bound::Trait(false, p) = bound else { return false };
+            let Some(seg) = p.segs.last() else { return false };
+            seg.name == "Iterator" && seg.args.iter().any(|arg| {
+                matches!(arg, GArg::Bind(n, ty) if n == "Item"
+                    && crate::ast_types::tysyn(ty, None).is_ok_and(|t| self.std_path_type(&t)))
+            })
+        }) {
+            self.path_wrapped_returns.insert(id, PathNesting::PATH_ITERATOR);
+        }
     }
 
     pub fn std_path_type(&self, ty: &TySyn) -> bool {
@@ -12987,7 +13067,7 @@ impl Program {
 
     /// The source origin (line base, first column) of fn id's item, for inference outside its compilation.
     pub fn trait_import_origin(&self, id: u32) -> Option<(u32, u32)> {
-        if !self.has_scoped_scalar_methods() && self.io_trait_scopes.is_none() {
+        if !self.has_scoped_scalar_methods() && self.io_trait_scopes.is_none() && self.any_import_scopes.is_empty() {
             return None;
         }
         let item = self.item_of.get(id as usize).copied().flatten()? as usize;
@@ -13968,6 +14048,20 @@ impl Program {
         self.self_default_method_inner::<true>(sid, name, |_| true, false)
     }
 
+    /// A nominal impl can be visible only speculatively through a glob.
+    /// Prefer the named trait when its blanket implementation applies.
+    pub fn named_blanket_over_glob(&self, sid: u32, name: &str, id: u32) -> Option<u32> {
+        if !self.blanket.contains_key(name) { return None; }
+        let tr = self.sigs[id as usize].impl_trait.as_deref()?;
+        if !self.tdb.user.contains(tr) || self.struct_trait_named(tr) { return None; }
+        self.self_default_method_matching(sid, name, |other| {
+            let sig = &self.sigs[other as usize];
+            other != id && sig.impl_trait.as_deref().or(sig.trait_of.as_deref())
+                .is_some_and(|tr| self.tdb.user.contains(tr) && self.struct_trait_named(tr) && !self.struct_trait_hidden(tr))
+                && self.blanket_applies(other, Ty::Struct(sid))
+        })
+    }
+
     /// Select a default or blanket method whose obligations can hold at the receiver.
     pub fn self_default_method_matching(&self, sid: u32, name: &str, allowed: impl FnMut(u32) -> bool) -> Option<u32> {
         self.self_default_method_inner::<false>(sid, name, allowed, false)
@@ -14045,6 +14139,13 @@ impl Program {
 
     /// Preserve the trait chosen by the module's imports when ranking its overloads.
     #[inline]
+    pub fn scoped_extension_trait(&self, group: &[u32]) -> Option<&str> {
+        let item = SCOPE_ITEM.with(|item| item.get())?;
+        let id = self.unique_imported_blanket(item as usize, group.iter().copied())?;
+        self.blanket_trait_head(id)
+    }
+
+    #[inline]
     pub fn scoped_blanket_trait(&self, selected: u32) -> Option<&str> {
         self.deferred_blanket_imports.as_ref()?;
         let sig = &self.sigs[selected as usize];
@@ -14088,6 +14189,18 @@ impl Program {
             }
             traits.extend(imported);
             methods.insert(method.clone());
+        }
+        // Distinct crates may extend the same type with traits of the same short
+        // name. Their implementations need the same import information as blankets.
+        for (key, group) in &self.overloads {
+            let mut candidates = group.iter().copied().filter(|&id| self.sigs[id as usize].has_self)
+                .filter_map(|id| self.blanket_trait_head(id)).filter(|tr| self.user_traits.contains(*tr));
+            let Some(first) = candidates.next() else { continue };
+            if candidates.clone().any(|tr| tr != first && trait_short_name(tr) == trait_short_name(first)) {
+                traits.insert(first);
+                traits.extend(candidates);
+                methods.insert(Self::method_name(key).to_owned());
+            }
         }
         if methods.is_empty() {
             return;
@@ -14294,6 +14407,9 @@ impl Program {
                 if self.sigs[d as usize].has_body
                     && (!self_only || self.sigs[d as usize].has_self)
                     && self.names[d as usize].path_tail() == Some(name)
+                    // Excluding a conditional Cow override also excludes
+                    // the default method from the same inapplicable impl.
+                    && (self.cow_sized_base != Some(sid) || self.impl_applies(Ty::Struct(instance), tr))
                     && allowed(d)
                 {
                     others.push((d, tr.as_str()));
@@ -21782,7 +21898,7 @@ impl Program {
     /// the same name for references, rank the *adjusted receiver types*.
     /// For example, for an expression of type &S, a trait's fn(&&S) comes
     /// before an inherent fn(S). An inherent fn(&S) wins at the first step.
-    pub fn competing_receiver(&self, rt: Ty, name: &str) -> Option<(u32, usize, Option<bool>)> {
+    pub fn competing_receiver(&self, rt: Ty, name: &str, position: impl FnOnce() -> Option<(u32, u32)>) -> Option<(u32, usize, Option<bool>)> {
         let mut base = rt;
         while let Ty::Ref(_, i) = base { base = *i; }
         let Ty::Struct(sid) = base else { return None };
@@ -21808,6 +21924,16 @@ impl Program {
         }
         let id = other?;
         let alt = &self.sigs[id as usize];
+        // Any is outside the prelude. Its blanket &self method can precede
+        // an inherent &mut self only where the caller has imported the trait.
+        if name == "type_id" && matches!(alt.impl_trait.as_deref(), Some("Any" | "__p_Any")) {
+            let at = position()?;
+            if !self.any_import_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi)
+                .is_some_and(|&(_, _, mask)| mask != 0)
+            {
+                return None;
+            }
+        }
         if !alt.has_self || !self.ref_trait_in_scope(alt.impl_trait.as_deref()?) || self.multi_trait_methods.contains(name)
             || alt.generics.iter().any(|(_, bs)| !bs.is_empty()) { return None; }
         let matches = |pattern: Ty, actual: Ty| {
@@ -22329,7 +22455,11 @@ impl Program {
     }
 
     fn relayout_instances(&mut self) {
-        for _ in 0..8 {
+        // An instance reached through a pointer can precede the layout of
+        // its argument. In reverse order a size change can propagate just
+        // one by-value edge per pass. Bound the path by the initial table
+        // size, since non-regular recursion can keep creating new instances.
+        for _ in 0..self.structs.len().max(8) {
             let mut ids: Vec<(u32, u32, Vec<Ty>)> =
                 self.structs.inst.lock().unwrap().iter().map(|((b, a), &id)| (id, *b, a.clone())).collect();
             ids.sort_by_key(|x| x.0);
@@ -22413,6 +22543,10 @@ impl Program {
         }
     }
 
+    pub fn is_prelude_cow_sized(&self, sid: u32) -> bool {
+        self.cow_sized_base == Some(self.base_of(sid))
+    }
+
     /// The standard Cow variants have the same indexes in each representation.
     pub fn specialized_cow_variant(&self, constructor: u32, expected: Option<Ty>) -> Option<u32> {
         let Some(Ty::Struct(target)) = expected else { return None };
@@ -22444,6 +22578,14 @@ impl Program {
             {
                 let ty = self.instantiate(self.cow_sized_base?, vec![*borrowed]).ok()?;
                 (self.struct_index.get("__CowOwned") == Some(&self.base_of(ty))).then_some(ty)
+            }
+            Ty::Struct(id)
+                if infer_sized && self.structs[base as usize].variants[variant].name == "Owned"
+                    && !self.has_param(argument) && !self.maybe_unsized(argument)
+                    && self.struct_item.get(self.base_of(id) as usize).is_some_and(|&item| item < self.prelude_from)
+                    && self.implements(argument, "Clone") =>
+            {
+                self.instantiate(self.cow_sized_base?, vec![argument]).ok()
             }
             Ty::Ref(_, borrowed)
                 if infer_sized && self.structs[base as usize].variants[variant].name == "Borrowed"
@@ -26436,7 +26578,18 @@ impl Program {
                 (Some(owner), None) => self.assoc_of(receiver, &format!("{}{owner}:{}", crate::ast_types::TRAIT_ASSOC, member.text)),
                 (None, _) => self.assoc_of(receiver, &member.text),
             };
-            let Some(ty) = ty.filter(|&ty| self.types_without_lifetimes(ty, 0)) else { continue };
+            // A named associated value in an impl signature is represented
+            // by its nominal name (own_assoc_syn), even for an ADT with
+            // lifetime parameters. Use the same spelling in a forwarding
+            // object's binding. Keep nested projections and refs intact.
+            let simple_binding = position > 0 && tokens[position - 1].text == "="
+                && tokens.get(closing + 4).is_some_and(|t| matches!(t.text.as_str(), ">" | ","));
+            let Some(ty) = ty.filter(|&ty| self.types_without_lifetimes(ty, 0)
+                || simple_binding && matches!(ty, Ty::Struct(id)
+                    if self.structs[id as usize].args.is_empty()
+                        && self.struct_item.get(self.base_of(id) as usize).is_some_and(|&i| i < self.prelude_from)
+                        && self.adt_regions.get(&self.base_of(id)).is_some_and(|r| !r.lts.is_empty())))
+            else { continue };
             let Some(ty) = self.dyn_src(ty, "") else { continue };
             output.push_str(&text[copied..open.lo as usize]);
             output.push_str(&ty);
@@ -28129,9 +28282,14 @@ impl Program {
         // (an inherent method of the prelude's Vec / String that is std's of its deref target, beside a program's trait's
         // impl of the name for it: at the steps after the type's own, deref_target_inherent)
         let user_rival = inherent_self && group.iter().any(|&c| self.user_trait_of(c).is_some());
+        let imported = if !inherent_self && self.has_scoped_blanket_method(name) {
+            self.scoped_extension_trait(group)
+        } else {
+            None
+        };
         let rank = |c: u32| -> (u8, bool) {
             let sig = &self.sigs[c as usize];
-            if inherent_self && (std_op(c) || out_of_scope(c)) {
+            if inherent_self && (std_op(c) || out_of_scope(c)) || imported.is_some() && self.blanket_trait_head(c) != imported {
                 return (9, true);
             }
             let step = match (sig.params.first(), wrap) {

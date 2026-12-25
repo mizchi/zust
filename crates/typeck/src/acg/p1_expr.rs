@@ -4727,6 +4727,15 @@ impl Cx<'_> {
 
     pub(crate) fn reference(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Ref(m, rexpr) = e else { return err(SP, "internal: expected a reference") };
+        // At a coercion site, &obj.field where field already holds the
+        // required shared reference reads that pointer. Its slot need not
+        // stay borrowed through a concurrent &mut self method call.
+        if !*m && !self.bk.exp_hint && let Some(want @ Ty::Ref(false, _)) = expected
+            && matches!(strip_paren(rexpr), Expr::Field(..))
+            && self.peek(rexpr) == Some(want)
+        {
+            return self.expr(rexpr, Some(want));
+        }
         // The item-to-pointer coercion must take place before borrowing.
         // A reference to the zero-sized item has no function pointer slot.
         if self.user_code && !self.bk.exp_hint && let Some(want @ Ty::Ref(_, Ty::Fn(_))) = expected
@@ -6264,7 +6273,10 @@ impl Cx<'_> {
                     Expr::Closure(_, _, _, body, _) => self.removal_receiver(body),
                     _ => None,
                 };
-                if !self.bk_ty(rt).1 || matches!(c, Expr::Closure(_, _, _, b, _) if borrowck::static_results(b)) {
+                if !self.bk_ty(rt).1 || matches!(c, Expr::Closure(_, _, _, b, _) if borrowck::static_results(b))
+                    || matches!((pslots.as_slice(), inputs.as_slice()), ([(0, slot)], [(Pat::Ident(false, false, name, None), _)])
+                        if self.bk_tuple_views_from_input(args[*slot], name, body, rt))
+                {
                     if let Some(ls) = self.bk.cap_loans.get(&(c as *const Expr as usize)).cloned() {
                         for ln in ls {
                             self.bk.confined.insert(ln, sid);
@@ -6304,6 +6316,21 @@ impl Cx<'_> {
                                     _ => None,
                                 }).collect();
                                 let (name, place) = (l.name.clone(), self.place_ty(l.ty, &lo.place.proj));
+                                // Nested closures reborrow a captured Vec through
+                                // the outer closure environment. Reading its length
+                                // or filling it through a short call cannot pass
+                                // this reborrow to a collected item.
+                                if lo.mutable && matches!(lo.place.proj.as_slice(), [borrowck::Proj::Deref(_)])
+                                    && matches!(l.ty, Ty::Struct(s) if self.std_struct_name(s) == "Vec")
+                                    && crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| match mode {
+                                        crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, l.ty, false),
+                                        crate::ast_closure::CaptureBorrow::MutableArgument(i) => self.bk_short_mutable_method_arg(call, i),
+                                        _ => false,
+                                    })
+                                {
+                                    self.bk_confine_capture(c as *const Expr as usize, Some(ln), lo.place.local, sid);
+                                    continue;
+                                }
                                 // The capture of an &mut receiver is a reborrow
                                 // of *self. A static method result can outlive it.
                                 if let (Ty::Ref(_, receiver), [borrowck::Proj::Deref(_)]) = (l.ty, lo.place.proj.as_slice())
@@ -6498,6 +6525,16 @@ impl Cx<'_> {
                                 continue;
                             }
                         }
+                        // If even the references inside a borrowed argument have
+                        // fresh lifetimes, an explicit result cannot contain them.
+                        if refs && fs.is_empty() && !mutable
+                            && crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
+                                matches!(mode, crate::ast_closure::CaptureBorrow::Argument(i) if self.bk_short_shared_arg(call, i, true))
+                            })
+                        {
+                            self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
+                            continue;
+                        }
                         // (one of a Copy type that holds references (`|x| (e, x)` with `e: &'static str`): what the
                         // result holds of it is what the local holds (Bk::confined_as))
                         // (or a local that is a shared reference, used through derefs of it only (`|&(a, b)|
@@ -6519,7 +6556,19 @@ impl Cx<'_> {
                         if deref_only || crate::ast_closure::capture_uses_only(c, &name, &fs, !refs || copy, &|call, mode| {
                             match mode {
                                 crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt, true),
-                                crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i),
+                                // str::strip_prefix and strip_suffix return a view of the closure
+                                // parameter. Only the adapter itself can keep the pattern borrowed.
+                                crate::ast_closure::CaptureBorrow::Argument(0)
+                                    if let [(0, slot)] = pslots.as_slice()
+                                        && let [(Pat::Ident(false, _, param, None), _)] = inputs.as_slice()
+                                        && matches!(self.strip_refs(args[*slot]), Ty::Str)
+                                        && let Expr::MethodCall(recv, method, generics, actual, _) = call
+                                        && matches!(method.as_str(), "strip_prefix" | "strip_suffix")
+                                        && generics.is_empty() && actual.len() == 1
+                                        && matches!(strip_paren(recv), Expr::Path(None, path) if ident_of(path) == Some(param.as_str()))
+                                        && !crate::ast_closure::binds_name(body, param, 0)
+                                        && self.prog.user_trait_methods(method).is_empty() => true,
+                                crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i, false),
                                 crate::ast_closure::CaptureBorrow::MutableArgument(_) | crate::ast_closure::CaptureBorrow::ValueArgument(_) | crate::ast_closure::CaptureBorrow::Callee | crate::ast_closure::CaptureBorrow::Comparison => false,
                             }
                         }) {
@@ -11128,7 +11177,7 @@ impl Cx<'_> {
         self.dyn_method_call_on(value, name, call, Some(want), None, expected, Some(recv_mark)).map(Some)
     }
 
-    fn owned_or_pinned_dyn_bound_call(&mut self, func: &Expr, args: &[Expr], expected: Option<Ty>) -> R<Option<V>> {
+    fn dyn_bound_path_call(&mut self, func: &Expr, args: &[Expr], expected: Option<Ty>) -> R<Option<V>> {
         let (Expr::Path(None, path), [receiver, arguments @ ..]) = (func, args) else { return Ok(None) };
         let [owner, method] = path.segs.as_slice() else { return Ok(None) };
         if path.global || !owner.args.is_empty() || !method.args.is_empty() {
@@ -11139,17 +11188,30 @@ impl Cx<'_> {
         };
         let object = *object;
         let name = *name;
+        // V::visit(&mut *self, ...) in an impl for &mut V reborrows
+        // the inner object. Use its data and vtable instead of taking the
+        // address of the fat pointer when V is a trait object.
+        let reborrow = match strip_paren(receiver) {
+            Expr::Ref(m, inner) if matches!(strip_paren(inner), Expr::Unary(op, _, _) if op == "*")
+                && matches!(self.peek(inner), Some(Ty::Ref(mutable, target)) if *target == object && (!m || mutable)) =>
+                Some((*m, inner.as_ref())),
+            _ => None,
+        };
         let (principal, _) = self.dyn_trait_args(name);
         let Some(id) = self.prog.dyn_methods(&principal).into_iter().find(|&id| {
             self.prog.names[id as usize].path_tail() == Some(method.name.as_str())
                 && self.prog.sigs[id as usize].params.first().is_some_and(|&ty| {
-                    matches!(ty, Ty::Box(Ty::Param(0))) && self.peek(receiver) == Some(Ty::Box(intern(object)))
+                    matches!(ty, Ty::Ref(m, Ty::Param(0)) if reborrow.is_some_and(|(written, _)| m == written))
+                        || matches!(ty, Ty::Box(Ty::Param(0))) && self.peek(receiver) == Some(Ty::Box(intern(object)))
                         || self.prog.pinned_reference(ty).is_some_and(|(_, target)| target == Ty::Param(0))
                 })
         }) else { return Ok(None) };
         self.check_unsafe_call(id, path.pos)?;
         let want = self.prog.subst(self.prog.sigs[id as usize].params[0], &[object]);
         let recv_mark = (self.bk.frames.len(), self.bk.frames.last().map_or(0, |frame| frame.len()));
+        let receiver = if matches!(want, Ty::Ref(..)) {
+            reborrow.map_or(receiver, |(_, inner)| inner)
+        } else { receiver };
         let (value, ty) = self.expr(receiver, Some(want))?;
         let Some(value) = value else { return Ok(Some((None, Ty::Never))) };
         let span = crate::parse::Span { start: path.pos, at: path.pos };
@@ -11297,7 +11359,7 @@ impl Cx<'_> {
         {
             return err(path.pos, "multiple applicable items in scope (E0034)");
         }
-        if !self.env.params.is_empty() && let Some(result) = self.owned_or_pinned_dyn_bound_call(func, cargs, expected)? {
+        if !self.env.params.is_empty() && let Some(result) = self.dyn_bound_path_call(func, cargs, expected)? {
             return Ok(result);
         }
         // (`Tr::m(&x)` of a trait of the program's: Self is x's type, with no autoderef. Not of a type parameter named
@@ -12103,11 +12165,11 @@ impl Cx<'_> {
                             return self.cow_conversion(c, call, expected);
                         }
                     }
-                    // (and a struct only a `Cow<'a, str>`'s `from` takes: percent-encoding's `impl From<PercentEncode<'a>>
+                    // (and a struct or a reference to one that only a `Cow<'a, str>`'s `from` takes: percent-encoding's `impl From<PercentEncode<'a>>
                     // for Cow<'a, str>` beside its `From<PercentDecode<'a>> for Cow<'a, [u8]>`, tonic's
                     // `Cow::from(percent_encode(..))`)
                     if !p.global && ty.name == "Cow"
-                        && let Some(source @ Ty::Struct(_)) = xt
+                        && let Some(source @ (Ty::Struct(_) | Ty::Ref(false, &Ty::Struct(_)))) = xt
                         && self.prog.struct_index.get("Cow").is_some_and(|&sid| self.std_struct_name(sid) == "Cow")
                     {
                         let takes = |owner: &str| {
