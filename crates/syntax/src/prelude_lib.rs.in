@@ -1844,6 +1844,14 @@ impl<T> Vec<T> {
         self.len -= hi - lo;
         __VecDrain { inner: r.into_iter(), borrow: PhantomData }
     }
+    pub fn extract_if<R: RangeBounds<usize>, F: FnMut(&mut T) -> bool>(&mut self, range: R, pred: F) -> __VecExtractIf<'_, T, F> {
+        let len = self.len;
+        let (start, end) = __std_slice_range(&range, len);
+        // Keep only the initialized prefix visible if the iterator is forgotten.
+        self.len = start;
+        __VecExtractIf { vec: self, index: start, end, len, pred }
+    }
+
     // `v.splice(a..b, it)`: the range's elements as an iterator; `it` is put in their place when that is dropped, as
     // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
     // (any range of usize, `v.splice(..0, it)` too, as std's `R: RangeBounds<usize>`)
@@ -7471,6 +7479,51 @@ impl<'a, T> ExactSizeIterator for __VecDrain<'a, T> {
 }
 
 impl<'a, T> FusedIterator for __VecDrain<'a, T> {}
+
+// The prefix up to vec.len is retained. The tail from index onwards
+// has not yet been visited. Each retained element moves at most once.
+pub struct __VecExtractIf<'a, T, F> {
+    vec: &'a mut Vec<T>,
+    index: usize,
+    end: usize,
+    len: usize,
+    pred: F,
+}
+
+impl<'a, T, F: FnMut(&mut T) -> bool> Iterator for __VecExtractIf<'a, T, F> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        while self.index < self.end {
+            let i = self.index;
+            let ptr = unsafe { self.vec.ptr.add(i) };
+            let take = (self.pred)(unsafe { &mut *ptr });
+            self.index += 1;
+            if take {
+                return Some(unsafe { ptr.read() });
+            }
+            if self.vec.len < i {
+                unsafe { self.vec.ptr.add(self.vec.len).write(ptr.read()); }
+            }
+            self.vec.len += 1;
+        }
+        None
+    }
+}
+
+impl<'a, T, F> Drop for __VecExtractIf<'a, T, F> {
+    fn drop(&mut self) {
+        // On early drop keep the unvisited part without running pred.
+        if self.vec.len < self.index {
+            while self.index < self.len {
+                unsafe { self.vec.ptr.add(self.vec.len).write(self.vec.ptr.add(self.index).read()); }
+                self.index += 1;
+                self.vec.len += 1;
+            }
+        } else {
+            self.vec.len = self.len;
+        }
+    }
+}
 
 // `Vec::splice`'s iterator: the removed elements. On its drop the ones not taken are dropped, then the replacement
 // and the tail go back into the Vec

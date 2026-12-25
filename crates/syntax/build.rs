@@ -306,7 +306,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "File" | "OpenOptions" | "DirBuilder" | "Metadata" | "FileType" | "FileTimes" | "Permissions" | "FpCategory" | "ReadDir" | "DirEntry" | "DecodeUtf16" | "DecodeUtf16Error"
             | "OwnedFd" | "BorrowedFd" | "TcpStream" | "TcpListener" | "UdpSocket" | "Incoming"
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
-            | "Instant" | "TryLockError" | "TryFromFloatSecsError" | "__IterFromFn" | "__VecSplice" | "StrDrain" | "__VecDrain" | "__ArrayIntoIter" | "BoxedArrayIntoIter" => Some(w),
+            | "Instant" | "TryLockError" | "TryFromFloatSecsError" | "__IterFromFn" | "__VecExtractIf" | "__VecSplice" | "StrDrain" | "__VecDrain" | "__ArrayIntoIter" | "BoxedArrayIntoIter" => Some(w),
             "__LinkedListIter" | "__ResultIter" | "__ExrResultValues" | "RepeatN" => Some(w),
             // (std's types the prelude has for one method or module each: their impls (a Debug's `fmt`, a `new`)
             // only with them, not with every program that writes `fmt` or `new`)
