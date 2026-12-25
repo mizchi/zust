@@ -983,7 +983,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             // (addr2line's `pub extern crate gimli;`, which backtrace names as `addr2line::gimli`).
             // Imports used only within the crate can use the prelude path.
             let standard = matches!(t(name), b"std" | b"core" | b"alloc");
-            let renamed = alias.is_some_and(|alias| t(alias) != b"_") && !standard;
+            let renamed = alias.is_some_and(|alias| t(alias) != b"_" && (!standard || t(alias) != t(name)));
             let public_export = !renamed && i >= 1 && t(i - 1) == b"pub" && alias.is_none_or(|alias| t(alias) != b"_");
             if !renamed && !public_export && i >= 1 {
                 let vs = if t(i - 1) == b"pub" {
@@ -1000,7 +1000,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             // (`extern crate util as u;` names the crate `u` too: `use util as u;` in its place. `use` where `extern`
             // was, and `util as u;` where it was, so a line break in the item stays where it is)
             if renamed || public_export {
-                let keyword: &[u8] = if public_export { b"use ::" } else { b"use" };
+                let keyword: &[u8] = if standard || public_export { b"use ::" } else { b"use" };
                 out[toks[i].1..toks[i].1 + keyword.len()].copy_from_slice(keyword);
                 let (a, b) = (toks[name].1, toks[e].2);
                 out[a..b].copy_from_slice(&s[a..b]);
@@ -1517,7 +1517,7 @@ mod tests {
         // (a `macro_rules!` body in `( .. );` or `[ .. ];` too: its `#[cfg($c)]` item waits for the expansion)
         assert_eq!(run("macro_rules! n( ($c:meta) => { #[cfg($c)] struct S; } ); n!(all());", &[]), "macro_rules! n( ($c:meta) => { #[cfg($c)] struct S; } ); n!(all());");
         assert_eq!(run("macro_rules! n[ () => { #[cfg(test)] fn f() {} } ]; fn g() {}", &[]), "macro_rules! n[ () => { #[cfg(test)] fn f() {} } ]; fn g() {}");
-        assert_eq!(run("#[cfg(feature = \"alloc\")] extern crate alloc; extern crate std as s; fn f() {}", &["alloc"]), "fn f() {}");
+        assert_eq!(run("#[cfg(feature = \"alloc\")] extern crate alloc; extern crate std as s; fn f() {}", &["alloc"]), "use :: std as s; fn f() {}");
         assert_eq!(run("extern /* dependency */ crate util as alias; fn f() {}", &[]), "use util as alias; fn f() {}");
         assert_eq!(run("extern crate util as u; extern crate geom as _; fn f() {}", &[]), "use util as u; fn f() {}");
         assert_eq!(run("pub extern crate alloc; pub(crate) extern crate core; pub extern crate util as u; fn f() {}", &[]), "pub use :: alloc; pub use util as u; fn f() {}");

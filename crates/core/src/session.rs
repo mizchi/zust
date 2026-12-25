@@ -4159,6 +4159,25 @@ impl Session {
             }
             ["lib", "rlib", "dylib", "cdylib", "staticlib", "proc-macro"].iter().any(|k| c.contains(&format!("#![crate_type=\"{k}\"]")))
         } else { false };
+        // Only a bare object with extra bounds was parsed as Dyn. An
+        // explicit dyn is valid in every edition, including dependencies.
+        for (i, it) in items[..user_src].iter().enumerate() {
+            if !matches!(it.kind, ItemKind::ImplHeader) || ext_items.get(i) == Some(&true)
+                || sums[i].impl_trait.is_none() || !matches!(sums[i].impl_self_ty, Some(crate::types::TySyn::Dyn(_))) { continue; }
+            if let Some((offset, name)) = dyncompat::bare_impl_target(&src[it.start..it.end]) {
+                let message = if item_edition(i) >= 2021 {
+                    "expected a type, found a trait (E0782)"
+                } else if sums[..user_src].iter().any(|sm| sm.structs.iter().any(|s| s.0 == name)) {
+                    "expected trait, found struct (E0404)"
+                } else if deny_bare {
+                    "trait objects without an explicit `dyn` are deprecated (bare_trait_objects)"
+                } else {
+                    continue;
+                };
+                let (line, col) = item_pos(&src, src0, &marks, it, offset);
+                return Err(format!("{line}:{col}: {message}"));
+            }
+        }
         // (unused_parens: the first parentheses rustc finds unnecessary in the crate's own fns and consts (not its
         // dependencies', after its own lines), where the lint is denied; an early lint, reported before the others.
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the
@@ -5105,7 +5124,31 @@ impl Session {
             }
         }
         let deref_members = !shadows.is_empty();
-        if deref_members || !self.ctx.map.inputs.is_empty() && has_mod_word && prog.overloads.values().any(|group| {
+        // A private inherent method in a dependency is not a candidate
+        // for a call from this crate. Keep it for the dependency's own calls.
+        let mut ref_members = false;
+        if (own_lines != 0 || has_mod_word) && !(prog.ref_impls.is_empty() && prog.ref_impl_pats.is_empty()) {
+            for name in &prog.names {
+                let Some((owner, method)) = name.rsplit_once("::__ref_") else { continue };
+                let Some(&id) = prog.index.get(&format!("{owner}::{method}")) else { continue };
+                let sig = &prog.sigs[id as usize];
+                if sig.has_self && sig.impl_trait.is_none()
+                    && let Some(i) = prog.item_of[id as usize].map(|i| i as usize)
+                    && let Some(item) = items.get(i)
+                    && i < user_src
+                    && let Some(text) = src.get(item.start..item.end)
+                    && leading_pub(text).is_none_or(|at| text.as_bytes().get(skip_space(text.as_bytes(), at + 3)) == Some(&b'('))
+                {
+                    if own_lines != 0 && item.line > own_lines {
+                        prog.private_dep_methods.insert(id);
+                    } else {
+                        // Reference impls are stored separately from overloads.
+                        ref_members = true;
+                    }
+                }
+            }
+        }
+        if deref_members || ref_members && has_mod_word && fpriv.is_none() || !self.ctx.map.inputs.is_empty() && has_mod_word && prog.overloads.values().any(|group| {
             group.iter().any(|&id| prog.sigs[id as usize].impl_trait.is_some() && prog.sigs[id as usize].has_self)
                 && group.iter().any(|&id| {
                     let sig = &prog.sigs[id as usize];
@@ -5151,12 +5194,12 @@ impl Session {
                 crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line) as u32
             }).collect();
         }
-        if scoped_methods {
+        if scoped_methods || !prog.private_dep_methods.is_empty() {
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
         }
         let fpriv = fpriv.take().filter(|privacy| !privacy.fields.is_empty() || !privacy.methods.is_empty());
         if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || fpriv.is_some()
-            || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods() || scoped_blankets
+            || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods() || scoped_blankets || !prog.private_dep_methods.is_empty()
         {
             prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }
@@ -18812,7 +18855,12 @@ fn private_path(
                 cur = item.child;
                 continue;
             }
-            if cur == 0 && matches!(name, b"std" | b"core" | b"alloc") {
+            // A renamed standard crate at the root still denotes an
+            // external module, never an ancestor of this item. Use only
+            // root bindings (the same lookup as a 2015 absolute import).
+            if cur == 0 && (matches!(name, b"std" | b"core" | b"alloc")
+                || linked_crates::names(src, externs, 2015).iter().any(|alias| alias.as_bytes() == name))
+            {
                 return Some(ancestor());
             }
             if open_ended[cur] || unknown_mods || binds[cur].contains(name) {

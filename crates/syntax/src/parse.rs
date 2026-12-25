@@ -5625,10 +5625,10 @@ impl Parser<'_> {
                         }
                         self.i += 2;
                         Ty::Infer
-                    } else if self.fragment || self.is_ident("dyn") {
-                        self.ty()?
                     } else {
-                        self.ty_no_bounds()?
+                        // Older editions allow a bare object with bounds,
+                        // e.g. impl<'a> A for fmt::Write + 'a.
+                        self.ty()?
                     };
                     (Some((neg, p)), ty)
                 } else {

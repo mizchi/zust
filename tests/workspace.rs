@@ -2778,6 +2778,44 @@ pub fn read() -> u32 {
 }
 
 #[test]
+fn private_dependency_method_does_not_hide_reference_impl() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_ws_ref_visibility_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let workspace = dir.join("workspace.txt");
+    std::fs::write(&workspace, "lib arena arena.rs\nbin app app.rs arena\n").unwrap();
+    std::fs::write(dir.join("arena.rs"), r#"
+pub struct B;
+impl B {
+    fn grow(&self) -> u8 { 1 }
+    #[inline]
+    pub fn size(&self) -> u8 { 3 }
+}
+pub trait Alloc { fn grow(&self) -> u32; fn size(&self) -> u32; }
+impl Alloc for &B {
+    fn grow(&self) -> u32 { 2 }
+    fn size(&self) -> u32 { 4 }
+}
+pub fn inside(b: &B) -> u8 { b.grow() }
+"#).unwrap();
+    std::fs::write(dir.join("app.rs"), r#"
+use arena::Alloc;
+fn main() {
+    let b = &arena::B;
+    let outside: u32 = b.grow();
+    let size: u8 = b.size();
+    println!("{} {} {}", arena::inside(b), outside, size);
+}
+"#).unwrap();
+    let target = dir.join("target");
+    let crates = read_workspace(&workspace).unwrap();
+    let mut session = Session::new(Options { no_cache: true, edition: 2021, ..Options::default() });
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!(run(&target.join("app"), &dir, 0), ("1 2 3\n".to_string(), String::new(), Some(0)));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn inherent_and_consumer_trait_methods_keep_distinct_symbols() {
     use zustc::session::{Options, Session, read_workspace};
 

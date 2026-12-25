@@ -104,6 +104,40 @@ fn item_compile_error_reports_its_message_at_the_macro_name() {
 }
 
 #[test]
+fn standard_crate_aliases_resolve_renamed_imports_in_impl_headers() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+        extern crate alloc as std_alloc;
+        mod alloc {
+            pub mod vec {
+                use std_alloc::vec::Vec as StdVec;
+                pub struct TryVec<T>(StdVec<T>);
+                impl<T> TryVec<T> {
+                    pub fn drain(&mut self) -> std_alloc::vec::Drain<'_, T> {
+                        self.0.drain(..)
+                    }
+                }
+                impl<T> From<TryVec<T>> for StdVec<T> {
+                    fn from(v: TryVec<T>) -> Self { v.0 }
+                }
+            }
+        }
+        fn main() {}
+    "#;
+    for src in [
+        "extern crate alloc as a; mod m { mod a { pub struct Local; } fn f() -> a::Local { a::Local } } fn main() {}",
+        source,
+        "extern crate core as c; use c::option::Option as Opt; fn f() -> Opt<u8> { None } fn main() {}",
+        "extern crate alloc as a; use a::vec::Vec as V; fn f() -> V<u8> { V::new() } fn main() {}",
+    ] {
+        let errors = check(src);
+        assert!(errors.is_empty(), "{src}: {errors:?}");
+    }
+    let bad = "extern crate alloc as a; use alloc::vec::Vec as V; fn main() {}";
+    assert!(check(bad).iter().any(|d| d.msg.contains("unresolved import")));
+}
+
+#[test]
 fn imports_of_keywords_and_std_crates_resolve_as_rustc_does() {
     let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
     let first = |edition: u16, source: &str| check(edition, source).first().map(|d| (d.line, d.col, d.msg.clone()));
@@ -829,6 +863,20 @@ fn infer_the_element_of_a_standard_as_ref_slice() {
     assert!(ds.is_empty(), "{ds:?}");
     let ds = check(&src.replace("c.split(&items[2..4])", "c.split::<u8, _>(&items[2..4])"));
     assert!(ds.iter().any(|d| d.msg.contains("AsRef") && d.msg.contains("E0277")), "{ds:?}");
+}
+
+#[test]
+fn boxed_uninit_preserves_type_and_safety_requirements() {
+    for (body, reason) in [
+        ("let b = Box::<u8>::new_uninit(); drop(Box::write(b, 42u32));", "mismatched types"),
+        ("drop(Box::write(Box::new(1u32), 2));", "mismatched types"),
+        ("let b = Box::<u32>::new_uninit(); drop(Box::<u32>::write(b, 2));", "E0599"),
+        ("let b = Box::new(std::mem::MaybeUninit::new(5u8)); drop(b.assume_init());", "unsafe"),
+    ] {
+        let source = format!("fn main() {{ {body} }}");
+        let diagnostics = Session::new(Options::default()).check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(reason)), "{body} {diagnostics:?}");
+    }
 }
 
 #[test]
@@ -2760,6 +2808,62 @@ fn main() {
     let block = source.replace("forward!(self)", "({ self.0 })");
     let diagnostics = session.check(&block);
     assert!(diagnostics.iter().any(|error| error.msg.contains("cannot move out")), "{diagnostics:?}");
+}
+
+#[test]
+fn private_inherent_method_leaves_imported_reference_trait_visible() {
+    let src = r#"
+mod arena {
+    pub struct B;
+    impl B { fn grow(&self) -> u8 { 1 } }
+    pub trait Alloc { fn grow(&self) -> u32; }
+    impl Alloc for &B { fn grow(&self) -> u32 { 2 } }
+    pub fn inside(b: &B) -> u8 { b.grow() }
+}
+use arena::Alloc;
+fn main() {
+    let b = &arena::B;
+    let outside: u32 = b.grow();
+    assert_eq!((outside, arena::inside(b)), (2, 1));
+}
+"#;
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    for bad in [src.replace("use arena::Alloc;", ""), src.replace("Alloc for &B", "Alloc for &mut B")] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.msg.contains("E0624")), "{ds:?}");
+    }
+}
+
+#[test]
+fn fully_qualified_index_impl_brings_only_its_own_trait_into_scope() {
+    let source = r#"
+        struct Key(usize);
+        struct Tree<T> { items: Vec<T> }
+        impl<T> std::ops::Index<Key> for Tree<T> {
+            type Output = T;
+            fn index(&self, k: Key) -> &T { self.items.index(k.0) }
+        }
+        impl<T> std::ops::IndexMut<Key> for Tree<T> {
+            fn index_mut(&mut self, k: Key) -> &mut T { self.items.index_mut(k.0) }
+        }
+        fn main() {
+            let mut tree = Tree { items: vec![1u8] };
+            tree[Key(0)] = 3;
+            assert_eq!(tree[Key(0)], 3);
+        }
+    "#;
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    for bad in [
+        source.replace("fn main()", "fn f(v: &mut Vec<u8>) { v.index_mut(0); } fn main()"),
+        source.replace("self.items.index_mut", "self.items.index(0); self.items.index_mut"),
+    ] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.msg.contains("no method") && d.msg.contains("index")), "{ds:?}");
+    }
 }
 
 #[test]
@@ -6775,6 +6879,7 @@ fn restricted_visibility_requires_an_ancestor_module() {
     for (edition, source, line, message) in [
         (2021, "mod sibling {}\nmod m { pub(in crate::sibling) struct S; }\nfn main() {}", 2, "ancestor modules (E0742)"),
         (2021, "mod m { pub(in m) struct S; }\nfn main() {}", 1, "relative paths are not supported in visibilities"),
+        (2021, "extern crate alloc as a;\nmod m { pub(in crate::a::vec) extern crate alloc as v; }\nfn main() {}", 2, "ancestor modules (E0742)"),
         (2021, "mod m { pub(in ::core) struct S; }\nfn main() {}", 1, "ancestor modules (E0742)"),
         (2015, "enum E {}\npub(in E) struct S;\nfn main() {}", 2, "expected module, found enum `::E` (E0577)"),
         (2015, "pub /* comment */ ( in /* another */ missing ) mod m {}\nfn main() {}", 1, "cannot find module or crate `missing`"),
@@ -11961,6 +12066,21 @@ fn type_alias_cycles_are_errors() {
 }
 
 #[test]
+fn nested_reference_impl_checks_depth_bounds_and_overlap() {
+    let base = "trait A {} impl A for u8 {} trait B { fn get(&self) {} } impl<T: A> B for &&T {}";
+    for (suffix, error) in [
+        ("fn main() { (&&5u16).get(); }", "no method"),
+        ("fn main() { (&5u8).get(); }", "no method"),
+        ("fn need<T: B>(_: T) {} fn main() { need(&&5u16); }", "E0277"),
+        ("impl B for &&u8 {} fn main() {}", "E0119"),
+    ] {
+        let source = format!("{base} {suffix}");
+        let diagnostics = Session::new(Options::default()).check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(error)), "{source} {diagnostics:?}");
+    }
+}
+
+#[test]
 fn competing_reference_trait_defaults_are_ambiguous() {
     let source = "struct Value;\n\
         trait First: Sized { fn which(self) -> u8 { 1 } }\n\
@@ -14631,6 +14751,37 @@ fn main() {}
     let diagnostics = Session::new(Options::default()).check(source);
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert!(diagnostics[0].msg.contains("`captured`") && diagnostics[0].msg.contains("E0373"), "{diagnostics:?}");
+}
+
+#[test]
+fn array_conversion_error_projections_check_the_source_and_target() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+        struct Bytes([u8; 16]);
+        impl TryFrom<&[u8]> for Bytes {
+            type Error = <[u8; 16] as TryFrom<&'static [u8]>>::Error;
+            fn try_from(src: &[u8]) -> Result<Self, Self::Error> {
+                Ok(Bytes(src.try_into()?))
+            }
+        }
+        type Borrowed = <&'static mut [String; 2] as TryFrom<&'static mut [String]>>::Error;
+        type IntoError = <&'static [u8] as TryInto<[u8; 16]>>::Error;
+        fn borrowed(e: Borrowed) -> std::array::TryFromSliceError { e }
+        fn into_error(e: IntoError) -> std::array::TryFromSliceError { e }
+        fn recover(e: <[u8; 2] as TryFrom<Vec<u8>>>::Error) -> Vec<u8> { e }
+        fn main() {}
+    "#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for projection in [
+        "[u8; 2] as TryFrom<&'static [u16]>",
+        "[String; 2] as TryFrom<&'static [String]>",
+        "&'static mut [u8; 2] as TryFrom<&'static [u8]>",
+        "[u8; 2] as TryFrom<Vec<u16>>",
+    ] {
+        let source = format!("type E = <{projection}>::Error; fn f(_: E) {{}} fn main() {{}}");
+        assert!(!check(&source).is_empty(), "{projection}");
+    }
 }
 
 #[test]
@@ -18265,6 +18416,56 @@ fn main() {{
             let ds = check(&source.replace("Fn(", "dyn Fn("), edition);
             assert!(ds.is_empty(), "{edition}: {ds:?}");
         }
+    }
+}
+
+#[test]
+fn generic_index_output_still_constrains_the_key() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let src = r#"
+        #[derive(Copy, Clone)]
+        struct Key(usize);
+        struct Tree<T>([T; 2]);
+        struct Node { next: Option<Key> }
+        impl<T> std::ops::Index<Key> for Tree<T> {
+            type Output = T;
+            fn index(&self, key: Key) -> &T { &self.0[key.0] }
+        }
+        impl<T> std::ops::IndexMut<Key> for Tree<T> {
+            fn index_mut(&mut self, key: Key) -> &mut T { &mut self.0[key.0] }
+        }
+        fn link(tree: &mut Tree<Node>, start: Key) {
+            let mut last = None;
+            let mut next = Some(start);
+            while let Some(i) = next {
+                if let Some(k) = last { tree[k].next = Some(i); }
+                last = Some(i);
+                next = tree[i].next;
+            }
+        }
+        fn main() {}
+    "#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&src.replace("last = Some(i)", "last = Some(0usize)"));
+    assert!(ds.iter().any(|d| d.msg.contains("expected `Key`, found `usize`")), "{ds:?}");
+}
+
+#[test]
+fn bare_impl_target_with_bounds_respects_edition() {
+    let check = |edition, src: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+    let source = "trait W { type Text: ?Sized; }\nimpl<'a> W for std::fmt::Write + 'a { type Text = str; }\nfn main() {}";
+    for edition in [2015, 2018] {
+        let ds = check(edition, source);
+        assert!(ds.is_empty(), "{edition}: {ds:?}");
+        let ds = check(edition, &format!("#![deny(bare_trait_objects)]\n{source}"));
+        assert!(ds.iter().any(|d| d.msg.contains("bare_trait_objects")), "{edition}: {ds:?}");
+    }
+    for edition in [2021, 2024] {
+        let ds = check(edition, source);
+        assert!(ds.iter().any(|d| d.line == 2 && d.col == 16 && d.msg.contains("E0782")), "{edition}: {ds:?}");
+        let ds = check(edition, &source.replace("std::fmt::Write", "dyn std::fmt::Write"));
+        assert!(ds.is_empty(), "{edition}: {ds:?}");
     }
 }
 
