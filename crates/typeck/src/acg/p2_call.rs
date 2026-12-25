@@ -748,8 +748,11 @@ impl Cx<'_> {
             // A slice returned by e.g. strip_prefix(prefix)? may only have
             // a concrete type after lowering the call. Bind the receiver once
             // so get sees the slice before selecting its range overload.
+            // (and where the slice's type is known, a Vec's `v.strip_prefix(p)?` or a slice's: the binding keeps
+            // the slice's borrow of the receiver's storage for the result)
             if m == "get" && g.is_empty() && matches!(a.as_slice(), [Expr::Range(..)])
-                && matches!(strip_paren(r), Expr::Try(_)) && self.peek(r).is_none()
+                && matches!(strip_paren(r), Expr::Try(_))
+                && self.peek(r).is_none_or(|t| matches!(t, Ty::Ref(false, Ty::Slice(_))))
             {
                 let tmp = "get#receiver";
                 let call = Expr::MethodCall(Box::new(path_expr(tmp)), m.clone(), vec![], a.clone(), *sp);

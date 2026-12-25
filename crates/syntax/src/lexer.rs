@@ -8389,13 +8389,14 @@ pub fn os_string_ext_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) ->
 }
 
 /// The scopes that std's Borrow is imported in (`use std::borrow::Borrow;`, `.. as _`, a glob of `std::borrow`), as
-/// borrow_mut_scopes (Program::borrow_scopes)
+/// borrow_mut_scopes (Program::borrow_scopes). A path is read by its last segments, as borrow_imports reads it:
+/// `crate::std::borrow::Borrow` through the root's `extern crate std;` (uuid), `alloc::borrow::Borrow`
 pub fn borrow_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
     trait_import_scopes(src, tokens, |path, binding| {
-        u8::from(match path {
-            [root, module, name] => matches!(root.as_slice(), b"std" | b"core" | b"alloc") && module == b"borrow" && name == b"Borrow",
-            [root, module] => matches!(root.as_slice(), b"std" | b"core" | b"alloc") && module == b"borrow" && binding == b"*",
-            _ => false,
+        u8::from(if binding == b"*" {
+            path.last().is_some_and(|module| module == b"borrow")
+        } else {
+            matches!(path, [.., module, name] if module == b"borrow" && name == b"Borrow")
         })
     })
 }
