@@ -6481,6 +6481,16 @@ impl Cx<'_> {
                                 continue;
                             }
                         }
+                        // If even the references inside a borrowed argument have
+                        // fresh lifetimes, an explicit result cannot contain them.
+                        if refs && fs.is_empty() && !mutable
+                            && crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
+                                matches!(mode, crate::ast_closure::CaptureBorrow::Argument(i) if self.bk_short_shared_arg(call, i, true))
+                            })
+                        {
+                            self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
+                            continue;
+                        }
                         // (one of a Copy type that holds references (`|x| (e, x)` with `e: &'static str`): what the
                         // result holds of it is what the local holds (Bk::confined_as))
                         // (or a local that is a shared reference, used through derefs of it only (`|&(a, b)|
@@ -6514,7 +6524,7 @@ impl Cx<'_> {
                                         && matches!(strip_paren(recv), Expr::Path(None, path) if ident_of(path) == Some(param.as_str()))
                                         && !crate::ast_closure::binds_name(body, param, 0)
                                         && self.prog.user_trait_methods(method).is_empty() => true,
-                                crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i),
+                                crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i, false),
                                 crate::ast_closure::CaptureBorrow::MutableArgument(_) | crate::ast_closure::CaptureBorrow::ValueArgument(_) | crate::ast_closure::CaptureBorrow::Callee | crate::ast_closure::CaptureBorrow::Comparison => false,
                             }
                         }) {

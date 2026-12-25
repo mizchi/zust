@@ -6857,7 +6857,7 @@ impl Cx<'_> {
     }
 
     /// Whether a call's shared argument borrow is separate from what the call can retain.
-    pub(crate) fn bk_short_shared_arg(&self, call: &Expr, arg: usize) -> bool {
+    pub(crate) fn bk_short_shared_arg(&self, call: &Expr, arg: usize, contents: bool) -> bool {
         use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};
 
         let callee = match call {
@@ -6889,6 +6889,8 @@ impl Cx<'_> {
         // elided return or omitted lifetime argument can refer to that borrow.
         let result = || result.iter().copied().filter(|&code| code != R_ELIDED_ADT);
         codes.first() == Some(&R_ELIDED)
+            && (!contents || codes.iter().all(|&code| matches!(code, R_ELIDED | R_ELIDED_ADT))
+                && super::regionck::count(self.prog, sig.params[arg], 0) == Some(codes.iter().filter(|&&code| code == R_ELIDED).count()))
             && result().all(|code| code <= R_STATIC)
             && super::regionck::count(self.prog, sig.ret, 0) == Some(result().count())
     }

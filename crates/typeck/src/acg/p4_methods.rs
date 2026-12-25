@@ -1463,7 +1463,16 @@ impl Cx<'_> {
                 } else {
                     m
                 };
+                // strip_prefix and strip_suffix return a view of the receiver
+                // alone. The pattern is consumed while testing for the match.
+                let pattern = self.bk_on() && matches!(m, "strip_prefix" | "strip_suffix");
+                if pattern {
+                    self.bk_frame();
+                }
                 let result = self.helper_method("__exr_str_", h, mc, (fat, Ty::Ref(false, intern(Ty::Str))));
+                if pattern {
+                    self.bk_frame_end_quiet();
+                }
                 for (key, previous) in empty_pattern_types.into_iter().flatten() {
                     if let Some(ty) = previous {
                         self.lets.insert(key, ty);

@@ -27303,3 +27303,69 @@ fn coercing_a_shared_reference_into_a_collection_keeps_the_inner_loan() {
 }"#;
     errors_at(src, &[(7, "E0502")], "the collection still borrows the original string");
 }
+
+#[test]
+fn strip_patterns_do_not_escape_but_the_input_does() {
+    let ok = r#"fn trim<'a>(name: &'a str, key: Option<&str>) -> Option<&'a str> {
+    let remaining = match key {
+        Some(s) => name.strip_prefix(s),
+        None => {
+            let prefix = String::from("name");
+            name.strip_prefix(&prefix)
+        }
+    };
+    remaining.and_then(|s| s.strip_prefix("|"))
+}
+fn main() { println!("{:?}", trim("name|abc", None)); }"#;
+    errors_at(ok, &[], "the argument is only needed for the call");
+    let bad = r#"fn main() {
+    let mut text = String::from("item");
+    let pattern = String::from("m");
+    let rest = text.strip_suffix(&pattern);
+    text.clear();
+    println!("{:?}", rest);
+}"#;
+    errors_at(bad, &[(5, "E0502")], "the result keeps the original input alive");
+}
+
+#[test]
+fn elided_lookup_inputs_do_not_escape_but_named_references_can() {
+    let ok = r#"use std::collections::{HashMap, HashSet};
+struct Linker {
+    encoder: HashMap<String, i32>,
+    modules: Vec<(String, Vec<u8>)>,
+}
+struct Meta<'a> { name: &'a str, bytes: &'a [u8] }
+impl<'a> Meta<'a> {
+    fn new(name: &'a str, bytes: &'a [u8], adapters: &HashSet<&str>) -> Result<Self, String> {
+        if adapters.contains(name) { return Err(name.to_owned()); }
+        Ok(Self { name, bytes })
+    }
+}
+impl Linker {
+    fn encode(mut self) -> Result<usize, String> {
+        let adapters = self.encoder.keys().map(|name| name.as_str()).collect::<HashSet<_>>();
+        let metadata = self.modules.iter().map(|(name, bytes)| {
+            Meta::new(name, bytes, &adapters)
+        }).collect::<Result<Vec<_>, _>>()?;
+        self.encoder.clear();
+        Ok(metadata[0].name.len() + metadata[0].bytes.len())
+    }
+}
+fn main() {
+    let linker = Linker { encoder: HashMap::new(), modules: vec![(String::from("ab"), vec![1])] };
+    println!("{:?}", linker.encode());
+}"#;
+    errors_at(ok, &[], "the argument is only needed for the call");
+    let bad = r#"fn first<'a>(names: &Vec<&'a str>) -> &'a str {
+    names[0]
+}
+fn main() {
+    let mut label = String::from("text");
+    let names = vec![label.as_str()];
+    let result = [1].iter().map(|_| first(&names)).collect::<Vec<_>>();
+    label.clear();
+    println!("{:?}", result);
+}"#;
+    errors_at(bad, &[(8, "E0502")], "the result keeps the original input alive");
+}
