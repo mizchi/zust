@@ -12326,6 +12326,84 @@ fn main() {}
 }
 
 #[test]
+fn closure_mutability_uses_applicable_default_methods_only() {
+    // The iterator extension needs &mut self, but PathBuf::join goes through Path.
+    let shared = r#"
+use std::path::{Path, PathBuf};
+trait Tools: Iterator {
+    fn join(&mut self, sep: &str) -> String where Self::Item: std::fmt::Display {
+        String::from(sep)
+    }
+}
+impl<T: ?Sized> Tools for T where T: Iterator {}
+struct ReportContext { output_directory: PathBuf }
+struct Id(String);
+impl Id { fn as_directory_name(&self)->&str {self.0.as_str()} }
+fn is_dir(p:&Path) -> bool { p.is_dir() }
+fn list(context:&ReportContext, all_ids:&[Id]) -> usize {
+    let all_ids = all_ids.iter().filter(|id| {
+        let id_dir = context.output_directory.join(id.as_directory_name());
+        is_dir(&id_dir)
+    }).collect::<Vec<_>>();
+    all_ids.len()
+}
+fn main() {
+    let ctx = ReportContext { output_directory: PathBuf::from(".") };
+    println!("{}",list(&ctx,&[Id(String::from("."))]));
+}
+"#;
+    let unique = r#"
+trait Change { fn modify(&mut self) {} }
+struct State;
+impl Change for State {}
+struct App { state: State }
+fn main() {
+    let app = App { state: State };
+    let mut update = || app.state.modify();
+    update();
+}
+"#;
+    for edition in [2018, 2021] {
+        let check = |source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+        let diagnostics = check(shared);
+        assert!(diagnostics.is_empty(), "{edition} {diagnostics:?}");
+        let diagnostics = check(unique);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("as mutable")), "{edition} {diagnostics:?}");
+    }
+}
+
+#[test]
+fn eager_map_only_releases_the_consumed_callback() {
+    let group = include_str!("acg/eager_map_nested_callback.rs");
+    let local = r#"
+fn escape<'a>() -> Option<(impl Fn() -> i32 + 'a, usize)> {
+    let n = 42;
+    Some(()).map(|_| (|| n, 3))
+}
+fn main() { let _ = escape(); }
+"#;
+    let field = r#"
+struct Parent<'a, F> { callback: F, s: &'a str }
+fn bad<'a>() -> Option<(&'a str, impl Fn() -> usize)> {
+    let owned = String::from("bad");
+    let p = Parent { callback: || 42, s: &owned };
+    let r = &p;
+    Some(()).map(|_| (r.s, r.callback))
+}
+fn main() { let _ = bad(); }
+"#;
+    for edition in [2018, 2021] {
+        let check = |source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+        let diagnostics = check(group);
+        assert!(diagnostics.is_empty(), "{edition} {diagnostics:?}");
+        for (source, code) in [(local, "E0373"), (field, "E0515")] {
+            let diagnostics = check(source);
+            assert!(diagnostics.iter().any(|d| d.msg.contains(code)), "{edition} {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
 fn collected_map_items_keep_borrows_from_the_iterator_when_used() {
     let source = r#"
 enum Output<'a> { Owned(Vec<u8>), Borrowed(&'a [u8]) }

@@ -7063,7 +7063,7 @@ impl Cx<'_> {
                 _ => None,
             },
             Expr::MethodCall(r, m, _, args, _) => match self.bk_rooted_at(r, n).and_then(|x| x.1).or_else(|| self.peek(r)).map(|t| self.strip_refs(t)) {
-                Some(Ty::Struct(sid)) => self.prog.self_method_of(sid, m).or_else(|| self.prog.self_default_method(sid, m)).map(|id| (&args[..], self.prog.sigs[id as usize].params.get(1..).unwrap_or(&[]))),
+                Some(Ty::Struct(sid)) => self.prog.self_method_of(sid, m).or_else(|| self.prog.applicable_self_default_method(sid, m)).map(|id| (&args[..], self.prog.sigs[id as usize].params.get(1..).unwrap_or(&[]))),
                 _ => None,
             },
             _ => None,
@@ -7115,7 +7115,7 @@ impl Cx<'_> {
                         sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(true, _)))
                     };
                     if let Ty::Struct(sid) = t
-                        && self.prog.self_method_of(sid, m).or_else(|| self.prog.self_default_method(sid, m)).is_some_and(mut_self)
+                        && self.prog.self_method_of(sid, m).or_else(|| self.prog.applicable_self_default_method(sid, m)).is_some_and(mut_self)
                     {
                         calls.push(p);
                     } else if let Ty::Ref(true, Ty::Struct(sid)) = t
@@ -9085,9 +9085,11 @@ impl Cx<'_> {
                     if !closure_value_uses(body, &crate::ast_closure::free_vars(c), 0));
                 for a in args.iter().filter(|a| holds && !value_apart(a)) {
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
-                        let eager_map = !self.bk.eager_callback_loans.is_empty() && option_map;
-                        if eager_map {
-                            out.extend(ls.iter().copied().filter(|loan| !self.bk.eager_callback_loans.contains(loan)).map(Src::Loan));
+                        if option_map {
+                            // The callback itself cannot escape. A copied reference
+                            // still carries the loans of the captured value.
+                            out.extend(ls.iter().copied().filter(|loan| !self.bk.eager_callback_loans.contains(loan))
+                                .filter_map(|loan| self.bk_unconfined(Src::Loan(loan))));
                         } else {
                             out.extend(ls.iter().copied().map(Src::Loan));
                         }

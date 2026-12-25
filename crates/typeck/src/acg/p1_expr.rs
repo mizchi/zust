@@ -6329,19 +6329,21 @@ impl Cx<'_> {
                             continue;
                         }
                         // Before edition 2021 the whole reference is captured even when
-                        // the closure only copies scalar fields through it.
+                        // the closure only copies scalar or shared reference fields through it.
                         if self.edition() < 2021 && fs.is_empty() && matches!(lt, Ty::Ref(..)) && !mutable
                             && let Expr::Closure(_, _, _, body, _) = c
                         {
                             let mut paths = Vec::new();
                             self.bk_cap_paths(body, &name, &mut paths);
+                            let mut copies_ref = false;
                             if !paths.is_empty() && paths.iter().all(|(place, ty, mode, _)| {
                                 let [borrowck::Proj::Shr | borrowck::Proj::Deref(false), fields @ ..] = place.proj.as_slice() else { return false };
                                 if place.local != local || fields.is_empty() || *mode != borrowck::CapMode::Use
-                                    || ty.is_none_or(|ty| self.bk_ty(ty) != (true, false))
+                                    || ty.is_none_or(|ty| !matches!(ty, Ty::Ref(false, _)) && self.bk_ty(ty) != (true, false))
                                 {
                                     return false;
                                 }
+                                copies_ref |= matches!(ty, Some(Ty::Ref(false, _)));
                                 let fields: Option<Vec<_>> = fields.iter().map(|p| match p {
                                     borrowck::Proj::Field(field) => Some(field.clone()),
                                     _ => None,
@@ -6349,6 +6351,9 @@ impl Cx<'_> {
                                 fields.is_some_and(|fields| crate::ast_closure::value_uses_only(c, &name, &fields))
                             }) {
                                 self.bk.confined.insert(ln, sid);
+                                if copies_ref {
+                                    self.bk.confined_as.insert(ln, local);
+                                }
                                 continue;
                             }
                         }
