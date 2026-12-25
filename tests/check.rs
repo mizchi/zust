@@ -11462,6 +11462,11 @@ fn bounds_imports_and_macro_error_places() {
     let tag = "trait Tag<const C: char> {}\nfn f<T: Tag<'x'>>(_t: T) {}\n";
     assert_eq!(first(&format!("{tag}fn main() {{}}\n")), None);
     assert_eq!(first(&format!("{tag}fn g<T: Tag<'x', 'y'>>(_t: T) {{}}\nfn main() {{}}\n")), Some((3, 9, "trait takes 1 generic argument but 2 generic arguments were supplied (E0107)".to_string())));
+    // (the arguments past a space, a line break or a comment)
+    for gap in [" ", "\n    ", " /* a */ ", "// b\n"] {
+        let e = first(&format!("{tag}fn g<T: Tag{gap}<'x', 'y'>>(_t: T) {{}}\nfn main() {{}}\n"));
+        assert_eq!(e, Some((3, 9, "trait takes 1 generic argument but 2 generic arguments were supplied (E0107)".to_string())), "{gap:?}");
+    }
     let pair = "#[allow(non_camel_case_types)]\ntrait pair<A, B> {}\n";
     assert_eq!(first(&format!("{pair}fn main() {{\n    let pair = 1;\n    let _r = (1 + pair < 3);\n}}\n")), None);
     assert_eq!(first(&format!("{pair}fn g<T: pair<u8>>() {{}}\nfn main() {{}}\n")), Some((3, 9, "trait takes 2 generic arguments but 1 generic argument was supplied (E0107)".to_string())));

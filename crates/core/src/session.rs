@@ -167,6 +167,8 @@ pub struct Analysis {
     /// What a fn's key takes, with the trait import scopes over its item (item_trait_scope_key), in place of
     /// trait_import_scope_key and its line: None where the lookups read more of the source than those scopes
     trait_scope_item_base: Option<Key>,
+    /// The key of each trait import scope's names, in the order of Program::trait_import_scope_list (item_trait_scope_key)
+    trait_scope_names: std::sync::OnceLock<Vec<Key>>,
     cache_numeric_from_scopes: bool,
     os_string_ext_scope_key: Option<Key>,
     must_use_key: Option<Key>,
@@ -951,7 +953,7 @@ impl Analysis {
         if crate::prep::hoisted_at(&self.prog.trait_import_hoists, first as usize).is_some() {
             return None;
         }
-        let last = first + self.src.get(it.start..it.end)?.bytes().filter(|&b| b == b'\n').count() as u32;
+        let last = first + memchr::memchr_iter(b'\n', self.src.get(it.start..it.end)?.as_bytes()).count() as u32;
         // (from the line before it: a place with no span is at the line base, the item's line less one)
         let line_base = first.saturating_sub(1);
         let mut h = KeyHasher::new();
@@ -964,10 +966,18 @@ impl Analysis {
             let hi = if hi.0 > last { (last - line_base + 2, 0) } else { (hi.0 - line_base + 1, hi.1) };
             Some((lo, hi))
         };
-        for (lo, hi, visible) in self.prog.trait_import_scope_list() {
+        // (each scope's names by one key of them, made once: every fn's key takes the scopes over it, and the root's names
+        // every trait the crate has in scope there)
+        let scopes = self.prog.trait_import_scope_list();
+        let names = self.trait_scope_names.get_or_init(|| scopes.iter().map(|(_, _, visible)| {
+            let mut h = KeyHasher::new();
+            h.add(visible);
+            h.finish()
+        }).collect());
+        for ((lo, hi, _), names) in scopes.iter().zip(names) {
             if let Some(bounds) = relative(*lo, *hi) {
                 h.add(&bounds);
-                h.add(visible);
+                h.add(names);
             }
         }
         for (lo, hi, named) in &self.prog.borrow_name_scopes {
@@ -2380,7 +2390,10 @@ impl Session {
         // (the configured text's tokens, for the scans of its modules (E0428, E0603, E0432, E0659): read once, where it
         // has a module, a `use` of 2015, whose paths start at the crate root (`use main::bar;`), or a glob import)
         // (or a `use` through the crate root with no module, `use crate::foo::self;`: E0432)
-        let modules = has_mod && src0.contains("mod ") || memchr::memmem::find(src0.as_bytes(), b"::*").is_some()
+        // (the first `::` once: a source with none is not searched for `::*` or `crate::`, nor its paths for std's modules)
+        let first_path = std::cell::OnceCell::new();
+        let first_path = || *first_path.get_or_init(|| memchr::memmem::find(src0.as_bytes(), b"::"));
+        let modules = has_mod && src0.contains("mod ") || first_path().is_some_and(|p| memchr::memmem::find(&src0.as_bytes()[p..], b"::*").is_some())
             || has_use && (self.edition() < 2018 && src0.contains("use ") || memchr::memmem::find(src0.as_bytes(), b"use crate::").is_some());
         let standalone = self.ctx.deps.is_empty() && self.ctx.externs.is_empty();
         let aliased_modules = standalone && !modules && has_use && src0.match_indices("self").any(|(at, name)| {
@@ -2410,20 +2423,25 @@ impl Session {
             && !self.ctx.map.externs.is_empty();
         // The prelude supplies unqualified std helpers. A bare module path
         // still has to resolve in the source before flattening.
-        let std_paths = standalone && self.ctx.map.inputs.len() <= 1 && ["env", "fs"].iter().any(|name| {
-            src0.match_indices(name).any(|(at, _)| src0[at + name.len()..].trim_start().starts_with("::")
-                && !src0[..at].trim_end().ends_with("::")
-                && !src0[..at].ends_with(|c: char| c == '_' || c.is_alphanumeric()))
-        });
+        // (from each `::` back: one search of the source, and memchr's. str's own, of each name, took several
+        // instructions for each byte of it)
+        let std_paths = standalone && self.ctx.map.inputs.len() <= 1
+            && first_path().is_some_and(|p| memchr::memmem::find_iter(&src0.as_bytes()[p..], b"::").any(|at| {
+                let before = src0[..p + at].trim_end();
+                ["env", "fs"].iter().filter_map(|name| before.strip_suffix(name)).any(|head| !head.trim_end().ends_with("::")
+                    && !head.ends_with(|c: char| c == '_' || c.is_alphanumeric()))
+            }));
+        let first_pub = std::cell::OnceCell::new();
+        let first_pub = || *first_pub.get_or_init(|| memchr::memmem::find(src0.as_bytes(), b"pub"));
         let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy || workspace_privacy || std_paths)
-            && (std_paths || (modules || aliased_modules) && (src0.contains("::") || has_use && src0.contains("use self")) || has_restricted_visibility(src0)
+            && (std_paths || (modules || aliased_modules) && (src0.contains("::") || has_use && src0.contains("use self")) || first_pub().is_some_and(|p| has_restricted_visibility(&src0[p..]))
                 || workspace_privacy && src0.contains("type ")
                 || standalone && !modules && has_use && memchr::memmem::find(src0.as_bytes(), b"trait ").is_some()
                     && memchr::memmem::find_iter(src0.as_bytes(), b"use ").any(|at| src0.as_bytes().get(at + 4).is_some_and(u8::is_ascii_uppercase))
                 || standalone && modules && has_mod && (src0.contains("struct ") || src0.contains("enum ") || src0.contains("trait ") || src0.contains("const "))
-                || standalone && memchr::memmem::find(src0.as_bytes(), b"crate::").is_some()
+                || standalone && first_path().is_some() && memchr::memmem::find(src0.as_bytes(), b"crate::").is_some()
                     && memchr::memmem::find(src0.as_bytes(), b"type ").is_some()
-                || standalone && memchr::memmem::find(src0.as_bytes(), b"pub trait ").is_some()
+                || standalone && first_pub().is_some_and(|p| memchr::memmem::find(&src0.as_bytes()[p..], b"pub trait ").is_some())
                     && memchr::memmem::find(src0.as_bytes(), b"type ").is_some()
                     && memchr::memmem::find(src0.as_bytes(), b"impl ").is_some()
                     // In a flat file E0446 needs a non-public definition.
@@ -7051,7 +7069,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, trait_scope_names: std::sync::OnceLock::new(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys(&sums);
         #[cfg(feature = "build")]
         if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
@@ -14331,7 +14349,17 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], ext: &[bool
         let named = if it.idents.is_empty() {
             decl.keys().any(|n| text.contains(n))
         } else {
-            it.idents.iter().any(|&(a, e)| src.get(a as usize..e as usize).is_some_and(names_one))
+            // (with arguments: the name before a `<`, or before a comment, which may have one after it. Most items that
+            // name a trait give it none, and are not read any further. The next byte first: of most names it is neither)
+            // (and, on its line, after what a bound comes after: `:`, `+`, a word (`impl`, `dyn`) or a comment, not the
+            // `>` of an impl's header (`impl<T> Tr<T> for S`))
+            it.idents.iter().any(|&(a, e)| src.get(e as usize..).is_some_and(|rest| match rest.as_bytes().first() {
+                Some(b'<' | b'/') => true,
+                Some(c) if c.is_ascii_whitespace() || !c.is_ascii() => rest.trim_start().starts_with(['<', '/']),
+                _ => false,
+            }) && src[it.start..a as usize].bytes().rev().find(|&c| c != b' ')
+                .is_none_or(|c| matches!(c, b':' | b'+' | b'/') || c.is_ascii_whitespace() || c.is_ascii_alphanumeric() || !c.is_ascii())
+                && src.get(a as usize..e as usize).is_some_and(names_one))
         };
         if !named {
             continue;
@@ -14341,10 +14369,10 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], ext: &[bool
         let w = |k: usize| if k < t.len() && t[k].0 == 0 { &text[t[k].1..t[k].2] } else { "" };
         let sym = |k: usize, c: u8| k < t.len() && t[k].0 == 1 && b[t[k].1] == c;
         for nk in 1..t.len() {
-            let Some(&Some((required, declared))) = decl.get(w(nk)) else { continue };
             if !sym(nk + 1, b'<') {
                 continue;
             }
+            let Some(&Some((required, declared))) = decl.get(w(nk)) else { continue };
             // (a bound: after `:` (not a path's `::`), `+`, `impl` or `dyn`)
             let bound = (sym(nk - 1, b':') && !(nk >= 2 && sym(nk - 2, b':'))) || sym(nk - 1, b'+') || matches!(w(nk - 1), "impl" | "dyn");
             if !bound {
@@ -29082,23 +29110,22 @@ fn unknown_item_type(prog: &Program, src: &str, src0: &str, items: &[SrcItem], s
     // A type alias may be unused, in which case no later normalization
     // resolves its RHS. Look up the leading generic type in the alias's
     // enclosing scope. Declarations in a const argument are local to it.
-    if memchr::memmem::find(src0.as_bytes(), b"type").is_some() {
-        for it in &items[..user.min(items.len())] {
-            let Some(alias) = alias_name(src, it) else { continue };
-            let text = &src[it.start..it.end];
-            let Some((lhs, rhs)) = text.split_once('=') else { continue };
-            if lhs.contains('<') || !rhs.contains('<') { continue; }
-            let rhs = rhs.trim_start();
-            let Some((name, _)) = rhs.split_once('<') else { continue };
-            let name = name.trim_end();
-            if name == alias || !name.starts_with(|c: char| c.is_ascii_uppercase())
-                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                || known(name) || imported(name) || used.get_or_init(|| written_use_names(src0)).0
-                || items[..user.min(items.len())].iter().any(|item| alias_name(src, item) == Some(name))
-            { continue; }
-            let (line, col) = item_pos(src, src0, &crate::prep::hoist_marks(src), it, text.len() - rhs.len());
-            return Some(format!("{line}:{col}: cannot find type `{name}` in this scope (E0412)"));
-        }
+    // (by the items, not after a search of the source for `type`: it reads the whole text, the items' first bytes do not)
+    for it in &items[..user.min(items.len())] {
+        let Some(alias) = alias_name(src, it) else { continue };
+        let text = &src[it.start..it.end];
+        let Some((lhs, rhs)) = text.split_once('=') else { continue };
+        if lhs.contains('<') || !rhs.contains('<') { continue; }
+        let rhs = rhs.trim_start();
+        let Some((name, _)) = rhs.split_once('<') else { continue };
+        let name = name.trim_end();
+        if name == alias || !name.starts_with(|c: char| c.is_ascii_uppercase())
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || known(name) || imported(name) || used.get_or_init(|| written_use_names(src0)).0
+            || items[..user.min(items.len())].iter().any(|item| alias_name(src, item) == Some(name))
+        { continue; }
+        let (line, col) = item_pos(src, src0, &crate::prep::hoist_marks(src), it, text.len() - rhs.len());
+        return Some(format!("{line}:{col}: cannot find type `{name}` in this scope (E0412)"));
     }
     if memchr::memmem::find(src0.as_bytes(), b"const _").is_some() {
         let tokens = crate::lexer::tokenize_shared(src0.as_bytes());
@@ -32455,7 +32482,10 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
     g.lenient = true;
     let mut made: FxMap<u32, Vec<Vec<Ty>>> = FxMap::default();
     for i in &g.list {
-        made.entry(i.base).or_default().push(i.args.clone());
+        let args = made.entry(i.base).or_default();
+        if recheck_instances {
+            args.push(i.args.clone());
+        }
     }
     // (the names of the program's own structs and enums that bound a type parameter by 'static (`struct St<T:
     // 'static>`): a fn of which instances are made whose body names one is checked with placeholders too, for the
@@ -32534,6 +32564,12 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
         {
             continue;
         }
+        // A build only needs additional work for bodies which didn't
+        // produce an instance. A placeholder may lack information used
+        // by a real instance, such as an associated constant's layout.
+        if !recheck_instances && made.contains_key(&(id as u32)) {
+            continue;
+        }
         // (a fn with a const parameter: a placeholder stands for a type, not for the value its body reads (`N` of
         // `impl<const N: usize> TinyAsciiStr<N>`, "cannot find value `N`" in tinystr / zerovec). Checked with its
         // instances only)
@@ -32598,10 +32634,6 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
                 && p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(literal_tail)
         };
         let (recheck, mut recheck_static, recheck_env, recheck_ret) = match made.get(&(id as u32)) {
-            // A build only needs additional work for bodies which didn't
-            // produce an instance. A placeholder may lack information used
-            // by a real instance, such as an associated constant's layout.
-            Some(_) if !recheck_instances => continue,
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);

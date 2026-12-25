@@ -12,8 +12,8 @@ cache	2015.0	0.5	cf5550ec
 LSP session	4.3565	1	cf5550ec
 traits check	263.419	0.5	cf5550ec
 traits edit	257.794	0.5	cf5550ec
-crates no-op	2.856	2	cf5550ec
-crates edit	11.222	0.5	cf5550ec
+crates no-op	3.337	2	a123d55a
+crates edit	13.599	0.5	a123d55a
 patterns check	208.105	0.5	cf5550ec
 patterns edit	209.015	0.5	cf5550ec
 rw errors no-op	5.016	2	cf5550ec

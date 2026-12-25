@@ -7725,6 +7725,21 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
+    // (the tokens the two walks below stop at, the braces and the words of trait_scope_skeleton: a few of a source's,
+    // found once, by their first byte first. The walks pass over the others)
+    let mut stops: Vec<usize> = Vec::with_capacity(toks.len() / 8);
+    for (k, &(kind, a, z)) in toks.iter().enumerate() {
+        let stop = match s[a] {
+            b'{' | b'}' => kind == 1,
+            b'm' | b't' | b's' | b'e' | b'u' => {
+                kind == 0 && matches!(&s[a..z], b"mod" | b"trait" | b"struct" | b"enum" | b"union" | b"type" | b"use")
+            }
+            _ => false,
+        };
+        if stop {
+            stops.push(k);
+        }
+    }
     // (modules: path, opening `{`, closing `}`; as rename_module_collisions_fix finds them)
     let mut mods: Vec<(Vec<Vec<u8>>, usize, usize, bool)> = vec![];
     let mut stack: Vec<(usize, i32)> = vec![];
@@ -7732,15 +7747,19 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     let mut traits: Vec<(Vec<u8>, usize, bool)> = vec![];
     let mut types: Vec<(Vec<u8>, usize, bool)> = vec![];
     let mut depth = 0i32;
-    let mut k = 0;
-    while k < toks.len() {
+    // (the first token not read yet)
+    let mut from = 0;
+    for &k in &stops {
+        if k < from {
+            continue;
+        }
         if is_id(k, b"mod") && k + 2 < toks.len() && toks[k + 1].0 == 0 && is_sym(k + 2, b'{') {
             let mut path = stack.last().map(|&(m, _)| mods[m].0.clone()).unwrap_or_default();
             path.push(tok(k + 1).to_vec());
             mods.push((path, k + 2, usize::MAX, LEXICAL && pub_before(toks, s, k)));
             stack.push((mods.len() - 1, depth));
             depth += 1;
-            k += 3;
+            from = k + 3;
             continue;
         }
         if is_sym(k, b'{') {
@@ -7761,7 +7780,6 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
                 types.push((tok(k + 1).to_vec(), scope, pub_before(toks, s, k)));
             }
         }
-        k += 1;
     }
     // (the flattened name: `a__b__M`, or `M` at the root, which keeps its name)
     let flat = |m: usize, n: &[u8]| -> String {
@@ -7891,8 +7909,11 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     let mut scopes = vec![root_slot];
     let mut modules = mods.iter().enumerate().peekable();
     let mut module = usize::MAX;
-    let mut k = 0;
-    while k < toks.len() {
+    let mut from = 0;
+    for &k in &stops {
+        if k < from {
+            continue;
+        }
         if LEXICAL && is_sym(k, b'{') {
             if modules.peek().is_some_and(|(_, m)| m.1 == k) {
                 module = modules.next().unwrap().0;
@@ -7940,9 +7961,8 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
                 };
                 uses.push(Import { scope, module, path, name, binding, public });
             }
-            k = end;
+            from = end + 1;
         }
-        k += 1;
     }
     // A private binding may be imported by a descendant of its module.
     let accessible = |from: usize, owner: usize, public: bool| {
