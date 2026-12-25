@@ -48,7 +48,8 @@ impl ItemCache {
         if data.next.is_empty() && data.previous.is_empty() { return; }
         let digest = text_key(&data.next);
         data.next.extend_from_slice(&digest.to_le_bytes());
-        let tmp = path.with_extension(format!("pm-items.{}.tmp", std::process::id()));
+        let suffix = format!("pm-items.{}.tmp", std::process::id());
+        let tmp = path.with_extension(suffix.as_str());
         let _ = crate::fsw::replace(tmp, path, &data.next);
     }
 
