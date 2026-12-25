@@ -13816,6 +13816,21 @@ fn main() {}
 }
 
 #[test]
+fn vec_elements_in_closures_distinguish_moves_from_borrows() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let ds = check(include_str!("acg/vec_capture.rs"));
+    assert!(ds.is_empty(), "{ds:?}");
+    for element in ["x", "(1, Some(x))", "x; 3"] {
+        let repeated = format!("fn main() {{ let x = String::new(); let f = || vec![{element}]; f(); f(); }}");
+        let ds = check(&repeated);
+        assert!(ds.iter().any(|d| d.msg.contains("moved value")), "{repeated}: {ds:?}");
+        let mapper = format!("fn main() {{ let x = String::new(); let _ = (0..3).map(|_| vec![{element}]); }}");
+        let ds = check(&mapper);
+        assert!(ds.iter().any(|d| d.msg.contains("E0507")), "{mapper}: {ds:?}");
+    }
+}
+
+#[test]
 fn static_closure_checks_capture_types() {
     let check = |src| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     let input = r#"
