@@ -5612,6 +5612,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // Socket address resolution also constructs a custom error.
     let socket_error_payload = need.contains("ToSocketAddrs");
     if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error") || sc.has("ToString"))
+        || (sc.has("field") || sc.has("entry")) && (sc.has("debug_struct") || sc.has("debug_tuple") || sc.has("debug_map") || sc.has("debug_list") || sc.has("debug_set")) && (sc.has("if") || sc.has("match"))
         || user_io_new && need.contains("IoError") || socket_error_payload
     {
         need.extend(["__exr_dyn_display", "__exr_dyn_debug"]);

@@ -11882,6 +11882,21 @@ fn type_alias_cycles_are_errors() {
 }
 
 #[test]
+fn nested_reference_impl_checks_depth_bounds_and_overlap() {
+    let base = "trait A {} impl A for u8 {} trait B { fn get(&self) {} } impl<T: A> B for &&T {}";
+    for (suffix, error) in [
+        ("fn main() { (&&5u16).get(); }", "no method"),
+        ("fn main() { (&5u8).get(); }", "no method"),
+        ("fn need<T: B>(_: T) {} fn main() { need(&&5u16); }", "E0277"),
+        ("impl B for &&u8 {} fn main() {}", "E0119"),
+    ] {
+        let source = format!("{base} {suffix}");
+        let diagnostics = Session::new(Options::default()).check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(error)), "{source} {diagnostics:?}");
+    }
+}
+
+#[test]
 fn competing_reference_trait_defaults_are_ambiguous() {
     let source = "struct Value;\n\
         trait First: Sized { fn which(self) -> u8 { 1 } }\n\

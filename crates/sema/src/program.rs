@@ -7820,6 +7820,11 @@ impl Program {
                     if let Some(t) = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok()) {
                         if !matches!(t, Ty::Ref(_, Ty::Param(_))) {
                             p.ref_impl_pats.push((t, tr.clone(), gn.len(), sm.impl_generics.iter().map(|g| g.1.clone()).collect()));
+                            // The base name of &&T (or &mut &T) is an impl
+                            // parameter, so there is no nominal type to look up.
+                            if matches!(t, Ty::Ref(_, Ty::Ref(..))) && gn.contains(&sn.as_str()) {
+                                continue;
+                            }
                         }
                     }
                 }
@@ -21686,7 +21691,7 @@ impl Program {
         }
         levels.push(cur);
         levels.reverse();
-        let Ty::Struct(sid) = cur else { return None };
+        let sid = if let Ty::Struct(sid) = cur { Some(sid) } else { None };
         let n = levels.len() - 1;
         if n > 8 || self.has_param(t) {
             return None;
@@ -21694,14 +21699,26 @@ impl Program {
         // (one more where an impl of the name is for `&&X` or deeper, the receiver autoref'd: a `self` method of an
         // impl for `&R`)
         let deep_names = self.has_deep_ref_impl(method);
+        if sid.is_none() && !deep_names { return None; }
         if deep_names {
             levels.push(Ty::Ref(false, intern(t)));
         }
         // (the trait impl methods of the name for X under j references, `X::__ref_..m`: each overload)
         let of_level = |j: usize| -> Vec<u32> {
             let name = format!("{}{method}", "__ref_".repeat(j));
-            let Some(id) = self.method(sid, &name) else { return vec![] };
-            let group = self.overloads.get(&self.names[id as usize]).cloned().unwrap_or_else(|| vec![id]);
+            let mut group = sid.and_then(|s| self.method(s, &name))
+                .map(|id| self.overloads.get(&self.names[id as usize]).cloned().unwrap_or_else(|| vec![id])).unwrap_or_default();
+            // An impl for &&T is indexed under T, not the receiver's concrete base.
+            if j >= 2 && deep_names {
+                for &id in self.fns_named(&name).into_iter().flatten() {
+                    let sig = &self.sigs[id as usize];
+                    if sig.self_ty.is_some_and(|st| self.has_param(st)
+                        && self.match_ty_exact(st, levels[j], &mut vec![None; sig.generics.len()])) && !group.contains(&id)
+                    {
+                        group.push(id);
+                    }
+                }
+            }
             group.into_iter().filter(|&c| self.sigs[c as usize].impl_trait.is_some() && self.sigs[c as usize].has_self).collect()
         };
         let by_level: Vec<Vec<u32>> = (0..=n + usize::from(deep_names)).map(of_level).collect();
@@ -21720,7 +21737,7 @@ impl Program {
         }
         // (X's own methods of the name, by the self type each takes)
         let own: Vec<u32> = if deep {
-            self.method(sid, method).map(|id| self.overloads.get(&self.names[id as usize]).cloned().unwrap_or_else(|| vec![id])).unwrap_or_default()
+            sid.and_then(|s| self.method(s, method)).map(|id| self.overloads.get(&self.names[id as usize]).cloned().unwrap_or_else(|| vec![id])).unwrap_or_default()
                 .into_iter().filter(|&c| self.sigs[c as usize].impl_trait.is_none() && self.sigs[c as usize].has_self).collect()
         } else {
             vec![]
@@ -27719,10 +27736,10 @@ impl Program {
     fn build_ref_impl_defaults(&self) -> FxMap<String, Vec<(Ty, String)>> {
         {
             let mut map: FxMap<String, Vec<(Ty, String)>> = FxMap::default();
-            let slice_patterns = self.ref_impl_pats.iter().filter_map(|(receiver, tr, _, _)| {
-                matches!(receiver, Ty::Ref(_, Ty::Slice(_))).then_some((receiver, tr))
+            let patterns = self.ref_impl_pats.iter().filter_map(|(receiver, tr, _, _)| {
+                matches!(receiver, Ty::Ref(_, Ty::Slice(_) | Ty::Ref(..))).then_some((receiver, tr))
             });
-            for (r, tr) in self.ref_impls.iter().chain(&self.dyn_ref_impls).map(|(r, tr)| (r, tr)).chain(slice_patterns) {
+            for (r, tr) in self.ref_impls.iter().chain(&self.dyn_ref_impls).map(|(r, tr)| (r, tr)).chain(patterns) {
                 if !self.user_traits.contains(tr) {
                     continue;
                 }
