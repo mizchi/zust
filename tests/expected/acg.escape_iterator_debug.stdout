@@ -1,0 +1,10 @@
+EscapeUnicode(EscapeIterInner('\u{1f980}')) \u{1f980}
+EscapeUnicode(EscapeIterInner('u{1f980}')) u{1f980}
+EscapeUnicode(
+    EscapeIterInner(
+        '\u{a}',
+    ),
+)
+EscapeDebug(EscapeIterInner('\u{7f}')) EscapeDefault(EscapeIterInner('\u{e9}'))
+EscapeDebug(EscapeIterInner('a'))
+EscapeDefault(EscapeIterInner(''))

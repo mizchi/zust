@@ -5263,7 +5263,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["__exr_slice_to_vec", "to_vec", "__exr_clone"]);
     }
     if need.contains("drain") {
-        need.extend(["__drain", "__drain_incl", "__drain_to_end", "IntoIter", "Iterator"]);
+        need.extend(["__drain", "__drain_range", "__drain_incl", "__drain_to_end", "IntoIter", "Iterator"]);
     }
     // (VecDeque::drain takes any range of usize, as a value: a Vec's or a String's is lowered by its bounds)
     if need.contains("drain") && need.contains("VecDeque") {

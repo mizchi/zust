@@ -560,10 +560,18 @@ pub const IMPL_OBJECT_ASSOC: &str = "__exr_impl_object_assoc_";
 
 /// Rewrite an unqualified `Self::Item` projection in a trait object's bounds.
 pub fn rewrite_object_self_projections(
-    bounds: &str, mut resolve: impl FnMut(&str) -> Option<String>,
+    bounds: &str, resolve: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
+    rewrite_object_projections(bounds, "Self", resolve)
+}
+
+/// Like rewrite_object_self_projections after bind_object_self has
+/// substituted the impl receiver's name.
+pub fn rewrite_object_projections(
+    bounds: &str, receiver: &str, mut resolve: impl FnMut(&str) -> Option<String>,
 ) -> Option<String> {
     use crate::parse::{TokKind, tokenize};
-    if !bounds.contains("Self") || !bounds.contains("::") {
+    if !bounds.contains(receiver) || !bounds.contains("::") {
         return None;
     }
     let tokens = tokenize(bounds).ok()?;
@@ -577,7 +585,7 @@ pub fn rewrite_object_self_projections(
             "}" => const_depth -= 1,
             _ => {}
         }
-        if const_depth != 0 || base.text != "Self" || first.text != ":" || !first.joint || second.text != ":"
+        if const_depth != 0 || base.text != receiver || i > 0 && tokens[i - 1].text == ":" || first.text != ":" || !first.joint || second.text != ":"
             || member.kind != TokKind::Ident || member.is_raw()
             || tokens.get(i + 4).is_some_and(|next| matches!(next.text.as_str(), "<" | ":"))
         {
