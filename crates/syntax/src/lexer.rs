@@ -2208,6 +2208,13 @@ const _: () = { struct Inner(u32); impl PublicType for Flag { type Internal = In
     }
 
     #[test]
+    fn hoisting_preserves_qualified_associated_constants() {
+        let src = "fn f() { const BITS: u32 = 3; (<u32>::BITS, <T as Width>::BITS, BITS) }\nfn g() { const BITS: u32 = 4; BITS }";
+        let out = hoist_nested_items(src).unwrap();
+        assert!(out.contains("(<u32>::BITS, <T as Width>::BITS, BITS__h0)"), "{out}");
+    }
+
+    #[test]
     fn foreign_declarations_bind_in_the_enclosing_block() {
         let src = r#"
 mod dependency {
@@ -6614,6 +6621,13 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         // (num-traits' cast.rs) is i32's; `v.len()` beside a nested `fn len` is the method. A module's `inner::Foo`
         // is the nested item, and a range's `..MIN` too)
         let after_path = |k: usize| {
+            // A qualified associated item such as <u32>::BITS or
+            // <T as Trait>::LIMIT cannot refer to a block-local constant.
+            if k >= 3 && is_sym(k - 3, b">") && is_sym(k - 2, b":") && is_sym(k - 1, b":")
+                && toks[k - 2].2 == toks[k - 1].1
+            {
+                return true;
+            }
             let mut root = k;
             while root >= 3 && is_sym(root - 1, b":") && is_sym(root - 2, b":")
                 && toks[root - 2].2 == toks[root - 1].1 && toks[root - 3].0 == 0
