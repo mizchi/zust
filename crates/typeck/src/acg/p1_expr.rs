@@ -6400,7 +6400,10 @@ impl Cx<'_> {
                                     && self.prog.user_trait_methods("clone").is_empty(),
                                 _ => false,
                             };
-                            if crate::ast_closure::index_copy_uses_only(c, &name, &cloned) {
+                            if crate::ast_closure::index_copy_uses_only(c, &name, &cloned)
+                                || (matches!(lt, Ty::Array(..)) || matches!(lt, Ty::Struct(s) if self.std_struct_name(s) == "Vec"))
+                                    && element.is_some_and(|t| self.bk_copies_capture_items(c, &name, t))
+                            {
                                 self.bk.confined.insert(ln, sid);
                                 self.bk.confined_as.insert(ln, local);
                                 continue;
