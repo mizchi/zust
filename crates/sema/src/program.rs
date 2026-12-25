@@ -2186,6 +2186,36 @@ pub struct AssocDef {
     pub fn_bound: Option<(Vec<Ty>, Ty)>,
 }
 
+/// Spell the subset of associated definitions that can be inserted
+/// into a textual object binding without losing qualifiers or binders.
+fn object_assoc_text(value: &TySyn, depth: usize) -> Option<String> {
+    if depth > 16 { return None; }
+    match value {
+        TySyn::Named(name) => Some(name.clone()),
+        TySyn::Prim(Ty::Unit) => Some("()".into()),
+        TySyn::Prim(ty) => {
+            let name = format!("{ty:?}").to_ascii_lowercase();
+            (Ty::prim(&name) == Some(*ty)).then_some(name)
+        }
+        TySyn::App(name, args) if !args.is_empty() => {
+            let args = args.iter().map(|arg| object_assoc_text(arg, depth + 1)).collect::<Option<Vec<_>>>()?;
+            Some(format!("{name}<{}>", args.join(", ")))
+        }
+        TySyn::Assoc(base, assoc) => {
+            let TySyn::Named(param) = base.as_ref() else { return None };
+            let (assoc, owner) = crate::ast_types::split_trait_assoc(assoc);
+            let assoc = assoc.trim_start_matches(crate::ast_types::NO_STD_ASSOC);
+            if assoc.contains([':', '#']) || param == "Self" { return None; }
+            Some(match owner {
+                Some(tr) if !tr.contains(['<', ':', '#']) => format!("<{param} as {tr}>::{assoc}"),
+                Some(_) => return None,
+                None => format!("{param}::{assoc}"),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// t with `Self::X` (the impl's self type's X) replaced by the impl's own definition of X (own), recursively
 fn own_assoc_syn(t: &TySyn, self_ty: &TySyn, own: &[(String, Vec<String>, TySyn)], depth: u32) -> TySyn {
     if depth > 8 {
@@ -2220,18 +2250,7 @@ fn own_assoc_syn(t: &TySyn, self_ty: &TySyn, own: &[(String, Vec<String>, TySyn)
             };
             let text = crate::ast_types::rewrite_object_projections(bounds, receiver, |member| {
                 let (_, _, value) = own.iter().find(|(name, params, _)| name == member && params.is_empty())?;
-                match value {
-                    TySyn::Named(name) => return Some(name.clone()),
-                    TySyn::Prim(ty) => {
-                        let name = format!("{ty:?}").to_ascii_lowercase();
-                        return (Ty::prim(&name) == Some(*ty)).then_some(name);
-                    }
-                    _ => {}
-                }
-                let TySyn::Assoc(base, assoc) = value else { return None };
-                let TySyn::Named(param) = base.as_ref() else { return None };
-                if assoc.contains([':', '#']) || param == "Self" { return None; }
-                Some(format!("{param}::{assoc}"))
+                object_assoc_text(value, 0)
             });
             text.map_or_else(|| t.clone(), TySyn::Dyn)
         }
@@ -26318,7 +26337,18 @@ impl Program {
                 (Some(owner), None) => self.assoc_of(receiver, &format!("{}{owner}:{}", crate::ast_types::TRAIT_ASSOC, member.text)),
                 (None, _) => self.assoc_of(receiver, &member.text),
             };
-            let Some(ty) = ty.filter(|&ty| self.types_without_lifetimes(ty, 0)) else { continue };
+            // A named associated value in an impl signature is represented
+            // by its nominal name (own_assoc_syn), even for an ADT with
+            // lifetime parameters. Use the same spelling in a forwarding
+            // object's binding. Keep nested projections and refs intact.
+            let simple_binding = position > 0 && tokens[position - 1].text == "="
+                && tokens.get(closing + 4).is_some_and(|t| matches!(t.text.as_str(), ">" | ","));
+            let Some(ty) = ty.filter(|&ty| self.types_without_lifetimes(ty, 0)
+                || simple_binding && matches!(ty, Ty::Struct(id)
+                    if self.structs[id as usize].args.is_empty()
+                        && self.struct_item.get(self.base_of(id) as usize).is_some_and(|&i| i < self.prelude_from)
+                        && self.adt_regions.get(&self.base_of(id)).is_some_and(|r| !r.lts.is_empty())))
+            else { continue };
             let Some(ty) = self.dyn_src(ty, "") else { continue };
             output.push_str(&text[copied..open.lo as usize]);
             output.push_str(&ty);

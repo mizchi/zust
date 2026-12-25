@@ -11108,7 +11108,7 @@ impl Cx<'_> {
         self.dyn_method_call_on(value, name, call, Some(want), None, expected, Some(recv_mark)).map(Some)
     }
 
-    fn owned_or_pinned_dyn_bound_call(&mut self, func: &Expr, args: &[Expr], expected: Option<Ty>) -> R<Option<V>> {
+    fn dyn_bound_path_call(&mut self, func: &Expr, args: &[Expr], expected: Option<Ty>) -> R<Option<V>> {
         let (Expr::Path(None, path), [receiver, arguments @ ..]) = (func, args) else { return Ok(None) };
         let [owner, method] = path.segs.as_slice() else { return Ok(None) };
         if path.global || !owner.args.is_empty() || !method.args.is_empty() {
@@ -11119,17 +11119,30 @@ impl Cx<'_> {
         };
         let object = *object;
         let name = *name;
+        // V::visit(&mut *self, ...) in an impl for &mut V reborrows
+        // the inner object. Use its data and vtable instead of taking the
+        // address of the fat pointer when V is a trait object.
+        let reborrow = match strip_paren(receiver) {
+            Expr::Ref(m, inner) if matches!(strip_paren(inner), Expr::Unary(op, _, _) if op == "*")
+                && matches!(self.peek(inner), Some(Ty::Ref(mutable, target)) if *target == object && (!m || mutable)) =>
+                Some((*m, inner.as_ref())),
+            _ => None,
+        };
         let (principal, _) = self.dyn_trait_args(name);
         let Some(id) = self.prog.dyn_methods(&principal).into_iter().find(|&id| {
             self.prog.names[id as usize].path_tail() == Some(method.name.as_str())
                 && self.prog.sigs[id as usize].params.first().is_some_and(|&ty| {
-                    matches!(ty, Ty::Box(Ty::Param(0))) && self.peek(receiver) == Some(Ty::Box(intern(object)))
+                    matches!(ty, Ty::Ref(m, Ty::Param(0)) if reborrow.is_some_and(|(written, _)| m == written))
+                        || matches!(ty, Ty::Box(Ty::Param(0))) && self.peek(receiver) == Some(Ty::Box(intern(object)))
                         || self.prog.pinned_reference(ty).is_some_and(|(_, target)| target == Ty::Param(0))
                 })
         }) else { return Ok(None) };
         self.check_unsafe_call(id, path.pos)?;
         let want = self.prog.subst(self.prog.sigs[id as usize].params[0], &[object]);
         let recv_mark = (self.bk.frames.len(), self.bk.frames.last().map_or(0, |frame| frame.len()));
+        let receiver = if matches!(want, Ty::Ref(..)) {
+            reborrow.map_or(receiver, |(_, inner)| inner)
+        } else { receiver };
         let (value, ty) = self.expr(receiver, Some(want))?;
         let Some(value) = value else { return Ok(Some((None, Ty::Never))) };
         let span = crate::parse::Span { start: path.pos, at: path.pos };
@@ -11277,7 +11290,7 @@ impl Cx<'_> {
         {
             return err(path.pos, "multiple applicable items in scope (E0034)");
         }
-        if !self.env.params.is_empty() && let Some(result) = self.owned_or_pinned_dyn_bound_call(func, cargs, expected)? {
+        if !self.env.params.is_empty() && let Some(result) = self.dyn_bound_path_call(func, cargs, expected)? {
             return Ok(result);
         }
         // (`Tr::m(&x)` of a trait of the program's: Self is x's type, with no autoderef. Not of a type parameter named
