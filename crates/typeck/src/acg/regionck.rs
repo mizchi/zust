@@ -214,6 +214,8 @@ pub struct RgSt {
     pub known: Vec<(u32, u32)>,
     /// Constraints a: b, with where they come from
     pub edges: Vec<(u32, u32, Sp)>,
+    /// Argument and call sites where a reference parameter requires 'static.
+    static_args: Vec<(Sp, Sp)>,
     pub locals: HashMap<Loc, RT>,
     /// Invariant reborrows from parameter patterns, keyed by binding.
     pub ref_mut_params: Vec<(Loc, Sp)>,
@@ -2533,7 +2535,7 @@ impl RgSt {
     }
 
     fn forever_by(&self, keep: Vec<bool>) -> Vec<usize> {
-        if self.reborrows.is_empty() {
+        if self.reborrows.is_empty() && self.owned_borrows.is_empty() {
             return vec![];
         }
         let n = self.n as usize + 1;
@@ -2568,7 +2570,7 @@ impl RgSt {
                 }
             }
         }
-        self.reborrows.iter().filter(|&&(_, r)| seen.get(r as usize).copied().unwrap_or(false)).map(|&(p, _)| p).collect()
+        self.reborrows.iter().chain(&self.owned_borrows).filter(|&&(_, r)| seen.get(r as usize).copied().unwrap_or(false)).map(|&(p, _)| p).collect()
     }
 
     /// The locals whose types' regions the reborrows (and borrows of receivers) must outlive, by the reborrow's
@@ -2885,10 +2887,14 @@ impl RgSt {
                             // (a placeholder of a trait obligation's binder that must outlive, or be outlived by,
                             // another region: the impl selected holds for some of the binder's lifetimes only)
                             let hr = uname.split_once(HR_MARK).or_else(|| other.split_once(HR_MARK)).map(|x| x.1.to_string());
+                            let call = (j == 0 && !self.in_closure && uname.starts_with('\''))
+                                .then(|| self.static_args.iter().find(|(arg, _)| *arg == sp)).flatten();
                             let msg = if let Some(tr) = hr {
                                 format!("implementation of `{tr}` is not general enough")
                             } else if escapes {
                                 "borrowed data escapes outside of closure (a region of its signature flows into one from outside)".to_string()
+                            } else if call.is_some() {
+                                format!("borrowed data escapes outside of function (`{uname}` must outlive `'static`) (E0521)")
                             } else if let Some(tp) = uname.strip_suffix('#') {
                                 // (a type parameter's placeholder: what its values may borrow must outlive `other`;
                                 // E0311 when `other` has no name)
@@ -2902,7 +2908,7 @@ impl RgSt {
                             } else {
                                 format!("lifetime may not live long enough (`{uname}` must outlive `{other}`)")
                             };
-                            errs.push((sp, msg));
+                            errs.push((call.map_or(sp, |&(_, site)| site), msg));
                         }
                     }
                     st.push(y);
@@ -2941,7 +2947,7 @@ impl RgSt {
                 } else {
                     format!("cannot return value referencing local variable `{name}` (E0515)")
                 })),
-                _ if bad => errs.push((*lsp, if name.is_empty() { "temporary value dropped while borrowed (it must outlive the function)".to_string() } else { format!("`{name}` does not live long enough (borrowed value must outlive the function)") })),
+                _ if bad => errs.push((*lsp, if name.is_empty() { "temporary value dropped while borrowed (it must outlive the function)".to_string() } else { format!("`{name}` does not live long enough (borrowed value must outlive the function) (E0597)") })),
                 _ => {}
             }
         }
@@ -6656,6 +6662,11 @@ impl Cx<'_> {
         let rg = &mut self.rg;
         for (i, ((at, asp), pt)) in atrees.iter().zip(&ptrees).enumerate() {
             if let (Some((aty, at)), Some(pt), Some(&ty)) = (at, pt, params.get(i)) {
+                if !prelude && !has_recv && matches!(ty, Ty::Ref(..)) && pt.first() == Some(&STATIC)
+                    && asp.line != 0 && sp.line != 0
+                {
+                    rg.static_args.push((*asp, sp));
+                }
                 rg.flow(prog, aty.unwrap_or(ty), ty, at, pt, *asp);
             }
         }

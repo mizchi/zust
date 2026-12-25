@@ -149,6 +149,8 @@ pub struct Analysis {
     archive: bool,
     /// An error the type check precedes: reported only where it finds none (E0451, rustc's privacy pass)
     pub late_err: Option<String>,
+    /// Independent lifetime errors from item headers, retained while checking bodies.
+    item_region_errors: Vec<String>,
     /// 宣言の指紋: fn アイテムは要約 (シグネチャ・クロージャ)、ほかのアイテムはテキストのハッシュを並べたもの。
     /// fn の本体だけを変えた編集では変わらない (check の記憶 ChkMemo を使ってよいかの印). A declaration's hash is
     /// the one without its doc attributes (def_hash), and the expansion contexts the items' own (ranges_key), so a
@@ -2898,6 +2900,7 @@ impl Session {
         // (E0603: a path through the program's own modules to an item it may not see; resolved after the items parse,
         // as rustc reports a syntax error first. And the fields modules may not read, for the type check's E0616)
         let mut fpriv: Option<Box<crate::program::FieldPriv>> = None;
+        let mut item_region_errors = vec![];
         let mut late_err: Option<String> = None;
         let mut unused_import = None;
         if let Some(toks) = &src0_toks {
@@ -3240,7 +3243,9 @@ impl Session {
                     }
                     if let Some((line, col, m)) = crate::ast_summary::static_field_unmet(&src, it, &statics) {
                         let line = crate::prep::hoisted_at(&crate::prep::hoist_marks(&src), line).unwrap_or(line);
-                        return Err(format!("{line}:{col}: {m}"));
+                        let error = format!("{line}:{col}: {m}");
+                        if !self.checking { return Err(error); }
+                        item_region_errors.push(error);
                     }
                 }
             }
@@ -3426,11 +3431,15 @@ impl Session {
                                     continue;
                                 }
                                 let line = it.line + o.line.max(1) as usize - 1;
-                                return Err(if s.starts_with('\'') {
-                                    format!("{line}:1: lifetime bound not satisfied (`{s}` must outlive `{x}`, which trait `{}` requires) (E0478)", o.tr)
+                                let indent = if o.line == 1 { src[..it.start].rsplit('\n').next().unwrap_or("").chars().count() } else { 0 };
+                                let col = indent + o.col as usize + 1;
+                                let error = if s.starts_with('\'') {
+                                    format!("{line}:{col}: lifetime bound not satisfied (`{s}` must outlive `{x}`, which trait `{}` requires) (E0478)", o.tr)
                                 } else {
-                                    format!("{line}:1: the parameter type `{s}` may not live long enough (E0{})", if x == "'static" { 310 } else { 309 })
-                                });
+                                    format!("{line}:{col}: the parameter type `{s}` may not live long enough (E0{})", if x == "'static" { 310 } else { 309 })
+                                };
+                                if !self.checking { return Err(error); }
+                                item_region_errors.push(error);
                             }
                         }
                     }
@@ -7051,7 +7060,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys(&sums);
         #[cfg(feature = "build")]
         if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
@@ -30584,6 +30593,7 @@ impl Session {
             self.type_table = rec.table(&a);
         }
         self.chk_took = n_memo > 0;
+        errs.extend(std::mem::take(&mut a.item_region_errors));
         collect_const_errors(&a, src, &mut errs, self.ctx.map.inputs.len() <= 1 && self.ctx.deps.is_empty());
         const_literal_errors(&a, src, &mut errs);
         merge_const_call_errors(&a, src, &mut errs);
@@ -30604,6 +30614,9 @@ impl Session {
         // at the argument, as rustc)
         for x in d.iter_mut().zip(&placed).filter(|&(_, &placed)| !placed).map(|(x, _)| x) {
             (x.line, x.col) = const_error_position(src, x.line, x.col, &x.msg);
+            if let Some(pos) = borrow_expression_position(src, x) {
+                (x.line, x.col) = pos;
+            }
             // Pattern positions are measured after qualifying imported variants.
             if x.msg.ends_with("(E0408)") {
                 x.col = self.ctx.map.fix_col(x.line as u32, x.col.saturating_sub(1) as u32) as usize + 1;
@@ -30894,7 +30907,7 @@ impl Session {
                                         }
                                     }
                                 }
-                                None if e.ends_with("(E0408)") || e.ends_with("(E0506)") || e.ends_with("(E0597)") => errs.extend(e.lines().map(str::to_owned)),
+                                None if e.ends_with("(E0408)") || e.ends_with("(E0506)") || e.ends_with("(E0597)") || e.ends_with("(E0502)") => errs.extend(e.lines().map(str::to_owned)),
                                 None => errs.push(const_err_line(e, src, &a)),
                             }
                             ok = false;
@@ -30980,6 +30993,24 @@ struct CheckedBodies {
     memo: Option<ChkMemo>,
     n_memo: usize,
     rec_missed: Vec<String>,
+}
+
+// Ref and Array point at their first operand. Use the opening token
+// when the region error concerns the enclosing expression.
+fn borrow_expression_position(src: &str, d: &Diagnostic) -> Option<(usize, usize)> {
+    let col = d.col.checked_sub(1)?;
+    if d.msg.ends_with("(E0597)") || d.msg.starts_with("cannot return reference to function parameter") {
+        return amp_before(src, d.line, col);
+    }
+    if !d.msg.starts_with("lifetime may not live long enough") { return None; }
+    let start = if d.line <= 1 { 0 } else { src.match_indices('\n').nth(d.line - 2)?.0 + 1 };
+    let prefix = src.get(..start + col)?.trim_end();
+    let prefix = prefix.strip_suffix('&').unwrap_or(prefix).trim_end().strip_suffix('[')?;
+    // Exclude indexing into another value.
+    if !prefix.trim_end().ends_with(['{', '=', '(', ',', '>']) && !prefix.trim_end().ends_with("return") {
+        return None;
+    }
+    Some((prefix.matches('\n').count() + 1, prefix.rsplit('\n').next()?.len() + 1))
 }
 
 // Loan checking records the start of a let statement. Point a const

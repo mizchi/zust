@@ -26321,3 +26321,28 @@ impl<'a> Get<'a> for Owner<'a> {
         (&src.replace("Wrapper<'a, &u8>", "Wrapper<'a, &'a u8>"), None, None),
     ]);
 }
+
+#[test]
+fn borrow_diagnostics_report_the_expression_and_independent_item_errors() {
+    let cases: &[(&str, &[(usize, usize, &str)])] = &[
+        ("fn f(x: String) -> &'static str {\n    x.as_str()\n}", &[(2, 5, "value referencing function parameter `x` (E0515)")]),
+        ("fn f(x: String) -> &'static String {\n    &x\n}", &[(2, 5, "reference to function parameter `x` (E0515)")]),
+        ("fn need(_: &'static i32) {}\nfn f(x: &i32) {\n    need(x)\n}", &[(3, 5, "E0521")]),
+        ("fn f(x: &u32) -> [&'static u32; 1] {\n    [x]\n}", &[(2, 5, "lifetime may not live long enough")]),
+        ("fn f(x: &u32) -> [&'static u32; 2] {\n    [&1,\n     x]\n}", &[(2, 5, "lifetime may not live long enough")]),
+        ("fn f() {\n    let r;\n    {\n        let s = 0;\n        r = &\n            s;\n    }\n    println!(\"{}\", r);\n}", &[(5, 13, "E0597")]),
+        ("trait Wedding<'t>: 't {}\nstruct Prince<'kiss,'snow> {\n    child: Box<dyn Wedding<'kiss> + 'snow>\n}", &[(3, 12, "E0478")]),
+        ("fn need(_: &mut &'static str) {}\nfn f() {\n    let mut s = String::from(\"x\");\n    let mut r: &str = &s;\n    need(&mut r);\n    s.push('y');\n}",
+            &[(4, 23, "E0597"), (6, 5, "E0502")]),
+        ("struct Bar<T: 'static>(T);\nstruct Foo<U> {\n    bar: Bar<U>\n}\nfn f<T>(x: T) -> Box<dyn std::any::Any> {\n    Box::new(x)\n}",
+            &[(3, 10, "E0310"), (6, 5, "E0310")]),
+    ];
+    for &(source, expected) in cases {
+        let errors = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(&format!("{source}\nfn main() {{}}"));
+        assert_eq!(errors.len(), expected.len(), "{source}: {errors:?}");
+        for (d, &(line, col, text)) in errors.iter().zip(expected) {
+            assert_eq!((d.line, d.col), (line, col), "{source}: {d:?}");
+            assert!(d.msg.contains(text), "{source}: {d:?}");
+        }
+    }
+}

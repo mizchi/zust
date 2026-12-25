@@ -121,7 +121,7 @@ pub enum Ev {
     /// The local also holds these loans (assignment to a part of it)
     Flow(u32, Vec<Src>),
     /// The function returns a value holding these loans
-    Ret(Vec<Src>, Sp),
+    Ret(Vec<Src>, Sp, bool),
     /// These loans are stored behind a reference the function was given
     Escape(Vec<Src>),
     /// The local is read in a returned position (Bk::ret_leaves): the loans it holds that reach a universal region
@@ -2898,7 +2898,7 @@ impl Bk {
                         }
                     }
                 }
-                Ev::Ret(srcs, sp) => {
+                Ev::Ret(srcs, sp, direct_ref) => {
                     if loans_on {
                         if let Some(errs) = errs.as_deref_mut() {
                             let ls = self.resolve(srcs, st);
@@ -2992,6 +2992,9 @@ impl Bk {
                                     } else {
                                         if synthetic_param(&name) {
                                             BkError { sp: *sp, msg: "cannot return value referencing function parameter (E0515)".to_string() }
+                                        } else if self.params.contains(&lo.place.local) && lo.place.proj.is_empty() && name != "self" {
+                                            let message = if *direct_ref { "cannot return reference to" } else { "cannot return value referencing" };
+                                            BkError { sp: *sp, msg: format!("{message} function parameter `{name}` (E0515)") }
                                         } else {
                                             BkError { sp: *sp, msg: format!("cannot return a reference to {what}: `{name}` is dropped when the function returns (E0515)") }
                                         }
@@ -8519,7 +8522,7 @@ impl Cx<'_> {
                 x = i;
             }
             let sp = if matches!(x, Expr::MethodCall(..)) { super::expr_start(x) } else { pos(tail) };
-            self.bk_ev(Ev::Ret(srcs, if sp.line == 0 { pos(e) } else { sp }));
+            self.bk_ev(Ev::Ret(srcs, if sp.line == 0 { pos(e) } else { sp }, matches!(strip_paren(tail), Expr::Ref(..))));
         }
     }
 
@@ -9723,18 +9726,21 @@ impl Cx<'_> {
                 // writes and live-at-drop errors name distinct places.
                 let code = |m: &str| {
                     if m.starts_with("cannot assign to `") && m.contains("because it is borrowed") { Some("E0506") }
-                    else if m.ends_with("does not live long enough (dropped while still borrowed)") { Some("E0597") }
+                    else if m.ends_with("does not live long enough (dropped while still borrowed)")
+                        || m.ends_with("does not live long enough (stored where it outlives the function)") { Some("E0597") }
+                    else if m.starts_with("cannot borrow `") && m.contains("because it is also borrowed as") { Some("E0502") }
                     else { None }
                 };
                 let Some(kind) = code(&e.msg) else { return Err(self.at(e.sp, e.msg)); };
                 let mut messages = vec![];
                 let mut seen = vec![];
                 for e in std::iter::once(e).chain(errors) {
-                    if code(&e.msg) != Some(kind) { continue; }
+                    let Some(next) = code(&e.msg) else { continue };
+                    if next != kind && !(kind == "E0597" && next == "E0502") { continue; }
                     let Some(name) = e.msg.split('`').nth(1) else { continue; };
-                    if seen.iter().any(|n| n == name) { continue; }
-                    seen.push(name.to_string());
-                    messages.push(self.at(e.sp, format!("{} ({kind})", e.msg)));
+                    if seen.iter().any(|(k, n)| *k == next && n == name) { continue; }
+                    seen.push((next, name.to_string()));
+                    messages.push(self.at(e.sp, format!("{} ({next})", e.msg)));
                 }
                 Err(messages.join("\n"))
             }
