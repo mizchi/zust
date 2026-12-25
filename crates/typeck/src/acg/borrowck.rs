@@ -9415,6 +9415,30 @@ impl Cx<'_> {
         }
     }
 
+    /// In indices.iter().map(|&i| word(i)), a local closure taking a
+    /// scalar can only supply references from its own captures. Keep
+    /// those sources while releasing the iterator's storage.
+    pub(crate) fn bk_mapped_callee(&self, adapter: &Expr) -> Option<Vec<Src>> {
+        let Expr::MethodCall(_, method, _, args, _) = strip_paren(adapter) else { return None };
+        if method != "map" || !matches!(self.peek(adapter), Some(Ty::Struct(s)) if self.std_struct_name(s) == "Map") {
+            return None;
+        }
+        let [Expr::Closure(_, params, _, body, _)] = args.as_slice() else { return None };
+        let [(pat, _)] = params.as_slice() else { return None };
+        let Expr::Call(f, args) = strip_paren(body) else { return None };
+        let Expr::Path(None, path) = strip_paren(f) else { return None };
+        let name = ident_of(path)?;
+        let [arg] = args.as_slice() else { return None };
+        if pat_binds(pat, name) || may_exit(arg, 0, true) || has_macro(arg) {
+            return None;
+        }
+        let local = self.bk_local_of(name)?;
+        let (inputs, _) = self.closure_sig(self.bk.locals[local as usize].ty)?;
+        let [input] = inputs.as_slice() else { return None };
+        if !input.is_int() { return None; }
+        Some(vec![Src::Local(local)])
+    }
+
     /// In offsets.iter().map(|&i| &text[i..]).collect(), the collected
     /// slices borrow the captured text. Keep its loans apart from the
     /// iterator's loans before the collect call consumes the adapter.

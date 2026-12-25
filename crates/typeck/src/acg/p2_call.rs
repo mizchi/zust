@@ -8691,8 +8691,12 @@ impl Cx<'_> {
         let referent = referent || self.bk_on() && self.items_of_iterated(id) && !recv_is_place && self.bk_iter_copies_referent(recv);
         let collect = self.bk_on() && self.prog.names[id as usize] == "Iterator::collect"
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from);
-        let captured_slice = collect.then(|| self.bk_slice_capture(recv)).flatten();
-        let detached_collect = if collect && let Some(copies_referent) = captured_slice.as_ref().map(|_| false).or_else(|| self.bk_mapped_items(recv)) {
+        let mapped_callee = collect.then(|| self.bk_mapped_callee(recv)).flatten();
+        if let Some(sources) = &mapped_callee {
+            self.bk.returned_calls.insert(e as *const Expr as usize, sources.clone());
+        }
+        let captured_sources = mapped_callee.or_else(|| collect.then(|| self.bk_slice_capture(recv)).flatten());
+        let detached_collect = if collect && let Some(copies_referent) = captured_sources.as_ref().map(|_| false).or_else(|| self.bk_mapped_items(recv)) {
             self.bk.mapped_collections.insert(e as *const Expr as usize, copies_referent);
             !copies_referent
         } else {
@@ -8728,7 +8732,7 @@ impl Cx<'_> {
             }
             apart
         };
-        if let Some(sources) = captured_slice {
+        if let Some(sources) = captured_sources {
             for source in sources { self.bk.src(source); }
         }
         let zip_receiver = if method == "zip"

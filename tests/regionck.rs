@@ -1387,6 +1387,26 @@ fn late_static() {
 }
 
 #[test]
+fn collected_words_keep_the_lookup_closures_captured_storage() {
+    let source = r#"fn main() {
+    let mut text = String::from("abc");
+    let result = {
+        let word = |i: usize| &text[i..];
+        let indices = vec![0usize];
+        indices.iter().map(|&j| word(j)).collect::<Vec<_>>()
+    };
+    println!("{:?}", result);
+}"#;
+    errors_at(source, &[], "copy the index, borrow the text");
+    errors_at(&source.replace("println!", "text.clear(); println!"), &[(8, "E0502")], "keep the text borrowed");
+    let local = source.replace("let word =", "let text = String::from(\"short\"); let word =");
+    errors_at(&local, &[(4, "E0373")], "the lookup closure cannot lend a local outside the block");
+    let borrowed = source.replace("let word = |i: usize| &text[i..];", "")
+        .replace("indices.iter()", "let word = |i: usize| &indices[i]; indices.iter()");
+    errors_at(&borrowed, &[(6, "E0373")], "the closure itself borrows the indices");
+}
+
+#[test]
 fn extending_with_owned_vec_elements_releases_the_source_storage() {
     let source = r#"struct Positions { offsets: Vec<usize> }
 fn main() {
