@@ -17022,6 +17022,24 @@ impl Cx<'_> {
                 if empty_arr(a) {
                     if let Some(t) = self.lets.get(&(strip_paren(a) as *const Expr as usize)).copied().filter(|&t| !has_hole(self.prog, t) && !self.prog.has_param(t)) {
                         fills.push((pt, t));
+                    } else if let Ty::Param(g) = pt
+                        && matches!(strip_paren(a), Expr::Array(items) if items.is_empty())
+                        && !self.prog.user_traits.contains("IntoIterator")
+                        && let Some((_, bounds)) = sig0.generics.get(g as usize)
+                    {
+                        // An empty literal has length zero. Its parameter's
+                        // IntoIterator binding can still fix the element type.
+                        for bound in bounds {
+                            if bound.split('<').next().is_none_or(|name| name.trim() != "IntoIterator") { continue; }
+                            let names: Vec<_> = sig0.generics.iter().map(|g| g.0.as_str()).collect();
+                            for (member, ty) in crate::ast_summary::assoc_bindings(bound) {
+                                if member == "Item" && let Ok(item) = self.prog.resolve_g(&ty, &names)
+                                    && !self.prog.has_param(item) && !has_hole(self.prog, item)
+                                {
+                                    fills.push((pt, Ty::Array(intern(item), 0)));
+                                }
+                            }
+                        }
                     }
                 }
             }
