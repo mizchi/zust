@@ -1636,6 +1636,27 @@ impl Session {
         }
     }
 
+    /// A successful standalone check covers the whole input. Check all
+    /// 128 bits of the key even though the disk index uses only the low half.
+    pub fn standalone_check_hit(&self, key: Key) -> bool {
+        let key = self.standalone_key(key);
+        self.disk.get(key) == Some(&key.to_le_bytes()[..])
+    }
+
+    fn standalone_key(&self, input: Key) -> Key {
+        let mut h = KeyHasher::new();
+        h.add("standalone-check");
+        h.add(&self.cid);
+        h.add(&input);
+        h.finish()
+    }
+
+    /// Save the success marker with the item entries it summarizes.
+    pub fn remember_standalone_check(&mut self, key: Key) {
+        let key = self.standalone_key(key);
+        self.put(key, key.to_le_bytes().to_vec());
+    }
+
     /// Finish a standalone check. Keep an unchanged cache in place. The
     /// command exits here, so it never needs copies of the on-disk entries
     /// transferred to the in-memory cache for a subsequent build.

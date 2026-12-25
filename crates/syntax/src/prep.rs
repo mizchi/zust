@@ -1529,6 +1529,16 @@ fn skeleton(t: &str, names: &[String], free: &[String]) -> (String, u64, bool) {
             None => false,
         };
         let in_init = k >= init_start && k < init_end;
+        // thread_local! is expanded across the entire reduced source.
+        // Blanking even one initializer in a parenthesized invocation makes
+        // the lexer abandon expansion of every other invocation as well.
+        if !in_body && !in_init && k + 2 < n && toks[k].0 == 0
+            && &s[toks[k].1..toks[k].2] == b"thread_local" && is_sym(k + 1, b'!')
+            && (is_sym(k + 2, b'(') || is_sym(k + 2, b'{'))
+        {
+            k = end_of(k, true) + 1;
+            continue;
+        }
         // (a `macro_rules!` outside the bodies is kept as written, as one in a body is: a `fn f() { .. }` in its rules is
         // no body to blank, and the calls of the changed chunks expand what it says)
         if !in_body && !in_init && toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == b"macro_rules" && k + 3 < n && is_sym(k + 1, b'!') && toks[k + 2].0 == 0 {
@@ -3315,6 +3325,17 @@ fn prep_reusing(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skeleton_keeps_thread_local_initializers_for_other_chunks() {
+        let cached = "thread_local!(static A: usize = const { 1 }; static B: usize = 2;);";
+        let fresh = "std::thread_local! { static C: usize = 3; }";
+        let reduced = format!("{}\n{fresh}", super::skeleton(cached, &[], &[]).0);
+        let expanded = crate::lexer::expand_thread_local(&reduced).unwrap();
+        for name in ["A__tk", "B__tk", "C__tk"] {
+            assert!(expanded.contains(name), "{expanded}");
+        }
+    }
+
     /// A lifetime's name in a signature, `&'static [&'static str]`, is no `static` item: the `=` of a match arm after
     /// it was taken for its initializer's, and the body blanked to the chunk's end, its closing brace too
     #[test]

@@ -3082,10 +3082,16 @@ fn builtin_of(name: &str) -> Option<crate::macros::ReexportedBuiltinMacro> {
     })
 }
 
+#[derive(Clone, Copy)]
+enum WorkspaceJob {
+    Interface(usize), // index in crates
+    Compile(usize),   // index in stale
+}
+
 /// Read whichever worker has output first. Workers can fill the pipe
 /// before exiting, so waiting for a PID alone can deadlock.
 #[cfg(target_os = "linux")]
-fn ready_check_worker(kids: &[(usize, i32, i32)]) -> usize {
+fn ready_worker<T>(kids: &[(T, i32, i32)]) -> usize {
     #[repr(C)]
     struct PollFd { fd: i32, events: i16, revents: i16 }
     unsafe extern "C" {
@@ -3101,7 +3107,7 @@ fn ready_check_worker(kids: &[(usize, i32, i32)]) -> usize {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn ready_check_worker(_: &[(usize, i32, i32)]) -> usize { 0 }
+fn ready_worker<T>(_: &[(T, i32, i32)]) -> usize { 0 }
 
 /// Packed diagnostics are also the payload of a check worker's pipe.
 /// A short or malformed result is a miss, never a successful check.
@@ -4865,18 +4871,14 @@ impl Session {
         src
     }
 
-    /// The prepared interfaces (prep::rmeta) of the crates `need` marks, in dependency order: each one's interface
+    /// Prepare interfaces in dependency order, including a single ready job: each one's interface
     /// preprocessed after its dependencies' (as a dependent's source has them, unpruned), their chunks taken from
     /// theirs, with their texts' macro spans
     fn ws_rmetas(
-        &self, crates: &[CrateSpec], loaded: &[Option<(String, crate::srcmap::SrcMap)>], dep_loaded: &[Option<(String, crate::srcmap::SrcMap)>],
-        order: &[usize], all_deps: &dyn Fn(usize) -> Vec<usize>, need: &[bool], out_dir: &std::path::Path,
-    ) -> R<Vec<Option<std::sync::Arc<crate::prep::Rmeta>>>> {
-        let mut out: Vec<Option<std::sync::Arc<crate::prep::Rmeta>>> = vec![None; crates.len()];
+        &mut self, crates: &[CrateSpec], loaded: &[Option<(String, crate::srcmap::SrcMap)>], dep_loaded: &[Option<(String, crate::srcmap::SrcMap)>],
+        order: &[usize], all_deps: &dyn Fn(usize) -> Vec<usize>, out_dir: &std::path::Path,
+    ) -> R<()> {
         for &j in order {
-            if !need[j] {
-                continue;
-            }
             let deps = all_deps(j);
             let text_of = |k: usize| dep_loaded[k].as_ref().or(loaded[k].as_ref());
             if deps.iter().chain(std::iter::once(&j)).any(|&k| text_of(k).is_none()) {
@@ -4917,24 +4919,24 @@ impl Session {
             h.add(&src);
             h.add(&names);
             h.add(&cfg);
-            h.add(&deps.iter().map(|&k| out[k].is_some()).collect::<Vec<bool>>());
+            h.add(&deps.iter().map(|&k| self.ws_rmeta[k].is_some()).collect::<Vec<bool>>());
             let key = h.finish().to_le_bytes();
             let path = out_dir.join(format!("{}.rmeta", c.name).as_str());
             if !self.opts.no_cache {
                 if let Some(r) = std::fs::read(path.as_path()).ok().filter(|b| b.starts_with(&key)).and_then(|b| crate::prep::Rmeta::from_bytes(&b[key.len()..])) {
-                    out[j] = Some(std::sync::Arc::new(r));
+                    self.ws_rmeta[j] = Some(std::sync::Arc::new(r));
                     continue;
                 }
             }
-            let dep_rmeta: Vec<_> = deps.iter().filter_map(|&k| out[k].clone()).collect();
-            out[j] = crate::prep::rmeta_with_spans(&src, &names, Some(&cfg), &dep_rmeta, from, Some(spans))?.map(std::sync::Arc::new);
-            if let (false, Some(r)) = (self.opts.no_cache, &out[j]) {
+            let dep_rmeta: Vec<_> = deps.iter().filter_map(|&k| self.ws_rmeta[k].clone()).collect();
+            self.ws_rmeta[j] = crate::prep::rmeta_with_spans(&src, &names, Some(&cfg), &dep_rmeta, from, Some(spans))?.map(std::sync::Arc::new);
+            if let (false, Some(r)) = (self.opts.no_cache, &self.ws_rmeta[j]) {
                 let mut b = key.to_vec();
                 b.extend_from_slice(&r.to_bytes());
                 let _ = crate::fsw::write(path.as_path(), b);
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// check_workspace's crate: its errors, as `file:line:col: message` (relocated as build_one's error is: one in a
@@ -6652,20 +6654,33 @@ impl Session {
                 eprintln!("  {:<12} {:>8.2} ms", "(fp2)", (now_ns() - t3) as f64 / 1e6);
             }
         }
-        // (ZUSTC_RMETA: the stale crates' dependencies' interfaces prepared once, here, for every dependent and fork;
-        // none from an earlier build of this session)
-        self.ws_rmeta = vec![];
+        // Warm interfaces are cheap to read together. For a cold parallel
+        // build, schedule missing interfaces beside compilation instead of
+        // making the parent prepare the entire dependency graph up front.
+        self.ws_rmeta.clear();
+        let mut interfaces = Vec::new();
+        let mut pending = vec![];
+        let mut par = self.opts.jobs.min(stale.len()).max(1);
         if std::env::var_os("ZUSTC_RMETA").is_some() {
             let t = now_ns();
-            let mut need = vec![false; crates.len()];
+            self.ws_rmeta = vec![None; crates.len()];
+            pending = vec![false; crates.len()];
             for &(i, _) in &stale {
                 for j in all_deps(i) {
-                    need[j] = true;
+                    pending[j] = true;
                 }
             }
-            self.ws_rmeta = self.ws_rmetas(crates, &own_v, &dep_v, &order, &all_deps, &need, out_dir)?;
-            if self.opts.time {
-                eprintln!("  {:<12} {:>8.2} ms", "(rmeta)", (now_ns() - t) as f64 / 1e6);
+            interfaces.extend(order.iter().copied().filter(|&i| pending[i]));
+            let cold = !checking && self.opts.jobs > 1 && single_threaded()
+                && interfaces.iter().any(|&j| self.opts.no_cache || !out_dir.join(format!("{}.rmeta", crates[j].name)).is_file());
+            if cold {
+                par = self.opts.jobs.min(stale.len() + interfaces.len());
+            } else {
+                self.ws_rmetas(crates, &own_v, &dep_v, &interfaces, &all_deps, out_dir)?;
+                interfaces.clear();
+                if self.opts.time {
+                    eprintln!("  {:<12} {:>8.2} ms", "(rmeta)", (now_ns() - t) as f64 / 1e6);
+                }
             }
         }
         // (crates use only each other's sources (not the .o), so the stale ones are forked and compiled concurrently)
@@ -6723,7 +6738,7 @@ impl Session {
                         kids.push((i, pid, fds[0]));
                     }
                     if kids.is_empty() { break; }
-                    let next = if kids.len() > 1 && !todo.as_slice().is_empty() { ready_check_worker(&kids) } else { 0 };
+                    let next = if kids.len() > 1 && !todo.as_slice().is_empty() { ready_worker(&kids) } else { 0 };
                     let (i, pid, fd) = kids.swap_remove(next);
                     let data = read_all(fd);
                     unsafe { c_close(fd) };
@@ -6784,24 +6799,56 @@ impl Session {
             }
             return Ok(rep);
         }
-        let par = self.opts.jobs.min(stale.len()).max(1);
         let mut results: Vec<Option<R<(BuildReport, bool, u64)>>> = vec![None; stale.len()];
         // (forked only from a process of one thread (single_threaded))
         if par > 1 && single_threaded() {
             let inner = (self.opts.jobs / par).max(1);
-            let mut k0 = 0;
-            while k0 < stale.len() {
-                let k1 = (k0 + par).min(stale.len());
-                let mut kids: Vec<(usize, i32, i32)> = vec![];
-                for k in k0..k1 {
+            let pipelined = !interfaces.is_empty();
+            let mut ready = Vec::new();
+            if pipelined {
+                // Prefer interfaces so a dependent can start as soon as its
+                // own inputs are ready, even while their objects are compiling.
+                for &j in &interfaces {
+                    ready.push((WorkspaceJob::Interface(j), all_deps(j)));
+                }
+                for (k, &(i, _)) in stale.iter().enumerate() {
+                    ready.push((WorkspaceJob::Compile(k), all_deps(i)));
+                }
+            }
+            let mut builds = 0..stale.len();
+            let mut kids = Vec::new();
+            let mut failed = None;
+            loop {
+                while kids.len() < par && failed.is_none() {
+                    let job = if pipelined {
+                        let Some(at) = ready.iter().position(|(_, deps)| deps.iter().all(|&j| !pending[j])) else { break };
+                        ready.remove(at).0
+                    } else {
+                        let Some(k) = builds.next() else { break };
+                        WorkspaceJob::Compile(k)
+                    };
                     let mut fds = [0i32; 2];
-                    // SAFETY: fds is 2 ints
-                    if unsafe { c_pipe(fds.as_mut_ptr()) } != 0 {
-                        continue;
-                    }
-                    let pid = fork_counted();
+                    // SAFETY: fds is 2 ints. Retry locally if a worker cannot start.
+                    let pipe = unsafe { c_pipe(fds.as_mut_ptr()) } == 0;
+                    let pid = if pipe { fork_counted() } else { -1 };
                     if pid == 0 {
+                        let _exit = ChildExit;
                         unsafe { c_close(fds[0]) };
+                        let k = match job {
+                            WorkspaceJob::Compile(k) => k,
+                            WorkspaceJob::Interface(j) => {
+                                let mut buf = vec![];
+                                if self.ws_rmetas(crates, &own_v, &dep_v, &[j], &all_deps, out_dir).is_ok() {
+                                    if let Some(meta) = &self.ws_rmeta[j] {
+                                        buf = meta.to_bytes();
+                                    } else {
+                                        buf.push(0);
+                                    }
+                                }
+                                write_all(fds[1], &buf);
+                                unsafe { c_close(fds[1]); c_exit(0) };
+                            }
+                        };
                         self.opts.jobs = inner;
                         let (i, fp) = (stale[k].0, stale[k].1.clone());
                         self.fresh.clear();
@@ -6834,18 +6881,42 @@ impl Session {
                         unsafe { c_close(fds[1]) };
                         unsafe { c_exit(0) };
                     }
-                    unsafe { c_close(fds[1]) };
+                    if pipe { unsafe { c_close(fds[1]) }; }
                     if pid < 0 {
-                        unsafe { c_close(fds[0]) };
+                        if pipe { unsafe { c_close(fds[0]) }; }
+                        if let WorkspaceJob::Interface(j) = job {
+                            failed = self.ws_rmetas(crates, &own_v, &dep_v, &[j], &all_deps, out_dir).err();
+                            pending[j] = false;
+                        }
                         continue;
                     }
-                    kids.push((k, pid, fds[0]));
+                    kids.push((job, pid, fds[0]));
                 }
-                for (k, pid, fd) in kids {
+                if kids.is_empty() { break; }
+                // Keep the normal build's batch boundaries and cache sharing.
+                let count = if pipelined { 1 } else { kids.len() };
+                for _ in 0..count {
+                    let at = if pipelined && kids.len() > 1 { ready_worker(&kids) } else { 0 };
+                    let (job, pid, fd) = kids.remove(at);
                     let d = read_all(fd);
                     unsafe { c_close(fd) };
-                    let mut st = 0i32;
-                    unsafe { c_waitpid(pid, &mut st, 0) };
+                    wait_child(pid);
+                    let k = match job {
+                        WorkspaceJob::Compile(k) => k,
+                        WorkspaceJob::Interface(j) => {
+                            // One zero denotes an unavailable interface. Retry a
+                            // failed worker here and drain siblings before returning.
+                            if d != [0] && failed.is_none() {
+                                if let Some(meta) = crate::prep::Rmeta::from_bytes(&d) {
+                                    self.ws_rmeta[j] = Some(std::sync::Arc::new(meta));
+                                } else {
+                                    failed = self.ws_rmetas(crates, &own_v, &dep_v, &[j], &all_deps, out_dir).err();
+                                }
+                            }
+                            pending[j] = false;
+                            continue;
+                        }
+                    };
                     let mut r = crate::build_cache::Rd { d: &d, pos: 0 };
                     results[k] = match r.u8() {
                         Some(0) => {
@@ -6870,8 +6941,11 @@ impl Session {
                         None => None,
                     };
                 }
-                k0 = k1;
             }
+            if let Some(e) = failed { return Err(e); }
+            debug_assert!(ready.is_empty());
+        } else if !interfaces.is_empty() {
+            self.ws_rmetas(crates, &own_v, &dep_v, &interfaces, &all_deps, out_dir)?;
         }
         for k in 0..stale.len() {
             let (i, fp) = (stale[k].0, stale[k].1.clone());

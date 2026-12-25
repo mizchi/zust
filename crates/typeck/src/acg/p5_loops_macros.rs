@@ -1312,6 +1312,7 @@ impl Cx<'_> {
                 && matches!(&**fpat, Pat::Tuple(parts) if parts.iter().all(|part|
                     matches!(part, Pat::Ident(false, _, _, None) | Pat::Wild | Pat::Rest)));
             let saved_zip = zip.then(|| self.bk.zip_for_sources.replace((zip_expr as *const Expr as usize, None)));
+            let first_loan = self.bk.loans.len();
             let r = self.expr(src_e, None);
             let zip_sources = saved_zip.and_then(|saved| std::mem::replace(&mut self.bk.zip_for_sources, saved))
                 .and_then(|(_, sources)| sources);
@@ -1333,7 +1334,12 @@ impl Cx<'_> {
             }
             self.bind("__exr_it".into(), t, v);
             self.bk_def_named("__exr_it", &srcs, src_e);
-            self.bk_iter_items("__exr_it", &srcs);
+            // The iterator keeps the vector borrowed until the loop exits.
+            // A mapped item can copy the reference stored in the vector.
+            let excluded = if self.bk_on() {
+                self.map_storage_loans(&self.collected_map_slots(zip_expr), first_loan)
+            } else { Vec::new() };
+            self.bk_iter_items_excluding("__exr_it", &srcs, &excluded);
             // Give diagnostics on the synthesized next call the loop
             // pattern's position, with the iterable as a fallback.
             let mut iter = path_expr("__exr_it");
@@ -2790,11 +2796,9 @@ impl Cx<'_> {
             "matches" => {
                 let (e, pat, guard) = crate::ast_closure::matches_parts_in(g, self.mbase).ok_or("matches!: cannot parse `(expr, pattern)`")?;
                 // (use the same expression type inference read, if there is one: its type records are looked up by address)
-                let e: &Expr = match self.macro_args_of(g) {
-                    Some(v) if !v.is_empty() => v[0],
-                    _ => self.keep_expr(e),
-                };
-                let guard: Option<&Expr> = guard.map(|g| self.keep_expr(g));
+                let kept = self.macro_args_of(g);
+                let e = kept.as_ref().and_then(|v| v.first()).copied().unwrap_or_else(|| self.keep_expr(e));
+                let guard = kept.as_ref().and_then(|v| v.get(1)).copied().or_else(|| guard.map(|g| self.keep_expr(g)));
                 // (a reparsed expression: type inference records are looked up by position)
                 self.in_fmt_args += 1;
                 let expected = self.qualified_pattern_literal_ty(e, &[&pat]);
@@ -2813,8 +2817,7 @@ impl Cx<'_> {
                 self.pat_bind(&pat, place, BindMode::Move)?;
                 self.owned.truncate(n_owned);
                 if let Some(g) = guard {
-                    let (c, _) = self.expr(g, Some(Ty::Bool))?;
-                    if let Some(c) = c {
+                    if let Some(c) = self.guard_condition(g)? {
                         self.require(c, no);
                     }
                 }
@@ -3516,6 +3519,22 @@ impl Cx<'_> {
     fn try_operand_hint(&self, operand: &Expr, output: Option<Ty>) -> Option<Ty> {
         let operand = strip_paren(operand);
         let known = |&ty: &Ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty);
+        // The collection around a tuple comes from the outer context,
+        // even if a Result alias hides it behind a placeholder (R<_>).
+        if let Expr::MethodCall(_, method, generics, args, _) = operand
+            && method == "collect" && args.is_empty()
+            && let Some(out @ Ty::Struct(vector)) = output
+            && self.std_struct_name(vector) == "Vec"
+            && let [GArg::Ty(target)] = generics.as_slice()
+            && let Ok(Ty::Struct(wrapper)) = self.parse_ty(target)
+            && matches!(self.std_struct_name(wrapper), "Result" | "Option")
+        {
+            let mut args = self.prog.structs[wrapper as usize].args.clone();
+            if args.first() == Some(&Ty::Param(crate::program::HOLE)) {
+                args[0] = out;
+                return self.prog.instantiate(self.prog.base_of(wrapper), args).ok().map(Ty::Struct);
+            }
+        }
         if let Expr::MethodCall(receiver, method, generics, args, _) = operand
             && method == "try_into" && generics.is_empty() && args.is_empty()
             && let Some(target) = output.filter(known)

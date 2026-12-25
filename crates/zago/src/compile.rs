@@ -349,7 +349,9 @@ impl<'a> SharedWorker<'a> {
     }
 }
 
-fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: &mut BTreeMap<Node, Artifact>) -> R<Artifact> {
+fn build_proc_macro_worker(
+    bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: &mut BTreeMap<Node, Artifact>, deps: Option<&Store>,
+) -> R<Artifact> {
     if let Some(artifact) = built.get(&pm) {
         return Ok(artifact.clone());
     }
@@ -363,7 +365,7 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
             wrapped.push(crates.len());
         }
         if package.is_proc_macro() {
-            let artifact = build_proc_macro_worker(bs, o, node, built)
+            let artifact = build_proc_macro_worker(bs, o, node, built, deps)
                 .map_err(|e| format!("host proc macro `{}`: {e}", package.name))?;
             input.root = artifact.path().with_file_name("stub.rs");
             input.display = input.root.display().to_string();
@@ -371,9 +373,15 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
             input.aliases.clear();
             input.proc_macro = Some(artifact);
         }
+        // Registry host libraries are immutable. Path dependencies and
+        // nested macro executables retain their own input tracking.
+        input.shared = deps.is_some() && input.proc_macro.is_none()
+            && bs.g.pkgs[node.0].source.as_deref().is_some_and(crate::lock::is_registry);
         crates.push(input);
     }
-    let mut opts = Options { backend: native_backend(), no_cache: o.no_cache, opt: o.release, ..Options::default() };
+    let mut opts = Options {
+        backend: native_backend(), no_cache: o.no_cache, opt: o.release, store: deps.cloned(), ..Options::default()
+    };
     if let Some(jobs) = o.jobs {
         opts.jobs = jobs;
     }
@@ -477,7 +485,8 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
         proc_macro: None,
         proc_macro_key: None,
         derive_helpers: vec![],
-        shared: false,
+        // All workers use the same compiler-provided proc_macro shim.
+        shared: deps.is_some(),
         cap_lints: false,
         test: false,
     });
@@ -530,6 +539,9 @@ fn build_proc_macro_worker(bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: 
     }
     let report = report?;
     if o.time {
+        if report.from_store != 0 {
+            eprintln!("  proc-macro worker {name} reused host libraries: {}", report.from_store);
+        }
         let action = if report.linked != 0 { "built by zustc" } else { "reused" };
         eprintln!("  proc-macro worker {name} {action}: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
     }
@@ -780,6 +792,13 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
         if !native_pms && pms.len() > 1 && can_run_dylib() {
             let _ = bs.prebuild_proc_macros(&pms);
         }
+        // Native workers have separate build directories but often use
+        // the same host libraries. Use the ordinary crate fingerprints
+        // (including features and dependency interfaces) within this target.
+        let worker_deps = (native_pms && !o.no_cache && pms.len() > 1).then(|| Store {
+            dir: bs.out.join("proc-macro-deps"),
+            max: store::DEFAULT_MAX,
+        });
         let mut built_workers = BTreeMap::new();
         let mut fallback_workers = Vec::new();
         for &pn in &pms {
@@ -808,7 +827,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             let built = if failed {
                 None
             } else if native_pms {
-                Some(match build_proc_macro_worker(&mut bs, o, pn, &mut built_workers) {
+                Some(match build_proc_macro_worker(&mut bs, o, pn, &mut built_workers, worker_deps.as_ref()) {
                     Err(error) if can_run_dylib() => {
                         if o.time || o.verbose {
                             eprintln!("  proc-macro {} falling back to rustc: {error}", pk.name);

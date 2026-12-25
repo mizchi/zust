@@ -218,9 +218,16 @@ fn main() {
             src
         };
         let cache = if o.no_cache || map.volatile { None } else { check_cache::path(&argv) };
+        let fingerprint = cache.as_ref().and_then(|_| check_cache::fingerprint(&argv, &src, &map));
         let mut s = Session::new(Options { no_cache: cache.is_none(), ..o });
         if let Some(path) = &cache {
             s.load_cache(path);
+            if fingerprint.is_some_and(|key| s.standalone_check_hit(key)) {
+                if s.opts.time {
+                    eprintln!("  fresh (unchanged check input)");
+                }
+                return;
+            }
         }
         // (a crate of one file: the `extern crate` items the configuring blanked, in their places in it (the loader
         // drops them when an expansion moved them))
@@ -243,6 +250,9 @@ fn main() {
         }
         let diags = s.check(&src);
         if let Some(path) = cache.filter(|_| diags.is_empty()) {
+            if let Some(key) = fingerprint {
+                s.remember_standalone_check(key);
+            }
             let _ = s.finish_standalone_check(&path);
         }
         let root_text = std::cell::OnceCell::new();

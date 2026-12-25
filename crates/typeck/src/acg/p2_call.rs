@@ -218,8 +218,20 @@ impl Cx<'_> {
         predicates
     }
 
+    /// A captured loan of the same vector still matters. Only remove the
+    /// unambiguous shared borrow introduced at the iter() receiver itself.
+    pub(super) fn map_storage_loans(&self, slots: &[(borrowck::BPlace, Sp)], first: usize) -> Vec<u32> {
+        slots.iter().filter_map(|(place, pos)| {
+            let mut candidates = self.bk.loans.iter().enumerate().skip(first).filter(|(_, loan)| {
+                !loan.mutable && !loan.capture && *place == loan.place && *pos == loan.sp
+            });
+            let (id, _) = candidates.next()?;
+            candidates.next().is_none().then_some(id as u32)
+        }).collect()
+    }
+
     /// Locate the vector storage borrows from which this map only copies items.
-    fn collected_map_slots(&self, recv: &Expr) -> Vec<(borrowck::BPlace, Sp)> {
+    pub(super) fn collected_map_slots(&self, recv: &Expr) -> Vec<(borrowck::BPlace, Sp)> {
         let prelude = |e| self.peek(e).and_then(|ty| match ty {
             Ty::Struct(sid) => Some(crate::prelude::unrenamed(self.std_struct_name(sid))),
             _ => None,
@@ -312,6 +324,16 @@ impl Cx<'_> {
         let binding = |e: &Expr| matches!(strip_paren(e), Expr::Path(None, p) if ident_of(p) == Some(name.as_str()));
         let deref = |e: &Expr| matches!(strip_paren(e), Expr::Unary(op, x, _) if op == "*" && binding(x));
         if deref(body) {
+            return true;
+        }
+        // str trimming borrows the text, not the slot containing &str.
+        if let Expr::MethodCall(receiver, method, generics, args, _) = body
+            && matches!(item, Ty::Ref(false, Ty::Str))
+            && matches!(method.as_str(), "trim" | "trim_start" | "trim_end")
+            && (binding(receiver) || deref(receiver))
+            && args.is_empty() && generics.is_empty()
+            && self.prog.user_trait_methods(method).is_empty()
+        {
             return true;
         }
         let Expr::Call(f, args) = body else { return false };
@@ -710,6 +732,24 @@ impl Cx<'_> {
                     return err(span.at, "type annotations needed for the borrowed key (E0283)");
                 }
             }
+            // A slice returned by e.g. strip_prefix(prefix)? may only have
+            // a concrete type after lowering the call. Bind the receiver once
+            // so get sees the slice before selecting its range overload.
+            if m == "get" && g.is_empty() && matches!(a.as_slice(), [Expr::Range(..)])
+                && matches!(strip_paren(r), Expr::Try(_)) && self.peek(r).is_none()
+            {
+                let tmp = "get#receiver";
+                let call = Expr::MethodCall(Box::new(path_expr(tmp)), m.clone(), vec![], a.clone(), *sp);
+                let stmts = vec![let_stmt(tmp, (**r).clone()), Stmt::Expr(call, false)];
+                let block = self.keep_expr(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }));
+                let result = self.expr(block, expected)?;
+                if self.bk_on() {
+                    let mut sources = vec![];
+                    self.bk_direct_pub(block, &mut sources);
+                    self.bk.returned_calls.insert(e as *const Expr as usize, sources);
+                }
+                return Ok(result);
+            }
             if matches!(m.as_str(), "get" | "get_mut") && g.is_empty()
                 && let [index] = a.as_slice()
                 && let Some((mut stmts, base, range)) = self.call_range_parts(r, index)
@@ -1074,13 +1114,7 @@ impl Cx<'_> {
                 crate::prelude::unrenamed(self.std_struct_name(sid)) == "Vec"
             };
             if !map_slots.is_empty() && r.as_ref().is_ok_and(|&(_, ty)| collected_vec(ty)) {
-                loans.extend(map_slots.iter().filter_map(|(place, pos)| {
-                    let mut candidates = self.bk.loans.iter().enumerate().skip(map_first_loan).filter(|(_, loan)| {
-                        !loan.mutable && !loan.capture && *place == loan.place && *pos == loan.sp
-                    });
-                    let (id, _) = candidates.next()?;
-                    candidates.next().is_none().then_some(id as u32)
-                }));
+                loans.extend(self.map_storage_loans(&map_slots, map_first_loan));
             }
             if !loans.is_empty() {
                 srcs.retain(|src| !matches!(src, borrowck::Src::Loan(id) if loans.contains(id)));
@@ -5132,6 +5166,7 @@ impl Cx<'_> {
             && (matches!(margs.first(), Some(Expr::Range(..))) || margs.first().is_some_and(|a| self.range_of_value(a).is_some()))
             && matches!(self.peek(recv).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.vec_fields(sid).is_some())
         {
+            self.bk_slice_view(e, recv, method == "get_mut");
             let r: Expr = if matches!(self.peek(recv), Some(Ty::Ref(..))) {
                 paren(Expr::Unary("*".into(), Box::new(recv.clone()), crate::parse::Span::default()))
             } else {
@@ -8296,6 +8331,19 @@ impl Cx<'_> {
             } else {
                 self.bk_recv_ev(recv, bk_recv_ty, flows)
             };
+            if !self.bk.iter_items.is_empty() && matches!(method, "next" | "next_back" | "nth" | "nth_back")
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                && let Some((place, Some(Ty::Struct(iter)))) = self.bk_place(recv)
+                && place.proj.is_empty()
+                && let Some(&items) = self.bk.iter_items.get(&place.local)
+                && self.prog.assoc_of(Ty::Struct(iter), "Item").is_some_and(|ty| borrowck::holds_no_closure(self.prog, ty))
+                && self.bk.frames.len() == recv_mark.0
+            {
+                // A local initializer uses the receiver frame, while a
+                // direct return also consults the expression's sources.
+                self.bk_replace_src(recv_mark.1, place.local, items);
+                self.bk.referent_copies.insert(e as *const Expr as usize, vec![items]);
+            }
             // (a Copy receiver taken by value, copied out through an overloaded deref the field access makes
             // (`self.mutex.expect(..)` with `self: Pin<&mut Self>`, futures-util's MutexLockFuture::poll): what the
             // place's local holds, not the borrow `deref(&self)` takes of it, as a read of that field (Cx::expr's
@@ -16434,6 +16482,21 @@ impl Cx<'_> {
         // 実引数を先に評価する (ジェネリックなら型を見てから呼び先を決める)。
         // 型パラメータは turbofish → 前の引数の順に分かった分だけ、後の引数の期待型に使う
         let mut initial_types = self.turbofish_sol(&sig0, turbofish)?;
+        // A partial target from ? can supply the collection before
+        // the receiver item fills in its elements, e.g. Result<Vec<_>, E>.
+        if let Some(want @ Ty::Struct(target)) = expected
+            && turbofish.is_some() && self.prog.names[id as usize] == "Iterator::collect"
+            && let Ty::Param(g) = sig0.ret
+            && let Some(slot @ Some(_)) = initial_types.get_mut(g as usize)
+            && let Some(Ty::Struct(written)) = *slot
+            && self.prog.base_of(written) == self.prog.base_of(target)
+            && matches!(self.std_struct_name(target), "Result" | "Option")
+            && self.prog.structs[written as usize].args.get(1..) == self.prog.structs[target as usize].args.get(1..)
+            && matches!(self.prog.structs[target as usize].args.first(), Some(Ty::Struct(id)) if self.std_struct_name(*id) == "Vec")
+            && self.prog.structs[written as usize].args.first() == Some(&Ty::Param(crate::program::HOLE))
+        {
+            *slot = Some(want);
+        }
         if let Some((pattern, _)) = alias_owner {
             self.alias_self_arguments(&sig0, pattern, &mut initial_types);
         }

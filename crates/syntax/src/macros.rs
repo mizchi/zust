@@ -8743,6 +8743,12 @@ pub fn lower_std_macro_aliases_with_spans(
             opaque_end = close[i + 2];
         }
         if let Some((start, root, target)) = alias {
+            // A direct import already has its builtin spelling. An unrelated
+            // module importing an alias must not change this call's text or
+            // columns when it enables the alias pass on the joined source.
+            if start == i && t(i) == target && target != "pin" {
+                continue;
+            }
             if at == 0 {
                 out.reserve(src.len());
             }
@@ -9620,6 +9626,16 @@ const VALUE: V = include!("value.rs");
         }
         let wrapper = format!("pub mod lib {{ {src} }}");
         assert!(lower_std_macro_aliases(&wrapper, Some("lib")).unwrap().contains("::std::assert_eq!(4, 4)"));
+    }
+
+    #[test]
+    fn direct_standard_imports_are_independent_of_other_modules_aliases() {
+        let dep = "mod dep { use alloc::vec; use alloc::format; fn f() { let _ = vec![format!(\"x\")]; } }";
+        assert!(lower_std_macro_aliases(dep, None).is_none());
+        let joined = format!("mod app {{ use std::vec as list; fn g() {{ list![1]; }} }} {dep}");
+        let out = lower_std_macro_aliases(&joined, None).unwrap();
+        assert!(out.contains("::std::vec![1]"), "{out}");
+        assert!(out.ends_with(dep), "{out}");
     }
 
     #[test]

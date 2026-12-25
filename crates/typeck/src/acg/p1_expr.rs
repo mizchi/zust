@@ -1466,7 +1466,7 @@ impl Cx<'_> {
     /// Indexing and get/get_mut need the same evaluation order when the
     /// range is returned by a call. Bind it once before reading its fields.
     pub(crate) fn call_range_parts(&self, b: &Expr, k: &Expr) -> Option<(Vec<Stmt>, Box<Expr>, Expr)> {
-        if !matches!(strip_paren(k), Expr::MethodCall(..) | Expr::Call(..)) {
+        if !matches!(strip_paren(k), Expr::MethodCall(..) | Expr::Call(..) | Expr::Block(..)) {
             return None;
         }
         let Some(Ty::Struct(sid)) = self.peek(k) else { return None };
@@ -6284,6 +6284,17 @@ impl Cx<'_> {
                                     _ => None,
                                 }).collect();
                                 let (name, place) = (l.name.clone(), self.place_ty(l.ty, &lo.place.proj));
+                                // The capture of an &mut receiver is a reborrow
+                                // of *self. A static method result can outlive it.
+                                if let (Ty::Ref(_, receiver), [borrowck::Proj::Deref(_)]) = (l.ty, lo.place.proj.as_slice())
+                                    && crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
+                                        matches!(mode, crate::ast_closure::CaptureBorrow::Receiver)
+                                            && self.bk_capture_method_on(call, *receiver).is_some_and(|id| self.static_result(&self.prog.sigs[id as usize]))
+                                    })
+                                {
+                                    self.bk_confine_capture(c as *const Expr as usize, Some(ln), lo.place.local, sid);
+                                    continue;
+                                }
                                 if place.is_some_and(|place| crate::ast_closure::capture_discarded_calls_only(c, &name, &fs, &|call| self.bk_receiver_apart(call, place, fs.len()))) {
                                     self.bk.confined.insert(ln, sid);
                                     continue;
@@ -6359,6 +6370,10 @@ impl Cx<'_> {
                             continue;
                         }
                         let (copy, refs) = self.bk_ty(lt);
+                        if !mutable && fs.is_empty() && !refs && self.bk_slice_of_other_capture(c, &name) {
+                            self.bk.confined.insert(ln, sid);
+                            continue;
+                        }
                         // Mapping a captured Option or Result by value can pass
                         // on the references it holds, but cannot return the
                         // borrow of the slot that the callback reads it from.
