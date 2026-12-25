@@ -547,7 +547,10 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (String's TryFrom of bytes and of a CString: only for a program that converts so (prelude::select), and has a
         // CString for the second)
         ["impl", "TryFrom", "Vec", "u8", "for", "String"] => Some("__string_try_from_bytes"),
-        [.., "IntoIterator", "for", "PathBuf"] => Some("__PathIter"),
+        // (a PathBuf's IntoIterator by reference, and the Debug of a path's Components and Iter: only for a program that
+        // iterates a PathBuf so, or names components / an Iter (prelude::select), not for every one that has a Path)
+        [.., "IntoIterator", "for", "PathBuf"] => Some("__pathbuf_into_iter"),
+        ["impl", "Debug", "for", "Components" | "__PathIter"] => Some("__path_iter_debug"),
         ["impl", "TryFrom", "CString", "for", "String"] => Some("__string_try_from_cstring"),
         // (a path's Components' comparisons: only for a program that has them and compares (prelude::select))
         [.., "for", "Components"] if words.iter().any(|w| matches!(*w, "PartialEq" | "Eq" | "PartialOrd" | "Ord")) => Some("__components_cmp"),

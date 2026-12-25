@@ -4731,13 +4731,22 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if sc.has("starts_with") { need.insert("__exr_path_starts_with"); }
             if sc.has("ends_with") { need.insert("__exr_path_ends_with"); }
         }
+        // (a PathBuf's IntoIterator by reference, `for part in &path_buf`)
+        let pathbuf_iter = sc.has("PathBuf") && (sc.has("in &") || sc.has("IntoIterator") || sc.has("into_iter"));
+        if pathbuf_iter {
+            need.insert("__pathbuf_into_iter");
+        }
         if need.contains("__exr_path_cmp") || sc.has("components") || sc.has("Component") || sc.has("Components") || sc.has("path::Iter") || need.contains("__exr_path_strip_prefix")
             || sc.has("iter") && (sc.has("Path::") || sc.has("std::path") || sc.has("&Path"))
-            // (a PathBuf's IntoIterator by reference, `for part in &path_buf`)
-            || sc.has("PathBuf") && (sc.has("in &") || sc.has("IntoIterator") || sc.has("into_iter"))
+            || pathbuf_iter
         {
             need.extend(["components", "Component", "Components", "PrefixComponent", "__PathIter", "__PathComponents", "as_os_str",
                          "iter", "DoubleEndedIterator", "next_back", "FusedIterator"]);
+            // (the Debug of Components and of a path's Iter: for a program that names them or iterates a path, not for
+            // every one that has the iterators for a Path's own methods)
+            if sc.has("components") || sc.has("Components") || sc.has("path::Iter") || (sc.has("Path::") || sc.has("&Path")) && sc.has("iter()") {
+                need.insert("__path_iter_debug");
+            }
         }
     }
     if sc.has("NonZero") {
@@ -6439,6 +6448,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (a path's Components compared, sorted or kept in a BTreeMap: their comparisons, with the traits' declarations)
     if need.contains("Components")
+        && (sc.has("components") || sc.has("Components"))
         && (cow_cmp(&mut sc) || ["<", ">", "cmp", "sort", "Ord", "BTree", "max", "min", "Eq"].iter().any(|t| sc.has(t)))
     {
         need.extend(["__components_cmp", "partial_cmp", "cmp", "eq", "__exr_ord_i32", "__exr_pord_code", "Ordering"]);
