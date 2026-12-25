@@ -3797,7 +3797,7 @@ impl<'p> Solver<'p> {
                 if ret == Ty::Param(crate::program::HOLE) && prog.opaque_return_bounds.contains_key(&id) {
                     self.last_opaque_call = Some((id, pv.clone()));
                 }
-                if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) {
+                if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) || prog.fn_preds.contains_key(&id) {
                     self.bound_hints.push((id, pv.clone()));
                 }
                 self.late_bounds(id, pv);
@@ -4076,6 +4076,31 @@ impl<'p> Solver<'p> {
         }
     }
 
+    fn bound_hint_args(
+        &mut self, bound: &str, tr: &str, subject: Ty, generics: &[(String, Vec<String>)], pv: &mut Vec<Option<u32>>,
+    ) -> Option<Vec<u32>> {
+        let prog = self.prog;
+        if !bound.contains('<') || !prog.user_traits.contains(tr) || !prog.impl_targs.contains_key(tr) {
+            return None;
+        }
+        let (_, args) = crate::ast_summary::bound_args(bound)?;
+        let count = *prog.trait_ngen.get(tr)?;
+        if args.is_empty() || count < args.len() + 1 || count > args.len() + 1 && !prog.has_trait_type_defaults(tr) {
+            return None;
+        }
+        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        // Resolve projections using the surrounding bounds, e.g. tower's
+        // Inner: Layer<S>, Outer: Layer<Inner::Service>.
+        let written = args.iter().map(|arg| prog.resolve_callable_bound_type(arg, &names, generics, None).ok());
+        if count == args.len() + 1 {
+            return written.map(|ty| ty.map(|t| self.known_g(t, pv))).collect();
+        }
+        // The impl header includes the defaults, including any use of Self.
+        let mut types = written.collect::<Option<Vec<_>>>()?;
+        prog.fill_trait_type_defaults(tr, subject, &mut types).ok()?;
+        (types.len() + 1 == count).then(|| types.into_iter().map(|t| self.known_g(t, pv)).collect())
+    }
+
     /// The trait bounds of the calls' generics on a type not known yet: where one impl of the trait alone fits it, its
     /// self type, as rustc selects it (`L: Read` of an `Either<Cursor<[_; 0]>, ..>`: the `Cursor<[u8; N]>` impl, so
     /// the empty array is a `[u8; 0]`), and that impl's own bounds after it
@@ -4090,6 +4115,24 @@ impl<'p> Solver<'p> {
         for (id, mut pv) in std::mem::take(&mut self.bound_hints) {
             let signature = &prog.sigs[id as usize];
             let generics = &signature.generics;
+            // A bound on &T constrains T through the impl for &Wrapper<C>.
+            // Keep the reference in the subject so impls for T cannot match it.
+            if let Some(preds) = prog.fn_preds.get(&id) {
+                for (ty, projection, bounds) in preds {
+                    let crate::types::TySyn::Ref(m, inner) = ty else { continue };
+                    let crate::types::TySyn::Named(n) = &**inner else { continue };
+                    if !projection.is_empty() { continue; }
+                    let Some(g) = generics.iter().position(|g| &g.0 == n) else { continue };
+                    let Some(Some(v)) = pv.get(g).copied() else { continue };
+                    for b in bounds {
+                        let Some((tr, _)) = b.split_once('<') else { continue };
+                        let tr = tr.trim();
+                        let subject = Ty::Ref(*m, intern(Ty::Param(g as u8)));
+                        let Some(args) = self.bound_hint_args(b, tr, subject, generics, &mut pv) else { continue };
+                        pending.push((self.with(Shape::Ref(*m, v)), tr, Some(args)));
+                    }
+                }
+            }
             for (g, (_, bounds)) in generics.iter().enumerate() {
                 let Some(Some(v)) = pv.get(g).copied() else { continue };
                 for b in bounds {
@@ -4104,19 +4147,8 @@ impl<'p> Solver<'p> {
                         {
                             // The declaration's synthetic `Self: Trait` uses the call's own trait arguments.
                             pv.get(1..count).and_then(|args| args.iter().copied().collect::<Option<Vec<_>>>())
-                        } else if b.contains('<') && prog.user_traits.contains(tr) && prog.impl_targs.contains_key(tr)
-                            && let Some((_, args)) = crate::ast_summary::bound_args(b)
-                            && !args.is_empty()
-                            && prog.trait_ngen.get(tr) == Some(&(args.len() + 1))
-                        {
-                            let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
-                            // (a projection of another parameter by the trait its bound names: tower's `impl<S, Inner,
-                            // Outer> Layer<S> for Stack<Inner, Outer> where Inner: Layer<S>, Outer: Layer<Inner::Service>`,
-                            // `<Inner as Layer<S>>::Service`, which the impl the outer layer picks then passes on to a
-                            // `layer_fn` closure's parameter, tonic's `ServiceBuilder::new().layer_fn(|s| ..)`)
-                            args.iter().map(|arg| prog.resolve_callable_bound_type(arg, &names, generics, None).ok().map(|ty| self.known_g(ty, &mut pv))).collect()
                         } else {
-                            None
+                            self.bound_hint_args(b, tr, Ty::Param(g as u8), generics, &mut pv)
                         };
                         pending.push((v, tr, args));
                     }
@@ -4359,7 +4391,7 @@ impl<'p> Solver<'p> {
                 let r = self.find(arg);
                 matches!(self.shape[r as usize], Some(Shape::Fnp(..))) && !self.known_in_full(r, 0)
             });
-        if !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..)))
+        if !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..) | Shape::Ref(..)))
             || self.known_in_full_m::<true>(root, 0, &mut Default::default()))
         {
             let inferred = self.hint_known_subject_args(root, tr, args, caller);
@@ -4431,7 +4463,7 @@ impl<'p> Solver<'p> {
                 return true;
             }
         }
-        if !literal && !matches!(st, Ty::Struct(_) | Ty::Ptr(..)) {
+        if !literal && !matches!(st, Ty::Struct(_) | Ty::Ptr(..) | Ty::Ref(..)) {
             return false;
         }
         let mut vars = vec![None; *n];
