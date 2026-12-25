@@ -3037,7 +3037,7 @@ impl Cx<'_> {
             && !self.prog.user_traits.contains("Borrow")
             && self.parameter_bounds(recv).is_some_and(|bounds| bounds.iter().any(|b|
                 b.split_once('<').is_some_and(|(tr, _)| tr.trim().rsplit("::").next() == Some("Borrow"))))
-            && let Some((ne, _)) = self.borrow_rewrite(recv, expected, false)
+            && let Some((ne, _)) = self.borrow_rewrite(recv, expected, false, Some(msp.at))
         {
             let ne = self.keep_expr(ne);
             return self.lower_borrow(ne, e, expected);
