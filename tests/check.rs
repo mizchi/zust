@@ -3715,6 +3715,20 @@ fn uncalled_generic_fns_with_supertraits_and_equations() {
     assert_eq!(d.iter().map(|d| d.line).collect::<Vec<_>>(), vec![5, 11], "{d:?}");
 }
 
+/// litrs's `B: Buffer` with `trait Buffer: Sealed + Deref<Target = str>`: the supertrait's equation is the bound's, as
+/// one written in the bound is, so a `&B` may be a `&str` in a generic fn nothing calls (a method of an impl for a
+/// struct of B, a formatter's `pad`), through a chain of supertraits too; a bound whose supertraits have no equation
+/// leaves it mismatched types
+#[test]
+fn deref_coercion_by_the_equation_of_a_supertrait() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let ok = "use std::fmt;\nuse std::ops::Deref;\nmod sealed {\n    pub trait Sealed {}\n}\npub trait Buffer: sealed::Sealed + Deref<Target = str> {}\npub trait Owned: Buffer {}\npub struct Lit<B: Buffer> {\n    raw: B,\n}\nimpl<B: Buffer> Lit<B> {\n    pub fn raw_input(&self) -> &str {\n        &self.raw\n    }\n}\nimpl<B: Buffer> fmt::Display for Lit<B> {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        f.pad(&self.raw)\n    }\n}\nfn deep<O: Owned>(o: &O) -> &str {\n    o\n}\nfn main() {}\n";
+    assert!(s.check(ok).is_empty(), "{:?}", s.check(ok));
+    let bad = "pub trait Sealed {}\npub trait Plain: Sealed + Clone {}\nfn f<B: Plain>(b: &B) -> &str {\n    b\n}\nfn main() {}\n";
+    let d = s.check(bad);
+    assert_eq!(d.iter().map(|d| (d.line, d.msg.as_str())).collect::<Vec<_>>(), vec![(4, "mismatched types: expected `&str`, found `&B`")]);
+}
+
 /// Review of #66: a constant's overflowing literal is reported at the constant, used or not; taking an
 /// `#![allow(overflowing_literals)]` out leaves the declarations as they were, and the check memo is not reused then
 #[test]
