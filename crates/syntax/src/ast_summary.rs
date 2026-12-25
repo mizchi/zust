@@ -3740,7 +3740,14 @@ fn dyn_obls(g: &Generics, tys: &[&PTy], out: &mut Vec<crate::types::WfObl>) {
             k.add_generics(g);
             k
         });
+        let start = out.len();
         k.dyn_obls(t, None, out, 0);
+        if let Some(pos) = crate::wf::pos_of(t) {
+            for obligation in &mut out[start..] {
+                obligation.line = pos.line.into();
+                obligation.col = pos.col;
+            }
+        }
     }
 }
 

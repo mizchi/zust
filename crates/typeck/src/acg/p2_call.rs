@@ -3468,7 +3468,7 @@ impl Cx<'_> {
         if self.user_code && self.explicit_trait.is_none() && self.prog.has_scoped_scalar_method(method) && !of_param()
             && let Some(receiver) = receiver_type
         {
-            let (line, column) = self.origin.diagnostic_pos(msp.at);
+            let (line, column) = self.origin.scope_pos(msp.at);
             let position = self.prog.trait_import_position(line, column.saturating_sub(1));
             // A binding extracted from a generic container can still use the
             // parameter's bounds after instantiation with a primitive.
@@ -6536,6 +6536,19 @@ impl Cx<'_> {
                 self.bk_frame();
             }
             let hint = self.uninit_receiver_hint(recv, method, expected).or_else(|| {
+                // Result::map keeps the error type. Pass the inferred receiver
+                // back to a nested call when its error is an associated type.
+                if method == "map" && self.explicit_trait.is_none() && gargs.is_empty() && margs.len() == 1
+                    && matches!(strip_paren(recv), Expr::Call(..) | Expr::MethodCall(..))
+                    && let Some(Ty::Struct(result)) = expected
+                    && self.std_struct_name(result) == "Result"
+                    && let Some(ty @ Ty::Struct(source)) = self.peek(recv)
+                    && self.prog.base_of(source) == self.prog.base_of(result)
+                    && self.prog.structs[source as usize].args.get(1) == self.prog.structs[result as usize].args.get(1)
+                    && !self.prog.has_param(ty) && !has_hole(self.prog, ty)
+                {
+                    return Some(ty);
+                }
                 if method == "map_err" && self.explicit_trait.is_none() && gargs.is_empty() && margs.len() == 1 {
                     return self.result_map_err_receiver_hint(recv, expected);
                 }
@@ -7237,7 +7250,7 @@ impl Cx<'_> {
                     return Some(other);
                 }
                 let id = if self.user_code && !explicit && msp.at.line != 0 && prog.has_scoped_io_method(&name) {
-                    let (line, column) = self.origin.diagnostic_pos(msp.at);
+                    let (line, column) = self.origin.scope_pos(msp.at);
                     let position = prog.trait_import_position(line, column.saturating_sub(1));
                     prog.scoped_io_blanket_method(sid, &name, id, position).unwrap_or(id)
                 } else {
@@ -8487,7 +8500,7 @@ impl Cx<'_> {
         // (or whose callback makes its result of what the references in the receiver point to (bk_clo_copies_referent):
         // `v.first().map(|s| *s)` of a `Vec<&str>`, `m.first_key_value().map(|(k, v)| (*k, *v))`)
         let copies_referent = self.bk_on() && matches!(e, Expr::MethodCall(_, m, _, a, _) if matches!(m.as_str(), "map" | "and_then")
-            && a.first().is_some_and(|c| self.bk_clo_copies_referent(recv_ty, c)));
+            && a.first().is_some_and(|c| self.bk_clo_copies_referent(recv, recv_ty, c)));
         let referent = copies_referent || matches!(e, Expr::MethodCall(_, m, _, a, _) if matches!(m.as_str(), "map" | "and_then")
             && a.first().is_some_and(|c| self.bk_clo_referent_call(c) || self.bk_clo_reborrows_referent(c, recv_ty)))
             && matches!(recv_ty, Ty::Struct(s) if matches!(self.std_struct_name(s), "Option" | "Result"));
@@ -9661,7 +9674,7 @@ impl Cx<'_> {
         let target = if let Some(bound) = bound {
             bound
         } else {
-            let (line, column) = self.origin.diagnostic_pos(pos);
+            let (line, column) = self.origin.scope_pos(pos);
             let at = prog.trait_import_position(line, column.saturating_sub(1));
             let imported = prog.borrow_mut_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi)
                 .is_some_and(|&(_, _, mask)| mask != 0);
@@ -10385,7 +10398,7 @@ impl Cx<'_> {
             // A unit impl can come from a module imported at the call site,
             // including a dependency re-exported by an anonymous import.
             || (self.prog.user_traits.contains(tr) && (one_impl(tr) || !bound_on_unit(tr)) && {
-                let (line, column) = self.origin.diagnostic_pos(msp.at);
+                let (line, column) = self.origin.scope_pos(msp.at);
                 let position = self.prog.trait_import_position(line, column.saturating_sub(1));
                 self.prog.traits_imported_at(position).is_some_and(|visible| {
                     visible.iter().any(|name| name == tr.strip_prefix("__u_").unwrap_or(tr))

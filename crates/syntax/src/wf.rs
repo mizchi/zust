@@ -393,7 +393,7 @@ impl Known {
             return None;
         }
         let args = last.args.iter().filter_map(|a| if let GArg::Lifetime(l) = a { Some(l.clone()) } else { None }).collect();
-        Some(WfObl { tr: last.name.clone(), args, sub, known: self.pairs.clone(), vague: self.vague.clone(), line })
+        Some(WfObl { tr: last.name.clone(), args, sub, known: self.pairs.clone(), vague: self.vague.clone(), line, col: 0 })
     }
 
     /// The trait objects in t: each object's lifetime (written, else the default: the reference around it, else

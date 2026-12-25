@@ -5404,7 +5404,7 @@ fn b() { let mut v = vec![1, 2]; for x in W(&*v).iter() { v.push(*x); break; } }
 fn c() { let mut v = vec![1, 2]; let n = D(&*v).0.len(); v.push(n as i32); }
 fn d() { let mut v = vec![1, 2]; match D(&*v).0.len() { n => v.push(n as i32) } }
 fn main() { a(); b(); c(); d(); }
-"#, &[(6, r#"cannot borrow `v` as mutable because it is also borrowed as immutable"#), (9, r#"`v` does not live long enough"#)], "dr1");
+"#, &[(6, r#"cannot borrow `v` as mutable because it is also borrowed as immutable"#), (9, r#"`v` does not live long enough"#), (9, "E0502")], "dr1");
     errors_at(r#"struct D<'a>(&'a [i32]);
 impl Drop for D<'_> { fn drop(&mut self) {} }
 fn e() { let mut v = vec![1, 2]; let _g = D(&*v); v.push(1); }
@@ -5429,7 +5429,7 @@ fn b2() { let mut v = vec![1, 2]; let n = D(&*v).0.len(); v.push(n as i32); }
 fn b3() { let mut v = vec![1, 2]; match D(&*v).0.len() { n => { v.push(n as i32); } } }
 fn b4() { let mut v = vec![1, 2]; if let Some(_) = D(&*v).0.first() { v.push(1); } }
 fn main() { b1(); b2(); b3(); b4(); }
-"#, &[(3, r#"cannot borrow `v` as mutable because it is also borrowed as immutable"#), (5, r#"`v` does not live long enough"#), (6, r#"`v` does not live long enough"#)], "dr4");
+"#, &[(3, r#"cannot borrow `v` as mutable because it is also borrowed as immutable"#), (5, r#"`v` does not live long enough"#), (5, "E0502"), (6, r#"`v` does not live long enough"#), (6, "E0502")], "dr4");
     // (the scopes that end such temporaries, where rustc ends them: a statement, a block's tail, the condition of an
     // `if` / `while`, a guard, a loop that is a statement or a tail; none of these is an error in rustc 1.97)
     errors_at(r#"struct D<'a>(&'a [i32]);
@@ -9362,7 +9362,7 @@ fn part97_matches_of_a_borrow_of_a_shared_reference() {
     // accepts each))
     errors_at("pub enum B<'a> {\n    Owned(Vec<u8>),\n    Borrowed(&'a [u8]),\n}\nimpl B<'_> {\n    pub fn as_ref(&self) -> &[u8] {\n        match &self {\n            B::Owned(vec) => vec.as_ref(),\n            B::Borrowed(slice) => slice,\n        }\n    }\n}\npub fn k<'a>(s: &'a B) -> &'a [u8] {\n    match &s {\n        &B::Owned(ref v) => v,\n        _ => &[],\n    }\n}\npub fn m<'a>(s: &'a B) -> &'a [u8] {\n    if let B::Owned(v) = &s { v } else { &[] }\n}\nfn main() {}\n", &[], "through both");
     // (one that binds the whole, a `ref` binding of s itself, or through a `&mut`, borrows s (E0515))
-    errors_at("pub enum B {\n    Owned(Vec<u8>),\n    Other,\n}\npub fn f<'a>(s: &'a B) -> &'a &'a B {\n    match &s { x => x }\n}\npub fn g<'a>(s: &'a B) -> &'a &'a B {\n    match &s { &ref y => y }\n}\npub fn h<'a>(s: &'a mut B) -> &'a [u8] {\n    match &s { B::Owned(v) => v, _ => &[] }\n}\nfn main() {}\n", &[(6, "cannot return a reference to a local variable: `s`"), (9, "cannot return a reference to a local variable: `s`"), (12, "cannot return a reference to a local variable: `s`")], "s itself");
+    errors_at("pub enum B {\n    Owned(Vec<u8>),\n    Other,\n}\npub fn f<'a>(s: &'a B) -> &'a &'a B {\n    match &s { x => x }\n}\npub fn g<'a>(s: &'a B) -> &'a &'a B {\n    match &s { &ref y => y }\n}\npub fn h<'a>(s: &'a mut B) -> &'a [u8] {\n    match &s { B::Owned(v) => v, _ => &[] }\n}\nfn main() {}\n", &[(6, "cannot return value referencing function parameter `s`"), (9, "cannot return value referencing function parameter `s`"), (12, "cannot return value referencing function parameter `s`")], "s itself");
 }
 
 #[test]
@@ -9407,7 +9407,7 @@ fn part98_closures_that_copy_items_out() {
     errors_at("pub fn a(v: Vec<&'static str>) -> Vec<&'static str> {\n    v.iter().map(|&e| e).collect()\n}\npub fn d(v: Vec<&'static str>) -> Option<&'static str> {\n    v.iter().find_map(|&e| Some(e))\n}\npub fn e(v: Vec<&'static str>) -> Option<(&'static str, u8)> {\n    v.iter().map(|&e| Some(1u8).map(|x| (e, x))).find_map(|p| p)\n}\npub fn f(v: Vec<&'static str>) -> Option<&'static str> {\n    v.iter().map(|e| *e).next()\n}\npub fn k(v: Vec<(u8, &'static str)>) -> Option<&'static str> {\n    v.iter().map(|&(_, s)| s).next()\n}\npub fn h(v: Vec<&'static str>, n: &str) -> Option<&'static str> {\n    v.iter().filter(|e| e.len() > n.len()).map(|&e| e).next()\n}\nfn main() {}\n", &[], "copies");
     // (what the items point to is still checked, and a closure that keeps the item's reference, or borrows through it,
     // still borrows the collection (E0515))
-    errors_at("pub fn n<'a>(_x: &'a u8) -> Option<&'a str> {\n    let s = String::from(\"a\");\n    let v = vec![s.as_str()];\n    v.iter().map(|&e| e).next()\n}\npub fn m<'a>(_x: &'a u8) -> Option<&'a &'a str> {\n    let v: Vec<&'static str> = vec![\"a\"];\n    v.iter().map(|e| e).next()\n}\npub fn g(v: Vec<String>) -> Option<&'static str> {\n    v.iter().map(|e| e.as_str()).next()\n}\nfn main() {}\n", &[(4, "`s` is dropped"), (8, "`v` is dropped"), (11, "`v` is dropped")], "borrows");
+    errors_at("pub fn n<'a>(_x: &'a u8) -> Option<&'a str> {\n    let s = String::from(\"a\");\n    let v = vec![s.as_str()];\n    v.iter().map(|&e| e).next()\n}\npub fn m<'a>(_x: &'a u8) -> Option<&'a &'a str> {\n    let v: Vec<&'static str> = vec![\"a\"];\n    v.iter().map(|e| e).next()\n}\npub fn g(v: Vec<String>) -> Option<&'static str> {\n    v.iter().map(|e| e.as_str()).next()\n}\nfn main() {}\n", &[(4, "`s` is dropped"), (8, "`v` is dropped"), (11, "function parameter `v` (E0515)")], "borrows");
     // (and what the copying closure captures by reference, its result holds (E0373, rustc 1.97 at lines 3 and 7))
     errors_at("pub fn a<'a>() -> Vec<&'a u8> {\n    let v: Vec<u8> = vec![0, 1];\n    v.iter().map(|&e| &v[e as usize]).collect()\n}\npub fn b<'a>() -> Option<&'a u8> {\n    let v: Vec<u8> = vec![0, 1];\n    v.iter().find_map(|&e| v.get(e as usize))\n}\nfn main() {}\n", &[(3, "closure may outlive the current function"), (7, "closure may outlive the current function")], "captures");
 }
@@ -9468,14 +9468,14 @@ fn part99_copies_out_of_overloaded_derefs() {
     // `input.step(|cursor| { let mut cursor = *cursor; .. })`, rustc 1.97 accepts each))
     errors_at("use std::ops::Deref;\n#[derive(Clone, Copy)]\npub struct Cursor<'a> {\n    s: &'a [u8],\n    i: usize,\n}\nimpl<'a> Cursor<'a> {\n    pub fn punct(self) -> Option<(u8, Cursor<'a>)> {\n        if self.i < self.s.len() { Some((self.s[self.i], Cursor { s: self.s, i: self.i + 1 })) } else { None }\n    }\n}\npub struct StepCursor<'c> {\n    cursor: Cursor<'c>,\n}\nimpl<'c> Deref for StepCursor<'c> {\n    type Target = Cursor<'c>;\n    fn deref(&self) -> &Cursor<'c> {\n        &self.cursor\n    }\n}\npub fn a<'c>(sc: StepCursor<'c>) -> Cursor<'c> {\n    let c = *sc;\n    c\n}\npub fn b<'c>(cursor: StepCursor<'c>) -> Option<Cursor<'c>> {\n    let mut cursor = *cursor;\n    for i in 0..3 {\n        match cursor.punct() {\n            Some((p, rest)) => {\n                if p == 0 {\n                    break;\n                } else if i == 2 {\n                    return Some(rest);\n                }\n                cursor = rest;\n            }\n            None => break,\n        }\n    }\n    None\n}\npub fn c<'c>(sc: StepCursor<'c>) -> Cursor<'c> {\n    let c = *sc;\n    drop(sc);\n    c\n}\nfn main() {}\n", &[], "copies");
     // (a borrow through the deref still borrows the local, and the copy holds what the local holds (E0515))
-    errors_at("use std::ops::Deref;\n#[derive(Clone, Copy)]\npub struct Cursor<'a> {\n    s: &'a [u8],\n}\npub struct StepCursor<'c> {\n    cursor: Cursor<'c>,\n}\nimpl<'c> Deref for StepCursor<'c> {\n    type Target = Cursor<'c>;\n    fn deref(&self) -> &Cursor<'c> {\n        &self.cursor\n    }\n}\npub fn a<'c>(sc: StepCursor<'c>) -> &'c Cursor<'c> {\n    &*sc\n}\npub fn b<'c>(_x: &'c u8) -> Cursor<'c> {\n    let v = vec![1u8];\n    let sc = StepCursor { cursor: Cursor { s: &v } };\n    *sc\n}\nfn main() {}\n", &[(16, "`sc` is dropped"), (21, "`v` is dropped")], "borrows");
+    errors_at("use std::ops::Deref;\n#[derive(Clone, Copy)]\npub struct Cursor<'a> {\n    s: &'a [u8],\n}\npub struct StepCursor<'c> {\n    cursor: Cursor<'c>,\n}\nimpl<'c> Deref for StepCursor<'c> {\n    type Target = Cursor<'c>;\n    fn deref(&self) -> &Cursor<'c> {\n        &self.cursor\n    }\n}\npub fn a<'c>(sc: StepCursor<'c>) -> &'c Cursor<'c> {\n    &*sc\n}\npub fn b<'c>(_x: &'c u8) -> Cursor<'c> {\n    let v = vec![1u8];\n    let sc = StepCursor { cursor: Cursor { s: &v } };\n    *sc\n}\nfn main() {}\n", &[(16, "function parameter `sc` (E0515)"), (21, "`v` is dropped")], "borrows");
 }
 
 #[test]
 fn part99_returned_borrows_through_overloaded_derefs() {
     // (`&*w` of a `Deref` type, the program's or `Rc`, returned: the deref borrows w, which the function owns (E0515,
     // rustc 1.97 at lines 10, 13, 16 and 19); through a reference parameter it does not)
-    errors_at("use std::ops::Deref;\npub struct W(u8);\nimpl Deref for W {\n    type Target = u8;\n    fn deref(&self) -> &u8 {\n        &self.0\n    }\n}\npub fn a(w: W) -> &'static u8 {\n    &*w\n}\npub fn b(w: W) -> &'static u8 {\n    return &*w;\n}\npub fn c(w: W) -> Option<&'static u8> {\n    Some(&*w)\n}\npub fn d(w: std::rc::Rc<u8>) -> &'static u8 {\n    &*w\n}\npub fn e<'a>(w: &'a W) -> &'a u8 {\n    &**w\n}\npub fn f(w: W) -> &'static u8 {\n    &(*w)\n}\nfn main() {}\n", &[(10, "`w` is dropped"), (13, "`w` is dropped"), (16, "`w` is dropped"), (19, "`w` is dropped"), (25, "`w` is dropped")], "derefs");
+    errors_at("use std::ops::Deref;\npub struct W(u8);\nimpl Deref for W {\n    type Target = u8;\n    fn deref(&self) -> &u8 {\n        &self.0\n    }\n}\npub fn a(w: W) -> &'static u8 {\n    &*w\n}\npub fn b(w: W) -> &'static u8 {\n    return &*w;\n}\npub fn c(w: W) -> Option<&'static u8> {\n    Some(&*w)\n}\npub fn d(w: std::rc::Rc<u8>) -> &'static u8 {\n    &*w\n}\npub fn e<'a>(w: &'a W) -> &'a u8 {\n    &**w\n}\npub fn f(w: W) -> &'static u8 {\n    &(*w)\n}\nfn main() {}\n", &[(10, "function parameter `w` (E0515)"), (13, "function parameter `w` (E0515)"), (16, "function parameter `w` (E0515)"), (19, "function parameter `w` (E0515)"), (25, "function parameter `w` (E0515)")], "derefs");
     // (a temporary Box's content reached through its `as_ref`, and a local Vec's element through `first`, are still
     // the temporary's and the local's (E0515, rustc 1.97 at lines 3 and 8); through a reference parameter it is not)
     errors_at("pub fn b() -> &'static u8 {\n    let r = &*Box::new(1u8).as_ref();\n    r\n}\npub fn c() -> &'static u8 {\n    let v = vec![1u8];\n    let r = &*v.first().unwrap();\n    r\n}\npub fn d<'a>(v: &'a Vec<u8>) -> &'a u8 {\n    let r = &*v.first().unwrap();\n    r\n}\nfn main() {}\n", &[(3, "cannot return reference to temporary value"), (8, "`v` is dropped")], "owners");
@@ -25771,7 +25771,7 @@ fn part250_clones_of_referents_returned() {
     // (a callback that copies out of its items' referents, `x.iter().map(|a| a.clone())` of a `Vec<&str>`, and what is
     // taken out of the chain by value returned as the fn's value: what the items point to, not x's loan, as at a `let`;
     // rustc 1.97 in both editions)
-    const E0515: &str = "cannot return a reference to a local variable: `x` is dropped when the function returns (E0515)";
+    const E0515: &str = "cannot return value referencing function parameter `x` (E0515)";
     part118_cases(&[
         // (c1: `collect`, `next`, `last`, `nth`, `max_by_key` and `find` of the clones, also under `return`)
         ("fn a<'a>(x: Vec<&'a str>) -> Vec<&'a str> { x.iter().map(|a| a.clone()).collect() }\nfn b<'a>(x: Vec<&'a str>) -> Option<&'a str> { x.iter().map(|a| a.clone()).next() }\nfn c<'a>(x: Vec<&'a str>) -> Option<&'a str> { x.iter().map(|a| a.clone()).last() }\nfn d<'a>(x: Vec<&'a str>) -> Option<&'a str> { x.iter().map(|a| a.clone()).nth(1) }\nfn e<'a>(x: Vec<&'a str>) -> Option<&'a str> { return x.iter().map(|a| a.clone()).max_by_key(|s| s.len()); }\nfn g<'a>(x: Vec<&'a str>) -> Option<&'a str> { x.iter().map(|a| a.to_owned()).find(|s| !s.is_empty()) }\n", None, None),
@@ -26357,4 +26357,82 @@ impl<'a> Get<'a> for Owner<'a> {
         (&src.replace("Wrapper<&u8>", "Wrapper<'a, &u8>"), None, None),
         (&src.replace("Wrapper<'a, &u8>", "Wrapper<'a, &'a u8>"), None, None),
     ]);
+}
+
+#[test]
+fn borrow_diagnostics_report_the_expression_and_independent_item_errors() {
+    let cases: &[(&str, &[(usize, usize, &str)])] = &[
+        ("fn f(x: String) -> &'static str {\n    x.as_str()\n}", &[(2, 5, "value referencing function parameter `x` (E0515)")]),
+        ("fn f(x: String) -> &'static String {\n    &x\n}", &[(2, 5, "reference to function parameter `x` (E0515)")]),
+        ("fn need(_: &'static i32) {}\nfn f(x: &i32) {\n    need(x)\n}", &[(3, 5, "E0521")]),
+        ("fn f(x: &u32) -> [&'static u32; 1] {\n    [x]\n}", &[(2, 5, "lifetime may not live long enough")]),
+        ("fn f(x: &u32) -> [&'static u32; 2] {\n    [&1,\n     x]\n}", &[(2, 5, "lifetime may not live long enough")]),
+        ("fn f() {\n    let r;\n    {\n        let s = 0;\n        r = &\n            s;\n    }\n    println!(\"{}\", r);\n}", &[(5, 13, "E0597")]),
+        ("trait Wedding<'t>: 't {}\nstruct Prince<'kiss,'snow> {\n    child: Box<dyn Wedding<'kiss> + 'snow>\n}", &[(3, 12, "E0478")]),
+        ("fn need(_: &mut &'static str) {}\nfn f() {\n    let mut s = String::from(\"x\");\n    let mut r: &str = &s;\n    need(&mut r);\n    s.push('y');\n}",
+            &[(4, 23, "E0597"), (6, 5, "E0502")]),
+        ("struct Bar<T: 'static>(T);\nstruct Foo<U> {\n    bar: Bar<U>\n}\nfn f<T>(x: T) -> Box<dyn std::any::Any> {\n    Box::new(x)\n}",
+            &[(3, 10, "E0310"), (6, 5, "E0310")]),
+    ];
+    for &(source, expected) in cases {
+        let errors = Session::new(Options { jobs: 1, no_cache: true, ..Options::default() }).check(&format!("{source}\nfn main() {{}}"));
+        assert_eq!(errors.len(), expected.len(), "{source}: {errors:?}");
+        for (d, &(line, col, text)) in errors.iter().zip(expected) {
+            assert_eq!((d.line, d.col), (line, col), "{source}: {d:?}");
+            assert!(d.msg.contains(text), "{source}: {d:?}");
+        }
+    }
+}
+
+#[test]
+fn result_map_copies_the_ok_referent_and_preserves_the_borrowed_error() {
+    let source = r#"
+fn f(mut a: String, mut v: Vec<&str>) -> usize {
+    let r = v.first().ok_or(&a);
+    let q = r.map(|s| *s);
+    v.clear();
+    q.map_or(0, |s| s.len())
+}
+fn main() {}
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("v.clear()", "a.push('x')"),
+        source.replace("ok_or(&a)", "ok_or(&v)"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(diagnostics[0].1.contains("E0502"), "{diagnostics:?}");
+    }
+    let leak = r#"
+fn leak<'a>(v: &'a Vec<&'a str>) -> Result<&'a str, &'a String> {
+    let local = String::from("x");
+    let r = v.first().ok_or(&local);
+    r.map(|s| *s)
+}
+fn main() {}
+"#;
+    errors_at(leak, &[(5, "E0515")], "the error still holds the reference");
+}
+
+#[test]
+fn recursive_cell_stores_through_elements_with_destructors() {
+    let vec = r#"use std::cell::Cell;
+struct Guard<T>(T);
+impl<T> Drop for Guard<T> { fn drop(&mut self) {} }
+struct Node<'a> { edges: Vec<Guard<Cell<Option<&'a Node<'a>>>>> }
+fn main() {
+    let a = Node { edges: vec![Guard(Cell::new(None))] };
+    let b = Node { edges: vec![Guard(Cell::new(None))] };
+    let c = Node { edges: vec![Guard(Cell::new(None))] };
+    a.edges[0].0.set(Some(&b));
+    b.edges[0].0.set(Some(&c));
+    c.edges[0].0.set(Some(&a));
+}"#;
+    let array = vec.replace("Vec<Guard<Cell<Option<&'a Node<'a>>>>>", "[Guard<Cell<Option<&'a Node<'a>>>>; 1]").replace("vec![", "[");
+    for src in [vec, &array] {
+        errors_at(src, &[(9, "`b` does not live long enough"), (10, "`c` does not live long enough"), (11, "`a` does not live long enough")], "element destructor");
+        errors_at(&src.replace("impl<T> Drop for Guard<T> { fn drop(&mut self) {} }", ""), &[], "no element destructor");
+    }
 }

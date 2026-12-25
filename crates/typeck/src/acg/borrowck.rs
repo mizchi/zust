@@ -121,7 +121,7 @@ pub enum Ev {
     /// The local also holds these loans (assignment to a part of it)
     Flow(u32, Vec<Src>),
     /// The function returns a value holding these loans
-    Ret(Vec<Src>, Sp),
+    Ret(Vec<Src>, Sp, bool),
     /// These loans are stored behind a reference the function was given
     Escape(Vec<Src>),
     /// The local is read in a returned position (Bk::ret_leaves): the loans it holds that reach a universal region
@@ -267,6 +267,8 @@ pub struct Bk {
     autoderef: HashMap<usize, u32>,
     /// Closure captures evaluated by Result::map_err, which can flow only into Err.
     pub result_error_captures: HashMap<usize, Vec<u32>>,
+    /// An immutable Result from ok_or(&place) and its error's sources.
+    borrowed_errors: Vec<(u32, u32)>,
     /// Confined callback loans of a standard FilterMap value, by the call that constructed it.
     pub filter_map_callback_loans: HashMap<usize, Vec<u32>>,
     /// The iterable expression of a tuple-pattern loop and the sources of its Zip operands.
@@ -2901,7 +2903,7 @@ impl Bk {
                         }
                     }
                 }
-                Ev::Ret(srcs, sp) => {
+                Ev::Ret(srcs, sp, direct_ref) => {
                     if loans_on {
                         if let Some(errs) = errs.as_deref_mut() {
                             let ls = self.resolve(srcs, st);
@@ -2995,6 +2997,9 @@ impl Bk {
                                     } else {
                                         if synthetic_param(&name) {
                                             BkError { sp: *sp, msg: "cannot return value referencing function parameter (E0515)".to_string() }
+                                        } else if self.params.contains(&lo.place.local) && lo.place.proj.is_empty() && name != "self" {
+                                            let message = if *direct_ref { "cannot return reference to" } else { "cannot return value referencing" };
+                                            BkError { sp: *sp, msg: format!("{message} function parameter `{name}` (E0515)") }
                                         } else {
                                             BkError { sp: *sp, msg: format!("cannot return a reference to {what}: `{name}` is dropped when the function returns (E0515)") }
                                         }
@@ -7918,20 +7923,35 @@ impl Cx<'_> {
     /// the region of the borrowed D itself. Its destructor must be
     /// able to use that region even if the receiving D dies first.
     fn bk_recursive_cell_store(&mut self, p: &BPlace, srcs: &[Src]) {
-        let [Proj::Field(name)] = p.proj.as_slice() else { return };
+        let [Proj::Field(name), rest @ ..] = p.proj.as_slice() else { return };
         let ty @ Ty::Struct(id) = self.bk.locals[p.local as usize].ty else { return };
         let Some(regions) = self.prog.adt_regions.get(&self.prog.base_of(id)) else { return };
-        if regions.lts.len() != 1 || !self.bk.drop_owners.iter().any(|(l, path)| *l == p.local && path.is_empty()) {
-            return;
-        }
-        let Some((index, (_, Ty::Struct(cell), _))) = self.prog.structs[id as usize].fields.iter()
+        if regions.lts.len() != 1 { return; }
+        let Some((index, (_, field, _))) = self.prog.structs[id as usize].fields.iter()
             .enumerate().find(|(_, f)| &f.0 == name) else { return };
-        if self.std_struct_name(*cell) != "Cell"
-            || !regions.fields.get(index).is_some_and(|slots| slots.ends_with(&[0, 0]))
-        {
-            return;
+        if !regions.fields.get(index).is_some_and(|slots| slots.ends_with(&[0, 0])) { return; }
+        // The destructor observing the recursive borrow can belong to
+        // an element stored in the owner, e.g. Vec<Guard<Cell<...>>>.
+        let mut observes = self.bk.drop_owners.iter().any(|(l, path)| *l == p.local && path.is_empty());
+        let mut current = *field;
+        for step in rest {
+            current = match (step, current) {
+                (Proj::Index, Ty::Array(t, _)) => *t,
+                (Proj::Index, Ty::Struct(s)) if self.prelude_vec(s) => {
+                    let Some(&element) = self.prog.structs[s as usize].args.first() else { return };
+                    element
+                }
+                (Proj::Field(n), Ty::Struct(s)) => {
+                    observes |= self.user_drop_name(s).is_some();
+                    let Some(f) = self.prog.structs[s as usize].fields.iter().find(|f| &f.0 == n) else { return };
+                    f.1
+                }
+                _ => return,
+            };
         }
-        let [inner] = self.prog.structs[*cell as usize].args.as_slice() else { return };
+        let Ty::Struct(cell) = current else { return };
+        if !observes || self.std_struct_name(cell) != "Cell" { return; }
+        let [inner] = self.prog.structs[cell as usize].args.as_slice() else { return };
         let inner = match *inner {
             Ty::Struct(opt) if self.std_struct_name(opt) == "Option" => self.prog.structs[opt as usize].args.first(),
             _ => Some(inner),
@@ -8196,6 +8216,25 @@ impl Cx<'_> {
             return;
         }
         if let Some(l) = self.bk_local_of(n) {
+            // Mapping Ok may copy through its outer reference. Preserve
+            // the unmodified Err separately, even if its type also occurs in Ok.
+            if let Expr::MethodCall(recv, method, _, args, _) = strip_paren(init)
+                && method == "ok_or" && self.bk.locals[l as usize].mutable == Some(false)
+                && let [arg] = args.as_slice()
+                && matches!(strip_paren(arg), Expr::Ref(false, _))
+                && let Ty::Struct(result) = self.bk.locals[l as usize].ty
+                && self.std_struct_name(result) == "Result"
+                && let Some(Ty::Struct(option)) = self.peek(recv)
+                && self.std_struct_name(option) == "Option"
+                && let [_, error @ Ty::Ref(false, _)] = self.prog.structs[result as usize].args.as_slice()
+            {
+                let mut sources = vec![];
+                self.bk_direct(arg, &mut sources);
+                if !sources.is_empty() {
+                    let held = self.bk_scope_sources(*error, sources);
+                    self.bk.borrowed_errors.push((l, held));
+                }
+            }
             if !(self.bk.call_fields.is_empty() && self.bk.local_fields.is_empty())
                 && let Some(fields) = self.bk_value_fields(init).cloned()
             {
@@ -8558,7 +8597,7 @@ impl Cx<'_> {
                 x = i;
             }
             let sp = if matches!(x, Expr::MethodCall(..)) { super::expr_start(x) } else { pos(tail) };
-            self.bk_ev(Ev::Ret(srcs, if sp.line == 0 { pos(e) } else { sp }));
+            self.bk_ev(Ev::Ret(srcs, if sp.line == 0 { pos(e) } else { sp }, matches!(strip_paren(tail), Expr::Ref(..))));
         }
     }
 
@@ -8602,14 +8641,17 @@ impl Cx<'_> {
     /// names none of its parameter's outer region (`fn de<'a>(s: &&'a str) -> &'a str`). The result holds what the
     /// receiver's references point to, not their loans (rustc's `v.first().map(|s| *s)` of a `Vec<&str>`, then
     /// `v.clear()`)
-    pub(crate) fn bk_clo_copies_referent(&self, receiver: Ty, c: &Expr) -> bool {
+    pub(crate) fn bk_clo_copies_referent(&self, recv: &Expr, receiver: Ty, c: &Expr) -> bool {
         let Ty::Struct(id) = receiver else { return false };
         if self.prog.has_param(receiver) {
             return false;
         }
         let input = match (self.std_struct_name(id), self.prog.structs[id as usize].args.as_slice()) {
             ("Option", [input]) => *input,
-            ("Result", [input, error]) if !has_refs(self.prog, *error, 0) => *input,
+            ("Result", [input, error]) if !has_refs(self.prog, *error, 0)
+                || !self.bk.borrowed_errors.is_empty() && self.bk_place(recv).is_some_and(|(place, _)| {
+                    place.proj.is_empty() && self.bk.borrowed_errors.iter().any(|&(l, _)| l == place.local)
+                }) => *input,
             _ => return false,
         };
         // A queue yields its item by value. The item may carry loans
@@ -8655,6 +8697,10 @@ impl Cx<'_> {
         for s in srcs {
             match s {
                 Src::Local(l) if self.bk.locals[l as usize].ty == receiver => {
+                    if let Some(&(_, error)) = self.bk.borrowed_errors.iter().find(|&&(local, _)| local == l) {
+                        copies.push(error);
+                        out.push(Src::Local(error));
+                    }
                     for &u in &us {
                         let c = self.bk_copy_out_of(l, u);
                         copies.push(c);
@@ -9433,7 +9479,7 @@ impl Cx<'_> {
                                 && args.first().is_some_and(|a| Self::clo_copies_out(a) || self.bk_clo_referent_call(a)
                                     || self.peek(recv).is_some_and(|rt| self.bk_clo_reborrows_referent(a, rt))))
                             || matches!(name.as_str(), "map" | "and_then")
-                                && args.first().zip(self.peek(recv)).is_some_and(|(a, t)| self.bk_clo_copies_referent(t, a))
+                                && args.first().zip(self.peek(recv)).is_some_and(|(a, t)| self.bk_clo_copies_referent(recv, t, a))
                             || name != "as_str" && self.bk_copies_items(recv)
                             // (a callback that copies out of its items' referents, taken out of the chain by value:
                             // `x.iter().map(|a| a.clone()).collect()` of a `Vec<&str>` returned, as at a `let`
@@ -9762,18 +9808,21 @@ impl Cx<'_> {
                 // writes and live-at-drop errors name distinct places.
                 let code = |m: &str| {
                     if m.starts_with("cannot assign to `") && m.contains("because it is borrowed") { Some("E0506") }
-                    else if m.ends_with("does not live long enough (dropped while still borrowed)") { Some("E0597") }
+                    else if m.ends_with("does not live long enough (dropped while still borrowed)")
+                        || m.ends_with("does not live long enough (stored where it outlives the function)") { Some("E0597") }
+                    else if m.starts_with("cannot borrow `") && m.contains("because it is also borrowed as") { Some("E0502") }
                     else { None }
                 };
                 let Some(kind) = code(&e.msg) else { return Err(self.at(e.sp, e.msg)); };
                 let mut messages = vec![];
                 let mut seen = vec![];
                 for e in std::iter::once(e).chain(errors) {
-                    if code(&e.msg) != Some(kind) { continue; }
+                    let Some(next) = code(&e.msg) else { continue };
+                    if next != kind && !(kind == "E0597" && next == "E0502") { continue; }
                     let Some(name) = e.msg.split('`').nth(1) else { continue; };
-                    if seen.iter().any(|n| n == name) { continue; }
-                    seen.push(name.to_string());
-                    messages.push(self.at(e.sp, format!("{} ({kind})", e.msg)));
+                    if seen.iter().any(|(k, n)| *k == next && n == name) { continue; }
+                    seen.push((next, name.to_string()));
+                    messages.push(self.at(e.sp, format!("{} ({next})", e.msg)));
                 }
                 Err(messages.join("\n"))
             }
