@@ -206,7 +206,13 @@ fn main() {
     }
     if mode == "check" {
         // (Files of `mod x;` are read too. Diagnostic lines are those of the combined source: as is for a single file)
-        let (src, mut map) = zustc::srcmap::load_crate_keeping_externs(&input, "src/main.rs", &o.cfg_with(&o.features)).unwrap_or_else(|e| die(e));
+        let (src, mut map) = zustc::srcmap::load_crate_keeping_externs(&input, "src/main.rs", &o.cfg_with(&o.features)).unwrap_or_else(|e| {
+            // Loader errors precede the source map used for normal diagnostics.
+            if let Some(rest) = e.strip_prefix("src/main.rs:") {
+                die(format!("{}:{rest}", input.display()));
+            }
+            die(e)
+        });
         // (`--test`: checked with the harness, as it is built: a crate of tests needs no `main` of its own)
         let src = if o.test {
             let cfg = o.cfg_with(&o.features);
@@ -294,7 +300,7 @@ fn main() {
         }
         Err(e) => {
             // Multiple positioned errors can come from the same declaration.
-            let mut lines = e.lines();
+            let mut lines = e.strip_prefix("src/main.rs:").unwrap_or(&e).lines();
             let mut message = format!("{}: {}", input.display(), lines.next().unwrap_or(""));
             for line in lines {
                 message.push('\n');

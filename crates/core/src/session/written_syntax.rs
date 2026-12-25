@@ -73,7 +73,8 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool, has_
         if let Some(rest) = input.strip_prefix("allow") {
             let args = rest.trim_start();
             return args.starts_with(['[', '{', ':']) || args.strip_prefix('(').is_some_and(|args| {
-                args.split(')').next().is_some_and(|list| list.contains(['-', ':', '=', '(']))
+                args.split(')').next().is_some_and(|list| list.contains(['-', ':', '=', '(', '/'])
+                    || list.split(',').any(|entry| entry.trim().contains(char::is_whitespace)))
             });
         }
         input.starts_with("deny") || input.starts_with("forbid") || input.starts_with("warn")
@@ -491,6 +492,19 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                 }
                 if attr == "inline" && matches!(word(i), "struct" | "enum" | "union") {
                     return issue(k, &format!("the `inline` attribute cannot be used on {}s", word(i)));
+                }
+                // A lint list takes paths, with an optional trailing reason.
+                // Check the tokens before whitespace is removed from lint names.
+                if matches!(attr, "allow" | "warn" | "deny" | "forbid" | "expect") && word(k + 2) == "(" {
+                    let mut j = k + 3;
+                    while j + 1 < ends[k + 2] {
+                        if matches!(word(j), "(" | "{" | "[") { j = ends[j].saturating_add(1); continue; }
+                        if tokens[j].0 == 0 && tokens[j + 1].0 == 0 {
+                            let pos = crate::parse::pos_at(src, tokens[j + 1].1, crate::parse::Pos { line: 1, col: 0 });
+                            return Some(format!("{}:{}: expected one of `(`, `,`, `::`, or `=`, found `{}`", pos.line, pos.col + 1, word(j + 1)));
+                        }
+                        j += 1;
+                    }
                 }
                 if matches!(attr, "deprecated" | "link") && word(k + 2) == "(" {
                     let mut j = k + 3;
