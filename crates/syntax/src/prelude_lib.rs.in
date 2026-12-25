@@ -4036,6 +4036,21 @@ pub fn __exr_box_new_in<T, A: Allocator>(value: T, allocator: A) -> __AllocBox<T
 pub fn __exr_box_new<T>(x: T) -> Box<T> {
     Box::new(x)
 }
+pub fn __exr_box_new_uninit<T>() -> Box<MaybeUninit<T>> {
+    Box::new(MaybeUninit::uninit())
+}
+pub fn __exr_box_write<T>(boxed: Box<MaybeUninit<T>>, value: T) -> Box<T> {
+    let ptr = Box::into_raw(boxed) as *mut T;
+    // MaybeUninit<T> has T's layout. Keep the allocation and initialize
+    // the slot before transferring ownership to the typed box.
+    unsafe {
+        ptr.write(value);
+        Box::from_raw(ptr)
+    }
+}
+pub unsafe fn __exr_box_assume_init<T>(boxed: Box<MaybeUninit<T>>) -> Box<T> {
+    unsafe { Box::from_raw(Box::into_raw(boxed) as *mut T) }
+}
 pub fn __exr_box_as_ref<T: ?Sized>(b: &Box<T>) -> &T {
     &**b
 }

@@ -327,9 +327,11 @@ origin/main からの差分の行だけを変異させ、テストで見つか�
 
 ## CI とベンチマークのダッシュボード
 
-- `.github/workflows/ci.yml`: push と pull request ごとに、release ビルド、テスト
+- `.github/workflows/ci.yml`: main への push と、pull request への push ごとに、release ビルド、テスト
   (`cargo nextest run --release --workspace --profile ci` と doc テスト)、`tests/compare.sh`、tests/ui の一覧との比較を
-  走らせる。test ジョブは 2 つのランナーで同時に走る: どちらもワークスペースをビルドして、テストの半分
+  走らせる。新しい push は、pull request の実行は取り消すが、main の実行は取り消さない。main の実行は最後まで走り、
+  次に試すのはその間の push のうち最新のものだけになる (push ごとには試さない)。
+  test ジョブは 2 つのランナーで同時に走る: どちらもワークスペースをビルドして、テストの半分
   (`--partition slice:1/2` と `slice:2/2`、1 つおきのテスト) を動かし、その後、1 つ目は doc テスト・`tests/compare.sh`・
   cratebench・formal/connect・tests/ui の比較を、2 つ目は qemu での AArch64 を動かす (任意: そこでの失敗は警告になる)。
   部分に分けたテスト (`par::shards!`) は、部分の数が偶数なら、どちらの半分にも同じ数の部分が入る。test ジョブは
@@ -352,8 +354,10 @@ origin/main からの差分の行だけを変異させ、テストで見つか�
   同じになる。ベースの値はキャッシュするので、一度測ったベースは測り直さない。`bench/kpi_pr.py` が
   pull request のコメントを 1 件だけ保ち、更新する。そこには KPI ごとのベースとの差と、push ごとの行 (前の push との差つき) が載る。1% を超えて増えた KPI には印を付け、
   警告を出す。head が `bench/kpi_ratchet.txt` の上限を許容幅より超えると、ジョブは失敗する (`bench/kpi_ratchet.py`)。
-  main への push ごとに、`ratchet` ジョブが main の下回った上限をその値まで下げ、CI を飛ばすコミットにする。上限は
-  測った環境でだけ使う。環境が変わったら何も確かめず、次の main への push で測り直す。
+  main への push では、`ratchet` ジョブが main の下回った上限をその値まで下げ、CI を飛ばすコミットにする。上限は
+  測った環境でだけ使う。環境が変わったら何も確かめず、次の main への push で測り直す。新しい push は、pull request の
+  実行は取り消すが、main の実行は取り消さない。main の実行は最後まで走り、次に測るのはその間の push のうち最新の
+  ものだけになる (push ごとには測らない)。
 - `.github/workflows/kpi-realworld.yml`: main への push ごとに走る。pull request ごとには重すぎる `rw-async` と
   `rw-service` を、それぞれ別のランナーで測る。main の値を上限と比べ (超えたら警告)、`ratchet` ジョブと同じく、main が
   下回った上限を下げる。新しい push でも、走っている回は取り消さない。

@@ -2420,7 +2420,7 @@ fn sep_text(t: &TokenTree, out: &mut String) {
 }
 
 fn tt_text(t: &TokenTree, out: &mut String) {
-    tt_text_with_editions(t, out, None, None, None, false);
+    tt_text_with_editions(t, out, None, None, None, false, false);
 }
 
 #[derive(Clone, Copy)]
@@ -2548,9 +2548,20 @@ fn continues_expression(next: Option<&Pt>, after: Option<&Pt>) -> bool {
     }
 }
 
+// stringify! preserves adjacency inside a captured type or path, even for
+// punctuation proc_macro2 reports as Alone (e.g. Vec<u8>). Keep actual
+// gaps, including the space between two closing angle brackets in "> >".
+fn preserve_fragment_spacing(out: &mut String, previous_end: &mut Option<usize>, token: &TokenTree) {
+    let range = token.span().byte_range();
+    if !range.is_empty() && *previous_end == Some(range.start) && out.ends_with(' ') {
+        out.pop();
+    }
+    *previous_end = (!range.is_empty()).then_some(range.end);
+}
+
 fn tt_text_with_editions(
     t: &TokenTree, out: &mut String, mut editions: Option<&mut DefinitionEditions<'_>>, metavariable: Option<FragmentOrigin>,
-    macros: Option<&dyn Fn(&str) -> bool>, in_rules: bool,
+    macros: Option<&dyn Fn(&str) -> bool>, in_rules: bool, preserve_spacing: bool,
 ) {
     if let Some(editions) = editions.as_deref_mut() {
         editions.input_token(out.len(), t.span().byte_range(), metavariable);
@@ -2568,7 +2579,11 @@ fn tt_text_with_editions(
             let mut xs = g.stream().into_iter().peekable();
             let mut callee = None;
             let mut bang = None;
+            let mut previous_end = None;
             while let Some(x) = xs.next() {
+                if preserve_spacing {
+                    preserve_fragment_spacing(out, &mut previous_end, &x);
+                }
                 // A captured expression can contain a still unexpanded macro call.
                 // Preserve invisible groups in that call, even before a '<'.
                 let nested = bang.take().unwrap_or(in_rules);
@@ -2583,7 +2598,7 @@ fn tt_text_with_editions(
                 if paren {
                     out.push('(');
                 }
-                tt_text_with_editions(&x, out, editions.as_deref_mut(), None, macros, nested);
+                tt_text_with_editions(&x, out, editions.as_deref_mut(), None, macros, nested, preserve_spacing);
                 if paren {
                     out.push_str(") ");
                 }
@@ -3132,6 +3147,7 @@ struct Hygiene<'a> {
     rules_macro: &'a dyn Fn(&str) -> bool,
     /// Whether the tokens being transcribed are the arguments of a call of a `macro_rules!` macro
     in_rules_call: bool,
+    in_stringify: bool,
 }
 
 fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, editions: Option<&mut DefinitionEditions<'_>>, input_has_hygiene: bool, rules_macro: &dyn Fn(&str) -> bool) -> Result<(), String> {
@@ -3188,7 +3204,7 @@ fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, ed
         longer = "__mh".repeat(captured + 1);
         &longer
     };
-    let hygiene = Hygiene { locals: &lets, items: &[], suffix, keep: &keep, functions: &template.functions, rules_macro, in_rules_call: false };
+    let hygiene = Hygiene { locals: &lets, items: &[], suffix, keep: &keep, functions: &template.functions, rules_macro, in_rules_call: false, in_stringify: false };
     transcribe(&rule.body, &bindings, out, hygiene, editions, true, false)
 }
 
@@ -3468,7 +3484,11 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     hygiene
                 };
                 let scope = match rules_callee(body, k, hygiene.rules_macro) {
-                    Some(in_rules_call) => Hygiene { in_rules_call, ..scope },
+                    Some(in_rules_call) => Hygiene {
+                        in_rules_call,
+                        in_stringify: matches!(&body[k - 2], Pt::Tok(TokenTree::Ident(name)) if name == "stringify"),
+                        ..scope
+                    },
                     None => scope,
                 };
                 let scoped_names;
@@ -3640,7 +3660,12 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                         }
                         OPAQUE_WRITTEN.with(|c| c.set(true));
                     }
+                    let preserve_spacing = hygiene.in_stringify && (*ty || *origin == FragmentOrigin::PathOrIdent);
+                    let mut previous_end = None;
                     for (i, t) in ts.iter().enumerate() {
+                        if preserve_spacing {
+                            preserve_fragment_spacing(out, &mut previous_end, t);
+                        }
                         let boundary = i == 0 || i + 1 == ts.len();
                         let metavariable = (boundary && (*origin != FragmentOrigin::Raw || mark_metavariable)).then_some(*origin);
                         let paren = !opaque && opaque_ty_before_lt(t, ts.get(i + 1));
@@ -3655,7 +3680,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                             false
                         };
                         let macros = opaque_read().then_some(hygiene.rules_macro);
-                        tt_text_with_editions(t, out, editions.as_deref_mut(), metavariable, macros, nested);
+                        tt_text_with_editions(t, out, editions.as_deref_mut(), metavariable, macros, nested, preserve_spacing);
                         if paren {
                             out.push_str(") ");
                         }

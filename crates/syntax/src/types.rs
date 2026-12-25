@@ -794,6 +794,8 @@ pub struct WfObl {
     pub vague: Vec<String>,
     /// The line in the item (from 1)
     pub line: u64,
+    /// Zero-based column of the field type in its item.
+    pub col: u32,
 }
 
 #[derive(Clone, Debug, Default)]

@@ -4473,6 +4473,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("Iter") && sc.has("result::Iter") {
         need.extend(["__ResultIter", "Iterator", "next"]);
     }
+    if sc.has("Box") && sc.has("new_uninit") {
+        need.extend(["__exr_box_new_uninit", "MaybeUninit", "uninit"]);
+    }
+    if sc.has("Box") && sc.has("assume_init") {
+        need.extend(["__exr_box_assume_init", "MaybeUninit"]);
+    }
+    if sc.has("Box") && sc.has("write") && type_function_path(&mut sc, "Box", "write") {
+        need.extend(["__exr_box_write", "MaybeUninit"]);
+    }
     // (`Box::new` / `Box::as_ref` / `Box::as_mut` as values: the prelude's fns that call them)
     if sc.has("Box::") && sc.any("prelude: a Box of a fn value", &box_fn_value) {
         need.extend(["__exr_box_new", "__exr_box_as_ref", "__exr_box_as_mut", "__exr_box_into_raw"]);
@@ -5662,6 +5671,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // Socket address resolution also constructs a custom error.
     let socket_error_payload = need.contains("ToSocketAddrs");
     if sc.has("dyn") && (sc.has("Display") || sc.has("Debug") || sc.has("Error") || sc.has("ToString"))
+        || (sc.has("field") || sc.has("entry")) && (sc.has("debug_struct") || sc.has("debug_tuple") || sc.has("debug_map") || sc.has("debug_list") || sc.has("debug_set")) && (sc.has("if") || sc.has("match"))
         || user_io_new && need.contains("IoError") || socket_error_payload
     {
         need.extend(["__exr_dyn_display", "__exr_dyn_debug"]);
@@ -5808,10 +5818,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("fmt") && sc.has("write") && sc.any("fmt_write", &has_fmt_write) {
         need.insert("__fwr");
     }
-    // A fallible integer trait projection can name the error without calling the conversion.
+    // A fallible conversion projection can name the error without calling the conversion.
     // (and a bound `T: TryFrom<i64>` holds of `i64` by std's reflexive impl, whose error is Infallible)
     if need.contains("TryFrom") || need.contains("TryInto") || sc.has("TryFrom") || sc.has("TryInto") {
-        need.extend(["TryFromIntError", "Infallible"]);
+        need.extend(["TryFromIntError", "TryFromSliceError", "Infallible"]);
     }
     // (`i32::try_from(x)` is `x.try_into()`)
     if sc.has("try_into") || sc.has("try_from") {

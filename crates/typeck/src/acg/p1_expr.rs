@@ -1296,7 +1296,8 @@ impl Cx<'_> {
         }
     }
 
-    /// A field reached through an overloaded dereference of an owned place.
+    /// A field reached through an overloaded dereference. For a borrowed
+    /// receiver, only a shared reference field can be copied out this way.
     pub(crate) fn deref_field_root(&self, e: &Expr) -> Option<u32> {
         let Expr::Field(base, field, _) = strip_paren(e) else { return None };
         // (the deref written out: `(*f).m` with `f: Pin<&mut F>`)
@@ -1309,6 +1310,10 @@ impl Cx<'_> {
             return (place.owned_len_pub() == place.proj.len()).then_some(place.local);
         }
         let mut ty = self.peek(base)?;
+        if matches!(ty, Ty::Ref(..)) {
+            if !matches!(self.peek(e), Some(Ty::Ref(false, _))) { return None; }
+            ty = self.strip_refs(ty);
+        }
         while let Ty::Box(inner) = ty {
             ty = *inner;
         }
@@ -1703,7 +1708,14 @@ impl Cx<'_> {
                 // `0: &'a [u8]`, ttf-parser's gvar.rs): it holds what the referent holds, not the loan the local is
                 // (bk_copy_out_of))
                 let c = self.bk_copy_out_of(l, u);
+                // An overloaded deref also recorded the temporary receiver loan.
+                // Only the copied reference survives the field read.
+                let copied = matches!(t, Ty::Ref(false, _)) && self.deref_field_root(e) == Some(l);
                 if let Some(f) = self.bk.frames.last_mut() {
+                    if copied {
+                        f.truncate(k);
+                        f.push(borrowck::Src::Local(c));
+                    }
                     for s in f[k..].iter_mut() {
                         if *s == borrowck::Src::Local(l) {
                             *s = borrowck::Src::Local(c);
@@ -6303,6 +6315,15 @@ impl Cx<'_> {
                         }).collect();
                         let Some(l) = self.bk.locals.get(lo.place.local as usize) else { continue };
                         let (name, lt) = (l.name.clone(), l.ty);
+                        if Self::bk_assertion_only(c, &name) {
+                            self.bk.confined.insert(ln, sid);
+                            continue;
+                        }
+                        if fs.is_empty() && self.bk_calls_taken_value(c, &name, lt) {
+                            self.bk.confined.insert(ln, sid);
+                            self.bk.confined_as.insert(ln, lo.place.local);
+                            continue;
+                        }
                         if let Some(receiver) = removal && fs.is_empty() {
                             if receiver == name {
                                 self.bk.confined.insert(ln, sid);
@@ -6402,7 +6423,7 @@ impl Cx<'_> {
                         }
                         if (refs || mutable && matches!(lt, Ty::Struct(_)))
                             && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| match mode {
-                            crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt)
+                            crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt, false)
                                 || self.bk_static_method_receiver(call),
                             crate::ast_closure::CaptureBorrow::MutableArgument(i) => self.bk_short_mutable_method_arg(call, i),
                             _ => false,
@@ -6470,7 +6491,7 @@ impl Cx<'_> {
                         };
                         if deref_only || crate::ast_closure::capture_uses_only(c, &name, &fs, !refs || copy, &|call, mode| {
                             match mode {
-                                crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt),
+                                crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt, true),
                                 crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i),
                                 crate::ast_closure::CaptureBorrow::MutableArgument(_) => false,
                             }
@@ -10020,6 +10041,18 @@ impl Cx<'_> {
                     if let Some(f) = k.checked_sub(2).and_then(|k| self.bk.frames.get_mut(k)) {
                         f.truncate(n);
                     }
+                } else if self.bk_on() && !self.bk.confined.is_empty() && raw_callee.1 == t
+                    && matches!(strip_paren(func), Expr::Path(None, _))
+                    && let [borrowck::Src::Local(local)] = callee_srcs.as_slice()
+                    && let Some(n) = outer_len && self.bk.frames.len() >= 2
+                    && let Some(output) = self.bk_closure_output(*local)
+                {
+                    let k = self.bk.frames.len() - 2;
+                    for source in self.bk.frames[k].iter_mut().skip(n) {
+                        if *source == borrowck::Src::Local(*local) {
+                            *source = borrowck::Src::Local(output);
+                        }
+                    }
                 }
                 let recv = (v, Ty::Ptr(true, intern(t)));
                 // (a closure that gives a capture away, called through a reference to it (`let r = &c; r()`): the call
@@ -12243,7 +12276,7 @@ impl Cx<'_> {
             && let [GArg::Ty(target)] = owner.args.as_slice()
             && match prefix {
                 [] => {
-                    let (line, column) = self.origin.diagnostic_pos(path.pos);
+                    let (line, column) = self.origin.scope_pos(path.pos);
                     let at = self.prog.trait_import_position(line, column.saturating_sub(1));
                     !path.global && self.prog.borrow_name_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi)
                         .is_some_and(|(_, _, imports)| !imports.is_empty())
@@ -12614,6 +12647,10 @@ impl Cx<'_> {
         };
         let args: Vec<&Expr> = cargs.iter().collect();
         let tf: Option<&[GArg]> = match &**func {
+            // The prelude constructor is a free function. Forward the
+            // element type written on Box even when the result is unused.
+            Expr::Path(None, p) if self.prog.names[id as usize] == "__exr_box_new_uninit"
+                && matches!(p.segs.as_slice(), [owner, _] if !owner.args.is_empty()) => Some(&p.segs[0].args),
             Expr::Path(_, p) => match p.segs.last() {
                 Some(s) if !s.args.is_empty() => Some(&s.args[..]),
                 _ => None,
@@ -12808,6 +12845,11 @@ impl Cx<'_> {
                 let seg = p.segs[n - 2].clone();
                 let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
                 let st = self.parse_ty(&ty)?;
+                if self.prog.names[id as usize] == "__exr_box_write"
+                    && !matches!(st, Ty::Box(Ty::Struct(sid)) if self.std_struct_name(*sid) == "MaybeUninit")
+                {
+                    return err(p.pos, format!("no associated function named `write` found for type `{}` (E0599)", self.prog.tn(st)));
+                }
                 self.seg_self = Some(st);
                 // (`<Box<[u8]>>::from_abi(js)` / `Box::<[u8]>::from_abi`: among impls for instances of the type, the one
                 // for this one)
@@ -13180,7 +13222,7 @@ impl Cx<'_> {
         if !self.user_code {
             return Ok(());
         }
-        let (line, column) = self.origin.diagnostic_pos(path.pos);
+        let (line, column) = self.origin.scope_pos(path.pos);
         let position = self.prog.trait_import_position(line, column.saturating_sub(1));
         if self.prog.ambiguous_number_from(path, &self.env, position) {
             let line = position.0;

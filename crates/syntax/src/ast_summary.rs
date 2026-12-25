@@ -3094,15 +3094,23 @@ pub fn assoc_value_unmet(src: &str, header: &SrcItem, member: &SrcItem, bounds: 
     let mtext = src.get(member.start..member.end)?;
     let mf = parse_file(mtext).ok()?;
     let ItemKind::Type(_, mg, _, Some(value)) = &mf.items.first()?.kind else { return None };
-    // (a where clause of the value (`type Value = &'a i32 where Self: 'b;`) may give what the bound needs: not read)
-    if !mg.preds.is_empty() {
-        return None;
-    }
     let mut k = crate::wf::Known::default();
     k.add_generics(g);
     // (a generic associated type's own lifetimes, of which nothing but 'static and themselves is known to outlive
     // another: `type Item<'a> = &'a ();` against `type Item<'a>: 'static;`)
     k.add_generics(mg);
+    // A bound on Self constrains the components of the implemented type,
+    // not every lifetime mentioned in the impl's trait arguments.
+    for (ty, bs) in &mg.preds {
+        if matches!(ty, PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self") {
+            if path_names(self_ty, 0).iter().any(|n| is_alias(n)) { return None; }
+            for b in bs {
+                if let Bound::Lifetime(l) = b {
+                    k.imply_outlives(self_ty, l);
+                }
+            }
+        }
+    }
     // (what the header's types imply: the self type's and the trait's type arguments' (`Foo<'a, &'a &'b ()>`, 'b: 'a))
     // (a struct or enum there whose declaration bounds its lifetimes (`struct Static<'a: 'static>`) implies those
     // bounds, which Known does not read: not checked)
@@ -3732,7 +3740,14 @@ fn dyn_obls(g: &Generics, tys: &[&PTy], out: &mut Vec<crate::types::WfObl>) {
             k.add_generics(g);
             k
         });
+        let start = out.len();
         k.dyn_obls(t, None, out, 0);
+        if let Some(pos) = crate::wf::pos_of(t) {
+            for obligation in &mut out[start..] {
+                obligation.line = pos.line.into();
+                obligation.col = pos.col;
+            }
+        }
     }
 }
 
@@ -4590,7 +4605,7 @@ fn opaque_from(sig: &PSig) -> u64 {
     // (an outlives bound of one region, the only lifetime the bounds name (`impl Iterator<Item = u8> + '_`): borrow
     // checking keeps only that region live, whatever else the result captures (rustc's FreeRegionsVisitor: an alias
     // whose outlives bounds are of one region visits it alone))
-    let one = outlives.first().filter(|&&r| r != "'static" && outlives.iter().all(|&o| o == r));
+    let one = outlives.first().filter(|&&r| outlives.iter().all(|&o| o == r));
     let (m24, m21) = match one {
         Some(&r) if in_args.iter().all(|l| l == r) && (!args_elided || r == "'_") => {
             let mut lts = vec![];

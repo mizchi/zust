@@ -6166,6 +6166,12 @@ impl Inf<'_> {
                     let v = self.expr_expected(x, expected);
                     let ret = self.ret;
                     self.unify(v, ret);
+                } else if self.clo_depth != 0 {
+                    // A bare return determines the closure's result even
+                    // inside a loop whose tail expression diverges.
+                    let unit = self.known(Ty::Unit);
+                    let ret = self.ret;
+                    self.unify(unit, ret);
                 }
                 self.known(Ty::Never)
             }
@@ -6871,9 +6877,9 @@ impl Inf<'_> {
                 // beside `impl Index<usize> for S` is the usize one's, whichever is written first; an unsuffixed integer
                 // literal is the one integer key's)
                 let mut id = first;
-                if let Some(group) = prog.overloads.get(&prog.names[first as usize])
-                    && group.iter().filter(|&&c| prog.sigs[c as usize].has_self).nth(1).is_some()
-                {
+                let overloads = prog.overloads.get(&prog.names[first as usize])
+                    .filter(|group| group.iter().filter(|&&c| prog.sigs[c as usize].has_self).nth(1).is_some());
+                if let Some(group) = overloads {
                     let i = pre_i.unwrap_or_else(|| self.expr(ix));
                     pre_i = Some(i);
                     let key = |c: u32| prog.sigs[c as usize].params.get(1).copied();
@@ -6892,8 +6898,21 @@ impl Inf<'_> {
                     }
                 }
                 if let Ty::Ref(_, out) = self.prog.sigs[id as usize].ret {
+                    let pt = self.prog.sigs[id as usize].params.get(1).copied().filter(|&pt| !self.prog.has_param(pt));
+                    // A unique Index<K> for Tree<T> constrains the key even when
+                    // Output depends on T. Resolve it before defaulting to usize.
+                    if self.prog.has_param(*out) && !base_prelude
+                        && let Some(key) = pt
+                        && overloads.is_none()
+                        && let Some((found, _, output)) = prog.index_method(Ty::Struct(sid), key, "index")
+                        && found == id && !prog.has_param(output) && !prog.mentions_assoc(output)
+                    {
+                        let i = pre_i.unwrap_or_else(|| self.expr(ix));
+                        let k = self.known(key);
+                        self.unify(i, k);
+                        return self.known(output);
+                    }
                     if !self.prog.has_param(*out) {
-                        let pt = self.prog.sigs[id as usize].params.get(1).copied().filter(|&pt| !self.prog.has_param(pt));
                         let i = pre_i.unwrap_or_else(|| self.expr(ix));
                         // (a usize index of the prelude type's own: not unified with the impl's key)
                         let own_index = base_prelude && own_impl(id) && self.resolve(i).is_none_or(|it| Some(it) != pt);
@@ -11259,6 +11278,14 @@ impl Inf<'_> {
             None
         };
         let r = receiver.unwrap_or_else(|| self.expr(recv));
+        // Match the view used by lowering before primitive method
+        // inference can assign its fallback result to a closure body.
+        if n == "borrow" && args.is_empty() && tf.is_empty()
+            && let Some(receiver) = self.resolve(r)
+            && let Some(target) = self.prog.reflexive_borrow_target(receiver)
+        {
+            return self.known(Ty::Ref(false, intern(target)));
+        }
         // A method or function can also return an array. Use the receiver
         // inferred above so a nested method chain is visited only once.
         if n == "into_iter" && args.is_empty() && self.prog.struct_index.contains_key("IntoIter") {
@@ -11897,9 +11924,13 @@ impl Inf<'_> {
         // borrowed lookup the query instead has type &Q with K: Borrow<Q>.
         // An unsized Q cannot be the stored key. Leave K to insertions
         // and other uses, while retaining the method's result constraints.
-        if avs.len() == 1 && matches!(n, "get" | "get_mut" | "get_key_value" | "contains_key" | "remove")
+        if avs.len() == 1 && matches!(n, "get" | "get_mut" | "get_key_value" | "contains_key" | "contains" | "remove" | "take")
             && let Some(base) = sid.map(|s| self.prog.base_of(s))
-            && self.prog.structs[base as usize].name == "HashMap"
+            && match self.prog.structs[base as usize].name.as_str() {
+                "HashMap" | "BTreeMap" => !matches!(n, "contains" | "take"),
+                "HashSet" | "BTreeSet" => matches!(n, "get" | "contains" | "remove" | "take"),
+                _ => false,
+            }
             && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from)
             && matches!(self.resolve(avs[0]), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_))))
         {
