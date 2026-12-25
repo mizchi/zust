@@ -3137,6 +3137,14 @@ impl Cx<'_> {
             && self.prog.has_receiver_competition(method)
             && let Some(rt) = self.peek(recv)
             && let Some((id, derefs, borrow)) = self.prog.competing_receiver(rt, method)
+            // Any is outside the standard prelude. Its blanket &self method
+            // precedes an inherent &mut self only if Any is in scope here.
+            && !(method == "type_id" && matches!(self.prog.sigs[id as usize].impl_trait.as_deref(), Some("Any" | "__p_Any")) && {
+                let (line, col) = self.origin.scope_pos(msp.at);
+                let at = self.prog.trait_import_position(line, col.saturating_sub(1));
+                !self.prog.any_import_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi)
+                    .is_some_and(|&(_, _, mask)| mask != 0)
+            })
         {
             self.check_unsafe_call(id, msp.at)?;
             let mut t = rt;
@@ -14458,6 +14466,19 @@ impl Cx<'_> {
                     sol[i] = Some(Ty::Unit);
                 }
             }
+            // Vec implements FromIterator<T> for its exact element type. Once
+            // the receiver is known, collect::<Vec<_>>() needs no other hint.
+            if sig.impl_trait.as_deref() == Some("Iterator")
+                && self.prog.names[id as usize].split('#').next().is_some_and(|name| name.ends_with("::collect"))
+                && let Ty::Param(slot) = sig.ret
+                && let Some(Ty::Struct(vec)) = sol[slot as usize]
+                && self.std_struct_name(vec) == "Vec"
+                && self.prog.structs[vec as usize].args.as_slice() == [Ty::Param(crate::program::HOLE)]
+                && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.normalize(iter, "Iterator", "Item"))
+                && !self.prog.has_param(item) && !has_hole(self.prog, item)
+            {
+                sol[slot as usize] = Some(Ty::Struct(self.prog.instantiate(self.prog.base_of(vec), vec![item])?));
+            }
             // Iterator::partition can infer Vec<Item> from a non-reference item.
             // A reference item can extend either Vec<&T> or Vec<T>, so leave it to the context.
             if self.prog.names[id as usize] == "Iterator::partition"
@@ -15229,7 +15250,14 @@ impl Cx<'_> {
         let scoped;
         let cands = if recv.is_some()
             && self.explicit_trait.is_none()
-            && let Some(trait_name) = self.prog.scoped_blanket_trait(id)
+            && let Some(trait_name) = self.prog.scoped_blanket_trait(id).or_else(|| {
+                if !self.prog.has_scoped_blanket_methods() || self.prog.blanket_trait_head(id).is_none() {
+                    return None;
+                }
+                let (_, method) = gname.split('#').next()?.rsplit_once("::")?;
+                if !self.prog.has_scoped_blanket_method(method) { return None; }
+                self.prog.scoped_extension_trait(cands)
+            })
         {
             scoped = cands.iter().copied()
                 .filter(|&candidate| self.prog.blanket_trait_head(candidate) == Some(trait_name))

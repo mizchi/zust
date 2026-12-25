@@ -1484,6 +1484,8 @@ pub struct Program {
     /// `borrow::*`; fn bodies' too; of the whole program, not each scope's): `x.borrow()` by std's impls of it
     /// (borrow_rewrite), else rustc's E0599 where no bound of the receiver's type parameter names it
     pub borrow_imported: bool,
+    /// Imports of Any where its blanket type_id competes with an inherent method.
+    pub any_import_scopes: Vec<crate::lexer::UseScope>,
     /// Source scopes that import the standard BorrowMut trait.
     pub borrow_mut_scopes: Vec<crate::lexer::UseScope>,
     /// Source scopes that bind the standard trait under the name `Borrow`.
@@ -3965,6 +3967,7 @@ impl Program {
     /// its fn's). None when no blanket method's name is given twice, where nothing depends on it
     pub fn scope_guard(&self, body: u32) -> Option<ScopeGuard> {
         if self.hoisted_traits.is_empty()
+            && self.deferred_blanket_imports.is_none()
             && (self.blanket_all.is_empty() || (self.trait_scopes.is_empty() && self.item_crate.is_empty()))
             && self.blanket_item_crate.is_empty()
             && self.own_src.is_empty()
@@ -5199,6 +5202,7 @@ impl Program {
             op_imports: 0,
             index_imports: 0,
             borrow_imported: false,
+            any_import_scopes: vec![],
             borrow_mut_scopes: vec![],
             borrow_name_scopes: vec![],
             impl_selfs: FxMap::default(),
@@ -14039,6 +14043,13 @@ impl Program {
 
     /// Preserve the trait chosen by the module's imports when ranking its overloads.
     #[inline]
+    pub fn scoped_extension_trait(&self, group: &[u32]) -> Option<&str> {
+        let item = SCOPE_ITEM.with(|item| item.get())?;
+        let id = self.unique_imported_blanket(item as usize, group.iter().copied())?;
+        self.blanket_trait_head(id)
+    }
+
+    #[inline]
     pub fn scoped_blanket_trait(&self, selected: u32) -> Option<&str> {
         self.deferred_blanket_imports.as_ref()?;
         let sig = &self.sigs[selected as usize];
@@ -14082,6 +14093,18 @@ impl Program {
             }
             traits.extend(imported);
             methods.insert(method.clone());
+        }
+        // Distinct crates may extend the same type with traits of the same short
+        // name. Their implementations need the same import information as blankets.
+        for (key, group) in &self.overloads {
+            let mut candidates = group.iter().copied().filter(|&id| self.sigs[id as usize].has_self)
+                .filter_map(|id| self.blanket_trait_head(id)).filter(|tr| self.user_traits.contains(*tr));
+            let Some(first) = candidates.next() else { continue };
+            if candidates.clone().any(|tr| tr != first && trait_short_name(tr) == trait_short_name(first)) {
+                traits.insert(first);
+                traits.extend(candidates);
+                methods.insert(Self::method_name(key).to_owned());
+            }
         }
         if methods.is_empty() {
             return;
@@ -28089,9 +28112,14 @@ impl Program {
         // (an inherent method of the prelude's Vec / String that is std's of its deref target, beside a program's trait's
         // impl of the name for it: at the steps after the type's own, deref_target_inherent)
         let user_rival = inherent_self && group.iter().any(|&c| self.user_trait_of(c).is_some());
+        let imported = if !inherent_self && self.has_scoped_blanket_method(name) {
+            self.scoped_extension_trait(group)
+        } else {
+            None
+        };
         let rank = |c: u32| -> (u8, bool) {
             let sig = &self.sigs[c as usize];
-            if inherent_self && (std_op(c) || out_of_scope(c)) {
+            if inherent_self && (std_op(c) || out_of_scope(c)) || imported.is_some() && self.blanket_trait_head(c) != imported {
                 return (9, true);
             }
             let step = match (sig.params.first(), wrap) {
