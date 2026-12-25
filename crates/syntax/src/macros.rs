@@ -7104,9 +7104,11 @@ fn expand_joined(
                             // Wrapping an expression expansion in a block would
                             // silently accept additional statements. Diagnose the
                             // first ignored token before constructing that block.
+                            // A braced invocation in statement position can
+                            // expand to items followed by a tail expression.
                             if !r.external && i > 0 && (sym(i - 1, b'=') || sym(i - 1, b'(')
                                 || tk(i - 1) == b"return" || i > 1 && sym(i - 2, b'=') && sym(i - 1, b'>')
-                                || sym(ge + 1, b'}') && matches!(tk(i - 1), b"{" | b";" | b"}") && !in_items())
+                                || !sym(ge, b'}') && sym(ge + 1, b'}') && matches!(tk(i - 1), b"{" | b";" | b"}") && !in_items())
                                 && !matches!(r.body.first(), Some(Pt::Tok(TokenTree::Ident(id))) if id == "let")
                             {
                                 for pair in r.body.windows(2) {

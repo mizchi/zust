@@ -14703,6 +14703,7 @@ fn macro_errors_point_to_the_follower_argument_or_selected_template() {
         ("macro_rules! m {\n    (a) => ();\n}\nfn main() {\n    m!(b);\n}", 5, 8, "no rules expected `b`"),
         ("macro_rules! r {\n    () => { r!() };\n}\nfn main() { r!(); }", 2, 13, "recursion limit reached"),
         ("macro_rules! two {\n    () => { 1; 2 };\n}\nfn main() { let x = two!(); }", 2, 16, "macro expansion ignores `2`"),
+        ("macro_rules! two {\n    () => { 1; 2 };\n}\nfn main() { let x = two!{}; }", 2, 16, "macro expansion ignores `2`"),
         ("macro_rules! m {\n    ($t:ty) => { struct $t; };\n}\nm!(Foo);\nfn main() {}", 2, 25, "expected identifier, found metavariable"),
         ("macro_rules! make {\n    () => {\n        #[macro_export]\n        macro_rules! exported { () => {} }\n    }\n}\nmake!();\nfn main() { crate::exported!(); }", 8, 13, "cannot be referred to by absolute paths"),
         ("macro_rules! m { ($e:expr) => { fn $e() {} } } m!(test); fn main(){}", 1, 36, "expected identifier, found metavariable"),
@@ -14719,6 +14720,7 @@ fn macro_errors_point_to_the_follower_argument_or_selected_template() {
         "macro_rules! make {\n    () => {\n        #[macro_export]\n        macro_rules! exported { () => {} }\n    }\n}\nmake!();\nfn main() { exported!(); }",
         "#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]\nmacro_rules! make {\n    () => {\n        #[macro_export]\n        macro_rules! exported { () => {} }\n    }\n}\nmake!();\nfn main() { crate::exported!(); }",
         "#[macro_export] macro_rules! exported { () => {} } fn main() { crate::exported!(); }",
+        "macro_rules! visit { () => { struct V; impl V { fn run() -> usize { 42 } } V::run() } } fn f() -> usize { visit!{} } fn main() { assert_eq!(f(), 42); }",
         "macro_rules! inner { () => {struct S;} } macro_rules! outer { ($name:ident) => { $name!(); } } outer!(inner); fn main(){}",
     ] {
         let ds = check(src);
