@@ -6641,6 +6641,7 @@ fn restricted_visibility_requires_an_ancestor_module() {
     for (edition, source, line, message) in [
         (2021, "mod sibling {}\nmod m { pub(in crate::sibling) struct S; }\nfn main() {}", 2, "ancestor modules (E0742)"),
         (2021, "mod m { pub(in m) struct S; }\nfn main() {}", 1, "relative paths are not supported in visibilities"),
+        (2021, "extern crate alloc as a;\nmod m { pub(in crate::a::vec) extern crate alloc as v; }\nfn main() {}", 2, "ancestor modules (E0742)"),
         (2021, "mod m { pub(in ::core) struct S; }\nfn main() {}", 1, "ancestor modules (E0742)"),
         (2015, "enum E {}\npub(in E) struct S;\nfn main() {}", 2, "expected module, found enum `::E` (E0577)"),
         (2015, "pub /* comment */ ( in /* another */ missing ) mod m {}\nfn main() {}", 1, "cannot find module or crate `missing`"),

@@ -18799,7 +18799,12 @@ fn private_path(
                 cur = item.child;
                 continue;
             }
-            if cur == 0 && matches!(name, b"std" | b"core" | b"alloc") {
+            // A renamed standard crate at the root still denotes an
+            // external module, never an ancestor of this item. Use only
+            // root bindings (the same lookup as a 2015 absolute import).
+            if cur == 0 && (matches!(name, b"std" | b"core" | b"alloc")
+                || linked_crates::names(src, externs, 2015).iter().any(|alias| alias.as_bytes() == name))
+            {
                 return Some(ancestor());
             }
             if open_ended[cur] || unknown_mods || binds[cur].contains(name) {
