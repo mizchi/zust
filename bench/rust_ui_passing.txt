@@ -4558,6 +4558,7 @@ run-pass	generics/generic-tag.rs
 run-pass	generics/generic-temporary.rs
 check-pass	generics/generic-trait-method-params-2311.rs
 run-pass	generics/generic-tup.rs
+compile-fail	generics/generic-type-less-params-with-defaults.rs
 compile-fail	generics/generic-type-more-params-with-defaults.rs
 compile-fail	generics/generic-type-params-forward-mention.rs
 compile-fail	generics/generic-type-params-name-repr.rs

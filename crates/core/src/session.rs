@@ -14291,7 +14291,7 @@ fn first_trait_arity_error(src: &str, orig: &str, items: &[SrcItem], ext: &[bool
 /// ext: the dependencies' items (ext_items): their traits are read, their bounds not checked (their own builds did)
 fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
     let decl = trait_arities(src, items);
-    if !decl.values().any(|d| d.is_some_and(|(r, _)| r > 0)) {
+    if decl.is_empty() {
         return None;
     }
     let plural = |n: usize| if n == 1 { "generic argument" } else { "generic arguments" };
@@ -14333,6 +14333,10 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], ext: &[bool
                     let lifetime = lifetime_arg(b, t[p.0]);
                     // (`Type = ..`, `Type: ..`, and a generic associated type's `Assoc<'r> = ..` past its own arguments)
                     let mut q = p.0 + 1;
+                    // A constraint can use a turbofish too: Take<Item::<>: Bound>.
+                    if sym(q, b':') && sym(q + 1, b':') && sym(q + 2, b'<') {
+                        q += 2;
+                    }
                     if t[p.0].0 == 0 && sym(q, b'<') {
                         q = angle_parts(&t, b, q).map_or(q, |(_, close)| close + 1);
                     }
@@ -14579,6 +14583,18 @@ fn first_gat_use_error(prog: &Program, src: &str, orig: &str, items: &[SrcItem],
             if k >= 3 && sym(k - 1, b':') && sym(k - 2, b':') {
                 if w(k - 3) == "Self" && !(k >= 5 && sym(k - 4, b':') && sym(k - 5, b':')) {
                     tr = self_trait;
+                } else if !w(k - 3).is_empty() && !sums[i].fns.is_empty()
+                    && !(k >= 5 && sym(k - 4, b':') && sym(k - 5, b':'))
+                    && fn_body_start(text).is_none_or(|start| t[k].1 < start)
+                {
+                    // X::A in a signature. Look up the parameter's own bounds
+                    // (including where clauses), never a namesake in the body.
+                    let mut owners = const_generic_parameters(i, it, sums)
+                        .filter(|(param, _)| param == w(k - 3))
+                        .flat_map(|(_, bounds)| bounds)
+                        .map(|bound| bound.split('<').next().unwrap_or(bound).trim())
+                        .filter(|&owner| gats.contains_key(&(owner, name)));
+                    tr = owners.next().filter(|_| owners.next().is_none());
                 } else if sym(k - 3, b'>') {
                     if let Some(o) = opener(k - 3) {
                         if o + 2 == k - 3 && w(o + 1) == "Self" {
@@ -28824,6 +28840,15 @@ fn summary_syntax_error(original: &str, src: &str, item: &SrcItem, message: &str
         let prefix = &text[..at];
         (item.line + prefix.matches('\n').count(), src[..item.start + at].rsplit('\n').next().unwrap_or("").chars().count() + 1)
     };
+    if message.ends_with("(E0109)") && let Some((_, rest)) = message.split_once("arguments are not allowed on builtin type `")
+        && let Some((name, _)) = rest.split_once('`')
+    {
+        let tokens = crate::lexer::tokenize(text.as_bytes());
+        if let Some(w) = tokens.windows(3).find(|w| &text[w[0].1..w[0].2] == name && &text[w[1].1..w[1].2] == "<") {
+            let (line, col) = locate(w[2].1);
+            return Some(format!("{line}:{col}: {message}"));
+        }
+    }
     if message.contains("unsupported type") && text.contains("derive") && text.contains('!') {
         // A macro in a field's type must expand before derive can
         // inspect the field. This also applies to tuple fields.

@@ -5836,6 +5836,33 @@ fn crate_attribute_values() {
 }
 
 #[test]
+fn generic_argument_errors_point_at_the_bad_path_or_argument() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
+    let missing = "missing generics for associated type `Tr::A` (E0107)";
+    for arg in ["T", "'a"] {
+        let src = format!("trait Tr {{ type A<{arg}>; }}\nfn f<X: Tr>(_x: X::A) {{}}\nfn main() {{}}");
+        assert_eq!(first(&src), Some((2, 20, missing.into())));
+    }
+    let message = "trait takes 0 generic arguments but 1 generic argument was supplied (E0107)";
+    for (sig, col) in [("fn f(_x: &dyn Tr<u8>)", 15), ("fn f(_x: impl Tr<u8>)", 15), ("fn f<X: Tr<u8>>()", 9)] {
+        assert_eq!(first(&format!("trait Tr {{}}\n{sig} {{}}\nfn main() {{}}")), Some((2, col, message.into())));
+    }
+    for (src, line, col, msg) in [
+        ("type X = u32<i32>;", 1, 14, "type arguments are not allowed on builtin type `u32` (E0109)"),
+        ("struct Bar;\ntrait Foo { type A; }\nfn baz<I: Foo>(_x: &<I as Foo<A = Bar>>::A) {}", 3, 31, "associated item constraints are not allowed here (E0229)"),
+        ("struct S<T>(T);\nimpl<T> S<T> { fn m() {} }\nfn main() { S::<u8, u8>::m(); }", 3, 13, "struct takes 1 generic argument but 2 generic arguments were supplied (E0107)"),
+        ("struct S<'a>(&'a u8);\nfn f<'a>(_x: S<'a, 'a>) {}\nfn main() {}", 2, 14, "struct takes 1 lifetime argument but 2 lifetime arguments were supplied (E0107)"),
+        ("struct S<T, U = u8>(T, U);\nfn main() { let _: S; }", 2, 20, "missing generics for struct `S` (E0107)"),
+    ] {
+        assert_eq!(first(src), Some((line, col, msg.into())), "{src}");
+    }
+    assert_eq!(first("trait Tr { type A<T>; } fn f<X: Tr>(_: X::A<u8>) {} fn main() {}"), None);
+    assert_eq!(first("trait Tr { type A; } fn f(_: impl Tr<A::<>: Copy>) {} fn main() {}"), None);
+    assert_eq!(first("trait Tr { type A; } fn f<X: Tr<A = u8>>(_: X::A) {} fn main() {}"), None);
+}
+
+#[test]
 fn gat_arity_at_uses() {
     // (E0107 at a use of a generic associated type without its arguments or with the wrong number of lifetimes,
     // as rustc 1.100 reports them; valid uses, bindings with arguments and other traits' names are left alone)

@@ -2,7 +2,6 @@
 # bench/rust_ui.py leaves them out of the baseline and of "newly passing". Remove a line once zustc reports the
 # error the test is about.
 compile-fail	generic-associated-types/issue-74684-2.rs
-compile-fail	generics/generic-type-less-params-with-defaults.rs
 compile-fail	suggestions/dont-wrap-ambiguous-receivers.rs
 compile-fail	borrowck/cannot-return-ref-to-temporary-format-args.rs
 compile-fail	attributes/crate-type-macro-call.rs
