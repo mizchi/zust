@@ -5187,6 +5187,27 @@ impl Inf<'_> {
                     }
                     return self.known(Ty::Bool);
                 }
+                // Keep Option<&[T]> distinct from Option<&[T; N]>.
+                // Linking them can change a closure's inferred return
+                // type on every comparison. Let the checker coerce a
+                // constructor argument (Some(b"if")), or reject a value
+                // already constructed with a different payload type.
+                if let (Some(Shape::Adt(x, a, 1)), Some(Shape::Adt(y, b, 1))) = (sl, sr)
+                    && x == y
+                {
+                    let referent = |this: &mut Self, start: u32| {
+                        let arg = this.adt_args[start as usize];
+                        let root = this.find(arg);
+                        let Shape::Ref(_, inner) = this.shape[root as usize]? else { return None };
+                        let inner = this.find(inner);
+                        this.shape[inner as usize]
+                    };
+                    if matches!((referent(self, a), referent(self, b)),
+                        (Some(Shape::Slc(_)), Some(Shape::Arr(..))) | (Some(Shape::Arr(..)), Some(Shape::Slc(_))))
+                    {
+                        return self.known(Ty::Bool);
+                    }
+                }
                 match (sl, sr) {
                     (Some(Shape::Ref(_, x)), Some(s)) if !matches!(s, Shape::Ref(..)) => self.seq_unify(x, r),
                     (Some(s), Some(Shape::Ref(_, y))) if !matches!(s, Shape::Ref(..)) => self.seq_unify(l, y),
