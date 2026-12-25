@@ -3480,7 +3480,7 @@ impl Cx<'_> {
         if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
             let (tag, ct) = (clif_ty(sd.tag).unwrap(), clif_ty(scalar).unwrap());
             let raw = self.b.ins().load(ct, mf(), addr, offset + at as i32);
-            let none = self.b.ins().iconst(ct, none as i64);
+            let none = self.int_const(scalar, i128::from(none));
             let cond = if empty == 0 { IntCC::NotEqual } else { IntCC::Equal };
             let some = self.b.ins().icmp(cond, raw, none);
             return if tag == types::I8 { some } else { self.b.ins().uextend(tag, some) };
@@ -3494,8 +3494,7 @@ impl Cx<'_> {
         if self.prog.tagless_enum(inst) { return; }
         if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
             if discr == i128::from(empty) {
-                let ct = clif_ty(scalar).unwrap();
-                let value = self.b.ins().iconst(ct, none as i64);
+                let value = self.int_const(scalar, i128::from(none));
                 self.b.ins().store(mf(), value, addr, at as i32);
             }
             return;

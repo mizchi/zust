@@ -323,13 +323,14 @@ pub fn bits_mask(bits: u32) -> u128 {
 // Keep both successful and empty results local to this layout walk.
 type NicheCache = FxMap<u32, Option<(u32, Ty, u128, u128)>>;
 
-/// (none of 128 bits: the niche's value is a 64-bit constant in the code)
+/// Unsigned storage for a niche, including the all-zero value of NonZeroU128.
 fn unsigned_of_bits(bits: u32) -> Option<Ty> {
     Some(match bits {
         8 => Ty::U8,
         16 => Ty::U16,
         32 => Ty::U32,
         64 => Ty::U64,
+        128 => Ty::U128,
         _ => return None,
     })
 }
@@ -15978,13 +15979,34 @@ impl Program {
         }
     }
 
+    fn check_nonzero_constructor(&self, path: &crate::parse::Path, ty: Ty) -> R<()> {
+        let Ty::Struct(id) = ty else { return Err("expected NonZero in constant".into()) };
+        let base = self.base_of(id);
+        let mut owner = path.clone();
+        owner.segs.pop();
+        let syntax = crate::parse::Ty::Path(None, owner.clone());
+        let owner_is_expected = crate::ast_types::tysyn(&syntax, None).ok()
+            .and_then(|syntax| self.resolve(&syntax).ok()) == Some(ty);
+        let owner_is_generic = owner.segs.last().is_some_and(|owner| owner.args.is_empty())
+            && self.struct_by_p(&PPath::of(&owner), None) == Some(base);
+        if !owner_is_expected && !owner_is_generic {
+            return Err("mismatched NonZero constructor in constant".into());
+        }
+        Ok(())
+    }
+
+    /// In Option<NonZero<T>> both Some(n) and None have the bits passed to new.
+    pub(crate) fn const_nonzero_new(&self, path: &crate::parse::Path, arg: &crate::parse::Expr, ty: Ty, depth: u32) -> Option<R<i128>> {
+        let kind = self.const_nonzero_kind(ty)?;
+        self.check_nonzero_constructor(path, ty).ok()?;
+        Some(self.typed_const_argument(arg, kind, depth + 1, "mismatched NonZero payload in constant", None))
+    }
+
     fn const_nonzero_payload(&self, expr: &crate::parse::Expr, ty: Ty, kind: It, depth: u32) -> R<i128> {
-        use crate::parse::{Expr, Ty as SyntaxTy};
+        use crate::parse::Expr;
         let (value, _) = self.const_part(expr, depth, &|expr| {
             matches!(expr, Expr::Call(..) | Expr::Struct(..)).then(|| expr.clone())
         })?;
-        let Ty::Struct(id) = ty else { return Err("expected NonZero in constant".into()) };
-        let base = self.base_of(id);
         let field = match &value {
             Expr::Struct(_, fields, None) if self.const_ty_of(&value) == Some(ty)
                 && let [(name, field)] = fields.as_slice() && name == "0" => field,
@@ -15993,16 +16015,7 @@ impl Program {
                 && !owners.is_empty() && constructor.name == "new_unchecked" && constructor.args.is_empty()
                 && let [field] = fields.as_slice() =>
             {
-                let mut owner = path.clone();
-                owner.segs.pop();
-                let syntax = SyntaxTy::Path(None, owner.clone());
-                let owner_is_expected = crate::ast_types::tysyn(&syntax, None).ok()
-                    .and_then(|syntax| self.resolve(&syntax).ok()) == Some(ty);
-                let owner_is_generic = owners.last().is_some_and(|owner| owner.args.is_empty())
-                    && self.struct_by_p(&PPath::of(&owner), None) == Some(base);
-                if !owner_is_expected && !owner_is_generic {
-                    return Err("mismatched NonZero constructor in constant".into());
-                }
+                self.check_nonzero_constructor(path, ty)?;
                 field
             }
             _ => return Err("unsupported NonZero initializer in constant".into()),
@@ -22892,6 +22905,14 @@ impl Program {
                 {
                     return None;
                 }
+                // Only the standard NonZero forbids the all-zero bit pattern.
+                // Use the target layout for isize and usize.
+                if std_name == "NonZero" && self.const_nonzero_kind(ty).is_some()
+                    && let [(_, inner, offset)] = sd.fields.as_slice()
+                {
+                    let bits = self.size_align(*inner).0 * 8;
+                    return Some((*offset, unsigned_of_bits(bits)?, 1, bits_mask(bits)));
+                }
                 // The prelude stores NonNull as a raw pointer. Only the
                 // standard wrapper guarantees a non-null data address.
                 if std_name == "NonNull" && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
@@ -22943,6 +22964,8 @@ impl Program {
                         if sd.nullable_fn_pointer {
                             return None;
                         }
+                        // A general 128-bit discriminant may exceed the stored u64 niche.
+                        if sd.tag.bits() > 64 { return None; }
                         let scalar = unsigned_of_bits(sd.tag.bits())?;
                         let mask = bits_mask(scalar.bits());
                         let min = variants.iter().map(|variant| variant.discr).min()?;
