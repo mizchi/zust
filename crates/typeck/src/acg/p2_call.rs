@@ -180,6 +180,26 @@ impl Cx<'_> {
             || self.prog.structs[sid as usize].args.iter().any(|&a| matches!(a, Ty::Struct(x) if self.copies_items(x, depth + 1)))
     }
 
+    /// Only follow adapters that pass items through unchanged. A later
+    /// map may borrow a new source, even if its input was copied.
+    fn collects_copies(&self, e: &Expr) -> bool {
+        let Expr::MethodCall(input, method, _, args, _) = e else { return false };
+        if method != "collect" || !args.is_empty() || self.own_collect(input, method) { return false; }
+        let mut recv = strip_paren(input);
+        while let Expr::MethodCall(inner, method, _, args, _) = recv {
+            let Some(Ty::Struct(sid)) = self.peek(recv) else { return false };
+            let adapter = self.std_struct_name(sid);
+            match (method.as_str(), adapter) {
+                ("copied", "Copied") | ("cloned", "Cloned") => return args.is_empty(),
+                ("filter", "Filter") | ("take", "Take") | ("skip", "Skip") | ("rev", "Rev")
+                | ("inspect", "Inspect") | ("fuse", "Fuse") | ("take_while", "TakeWhile")
+                | ("skip_while", "SkipWhile") | ("step_by", "StepBy") => recv = strip_paren(inner),
+                _ => return false,
+            }
+        }
+        false
+    }
+
     /// A collected item can contain a closure, but it cannot contain
     /// the predicate of a Filter in the consumed adapter chain.
     fn collected_predicates(&self, mut recv: &Expr) -> Vec<usize> {
@@ -189,7 +209,8 @@ impl Cx<'_> {
             let adapter = crate::prelude::unrenamed(self.std_struct_name(sid));
             match (method.as_str(), adapter, args.as_slice()) {
                 ("filter", "Filter", [callback]) => predicates.push(strip_paren(callback) as *const Expr as usize),
-                ("map", "Map", [_]) | ("filter_map", "FilterMap", [_]) => {}
+                ("map", "Map", [_]) | ("filter_map", "FilterMap", [_])
+                | ("copied", "Copied", []) | ("cloned", "Cloned", []) | ("flatten", "Flatten" | "FlattenRef", []) => {}
                 _ => break,
             }
             recv = inner;
@@ -1018,6 +1039,18 @@ impl Cx<'_> {
             {
                 loans.extend(predicates.iter().filter_map(|key| self.bk.cap_loans.get(key)).flatten()
                     .copied().filter(|&id| id as usize >= map_first_loan));
+                // Calling a local FnMut inside the predicate records both a
+                // capture loan and the loans held by the callable itself.
+                // Once the filter is consumed, neither flows into an item.
+                for &id in &loans {
+                    let loan = &self.bk.loans[id as usize];
+                    let local = loan.place.local;
+                    if loan.mutable && loan.place.proj.is_empty()
+                        && self.closure_sig(self.bk.locals[local as usize].ty).is_some()
+                    {
+                        srcs.retain(|s| *s != borrowck::Src::Local(local));
+                    }
+                }
             }
             let collected_vec = |ty| {
                 let Ty::Struct(sid) = ty else { return false };
@@ -1048,6 +1081,10 @@ impl Cx<'_> {
             let u = copy_out.and_then(|u| u.or_else(|| match r.as_ref().ok().map(|x| x.1) {
                 Some(t @ Ty::Struct(sid)) => match base_name(self, Some(t)) {
                     Some((_, "Option")) => self.prog.structs[sid as usize].args.first().copied(),
+                    // The copied value can be stored in a different collection
+                    // than its source (e.g. HashSet<&str> into Vec<&str>).
+                    Some((_, "Vec" | "HashSet" | "BTreeSet" | "VecDeque")) if self.collects_copies(e) =>
+                        self.prog.structs[sid as usize].args.first().copied(),
                     Some((_, "Copied" | "Cloned")) => None,
                     _ => Some(t),
                 },

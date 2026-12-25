@@ -1014,6 +1014,13 @@ impl Cx<'_> {
         {
             let mut srcs = vec![];
             self.bk_direct_pub(expr, &mut srcs);
+            // Advancing the iterator reads its remaining elements even
+            // when this iteration's binding goes unused. The read at the
+            // loop head lets an unconditional break end the borrow early.
+            if !srcs.is_empty() {
+                temp = Some(self.bk.call_temps.len());
+                self.bk_call_temp_all(&srcs);
+            }
             items = Some(srcs);
         }
         // (an entry for every loop, empty for one over a value: its items hold nothing of an enclosing loop's)
