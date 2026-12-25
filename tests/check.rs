@@ -20953,3 +20953,25 @@ fn reference_ord_and_iterator_require_matching_types() {
         assert!(!check(source).is_empty(), "accepted {source}");
     }
 }
+
+#[test]
+fn borrow_infers_an_open_outer_reference_parameter() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+use std::rc::Rc;
+use std::cell::RefCell;
+use std::borrow::Borrow;
+fn main() {
+    let r = Rc::new(RefCell::new(1i32));
+    let n = *RefCell::borrow(r.borrow());
+    assert_eq!(n, 1);
+}
+"#;
+    for owner in ["std::rc::Rc", "std::sync::Arc"] {
+        let src = source.replace("std::rc::Rc", owner).replace("Rc::new", &format!("{}::new", owner.rsplit("::").next().unwrap()));
+        let diagnostics = check(&src);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(!check(&src.replace("use std::borrow::Borrow;", "")).is_empty());
+        assert!(!check(&src.replace("RefCell::borrow", "RefCell::<u8>::borrow")).is_empty());
+    }
+}

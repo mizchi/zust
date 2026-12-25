@@ -16854,6 +16854,21 @@ impl Cx<'_> {
                 unmarked_exp[i] = Some(um);
             }
             let mut exp = Some(um).filter(|&t| !defer_dyn && !self.prog.has_param(t));
+            // With Borrow in scope, the argument of RefCell::borrow(r.borrow())
+            // selects Rc<T>'s Borrow<T> before autoderef reaches T's methods.
+            // The outer parameter can still contain unsolved type variables.
+            if exp.is_none() && self.prog.borrow_imported && !self.prog.user_traits.contains("Borrow")
+                && let Ty::Ref(false, Ty::Struct(want)) = um
+                && let Expr::MethodCall(receiver, method, generics, args, _) = strip_paren(a)
+                && method == "borrow" && args.is_empty() && generics.is_empty()
+                && let Some(Ty::Struct(owner)) = self.peek(receiver)
+                && matches!(self.std_struct_name(owner), "Rc" | "Arc")
+                && let Some(&target @ Ty::Struct(actual)) = self.prog.structs[owner as usize].args.first()
+                && self.prog.base_of(actual) == self.prog.base_of(*want)
+                && self.prog.match_ty(um, Ty::Ref(false, intern(target)), &mut sol.clone())
+            {
+                exp = Some(Ty::Ref(false, intern(target)));
+            }
             if exp.is_none()
                 && let Ty::Ref(mutable, Ty::Param(parameter)) = pt
                 && sol.get(*parameter as usize).is_some_and(Option::is_none)
