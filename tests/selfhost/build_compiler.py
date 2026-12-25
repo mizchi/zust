@@ -93,11 +93,17 @@ if not preludes:
     sys.exit(f"No generated prelude in {target_dir}/release. Build zustc in release mode first.")
 items = max(preludes, key=os.path.getmtime)
 prelude_source = os.path.relpath(os.path.join(os.path.dirname(items), "prelude_source.rs.in"), out_dir)
-prelude = (body("crates/syntax/src/prelude.rs")
+prelude = body("crates/syntax/src/prelude.rs")
+# Resolve literal includes next to the original prelude, not the generated bundle.
+prelude = re.sub(r'include_str!\("([^"]+\.rs\.in)"\)',
+                 lambda m: 'include_str!("' + os.path.relpath(os.path.join("crates/syntax/src", m[1]), out_dir) + '")',
+                 prelude)
+
+prelude = (prelude
     .replace('include_str!(concat!(env!("OUT_DIR"), "/prelude_source.rs.in"))', f'include_str!("{prelude_source}")')
     .replace('include!(concat!(env!("OUT_DIR"), "/prelude_items.rs"));', open(items).read()))
 
-acg = body("crates/typeck/src/acg/mod.rs")
+acg = body("crates/typeck/src/acg/mod.rs").replace("zust_sema::ast_consteval::", "crate::ast_consteval::")
 ir = body("crates/ir/src/lib.rs")
 # Enable the build path of the combined compiler.
 session = body("crates/core/src/session.rs")
@@ -118,6 +124,7 @@ parts = [("key", body("crates/base/src/key.rs")), ("fxhash", body("crates/base/s
          ("target", body("crates/syntax/src/target.rs")), ("macro_text", body("crates/syntax/src/macro_text.rs")), ("lit", body("crates/syntax/src/lit.rs")), ("prelude_names", body("crates/syntax/src/prelude_names.rs")),
          ("store", body("crates/core/src/store.rs")), ("const_pointer", body("crates/sema/src/const_pointer.rs")),
          ("memchr", open("tests/selfhost/mini_memchr.rs").read()), ("unicode_ident", open("tests/selfhost/mini_unicode_ident.rs").read()),
+         ("inline_future", body("crates/syntax/src/inline_future.rs")),
          ("slice_index", body("crates/syntax/src/slice_index.rs"))]
 out = ["// 自動生成: tests/selfhost/build_compiler.py (zustc の src/*.rs をそのまま含む)",
        "mod cache {\n    pub use crate::key::*;\n}\n", open("tests/selfhost/mini_pm2.rs").read()]
