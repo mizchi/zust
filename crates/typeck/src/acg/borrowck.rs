@@ -4127,6 +4127,10 @@ impl Cx<'_> {
     /// local (Bk::iter_items) the loop's `next()` results hold when they cannot hold a closure: `for &arg in
     /// args.iter().filter(|a| show(self.use_long, a)) { v.push(arg) }` then `self.f(&mut ..)` (clap's write_args)
     pub(crate) fn bk_iter_items(&mut self, name: &str, srcs: &[Src]) {
+        self.bk_iter_items_excluding(name, srcs, &[]);
+    }
+
+    pub(super) fn bk_iter_items_excluding(&mut self, name: &str, srcs: &[Src], excluded: &[u32]) {
         if !self.bk_on() {
             return;
         }
@@ -4140,10 +4144,11 @@ impl Cx<'_> {
             ty @ Ty::Struct(_) => self.bk_adapted_mut_iterator(ty, 0),
             _ => None,
         };
-        if borrowed.is_none() && !self.bk_any_confined() {
+        if excluded.is_empty() && borrowed.is_none() && !self.bk_any_confined() {
             return;
         }
         let items: Vec<Src> = srcs.iter().copied().filter_map(|s| {
+            if matches!(s, Src::Loan(id) if excluded.contains(&id)) { return None; }
             if let (Some(ty), Src::Loan(loan)) = (borrowed, s) {
                 let lo = &self.bk.loans[loan as usize];
                 if lo.mutable && lo.place.proj.is_empty() && self.bk.locals[lo.place.local as usize].ty == ty {
@@ -7791,7 +7796,23 @@ impl Cx<'_> {
         }
         // (the arguments read at their positions in the source: a use's position is reported (E0597 at
         // `println!("{:?}", p)`'s `p`))
-        if let Expr::Macro(_, g, msp) = e {
+        if let Expr::Macro(path, g, msp) = e {
+            // A guarded matches! has a pattern in the argument list. Walk
+            // its two expressions separately to preserve disjoint captures.
+            if path.segs.last().is_some_and(|m| m.name == "matches")
+                && let Some((arg, pat, Some(guard))) = crate::ast_closure::matches_parts_in(g, msp.at)
+            {
+                if let Some((place, ty)) = self.bk_rooted_at(&arg, n) {
+                    out.push((seen, None, CapMode::Use, super::SP));
+                    self.bk_pat_cap(&pat, &place, ty, err_pos(&arg), out);
+                } else {
+                    self.bk_cap_paths(&arg, n, out);
+                }
+                if !crate::ast_closure::pat_binds_name_pub(&pat, n) {
+                    self.bk_cap_paths(&guard, n, out);
+                }
+                return;
+            }
             match crate::ast_closure::macro_args_at(g, msp.at) {
                 Some(args) => {
                     for a in &args {

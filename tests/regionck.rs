@@ -1368,6 +1368,63 @@ fn casts() {
 }
 
 #[test]
+fn matches_guards_capture_only_the_fields_they_read() {
+    let source = r#"
+struct Context { text: String, count: i32 }
+impl Context {
+    fn run(&mut self, value: Option<i32>) {
+        let ok = |x: Option<i32>| matches!(x, Some(t) if self.text.len() > t as usize);
+        for item in [value, value] {
+            if ok(item) { self.count += 1; }
+        }
+    }
+}
+fn main() { Context { text: "hi".into(), count: 0 }.run(Some(1)); }
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("self.count += 1", "self.text = String::new()"),
+        source.replace("t as usize", "t as usize && self.count > t"),
+        source.replace("x, Some(t)", "Some(self.count), Some(t)"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|(_, d)| d.contains("borrow")), "{diagnostics:?}");
+    }
+    let moved = source.replace("x, Some(t) if self.text.len() > t as usize", "self.text, text if !text.is_empty()");
+    let diagnostics = check(&moved);
+    assert!(diagnostics.iter().any(|(_, d)| d.contains("move")), "{diagnostics:?}");
+}
+
+#[test]
+fn mapped_loop_items_can_outlive_the_vector_of_shared_references() {
+    let source = r#"
+fn word(text: &str) -> Option<&str> {
+    let mut parts = vec![text];
+    let mut found = None;
+    for x in parts.iter().map(|x| x.trim()) {
+        if found.replace(x).is_some() { return None; }
+    }
+    parts.clear();
+    found
+}
+fn main(){println!("{:?}",word("  hi "));}
+"#;
+    for read in ["x.trim()", "(*x).trim_start()", "x.trim_end()", "*x"] {
+        let diagnostics = check(&source.replace("x.trim()", read));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for invalid in [
+        source.replace("if found.", "parts.clear(); if found."),
+        source.replace("vec![text]", "vec![text.to_string()]"),
+        source.replace("let mut parts = vec![text];", "let owned = text.to_string(); let mut parts = vec![owned.as_str()];"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|(_, d)| d.contains("borrow") || d.contains("local variable")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn tuple_match_after_a_closure_keeps_the_two_input_loans_separate() {
     let source = r#"fn pick(s: &str) -> &str {
     let n = 1;

@@ -1312,6 +1312,7 @@ impl Cx<'_> {
                 && matches!(&**fpat, Pat::Tuple(parts) if parts.iter().all(|part|
                     matches!(part, Pat::Ident(false, _, _, None) | Pat::Wild | Pat::Rest)));
             let saved_zip = zip.then(|| self.bk.zip_for_sources.replace((zip_expr as *const Expr as usize, None)));
+            let first_loan = self.bk.loans.len();
             let r = self.expr(src_e, None);
             let zip_sources = saved_zip.and_then(|saved| std::mem::replace(&mut self.bk.zip_for_sources, saved))
                 .and_then(|(_, sources)| sources);
@@ -1333,7 +1334,12 @@ impl Cx<'_> {
             }
             self.bind("__exr_it".into(), t, v);
             self.bk_def_named("__exr_it", &srcs, src_e);
-            self.bk_iter_items("__exr_it", &srcs);
+            // The iterator keeps the vector borrowed until the loop exits.
+            // A mapped item can copy the reference stored in the vector.
+            let excluded = if self.bk_on() {
+                self.map_storage_loans(&self.collected_map_slots(zip_expr), first_loan)
+            } else { Vec::new() };
+            self.bk_iter_items_excluding("__exr_it", &srcs, &excluded);
             // Give diagnostics on the synthesized next call the loop
             // pattern's position, with the iterable as a fallback.
             let mut iter = path_expr("__exr_it");
