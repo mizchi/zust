@@ -2210,6 +2210,31 @@ fn own_assoc_syn(t: &TySyn, self_ty: &TySyn, own: &[(String, Vec<String>, TySyn)
                 None => t.clone(),
             }
         }
+        // Forwarding impls often bind an object to Self::Output where the
+        // associated value is T::Output. Keep T visible to dyn_canon so
+        // the projection is instantiated with the impl's type argument.
+        TySyn::Dyn(bounds) => {
+            let receiver = match self_ty {
+                TySyn::Named(name) => name.as_str(),
+                _ => "Self",
+            };
+            let text = crate::ast_types::rewrite_object_projections(bounds, receiver, |member| {
+                let (_, _, value) = own.iter().find(|(name, params, _)| name == member && params.is_empty())?;
+                match value {
+                    TySyn::Named(name) => return Some(name.clone()),
+                    TySyn::Prim(ty) => {
+                        let name = format!("{ty:?}").to_ascii_lowercase();
+                        return (Ty::prim(&name) == Some(*ty)).then_some(name);
+                    }
+                    _ => {}
+                }
+                let TySyn::Assoc(base, assoc) = value else { return None };
+                let TySyn::Named(param) = base.as_ref() else { return None };
+                if assoc.contains([':', '#']) || param == "Self" { return None; }
+                Some(format!("{param}::{assoc}"))
+            });
+            text.map_or_else(|| t.clone(), TySyn::Dyn)
+        }
         TySyn::Ref(m, i) => TySyn::Ref(*m, Box::new(r(i))),
         TySyn::Ptr(m, i) => TySyn::Ptr(*m, Box::new(r(i))),
         TySyn::Slice(i) => TySyn::Slice(Box::new(r(i))),
