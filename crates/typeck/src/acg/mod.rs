@@ -3179,7 +3179,7 @@ impl Cx<'_> {
 
     pub fn same(&self, span: Sp, got: Ty, want: Ty) -> R<()> {
         if got == want || got == Ty::Never || self.hr_dyn_subtype(got, want)
-            || matches!((got, want), (Ty::Fn(actual), Ty::Fn(expected)) if actual.coerces_to(expected))
+            || matches!((got, want), (Ty::Fn(actual), Ty::Fn(expected)) if self.prog.fn_pointer_coerces(actual, expected))
             || self.prog.same_dyn_alias_type(got, want)
         {
             Ok(())
@@ -5532,7 +5532,7 @@ impl Cx<'_> {
 
     /// `&&T` (`&&&T` ..) を `&T` の場所に渡すときの deref の強制変換
     pub fn deref_coerce(&mut self, v: Option<Value>, t: Ty, want: Ty) -> (Option<Value>, Ty) {
-        if matches!((t, want), (Ty::Fn(actual), Ty::Fn(expected)) if actual.coerces_to(expected)) {
+        if matches!((t, want), (Ty::Fn(actual), Ty::Fn(expected)) if self.prog.fn_pointer_coerces(actual, expected)) {
             return (v, want);
         }
         // (`*mut T` where a `*const T` is wanted: the same pointer, thin or fat)

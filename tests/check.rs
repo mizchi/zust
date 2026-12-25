@@ -5803,6 +5803,25 @@ fn an_as_ref_object_is_made_of_types_with_that_target() {
 }
 
 #[test]
+fn a_fn_pointer_over_another_object_is_another_type() {
+    // (tests/acg/fn_pointers_over_aliased_objects.rs has the ones that are accepted)
+    let items = "fn h(f: &dyn Fn(u8) -> u8) -> u8 { f(4) } fn one(f: &dyn Fn((u8,)) -> u8) -> u8 { f((4,)) } unsafe fn raw(f: &dyn Fn(u8) -> u8) -> u8 { f(4) }";
+    for body in [
+        "let _f: fn(&dyn Fn(u8,) -> u16) -> u8 = h;",
+        "let _f: fn(&mut dyn Fn(u8,) -> u8) -> u8 = h;",
+        "let _f: fn(&(dyn Fn(u8,) -> u8 + Send)) -> u8 = h;",
+        "let _f: fn(&dyn FnMut(u8,) -> u8) -> u8 = h;",
+        "let _f: fn(&dyn Fn(u8,) -> u8) -> u8 = one;",
+        "let _f: fn(&dyn Fn(u8,) -> u8) -> u8 = raw;",
+        "let _f: unsafe fn(&dyn Fn(u16,) -> u8) -> u8 = h;",
+    ] {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        let msg = s.check(&format!("{items} fn main() {{ {body} }}")).first().map(|d| d.msg.clone());
+        assert!(msg.as_ref().is_some_and(|msg| msg.contains("mismatched types")), "{body}: {msg:?}");
+    }
+}
+
+#[test]
 fn a_borrow_that_ends_in_a_closure_is_not_in_its_result() {
     // (rustc accepts the first of each and rejects the second)
     let check = |src: &str| {

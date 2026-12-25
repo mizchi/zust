@@ -3512,7 +3512,7 @@ impl Cx<'_> {
                         return err(SP, format!("cannot cast thin pointer `{}` to wide pointer `{}` (E0607)", self.prog.tn(from), self.prog.tn(to)));
                     }
                     (Ty::Ptr(..), Ty::Ptr(..)) => return Ok((v, to)),
-                    (Ty::Fn(actual), Ty::Fn(expected)) if actual.coerces_to(expected) => return Ok((v, to)),
+                    (Ty::Fn(actual), Ty::Fn(expected)) if self.prog.fn_pointer_coerces(actual, expected) => return Ok((v, to)),
                     // (a fn pointer as a raw pointer: the same address)
                     (Ty::Fn(_), Ty::Ptr(..)) => return Ok((v, to)),
                     (Ty::Ptr(..), t) if matches!(t, Ty::Usize | Ty::U64 | Ty::Isize | Ty::I64) => {

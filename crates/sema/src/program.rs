@@ -23740,6 +23740,11 @@ impl Program {
                 }
                 _ => false,
             },
+            // (one with no parameter: the same object written another way)
+            (Ty::Dyn(p), Ty::Dyn(a)) if p != a => {
+                let head = |s: &'static str| s.split(['<', '(', '+']).next().unwrap_or(s).trim();
+                head(p) == head(a) && self.same_dyn_alias_type(pt, at)
+            }
             (a, b) => a == b,
         }
     }
@@ -23912,6 +23917,14 @@ impl Program {
         self.same_dyn_alias_type_at(a, b, false, 0)
     }
 
+    /// Whether a fn pointer is one of `expected`'s type as it is, or as a safe one where an unsafe one is wanted, the
+    /// trait objects in it compared as same_dyn_alias_type does
+    pub fn fn_pointer_coerces(&self, actual: &crate::types::FnTy, expected: &crate::types::FnTy) -> bool {
+        let same = |a: Ty, b: Ty| a == b || self.same_dyn_alias_type(a, b);
+        (!actual.is_unsafe || expected.is_unsafe) && actual.foreign_abi == expected.foreign_abi && actual.params.len() == expected.params.len()
+            && actual.params.iter().zip(&expected.params).all(|(&a, &b)| same(a, b)) && same(actual.ret, expected.ret)
+    }
+
     fn same_dyn_alias_type_at(&self, a: Ty, b: Ty, inside_object: bool, depth: u32) -> bool {
         if depth > 24 {
             return false;
@@ -23937,6 +23950,11 @@ impl Program {
             (Ty::Ptr(m, a), Ty::Ptr(n, b)) => m == n && nested(*a, *b),
             (Ty::Box(a), Ty::Box(b)) | (Ty::Slice(a), Ty::Slice(b)) => nested(*a, *b),
             (Ty::Array(a, n), Ty::Array(b, m)) => n == m && n < CONST_LEN_BASE && nested(*a, *b),
+            // (a fn pointer that takes or returns the object, `fn(&mut dyn FnMut(&[u8]) -> io::Result<()>)`)
+            (Ty::Fn(a), Ty::Fn(b)) => {
+                a.qualifiers() == b.qualifiers() && a.params.len() == b.params.len()
+                    && a.params.iter().zip(&b.params).all(|(&left, &right)| nested(left, right)) && nested(a.ret, b.ret)
+            }
             _ => a == b && (!inside_object || self.types_without_lifetimes(a, 0)),
         }
     }

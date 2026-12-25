@@ -6177,6 +6177,11 @@ pub fn mtch(p: &Program, pt: Ty, t: Ty, sol: &mut [Option<Ty>], lenient: bool, d
             sol.copy_from_slice(&inferred);
             true
         }
+        // (one with no parameter: the same object written another way, `dyn Fn() -> io::Result<()>`)
+        (Ty::Dyn(a), Ty::Dyn(b)) if a != b => {
+            let head = |s: &'static str| s.split(['<', '(', '+']).next().unwrap_or(s).trim();
+            head(a) == head(b) && p.same_dyn_alias_type(pt, t)
+        }
         // (a goal's i32 / f64 may be an integer / float literal zustc defaulted before an impl could choose its type
         // (`f(0, 2)` with `impl A<isize> for isize`): it matches any integer / float, the goal weakened)
         (_, Ty::I32) if lenient && pt.is_int() => true,
