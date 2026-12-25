@@ -13432,6 +13432,10 @@ fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], ma
 /// An error of an item's own text at its place in src: its line, and on its first line its column too (an impl's member
 /// starts after its indentation)
 fn relocate(e: String, it: &SrcItem, src: &str) -> String {
+    // The parser can recover several bad labels in the same item.
+    if e.contains(": labels cannot use keyword names\n") {
+        return e.lines().map(|line| relocate(line.to_string(), it, src)).collect::<Vec<_>>().join("\n");
+    }
     // Signature errors raised while summarizing an item can point to the
     // complete parameter type even when its AST only records the inner path.
     if e.starts_with('\u{6}') {
@@ -30405,6 +30409,11 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    fn delimiter_errors(src: &str) -> Option<Vec<Self>> {
+        let error = crate::lexer::delimiter_error(src.as_bytes(), &crate::lexer::tokenize_shared(src.as_bytes()))?;
+        Some(error.lines().map(Self::parse).collect())
+    }
+
     /// 内部の "L:C: msg" (か "L: msg") の形の文字列から作る
     pub fn parse(s: &str) -> Diagnostic {
         let b = s.as_bytes();
@@ -30459,8 +30468,8 @@ impl Session {
         let mut a = match r {
             Ok(a) => a,
             Err(e) => {
-                let e = crate::lexer::delimiter_error(src.as_bytes(), &crate::lexer::tokenize_shared(src.as_bytes()))
-                    .unwrap_or_else(|| diff_marker_first(src, e));
+                if let Some(errors) = Diagnostic::delimiter_errors(src) { return errors; }
+                let e = diff_marker_first(src, e);
                 let mut placed = Diagnostic::parse(&e);
                 let d = if self.place_in_expansions(src, std::slice::from_mut(&mut placed), &hoisted_err_holds)[0] {
                     placed
@@ -30470,6 +30479,11 @@ impl Session {
                 // (a std collection named with no `use` of it, at an earlier line: rustc reports it first)
                 if let Some(u) = undeclared_std_collection(src).map(|u| Diagnostic::parse(&u)).filter(|u| (u.line, u.col) < (d.line, d.col)) {
                     return vec![u, d];
+                }
+                if let Some((first, rest)) = d.msg.split_once('\n') && first == "labels cannot use keyword names" {
+                    let mut labels = vec![Diagnostic { msg: first.to_owned(), ..d }];
+                    labels.extend(rest.lines().map(Diagnostic::parse));
+                    return labels;
                 }
                 if let Some((first, second)) = d.msg.split_once('\n') && first.ends_with("(E0276)") && second.ends_with("(E0277)") {
                     return vec![Diagnostic { msg: first.to_string(), ..d }, Diagnostic::parse(second)];
@@ -30529,8 +30543,8 @@ impl Session {
         }
         // A macro left for body checking may consume an unexpected closer.
         // Prefer the original lexer's diagnostic without rescanning successful builds.
-        if !errs.is_empty() && let Some(error) = crate::lexer::delimiter_error(src.as_bytes(), &crate::lexer::tokenize_shared(src.as_bytes())) {
-            return vec![Diagnostic::parse(&error)];
+        if !errs.is_empty() && let Some(errors) = Diagnostic::delimiter_errors(src) {
+            return errors;
         }
         let mut d: Vec<Diagnostic> = errs.iter().map(|e| Diagnostic::parse(e)).collect();
         let placed = self.place_in_expansions(src, &mut d, &|m| {
