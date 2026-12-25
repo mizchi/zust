@@ -3586,6 +3586,30 @@ fn part13_mut_ref_moves_and_two_phase() {
 /// captured `FnMut` closure borrows it mutably, so is `FnMut` itself: neither may be called through a binding not
 /// declared `mut` (unboxed-closures/unboxed-closures-infer-fnmut-calling-fnmut-no-mut.rs)
 #[test]
+fn extending_a_set_stores_items_but_not_observer_borrows() {
+    let source = r#"use std::collections::HashSet;
+fn names<'a>(deps: &[&'a str]) -> HashSet<&'a str> {
+    let mut seen = HashSet::new();
+    let mut buckets = [false; 32];
+    for i in 0..2 {
+        if buckets[i] { continue; }
+        seen.extend(deps.iter().copied().inspect(|n| buckets[n.len() % 32] = true));
+    }
+    seen
+}
+fn main() {}"#;
+    errors_at(source, &[], "inspect can mutate buckets again on the next iteration");
+    let local = source.replace("for i", "let text = String::from(\"s\"); for i");
+    errors_at(&local.replace("deps.iter()", "[text.as_str()].iter()"), &[(9, "text")], "the set keeps borrowed elements");
+    errors_at(&local.replace(".inspect", ".map(|_| text.as_str()).inspect"), &[(7, "text")], "map can add a borrow");
+    errors_at(r#"fn main() {
+    let mut v = vec!["s"];
+    let mut count = 0;
+    v.extend(v.iter().copied().inspect(|_| count += 1));
+}"#, &[(4, "also borrowed as immutable")], "iteration still borrows the source at the call");
+}
+
+#[test]
 fn part13_extend_and_fnmut_calls() {
     let d = check("fn main() {\n    let mut v = vec![0, 1, 2];\n    let shared = &v;\n    v.extend(shared);\n}\n");
     assert!(d.len() == 1 && d[0].0 == 4 && d[0].1.contains("cannot borrow `v` as mutable because it is also borrowed as immutable"), "{d:?}");
