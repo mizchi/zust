@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798229956221,
+  "lastUpdate": 1798229967433,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -375448,6 +375448,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 506.637,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d3406fbde9b252ea7868aabae3c8f4113217a301",
+          "message": "Bring back the KPIs that went over their ceilings (#2700)\n\n- a fn's key takes each trait import scope's names by one key of them, made once, not every name again for every fn\n- the walks of the trait scopes go over the braces and words they stop at, found once, not over every token twice\n- `env::` / `fs::` paths are found from each `::`, by one memchr search, not by str::match_indices of each name\n- the bounds' arity check reads only the items that write a trait's name where a bound can stand, with `<` after it\n- the placeholders of a build no longer copy the arguments of every instance, which only a check reads\n- a source with no `#`, `!`, `pub` or `::` is not searched for what needs them\n\nThe ceilings of `crates no-op` and `crates edit` go up: the benchmark has one more crate, either (#2592).\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-25T17:29:01Z",
+          "tree_id": "117370f430fb488bb39f9274a6319966fb0fbca2",
+          "url": "https://github.com/mizchi/zust/commit/d3406fbde9b252ea7868aabae3c8f4113217a301"
+        },
+        "date": 1798229965757,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 0.997,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.386,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.659,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 21.571,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.894,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.79,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 5.163,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 871.217,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 412.266,
             "unit": "MiB"
           }
         ]
