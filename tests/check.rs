@@ -13134,7 +13134,7 @@ fn main() {}
     let borrowing = source.replace(".copied().filter(|n| free.contains(n))", "")
         .replace("Vec<&str>", "Vec<&&str>").replace("free.remove(n);", "free.clear();");
     let ds = check(&borrowing);
-    assert!(ds.iter().any(|d| d.msg.contains("E0502")), "{ds:?}");
+    assert!(ds.iter().any(|d| d.msg.contains("cannot borrow `free` as mutable because it is also borrowed as immutable")), "{ds:?}");
     let ds = check(&borrowing.replace("free.clear();", "free.clear(); break;"));
     assert!(ds.is_empty(), "{ds:?}");
 
