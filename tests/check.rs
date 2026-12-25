@@ -20722,6 +20722,32 @@ fn main() {}
 }
 
 #[test]
+fn iterator_borrow_bounds_preserve_distinct_query_types() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let source = include_str!("acg/borrowed_series.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    let bad = source.replace("Lines::new", "Lines::<u64, _>::new");
+    let ds = check(&bad);
+    assert!(ds.iter().any(|d| d.msg.contains("Draw") && d.msg.contains("not satisfied")), "{ds:?}");
+
+    let custom = r#"
+        use std::borrow::Borrow;
+        struct Item<T>(T);
+        impl<T> Borrow<T> for Item<T> { fn borrow(&self) -> &T { &self.0 } }
+        fn sum<R: Borrow<i32>, S: IntoIterator<Item = R>>(s: S) -> i32 {
+            s.into_iter().map(|e| *e.borrow()).sum()
+        }
+        fn main() { assert_eq!(sum(vec![Item(2i32), Item(3i32)]), 5); }
+    "#;
+    let ds = check(custom);
+    assert!(ds.is_empty(), "{ds:?}");
+    let no_impl = custom.lines().filter(|l| !l.contains("impl<T>")).collect::<Vec<_>>().join("\n");
+    let ds = check(&no_impl);
+    assert!(ds.iter().any(|d| d.msg.contains("Borrow<i32>") && d.msg.contains("not satisfied")), "{ds:?}");
+}
+
+#[test]
 fn vec_inference_keeps_competing_sources_ambiguous() {
     let source = include_str!("acg/forwarded_vec_inference.rs");
     let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
