@@ -25838,6 +25838,56 @@ fn part243_by_value_self_of_a_type_with_lifetimes() {
 }
 
 #[test]
+fn copied_scrutinee_through_deref_releases_storage_and_preserves_element_loans() {
+    let source = r#"
+#[derive(Clone, Copy)]
+enum Item<'a> { Ref(&'a i32) }
+struct Solver<'a> { entries: Vec<Option<Item<'a>>> }
+struct Wrap<'a>(Solver<'a>);
+impl<'a> std::ops::Deref for Wrap<'a> {
+    type Target = Solver<'a>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+impl<'a> std::ops::DerefMut for Wrap<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+}
+impl Wrap<'static> {
+    fn read(&mut self) -> Option<i32> {
+        match self.entries[0]? {
+            Item::Ref(x) => { self.entries.clear(); Some(*x) }
+        }
+    }
+}
+fn main() {
+    let mut i = 3;
+    let mut s = Wrap(Solver { entries: vec![Some(Item::Ref(&i))] });
+    match s.entries[0] {
+        Some(Item::Ref(x)) => { s.entries.clear(); println!("{}", x); }
+        None => {}
+    }
+}"#;
+    for valid in [
+        source.to_owned(),
+        source.replace("s.entries.clear()", "drop(s)"),
+        source.replace("Item::Ref(x) =>", "Item::Ref(ref x) =>").replace("Some(*x)", "Some(**x)"),
+    ] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    for invalid in [
+        source.replace("s.entries.clear()", "drop(s); i += 1"),
+        source.replace("Some(Item::Ref(x))", "Some(Item::Ref(ref x))"),
+        source.replace("match s.entries", "match &s.entries"),
+        source.replace("self.entries[0]?", "self.entries[0]")
+            .replace("Item::Ref(x) =>", "None => None, Some(Item::Ref(ref x)) =>")
+            .replace("Some(*x)", "Some(**x)"),
+    ] {
+        let ds = check(&invalid);
+        assert!(ds.iter().any(|(_, d)| d.contains("borrow")), "{ds:?}");
+    }
+}
+
+#[test]
 fn part244_by_value_self_of_a_copy_deref_target() {
     // (a method that takes `self` by value, found on what the receiver derefs to: a Copy target is copied out, whatever
     // the receiver is (`rc.get()` of an `Rc<C>`, `r.unwrap()` of an `Rc<Option<u8>>`, a program's Deref to a Copy C),

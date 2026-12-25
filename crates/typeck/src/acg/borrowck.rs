@@ -3785,6 +3785,24 @@ impl Cx<'_> {
             Ok(Some(p)) => Some(p.ty()),
             _ => None,
         };
+        // Deref can borrow a wrapper while reading a field or indexing
+        // its vector. Copying the value keeps only the element's loans.
+        // A ref pattern after ? borrows the unwrapped temporary below.
+        if let Some(t @ Ty::Struct(_)) = scrut_t
+            && self.bk.frames.last().is_some_and(|f| f.iter().any(|s| matches!(s, Src::Loan(_))))
+            && match strip_paren(e) {
+                Expr::Try(inner) => matches!(strip_paren(inner), Expr::Index(..) | Expr::Field(..)),
+                Expr::Index(..) | Expr::Field(..) => !pats.iter().any(|pat| pat_binds_ref(pat)),
+                _ => false,
+            }
+            && let (true, refs) = self.bk_ty(t)
+        {
+            let sources = self.bk_frame_end_quiet();
+            self.bk_frame();
+            if refs {
+                self.bk_copy_out(&sources, t);
+            }
+        }
         // (a `ref` binding under a `&` / `&mut` pattern borrows what the scrutinee points to, not the temporary that
         // holds the reference: unless that is `&e` of a temporary itself, which the `let` extends)
         let of_temp = matches!(strip_paren(e), Expr::Ref(_, i) if !super::is_place_expr(i));
@@ -5732,7 +5750,18 @@ impl Cx<'_> {
     /// The event for the receiver (a `&mut self` borrow is two-phase: the caller records it after the arguments)
     pub(crate) fn bk_recv_ev(&mut self, recv: &Expr, recv_ty: Ty, flows: bool) -> Option<Ev> {
         self.bk.recv_through_shared = None;
-        let Some((mut p, t)) = self.bk_place(recv) else { return None };
+        let (mut p, t) = self.bk_place(recv).or_else(|| {
+            // Accessing a target field through DerefMut borrows the whole
+            // wrapper. The field is not a disjoint projection of it.
+            let Expr::Field(base, name, _) = strip_paren(recv) else { return None };
+            if !matches!(recv_ty, Ty::Ref(true, _)) { return None; }
+            let (place, ty) = self.bk_place(base)?;
+            let Ty::Struct(id) = self.strip_refs(ty?) else { return None };
+            if self.prog.field(id, name).is_some() || self.prog.method(id, "deref_mut").is_none() {
+                return None;
+            }
+            Some((place, ty))
+        })?;
         let sp = err_pos(recv);
         match recv_ty {
             Ty::Ref(m, target) => {
