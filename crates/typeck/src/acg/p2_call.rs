@@ -15947,6 +15947,20 @@ impl Cx<'_> {
             return Ok(());
         }
         let fits = match result {
+            Ty::Struct(id) if self.std_struct_name(id) == "Option" => {
+                // The outer Option short-circuits. Its payload must still
+                // collect the values carried by the iterator's Some items.
+                if let Ty::Struct(source) = item
+                    && self.prog.base_of(source) == self.prog.base_of(id)
+                    && let [collection] = self.prog.structs[id as usize].args.as_slice()
+                    && let [value] = self.prog.structs[source as usize].args.as_slice()
+                {
+                    if *collection == Ty::Unit || !scalar_iterator_item(*collection) {
+                        return self.check_collect_item(*collection, *value, span);
+                    }
+                }
+                false
+            }
             Ty::Box(Ty::Slice(element)) => **element == item,
             Ty::Struct(id) if self.std_struct_name(id) == "Vec" && scalar_iterator_item(item) => {
                 let element = self.prog.structs[id as usize].args.first().copied();
@@ -15964,7 +15978,7 @@ impl Cx<'_> {
                     _ => true,
                 }
             }
-            Ty::Box(Ty::Str) => match item {
+            ty if matches!(ty, Ty::Box(Ty::Str)) || matches!(ty, Ty::Struct(id) if self.std_struct_name(id) == "String") => match item {
                 Ty::Char | Ty::Ref(false, Ty::Char | Ty::Str) | Ty::Box(Ty::Str) => true,
                 Ty::Struct(id) => matches!(self.std_struct_name(id), "String" | "__CowStr"),
                 _ => false,

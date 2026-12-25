@@ -308,6 +308,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "UnixStream" | "UnixListener" | "UnixDatagram" | "__UnixAddr" | "__UnixIncoming"
             | "Instant" | "TryLockError" | "TryFromFloatSecsError" | "__IterFromFn" | "__VecSplice" | "StrDrain" | "__VecDrain" | "__ArrayIntoIter" | "BoxedArrayIntoIter" => Some(w),
             "__LinkedListIter" | "__ResultIter" | "__ExrResultValues" | "RepeatN" => Some(w),
+            "__ExrOptionValues" => Some(w),
             // (std's types the prelude has for one method or module each: their impls (a Debug's `fmt`, a `new`)
             // only with them, not with every program that writes `fmt` or `new`)
             "CommandEnvs" | "DebugList" | "DebugMap" | "DebugSet" | "DropGuard" | "EscapeAscii" | "FromFn" | "FromVecWithNulError"
@@ -556,6 +557,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         | ["impl", "Deref" | "DerefMut" | "__AsPathStr" | "Debug" | "AsRef" | "From", .., "for", "__BoxPath"]
         | ["impl", "From", "__BoxPath", "for", "PathBuf"] => Some("__BoxPath"),
         ["impl", "__FromIter", "for", "PathBuf"] => Some("__pathbuf_from_iter"),
+        ["impl", "C", "__FromIter", "for", "Option", "C"] => Some("__option_from_iter"),
         ["impl", "C", "E", "__FromIter", "for", "Result", "C", "E"] => Some("__result_from_iter"),
         ["impl", "T", "__FromIter", "for", "Rc", ..] => Some("__rc_from_iter"),
         ["impl", "T", "__FromIter", "for", "Arc", ..] => Some("__arc_from_iter"),

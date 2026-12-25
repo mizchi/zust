@@ -3902,6 +3902,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let range_default = ["Default", "default", "unwrap_or_default", "take"].iter().any(|name| need.contains(name));
     let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
         && (need.contains("next_back") || need.contains("rev"));
+    if need.contains("collect") && (need.contains("Option") || need.contains("Some") || need.contains("None") || sc.has_text("?")) {
+        need.insert("__option_from_iter");
+    }
     // Other prelude helpers can introduce Result even when user collects are infallible.
     if need.contains("collect") && (need.contains("Result") || need.contains("Ok") || need.contains("Err")
         || sc.has_text("?") && sc.any("result_collect_try_token", &|src| {
