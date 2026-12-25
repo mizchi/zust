@@ -2101,6 +2101,62 @@ bin app app.rs consumer
     assert_eq!(got, want);
 }
 
+/// A dependency a library exports as it is, `pub extern crate ga;` (addr2line's `pub extern crate gimli;`): a dependent
+/// reaches its items through the library, in a path and through an alias of it (backtrace's `use addr2line::gimli;`
+/// and `use self::gimli::read::EndianSlice;`), and the library itself through `crate::ga`
+#[test]
+fn dependency_exported_by_pub_extern_crate() {
+    let (got, want) = zustc_and_rustc(
+        "pub_extern_crate",
+        &[
+            ("ga.rs", r#"pub mod read {
+    mod slice {
+        pub struct Slice<'a, E> { pub data: &'a [u8], pub endian: E }
+        impl<'a, E> Slice<'a, E> {
+            pub fn new(data: &'a [u8], endian: E) -> Self { Slice { data, endian } }
+        }
+        impl<'a, E: Copy> super::Reader for Slice<'a, E> {
+            fn len(&self) -> usize { self.data.len() }
+        }
+    }
+    pub use self::slice::*;
+    pub trait Reader { fn len(&self) -> usize; }
+}
+pub use read::*;
+#[derive(Clone, Copy)]
+pub struct Native;
+"#),
+            ("ad.rs", r#"pub extern crate ga;
+use ga::Reader;
+pub struct Context<R: Reader> { r: R }
+impl<R: Reader> Context<R> {
+    pub fn new(r: R) -> Self { Context { r } }
+    pub fn size(&self) -> usize { self.r.len() }
+}
+pub fn own() -> usize { crate::ga::Slice::new(&[1], crate::ga::Native).len() }
+"#),
+            ("app.rs", r#"mod sym {
+    use self::gimli::Native as Endian;
+    use self::gimli::read::Slice;
+    use ad::ga as gimli;
+    use ad::ga::Reader;
+    struct Context<'a> { dwarf: ad::Context<Slice<'a, Endian>> }
+    pub fn go(data: &[u8]) -> usize {
+        let cx = Context { dwarf: ad::Context::new(Slice::new(data, Endian)) };
+        cx.dwarf.size() * 10 + ad::ga::read::Slice::new(&data[1..], ad::ga::Native).len()
+    }
+}
+fn main() {
+    println!("{} {}", sym::go(&[1, 2, 3]), ad::own());
+}
+"#),
+            ("ws.txt", "lib ga ga.rs edition=2021\nlib ad ad.rs ga edition=2021\nbin app app.rs ad edition=2021\n"),
+        ],
+    );
+    assert_eq!(want, "32 1\n");
+    assert_eq!(got, want);
+}
+
 /// A fn of the renamed dependency's name does not hide it: the fn is a value, `common::..` a path from a type or module
 #[test]
 fn renamed_dependency_beside_a_fn_of_its_name() {

@@ -979,12 +979,13 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         {
             externs.push((toks[i].1, toks[e].2));
             blank(&mut out, toks[i].1, toks[e].2);
-            // A public standard crate remains available through its exporting module.
+            // A public crate remains available through its exporting module: a standard one, or a dependency
+            // (addr2line's `pub extern crate gimli;`, which backtrace names as `addr2line::gimli`).
             // Imports used only within the crate can use the prelude path.
             let standard = matches!(t(name), b"std" | b"core" | b"alloc");
             let renamed = alias.is_some_and(|alias| t(alias) != b"_") && !standard;
-            let standard_export = standard && i >= 1 && t(i - 1) == b"pub" && alias.is_none_or(|alias| t(alias) != b"_");
-            if !renamed && !standard_export && i >= 1 {
+            let public_export = !renamed && i >= 1 && t(i - 1) == b"pub" && alias.is_none_or(|alias| t(alias) != b"_");
+            if !renamed && !public_export && i >= 1 {
                 let vs = if t(i - 1) == b"pub" {
                     Some(i - 1)
                 } else if i >= 4 && t(i - 1) == b")" && matches!(t(i - 2), b"crate" | b"self" | b"super") && t(i - 3) == b"(" && t(i - 4) == b"pub" {
@@ -998,8 +999,8 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             }
             // (`extern crate util as u;` names the crate `u` too: `use util as u;` in its place. `use` where `extern`
             // was, and `util as u;` where it was, so a line break in the item stays where it is)
-            if renamed || standard_export {
-                let keyword: &[u8] = if standard_export { b"use ::" } else { b"use" };
+            if renamed || public_export {
+                let keyword: &[u8] = if public_export { b"use ::" } else { b"use" };
                 out[toks[i].1..toks[i].1 + keyword.len()].copy_from_slice(keyword);
                 let (a, b) = (toks[name].1, toks[e].2);
                 out[a..b].copy_from_slice(&s[a..b]);
@@ -1520,6 +1521,8 @@ mod tests {
         assert_eq!(run("extern /* dependency */ crate util as alias; fn f() {}", &[]), "use util as alias; fn f() {}");
         assert_eq!(run("extern crate util as u; extern crate geom as _; fn f() {}", &[]), "use util as u; fn f() {}");
         assert_eq!(run("pub extern crate alloc; pub(crate) extern crate core; pub extern crate util as u; fn f() {}", &[]), "pub use :: alloc; pub use util as u; fn f() {}");
+        // (a dependency exported as it is, `pub extern crate gimli;`: reached through the crate, `addr2line::gimli`)
+        assert_eq!(run("pub extern crate util; pub(crate) extern crate geom; fn f() {}", &[]), "pub use :: util; fn f() {}");
         // (a line break in the item stays on its line)
         let o = strip("extern\ncrate util as u;\n#[cfg(any())] fn f() {}", &CfgSet::default()).unwrap();
         assert_eq!(o.lines().map(str::trim).take(2).collect::<Vec<_>>(), ["use", "util as u;"]);
