@@ -10354,8 +10354,12 @@ impl Program {
     fn impl_certainty(&self, t: Ty, tr: &str) -> Certainty {
         let Ty::Struct(sid) = t else { return Certainty::Yes };
         let b = self.base_of(sid);
+        // (a struct that is no instance has every impl of its own: no key to build for the lookup)
+        if b == sid {
+            return Certainty::Yes;
+        }
         match self.impl_selfs.get(&(b, tr.to_string())) {
-            Some(v) if b != sid => Certainty::any(v.iter().map(|(st, n, bounds)| {
+            Some(v) => Certainty::any(v.iter().map(|(st, n, bounds)| {
                 let mut sol = vec![None; *n];
                 if !(self.match_ty(*st, t, &mut sol) && self.refs_agree(*st, t, 0)) {
                     return Certainty::No;

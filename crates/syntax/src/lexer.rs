@@ -5264,17 +5264,29 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             let mut names = vec![];
             let (mut depth, mut angle, mut ty) = (0i32, 0i32, false);
             for j in start..end {
-                if is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{') { depth += 1; }
-                else if is_sym(j, b')') || is_sym(j, b']') || is_sym(j, b'}') { depth -= 1; }
-                else if ty && is_sym(j, b'<') { angle += 1; }
-                else if ty && is_sym(j, b'>') && !is_sym(j - 1, b'-') { angle -= 1; }
-                else if depth == 0 && angle <= 0 && is_sym(j, b',') { ty = false; angle = 0; }
-                else if depth == 0 && annotation_colon(j) { ty = true; }
-                else if !ty && toks[j].0 == 0 && is_renamed(tok(j)) && binding(j)
+                // (a one-character symbol by its character: read for every match arm's pattern too)
+                if toks[j].0 == 1 && toks[j].2 == toks[j].1 + 1 {
+                    match s[toks[j].1] {
+                        b'(' | b'[' | b'{' => depth += 1,
+                        b')' | b']' | b'}' => depth -= 1,
+                        b'<' if ty => angle += 1,
+                        b'>' if ty && !is_sym(j - 1, b'-') => angle -= 1,
+                        b',' if depth == 0 && angle <= 0 => {
+                            ty = false;
+                            angle = 0;
+                        }
+                        b':' if depth == 0 && annotation_colon(j) => ty = true,
+                        _ => {}
+                    }
+                }
+                // (binding last: it looks the name up in the scope, and a match arm's `Value::Int(n)` or `Rc::new` of a
+                // renamed name is no binding by its tokens already)
+                else if !ty && toks[j].0 == 0 && is_renamed(tok(j))
                     && !matches!(tok(j), b"mut" | b"ref" | b"box" | b"_")
                     && !(j >= 2 && path_separator(j - 2))
                     && !(is_sym(j + 1, b':') && (depth > 0 || path_separator(j + 1)))
                     && !matches!(tok(j + 1), b"(" | b"{" | b"!" | b"<")
+                    && binding(j)
                 {
                     names.push(j);
                 }
@@ -5341,6 +5353,12 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 bound.push((tok(q), q, q));
                 if body { bound.push((tok(q), b + 1, be)); }
             }
+            // (the body of the last `match` read with no renamed name in it: the patterns in it, of a nested match's
+            // arms, a `let`, a `for` or a closure, have none either, and are not read again for one)
+            let mut unnamed = (0usize, 0usize);
+            let renamed_in = |unnamed: (usize, usize), from: usize, to: usize| {
+                !(unnamed.0 <= from && to <= unnamed.1) && (from..to).any(|j| toks[j].0 == 0 && is_renamed(tok(j)))
+            };
             for q in (b + 1..be).filter(|_| body) {
                 if is_id(q, b"let") {
                     let n = if q + 1 < be && is_id(q + 1, b"mut") { q + 2 } else { q + 1 };
@@ -5360,7 +5378,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                             }
                             e += 1;
                         }
-                        let named = e < be && is_sym(e, b'=') && (q + 1..e).any(|j| toks[j].0 == 0 && is_renamed(tok(j)));
+                        let named = e < be && is_sym(e, b'=') && renamed_in(unnamed, q + 1, e);
                         (if named { pattern_names(q + 1, e, loop_binding) } else { vec![] }, e + 1)
                     };
                     if !names.is_empty() {
@@ -5427,7 +5445,13 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                         }
                         mb += 1;
                     }
-                    if mb >= be || !is_sym(mb, b'{') || close[mb] == usize::MAX || !(mb + 1..close[mb]).any(|j| toks[j].0 == 0 && is_renamed(tok(j))) {
+                    if mb >= be || !is_sym(mb, b'{') || close[mb] == usize::MAX {
+                        continue;
+                    }
+                    if !renamed_in(unnamed, mb + 1, close[mb]) {
+                        if !(unnamed.0 <= mb + 1 && close[mb] <= unnamed.1) {
+                            unnamed = (mb + 1, close[mb]);
+                        }
                         continue;
                     }
                     let me = close[mb];
@@ -5474,7 +5498,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                         if close[sep] != usize::MAX { sep = close[sep]; }
                         sep += 1;
                     }
-                    if sep >= be || !is_id(sep, b"in") { continue; }
+                    if sep >= be || !is_id(sep, b"in") || unnamed.0 <= q + 1 && sep <= unnamed.1 { continue; }
                     let names = pattern_names(q + 1, sep, loop_binding);
                     if names.is_empty() { continue; }
                     let body = loop_body(sep + 1, be);
@@ -5495,7 +5519,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                         c += 1;
                     }
                     // (most closures' parameters have no such name: nothing more to read of them)
-                    if !(q + 1..c.min(be)).any(|j| toks[j].0 == 0 && is_renamed(tok(j))) {
+                    if !renamed_in(unnamed, q + 1, c.min(be)) {
                         continue;
                     }
                     let names = pattern_names(q + 1, c.min(be), &parameter_binding);

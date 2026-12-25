@@ -5780,7 +5780,9 @@ impl Session {
         if may_use(b"borrow") {
             let imports = borrow_imports(&src, decls());
             prog.borrow_imported = imports & 1 != 0;
-            if prog.borrow_imported {
+            // (the scopes are read for a `.borrow(..)` method call only, in the program or a dependency's generic body:
+            // none in the text, none to read (serde's derives' `visit_borrowed_str` names `borrow` too))
+            if prog.borrow_imported && memchr::memmem::find(src0.as_bytes(), b".borrow(").is_some() {
                 prog.borrow_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow scopes", lexer::borrow_scopes);
                 prog.trait_import_hoists.clone_from(&marks);
             }
