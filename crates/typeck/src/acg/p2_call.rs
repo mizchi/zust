@@ -8858,7 +8858,7 @@ impl Cx<'_> {
             // The iterator is live during extend, but only the
             // yielded items can carry loans into the destination collection.
             if matches!(method, "extend" | "__extend_ref")
-                && matches!(self.std_struct_name(sid), "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque" | "LinkedList")
+                && matches!(self.std_struct_name(sid), "HashMap" | "BTreeMap" | "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque" | "LinkedList")
                 && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
                 && let [arg] = margs.as_slice()
                 && let Some((place, Some(Ty::Struct(iter)))) = self.bk_place(arg)
@@ -8868,7 +8868,8 @@ impl Cx<'_> {
                 for src in &mut srcs {
                     if *src == borrowck::Src::Local(place.local) {
                         let stored = self.bk.iter_items.get(&place.local).copied().unwrap_or(place.local);
-                        let copied = method == "__extend_ref" || matches!(self.std_struct_name(iter), "Copied" | "Cloned");
+                        let copied = !matches!(self.std_struct_name(sid), "HashMap" | "BTreeMap")
+                            && (method == "__extend_ref" || matches!(self.std_struct_name(iter), "Copied" | "Cloned"));
                         *src = borrowck::Src::Local(if copied { self.bk_copy_out_of(stored, item) } else { stored });
                     }
                 }

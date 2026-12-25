@@ -9149,17 +9149,43 @@ impl Cx<'_> {
     /// shared input cannot carry a borrow of a buffer used to compute offsets.
     pub(crate) fn bk_tuple_views_from_input(&self, input: Ty, param: &str, body: &Expr, output: Ty) -> bool {
         let Ty::Ref(false, Ty::Struct(owner)) = input else { return false };
-        let Ty::Struct(tuple) = output else { return false };
-        let Expr::Tuple(parts) = value_tail(body) else { return false };
-        if !self.prog.is_tuple(tuple) || self.prog.has_param(output) { return false; }
-        let fields = &self.prog.structs[tuple as usize].fields;
-        fields.len() == parts.len() && fields.iter().zip(parts).all(|((_, ty, _), expr)| {
-            if !has_refs(self.prog, *ty, 0) { return true; }
-            let Expr::Field(base, field, _) = strip_paren(expr) else { return false };
-            matches!(ty, Ty::Ref(false, _))
-                && matches!(strip_paren(base), Expr::Path(None, path) if ident_of(path) == Some(param))
-                && self.prog.structs[*owner as usize].fields.iter().any(|(name, t, _)| name == field && t == ty)
-        }) && !may_exit(body, 0, true) && !crate::ast_closure::binds_name(body, param, 0)
+        matches!(value_tail(body), Expr::Tuple(_)) && !self.prog.has_param(output)
+            && !may_exit(body, 0, true) && !crate::ast_closure::binds_name(body, param, 0)
+            && self.bk_input_view(*owner, param, value_tail(body), output)
+    }
+
+    fn bk_input_view(&self, owner: u32, param: &str, expr: &Expr, ty: Ty) -> bool {
+        if !has_refs(self.prog, ty, 0) { return true; }
+        match (strip_paren(expr), ty) {
+            (Expr::Tuple(parts), Ty::Struct(tuple)) if self.prog.is_tuple(tuple) => {
+                let fields = &self.prog.structs[tuple as usize].fields;
+                fields.len() == parts.len() && fields.iter().zip(parts).all(|((_, ty, _), expr)|
+                    self.bk_input_view(owner, param, expr, *ty))
+            }
+            (Expr::Field(base, field, _), Ty::Ref(false, _)) =>
+                matches!(strip_paren(base), Expr::Path(None, path) if ident_of(path) == Some(param))
+                    && self.prog.structs[owner as usize].fields.iter().any(|(name, t, _)| name == field && *t == ty),
+            _ => false,
+        }
+    }
+
+    /// For vec.iter().map(|entry| (entry.key, entry.value)), a collection
+    /// keeps the references copied out of the entries, not the Vec's loan.
+    pub(crate) fn bk_extended_views(&self, arg: &Expr) -> Option<u32> {
+        let Expr::MethodCall(iter, map, _, args, _) = strip_paren(arg) else { return None };
+        if map != "map" { return None; }
+        let Expr::MethodCall(vec, method, _, empty, _) = strip_paren(iter) else { return None };
+        if method != "iter" || !empty.is_empty() { return None; }
+        let (place, Some(Ty::Struct(sid))) = self.bk_place(vec)? else { return None };
+        if !place.proj.is_empty() || self.std_struct_name(sid) != "Vec" { return None; }
+        let [Expr::Closure(_, params, _, body, _)] = args.as_slice() else { return None };
+        let [(Pat::Ident(false, false, param, None), _)] = params.as_slice() else { return None };
+        let Ty::Struct(adapter) = self.peek(arg)? else { return None };
+        if self.std_struct_name(adapter) != "Map" { return None; }
+        let [_, callback, output] = self.prog.structs[adapter as usize].args.as_slice() else { return None };
+        let (inputs, _) = self.closure_sig(*callback)?;
+        let [input] = inputs.as_slice() else { return None };
+        self.bk_tuple_views_from_input(*input, param, body, *output).then_some(place.local)
     }
 
     /// A callback whose input is of type input that makes its result of what the references in its input point to

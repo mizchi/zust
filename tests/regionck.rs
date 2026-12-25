@@ -27369,3 +27369,18 @@ fn main() {
 }"#;
     errors_at(bad, &[(8, "E0502")], "the result keeps the original input alive");
 }
+
+#[test]
+fn extending_with_views_into_owned_fields_keeps_the_container_borrowed() {
+    let src = r#"use std::collections::HashMap;
+struct Item { name: String, flags: u32 }
+fn main() {
+    let mut exports = HashMap::new();
+    {
+        let entries = vec![Item { name: String::from("x"), flags: 7 }];
+        exports.extend(entries.iter().map(|item| (item.name.as_str(), item.flags)));
+    }
+    println!("{:?}", exports);
+}"#;
+    errors_at(src, &[(7, "E0597")], "a reference into an owned field still borrows the vector");
+}
