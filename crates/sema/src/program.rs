@@ -8032,11 +8032,19 @@ impl Program {
                     continue;
                 }
                 let m = p.names[mi].path_tail().unwrap_or("").split('#').next().unwrap_or("");
-                // (an impl of a reference names its methods `__ref_m`)
+                // (an impl of a reference names its methods `__ref_m`, `__ref___ref_m` of a `&&T`: only those prefixes,
+                // so that jni's `__ref_global_kind_from_raw` of `impl<T> Reference for &T` is not `kind_from_raw`)
                 // (the declaration of the same name first: a method may be named `__ref_m` itself)
                 let decl_name = |d: u32| p.names[d as usize].path_tail().unwrap_or("");
                 let ds = p.traits.get(tr).map(|v| v.as_slice()).unwrap_or(&[]);
-                let found = ds.iter().find(|&&d| decl_name(d) == m).or_else(|| ds.iter().find(|&&d| m.strip_suffix(decl_name(d)).is_some_and(|pre| pre.starts_with("__") && pre.ends_with('_'))));
+                let refs_only = |mut pre: &str| {
+                    let some = !pre.is_empty();
+                    while let Some(r) = pre.strip_prefix("__ref_") {
+                        pre = r;
+                    }
+                    some && pre.is_empty()
+                };
+                let found = ds.iter().find(|&&d| decl_name(d) == m).or_else(|| ds.iter().find(|&&d| m.strip_suffix(decl_name(d)).is_some_and(refs_only)));
                 let Some(&d) = found else { continue };
                 let m = p.names[d as usize].path_tail().unwrap_or(m);
                 let ds = &p.sigs[d as usize];
