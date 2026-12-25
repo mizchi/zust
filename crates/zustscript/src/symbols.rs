@@ -491,7 +491,7 @@ mod tests {
     #[test]
     fn every_name_of_the_examples() {
         let run = || {
-            for dir in ["examples", "tests", "tests/modules", "tests/records", "tests/aliases", "tests/ts_alias"] {
+            for dir in ["examples", "tests", "tests/modules", "tests/records", "tests/aliases", "tests/ts_alias", "tests/ts_generic"] {
                 for f in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join(dir)).unwrap() {
                     let f = f.unwrap().path();
                     if f.extension().is_none_or(|e| e != "zsc") {
@@ -683,6 +683,21 @@ fn b(s: String) -> i32 { let n = a(); let m = n; s.len() }
             assert_eq!(n.text, "type OnId = (id: f64) => ()");
             assert!(matches!(&n.def, Some(Def::There(p, _, Pos { line: 2, col: 12 })) if p.ends_with("id.ts")), "{n:?}");
         }
+        // (with type parameters)
+        s.open(Path::new("/nonexistent/page.ts"), "export type On<T = string> = (at: T) => void;\nexport interface Page<T> { items: T[]; on?: On<T>; keys: On }\nexport type Res<T> = { kind: \"ok\"; value: T } | { kind: \"none\" };\n".into());
+        let src = "import { On, Page, Res } from \"./page.ts\";\nfn f(p: Page<f64>, on: On<i32>, r: Res<f64>) -> f64 { on(1); match r { Ok(v) => v, None => p.items[0] } }\n";
+        let got = names(src, Path::new("/nonexistent/main.zsc"), &s);
+        let at = |line: u32, col: u32| {
+            let n = got.iter().find(|n| n.pos == Pos { line, col }).unwrap_or_else(|| panic!("{line}:{col}: {got:?}"));
+            let Some(Def::There(p, _, pos)) = &n.def else { panic!("{n:?}") };
+            assert!(p.ends_with("page.ts"), "{n:?}");
+            format!("{} @{pos}", n.text)
+        };
+        assert_eq!((at(1, 9), at(2, 23)), ("type On<T> = (at: T) => () @1:12".into(), "type On<T> = (at: T) => () @1:12".into()));
+        assert_eq!(at(2, 8), "type Page<T> = { items: Array<T>, on?: (at: T) => (), keys: (at: String) => () } @2:17");
+        let res = "@tag(kind) enum Res<T> { Ok { value: T } = \"ok\", None = \"none\" } @3:12";
+        assert_eq!((at(2, 35), at(2, 71)), (res.into(), "Res<T>::Ok { value: T } = \"ok\" @3:12".into()));
+        assert_eq!(at(2, 93), "Page<f64>.items: Array<f64> @2:17");
         // a TS file's function
         s.open(Path::new("/nonexistent/f.ts"), "export const pick = <T>(xs: T[], n?: number): T | null => null;\n".into());
         let got = names("import { pick } from \"./f.ts\";\nfn f() -> Option<i32> { pick([1], None) }\n", Path::new("/nonexistent/main.zsc"), &s);

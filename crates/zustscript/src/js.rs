@@ -2597,6 +2597,9 @@ impl<'a> As<'a> {
         if null_alias(n, info) {
             return None;
         }
+        // (`Handler<number>` of TS's `Handler<E>`)
+        let plain = info.ts_generic.contains_key(n).then(|| (ts_number(def), ts_number(t)));
+        let (def, t) = plain.as_ref().map_or((def, t), |(d, t)| (d, t));
         let mut of = HashMap::new();
         if !fits(def, t, &mut of) || boxes(def, &of) {
             return None;
@@ -2604,6 +2607,48 @@ impl<'a> As<'a> {
         let args: Option<Vec<String>> = params.iter().zip(args).map(|(p, a)| Some(ts_as(of.get(p.as_str())?, As(Some((a, info)))))).collect();
         Some(if params.is_empty() { n.clone() } else { format!("{n}<{}>", args?.join(", ")) })
     }
+}
+
+/// `t` with its `f64`s as TS writes them
+fn ts_number(t: &Ty) -> Ty {
+    match t {
+        Ty::F64 => Ty::Named("number".into(), vec![]),
+        t => map_ty(t, &ts_number),
+    }
+}
+
+/// `t` with `f` of its parts
+fn map_ty(t: &Ty, f: &dyn Fn(&Ty) -> Ty) -> Ty {
+    match t {
+        Ty::Array(a) => Ty::Array(Box::new(f(a))),
+        Ty::Tuple(ts) => Ty::Tuple(ts.iter().map(f).collect()),
+        Ty::Named(n, a) => Ty::Named(n.clone(), a.iter().map(f).collect()),
+        Ty::Fn(a, r) => Ty::Fn(a.iter().map(f).collect(), Box::new(f(r))),
+        t => t.clone(),
+    }
+}
+
+/// `t` as the `.d.ts` has it: in the arguments of a TS file's own type an `f64` is a plain `number`. TS code has a
+/// `Page<number>`, and no `Page<f64>`
+fn dts_ty(t: &Ty, info: &Info) -> Ty {
+    match t {
+        Ty::Named(n, a) if !a.is_empty() && info.ts_generic.contains_key(n) => map_ty(t, &ts_number),
+        t => map_ty(t, &|t| dts_ty(t, info)),
+    }
+}
+
+/// The types of the declarations, as the `.d.ts` has them ([`dts_ty`])
+fn dts_info(info: &Info) -> Info {
+    let mut to = info.clone();
+    let all = |ts: &mut Vec<Ty>| ts.iter_mut().for_each(|t| *t = dts_ty(t, info));
+    to.records.values_mut().flat_map(|r| &mut r.fields).for_each(|f| f.1 = dts_ty(&f.1, info));
+    to.enums.values_mut().flat_map(|e| &mut e.variants).for_each(|v| all(&mut v.1));
+    to.aliases.values_mut().for_each(|a| a.1 = dts_ty(&a.1, info));
+    for f in to.fns.values_mut() {
+        all(&mut f.args);
+        f.ret = dts_ty(&f.ret, info);
+    }
+    to
 }
 
 /// Is `n` a TS file's name for a type with a `null` in it (`type Nick = string | null | undefined`)
@@ -2702,7 +2747,7 @@ fn ts_undefined(t: &Ty, ts: &dyn Fn(&Ty) -> String) -> String {
 }
 
 /// `Some` of every (`()`) or some (an `Option`) value of `t` is a box
-fn boxable(t: &Ty) -> bool {
+pub fn boxable(t: &Ty) -> bool {
     *t == Ty::Unit || is_option(t)
 }
 
@@ -2818,21 +2863,21 @@ fn ts_plain_def(n: &str, items: &[Item], info: &Info, named: &mut BTreeSet<Strin
         match it {
             // (JS's own type, by its TS name)
             Item::ExternType { name, module, params, ts, .. } if name == n => {
-                let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
+                let g = ts_params(params);
                 return Some(match module {
                     Some(m) => format!("import type {{ {ts} as $I_{n} }} from {};\ntype $P_{n}{g} = $I_{n}{g};", js_str(m)),
                     None => format!("type $P_{n}{g} = {ts}{g};"),
                 });
             }
             Item::Record { name, params, .. } if name == n => {
-                let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
+                let g = ts_params(params);
                 let fs: Vec<String> = info.records[n].fields.iter().map(|(f, t)| ts_field(f, t, ts_plain(t, named))).collect();
                 return Some(format!("type $P_{n}{g} = {{ {} }};", fs.join("; ")));
             }
             Item::Enum { name, params, .. } if name == n => {
                 let e = &info.enums[n];
                 let r = e.js();
-                let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
+                let g = ts_params(params);
                 let alts: Vec<String> = e
                     .variants
                     .iter()
@@ -2864,7 +2909,7 @@ pub fn extern_check(items: &[Item], info: &Info) -> Option<(String, Vec<(usize, 
             && !info.zsc_externs.contains_key(name)
         {
             let (sig, _, js) = &info.externs[name];
-            let g = if sig.generics.is_empty() { String::new() } else { format!("<{}>", sig.generics.join(", ")) };
+            let g = ts_params(&sig.generics);
             let ps: Vec<String> = sig.args.iter().enumerate().map(|(k, t)| format!("a{k}: {}", ts_js_side(t, &mut named, false))).collect();
             let want = format!("{g}({}) => {}", ps.join(", "), ts_js_side(&sig.ret, &mut named, true));
             let k = checks.len();
@@ -2899,7 +2944,7 @@ pub fn extern_check(items: &[Item], info: &Info) -> Option<(String, Vec<(usize, 
                 Member::Prop { name, pos, .. } | Member::Method { name, pos, .. } if name == n => Some(*pos),
                 _ => None,
             }).unwrap_or_default();
-            let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
+            let g = ts_params(params);
             let o = format!("o: $P_{name}{g}");
             named.insert(name.clone());
             for (p, t, js) in &x.props {
@@ -3023,11 +3068,16 @@ pub fn brand_runtime(used: &[&str]) -> String {
     o
 }
 
+/// `<T, U>`
+fn ts_params(params: &[String]) -> String {
+    if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) }
+}
+
 /// An enum's type in the `.d.ts`: a union of string literals, or of `{ TAG, _0, .. }` objects (`shown`: its name there)
 fn enum_dts(name: &str, shown: &str, params: &[String], written: &[(String, Vec<TyS>, Option<TyS>)], info: &Info) -> String {
     let e = &info.enums[name];
     let r = e.js();
-    let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
+    let g = ts_params(params);
     // (a file that declares the prelude's type itself)
     if name == "Option" && params.len() == 1 {
         return format!("export type {shown}{g} = {} | undefined;\n\n", params[0]);
@@ -3090,6 +3140,8 @@ pub fn dts(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std
 /// [`dts`], and where the names in it are declared, in order: those `names` (the parser's) has. A declaration the
 /// checker did not get to, in a file with errors, is left out
 pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn Fn(&std::path::Path) -> String, names: &HashMap<Pos, ItemNames>) -> (String, Vec<&'static str>, Vec<Mapped>) {
+    let plain = (!info.ts_generic.is_empty()).then(|| dts_info(info));
+    let info = plain.as_ref().unwrap_or(info);
     let name_at = |pos: &Pos, n: &str| marked(names.get(pos).map(|a| &a.name), n);
     let member_at = |pos: &Pos, k: usize, n: &str| marked(names.get(pos).and_then(|a| a.members.get(k)).filter(|p| p.line > 0), n);
     let mut o = String::new();
@@ -3103,13 +3155,13 @@ pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn 
                 ts_imports.entry(spec(&f.path)).or_default().insert(name.clone());
             }
             // (a union the file does not export: declared again as the file writes it)
-            Item::Enum { from: Some(f), name, .. } => {
-                let _ = writeln!(o, "export type {name} = {};\n", f.text);
+            Item::Enum { from: Some(f), name, params, .. } => {
+                let _ = writeln!(o, "export type {name}{} = {};\n", ts_params(params), f.text);
             }
             // (a type the file does not export, read because an imported one uses it: declared again with the TS
             // file's own members, so it is the same type to TS)
-            Item::Record { from: Some(f), name, .. } => {
-                let _ = writeln!(o, "export interface {name} {{");
+            Item::Record { from: Some(f), name, params, .. } => {
+                let _ = writeln!(o, "export interface {name}{} {{", ts_params(params));
                 for m in &f.members {
                     let _ = writeln!(o, "  {m};");
                 }
@@ -3117,12 +3169,12 @@ pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn 
             }
             Item::Alias { name, params, ty, pos, from: None } => {
                 let Some((_, t)) = info.aliases.get(name) else { continue };
-                let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
+                let g = ts_params(params);
                 let _ = writeln!(o, "export type {}{g} = {};\n", name_at(pos, name), ts_as(t, As::new(ty, info)));
             }
             Item::Record { name, params, fields, pos, .. } => {
                 let Some(r) = info.records.get(name) else { continue };
-                let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
+                let g = ts_params(params);
                 let _ = writeln!(o, "export interface {}{g} {{", name_at(pos, name));
                 for (k, (f, t)) in r.fields.iter().enumerate() {
                     let _ = writeln!(o, "  {};", ts_field(&member_at(pos, k, f), t, ts_as(t, As::new(&fields[k].1, info))));
@@ -3138,14 +3190,14 @@ pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn 
                 let Some(s) = info.fns.get(name) else { continue };
                 for targs in all_instances(generics, bounds) {
                     let m: HashMap<String, Ty> = generics.iter().cloned().zip(targs.iter().cloned()).collect();
-                    let ts_: Vec<Ty> = s.args.iter().map(|t| subst_ty(t, &m)).collect();
+                    let ts_: Vec<Ty> = s.args.iter().map(|t| dts_ty(&subst_ty(t, &m), info)).collect();
                     let ps = args.iter().take(ts_.len()).enumerate().map(|(k, (n, t))| ts_arg(&member_at(pos, k, &ident(n)), &ts_, k, As::new(t, info))).collect::<Vec<_>>();
-                    let _ = writeln!(o, "export declare function {}({}): {};", name_at(pos, &inst_name(name, &targs)), ps.join(", "), ts_as(&subst_ty(&s.ret, &m), ret.as_ref().map_or(As::default(), |t| As::new(t, info))));
+                    let _ = writeln!(o, "export declare function {}({}): {};", name_at(pos, &inst_name(name, &targs)), ps.join(", "), ts_as(&dts_ty(&subst_ty(&s.ret, &m), info), ret.as_ref().map_or(As::default(), |t| As::new(t, info))));
                 }
             }
             Item::Fn { name, public: true, generics, args, ret, is_async, pos, .. } => {
                 let (Some(s), Some(effects)) = (info.fns.get(name), info.effects.get(name)) else { continue };
-                let g = if generics.is_empty() { String::new() } else { format!("<{}>", generics.join(", ")) };
+                let g = ts_params(generics);
                 let ps: Vec<String> = args.iter().take(s.args.len()).enumerate().map(|(k, (n, t))| ts_arg(&member_at(pos, k, &ident(n)), &s.args, k, As::new(t, info))).collect();
                 let of = ret.as_ref().map_or(As::default(), |t| As::new(t, info));
                 let r = if effects.is_empty() {
@@ -3183,7 +3235,7 @@ pub fn dts_mapped(items: &[Item], info: &Info, shared_runtime: bool, spec: &dyn 
         if let Item::ExternType { name, module, params, ts, .. } = it
             && uses_word(&o, name)
         {
-            let g = if params.is_empty() { String::new() } else { format!("<{}>", params.join(", ")) };
+            let g = ts_params(params);
             match module {
                 Some(m) if ts == name => {
                     let _ = writeln!(ext_imports, "import type {{ {name} }} from {};", js_str(m));

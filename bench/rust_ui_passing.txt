@@ -2844,6 +2844,7 @@ compile-fail	consts/issue-104768.rs
 run-pass	consts/issue-105536-const-val-roundtrip-ptr-eq.rs
 check-pass	consts/issue-13837.rs
 run-pass	consts/issue-13902.rs
+compile-fail	consts/issue-16538.rs
 run-pass	consts/issue-17074.rs
 compile-fail	consts/issue-17458.rs
 run-pass	consts/issue-17718-borrow-interior.rs
