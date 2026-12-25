@@ -16226,6 +16226,26 @@ impl Cx<'_> {
                 }
             }
         }
+        // In f::<&[_]>(v), the turbofish fixes the coercion target,
+        // not its element. Resolve the element before checking the
+        // argument so a vector reference becomes a slice fat pointer.
+        if turbofish.is_some() {
+            for (&parameter, argument) in sig0.params[skip..].iter().zip(args) {
+                let Ty::Param(index) = parameter else { continue };
+                let Some(slot @ Some(_)) = initial_types.get_mut(index as usize) else { continue };
+                let Some(Ty::Ref(m, Ty::Slice(Ty::Param(crate::program::HOLE)))) = *slot else { continue };
+                let Some(Ty::Ref(mutable, target)) = self.peek(argument) else { continue };
+                if m && !mutable { continue; }
+                let elem = match *target {
+                    Ty::Struct(sid) => self.vec_fields(sid).map(|(_, _, element)| element),
+                    Ty::Array(element, _) | Ty::Slice(element) => Some(*element),
+                    _ => None,
+                };
+                if let Some(elem) = elem.filter(|&e| !has_hole(self.prog, e)) {
+                    *slot = Some(Ty::Ref(m, intern(Ty::Slice(intern(elem)))));
+                }
+            }
+        }
         let decided = initial_types.iter().take(64).enumerate().fold(0u64, |m, (i, s)| if s.is_some() { m | 1 << i } else { m });
         if let Some(types) = inferred.filter(|types| types.callee == id) {
             for (slot, ty) in initial_types.iter_mut().zip(types.arguments) {
