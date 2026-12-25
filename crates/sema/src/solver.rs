@@ -1119,12 +1119,17 @@ impl<'p> Solver<'p> {
                 if !Ty::Struct(i).is_dst_struct() && let Some(may) = self.prog.unsized_params.get(&x) {
                     let prog = self.prog;
                     let mut coerced = None;
+                    // (std's Rc and Arc, pointers to the value: not a program's struct holding it, which does not coerce
+                    // to one of an object, wasm-bindgen's `OwnedClosure::<T, U>(data.unsize())` of a
+                    // `struct OwnedClosure<T: ?Sized, const U: bool>(Box<T>)`)
+                    let pointer = prog.struct_item.get(x as usize).is_some_and(|&item| item >= prog.prelude_from)
+                        && matches!(crate::prelude::unrenamed(&prog.structs[x as usize].name), "Rc" | "Arc");
                     for (j, &t) in prog.structs[i as usize].args.iter().enumerate().take(l as usize) {
                         // (and to an object, `Arc<A>` where an `Arc<dyn Tr>` is expected, as a Box's (box_object_target):
                         // the value keeps its type, opentelemetry_sdk's `Self { measure: inst.clone(), collect: inst }`
                         // of an `Arc<A>` that two objects take. Not an argument nothing has typed yet, a signature's
                         // `&Arc<T>` given an `Arc<dyn Tr>`, whose T is the object)
-                        if matches!(t, Ty::Dyn(_)) && may.contains(&j) {
+                        if pointer && matches!(t, Ty::Dyn(_)) && may.contains(&j) {
                             let k = self.known(t);
                             let arg = self.adt_args[st as usize + j];
                             let r = self.find(arg) as usize;
