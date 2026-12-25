@@ -22641,3 +22641,22 @@ fn std_text_impls_and_scoped_borrow_fail_where_rustc_does() {
     let diagnostics = check(s21);
     assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("`Arc<String>: AsRawFd`"), "{s21}\n{diagnostics:?}");
 }
+
+#[test]
+fn sized_impl_parameters_of_unsized_types_fail_where_rustc_does() {
+    // (a method of an `Arc<dyn Tr>` beside `impl<T: Tr> Tr for Arc<T>` is the object's
+    // (tests/probe/slice_helpers_of_vecs_and_sized_deref_ranges.rs); the impl is still none of its, for a `X: Tr`)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    // (`f(&a)` of an `Arc<dyn Tr>` for `fn f<X: Tr>`, with `impl<T> Tr for Arc<T>`: E0277)
+    let a = "use std::sync::Arc;\ntrait Tr { fn go(&self) -> u32; }\nimpl Tr for u32 { fn go(&self) -> u32 { *self } }\nimpl<T> Tr for Arc<T> { fn go(&self) -> u32 { 100 } }\nfn f<X: Tr>(x: &X) -> u32 { x.go() }\nfn main() {\n    let a: Arc<dyn Tr> = Arc::new(3u32);\n    println!(\"{}\", f(&a));\n}\n";
+    let diagnostics = check(a);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("`Arc<dyn Tr>: Tr`"), "{a}\n{diagnostics:?}");
+    // (the same of a `Box<dyn Tr>` with `impl<T: Tr> Tr for Box<T>`: E0277)
+    let b = "trait Tr { fn go(&self) -> u32; }\nimpl Tr for u32 { fn go(&self) -> u32 { *self } }\nimpl<T: Tr> Tr for Box<T> { fn go(&self) -> u32 { (**self).go() + 100 } }\nfn f<X: Tr>(x: &X) -> u32 { x.go() }\nfn main() {\n    let a: Box<dyn Tr> = Box::new(3u32);\n    println!(\"{}\", f(&a));\n}\n";
+    let diagnostics = check(b);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("`Box<dyn Tr>: Tr`"), "{b}\n{diagnostics:?}");
+    // (with `T: Tr + ?Sized` the impl is the object's: accepted)
+    let c = "use std::sync::Arc;\ntrait Tr { fn go(&self) -> u32; }\nimpl Tr for u32 { fn go(&self) -> u32 { *self } }\nimpl<T: Tr + ?Sized> Tr for Arc<T> { fn go(&self) -> u32 { (**self).go() + 100 } }\nfn f<X: Tr>(x: &X) -> u32 { x.go() }\nfn main() {\n    let a: Arc<dyn Tr> = Arc::new(3u32);\n    println!(\"{}\", f(&a));\n}\n";
+    let diagnostics = check(c);
+    assert!(diagnostics.is_empty(), "{c}\n{diagnostics:?}");
+}

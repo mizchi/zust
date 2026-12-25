@@ -3838,6 +3838,21 @@ impl Cx<'_> {
         find("deref", "Deref").map(|ret| ("deref", "Deref", ret))
     }
 
+    /// The slice a range of a struct's own `Deref` to a sized sequence is: `[u8]` of an `impl Deref for Aligned64 {
+    /// type Target = [u8; 64]; }` (blake3), `[Token]` of a `Target = Vec<Token>` (globset)
+    pub(crate) fn sized_seq_deref_of(&self, sid: u32) -> Option<Ty> {
+        let id = self.prog.method(sid, "deref")?;
+        let sig = &self.prog.sigs[id as usize];
+        if sig.impl_trait.as_deref() != Some("Deref") || self.prog.has_param(sig.ret) {
+            return None;
+        }
+        match sig.ret {
+            Ty::Ref(_, Ty::Array(element, _)) => Some(Ty::Slice(element)),
+            Ty::Ref(_, Ty::Struct(v)) => self.vec_fields(*v).map(|(_, _, element)| Ty::Slice(intern(element))),
+            _ => None,
+        }
+    }
+
     /// (start address, length, element type) of an indexed target (array / slice / a reference to one)
     pub(crate) fn indexable(&mut self, e: &Expr) -> R<(Value, Value, Ty)> {
         self.indexable_as(e, None)

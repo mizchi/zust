@@ -5070,6 +5070,17 @@ impl Cx<'_> {
                 return Ans::No;
             }
         }
+        // (a parameter of a program's impl for a pointer to it that is not `?Sized` is no unsized type: `impl<T: Tr> Tr
+        // for Arc<T>` is no `Arc<dyn Tr>`'s, E0277 of `f(&a)` for `fn f<X: Tr>`, as rustc's. Not of a blanket impl's
+        // `T`, which a method's lookup can take to be the referent of the receiver, `y.use_ref()` of a `y: &[isize]`)
+        if sol.iter().any(|s| matches!(s, Some(Ty::Dyn(_) | Ty::Slice(_) | Ty::Str)))
+            && let Some(k) = c.self_ty.and_then(|st| self.p.pointer_param(st))
+            && matches!(sol.get(k), Some(Some(Ty::Dyn(_) | Ty::Slice(_) | Ty::Str)))
+            && (k >= 64 || c.maybe_unsized & 1 << k == 0)
+            && (c.item as u32) < self.p.std_items_from
+        {
+            return Ans::No;
+        }
         // (arguments not matched (not read, or not as many): any. Then a `Yes` is a weakened one)
         let exact_layout = self.search.future_layout.is_some() && self.db.has_only_future_output_equalities(c);
         let mut weak = !(c.exact || exact_layout) || !c.where_ok;
