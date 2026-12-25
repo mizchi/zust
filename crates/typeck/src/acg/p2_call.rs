@@ -16434,6 +16434,21 @@ impl Cx<'_> {
         // 実引数を先に評価する (ジェネリックなら型を見てから呼び先を決める)。
         // 型パラメータは turbofish → 前の引数の順に分かった分だけ、後の引数の期待型に使う
         let mut initial_types = self.turbofish_sol(&sig0, turbofish)?;
+        // A partial target from ? can supply the collection before
+        // the receiver item fills in its elements, e.g. Result<Vec<_>, E>.
+        if let Some(want @ Ty::Struct(target)) = expected
+            && turbofish.is_some() && self.prog.names[id as usize] == "Iterator::collect"
+            && let Ty::Param(g) = sig0.ret
+            && let Some(slot @ Some(_)) = initial_types.get_mut(g as usize)
+            && let Some(Ty::Struct(written)) = *slot
+            && self.prog.base_of(written) == self.prog.base_of(target)
+            && matches!(self.std_struct_name(target), "Result" | "Option")
+            && self.prog.structs[written as usize].args.get(1..) == self.prog.structs[target as usize].args.get(1..)
+            && matches!(self.prog.structs[target as usize].args.first(), Some(Ty::Struct(id)) if self.std_struct_name(*id) == "Vec")
+            && self.prog.structs[written as usize].args.first() == Some(&Ty::Param(crate::program::HOLE))
+        {
+            *slot = Some(want);
+        }
         if let Some((pattern, _)) = alias_owner {
             self.alias_self_arguments(&sig0, pattern, &mut initial_types);
         }

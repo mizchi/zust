@@ -3516,6 +3516,22 @@ impl Cx<'_> {
     fn try_operand_hint(&self, operand: &Expr, output: Option<Ty>) -> Option<Ty> {
         let operand = strip_paren(operand);
         let known = |&ty: &Ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty);
+        // The collection around a tuple comes from the outer context,
+        // even if a Result alias hides it behind a placeholder (R<_>).
+        if let Expr::MethodCall(_, method, generics, args, _) = operand
+            && method == "collect" && args.is_empty()
+            && let Some(out @ Ty::Struct(vector)) = output
+            && self.std_struct_name(vector) == "Vec"
+            && let [GArg::Ty(target)] = generics.as_slice()
+            && let Ok(Ty::Struct(wrapper)) = self.parse_ty(target)
+            && matches!(self.std_struct_name(wrapper), "Result" | "Option")
+        {
+            let mut args = self.prog.structs[wrapper as usize].args.clone();
+            if args.first() == Some(&Ty::Param(crate::program::HOLE)) {
+                args[0] = out;
+                return self.prog.instantiate(self.prog.base_of(wrapper), args).ok().map(Ty::Struct);
+            }
+        }
         if let Expr::MethodCall(receiver, method, generics, args, _) = operand
             && method == "try_into" && generics.is_empty() && args.is_empty()
             && let Some(target) = output.filter(known)
