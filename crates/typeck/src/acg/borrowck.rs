@@ -3786,11 +3786,15 @@ impl Cx<'_> {
         // (a scrutinee that cannot hold a closure, as a `let` of it (bk_def_named): not what the closures whose
         // results hold no reference borrow (Bk::confined): `if let Some(out) = block_on(poll_fn(|cx| ..))`)
         if (self.bk_any_confined() || !self.bk.iter_items.is_empty()) && !super::is_place_expr(e) && scrut_t.is_some_and(|t| holds_no_closure(self.prog, t)) {
-            self.bk.scrut_fields = None;
-            srcs = srcs.into_iter().filter_map(|s| match s {
+            // Keep a tuple's fields separate even when a previous closure
+            // or iterator introduces sources confined to its evaluation.
+            let fields = self.bk.scrut_fields.take();
+            let unconfined = |sources: Vec<Src>| sources.into_iter().filter_map(|s| match s {
                 Src::Local(l) if self.bk.iter_items.contains_key(&l) => Some(Src::Local(self.bk.iter_items[&l])),
                 s => self.bk_unconfined(s),
             }).collect();
+            srcs = unconfined(srcs);
+            self.bk.scrut_fields = fields.map(|fields| fields.into_iter().map(unconfined).collect());
         }
         // (`match &s { B::Owned(v) => v, .. }` with `s: &B`: a pattern that does not bind the whole goes through both
         // references, so its bindings reborrow `*s` as when `s` is matched (rustc's `&**tmp`), not the loan of s, which

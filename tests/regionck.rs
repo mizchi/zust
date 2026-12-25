@@ -1257,6 +1257,21 @@ fn casts() {
     assert_eq!(check("fn main() {\n    let y = (&5u32) as &'static u32;\n    let s = \"a\" as &'static str;\n    let _ = (y, s);\n}\n"), vec![]);
 }
 
+#[test]
+fn tuple_match_after_a_closure_keeps_the_two_input_loans_separate() {
+    let source = r#"fn pick(s: &str) -> &str {
+    let n = 1;
+    let f = |x: u8| x + n;
+    let _ = f(0);
+    let tmp = String::from("x");
+    match (&tmp[..], Some(s)) { (first, Some(second)) => second, _ => "" }
+}
+fn main() {}"#;
+    errors_at(source, &[], "the second field keeps only the parameter");
+    errors_at(&source.replace("=> second", "=> first"), &[(6, "tmp")], "the first field borrows the local");
+    errors_at(&source.replace("&tmp[..], Some(s)", "s, Some(&tmp[..])"), &[(6, "tmp")], "the second field now borrows the local");
+}
+
 /// Tuple literals, and `ref` / `ref mut` bindings (a `&mut` keeps what it points to invariant)
 #[test]
 fn tuples_and_ref_bindings() {
