@@ -9409,6 +9409,7 @@ impl Program {
             && let [other] = args.as_slice()
             && let Ok(other) = self.resolve(other)
             && let Some(error) = self.std_reflexive_try_error(t, head, &[other]).or_else(|| self.std_fallible_int_try_error(t, head, &[other]))
+                .or_else(|| self.std_array_try_error(t, head, &[other]))
                 .or_else(|| self.std_lossless_try_error(t, head, &[other])).or_else(|| {
                 if head == "TryInto" {
                     self.std_try_into_via_try_from(t, other).map(|(_, _, error)| error)
@@ -23664,7 +23665,7 @@ impl Program {
         }
         found.or_else(|| {
             if name == "Error" {
-                if let Some(error) = self.std_fallible_int_try_error(t, tr, args) {
+                if let Some(error) = self.std_fallible_int_try_error(t, tr, args).or_else(|| self.std_array_try_error(t, tr, args)) {
                     return Some(error);
                 }
                 if tr == "TryInto" && let [target] = args {
@@ -23750,6 +23751,30 @@ impl Program {
         }
         let &sid = self.struct_index.get("Infallible")?;
         self.struct_item.get(sid as usize).is_some_and(|&i| i >= self.std_items_from).then_some(Ty::Struct(sid))
+    }
+
+    /// Slice conversions borrow the array or copy its elements. A failed
+    /// Vec conversion instead returns the original vector.
+    fn std_array_try_error(&self, ty: Ty, tr: &str, args: &[Ty]) -> Option<Ty> {
+        let [other] = args else { return None };
+        let (source, target) = match tr {
+            "TryFrom" => (*other, ty),
+            "TryInto" => (ty, *other),
+            _ => return None,
+        };
+        if self.user_traits.contains(tr) {
+            return None;
+        }
+        match (source, target) {
+            (Ty::Ref(_, Ty::Slice(a)), Ty::Array(b, _)) if *a == b && self.implements(**a, "Copy") => {}
+            (Ty::Ref(m, Ty::Slice(a)), Ty::Ref(n, Ty::Array(b, _))) if m == n && a == b => {}
+            (Ty::Struct(id), Ty::Array(b, _)) if self.struct_item.get(self.base_of(id) as usize).is_some_and(|&i| i >= self.std_items_from)
+                && self.structs[self.base_of(id) as usize].name == "Vec"
+                && self.structs[id as usize].args.first() == Some(b) => return Some(source),
+            _ => return None,
+        }
+        let &id = self.struct_index.get("TryFromSliceError")?;
+        self.struct_item.get(id as usize).is_some_and(|&item| item >= self.std_items_from).then_some(Ty::Struct(id))
     }
 
     /// Standard integer conversions that can fail use `TryFromIntError` in either direction.

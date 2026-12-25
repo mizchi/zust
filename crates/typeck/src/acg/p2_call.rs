@@ -3164,6 +3164,27 @@ impl Cx<'_> {
             let call = self.keep_expr(call);
             return self.expr(call, expected);
         }
+        // Ord applies to a shared reference before dereferencing it for
+        // a numeric blanket impl. Check candidates at this receiver step.
+        if matches!(method.as_str(), "min" | "max") && margs.len() == 1
+            && gargs.is_empty() && self.explicit_trait.is_none()
+            && self.prog.index.contains_key("__exr_max")
+            && let Some(t @ Ty::Ref(false, inner)) = self.peek(recv)
+            && (inner.is_int() || matches!(*inner, Ty::Bool | Ty::Char | Ty::Str))
+            && user_trait_method(self, method)
+            && !self.prog.user_trait_methods(method).iter().any(|(tr, kind)| {
+                let st = match kind {
+                    None => t,
+                    Some(false) => *inner,
+                    Some(true) => return false,
+                };
+                self.prog.tdb.select(self.prog, st, tr, None).is_some()
+            })
+        {
+            let f = if method == "max" { "__exr_max" } else { "__exr_min" };
+            let call = self.keep_expr(Expr::Call(Box::new(path_expr(f)), vec![*recv.clone(), margs[0].clone()]));
+            return self.expr(call, expected);
+        }
         // A reference to a float is not Ord. Continue to the inherent
         // float operation even in a crate with blanket numeric traits.
         if matches!(method.as_str(), "min" | "max") && margs.len() == 1

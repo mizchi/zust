@@ -14520,6 +14520,37 @@ fn main() {}
 }
 
 #[test]
+fn array_conversion_error_projections_check_the_source_and_target() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+        struct Bytes([u8; 16]);
+        impl TryFrom<&[u8]> for Bytes {
+            type Error = <[u8; 16] as TryFrom<&'static [u8]>>::Error;
+            fn try_from(src: &[u8]) -> Result<Self, Self::Error> {
+                Ok(Bytes(src.try_into()?))
+            }
+        }
+        type Borrowed = <&'static mut [String; 2] as TryFrom<&'static mut [String]>>::Error;
+        type IntoError = <&'static [u8] as TryInto<[u8; 16]>>::Error;
+        fn borrowed(e: Borrowed) -> std::array::TryFromSliceError { e }
+        fn into_error(e: IntoError) -> std::array::TryFromSliceError { e }
+        fn recover(e: <[u8; 2] as TryFrom<Vec<u8>>>::Error) -> Vec<u8> { e }
+        fn main() {}
+    "#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for projection in [
+        "[u8; 2] as TryFrom<&'static [u16]>",
+        "[String; 2] as TryFrom<&'static [String]>",
+        "&'static mut [u8; 2] as TryFrom<&'static [u8]>",
+        "[u8; 2] as TryFrom<Vec<u16>>",
+    ] {
+        let source = format!("type E = <{projection}>::Error; fn f(_: E) {{}} fn main() {{}}");
+        assert!(!check(&source).is_empty(), "{projection}");
+    }
+}
+
+#[test]
 fn generic_try_into_requires_the_try_from_impls_bounds() {
     let src = include_str!("acg/generic_try_into_from_try_from.rs");
     for bad in [
