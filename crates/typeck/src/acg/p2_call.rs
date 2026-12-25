@@ -347,6 +347,14 @@ impl Cx<'_> {
         matches!(self.peek(r).map(|t| self.strip_refs(t)), Some(Ty::Struct(sid)) if self.prog.drop_impls.contains(&self.prog.base_of(sid)))
     }
 
+    fn collection_key_lookup(&self, id: u32) -> bool {
+        let n = self.prog.names[id as usize].as_str();
+        let (ty, m) = n.split_once("::").unwrap_or(("", n));
+        matches!(ty, "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
+            && matches!(m, "get" | "get_mut" | "get_key_value" | "contains_key" | "contains" | "remove" | "remove_entry" | "take")
+            && self.prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i >= self.prog.prelude_from)
+    }
+
     /// The key type K of `r`, a prelude `HashMap<K, _>` / `HashSet<K>` / `BTreeSet<K>` (through
     /// references) whose K is a program's type with an `impl Borrow<Q> for K`, and those impls' `borrow`s with their Q
     /// (#304). Only where m is a lookup or removal method of that collection.
@@ -17878,7 +17886,11 @@ impl Cx<'_> {
                 }
             }
             if ref_result {
-                let independent = self.prog.item_of[id as usize].is_some_and(|item| item < self.prog.prelude_from)
+                // A lookup borrows its key only through the call, even
+                // when that borrow comes from xs[i].as_str(). References
+                // returned by get or get_mut come from the collection.
+                let lookup_key = i + skip == 1 && self.collection_key_lookup(id);
+                let independent = lookup_key || self.prog.item_of[id as usize].is_some_and(|item| item < self.prog.prelude_from)
                     && sig0.generics.is_empty()
                     && sig0.ret_from >> 63 != 0
                     && !store_args.contains(&(i + skip))
@@ -18376,13 +18388,7 @@ impl Cx<'_> {
             // Rc's eq and hash read only the value: the pair's address is the key's, nothing to drop)
             // (only for the prelude's collections' lookups, which hash and compare the key alone: no other callee may
             // take the pair for an Rc, whose counts it would read)
-            let lookup = || {
-                let n = self.prog.names[id as usize].as_str();
-                let (ty, m) = n.split_once("::").unwrap_or(("", n));
-                matches!(ty, "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
-                    && matches!(m, "get" | "get_mut" | "get_key_value" | "contains_key" | "contains" | "remove" | "remove_entry" | "take")
-                    && self.prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i >= self.prog.prelude_from)
-            };
+            let lookup = || self.collection_key_lookup(id);
             if let (Ty::Ref(_, Ty::Struct(ws)), Ty::Ref(_, gi @ (Ty::Str | Ty::Slice(_))), Some(_)) = (want, t, v) {
                 if self.prog.is_prelude_rc(self.prog.base_of(*ws)) && self.prog.structs[*ws as usize].args.first() == Some(gi) && lookup() {
                     t = want;
