@@ -5956,9 +5956,17 @@ impl Cx<'_> {
             }
         }
         self.cast_expected = (method == "cast" && gargs.is_empty()).then_some(expected).flatten();
+        let start = self.bk_mark();
         let r = self.builtin_method(e, expected);
         self.cast_expected = None;
         if let Some(r) = r? {
+            if matches!(method, "to_vec" | "to_owned") && self.bk_on() && self.bk.level >= 2
+                && let Ty::Struct(vec) = r.1 && self.std_struct_name(vec) == "Vec"
+                && let Some(Ty::Slice(elem) | Ty::Array(elem, _)) = self.peek(recv).map(|t| self.strip_refs(t))
+                && self.bk_ty(*elem).1
+            {
+                self.bk_slice_copies(e, recv, *elem, start);
+            }
             self.rg_builtin(e, recv, r.1);
             return Ok(r);
         }
