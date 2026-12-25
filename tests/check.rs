@@ -1141,6 +1141,20 @@ fn call(f: Callback, n: Count) -> Count { unsafe { f(n) } }
 }
 
 #[test]
+fn assignment_coerces_the_constructor_argument_only() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let valid = include_str!("acg/boxed_assignment_coercion.rs");
+    let diagnostics = session.check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let stored = valid.replace("t = Some(inner);", "let boxed = Some(inner); t = boxed;");
+    let wrong = valid.replace("20u32", "20u64");
+    for source in [stored, wrong] {
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn fn_trait_bounds_check_function_item_signatures() {
     let declarations = r##"
 extern "C" fn foreign() {}

@@ -661,6 +661,31 @@ impl<'p> Solver<'p> {
 
     pub(crate) fn unify_assigned(&mut self, target: u32, source: u32) {
         let (target, source) = (self.find(target), self.find(source));
+        // Assignment of Some(&Box<T>) to an Option<&T> can coerce the
+        // constructor argument. Linking the containers first would change
+        // the inferred destination to Option<&Box<T>> at its earlier uses.
+        if let (Some(Shape::Adt(a, left, count)), Some(Shape::Adt(b, right, n))) =
+            (self.shape[target as usize], self.shape[source as usize])
+            && a == b && count == n
+        {
+            for index in 0..count {
+                let dest = self.find(self.adt_args[(left + index) as usize]);
+                let src = self.find(self.adt_args[(right + index) as usize]);
+                let (Some(Shape::Ref(false, to)), Some(Shape::Ref(_, from))) =
+                    (self.shape[dest as usize], self.shape[src as usize]) else { continue };
+                let from = self.find(from);
+                if let Some(Shape::Bx(inner)) = self.shape[from as usize]
+                    && let Some(expected) = self.resolve(to)
+                    && self.resolve(inner) == Some(expected)
+                {
+                    // Keep constraints on the other parameters (e.g. Result's E).
+                    for i in 0..count {
+                        self.unify(self.adt_args[(left + i) as usize], self.adt_args[(right + i) as usize]);
+                    }
+                    return;
+                }
+            }
+        }
         if !self.coerce_object_reference(target, source) {
             self.unify_roots(target, source);
         }
