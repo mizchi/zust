@@ -586,7 +586,13 @@ fn native_c_result_scalar(prog: &Program, ty: Ty) -> Option<Type> {
     {
         return None;
     }
-    let [(_, field, 0)] = sd.fields.as_slice() else { return None };
+    // Generic ABI records can carry unused unit fields. They occupy no
+    // register, but the record must still match the scalar's full layout.
+    let mut fields = sd.fields.iter().filter(|(_, ty, _)| prog.size_align(*ty).0 != 0);
+    let (_, field, 0) = fields.next()? else { return None };
+    if fields.next().is_some() {
+        return None;
+    }
     if !matches!(field, Ty::I8 | Ty::U8 | Ty::I16 | Ty::U16 | Ty::I32 | Ty::U32 | Ty::I64 | Ty::U64 | Ty::F32 | Ty::F64)
         || prog.size_align(*field) != (sd.size, sd.align)
     {
