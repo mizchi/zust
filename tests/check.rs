@@ -4094,6 +4094,32 @@ fn closure_and_dyn_errors() {
 /// Using the check record across edits (ChkMemo) gives the same diagnostics as checking with a new Session each time.
 /// Keeps adding and removing statements that do / do not cause type errors in the bodies of the examples' fns (generic fns too)
 #[test]
+fn a_written_collect_preserves_owned_items_before_later_deref_coercions() {
+    let source = r#"
+fn read(text: &str) -> usize { text.len() }
+fn main() {
+    let inputs = ["foo", "ab"];
+    let lengths: Vec<usize> = inputs.iter().map(|v| v.to_string()).collect::<Vec<_>>()
+        .into_iter().map(|x| read(&x)).collect();
+    let names = || inputs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+    let values = names();
+    let found = values.iter().any(|x| read(x) > 1);
+    println!("{lengths:?} {found}");
+}"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("Vec<_>", "Vec<&str>"),
+        source.replace("Vec<_>", "Vec<u32>"),
+        source.replace("text: &str", "text: &[u8]"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(!diagnostics.is_empty(), "{invalid}");
+    }
+}
+
+#[test]
 fn check_memo_matches_fresh_check() {
     edits_match_fresh_check(false);
 }

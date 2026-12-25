@@ -11484,7 +11484,7 @@ impl Inf<'_> {
             // (the collection's elements from the item, as at the other `collect`s below: `let v: Vec<_> =
             // it.collect()` of `it: &mut dyn Iterator<Item = &str>`, then `v[0].len()`)
             if n == "collect" {
-                self.collects.push((rv, result));
+                self.s.queue_collect(rv, result, !tf.is_empty());
             }
             return result;
         }
@@ -12353,7 +12353,7 @@ impl Inf<'_> {
                     // of `I: Iterator`, a `Vec<I::Item>`; std's `collect` only, not a method of that name of a trait
                     // of the program's, whose result need not hold the receiver's items)
                     if n == "collect" && self.prog.item_of[d as usize].is_none_or(|item| item >= self.prog.prelude_from) {
-                        self.collects.push((rv, result));
+                        self.s.queue_collect(rv, result, !tf.is_empty());
                     }
                     return result;
                 }
@@ -12714,7 +12714,7 @@ impl Inf<'_> {
         if n == "collect"
             && callee.is_none_or(|id| self.prog.item_of[id as usize].is_none_or(|item| item >= self.prog.prelude_from))
         {
-            self.collects.push((rv, r));
+            self.s.queue_collect(rv, r, !tf.is_empty());
         }
         // (`it.unzip()`: the two Vecs of the halves of its Item, `(usize, &str)` into `(Vec<usize>, Vec<&str>)`, as
         // rustc's `Extend` impls give them; the prelude's `unzip<A, B>` does not say so, and a use that coerces an
