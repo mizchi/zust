@@ -2134,9 +2134,10 @@ impl<T> Vec<T> {
     pub fn into_boxed_slice(self) -> Box<[T]> {
         // A null pointer is the None niche, even inside a tuple.
         // Match the aligned dangling pointer used by Box<[T]>::default.
-        let p = if self.ptr.is_null() { core::mem::align_of::<T>() as *mut T } else { self.ptr };
+        let p = self.ptr;
         let n = self.len;
         __core_forget(self);
+        let p = if p.is_null() { core::mem::align_of::<T>() as *mut T } else { p };
         unsafe { __core_transmute::<(*mut T, usize), Box<[T]>>((p, n)) }
     }
     pub fn fill_with<F: FnMut() -> T>(&mut self, make: F) {
@@ -4418,9 +4419,10 @@ impl String {
     }
     // (the bytes as a `Box<str>`: its pointer and length, as `Vec::into_boxed_slice` makes a `Box<[T]>`)
     pub fn into_boxed_str(self) -> Box<str> {
-        let p = if self.vec.ptr.is_null() { 1 as *mut u8 } else { self.vec.ptr };
+        let p = self.vec.ptr;
         let n = self.vec.len;
         __core_forget(self);
+        let p = if p.is_null() { 1 as *mut u8 } else { p };
         unsafe { __core_transmute::<(*mut u8, usize), Box<str>>((p, n)) }
     }
     // (any range of usize, `s.replace_range(..n, "")` too (iana-time-zone))
