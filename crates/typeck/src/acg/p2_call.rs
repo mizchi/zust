@@ -3425,7 +3425,7 @@ impl Cx<'_> {
         if self.user_code && self.explicit_trait.is_none() && self.prog.has_scoped_scalar_method(method) && !of_param()
             && let Some(receiver) = receiver_type
         {
-            let (line, column) = self.origin.diagnostic_pos(msp.at);
+            let (line, column) = self.origin.scope_pos(msp.at);
             let position = self.prog.trait_import_position(line, column.saturating_sub(1));
             // A binding extracted from a generic container can still use the
             // parameter's bounds after instantiation with a primitive.
@@ -7195,7 +7195,7 @@ impl Cx<'_> {
                     return Some(other);
                 }
                 let id = if self.user_code && !explicit && msp.at.line != 0 && prog.has_scoped_io_method(&name) {
-                    let (line, column) = self.origin.diagnostic_pos(msp.at);
+                    let (line, column) = self.origin.scope_pos(msp.at);
                     let position = prog.trait_import_position(line, column.saturating_sub(1));
                     prog.scoped_io_blanket_method(sid, &name, id, position).unwrap_or(id)
                 } else {
@@ -9627,7 +9627,7 @@ impl Cx<'_> {
         let target = if let Some(bound) = bound {
             bound
         } else {
-            let (line, column) = self.origin.diagnostic_pos(pos);
+            let (line, column) = self.origin.scope_pos(pos);
             let at = prog.trait_import_position(line, column.saturating_sub(1));
             let imported = prog.borrow_mut_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi)
                 .is_some_and(|&(_, _, mask)| mask != 0);
@@ -10351,7 +10351,7 @@ impl Cx<'_> {
             // A unit impl can come from a module imported at the call site,
             // including a dependency re-exported by an anonymous import.
             || (self.prog.user_traits.contains(tr) && (one_impl(tr) || !bound_on_unit(tr)) && {
-                let (line, column) = self.origin.diagnostic_pos(msp.at);
+                let (line, column) = self.origin.scope_pos(msp.at);
                 let position = self.prog.trait_import_position(line, column.saturating_sub(1));
                 self.prog.traits_imported_at(position).is_some_and(|visible| {
                     visible.iter().any(|name| name == tr.strip_prefix("__u_").unwrap_or(tr))

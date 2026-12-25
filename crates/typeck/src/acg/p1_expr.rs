@@ -12227,7 +12227,7 @@ impl Cx<'_> {
             && let [GArg::Ty(target)] = owner.args.as_slice()
             && match prefix {
                 [] => {
-                    let (line, column) = self.origin.diagnostic_pos(path.pos);
+                    let (line, column) = self.origin.scope_pos(path.pos);
                     let at = self.prog.trait_import_position(line, column.saturating_sub(1));
                     !path.global && self.prog.borrow_name_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi)
                         .is_some_and(|(_, _, imports)| !imports.is_empty())
@@ -13159,7 +13159,7 @@ impl Cx<'_> {
         if !self.user_code {
             return Ok(());
         }
-        let (line, column) = self.origin.diagnostic_pos(path.pos);
+        let (line, column) = self.origin.scope_pos(path.pos);
         let position = self.prog.trait_import_position(line, column.saturating_sub(1));
         if self.prog.ambiguous_number_from(path, &self.env, position) {
             let line = position.0;

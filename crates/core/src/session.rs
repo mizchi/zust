@@ -23782,7 +23782,7 @@ fn inline_bodies(a: &Analysis) -> acg::Inline {
                     inl.bodies.insert(id as u32, f);
                     let it = &a.items[ii as usize];
                     if ii < p.prelude_from {
-                        inl.user_origins.insert(id as u32, acg::ItemOrigin { line_base: it.line as u32 - 1, first_col: a.item_cols.get(ii as usize).copied().unwrap_or(0) });
+                        inl.user_origins.insert(id as u32, acg::ItemOrigin { scope_line_base: it.line as u32 - 1, line_base: it.line as u32 - 1, first_col: a.item_cols.get(ii as usize).copied().unwrap_or(0) });
                     }
                 }
             }
@@ -23808,7 +23808,7 @@ fn inline_bodies(a: &Analysis) -> acg::Inline {
             if ok {
                 inl.bodies.insert(id as u32, f);
                 if ii < p.prelude_from {
-                    inl.user_origins.insert(id as u32, acg::ItemOrigin { line_base: it.line as u32 - 1, first_col: a.item_cols.get(ii as usize).copied().unwrap_or(0) });
+                    inl.user_origins.insert(id as u32, acg::ItemOrigin { scope_line_base: it.line as u32 - 1, line_base: it.line as u32 - 1, first_col: a.item_cols.get(ii as usize).copied().unwrap_or(0) });
                 }
             }
         }
@@ -25536,7 +25536,7 @@ fn compile_body(a: &Analysis, insts: &Mutex<Insts>, id: u32, mode: &acg::Inline)
         a.line_shift(&*g, id)
     };
     let l0 = insts.lock().unwrap().fx_log.len();
-    let origin = acg::ItemOrigin { line_base: lb, first_col: a.item_cols.get(ii).copied().unwrap_or(0) };
+    let origin = acg::ItemOrigin { scope_line_base: it.line as u32 - 1, line_base: lb, first_col: a.item_cols.get(ii).copied().unwrap_or(0) };
     let (c, req) = acg::compile(&a.prog, insts, id, f, origin, mode)
         .map_err(|e| {
             if let Some((part, message)) = e.strip_prefix('\u{6}').and_then(|parts| parts.split_once('\u{6}'))

@@ -4811,3 +4811,32 @@ fn main() {
     let (_, err, code) = run(&target.join("app"), &dir, 0);
     assert_eq!(code, Some(0), "{err}");
 }
+
+#[test]
+fn dependency_instance_uses_its_local_trait_import_with_tagged_lines() {
+    // The app's glob would shadow the extension if we looked up the call
+    // using the crate-relative line encoded for the dependency's object.
+    let (actual, expected) = zustc_and_rustc(
+        "dep_local_trait_import",
+        &[
+            ("ws.txt", "lib ext ext.rs edition=2021\nlib dep dep.rs ext edition=2021\nbin app app.rs dep edition=2021\n"),
+            ("ext.rs", r#"
+pub trait ByteExt { fn extend_byte(self) -> u32; }
+impl ByteExt for u8 { fn extend_byte(self) -> u32 { self as u32 + 10 } }
+"#),
+            ("dep.rs", r#"
+pub fn decode<T>(byte: u8, _: T) -> u32 {
+    use ext::ByteExt;
+    byte.extend_byte()
+}
+"#),
+            ("app.rs", r#"
+mod extra { pub trait ByteExt {} }
+use extra::*;
+fn main() { println!("{}", dep::decode(4, 1u32)); }
+"#),
+        ],
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(actual, "14\n");
+}
