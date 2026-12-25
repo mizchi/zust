@@ -24563,6 +24563,16 @@ impl Program {
         } else {
             None
         };
+        // std forwards Iterator for &mut I. Select I's Iterator::Item
+        // before an unrelated blanket implementation's Item can win.
+        // In particular, a method named next alone is not sufficient.
+        if name == "Item" && tr.is_none_or(|tr| tr == "Iterator") && !self.user_traits.contains("Iterator")
+            && let Ty::Ref(true, inner @ Ty::Struct(_)) = t
+            && self.assoc_defs_named(name).any(|a| a.trait_name == "Iterator" && a.ngat == 0
+                && self.match_ty_exact(a.self_ty, *inner, &mut vec![None; a.ngen]))
+        {
+            return self.assoc_of_trait(*inner, name, "Iterator").or_else(|| self.assoc_of(*inner, name));
+        }
         // (an impl for the type itself before a blanket one, `impl WasmAbi for WasmSlice` before `impl<T: WasmPrimitive>
         // WasmAbi for T`: when both are written, the blanket impl's bounds leave the type out, or they would overlap)
         // (and first one whose self type is the type with no coercion: `impl Tr for &J` before `impl<T> Tr for *const T`)
