@@ -327,9 +327,11 @@ origin/main からの差分の行だけを変異させ、テストで見つか�
 
 ## CI とベンチマークのダッシュボード
 
-- `.github/workflows/ci.yml`: push と pull request ごとに、release ビルド、テスト
+- `.github/workflows/ci.yml`: main への push と、pull request への push ごとに、release ビルド、テスト
   (`cargo nextest run --release --workspace --profile ci` と doc テスト)、`tests/compare.sh`、tests/ui の一覧との比較を
-  走らせる。test ジョブは 2 つのランナーで同時に走る: どちらもワークスペースをビルドして、テストの半分
+  走らせる。新しい push は、pull request の実行は取り消すが、main の実行は取り消さない。main の実行は最後まで走り、
+  次に試すのはその間の push のうち最新のものだけになる (push ごとには試さない)。
+  test ジョブは 2 つのランナーで同時に走る: どちらもワークスペースをビルドして、テストの半分
   (`--partition slice:1/2` と `slice:2/2`、1 つおきのテスト) を動かし、その後、1 つ目は doc テスト・`tests/compare.sh`・
   cratebench・formal/connect・tests/ui の比較を、2 つ目は qemu での AArch64 を動かす (任意: そこでの失敗は警告になる)。
   部分に分けたテスト (`par::shards!`) は、部分の数が偶数なら、どちらの半分にも同じ数の部分が入る。test ジョブは
