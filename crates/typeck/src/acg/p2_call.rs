@@ -4617,6 +4617,16 @@ impl Cx<'_> {
             {
                 self.lets.insert(strip_paren(recv) as *const Expr as usize, result);
             }
+            if let Some(target @ Ty::Array(..)) = expected
+                && let Expr::MethodCall(conversion, ok, types, args, _) = strip_paren(recv)
+                && ok == "ok" && types.is_empty() && args.is_empty()
+                && let inner @ Expr::MethodCall(source, name, types, args, _) = strip_paren(conversion)
+                && name == "try_into" && types.is_empty() && args.is_empty()
+                && self.peek(source).is_some_and(|ty| matches!(self.strip_refs(ty), Ty::Slice(_)))
+                && let Some(result) = self.result_of(target, "TryFromSliceError")
+            {
+                self.lets.insert(inner as *const Expr as usize, result);
+            }
             let method_form = match strip_paren(recv) {
                 Expr::MethodCall(r2, m2, _, a2, _) if m2 == "try_into" && a2.is_empty() => Some(&**r2),
                 // (and the path call `u32::try_into(x)` / `TryInto::try_into(x)`, which is lowered as `x.try_into()`)
