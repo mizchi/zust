@@ -4659,8 +4659,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if sc.has("strip_prefix") {
             need.extend(["__PathStripPrefix", "__exr_path_strip_prefix", "StripPrefixError", "Error", "Formatter", "__FmtError", "__exr_path_trim_end"]);
         }
-        if sc.has("Path") && sc.any("Path", &|src| names_word(src, "Path")) {
-            need.insert("__exr_path_cmp");
+        if sc.has("Path") && sc.any("Path", &|src| names_word(src, "Path"))
+            || sc.has("PathBuf") && (sc.has("starts_with") || sc.has("ends_with") || sc.has("sort") || sc.has("sort_unstable"))
+        {
+            need.extend(["__exr_path_cmp", "as_path"]);
+            if sc.has("sort") || sc.has("sort_unstable") {
+                need.extend(["sort_by", "__exr_path_order", "__exr_path_buf_order"]);
+            }
             if sc.has("starts_with") { need.insert("__exr_path_starts_with"); }
             if sc.has("ends_with") { need.insert("__exr_path_ends_with"); }
         }
@@ -5027,6 +5032,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("match_indices") {
         need.extend(["__exr_str_match_indices", "__exr_str_match_indices_fn", "__MatchIndicesFn", "Iterator", "next"]);
     }
+    if need.contains("__MatchIndicesFn") && (need.contains("next_back") || need.contains("rev") || need.contains("DoubleEndedIterator")) {
+        need.extend(["CharIndices", "DoubleEndedIterator", "next_back"]);
+    }
     if need.contains("split_inclusive") {
         need.extend(["__exr_str_split_inclusive", "__exr_str_split_inclusive_char", "__exr_str_split_inclusive_fn", "__SplitInclusiveStr", "__SplitInclusiveFn", "Iterator", "next"]);
     }
@@ -5192,8 +5200,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("drain") && need.contains("VecDeque") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound", "DqIntoIter"]);
     }
-    // (String::replace_range and Vec::splice take any range of usize)
-    if need.contains("replace_range") || need.contains("splice") {
+    if need.contains("extract_if") {
+        need.extend(["__VecExtractIf", "__std_slice_range", "__std_slice_index_fail", "Iterator", "next", "Drop"]);
+    }
+    // These methods accept any range of usize.
+    if need.contains("replace_range") || need.contains("splice") || need.contains("extract_if") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
     cache.vec_drain = sc.has("vec::Drain");
@@ -6329,7 +6340,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("__rc_as_deref");
     }
     if need.contains("as_deref") {
-        need.extend(["Deref", "deref", "__exr_option_as_deref"]);
+        need.extend(["Deref", "deref", "__exr_option_as_deref", "__exr_result_as_deref"]);
     }
     if need.contains("__pin_from_box") {
         op_impls.push("From");

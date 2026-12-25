@@ -1,0 +1,13 @@
+16909060 None
+Some(42)
+[(2, "two")] [(0, "one")]
+Some(12)
+2 [0, 11, 3, 4, 5]
+[11, 3] [0, 4, 5]
+take 0
+drop 0
+take 2
+drop 2
+left 2
+drop 1
+drop 3

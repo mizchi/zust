@@ -23420,7 +23420,7 @@ pub fn synth_closure(c: &Expr, in_unsafe: bool) -> ItemFn {
     let unit = crate::parse::Ty::Tuple(vec![]);
     let mut params = vec![(Pat::Ident(false, false, "__env".into(), None), unit.clone())];
     let mut stmts = vec![];
-    for (i, (p, _)) in ps.iter().enumerate() {
+    for (i, (p, ty)) in ps.iter().enumerate() {
         let simple = matches!(p, Pat::Ident(false, _, _, None));
         let pin = if simple {
             p.clone()
@@ -23429,7 +23429,9 @@ pub fn synth_closure(c: &Expr, in_unsafe: bool) -> ItemFn {
             stmts.push(Stmt::Let(p.clone(), None, Some(acg::path_expr(&id)), None, crate::parse::pat_pos(p)));
             Pat::Ident(false, binds_ref_mut_of_place(p), id, None)
         };
-        params.push((pin, unit.clone()));
+        // Like closure_synth, preserve the written input for inference.
+        // In particular &Path and &str have the same lowered type.
+        params.push((pin, ty.clone().unwrap_or(crate::parse::Ty::Infer)));
     }
     // (the body's statements' starts, after the parameters' lets, each at its pattern)
     let mut spos = crate::parse::Spos::default();

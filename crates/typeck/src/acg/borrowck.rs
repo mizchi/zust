@@ -6451,6 +6451,27 @@ impl Cx<'_> {
         {
             return true;
         }
+        // A shared getter may return a reference stored in the receiver
+        // with an impl lifetime, independent of the closure's reborrow.
+        if keep_held && let Ty::Ref(_, Ty::Struct(sid)) = receiver
+            && let Expr::MethodCall(_, name, generics, args, _) = call
+            && generics.is_empty() && args.is_empty()
+            && self.prog.ref_own_method(receiver, name).is_none()
+            && self.prog.user_trait_methods(name).is_empty()
+            && let Some(id) = self.prog.self_method_of(*sid, name)
+            && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            && let sig = &self.prog.sigs[id as usize]
+            && sig.impl_trait.is_none() && sig.trait_of.is_none() && !sig.is_generic()
+            && matches!(sig.params.as_slice(), [Ty::Ref(false, Ty::Struct(s))] if s == sid)
+            && matches!(sig.ret, Ty::Ref(false, _))
+            && let Some(regions) = sig.regions.as_deref()
+            && let [input, output] = regions.slots.as_slice()
+            && input.first() == Some(&crate::types::R_ELIDED)
+            && regions.ret_proj.is_empty() && !output.is_empty()
+            && output.iter().all(|&code| code < regions.outer)
+        {
+            return true;
+        }
         let (Expr::MethodCall(_, name, generics, args, _), Ty::Struct(sid)) = (call, receiver) else { return false };
         // (a trait's method of the name that takes `&self` / `&mut self` comes after an inherent `&self` one, which the
         // receiver's type must have (below): bitflags' `Flags::contains` beside its types' own `contains`)
@@ -6552,6 +6573,39 @@ impl Cx<'_> {
         let Expr::MethodCall(slot, take, _, ys, _) = strip_paren(taken) else { return false };
         unwrap == "unwrap" && take == "take" && xs.is_empty() && ys.is_empty()
             && matches!(strip_paren(slot), Expr::Path(None, p) if super::ident_of(p) == Some(name))
+    }
+
+    /// A named closure can pick from a captured collection without
+    /// returning a borrow of its storage. After the first map copies out
+    /// of each item, later adapters only see those copies. Check that no
+    /// callback captures the collection a second time.
+    pub(crate) fn bk_copies_capture_items(&self, callback: &Expr, name: &str, item: Ty) -> bool {
+        let Expr::Closure(_, _, _, body, _) = callback else { return false };
+        let mut call = match strip_paren(body) {
+            Expr::Block(None, false, block) => {
+                let [crate::parse::Stmt::Expr(value, false)] = block.stmts.as_slice() else { return false };
+                strip_paren(value)
+            }
+            call => call,
+        };
+        for _ in 0..16 {
+            let Expr::MethodCall(recv, method, _, args, _) = call else { return false };
+            if args.iter().any(|arg| has_macro(arg) || crate::ast_closure::free_vars(arg).iter().any(|var| var == name)) {
+                return false;
+            }
+            call = strip_paren(recv);
+            if let Expr::MethodCall(source, iter, _, inputs, _) = call
+                && iter == "iter" && inputs.is_empty()
+                && matches!(strip_paren(source), Expr::Path(None, p) if ident_of(p) == Some(name))
+            {
+                return match (method.as_str(), args.as_slice()) {
+                    ("copied", []) => is_copy(self.prog, item, 0),
+                    ("map", [f @ Expr::Closure(..)]) => self.bk_callback_copies_referent(Ty::Ref(false, super::intern(item)), f),
+                    _ => false,
+                };
+            }
+        }
+        false
     }
 
     pub(crate) fn bk_maps_capture_by_value(&self, callback: &Expr, name: &str) -> bool {

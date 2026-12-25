@@ -1308,6 +1308,22 @@ fn main() {}
 }
 
 #[test]
+fn slice_array_conversion_checks_elements_and_extract_if_holds_the_vector() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, no_cache: true, ..Options::default() }).check(src);
+    let accepted = check(r#"fn view(s: &[String]) -> &[String; 1] { s.try_into().unwrap() }
+fn main() {}"#);
+    assert!(accepted.is_empty(), "{accepted:?}");
+    for (source, message) in [
+        ("fn read(s: &[u16]) -> Option<u32> { Some(u32::from_le_bytes(s.try_into().ok()?)) }", "mismatched types"),
+        ("fn take(s: &[String]) -> [String; 1] { s.try_into().unwrap() }", "Copy"),
+        ("fn f(){ let mut v = vec![1, 2]; let mut it = v.extract_if(.., |x| *x == 1); v.push(3); let _ = it.next(); }", "borrow"),
+    ] {
+        let ds = check(&format!("{source}\nfn main() {{}}"));
+        assert!(ds.iter().any(|d| d.msg.contains(message)), "{source}: {ds:?}");
+    }
+}
+
+#[test]
 fn slice_equality_leaves_an_empty_array_ambiguous_with_two_element_impls() {
     let source = r#"
 struct Other;
@@ -2692,6 +2708,22 @@ fn main() {
     let wrong = source.replace("impl L for Vec<C> {}\n", "");
     let diagnostics = session.check(&wrong);
     assert!(diagnostics.first().is_some_and(|d| d.line == 14 && d.msg.contains("`C: PartialEq`")), "{diagnostics:?}");
+}
+
+#[test]
+fn conditional_iterator_arguments_and_string_comparisons_remain_typed() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let source = include_str!("acg/iterator_branch_arguments.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    for invalid in [
+        source.replace("&[] }", "&[0u16] }"),
+        source.replace(r#"matches(0, "first")"#, "matches(0, 42)"),
+        source.replace(r#"skip("last")"#, r#"skip("last") && skip(String::new())"#),
+    ] {
+        let ds = check(&invalid);
+        assert!(ds.iter().any(|d| d.msg.contains("mismatched types")), "{ds:?}");
+    }
 }
 
 #[test]

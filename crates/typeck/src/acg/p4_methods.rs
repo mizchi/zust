@@ -889,12 +889,16 @@ impl Cx<'_> {
                     return err(SP, "cannot infer the target type of `try_into`");
                 };
                 // (`&s[..]` → `&[T; N]` / `&mut [T; N]` stays a reference (no copy))
-                let (n, by_ref) = match dt {
-                    Ty::Array(_, n) => (n, false),
-                    Ty::Ref(_, Ty::Array(_, n)) => (*n, true),
+                let (target, n, by_ref) = match dt {
+                    Ty::Array(target, n) => (*target, n, false),
+                    Ty::Ref(_, Ty::Array(target, n)) => (**target, *n, true),
                     _ => return err(SP, "`try_into` on a slice is only supported into arrays"),
                 };
-                let (base, len, _) = self.indexable(&*mc_recv)?;
+                let (base, len, elem) = self.indexable(&*mc_recv)?;
+                self.same(SP, elem, target)?;
+                if !by_ref && !self.bk_ty(elem).0 {
+                    return err(SP, "converting a slice to an owned array requires Copy elements");
+                }
                 let out = self.temp(Ty::Struct(rs));
                 let vs = &self.prog.structs[rs as usize].variants;
                 let okv = vs.iter().position(|v| v.name == "Ok").unwrap();

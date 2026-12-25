@@ -1418,6 +1418,28 @@ fn main() {}"#;
 }
 
 #[test]
+fn copying_items_out_of_a_captured_vector_preserves_only_their_underlying_loans() {
+    let src = include_str!("acg/guarded_candidate_lookup.rs");
+    errors_at(src, &[], "copied candidate references survive the vector");
+    for items in [
+        "v.iter().map(|s| s.as_str()).next()",
+        "v.iter().map(|s| &s[..]).next()",
+        "v.iter().map(|s| s.len()).map(|_| v[0].as_str()).next()",
+        "v.iter().map(|_| v[0].as_str()).next()",
+    ] {
+        let src = format!(r#"fn pick(s: &str) -> Option<&str> {{
+    let v = vec![s.to_owned()];
+    let find = || {items};
+    let selected = find()?;
+    Some(selected)
+}}
+fn main() {{}}"#);
+        let errors = check(&src);
+        assert!(errors.iter().any(|(_, m)| m.contains("E0373")), "{items}: {errors:?}");
+    }
+}
+
+#[test]
 fn named_lookup_results_borrow_the_receiver_but_not_an_elided_key() {
     let src = r#"struct Table(String);
 impl Table {
@@ -26714,6 +26736,23 @@ fn leak<'a>(v: &'a Vec<&'a str>) -> Result<&'a str, &'a String> {
 fn main() {}
 "#;
     errors_at(leak, &[(5, "E0515")], "the error still holds the reference");
+}
+
+#[test]
+fn temporary_borrows_are_separate_from_references_retained_by_the_result_or_receiver() {
+    let src = include_str!("acg/owned_callback_results.rs");
+    let valid = check_ed(src, 2024);
+    assert!(valid.is_empty(), "{valid:?}");
+    for (from, to, message) in [
+        ("add<'t>", "add<'t: 'c>", "text"),
+        ("fn nodes(&self) -> &'a", "fn nodes(&self) -> &", "self.count"),
+        ("fn nodes(&self)", "fn nodes(&'a self)", "self.count"),
+        ("let key = Name", "let map = HashMap::from([(Name(b\"a\".to_vec()), 1u32)]); let key = Name", "map"),
+    ] {
+        let invalid = src.replace(from, to);
+        let errors = check_ed(&invalid, 2024);
+        assert!(errors.iter().any(|(_, m)| m.contains(&format!("`{message}`"))), "{from}: {errors:?}");
+    }
 }
 
 #[test]

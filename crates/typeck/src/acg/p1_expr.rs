@@ -3950,7 +3950,9 @@ impl Cx<'_> {
                 // (`o.try_into()?` / `o.try_into().ok()?` for an integer the use asks for: that integer, as for
                 // `.try_into().unwrap()`. An argument of a path call made a method call (`u8::checked_mul(x,
                 // o.try_into().ok()?)`, #306) is lowered from a copy, which has no inference record of its own)
-                if let Some(t) = expected.filter(|t| t.is_int()) {
+                // The same context supplies N for a slice converted into
+                // an array, e.g. u64::from_le_bytes(bytes.try_into().ok()?).
+                if let Some(t) = expected.filter(|t| t.is_int() || matches!(t, Ty::Array(..))) {
                     let inner = match strip_paren(x) {
                         Expr::MethodCall(r, m, _, a, _) if m == "ok" && a.is_empty() => strip_paren(r),
                         y => y,
@@ -6400,7 +6402,10 @@ impl Cx<'_> {
                                     && self.prog.user_trait_methods("clone").is_empty(),
                                 _ => false,
                             };
-                            if crate::ast_closure::index_copy_uses_only(c, &name, &cloned) {
+                            if crate::ast_closure::index_copy_uses_only(c, &name, &cloned)
+                                || (matches!(lt, Ty::Array(..)) || matches!(lt, Ty::Struct(s) if self.std_struct_name(s) == "Vec"))
+                                    && element.is_some_and(|t| self.bk_copies_capture_items(c, &name, t))
+                            {
                                 self.bk.confined.insert(ln, sid);
                                 self.bk.confined_as.insert(ln, local);
                                 continue;

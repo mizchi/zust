@@ -14,11 +14,11 @@ export LC_ALL=C
 inputs=(tests/probe/*.rs examples/*.rs crates/*/src/*.rs)
 "$out/reference" "${inputs[@]}" > "$out/expected"
 test "$(grep -c '^file ' "$out/expected")" -eq "${#inputs[@]}"
-"$seed" check --edition=2024 --no-cache "$src"
+"$seed" check --edition=2024 --no-cache -j 4 "$src"
 for opt in debug release; do
     flags=()
     if [ "$opt" = release ]; then flags+=(-O); fi
-    "$seed" --edition=2024 --no-cache "${flags[@]}" "$src" -o "$out/$opt"
+    "$seed" --edition=2024 --no-cache -j 4 "${flags[@]}" "$src" -o "$out/$opt"
     "$out/$opt" "${inputs[@]}" > "$out/$opt.out"
     diff -u "$out/expected" "$out/$opt.out"
     echo "ok syntax $opt (${#inputs[@]} inputs)"
