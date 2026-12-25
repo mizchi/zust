@@ -3331,6 +3331,114 @@ fn loop_loans_end_at_break_and_ref_patterns_copy_out_referents() {
 }
 
 #[test]
+fn and_then_can_map_a_captured_result_by_value() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // object::read::archive builds a symbol from two fallible lookups.
+    let valid = "struct Symbol<'a> { name: &'a [u8], offset: u32 }
+        fn f<'a>(offset: Result<&u32, ()>, n: &'a [u8]) -> Option<Result<Symbol<'a>, ()>> {
+            let name = Ok::<_, ()>(n);
+            Some(offset.and_then(|m| {
+                name.map(|name| Symbol { name, offset: *m })
+            }))
+        } fn main() {}";
+    let ds = check(valid);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&valid.replace("let name =", "let buf = n.to_vec(); let n = buf.as_slice(); let name ="));
+    assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{ds:?}");
+    let ds = check("fn f(n: &u8) -> Option<&Option<&u8>> {
+        let name = Some(n);
+        Some(1).and_then(|_| name.map(|_| &name))
+    } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("E0373")), "{ds:?}");
+}
+
+#[test]
+fn and_then_keeps_error_captures_only_if_the_error_can_hold_them() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // csv converts UTF-8 errors with a method of the record reader.
+    let ds = check("struct Reader<'a> { bytes: &'a [u8], index: u32 }
+        impl<'a> Reader<'a> {
+            fn next(&mut self) -> Result<&'a [u8], u32> { Ok(self.bytes) }
+            fn error(&self) -> u32 { self.index }
+            fn field(&mut self) -> Result<&'a str, u32> {
+                self.next().and_then(|bytes| {
+                    std::str::from_utf8(bytes).map_err(|_| self.error())
+                })
+            }
+        }
+        fn main() {}");
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check("fn f<'a>(bytes: &'a [u8]) -> Result<&'a str, &'a u32> {
+        let local = 42;
+        Ok(bytes).and_then(|b| std::str::from_utf8(b).map_err(|_| &local))
+    } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("E0373")), "{ds:?}");
+    let ds = check("fn f(bytes: &[u8]) -> Result<&str, u32> {
+        let local = bytes.to_vec();
+        Ok::<_, u32>(bytes).and_then(|_| std::str::from_utf8(&local).map_err(|_| 1))
+    } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("local")), "{ds:?}");
+}
+
+#[test]
+fn and_then_copying_a_reference_field_keeps_the_underlying_loan() {
+    for (binding, capture) in [("", ""), ("let holder = &holder;", ""), ("", "move ")] {
+        for bytes in ["input", "&local"] {
+            let src = format!("struct Holder<'a> {{ bytes: &'a [u8] }}
+                fn f(input: &[u8]) -> Result<&str, u32> {{
+                    let local = input.to_vec();
+                    let holder = Holder {{ bytes: {bytes} }};
+                    {binding}
+                    Ok::<_, u32>(input).and_then({capture}|_| {{
+                        std::str::from_utf8(holder.bytes).map_err(|_| 1)
+                    }})
+                }}
+                fn main() {{}}");
+            let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&src);
+            if bytes == "input" {
+                assert!(ds.is_empty(), "{src}: {ds:?}");
+            } else {
+                assert!(ds.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("local")), "{src}: {ds:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn and_then_keeps_the_loans_of_the_collection_selected_by_its_callback() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check("fn f(s: &[i32]) -> Option<&i32> {
+        let mut v = vec![1];
+        let val = v.first().and_then(|x| s.iter().find(|p| **p == *x));
+        v.clear();
+        val
+    } fn main() {}");
+    assert!(ds.is_empty(), "{ds:?}");
+    for (expr, error) in [
+        ("s.first().and_then(|x| v.iter().find(|p| **p == *x))", "closure may outlive"),
+        ("s.first().and_then(|_| v.first())", "closure may outlive"),
+        ("s.first().and_then(move |_| v.last())", "cannot return a reference"),
+        ("Ok::<_, ()>(s).and_then(|_| v.first().ok_or(())).ok()", "closure may outlive"),
+        ("v.first().and_then(|x| Some(x))", "cannot return a reference"),
+    ] {
+        let ds = check(&format!("fn f(s: &[i32]) -> Option<&i32> {{ let v = vec![1]; {expr} }} fn main() {{}}"));
+        assert!(ds.iter().any(|d| d.msg.contains(error)), "{expr}: {ds:?}");
+    }
+    let ds = check("fn f(s: &[Vec<u8>]) -> Option<&u8> {
+        let v = s.to_vec();
+        v.first().and_then(|s| s.first())
+    } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("cannot return a reference")), "{ds:?}");
+    let ds = check(r#"fn f(s: &[i32]) {
+        let mut v = vec![1];
+        let val = s.first().and_then(|x| v.iter().find(|p| **p == *x));
+        v.clear();
+        println!("{:?}", val);
+    } fn main() {}"#);
+    assert!(ds.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{ds:?}");
+}
+
+#[test]
 fn a_callback_reborrowing_through_a_shared_reference_copies_it_out() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     let program = |body: &str| format!("use std::collections::HashMap; struct E(u32); struct A<'a> {{ m: HashMap<u8, &'a E>, n: u32 }}
