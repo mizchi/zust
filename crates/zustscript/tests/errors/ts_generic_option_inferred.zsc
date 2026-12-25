@@ -1,0 +1,4 @@
+// expect: `List<Option<f64>>`: `List` is a TS type
+import type { List } from "../ts/unsupported.ts";
+fn all<T>(items: Array<T>) -> List<T> { List { items } }
+export fn f(x: Option<f64>) -> i32 { let xs = all([x]); xs.items.len() }

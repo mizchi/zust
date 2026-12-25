@@ -1,0 +1,4 @@
+// expect: `Rename<Option<f64>>`: `Rename` is a TS type
+// (`kids: List<List<T>>` has a `List<Option<f64>>` in it)
+import type { List, Rename } from "../ts/unsupported.ts";
+export fn f(xs: Rename<Option<f64>>) -> i32 { xs.kids.items.len() }

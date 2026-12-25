@@ -230,7 +230,7 @@ fn untag_lines(e: &str, shift: u32) -> String {
     let mut i = 0;
     while i < b.len() {
         // (a number followed by `:` and a digit, at the start or after `at ` / ` (at `)
-        let at_start = i == 0 || e[..i].ends_with("at ");
+        let at_start = i == 0 || b[i - 1] == b'\n' || e[..i].ends_with("at ");
         if at_start && b[i].is_ascii_digit() {
             let mut j = i;
             while j < b.len() && b[j].is_ascii_digit() {
@@ -4181,8 +4181,9 @@ impl Session {
             if standalone && ol == 0 && let Some(e) = expr_lints::check(&src, src0, &items[..user_src], &marks) {
                 return Err(e);
             }
-            if let Some(around) = parens::levels_around(own0, offset, "unused_parens", true) {
-                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, ol, parens::crate_levels(own0), &around,
+            for lint in ["unused_parens", "unused_braces"] {
+                let Some(around) = parens::levels_around(own0, offset, lint, true) else { continue };
+                if let Some(e) = parens::first_unused(&src, src0, &items[..user_src], &marks, ol, lint, parens::crate_levels(own0, lint), &around,
                     &|| self.expansion_locations(src0).map(|(_, spans)| spans)) {
                     return Err(e);
                 }
@@ -4354,7 +4355,9 @@ impl Session {
                         let Some(&start) = starts.get((pos.line as usize).wrapping_sub(1)) else { continue };
                         if denied(start + pos.col as usize, &levels, true, false) {
                             let line = it.line + pos.line as usize - 1;
-                            return Err(format!("{line}:{}: value assigned to `{name}` is never read (unused_assignments)", pos.col as usize + 1));
+                            let first = if start == 0 { it.start - src[..it.start].rfind('\n').map_or(0, |p| p + 1) } else { 0 };
+                            let col = first + pos.col as usize + 1;
+                            return Err(format!("{line}:{col}: value assigned to `{name}` is never read (unused_assignments)"));
                         }
                     }
                 }
@@ -4794,6 +4797,10 @@ impl Session {
         // evaluation cannot; rustc's E0133 is on the same line)
         if let Some((ci, n)) = extern_static_in_value(&prog) {
             let line = items.get(prog.consts[ci].item as usize).map_or(0, |it| it.line);
+            // A runtime call is invalid before evaluating its arguments.
+            if let Some(error) = non_const_initializer_call(&prog, &prog.consts[ci], src0, line) {
+                return Err(error);
+            }
             return Err(format!("{line}:1: cannot access extern static `{n}` (E0080)"));
         }
         // For traits of one name in two modules, lookup uses the crate's own source before module flattening.
@@ -15783,7 +15790,7 @@ fn attrs_on_inline_module(
 fn lint_forbid_group(name: &str) -> Option<&'static str> {
     match name {
         "dead_code" | "unused_attributes" | "unused_imports" | "unused_variables" | "unused_mut"
-        | "unused_parens" | "unused_must_use" | "unused_allocation" | "unreachable_code" | "unreachable_patterns" => Some("unused"),
+        | "unused_parens" | "unused_braces" | "unused_unsafe" | "unused_assignments" | "unused_must_use" | "unused_allocation" | "unreachable_code" | "unreachable_patterns" => Some("unused"),
         "non_snake_case" | "non_camel_case_types" | "non_upper_case_globals" => Some("nonstandard_style"),
         "deprecated" | "while_true" | "forbidden_lint_groups" | "improper_ctypes" | "improper_ctypes_definitions"
         | "bare_trait_objects" | "overflowing_literals" | "unused_lifetimes" | "trivial_casts" | "trivial_numeric_casts"
@@ -18558,7 +18565,8 @@ fn private_path(
     };
     let restricted_globs = !unknown_mods && imps.iter().skip(1).flatten()
         .any(|x| x.glob == 2 && !matches!(x.vis, PVis::Pub | PVis::Crate));
-    let reexp_on = !unknown_mods && mods.len() > 1 && imps.iter().flatten().any(|x| x.glob <= 1 && !matches!(x.vis, PVis::Priv));
+    let reexp_on = !unknown_mods && mods.len() > 1 && (imps.iter().flatten().any(|x| x.glob <= 1 && !matches!(x.vis, PVis::Priv))
+        || (1..own_tokens).any(|k| t(k) == b"use" && matches!(t(k - 1), b"pub" | b")")));
     // (E0603 / E0423 / E0532: the tuple structs of modules other than the crate root with a field that is not `pub`,
     // whose constructor is as visible as that field)
     let ctor_names: FxSet<&[u8]> = if unknown_mods {
@@ -19027,10 +19035,30 @@ fn private_path(
                 }
                 // Block-scoped imports have no entry in the module table,
                 // but the visibility of each segment is still checked.
-                if !imp_at.contains_key(&k) && !imp_priv_names.is_empty() && let Some(a) = amb.as_mut() {
+                if !imp_at.contains_key(&k) && let Some(a) = amb.as_mut() {
+                    let vis = if !reexp_on {
+                        PVis::Priv
+                    } else if t(k.wrapping_sub(1)) == b"pub" {
+                        PVis::Pub
+                    } else if t(k.wrapping_sub(1)) == b")"
+                        && let Some(open) = (1..k).rev().find(|&j| matches!(t(j), b"(" | b"{" | b";"))
+                        && t(open - 1) == b"pub" && close[open] == k - 1
+                    {
+                        match t(open + 1) {
+                            b"super" => PVis::Super,
+                            b"crate" => PVis::Crate,
+                            b"in" => PVis::In((open + 2..k - 1).filter(|&j| is_id(j)).map(t).collect()),
+                            _ => PVis::Priv,
+                        }
+                    } else {
+                        PVis::Priv
+                    };
                     for leaf in &leaves {
-                        if leaf.segs.len() > 1 && leaf.segs.iter().any(|&idx| imp_priv_names.contains(t(idx))) {
+                        if !imp_priv_names.is_empty() && leaf.segs.len() > 1 && leaf.segs.iter().any(|&idx| imp_priv_names.contains(t(idx))) {
                             keep(a.import_privacy(m, &leaf.segs, injected || lead, false));
+                        }
+                        if leaf.glob == 0 && !leaf.segs.is_empty() && !matches!(vis, PVis::Priv) {
+                            keep(a.reexport(m, &leaf.segs, injected || lead, &vis));
                         }
                     }
                 }
@@ -30511,9 +30539,18 @@ impl Session {
         // (a name a macro call's argument writes, reported at the call (`foo!(\n    x\n)` of `($id:ident) => { $id }`):
         // at the argument, as rustc)
         for x in d.iter_mut().zip(&placed).filter(|&(_, &placed)| !placed).map(|(x, _)| x) {
+            (x.line, x.col) = const_error_position(src, x.line, x.col, &x.msg);
             // Pattern positions are measured after qualifying imported variants.
             if x.msg.ends_with("(E0408)") {
                 x.col = self.ctx.map.fix_col(x.line as u32, x.col.saturating_sub(1) as u32) as usize + 1;
+            }
+            if x.msg.ends_with("(E0005)") && let Some(row) = src.lines().nth(x.line.saturating_sub(1))
+                && let Some((offset, _)) = row.char_indices().nth(x.col.saturating_sub(1))
+                && let Some(rest) = row[offset..].strip_prefix("let")
+            {
+                let start = rest.as_ptr().addr() - src.as_ptr().addr();
+                let pos = crate::parse::pos_at(src, skip_space(src.as_bytes(), start), crate::parse::Pos { line: 1, col: 0 });
+                (x.line, x.col) = (pos.line as usize, pos.col as usize + 1);
             }
             if let Some(n) = x.msg.strip_prefix("cannot find value `").and_then(|r| r.split('`').next()) {
                 if let Some((l, c)) = macro_arg_at(src, x.line, x.col, n) {
@@ -30793,6 +30830,7 @@ impl Session {
                                         }
                                     }
                                 }
+                                None if e.ends_with("(E0408)") => errs.extend(e.lines().map(str::to_owned)),
                                 None => errs.push(const_err_line(e, src, &a)),
                             }
                             ok = false;
@@ -30878,6 +30916,37 @@ struct CheckedBodies {
     memo: Option<ChkMemo>,
     n_memo: usize,
     rec_missed: Vec<String>,
+}
+
+// Loan checking records the start of a let statement. Point a const
+// destructor error at its binding, even when separated by a comment.
+fn const_error_position(src: &str, line: usize, col: usize, diagnostic: &str) -> (usize, usize) {
+    let original = (line, col);
+    if !diagnostic.ends_with("(E0493)") && !diagnostic.starts_with("pointers cannot be cast to integers") {
+        return original;
+    }
+    let Some(row) = src.lines().nth(line.saturating_sub(1)) else { return original };
+    let Some((offset, _)) = row.char_indices().nth(col.saturating_sub(1)) else { return original };
+    if diagnostic.ends_with("(E0493)") && row[offset..].starts_with("let") {
+        let start = row.as_ptr().addr() - src.as_ptr().addr() + offset;
+        let text = &src[start..];
+        let mut i = skip_space(text.as_bytes(), 3);
+        for modifier in ["ref", "mut"] {
+            if text[i..].strip_prefix(modifier).is_some_and(|rest| rest.starts_with(char::is_whitespace)) {
+                i = skip_space(text.as_bytes(), i + modifier.len());
+            }
+        }
+        if text[i..].starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            let pos = crate::parse::pos_at(text, i, crate::parse::Pos { line: line as u32, col: col.saturating_sub(1) as u32 });
+            return (pos.line as usize, pos.col as usize + 1);
+        }
+    } else if diagnostic.starts_with("pointers cannot be cast to integers") {
+        // Expr::Ref stores only the operand's position.
+        if let Some(prefix) = row[..offset].trim_end().strip_suffix('&') {
+            return (line, prefix.chars().count() + 1);
+        }
+    }
+    original
 }
 
 /// Check concrete constant initializers even if no function refers to them. An associated
@@ -41651,6 +41720,36 @@ fn attr_gate(name: &str, args: &[&str]) -> Option<(&'static str, String)> {
         }
         _ => None,
     }
+}
+
+fn non_const_initializer_call(prog: &Program, c: &crate::program::ConstDef, src: &str, line: usize) -> Option<String> {
+    use crate::parse::{Expr, Pos, parse_expr_at, pos_at};
+    let start = const_init_eq(src, &c.name, Some(line), Some(&c.expr))? + 1;
+    let end = const_expression_end(src, start, b';');
+    let at = pos_at(src, start, Pos { line: 1, col: 0 });
+    let expr = parse_expr_at(&src[start..end], at).ok()?;
+    fn direct_call(expr: &Expr) -> Option<&crate::parse::Path> {
+        let mut value = expr;
+        while let Expr::Paren(x) | Expr::Cast(x, _) | Expr::Unary(_, x, _) | Expr::Ref(_, x) | Expr::RawRef(_, x) = value {
+            value = x;
+        }
+        let Expr::Call(callee, _) = value else { return None };
+        let Expr::Path(None, path) = crate::acg::strip_paren(callee) else { return None };
+        Some(path)
+    }
+    // Resolve in the prepared, module-qualified source. Keep the
+    // written call for its spelling and diagnostic position.
+    let path = direct_call(&expr)?;
+    let prepared = crate::parse::parse_expr(&c.expr).ok()?;
+    let resolved = direct_call(&prepared)?;
+    let id = prog.fn_by_p(&crate::program::PPath::of(resolved), None)? as usize;
+    let sig = prog.sigs.get(id)?;
+    if sig.is_const || sig.self_ty.is_some() || prog.item_of.get(id).copied().flatten()? >= prog.prelude_from {
+        return None;
+    }
+    let name = path.segs.iter().map(|seg| seg.name.as_str()).collect::<Vec<_>>().join("::");
+    let context = if c.stat.is_some() { "statics" } else { "constants" };
+    Some(format!("{}:{}: cannot call non-const function `{name}` in {context} (E0015)", path.pos.line, path.pos.col + 1))
 }
 
 /// A const or a static of the program's whose value names an extern block's static: (its index, the static's name).

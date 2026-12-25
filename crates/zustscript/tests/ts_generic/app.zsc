@@ -1,0 +1,48 @@
+// TS's types with type parameters, by name and in others (tests/examples.rs: ts_generics)
+import type { Handler, Maybe, Page, Pair, Series } from "./page.ts";
+import type { Grid, Res, Saved, User, Users, Visit } from "./model.ts";
+import { load, mapPage, pageOf, parse, run, twice } from "./model.ts";
+
+export type Numbers = Page<f64>
+export type Entry<T> = { page: Page<T>, on: Handler<T> }
+
+// records
+export fn page(xs: Array<String>) -> Page<String> { Page { items: xs, first: xs.get(0), next: None } }
+export fn empty<T>() -> Page<T> { { items: [] } }
+export fn head<T>(p: Page<T>, or: T) -> T { p.first.unwrap_or(p.items.get(0).unwrap_or(or)) }
+export fn sizes(p: Users) -> Array<i32> { match p.next { Some(n) => [p.items.len(), n.items.len()], None => [p.items.len()] } }
+export fn doubled(p: Page<f64>) -> Numbers { mapPage(p, (x) => x * 2.0) }
+export fn same(a: Numbers, b: Page<f64>) -> bool { a == b }
+export fn emit<T>(e: Entry<T>) { e.page.items.map((x) => (e.on)(x)); }
+
+// unions
+export fn half(x: f64) -> Res<f64, String> { if x < 0.0 { Failed("negative") } else { Ok(x / 2.0) } }
+export fn value(r: Res<f64, String>) -> f64 { match r { Ok(v) => v, Failed(e) => e.len() as f64 } }
+export fn saved(r: Saved) -> String { match r { Ok(u) => u.name, Failed(e) => e } }
+export fn code(r: Res<String, f64>) -> f64 { match r { Failed(c) => c, _ => 0.0 } }
+
+// other names
+export fn ends(p: Pair<f64, String>) -> Pair<String, f64> { (p.1, p.0) }
+export fn or<T>(x: Maybe<T>, d: T) -> T { x.unwrap_or(d) }
+export fn visit(v: Visit<User>, p: Users) -> Array<String> { v(p, (0.0, 1.0)).map((u) => u.name) }
+
+// types that TS does not export
+export fn grid(g: Grid) -> String {
+  (g.onKey)("k");
+  g.cells.map((c) => (c.on)(c.range.0 + c.value));
+  let at = match g.state { At(c) => c.note.unwrap_or("-") + c.range.1, Refused(w) => w };
+  at + g.page.items.map((p) => p.0).join("")
+}
+export fn cell(g: Grid) -> Option<Cell<f64>> { g.cells.get(0) }
+
+// functions
+export fn pages(xs: Array<f64>) -> Page<f64> { pageOf(xs, Some(9.0)) }
+export fn attempt(f: () => f64) -> f64 { value(run(f)) }
+export fn times(f: () => ()) { twice(f) }
+export async fn count(xs: Array<String>) -> i32 { match await load(xs) { Some(p) => p.items.len(), None => -1 } }
+export fn number(s: String) -> f64 { parse(s) }
+
+// across to wasm
+@wasm export fn total(s: Series<f64>) -> f64 { let mut t = 0.0; for x in s.values { t += x; } match s.peak { Some(p) => t + p, None => t } }
+@wasm export fn named(s: Series<f64>, name: String) -> Series<String> { Series { name, values: [s.name], peak: Some("p") } }
+@wasm export fn half_w(x: f64) -> Res<f64, String> { if x < 0.0 { Failed("negative") } else { Ok(x / 2.0) } }

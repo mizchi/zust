@@ -4337,6 +4337,51 @@ pub mod records {
 }
 
 #[test]
+fn workspace_hidden_members_are_distinct_from_missing_names() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_hidden_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), r#"
+trait Secret {}
+enum Hidden { Value }
+pub mod inner {
+    pub struct Handle { pub n: u8 }
+    impl Handle {
+        fn read(&self) -> u8 { self.n }
+        fn new() -> Self { Handle { n: 0 } }
+        pub fn access(&self) -> u8 { self.read() }
+    }
+}
+pub struct Handle { pub n: u8 }
+"#).unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (body, expected) in [
+        ("fn main() { lib::inner::Handle { n: 1 }.read(); }", "method `read` is private (E0624)"),
+        ("fn main() { lib::inner::Handle::new(); }", "associated function `new` is private (E0624)"),
+        ("fn main() { lib::inner::Handle { n: 1 }.access(); }", ""),
+        ("fn main() { lib::Handle { n: 1 }.read(); }", "no method named `read`"),
+        ("fn main() { lib::inner::Handle { n: 1 }.unknown(); }", "no method named `unknown`"),
+        ("fn main() { let _ = lib::Hidden::Value; }", "enum `Hidden` is private (E0603)"),
+        ("struct S;\nimpl lib::Secret for S {}\nfn main() {}", "trait `Secret` is private (E0603)"),
+    ] {
+        let src = format!("extern crate dep as lib;\n{body}\n");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if expected.is_empty() {
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains(expected)), "{body}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn workspace_macro_semicolon_lint_is_scoped_at_the_invocation() {
     let dir = std::env::temp_dir().join(format!("zustc_ws_semicolon_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

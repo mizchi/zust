@@ -1400,6 +1400,13 @@ impl Cx<'_> {
             }
             // `"..".to_string()` / `to_owned()` are the prelude's String::from
             "to_string" | "to_owned" => {
+                if self.user_code && !self.dead_stmt && (self.const_fn || self.const_initializer)
+                    && let Expr::MethodCall(_, name, _, _, span) = mc
+                {
+                    let context = if self.const_initializer { "constants" } else { "constant functions" };
+                    let tr = if name == "to_string" { "ToString" } else { "ToOwned" };
+                    return Err(self.at(span.at, format!("cannot call non-const method `<str as {tr}>::{name}` in {context} (E0015)")));
+                }
                 return self.string_from_str(fat, SP).map(Some);
             }
             m => {

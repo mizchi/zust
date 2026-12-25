@@ -1527,6 +1527,29 @@ fn main() {
 }
 
 #[test]
+fn pinned_iteration_borrows_the_owner_and_preserves_element_lifetimes() {
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let valid = r#"
+use std::pin::Pin;
+fn from_owner(p: &Pin<Box<[u8; 2]>>) -> &u8 { p.iter().next().unwrap() }
+fn element<'a>(p: &Pin<Box<[&'a u8; 2]>>) -> &'a u8 { *p.iter().next().unwrap() }
+fn main() {}
+"#;
+    let diagnostics = check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for body in [
+        "let p = Box::pin([1u8, 2]); p",
+        "let p = Box::pin([1u8, 2]); let r = &p; r",
+        "Box::pin([1u8, 2])",
+    ] {
+        let diagnostics = check(&format!("fn bad() -> &'static u8 {{ {body}.iter().next().unwrap() }} fn main() {{}}"));
+        assert!(format!("{diagnostics:?}").contains("E0515"), "{diagnostics:?}");
+    }
+    let diagnostics = check("fn main() { let p = Box::pin([1u8]); let mut it = p.iter(); drop(p); let _ = it.next(); }");
+    assert!(format!("{diagnostics:?}").contains("cannot move out"), "{diagnostics:?}");
+}
+
+#[test]
 fn pinned_array_indexing_requires_unsafe_and_respects_unpin() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let valid = include_str!("acg/pinned_array_unchecked.rs");
@@ -1540,6 +1563,38 @@ fn pinned_array_indexing_requires_unsafe_and_respects_unpin() {
     let immovable = "fn main() { let mut p = Box::pin([std::marker::PhantomPinned]); unsafe { let _ = p.get_unchecked_mut(0); } }";
     let diagnostics = session.check(immovable);
     assert!(diagnostics.iter().any(|d| d.msg.contains("E0596")), "{diagnostics:?}");
+}
+
+#[test]
+fn constant_calls_and_drops_report_the_written_operation_once() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (src, line, col, message) in [
+        ("const S: String = format!(\"x\");", 1, 19, "cannot call non-const function `format` in constants (E0015)"),
+        ("const S: String = \"x\".to_string();", 1, 23, "cannot call non-const method `<str as ToString>::to_string` in constants (E0015)"),
+        ("fn f() -> u8 { 1 }\nconst C: u8 = f();", 2, 15, "cannot call non-const function `f` in constants (E0015)"),
+        ("const C: usize = {\n    let v = Vec::<u8>::new(); v.len() };", 2, 9, "destructor of `Vec<u8>` cannot be evaluated at compile-time (E0493)"),
+        ("const C: usize = { let /* name */\n    v = Vec::<u8>::new(); v.len() };", 2, 5, "destructor of `Vec<u8>` cannot be evaluated at compile-time (E0493)"),
+        ("const P: usize = &1 as *const i32 as usize;", 1, 18, "pointers cannot be cast to integers during const eval"),
+        ("mod m { extern \"C\" { pub static X: u8; } pub fn get(x: u8) -> u8 { x } }\nstatic N: u8 = m::get(m::X);", 2, 16, "cannot call non-const function `m::get` in statics (E0015)"),
+    ] {
+        let ds = session.check(&format!("{src}\nfn main() {{}}"));
+        assert_eq!(ds.len(), 1, "{src}: {ds:?}");
+        assert_eq!((ds[0].line, ds[0].col, ds[0].msg.as_str()), (line, col, message), "{src}");
+    }
+    let guard = r#"
+        const fn checked(ok: bool) -> usize {
+            if !ok { panic!(concat!("internal error: ", "out of range")) }
+            2
+        }
+        const N: usize = checked(true);
+        fn main() { let _ = N; }
+    "#;
+    let ds = session.check(guard);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = session.check("const fn bad() -> String { format!(\"x\") } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("cannot call non-const function `format`")), "{ds:?}");
+    let ds = session.check("const S: String = String::new(); fn main() { let _ = format!(\"x\"); }");
+    assert!(ds.is_empty(), "{ds:?}");
 }
 
 #[test]
@@ -9459,7 +9514,7 @@ fn integer_ranges_in_exhaustiveness_and_usefulness() {
 
     let guarded = "fn main() { match 0u8 { 0..128 => {}, 128..=255 if true => {} } }";
     let errors = check(guarded);
-    assert!(errors.iter().any(|d| d.msg.contains("non-exhaustive patterns: `128`")), "{errors:?}");
+    assert!(errors.iter().any(|d| d.msg.contains("non-exhaustive patterns: `128_u8..=u8::MAX`")), "{errors:?}");
 
     let unreachable = "#![deny(unreachable_patterns)]\nfn main() { match -1i8 { -4..=4 => {}, -2..=2 => {}, _ => {} } }";
     let errors = check(unreachable);
@@ -9515,6 +9570,30 @@ fn range_patterns_need_ordered_constant_endpoints() {
 }
 
 #[test]
+fn missing_patterns_describe_whole_gaps_and_all_alternatives() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let mut check = |src: &str| s.check(&format!("{src}\nfn main() {{}}"));
+    for (src, line, col, message) in [
+        ("fn f(x: u8) {\n    match x { 0..=100 => {} 102..=255 => {} }\n}", 2, 11, "non-exhaustive patterns: `101_u8` not covered (E0004)"),
+        ("fn f(x: u8) { match x { 1 => (), 4..=30 => (), 100..=200 => () } }", 1, 21, "non-exhaustive patterns: `0_u8`, `2_u8..=3_u8`, `31_u8..=99_u8` and 1 more not covered (E0004)"),
+        ("fn f(v: &[u8]) {\n    let [a, b] = v;\n}", 2, 9, "refutable pattern in local binding: `&[]`, `&[_]` and `&[_, _, _, ..]` not covered (E0005)"),
+        ("const A: u8 = 1;\nfn f() {\n    let A = 2u8;\n}", 3, 9, "refutable pattern in local binding: `0_u8` and `2_u8..=u8::MAX` not covered (E0005)"),
+        ("fn f(x:u8) {\n    match x {\n        u8::<u8>::MAX => (), _ => () } }", 3, 14, "type arguments are not allowed on builtin type `u8` (E0109)"),
+        ("fn f(x: i32) {\n    match x { 1 + 1 => (), _ => () }\n}", 2, 15, "expected a pattern, found an expression"),
+        ("fn f(x: &[u8]) {\n    match x.len() { x.len() => (), _ => () }\n}", 2, 21, "expected a pattern, found an expression"),
+    ] {
+        let ds = check(src);
+        assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((line, col, message)), "{src}");
+    }
+    let ds = check("enum E { A(u8), B(u8) }\nfn f(e: E) {\n    match e {\n        E::A(x) | E::B(y) => ()\n    }\n}");
+    assert_eq!(ds.len(), 2, "{ds:?}");
+    for (d, (col, name)) in ds.iter().zip([(9, "y"), (19, "x")]) {
+        assert_eq!((d.line, d.col), (4, col));
+        assert_eq!(d.msg, format!("variable `{name}` is not bound in all patterns (E0408)"));
+    }
+}
+
+#[test]
 fn unreachable_slice_patterns() {
     // (rustc 1.100 under deny(unreachable_patterns): a slice pattern of `[T]` covered by the arms before it, by length
     // and elements; `[x, ..]` covers every length from 1 on)
@@ -9531,7 +9610,7 @@ fn unreachable_slice_patterns() {
     assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[u8]) {\n    match s {\n        b\"X\" => {}\n        b\"A\" | b\"B\" => {}\n        b\"B\" => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(6));
     assert_eq!(first("#![deny(unreachable_patterns)]\nconst AB: &[u16] = &[65, 66];\nfn f(s: &[u16]) {\n    match s {\n        AB => {}\n        [65, 66] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(6));
     assert_eq!(first("#![deny(unreachable_patterns)]\nconst BYTES: [u8; 2] = [65, 66];\nfn f(s: [u8; 2]) {\n    match s {\n        [65, 66] => {}\n        BYTES => {}\n        _ => {}\n    }\n}\nfn main() { f([0, 0]); }\n"), un(6));
-    assert_eq!(first("fn f(s: &[u8]) {\n    match s {\n        b\"\" => {}\n    }\n}\nfn main() { f(&[]); }\n"), Some((2, "non-exhaustive patterns: `&[_]` not covered (E0004)".to_string())));
+    assert_eq!(first("fn f(s: &[u8]) {\n    match s {\n        b\"\" => {}\n    }\n}\nfn main() { f(&[]); }\n"), Some((2, "non-exhaustive patterns: `&[_, ..]` not covered (E0004)".to_string())));
 }
 
 #[test]
@@ -10768,6 +10847,65 @@ fn a_mut_accessor_through_a_shared_slice_and_a_macro_call_after_a_string_with_sl
     // (the program's definition, not one in a comment before it (CodeRabbit on #224))
     let src = "// macro_rules! bad { () => { let x = ; } }\nmacro_rules! bad { () => { let x = ; } }\nfn main() { bad!{} }\n";
     assert_eq!(first(src).map(|x| (x.0, x.1)), Some((2, 36)));
+}
+
+#[test]
+fn unused_braces_reports_only_removable_written_blocks() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for (body, what) in [
+        ("if {true} {}", "`if` condition"),
+        ("while {false} {}", "`while` condition"),
+        ("for _ in {0..2} {}", "`for` iterator expression"),
+        ("drop({1 + 2});", "function argument"),
+        ("let _ = [1].get({0});", "method argument"),
+        ("let _ = [1][{0}];", "index expression"),
+        ("let _: [u8; {1 + 2}];", "const expression"),
+        ("let _ = [0; {3}];", "const expression"),
+        ("let mut x = 0; x = {1};", "assigned value"),
+        ("return {()};", "`return` value"),
+        ("loop { break {()}; }", "`break` value"),
+        ("{()}", "block return value"),
+    ] {
+        let src = format!("#![deny(unused_braces)]\nfn main() {{ {body} }}");
+        let ds = s.check(&src);
+        let col = "fn main() { ".len() + body.find(if what == "`break` value" { "{()" } else { "{" }).unwrap() + 1;
+        assert!(ds.iter().any(|d| d.line == 2 && d.col == col && d.msg == format!("unnecessary braces around {what}")), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(unused)] fn main() { if {true} {} }",
+        "#[deny(unused_braces)] fn main() { if {true} {} }",
+        "#![deny(warnings)] const N: u8 = {1}; fn main() { let _ = N; }",
+    ] {
+        assert!(s.check(src).iter().any(|d| d.msg.contains("unnecessary braces")), "{src}");
+    }
+    for src in [
+        "fn main() { if {true} {} }",
+        "#![deny(unused_braces)] #[allow(unused_braces)] fn main() { if {true} {} }",
+        "#![deny(unused_braces)] fn main() { if { let x = true; x } {} }",
+        "#![deny(unused_braces)] fn main() { if {\ntrue\n} {} }",
+        "#![deny(unused_braces)] fn main() { let _ = {0}; let _ = || {0}; let _ = [0; {1 + 2}]; }",
+        "#![deny(unused_braces)] fn main() { match {1} { _ => {()} } }",
+        "#![deny(unused_braces)] fn main() { if {return} {} }",
+        "#![deny(unused_braces)] fn main() { if unsafe {true} {} }",
+    ] {
+        let ds = s.check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn unused_lints_locate_initializers_and_safe_blocks_on_the_written_line() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for (src, at, msg) in [
+        ("#![deny(unused_unsafe)] fn main() { unsafe { let _ = 1; } }", "unsafe {", "unnecessary `unsafe`"),
+        ("#![deny(unused)] fn main() { unsafe { let _ = true; } }", "unsafe {", "unnecessary `unsafe`"),
+        ("#![deny(unused_assignments)] fn main() { let mut x = 1; x = 2; drop(x); }", "1;", "assigned to `x`"),
+        ("#![deny(keyword_idents)] fn main() { let gen = 1; }", "gen", "keyword in the 2024 edition"),
+    ] {
+        let ds = s.check(src);
+        let col = src.find(at).unwrap() + 1;
+        assert!(ds.iter().any(|d| d.line == 1 && d.col == col && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
 }
 
 /// unused_parens (#175), at rustc's places: denied by an item's own attribute (the issue's program, each of its five

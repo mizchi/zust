@@ -496,7 +496,7 @@ impl Cx<'_> {
                 }
                 // (reported after the body's type check, see non_exhaustive_match: the arms are still checked)
                 if self.non_exhaustive_match.is_none() {
-                    self.non_exhaustive_match = Some(self.at(expr_start(scrut), format!("non-exhaustive patterns: `{w}` not covered (E0004)")));
+                    self.non_exhaustive_match = Some(self.at(expr_start(scrut), format!("non-exhaustive patterns: {w} not covered (E0004)")));
                 }
             }
             if (!self.prog.range_gap_lints.is_empty() || !self.prog.range_overlap_lints.is_empty())
@@ -2909,15 +2909,17 @@ impl Cx<'_> {
                     self.or_pat_names(a, &mut v)?;
                     each.push(v);
                 }
-                // (rustc's first error: the first alternative that lacks a name another binds, with the first such
-                // name of the others in order)
+                let mut missing = Vec::new();
                 for (i, v) in each.iter().enumerate() {
-                    let mut others = each.iter().enumerate().filter(|&(j, _)| j != i).flat_map(|(_, w)| w);
-                    if let Some((n, _, _)) = others.find(|n| !v.iter().any(|x| x.0 == n.0)) {
-                        let sp = at.get(i).copied().unwrap_or_default();
-                        return Err(self.at(sp, format!("variable `{n}` is not bound in all patterns (E0408)")));
+                    let mut seen = std::collections::HashSet::new();
+                    for (n, _, _) in each.iter().flatten() {
+                        if !v.iter().any(|x| x.0 == *n) && seen.insert(n) {
+                            let sp = at.get(i).copied().unwrap_or_default();
+                            missing.push(self.at(sp, format!("variable `{n}` is not bound in all patterns (E0408)")));
+                        }
                     }
                 }
+                if !missing.is_empty() { return Err(missing.join("\n")); }
                 // E0409 compares the written modes before match
                 // ergonomics makes two different bindings the same type.
                 for (i, bindings) in each.iter().enumerate().skip(1) {

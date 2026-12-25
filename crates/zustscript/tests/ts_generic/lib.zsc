@@ -1,0 +1,5 @@
+// Another module's names from TS go on as TS's
+import { Entry, Page, Res, half, page } from "./app.zsc";
+export fn first(xs: Array<String>) -> Page<String> { page(xs) }
+export fn twice_half(x: f64) -> Res<f64, String> { match half(x) { Ok(v) => half(v), Failed(e) => Failed(e) } }
+export fn entry(p: Page<f64>, on: (f64) => ()) -> Entry<f64> { { page: p, on } }

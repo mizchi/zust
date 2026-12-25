@@ -314,7 +314,7 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
     if src.contains("missing_copy_implementations") && let Some(issue) = missing_copy(src) {
         return Some(issue);
     }
-    let unused_unsafe = src.contains("unused_unsafe");
+    let unused_unsafe = src.contains("unsafe") && (src.contains("unused") || src.contains("warnings"));
     let has_imports = src.contains("use ");
     let shadows_derive = src.contains("as derive");
     let snake_modules = src.contains("non_snake_case") || src.contains("nonstandard_style");
@@ -1196,6 +1196,12 @@ fn unsafe_block_lint(src: &str, toks: &[(u8, usize, usize)], ends: &[usize], k: 
             }
             "set_len" | "get_unchecked" | "get_unchecked_mut" | "unwrap_unchecked"
                 if word(j - 1) == "." && word(j + 1) == "(" => required = true,
+            "let" if toks[j + 1].0 == 0 && word(j + 2) == "=" => {
+                // Still inspect the initializer for operations requiring unsafe.
+                j += 3;
+                continue;
+            }
+            _ if toks[j].0 == 1 && src.as_bytes()[toks[j].1].is_ascii_digit() => {}
             "async" | "await" | "{" | "}" | ";" | "(" | ")" | "," | "true" | "false" => {}
             "." if word(j + 1) == "await" => {}
             _ if toks[j].0 == 2 => {}
@@ -1210,7 +1216,8 @@ fn unsafe_block_lint(src: &str, toks: &[(u8, usize, usize)], ends: &[usize], k: 
         else { return None };
     if !level(src, toks[at].1, "unused_unsafe", "unused", 1) { return None; }
     let line = src[..toks[at].1].matches('\n').count() + 1;
-    Some(format!("{line}:1: unnecessary `unsafe` block"))
+    let col = src[..toks[at].1].rsplit_once('\n').map_or(&src[..toks[at].1], |(_, row)| row).chars().count() + 1;
+    Some(format!("{line}:{col}: unnecessary `unsafe` block"))
 }
 
 /// Resolve imports against modules introduced by expansion. A written
