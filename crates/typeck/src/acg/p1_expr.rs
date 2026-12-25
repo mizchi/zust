@@ -5740,9 +5740,13 @@ impl Cx<'_> {
         };
         fn_only |= want_kind == Some("Fn");
         let path_callback = self.texts.path_callbacks.contains(&(c as *const Expr as usize));
-        if path_callback {
+        let path_captures = self.texts.path_captures.get(&(c as *const Expr as usize)).cloned().unwrap_or_default();
+        if path_callback || !path_captures.is_empty() {
             let mut g = self.insts.lock().unwrap();
-            if g.path_callbacks.insert(cid) { g.fx_log.push(cid); }
+            if path_callback && g.path_callbacks.insert(cid) { g.fx_log.push(cid); }
+            if !path_captures.is_empty() && g.path_captures.insert(cid, path_captures.clone()).is_none() {
+                g.fx_log.push(cid);
+            }
         }
         let param_bounds = self.texts.closure_param_bounds.get(&(c as *const Expr as usize)).cloned();
         let cd = &prog.closures[&cid];
@@ -6033,6 +6037,7 @@ impl Cx<'_> {
                 None,
                 None,
                 path_callback,
+                &path_captures,
             );
             if sol[ri].is_none() {
                 // A destructured input can require the closure body's own
