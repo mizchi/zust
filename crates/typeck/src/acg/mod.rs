@@ -8082,7 +8082,7 @@ impl Cx<'_> {
             }
             // (std's Borrow, by the function's bound `K: Borrow<Q>`: `&Q`)
             if m == "borrow" && a.is_empty() {
-                if let Some((_, t)) = self.borrow_rewrite(r, None, false) {
+                if let Some((_, t)) = self.borrow_rewrite(r, None, false, Some(span.at)) {
                     return Some(t);
                 }
             }
@@ -8613,7 +8613,11 @@ impl Cx<'_> {
                         None => self.unsized_deref_of(t, m).and_then(|(_, _, ret)| match ret {
                             Ty::Ref(_, inner @ (Ty::Str | Ty::Slice(_))) if !self.prog.has_param(*inner) => Some(Ty::Ref(m, inner)),
                             _ => None,
-                        }),
+                        })
+                        // (or to an array or a std Vec, the range of its element: `&self.buf[a..]` of blake3's
+                        // `Aligned64: Deref<Target = [u8; 64]>`, `self.tokens[start..].is_empty()` of globset's
+                        // `Tokens: Deref<Target = Vec<Token>>`)
+                        .or_else(|| self.sized_seq_deref_of(sid).map(|slice| Ty::Ref(m, intern(slice)))),
                     },
                     _ => None,
                 }

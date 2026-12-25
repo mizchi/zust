@@ -6981,8 +6981,11 @@ impl Inf<'_> {
                 }
                 if prog.deref_to_seq.contains(&prog.base_of(sid))
                     && let Some(method) = prog.method(sid, "deref")
-                    && let seq @ Ty::Slice(_) = Self::strip_refs_ty(prog.sigs[method as usize].ret)
+                    && let seq @ (Ty::Slice(_) | Ty::Array(..)) = Self::strip_refs_ty(prog.sigs[method as usize].ret)
                 {
+                    // (and an array's, a slice of its element: `self.buf[a..][..n]` of blake3's `buf: Aligned64` with
+                    // `impl Deref for Aligned64 { type Target = [u8; 64]; }` is a `[u8]`)
+                    let seq = match seq { Ty::Array(element, _) => Ty::Slice(element), seq => seq };
                     if !prog.has_param(seq) {
                         return self.known(seq);
                     }
@@ -6991,9 +6994,22 @@ impl Inf<'_> {
                     let target = self.apply_recv(Some(method), vec![], d);
                     let target = self.deref_expr(target);
                     let tr = self.find(target);
-                    if matches!(self.shape[tr as usize], Some(Shape::Slc(_))) {
-                        return target;
+                    match self.shape[tr as usize] {
+                        Some(Shape::Slc(_)) => return target,
+                        Some(Shape::Arr(element, _)) => return self.with(Shape::Slc(element)),
+                        _ => {}
                     }
+                }
+                // (and a std Vec's, a slice of its element: `self.tokens[start..]` of globset's `struct Tokens(Vec<Token>)`
+                // with `impl Deref for Tokens { type Target = Vec<Token>; }` is a `[Token]`)
+                if let Some(method) = prog.method(sid, "deref")
+                    && let Ty::Struct(v) = Self::strip_refs_ty(prog.sigs[method as usize].ret)
+                    && self.is_vec(prog.base_of(v))
+                    && prog.struct_item.get(prog.base_of(v) as usize).is_some_and(|&item| item >= prog.std_items_from)
+                    && let [element] = prog.structs[v as usize].args.as_slice()
+                    && !prog.has_param(*element)
+                {
+                    return self.known(Ty::Slice(intern(*element)));
                 }
             }
             // (and of a `Cow<[T]>`, the slice it derefs to: `self.0[0 .. 256].try_into()` (data-encoding))
@@ -7118,9 +7134,9 @@ impl Inf<'_> {
             && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
             && self.is_range_value(i)
             && let Some(method) = self.prog.method(sid, "deref")
-            && let seq @ (Ty::Slice(_) | Ty::Str) = Self::strip_refs_ty(self.prog.sigs[method as usize].ret)
+            && let seq @ (Ty::Slice(_) | Ty::Str | Ty::Array(..)) = Self::strip_refs_ty(self.prog.sigs[method as usize].ret)
         {
-            return self.known(seq);
+            return self.known(match seq { Ty::Array(element, _) => Ty::Slice(element), seq => seq });
         }
         // (a Range value indexing a base whose type is not known yet, `(**self)[index]` through a Deref impl in an
         // instance of `impl<I: SliceIndex<[T]>> Index<I>` (smallvec): not a usize; the base's type decides later)
@@ -8642,6 +8658,26 @@ impl Inf<'_> {
         }
         // (`<_ as Bazoom<&u32>>::method(a, &b, c)`: the trait's arguments a qualified path writes are the trait's
         // parameters after Self (a const one's left out), and an argument of a parameter they give is of that type)
+        // (a fn of a trait the program implements for a slice or an array, `<[T] as Cowable>::borrowed_from_parts(p, m)`
+        // or, in metrics' `impl<T: Clone> Cowable for [T]`, `Self::borrowed_from_parts(p, m)`: the impl's, its type
+        // parameters the owner's, so that its `*const [T]`'s `as_ref().unwrap().to_vec()` is the slice's)
+        if let Expr::Path(q, p) = f
+            && let [owner, member] = p.segs.as_slice()
+            && !p.global && owner.args.is_empty() && member.args.is_empty()
+            && let Some(st @ (Ty::Slice(_) | Ty::Array(..))) = match q {
+                Some(q) => self.parse_ty(q),
+                None if owner.name == "Self" && self.env.self_sid.is_none() => self.env.self_ty,
+                None => None,
+            }
+            && let Some(id) = self.prog.prim_method(st, &member.name)
+            && let sig = &self.prog.sigs[id as usize]
+            && !sig.has_self && sig.params.len() == args.len()
+            && sig.impl_trait.as_deref().is_some_and(|tr| q.is_none() || tr == owner.name)
+            && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|item| item < self.prog.prelude_from)
+        {
+            let arguments = args.iter().map(|a| self.expr(a)).collect();
+            return self.apply_with(Some(id), arguments, 0, Some(st), Vec::new());
+        }
         if let Expr::Path(Some(q), p) = f {
             if let [tseg, mseg] = p.segs.as_slice() {
                 let decl = self.prog.traits.get(&tseg.name).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].rsplit("::").next() == Some(mseg.name.as_str())));
@@ -12171,6 +12207,35 @@ impl Inf<'_> {
             && let Some(elem) = self.elem_of(rv)
         {
             return self.seq_method(rv, elem, n, tf, args);
+        }
+        // (and the slice's methods that the prelude's `__exr_slice_<n>` gives, of a Vec, which has none of them itself:
+        // `v.split(|b| *b == b'\n')` is a `__SliceSplit<u8, F>` here, so that a loop over it has `&[u8]` items while
+        // its body is inferred (whoami's `p.strip_suffix(..)` of a `p` from a Vec's split))
+        if callee.is_none() && tf.is_empty()
+            && match args.len() {
+                0 => matches!(n, "utf8_chunks" | "escape_ascii" | "trim_ascii" | "trim_ascii_start" | "trim_ascii_end" | "as_ptr_range" | "as_mut_ptr_range"),
+                1 => matches!(n, "split" | "rsplit" | "split_inclusive" | "split_mut" | "strip_prefix" | "strip_suffix" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "split_at_checked" | "split_at_mut_checked"),
+                2 => matches!(n, "splitn" | "rsplitn"),
+                _ => false,
+            }
+            && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)) && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&item| item >= self.prog.std_items_from))
+            && self.prog.index.contains_key(&format!("__exr_slice_{n}"))
+            && let Some(elem) = self.elem_of(rv)
+        {
+            return self.seq_method(rv, elem, n, tf, args);
+        }
+        // (and the slice's other splits, which the prelude's `impl<T> __SliceSplitExt<T> for [T]` gives: `v.chunk_by(..)`
+        // of a Vec is the slice's, its pieces `&[T]`)
+        if callee.is_none() && tf.is_empty()
+            && matches!((n, args.len()), ("chunk_by" | "chunk_by_mut" | "rsplit_mut" | "split_inclusive_mut", 1) | ("splitn_mut" | "rsplitn_mut", 2))
+            && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)) && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&item| item >= self.prog.std_items_from))
+            && let Some(&id) = self.prog.index.get(&format!("__slice::{n}"))
+            && self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|tr| tr.starts_with("__SliceSplitExt"))
+            && let Some(elem) = self.elem_of(rv)
+        {
+            let slice = self.with(Shape::Slc(elem));
+            let args = self.argument_vars(args, Some(id), Some(slice), tf, None, expected);
+            return self.apply_recv(Some(id), args, slice);
         }
         // (a method of an impl for a reference to the struct, `impl Deserializer for &mut De`'s `d.m()`: Self is the
         // reference the receiver is, or the one the call takes of it (`De::__ref_m`, as the lowering calls it))

@@ -442,8 +442,31 @@ impl<'p> Solver<'p> {
                 if (unknown(self, fa) && seq_or_ref(self, fb)) || (unknown(self, fb) && seq_or_ref(self, fa)) {
                     return;
                 }
+                // (an Option of a slice's reference against one of an array's, `l == Some(&lang)` of an `l:
+                //  Option<&[u8]>` and a `lang: [u8; 2]`: the constructor's argument is a coercion site, which rustc's
+                //  expected type `Option<&[u8]>` unsizes. The elements are one type; the two options are not unified)
+                if let (Some(Shape::Adt(x, xs, 1)), Some(Shape::Adt(y, ys, 1))) = (self.shape[fa as usize], self.shape[fb as usize])
+                    && x == y && self.is_std_option(x)
+                    && let (Some(l), Some(r)) = (self.ref_seq_elem(self.adt_args[xs as usize]), self.ref_seq_elem(self.adt_args[ys as usize]))
+                    && l.1 != r.1
+                {
+                    self.unify(l.0, r.0);
+                    return;
+                }
                 self.unify(a, b)
             }
+        }
+    }
+
+    /// A shared reference to a slice or an array: its element, and whether it is the array's
+    fn ref_seq_elem(&mut self, v: u32) -> Option<(u32, bool)> {
+        let v = self.find(v);
+        let Some(Shape::Ref(false, inner)) = self.shape[v as usize] else { return None };
+        let inner = self.find(inner);
+        match self.shape[inner as usize] {
+            Some(Shape::Slc(e)) => Some((e, false)),
+            Some(Shape::Arr(e, _)) => Some((e, true)),
+            _ => None,
         }
     }
 
@@ -3383,6 +3406,12 @@ impl<'p> Solver<'p> {
 
     pub fn is_vec(&self, base: u32) -> bool {
         self.prog.struct_index.get("Vec") == Some(&base)
+    }
+
+    /// Whether base is std's Option (the prelude's, not a program's type of the name)
+    fn is_std_option(&self, base: u32) -> bool {
+        self.prog.struct_index.get("Option") == Some(&base)
+            && self.prog.struct_item.get(base as usize).is_some_and(|&item| item >= self.prog.prelude_from)
     }
 
     /// Whether base is std's VecDeque (the prelude's, not a program's type of the name)

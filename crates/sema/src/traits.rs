@@ -3873,6 +3873,28 @@ fn two_written(p: &Program, a: &Clause, b: &Clause) -> bool {
     if a.alias.is_none() && b.alias.is_none() {
         return false;
     }
+    // (one self type of the prelude's, written as two of std's text types it makes one: `impl<T> AsRef<Path<T>> for
+    // OsStr` beside `impl<T> AsRef<Path<T>> for str`, typed-path's, are impls for two types in Rust, generic or not)
+    if a.self_ty == b.self_ty && let Some(t) = a.self_ty {
+        let plain = match t {
+            Ty::Str => Some("str"),
+            Ty::Struct(s) if p.struct_index.get("String") == Some(&s) => Some("String"),
+            _ => None,
+        };
+        fn written<'c>(c: &'c Clause, plain: Option<&'c str>) -> Option<&'c str> {
+            match c.alias.as_ref().and_then(|h| h.first()) {
+                Some(text) => Some(text.as_str()),
+                None => plain,
+            }
+        }
+        if plain.is_some()
+            && let (Some(x), Some(y)) = (written(a, plain), written(b, plain))
+            && x != y
+            && [x, y].iter().all(|w| matches!(*w, "str" | "OsStr" | "Path" | "String" | "OsString"))
+        {
+            return true;
+        }
+    }
     if let (Some(a_args), Some(b_args)) = (&a.args, &b.args) {
         let written = |head: &Option<Vec<String>>, index: usize| match head {
             Some(types) => match types.get(index + 1).map(String::as_str) {
@@ -5047,6 +5069,17 @@ impl Cx<'_> {
             if !mtch(self.p, st, t, &mut sol, lenient, 0) {
                 return Ans::No;
             }
+        }
+        // (a parameter of a program's impl for a pointer to it that is not `?Sized` is no unsized type: `impl<T: Tr> Tr
+        // for Arc<T>` is no `Arc<dyn Tr>`'s, E0277 of `f(&a)` for `fn f<X: Tr>`, as rustc's. Not of a blanket impl's
+        // `T`, which a method's lookup can take to be the referent of the receiver, `y.use_ref()` of a `y: &[isize]`)
+        if sol.iter().any(|s| matches!(s, Some(Ty::Dyn(_) | Ty::Slice(_) | Ty::Str)))
+            && let Some(k) = c.self_ty.and_then(|st| self.p.pointer_param(st))
+            && matches!(sol.get(k), Some(Some(Ty::Dyn(_) | Ty::Slice(_) | Ty::Str)))
+            && (k >= 64 || c.maybe_unsized & 1 << k == 0)
+            && (c.item as u32) < self.p.std_items_from
+        {
+            return Ans::No;
         }
         // (arguments not matched (not read, or not as many): any. Then a `Yes` is a weakened one)
         let exact_layout = self.search.future_layout.is_some() && self.db.has_only_future_output_equalities(c);

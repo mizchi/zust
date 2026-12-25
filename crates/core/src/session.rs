@@ -993,6 +993,12 @@ impl Analysis {
                 h.add(named);
             }
         }
+        for (lo, hi, mask) in &self.prog.borrow_scopes {
+            if let Some(bounds) = relative(*lo, *hi) {
+                h.add(&bounds);
+                h.add(mask);
+            }
+        }
         self.prog.io_scope_key(Some((line_base, first, last)), &mut h);
         Some(h.finish())
     }
@@ -5866,6 +5872,15 @@ impl Session {
         if may_use(b"borrow") {
             let imports = borrow_imports(&src, decls());
             prog.borrow_imported = imports & 1 != 0;
+            // (the scopes are asked only of a `.borrow()` call: none for serde_json's `use core::borrow::Borrow;`, which
+            // is for its bounds)
+            if prog.borrow_imported && match dep_part_of() {
+                Some(dep) => has_borrow_call(&src0.as_bytes()[..dep.at]) || self.dep_part_has(src0, &dep, "borrow calls", has_borrow_call),
+                None => has_borrow_call(&sb[..user_end]),
+            } {
+                prog.borrow_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow scopes", lexer::borrow_scopes);
+                prog.trait_import_hoists.clone_from(&marks);
+            }
             if imports & 2 != 0 && may_use(b"borrow_mut") {
                 prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow_mut scopes", lexer::borrow_mut_scopes);
                 prog.trait_import_hoists.clone_from(&marks);
@@ -7143,6 +7158,7 @@ impl Session {
         });
         let imported_try_into = legacy_try_into && prog.use_names.contains("TryInto");
         let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty() || !prog.borrow_mut_scopes.is_empty()
+            || !prog.borrow_scopes.is_empty()
             || !prog.any_import_scopes.is_empty() || !prog.borrow_name_scopes.is_empty() || deferred_trait_import_key.is_some() || scoped_io_methods
             || blanket_check_key.is_some() || imported_try_into).then(|| {
             let mut hash = KeyHasher::new();
@@ -7153,6 +7169,9 @@ impl Session {
             }
             if !prog.borrow_mut_scopes.is_empty() {
                 hash.add(&prog.borrow_mut_scopes);
+            }
+            if !prog.borrow_scopes.is_empty() {
+                hash.add(&prog.borrow_scopes);
             }
             if !prog.borrow_name_scopes.is_empty() {
                 hash.add(&prog.borrow_name_scopes);
@@ -24172,7 +24191,7 @@ impl Session {
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
-        let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty();
+        let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty() || !a.prog.borrow_scopes.is_empty();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
             if !a.prog.fmt_write_scopes.is_empty() && item < pf
                 && a.src[a.items[item].start..a.items[item].end].contains("write")
@@ -25248,6 +25267,28 @@ impl Session {
         }
         self.put(k, b);
         rows
+    }
+
+    /// Whether the dependencies' part of src0 has what `has` looks for, kept by the part's key (as dep_rows' rows)
+    fn dep_part_has(&mut self, src0: &str, dep: &DepPart, what: &str, has: fn(&[u8]) -> bool) -> bool {
+        let mut h = KeyHasher::new();
+        h.add(&self.cid);
+        h.add("dependency text has");
+        h.add(what);
+        h.add(&dep.key);
+        let k = h.finish();
+        let text = &src0.as_bytes()[dep.at..];
+        if let Some(b) = self.get(k)
+            && b.len() == 1
+        {
+            if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && (b[0] == 1) != has(text) {
+                panic!("internal: the kept {what} of the dependencies differ from their own");
+            }
+            return b[0] == 1;
+        }
+        let r = has(text);
+        self.put(k, vec![r as u8]);
+        r
     }
 
     /// lexer::trait_scopes_for_deps of the dependencies' part of src0 (in its own lines), kept by the part's key: the
@@ -42761,6 +42802,14 @@ impl<'a> ExternBlockLints<'a> {
         }
         parens::denied(level).then(|| format!("{line}:{}: {msg}", col + 1))
     }
+}
+
+/// Whether b has a method call `.borrow()` (spaces allowed around the name)
+fn has_borrow_call(b: &[u8]) -> bool {
+    memchr::memmem::find_iter(b, b"borrow").any(|at| {
+        b[..at].iter().rev().find(|c| !c.is_ascii_whitespace()) == Some(&b'.')
+            && b[at + 6..].iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'(')
+    })
 }
 
 /// The index of the first byte at or after i that is not whitespace or a comment (`//..`, nested `/* .. */`)

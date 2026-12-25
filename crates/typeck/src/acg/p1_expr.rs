@@ -2778,7 +2778,7 @@ impl Cx<'_> {
                 // autoderef can reach the RefCell method returning a guard.
                 if self.user_code && self.prog.borrow_imported && !self.prog.user_traits.contains("Borrow")
                     && let Expr::MethodCall(recv, method, _, args, span) = strip_paren(x)
-                    && method == "borrow" && args.is_empty()
+                    && method == "borrow" && args.is_empty() && self.borrow_here(Some(span.at))
                     && let Some(ty @ Ty::Struct(sid)) = self.peek(recv)
                     && matches!(self.std_struct_name(sid), "Rc" | "Arc") && self.is_refcell(ty)
                     && let Some(Ty::Ref(_, want)) = expected
@@ -7284,8 +7284,8 @@ impl Cx<'_> {
     }
 
     /// A value converted into a `Box<dyn Error>` (`?`, `.into()`, `From::from`, `Box::new(e)`), as std's
-    /// `From<E: Error>` and `From<&str>` / `From<String>` of it: a `&str` or `String` becomes std's text error (Display is
-    /// the text, Debug the string's), another `Box<dyn Error ..>` is itself (an upcast that drops auto traits), a box is
+    /// `From<E: Error>` and `From<&str>` / `From<String>` / `From<Cow<str>>` of it: a `&str`, `String` or `Cow<str>`
+    /// becomes std's text error (Display is the text, Debug the string's), another `Box<dyn Error ..>` is itself (an upcast that drops auto traits), a box is
     /// made the trait object, and anything else is boxed first. None where `want` is not a `Box<dyn Error ..>`
     pub(crate) fn into_dyn_error(&mut self, v: Value, t: Ty, want: Ty, span: Sp) -> R<Option<Value>> {
         let Ty::Box(Ty::Dyn(tr)) = want else { return Ok(None) };
@@ -7293,13 +7293,26 @@ impl Cx<'_> {
             return Ok(None);
         }
         let string = self.prog.struct_index.get("String").map(|&id| Ty::Struct(id));
+        // (a Cow of str's text owned (its `into_owned`), then as a String's)
+        let cow_into_owned = match t {
+            Ty::Struct(id) if self.std_struct_name(id) == "__CowStr" => self.prog.self_method(id, "into_owned"),
+            _ => None,
+        };
         match t {
             Ty::Box(Ty::Dyn(g)) if g == tr => Ok(Some(v)),
             // (another object, `Box<dyn Error + Send + Sync>` into a `Box<dyn Error>`: std has no `From` for it, the
             // object being no sized error of its own)
             Ty::Box(d @ Ty::Dyn(_)) => err(span, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(*d))),
             Ty::Box(inner) => self.to_dyn(v, *inner, tr.as_str(), span).map(Some),
-            _ if matches!(t, Ty::Ref(_, Ty::Str)) || Some(t) == string => {
+            _ if matches!(t, Ty::Ref(_, Ty::Str)) || Some(t) == string || cow_into_owned.is_some() => {
+                let (v, t) = match cow_into_owned {
+                    Some(into_owned) => {
+                        let (s, st) = self.call_fn_vals(into_owned, &[(v, t)], span)?;
+                        let Some(s) = s else { return Ok(None) };
+                        (s, st)
+                    }
+                    None => (v, t),
+                };
                 let (constructor, argument_type) = if Some(t) == string {
                     ("__exr_string_error", t)
                 } else {
@@ -12358,7 +12371,7 @@ impl Cx<'_> {
             && let [owner, method] = path.segs.as_slice()
             && owner.name == "Borrow" && method.name == "borrow" && owner.args.is_empty() && method.args.is_empty()
             && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow"))
-            && let Some((lowered, _)) = self.borrow_rewrite(receiver, expected, true)
+            && let Some((lowered, _)) = self.borrow_rewrite(receiver, expected, true, None)
         {
             let lowered = self.keep_expr(lowered);
             return self.lower_borrow(lowered, c, expected);
@@ -12613,7 +12626,7 @@ impl Cx<'_> {
                 // names it, whatever is imported: std's impls (borrow_rewrite))
                 if let Expr::MethodCall(r, ..) = m {
                     if p.segs[0].name == "Borrow" && p.segs[1].name == "borrow" && cargs.len() == 1 && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Borrow")) {
-                        if let Some((ne, _)) = self.borrow_rewrite(r, expected, true) {
+                        if let Some((ne, _)) = self.borrow_rewrite(r, expected, true, None) {
                             let ne = self.keep_expr(ne);
                             return self.lower_borrow(ne, c, expected);
                         }
