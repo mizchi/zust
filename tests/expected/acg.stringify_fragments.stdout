@@ -1,0 +1,7 @@
+Vec<Option<u8>>
+std::collections::HashMap<u8, u16>
+a::b::<c>
+(Option <u8>, Vec<Vec<u16> >)
+fn(Vec<i32>) -> Option<i32>
+<Vec<u8> as IntoIterator>::Item
+a < b && b > c
