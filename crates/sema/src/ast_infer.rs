@@ -6704,10 +6704,12 @@ impl Inf<'_> {
         if name == "matches" {
             // (コード生成も同じ構文木を使う: margs に入れて、そのアドレスで型を記録する)
             let k = g.as_ptr() as usize;
-            if let Some((x, pat, _)) = ast_closure::matches_parts_in(g, self.mbase) {
+            if let Some((x, pat, guard)) = ast_closure::matches_parts_in(g, self.mbase) {
                 let ki = *self.margs.entry(k).or_insert_with(|| {
                     let ki = self.keep.len();
-                    self.keep.push(vec![x]);
+                    let mut expressions = vec![x];
+                    expressions.extend(guard);
+                    self.keep.push(expressions);
                     ki
                 });
                 let x: *const Expr = &self.keep[ki][0];
@@ -6730,6 +6732,14 @@ impl Inf<'_> {
                 self.pat(&pat, value, None);
                 self.pos_record = position_records;
                 self.no_record -= 1;
+                // The guard sees the pattern bindings. Keep its expression
+                // beside the scrutinee so lowering can reuse inferred types.
+                if let Some(guard) = self.keep[ki].get(1).map(|g| g as *const Expr) {
+                    // SAFETY: each entry of keep owns a stable expression buffer.
+                    let condition = self.expr(unsafe { &*guard });
+                    let boolean = self.known(Ty::Bool);
+                    self.unify(condition, boolean);
+                }
                 self.scopes.pop();
             }
             return self.known(Ty::Bool);
@@ -11474,7 +11484,7 @@ impl Inf<'_> {
             // (the collection's elements from the item, as at the other `collect`s below: `let v: Vec<_> =
             // it.collect()` of `it: &mut dyn Iterator<Item = &str>`, then `v[0].len()`)
             if n == "collect" {
-                self.collects.push((rv, result));
+                self.s.queue_collect(rv, result, !tf.is_empty());
             }
             return result;
         }
@@ -12343,7 +12353,7 @@ impl Inf<'_> {
                     // of `I: Iterator`, a `Vec<I::Item>`; std's `collect` only, not a method of that name of a trait
                     // of the program's, whose result need not hold the receiver's items)
                     if n == "collect" && self.prog.item_of[d as usize].is_none_or(|item| item >= self.prog.prelude_from) {
-                        self.collects.push((rv, result));
+                        self.s.queue_collect(rv, result, !tf.is_empty());
                     }
                     return result;
                 }
@@ -12704,7 +12714,7 @@ impl Inf<'_> {
         if n == "collect"
             && callee.is_none_or(|id| self.prog.item_of[id as usize].is_none_or(|item| item >= self.prog.prelude_from))
         {
-            self.collects.push((rv, r));
+            self.s.queue_collect(rv, r, !tf.is_empty());
         }
         // (`it.unzip()`: the two Vecs of the halves of its Item, `(usize, &str)` into `(Vec<usize>, Vec<&str>)`, as
         // rustc's `Extend` impls give them; the prelude's `unzip<A, B>` does not say so, and a use that coerces an

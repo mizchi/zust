@@ -5157,18 +5157,28 @@ impl<T> __FromIter for Vec<T> {
     }
 }
 
-// `Option<Vec<T>>` stops at the first None.
-impl<T> __FromIter for Option<Vec<T>> {
-    fn __from_iter<I: Iterator>(it: I) -> Option<Vec<T>> {
-        let mut it = it;
-        let mut v = Vec::new();
-        while let Some(x) = it.next() {
-            match x {
-                Some(y) => v.push(y),
-                None => return None,
+struct __ExrOptionValues<'a, I>(I, &'a mut bool);
+
+impl<I: Iterator<Item = Option<T>>, T> Iterator for __ExrOptionValues<'_, I> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        if *self.1 { return None; }
+        match self.0.next()? {
+            Some(value) => Some(value),
+            None => {
+                *self.1 = true;
+                None
             }
         }
-        Some(v)
+    }
+}
+
+impl<C> __FromIter for Option<C> {
+    fn __from_iter<I: Iterator>(input: I) -> Option<C> {
+        let mut missing = false;
+        let value: C = __ExrOptionValues(input, &mut missing).collect();
+        if missing { None } else { Some(value) }
     }
 }
 
@@ -6825,6 +6835,12 @@ impl<I: ExactSizeIterator> ExactSizeIterator for Fuse<I> {
 impl<I: ExactSizeIterator, F: FnMut(&I::Item)> ExactSizeIterator for Inspect<I, F> {
     fn len(&self) -> usize {
         self.iter.len()
+    }
+}
+impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Skip<I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        if self.iter.len() <= self.n { return None; }
+        self.iter.next_back()
     }
 }
 impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> {
@@ -33833,6 +33849,23 @@ impl<F: FnMut(char) -> bool> Iterator for SplitFn<F> {
         }
         self.done = true;
         Some(rest)
+    }
+}
+
+impl<F: FnMut(char) -> bool> DoubleEndedIterator for SplitFn<F> {
+    fn next_back(&mut self) -> Option<&str> {
+        if self.done { return None; }
+        let end = self.len;
+        let mut chars = CharIndices { ptr: self.p, i: self.i, len: end };
+        while let Some((at, c)) = chars.next_back() {
+            if (self.f)(c) {
+                self.len = at;
+                let start = at + __exr_char_len_utf8::<()>(c);
+                return Some(__exr_sub::<()>(unsafe { self.p.add(start) }, end - start));
+            }
+        }
+        self.done = true;
+        Some(__exr_sub::<()>(unsafe { self.p.add(self.i) }, end - self.i))
     }
 }
 

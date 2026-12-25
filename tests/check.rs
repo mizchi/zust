@@ -392,6 +392,20 @@ fn main() {
 }
 
 #[test]
+fn matches_guard_uses_pattern_bindings_and_requires_a_boolean() {
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let source = r#"fn main() { let _ = matches!(Some("abc"), Some(n) if n.replace("a", "b").contains('b')); }"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let invalid = source.replace(".contains('b')", "");
+    let diagnostics = check(&invalid);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("bool")), "{diagnostics:?}");
+    let invalid = source.replace("; }", "; let _ = n; }");
+    let diagnostics = check(&invalid);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot find value")), "{diagnostics:?}");
+}
+
+#[test]
 fn later_callback_hints_preserve_signature_mismatches() {
     let source = include_str!("acg/callback_assignment_hint.rs");
     let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
@@ -4079,6 +4093,32 @@ fn closure_and_dyn_errors() {
 
 /// Using the check record across edits (ChkMemo) gives the same diagnostics as checking with a new Session each time.
 /// Keeps adding and removing statements that do / do not cause type errors in the bodies of the examples' fns (generic fns too)
+#[test]
+fn a_written_collect_preserves_owned_items_before_later_deref_coercions() {
+    let source = r#"
+fn read(text: &str) -> usize { text.len() }
+fn main() {
+    let inputs = ["foo", "ab"];
+    let lengths: Vec<usize> = inputs.iter().map(|v| v.to_string()).collect::<Vec<_>>()
+        .into_iter().map(|x| read(&x)).collect();
+    let names = || inputs.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+    let values = names();
+    let found = values.iter().any(|x| read(x) > 1);
+    println!("{lengths:?} {found}");
+}"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("Vec<_>", "Vec<&str>"),
+        source.replace("Vec<_>", "Vec<u32>"),
+        source.replace("text: &str", "text: &[u8]"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(!diagnostics.is_empty(), "{invalid}");
+    }
+}
+
 #[test]
 fn check_memo_matches_fresh_check() {
     edits_match_fresh_check(false);
@@ -13912,6 +13952,21 @@ fn main() {}
 }
 
 #[test]
+fn vec_elements_in_closures_distinguish_moves_from_borrows() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let ds = check(include_str!("acg/vec_capture.rs"));
+    assert!(ds.is_empty(), "{ds:?}");
+    for element in ["x", "(1, Some(x))", "x; 3"] {
+        let repeated = format!("fn main() {{ let x = String::new(); let f = || vec![{element}]; f(); f(); }}");
+        let ds = check(&repeated);
+        assert!(ds.iter().any(|d| d.msg.contains("moved value")), "{repeated}: {ds:?}");
+        let mapper = format!("fn main() {{ let x = String::new(); let _ = (0..3).map(|_| vec![{element}]); }}");
+        let ds = check(&mapper);
+        assert!(ds.iter().any(|d| d.msg.contains("E0507")), "{mapper}: {ds:?}");
+    }
+}
+
+#[test]
 fn static_closure_checks_capture_types() {
     let check = |src| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     let input = r#"
@@ -17656,6 +17711,23 @@ fn methods_of_impls_for_both_references_and_std_f64_constants_in_constants() {
 }
 
 #[test]
+fn collecting_options_checks_the_wrapped_collection_and_its_items() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let ds = check(include_str!("acg/option_collect.rs"));
+    assert!(ds.is_empty(), "{ds:?}");
+    for (items, target) in [
+        ("Some(1u8)", "String"),
+        ("Some(1u8)", "Vec<u32>"),
+        ("Some(1u8)", "i32"),
+        ("String::new()", "String"),
+    ] {
+        let source = format!("fn main() {{ let _: Option<{target}> = vec![{items}].into_iter().collect(); }}");
+        let ds = check(&source);
+        assert!(ds.iter().any(|d| d.msg.contains("cannot be built from an iterator")), "{source}: {ds:?}");
+    }
+}
+
+#[test]
 fn std_conversions_as_values_and_collects_into_vecs_as_rustc_does() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     // (accepted: std's constructors and conversions as values, Cow::from in a closure, String::from of a char)
@@ -20591,6 +20663,17 @@ fn main() {
 "#;
     let diagnostics = check(source);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn skip_reverses_only_exact_size_double_ended_iterators() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let ds = check(include_str!("acg/reverse_skip_and_split.rs"));
+    assert!(ds.is_empty(), "{ds:?}");
+    for source in ["(0..5).filter(|x| *x != 3)", "(0..)"] {
+        let ds = check(&format!("fn main() {{ let _ = {source}.skip(1).next_back(); }}"));
+        assert!(ds.iter().any(|d| d.msg.contains("ExactSizeIterator")), "{source}: {ds:?}");
+    }
 }
 
 #[test]
