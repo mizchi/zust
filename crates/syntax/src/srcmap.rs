@@ -897,7 +897,9 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
 /// declare the module a second time. Invocations inside inline modules are left as they were.
 #[allow(clippy::too_many_arguments)]
 fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, start: u32, map: &mut SrcMap, cfg: &crate::cfg::CfgSet, open: &mut Vec<(String, String)>, fi: u32, end_line: u32) -> Result<String, String> {
-    if memchr::memmem::find(text.as_bytes(), b"macro_rules").is_none() || memchr::memmem::find(text.as_bytes(), b"mod").is_none() {
+    // (its `!` first: a text with none defines no macro)
+    if memchr::memchr(b'!', text.as_bytes()).is_none()
+        || memchr::memmem::find(text.as_bytes(), b"macro_rules").is_none() || memchr::memmem::find(text.as_bytes(), b"mod").is_none() {
         return Ok(text);
     }
     let b = text.as_bytes();
