@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798231992671,
+  "lastUpdate": 1798232002778,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -610797,6 +610797,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/d3406fbde9b252ea7868aabae3c8f4113217a301"
         },
         "date": 1798229986750,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a11311dfdcd09614f7fcd38109c21221bf496b68",
+          "message": "Trait checks, parts 297–303: Debug builders take &dyn Debug, RPITIT through a type parameter, adapters from the back, E0599 for a method the bounds do not give, write! into &mut [u8], std's modules through a module, bounds' methods in Option's callbacks, jni's items (#2662)\n\n* Trait checks, part 296: serde_yaml and unsafe-libyaml\n\nserde_yaml's survey probe gave 15 errors (14 in serde_yaml, 1 syntax error\nin unsafe-libyaml) and gives 2 now:\n\n- a `Deref` target's fields through a generic impl's base type\n- `addr_of!` / `addr_of_mut!` of a place, kept as a raw reference\n- an `if` / `match` at the left of an expanded expression, parenthesized\n- `ptr::null` / `ptr::null_mut` as values, `core::primitive::<prim>::X`\n- `ExactSizeIterator` for a char's escape\n- a temporary receiver autoref'd once for a `&self` method\n- `Debug::fmt(&string, f)` keeps the named trait through the str forward\n- a derived Hash through Box / Rc / Arc, `.into()` of a Clone struct\n\nReport in docs/reports/2026-12-24-17-trait-check-296.md.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Part 296 report: measured on main 749889db8\n\nThe KPIs again on main with mizchi/zust#2597 (traits measured), and the\nno-op / crates differences traced to libc at process start.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, parts 297-299: fmt's builders, RPITIT through a type parameter, and adapters from the back\n\nPart 297: fmt's DebugStruct, DebugTuple, DebugList, DebugSet and DebugMap\ntake `&dyn Debug`, so a `match` or an `if` whose arms are of different types\nis one value of the builder's argument.\n\nPart 298: a trait's `-> impl Tr` method with type parameters of its own gets\nthe hidden associated type that a method without them gets, so its result\nthrough a type parameter has the declaration's bounds (bigdecimal's\n`E::iter_slice`).\n\nPart 299: next_back of Skip, StepBy, Fuse, Inspect and Peekable, with std's\nbounds, Iterator's rfold and DoubleEndedIterator's nth_back, taken by the\nprelude's selection only for a program that goes from the back through one\nof these adapters (bigdecimal's `iter().enumerate().skip(n).rev()`).\n\nReports: docs/reports/2026-12-24-18-trait-check-297.md,\n2026-12-25-01-trait-check-298.md and 2026-12-25-02-trait-check-299.md, with\ntheir Japanese versions.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, part 300: E0599 for a method a type parameter's bounds do not give\n\n`fn h<I: Clone>(it: I) -> usize { it.len() }` is now rustc's E0599 at the call, whether nothing calls h or its\ninstances' types have the method. Also raises three cache sizes of bench/budget.txt that part 297's Debug builders\ngo past in CI (binary_heap, hashmap, text_more), with the reason in part 297's report.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, part 300: E0599 for `max` / `min` the bounds do not give, after main's Ord glue\n\nSince main keeps the prelude's Ord glue (`__exr_max`) for every program that calls `max` or `min`,\n`a.max(b)` of `T: PartialOrd` went to it and was accepted. acg's `max` / `min` now reports a type\nparameter's E0599 first, as for its other methods, where the bounds surely do not give it.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, part 301: write! into a &mut [u8], and std's modules and consts through a module of the program\n\nbigdecimal reaches std through its own `stdlib` module (`pub use std::{f64, str, ..}`):\n`use self::stdlib::f64::consts::LOG2_10`, `stdlib::str::from_utf8(..)`, and `super::LOG2_10`\nthrough `use crate::*`. Its to_f64 writes into a byte buffer, `write!(&mut buf[..], ..)`. All four\nnow build and run as rustc's, and the rejected forms stay errors (E0433, E0603 in check, E0425).\nSix more std::f64::consts are known, by their names only where a `use` names them.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, part 302: bounds' methods in Option's callbacks, and bigdecimal's fn-local aliases\n\nbigdecimal 0.4.11 now builds, and `zago check` reports nothing. Its 10 errors had 8 causes:\n\n- A trait's provided method called through a type path, `R::put(..)` of a fn-local `type R = ..;`, now has a\n  callee in the inference, so `Self::Base` resolves at the call.\n- The lexer's hoisting of fn-local items keeps a name after `>::` (`<X as Tr>::BaseDouble`) as the trait's\n  associated type, and a path through an alias of a projection that names a primitive is the primitive's.\n- An associated const through an alias of the type is the type's const.\n- A compound assignment whose left side has no type yet is unified after the body, only if nothing else typed it.\n- `neg` and `not` with no arguments, of a scalar, are the scalar's type.\n- A match arm's pattern does not take the renaming of a type-only import (`Normal | Zero =>` beside a trait Zero).\n- A block's glob of std's enum (`use std::num::FpCategory::*;`) is a use leaf, so `Normal` is FpCategory's beside\n  std's Component.\n- A callback of std's Option or Result whose receiver's written type is an Option or Result of a type parameter,\n  and a capture of an enclosing callback's input, get the written type in acg, so `b.checked_mul(&p)` is the\n  bound's method, not u64's inherent one.\n\nui tests: the same test by test. KPIs: within 0.04% but rw derive no-op, which moves as much between runs.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n* Trait checks, part 303: jni's items, and the impl a trait's arguments select\n\njni 0.22.5 stopped at a false item error (E0276), with three more behind it (E0119, E0117, E0195). This part\nremoves them and 39 of the 55 body errors that then showed; `zago check` of jni now gives 16 errors, all in\nfunction bodies.\n\n- E0276: an impl's GAT where clause that the trait's declaration of the associated type gives\n  (`<E as Reference>::Kind<'env>: 'env` with `type Kind<'local>: .. + 'local`) asks nothing more.\n- E0119: a primitive is no `Into<JObject<'local>>` of the program's JObject (the bound's lifetime argument).\n- E0117: a std trait for a raw pointer whose trait argument names a local type first is allowed.\n- E0195: the `__ref_` prefix of an impl for `&T` no longer matches `kind_from_raw` to the trait's `raw`.\n- Body checks: the impl a call's trait arguments select through a type parameter's bound, Self projections of a\n  generic trait's method, a let's type for a partially inferred return, and std's AsRef of a Cow whose owned type\n  is another.\n\nIt also fixes part 302's regression that the crate ratchet found: icu_locale_core 2.4.0 (and the 7 crates over\nit) failed with \"cannot find value `..HijriCalendarAlgorithm`\". A match arm's pattern keeps a name unrenamed only\nwhen it is an import, not the scope's own type.\n\nui tests: the same test by test. Compile-fail gains 0, regressions 0.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01JroQ9iH3sJyPmbPJi8VQAv\n\n---------\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-25T20:30:02Z",
+          "tree_id": "2ede8e2f9e1cb7050e660ca96185bc5cb6714b98",
+          "url": "https://github.com/mizchi/zust/commit/a11311dfdcd09614f7fcd38109c21221bf496b68"
+        },
+        "date": 1798232001153,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
