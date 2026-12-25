@@ -22785,7 +22785,7 @@ impl Program {
     /// The scalar in a value of type ty that has bit patterns no value takes (rustc's largest niche): its offset, its
     /// type as an unsigned integer and the wrapping range of the bits values take. A fieldless enum's discriminant, an
     /// enum's tag, a bool, a char, and such a scalar in a struct's field or an array's element; none in a union, a
-    /// packed struct or a cell (as std's UnsafeCell hides it)
+    /// packed struct, MaybeUninit or a cell (as std's UnsafeCell hides it)
     fn niche_range(&self, ty: Ty, cache: &mut NicheCache) -> Option<(u32, Ty, u128, u128)> {
         match ty {
             Ty::Ref(..) | Ty::Box(_) | Ty::Fn(_) => {
@@ -22809,7 +22809,7 @@ impl Program {
                 let std_name = zust_syntax::prelude::unrenamed(base_name);
                 if self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
                     && (std_name.starts_with("Atomic") || matches!(std_name,
-                        "UnsafeCell" | "SyncUnsafeCell" | "Cell" | "RefCell" | "OnceCell" | "OnceLock" | "LazyCell"
+                        "MaybeUninit" | "UnsafeCell" | "SyncUnsafeCell" | "Cell" | "RefCell" | "OnceCell" | "OnceLock" | "LazyCell"
                         | "LazyLock" | "Mutex" | "RwLock"))
                 {
                     return None;
