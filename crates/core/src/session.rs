@@ -3992,6 +3992,23 @@ impl Session {
                 if self_outlives_trivially(t, src.get(items[h as usize].start..items[h as usize].end).unwrap_or("")) {
                     continue;
                 }
+                // (a where clause that the trait's declarations give: jni's `where <E as Reference>::Kind<'env>: 'env`,
+                // whose `type Kind<'local>: .. + 'local;` bounds every Kind by its own lifetime)
+                let assoc_decls = |tr: Option<&str>, a: &str| {
+                    let of = |d: &&crate::lexer::SrcItem| {
+                        let crate::lexer::ItemKind::TraitMember(th) = d.kind else { return None };
+                        let decl_tr = sums.get(th as usize).and_then(|s| s.trait_decl.as_deref())?;
+                        let dt = src.get(d.start..d.end).unwrap_or("");
+                        let r = dt.trim_start().strip_prefix("type ")?.trim_start();
+                        (r.starts_with(a) && !r[a.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')).then_some((decl_tr, dt))
+                    };
+                    let all: Vec<(&str, &str)> = items[..user_src].iter().filter_map(|d| of(&d)).collect();
+                    let named: Vec<&str> = all.iter().filter(|(t, _)| Some(*t) == tr).map(|&(_, d)| d).collect();
+                    if named.is_empty() { all.into_iter().map(|(_, d)| d).collect() } else { named }
+                };
+                if gat_where_from_declared_bounds(t, assoc_decls) {
+                    continue;
+                }
                 let decl = items[..user_src].iter().find(|d| {
                     matches!(d.kind, crate::lexer::ItemKind::TraitMember(th) if sums.get(th as usize).and_then(|s| s.trait_decl.as_deref()) == Some(tr))
                         && src.get(d.start..d.end).unwrap_or("").trim_start().strip_prefix("type ").is_some_and(|r| {
@@ -5503,14 +5520,23 @@ impl Session {
             let start = it.end - rest.len();
             // A block import was qualified before hoisting. It cannot make an
             // unqualified variant visible to a sibling block or another function.
+            // (but the lexer qualifies only the variants of the program's own enums: a block's glob of a std enum's,
+            //  bigdecimal's `fn f() { use stdlib::num::FpCategory::*; match n.classify() { Normal | Zero => .. } }`,
+            //  stays a leaf, for which of std's enums sharing the variant's name, `Component::Normal`, it names)
             let line_start = src[..it.start].rfind('\n').map_or(0, |i| i + 1);
-            if src[line_start..it.start].starts_with(crate::prep::HOIST_MARK) { continue; }
+            let hoisted = src[line_start..it.start].starts_with(crate::prep::HOIST_MARK);
+            if hoisted && !src[start..it.end].contains("::*") { continue; }
             let tree = src[start..it.end].as_bytes();
             let toks = lexer::tokenize(tree);
             let close = delimiter_ends(tree, &toks);
             let mut leaves = Vec::new();
             use_tree_names(tree, &toks, &close, 0, &mut Vec::new(), &mut leaves);
             for (alias, path, _, module_only) in leaves {
+                // (a `use` through std's str or char module, which a path through a module of the program's may then
+                // name, `m::str::from_utf8` of `mod m { pub use core::{str, char}; }` (bigdecimal's `stdlib`): fn_by_p)
+                for seg in path.iter().chain([&alias]) {
+                    prog.float_mod_uses |= match *seg { b"str" => 4, b"char" => 8, _ => 0 };
+                }
                 if module_only { continue; }
                 let (owner, name) = if alias == b"*" {
                     (path.last(), alias)
@@ -5520,6 +5546,15 @@ impl Session {
                 let Some(owner) = owner.and_then(|o| std::str::from_utf8(o).ok()) else { continue };
                 let upper = owner.starts_with(|c: char| c.is_ascii_uppercase());
                 let is_enum = || prog.struct_index.get(owner).is_some_and(|&id| prog.structs[id as usize].is_enum);
+                if hoisted {
+                    let std_enum = prog.struct_index.get(owner).is_some_and(|&id| {
+                        prog.structs[id as usize].is_enum && prog.struct_item.get(id as usize).is_some_and(|&item| item >= prog.prelude_from)
+                    });
+                    if alias == b"*" && std_enum {
+                        prog.use_leaves.push((owner.to_owned(), "*".to_owned()));
+                    }
+                    continue;
+                }
                 if !upper && !is_enum() { continue; }
                 prog.use_prefixes.push(owner.to_owned());
                 if alias == name {
@@ -5733,6 +5768,11 @@ impl Session {
                 if float_paths {
                     for w in words {
                         prog.float_mod_uses |= match w { "f32" => 1, "f64" => 2, _ => 0 };
+                        // (and the float consts it names, and a `consts` of a glob, which a module's `super::LOG2_10`
+                        // reads (acg's value paths), and the consts acg's float_const_name gives by their names)
+                        if float_paths && !self.checking && (w == "consts" || crate::ast_infer::std_float_const(w)) {
+                            prog.use_names.insert(w.to_string());
+                        }
                     }
                 }
             }
@@ -12068,6 +12108,117 @@ fn param_binding_error(prog: &Program, id: u32, env: &[(Ty, Vec<String>)], t: Ty
     None
 }
 
+/// rustc's error at the signature of a generic fn whose value is a call of a trait's method declared `-> impl Tr`
+/// through one of its type parameters, `E::name(1u8)` with `E: E2` and `fn name<D: Display>(d: D) -> impl Display;`:
+/// the hidden type is the method's hidden associated type (ast_summary's RPITIT_PREFIX) whatever the instance, and its
+/// traits are the bounds the declaration writes. A std trait of the fn's `impl` that they do not give (by their
+/// supertraits; one zustc does not know gives it) is E0277, "`impl Display` is not an iterator"; an `Item` of the fn's
+/// `Iterator<Item = X>` that the declaration's `Iterator<Item = Y>` gives another value, X and Y each of primitive types
+/// and references (not of the method's or the fn's parameters, lifetimes aside), E0271. The traits asked are std's that
+/// no blanket impl gives another trait's type (not `ToString` of `impl Display`), not the program's
+fn rpitit_param_error(prog: &Program, f: &ItemFn, sig: &crate::program::FnSig, at: &str) -> Option<String> {
+    const ASKED: [&str; 13] = ["Iterator", "DoubleEndedIterator", "ExactSizeIterator", "Display", "Debug", "Clone", "Copy", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Default"];
+    let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret else { return None };
+    let Some(Stmt::Expr(Expr::Call(callee, _), false)) = f.block.stmts.last() else { return None };
+    let Expr::Path(None, p) = callee.as_ref() else { return None };
+    if p.global || p.segs.len() != 2 || !p.segs[0].args.is_empty() || p.segs[0].fn_args.is_some() {
+        return None;
+    }
+    let (param, m) = (p.segs[0].name.as_str(), p.segs[1].name.as_str());
+    let (_, bounds) = sig.generics.iter().find(|g| g.0 == param)?;
+    let base = |b: &str| -> String {
+        let n = b.split('<').next().unwrap_or(b).trim();
+        n.rsplit("::").next().unwrap_or(n).to_string()
+    };
+    // (the one trait among the parameter's bounds with a method m)
+    let mut found = None;
+    for b in bounds {
+        let tr = base(b);
+        if prog.traits.get(tr.as_str()).into_iter().flatten().any(|&d| prog.names[d as usize].rsplit("::").next().and_then(|n| n.split('#').next()) == Some(m)) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(tr);
+        }
+    }
+    let decl = prog.assoc_bounds.get(&(found?, format!("{}{m}", crate::types::RPITIT_PREFIX)))?;
+    let names = crate::ast_summary::bound_names(bs).ok()?;
+    // (as rustc shows it: `impl Display`, without the Sized that ast_summary puts last, a reference's type after its
+    // `&` and without its lifetime, `&u32` of `& 'a u32`)
+    let tidy = |x: &str| -> String {
+        let t = crate::traits::bound_text(x).replace("? ", "?").replace(" (", "(").replace("( ", "(").replace(" )", ")");
+        let mut out = String::with_capacity(t.len());
+        let mut rest = t.as_str();
+        while let Some(k) = rest.find("& ") {
+            out.push_str(&rest[..=k]);
+            rest = &rest[k + 2..];
+            if let Some(l) = rest.strip_prefix('\'') {
+                let end = l.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(l.len());
+                rest = l[end..].trim_start();
+            }
+        }
+        out.push_str(rest);
+        out
+    };
+    let written: Vec<String> = decl.iter().filter(|d| !d.starts_with('\'') && d.as_str() != "Sized").map(|x| tidy(x)).collect();
+    let shown = format!("impl {}", if written.is_empty() { "Sized".to_string() } else { written.join(" + ") });
+    for b in &names {
+        let tr = base(b);
+        if !ASKED.contains(&tr.as_str()) || prog.tdb.user.contains(tr.as_str()) {
+            continue;
+        }
+        if !decl.iter().any(|d| prog.bound_implies(d, &[tr.as_str()], true, 0)) {
+            return Some(format!("{at}{} (E0277)", crate::traits::not_held(&shown, &tr)));
+        }
+    }
+    // (a bound's tokens, lifetimes left out: `Iterator < Item = & 'a u8 >` is `Iterator < Item = & u8 >`)
+    let tokens = |b: &str| -> Vec<String> {
+        let mut v: Vec<String> = vec![];
+        let cs: Vec<char> = b.chars().collect();
+        let mut k = 0;
+        while k < cs.len() {
+            let c = cs[k];
+            if c.is_whitespace() {
+                k += 1;
+            } else if c == '\'' || c.is_alphanumeric() || c == '_' {
+                let start = k;
+                k += 1;
+                while k < cs.len() && (cs[k].is_alphanumeric() || cs[k] == '_') {
+                    k += 1;
+                }
+                if c != '\'' {
+                    v.push(cs[start..k].iter().collect());
+                }
+            } else {
+                v.push(c.to_string());
+                k += 1;
+            }
+        }
+        v
+    };
+    // (the value of `Item` a bound of an iterator trait binds alone: its tokens, of primitive types and references)
+    let item = |b: &str| -> Option<Vec<String>> {
+        let t = tokens(b);
+        if t.len() < 6 || !matches!(t[0].as_str(), "Iterator" | "DoubleEndedIterator" | "ExactSizeIterator") || t[1] != "<" || t[2] != "Item" || t[3] != "=" || t.last()? != ">" {
+            return None;
+        }
+        let v = &t[4..t.len() - 1];
+        let plain = |x: &String| matches!(x.as_str(), "&" | "mut" | "str" | "bool" | "char" | "String" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "f32" | "f64");
+        (v.iter().all(plain) && v.last().is_some_and(|x| x != "&" && x != "mut")).then(|| v.to_vec())
+    };
+    let show = |v: &[String]| v.iter().map(|x| if x == "mut" { "mut ".to_string() } else { x.clone() }).collect::<String>();
+    let declared: Vec<Vec<String>> = decl.iter().filter_map(|d| item(d)).collect();
+    let [given] = declared.as_slice() else { return None };
+    for b in &names {
+        if let Some(want) = item(b)
+            && &want != given
+        {
+            return Some(format!("{at}expected `{shown}` to be an iterator that yields `{}`, but it yields `{}` (E0271)", show(&want), show(given)));
+        }
+    }
+    None
+}
+
 /// A type's text with each projection's trait written without its bindings: `<T as Pair<Left = u8>>::Right` is
 /// `<T as Pair>::Right` (a trait's arguments other than bindings kept: `<T as Tr<u8, A = u16>>::B` is `<T as Tr<u8>>::B`)
 fn projection_traits_unbound(s: &str) -> String {
@@ -12693,9 +12844,18 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
             .filter(|&t| !prog.has_param(t) && !has_hole_ty(t))?;
         Some((t, env))
     };
+    // (whether a trait of the program declares a method `-> impl Tr` of a hidden associated type, rpitit_param_error)
+    let rpitit = prog.assoc_bounds.keys().any(|(_, n)| n.starts_with(crate::types::RPITIT_PREFIX));
     for &id in &prog.opaque {
         let sig = &prog.sigs[id as usize];
         let Some(ii) = prog.item_of[id as usize].map(|i| i as usize).filter(|&i| i < items.len() && !ext.get(i).is_some_and(|&e| e)) else { continue };
+        if rpitit && sig.is_generic()
+            && whole_word(&blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or("")), "return").is_none()
+            && let Some(f) = parse_fn(src, &items[ii])?
+            && let Some(e) = rpitit_param_error(prog, &f, sig, &format!("{}:1: ", items[ii].line))
+        {
+            return Ok(Some(e));
+        }
         // (the fn's syntax, once parsed for placeholder_hidden)
         let mut parsed = None;
         let mut env = vec![];
@@ -30794,6 +30954,19 @@ impl Session {
                 d.push(Diagnostic::parse(&u));
             }
         }
+        // (a type parameter's E0599 at a call, which rustc reports of the generic fn alone: not also an instance's
+        // error of the method at that place, `x.add_assign(y)` of a `T: Copy` and its `u8` instance, `it.sorted()`
+        // of a `T: Iterator` and its `IntoIter<u32>` one)
+        let held: Vec<(usize, usize, &str)> = d.iter().filter(|x| x.msg.ends_with("in the current scope (E0599)") && x.msg.contains("` found for type parameter `"))
+            .filter_map(|x| Some((x.line, x.col, x.msg.strip_prefix("no method named `")?.split('`').next()?)))
+            .collect();
+        if !held.is_empty() {
+            let of_instance = |msg: &str, m: &str| msg.strip_prefix("no method `").and_then(|r| r.strip_prefix(m)).is_some_and(|r| r.starts_with("` on type `"))
+                || msg.strip_prefix("no method named `").and_then(|r| r.strip_prefix(m)).is_some_and(|r| r.starts_with("` found for `"));
+            let drop: Vec<bool> = d.iter().map(|x| held.iter().any(|&(l, c, m)| x.line == l && x.col == c && of_instance(&x.msg, m))).collect();
+            let mut drop = drop.into_iter();
+            d.retain(|_| !drop.next().unwrap_or(false));
+        }
         d.sort_by(|x, y| (x.line, x.col).cmp(&(y.line, y.col)));
         d.dedup();
         self.drop_later(a);
@@ -32815,7 +32988,137 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
             matches!(sig.ret, Ty::Param(_))
                 && p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(literal_tail)
         };
-        let (recheck, mut recheck_static, recheck_env, recheck_ret) = match made.get(&(id as u32)) {
+        // (or whose body calls a method on a parameter of a type parameter's type, by value or by reference, that the
+        // parameter's bounds surely do not give (acg::bounds_surely_lack): rustc's E0599 for `x.len()` of an `x: T`
+        // with `T: Clone`, whatever the instances' types have. The calls `.m(` after a name first, then the fn's
+        // parameters)
+        let checks_method = || {
+            // (no parameter of a type parameter's type, the receiver aside: nothing to look for)
+            if !sig.params.iter().skip(usize::from(sig.has_self)).any(|&t| {
+                let mut t = t;
+                while let Ty::Ref(_, i) = t {
+                    t = *i;
+                }
+                matches!(t, Ty::Param(_))
+            }) {
+                return false;
+            }
+            let Some(it) = p.item_of[id].filter(|&ii| ii < p.prelude_from && !a.ext_items.get(ii as usize).copied().unwrap_or(false)).and_then(|ii| a.items.get(ii as usize)) else {
+                return false;
+            };
+            // (the names the signature declares and the types they write, `x: T` / `x: &T` / `mut x: &'a mut T`: in the
+            // text before the body's `{`, each `:`'s name and what follows it to its `,` or `)`, its references peeled)
+            let head = a.src[it.start..it.end].split('{').next().unwrap_or("");
+            let mut decls: Vec<(&str, &str)> = vec![];
+            let mut from = 0;
+            while let Some(off) = head[from..].find(':') {
+                let at = from + off;
+                from = at + 1;
+                if head[at + 1..].starts_with(':') {
+                    from = at + 2;
+                    continue;
+                }
+                let name_end = head[..at].trim_end().len();
+                let name_start = head[..name_end].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').len();
+                if name_start == name_end || head[..name_start].ends_with('\'') {
+                    continue;
+                }
+                let rest = &head[at + 1..];
+                let (mut depth, mut prev) = (0i32, ' ');
+                let end = rest
+                    .char_indices()
+                    .find(|&(_, c)| {
+                        let stop = depth == 0 && matches!(c, ',' | ')');
+                        match c {
+                            '(' | '[' | '<' => depth += 1,
+                            ')' | ']' => depth -= 1,
+                            '>' if prev != '-' => depth -= 1,
+                            _ => {}
+                        }
+                        prev = c;
+                        stop
+                    })
+                    .map_or(rest.len(), |(i, _)| i);
+                let mut t = rest[..end].trim();
+                let t = loop {
+                    if let Some(r) = t.strip_prefix('&') {
+                        t = r.trim_start();
+                    } else if let Some(r) = t.strip_prefix('\'') {
+                        t = r.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_start();
+                    } else if let Some(r) = t.strip_prefix("mut ") {
+                        t = r.trim_start();
+                    } else {
+                        break t;
+                    }
+                };
+                decls.push((&head[name_start..name_end], t));
+            }
+            // (none of a type parameter's type nor an `impl Trait`: nothing to look for)
+            if !decls.iter().any(|&(_, t)| t.starts_with("impl ") || sig.generics.iter().any(|(g, _)| g == t)) {
+                return false;
+            }
+            // (one of a type parameter's type is told here; one of an `impl Trait` argument's, `__implN`, by the fn's
+            // parameters below)
+            let mut called: Vec<(&str, &str)> = vec![];
+            for &(start, end) in &it.idents {
+                let (start, end) = (start as usize, end as usize);
+                let before = a.src[it.start..start].trim_end();
+                let Some(head) = before.strip_suffix('.') else { continue };
+                if head.ends_with('.') || !a.src[end..it.end].trim_start().starts_with('(') {
+                    continue;
+                }
+                let receiver = &head[head.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').len()..];
+                let method = &a.src[start..end];
+                if receiver.is_empty() || receiver == "self" || receiver.starts_with(|c: char| c.is_ascii_digit()) {
+                    continue;
+                }
+                let Some(&(_, t)) = decls.iter().find(|&&(n, _)| n == receiver) else { continue };
+                if t.starts_with("impl ") {
+                    if sig.generics.iter().any(|(g, bs)| g.starts_with("__impl") && acg::bounds_surely_lack(p, bs, method)) {
+                        called.push((receiver, method));
+                    }
+                } else if sig.generics.iter().find(|(g, _)| g == t).is_some_and(|(_, bs)| acg::bounds_surely_lack(p, bs, method)) {
+                    return true;
+                }
+            }
+            if called.is_empty() {
+                return false;
+            }
+            let Ok(function) = fn_ast(a, id as u32) else { return false };
+            fn peeled(mut t: &crate::parse::Ty) -> &crate::parse::Ty {
+                while let crate::parse::Ty::Ref(_, _, inner) = t {
+                    t = inner;
+                }
+                t
+            }
+            // (an `impl Trait` argument's parameter, `__implN`: the k-th of them for the k-th argument, where the arguments
+            // write each at their top)
+            let impls = sig.generics.iter().filter(|(g, _)| g.starts_with("__impl")).count();
+            let by_order = function.sig.params.iter().filter(|(_, ty)| matches!(peeled(ty), crate::parse::Ty::Impl(_))).count() == impls
+                && function.sig.params.iter().map(|(_, ty)| crate::parse::ty_text(ty).matches("impl ").count()).sum::<usize>() == impls;
+            let mut k = 0;
+            function.sig.params.iter().any(|(pat, ty)| {
+                let t = peeled(ty);
+                let generic = match t {
+                    crate::parse::Ty::Impl(_) => {
+                        k += 1;
+                        if !by_order {
+                            return false;
+                        }
+                        sig.generics.iter().filter(|(g, _)| g.starts_with("__impl")).nth(k - 1)
+                    }
+                    crate::parse::Ty::Path(None, path) => match path.segs.as_slice() {
+                        [seg] => sig.generics.iter().find(|(g, _)| *g == seg.name),
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                let crate::parse::Pat::Ident(_, _, name, None) = pat else { return false };
+                let Some((_, bounds)) = generic else { return false };
+                called.iter().any(|&(receiver, method)| receiver == name && acg::bounds_surely_lack(p, bounds, method))
+            })
+        };
+        let (mut recheck, mut recheck_static, mut recheck_env, mut recheck_ret, recheck_method) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);
@@ -32828,15 +33131,16 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
                     b.contains('<') && !b.trim_start().starts_with("for") && crate::ast_summary::parse_fn_bound(b).is_none() && bound_names_lt(b)
                 });
                 let literal = literal_ret();
-                if !moves && !statics && !env && !checks_unsized_result && !checks_field && !literal {
+                let method = checks_method();
+                if !moves && !statics && !env && !checks_unsized_result && !checks_field && !literal && !method {
                     if !wanted() {
                         continue;
                     }
                     skipped = true;
                 }
-                (moves, statics, env, literal)
+                (moves, statics, env, literal, method)
             }
-            None => (false, false, false, false),
+            None => (false, false, false, false, false),
         };
         // (not a dependency's: `is_ext` knows only concrete fns, the item's flag tells)
         if !p.item_of[id].is_some_and(|ii| ii < p.prelude_from && !a.ext_items.get(ii as usize).copied().unwrap_or(false)) {
@@ -33090,18 +33394,25 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
             }))
         });
         let check_moves = calls_bound && (consumes_receiver() || derived_parameter());
+        // (one left out for the calls of its bounds' methods is still checked for its calls of what they do not give
+        // (recheck_method), and only those are reported)
+        let mut method_alone = false;
         if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result && !checks_field
             && !checks_projection_return() && !checks_bound_ambiguity() && !check_moves)
         {
-            if !skipped && !wanted() {
-                continue;
+            if recheck_method && !skipped {
+                (recheck, recheck_static, recheck_env, recheck_ret, method_alone) = (false, false, false, false, true);
+            } else {
+                if !skipped && !wanted() {
+                    continue;
+                }
+                skipped = true;
             }
-            skipped = true;
         }
         // (one checked for that alone, of which no instance is made: only what a type parameter must outlive is reported
         // too. A placeholder's bound methods' results are not its instances' types (`(*b).into()` of `T: Into<u32>`,
         // "expected PotentialCodePoint, found T" in icu_collections))
-        if (calls_bound || checks_unsized_result || checks_field && made.contains_key(&(id as u32))) && !skipped {
+        if (calls_bound || checks_unsized_result || checks_field && made.contains_key(&(id as u32))) && !skipped && !method_alone {
             recheck_static = true;
         }
         // (a where clause of the fn's on a reference to a parameter, `for<'a> &'a V: Trait`: the trait's methods are
@@ -33147,6 +33458,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
             }
             if recheck_ret {
                 g.recheck_ret.insert(iid);
+            }
+            if recheck_method {
+                g.recheck_method.insert(iid);
             }
             if wheres {
                 g.where_bound.insert(iid);
@@ -33746,6 +34060,114 @@ fn gat_static_lifetime_error(sums: &[Summary], src: &str, items: &[SrcItem], use
         }
     }
     None
+}
+
+/// Whether an impl's generic associated type's where clause (member: its text from `type`) asks only outlives bounds
+/// of projections that the associated types' declarations give: `<E as Reference>::Kind<'env>: 'env` (jni's) where the
+/// trait declares `type Kind<'local>: .. + 'local;`, or a `'static` it declares. rustc proves such a bound from the
+/// declaration, so the impl asks no more than the trait. decls: the declarations' texts of an associated type of the
+/// program's traits, of the trait the projection names if one declares it
+fn gat_where_from_declared_bounds<'s>(member: &str, decls: impl Fn(Option<&str>, &str) -> Vec<&'s str>) -> bool {
+    // (the top level pieces of a text, split at a separator outside `<>` and `()`)
+    fn split_top(t: &str, sep: char) -> Vec<&str> {
+        let (mut out, mut depth, mut from) = (Vec::new(), 0i32, 0);
+        let b = t.as_bytes();
+        for (i, c) in t.char_indices() {
+            match c {
+                '<' | '(' => depth += 1,
+                '>' if i > 0 && b[i - 1] == b'-' => {}
+                '>' | ')' => depth -= 1,
+                c if c == sep && depth == 0 => {
+                    out.push(&t[from..i]);
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(&t[from..]);
+        out
+    }
+    // (the lifetimes of a generic list, `'a, 'b: 'a`: their names)
+    let lifetimes = |g: &str| -> Option<Vec<String>> {
+        split_top(g, ',').iter().map(|p| {
+            let p = p.trim();
+            let n = p.split(':').next().unwrap_or("").trim();
+            (n.starts_with('\'') && n.len() > 1).then(|| n.to_string())
+        }).collect()
+    };
+    let Some((_, v)) = member.split_once('=') else { return false };
+    let Some(w) = v.match_indices("where").map(|(i, _)| i).find(|&i| {
+        let b = v.as_bytes();
+        let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        (i == 0 || !id(b[i - 1])) && b.get(i + 5).is_none_or(|&c| !id(c))
+    }) else { return false };
+    let preds = v[w + 5..].trim().trim_end_matches(';').trim().trim_end_matches(',');
+    if preds.is_empty() {
+        return false;
+    }
+    split_top(preds, ',').iter().all(|pred| {
+        let pred = pred.trim();
+        // (the `:` of the bound, outside `<>` and not of a path's `::`)
+        let colon = {
+            let (b, mut depth, mut at) = (pred.as_bytes(), 0i32, None);
+            for (i, &c) in b.iter().enumerate() {
+                match c {
+                    b'<' => depth += 1,
+                    b'>' => depth -= 1,
+                    b':' if depth == 0 && b.get(i + 1) != Some(&b':') && (i == 0 || b[i - 1] != b':') => {
+                        at = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            at
+        };
+        let Some(colon) = colon else { return false };
+        let (lhs, rhs) = (pred[..colon].trim(), pred[colon + 1..].trim());
+        let bounds: Vec<&str> = rhs.split('+').map(str::trim).collect();
+        if bounds.iter().any(|l| !l.starts_with('\'') || l.len() < 2) {
+            return false;
+        }
+        // (a projection, `<X as Tr>::A<'l, ..>` or `P::A<'l, ..>`: the trait, the associated type and its arguments)
+        let Some(args_at) = lhs.strip_suffix('>').and_then(|l| {
+            let mut depth = 0;
+            l.char_indices().rev().find(|&(_, c)| {
+                match c {
+                    '>' => depth += 1,
+                    '<' if depth == 0 => return true,
+                    '<' => depth -= 1,
+                    _ => {}
+                }
+                false
+            }).map(|(i, _)| i)
+        }) else { return false };
+        let Some(args) = lifetimes(&lhs[args_at + 1..lhs.len() - 1]) else { return false };
+        let Some((path, assoc)) = lhs[..args_at].trim_end().rsplit_once("::") else { return false };
+        let assoc = assoc.trim();
+        let tr = path.trim().strip_prefix('<').and_then(|q| q.strip_suffix('>')).and_then(|q| q.split_once(" as ")).map(|(_, t)| {
+            let t = t.trim();
+            t.rsplit("::").next().unwrap_or(t).split('<').next().unwrap_or(t).trim()
+        });
+        let found = decls(tr, assoc);
+        !found.is_empty() && found.iter().all(|dt| {
+            // (the declaration's lifetimes, `type Kind<'local>`, and its bounds' lifetimes, `: .. + 'local`)
+            let Some(r) = dt.trim_start().strip_prefix("type ") else { return false };
+            let r = r.trim_start()[assoc.len()..].trim_start();
+            let Some(g) = r.strip_prefix('<') else { return false };
+            let Some(close) = g.find('>') else { return false };
+            let Some(params) = lifetimes(&g[..close]) else { return false };
+            let after = g[close + 1..].trim_start();
+            let Some(b) = after.strip_prefix(':') else { return false };
+            let b = b.split(['=', ';']).next().unwrap_or("");
+            let b = b.split(" where ").next().unwrap_or(b);
+            let declared: Vec<&str> = split_top(b, '+').into_iter().map(str::trim).filter(|l| l.starts_with('\'')).collect();
+            params.len() == args.len()
+                && bounds.iter().all(|&l| {
+                    declared.contains(&"'static") || params.iter().zip(&args).any(|(p, a)| a == l && declared.contains(&p.as_str()))
+                })
+        })
+    })
 }
 
 /// Whether an impl's generic associated type's where clause (member: its text from `type`) asks only `Self: 'x`

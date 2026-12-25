@@ -6,7 +6,7 @@ assoc_consts.binary_bytes 19362
 assoc_consts.cache_bytes 32093
 assoc_consts.object_bytes 23881
 binary_heap.binary_bytes 62689
-binary_heap.cache_bytes 113260
+binary_heap.cache_bytes 119541
 binary_heap.object_bytes 91568
 binary_heap_extend.binary_bytes 51214
 binary_heap_extend.cache_bytes 98066
@@ -54,7 +54,7 @@ gen1000.binary_bytes 348843
 gen1000.cache_bytes 440346
 gen1000.object_bytes 407626
 hashmap.binary_bytes 43436
-hashmap.cache_bytes 108782
+hashmap.cache_bytes 114409
 hashmap.object_bytes 60018
 hello.binary_bytes 11096
 hello.cache_bytes 8789
@@ -120,7 +120,7 @@ structs.binary_bytes 12339
 structs.cache_bytes 10941
 structs.object_bytes 12415
 text_more.binary_bytes 46863
-text_more.cache_bytes 101864
+text_more.cache_bytes 108307
 text_more.object_bytes 64209
 traits.binary_bytes 12675
 traits.cache_bytes 12965
