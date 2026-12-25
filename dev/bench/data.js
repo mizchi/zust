@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798211125727,
+  "lastUpdate": 1798211135519,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -609313,6 +609313,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/7e6975695d12473237df40de6c7d9b908763fd1b"
         },
         "date": 1798205612394,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2026dec999faa2d6caa08c71429c541d2ca391ce",
+          "message": "Track checked slice borrows and copied references through range and iterator calls (#2730)\n\nPart of #2262, #2 and #170.",
+          "timestamp": "2026-12-25T22:32:35+09:00",
+          "tree_id": "a1f90ea154c8cb4f4fbc4c896da851edd77a6e89",
+          "url": "https://github.com/mizchi/zust/commit/2026dec999faa2d6caa08c71429c541d2ca391ce"
+        },
+        "date": 1798211134291,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
