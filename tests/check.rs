@@ -1317,6 +1317,19 @@ fn function_pointer_bound_hints_require_matching_signatures() {
 }
 
 #[test]
+fn callable_object_arguments_preserve_the_whole_signature() {
+    let source = include_str!("acg/callable_object_argument.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for incompatible in ["FnMut(i32)", "FnMut() -> i32", "Fn()", "FnMut() + Send"] {
+        let invalid = source.replace("dyn FnMut()>>", &format!("dyn {incompatible}>>"));
+        let diagnostics = check(&invalid);
+        assert!(!diagnostics.is_empty(), "accepted {incompatible}");
+    }
+}
+
+#[test]
 fn callable_blankets_require_unique_applicable_impl() {
     let source = include_str!("acg/callable_blanket_methods.rs")
         .replace("Fut: Future", "Fut: ToString");
