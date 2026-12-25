@@ -7907,7 +7907,14 @@ impl Cx<'_> {
             return;
         }
         crate::ast_closure::each_capture_child(e, n, &mut |child, pat| {
-            if !matches!(e, Expr::Match(..)) || pat.is_none() {
+            if let Some(pattern) = pat && matches!(e, Expr::If(..) | Expr::While(..))
+                && let Some((place, ty)) = self.bk_rooted_at(child, n)
+            {
+                // Scoped traversal exposes an if-let's scrutinee directly.
+                // Capture only what the pattern reads, as for a match arm.
+                out.push((seen.clone(), None, CapMode::Use, super::SP));
+                self.bk_pat_cap(pattern, &place, ty, err_pos(child), out);
+            } else if !matches!(e, Expr::Match(..)) || pat.is_none() {
                 self.bk_cap_paths(child, n, out);
             }
         });

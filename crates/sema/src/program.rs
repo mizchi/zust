@@ -7130,6 +7130,14 @@ impl Program {
                     }
                 }
                 p.add_to_group(last);
+                // The source spells both Cow<[T]> and Cow<T> as Cow. Index a
+                // user method under its resolved prelude representation too.
+                if ii < user && name.starts_with("Cow::") && p.cow_slice_base.is_some()
+                    && let Some(Ty::Struct(id)) = self_ty
+                    && p.cow_sized_base == Some(p.base_of(id))
+                {
+                    p.index.entry(format!("__CowSized::{}", &name[5..])).or_insert(p.names.len() as u32);
+                }
                 p.index.insert(name.clone(), p.names.len() as u32);
                 p.names.push(name.clone());
                 p.item_of.push((!ss.is_extern).then_some(ii as u32));
@@ -7979,6 +7987,13 @@ impl Program {
                 let gn: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
                 let resolved = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &gn).ok());
                 p.record_impl_head(sid, tr, sm, resolved);
+                if p.is_prelude_cow_slice(sid) && let Some(Ty::Struct(id)) = resolved {
+                    let base = p.base_of(id);
+                    if p.cow_sized_base == Some(base) {
+                        p.impls.insert((base, tr.clone()));
+                        p.record_impl_head(base, tr, sm, resolved);
+                    }
+                }
             }
             // (all of its lifetimes 'static: `impl Copy for Foo<'static>`, `impl Copy for Foo<&'static u32>` (a path
             // written without lifetimes is no lifetime of its own). One with others (`impl<'b> Copy for Foo<'static,
@@ -13889,6 +13904,20 @@ impl Program {
         self.self_default_method_inner::<true>(sid, name, |_| true, false)
     }
 
+    /// A nominal impl can be visible only speculatively through a glob.
+    /// Prefer the named trait when its blanket implementation applies.
+    pub fn named_blanket_over_glob(&self, sid: u32, name: &str, id: u32) -> Option<u32> {
+        if !self.blanket.contains_key(name) { return None; }
+        let tr = self.sigs[id as usize].impl_trait.as_deref()?;
+        if !self.tdb.user.contains(tr) || self.struct_trait_named(tr) { return None; }
+        self.self_default_method_matching(sid, name, |other| {
+            let sig = &self.sigs[other as usize];
+            other != id && sig.impl_trait.as_deref().or(sig.trait_of.as_deref())
+                .is_some_and(|tr| self.tdb.user.contains(tr) && self.struct_trait_named(tr) && !self.struct_trait_hidden(tr))
+                && self.blanket_applies(other, Ty::Struct(sid))
+        })
+    }
+
     /// Select a default or blanket method whose obligations can hold at the receiver.
     pub fn self_default_method_matching(&self, sid: u32, name: &str, allowed: impl FnMut(u32) -> bool) -> Option<u32> {
         self.self_default_method_inner::<false>(sid, name, allowed, false)
@@ -14215,6 +14244,9 @@ impl Program {
                 if self.sigs[d as usize].has_body
                     && (!self_only || self.sigs[d as usize].has_self)
                     && self.names[d as usize].path_tail() == Some(name)
+                    // Excluding a conditional Cow override also excludes
+                    // the default method from the same inapplicable impl.
+                    && (self.cow_sized_base != Some(sid) || self.impl_applies(Ty::Struct(instance), tr))
                     && allowed(d)
                 {
                     others.push((d, tr.as_str()));
@@ -22295,6 +22327,10 @@ impl Program {
                 break;
             }
         }
+    }
+
+    pub fn is_prelude_cow_sized(&self, sid: u32) -> bool {
+        self.cow_sized_base == Some(self.base_of(sid))
     }
 
     /// The standard Cow variants have the same indexes in each representation.

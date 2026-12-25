@@ -27132,3 +27132,23 @@ fn main() {}
 "#);
     assert!(ds.iter().any(|(_, m)| m.contains("E0515")), "{ds:?}");
 }
+
+#[test]
+fn owned_if_let_capture_and_unsatisfied_cow_bound() {
+    let moved = "enum E { A(String), B }
+fn f(e: E) {
+    let take = || { if let E::A(s) = e { drop(s); } };
+    take();
+    let _ = matches!(e, E::B);
+}";
+    let missing = "use std::borrow::Cow;
+trait Print {}
+#[derive(Clone)] struct Item;
+impl<T: ?Sized + ToOwned + Print> Print for Cow<'_, T> {}
+impl<T: ?Sized + Print> Print for &T {}
+fn pass<T: Print>(_: T) {}
+fn f(v: &Cow<'_, Item>) { pass(v) }";
+    let moved_error = Some((5, "use of moved value"));
+    let missing_error = Some((7, "Print` is not satisfied"));
+    part118_cases(&[(moved, moved_error, moved_error), (missing, missing_error, missing_error)]);
+}
