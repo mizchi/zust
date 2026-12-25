@@ -1153,10 +1153,14 @@ fn static_tail(e: &Expr, depth: u32) -> bool {
 /// Whether e may leave the closure it is in other than by its value: a `return` or a `?` (not one of a closure inside
 /// it, which leaves that one), or a macro whose tokens may write them
 fn may_exit(e: &Expr, depth: u32, opaque_macros: bool) -> bool {
+    may_exit_with(e, depth, opaque_macros, true)
+}
+
+fn may_exit_with(e: &Expr, depth: u32, opaque_macros: bool, include_try: bool) -> bool {
     if depth > 64 {
         return true;
     }
-    let visit = |e: &Expr| may_exit(e, depth + 1, opaque_macros);
+    let visit = |e: &Expr| may_exit_with(e, depth + 1, opaque_macros, include_try);
     let block = |b: &crate::parse::Block| {
         b.stmts.iter().any(|st| match st {
             crate::parse::Stmt::Expr(x, _) => visit(x),
@@ -1165,7 +1169,8 @@ fn may_exit(e: &Expr, depth: u32, opaque_macros: bool) -> bool {
         })
     };
     match e {
-        Expr::Return(..) | Expr::Try(_) => true,
+        Expr::Return(..) => true,
+        Expr::Try(x) => include_try || visit(x),
         Expr::Closure(..) | Expr::Lit(..) | Expr::Path(..) | Expr::Continue(..) | Expr::StructRest(_) => false,
         Expr::Macro(_, toks, _) => opaque_macros || toks.contains("return") || toks.contains('?'),
         Expr::Paren(x) | Expr::Unary(_, x, _) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Field(x, ..) | Expr::Cast(x, _) | Expr::Let(_, x) => visit(x),
@@ -8983,6 +8988,9 @@ impl Cx<'_> {
     pub(crate) fn bk_selects_capture(&self, receiver: Ty, callback: &Expr) -> bool {
         let Ty::Struct(id) = receiver else { return false };
         if self.std_struct_name(id) != "Option" { return false; }
+        if self.bk_enum_map_detached(receiver, callback) || self.bk_static_option(callback) {
+            return true;
+        }
         let Expr::Closure(_, params, _, body, _) = strip_paren(callback) else { return false };
         let [(pat, _)] = params.as_slice() else { return false };
         let Expr::MethodCall(object, name, _, args, _) = strip_paren(body) else { return false };
@@ -9003,6 +9011,75 @@ impl Cx<'_> {
         match self.peek(owner).map(|ty| self.strip_refs(ty)) {
             Some(Ty::Slice(_) | Ty::Array(..)) => true,
             Some(Ty::Struct(sid)) => self.std_struct_name(sid) == "Vec",
+            _ => false,
+        }
+    }
+
+    /// In an Option::and_then callback, a failed `?` can only produce
+    /// None. On success a static conversion may have discarded every
+    /// input loan, including when it is mapped over an iterator.
+    fn bk_static_option(&self, callback: &Expr) -> bool {
+        use crate::parse::Stmt;
+        let callback = strip_paren(callback);
+        let Expr::Closure(_, _, _, body, _) = callback else { return false };
+        if may_exit_with(body, 0, true, false)
+            || crate::ast_closure::free_vars(callback).iter().any(|free| self.lookup(free).is_some())
+        {
+            return false;
+        }
+        let mut readers = vec![];
+        let mut tail = strip_paren(body);
+        if let Expr::Block(None, false, block) = tail {
+            let Some((Stmt::Expr(value, false), prefix)) = block.stmts.split_last() else { return false };
+            for stmt in prefix {
+                let Stmt::Let(pat, _, Some(init), None, _) = stmt else { return false };
+                readers.retain(|&name| !crate::ast_closure::pat_binds_name_pub(pat, name));
+                if let Pat::Ident(false, false, name, None) = pat
+                    && let Expr::Closure(_, _, _, body, _) = strip_paren(init)
+                    && !may_exit(body, 0, true)
+                    && self.bk_static_option_value(body, callback, &[], 0)
+                {
+                    readers.push(name.as_str());
+                }
+            }
+            tail = value;
+        }
+        self.bk_static_option_value(tail, callback, &readers, 0)
+    }
+
+    fn bk_static_option_value(&self, value: &Expr, outer: &Expr, readers: &[&str], depth: u8) -> bool {
+        if depth >= 8 { return false; }
+        let independent = |arg| self.bk_static_option_value(arg, outer, readers, depth + 1);
+        let unbound = |name: &str| self.lookup(name).is_none() && !crate::ast_closure::binds_name(outer, name, 0);
+        let conversion = |callee: &Expr| {
+            let Expr::Path(None, path) = strip_paren(callee) else { return None };
+            if !ident_of(path).is_none_or(unbound) { return None; }
+            self.fn_item(callee).filter(|&id| self.bk_static_call_result(id))
+        };
+        match strip_paren(value) {
+            Expr::Lit(..) => true,
+            Expr::Try(x) => independent(x),
+            Expr::Tuple(parts) => parts.iter().all(independent),
+            Expr::Call(f, args) => {
+                let Expr::Path(None, path) = strip_paren(f) else { return false };
+                let local = ident_of(path);
+                local.is_some_and(|name| readers.contains(&name)) || conversion(f).is_some()
+                    || local.is_none_or(unbound)
+                    && self.fn_item(f).is_none()
+                    && self.prog.variant_by_p(&crate::program::PPath::of(path), self.self_sid)
+                        .is_some_and(|(owner, _)| self.std_struct_name(owner) == "Option")
+                    && args.iter().all(independent)
+            }
+            Expr::MethodCall(adapter, method, _, args, _) if method == "collect" && args.is_empty() => {
+                let Expr::MethodCall(_, map, _, functions, _) = strip_paren(adapter) else { return false };
+                let [f] = functions.as_slice() else { return false };
+                let Some(id) = conversion(f) else { return false };
+                let Some(Ty::Struct(sid)) = self.peek(adapter) else { return false };
+                map == "map" && self.std_struct_name(sid) == "Map"
+                    && matches!(self.prog.structs[sid as usize].args.as_slice(),
+                        [_, _, output] if *output == self.prog.sigs[id as usize].ret)
+                    && !self.own_collect(adapter, method)
+            }
             _ => false,
         }
     }

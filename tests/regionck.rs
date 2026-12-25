@@ -12396,6 +12396,32 @@ fn part129_projections_of_traits_nothing_implements_and_earliest_import_errors()
 }
 
 #[test]
+fn and_then_static_collections_do_not_keep_the_input_alive() {
+    let source = r#"fn label(_: &str) -> Option<&'static str> { Some("key") }
+fn names(s: &str) -> Vec<&str> {
+    let kept = Some(s.to_owned().into_bytes());
+    let part = kept.as_deref().and_then(|b| {
+        let (a, c) = std::str::from_utf8(b).ok()?.split_once('\t')?;
+        let read = |t: &str| t.split('\n').map(label).collect::<Option<Vec<&'static str>>>();
+        Some((read(a)?, read(c)?))
+    });
+    let Some((names, extra)) = part else { return vec![] };
+    let mut defined = vec![s];
+    for w in names.into_iter().chain(extra) { defined.push(w); }
+    defined
+}
+fn main() {}"#;
+    errors_at(source, &[], "only static strings reach the output");
+    for borrowed in [
+        source.replace("let read", "if a.is_empty() { return Some((vec![a], vec![c])) } let read"),
+        source.replace("let read", "let label = |_: &str| Some(a); let read").replace("Vec<&'static str>", "Vec<&str>"),
+        source.replace("Some((read", "let read = |_: &str| Some(vec![a]); Some((read"),
+    ] {
+        errors_at(&borrowed, &[(12, "kept")], "a result can still borrow from the input");
+    }
+}
+
+#[test]
 fn part129_hash_map_iterators_and_string_parse_error_through_imports() {
     // (`use std::collections::hash_map::Keys;` and its siblings, and `std::string::ParseError` (Infallible): std's types
     // by those paths and through imports, not "cannot find type". As rustc 1.97)
