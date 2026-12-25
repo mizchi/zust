@@ -1811,6 +1811,12 @@ impl<T> Vec<T> {
         self.len = at;
         r
     }
+    // A range stored in a variable or passed through a generic wrapper
+    // does not go through the range-literal lowering below.
+    pub fn drain<R: RangeBounds<usize>>(&mut self, range: R) -> __VecDrain<'_, T> {
+        let (lo, hi) = __std_slice_range(&range, self.len);
+        self.__drain(lo, hi)
+    }
     // Codegen lowers `v.drain(a..b)` to the two range bounds.
     // (`v.drain(a..=e)` as written: e + 1 past usize::MAX is out of range, as std's slice::range reports it)
     pub fn __drain_to_end(&mut self, lo: usize) -> __VecDrain<'_, T> {

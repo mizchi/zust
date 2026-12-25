@@ -12727,8 +12727,12 @@ impl Inf<'_> {
         }
         let r = self.apply_recv(callee, avs, rv);
         self.turbofish = None;
+        // An Iterator override still collects Self::Item. Bind it before
+        // a later coercion (for example passing &String to &str) can
+        // change the inferred element type of collect::<Vec<_>>().
         if n == "collect"
-            && callee.is_none_or(|id| self.prog.item_of[id as usize].is_none_or(|item| item >= self.prog.prelude_from))
+            && callee.is_none_or(|id| self.prog.item_of[id as usize].is_none_or(|item| item >= self.prog.prelude_from)
+                || self.prog.sigs[id as usize].impl_trait.as_deref() == Some("Iterator") && !self.prog.user_traits.contains("Iterator"))
         {
             self.s.queue_collect(rv, r, !tf.is_empty());
         }

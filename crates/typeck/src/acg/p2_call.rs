@@ -17155,21 +17155,30 @@ impl Cx<'_> {
             && let Expr::Path(None, path) = strip_paren(key)
             && ident_of(path) == Some("None") && path.segs[0].args.is_empty()
             && self.lookup("None").is_none()
-            && matches!(sig0.impl_trait.as_deref(), Some("Index" | "IndexMut"))
             && let Some(Ty::Ref(false, Ty::Param(q))) = sig0.params.get(skip)
             && sol[*q as usize].is_none()
         {
-            for bound in &sig0.generics[*q as usize].1 {
-                let Some((tr, key)) = bound.split_once('<') else { continue };
-                if crate::program::trait_short_name(tr) == "Equivalent"
-                    && self.prog.has_user_blanket_impl(tr.trim())
-                    && let Some(key) = key.strip_suffix('>')
-                    && let Some(k) = sig0.generics.iter().position(|(name, _)| name == key.trim())
-                    && let Some(ty @ Ty::Struct(id)) = sol[k]
-                    && self.std_struct_name(id) == "Option" && !self.prog.has_param(ty)
-                {
-                    sol[*q as usize] = Some(ty);
-                    break;
+            // BTreeMap's lookup methods use K: Borrow<Q> for the same purpose.
+            if self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                && self.prog.names[id as usize].starts_with("BTreeMap::")
+                && sig0.generics[*q as usize].0 == "Q"
+                && let Some(ty @ Ty::Struct(key)) = sol[0]
+                && self.std_struct_name(key) == "Option" && !self.prog.has_param(ty)
+            {
+                sol[*q as usize] = Some(ty);
+            } else if matches!(sig0.impl_trait.as_deref(), Some("Index" | "IndexMut")) {
+                for bound in &sig0.generics[*q as usize].1 {
+                    let Some((tr, key)) = bound.split_once('<') else { continue };
+                    if crate::program::trait_short_name(tr) == "Equivalent"
+                        && self.prog.has_user_blanket_impl(tr.trim())
+                        && let Some(key) = key.strip_suffix('>')
+                        && let Some(k) = sig0.generics.iter().position(|(name, _)| name == key.trim())
+                        && let Some(ty @ Ty::Struct(id)) = sol[k]
+                        && self.std_struct_name(id) == "Option" && !self.prog.has_param(ty)
+                    {
+                        sol[*q as usize] = Some(ty);
+                        break;
+                    }
                 }
             }
         }
