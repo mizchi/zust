@@ -21372,3 +21372,42 @@ fn main() {
         assert!(!check(&src.replace("RefCell::borrow", "RefCell::<u8>::borrow")).is_empty());
     }
 }
+
+#[test]
+fn cloned_capture_keeps_the_inner_reference_but_releases_the_receiver() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+#[derive(Clone)]
+struct Font<'a>(&'a str);
+fn main() {
+    let value = String::from("font");
+    let font = Font(value.as_str());
+    let opt: Option<Font> = None;
+    let first = opt.clone().unwrap_or_else(|| font.clone());
+    let second = opt.unwrap_or_else(|| font);
+    println!("{}{}", first.0, second.0);
+}
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let invalid = source.replace("println!", "drop(value); println!");
+    let diagnostics = check(&invalid);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("value") && d.msg.contains("borrowed")), "{diagnostics:?}");
+
+    let leak = r#"
+#[derive(Clone)]
+struct Font<'a>(&'a str);
+fn leak<'a>() -> Font<'a> {
+    let value = String::from("font");
+    let font = Font(value.as_str());
+    let opt: Option<Font> = None;
+    opt.unwrap_or_else(|| font.clone())
+}
+fn main() {}
+"#;
+    let diagnostics = check(leak);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("value")), "{diagnostics:?}");
+    let own_method = source.replace("fn main()", "impl<'a> Font<'a> { fn clone(&self) -> &Self { self } } fn main()")
+        .replace("let first = opt.clone()", "let first = None::<&Font>");
+    assert!(!check(&own_method).is_empty());
+}

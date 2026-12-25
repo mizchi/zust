@@ -6386,7 +6386,7 @@ impl Cx<'_> {
                         }
                         if (refs || mutable && matches!(lt, Ty::Struct(_)))
                             && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| match mode {
-                            crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt)
+                            crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt, false)
                                 || self.bk_static_method_receiver(call),
                             crate::ast_closure::CaptureBorrow::MutableArgument(i) => self.bk_short_mutable_method_arg(call, i),
                             _ => false,
@@ -6454,7 +6454,7 @@ impl Cx<'_> {
                         };
                         if deref_only || crate::ast_closure::capture_uses_only(c, &name, &fs, !refs || copy, &|call, mode| {
                             match mode {
-                                crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt),
+                                crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt, true),
                                 crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i),
                                 crate::ast_closure::CaptureBorrow::MutableArgument(_) => false,
                             }

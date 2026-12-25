@@ -6341,7 +6341,8 @@ impl Cx<'_> {
 
     /// A shared receiver borrow is confined to a call with no other arguments when its
     /// result has no regions, or every region of its result is explicitly static.
-    pub(crate) fn bk_short_shared_receiver(&self, call: &Expr, receiver: Ty) -> bool {
+    /// With keep_held, the caller propagates references inside the receiver.
+    pub(crate) fn bk_short_shared_receiver(&self, call: &Expr, receiver: Ty, keep_held: bool) -> bool {
         // (a scalar's method with no arguments whose result holds no reference (`offset.into()`, `n.to_be()`): it
         // has nowhere to keep a borrow of the scalar; object's `names(..).map(|name| Sym { name, off: offset.into() })`)
         if (receiver.is_int() || receiver.is_float() || matches!(receiver, Ty::Bool | Ty::Char))
@@ -6356,9 +6357,10 @@ impl Cx<'_> {
         if !generics.is_empty() || self.prog.user_trait_methods(name).iter().any(|(_, by_ref)| by_ref.is_none()) {
             return false;
         }
-        // (a derived `Clone`'s `clone()` of a type that holds no reference: a new value with nowhere to keep the borrow,
-        // `|registry| registry.start_close(id.clone())` (tracing-subscriber))
-        if name == "clone" && args.is_empty() && !has_refs(self.prog, receiver, 0)
+        // A derived clone carries references held in the captured value,
+        // independently of the borrow used to invoke Clone::clone. Keep the
+        // captured local as a source via confined_as when it holds references.
+        if name == "clone" && args.is_empty() && (keep_held || !has_refs(self.prog, receiver, 0))
             && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == "Clone"))
             && self.prog.self_method_of(sid, name).is_none()
         {

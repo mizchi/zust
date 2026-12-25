@@ -525,9 +525,14 @@ impl Cx<'_> {
             // an iterator adapter's `next()` / `find(..)`, whose result holds what its closure or its borrow holds)
             let owned = self.bk_ret_names_no_region(id) && !self.static_result(sig)
                 && r.as_ref().is_ok_and(|v| super::borrowck::owns_no_loan(self.prog, v.1));
+            // A fallback may supply the entire return value. Retain the
+            // filtered callback sources as well as those of the receiver.
+            let fallback = name == "unwrap_or_else"
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                && matches!(self.prog.names[id as usize].rsplit_once("::"), Some(("Option" | "Result" | "__p_Option" | "__p_Result", _)));
             if sig.has_self && owned {
                 self.bk.returned_calls.insert(e as *const Expr as usize, vec![]);
-            } else if sig.has_self && sig.params.first().is_some_and(|&ty| self.prog.pinned_reference(ty).is_some())
+            } else if sig.has_self && (fallback || sig.params.first().is_some_and(|&ty| self.prog.pinned_reference(ty).is_some()))
                 && let Some(sources) = self.bk.frames.last().and_then(|frame| frame.get(start..))
             {
                 self.bk.returned_calls.insert(e as *const Expr as usize, sources.to_vec());
