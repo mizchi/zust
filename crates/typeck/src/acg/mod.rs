@@ -8389,7 +8389,9 @@ impl Cx<'_> {
             }
             Expr::Index(b, ix, _) if !matches!(&**ix, Expr::Range(..)) => {
                 let mut t = self.peek(b)?;
-                if let Some(key @ Ty::Struct(_)) = self.peek(ix)
+                // A borrowed key can select a different Output from a positional index
+                // (e.g. map[&key][field] with separate Index<usize> and Index<&Q> impls).
+                if let Some(key @ (Ty::Struct(_) | Ty::Ref(..))) = self.peek(ix)
                     && let Some((_, _, out)) = self.prog.index_method(t, key, "index")
                     && !self.prog.has_param(out)
                 {

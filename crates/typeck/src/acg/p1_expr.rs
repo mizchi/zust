@@ -6499,6 +6499,18 @@ impl Cx<'_> {
                         if deref_only || crate::ast_closure::capture_uses_only(c, &name, &fs, !refs || copy, &|call, mode| {
                             match mode {
                                 crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt, true),
+                                // str::strip_prefix and strip_suffix return a view of the closure
+                                // parameter. Only the adapter itself can keep the pattern borrowed.
+                                crate::ast_closure::CaptureBorrow::Argument(0)
+                                    if let [(0, slot)] = pslots.as_slice()
+                                        && let [(Pat::Ident(false, _, param, None), _)] = inputs.as_slice()
+                                        && matches!(self.strip_refs(args[*slot]), Ty::Str)
+                                        && let Expr::MethodCall(recv, method, generics, actual, _) = call
+                                        && matches!(method.as_str(), "strip_prefix" | "strip_suffix")
+                                        && generics.is_empty() && actual.len() == 1
+                                        && matches!(strip_paren(recv), Expr::Path(None, path) if ident_of(path) == Some(param.as_str()))
+                                        && !crate::ast_closure::binds_name(body, param, 0)
+                                        && self.prog.user_trait_methods(method).is_empty() => true,
                                 crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i),
                                 crate::ast_closure::CaptureBorrow::MutableArgument(_) | crate::ast_closure::CaptureBorrow::ValueArgument(_) | crate::ast_closure::CaptureBorrow::Callee | crate::ast_closure::CaptureBorrow::Comparison => false,
                             }

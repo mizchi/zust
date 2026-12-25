@@ -8836,6 +8836,13 @@ impl Cx<'_> {
                 // (only those through a reference: a loan of an owned part (`s = S { r: &s.n, .. }`) stays, and writing
                 // `s.n` while it lives conflicts)
                 let srcs: Vec<Src> = srcs.iter().copied().filter(|s| !matches!(s, Src::Loan(ln) if self.bk.loans[*ln as usize].place.local == l && self.bk.loans[*ln as usize].place.owned_len() < self.bk.loans[*ln as usize].place.proj.len())).collect();
+                // As for a let binding, a collected value cannot keep the adapter's
+                // private captures alive. Preserve loans carried by its actual items.
+                let srcs = if self.bk_any_confined() && holds_no_closure(self.prog, self.bk.locals[l as usize].ty) {
+                    srcs.into_iter().filter_map(|s| self.bk_unconfined(s)).collect()
+                } else {
+                    srcs
+                };
                 self.bk_ev(Ev::Def(l, srcs));
             } else if !srcs.is_empty() {
                 self.bk_ev(Ev::Flow(l, srcs.to_vec()));
@@ -9150,6 +9157,22 @@ impl Cx<'_> {
         let [(p, _)] = ps.as_slice() else { return false };
         if may_exit(body, 0, true) || has_macro(body) {
             return false;
+        }
+        // Both outcomes are views of the inner str. Neither needs the outer
+        // reference to the iterator's slot after the callback returns.
+        if matches!(input, Ty::Ref(_, Ty::Ref(false, Ty::Str)))
+            && let Pat::Ident(false, _, param, None) = p
+            && let Expr::MethodCall(view, unwrap, g, args, _) = strip_paren(body)
+            && unwrap == "unwrap_or" && g.is_empty()
+            && let [fallback] = args.as_slice()
+            && matches!(strip_paren(fallback), Expr::Path(None, path) if ident_of(path) == Some(param.as_str()))
+            && let Expr::MethodCall(receiver, method, g, patterns, _) = strip_paren(view)
+            && matches!(method.as_str(), "strip_prefix" | "strip_suffix") && g.is_empty()
+            && matches!(patterns.as_slice(), [Expr::Ref(false, x)] if matches!(strip_paren(x), Expr::Path(None, _)))
+            && matches!(strip_paren(receiver), Expr::Path(None, path) if ident_of(path) == Some(param.as_str()))
+            && self.prog.user_trait_methods(method).is_empty()
+        {
+            return true;
         }
         let (mut refs, mut copies) = (vec![], vec![]);
         self.bk_referent_bindings(p, input, 0, &mut refs, &mut copies, 0) && self.bk_copies_referent_value(body, &refs, &copies, 0)

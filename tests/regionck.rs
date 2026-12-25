@@ -27188,3 +27188,25 @@ fn f(x: &[Val]) -> bool { x == [] }";
     let err = Some((4, "type annotations needed"));
     part118_cases(&[(ambiguous, err, err)]);
 }
+
+#[test]
+fn collecting_stripped_lines_releases_only_the_consumed_pattern_borrow() {
+    let source = r#"fn main() {
+    let mut docs = vec!["text"];
+    {
+        let pattern = " ".repeat(2);
+        docs = docs.iter().map(|doc| doc.strip_prefix(&pattern).unwrap_or(doc)).collect();
+    }
+    println!("{}", docs.join(" "));
+}"#;
+    errors_at(source, &[], "the collected views borrow the strings");
+    errors_at(&source.replace("strip_prefix", "strip_suffix"), &[], "the suffix is temporary too");
+    errors_at(&source.replace("unwrap_or(doc)", "unwrap_or(&pattern)"), &[(5, "E0597")], "the fallback can escape");
+    errors_at(r#"fn main() {
+    let docs = vec!["text"];
+    let mut pattern = " ".repeat(2);
+    let iter = docs.iter().map(|doc| doc.strip_suffix(&pattern).unwrap_or(doc));
+    pattern.clear();
+    println!("{}", iter.count());
+}"#, &[(5, "E0502")], "an unconsumed adapter still borrows the pattern");
+}
