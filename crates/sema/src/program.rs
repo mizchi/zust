@@ -9743,14 +9743,7 @@ impl Program {
             (Ty::Struct(sid), "Copy")
                 if base_name(t) == Some("__IterRepeatWith") && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
             {
-                let by_ref = |c: u32| {
-                    let cs = &self.structs[c as usize];
-                    cs.fields.iter().any(|f| matches!(f.1, Ty::Ptr(..))) || cs.args.iter().any(|a| matches!(a, Ty::Ptr(..)))
-                };
-                Some(self.structs[sid as usize].args.get(1).is_some_and(|&a| {
-                    self.implements(a, "Copy")
-                        && !matches!(a, Ty::Struct(c) if self.closure_of_struct.contains_key(&self.base_of(c)) && by_ref(c))
-                }))
+                Some(self.structs[sid as usize].args.get(1).is_some_and(|&a| self.implements(a, "Copy") && !self.holds_ref_capture(a, 0)))
             }
             // (and `ManuallyDrop<T>` when T is, as std's `impl<T: Copy + ?Sized> Copy for ManuallyDrop<T>`: the prelude's
             // has no impl, a ManuallyDrop being moved bitwise as any value is)
@@ -21224,6 +21217,34 @@ impl Program {
             return None;
         }
         (!cd.by_move && cd.moved.get(i) == Some(&false)).then(|| cd.mutated.get(i) == Some(&true))
+    }
+
+    /// t holds a capture by reference: a closure's field that is a pointer, for a `&` and a `&mut` capture alike, unless
+    /// the capture is held by value (a `move` closure's raw pointer is its own); or a closure, tuple or array that owns
+    /// such a closure (`move || inner()` of an `inner` that borrows mutably). A RepeatWith of one is not Copy (the
+    /// pointer field, which is, stands for a `&mut` that is not)
+    pub fn holds_ref_capture(&self, t: Ty, depth: u32) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        match t {
+            Ty::Array(e, _) => self.holds_ref_capture(*e, depth + 1),
+            Ty::Struct(c) => {
+                let b = self.base_of(c);
+                let cd = self.closure_of_struct.get(&b).and_then(|f| self.closures.get(f));
+                if cd.is_none() && !self.is_tuple(c) {
+                    return false;
+                }
+                let sd = &self.structs[c as usize];
+                sd.fields.iter().enumerate().any(|(i, f)| {
+                    let by_value = cd.is_some_and(|cd| {
+                        cd.projected_field(&sd.args, i).is_none() && (cd.by_move || cd.moved.get(i) == Some(&true))
+                    });
+                    matches!(f.1, Ty::Ptr(..)) && cd.is_some() && !by_value || self.holds_ref_capture(f.1, depth + 1)
+                })
+            }
+            _ => false,
+        }
     }
 
     /// The base b is a closure's struct (`f::{closure#0}`)

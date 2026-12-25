@@ -966,12 +966,6 @@ pub(crate) fn is_proven_copy(prog: &Program, t: Ty) -> bool {
     copy_kind::<true>(prog, t, 0)
 }
 
-/// Whether t is a closure that holds a capture by reference (a pointer field)
-fn captures_by_ref(prog: &Program, t: Ty) -> bool {
-    matches!(t, Ty::Struct(c) if prog.closure_of_struct.contains_key(&prog.base_of(c))
-        && prog.structs[c as usize].fields.iter().any(|f| matches!(f.1, Ty::Ptr(..))))
-}
-
 fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
     if depth > 16 {
         return !STRICT;
@@ -1026,7 +1020,7 @@ fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
                         || sd.args.iter().copied().all(part))
                     || prog.structs[base as usize].name == "ManuallyDrop" && prog.is_prelude_struct(base)
                     || prog.structs[base as usize].name == "__IterRepeatWith" && prog.is_prelude_struct(base)
-                        && !sd.fields.iter().any(|f| captures_by_ref(prog, f.1))
+                        && !sd.fields.iter().any(|f| prog.holds_ref_capture(f.1, 0))
             };
             has_copy && sd.fields.iter().all(|f| part(f.1))
                 && sd.variants.iter().all(|v| v.fields.iter().all(|f| part(f.1)))
