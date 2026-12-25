@@ -27384,3 +27384,14 @@ fn main() {
 }"#;
     errors_at(src, &[(7, "E0597")], "a reference into an owned field still borrows the vector");
 }
+
+#[test]
+fn a_reference_to_a_shared_reference_field_still_borrows_the_slot() {
+    let src = r#"struct Gen<'a> { name: &'a str, n: usize }
+impl Gen<'_> {
+    fn emit(&mut self, name: &&str) { self.n += name.len(); }
+    fn run(&mut self) { self.emit(&self.name); }
+}
+fn main() {}"#;
+    errors_at(src, &[(4, "E0502")], "a parameter that takes &&str needs the field itself");
+}

@@ -441,6 +441,18 @@ impl Cx<'_> {
                     return self.expr(&e, None).map(Some);
                 }
             }
+            // A computed range is evaluated once and passed intact to
+            // RangeBounds. Keep literal ranges on the temporary-aware path.
+            if !matches!(strip_paren(&mc_args[0]), Expr::Range(..))
+                && let Some(Ty::Struct(sid)) = self.peek(mc_recv).map(|t| self.strip_refs(t))
+                && self.vec_fields(sid).is_some() && self.std_struct_name(sid) == "Vec"
+            {
+                let mut call = mc.clone();
+                let Expr::MethodCall(_, method, _, _, _) = &mut call else { unreachable!() };
+                *method = "__drain_range".into();
+                let call = self.keep_expr(call);
+                return self.expr(call, expected).map(Some);
+            }
         }
         // `v[..n].sort()`: a range index is borrowed automatically
         // A place of slice type is borrowed with the mutability of the method's receiver.

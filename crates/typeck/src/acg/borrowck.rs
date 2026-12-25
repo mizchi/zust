@@ -6484,6 +6484,11 @@ impl Cx<'_> {
     /// result has no regions, or every region of its result is explicitly static.
     /// With keep_held, the caller propagates references inside the receiver.
     pub(crate) fn bk_short_shared_receiver(&self, call: &Expr, receiver: Ty, keep_held: bool) -> bool {
+        if matches!(receiver, Ty::Struct(s) if self.std_struct_name(s) == "Vec")
+            && matches!(call, Expr::MethodCall(_, name, g, a, _) if name == "len" && g.is_empty() && a.is_empty())
+        {
+            return true;
+        }
         // (a scalar's method with no arguments whose result holds no reference (`offset.into()`, `n.to_be()`): it
         // has nowhere to keep a borrow of the scalar; object's `names(..).map(|name| Sym { name, off: offset.into() })`)
         if (receiver.is_int() || receiver.is_float() || matches!(receiver, Ty::Bool | Ty::Char))
@@ -6898,6 +6903,19 @@ impl Cx<'_> {
     /// A mutable argument whose receiver and result cannot retain its borrow or contents.
     pub(crate) fn bk_short_mutable_method_arg(&self, call: &Expr, arg: usize) -> bool {
         use crate::types::{R_ELIDED, R_ELIDED_ADT};
+        // A direct call like append(&mut buffer, bytes) can only
+        // retain the access loan through its result or another argument.
+        if let Expr::Call(callee, args) = call
+            && let Some(id) = self.fn_item(strip_paren(callee))
+        {
+            let sig = &self.prog.sigs[id as usize];
+            return !sig.has_self && !sig.is_extern && !sig.is_unsafe && sig.has_body
+                && !sig.is_generic() && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+                && sig.params.len() == args.len() && sig.ret == Ty::Unit
+                && matches!(sig.params.get(arg), Some(Ty::Ref(true, inner)) if !has_refs(self.prog, **inner, 0))
+                && sig.params.iter().enumerate().all(|(i, t)| i == arg || matches!(t, Ty::Ref(false, _)) || !has_refs(self.prog, *t, 0))
+                && sig.regions.as_deref().is_none_or(|r| r.slots.get(arg).is_some_and(|codes| codes.first() == Some(&R_ELIDED)));
+        }
         let Some(id) = self.bk_capture_direct_method(call) else { return false };
         let sig = &self.prog.sigs[id as usize];
         let index = arg + 1;
@@ -9149,19 +9167,37 @@ impl Cx<'_> {
     /// shared input cannot carry a borrow of a buffer used to compute offsets.
     pub(crate) fn bk_tuple_views_from_input(&self, input: Ty, param: &str, body: &Expr, output: Ty) -> bool {
         let Ty::Ref(false, Ty::Struct(owner)) = input else { return false };
+        // A fallible map can propagate errors through ?, but a
+        // reference-free error cannot retain a captured loan.
+        if let Ty::Struct(result) = output && self.std_struct_name(result) == "Result"
+            && let [ok, err] = self.prog.structs[result as usize].args.as_slice()
+            && !has_refs(self.prog, *err, 0) && !self.prog.has_param(output)
+            && let Expr::Call(ctor, values) = value_tail(body)
+            && matches!(strip_paren(ctor), Expr::Path(None, path) if ident_of(path) == Some("Ok"))
+            && let [tuple @ Expr::Tuple(_)] = values.as_slice()
+        {
+            return !may_exit_with(body, 0, true, false) && !crate::ast_closure::binds_name(body, param, 0)
+                && self.bk_input_view(*owner, param, tuple, *ok, true);
+        }
         matches!(value_tail(body), Expr::Tuple(_)) && !self.prog.has_param(output)
             && !may_exit(body, 0, true) && !crate::ast_closure::binds_name(body, param, 0)
-            && self.bk_input_view(*owner, param, value_tail(body), output)
+            && self.bk_input_view(*owner, param, value_tail(body), output, false)
     }
 
-    fn bk_input_view(&self, owner: u32, param: &str, expr: &Expr, ty: Ty) -> bool {
+    fn bk_input_view(&self, owner: u32, param: &str, expr: &Expr, ty: Ty, allow_borrow: bool) -> bool {
         if !has_refs(self.prog, ty, 0) { return true; }
         match (strip_paren(expr), ty) {
             (Expr::Tuple(parts), Ty::Struct(tuple)) if self.prog.is_tuple(tuple) => {
                 let fields = &self.prog.structs[tuple as usize].fields;
                 fields.len() == parts.len() && fields.iter().zip(parts).all(|((_, ty, _), expr)|
-                    self.bk_input_view(owner, param, expr, *ty))
+                    self.bk_input_view(owner, param, expr, *ty, allow_borrow))
             }
+            (Expr::MethodCall(receiver, method, generics, args, _), Ty::Ref(false, Ty::Str))
+                if allow_borrow && method == "as_str" && args.is_empty() && generics.is_empty()
+                    && let Expr::Field(base, field, _) = strip_paren(receiver) =>
+                matches!(strip_paren(base), Expr::Path(None, path) if ident_of(path) == Some(param))
+                    && self.prog.structs[owner as usize].fields.iter().any(|(name, t, _)|
+                        name == field && matches!(t, Ty::Struct(s) if self.std_struct_name(*s) == "String")),
             (Expr::Field(base, field, _), Ty::Ref(false, _)) =>
                 matches!(strip_paren(base), Expr::Path(None, path) if ident_of(path) == Some(param))
                     && self.prog.structs[owner as usize].fields.iter().any(|(name, t, _)| name == field && *t == ty),

@@ -11344,6 +11344,17 @@ impl Inf<'_> {
                 return self.adt(ib, vec![el]);
             }
         }
+        // A computed Vec range uses the generic helper, whose RangeBounds
+        // constraint supplies usize to e.g. `let r = 1..; v.drain(r)`.
+        let n = if n == "drain" && args.len() == 1 && !matches!(crate::program::strip_parens(&args[0]), Expr::Range(..))
+            && named_trait.is_none() && {
+                let receiver = self.expr(recv);
+                let d = self.deref_expr(receiver);
+                matches!(self.resolve(d), Some(Ty::Struct(sid)) if self.is_vec(self.prog.base_of(sid)))
+            }
+        {
+            "__drain_range"
+        } else { n };
         // (`copy_within(a..=b, d)` of a slice, an array or a Vec: a range of usize and a usize, the range as written)
         if n == "copy_within" && args.len() == 2 && {
             let r = self.expr(recv);

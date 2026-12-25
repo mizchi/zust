@@ -1813,7 +1813,7 @@ impl<T> Vec<T> {
     }
     // A range stored in a variable or passed through a generic wrapper
     // does not go through the range-literal lowering below.
-    pub fn drain<R: RangeBounds<usize>>(&mut self, range: R) -> __VecDrain<'_, T> {
+    pub fn __drain_range<R: RangeBounds<usize>>(&mut self, range: R) -> __VecDrain<'_, T> {
         let (lo, hi) = __std_slice_range(&range, self.len);
         self.__drain(lo, hi)
     }
@@ -27432,8 +27432,8 @@ impl<K: Clone, V: Clone, S: Clone> HashMap<K, V, S> {
             unsafe {
                 let s = *self.st.add(i);
                 if s == 1 {
-                    m.__ks().add(i).write((*self.__ks().add(i)).clone());
-                    m.__vs().add(i).write((*self.__vs().add(i)).clone());
+                    m.__ks().add(i).write(__exr_to_owned_clone::<K>(&*self.__ks().add(i)));
+                    m.__vs().add(i).write(__exr_to_owned_clone::<V>(&*self.__vs().add(i)));
                 }
                 m.st.add(i).write(s);
             }

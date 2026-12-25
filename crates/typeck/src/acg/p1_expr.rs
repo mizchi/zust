@@ -4711,6 +4711,15 @@ impl Cx<'_> {
 
     pub(crate) fn reference(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Ref(m, rexpr) = e else { return err(SP, "internal: expected a reference") };
+        // At a coercion site, &obj.field where field already holds the
+        // required shared reference reads that pointer. Its slot need not
+        // stay borrowed through a concurrent &mut self method call.
+        if !*m && !self.bk.exp_hint && let Some(want @ Ty::Ref(false, _)) = expected
+            && matches!(strip_paren(rexpr), Expr::Field(..))
+            && self.peek(rexpr) == Some(want)
+        {
+            return self.expr(rexpr, Some(want));
+        }
         // The item-to-pointer coercion must take place before borrowing.
         // A reference to the zero-sized item has no function pointer slot.
         if self.user_code && !self.bk.exp_hint && let Some(want @ Ty::Ref(_, Ty::Fn(_))) = expected
