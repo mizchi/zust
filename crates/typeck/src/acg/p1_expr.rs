@@ -6303,6 +6303,7 @@ impl Cx<'_> {
                         let Some(lt) = self.place_ty(lt, &lo.place.proj) else { continue };
                         let local = lo.place.local;
                         let mutable = lo.mutable;
+                        if fs.is_empty() && self.bk_called_capture(c, local, &name, Some(ln), sid) { continue; }
                         if (fs.is_empty() && static_call == Some(name.as_str())) || self.bk_captureless_callable_receiver(c, &name, &fs) {
                             self.bk.eager_callback_loans.push(ln);
                             continue;
@@ -6389,6 +6390,7 @@ impl Cx<'_> {
                             crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt)
                                 || self.bk_static_method_receiver(call),
                             crate::ast_closure::CaptureBorrow::MutableArgument(i) => self.bk_short_mutable_method_arg(call, i),
+                            crate::ast_closure::CaptureBorrow::ValueArgument(i) => fs.is_empty() && self.bk_lookup_argument(call, i, lt),
                             _ => false,
                         }) {
                             self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
@@ -6456,7 +6458,7 @@ impl Cx<'_> {
                             match mode {
                                 crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt),
                                 crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i),
-                                crate::ast_closure::CaptureBorrow::MutableArgument(_) => false,
+                                crate::ast_closure::CaptureBorrow::MutableArgument(_) | crate::ast_closure::CaptureBorrow::ValueArgument(_) | crate::ast_closure::CaptureBorrow::Callee => false,
                             }
                         }) {
                             self.bk.confined.insert(ln, sid);
@@ -6475,6 +6477,7 @@ impl Cx<'_> {
                         if name.starts_with('<') || !cd.captures.contains(&name) {
                             continue;
                         }
+                        if self.bk_called_capture(c, local, &name, None, sid) { continue; }
                         if removal.is_some_and(|receiver| receiver != name) {
                             self.bk_confine_capture(c as *const Expr as usize, None, local, sid);
                             continue;
@@ -6482,8 +6485,10 @@ impl Cx<'_> {
                         if let Some(future) = self.pinned_future(lt, true).filter(|_| crate::ast_closure::pin_poll_uses_only(c, &name)) {
                             self.bk_confine_pin(c as *const Expr as usize, None, local, future, sid);
                         } else if matches!(lt, Ty::Ref(false, _))
-                            && crate::ast_closure::call_arg_uses_only(c, &name).is_some_and(|calls| calls.iter().all(|(callee, i, n)| {
+                            && (crate::ast_closure::call_arg_uses_only(c, &name).is_some_and(|calls| calls.iter().all(|(callee, i, n)| {
                                 self.callable_param_independent_inputs_of(callee, *n).contains(i)
+                            })) || crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
+                                matches!(mode, crate::ast_closure::CaptureBorrow::ValueArgument(i) if self.bk_lookup_argument(call, i, lt))
                             }))
                         {
                             self.bk_confine_capture(c as *const Expr as usize, None, local, sid);
@@ -10004,7 +10009,7 @@ impl Cx<'_> {
                     if let Some(f) = k.checked_sub(2).and_then(|k| self.bk.frames.get_mut(k)) {
                         f.truncate(n);
                     }
-                } else if self.bk_on() && !self.bk.confined.is_empty() && raw_callee.1 == t
+                } else if self.bk_on() && self.bk_any_confined() && raw_callee.1 == t
                     && matches!(strip_paren(func), Expr::Path(None, _))
                     && let [borrowck::Src::Local(local)] = callee_srcs.as_slice()
                     && let Some(n) = outer_len && self.bk.frames.len() >= 2

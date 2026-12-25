@@ -2045,6 +2045,8 @@ pub enum CaptureBorrow {
     Receiver,
     Argument(usize),
     MutableArgument(usize),
+    ValueArgument(usize),
+    Callee,
 }
 
 /// A capture is read by value or borrowed by a call that cannot retain the borrow.
@@ -2062,7 +2064,7 @@ pub fn capture_uses_only(c: &Expr, n: &str, fs: &[String], by_value: bool, short
         if !short_borrow(call, i) {
             return false;
         }
-        if let CaptureBorrow::MutableArgument(_) = i {
+        if let CaptureBorrow::MutableArgument(_) | CaptureBorrow::ValueArgument(_) = i {
             // A receiver resolved outside the closure must still name the same binding.
             let Expr::MethodCall(receiver, ..) = call else { return false };
             let Expr::Path(None, path) = unparen(receiver) else { return false };
@@ -2188,14 +2190,18 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
             }
         }
         Expr::Call(callee, args) | Expr::MethodCall(callee, _, _, args, _) => {
-            if matches!(e, Expr::MethodCall(..)) && rooted_at(callee, n, fs) {
+            if matches!(e, Expr::Call(..)) && is_path(callee, n, fs) && short_borrow(e, CaptureBorrow::Callee) {
+                *seen = true;
+            } else if matches!(e, Expr::MethodCall(..)) && rooted_at(callee, n, fs) {
                 *ok = is_path(callee, n, fs) && short_borrow(e, CaptureBorrow::Receiver);
                 *seen |= *ok;
             } else {
                 value_walk(callee, n, fs, by_value, short_borrow, ok, seen, d + 1);
             }
             for (i, arg) in args.iter().enumerate() {
-                if let Expr::Ref(mutable, x) = unparen(arg)
+                if is_path(arg, n, fs) && short_borrow(e, CaptureBorrow::ValueArgument(i)) {
+                    *seen = true;
+                } else if let Expr::Ref(mutable, x) = unparen(arg)
                     && is_path(x, n, fs)
                     && short_borrow(e, if *mutable { CaptureBorrow::MutableArgument(i) } else { CaptureBorrow::Argument(i) })
                 {

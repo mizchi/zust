@@ -523,6 +523,8 @@ pub struct Bk {
     pub confined_as: HashMap<u32, u32>,
     /// Hidden local for a named closure call's output -> closure instance.
     closure_outputs: HashMap<u32, u32>,
+    /// Immutable closure bindings with a separate set of result sources.
+    pub(super) closure_results: HashMap<u32, u32>,
     /// Of a closure that only polls a pinned future it captures (bk_confine_pin): a hidden local that stands for
     /// what the pin holds, in the closure's sources, by that local: what the future holds. A result that cannot hold
     /// the closure holds that, as a poll result does, not the pin's loan of the future
@@ -4745,6 +4747,7 @@ impl Cx<'_> {
     /// Keep the closure's full capture set until it is called, and
     /// propagate only the loans its result may carry after that call.
     pub(crate) fn bk_closure_output(&mut self, local: u32) -> Option<u32> {
+        if let Some(&out) = self.bk.closure_results.get(&local) { return Some(out); }
         let Ty::Struct(sid) = self.bk.locals[local as usize].ty else { return None };
         if self.bk.confined.is_empty() || !self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid))
             || !self.bk.confined.values().any(|&owner| owner == sid)
@@ -4881,6 +4884,19 @@ impl Cx<'_> {
             self.bk.confined.insert(ln, sid);
         }
         self.bk_confine_held(c, local, None);
+    }
+
+    pub(crate) fn bk_called_capture(&mut self, c: &Expr, local: u32, name: &str, loan: Option<u32>, sid: u32) -> bool {
+        let Some(&out) = self.bk.closure_results.get(&local) else { return false };
+        if !crate::ast_closure::capture_uses_only(c, name, &[], false, &|_, mode| {
+            matches!(mode, crate::ast_closure::CaptureBorrow::Callee)
+        }) { return false; }
+        if let Some(loan) = loan {
+            self.bk.confined.insert(loan, sid);
+            self.bk.confined_as.insert(loan, out);
+        }
+        self.bk_confine_held(c as *const Expr as usize, local, Some(out));
+        true
     }
 
     /// The closure's sources hold what the captured local holds (bk_capture): through a local of this closure's own,
@@ -6638,8 +6654,30 @@ impl Cx<'_> {
     }
 
     fn bk_capture_direct_method(&self, call: &Expr) -> Option<u32> {
-        let Expr::MethodCall(receiver, name, generics, args, _) = call else { return None };
-        let ty @ Ty::Struct(sid) = self.peek(receiver)? else { return None };
+        let Expr::MethodCall(receiver, ..) = call else { return None };
+        self.bk_capture_method_on(call, self.peek(receiver)?)
+    }
+
+    /// An elided shared input to an inherent method with &self has a
+    /// fresh lifetime. Even an elided output is tied to self, not the key.
+    pub(crate) fn bk_lookup_argument(&self, call: &Expr, arg: usize, input: Ty) -> bool {
+        let Expr::MethodCall(receiver, ..) = call else { return false };
+        let Some(ty) = self.peek(receiver) else { return false };
+        let Some(id) = self.bk_capture_method_on(call, self.strip_refs(ty)) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        let index = arg + 1;
+        sig.impl_trait.is_none() && sig.trait_of.is_none()
+            && matches!(sig.params.first(), Some(Ty::Ref(false, _)))
+            && matches!(input, Ty::Ref(false, _)) && sig.params[index] == input
+            && super::regionck::count(self.prog, input, 0) == Some(1)
+            && sig.regions.as_deref().is_none_or(|r| r.slots.get(index)
+                .is_some_and(|codes| codes.as_slice() == [crate::types::R_ELIDED]))
+            && sig.ret_from >> 63 == 1 && sig.ret_from & crate::types::OPAQUE_FROM == 0 && !self.bk_ret_from(id, index)
+    }
+
+    fn bk_capture_method_on(&self, call: &Expr, ty: Ty) -> Option<u32> {
+        let Expr::MethodCall(_, name, generics, args, _) = call else { return None };
+        let Ty::Struct(sid) = ty else { return None };
         if !generics.is_empty() || self.prog.is_placeholder(sid) || self.prog.has_deref(sid)
             || self.prog.blanket_method(name).is_some() || self.prog.ref_dispatch.contains_key(name)
             || !self.prog.ref_impl_defaults(name).is_empty() || self.prog.user_trait_methods(name).len() > 1
@@ -8156,6 +8194,13 @@ impl Cx<'_> {
                 && let Some(fields) = self.bk_value_fields(init).cloned()
             {
                 self.bk_bind_call_fields(l, fields);
+            }
+            if matches!(strip_paren(init), Expr::Closure(..)) && self.bk.locals[l as usize].mutable == Some(false)
+                && srcs.iter().any(|s| matches!(s, Src::Local(x) if self.bk.confined_pin.contains_key(x)))
+            {
+                let out = srcs.iter().copied().filter_map(|s| self.bk_unconfined(s)).collect();
+                let result = self.bk_scope_sources(Ty::Unit, out);
+                self.bk.closure_results.insert(l, result);
             }
             // (a call's result `impl Trait` that captures its arguments' borrows (`let a = display_len(&x);`, edition
             //  2024) holds them whatever its hidden type is (`usize`))
