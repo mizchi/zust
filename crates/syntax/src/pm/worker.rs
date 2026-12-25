@@ -64,7 +64,7 @@ impl Workers {
                     path: path.clone(), process: None, dylib: None, time,
                 })));
                 let backend = Backend::Worker { worker: worker.clone(), fallback: fallback.clone() };
-                Ok(Lib { name: name.into(), backend, macros: macros.clone(), derive_helpers: vec![], via: vec![], named: true })
+                Ok(Lib { name: name.into(), backend, cache: None, macros: macros.clone(), derive_helpers: vec![], via: vec![], named: true })
             }
         }
     }
@@ -72,9 +72,9 @@ impl Workers {
 
 #[derive(Debug)]
 pub(super) struct Worker {
-    path: PathBuf,
+    pub(super) path: PathBuf,
     process: Option<Process>,
-    dylib: Option<PathBuf>,
+    pub(super) dylib: Option<PathBuf>,
     time: bool,
 }
 

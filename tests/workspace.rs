@@ -33,6 +33,29 @@ fn run(exe: &Path, dir: &Path, n: usize) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn reexported_attributes_and_tools_cannot_be_invoked_through_an_import() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_attr_reexports_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("workspace.txt");
+    std::fs::write(&ws, "lib defs defs.rs\nbin app app.rs defs\n").unwrap();
+    std::fs::write(dir.join("defs.rs"), "pub use ignore as attr;\npub use rustfmt as tool;\npub type Byte = u8;\n").unwrap();
+    let crates = read_workspace(&ws).unwrap();
+    let mut session = Session::new(Options { edition: 2021, ..Options::default() });
+    for (input, kind) in [("#[attr]", "built-in attribute"), ("#[tool::skip]", "tool module"), ("", "")] {
+        std::fs::write(dir.join("app.rs"), format!("use defs::*;\n{input}\nfn main() {{ let _: Byte = 1; }}\n")).unwrap();
+        let checks = session.check_workspace(&crates, &dir.join("target"), vec![]).unwrap();
+        if kind.is_empty() {
+            assert!(checks.iter().all(|c| c.errors.is_empty()), "{checks:?}");
+        } else {
+            let message = format!("app.rs:2:3: cannot use a {kind} through an import");
+            assert!(checks[1].errors.iter().any(|e| e.contains(&message)), "{checks:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn reexported_builtin_macros_in_static_data() {
     use zustc::session::{Options, Session, read_workspace};
 
