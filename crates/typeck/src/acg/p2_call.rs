@@ -8720,7 +8720,13 @@ impl Cx<'_> {
         let ref_rvalue = !recv_is_place
             && matches!(recv_ty, Ty::Ref(..))
             && self.bk_on()
-            && (matches!(strip_paren(recv), Expr::Ref(_, x) if is_place_expr(x)) || self.returns_own_receiver(recv))
+            && (matches!(strip_paren(recv), Expr::Ref(_, x) if is_place_expr(x)) || self.returns_own_receiver(recv)
+                // A getter can reborrow a field of self. Keep that access
+                // through the next call, but not in a result that only
+                // names an argument lifetime (e.g. sizes().offsets(types)).
+                || matches!(strip_paren(recv), Expr::MethodCall(..))
+                    && matches!(recv_ty, Ty::Ref(false, target) if !borrowck::has_refs(self.prog, *target, 0))
+                    && self.bk_ret_skips_self_region(id))
             && !self.bk_ret_from(id, 0);
         // (`opt.map(|x| x.m())` of an Option / Result whose closure's call returns what x points to holds only
         // (bk_clo_referent_call): the result holds what the receiver's references point to, not their loans; object's

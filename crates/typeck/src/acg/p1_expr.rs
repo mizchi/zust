@@ -6296,6 +6296,21 @@ impl Cx<'_> {
                                     _ => None,
                                 }).collect();
                                 let (name, place) = (l.name.clone(), self.place_ty(l.ty, &lo.place.proj));
+                                // Nested closures reborrow a captured Vec through
+                                // the outer closure environment. Reading its length
+                                // or filling it through a short call cannot pass
+                                // this reborrow to a collected item.
+                                if lo.mutable && matches!(lo.place.proj.as_slice(), [borrowck::Proj::Deref(_)])
+                                    && matches!(l.ty, Ty::Struct(s) if self.std_struct_name(s) == "Vec")
+                                    && crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| match mode {
+                                        crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, l.ty, false),
+                                        crate::ast_closure::CaptureBorrow::MutableArgument(i) => self.bk_short_mutable_method_arg(call, i),
+                                        _ => false,
+                                    })
+                                {
+                                    self.bk_confine_capture(c as *const Expr as usize, Some(ln), lo.place.local, sid);
+                                    continue;
+                                }
                                 // The capture of an &mut receiver is a reborrow
                                 // of *self. A static method result can outlive it.
                                 if let (Ty::Ref(_, receiver), [borrowck::Proj::Deref(_)]) = (l.ty, lo.place.proj.as_slice())

@@ -27395,3 +27395,25 @@ impl Gen<'_> {
 fn main() {}"#;
     errors_at(src, &[(4, "E0502")], "a parameter that takes &&str needs the field itself");
 }
+
+#[test]
+fn offsets_borrowed_from_a_getter_still_hold_the_receiver() {
+    let src = r#"struct Size(usize);
+impl Size {
+    fn offsets<'a>(&'a self, types: &[u32]) -> Vec<&'a usize> {
+        vec![&self.0]
+    }
+}
+struct Worker { sizes: Size }
+impl Worker {
+    fn sizes(&self) -> &Size { &self.sizes }
+    fn write(&mut self, value: usize) { self.sizes.0 = value; }
+    fn run(&mut self, types: &[u32]) {
+        for item in self.sizes().offsets(types) {
+            self.write(*item);
+        }
+    }
+}
+fn main() { Worker { sizes: Size(1) }.run(&[1]); }"#;
+    errors_at(src, &[(13, "E0502")], "an explicit receiver lifetime keeps the getter borrowed");
+}
