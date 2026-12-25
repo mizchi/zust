@@ -3,6 +3,21 @@
 use zustc::{Options, Session};
 
 #[test]
+fn temporary_receiver_keeps_only_the_result_fields_loan_after_the_call() {
+    let source = include_str!("acg/temporary_receiver_loans.rs");
+    let valid = check(source);
+    assert!(valid.is_empty(), "{valid:?}");
+    for invalid in [
+        source.replace(".get(0)?", ".get(ret.len())?"),
+        source.replace("impl<'a, 'b,", "impl<'a: 'b, 'b,"),
+        source.replace("Context<'a, 'b, T> {\n    fn get", "Context<'b, 'b, T> {\n    fn get"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|(_, d)| d.contains("borrow")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn named_variant_pattern_preserves_field_regions() {
     let src = r#"
 enum Ticket<'a, 'b> {

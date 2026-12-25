@@ -779,6 +779,12 @@ pub fn infer_opaque_return(
     // Callers from other modules can request an instance. Infer its body
     // with the private fields and trait methods in its defining scope.
     let _scope = prog.scope_guard(root);
+    // Use Result<_, E> as the expected shape, but keep the original
+    // Result<impl Iterator<Item = T>, E> to constrain the hidden iterator.
+    let expected = expected.or_else(|| {
+        let ty = written.filter(|ty| !matches!(ty, PTy::Impl(_)))?;
+        prog.opaque_decl(ty, env)
+    });
     infer_block(
         prog, recv, params, body,
         (&sig.params, &sig.generics), env, &[], (expected, written),
@@ -2307,7 +2313,14 @@ impl Inf<'_> {
                         {
                             self.s.future_output_var(var)
                         } else {
-                            match self.projection_var(var, &seg.name, &trait_args, name) {
+                            let owner = if name == "Item" && trait_args.is_empty() && !self.prog.user_traits.contains("Iterator")
+                                && self.prog.bound_implies(&seg.name, &["Iterator"], false, 0)
+                            {
+                                "Iterator"
+                            } else {
+                                &seg.name
+                            };
+                            match self.projection_var(var, owner, &trait_args, name) {
                                 // (std's `IntoIterator` of a collection whose element is not known yet, `-> impl
                                 // IntoIterator<Item = u8> { None }`: its element, which the binding gives)
                                 None if seg.name == "IntoIterator" && name == "Item" && trait_args.is_empty()
@@ -2337,7 +2350,7 @@ impl Inf<'_> {
             PTy::Path(None, path) => {
                 let Some(seg) = path.segs.last() else { return };
                 let Some(Shape::Adt(base, start, len)) = self.shape[root as usize] else { return };
-                if self.prog.struct_index.get(&seg.name) != Some(&base) {
+                if self.prog.struct_index.get(&seg.name).copied().or_else(|| self.prog.alias_renames_adt(&seg.name)) != Some(base) {
                     return;
                 }
                 let args = seg.args.iter().filter(|arg| matches!(arg, GArg::Ty(_) | GArg::Const(_)));
@@ -6073,7 +6086,9 @@ impl Inf<'_> {
             Expr::If(c, t, els) => {
                 let expected = self.aggregate_var(e);
                 self.scopes.push(vec![]);
-                self.expr(c);
+                let condition = self.expr(c);
+                let boolean = self.known(Ty::Bool);
+                self.unify(condition, boolean);
                 let t = self.block_expected(t, expected);
                 self.scopes.pop();
                 match els {
@@ -6092,7 +6107,9 @@ impl Inf<'_> {
             }
             Expr::While(_, c, b) => {
                 self.scopes.push(vec![]);
-                self.expr(c);
+                let condition = self.expr(c);
+                let boolean = self.known(Ty::Bool);
+                self.unify(condition, boolean);
                 self.block(b);
                 self.scopes.pop();
                 self.known(Ty::Unit)
@@ -6478,9 +6495,21 @@ impl Inf<'_> {
             _ => "",
         };
         if matches!(pointer_macro, "addr_of" | "addr_of_mut") {
-            let Some(arguments) = ast_closure::macro_args_in(g, self.mbase) else { return self.var() };
-            let [place] = arguments.as_slice() else { return self.var() };
-            return self.expr_kept(Expr::RawRef(pointer_macro == "addr_of_mut", Box::new(place.clone())), false);
+            // (kept for the code generator too, by the invocation, so that the place's own subexpressions have their
+            // types there: `addr_of_mut!(*{ let head = q.head; q.head = q.head.wrapping_offset(1); head })`
+            // (unsafe-libyaml's DEQUEUE), whose pointer method a text read again would have none for)
+            let k = g.as_ptr() as usize;
+            if !self.margs.contains_key(&k) {
+                let Some(arguments) = ast_closure::macro_args_in(g, self.mbase) else { return self.var() };
+                let [place] = arguments.as_slice() else { return self.var() };
+                let ki = self.keep.len();
+                self.keep.push(vec![Expr::RawRef(pointer_macro == "addr_of_mut", Box::new(place.clone()))]);
+                self.margs.insert(k, ki);
+            }
+            let Some(&ki) = self.margs.get(&k) else { return self.var() };
+            let x: *const Expr = &self.keep[ki][0];
+            // SAFETY: keep の要素は推論の終わりまで動かさない
+            return self.expr(unsafe { &*x });
         }
         // (x86's `div` by inline assembly, num-bigint's div_wide: the Rust block that divides and assigns the two
         //  places, as the code generator lowers it; recorded by position for it. Likewise an SSE2 instruction's, asm_sse2)
@@ -6859,18 +6888,19 @@ impl Inf<'_> {
         if let Some(Ty::Struct(ks)) = self.resolve(i) {
             let ks0 = self.prog.base_of(ks);
             let own = self.prog.struct_item.get(ks0 as usize).is_some_and(|&x| x < self.prog.prelude_from);
-            if own && self.prog.fns_named("index").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&Ty::Struct(ks)))) {
-                // (an impl for `[u8]` or `str` whose Output is a slice of it, `impl Index<Span> for [u8] { type Output =
-                // [u8]; }` (regex-automata): that Output, by the impl whose Self is the base's)
-                if let Some(base) = self.resolve(d)
-                    && let Some((_, _, out)) = self.prog.index_method(base, Ty::Struct(ks), "index")
-                    && !self.prog.has_param(out)
-                {
-                    return self.known(out);
-                }
-                if let Some(e) = self.elem_of(b) {
-                    return e;
-                }
+            // A generic Index<K> can return K::Data. Match both operands
+            // before defaulting the key to usize, even if no impl spells
+            // this concrete key in its signature.
+            if own && let Some(base) = self.resolve(d)
+                && let Some((_, _, out)) = self.prog.index_method(base, Ty::Struct(ks), "index")
+                && !self.prog.has_param(out) && !self.prog.mentions_assoc(out)
+            {
+                return self.known(out);
+            }
+            if own && self.prog.fns_named("index").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&Ty::Struct(ks))))
+                && let Some(e) = self.elem_of(b)
+            {
+                return e;
             }
         }
         // A range can index a slice reached through the receiver's Deref.
@@ -11626,7 +11656,7 @@ impl Inf<'_> {
         // bindgen's `input_headers.split_last()` of a `Vec<Box<str>>`, whose `header.clone().into()` is a String)
         if callee.is_none() && (matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut"
             | "split_first" | "split_last" | "split_first_mut" | "split_last_mut") && args.is_empty()
-            || matches!(n, "get_unchecked" | "get_unchecked_mut") && args.len() == 1)
+            || matches!(n, "get_unchecked" | "get_unchecked_mut" | "split_at" | "split_at_mut") && args.len() == 1)
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
             && let Some(elem) = self.elem_of(rv)
         {

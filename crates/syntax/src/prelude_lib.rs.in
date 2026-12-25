@@ -364,6 +364,14 @@ pub unsafe fn __core_swap_nonoverlapping<T>(x: *mut T, y: *mut T, count: usize) 
 fn __exr_default<T>() -> T {
     loop {}
 }
+// `ptr::null` / `ptr::null_mut` as a value (`tag.as_mut().map_or_else(ptr::null, |t| t.as_ptr())`): the compiler's
+// own fns, which have no item to name, as fns of the prelude's
+fn __exr_ptr_null<T>() -> *const T {
+    core::ptr::null()
+}
+fn __exr_ptr_null_mut<T>() -> *mut T {
+    core::ptr::null_mut()
+}
 fn __exr_primitive_add<T>(left: T, right: T) -> T {
     left + right
 }
@@ -33112,6 +33120,13 @@ impl Iterator for CharEscape {
         } else {
             None
         }
+    }
+}
+
+// (std's escapes are ExactSizeIterators: `c.escape_debug().len()`)
+impl ExactSizeIterator for CharEscape {
+    fn len(&self) -> usize {
+        self.n - self.i
     }
 }
 

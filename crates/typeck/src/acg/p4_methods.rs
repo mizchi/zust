@@ -582,6 +582,12 @@ impl Cx<'_> {
                     mc_tf.clone(),
                     mc_args.clone(), crate::parse::Span::default()
                 );
+                // (a call that named its trait keeps it on the str: `Debug::fmt(&msg, f)` of a String is str's Debug, not the
+                // `fmt` of whichever of Display / Debug is in scope (serde_yaml's error.rs, which imports both))
+                let named = self.explicit_trait.as_ref().filter(|(m, _)| *m == name).map(|(_, tr)| tr.clone());
+                if let Some(tr) = named {
+                    self.explicit_traits.insert(&e as *const Expr as usize, tr);
+                }
                 // (copy the type that type inference recorded for the original call onto the rebuilt node too: the T of `t.parse()`)
                 let mut keys: Vec<usize> = vec![];
                 if let Some(&t) = self.lets.get(&(mc as *const Expr as usize)) {
@@ -629,6 +635,7 @@ impl Cx<'_> {
                 for k in keys {
                     self.lets.remove(&k);
                 }
+                self.explicit_traits.remove(&(&e as *const Expr as usize));
                 return r;
             }
         }
