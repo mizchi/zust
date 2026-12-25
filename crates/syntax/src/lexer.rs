@@ -11489,6 +11489,19 @@ fn rename_module_collisions_pass(
         } else {
             NS_ANY
         };
+        // The extern prelude exposes a root crate alias in child
+        // modules too. Preserve the full standard path for types like
+        // alloc::vec::Drain, unless a nearer binding shadows that alias.
+        if !standard_roots.is_empty() && !leading && segs.len() > 1
+            && let Some(root) = standard_roots.get(&(crate_root(sc), segs[0].clone()))
+            && resolve_path(sc, &segs[..1], k, &names, false).is_none()
+            && !block_imports_of(&segs[0]).any(|b| b.0 < k && k < b.1 && b.2 == segs[0] && b.4 == sc && b.5 & NS_TYPE != 0)
+            && (sc == crate_root(sc) || !explicit_module_imports.contains(&(sc, segs[0].clone())))
+        {
+            repl.push((k, k, root.clone()));
+            k = j + 1;
+            continue;
+        }
         // An imported standard module has no source module ID. Honor its lexical
         // binding before falling back to a same-named module at the crate root.
         if !leading && segs.len() == 2 && (matches!(segs[1].as_slice(), b"spin_loop_hint" | b"write" | b"replace")

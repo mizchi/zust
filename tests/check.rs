@@ -112,6 +112,11 @@ fn standard_crate_aliases_resolve_renamed_imports_in_impl_headers() {
             pub mod vec {
                 use std_alloc::vec::Vec as StdVec;
                 pub struct TryVec<T>(StdVec<T>);
+                impl<T> TryVec<T> {
+                    pub fn drain(&mut self) -> std_alloc::vec::Drain<'_, T> {
+                        self.0.drain(..)
+                    }
+                }
                 impl<T> From<TryVec<T>> for StdVec<T> {
                     fn from(v: TryVec<T>) -> Self { v.0 }
                 }
@@ -120,6 +125,7 @@ fn standard_crate_aliases_resolve_renamed_imports_in_impl_headers() {
         fn main() {}
     "#;
     for src in [
+        "extern crate alloc as a; mod m { mod a { pub struct Local; } fn f() -> a::Local { a::Local } } fn main() {}",
         source,
         "extern crate core as c; use c::option::Option as Opt; fn f() -> Opt<u8> { None } fn main() {}",
         "extern crate alloc as a; use a::vec::Vec as V; fn f() -> V<u8> { V::new() } fn main() {}",
