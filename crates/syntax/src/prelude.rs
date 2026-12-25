@@ -5758,10 +5758,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("fmt") && sc.has("write") && sc.any("fmt_write", &has_fmt_write) {
         need.insert("__fwr");
     }
-    // A fallible integer trait projection can name the error without calling the conversion.
+    // A fallible conversion projection can name the error without calling the conversion.
     // (and a bound `T: TryFrom<i64>` holds of `i64` by std's reflexive impl, whose error is Infallible)
     if need.contains("TryFrom") || need.contains("TryInto") || sc.has("TryFrom") || sc.has("TryInto") {
-        need.extend(["TryFromIntError", "Infallible"]);
+        need.extend(["TryFromIntError", "TryFromSliceError", "Infallible"]);
     }
     // (`i32::try_from(x)` is `x.try_into()`)
     if sc.has("try_into") || sc.has("try_from") {
