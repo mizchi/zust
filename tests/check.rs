@@ -21433,3 +21433,18 @@ fn main() {
         assert!(!check(&source.replace("s.as_str()", "7u32")).is_empty());
     }
 }
+
+#[test]
+fn map_preserves_associated_errors_and_checks_explicit_types() {
+    let source = include_str!("acg/map_associated_error.rs");
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("7u8.convert()", "Number::<u16>(7, std::marker::PhantomData)"),
+        source.replace("Result<Option<u8>, String>", "Result<Option<u16>, String>"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
+    }
+}

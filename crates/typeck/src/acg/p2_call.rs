@@ -6481,6 +6481,19 @@ impl Cx<'_> {
                 self.bk_frame();
             }
             let hint = self.uninit_receiver_hint(recv, method, expected).or_else(|| {
+                // Result::map keeps the error type. Pass the inferred receiver
+                // back to a nested call when its error is an associated type.
+                if method == "map" && self.explicit_trait.is_none() && gargs.is_empty() && margs.len() == 1
+                    && matches!(strip_paren(recv), Expr::Call(..) | Expr::MethodCall(..))
+                    && let Some(Ty::Struct(result)) = expected
+                    && self.std_struct_name(result) == "Result"
+                    && let Some(ty @ Ty::Struct(source)) = self.peek(recv)
+                    && self.prog.base_of(source) == self.prog.base_of(result)
+                    && self.prog.structs[source as usize].args.get(1) == self.prog.structs[result as usize].args.get(1)
+                    && !self.prog.has_param(ty) && !has_hole(self.prog, ty)
+                {
+                    return Some(ty);
+                }
                 if method == "map_err" && self.explicit_trait.is_none() && gargs.is_empty() && margs.len() == 1 {
                     return self.result_map_err_receiver_hint(recv, expected);
                 }
