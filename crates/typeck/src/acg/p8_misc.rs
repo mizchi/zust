@@ -148,7 +148,14 @@ impl Cx<'_> {
         // Keep the iterator alive through the call. As in a for loop,
         // only the items can pass borrows to the destination collection.
         if item.is_some_and(|ty| borrowck::holds_no_closure(self.prog, ty)) {
-            self.bk_iter_items("__exr_ext", &srcs);
+            if self.bk_on() && matches!(bname.as_str(), "HashMap" | "BTreeMap")
+                && let Some(source) = self.bk_extended_views(arg)
+                && let Some(it) = self.bk_local_of("__exr_ext")
+            {
+                self.bk.iter_items.insert(it, source);
+            } else {
+                self.bk_iter_items("__exr_ext", &srcs);
+            }
         }
         let r = Expr::Paren(receiver.clone());
         let method = if by_ref { "__extend_ref" } else if pair_refs { "__extend_pair_refs" } else { "extend" };

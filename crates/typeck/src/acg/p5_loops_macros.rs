@@ -865,7 +865,7 @@ impl Cx<'_> {
     /// `for x in mk().iter().cloned()` (a Vec or an array a call makes, under adapters): the value goes to a local of
     /// the loop's own block first, `{ let t = mk(); for x in t.iter().cloned() { .. } }`, so it is dropped when the
     /// loop is done (its elements, which a borrowed loop leaves in it; its buffer, which a loop by value empties)
-    fn for_temp_base(&self, e: &Expr) -> Option<(Expr, Expr)> {
+    fn for_temp_base<'a>(&self, e: &'a Expr) -> Option<(&'a Expr, Expr)> {
         match strip_paren(e) {
             Expr::MethodCall(r, name, tf, args, sp) if args.is_empty() && matches!(name.as_str(), "iter" | "iter_mut" | "into_iter" | "copied" | "cloned" | "enumerate" | "rev") => {
                 let (base, inner) = self.for_temp_base(r)?;
@@ -884,7 +884,7 @@ impl Cx<'_> {
                 if let Expr::Path(_, p) = &mut pe {
                     p.pos = expr_start(x);
                 }
-                Some((x.clone(), pe))
+                Some((x, pe))
             }
             x @ (Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Array(..)) => {
                 let t = self.peek(x)?;
@@ -903,7 +903,7 @@ impl Cx<'_> {
                 if let Expr::Path(_, p) = &mut pe {
                     p.pos = at;
                 }
-                seq.then(|| (x.clone(), pe))
+                seq.then(|| (x, pe))
             }
             _ => None,
         }
@@ -918,13 +918,25 @@ impl Cx<'_> {
                     false,
                     crate::parse::Block {
                         stmts: vec![
-                            Stmt::Let(Pat::Ident(false, true, "for#tmp".into(), None), None, Some(base), None, at),
+                            Stmt::Let(Pat::Ident(false, true, "for#tmp".into(), None), None, Some(base.clone()), None, at),
                             Stmt::Expr(Expr::For(label.clone(), fpat.clone(), Box::new(rebuilt), fbody.clone()), false),
                         ],
                         spos: Default::default(),
                     },
                 );
                 let blk = self.keep_expr(blk);
+                // Inference keys are addresses. Moving the iterable into the
+                // temporary also copies nested expressions and the loop body.
+                if let Expr::Block(_, _, block) = blk
+                    && let [Stmt::Let(_, _, Some(init), _, _), Stmt::Expr(Expr::For(_, _, _, body), _)] = &block.stmts[..]
+                {
+                    let (mut original, mut copied) = (vec![], vec![]);
+                    expr_type_keys(base, &mut original);
+                    expr_type_keys(init, &mut copied);
+                    block_type_keys(fbody, &mut original);
+                    block_type_keys(body, &mut copied);
+                    copy_types(&mut self.lets, original, copied);
+                }
                 return self.expr(blk, None);
             }
             self.presplit_loop(None, fbody);
@@ -988,7 +1000,12 @@ impl Cx<'_> {
                     temp = Some(t0);
                 }
             }
-            if let (true, Expr::Ref(m, inner)) = (self.bk_on(), strip_paren(fexpr)) {
+            // for_inner lowers a borrowed map to iter_mut(). The iterator
+            // already holds the exclusive loan of the map through the loop.
+            if let (true, Expr::Ref(m, inner)) = (self.bk_on(), strip_paren(fexpr))
+                && !(*m && matches!(self.peek(inner), Some(Ty::Struct(sid))
+                    if matches!(self.std_struct_name(sid), "HashMap" | "BTreeMap")))
+            {
                 // A subslice's bounds and address are evaluated before the loop holds its loan.
                 let t0 = self.bk.call_temps.len();
                 if let Some(ln) = self.bk_loan_only(inner, *m) {
@@ -1319,7 +1336,9 @@ impl Cx<'_> {
             if let Some(previous) = previous {
                 self.keep_overload.set(previous);
             }
-            let srcs = self.bk_frame_end();
+            // The iterator holds these loans for the loop. A for expression
+            // returns (), so they cannot flow into an enclosing block's tail.
+            let srcs = self.bk_frame_end_quiet();
             // Keep the full iterator holder. Only the two bindings of a Zip item get narrower sources.
             let zip_sources = zip_sources.filter(|fields| srcs.iter().all(|src| fields.iter().any(|field| field.contains(src))));
             let (v, t) = r?;

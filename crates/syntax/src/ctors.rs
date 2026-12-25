@@ -450,7 +450,22 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         let fn_context = |at: usize| (0..at).rev().take_while(|&i| !matches!(tok(i), b";" | b"{" | b"}"))
             .any(|i| tok(i) == b"fn" && is_sym(i + 1, b'('));
         let after_ret = is_sym(p, b'=') && p > 0 && is_sym(p - 1, b'>') && fn_context(p);
-        let block = is_sym(p, b'{') && p > 0 && (is_sym(p - 1, b'=') || fn_context(p));
+        // A stored constructor choice ends the statement, as in
+        // let make = if flag { E::A } else { E::B };
+        // Keep immediately invoked choices intact for conditional_variant_call,
+        // which preserves the lifetimes of borrowed arguments.
+        let stored_choice = || {
+            let left = if tok(p - 1) == b"else" {
+                let Some(left) = k.checked_sub(7) else { return false };
+                left
+            } else { k };
+            let right = left + 7;
+            let arm = |i: usize| i > 0 && is_sym(i - 1, b'{') && is_sym(i + 1, b':')
+                && is_sym(i + 2, b':') && is_sym(i + 4, b'}');
+            arm(left) && arm(right) && tok(left + 5) == b"else" && tok(left) == tok(right)
+                && is_sym(right + 5, b';')
+        };
+        let block = is_sym(p, b'{') && p > 0 && (is_sym(p - 1, b'=') || fn_context(p) || stored_choice());
         let eq = after_ret || is_sym(p, b'=') && !(p >= 1 && matches!(s[toks[p].1 - 1], b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'|' | b'&' | b'^' | b'%')) && !is_sym(k, b'=');
         // (not a type alias's right side: `type Ok = Ok;` names a type (a parameter `Ok`), not the variant)
         let alias = eq && p >= 2 && toks[p - 1].0 == 0 && toks[p - 2].0 == 0 && tok(p - 2) == b"type";
@@ -587,8 +602,13 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 _ => "",
             };
             if !blanket.is_empty() && (is_sym(p, b'(') || is_sym(p, b','))
-                && (ty == "String" && name == "to_string" || ty.starts_with(|c: char| c.is_ascii_uppercase()) && declares_type(src, ty))
-                && !src.contains(&format!("fn {name}"))
+                && (ty == "String" && name == "to_string" || ty.rsplit("__").next().is_some_and(|leaf| leaf.starts_with(|c: char| c.is_ascii_uppercase())) && declares_type(src, ty))
+                // A dependency may define the method for an unrelated type.
+                // Keep the concrete function item if this owner defines it.
+                && !(src.contains(&format!("fn {name}")) && (ty == "String" ||
+                    impls.get_or_insert_with(|| impl_extents(s, &toks)).iter().any(|(lo, hi, owner)| {
+                        owner == ty && (*lo..hi.saturating_sub(1)).any(|i| tok(i) == b"fn" && tok(i + 1) == name.as_bytes())
+                    })))
             {
                 repl.push((toks[start].1, toks[last].2, format!("(|__fv| {blanket}::{name}(__fv))")));
                 k = last + 1;
@@ -1031,6 +1051,15 @@ mod tests {
     fn a_slice_of_a_tuple_struct_stays_a_type() {
         let source = "struct Wrapper(u8); fn f(xs: &[Wrapper]) -> [Option<u8>; 1] { let _ = xs; [Some; 1].map(|f| f(1)) }";
         assert_eq!(rewrite_ctor_values(source, false), None);
+    }
+
+    #[test]
+    fn blanket_display_method_of_a_flattened_type() {
+        let source = "struct tokens__Id; struct Other; impl Other { fn to_string(&self) {} } fn f() { items.map(tokens__Id::to_string); }";
+        let expected = source.replace("tokens__Id::to_string", "(|__fv| ToString::to_string(__fv))");
+        assert_eq!(rewrite_ctor_values(source, true), Some(expected));
+        let own = source.replace("impl Other", "impl tokens__Id");
+        assert_eq!(rewrite_ctor_values(&own, true), None);
     }
 
     #[test]

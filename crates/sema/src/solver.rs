@@ -3706,6 +3706,28 @@ impl<'p> Solver<'p> {
             self.projected_fn_bounds(id, predicates, &mut pv);
         }
         let gs = &self.prog.sigs[id as usize].generics;
+        // Extension methods can collect an iterator through a bound on
+        // their result. Link the item while inferring enclosing closures,
+        // before codegen needs a concrete return type.
+        if let Ty::Param(slot) = self.prog.sigs[id as usize].ret
+            && let Some(result) = pv.get(slot as usize).copied().flatten()
+            && let Some((_, bounds)) = gs.get(slot as usize)
+            && let Some(bound) = bounds.iter().find(|b| b.contains("FromIterator"))
+            && !bounds.iter().any(|other| other != bound && other.contains("FromIterator"))
+            && !self.prog.user_traits.contains("FromIterator")
+            && let Some((name, args)) = crate::ast_summary::bound_args(bound)
+            && name == "FromIterator"
+            && let [crate::types::TySyn::Assoc(root, member)] = args.as_slice()
+            && member == "Item"
+            && let crate::types::TySyn::Named(param) = &**root
+            && let Some(index) = gs.iter().position(|g| &g.0 == param)
+            && let Some(iter) = pv.get(index).copied().flatten()
+            && (gs[index].1.iter().any(|b| self.prog.bound_implies(b, &["Iterator"], false, 0))
+                || param == "Self" && self.prog.sigs[id as usize].trait_of.as_ref()
+                    .is_some_and(|tr| self.prog.bound_implies(tr, &["Iterator"], false, 0)))
+        {
+            self.queue_collect(iter, result, true);
+        }
         let general = gs.iter().any(|g| g.1.iter().any(|b| (b.contains("Item") || is_future_bound(b)) && b.contains('=')));
         if general || self.prog.has_future_output_equalities()
             && gs.iter().any(|g| g.1.iter().any(|b| self.is_future_projection_bound(b)))
@@ -5267,8 +5289,20 @@ impl<'p> Solver<'p> {
             let [element] = arguments.as_slice() else { return false };
             if slots.len() != vars.len() || slots.iter().enumerate().any(|(i, a)|
                 !matches!(a, Ty::Param(_)) || slots[..i].contains(a)) { return false; }
-            let Some(index) = slots.iter().position(|a| a == element) else { return false };
-            self.unify(item, vars[index]);
+            // A map-like collection can implement FromIterator<(K, V)>.
+            // Use the impl's slot order and leave unrelated parameters alone.
+            let variable = |part: &Ty| slots.iter().position(|a| a == part).map(|i| vars[i]);
+            let element_var = if let Some(var) = variable(element) {
+                var
+            } else if let Ty::Struct(tuple) = *element && self.prog.is_tuple(tuple) {
+                let Some(parts) = self.prog.structs[tuple as usize].args.iter().map(variable).collect::<Option<Vec<_>>>() else {
+                    return false;
+                };
+                self.adt(self.prog.base_of(tuple), parts)
+            } else {
+                return false;
+            };
+            self.unify(item, element_var);
             self.finish_fn_bound_waits();
         } else if let Some(collection) = self.resolve(r) {
             let Some(element) = self.from_iter_element(collection, item) else { return false };

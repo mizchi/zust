@@ -996,7 +996,7 @@ fn infer_block(
         s.scopes[0].push((name, v));
     }
     if prog.track_path_values {
-        // The Option callback's one input follows the optional closure environment.
+        // The callback's one input follows the optional closure environment.
         if path_callback && let Some(&input) = pvars.last() {
             s.path_values.insert(input, PathNesting::PATH);
         }
@@ -6530,7 +6530,7 @@ impl Inf<'_> {
                     let dereferenced = matches!(source, Expr::Unary(op, _, _) if op == "*");
                     if path || dereferenced || matches!(source, Expr::Field(..) | Expr::Try(..))
                         || matches!(source, Expr::MethodCall(_, name, _, _, _) if matches!(name.as_str(), "as_ref" | "unwrap" | "expect"))
-                        || !self.prog.path_returns.is_empty()
+                        || !self.prog.path_returns.is_empty() || !self.path_values.is_empty()
                     {
                         let receiver = self.expr(recv);
                         if path || self.is_path(receiver) {
@@ -10513,7 +10513,11 @@ impl Inf<'_> {
             let receiver = self.expr(recv);
             self.pre_recv = Some((recv as *const Expr as usize, receiver));
             if let Some(ty) = self.resolve(receiver)
-                && let Some((id, derefs, borrow)) = self.prog.competing_receiver(ty, n)
+                && let Some((id, derefs, borrow)) = self.prog.competing_receiver(ty, n, || {
+                    let (line_base, first_col) = self.source_origin?;
+                    let col = at.col + if at.line == 1 { first_col } else { 0 };
+                    Some(self.prog.trait_import_position(line_base + at.line, col))
+                })
                 && let Some(result) = self.apply_pick(ty, id, derefs, borrow, tf, args, expected)
             {
                 return result;
@@ -11657,6 +11661,17 @@ impl Inf<'_> {
                 return self.adt(ib, vec![el]);
             }
         }
+        // A computed Vec range uses the generic helper, whose RangeBounds
+        // constraint supplies usize to e.g. `let r = 1..; v.drain(r)`.
+        let n = if n == "drain" && args.len() == 1 && !matches!(crate::program::strip_parens(&args[0]), Expr::Range(..))
+            && named_trait.is_none() && {
+                let receiver = self.expr(recv);
+                let d = self.deref_expr(receiver);
+                matches!(self.resolve(d), Some(Ty::Struct(sid)) if self.is_vec(self.prog.base_of(sid)))
+            }
+        {
+            "__drain_range"
+        } else { n };
         // (`copy_within(a..=b, d)` of a slice, an array or a Vec: a range of usize and a usize, the range as written)
         if n == "copy_within" && args.len() == 2 && {
             let r = self.expr(recv);
@@ -12107,6 +12122,16 @@ impl Inf<'_> {
         {
             callee = Some(pick);
         }
+        // As in method_call_inner, a hidden trait impl must not determine
+        // the result of a visible blanket method in a generic argument.
+        if self.named_trait.is_none() && prog.blanket.contains_key(n)
+            && let (Some(sid), Some(id)) = (sid, callee)
+            && let Some(tr) = prog.sigs[id as usize].impl_trait.as_deref()
+            && !self.body_root().is_some_and(|root| prog.sigs[root as usize].impl_trait.as_deref() == Some(tr))
+            && let Some(visible) = prog.named_blanket_over_glob(sid, n, id)
+        {
+            callee = Some(visible);
+        }
         // Tuple impls share a method table even when their element types differ.
         // Ignore an out-of-scope trait and let the visible impl infer an integer
         // literal in the receiver before the literal defaults to i32.
@@ -12401,13 +12426,24 @@ impl Inf<'_> {
             let prog = self.prog;
             self.note_iterator_callback_bounds(recv, &prog.sigs[id as usize], args);
         }
-        if self.prog.track_path_values && (self.prog.path_option_map.is_some_and(|map| callee == Some(map))
-            || n == "and_then" && callee.is_some_and(|id| self.prog.names[id as usize] == "Option::and_then"
-                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)))
+        if self.prog.track_path_values
             && let ([argument], [callback]) = (args, avs.as_slice())
             && matches!(crate::program::strip_parens(argument), Expr::Closure(..))
-            && let Some(path) = self.path_values.get(&r).or_else(|| self.path_values.get(&rv))
-                .and_then(|path| path.unwrap(PathWrapper::Option))
+            && let Some(&receiver) = self.path_values.get(&r).or_else(|| self.path_values.get(&rv))
+            && let Some(id) = callee
+            && let Some(path) = if self.prog.path_option_map == Some(id)
+                || n == "and_then" && self.prog.names[id as usize] == "Option::and_then"
+                    && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+            {
+                receiver.unwrap(PathWrapper::Option)
+            } else if receiver == PathNesting::PATH_ITERATOR && matches!(n, "map" | "filter_map" | "for_each")
+                && self.prog.sigs[id as usize].trait_of.as_deref() == Some("Iterator")
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+            {
+                Some(PathNesting::PATH)
+            } else {
+                None
+            }
         {
             // The borrowed type is erased to str, but the callback body still
             // needs it to select constructors such as Cow::Borrowed.
@@ -13068,8 +13104,12 @@ impl Inf<'_> {
         }
         let r = self.apply_recv(callee, avs, rv);
         self.turbofish = None;
+        // An Iterator override still collects Self::Item. Bind it before
+        // a later coercion (for example passing &String to &str) can
+        // change the inferred element type of collect::<Vec<_>>().
         if n == "collect"
-            && callee.is_none_or(|id| self.prog.item_of[id as usize].is_none_or(|item| item >= self.prog.prelude_from))
+            && callee.is_none_or(|id| self.prog.item_of[id as usize].is_none_or(|item| item >= self.prog.prelude_from)
+                || self.prog.sigs[id as usize].impl_trait.as_deref() == Some("Iterator") && !self.prog.user_traits.contains("Iterator"))
         {
             self.s.queue_collect(rv, r, !tf.is_empty());
         }

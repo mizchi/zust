@@ -1299,7 +1299,17 @@ impl Cx<'_> {
         let rhint = if matches!(op, "==" | "!=")
             && matches!(strip_paren(right), Expr::Array(items) if items.is_empty())
             && let Ty::Slice(element) = self.strip_refs(lt)
-            && self.prog.unique_scalar_eq_rhs(*element)
+            && (self.prog.unique_scalar_eq_rhs(*element)
+                // A derived equality on a concrete ADT also fixes the
+                // element type, unless another RHS could be selected.
+                || matches!(*element, Ty::Struct(sid)
+                    if self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|tr| tr == "PartialEq"))
+                    && !self.prog.has_param(*element)
+                    && !self.prog.peq.iter().any(|&id| {
+                        let sig = &self.prog.sigs[id as usize];
+                        let [Ty::Ref(_, lhs), Ty::Ref(_, rhs)] = sig.params.as_slice() else { return false };
+                        lhs != rhs && self.prog.match_ty_exact(**lhs, *element, &mut vec![None; sig.generics.len()])
+                    })))
         {
             Some(Ty::Array(element, 0))
         } else {
