@@ -12083,11 +12083,11 @@ impl Cx<'_> {
                             return self.cow_conversion(c, call, expected);
                         }
                     }
-                    // (and a struct only a `Cow<'a, str>`'s `from` takes: percent-encoding's `impl From<PercentEncode<'a>>
+                    // (and a struct or a reference to one that only a `Cow<'a, str>`'s `from` takes: percent-encoding's `impl From<PercentEncode<'a>>
                     // for Cow<'a, str>` beside its `From<PercentDecode<'a>> for Cow<'a, [u8]>`, tonic's
                     // `Cow::from(percent_encode(..))`)
                     if !p.global && ty.name == "Cow"
-                        && let Some(source @ Ty::Struct(_)) = xt
+                        && let Some(source @ (Ty::Struct(_) | Ty::Ref(false, &Ty::Struct(_)))) = xt
                         && self.prog.struct_index.get("Cow").is_some_and(|&sid| self.std_struct_name(sid) == "Cow")
                     {
                         let takes = |owner: &str| {
