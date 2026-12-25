@@ -6864,7 +6864,10 @@ impl Cx<'_> {
         };
         let Some(id) = self.fn_item(callee) else { return false };
         let sig = &self.prog.sigs[id as usize];
-        if sig.has_self || sig.is_extern || sig.is_unsafe || sig.impl_trait.is_some() || sig.trait_of.is_some()
+        // A resolved associated function on a concrete trait impl has the same
+        // lifetime evidence as an inherent one. A trait declaration alone
+        // cannot tell us which implementation will run.
+        if sig.has_self || sig.is_extern || sig.is_unsafe || sig.trait_of.is_some() || !sig.has_body
             || sig.is_generic() || self.prog.overloads.contains_key(self.prog.names[id as usize].as_str())
             || self.prog.item_of[id as usize].is_none_or(|i| i >= self.prog.prelude_from)
             || sig.ret_from >> 63 != 1 || self.bk_ret_from(id, arg)
