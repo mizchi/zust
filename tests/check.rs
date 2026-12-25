@@ -5696,6 +5696,32 @@ fn review100_capture_visibility_dyn_gat() {
 }
 
 #[test]
+fn attribute_values_and_crate_placement_report_the_original_error() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (src, line, col, message) in [
+        ("#![crate_type = make!()]\nmacro_rules! make { () => {\"lib\"} }\nfn main() {}", 1, 17, "attribute value must be a literal"),
+        ("#![crate_name =\n    concat!(\"a\", \"b\")]\nfn main() {}", 2, 5, "attribute value must be a literal"),
+        ("#![inline = \"\"]\nfn main() {}", 1, 4, "the `inline` attribute cannot be used on crates"),
+        ("#[my_attr = !]\nfn main() {}", 1, 14, "expected expression, found `]`"),
+        ("#[w = { extern crate alloc; }]\nfn main() {}", 1, 7, "attribute value must be a literal"),
+        ("#[crate_type = make!()]\nmacro_rules! make { () => {\"lib\"} }\nfn main() {}", 1, 1, "cannot find macro `make` in this scope"),
+    ] {
+        let errors = session.check(src);
+        assert!(errors.iter().any(|d| (d.line, d.col, d.msg.as_str()) == (line, col, message)), "{src}: {errors:?}");
+    }
+    for (src, message) in [
+        ("#![recursion_limit = concat!(\"1\", \"2\")]\nfn main() {}", "attribute value must be a literal"),
+        ("use ignore as cfg;\nfn main() {}", "name `cfg` is reserved in attribute namespace"),
+        ("#[must_not_suspend] struct No;\nfn main() {}", "the `must_not_suspend` attribute is an experimental feature"),
+    ] {
+        let errors = session.check(src);
+        assert!(errors.iter().any(|d| d.msg.contains(message)), "{src}: {errors:?}");
+    }
+    let valid = "#![crate_name = \"name\"]\n#![crate_type = \"lib\"]\n#[inline] pub fn f() {}";
+    assert!(session.check(valid).is_empty());
+}
+
+#[test]
 fn malformed_attribute_input() {
     // (a built-in attribute in a shape rustc cannot read, as rustc 1.100 reports it; a `cfg` predicate is read from
     // the source as written, as the configuring takes the attributes away)

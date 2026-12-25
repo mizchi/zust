@@ -15785,7 +15785,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
     let unknown = |name: &str| {
         const BUILTIN: &[&str] = &[
             "cfg", "cfg_attr", "test", "ignore", "should_panic", "bench", "derive", "automatically_derived", "macro_export", "macro_use",
-            "proc_macro", "proc_macro_derive", "proc_macro_attribute", "allow", "warn", "deny", "forbid", "expect", "deprecated", "must_use",
+            "proc_macro", "proc_macro_derive", "proc_macro_attribute", "allow", "warn", "deny", "forbid", "expect", "deprecated", "must_use", "must_not_suspend",
             "link", "link_name", "link_ordinal", "no_link", "repr", "export_name", "link_section", "no_mangle", "used", "crate_name",
             "crate_type", "no_builtins", "no_main", "no_std", "no_implicit_prelude", "recursion_limit", "type_length_limit", "windows_subsystem",
             "inline", "cold", "no_builtins", "target_feature", "track_caller", "instruction_set", "doc", "path", "non_exhaustive", "panic_handler",
@@ -16016,6 +16016,20 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             let start = head[..pos].rfind('\n').map_or(0, |i| i + 1);
             let col = head[start..pos].chars().count() + 1;
             return Some(format!("{line}:{col}: custom test frameworks are an unstable feature (E0658)"));
+        }
+        // The crate identity and limits are needed before macro expansion. Unlike an
+        // outer attribute, an inner name or type cannot use even concat!.
+        if matches!(name, "crate_name" | "crate_type" | "recursion_limit" | "type_length_limit")
+            && let Some(rhs) = crate::cfg::trim_trivia(input).strip_prefix('=')
+            && let value = crate::cfg::trim_trivia(rhs)
+            && matches!(crate::parse::parse_expr(value), Ok(Expr::Macro(..) | Expr::Path(..) | Expr::Block(..)))
+        {
+            let pos = crate::parse::pos_at(head, value.as_ptr().addr() - head.as_ptr().addr(), crate::parse::Pos { line: 1, col: 0 });
+            return Some(format!("{}:{}: attribute value must be a literal", pos.line, pos.col + 1));
+        }
+        if name == "inline" {
+            let pos = crate::parse::pos_at(head, name.as_ptr().addr() - head.as_ptr().addr(), crate::parse::Pos { line: 1, col: 0 });
+            return Some(format!("{}:{}: the `inline` attribute cannot be used on crates", pos.line, pos.col + 1));
         }
         // (the attribute macros an item takes, not a crate: `#![derive(Debug)]`)
         if matches!(name, "derive" | "test" | "test_case" | "bench" | "global_allocator") {
@@ -16569,6 +16583,24 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
                 let configured = src0.contains("cfg_attr") && src0.lines().nth(line.saturating_sub(1))
                     .is_some_and(|l| l.contains('!') && !l.contains('#'));
                 if text[at..].starts_with("#[") || configured {
+                    // Diagnose malformed name-value input before looking
+                    // up the attribute. A block is an expression, but never
+                    // an attribute literal. A lone negation lacks an operand.
+                    if let Some(rhs) = crate::cfg::trim_trivia(input).strip_prefix('=') {
+                        let value = crate::cfg::trim_trivia(rhs);
+                        let issue = if value.strip_prefix('!').is_some_and(|v| crate::cfg::trim_trivia(v).is_empty()) || value.is_empty() {
+                            Some((input.len(), "expected expression, found `]`"))
+                        } else if value.starts_with('{') {
+                            Some((input.len() - value.len(), "attribute value must be a literal"))
+                        } else {
+                            None
+                        };
+                        if let Some((offset, msg)) = issue {
+                            let at = input.as_ptr().addr() - text.as_ptr().addr() + offset;
+                            let pos = crate::parse::pos_at(text, at, crate::parse::Pos { line: it.line as u32, col: 0 });
+                            return Some(format!("{}:{}: {msg}", pos.line, pos.col + 1));
+                        }
+                    }
                     let name_off = name.as_ptr() as usize - split.as_ptr() as usize;
                     let col = split[..name_off].rsplit('\n').next().unwrap_or("").chars().count() + 1;
                     return Some(format!("{line}:{col}: cannot find attribute `{name}` in this scope"));
@@ -40351,6 +40383,7 @@ const GATED: &[(&str, &str)] = &[
     ("fundamental", "fundamental"),
     ("move_size_limit", "large_assignments"),
     ("marker", "marker_trait_attr"),
+    ("must_not_suspend", "must_not_suspend"),
     ("no_core", "no_core"),
     ("optimize", "optimize_attribute"),
     ("patchable_function_entry", "patchable_function_entry"),
