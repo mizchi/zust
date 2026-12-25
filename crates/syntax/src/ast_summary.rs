@@ -3094,15 +3094,23 @@ pub fn assoc_value_unmet(src: &str, header: &SrcItem, member: &SrcItem, bounds: 
     let mtext = src.get(member.start..member.end)?;
     let mf = parse_file(mtext).ok()?;
     let ItemKind::Type(_, mg, _, Some(value)) = &mf.items.first()?.kind else { return None };
-    // (a where clause of the value (`type Value = &'a i32 where Self: 'b;`) may give what the bound needs: not read)
-    if !mg.preds.is_empty() {
-        return None;
-    }
     let mut k = crate::wf::Known::default();
     k.add_generics(g);
     // (a generic associated type's own lifetimes, of which nothing but 'static and themselves is known to outlive
     // another: `type Item<'a> = &'a ();` against `type Item<'a>: 'static;`)
     k.add_generics(mg);
+    // A bound on Self constrains the components of the implemented type,
+    // not every lifetime mentioned in the impl's trait arguments.
+    for (ty, bs) in &mg.preds {
+        if matches!(ty, PTy::Path(None, p) if p.segs.len() == 1 && p.segs[0].name == "Self") {
+            if path_names(self_ty, 0).iter().any(|n| is_alias(n)) { return None; }
+            for b in bs {
+                if let Bound::Lifetime(l) = b {
+                    k.imply_outlives(self_ty, l);
+                }
+            }
+        }
+    }
     // (what the header's types imply: the self type's and the trait's type arguments' (`Foo<'a, &'a &'b ()>`, 'b: 'a))
     // (a struct or enum there whose declaration bounds its lifetimes (`struct Static<'a: 'static>`) implies those
     // bounds, which Known does not read: not checked)
