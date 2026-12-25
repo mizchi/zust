@@ -12177,6 +12177,37 @@ fn main() {}
 }
 
 #[test]
+fn eager_map_only_releases_the_consumed_callback() {
+    let group = include_str!("acg/eager_map_nested_callback.rs");
+    let local = r#"
+fn escape<'a>() -> Option<(impl Fn() -> i32 + 'a, usize)> {
+    let n = 42;
+    Some(()).map(|_| (|| n, 3))
+}
+fn main() { let _ = escape(); }
+"#;
+    let field = r#"
+struct Parent<'a, F> { callback: F, s: &'a str }
+fn bad<'a>() -> Option<(&'a str, impl Fn() -> usize)> {
+    let owned = String::from("bad");
+    let p = Parent { callback: || 42, s: &owned };
+    let r = &p;
+    Some(()).map(|_| (r.s, r.callback))
+}
+fn main() { let _ = bad(); }
+"#;
+    for edition in [2018, 2021] {
+        let check = |source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+        let diagnostics = check(group);
+        assert!(diagnostics.is_empty(), "{edition} {diagnostics:?}");
+        for (source, code) in [(local, "E0373"), (field, "E0515")] {
+            let diagnostics = check(source);
+            assert!(diagnostics.iter().any(|d| d.msg.contains(code)), "{edition} {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
 fn collected_map_items_keep_borrows_from_the_iterator_when_used() {
     let source = r#"
 enum Output<'a> { Owned(Vec<u8>), Borrowed(&'a [u8]) }

@@ -17060,8 +17060,7 @@ impl Cx<'_> {
                 && sig0.ret_from & crate::types::OPAQUE_FROM == 0
                 && matches!(pt, Ty::Param(k) if !names_param(self.prog, sig0.ret, k, 0));
             let callback_output = takes_callback && borrowck::holds_no_closure(self.prog, self.prog.partial_subst(sig0.ret, &sol));
-            // Keep the result's loans, including any closure it holds. End only the
-            // borrow needed to invoke a captureless receiver inside the callback.
+            // Eager map consumes this callback even when its result holds another closure.
             let eager_map = takes_callback
                 && matches!(self.prog.names[id as usize].as_str(),
                     "Option::map" | "Result::map" | "__p_Option::map" | "__p_Result::map")
@@ -17172,7 +17171,9 @@ impl Cx<'_> {
                         if excluded || eager_only {
                             continue;
                         }
-                        let source = if filter_callback_captures { self.bk_unconfined(source) } else { Some(source) };
+                        let consumed = eager_map && matches!(source, borrowck::Src::Loan(loan)
+                            if self.bk.confined.get(&loan).is_some_and(|&owner| r.as_ref().is_ok_and(|value| value.1 == Ty::Struct(owner))));
+                        let source = if filter_callback_captures || consumed { self.bk_unconfined(source) } else { Some(source) };
                         if let Some(source) = source {
                             // A returned call can carry the callback's output even though
                             // the callback type itself does not occur in the result.

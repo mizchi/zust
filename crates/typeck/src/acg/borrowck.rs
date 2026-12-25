@@ -9085,9 +9085,11 @@ impl Cx<'_> {
                     if !closure_value_uses(body, &crate::ast_closure::free_vars(c), 0));
                 for a in args.iter().filter(|a| holds && !value_apart(a)) {
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
-                        let eager_map = !self.bk.eager_callback_loans.is_empty() && option_map;
-                        if eager_map {
-                            out.extend(ls.iter().copied().filter(|loan| !self.bk.eager_callback_loans.contains(loan)).map(Src::Loan));
+                        if option_map {
+                            // The callback itself cannot escape. A copied reference
+                            // still carries the loans of the captured value.
+                            out.extend(ls.iter().copied().filter(|loan| !self.bk.eager_callback_loans.contains(loan))
+                                .filter_map(|loan| self.bk_unconfined(Src::Loan(loan))));
                         } else {
                             out.extend(ls.iter().copied().map(Src::Loan));
                         }
