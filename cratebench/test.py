@@ -81,7 +81,7 @@ def zago_outcomes(err, listed):
     """`zago test`'s results: its `PASS [..] (k/n) <pkg> (<target>) <test>` lines, and the ignored ones it lists"""
     m = {}
     for l in err.splitlines():
-        r = re.match(r"\s*(PASS|FAIL|TIMEOUT|SIGNAL)\b.*?\] \(\d+/\d+\) \S+ (\((?:lib|bin [^)]*|test [^)]*)\)) (\S+)$", l)
+        r = re.match(r"\s*(PASS|FAIL|TIMEOUT|SIGNAL)\b.*?\] \(\s*\d+/\d+\) \S+ (\((?:lib|bin [^)]*|test [^)]*)\)) (\S+)$", l)
         if r:
             m[(r.group(2), r.group(3))] = "ok" if r.group(1) == "PASS" else "FAILED"
     for l in listed.splitlines():
