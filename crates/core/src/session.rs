@@ -8060,6 +8060,7 @@ fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::
         prog.opaque_return_bounds.entry(id).or_insert(bounds);
     }
     let Some(r @ crate::parse::Ty::Impl(bs)) = ret else { return };
+    prog.record_path_iterator(id, bs);
     prog.opaque_shown.entry(id).or_insert_with(|| crate::parse::ty_text(r));
     // (a result that captures no lifetime of the caller's: Program::opaque_static, as the fn's summary has it)
     let st = crate::regions::opaque_static_code(bs);

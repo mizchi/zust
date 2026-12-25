@@ -1244,6 +1244,8 @@ pub(crate) enum PathWrapper {
 
 impl PathNesting {
     pub(crate) const PATH: Self = Self(0);
+    // A distinct leaf for impl Iterator<Item = &Path>. No wrapper has tag 00.
+    pub(crate) const PATH_ITERATOR: Self = Self(4);
 
     pub(crate) fn wrap(self, wrapper: PathWrapper) -> Option<Self> {
         // Each wrapper uses two bits. The outermost wrapper is in the low bits.
@@ -10073,6 +10075,21 @@ impl Program {
             name = alias;
         }
         false
+    }
+
+    /// Remember the written item type before resolving an opaque iterator to its concrete adapter.
+    pub fn record_path_iterator(&mut self, id: u32, bounds: &[crate::parse::Bound]) {
+        use crate::parse::{Bound, GArg};
+        if self.track_path_values && bounds.iter().any(|bound| {
+            let Bound::Trait(false, p) = bound else { return false };
+            let Some(seg) = p.segs.last() else { return false };
+            seg.name == "Iterator" && seg.args.iter().any(|arg| {
+                matches!(arg, GArg::Bind(n, ty) if n == "Item"
+                    && crate::ast_types::tysyn(ty, None).is_ok_and(|t| self.std_path_type(&t)))
+            })
+        }) {
+            self.path_wrapped_returns.insert(id, PathNesting::PATH_ITERATOR);
+        }
     }
 
     pub fn std_path_type(&self, ty: &TySyn) -> bool {
