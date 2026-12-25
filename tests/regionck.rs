@@ -27051,3 +27051,58 @@ fn mixed_borrow_diagnostics_are_ordered_and_distinguish_shadowed_locals() {
         assert!(d.msg.contains(code), "{d:?}");
     }
 }
+
+#[test]
+fn collected_find_maps_copy_fields_without_lending_the_captured_vector() {
+    let source = r#"fn main() {
+    let a = 1usize;
+    let args = vec![&a];
+    let refs: Vec<_> = {
+        let kept = vec![(0usize, &a)];
+        args.iter().enumerate().map(|(i, a)| kept.iter().find(|k| k.0 == i).map(|k| k.1).unwrap_or(*a)).collect()
+    };
+    println!("{:?}", refs);
+}"#;
+    errors_at(source, &[], "the stored pointer is copied");
+    for field in ["&k.0", "&kept[0].0"] {
+        errors_at(&source.replace("|k| k.1", &format!("|k| {field}")), &[(6, "E0597")], "storage is borrowed");
+    }
+    let saved = source.replace("let refs", "let mut save = None; let refs")
+        .replace("k.0 == i", "{ save = Some(*k); k.0 == i }")
+        .replace("println!", "println!(\"{:?}\", save); println!");
+    errors_at(&saved, &[(6, "E0597")], "the predicate saves a pointer to the item");
+}
+
+#[test]
+fn collected_nested_maps_forward_references_from_copied_options() {
+    let source = r#"fn main() {
+    let mut v = vec![(1usize, Some((2usize, "a")))];
+    let sites: Vec<_> = v.iter().map(|&(n, at)| {
+        let root = n + 1;
+        at.map(|(j, s)| (j + root, s.trim()))
+    }).collect();
+    v.clear();
+    println!("{:?}", sites);
+}"#;
+    errors_at(source, &[], "copy the Option out of the tuple");
+    errors_at(&source.replace("s.trim()", "&v[0].0"), &[(7, "E0502")], "the map captures v again");
+    let extra = source.replace("let sites", "let mut other = 0; let sites")
+        .replace("s.trim()", "&other").replace("v.clear()", "other = 1");
+    errors_at(&extra, &[(7, "E0506")], "the nested map borrows another local");
+}
+
+#[test]
+fn checked_subslices_borrow_the_original_storage() {
+    for view in ["get(..2)", "strip_prefix(b\"a\")", "strip_suffix(b\"b\")", "as_slice().get(..2)"] {
+        let returned = format!("fn f() -> Option<&'static [u8]> {{ let v = vec![97u8, 98]; v.{view} }} fn main() {{}}");
+        errors_at(&returned, &[(1, "E0515")], view);
+        let temp = format!(r#"fn main() {{ let x = vec![97u8, 98].{view}; println!("{{:?}}", x); }}"#);
+        errors_at(&temp, &[(1, "E0716")], view);
+    }
+    errors_at(r#"fn ok(v: &[u8]) -> Option<&[u8]> { v.strip_prefix(b"a")?.get(..2) }
+fn bad() -> Option<&'static [u8]> { let v = vec![97u8, 98]; v.strip_prefix(b"a")?.get(..2) }
+fn wrapped() -> Option<&'static [u8]> { let v = vec![97u8, 98]; Some(v.strip_prefix(b"a")?) }
+fn changed(mut v: Vec<u8>) { let row = |n: usize| n..n+2; let x = &v[row(0)]; v.clear(); println!("{:?}", x); }
+fn main() {}
+"#, &[(2, "E0515"), (3, "E0515"), (4, "E0502")], "the receiver survives range and try lowering");
+}
