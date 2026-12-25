@@ -2702,6 +2702,19 @@ fn main() {}
         assert!(out.contains("call() -> u32 { d__other__f() }"), "{out}");
     }
 
+    #[test]
+    fn qualified_function_argument_and_record_share_a_reexport() {
+        let src = "mod d {
+    pub mod tokens { pub struct Ident { pub n: i32 } }
+    mod ident { pub use crate::tokens::Ident; pub fn Ident(n: i32) -> Ident { Ident { n } } }
+    pub use crate::ident::Ident;
+}
+fn apply(f: fn(d::Ident)) { run(d::Ident); look.peek(d::Ident); }";
+        let out = ren(src);
+        assert!(out.contains("fn(d__tokens__Ident)"), "{out}");
+        assert!(out.contains("run(d__ident__Ident); look.peek(d__ident__Ident)"), "{out}");
+    }
+
     /// Review of #147 (2): a braced struct is a type only, so `T()` calls a globbed fn T; a call is in the value
     /// namespace (`facade::T()` with a type alias T and a fn T); a type alias's right-hand side is a type's place
     #[test]
@@ -11481,6 +11494,38 @@ fn rename_module_collisions_pass(
                 && j + 1 < toks.len()
                 && (is_sym(j + 1, b',') || is_sym(j + 1, b')') || is_sym(j + 1, b'<'))
         };
+        let path_argument = |k: usize, after: usize| {
+            if !(k >= 1 && (is_sym(k - 1, b'(') || is_sym(k - 1, b',')) && after < toks.len() && (is_sym(after, b')') || is_sym(after, b','))) {
+                return false;
+            }
+            let (mut q, mut d, mut steps) = (k, 0i32, 0);
+            while q > 0 && steps < 400 {
+                q -= 1;
+                steps += 1;
+                if is_sym(q, b')') || is_sym(q, b']') || is_sym(q, b'}') {
+                    d += 1;
+                } else if is_sym(q, b'[') || is_sym(q, b'{') || (is_sym(q, b';') && d == 0) {
+                    if d == 0 {
+                        return false;
+                    }
+                    d -= 1;
+                } else if is_sym(q, b'(') {
+                    if d == 0 {
+                        // (not a fn pointer's type, `fn(u8)`, nor a tuple struct's or variant's fields,
+                        //  `struct u8x2(u8, u8);` / `enum E { lower(u8) }`)
+                        // A named function's parameter list can include commas inside a type argument.
+                        let declaration = (q >= 2 && matches!(tok(q - 2), b"fn" | b"struct" | b"union"))
+                            || (q >= 1 && variant_tok[q - 1]);
+                        // (nor a reference's lifetime, `&'pin (BytesMut)`: a parenthesized type)
+                        let lifetime = q >= 1 && toks[q - 1].1 >= 1 && s[toks[q - 1].1 - 1] == b'\'';
+                        return q >= 1 && toks[q - 1].0 == 0 && s[toks[q - 1].1].is_ascii_lowercase()
+                            && !is_id(q - 1, b"fn") && !declaration && !lifetime;
+                    }
+                    d -= 1;
+                }
+            }
+            false
+        };
         // In a record expression the colon introduces a value. The same
         // punctuation in a declaration introduces a type.
         // Reject declaration blocks before scanning backwards over fields.
@@ -11608,7 +11653,9 @@ fn rename_module_collisions_pass(
                     } else if want == NS_ANY && after + 1 < toks.len() && is_sym(after, b'.') && !is_sym(after + 1, b'.') {
                         NS_VALUE
                     } else if want == NS_ANY && names.split_ns(m, &segs[cut]) {
-                        NS_TYPE
+                        // A path passed to a call can name a function reexported
+                        // alongside a record of the same name.
+                        if path_argument(start, after) { NS_VALUE } else { NS_TYPE }
                     } else {
                         want
                     };
@@ -11708,38 +11755,7 @@ fn rename_module_collisions_pass(
             //  unless a type of that name shadows it: getrandom's `pub fn u32() -> Result<u32, Error>` is a value, and
             //  the `u32` beside it stays the type (#254). A call, `u32()`, is the fn, and so is a call's argument by
             //  itself, `.map_or(x, char)`: a lowercase name before the `(` calls a fn or method, whose arguments are values
-            let call_arg = || {
-                if !(k >= 1 && (is_sym(k - 1, b'(') || is_sym(k - 1, b',')) && k + 1 < toks.len() && (is_sym(k + 1, b')') || is_sym(k + 1, b','))) {
-                    return false;
-                }
-                let (mut q, mut d, mut steps) = (k, 0i32, 0);
-                while q > 0 && steps < 400 {
-                    q -= 1;
-                    steps += 1;
-                    if is_sym(q, b')') || is_sym(q, b']') || is_sym(q, b'}') {
-                        d += 1;
-                    } else if is_sym(q, b'[') || is_sym(q, b'{') || (is_sym(q, b';') && d == 0) {
-                        if d == 0 {
-                            return false;
-                        }
-                        d -= 1;
-                    } else if is_sym(q, b'(') {
-                        if d == 0 {
-                            // (not a fn pointer's type, `fn(u8)`, nor a tuple struct's or variant's fields,
-                            //  `struct u8x2(u8, u8);` / `enum E { lower(u8) }`)
-                            // A named function's parameter list can include commas inside a type argument.
-                            let declaration = (q >= 2 && matches!(tok(q - 2), b"fn" | b"struct" | b"union"))
-                                || (q >= 1 && variant_tok[q - 1]);
-                            // (nor a reference's lifetime, `&'pin (BytesMut)`: a parenthesized type)
-                            let lifetime = q >= 1 && toks[q - 1].1 >= 1 && s[toks[q - 1].1 - 1] == b'\'';
-                            return q >= 1 && toks[q - 1].0 == 0 && s[toks[q - 1].1].is_ascii_lowercase()
-                                && !is_id(q - 1, b"fn") && !declaration && !lifetime;
-                        }
-                        d -= 1;
-                    }
-                }
-                false
-            };
+            let call_arg = || path_argument(k, k + 1);
             // (and so is a value in an expression's place: a `let`'s or an assignment's, `let f = u32;` (not a binding or
             //  a default among generics, `Iterator<Item = u8>` / `<T = u8>`), an operand of a comparison, `f == u32` /
             //  `u32 != f` / `f <= u32` (fn pointers compare; arithmetic on them is no Rust), an arm's, `=> u32`, and after
