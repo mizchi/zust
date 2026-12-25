@@ -6115,7 +6115,20 @@ impl Session {
                     let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
                     let items = (can_splice && splice_check.is_none() && !pms.is_empty()).then(|| {
                         let path = out_dir.join(format!("{}.pm-items", crates[i].name));
-                        (crate::pm::ItemCache::load(&mut pms, &path, &rkey), path)
+                        // The splice key also covers absolute macro definition
+                        // offsets and line tables. Those move on an unrelated
+                        // edit. Individual calls use relative locations and
+                        // receive the expanded input and environment directly.
+                        let mut context = KeyHasher::new();
+                        context.add(&self.cid);
+                        context.add(&self.opts.backend_id());
+                        add_crate_cfg(&mut context, &crates[i], &self.opts, true);
+                        for &j in &dependencies {
+                            if crates[j].proc_macro.is_some() {
+                                add_crate_cfg(&mut context, &crates[j], &self.opts, true);
+                            }
+                        }
+                        (crate::pm::ItemCache::load(&mut pms, &path, &key_hex(context.finish())), path)
                     });
                     let expanded = crate::macros::expand_workspace(&full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports).and_then(|expanded| {
                         let own = match expanded {

@@ -1095,10 +1095,11 @@ fn main() {
 #[test]
 fn zustc_proc_macro_worker_matches_cargo() {
     let sc = Scratch::new("proc-macro-worker");
-    let app = "use describe::Describe;\n#[derive(Describe)] struct Alpha { value: core::primitive::u8 }\n#[derive(Describe)] struct Beta;\nfn main() { println!(\"{} {}\", Alpha::describe(), Beta::describe()); }\n";
+    let app = "use describe::Describe;\n#[derive(Describe)] struct Alpha { value: core::primitive::u8 }\n#[derive(Describe)] struct Beta;\nmod marker;\nfn main() { let _ = line!(); println!(\"{} {}\", Alpha::describe(), Beta::describe()); }\n";
     sc.write(&[
         ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndescribe = { path = \"describe\" }\n[workspace]\n"),
         ("src/main.rs", app),
+        ("src/marker.rs", "pub fn marker() {}\n"),
         ("describe/Cargo.toml", "[package]\nname = \"describe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
         ("describe/src/suffix.rs", "pub fn value() -> &'static str { include_str!(\"../suffix.txt\") }\n"),
         ("describe/suffix.txt", ""),
@@ -1171,7 +1172,9 @@ pub fn describe(input: TokenStream) -> TokenStream {
 
     // Moving the second invocation must not invalidate it. Reuse the
     // first invocation on the next edit, even though it was a miss here.
-    let edited = app.replace("primitive::u8", "primitive::u16");
+    // The extra line moves a module boundary and changes the crate's
+    // line! mapping, which must not invalidate the other invocation.
+    let edited = app.replace("primitive::u8", "primitive::u16,\n extra: u8");
     sc.write(&[("src/main.rs", &edited)]);
     let (ok, got, err) = zago_no_server(&["run", "--time"], &manifest, &zust_target);
     assert!(ok && err.matches("expanded Describe").count() == 1, "{err}");
