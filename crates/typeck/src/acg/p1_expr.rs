@@ -7168,22 +7168,26 @@ impl Cx<'_> {
             }
         }
         let owns_closure = callable.as_ref().is_some_and(|(kind, _, _)| *kind == "FnOnce");
-        if let Some((kind, _, _)) = &callable
-            && let Ty::Ref(mutable, inner) = t
-            && (kind == "Fn" || kind == "FnMut" && mutable)
-            && match self.strip_refs(t) {
-                Ty::Dyn(source) => self.dyn_coerces(source, tr),
-                Ty::Struct(sid) => self.prog.is_closure(self.prog.base_of(sid))
-                    && !self.bk.fnonce.contains(inner) && (kind == "FnMut" || !self.bk.fnmut.contains(inner)),
-                _ => false,
+        let forward = callable.as_ref().and_then(|(kind, _, _)| {
+            let mutable = kind == "FnMut";
+            match t {
+                Ty::Box(Ty::Dyn(source)) if self.dyn_coerces(source, tr) => {}
+                Ty::Ref(m, inner) if !owns_closure && (!mutable || m) => match self.strip_refs(t) {
+                    Ty::Dyn(source) if self.dyn_coerces(source, tr) => {}
+                    Ty::Struct(sid) if self.prog.is_closure(self.prog.base_of(sid))
+                        && !self.bk.fnonce.contains(inner) && (mutable || !self.bk.fnmut.contains(inner)) => {}
+                    _ => return None,
+                },
+                _ => return None,
             }
-        {
-            // The concrete value is the reference itself. The shim loads through it
-            // when called, while the vtable keeps the reference's size and alignment.
+            Some(if owns_closure { "__exr_fnref_once" } else if mutable { "__exr_fnref_mut" } else { "__exr_fnref" })
+        });
+        if let Some(prefix) = forward {
+            // The concrete object is the pointer itself. Forward through it
+            // while keeping its own size, alignment and drop glue in the table.
             let (params, result) = self.dyn_fn_sig(tr).or_else(|e| err(span, e))?;
-            let prefix = if kind == "FnMut" { "__exr_fnref_mut" } else { "__exr_fnref" };
             let Some(&shim) = self.prog.index.get(&format!("{prefix}{}", params.len())) else {
-                return err(span, "references to dyn Fn with more than 3 arguments cannot be used as `dyn Fn`");
+                return err(span, "cannot forward a callable object with more than 3 arguments");
             };
             let args = std::iter::once(t).chain(params).chain([result]).collect();
             let iid = self.insts.lock().unwrap().request(self.prog, shim, args).or_else(|e| err(span, e))?;

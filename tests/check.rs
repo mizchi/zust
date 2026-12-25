@@ -11768,6 +11768,21 @@ fn map_entries_keep_the_map_borrowed() {
 }
 
 #[test]
+fn boxed_callable_forwarding_preserves_the_inner_signature() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(include_str!("acg/boxed_callable_forwarding.rs"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for target in ["FnOnce(i32)", "Fn(u8)", "FnMut(u8)", "FnOnce(u8) -> u8"] {
+        let source = format!("fn main() {{
+    let f: Box<dyn FnOnce(u8)> = Box::new(|_| {{}});
+    let _g: Box<dyn {target}> = Box::new(f);
+}}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.line == 3), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn dyn_callable_reference_requires_the_right_kind_and_signature() {
     let source = r#"
 fn require_fn<F: Fn(u8) -> u8>(_: F) {}
