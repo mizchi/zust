@@ -711,6 +711,10 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     if directives && let Some(expanded) = crate::macros::expand_file_module_calls(changed.as_deref().unwrap_or(&raw), cfg) {
         changed = Some(expanded);
     }
+    let module_calls = if directives { module_calls(changed.as_deref().unwrap_or(&raw), cfg) } else { None }.unwrap_or_default();
+    if let Some(source) = module_calls.source {
+        changed = Some(source);
+    }
     let src: &str = changed.as_deref().unwrap_or(&raw);
     // (the root's `extern crate` items keep their places before the first byte an expansion changed)
     if let Some(c) = configured {
@@ -725,13 +729,18 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     if !include_lines.segs.is_empty() {
         map.pending_includes.push((fi, include_lines));
     }
-    let (blanked, kids) = blank_mod_decls(src, cfg).map_err(|e| {
+    let (blanked, kids) = blank_mod_decls(src, cfg, &module_calls.calls).map_err(|e| {
         if e.split_once(':').is_some_and(|(line, _)| line.parse::<u32>().is_ok()) {
             format!("{display}:{e}")
         } else {
             format!("{display}: {e}")
         }
     })?;
+    let mut kids = kids;
+    if !module_calls.modules.is_empty() {
+        kids.extend(module_calls.modules);
+        kids.sort_by_key(|kid| kid.declaration);
+    }
     let end_line = 1 + line_count(&src);
     if kids.is_empty() {
         return hoist_macro_mods(blanked, path, mod_dir, disp_dir, start, map, cfg, open, fi, end_line);
@@ -1282,8 +1291,219 @@ fn inside_macro_tokens(src: &[u8], tokens: &[(u8, usize, usize)]) -> bool {
     false
 }
 
+/// The file-level calls of the file's own macros whose `mod x;` are the macro's to read or to write
+#[derive(Default)]
+struct ModuleCalls {
+    /// The source with the declarations `modules` has taken out of the macros' bodies
+    source: Option<String>,
+    /// The calls, in that source: a `mod x;` in their arguments is tokens for the macro
+    calls: Vec<(usize, usize)>,
+    /// The modules the calls declare
+    modules: Vec<ModuleFile>,
+}
+
+/// Calls of a macro that matches `mod $name:ident;` or writes `mod $name;` beside other items (pest's
+/// `char_property_functions! { mod binary; static NAMES = [ALPHABETIC,]; }`): the arguments stay as they are written, and
+/// the modules the expansion declares are read as this file's. The other items are left for the ordinary expansion.
+/// None where there is no such call, or it cannot be followed: a `mod x;` of its arguments is then read in its place, as
+/// for a macro that takes items
+fn module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> Option<ModuleCalls> {
+    if !crate::macros::names_module_by_metavariable(src) {
+        return None;
+    }
+    let bytes = src.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let (close, depth) = crate::macros::brackets(bytes, &tokens);
+    let token = |i: usize| tokens.get(i).map_or(&[][..], |&(_, a, b)| &bytes[a..b]);
+    struct Definition<'a> {
+        name: &'a [u8],
+        start: usize,
+        end: usize,
+        matches: bool,
+        /// The declarations its body writes: the text to take out, and what to put there
+        declares: Vec<(usize, usize, String)>,
+        calls: Vec<&'a [u8]>,
+        unknown: bool,
+    }
+    let mut definitions: Vec<Definition> = vec![];
+    let mut invocations = vec![];
+    let mut inner_calls = vec![];
+    let mut i = 0;
+    while i + 2 < tokens.len() {
+        if token(i) == b"macro_rules" && token(i + 1) == b"!" && let Some(&end) = close.get(i + 3).filter(|&&end| end != usize::MAX) {
+            let mut definition = Definition { name: token(i + 2), start: tokens[i].1, end: tokens[end].2, matches: false, declares: vec![], calls: vec![], unknown: depth[i] != 0 };
+            for j in i + 4..end {
+                if token(j) == b"mod" && token(j + 1) == b"$" {
+                    if token(j + 3) == b":" && token(j + 5) == b";" {
+                        definition.matches = true;
+                    } else if token(j + 3) == b";" {
+                        // (its visibility may be a variable, `$vis mod $name;`, and so may its attributes, `$(#[$attr])*`)
+                        let variable = token(j - 2) == b"$" && tokens[j - 1].0 == 0;
+                        let visibility = if variable { j - 2 } else { module_attr_start(bytes, &tokens, j) };
+                        let (mut start, ..) = attrs_before(src, bytes, &tokens, visibility, cfg);
+                        if token(start - 1) == b"*" && let Some(open) = (i + 4..start).rev().find(|&open| close[open] == start - 2)
+                            && token(open - 1) == b"$" && token(open + 1) == b"#"
+                        {
+                            (start, ..) = attrs_before(src, bytes, &tokens, open - 1, cfg);
+                        }
+                        // (what else is before it would go to the next item)
+                        definition.unknown |= !matches!(token(start - 1), b"{" | b"(" | b"[" | b";" | b"}");
+                        // (a repetition keeps a variable to count by)
+                        let repeated = (i + 4..j).any(|open| close[open] != usize::MAX && close[open] > j && token(open) == b"(" && token(open - 1) == b"$");
+                        let mut text = if repeated { format!("const _: &str = stringify!(${});", String::from_utf8_lossy(token(j + 2))) } else { String::new() };
+                        text.extend(src[tokens[start].1..tokens[j + 3].2].chars().filter(|&c| c == '\n'));
+                        definition.declares.push((tokens[start].1, tokens[j + 3].2, text));
+                    }
+                } else if tokens[j].0 == 0 && token(j + 1) == b"!" && close[j + 2] != usize::MAX {
+                    definition.calls.push(token(j));
+                }
+            }
+            definitions.push(definition);
+            i = end + 1;
+        } else if tokens[i].0 == 0 && token(i + 1) == b"!" && close[i + 2] != usize::MAX {
+            if depth[i] == 0 && (i == 0 || matches!(token(i - 1), b";" | b"}" | b"]")) {
+                let end = close[i + 2];
+                let last = if token(end + 1) == b";" { end + 1 } else { end };
+                invocations.push((i, last));
+                i = last + 1;
+            } else {
+                inner_calls.push(token(i));
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    // (with the macros that call one)
+    let closure = |own: &dyn Fn(&Definition) -> bool| {
+        let mut names: Vec<&[u8]> = definitions.iter().filter(|d| own(d)).map(|d| d.name).collect();
+        loop {
+            let before = names.len();
+            for d in &definitions {
+                if !names.contains(&d.name) && d.calls.iter().any(|call| names.contains(call)) {
+                    names.push(d.name);
+                }
+            }
+            if names.len() == before {
+                return names;
+            }
+        }
+    };
+    let (matching, declaring) = (closure(&|d| d.matches), closure(&|d| !d.declares.is_empty()));
+    // (another module's macros may take the name past a `#[macro_use]`, not one a macro writes)
+    let imports: Vec<usize> = tokens.iter().filter(|&&(_, a, b)| matches!(&bytes[a..b], b"macro_use" | b"r#macro_use"))
+        .map(|t| t.1).filter(|&at| !definitions.iter().any(|d| d.start < at && at < d.end)).collect();
+    let mut unfollowed = definitions.iter().any(|d| d.unknown && declaring.contains(&d.name)) || inner_calls.iter().any(|name| declaring.contains(name));
+    let edits: Vec<&(usize, usize, String)> = definitions.iter().flat_map(|d| &d.declares).collect();
+    // The text up to `end` with the declarations taken out of the macros
+    let edited = |end: usize| {
+        let (mut out, mut last) = (String::with_capacity(end), 0);
+        for (a, b, text) in edits.iter().filter(|edit| edit.1 <= end) {
+            out.push_str(&src[last..*a]);
+            out.push_str(text);
+            last = *b;
+        }
+        out.push_str(&src[last..end]);
+        out
+    };
+    let mut kept = vec![];
+    let mut modules = vec![];
+    for (first, last) in invocations {
+        let (start, end) = (tokens[first].1, tokens[last].2);
+        let declares = declaring.contains(&token(first));
+        let written = (first + 3..last).any(|j| token(j) == b"mod" && tokens[j + 1].0 == 0 && matches!(token(j + 2), b";" | b"#"));
+        if !declares && !(written && matching.contains(&token(first))) {
+            continue;
+        }
+        let known = definitions.iter().any(|d| d.name == token(first) && d.end <= start && !imports.iter().any(|&at| d.end <= at && at < start));
+        let Some(expansion) = known.then(|| crate::macros::probe_expansion(&src[..start], &src[start..end], cfg)).flatten() else {
+            unfollowed |= declares;
+            continue;
+        };
+        let Some(declared) = declared_modules(&expansion, start, end, cfg) else {
+            unfollowed |= declares;
+            continue;
+        };
+        if !declared.is_empty() {
+            // (each by a declaration of a macro's body, which is taken out: not one passed on from the arguments)
+            let rest = crate::macros::probe_expansion(&edited(start), &src[start..end], cfg).and_then(|text| declared_modules(&text, start, end, cfg));
+            if !declares || rest.is_none_or(|rest| !rest.is_empty()) {
+                unfollowed |= declares;
+                continue;
+            }
+        }
+        kept.push((start, end, !declared.is_empty()));
+        modules.extend(declared);
+    }
+    if unfollowed {
+        kept.retain(|call| !call.2);
+        modules.clear();
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    let mut calls: Vec<(usize, usize)> = kept.iter().map(|call| (call.0, call.1)).collect();
+    if modules.is_empty() {
+        return Some(ModuleCalls { source: None, calls, modules });
+    }
+    let moved = |at: usize| edited(at).len();
+    for call in &mut calls {
+        *call = (moved(call.0), moved(call.1));
+    }
+    for module in &mut modules {
+        module.declaration = moved(module.declaration);
+        if let Some((at, _)) = &mut module.nested {
+            *at = moved(*at);
+        }
+    }
+    Some(ModuleCalls { source: Some(edited(src.len())), calls, modules })
+}
+
+/// The `mod x;` at the top level of the expansion of a call at start..end. None when a module or a block of it has one
+fn declared_modules(expansion: &str, start: usize, end: usize, cfg: &crate::cfg::CfgSet) -> Option<Vec<ModuleFile>> {
+    let bytes = expansion.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let (close, depth) = crate::macros::brackets(bytes, &tokens);
+    let token = |i: usize| tokens.get(i).map_or(&[][..], |&(_, a, b)| &bytes[a..b]);
+    let mut modules = vec![];
+    let mut i = 0;
+    while i + 2 < tokens.len() {
+        // (a macro's definition or a call left in it holds tokens)
+        if token(i) == b"!" {
+            let open = if close[i + 1] == usize::MAX { i + 2 } else { i + 1 };
+            i = close.get(open).filter(|&&end| end != usize::MAX).map_or(i, |&end| end) + 1;
+            continue;
+        }
+        let raw = token(i + 1) == b"r" && token(i + 2) == b"#";
+        let name = if raw { i + 3 } else { i + 1 };
+        if token(i) == b"mod" && tokens.get(name).is_some_and(|t| t.0 == 0) && token(name + 1) == b";" {
+            if depth[i] != 0 {
+                return None;
+            }
+            let visibility = module_attr_start(bytes, &tokens, i);
+            let private = visibility == i || expansion[tokens[visibility].1..tokens[i].1].split_whitespace().collect::<String>() == "pub(self)";
+            let (_, disabled, path_attr, import_macros) = attrs_before(expansion, bytes, &tokens, visibility, cfg);
+            if !disabled {
+                let text = String::from_utf8_lossy(token(name));
+                modules.push(ModuleFile {
+                    declaration: start,
+                    name: if raw { format!("r#{text}") } else { text.into_owned() },
+                    path_attr,
+                    nested: import_macros.then(|| (end, vec![])),
+                    private,
+                    import_macros,
+                });
+            }
+            i = name + 2;
+            continue;
+        }
+        i += 1;
+    }
+    Some(modules)
+}
+
 #[inline(never)]
-fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<ModuleFile>), String> {
+fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet, calls: &[(usize, usize)]) -> Result<(String, Vec<ModuleFile>), String> {
     if memchr::memmem::find(src.as_bytes(), b"mod").is_none() {
         return Ok((src.to_string(), vec![]));
     }
@@ -1318,6 +1538,11 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<M
         // (most tokens are none of `{`, `}`, `mod` and `macro_rules`, which the branches below look for: one test of
         //  the kind and the length passes them)
         let (kind, a, e) = toks[k];
+        // (a call that takes its `mod x;` as tokens: module_calls)
+        if let Some(&(_, end)) = calls.iter().find(|&&(start, end)| start <= a && a < end) {
+            k += toks[k..].partition_point(|t| t.1 < end);
+            continue;
+        }
         if !(kind == 1 && e == a + 1 && (s[a] == b'{' || s[a] == b'}')) && !(kind == 0 && (e - a == 3 || e - a == 11)) {
             k += 1;
             continue;
@@ -1634,12 +1859,12 @@ fn main() {}
             ("#[path = 123]\nmod child;", "1:1: malformed `path` attribute input"),
             ("#[path = filename!()]\nmod child;", "1:1: malformed `path` attribute input"),
         ] {
-            let error = super::blank_mod_decls(src, &cfg).unwrap_err();
+            let error = super::blank_mod_decls(src, &cfg, &[]).unwrap_err();
             assert!(error.starts_with(diagnostic), "{error}");
         }
         let (_, modules) = super::blank_mod_decls(
             "#[cfg(any())] mod hidden { #[path*] mod child; }",
-            &cfg,
+            &cfg, &[],
         ).unwrap();
         assert!(modules.is_empty());
     }
@@ -1745,6 +1970,87 @@ fn main() {}
         let definition = 1 + super::line_count(&src[..src.find("pub const VALUE: u8 = 42").unwrap()]);
         assert_eq!(map.locate(definition), ("src/supplied.rs", 1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Loads main.rs beside the modules a, b (`V` of each) and gives the expanded text without its spaces
+    fn expand_beside_modules(tag: &str, main: &str) -> Result<String, String> {
+        let dir = tmp_crate(tag, &[("main.rs", main), ("a.rs", "pub const V: u8 = 1;\n"), ("b.rs", "pub const V: u8 = 2;\n")]);
+        let loaded = super::load_crate(&dir.join("main.rs"), "src/main.rs", &crate::cfg::CfgSet::default());
+        let _ = std::fs::remove_dir_all(&dir);
+        let (source, map) = loaded?;
+        let line = 1 + super::line_count(&source[..source.find("fn main").unwrap()]);
+        assert_eq!(map.locate(line), ("src/main.rs", 1 + super::line_count(&main[..main.find("fn main").unwrap()])));
+        let expanded = crate::macros::expand(&source)?.unwrap_or(source);
+        Ok(expanded.split_whitespace().collect())
+    }
+
+    #[test]
+    fn a_macro_that_matches_a_module_declaration_gets_it_as_written() {
+        // (pest's unicode tables: the declaration goes through two macros, beside other items)
+        let text = expand_beside_modules("macro_mod_arguments", r#"
+macro_rules! one {
+    ($module:ident, $names:ident, [$($p:ident,)*]) => {
+        #[allow(unused)]
+        mod $module;
+        static $names: &[&str] = &[$(stringify!($p),)*];
+    };
+}
+macro_rules! all {
+    ($(mod $module:ident; static $names:ident = [$($p:ident,)*];)*) => { $(one!($module, $names, [$($p,)*]);)* };
+    ($(mod $module:ident; static $names:ident = [$(($_n:tt, $p:ident),)*];)*) => { $(one!($module, $names, [$($p,)*]);)* };
+}
+all! {
+    mod a;
+    static A = [("x", X),];
+    mod b;
+    static B = [];
+}
+fn main() {}
+"#).unwrap();
+        for part in ["moda{pubconstV:u8=1;}", "modb{pubconstV:u8=2;}", "staticA", "staticB"] {
+            assert_eq!(text.matches(part).count(), 1, "{part}: {text}");
+        }
+        assert!(!text.contains("moda;") && !text.contains("modb;"), "{text}");
+
+        // (attributes and a visibility by variables, repeated; and a macro of another module in scope)
+        let text = expand_beside_modules("macro_mod_repeated", r#"
+#[macro_use] mod a;
+macro_rules! mods {
+    ($($(#[$attr:meta])* $vis:vis mod $m:ident;)*) => { $($(#[$attr])* $vis mod $m;)* fn after() {} };
+}
+mods! {
+    #[allow(unused)] pub mod b;
+}
+fn main() {}
+"#).unwrap();
+        assert!(text.contains("pubmodb{pubconstV:u8=2;}") && text.contains("fnafter()"), "{text}");
+        assert!(!text.contains("allow"), "{text}");
+
+        // (the name only: no file is looked for)
+        let text = expand_beside_modules("macro_mod_name", r#"
+macro_rules! name { (mod $m:ident;) => { const NAME: &str = stringify!($m); }; }
+name! { mod nowhere; }
+fn main() {}
+"#).unwrap();
+        assert!(text.contains("constNAME") && !text.contains("modnowhere"), "{text}");
+    }
+
+    #[test]
+    fn a_macro_that_takes_items_gets_the_module_read() {
+        let text = expand_beside_modules("macro_mod_items", r#"
+macro_rules! items { ($($i:item)*) => { $($i)* }; }
+macro_rules! other { (mod $m:ident = $n:ident;) => { mod $m; fn $n() {} }; ($i:item) => { $i }; }
+items! { mod a; fn after() {} }
+other! { mod b; }
+fn main() {}
+"#).unwrap();
+        assert!(text.contains("moda{pubconstV:u8=1;}") && text.contains("modb{pubconstV:u8=2;}"), "{text}");
+        let error = expand_beside_modules("macro_mod_missing", r#"
+macro_rules! load { (mod $m:ident; $n:ident) => { mod $m; fn $n() {} }; }
+load! { mod nowhere; after }
+fn main() {}
+"#).unwrap_err();
+        assert!(error.contains("file not found for module `nowhere`"), "{error}");
     }
 
     #[test]

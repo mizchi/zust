@@ -3711,7 +3711,7 @@ pub(crate) fn brackets_of(s: &[u8], toks: &[(u8, usize, usize)]) -> (Vec<usize>,
     brackets(s, toks)
 }
 
-fn brackets(s: &[u8], toks: &[(u8, usize, usize)]) -> (Vec<usize>, Vec<u32>) {
+pub(crate) fn brackets(s: &[u8], toks: &[(u8, usize, usize)]) -> (Vec<usize>, Vec<u32>) {
     bracket_tables::<true>(s, toks)
 }
 
@@ -5590,7 +5590,7 @@ pub fn expand_with(src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm
 
 /// Probe a macro call during source discovery, preserving the caller's
 /// macro state. A failed probe is left for ordinary expansion to diagnose.
-fn probe_expansion(prefix: &str, invocation: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
+pub(crate) fn probe_expansion(prefix: &str, invocation: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
     // The isolated source has no enclosing module or workspace source map.
     let probe_cfg = crate::cfg::CfgSet {
         crate_name: None,
@@ -5668,15 +5668,19 @@ pub(crate) fn expand_input_arguments(src: &str, cfg: &crate::cfg::CfgSet) -> Opt
     out
 }
 
+/// Whether a macro of the source may write or match `mod $name`
+pub(crate) fn names_module_by_metavariable(src: &str) -> bool {
+    src.contains('$') && memchr::memmem::find(src.as_bytes(), b"macro_rules").is_some()
+        && crate::lexer::match_indices_mm(src, "mod").any(|(offset, keyword)| {
+            crate::cfg::trim_trivia(&src[offset + keyword.len()..]).starts_with('$')
+        })
+}
+
 /// Expand file-level macro calls that can name an external module through a
 /// metavariable. Module loading needs the concrete declaration before the rest
 /// of the crate is expanded.
 pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
-    if !src.contains('$') || memchr::memmem::find(src.as_bytes(), b"macro_rules").is_none()
-        || !crate::lexer::match_indices_mm(src, "mod").any(|(offset, keyword)| {
-            crate::cfg::trim_trivia(&src[offset + keyword.len()..]).starts_with('$')
-        })
-    {
+    if !names_module_by_metavariable(src) {
         return None;
     }
     let bytes = src.as_bytes();
