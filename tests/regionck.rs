@@ -1290,7 +1290,7 @@ fn main() {}"#;
         src.replace("fn get(&self, key: &str) -> Option<&str> { Some(&self.0) }",
                     "fn get<'a>(&self, key: &'a str) -> Option<&'a str> { Some(key) }"),
     ] {
-        errors_at(&bad, &[(11, "E0502")], "the receiver, key or callback is still live");
+        errors_at(&bad, &[(11, "also borrowed as immutable")], "the receiver, key or callback is still live");
     }
 }
 
