@@ -1804,7 +1804,7 @@ fn borrowed_data_escapes_the_closure() {
 #[test]
 fn closures_borrow_the_copies_they_read() {
     let d = check("fn main() {\n    let f = {\n        let x = 0;\n        || x\n    };\n    let _ = f();\n}\n");
-    assert!(d.len() == 1 && d[0].0 == 4 && d[0].1.contains("does not live long enough"), "{d:?}");
+    assert!(d.len() == 1 && d[0].0 == 4 && d[0].1.contains("closure may outlive the current block") && d[0].1.contains("E0373"), "{d:?}");
     assert_eq!(check("fn main() {\n    let f = {\n        let x = 0;\n        move || x\n    };\n    let _ = f();\n    let y = 1;\n    let g = || y + 1;\n    let _ = (g(), y);\n}\n"), vec![]);
 }
 
@@ -4015,7 +4015,8 @@ fn part16_block_values_through_locals() {
 fn part16_type_parameter_arguments() {
     let g = "struct Guard<'a> {\n    f: Box<dyn Fn() + Send + 'a>,\n}\nfn scoped<'a, F: Fn() + Send + 'a>(f: F) -> Guard<'a> {\n    Guard { f: Box::new(f) }\n}\nimpl<'a> Guard<'a> {\n    fn join(self) {}\n}\n";
     let d = check(&format!("{g}fn main() {{\n    let bad = {{\n        let x = 1;\n        let y = &x;\n        scoped(|| {{\n            let _z = y;\n        }})\n    }};\n    bad.join();\n}}\n"));
-    assert!(d.len() == 1 && d[0].0 == 13 && d[0].1.contains("`x` does not live long enough"), "{d:?}");
+    assert!(d.len() == 2 && d[0].0 == 13 && d[0].1.contains("`x` does not live long enough")
+        && d[1].0 == 15 && d[1].1.contains("`y` does not live long enough"), "{d:?}");
     assert_eq!(check("struct G<'a> {\n    f: Box<dyn Fn() + 'a>,\n}\nfn scoped<'a, F: Fn() + 'a>(f: F) -> G<'a> {\n    G { f: Box::new(f) }\n}\nfn keep<T: Clone>(t: T) -> Vec<T> {\n    vec![t]\n}\nfn main() {\n    let x = 1;\n    let g = scoped(|| println!(\"{}\", x));\n    (g.f)();\n    let v = { let s = String::from(\"a\"); keep(s.len()) };\n    println!(\"{:?}\", v);\n}\n"), vec![]);
 }
 
@@ -5836,7 +5837,7 @@ fn part32_shared_ref_captures_by_deref() {
     // (edition 2021: a closure that uses a shared reference it captures (`h: &T`, `&self`) only through a deref of it
     // (`h.mk()`, `self.n()`, `o.name.cmp(..)`) captures `*h` by reference, the same as a copy of h: collected from a
     // `filter_map` or boxed, it may outlive the fn (no E0373), as in rustc 1.97. A local String it borrows (10) is
-    // E0373; using `h` itself (`let x = h`, 11) is rustc's E0373 too, not reported yet)
+    // E0373; using `h` itself (`let x = h`, 11) is E0373 too)
     errors_at(r#"struct H<'a>(&'a str);
 impl<'a> H<'a> {
     fn mk(&self) -> Option<&str> { Some(self.0) }
@@ -5849,7 +5850,7 @@ fn f5<'r>(h: &'r H<'r>) -> Box<dyn Fn() -> usize + 'r> { Box::new(|| h.n()) }
 fn f6<'r>(h: &'r H<'r>) -> Box<dyn Fn() -> usize + 'r> { let s = String::new(); Box::new(|| s.len() + h.n()) }
 fn f7<'r>(h: &'r H<'r>) -> Box<dyn Fn() -> &'r H<'r> + 'r> { Box::new(|| { let x = h; x }) }
 fn main() { let h = H("ab"); println!("{:?} {} {:?} {} {}", h.all(&[1, 2]), h.boxed()(), f4(&h, vec![1]), f5(&h)(), f7(&h)().0); let _ = f6(&h); }
-"#, &[(10, "closure may outlive")], "dr");
+"#, &[(10, "closure may outlive"), (11, "closure may outlive")], "dr");
     errors_at(r#"use std::cmp::Ordering;
 struct Task { pri: u32, name: String }
 fn c1(s: &Task, o: &Task) -> Ordering { s.pri.cmp(&o.pri).then_with(|| o.name.cmp(&s.name)) }
@@ -6373,6 +6374,36 @@ fn b(rr: &mut &mut i32) {
 }
 fn main() { a(); let mut v = 0; let mut r = &mut v; b(&mut r); }
 "#, &[(7, "`x` does not live long enough"), (13, "cannot assign to `**rr` because it is borrowed")], "rv2");
+}
+
+#[test]
+fn elided_lifetimes_in_nested_paths_point_to_the_original_type() {
+    for (head, line, col) in [
+        ("trait Tr {}\nimpl Tr for Vec<Foo> {}", 3, 17),
+        ("trait Tr<T> {} struct S;\nimpl Tr<Foo> for S {}", 3, 9),
+        ("trait Tr {}\nimpl Tr for Foo {}", 3, 13),
+        ("trait Tr {}\nfn g(){\n    impl Tr for Foo {}\n}", 4, 17),
+        ("async fn f(_:Vec<Foo>) {}", 2, 18),
+        ("impl Foo {}", 2, 6),
+    ] {
+        let src = format!("struct Foo<'a>(&'a u8);\n{head}\nfn main() {{}}");
+        let mut s = Session::new(Options { jobs: 1, no_cache: true, edition: 2021, ..Options::default() });
+        let ds = s.check(&src);
+        assert!(ds.iter().any(|d| (d.line, d.col) == (line, col) && d.msg.contains("E0726")), "{src}: {ds:?}");
+    }
+    let mut s = Session::new(Options { jobs: 1, no_cache: true, edition: 2021, ..Options::default() });
+    let ds = s.check("mod m { pub struct Foo<'a>(pub &'a u8); }\ntrait Tr {}\nimpl Tr for m::Foo {}\nfn main() {}");
+    assert!(ds.iter().any(|d| (d.line, d.col) == (3, 13) && d.msg.contains("E0726")), "{ds:?}");
+
+    let ds = check_ed("struct Foo<'a>(&'a u8);
+        struct S<T>(T);
+        impl<Foo> S<Foo> { async fn f(_x: Foo) {} }
+        async fn g<Foo>(_x: Foo) {}
+        async fn h(_: Vec<Foo<'_>>) {}
+        trait Tr {}
+        impl Tr for fn(Foo) {}
+        fn main() {}", 2021);
+    assert!(ds.is_empty(), "{ds:?}");
 }
 
 #[test]
@@ -9459,6 +9490,40 @@ fn part100_builtin_methods_through_mut_references_to_shared_references() {
     // (through a `&mut` the reborrow lives no longer than the reference it is behind, and a shared one's region is
     // still its own (rustc 1.97 at lines 2, 5 and 8))
     errors_at("pub fn a<'a, 'm>(s: &'m &'a mut [u8]) -> &'a [u8] {\n    s.split_at(1).0\n}\npub fn b<'a, 'm>(s: &'m mut &'a mut [u8]) -> &'a [u8] {\n    s.split_at(1).0\n}\npub fn c<'a>(v: &'a [u8]) -> &'static [u8] {\n    v.split_at(1).0\n}\npub fn d<'a, 'm>(s: &'m mut &'a str) -> &'m str {\n    s.trim()\n}\nfn main() {}\n", &[(2, "`'m` must outlive `'a`"), (5, "`'m` must outlive `'a`"), (8, "`'a` must outlive `'static`")], "mut");
+}
+
+#[test]
+fn closure_escaping_a_block_is_diagnosed_at_its_creation() {
+    for (src, column, code) in [
+        ("fn main(){let c={let p=1;||p};c();}", 26, "E0373"),
+        ("fn main(){let c={let p=1;let z=||p;z};c();}", 32, "E0373"),
+        ("fn apply(f:impl Fn()->i32){f();}fn main(){apply({let p=1;||p});}", 60, "E0597"),
+        ("fn main(){let c={let p=1;Box::new(|| p)};c();}", 38, "E0597"),
+    ] {
+        let ds = Session::new(Options { jobs: 1, no_cache: true, edition: 2021, ..Options::default() }).check(src);
+        assert!(ds.iter().any(|d| d.col == column && d.msg.contains(code)), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn returned_closure_borrows_the_binding_when_it_copies_a_shared_reference() {
+    for body in ["h", "{ let x = h; x }", "{ let (x,) = (h,); x }"] {
+        for result in [
+            format!("fn f<'a>(h: &'a u8) -> Box<dyn Fn() -> &'a u8 + 'a> {{ Box::new(|| {body}) }}"),
+            format!("fn f<'a>(h: &'a u8) -> impl Fn() -> &'a u8 + 'a {{ || {body} }}"),
+        ] {
+            let src = format!("{result} fn main() {{}}");
+            let ds = check_ed(&src, 2021);
+            assert!(ds.iter().any(|(_, e)| e.contains("borrows `h`") && e.contains("E0373")), "{src}: {ds:?}");
+            let ds = check_ed(&src.replace("||", "move ||"), 2021);
+            assert!(ds.is_empty(), "{src}: {ds:?}");
+        }
+    }
+    let ds = check_ed("fn read<'a>(h: &'a u8) -> impl Fn() -> u8 + 'a { || *h }
+        fn reborrow<'a>(h: &'a u8) -> impl Fn() -> &'a u8 + 'a { || { let x: &u8 = h; x } }
+        fn eager(h: &u8) -> Option<&u8> { Some(1).map(|_| { let x = h; x }) }
+        fn main() { assert_eq!(read(&3)(), 3); }", 2021);
+    assert!(ds.is_empty(), "{ds:?}");
 }
 
 #[test]
@@ -12958,6 +13023,61 @@ fn part134_self_in_an_invariant_place_uses_the_parameters() {
         ("struct S<'a>(std::marker::PhantomData<Self>);\n", Some((1, UNUSED)), Some((1, UNUSED))),
         ("struct S<'a>(std::marker::PhantomData<fn(Self)>);\n", Some((1, UNUSED)), Some((1, UNUSED))),
     ]);
+}
+
+#[test]
+fn stricter_method_bounds_follow_field_types_and_const_arguments() {
+    let method = "trait A<'a,T> { fn foo(x: Pair<'a,T>); }
+        impl<'a,T> A<'a,T> for () {
+            fn foo(_x: Pair<'a,T>) where T: 'a {}
+        }";
+    for decl in [
+        "struct Pair<'a,T>(&'a (), T);",
+        "struct Pair<'a,T>{ x: &'a (), y: T }",
+        "enum Pair<'a,T>{ A(&'a ()), B(T) }",
+    ] {
+        let src = format!("{decl}\n{method}\nfn main() {{}}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|(l, e)| *l == 4 && e.contains("E0276")), "{src}: {ds:?}");
+    }
+    for decl in [
+        "struct Pair<'a,T>(&'a T);",
+        "struct Pair<'a,T:'a>(&'a (), T);",
+        "struct Pair<'a,T>(&'a (), T) where T: 'a;",
+    ] {
+        let src = format!("{decl}\n{method}\nfn main() {{}}");
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+
+    let src = "trait Tr<'a, const C:usize, U> { fn f(); }
+        struct S;
+        impl<'a,U> Tr<'a, { b'>' as usize }, U> for S {
+            fn f() where U: 'static {}
+        }
+        fn main() {}";
+    let ds = check(src);
+    assert!(ds.iter().any(|(l, e)| *l == 4 && e.contains("E0276")), "{ds:?}");
+    assert!(check(&src.replace("fn f();", "fn f() where U: 'static;")).is_empty());
+}
+
+#[test]
+fn associated_value_where_self_outlives_only_constrains_components_of_self() {
+    let src = "trait Foo<'a, 'x> { type Value: 'a where Self: 'a; }
+        impl<'b, 'x> Foo<'b, 'x> for () {
+            type Value = &'x i32 where Self: 'b;
+        }
+        fn main() {}";
+    let ds = check(src);
+    assert!(ds.iter().any(|(l, e)| *l == 3 && e.contains("E0477") && e.contains("'b")), "{ds:?}");
+    for good in [
+        src.replace("for ()", "for &'x ()"),
+        src.replace("impl<'b, 'x>", "impl<'b, 'x: 'b>"),
+        src.replace("&'x i32", "&'b i32"),
+    ] {
+        let ds = check(&good);
+        assert!(ds.is_empty(), "{good}: {ds:?}");
+    }
 }
 
 #[test]

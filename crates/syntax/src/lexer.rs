@@ -2653,6 +2653,27 @@ mod aliased {
     }
 
     #[test]
+    fn pattern_paths_follow_prelude_reexports_in_a_wrapped_dependency() {
+        let src = "mod d {
+    pub mod exports {
+        pub use core::{option::Option::{Some, None}, result::Result::{Ok, Err}, ops::Range};
+    }
+}
+fn run(value: Option<u32>) -> Result<u32, u32> {
+    let ::d::exports::Range { start, end } = 0..10;
+    match value {
+        ::d::exports::Some(n) => ::d::exports::Ok(n + start),
+        ::d::exports::None => ::d::exports::Err(end),
+    }
+}
+";
+        let out = ren(src);
+        for path in ["ops::Range", "option::Option::Some", "option::Option::None", "result::Result::Ok", "result::Result::Err"] {
+            assert!(out.contains(&format!("core::{path}")), "{out}");
+        }
+    }
+
+    #[test]
     fn each_glob_is_limited_by_the_importers_visibility() {
         let src = "mod d {
     pub mod p {
@@ -2694,27 +2715,6 @@ fn main() {}
     /// A path to a module's private item still names it (the test harness calls `b::foo()` for a private
     /// `#[test] fn foo`; whether it may is E0603's check); a glob still brings only what is visible
     /// (tests/ui test-attrs/issue-52557.rs: `use a::*; use b::*;` with b's `foo` private is a's `foo`)
-    #[test]
-    fn pattern_paths_follow_prelude_reexports_in_a_wrapped_dependency() {
-        let src = "mod d {
-    pub mod exports {
-        pub use core::{option::Option::{Some, None}, result::Result::{Ok, Err}, ops::Range};
-    }
-}
-fn run(value: Option<u32>) -> Result<u32, u32> {
-    let ::d::exports::Range { start, end } = 0..10;
-    match value {
-        ::d::exports::Some(n) => ::d::exports::Ok(n + start),
-        ::d::exports::None => ::d::exports::Err(end),
-    }
-}
-";
-        let out = ren(src);
-        for path in ["ops::Range", "option::Option::Some", "option::Option::None", "result::Result::Ok", "result::Result::Err"] {
-            assert!(out.contains(&format!("core::{path}")), "{out}");
-        }
-    }
-
     #[test]
     fn a_path_names_a_private_item() {
         let src = "mod a {\n    pub fn foo() -> bool { true }\n}\nmod b {\n    fn foo() {}\n}\nuse a::*;\nuse b::*;\npub fn conflict() { let _: bool = foo(); }\nfn run() { b::foo(); }\nfn main() {}\n";

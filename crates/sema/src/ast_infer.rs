@@ -11894,9 +11894,13 @@ impl Inf<'_> {
         // borrowed lookup the query instead has type &Q with K: Borrow<Q>.
         // An unsized Q cannot be the stored key. Leave K to insertions
         // and other uses, while retaining the method's result constraints.
-        if avs.len() == 1 && matches!(n, "get" | "get_mut" | "get_key_value" | "contains_key" | "remove")
+        if avs.len() == 1 && matches!(n, "get" | "get_mut" | "get_key_value" | "contains_key" | "contains" | "remove" | "take")
             && let Some(base) = sid.map(|s| self.prog.base_of(s))
-            && self.prog.structs[base as usize].name == "HashMap"
+            && match self.prog.structs[base as usize].name.as_str() {
+                "HashMap" | "BTreeMap" => !matches!(n, "contains" | "take"),
+                "HashSet" | "BTreeSet" => matches!(n, "get" | "contains" | "remove" | "take"),
+                _ => false,
+            }
             && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from)
             && matches!(self.resolve(avs[0]), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_))))
         {

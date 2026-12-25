@@ -2458,7 +2458,7 @@ impl Session {
             return Err(e);
         }
         // (E0116, E0118, E0091: an inherent impl's self type, a type alias's parameters)
-        if let Some(e) = item_decl_err(&src, &items[..user_src], self.ctx.deps.is_empty()) {
+        if let Some(e) = item_decl_err(&src, src0, &marks, &items[..user_src], self.ctx.deps.is_empty()) {
             return Err(e);
         }
         // (the dependencies' items in a workspace crate's source: past its own lines, and not hoisted out of them. The
@@ -3866,7 +3866,7 @@ impl Session {
         }
         // (E0276: an impl's method whose where clause bounds the impl's lifetimes or types by a lifetime the trait's,
         // read through the impl header's trait arguments, does not imply)
-        if let Some(e) = stricter_impl_where(&src, &items[..user_src], &ext_items) {
+        if let Some(e) = stricter_impl_where(&src, &items[..user_src], &sums[..user_src], &ext_items) {
             return Err(e);
         }
         // (E0119: two blanket impls of one trait for a bare parameter, `impl<T: A> Tr for T` and `impl<T: B> Tr for T`,
@@ -26299,6 +26299,31 @@ fn subst_names(t: &str, map: &[(String, String)]) -> String {
     out
 }
 
+/// A local definition can tell us whether the mere use of Pair<'a, T>
+/// requires T: 'a. An unknown definition may impose that bound.
+fn signature_adt_facts(text: &str) -> Option<(Vec<String>, crate::wf::Known)> {
+    use crate::parse::{Fields, GParam, ItemKind, parse_file};
+    let file = parse_file(text).ok()?;
+    let (g, fields) = match &file.items.first()?.kind {
+        ItemKind::Struct(_, g, fs) => (g, vec![fs]),
+        ItemKind::Enum(_, g, vs) => (g, vs.iter().map(|v| &v.1).collect()),
+        _ => return None,
+    };
+    let mut k = crate::wf::Known::default();
+    k.add_generics(g);
+    for fs in fields {
+        match fs {
+            Fields::Unit => {}
+            Fields::Tuple(ts) => ts.iter().for_each(|t| k.implied(t, 0)),
+            Fields::Named(fs) => fs.iter().for_each(|(_, t)| k.implied(t, 0)),
+        }
+    }
+    let params = g.params.iter().map(|p| match p {
+        GParam::Lifetime(l) | GParam::Ty(l, ..) | GParam::Const(l, ..) => l.clone(),
+    }).collect();
+    Some((params, k))
+}
+
 /// E0276 "impl has stricter requirements than trait" for an impl's method whose where clause bounds by a lifetime
 /// what the trait's method does not: a lifetime of the impl outliving another (`where 'a: 'b`), or a type outliving a
 /// lifetime (`where V: 'a`), read through the impl header's trait arguments (`impl<'a, U, V> Master<'a, U, V>` for
@@ -26306,7 +26331,7 @@ fn subst_names(t: &str, map: &[(String, String)]) -> String {
 /// header bounds. Not compared where a type of the signatures implies it (`x: &'a V` implies `V: 'a`), nor for the
 /// method's own parameters (stricter_impl_bound, early_mismatch). At the bound
 /// ext: the dependencies' items (ext_items): their traits are read, their impls not checked (their own builds did)
-fn stricter_impl_where(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
+fn stricter_impl_where(src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool]) -> Option<String> {
     use crate::lexer::ItemKind as K;
     let text = |it: &SrcItem| src.get(it.start..it.end).unwrap_or("");
     // (a member's text to its body or its `;`, not one in its types: `fn f(_: [u8; 1]);`)
@@ -26382,6 +26407,32 @@ fn stricter_impl_where(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<Str
     if traits.is_empty() {
         return None;
     }
+    // Parse only declarations whose type and lifetime arguments would
+    // otherwise suppress an E0276. Keep unknown or ambiguous paths conservative.
+    let mut adts = crate::fxhash::FxMap::default();
+    for (it, sm) in items.iter().zip(sums) {
+        for name in sm.structs.iter().map(|a| &a.0).chain(sm.enums.iter().map(|a| &a.0)) {
+            adts.entry(name.as_str()).and_modify(|v| *v = None)
+                .or_insert_with(|| Some((it, std::cell::OnceCell::new())));
+        }
+    }
+    let may_imply = |s: &crate::parse::Seg, n: &str, l: &str| {
+        use crate::parse::GArg;
+        let Some(Some((it, cell))) = adts.get(s.name.as_str()) else { return true };
+        let Some((params, k)) = cell.get_or_init(|| signature_adt_facts(text(it))) else { return true };
+        if params.len() != s.args.len() { return true; }
+        let args = || params.iter().zip(&s.args);
+        args().any(|(param, arg)| {
+            let uses = match arg {
+                GArg::Ty(t) => comp_names(t, n),
+                GArg::Lifetime(x) => x == n,
+                _ => false,
+            };
+            uses && (k.vague.contains(param) || args().any(|(lt, arg)| {
+                matches!(arg, GArg::Lifetime(x) if x == l) && k.outlives(param, lt)
+            }))
+        })
+    };
     for (mi, m) in items.iter().enumerate() {
         let K::ImplMember(h) = m.kind else { continue };
         if ext.get(mi).copied().unwrap_or(false) {
@@ -26400,7 +26451,8 @@ fn stricter_impl_where(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<Str
         // (the impl's header: its generics, the trait and its arguments, the self type)
         let Some(hi) = items.get(h as usize) else { continue };
         let ht = text(hi);
-        let head = &ht[..ht.find('{').unwrap_or(ht.len())];
+        // The last brace opens the impl body. Const arguments may have blocks.
+        let head = ht.trim_end().strip_suffix('{').unwrap_or(ht);
         let Some(ik) = head.find("impl") else { continue };
         let (impl_names, impl_bounds, after) = match angle_items(head, ik + 4 + head[ik + 4..].len() - head[ik + 4..].trim_start().len()) {
             Some((its, e)) => {
@@ -26514,7 +26566,7 @@ fn stricter_impl_where(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<Str
         let lts: Vec<String> = impl_names.iter().filter(|n| n.starts_with('\'')).cloned().chain(["'static".to_string()]).collect();
         for n in &impl_names {
             for l in &lts {
-                if n != l && tys.iter().any(|t| wf_implies(t, n, l)) {
+                if n != l && tys.iter().any(|t| wf_implies(t, n, l, &may_imply)) {
                     facts.push((n.clone(), l.clone()));
                 }
             }
@@ -26543,7 +26595,7 @@ fn stricter_impl_where(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<Str
             // (a parameter or a lifetime by the types' structure; another type (`Vec<T>: 'a`) by their text)
             let simple = subj.starts_with('\'') || subj.chars().all(|c| c.is_alphanumeric() || c == '_');
             let implied = if simple {
-                tys.iter().any(|t| wf_implies(t, &subj, &bound)) || loose.iter().any(|p| word_in(p, &subj) && word_in(p, &bound))
+                tys.iter().any(|t| wf_implies(t, &subj, &bound, &may_imply)) || loose.iter().any(|p| word_in(p, &subj) && word_in(p, &bound))
             } else {
                 pieces.iter().any(|p| word_in(p, &subj) && word_in(p, &bound))
             };
@@ -26617,7 +26669,7 @@ fn ty_names(t: &crate::parse::Ty, n: &str) -> bool {
 
 /// Whether a type of a signature may imply `n: 'static` (wf_implies)
 fn static_implies(t: &crate::parse::Ty, n: &str) -> bool {
-    wf_implies(t, n, "'static")
+    wf_implies(t, n, "'static", &|_, _, _| true)
 }
 
 /// Whether n (a type parameter or a lifetime) is a component of a type, what its outliving a lifetime makes outlive
@@ -26658,16 +26710,16 @@ fn comp_names(t: &crate::parse::Ty, n: &str) -> bool {
 /// gives `'a: 'b`), or beside l among one path's arguments (`W<'static, T>`, whose definition may bound T by it), or
 /// in a trait object or `impl Trait` bounded by l. Not two parts of a tuple, a fn pointer's parameters or an array's
 /// element beside an l elsewhere (`(T, &'static str)`, `(&'a u8, &'b u8)`)
-fn wf_implies(t: &crate::parse::Ty, n: &str, l: &str) -> bool {
+fn wf_implies(t: &crate::parse::Ty, n: &str, l: &str, may_imply: &dyn Fn(&crate::parse::Seg, &str, &str) -> bool) -> bool {
     use crate::parse::{Bound, GArg, Ty as PTy};
     let names = |t: &crate::parse::Ty| comp_names(t, n);
     match t {
         PTy::Ref(Some(r), _, i) if r == l && names(i) => true,
-        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => wf_implies(i, n, l),
-        PTy::Tuple(ts) => ts.iter().any(|t| wf_implies(t, n, l)),
-        PTy::Fn(ps, r, _) => ps.iter().any(|t| wf_implies(t, n, l)) || wf_implies(r, n, l),
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => wf_implies(i, n, l, may_imply),
+        PTy::Tuple(ts) => ts.iter().any(|t| wf_implies(t, n, l, may_imply)),
+        PTy::Fn(ps, r, _) => ps.iter().any(|t| wf_implies(t, n, l, may_imply)) || wf_implies(r, n, l, may_imply),
         PTy::Path(q, p) => {
-            q.as_deref().is_some_and(|q| wf_implies(q, n, l))
+            q.as_deref().is_some_and(|q| wf_implies(q, n, l, may_imply))
                 || p.segs.iter().any(|s| {
                     let has_l = s.args.iter().any(|a| matches!(a, GArg::Lifetime(x) if x == l));
                     let has_n = s.args.iter().any(|a| match a {
@@ -26675,7 +26727,7 @@ fn wf_implies(t: &crate::parse::Ty, n: &str, l: &str) -> bool {
                         GArg::Ty(t) | GArg::Bind(_, t) => names(t),
                         _ => false,
                     });
-                    (has_l && has_n) || s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if wf_implies(t, n, l)))
+                    (has_l && has_n && may_imply(s, n, l)) || s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if wf_implies(t, n, l, may_imply)))
                 })
         }
         PTy::Impl(bs) | PTy::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Lifetime(x) if x == l)) && names(t),
@@ -27674,7 +27726,7 @@ fn impl_projection_cycle(src: &str, items: &[SrcItem], index: usize, text: &str)
 /// dependencies) or of a type parameter (E0118), a type parameter of a type alias that the alias's type does not
 /// name (E0091: `type Foo<T> = u32;`; a lifetime or a const parameter may go unused, and so may the parameters of an
 /// `impl Trait` alias)
-fn item_decl_err(src: &str, items: &[SrcItem], foreign: bool) -> Option<String> {
+fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcItem], foreign: bool) -> Option<String> {
     use crate::lexer::ItemKind as K;
     let mut aliases = None;
     // (the program's types and traits with lifetime parameters, read once when an impl is met)
@@ -27703,28 +27755,19 @@ fn item_decl_err(src: &str, items: &[SrcItem], foreign: bool) -> Option<String> 
         }
         let text = src.get(it.start..it.end).unwrap_or("");
         let t = item_text(text);
-        if t.starts_with("async") {
-            // (E0726: an `async fn`'s parameter of a type with lifetime parameters written without them)
+        let is_async = t.starts_with("async");
+        if is_async || it.kind == K::ImplHeader {
             let l = lts.get_or_insert_with(|| lt_names(src, items));
-            if !l.is_empty() {
-                if let Some(e) = elided_async_lt(it, text, t, l) {
-                    return Some(e);
-                }
+            if !l.is_empty() && (is_async || it.idents.iter().any(|&(a, e)| src.get(a as usize..e as usize).is_some_and(|w| l.contains(w))))
+                && let Some(e) = elided_lt(src, orig, marks, items, it, l)
+            {
+                return Some(e);
             }
-            continue;
         }
-        if matches!(it.kind, K::ImplMember(_)) {
+        if is_async || matches!(it.kind, K::ImplMember(_)) {
             continue;
         }
         if let Some(rest) = t.strip_prefix("impl") {
-            // (E0726: `impl MyTrait for Foo` of a `Foo<'a>` / a `MyTrait<'a>`)
-            let l = lts.get_or_insert_with(|| lt_names(src, items));
-            // (only an impl whose header names one of them: by its identifiers)
-            if !l.is_empty() && it.idents.iter().any(|&(a, e)| src.get(a as usize..e as usize).is_some_and(|w| l.contains(w))) {
-                if let Some(e) = elided_impl_lt(text, it, rest, l) {
-                    return Some(e);
-                }
-            }
             if let Some(e) = inherent_impl_err(src, items, it, rest, foreign, &mut aliases) {
                 return Some(e);
             }
@@ -27795,41 +27838,77 @@ fn lt_names<'a>(src: &'a str, items: &[SrcItem]) -> crate::fxhash::FxSet<&'a str
     out
 }
 
-/// E0726 of an impl header (the text past `impl`): its trait's or self type's path names one of `lts` with no
-/// arguments
+/// Check a path's lifetime arguments in an impl header or async function input.
+/// Function pointer inputs have their own elision rules, so stop at a fn type.
 #[cold]
-fn elided_impl_lt(text: &str, it: &SrcItem, rest: &str, lts: &crate::fxhash::FxSet<&str>) -> Option<String> {
-    let r = rest.trim_start();
-    let b = r.as_bytes();
-    let mut i = 0;
-    if b.first() == Some(&b'<') {
-        let mut d = 0;
-        while i < b.len() {
-            match b[i] {
-                b'<' => d += 1,
-                b'>' if i > 0 && b[i - 1] != b'-' => d -= 1,
-                _ => {}
+fn elided_lt(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcItem], it: &SrcItem, lts: &crate::fxhash::FxSet<&str>) -> Option<String> {
+    use crate::lexer::ItemKind as K;
+    use crate::parse::{Bound, GArg, GParam, Generics, ItemKind, Path, Pos, Ty, parse_file};
+
+    struct Check<'a> {
+        lts: &'a crate::fxhash::FxSet<&'a str>,
+        params: Vec<&'a str>,
+    }
+    impl<'a> Check<'a> {
+        fn add_params(&mut self, g: &'a Generics) {
+            self.params.extend(g.params.iter().filter_map(|p| match p {
+                GParam::Ty(name, ..) => Some(name.as_str()),
+                _ => None,
+            }));
+        }
+        fn path(&self, p: &Path) -> Option<Pos> {
+            let last = p.segs.last()?;
+            let name = last.name.as_str();
+            if self.lts.contains(name) && !(p.segs.len() == 1 && self.params.contains(&name))
+                && last.fn_args.is_none() && !last.args.iter().any(|a| matches!(a, GArg::Lifetime(_)))
+            {
+                return Some(p.pos);
             }
-            i += 1;
-            if d == 0 {
-                break;
+            p.segs.iter().flat_map(|s| &s.args).find_map(|a| match a {
+                GArg::Ty(t) | GArg::Bind(_, t) => self.ty(t),
+                _ => None,
+            })
+        }
+        fn ty(&self, t: &Ty) -> Option<Pos> {
+            match t {
+                Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => self.ty(i),
+                Ty::Tuple(ts) => ts.iter().find_map(|t| self.ty(t)),
+                Ty::Path(q, p) => q.as_deref().and_then(|t| self.ty(t)).or_else(|| self.path(p)),
+                Ty::Dyn(bounds) | Ty::Impl(bounds) => bounds.iter().find_map(|b| match b {
+                    Bound::Trait(_, p) => self.path(p),
+                    _ => None,
+                }),
+                _ => None,
             }
         }
     }
-    let head = &r[i.min(r.len())..];
-    let head = &head[..head.find('{').unwrap_or(head.len())];
-    let head = &head[..head.find(" where ").unwrap_or(head.len())];
-    for part in head.split(" for ") {
-        let p = part.trim_start().trim_start_matches(['&', ' ']);
-        let p = p.strip_prefix("dyn ").unwrap_or(p).trim_start();
-        let end = p.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(p.len());
-        let name = p[..end].rsplit("::").next().unwrap_or("");
-        if lts.contains(name) && !p[end..].trim_start().starts_with('<') {
-            let line = it.line + text[..text.len() - rest.len()].matches('\n').count();
-            return Some(format!("{line}:1: implicit elided lifetime not allowed here (E0726)"));
+
+    let text = src.get(it.start..it.end)?;
+    let header = |h: &SrcItem| parse_file(&format!("{}}}", &src[h.start..h.end])).ok();
+    let file = if it.kind == K::ImplHeader { header(it)? } else { parse_file(text).ok()? };
+    let parent;
+    let mut check = Check { lts, params: Vec::new() };
+    let pos = match &file.items.first()?.kind {
+        ItemKind::Impl(g, tr, ty, _) => {
+            check.add_params(g);
+            tr.as_ref().and_then(|(_, p)| check.path(p)).or_else(|| check.ty(ty))
         }
-    }
-    None
+        ItemKind::Fn(sig, _) => {
+            check.add_params(&sig.generics);
+            if let K::ImplMember(i) = it.kind {
+                parent = header(items.get(i as usize)?)?;
+                if let ItemKind::Impl(g, ..) = &parent.items.first()?.kind {
+                    check.add_params(g);
+                }
+            }
+            sig.params.iter().find_map(|(_, t)| check.ty(t))
+        }
+        _ => None,
+    }?;
+    let start = line_start_at(text, pos.line.checked_sub(1)? as usize)?;
+    let off = start + text[start..].char_indices().nth(pos.col as usize)?.0;
+    let (line, col) = item_pos(src, orig, marks, it, off);
+    Some(format!("{line}:{col}: implicit elided lifetime not allowed here (E0726)"))
 }
 
 /// An `async fn`'s body as written: the parser makes it `{ __exr_async(move || { body }) }`
@@ -28364,42 +28443,6 @@ fn recursive_async_method(src: &str, items: &[SrcItem], ext: &[bool], sums: &[Su
             let line = prefix.bytes().filter(|&c| c == b'\n').count() + 1;
             let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
             return Some(relocate(format!("{line}:{col}: recursion in an async fn requires boxing (E0733)"), item, src));
-        }
-    }
-    None
-}
-
-/// E0726 of an `async fn` (the item's text, and t past its attributes and visibility): a parameter's type naming one
-/// of `lts` with no arguments
-#[cold]
-fn elided_async_lt(it: &SrcItem, text: &str, t: &str, lts: &crate::fxhash::FxSet<&str>) -> Option<String> {
-    {
-        let Some(r) = t.strip_prefix("async").filter(|r| r.trim_start().starts_with("fn ")) else { return None };
-        let Some(open) = r.find('(') else { return None };
-        let mut d = 0i32;
-        let close = r[open..].char_indices().find(|&(_, c)| {
-            match c {
-                '(' => d += 1,
-                ')' => d -= 1,
-                _ => {}
-            }
-            d == 0
-        });
-        let Some((cl, _)) = close else { return None };
-        let params = &r[open + 1..open + cl];
-        let mut k = 0;
-        while k < params.len() {
-            let w = &params[k..];
-            let n = w.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(w.len());
-            if n == 0 {
-                k += w.chars().next().map_or(1, |c| c.len_utf8());
-                continue;
-            }
-            if lts.contains(&w[..n]) && !w[n..].trim_start().starts_with('<') {
-                let line = it.line + text[..text.len() - t.len()].matches('\n').count();
-                return Some(format!("{line}:1: implicit elided lifetime not allowed here (E0726)"));
-            }
-            k += n;
         }
     }
     None
