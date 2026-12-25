@@ -1531,6 +1531,18 @@ fn constant_calls_and_drops_report_the_written_operation_once() {
         assert_eq!(ds.len(), 1, "{src}: {ds:?}");
         assert_eq!((ds[0].line, ds[0].col, ds[0].msg.as_str()), (line, col, message), "{src}");
     }
+    let guard = r#"
+        const fn checked(ok: bool) -> usize {
+            if !ok { panic!(concat!("internal error: ", "out of range")) }
+            2
+        }
+        const N: usize = checked(true);
+        fn main() { let _ = N; }
+    "#;
+    let ds = session.check(guard);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = session.check("const fn bad() -> String { format!(\"x\") } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("cannot call non-const function `format`")), "{ds:?}");
     let ds = session.check("const S: String = String::new(); fn main() { let _ = format!(\"x\"); }");
     assert!(ds.is_empty(), "{ds:?}");
 }

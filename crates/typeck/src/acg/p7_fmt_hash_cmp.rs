@@ -501,7 +501,10 @@ impl Cx<'_> {
 
     /// The body of a formatting macro. If dest is Some, write! (writes to that Formatter / String)
     pub(crate) fn fmt_macro(&mut self, p: &Path, g: &crate::parse::MacroArguments, name: &str) -> R<V> {
-        if name == "format" && self.user_code && !self.dead_stmt && (self.const_fn || self.const_initializer) {
+        // Panic lowering also calls this with a synthetic path_of("format")
+        // for the runtime failure branch. Only a source invocation allocates
+        // a String in the user's const expression.
+        if name == "format" && p.pos.line != 0 && self.user_code && !self.dead_stmt && (self.const_fn || self.const_initializer) {
             let context = if self.const_initializer { "constants" } else { "constant functions" };
             let message = format!("cannot call non-const function `format` in {context} (E0015)");
             return Err(self.at(p.pos, message));
