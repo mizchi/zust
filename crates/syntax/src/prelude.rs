@@ -6455,8 +6455,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (`extern crate std;`, gone from the text by now, and `std::` paths: either's tests, `assert_eq!(buf, mockdata[..n])`)
     // or alloc, whose Vec has them: serde without its `std` feature, `value == self.name.as_bytes()` of a `Vec<u8>`;
     // and a VecDeque's with a Vec, `d == v`, which writes no bracket)
-    if (uses_std || sc.has("alloc::")) && (sc.has("[") || need.contains("VecDeque"))
+    // Byte string literals also have array type, even with no written brackets.
+    if (uses_std || sc.has("alloc::"))
         && (sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!"))
+        && (sc.has("[") || need.contains("VecDeque")
+            || need.contains("Vec") && (sc.has("b\"") || sc.has("br\"") || sc.has("br#")))
     {
         need.insert("__exr_seq_eq");
     }

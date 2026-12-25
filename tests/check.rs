@@ -13829,6 +13829,46 @@ fn main() {
 }
 
 #[test]
+fn byte_string_comparisons_and_chained_predicates_work_without_array_literals() {
+    let mut session = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    // Keep the comparison fixtures free of square brackets. Byte strings alone
+    // must select the array / Vec implementations from the prelude.
+    for src in [
+        r#"fn f(x: &Vec<u8>) -> bool { x == b"atomic" } fn main() {}"#,
+        r##"fn f(x: &Vec<u8>) -> bool { x != br#"atomic"# } fn main() {}"##,
+        r#"fn f(s: &str) -> Option<usize> { s.as_bytes()[1..].starts_with(b"ab").then_some(1) } fn main() {}"#,
+        r#"fn f(s: &str) -> Option<usize> { s.as_bytes().starts_with(b"ab").then(|| s.len()) } fn main() {}"#,
+    ] {
+        let ds = session.check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn borrowed_queries_and_sequence_equality_leave_stored_types_intact() {
+    let mut session = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for body in [
+        "let mut m = HashMap::new(); let _ = m.get(\"x\"); m.insert(\"x\".to_owned(), 1);",
+        "let mut m = HashMap::new(); let _ = m.contains_key(\"x\"); m.insert(\"x\", 1);",
+        "let mut m = HashMap::new(); let _ = m.remove(\"x\"); m.insert(\"x\".to_owned(), 1);",
+        "let mut m = HashMap::new(); for name in &[vec![1u8]] { if name != b\"_\" { m.insert((0, name), ()); } }",
+    ] {
+        let src = format!("use std::collections::HashMap; fn main() {{ {body} }}");
+        let ds = session.check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+    for body in [
+        "let mut m = HashMap::new(); let _ = m.contains_key(\"x\"); m.insert(1i32, 1);",
+        "let mut m = HashMap::new(); let _: Option<&u8> = m.get(\"x\"); m.insert(\"x\".to_owned(), 1i32);",
+        "let mut m = HashMap::new(); m.insert(1u32, 1); let _ = m.get(\"x\");",
+    ] {
+        let src = format!("use std::collections::HashMap; fn main() {{ {body} }}");
+        let ds = session.check(&src);
+        assert!(!ds.is_empty(), "{src}");
+    }
+}
+
+#[test]
 fn borrowed_key_lookups_of_an_uncalled_generic_fn_are_not_reported() {
     // (serde_json's `Map::contains_key<Q>(&self, key: &Q) where String: Borrow<Q>, Q: Ord` of a `BTreeMap<String, _>`,
     // which nothing calls: its placeholder instance gives `&Q` to the prelude's `contains_key(&K)`. A gap of zustc's
