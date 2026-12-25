@@ -4605,7 +4605,7 @@ fn opaque_from(sig: &PSig) -> u64 {
     // (an outlives bound of one region, the only lifetime the bounds name (`impl Iterator<Item = u8> + '_`): borrow
     // checking keeps only that region live, whatever else the result captures (rustc's FreeRegionsVisitor: an alias
     // whose outlives bounds are of one region visits it alone))
-    let one = outlives.first().filter(|&&r| r != "'static" && outlives.iter().all(|&o| o == r));
+    let one = outlives.first().filter(|&&r| outlives.iter().all(|&o| o == r));
     let (m24, m21) = match one {
         Some(&r) if in_args.iter().all(|l| l == r) && (!args_elided || r == "'_") => {
             let mut lts = vec![];

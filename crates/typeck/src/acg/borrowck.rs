@@ -176,9 +176,11 @@ pub struct Loan {
     pub capture: bool,
 }
 
-/// What the checker found (the first error by source position is reported)
+/// What the checker found, ordered by source position.
 #[derive(Clone, Debug)]
 pub struct BkError {
+    /// The owner of a loan conflict. Distinguish shadowing locals with the same name.
+    pub binding: Option<u32>,
     pub sp: Sp,
     pub msg: String,
 }
@@ -1930,7 +1932,7 @@ impl Bk {
                 Ev::Acc(p, a, sp) if !guards.is_empty() && self.guard_conflict(&guards, p, *a).is_some() => {
                     let name = path_str(&self.locals, p);
                     let what = if matches!(a, Acc::Borrow(_)) { "mutably borrow" } else { "assign" };
-                    errs.push(BkError { sp: *sp, msg: format!("cannot {what} `{name}` in match guard (E0510)") });
+                    errs.push(BkError { binding: None, sp: *sp, msg: format!("cannot {what} `{name}` in match guard (E0510)") });
                 }
                 Ev::Bind(_, false) => need_moves = true,
                 Ev::Acc(p, a, sp) => {
@@ -2217,7 +2219,7 @@ impl Bk {
             rounds += 1;
             if rounds > max_rounds {
                 debug_assert!(false, "borrow check: no fixpoint after {rounds} rounds");
-                return vec![BkError { sp: super::SP, msg: "internal: the borrow check did not reach a fixpoint".to_string() }];
+                return vec![BkError { binding: None, sp: super::SP, msg: "internal: the borrow check did not reach a fixpoint".to_string() }];
             }
             let mut st = st_in[b].clone().unwrap();
             self.run_block(&evs[b], &mut st, None, &live_out[row(b)], loans_on, &mut vec![], None, &drop_moved);
@@ -2258,12 +2260,12 @@ impl Bk {
                     let lo = &self.loans[ln as usize];
                     if lo.place.owned_len() == lo.place.proj.len() && !self.params.contains(&lo.place.local) {
                         let name = path_str(&self.locals, &lo.place);
-                        errs.push(BkError { sp: lo.sp, msg: format!("`{name}` does not live long enough (stored where it outlives the function)") });
+                        errs.push(BkError { binding: Some(lo.place.local), sp: lo.sp, msg: format!("`{name}` does not live long enough (stored where it outlives the function)") });
                     }
                     // (through a `&mut` field of a parameter whose type has a `Drop` impl, which is dropped when the
                     // function returns: E0713)
                     if self.params.contains(&lo.place.local) && self.drop_field_borrow(lo, &st) {
-                        errs.push(BkError { sp: lo.sp, msg: "borrow may still be in use when destructor runs (E0713)".to_string() });
+                        errs.push(BkError { binding: None, sp: lo.sp, msg: "borrow may still be in use when destructor runs (E0713)".to_string() });
                     }
                 }
             }
@@ -2278,7 +2280,7 @@ impl Bk {
                         Some(n) => format!("cannot return value referencing local variable `{n}` (E0515)"),
                         None => "cannot return value referencing temporary value (E0515)".to_string(),
                     };
-                    *e = BkError { sp, msg };
+                    *e = BkError { binding: None, sp, msg };
                 }
             }
         }
@@ -2342,14 +2344,14 @@ impl Bk {
                 {
                     // The session resolves the parameter index to the written `mut` token.
                     let msg = format!("\u{6}m{index}\u{6}variable does not need to be mutable: `{}` (unused_mut)", binding.name);
-                    errs.push(BkError { sp: super::SP, msg });
+                    errs.push(BkError { binding: None, sp: super::SP, msg });
                     break;
                 }
             }
         }
         for (i, lo) in self.locals.iter().enumerate() {
             if lo.mutable == Some(true) && lo.decl.line != 0 && !lo.via_ref && !lo.name.starts_with("__") && !lo.name.starts_with('#') && lo.name != TEMP && !self.cap_vals.contains(&(i as u32)) && used.binary_search(&(i as u32)).is_err() {
-                errs.push(BkError { sp: lo.decl, msg: format!("variable does not need to be mutable: `{}` (unused_mut)", lo.name) });
+                errs.push(BkError { binding: None, sp: lo.decl, msg: format!("variable does not need to be mutable: `{}` (unused_mut)", lo.name) });
             }
         }
     }
@@ -2362,9 +2364,9 @@ impl Bk {
         if lo.capture && self.clo_at.iter().any(|&(ty, at)| at == lo.sp
             && self.locals.iter().any(|l| l.ty == ty && l.name != TEMP))
         {
-            return BkError { sp: lo.sp, msg: format!("closure may outlive the current block, but it borrows `{name}`, which is owned by the current block (E0373)") };
+            return BkError { binding: None, sp: lo.sp, msg: format!("closure may outlive the current block, but it borrows `{name}`, which is owned by the current block (E0373)") };
         }
-        BkError { sp: self.cap_path_at.get(&ln).copied().unwrap_or(lo.sp), msg }
+        BkError { binding: Some(lo.place.local), sp: self.cap_path_at.get(&ln).copied().unwrap_or(lo.sp), msg }
     }
 
     /// Apply the events of one block (and report errors when errs is given). `live_out` is the liveness at the end of
@@ -2514,10 +2516,10 @@ impl Bk {
                             if let (true, Some(errs)) = (st.escaped.binary_search(&(ln as u32)).is_ok(), errs.as_deref_mut()) {
                                 let name = path_str(&self.locals, &lo.place);
                                 if name == TEMP {
-                                    errs.push(BkError { sp: lo.sp, msg: "temporary value dropped while borrowed (E0716)".to_string() });
+                                    errs.push(BkError { binding: None, sp: lo.sp, msg: "temporary value dropped while borrowed (E0716)".to_string() });
                                     continue;
                                 }
-                                errs.push(BkError { sp: lo.sp, msg: format!("`{name}` does not live long enough (stored where it outlives the function)") });
+                                errs.push(BkError { binding: Some(lo.place.local), sp: lo.sp, msg: format!("`{name}` does not live long enough (stored where it outlives the function)") });
                             }
                         }
                     }
@@ -2529,7 +2531,7 @@ impl Bk {
                             if self.drop_owners.iter().any(|d| d.0 == *l) {
                                 let ll = live_loans(st, &live_at[i * w..(i + 1) * w]);
                                 if let Some(&ln) = ll.iter().find(|&&ln| self.loans[ln as usize].place.local == *l && self.drop_field_borrow(&self.loans[ln as usize], st)) {
-                                    errs.push(BkError { sp: self.loans[ln as usize].sp, msg: "borrow may still be in use when destructor runs (E0713)".to_string() });
+                                    errs.push(BkError { binding: None, sp: self.loans[ln as usize].sp, msg: "borrow may still be in use when destructor runs (E0713)".to_string() });
                                 }
                             }
                             // (a loan of the local, or of what it owns, still live when it goes away)
@@ -2541,7 +2543,7 @@ impl Bk {
                                         let live = &live_at[i * w..(i + 1) * w];
                                         let hs = st.holds.iter().filter(|h| h.0 != *l && is_live(live, h.0) && h.1.binary_search(&ln).is_ok()).map(|h| h.0).collect();
                                         self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: hs, name: None });
-                                        errs.push(BkError { sp: lo.sp, msg: "temporary value dropped while borrowed: it is freed while still in use (E0716)".to_string() });
+                                        errs.push(BkError { binding: None, sp: lo.sp, msg: "temporary value dropped while borrowed: it is freed while still in use (E0716)".to_string() });
                                         continue;
                                     }
                                     // (a value that holds the loan and is returned: E0515 where it is returned, as
@@ -2583,7 +2585,7 @@ impl Bk {
                                 } else {
                                     format!("`{name}` does not live long enough (dropped while still borrowed)")
                                 };
-                                errs.push(BkError { sp: loan.sp, msg });
+                                errs.push(BkError { binding: Some(p.local), sp: loan.sp, msg });
                             }
                         }
                     }
@@ -2633,7 +2635,7 @@ impl Bk {
                             } else {
                                 format!("cannot move out of `{}`, {what}", path_str(&self.locals, p))
                             };
-                            errs.push(BkError { sp: *sp, msg });
+                            errs.push(BkError { binding: None, sp: *sp, msg });
                         }
                     }
                     match a {
@@ -2694,10 +2696,10 @@ impl Bk {
                                 let lo = &self.loans[ln as usize];
                                 let name = path_str(&self.locals, &BPlace { local: lo.place.local, proj: vec![] });
                                 if lo.place.owned_len() < lo.place.proj.len() {
-                                    errs.push(BkError { sp: lo.sp, msg: "borrow may still be in use when destructor runs (E0713)".to_string() });
+                                    errs.push(BkError { binding: None, sp: lo.sp, msg: "borrow may still be in use when destructor runs (E0713)".to_string() });
                                 } else if name == TEMP {
                                     self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: vec![*l], name: None });
-                                    errs.push(BkError { sp: lo.sp, msg: "temporary value dropped while borrowed: it is freed while still in use (E0716)".to_string() });
+                                    errs.push(BkError { binding: None, sp: lo.sp, msg: "temporary value dropped while borrowed: it is freed while still in use (E0716)".to_string() });
                                 } else {
                                     // (E0515 where the local that keeps it is returned: `let y = { let z = 0; &z }; y`)
                                     if !lo.capture {
@@ -2942,11 +2944,11 @@ impl Bk {
                                     } else {
                                         "hidden type for `impl Trait` captures lifetime that does not appear in bounds (E0700)"
                                     };
-                                    errs.push(BkError { sp: *sp, msg: msg.to_string() });
+                                    errs.push(BkError { binding: None, sp: *sp, msg: msg.to_string() });
                                 }
                             }
                             if let Some(&ln) = through.iter().find(|&&ln| self.drop_field_borrow(&self.loans[ln as usize], st)) {
-                                errs.push(BkError { sp: self.loans[ln as usize].sp, msg: "borrow may still be in use when destructor runs (E0713)".to_string() });
+                                errs.push(BkError { binding: None, sp: self.loans[ln as usize].sp, msg: "borrow may still be in use when destructor runs (E0713)".to_string() });
                             }
                             // (a closure whose kind nothing decides that returns a mutable borrow of what it captures
                             // by reference (a closure that mutates it, `|| { || x.push(()) }`): the borrow is through
@@ -2955,7 +2957,7 @@ impl Bk {
                                 let lo = &self.loans[ln as usize];
                                 lo.mutable && self.locals.get(lo.place.local as usize).is_some_and(|l| l.via_ref)
                             }) {
-                                errs.push(BkError { sp: *sp, msg: "captured variable cannot escape `FnMut` closure body (what is returned holds a mutable borrow of a capture)".to_string() });
+                                errs.push(BkError { binding: None, sp: *sp, msg: "captured variable cannot escape `FnMut` closure body (what is returned holds a mutable borrow of a capture)".to_string() });
                             }
                             // A closure parameter pattern such as |ref line| borrows
                             // the owned argument. A view like line.as_str() reborrows
@@ -2981,24 +2983,24 @@ impl Bk {
                                             let co = &self.loans[cl as usize];
                                             if co.capture && co.place.owned_len() == co.place.proj.len() {
                                                 let at = self.cap_path_at.get(&cl).copied().unwrap_or(co.at);
-                                                errs.push(BkError { sp: at, msg: format!("`{}` does not live long enough (E0597)", path_str(&self.locals, &co.place)) });
+                                                errs.push(BkError { binding: None, sp: at, msg: format!("`{}` does not live long enough (E0597)", path_str(&self.locals, &co.place)) });
                                             }
                                         }
                                         break;
                                     }
                                     // (a closure that borrows it: at the closure, E0373)
                                     errs.push(if name == TEMP {
-                                        BkError { sp: *sp, msg: "cannot return reference to temporary value (E0515)".to_string() }
+                                        BkError { binding: None, sp: *sp, msg: "cannot return reference to temporary value (E0515)".to_string() }
                                     } else if lo.capture {
-                                        BkError { sp: lo.sp, msg: format!("closure may outlive the current function, but it borrows `{name}`, which is owned by the current function (E0373)") }
+                                        BkError { binding: None, sp: lo.sp, msg: format!("closure may outlive the current function, but it borrows `{name}`, which is owned by the current function (E0373)") }
                                     } else {
                                         if synthetic_param(&name) {
-                                            BkError { sp: *sp, msg: "cannot return value referencing function parameter (E0515)".to_string() }
+                                            BkError { binding: None, sp: *sp, msg: "cannot return value referencing function parameter (E0515)".to_string() }
                                         } else if self.params.contains(&lo.place.local) && lo.place.proj.is_empty() && name != "self" {
                                             let message = if *direct_ref { "cannot return reference to" } else { "cannot return value referencing" };
-                                            BkError { sp: *sp, msg: format!("{message} function parameter `{name}` (E0515)") }
+                                            BkError { binding: None, sp: *sp, msg: format!("{message} function parameter `{name}` (E0515)") }
                                         } else {
-                                            BkError { sp: *sp, msg: format!("cannot return a reference to {what}: `{name}` is dropped when the function returns (E0515)") }
+                                            BkError { binding: None, sp: *sp, msg: format!("cannot return a reference to {what}: `{name}` is dropped when the function returns (E0515)") }
                                         }
                                     });
                                     break;
@@ -3048,7 +3050,7 @@ impl Bk {
                 Acc::Borrow(l) => self.loans[l as usize].at,
                 _ => sp,
             };
-            errs.push(BkError { sp, msg });
+            errs.push(BkError { binding: None, sp, msg });
             return;
         }
         if lo.mutable != Some(false) || p.owned_len() < p.proj.len() {
@@ -3063,7 +3065,7 @@ impl Bk {
                 let of = |x: &&Loan| x.mutable && x.place.local == p.local && x.place.owned_len() == x.place.proj.len();
                 let n = if self.loans.iter().filter(of).any(|x| x.capture) { 0 } else { self.loans.iter().filter(of).count() };
                 let sp = if n >= 2 && lo.decl.line != 0 { lo.decl } else { self.loans[l as usize].at };
-                errs.push(BkError { sp, msg });
+                errs.push(BkError { binding: None, sp, msg });
                 return;
             }
             Acc::Write | Acc::Modify if !p.proj.is_empty() => {
@@ -3073,7 +3075,7 @@ impl Bk {
             Acc::Modify => format!("cannot assign twice to immutable variable `{name}`"),
             _ => return,
         };
-        errs.push(BkError { sp, msg });
+        errs.push(BkError { binding: None, sp, msg });
     }
 
     fn check_moved(&self, st: &State, p: &BPlace, a: Acc, sp: Sp, errs: &mut Vec<BkError>) {
@@ -3102,7 +3104,7 @@ impl Bk {
                 let what = if m.place.proj.len() > p.proj.len() { "partially moved" } else { "moved" };
                 format!("{verb} of {what} value: `{}` (moved at {})", path_str(&self.locals, p), at(self.origin, m.sp))
             };
-            errs.push(BkError { sp, msg });
+            errs.push(BkError { binding: None, sp, msg });
             return;
         }
     }
@@ -3202,7 +3204,20 @@ impl Bk {
                     format!("cannot borrow `{name}` as {k} because it is also borrowed as {lk} (at {at})")
                 }
             };
-            errs.push(BkError { sp, msg });
+            // The place read to form a second borrow may have already
+            // conflicted at this position. Report the borrow itself once.
+            if let Acc::Borrow(id) = a
+                && let Some(previous) = errs.last_mut()
+                && previous.sp == sp && previous.binding == Some(p.local) && previous.msg.starts_with("cannot use `")
+            {
+                // An explicit second &mut has its own span. For implicit
+                // receiver adjustments keep the original use diagnostic.
+                if self.loans[id as usize].mutable && self.loan_of.values().any(|&loan| loan == id) {
+                    previous.msg = msg;
+                }
+                return;
+            }
+            errs.push(BkError { binding: Some(p.local), sp, msg });
             return;
         }
     }
@@ -9804,24 +9819,24 @@ impl Cx<'_> {
         self.bk = bk;
         match r {
             Some(e) => {
-                // Preserve the first diagnostic for cascades. Independent
-                // writes and live-at-drop errors name distinct places.
+                // Keep independent loan conflicts in source order. Collapse
+                // cascades at the same place, including repeated drop paths.
                 let code = |m: &str| {
                     if m.starts_with("cannot assign to `") && m.contains("because it is borrowed") { Some("E0506") }
                     else if m.ends_with("does not live long enough (dropped while still borrowed)")
                         || m.ends_with("does not live long enough (stored where it outlives the function)") { Some("E0597") }
+                    else if m.starts_with("cannot borrow `") && m.contains("as mutable more than once") { Some("E0499") }
                     else if m.starts_with("cannot borrow `") && m.contains("because it is also borrowed as") { Some("E0502") }
                     else { None }
                 };
-                let Some(kind) = code(&e.msg) else { return Err(self.at(e.sp, e.msg)); };
+                let Some(_) = code(&e.msg) else { return Err(self.at(e.sp, e.msg)); };
                 let mut messages = vec![];
                 let mut seen = vec![];
                 for e in std::iter::once(e).chain(errors) {
                     let Some(next) = code(&e.msg) else { continue };
-                    if next != kind && !(kind == "E0597" && next == "E0502") { continue; }
                     let Some(name) = e.msg.split('`').nth(1) else { continue; };
-                    if seen.iter().any(|(k, n)| *k == next && n == name) { continue; }
-                    seen.push((next, name.to_string()));
+                    if seen.iter().any(|(k, l, n)| *l == e.binding && n == name && (*k != "E0597" || next != "E0502")) { continue; }
+                    seen.push((next, e.binding, name.to_string()));
                     messages.push(self.at(e.sp, format!("{} ({next})", e.msg)));
                 }
                 Err(messages.join("\n"))
