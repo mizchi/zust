@@ -6418,6 +6418,7 @@ run-pass	macros/conditional-debug-macro-on.rs
 check-pass	macros/const-expr-invocations-issue-40136.rs
 compile-fail	macros/correct-meta-item-span.rs
 check-pass	macros/cross-crate-pat-span.rs
+compile-fail	macros/cross-crate-nested-macro-rules-span.rs
 compile-fail	macros/cross-file-errors.rs
 compile-fail	macros/defined-later-issue-121061-2.rs
 compile-fail	macros/defined-later-issue-121061.rs

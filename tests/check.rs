@@ -15414,6 +15414,41 @@ fn macro_definition_lints_check_unused_arms_and_preserve_nested_bindings() {
 }
 
 #[test]
+fn macro_errors_point_to_the_follower_argument_or_selected_template() {
+    let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    for (src, line, col, msg) in [
+        ("macro_rules! m {\n    ($e:expr $t:tt) => ();\n}\nfn main() {}", 2, 14, "is followed by `$t:tt`"),
+        ("macro_rules! m { ($e:expr $($b:tt)*) => {} } fn main(){}", 1, 29, "is followed by `$b:tt`"),
+        ("macro_rules! m { ($($ty:ty)-+) => {} } fn main(){}", 1, 28, "is followed by `-`"),
+        ("macro_rules! m {\n    (a) => ();\n}\nfn main() {\n    m!(b);\n}", 5, 8, "no rules expected `b`"),
+        ("macro_rules! r {\n    () => { r!() };\n}\nfn main() { r!(); }", 2, 13, "recursion limit reached"),
+        ("macro_rules! two {\n    () => { 1; 2 };\n}\nfn main() { let x = two!(); }", 2, 16, "macro expansion ignores `2`"),
+        ("macro_rules! two {\n    () => { 1; 2 };\n}\nfn main() { let x = two!{}; }", 2, 16, "macro expansion ignores `2`"),
+        ("macro_rules! m {\n    ($t:ty) => { struct $t; };\n}\nm!(Foo);\nfn main() {}", 2, 25, "expected identifier, found metavariable"),
+        ("macro_rules! make {\n    () => {\n        #[macro_export]\n        macro_rules! exported { () => {} }\n    }\n}\nmake!();\nfn main() { crate::exported!(); }", 8, 13, "cannot be referred to by absolute paths"),
+        ("macro_rules! m { ($e:expr) => { fn $e() {} } } m!(test); fn main(){}", 1, 36, "expected identifier, found metavariable"),
+        ("macro_rules! inner { () => {struct S;} }\nmacro_rules! outer { ($name:ident) => { $name!() } }\nouter!(inner);\nfn main(){}", 2, 47, "macros that expand to items"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| (d.line, d.col) == (line, col) && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+    for src in [
+        "macro_rules! m { ($i:ident) => {struct $i;}; } m!(Foo);fn main(){}",
+        "macro_rules! two { () => { 1; 2 } } fn main(){two!();}",
+        "macro_rules! m { ($t:ty) => { struct $t; } } fn main(){}",
+        "macro_rules! m { ($t:ty) => { fn g(_: $t){} } } m!(Foo);struct Foo;fn main(){}",
+        "macro_rules! make {\n    () => {\n        #[macro_export]\n        macro_rules! exported { () => {} }\n    }\n}\nmake!();\nfn main() { exported!(); }",
+        "#![allow(macro_expanded_macro_exports_accessed_by_absolute_paths)]\nmacro_rules! make {\n    () => {\n        #[macro_export]\n        macro_rules! exported { () => {} }\n    }\n}\nmake!();\nfn main() { crate::exported!(); }",
+        "#[macro_export] macro_rules! exported { () => {} } fn main() { crate::exported!(); }",
+        "macro_rules! visit { () => { struct V; impl V { fn run() -> usize { 42 } } V::run() } } fn f() -> usize { visit!{} } fn main() { assert_eq!(f(), 42); }",
+        "macro_rules! inner { () => {struct S;} } macro_rules! outer { ($name:ident) => { $name!(); } } outer!(inner); fn main(){}",
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn macro_expression_context_and_repetition_arity() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     for (src, expected) in [
@@ -21555,4 +21590,71 @@ fn main() {
 "#;
     let diagnostics = check(borrowed);
     assert!(diagnostics.iter().any(|d| d.msg.contains("borrowed")), "{diagnostics:?}");
+}
+
+#[test]
+fn swap_moves_the_reference_stored_in_the_slot() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (init, slot) in [
+        ("vec![Some(area)]", "split[0].as_mut().unwrap()"),
+        ("vec![area]", "split.get_mut(0).unwrap()"),
+    ] {
+        let source = format!(r#"
+fn take<'a>(mut area: &'a str) -> &'a str {{
+    let mut split = {init};
+    std::mem::swap(&mut area, {slot});
+    area
+}}
+fn main() {{}}
+"#);
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let invalid = source.replace("let mut split", "let local = String::from(\"x\"); let mut split")
+            .replace(init, &init.replace("area", "local.as_str()"));
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("local")), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn reference_ord_and_iterator_require_matching_types() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for source in [
+        "fn main() { let x = 1i32; let y = 2; let a = &x; let b = &y; let _: &i32 = a.min(b); }",
+        "fn main() { let x = 1i32; let _: &i32 = (&x).max(&2); }",
+        "fn main() { let _: f32 = (&1f32).max(2.0); }",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for source in [
+        "fn main() { let _ = (&1i32).max(2); }",
+        "fn main() { let _: i32 = (&1i32).min(&2); }",
+        "fn f(x: &dyn Iterator<Item = u8>) { let _ = x.into_iter(); } fn main() {}",
+        "trait Other {} fn f(x: &mut dyn Other) { let _ = x.into_iter(); } fn main() {}",
+    ] {
+        assert!(!check(source).is_empty(), "accepted {source}");
+    }
+}
+
+#[test]
+fn borrow_infers_an_open_outer_reference_parameter() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+use std::rc::Rc;
+use std::cell::RefCell;
+use std::borrow::Borrow;
+fn main() {
+    let r = Rc::new(RefCell::new(1i32));
+    let n = *RefCell::borrow(r.borrow());
+    assert_eq!(n, 1);
+}
+"#;
+    for owner in ["std::rc::Rc", "std::sync::Arc"] {
+        let src = source.replace("std::rc::Rc", owner).replace("Rc::new", &format!("{}::new", owner.rsplit("::").next().unwrap()));
+        let diagnostics = check(&src);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(!check(&src.replace("use std::borrow::Borrow;", "")).is_empty());
+        assert!(!check(&src.replace("RefCell::borrow", "RefCell::<u8>::borrow")).is_empty());
+    }
 }

@@ -8066,6 +8066,12 @@ impl Cx<'_> {
             {
                 return Some(Ty::Ptr(m == "as_mut_ptr", element));
             }
+            if matches!(m.as_str(), "min" | "max") && a.len() == 1
+                && let Some(t @ Ty::Ref(false, inner)) = self.peek(r)
+                && (inner.is_int() || matches!(*inner, Ty::Bool | Ty::Char))
+            {
+                return Some(t);
+            }
             // (and a number's methods that give its own type, `n.saturating_mul(2).min(max)`)
             if matches!(
                 m.as_str(),
