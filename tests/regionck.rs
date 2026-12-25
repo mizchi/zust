@@ -14878,6 +14878,36 @@ fn main() {}
 }
 
 #[test]
+fn collected_static_references_release_the_reborrow_of_self() {
+    let source = r#"
+struct Session<'a>(i32, &'a str);
+impl Session<'_> {
+    fn keep(&mut self, _: i32) -> &'static i32 { &42 }
+    fn bump(&mut self) { self.0 += 1; }
+    fn run(&mut self) {
+        let values: Vec<(usize, &i32)> = vec![(0, 1)].into_iter()
+            .map(|(i, x)| (i, &*self.keep(x))).collect();
+        self.bump();
+        println!("{:?}", values);
+    }
+}
+fn main() { Session(0, "a").run(); }
+"#;
+    for valid in [source.to_owned(), source.replace("&*self.keep(x)", "self.keep(x)")] {
+        let diagnostics = check(&valid);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for invalid in [
+        source.replace("&'static i32 { &42 }", "&i32 { &self.0 }"),
+        source.replace("&*self.keep(x)", "if x > 0 { self.keep(x) } else { &self.0 }"),
+        source.replace(": Vec<(usize, &i32)>", "").replace(".collect()", "").replace(", values);", ", values.collect::<Vec<_>>());"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|(_, d)| d.contains("borrow")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn a_closure_can_return_a_static_method_result_from_a_local_receiver() {
     let source = r#"
 use std::ops::Deref;
