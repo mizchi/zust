@@ -33231,6 +33231,8 @@ fn __exr_char_to_lowercase<G>(c: char) -> ToCase {
 // `c.escape_unicode()` / `c.escape_default()`: the escape's characters (`.next()` / `collect` / `{}`)
 #[derive(Clone)]
 pub struct CharEscape {
+    // The same iterator backs three differently named std wrappers.
+    kind: u8, // 0 = Debug, 1 = Unicode, 2 = Default
     buf: [char; 10],
     n: usize,
     i: usize,
@@ -33269,8 +33271,28 @@ impl Display for CharEscape {
     }
 }
 
-fn __exr_char_esc_of<G>(s: &str) -> CharEscape {
-    let mut e = CharEscape { buf: ['\0'; 10], n: 0, i: 0 };
+impl Debug for CharEscape {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let name = match self.kind {
+            1 => "EscapeUnicode",
+            2 => "EscapeDefault",
+            _ => "EscapeDebug",
+        };
+        f.write_str(name)?;
+        let pretty = f.alternate();
+        f.write_str(if pretty { "(\n    EscapeIterInner(\n        '" } else { "(EscapeIterInner('" })?;
+        // Unescaped single characters retain their value after exhaustion.
+        let mut k = if self.kind == 0 && self.n == 1 { 0 } else { self.i };
+        while k < self.n {
+            f.write_char(self.buf[k])?;
+            k += 1;
+        }
+        f.write_str(if pretty { "',\n    ),\n)" } else { "'))" })
+    }
+}
+
+fn __exr_char_esc_of<G>(s: &str, kind: u8) -> CharEscape {
+    let mut e = CharEscape { kind, buf: ['\0'; 10], n: 0, i: 0 };
     for c in s.chars() {
         e.buf[e.n] = c;
         e.n += 1;
@@ -33281,7 +33303,7 @@ fn __exr_char_esc_of<G>(s: &str) -> CharEscape {
 fn __exr_char_escape_unicode<G>(c: char) -> CharEscape {
     let mut s = String::new();
     __exr_push_unicode_escape::<()>(&mut s, c as u32);
-    __exr_char_esc_of::<()>(s.as_str())
+    __exr_char_esc_of::<()>(s.as_str(), 1)
 }
 
 fn __exr_char_escape_default<G>(c: char) -> CharEscape {
@@ -33301,7 +33323,7 @@ fn __exr_char_escape_default<G>(c: char) -> CharEscape {
     } else {
         __exr_push_unicode_escape::<()>(&mut s, v);
     }
-    __exr_char_esc_of::<()>(s.as_str())
+    __exr_char_esc_of::<()>(s.as_str(), 2)
 }
 
 // `core::ascii::escape_default(b)`: the bytes of a byte's escape (`\t`, `\r`, `\n`, `\'`, `\"`, `\\`, `\xNN` past
@@ -33379,14 +33401,16 @@ fn __exr_escape_debug_at<G>(c: char, bit: u32) -> CharEscape {
         _ => {
             let v = c as u32;
             if __exr_needs_debug_escape(v, bit) {
-                return __exr_char_escape_unicode::<()>(c);
+                let mut escape = __exr_char_escape_unicode::<()>(c);
+                escape.kind = 0;
+                return escape;
             }
-            let mut escape = CharEscape { buf: ['\0'; 10], n: 1, i: 0 };
+            let mut escape = CharEscape { kind: 0, buf: ['\0'; 10], n: 1, i: 0 };
             escape.buf[0] = c;
             return escape;
         }
     };
-    let mut escape = CharEscape { buf: ['\0'; 10], n: 2, i: 0 };
+    let mut escape = CharEscape { kind: 0, buf: ['\0'; 10], n: 2, i: 0 };
     escape.buf[0] = '\\';
     escape.buf[1] = escaped;
     escape
@@ -33433,7 +33457,7 @@ impl<'a> Display for EscapeDebug<'a> {
 }
 
 fn __exr_str_escape_debug<'a, G>(s: &'a str) -> EscapeDebug<'a> {
-    EscapeDebug { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 }, first: true }
+    EscapeDebug { rest: s, escaped: CharEscape { kind: 0, buf: ['\0'; 10], n: 0, i: 0 }, first: true }
 }
 
 #[derive(Clone)]
@@ -33474,7 +33498,7 @@ impl<'a> Display for EscapeDefault<'a> {
 }
 
 fn __exr_str_escape_default<'a, G>(s: &'a str) -> EscapeDefault<'a> {
-    EscapeDefault { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 } }
+    EscapeDefault { rest: s, escaped: CharEscape { kind: 0, buf: ['\0'; 10], n: 0, i: 0 } }
 }
 
 // `char::from_digit(d, 10)` / `char::from_u32(x)` / `char::from(b)`

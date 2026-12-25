@@ -450,11 +450,22 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
         let fn_context = |at: usize| (0..at).rev().take_while(|&i| !matches!(tok(i), b";" | b"{" | b"}"))
             .any(|i| tok(i) == b"fn" && is_sym(i + 1, b'('));
         let after_ret = is_sym(p, b'=') && p > 0 && is_sym(p - 1, b'>') && fn_context(p);
-        // A qualified tuple variant may be the whole value of either
-        // branch: let make = if flag { E::A } else { E::B };
-        let block = is_sym(p, b'{') && p > 0 && (is_sym(p - 1, b'=') || fn_context(p)
-            || is_sym(k + 1, b':') && is_sym(k + 2, b':') && is_sym(k + 4, b'}')
-                && (tok(p - 1) == b"else" || k + 5 < toks.len() && tok(k + 5) == b"else"));
+        // A stored constructor choice ends the statement, as in
+        // let make = if flag { E::A } else { E::B };
+        // Keep immediately invoked choices intact for conditional_variant_call,
+        // which preserves the lifetimes of borrowed arguments.
+        let stored_choice = || {
+            let left = if tok(p - 1) == b"else" {
+                let Some(left) = k.checked_sub(7) else { return false };
+                left
+            } else { k };
+            let right = left + 7;
+            let arm = |i: usize| i > 0 && is_sym(i - 1, b'{') && is_sym(i + 1, b':')
+                && is_sym(i + 2, b':') && is_sym(i + 4, b'}');
+            arm(left) && arm(right) && tok(left + 5) == b"else" && tok(left) == tok(right)
+                && is_sym(right + 5, b';')
+        };
+        let block = is_sym(p, b'{') && p > 0 && (is_sym(p - 1, b'=') || fn_context(p) || stored_choice());
         let eq = after_ret || is_sym(p, b'=') && !(p >= 1 && matches!(s[toks[p].1 - 1], b'=' | b'!' | b'<' | b'>' | b'+' | b'-' | b'*' | b'/' | b'|' | b'&' | b'^' | b'%')) && !is_sym(k, b'=');
         // (not a type alias's right side: `type Ok = Ok;` names a type (a parameter `Ok`), not the variant)
         let alias = eq && p >= 2 && toks[p - 1].0 == 0 && toks[p - 2].0 == 0 && tok(p - 2) == b"type";
