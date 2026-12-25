@@ -6145,6 +6145,12 @@ impl Inf<'_> {
                     let v = self.expr_expected(x, expected);
                     let ret = self.ret;
                     self.unify(v, ret);
+                } else if self.clo_depth != 0 {
+                    // A bare return determines the closure's result even
+                    // inside a loop whose tail expression diverges.
+                    let unit = self.known(Ty::Unit);
+                    let ret = self.ret;
+                    self.unify(unit, ret);
                 }
                 self.known(Ty::Never)
             }

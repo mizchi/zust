@@ -21448,3 +21448,23 @@ fn map_preserves_associated_errors_and_checks_explicit_types() {
         assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
     }
 }
+
+#[test]
+fn bare_return_in_a_loop_constrains_the_thread_result() {
+    let source = r#"
+fn main() {
+    let mut workers = vec![];
+    for _ in 0..2 {
+        workers.push(std::thread::spawn(move || {
+            loop { if true { return; } }
+        }));
+    }
+    for worker in workers { worker.join().unwrap(); }
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let invalid = source.replace("worker.join().unwrap()", "let _: u32 = worker.join().unwrap()");
+    assert!(!check(&invalid).is_empty());
+}
