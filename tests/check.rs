@@ -2979,6 +2979,39 @@ impl IntoPointer<*mut Other> for *mut Whole {
 }
 
 #[test]
+fn infer_trait_arguments_from_an_impl_for_a_reference() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+        use std::marker::PhantomData;
+        struct Item<D, C>(PhantomData<D>, C);
+        trait Point<C, Mapper = ()> { fn get(self) -> C; }
+        impl<D, C: Copy> Point<C> for &Item<D, C> { fn get(self) -> C { self.1 } }
+        trait Draw<D> {}
+        impl<D, C> Draw<D> for Item<D, C> {}
+        fn make<DB, C: Default>() -> Item<DB, C> { Item(PhantomData, C::default()) }
+        fn draw<D, E: Draw<D>>(d: D, e: E) -> u32 where for<'a> &'a E: Point<u32> { (&e).get() }
+        fn main() { println!("{}", draw(1u8, make())); }
+    "#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ambiguous = src.replace(
+        "impl<D, C: Copy> Point<C> for &Item<D, C> { fn get(self) -> C { self.1 } }",
+        "impl<D> Point<u32> for &Item<D, u16> { fn get(self) -> u32 { 0 } }
+         impl<D> Point<u32> for &Item<D, u64> { fn get(self) -> u32 { 1 } }",
+    );
+    for bad in [ambiguous, src.replace("for &Item", "for Item")] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.msg.contains("cannot infer") || d.msg.contains("trait bound")), "{ds:?}");
+    }
+    let ds = check("struct Path<C>(C);
+        trait Point<C> { fn get(self) -> C; }
+        impl<C: Copy> Point<C> for &Path<C> { fn get(self) -> C { self.0 } }
+        fn take<T, C>(p: T) -> C where for<'a> &'a T: Point<C> { (&p).get() }
+        fn main() { let x = take(Path(3u32)); println!(\"{}\", x); }");
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
 fn infer_subject_arguments_through_partial_trait_defaults() {
     let src = "use std::marker::PhantomData;
         trait Draw<D, B = ()> { fn code(&self) -> usize; }
