@@ -20291,6 +20291,13 @@ impl Program {
         if b.contains('=') {
             return None;
         }
+        // (nor where the unqualified `P::Name` is another trait's, of the first bound that declares it: futures-util's
+        // `S: TryStream + Sink<Item>`, whose Sink methods' `Self::Error` is read as TryStream's. The projection stays,
+        // which agrees with that; a placeholder of the Sink bound's would be another type)
+        let declares = |x: &str| self.assoc_bounds.contains_key(&(head(x), name.to_string()));
+        if bs.iter().find(|x| declares(x)).is_some_and(|f| head(f) != head(b)) {
+            return None;
+        }
         self.assoc_placeholder_in(sid, name, Some(b)).map(Ty::Struct)
     }
 

@@ -19100,4 +19100,38 @@ fn main() {}
         .replace("fn main() {}", "trait Both: Allocator<u32> + Allocator<Pair> {}\nfn main() {}");
     let diagnostics = check(&through_super);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (futures-util's `impl<S, Item> Sink<Item> for TryFlatten<S> where S: TryStream + Sink<Item>`, of another trait
+    // that declares `Error` too, before it: `<S as Sink<Item>>::Error` agrees with what the Sink methods of S give)
+    let other_trait_first = r#"
+use std::pin::Pin;
+use std::task::{Context, Poll};
+pub trait TryStream {
+    type Ok;
+    type Error;
+    fn try_poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Self::Ok, Self::Error>>>;
+}
+pub trait Sink<Item> {
+    type Error;
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>>;
+    fn start_send(self: Pin<&mut Self>, item: Item) -> Result<(), Self::Error>;
+}
+pub struct TryFlatten<S> {
+    stream: S,
+}
+impl<S, Item> Sink<Item> for TryFlatten<S>
+where
+    S: TryStream + Sink<Item> + Unpin,
+{
+    type Error = <S as Sink<Item>>::Error;
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.get_mut().stream).poll_ready(cx)
+    }
+    fn start_send(self: Pin<&mut Self>, item: Item) -> Result<(), Self::Error> {
+        Pin::new(&mut self.get_mut().stream).start_send(item)
+    }
+}
+fn main() {}
+"#;
+    let diagnostics = check(other_trait_first);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
