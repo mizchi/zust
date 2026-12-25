@@ -5684,7 +5684,9 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], tags: &[u32], ren
                         let mut j = from;
                         while j < be && !is_sym(j, b';') {
                             if cond && is_sym(j, b'{') {
-                                let after_op = toks[j - 1].0 == 1 && b"=+-*/%&|^!<>,([".contains(&s[toks[j - 1].1]);
+                                // (not the `>` of a turbofish, `= None::<u8> {`)
+                                let turbofish = is_sym(j - 1, b'>') && (from..j - 1).any(|i| is_sym(i, b'<') && path_separator(i - 2) && turbofish_end(toks, s, i) == Some(j - 1));
+                                let after_op = toks[j - 1].0 == 1 && b"=+-*/%&|^!<>,([".contains(&s[toks[j - 1].1]) && !turbofish;
                                 if (pend > 0 || after_op) && close[j] != usize::MAX {
                                     pend = pend.saturating_sub(1);
                                     j = close[j] + 1;
@@ -9482,7 +9484,7 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| w == "fmt") && may_have_module_function(src, "fmt", "write") {
                 return true;
             }
-            if stmt.contains("copy") && may_have_module_function(stmt, "fs", "copy") {
+            if ["copy", "read", "write"].iter().any(|f| stmt.contains(f) && may_have_module_function(stmt, "fs", f)) {
                 return true;
             }
             // (or one under its own name that another std fn has too, `use core::slice::from_ref;`)
@@ -9502,6 +9504,14 @@ fn unaliased_file_copy_import_keeps_its_module() {
         let renamed = rename_module_collisions(&source).unwrap();
         assert!(renamed.contains("fn f() { std::fs::copy("), "{renamed}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unaliased_file_read_and_write_imports_leave_locals() {
+    let source = "use std::fs::{read, r#write};\nfn f(p: &str) { if let Some(read) = g() { read(1); } match h() { (write, _) if write > 1 => write, _ => 2 }; write(p, read(p)); }";
+    let renamed = rename_module_collisions(source).unwrap();
+    assert!(renamed.contains("if let Some(read) = g() { read(1); } match h() { (write, _) if write > 1 => write, _ => 2 }; std::fs::write(p, std::fs::read(p));"), "{renamed}");
 }
 
 #[cfg(test)]
@@ -9632,6 +9642,12 @@ fn numeric_module_consts(module: &[u8]) -> &'static [&'static str] {
         b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize" | b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize" => &["MIN", "MAX"],
         _ => &[],
     }
+}
+
+/// Whether std has another fn of this one's name in another module (`fs::read` and `ptr::read`): an import of it is
+/// kept to its path
+fn is_shared_std_fn(module: Option<&[u8]>, name: &[u8]) -> bool {
+    matches!((module, name), (Some(b"slice"), b"from_ref" | b"from_mut") | (Some(b"fs"), b"copy" | b"read" | b"write") | (Some(b"ptr"), b"replace"))
 }
 
 fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
@@ -9825,7 +9841,7 @@ fn rename_module_collisions_pass(
     } else {
         src.match_indices('#').any(|(at, _)| {
             at > 0 && s[at - 1] == b'r'
-                && [b"fs".as_slice(), b"copy", b"future", b"Ready", b"Pending"].iter().any(|name| s[at + 1..].starts_with(name))
+                && [b"fs".as_slice(), b"copy", b"read", b"write", b"future", b"Ready", b"Pending"].iter().any(|name| s[at + 1..].starts_with(name))
         })
     };
     let mut toks = tokenize_shared(s);
@@ -10109,7 +10125,7 @@ fn rename_module_collisions_pass(
                 // Flatten a qualified alias to its declaration even where another alias shadows its name.
                 || is_id(d.2 - 1, b"type")
                 // Preserve the distinction between a program's fs::copy and the prelude helper.
-                || d.0 == b"copy" && mods[d.1].0.last().is_some_and(|n| n == b"fs"))
+                || matches!(d.0.as_slice(), b"copy" | b"read" | b"write") && mods[d.1].0.last().is_some_and(|n| n == b"fs"))
         {
             let nn = if entry { b"main".to_vec() } else { new_name(d.1, &d.0) };
             renamed_map.insert((d.1, d.0.as_slice()), nn.clone());
@@ -11348,8 +11364,7 @@ fn rename_module_collisions_pass(
                 continue;
             }
             // Keep imports of shared function names tied to the module they name.
-            let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()),
-                (Some(b"slice"), b"from_ref" | b"from_mut") | (Some(b"fs"), b"copy") | (Some(b"ptr"), b"replace"));
+            let by_path = is_shared_std_fn(mpath.last().map(|m| m.as_slice()), &name[0]);
             // (a block's `use std::slice::from_ref;` beside the module's own `fn from_ref` shadows it there: renamed, in
             //  every namespace)
             let renames = (local != name[0] || by_path) && !(own && in_block.is_some() && !by_path);
@@ -11768,7 +11783,17 @@ fn rename_module_collisions_pass(
             matches!(names.item_at(sc, sc, n, NS_VALUE), GlobHit::None)
                 && !block_imports_of(n).any(|b| b.0 < k && k < b.1 && b.2 == n && b.4 == sc && b.5 & NS_VALUE != 0)
         };
-        local_tok = local_binding_tokens(s, &toks, &tags, &renamed_names, Some(&value_variant_aliases), &|_| false, &loop_binding);
+        // (or one of the std fns imported under their own names whose names are kept to their paths, `use
+        // std::fs::read;`: a fn is no pattern, so `Some(read)` and `let (read, write) = ..` bind locals)
+        let imported_fns: LSet<&[u8]> = imports.iter().map(|i| (bare_name(&i.1), i.2.as_slice()))
+            .chain(block_imports.iter().map(|i| (bare_name(&i.2), i.3.as_slice())))
+            .filter(|(local, path)| {
+                let mut path = path.rsplit(|&b| b == b':').filter(|seg| !seg.is_empty());
+                path.next() == Some(*local) && is_shared_std_fn(path.next(), local)
+            })
+            .map(|(local, _)| local).collect();
+        let binding = |k: usize| imported_fns.contains(tok(k)) || loop_binding(k);
+        local_tok = local_binding_tokens(s, &toks, &tags, &renamed_names, Some(&value_variant_aliases), &|_| false, &binding);
     }
     // A declaration in a block can shadow a module's import in the type namespace. Keep the spelling of these
     // declarations, which have no value constructor of their own, until the item hoister runs.
