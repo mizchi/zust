@@ -6451,6 +6451,27 @@ impl Cx<'_> {
         {
             return true;
         }
+        // A shared getter may return a reference stored in the receiver
+        // with an impl lifetime, independent of the closure's reborrow.
+        if keep_held && let Ty::Ref(_, Ty::Struct(sid)) = receiver
+            && let Expr::MethodCall(_, name, generics, args, _) = call
+            && generics.is_empty() && args.is_empty()
+            && self.prog.ref_own_method(receiver, name).is_none()
+            && self.prog.user_trait_methods(name).is_empty()
+            && let Some(id) = self.prog.self_method_of(*sid, name)
+            && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            && let sig = &self.prog.sigs[id as usize]
+            && sig.impl_trait.is_none() && sig.trait_of.is_none() && !sig.is_generic()
+            && matches!(sig.params.as_slice(), [Ty::Ref(false, Ty::Struct(s))] if s == sid)
+            && matches!(sig.ret, Ty::Ref(false, _))
+            && let Some(regions) = sig.regions.as_deref()
+            && let [input, output] = regions.slots.as_slice()
+            && input.first() == Some(&crate::types::R_ELIDED)
+            && regions.ret_proj.is_empty() && !output.is_empty()
+            && output.iter().all(|&code| code < regions.outer)
+        {
+            return true;
+        }
         let (Expr::MethodCall(_, name, generics, args, _), Ty::Struct(sid)) = (call, receiver) else { return false };
         // (a trait's method of the name that takes `&self` / `&mut self` comes after an inherent `&self` one, which the
         // receiver's type must have (below): bitflags' `Flags::contains` beside its types' own `contains`)

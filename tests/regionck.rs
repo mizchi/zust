@@ -26717,6 +26717,23 @@ fn main() {}
 }
 
 #[test]
+fn temporary_borrows_are_separate_from_references_retained_by_the_result_or_receiver() {
+    let src = include_str!("acg/owned_callback_results.rs");
+    let valid = check_ed(src, 2024);
+    assert!(valid.is_empty(), "{valid:?}");
+    for (from, to, message) in [
+        ("add<'t>", "add<'t: 'c>", "text"),
+        ("fn nodes(&self) -> &'a", "fn nodes(&self) -> &", "self.count"),
+        ("fn nodes(&self)", "fn nodes(&'a self)", "self.count"),
+        ("let key = Name", "let map = HashMap::from([(Name(b\"a\".to_vec()), 1u32)]); let key = Name", "map"),
+    ] {
+        let invalid = src.replace(from, to);
+        let errors = check_ed(&invalid, 2024);
+        assert!(errors.iter().any(|(_, m)| m.contains(&format!("`{message}`"))), "{from}: {errors:?}");
+    }
+}
+
+#[test]
 fn recursive_cell_stores_through_elements_with_destructors() {
     let vec = r#"use std::cell::Cell;
 struct Guard<T>(T);
