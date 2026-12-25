@@ -6376,6 +6376,22 @@ impl Cx<'_> {
             )
     }
 
+    pub(crate) fn bk_maps_capture_by_value(&self, callback: &Expr, name: &str) -> bool {
+        let Expr::Closure(_, _, _, body, _) = callback else { return false };
+        let call = match strip_paren(body) {
+            Expr::Block(None, false, block) => {
+                let [crate::parse::Stmt::Expr(value, false)] = block.stmts.as_slice() else { return false };
+                strip_paren(value)
+            }
+            call => call,
+        };
+        let Expr::MethodCall(receiver, method, _, args, _) = call else { return false };
+        let [inner @ Expr::Closure(..)] = args.as_slice() else { return false };
+        matches!(method.as_str(), "map" | "and_then")
+            && matches!(strip_paren(receiver), Expr::Path(None, p) if ident_of(p) == Some(name))
+            && !has_macro(inner) && !crate::ast_closure::free_vars(inner).iter().any(|var| var == name)
+    }
+
     /// A captureless callable has no stored borrows. A method returning a fixed
     /// associated type can use it without lending the receiver's place to the result.
     pub(crate) fn bk_captureless_callable_receiver(&self, callback: &Expr, name: &str, fields: &[String]) -> bool {
@@ -8887,6 +8903,85 @@ impl Cx<'_> {
         self.bk_map_output(value_tail(body), *output, copied, 0)
     }
 
+    /// In result.and_then(|x| convert(x).map_err(|e| ...)), the error
+    /// type is unchanged. Captures used only to build an owned error
+    /// therefore contribute no loans to the success value.
+    pub(crate) fn bk_owned_error_map(&mut self, receiver: Ty, callback: &Expr) {
+        let Ty::Struct(id) = self.strip_refs(receiver) else { return };
+        if self.std_struct_name(id) != "Result" { return; }
+        let [_, err] = self.prog.structs[id as usize].args.as_slice() else { return };
+        if has_refs(self.prog, *err, 0) { return; }
+        let callback = strip_paren(callback);
+        let Expr::Closure(_, _, _, body, _) = callback else { return };
+        let value = match strip_paren(body) {
+            Expr::Block(None, false, block) => {
+                let [crate::parse::Stmt::Expr(value, false)] = block.stmts.as_slice() else { return };
+                strip_paren(value)
+            }
+            value => value,
+        };
+        let Expr::MethodCall(base, method, _, args, _) = value else { return };
+        if method != "map_err" || !matches!(args.as_slice(), [Expr::Closure(..)]) { return; }
+        if let Some(ty) = self.peek(base)
+            && !matches!(self.strip_refs(ty), Ty::Struct(id) if self.std_struct_name(id) == "Result")
+        {
+            return;
+        }
+        let captures = crate::ast_closure::free_vars(callback);
+        let key = callback as *const Expr as usize;
+        if !closure_value_uses(base, &captures, 0) {
+            self.bk.referent_copies.insert(key, vec![]);
+            return;
+        }
+
+        // A shared reference field passed by value carries the loans of
+        // the field's owner, not the callback's borrow of the binding.
+        let Expr::Call(f, inputs) = strip_paren(base) else { return };
+        let [input] = inputs.as_slice() else { return };
+        if !matches!(strip_paren(f), Expr::Path(None, _)) || closure_value_uses(f, &captures, 0) {
+            return;
+        }
+        let Expr::Field(owner, ..) = strip_paren(input) else { return };
+        let Expr::Path(None, path) = strip_paren(owner) else { return };
+        if !ident_of(path).is_some_and(|name| captures.iter().any(|n| n == name)) { return; }
+        let Some((place, Some(Ty::Ref(false, _)))) = self.bk_place(input) else { return };
+        let local = match self.bk.locals[place.local as usize].ty {
+            Ty::Ref(_, inner) => self.bk_copy_out_of(place.local, *inner),
+            _ => place.local,
+        };
+        self.bk.referent_copies.insert(key, vec![local]);
+    }
+
+    /// A direct slice selection in Option::and_then returns a borrow of
+    /// the captured collection. The option's payload may still be used
+    /// by a find predicate, which does not supply the returned element.
+    pub(crate) fn bk_selects_capture(&self, receiver: Ty, callback: &Expr) -> bool {
+        let Ty::Struct(id) = receiver else { return false };
+        if self.std_struct_name(id) != "Option" { return false; }
+        let Expr::Closure(_, params, _, body, _) = strip_paren(callback) else { return false };
+        let [(pat, _)] = params.as_slice() else { return false };
+        let Expr::MethodCall(object, name, _, args, _) = strip_paren(body) else { return false };
+        let owner = match (name.as_str(), args.as_slice()) {
+            ("first" | "last", []) => object,
+            ("find", [predicate]) if matches!(strip_paren(predicate), Expr::Closure(..)) => {
+                let Expr::MethodCall(xs, iter, _, no_args, _) = strip_paren(object) else { return false };
+                if iter != "iter" || !no_args.is_empty() || !self.prog.user_trait_methods(iter).is_empty() { return false; }
+                xs
+            }
+            _ => return false,
+        };
+        let Expr::Path(None, path) = strip_paren(owner) else { return false };
+        let Some(local) = ident_of(path) else { return false };
+        let mut inputs = vec![];
+        crate::ast_closure::pat_idents(pat, &mut inputs);
+        if inputs.iter().any(|n| n == local) || !self.prog.user_trait_methods(name).is_empty() { return false; }
+        match self.peek(owner).map(|ty| self.strip_refs(ty)) {
+            Some(Ty::Slice(_) | Ty::Array(..)) => true,
+            Some(Ty::Struct(sid)) => self.std_struct_name(sid) == "Vec",
+            _ => false,
+        }
+    }
+
     /// A by-value enum map can end the receiver's loans at the call if
     /// neither its unchanged variant nor its callback can return them.
     pub(crate) fn bk_enum_map_detached(&self, receiver: Ty, callback: &Expr) -> bool {
@@ -9220,6 +9315,8 @@ impl Cx<'_> {
                             crate::ast_closure::pat_idents(p, &mut v);
                             v.iter().all(|n| !mentions(body, n))
                         }));
+                    let made = made || name == "and_then" && args.len() == 1
+                        && rt.is_some_and(|ty| self.bk_selects_capture(ty, &args[0]));
                     if let Some(cs) = self.bk.referent_copies.get(&(e as *const Expr as usize)) {
                         // (a callback copying out of what a place receiver's references point to: those copies)
                         out.extend(cs.iter().map(|&c| Src::Local(c)));
@@ -9277,11 +9374,18 @@ impl Cx<'_> {
                 // (not an Option's or a Result's `map`, which calls it there: its result holds the closure's value only,
                 // none of what it captures where that value is made of none of them, `.map(|name| format!("{prefix}_{name}")
                 // .into())` to a `Cow<'a, str>` (bindgen's sanitized_name))
-                let option_map = name == "map" && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
+                let option_map = matches!(name.as_str(), "map" | "and_then") && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
                     Some(Ty::Struct(id)) if matches!(self.std_struct_name(id), "Option" | "Result"));
-                let value_apart = |a: &Expr| option_map && matches!(super::strip_paren(a), c @ Expr::Closure(_, _, _, body, _)
-                    if !closure_value_uses(body, &crate::ast_closure::free_vars(c), 0));
-                for a in args.iter().filter(|a| holds && !value_apart(a)) {
+                for a in args.iter().filter(|_| holds || option_map) {
+                    if option_map && let c @ Expr::Closure(_, _, _, body, _) = super::strip_paren(a) {
+                        if name == "and_then" && let Some(copies) = self.bk.referent_copies.get(&(c as *const Expr as usize)) {
+                            out.extend(copies.iter().copied().map(Src::Local));
+                            continue;
+                        }
+                        if !closure_value_uses(body, &crate::ast_closure::free_vars(c), 0) {
+                            continue;
+                        }
+                    }
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
                         if option_map {
                             // The callback itself cannot escape. A copied reference

@@ -6323,6 +6323,17 @@ impl Cx<'_> {
                             continue;
                         }
                         let (copy, refs) = self.bk_ty(lt);
+                        // Mapping a captured Option or Result by value can pass
+                        // on the references it holds, but cannot return the
+                        // borrow of the slot that the callback reads it from.
+                        if copy && refs && !mutable && fs.is_empty()
+                            && matches!(lt, Ty::Struct(id) if matches!(self.std_struct_name(id), "Option" | "Result"))
+                            && self.bk_maps_capture_by_value(c, &name)
+                        {
+                            self.bk.confined.insert(ln, sid);
+                            self.bk.confined_as.insert(ln, local);
+                            continue;
+                        }
                         // (a local collection of std's, or an array, of a Copy type that holds references, read only by
                         // value at an index (`(0..v.len()).map(|i| v[i])` with `v: Vec<&'a str>`), or of a type that
                         // holds references, cloned there by Clone (`v[i].clone()` of a `Vec<T>` with `T: Clone`): the
