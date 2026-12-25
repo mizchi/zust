@@ -684,6 +684,14 @@ impl Cx<'_> {
                     return err(span.at, "type annotations needed for the borrowed key (E0283)");
                 }
             }
+            if matches!(m.as_str(), "get" | "get_mut") && g.is_empty()
+                && let [index] = a.as_slice()
+                && let Some((mut stmts, base, range)) = self.call_range_parts(r, index)
+            {
+                stmts.push(Stmt::Expr(Expr::MethodCall(base, m.clone(), vec![], vec![range], *sp), false));
+                let block = self.keep_expr(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }));
+                return self.expr(block, expected);
+            }
             if matches!(&**r, Expr::Index(..) | Expr::Paren(..)) {
                 if let Some(nr) = self.range_value_index(strip_paren(r)) {
                     let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(nr), m.clone(), g.clone(), a.clone(), *sp));
@@ -8539,6 +8547,23 @@ impl Cx<'_> {
         }
         if into_recv {
             let mut srcs = self.bk_frame_end();
+            // The iterator is live during extend, but only the copied
+            // items can carry loans into the destination collection.
+            if matches!(method, "extend" | "__extend_ref")
+                && matches!(self.std_struct_name(sid), "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque" | "LinkedList")
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+                && let [arg] = margs.as_slice()
+                && let Some((place, Some(Ty::Struct(iter)))) = self.bk_place(arg)
+                && place.proj.is_empty()
+                && (method == "__extend_ref" || matches!(self.std_struct_name(iter), "Copied" | "Cloned"))
+                && let Some(&item) = self.prog.structs[sid as usize].args.first()
+            {
+                for src in &mut srcs {
+                    if *src == borrowck::Src::Local(place.local) {
+                        *src = borrowck::Src::Local(self.bk_copy_out_of(place.local, item));
+                    }
+                }
+            }
             // Vec clones the slice's elements. Only their loans can
             // escape the call, not the borrow used to read the slice.
             if method == "extend_from_slice" && self.std_struct_name(sid) == "Vec"
@@ -12826,6 +12851,17 @@ impl Cx<'_> {
                     && let [target] = want.as_slice()
                     && self.prog.infer_cow_conversion(st, *target, sol)
                 {
+                    continue;
+                }
+                if tr == "AsRef" && !self.prog.tdb.user.contains(&tr)
+                    && let [Ty::Slice(formal)] = want.as_slice()
+                    && let Some(element) = crate::traits::standard_as_ref_slice_element(self.prog, st)
+                {
+                    let formal = self.prog.partial_subst(**formal, sol);
+                    let mut candidate = sol.to_vec();
+                    if self.prog.match_ty_exact(formal, element, &mut candidate) {
+                        sol.copy_from_slice(&candidate);
+                    }
                     continue;
                 }
                 let candidates = self.impl_args_for_bound(&tr, st);

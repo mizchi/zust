@@ -1454,6 +1454,13 @@ impl Cx<'_> {
         // (a range a call gives, `&s[span.range()]` (aho-corasick's `impl Index<Span> for str`): evaluated once,
         // `{ let __exr_rv = span.range(); &s[__exr_rv.start..__exr_rv.end] }`)
         let Expr::Index(b, k, sp) = x else { return None };
+        let (stmts, base, range) = self.call_range_parts(b, k)?;
+        Some((stmts, Expr::Index(base, Box::new(range), *sp)))
+    }
+
+    /// Indexing and get/get_mut need the same evaluation order when the
+    /// range is returned by a call. Bind it once before reading its fields.
+    pub(crate) fn call_range_parts(&self, b: &Expr, k: &Expr) -> Option<(Vec<Stmt>, Box<Expr>, Expr)> {
         if !matches!(strip_paren(k), Expr::MethodCall(..) | Expr::Call(..)) {
             return None;
         }
@@ -1503,16 +1510,16 @@ impl Cx<'_> {
         }
         let mut stmts = vec![];
         let b = if self.pure_place(b) {
-            b.clone()
+            Box::new(b.clone())
         } else if matches!(self.peek(b), Some(Ty::Ref(..))) {
-            stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rb".into(), None), None, Some((**b).clone()), None, Default::default()));
+            stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rb".into(), None), None, Some(b.clone()), None, Default::default()));
             Box::new(path_expr("__exr_rb"))
         } else {
             return None;
         };
         let r = Self::range_fields(&self.prog.structs[base].name, &path_expr("__exr_rv"))?;
-        stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rv".into(), None), None, Some((**k).clone()), None, Default::default()));
-        Some((stmts, Expr::Index(b, Box::new(r), *sp)))
+        stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rv".into(), None), None, Some(k.clone()), None, Default::default()));
+        Some((stmts, b, r))
     }
 
     /// e is `recv.clone()` of a derived `Clone` (its result t a struct whose type derives it), recv a place reached

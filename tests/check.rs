@@ -809,6 +809,29 @@ fn inherent_as_ref_precedes_slice_deref() {
 }
 
 #[test]
+fn infer_the_element_of_a_standard_as_ref_slice() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+        struct Chart;
+        impl Chart {
+            fn split<T, X: AsRef<[T]>>(&self, xs: X) -> usize { xs.as_ref().len() }
+        }
+        fn main() {
+            let items = [1i32, 2, 3, 4];
+            let c = Chart;
+            assert_eq!(c.split(&items[2..4]), 2);
+            assert_eq!(c.split(&items), 4);
+            assert_eq!(c.split(items), 4);
+            assert_eq!(c.split(vec![1i32, 2]), 2);
+        }
+    "#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&src.replace("c.split(&items[2..4])", "c.split::<u8, _>(&items[2..4])"));
+    assert!(ds.iter().any(|d| d.msg.contains("AsRef") && d.msg.contains("E0277")), "{ds:?}");
+}
+
+#[test]
 fn boxed_slice_as_ref_matches_its_element_type() {
     let source = r#"
 fn accept<T: AsRef<[u8]>>(_value: T) {}
@@ -8238,6 +8261,44 @@ fn item_declarations_rustc_rejects() {
     assert_eq!(first(&format!("{foo}fn main() {{\n    let mut x = Foo;\n    x.drop();\n}}\n")), e(7, dtor), "a method call");
     assert_eq!(first(&format!("{foo}fn main() {{\n    Drop::drop(&mut Foo);\n}}\n")), e(6, dtor), "a path call");
     assert_eq!(first(&format!("{foo}fn main() {{\n    let x = Foo;\n    drop(x);\n}}\n")), None, "std's drop");
+}
+
+#[test]
+fn extending_with_copies_keeps_only_the_items_loans_after_the_call() {
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let src = "fn f<'a>(s: &'a str) -> Vec<&'a str> {
+        let mut out = vec![];
+        let names = vec![s];
+        out.extend(names.iter().copied());
+        drop(names);
+        out
+    } fn main() {}";
+    for good in [
+        src.to_owned(),
+        src.replace(".copied()", ".cloned()"),
+        src.replace(".copied()", ""),
+        src.replace("Vec<&", "std::collections::HashSet<&").replace("vec![]", "std::collections::HashSet::new()"),
+    ] {
+        let ds = check(&good);
+        assert!(ds.is_empty(), "{good}: {ds:?}");
+    }
+    for input in ["[s, text.as_str()]", "&[s, text.as_str()]"] {
+        let array = format!("fn take<'a>(s: &'a str) -> Vec<&'a str> {{
+            let text = String::from(s);
+            let mut out = vec![];
+            out.extend({input});
+            out
+        }} fn main() {{}}");
+        let ds = check(&array);
+        assert!(ds.iter().any(|d| d.msg.contains("`text`") && d.msg.contains("E0515")), "{ds:?}");
+        let ds = check(&array.replace("text.as_str()", "s"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    let leak = src.replace("let names = vec![s]", "let text = String::from(s); let names = vec![text.as_str()]");
+    let ds = check(&leak);
+    assert!(ds.iter().any(|d| d.msg.contains("`text`") && d.msg.contains("E0515")), "{ds:?}");
+    let ds = check(r#"fn main() { let mut v = vec!["x"]; v.extend(v.iter().copied()); }"#);
+    assert!(ds.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{ds:?}");
 }
 
 #[test]
