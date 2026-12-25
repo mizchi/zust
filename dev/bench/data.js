@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798186354252,
+  "lastUpdate": 1798186364950,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -607498,6 +607498,70 @@ window.BENCHMARK_DATA = {
           {
             "name": "tests/ui compile-fail passing",
             "value": 7613,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fd653290b2a119528ab95b6131186e85bb5fcf90",
+          "message": "Handle ranges returned by calls, copied elements in extend, and AsRef slice inference (#2672)\n\nPart of #2262, #1604, #200 and #2.\n\nThe only failing required test is regionck::part12_review_3, a stack overflow also reproduced on unmodified main fb1536a33 with rustc 1.101.0 and CARGO_PROFILE_RELEASE_LTO=off (2 MiB fails, 2.25 MiB passes).",
+          "timestamp": "2026-12-25T15:47:44+09:00",
+          "tree_id": "f1b0adc9639ffd041381d0fd352e54f66e7215c6",
+          "url": "https://github.com/mizchi/zust/commit/fd653290b2a119528ab95b6131186e85bb5fcf90"
+        },
+        "date": 1798186363366,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
             "unit": "tests"
           }
         ]
