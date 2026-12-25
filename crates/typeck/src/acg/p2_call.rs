@@ -9901,7 +9901,7 @@ impl Cx<'_> {
 
     /// The receiver of a `collect()` has a method `collect` of the program's: an inherent one of its type, or a trait's
     /// of the program's for it (or for any type), which the call takes before std's Iterator::collect
-    fn own_collect(&self, recv: &Expr, m: &str) -> bool {
+    pub(super) fn own_collect(&self, recv: &Expr, m: &str) -> bool {
         let Some(mut base) = self.peek(recv).map(|t| self.strip_refs(t)) else { return false };
         let prog = self.prog;
         let Some(methods) = prog.fns_named(m) else { return false };
