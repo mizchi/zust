@@ -6037,6 +6037,7 @@ check-pass	lint/issue-14837.rs
 build-pass	lint/issue-1866.rs
 check-pass	lint/issue-19102.rs
 run-pass	lint/issue-20343.rs
+compile-fail	lint/issue-17718-const-naming.rs
 compile-fail	lint/issue-30302.rs
 compile-fail	lint/issue-35075.rs
 check-pass	lint/issue-47775-nested-macro-unnecessary-parens-arg.rs
@@ -6194,6 +6195,7 @@ compile-fail	lint/suggestions.rs
 run-pass	lint/test-allow-dead-extern-static-no-warning.rs
 check-pass	lint/trivial-cast-ice.rs
 check-pass	lint/trivial-casts-dyn-any-issue-148219.rs
+compile-fail	lint/suspicious-double-ref-op.rs
 compile-fail	lint/trivial-casts.rs
 compile-fail	lint/trivial_casts.rs
 check-pass	lint/type-overflow.rs
@@ -6264,6 +6266,7 @@ compile-fail	lint/unused/must_use-array.rs
 compile-fail	lint/unused/must_use-pin.rs
 compile-fail	lint/unused/must_use-result-unit-uninhabited.rs
 compile-fail	lint/unused/must_use-trait.rs
+compile-fail	lint/unused/must_use-tuple.rs
 compile-fail	lint/unused/must_use-unit.rs
 run-pass	lint/unused/no-unused-parens-return-block.rs
 check-pass	lint/unused/underscore-capture-issue-149889.rs
