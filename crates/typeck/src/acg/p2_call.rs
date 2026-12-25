@@ -13312,9 +13312,10 @@ impl Cx<'_> {
         }
     }
 
-    /// Infer literal coordinates in e.g. `buffer[(0, 1)]` with `Index<P> where P: Into<Position>`.
-    fn tuple_into_source(&self, items: &[Expr], target: Ty) -> Option<Ty> {
-        if !items.iter().any(is_unsuffixed_int_lit) || self.prog.has_param(target) || self.prog.names_placeholder(target, 0) {
+    /// Infer literal coordinates or range endpoints from a unique conversion
+    /// before an unsuffixed integer falls back to i32.
+    fn literal_into_source(&self, argument: &Expr, base: u32, target: Ty) -> Option<Ty> {
+        if self.prog.has_param(target) || self.prog.names_placeholder(target, 0) {
             return None;
         }
         let mut choice = None;
@@ -13332,15 +13333,22 @@ impl Cx<'_> {
                 }
                 let Ty::Struct(id) = src else { continue };
                 let fields = &self.prog.structs[id as usize].args;
-                if !self.prog.is_tuple(id) || fields.len() != items.len() {
+                if self.prog.base_of(id) != base {
                     continue;
                 }
                 if self.prog.has_param(src) {
                     return None;
                 }
-                if fields.iter().zip(items).all(|(&ty, item)| {
+                let fits = |ty: Ty, item: &Expr| {
                     if is_unsuffixed_int_lit(item) { ty.is_int() } else { self.peek(item) == Some(ty) }
-                }) && choice.replace(src).is_some_and(|previous| previous != src) {
+                };
+                let matches = match argument {
+                    Expr::Tuple(items) => fields.len() == items.len() && items.iter().any(is_unsuffixed_int_lit)
+                        && fields.iter().zip(items).all(|(&ty, item)| fits(ty, item)),
+                    Expr::Range(lo, hi, _) => matches!(fields.as_slice(), [ty] if lo.iter().chain(hi).all(|item| fits(*ty, item))),
+                    _ => false,
+                };
+                if matches && choice.replace(src).is_some_and(|previous| previous != src) {
                     return None;
                 }
             }
@@ -13348,7 +13356,7 @@ impl Cx<'_> {
         choice
     }
 
-    /// A trait bound can select the type of a tuple, a unit struct, or an empty Option argument.
+    /// A trait bound can select the type of a tuple, range, unit struct or empty Option argument.
     #[cold]
     fn nominal_argument_type_from_bounds(
         &self, argument: &Expr, sig: &FnSig, sol: &[Option<Ty>], param: u8, result_hint: Option<Ty>,
@@ -13360,6 +13368,9 @@ impl Cx<'_> {
         let argument = strip_paren(argument);
         let (base, empty_option) = match argument {
             Expr::Tuple(items) if !items.is_empty() => (self.prog.tuple_base(items.len()), false),
+            Expr::Range(lo, hi, inclusive) if lo.iter().chain(hi).any(|e| is_unsuffixed_int_lit(e)) => {
+                (self.range_base(lo.is_some(), hi.is_some(), *inclusive)?, false)
+            }
             // Resolve a tuple struct's arguments before the constructor defaults
             // untyped integer fields. Explicit type arguments already fix them.
             Expr::Call(callee, fields) if fields.iter().any(is_unsuffixed_int_lit) => {
@@ -13415,8 +13426,8 @@ impl Cx<'_> {
         let mut result = None;
         for bound in bounds {
             let Some((trait_name, arguments)) = crate::ast_summary::bound_args(bound) else { continue };
-            let standard_into = (empty_option || matches!(argument, Expr::Tuple(_))) && trait_name == "Into"
-                && !self.prog.user_traits.contains("Into") && !self.prog.user_traits.contains("From");
+            let standard_into = (empty_option || matches!(argument, Expr::Tuple(_) | Expr::Range(..)))
+                && trait_name == "Into" && !self.prog.user_traits.contains("Into") && !self.prog.user_traits.contains("From");
             if arguments.is_empty() || !(standard_into || self.prog.tdb.user.contains(&trait_name)) {
                 continue;
             }
@@ -13425,8 +13436,8 @@ impl Cx<'_> {
                 Some(self.prog.partial_subst(ty, &solved))
             }).collect::<Option<Vec<_>>>()?;
             let inferred = if standard_into {
-                if let (Expr::Tuple(items), [target]) = (argument, arguments.as_slice()) {
-                    self.tuple_into_source(items, *target)
+                if !empty_option && let [target] = arguments.as_slice() {
+                    self.literal_into_source(argument, base, *target)
                 } else {
                     match arguments.as_slice() {
                         [target @ Ty::Struct(id)] if self.prog.base_of(*id) == base
@@ -16292,6 +16303,17 @@ impl Cx<'_> {
         }
         let decided = initial_types.iter().take(64).enumerate().fold(0u64, |m, (i, s)| if s.is_some() { m | 1 << i } else { m });
         if let Some(types) = inferred.filter(|types| types.callee == id) {
+            // An opaque call's inferred arguments can include the default
+            // i32 of an unsuffixed range. Resolve its Into bound before
+            // accepting that fallback, keeping explicit arguments intact.
+            for (&param, arg) in sig0.params.iter().skip(skip).zip(args) {
+                if let Ty::Param(i) = param && initial_types.get(i as usize) == Some(&None)
+                    && matches!(strip_paren(arg), Expr::Range(..))
+                    && let Some(ty) = self.nominal_argument_type_from_bounds(arg, &sig0, &initial_types, i, expected)
+                {
+                    initial_types[i as usize] = Some(ty);
+                }
+            }
             for (slot, ty) in initial_types.iter_mut().zip(types.arguments) {
                 *slot = slot.or(ty);
             }

@@ -4623,6 +4623,38 @@ fn main() {
 }
 
 #[test]
+fn into_bounds_choose_range_endpoints_before_integer_fallback() {
+    let source = r#"
+use std::ops::{Range, RangeFrom, RangeInclusive};
+struct Count(usize);
+impl From<RangeFrom<usize>> for Count { fn from(r: RangeFrom<usize>) -> Self { Count(r.start) } }
+impl From<Range<u16>> for Count { fn from(r: Range<u16>) -> Self { Count(r.start as usize) } }
+impl From<RangeInclusive<u8>> for Count { fn from(r: RangeInclusive<u8>) -> Self { Count(*r.start() as usize) } }
+fn take(n: impl Into<Count>) -> Count { n.into() }
+trait Parser<I, E> { fn parse(&mut self, i: &mut I) -> Result<usize, E>; }
+impl<I, E, F: FnMut(&mut I) -> Result<usize, E>> Parser<I, E> for F {
+    fn parse(&mut self, i: &mut I) -> Result<usize, E> { self(i) }
+}
+fn parser<I, E>(n: impl Into<Count>) -> impl Parser<I, E> {
+    let n: Count = n.into();
+    move |_: &mut I| Ok(n.0)
+}
+fn parse(i: &mut u32) -> Result<usize, ()> { parser(0..).parse(i) }
+fn main() {
+    let _ = (take(1..), take(2..5), take(3..=7));
+    let _ = parse(&mut 0);
+}
+"#;
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    for (valid, invalid) in [("parser(0..)", "parser(0u8..)"), ("take(2..5)", "take(2..5i32)")] {
+        let ds = check(&source.replace(valid, invalid));
+        assert!(!ds.is_empty(), "{invalid}");
+    }
+}
+
+#[test]
 fn conditional_integer_literals_follow_callable_bounds() {
     let source = r#"
 use std::collections::HashMap;
