@@ -281,7 +281,7 @@ impl Cx<'_> {
         let Ty::Struct(mut ms) = receiver else { return None };
         // Resolve a pure guard place before its later rewrite to (&*guard).
         // That expression is no longer a pure place for the Borrow lookup.
-        if m == "get" && let Some((_, Ty::Struct(target), _)) = self.guard_of(receiver)
+        if matches!(m, "get" | "remove" | "contains") && let Some((_, Ty::Struct(target), _)) = self.guard_of(receiver)
             && self.prog.self_method(ms, m).is_none() && self.prog.self_default_method(ms, m).is_none()
         {
             ms = target;
@@ -686,6 +686,23 @@ impl Cx<'_> {
                 self.lets.insert(ne as *const Expr as usize, t);
             }
             return self.method_call(ne, expected);
+        }
+        // A temporary guard must be acquired before evaluating the lookup key.
+        // When the borrowed type is known, rewrite the call without evaluating
+        // either operand here. This keeps the guard alive for the whole call.
+        if let Expr::MethodCall(r, m, g, args, sp) = e
+            && matches!(m.as_str(), "get" | "contains" | "remove") && g.is_empty()
+            && let [key] = args.as_slice()
+            && let Some(receiver) = self.peek(r)
+            && self.guard_of(self.strip_refs(receiver)).is_some()
+            && let Some((kt, fs)) = self.borrow_key_fns(r, m)
+            && let Some(Ty::Ref(_, q)) = self.peek(key)
+            && *q != kt
+            && let Some((f, _)) = fs.iter().find(|(_, x)| *x == *q)
+        {
+            let fp = Expr::Path(None, path_of(&self.prog.names[*f as usize].clone()));
+            let call = self.keep_expr(Expr::MethodCall(r.clone(), format!("__{m}_by_borrow"), vec![], vec![key.clone(), fp], *sp));
+            return self.method_call(call, expected);
         }
         // (`m.get(q)` (`get_mut`, `contains_key`, `remove`, a set's `contains`) with `q: &Q` of a prelude HashMap,
         // HashSet or BTreeSet keyed by a program's K with `impl Borrow<Q> for K` (#304): the
