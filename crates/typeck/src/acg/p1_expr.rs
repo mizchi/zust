@@ -6244,7 +6244,10 @@ impl Cx<'_> {
                     Expr::Closure(_, _, _, body, _) => self.removal_receiver(body),
                     _ => None,
                 };
-                if !self.bk_ty(rt).1 || matches!(c, Expr::Closure(_, _, _, b, _) if borrowck::static_results(b)) {
+                if !self.bk_ty(rt).1 || matches!(c, Expr::Closure(_, _, _, b, _) if borrowck::static_results(b))
+                    || matches!((pslots.as_slice(), inputs.as_slice()), ([(0, slot)], [(Pat::Ident(false, false, name, None), _)])
+                        if self.bk_tuple_views_from_input(args[*slot], name, body, rt))
+                {
                     if let Some(ls) = self.bk.cap_loans.get(&(c as *const Expr as usize)).cloned() {
                         for ln in ls {
                             self.bk.confined.insert(ln, sid);

@@ -27253,3 +27253,39 @@ fn main() { println!("{:?}", values("hello", false)); }"#;
     errors_at(&src.replace("assert_eq!(value.len(), 3)", "output.push(value.as_str())"),
         &[(15, "E0515")], "references stored in the loop still borrow the map");
 }
+
+#[test]
+fn copied_keys_borrow_the_key_text_and_the_iterator_borrows_the_map() {
+    let src = r#"use std::collections::HashMap;
+fn names<'a>(text: &'a str) -> Vec<&'a str> {
+    let mut map = HashMap::new();
+    map.insert(text, 1);
+    let mut result = vec![];
+    for name in map.keys().copied() {
+        result.push(name);
+    }
+    map.clear();
+    result
+}
+fn main() { println!("{:?}", names("key")); }"#;
+    errors_at(src, &[], "the iterator is consumed before clear");
+    errors_at(&src.replace("result.push(name)", "map.clear()"), &[(7, "E0502")], "the iterator is still live");
+    errors_at(&src.replace("map.insert(text, 1)", "let s = text.to_string(); map.insert(s.as_str(), 1)"),
+        &[(10, "E0515")], "the text must still outlive the result");
+}
+
+#[test]
+fn tuple_map_early_returns_can_still_borrow_captures() {
+    let src = r#"struct Entry<'a> { name: &'a str }
+fn main() {
+    let mut text = String::from("captured");
+    let entries = [Entry { name: "item" }];
+    let rows = entries.iter().map(|entry| {
+        if entry.name.is_empty() { return (text.as_str(), 0usize); }
+        (entry.name, 1usize)
+    }).collect::<Vec<_>>();
+    text.clear();
+    println!("{:?}", rows);
+}"#;
+    errors_at(src, &[(9, "E0502")], "a reference returned before the tuple tail still escapes");
+}

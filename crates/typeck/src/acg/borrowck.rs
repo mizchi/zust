@@ -9143,6 +9143,23 @@ impl Cx<'_> {
             && !crate::ast_closure::free_vars(callback).iter().any(|var| var == local)
     }
 
+    /// A tuple of offsets and shared reference fields copied from the sole
+    /// shared input cannot carry a borrow of a buffer used to compute offsets.
+    pub(crate) fn bk_tuple_views_from_input(&self, input: Ty, param: &str, body: &Expr, output: Ty) -> bool {
+        let Ty::Ref(false, Ty::Struct(owner)) = input else { return false };
+        let Ty::Struct(tuple) = output else { return false };
+        let Expr::Tuple(parts) = value_tail(body) else { return false };
+        if !self.prog.is_tuple(tuple) || self.prog.has_param(output) { return false; }
+        let fields = &self.prog.structs[tuple as usize].fields;
+        fields.len() == parts.len() && fields.iter().zip(parts).all(|((_, ty, _), expr)| {
+            if !has_refs(self.prog, *ty, 0) { return true; }
+            let Expr::Field(base, field, _) = strip_paren(expr) else { return false };
+            matches!(ty, Ty::Ref(false, _))
+                && matches!(strip_paren(base), Expr::Path(None, path) if ident_of(path) == Some(param))
+                && self.prog.structs[*owner as usize].fields.iter().any(|(name, t, _)| name == field && t == ty)
+        }) && !may_exit(body, 0, true) && !crate::ast_closure::binds_name(body, param, 0)
+    }
+
     /// A callback whose input is of type input that makes its result of what the references in its input point to
     /// (bk_clo_copies_referent)
     pub(crate) fn bk_callback_copies_referent(&self, input: Ty, c: &Expr) -> bool {

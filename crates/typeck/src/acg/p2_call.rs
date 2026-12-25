@@ -237,6 +237,19 @@ impl Cx<'_> {
             _ => None,
         });
         let Expr::MethodCall(iter, method, _, args, _) = strip_paren(recv) else { return vec![] };
+        // keys().copied() takes an &str key out of its &&str slot. The
+        // iterator still holds the map, but the copies only borrow the text.
+        if method == "copied" && args.is_empty() && prelude(recv) == Some("Copied")
+            && let Expr::MethodCall(map, keys, _, inputs, _) = strip_paren(iter)
+            && keys == "keys" && inputs.is_empty()
+            && let Some(Ty::Struct(owner)) = self.peek(map).map(|ty| self.strip_refs(ty))
+            && let Some(&key @ Ty::Ref(false, _)) = self.prog.structs[owner as usize].args.first()
+            && let Some(Ty::Struct(adapter)) = self.peek(recv)
+            && self.prog.structs[adapter as usize].args.last() == Some(&key)
+            && let Some((place, _)) = self.bk_place(map)
+        {
+            return vec![(place, err_pos(map))];
+        }
         if !matches!((method.as_str(), prelude(recv)), ("map", Some("Map")) | ("filter_map", Some("FilterMap")))
             || self.own_collect(iter, method)
         {
