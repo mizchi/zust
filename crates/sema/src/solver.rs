@@ -1367,9 +1367,12 @@ impl<'p> Solver<'p> {
     }
     /// The generic fns' values that calls through them gave all their types: the instance's fn pointer
     pub fn finish_gen_fns(&mut self) {
+        self.finish_gen_fns_from(0);
+    }
+    pub(crate) fn finish_gen_fns_from(&mut self, start: usize) {
         let iv = self.intrinsic_vals.clone();
         let intrinsic: Vec<u32> = iv.into_iter().map(|v| self.find(v)).collect();
-        for k in 0..self.gen_fns.len() {
+        for k in start..self.gen_fns.len() {
             let (v, _, Some((ps, rv))) = self.gen_fns[k].clone() else { continue };
             let r = self.find(v);
             if self.shape[r as usize].is_some() || intrinsic.contains(&r) {

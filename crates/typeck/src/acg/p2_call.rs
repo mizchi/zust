@@ -5262,7 +5262,19 @@ impl Cx<'_> {
             // (a `&mut self` method of a number: of the place itself, `(&mut x).zeroize()`, not of a copy of its value;
             // and of a `()`, block-buffer's `self.pos.zeroize()` of an `Eager`'s `type Pos = ()`)
             if !own && matches!(bsig.params.first(), Some(Ty::Ref(true, _))) && pt.is_some_and(|t| (scalar(t) || t == Ty::Unit) && holds(t)) {
-                let by_mut = paren(Expr::Ref(true, Box::new(Expr::clone(recv))));
+                let borrowed = Box::new(Expr::clone(recv));
+                // Autoref rebuilds the receiver. Carry the inferred arguments
+                // of this exact factory call to its clone, even when the same
+                // factory appears with other substitutions in the method.
+                if let Some(calls) = self.texts.opaque_call_types.as_mut()
+                    && let Expr::Call(original, _) = strip_paren(recv)
+                    && let Expr::Call(copy, _) = strip_paren(&borrowed)
+                    && let Some(mut hint) = calls.iter().rev().find(|c| c.site == &**original as *const Expr as usize).cloned()
+                {
+                    hint.site = &**copy as *const Expr as usize;
+                    calls.push(hint);
+                }
+                let by_mut = paren(Expr::Ref(true, borrowed));
                 // Probing an inserted &mut around a function item loses its
                 // signature. Apply the verified callable impl directly.
                 if let Some(ft @ Ty::Fn(f)) = pt && !f.is_unsafe && !f.foreign_abi && !f.variadic

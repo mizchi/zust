@@ -861,7 +861,7 @@ fn infer_block(
                     match crate::program::strip_parens(expr) {
                         Expr::Block(None, false, inner) => block = inner,
                         Expr::Call(callee, _) => break Some((&**callee as *const Expr, id)),
-                        closure @ Expr::Closure(..) => break Some((closure as *const Expr, id)),
+                        tail @ (Expr::Closure(..) | Expr::Path(..)) => break Some((tail as *const Expr, id)),
                         _ => break None,
                     }
                 }
@@ -4316,11 +4316,29 @@ impl Inf<'_> {
         bounds.next().is_none().then_some(bound)
     }
 
+    // A generic function returned as impl Parser can take its inputs and
+    // result from the unique callable blanket impl. Materialize this item
+    // before trying to infer a forwarding wrapper's hidden return type.
+    #[cold]
+    fn hint_opaque_fn_item(&mut self, value: u32, hint: Ty) {
+        let Ty::Fn(f) = hint else { return };
+        if self.gen_fns.last().is_none_or(|&(v, _, _)| v != value) {
+            return;
+        }
+        let Some((params, result)) = self.callable(value, f.params.len()) else { return };
+        for (var, ty) in params.into_iter().zip(f.params.iter().copied()).chain([(result, f.ret)]) {
+            let expected = self.known(ty);
+            self.unify(var, expected);
+        }
+        let start = self.gen_fns.len() - 1;
+        self.finish_gen_fns_from(start);
+    }
+
     /// A call in an opaque return position can infer its type arguments from
-    /// the trait it promises to its caller before checking a closure argument.
+    /// the trait it promises to its caller before checking a callable argument.
     #[cold]
     fn opaque_tail_call(&mut self, callee: &Expr, id: u32, args: &[Expr], written: &[GArg]) -> Option<u32> {
-        if !args.iter().any(|arg| matches!(crate::program::strip_parens(arg), Expr::Closure(..))) {
+        if !args.iter().any(|arg| matches!(crate::program::strip_parens(arg), Expr::Closure(..) | Expr::Path(..) | Expr::MethodCall(..))) {
             return None;
         }
         let (tr, expected, _) = self.opaque_closure_bound(callee)?;
@@ -4478,7 +4496,7 @@ impl Inf<'_> {
             }
         }
         let arguments = args.iter().zip(&sig.params).map(|(arg, &param)| {
-            if matches!(crate::program::strip_parens(arg), Expr::Closure(..))
+            if matches!(crate::program::strip_parens(arg), Expr::Closure(..) | Expr::Path(..) | Expr::MethodCall(..))
                 && let Ty::Param(index) = param
                 && let Some((_, bounds)) = sig.generics.get(index as usize)
             {
@@ -4492,7 +4510,11 @@ impl Inf<'_> {
                 });
                 if let (Some(hint), None) = (hints.next(), hints.next()) {
                     let var = self.known(hint);
-                    return self.expr_expected_var(arg, Some(var));
+                    let actual = self.expr_expected_var(arg, Some(var));
+                    if matches!(crate::program::strip_parens(arg), Expr::Path(..)) {
+                        self.hint_opaque_fn_item(actual, hint);
+                    }
+                    return actual;
                 }
             }
             self.expr(arg)
@@ -5912,7 +5934,15 @@ impl Inf<'_> {
                         None => self.adt_ctor(sid, None, vec![]),
                     }
                 }
-                None => self.fn_path_value(p),
+                None => {
+                    let value = self.fn_path_value(p);
+                    if self.opaque_tail.is_some_and(|(site, _)| std::ptr::eq(site, e))
+                        && let Some((_, _, hint)) = self.opaque_closure_bound(e)
+                    {
+                        self.hint_opaque_fn_item(value, hint);
+                    }
+                    value
+                }
             },
             Expr::Unary(op, x, span) => {
                 let v = self.expr(x);

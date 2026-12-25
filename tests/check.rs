@@ -12706,6 +12706,18 @@ fn main() {
 }
 
 #[test]
+fn opaque_parser_items_keep_their_own_input_and_error_types() {
+    let src = include_str!("acg/opaque_parser_item.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    for item in ["any::<I, u8>", "any::<u32, E>"] {
+        let ds = check(&src.replace(", any)", &format!(", {item})")));
+        assert!(ds.iter().any(|d| d.msg.contains("mismatched types")), "{item}: {ds:?}");
+    }
+}
+
+#[test]
 fn callable_blanket_impl_fills_unwritten_closure_inputs() {
     let source = r#"
 struct Uri;
