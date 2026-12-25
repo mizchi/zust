@@ -4523,6 +4523,49 @@ fn part19_fn_item_subtyping() {
     assert_eq!(check("struct S;\nfn baz(x: &S) -> &S { x }\nfn f<'a>(x: &'a S) -> &'a S {\n    let g: for<'cx> fn(&'cx S) -> &'cx S = baz;\n    g(x)\n}\nfn main() { let s = S; f(&s); }\n"), vec![]);
 }
 
+#[test]
+fn named_closure_calls_only_propagate_captures_in_the_result() {
+    for call in ["get()", "None.or_else(|| get())", "true.then(|| get()).flatten()"] {
+        let src = format!(r#"
+fn f(s: &str) -> Option<&str> {{
+    let mut values = Vec::new();
+    {{
+        let x: Option<&str> = None;
+        let mut flag = s.len() > 0;
+        let get = || match x {{ None if !flag => Some(s), _ => None }};
+        values.push({call});
+    }}
+    values.pop().flatten()
+}}
+fn main() {{}}"#);
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{call}: {ds:?}");
+        let local = src.replace("let x:", r#"let local = String::from("l"); let x:"#);
+        for (invalid, code) in [
+            (local.replace("Some(s)", "Some(local.as_str())"), "E0373"),
+            (local.replace("let x:", "let r = local.as_str(); let x:").replace("Some(s)", "Some(r)"), "E0515"),
+            (src.replace(");\n    }", "); flag = false; get();\n    }"), "E0506"),
+        ] {
+            let ds = check(&invalid);
+            assert!(ds.iter().any(|(_, msg)| msg.contains(code)), "{invalid}: {ds:?}");
+        }
+    }
+
+    // Returning the callable itself keeps even the condition's loan.
+    let ds = check(r#"
+fn f(s: &str) -> Option<&str> {
+    let mut values = Vec::new();
+    {
+        let flag = s.len() > 0;
+        let get = || if flag { Some(s) } else { None };
+        values.push(Some(()).map(|_| get));
+    }
+    values.pop().flatten().unwrap()()
+}
+fn main() {}"#);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("flag")), "{ds:?}");
+}
+
 /// A closure's call holds what the arguments its body makes its result of borrow (`|a| Some(a)`, `let some = Some;`),
 /// as rustc infers the closure's one signature; not those its body only reads or calls with (`|k| m.get(k)`)
 #[test]

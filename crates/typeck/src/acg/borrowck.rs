@@ -521,6 +521,8 @@ pub struct Bk {
     /// value: by the loan, the captured local. A result that cannot hold the closure holds what the local holds, not
     /// the loan (`Some(1).map(|x| (e, x))` with `e: &'static str` returned)
     pub confined_as: HashMap<u32, u32>,
+    /// Hidden local for a named closure call's output -> closure instance.
+    closure_outputs: HashMap<u32, u32>,
     /// Of a closure that only polls a pinned future it captures (bk_confine_pin): a hidden local that stands for
     /// what the pin holds, in the closure's sources, by that local: what the future holds. A result that cannot hold
     /// the closure holds that, as a poll result does, not the pin's loan of the future
@@ -2696,6 +2698,17 @@ impl Bk {
                 }
                 Ev::Def(l, srcs) | Ev::Flow(l, srcs) => {
                     let mut ls = self.resolve(srcs, st);
+                    if let Some(&sid) = self.closure_outputs.get(l) {
+                        let mut held = vec![];
+                        ls.retain(|loan| {
+                            if self.confined.get(loan) != Some(&sid) { return true; }
+                            if let Some(&local) = self.confined_as.get(loan) {
+                                held.extend_from_slice(st.held(local));
+                            }
+                            false
+                        });
+                        ls.extend(held);
+                    }
                     // (a value copied out of what a reference points to: not the loan of the place it was read from,
                     // what that place holds)
                     // (through references too: what the place a reborrow `*r` of the scrutinee holds stands for is
@@ -4727,6 +4740,23 @@ impl Cx<'_> {
         }
         self.bk_ev(Ev::Acc(p, Acc::Borrow(ln), sp));
         Some(ln)
+    }
+
+    /// Keep the closure's full capture set until it is called, and
+    /// propagate only the loans its result may carry after that call.
+    pub(crate) fn bk_closure_output(&mut self, local: u32) -> Option<u32> {
+        let Ty::Struct(sid) = self.bk.locals[local as usize].ty else { return None };
+        if self.bk.confined.is_empty() || !self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid))
+            || !self.bk.confined.values().any(|&owner| owner == sid)
+        {
+            return None;
+        }
+        let id = self.bk.locals.len() as u32;
+        self.bk.locals.push(Local { name: "<result>".into(), ty: Ty::Unit, copy: true, refs: true, mutable: None, decl: super::SP, via_ref: false });
+        self.bk_ev(Ev::Bind(id, true));
+        self.bk_ev(Ev::Def(id, vec![Src::Local(local)]));
+        self.bk.closure_outputs.insert(id, sid);
+        Some(id)
     }
 
     /// A hidden local that holds a `U` copied out of what the local x points to (`*r` with `r: &U`): what x holds, with
