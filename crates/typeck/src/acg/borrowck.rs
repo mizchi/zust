@@ -9077,6 +9077,11 @@ impl Cx<'_> {
         if may_exit(body, 0, true) {
             return None;
         }
+        // A map returning a literal need not retain the input's loans.
+        // Check the entire body above for other exits before using its tail.
+        if matches!(strip_paren(value_tail(body)), Expr::Lit(..)) {
+            return Some(false);
+        }
         // A stateless conversion of an owned copy of a str cannot
         // carry the iterator's loan, even if the output type can borrow.
         if let [(Pat::Ident(false, false, param, None), _)] = params.as_slice()
@@ -9360,6 +9365,15 @@ impl Cx<'_> {
     fn bk_held(&self, e: &Expr, out: &mut Vec<Src>) {
         match e {
             Expr::Paren(x) | Expr::MethodCall(x, ..) => self.bk_held(x, out),
+            Expr::Array(_) | Expr::Repeat(..) => self.bk_direct(e, out),
+            Expr::Macro(..) => {
+                if let Some(srcs) = self.bk.returned_calls.get(&(e as *const Expr as usize)) {
+                    out.extend_from_slice(srcs);
+                }
+            }
+            // Explicitly borrowing the array before iterating it does
+            // not erase the loans held in the copied elements.
+            Expr::Ref(_, x) if matches!(self.peek(x), Some(Ty::Array(..))) => self.bk_direct(x, out),
             // (a reference in a parameter's field (`s.0.iter().copied()` with `s: &Foo<'a>`) holds a region of the
             // parameter's type: for an `impl Trait` that captures none (E0700), the only check that reads it)
             // (not through a `&'static` field of what it points to (`let a = m.a;`), which holds 'static only:
@@ -9413,6 +9427,9 @@ impl Cx<'_> {
                 self.bk_direct(&args[0], out)
             }
             Expr::Macro(..) => {
+                if let Some(srcs) = self.bk.returned_calls.get(&(e as *const Expr as usize)) {
+                    out.extend_from_slice(srcs);
+                }
                 if let Some(&loan) = self.bk.loan_of.get(&(e as *const Expr as usize)) {
                     out.push(Src::Loan(loan));
                 }
@@ -9519,6 +9536,10 @@ impl Cx<'_> {
                     if let Some(cs) = self.bk.referent_copies.get(&(e as *const Expr as usize)) {
                         // (a callback copying out of what a place receiver's references point to: those copies)
                         out.extend(cs.iter().map(|&c| Src::Local(c)));
+                    } else if name == "into_iter" && args.is_empty() && self.edition() >= 2021
+                        && matches!(self.peek(recv), Some(Ty::Array(..)))
+                    {
+                        self.bk_direct(recv, out);
                     } else if rt.is_some_and(prelude) && !made {
                         // (`copied` / `cloned` of an `Option<&T>` take a reference off: what is under it, not the
                         // borrow itself (`parts.first().copied()` holds what parts holds, not a loan of parts). Of an

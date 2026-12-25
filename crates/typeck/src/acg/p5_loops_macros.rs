@@ -2415,7 +2415,19 @@ impl Cx<'_> {
                 let address = self.data_addr_val(data)?;
                 Ok((Some(self.b.ins().load(PTR, mf(), address, 0)), ty))
             }
-            "vec" => self.vec_macro(p, g, expected),
+            "vec" => {
+                let start = self.bk_mark();
+                let value = self.vec_macro(p, g, expected)?;
+                // The element expressions exist only while expanding vec!.
+                // Preserve their loans for the later return-value check.
+                if let Some(call) = original && self.bk_on() && self.bk.in_ret != 0 && self.bk_ty(value.1).1
+                    && let Some(srcs) = self.bk.frames.last().and_then(|frame| frame.get(start..))
+                    && !srcs.is_empty()
+                {
+                    self.bk.returned_calls.insert(call as *const Expr as usize, srcs.to_vec());
+                }
+                Ok(value)
+            }
             "format" | "print" | "println" | "eprint" | "eprintln" | "write" | "writeln" => self.fmt_macro(p, g, &name),
             // `dbg!(e)`: prints `[file:line:col] e = {:#?}` to stderr and returns e
             "dbg" => {
