@@ -30746,7 +30746,7 @@ impl Session {
                                         }
                                     }
                                 }
-                                None if e.ends_with("(E0408)") => errs.extend(e.lines().map(str::to_owned)),
+                                None if e.ends_with("(E0408)") || e.ends_with("(E0506)") || e.ends_with("(E0597)") => errs.extend(e.lines().map(str::to_owned)),
                                 None => errs.push(const_err_line(e, src, &a)),
                             }
                             ok = false;
