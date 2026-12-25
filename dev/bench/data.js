@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798229977770,
+  "lastUpdate": 1798229988420,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -610426,6 +610426,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/d2aaef352283ec8f34095d2a7d4757e77ca2736d"
         },
         "date": 1798224804613,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d3406fbde9b252ea7868aabae3c8f4113217a301",
+          "message": "Bring back the KPIs that went over their ceilings (#2700)\n\n- a fn's key takes each trait import scope's names by one key of them, made once, not every name again for every fn\n- the walks of the trait scopes go over the braces and words they stop at, found once, not over every token twice\n- `env::` / `fs::` paths are found from each `::`, by one memchr search, not by str::match_indices of each name\n- the bounds' arity check reads only the items that write a trait's name where a bound can stand, with `<` after it\n- the placeholders of a build no longer copy the arguments of every instance, which only a check reads\n- a source with no `#`, `!`, `pub` or `::` is not searched for what needs them\n\nThe ceilings of `crates no-op` and `crates edit` go up: the benchmark has one more crate, either (#2592).\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-25T17:29:01Z",
+          "tree_id": "117370f430fb488bb39f9274a6319966fb0fbca2",
+          "url": "https://github.com/mizchi/zust/commit/d3406fbde9b252ea7868aabae3c8f4113217a301"
+        },
+        "date": 1798229986750,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
