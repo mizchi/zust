@@ -5097,7 +5097,7 @@ impl Cx<'_> {
     }
 
     /// The innermost frame's sources from `from` hold local c in place of local l
-    fn bk_replace_src(&mut self, from: usize, l: u32, c: u32) {
+    pub(super) fn bk_replace_src(&mut self, from: usize, l: u32, c: u32) {
         for s in self.bk.frames.last_mut().and_then(|f| f.get_mut(from..)).into_iter().flatten() {
             if *s == Src::Local(l) {
                 *s = Src::Local(c);
@@ -8437,6 +8437,13 @@ impl Cx<'_> {
                     self.bk.dropck_locals.push(l);
                 }
             }
+            // Only the adapter retains the predicate captures.
+            if self.bk_any_confined()
+                && let Ty::Struct(id) = self.bk.locals[l as usize].ty
+                && matches!(self.std_struct_name(id), "Filter" | "TakeWhile" | "SkipWhile" | "Inspect")
+            {
+                self.bk_iter_items(n, srcs);
+            }
             if self.bk.locals[l as usize].refs {
                 // (a local of a type that cannot hold a closure (`let r: Vec<&str> = v.iter().filter(..).collect();`):
                 // not what the closures whose results hold no reference borrow (Bk::confined))
@@ -8602,6 +8609,9 @@ impl Cx<'_> {
         let Some((p, pt)) = self.bk_place(strip_paren(left)) else { return };
         let l = p.local;
         let whole = p.proj.is_empty();
+        if whole {
+            self.bk.iter_items.remove(&l);
+        }
         // (a reference to what holds references (`&mut &u8`): see Ev::Store)
         let deep = matches!(pt, Some(Ty::Ref(_, i)) if self.bk_ty(*i).1);
         // (`*x = ..` / `x.f = ..` through a reference parameter: what is stored outlives the function)

@@ -9413,6 +9413,36 @@ fn part96_self_assoc_types_of_trait_impl_methods() {
 }
 
 #[test]
+fn named_filter_items_keep_input_loans_without_capturing_the_predicate() {
+    let source = r#"
+fn find(xs: &[u8], mut n: u8) -> Option<&u8> {
+    let mut it = xs.iter().filter(|x| **x == n);
+    it.next()
+}
+fn main() {}"#;
+    for valid in [
+        source.to_owned(),
+        source.replace("it.next()", "let (Some(x), None) = (it.next(), it.next()) else { return None }; Some(x)"),
+        source.replace("it.next()", "let x = it.next(); n += 1; x"),
+        source.replace("it.next()", "it.next_back()"),
+        source.replace("filter", "take_while"),
+        source.replace("filter", "skip_while"),
+        source.replace("filter(|x| **x == n)", "inspect(|x| { let _ = **x == n; })"),
+    ] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{valid}: {ds:?}");
+    }
+    for (invalid, message) in [
+        (source.replace("it.next()", "let x = it.next(); n += 1; it.next(); x"), "borrow"),
+        (source.replace("let mut it = xs", "let v = vec![1, 2]; let mut it = v"), "local variable"),
+        (source.replace("filter(|x| **x == n)", "map(|_| &n).filter(|x| **x == 0)"), "outlive"),
+    ] {
+        let ds = check(&invalid);
+        assert!(ds.iter().any(|(_, d)| d.contains(message)), "{invalid}: {ds:?}");
+    }
+}
+
+#[test]
 fn temporary_iterator_result_keeps_the_items_own_borrows() {
     let src = include_str!("acg/iterator_temporary_drop_independent_item.rs");
     errors_at(src, &[], "the iterator drops before the decoder is used again");

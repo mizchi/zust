@@ -8234,6 +8234,19 @@ impl Cx<'_> {
             } else {
                 self.bk_recv_ev(recv, bk_recv_ty, flows)
             };
+            if !self.bk.iter_items.is_empty() && matches!(method, "next" | "next_back" | "nth" | "nth_back")
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                && let Some((place, Some(Ty::Struct(iter)))) = self.bk_place(recv)
+                && place.proj.is_empty()
+                && let Some(&items) = self.bk.iter_items.get(&place.local)
+                && self.prog.assoc_of(Ty::Struct(iter), "Item").is_some_and(|ty| borrowck::holds_no_closure(self.prog, ty))
+                && self.bk.frames.len() == recv_mark.0
+            {
+                // A local initializer uses the receiver frame, while a
+                // direct return also consults the expression's sources.
+                self.bk_replace_src(recv_mark.1, place.local, items);
+                self.bk.referent_copies.insert(e as *const Expr as usize, vec![items]);
+            }
             // (a Copy receiver taken by value, copied out through an overloaded deref the field access makes
             // (`self.mutex.expect(..)` with `self: Pin<&mut Self>`, futures-util's MutexLockFuture::poll): what the
             // place's local holds, not the borrow `deref(&self)` takes of it, as a read of that field (Cx::expr's
