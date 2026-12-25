@@ -11028,26 +11028,7 @@ impl Program {
                 }
             }
             if let Some(xt) = xt {
-                // (an impl whose parameters' bounds hold of what they matched: `impl<T: Marker> From<W<T>> for J` is
-                // not `W<u8>`'s without `u8: Marker`)
-                let hit = |trn: &str, st: Ty, arg: Ty| {
-                    let bounds = self.impl_targ_bounds.get(trn);
-                    self.impl_targs.get(trn).is_some_and(|v| {
-                        v.iter().enumerate().any(|(k, (s, a, n))| {
-                            let mut sol = vec![None; *n];
-                            a.len() == 1
-                                && self.match_ty_exact(*s, st, &mut sol)
-                                && self.match_ty_exact(a[0], arg, &mut sol)
-                                && bounds.and_then(|b| b.get(k)).is_none_or(|bs| {
-                                    bs.iter().zip(&sol).all(|(bs, a)| match a {
-                                        Some(a) if !self.has_param(*a) => bs.iter().all(|b| relaxed_bound(b) || self.implements(*a, b)),
-                                        _ => true,
-                                    })
-                                })
-                        })
-                    })
-                };
-                if t == xt || hit("From", xt, t) || hit("Into", t, xt) {
+                if t == xt || self.conversion_impl_applies("From", xt, t) || self.conversion_impl_applies("Into", t, xt) {
                     return true;
                 }
             }
@@ -21768,6 +21749,41 @@ impl Program {
         None
     }
 
+    /// Match the target and the source with the same substitution, then
+    /// check the bounds of the impl's parameters against it.
+    fn conversion_impl_applies(&self, trn: &str, st: Ty, arg: Ty) -> bool {
+        let bounds = self.impl_targ_bounds.get(trn);
+        self.impl_targs.get(trn).is_some_and(|v| {
+            v.iter().enumerate().any(|(k, (s, a, n))| {
+                let mut sol = vec![None; *n];
+                a.len() == 1
+                    && self.match_ty_exact(*s, st, &mut sol)
+                    && self.match_ty_exact(a[0], arg, &mut sol)
+                    && bounds.and_then(|b| b.get(k)).is_none_or(|bs| {
+                        bs.iter().zip(&sol).all(|(bs, a)| match a {
+                            Some(a) if !self.has_param(*a) => bs.iter().all(|b| relaxed_bound(b) || self.implements(*a, b)),
+                            _ => true,
+                        })
+                    })
+            })
+        })
+    }
+
+    /// An unrelated From impl for a number must not make a more specific
+    /// receiver applicable before autoderef reaches a fallback method.
+    fn numeric_from_bound(&self, target: Ty, bound: &str, names: &[&str], solved: &[Option<Ty>]) -> Option<bool> {
+        if !bound.strip_prefix("From")?.trim_start().starts_with('<') || self.user_traits.contains("From") {
+            return None;
+        }
+        let (_, args) = crate::ast_summary::bound_args(bound)?;
+        let [source] = args.as_slice() else { return None };
+        let source = self.partial_subst(self.resolve_g(source, names).ok()?, solved);
+        if self.has_param(source) || self.names_placeholder(source, 0) || self.mentions_assoc(source) {
+            return None;
+        }
+        Some(prim_from(source, target) || self.conversion_impl_applies("From", target, source))
+    }
+
     /// Check a standard Borrow bound once its target is known, even when
     /// some of the method's other type arguments are still being inferred.
     #[inline]
@@ -21928,6 +21944,13 @@ impl Program {
         let names = std::cell::OnceCell::new();
         sg.generics.iter().zip(&sol).all(|(g, a)| match a {
             Some(a) if !self.has_param(*a) => g.1.iter().all(|b| {
+                if b.starts_with("From") && (a.is_int() || a.is_float())
+                    && let Some(holds) = self.numeric_from_bound(*a, b, names.get_or_init(|| {
+                        sg.generics.iter().map(|g| g.0.as_str()).collect::<Vec<_>>()
+                    }), &sol)
+                {
+                    return holds;
+                }
                 if b.starts_with("Borrow")
                     && let Some(holds) = self.standard_borrow_bound(*a, b, names.get_or_init(|| {
                         sg.generics.iter().map(|g| g.0.as_str()).collect::<Vec<_>>()

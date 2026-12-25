@@ -2919,7 +2919,10 @@ pub fn overwritten_locals(body: &Block) -> Vec<(Pos, String)> {
                 if let Pat::Ident(false, true, name, None) = pat
                     && !name.starts_with('_')
                 {
-                    pending.insert(name.clone(), init.as_ref().map(|_| *pos));
+                    pending.insert(name.clone(), init.as_ref().map(|value| {
+                        let at = crate::parse::expr_pos(value);
+                        if at.line == 0 { *pos } else { at }
+                    }));
                 }
             }
             Stmt::Expr(Expr::Assign(lhs, rhs, _), _) if matches!(&**lhs, Expr::Path(None, _)) => {

@@ -358,24 +358,24 @@ pub fn diff_marker_line(b: &[u8]) -> Option<usize> {
 /// delimiter that does not close the innermost open one takes that one away, and is read again for the next one
 /// down when one of those it would close is open (`fn f() { bar(baz( }`), as rustc recovers; else it is skipped. A
 /// closing delimiter with none open is "unexpected closing delimiter: `}`" there, which rustc reports in place of the
-/// mismatches before it; without one, the first mismatch is "mismatched closing delimiter: `)`" at that delimiter
-/// (where rustc labels it). None when every one matches (an unclosed one at the end is another error)
+/// mismatches before it; without one, the first mismatch is "mismatched closing delimiter: `)`" with spans
+/// for the open and close tokens. None when every one matches (an unclosed one at the end is another error)
 #[inline(never)]
 pub fn delimiter_error(b: &[u8], toks: &[(u8, usize, usize)]) -> Option<String> {
-    let at = |a: usize, what: &str| {
+    let place = |a: usize| {
         let ls = b[..a].iter().rposition(|&x| x == b'\n').map_or(0, |p| p + 1);
         let line = b[..a].iter().filter(|&&x| x == b'\n').count() + 1;
         let col = std::str::from_utf8(&b[ls..a]).map_or(a - ls, |t| t.chars().count()) + 1;
-        format!("{line}:{col}: {what} closing delimiter: `{}`", b[a] as char)
+        format!("{line}:{col}")
     };
-    let mut open: Vec<u8> = vec![];
-    let mut mismatch: Option<usize> = None;
+    let mut open: Vec<usize> = vec![];
+    let mut mismatch: Option<(usize, usize)> = None;
     let mut k = 0;
     while k < toks.len() {
         let (kind, a, _) = toks[k];
         let want = match (kind, b[a]) {
-            (1, c @ (b'(' | b'[' | b'{')) => {
-                open.push(c);
+            (1, b'(' | b'[' | b'{') => {
+                open.push(a);
                 k += 1;
                 continue;
             }
@@ -388,15 +388,15 @@ pub fn delimiter_error(b: &[u8], toks: &[(u8, usize, usize)]) -> Option<String> 
             }
         };
         match open.last() {
-            None => return Some(at(a, "unexpected")),
-            Some(&o) if o == want => {
+            None => return Some(format!("{}: unexpected closing delimiter: `{}`", place(a), b[a] as char)),
+            Some(&o) if b[o] == want => {
                 open.pop();
                 k += 1;
             }
-            Some(_) => {
-                mismatch.get_or_insert(a);
+            Some(&o) => {
+                mismatch.get_or_insert((o, a));
                 open.pop();
-                if !open.contains(&want) {
+                if !open.iter().any(|&i| b[i] == want) {
                     k += 1;
                 }
             }
@@ -404,7 +404,7 @@ pub fn delimiter_error(b: &[u8], toks: &[(u8, usize, usize)]) -> Option<String> 
     }
     // A Unicode lookalike such as a fullwidth parenthesis can itself be
     // the cause of the mismatch. Report the earlier invalid token first.
-    if let Some(pos) = mismatch && !b[..pos].is_ascii() {
+    if let Some((_, pos)) = mismatch && !b[..pos].is_ascii() {
         for &(kind, start, end) in toks.iter().take_while(|t| t.1 < pos) {
             if kind == 0 && !b[start..end].is_ascii()
                 && let Ok(word) = std::str::from_utf8(&b[start..end])
@@ -417,7 +417,13 @@ pub fn delimiter_error(b: &[u8], toks: &[(u8, usize, usize)]) -> Option<String> 
             }
         }
     }
-    mismatch.map(|a| unterminated_literal(b).unwrap_or_else(|| at(a, "mismatched")))
+    mismatch.map(|(o, a)| unterminated_literal(b).unwrap_or_else(|| {
+        if b[o..a].contains(&b'\n') {
+            format!("{}: unclosed delimiter\n{}: mismatched closing delimiter: `{}`", place(o), place(a), b[a] as char)
+        } else {
+            format!("{}: mismatched closing delimiter: `{}`", place(o), b[a] as char)
+        }
+    }))
 }
 
 #[inline(never)]
@@ -628,7 +634,8 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
                     return Err(format!("{}:{col}: expected item after attributes", st.line_at(sp)));
                 }
                 if s[sp..start].strip_prefix(b"default").is_some_and(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)) {
-                    return Err(format!("{}:1: `default` is not followed by an item", st.line_at(sp)));
+                    let col = src[..sp].rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                    return Err(format!("{}:{col}: `default` is not followed by an item", st.line_at(sp)));
                 }
                 return Err(format!(
                     "{}:1: unterminated item in impl block",

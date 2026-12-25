@@ -2877,7 +2877,7 @@ impl Cx<'_> {
     }
 
     /// An inherent `into` whose receiver matches the method probe before conversions.
-    fn inherent_into_on(&self, r: Ty) -> bool {
+    pub(super) fn inherent_into_on(&self, r: Ty) -> bool {
         match r {
             // (a placeholder bounded by a trait of the program's that declares `into`: a bound's method is a candidate
             // of the parameter's own, ahead of std's blanket Into (`t.into()` of a `T: MyInto`))
@@ -6528,7 +6528,10 @@ impl Cx<'_> {
                 // methods (#256))
                 // (and a fn item's or pointer's, `Parser::parse_str(Num::parse, s)` of syn's `impl<F: FnOnce(ParseStream)
                 // -> Result<T>> Parser for F`: the method its type has, through the local)
-                (Some(v), t @ (Ty::Vec(_) | Ty::Ptr(..) | Ty::Fn(_))) => {
+                // A predicate whose type was unknown during probing can now
+                // use bool's then/then_some. Bind the evaluated value once.
+                (Some(v), t) if matches!(t, Ty::Vec(_) | Ty::Ptr(..) | Ty::Fn(_))
+                    || t == Ty::Bool && matches!(method, "then" | "then_some") => {
                     // (the temporary's loan, as prim_trait_method records it: a `&self` result does not outlive it)
                     if let Some(id) = self.prog.prim_self_method(t, method) {
                         if let (Some(Ty::Ref(m, _)), true) = (self.prog.sigs[id as usize].params.first().copied(), self.bk_on()) {
@@ -8429,13 +8432,20 @@ impl Cx<'_> {
         } else {
             false
         };
-        let detached_enum_map = self.bk_on() && method == "map"
+        if self.bk_on() && method == "and_then" && margs.len() == 1 {
+            self.bk_owned_error_map(recv_ty, &margs[0]);
+        }
+        let detached_enum_map = self.bk_on() && matches!(method, "map" | "and_then")
             && self.prog.sigs[id as usize].impl_trait.is_none()
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
             && recv_mark.0 == self.bk.frames.len()
             && self.bk.frames.last().is_some_and(|frame| frame.len() > recv_mark.1)
             && margs.len() == 1
-            && self.bk_enum_map_detached(recv_ty, &margs[0]);
+            && if method == "and_then" {
+                self.bk_selects_capture(recv_ty, &margs[0])
+            } else {
+                self.bk_enum_map_detached(recv_ty, &margs[0])
+            };
         let apart = if ref_rvalue {
             self.ref_recv_apart_begin(recv_mark)
         } else {

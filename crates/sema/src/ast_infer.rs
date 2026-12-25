@@ -5107,7 +5107,9 @@ impl Inf<'_> {
                         } else if seqish(&self.shape[fx as usize]) && seqish(&self.shape[fy as usize]) {
                             self.seq_unify(x, y)
                         } else {
-                            self.unify(l, r)
+                            // PartialEq for references compares the referents.
+                            // A borrowed Vec and a byte string share only their element.
+                            self.seq_unify(l, r)
                         }
                     }
                     _ => self.seq_unify(l, r),
@@ -11811,6 +11813,18 @@ impl Inf<'_> {
             return self.adt(base, vec![r, element]);
         }
         let mut avs = self.argument_vars(args, callee, Some(rv), tf, None, expected);
+        // The prelude's direct lookup methods take &K. For std's
+        // borrowed lookup the query instead has type &Q with K: Borrow<Q>.
+        // An unsized Q cannot be the stored key. Leave K to insertions
+        // and other uses, while retaining the method's result constraints.
+        if avs.len() == 1 && matches!(n, "get" | "get_mut" | "get_key_value" | "contains_key" | "remove")
+            && let Some(base) = sid.map(|s| self.prog.base_of(s))
+            && self.prog.structs[base as usize].name == "HashMap"
+            && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+            && matches!(self.resolve(avs[0]), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_))))
+        {
+            avs[0] = self.var();
+        }
         // (std's Rc / Arc's Ord `max` / `min`, at the pointer's step (above): the receiver's type, and the argument one
         // of it, so a field of the result is reached through the deref, `p.max(q).tag`)
         if callee.is_none() && tf.is_empty() && matches!(n, "max" | "min") && avs.len() == 1

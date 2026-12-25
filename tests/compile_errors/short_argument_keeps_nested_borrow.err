@@ -1,1 +1,1 @@
-15:5: cannot assign to `value` because it is borrowed (at 12:34)
+15:5: cannot assign to `value` because it is borrowed (at 12:34) (E0506)
