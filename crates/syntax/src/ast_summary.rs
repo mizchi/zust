@@ -6459,8 +6459,10 @@ fn summarize_trait(sm: &mut Summary, n: &String, g: &Generics, supers: &Vec<Boun
             if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, crate::parse::GArg::Bind(..)))) && !sup.iter().any(|x| x == "#Eq") {
                 sup.push("#Eq".to_string());
             }
-            // Callable bounds on Self also govern method feature gating.
-            if from_where && !p.segs.last().is_some_and(|s| matches!(s.name.as_str(), "Fn" | "FnMut" | "FnOnce")) {
+            // A plain `where Self: Parent` implies the same supertrait as
+            // `: Parent`. Keep type arguments on the parameterized path.
+            // Callable bounds also govern method feature gating.
+            if from_where && !p.segs.last().is_some_and(|s| s.args.is_empty() || matches!(s.name.as_str(), "Fn" | "FnMut" | "FnOnce")) {
                 continue;
             }
             if let Some(s) = p.segs.last() {

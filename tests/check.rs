@@ -20028,3 +20028,116 @@ fn vec_inference_keeps_competing_sources_ambiguous() {
     let diagnostics = check(&two_writers);
     assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer")), "{diagnostics:?}");
 }
+
+#[test]
+fn where_self_bound_implies_the_parent_of_a_blanket_impl() {
+    let source = r#"
+trait Ranged { type Value; }
+trait Discrete where Self: Ranged { fn first(&self) -> Self::Value; }
+trait Inverse: Ranged { fn unmap(&self) -> Self::Value; }
+impl<T: Discrete> Inverse for T {
+    fn unmap(&self) -> Self::Value { self.first() }
+}
+struct Axis;
+impl Ranged for Axis { type Value = i32; }
+impl Discrete for Axis { fn first(&self) -> i32 { 42 } }
+fn main() { assert_eq!(Axis.unmap(), 42); }
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (invalid, missing) in [
+        (source.replace("impl Ranged for Axis { type Value = i32; }", ""), "Axis: Ranged"),
+        (source.replace("where Self: Ranged", "").replace("first(&self) -> Self::Value", "first(&self) -> i32")
+            .replace("self.first()", "panic!()"), "T: Ranged"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(missing)), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn filter_predicates_are_dropped_when_collected_even_if_items_can_hold_closures() {
+    let check = |src: &str| Session::new(Options { edition: 2015, jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(r#"
+struct Entry<'a> { name: &'a str, callback: Option<Box<dyn Fn() + 'a>> }
+fn selected<'a>(items: &'a [Entry<'a>]) -> Vec<&'a Entry<'a>> {
+    let result;
+    {
+        let key = String::from("x");
+        result = items.iter().filter(|row| row.name == key.as_str()).collect::<Vec<_>>();
+    }
+    result
+}
+fn main() { assert_eq!(selected(&[Entry { name: "x", callback: None }]).len(), 1); }
+"#);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let lazy = check(r#"
+fn main() {
+    let result;
+    {
+        let key = String::from("x");
+        result = ["x"].iter().filter(|row| **row == key.as_str());
+    }
+    println!("{}", result.count());
+}
+"#);
+    assert!(lazy.iter().any(|d| d.msg.contains("does not live long enough")), "{lazy:?}");
+    let escaping = check(r#"
+fn leak<'a>() -> Vec<&'a str> {
+    let key = String::from("x");
+    ["x"].iter().filter(|row| **row == key.as_str()).map(|_| key.as_str()).collect::<Vec<_>>()
+}
+fn main() { let _ = leak(); }
+"#);
+    assert!(escaping.iter().any(|d| d.msg.contains("E0373")), "{escaping:?}");
+}
+
+#[test]
+fn legacy_object_lifetimes_survive_an_option_return_type() {
+    let source = r#"
+trait Arg<'a, 'b> { fn name(&self) -> &'b str; }
+struct Parser<'a, 'b> { args: Vec<Box<Arg<'a, 'b> + 'a>> }
+impl<'a, 'b> Parser<'a, 'b> {
+    fn first(&self) -> Option<&Arg<'a, 'b>> {
+        self.args.first().map(|x| &**x)
+    }
+}
+fn main() {
+    let parser = Parser { args: vec![] };
+    assert!(parser.first().is_none());
+}
+"#;
+    let check = |src: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+    for edition in [2015, 2018] {
+        let diagnostics = check(source, edition);
+        assert!(diagnostics.is_empty(), "{edition}: {diagnostics:?}");
+        assert!(!check(&source.replace("Option<&Arg<'a, 'b>>", "Option<&Arg>"), edition).is_empty());
+    }
+    assert!(!check(source, 2021).is_empty());
+    let explicit = source.replace("Box<Arg", "Box<dyn Arg").replace("&Arg", "&dyn Arg");
+    let diagnostics = check(&explicit, 2021);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn filter_map_removal_preserves_the_stored_values_loans() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = include_str!("acg/filter_map_removal.rs");
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let escaping = source.replace("let keys = vec!", "let local = String::from(\"held\"); let keys = vec!")
+        .replace("Link { name: s }", "Link { name: local.as_str() }");
+    let diagnostics = check(&escaping);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("local")), "{diagnostics:?}");
+    let borrowed = r#"
+fn main() {
+    let items = vec![1u32];
+    let refs = items.iter().filter_map(|n| Some(n)).collect::<Vec<_>>();
+    drop(items);
+    println!("{}", refs[0]);
+}
+"#;
+    let diagnostics = check(borrowed);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("borrowed")), "{diagnostics:?}");
+}
