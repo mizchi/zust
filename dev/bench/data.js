@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798229967433,
+  "lastUpdate": 1798229977770,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -505553,6 +505553,85 @@ window.BENCHMARK_DATA = {
           {
             "name": "parity 一致の平均",
             "value": 92.119,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "d3406fbde9b252ea7868aabae3c8f4113217a301",
+          "message": "Bring back the KPIs that went over their ceilings (#2700)\n\n- a fn's key takes each trait import scope's names by one key of them, made once, not every name again for every fn\n- the walks of the trait scopes go over the braces and words they stop at, found once, not over every token twice\n- `env::` / `fs::` paths are found from each `::`, by one memchr search, not by str::match_indices of each name\n- the bounds' arity check reads only the items that write a trait's name where a bound can stand, with `<` after it\n- the placeholders of a build no longer copy the arguments of every instance, which only a check reads\n- a source with no `#`, `!`, `pub` or `::` is not searched for what needs them\n\nThe ceilings of `crates no-op` and `crates edit` go up: the benchmark has one more crate, either (#2592).\n\n\nClaude-Session: https://claude.ai/code/session_01DA4Gomt4TN2qYGjxWecbd2\n\nCo-authored-by: Claude <noreply@anthropic.com>",
+          "timestamp": "2026-12-25T17:29:01Z",
+          "tree_id": "117370f430fb488bb39f9274a6319966fb0fbca2",
+          "url": "https://github.com/mizchi/zust/commit/d3406fbde9b252ea7868aabae3c8f4113217a301"
+        },
+        "date": 1798229976253,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.923,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 93.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 82.5,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 90.625,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 84.848,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 92.857,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 86.667,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 92.075,
             "unit": "%"
           }
         ]
