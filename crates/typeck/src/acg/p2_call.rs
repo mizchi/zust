@@ -17609,6 +17609,13 @@ impl Cx<'_> {
                         let consumed = eager_map && matches!(source, borrowck::Src::Loan(loan)
                             if self.bk.confined.get(&loan).is_some_and(|&owner| r.as_ref().is_ok_and(|value| value.1 == Ty::Struct(owner))));
                         let source = if filter_callback_captures || consumed { self.bk_unconfined(source) } else { Some(source) };
+                        // A consumed callback may call a captured closure. Its
+                        // result can carry the inner closure's output loans.
+                        let source = match source {
+                            Some(borrowck::Src::Local(local)) if callback_output
+                                && let Some(output) = self.bk_closure_output(local) => Some(borrowck::Src::Local(output)),
+                            _ => source,
+                        };
                         if let Some(source) = source {
                             // A returned call can carry the callback's output even though
                             // the callback type itself does not occur in the result.
