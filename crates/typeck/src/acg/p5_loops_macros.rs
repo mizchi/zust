@@ -1014,6 +1014,13 @@ impl Cx<'_> {
         {
             let mut srcs = vec![];
             self.bk_direct_pub(expr, &mut srcs);
+            // Advancing the iterator reads its remaining elements even
+            // when this iteration's binding goes unused. The read at the
+            // loop head lets an unconditional break end the borrow early.
+            if !srcs.is_empty() {
+                temp = Some(self.bk.call_temps.len());
+                self.bk_call_temp_all(&srcs);
+            }
             items = Some(srcs);
         }
         // (an entry for every loop, empty for one over a value: its items hold nothing of an enclosing loop's)
@@ -1305,6 +1312,7 @@ impl Cx<'_> {
                 && matches!(&**fpat, Pat::Tuple(parts) if parts.iter().all(|part|
                     matches!(part, Pat::Ident(false, _, _, None) | Pat::Wild | Pat::Rest)));
             let saved_zip = zip.then(|| self.bk.zip_for_sources.replace((zip_expr as *const Expr as usize, None)));
+            let first_loan = self.bk.loans.len();
             let r = self.expr(src_e, None);
             let zip_sources = saved_zip.and_then(|saved| std::mem::replace(&mut self.bk.zip_for_sources, saved))
                 .and_then(|(_, sources)| sources);
@@ -1326,7 +1334,12 @@ impl Cx<'_> {
             }
             self.bind("__exr_it".into(), t, v);
             self.bk_def_named("__exr_it", &srcs, src_e);
-            self.bk_iter_items("__exr_it", &srcs);
+            // The iterator keeps the vector borrowed until the loop exits.
+            // A mapped item can copy the reference stored in the vector.
+            let excluded = if self.bk_on() {
+                self.map_storage_loans(&self.collected_map_slots(zip_expr), first_loan)
+            } else { Vec::new() };
+            self.bk_iter_items_excluding("__exr_it", &srcs, &excluded);
             // Give diagnostics on the synthesized next call the loop
             // pattern's position, with the iterable as a fallback.
             let mut iter = path_expr("__exr_it");
@@ -2783,11 +2796,9 @@ impl Cx<'_> {
             "matches" => {
                 let (e, pat, guard) = crate::ast_closure::matches_parts_in(g, self.mbase).ok_or("matches!: cannot parse `(expr, pattern)`")?;
                 // (use the same expression type inference read, if there is one: its type records are looked up by address)
-                let e: &Expr = match self.macro_args_of(g) {
-                    Some(v) if !v.is_empty() => v[0],
-                    _ => self.keep_expr(e),
-                };
-                let guard: Option<&Expr> = guard.map(|g| self.keep_expr(g));
+                let kept = self.macro_args_of(g);
+                let e = kept.as_ref().and_then(|v| v.first()).copied().unwrap_or_else(|| self.keep_expr(e));
+                let guard = kept.as_ref().and_then(|v| v.get(1)).copied().or_else(|| guard.map(|g| self.keep_expr(g)));
                 // (a reparsed expression: type inference records are looked up by position)
                 self.in_fmt_args += 1;
                 let expected = self.qualified_pattern_literal_ty(e, &[&pat]);
@@ -2806,8 +2817,7 @@ impl Cx<'_> {
                 self.pat_bind(&pat, place, BindMode::Move)?;
                 self.owned.truncate(n_owned);
                 if let Some(g) = guard {
-                    let (c, _) = self.expr(g, Some(Ty::Bool))?;
-                    if let Some(c) = c {
+                    if let Some(c) = self.guard_condition(g)? {
                         self.require(c, no);
                     }
                 }
@@ -3473,7 +3483,7 @@ impl Cx<'_> {
         if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
             let (tag, ct) = (clif_ty(sd.tag).unwrap(), clif_ty(scalar).unwrap());
             let raw = self.b.ins().load(ct, mf(), addr, offset + at as i32);
-            let none = self.b.ins().iconst(ct, none as i64);
+            let none = self.int_const(scalar, i128::from(none));
             let cond = if empty == 0 { IntCC::NotEqual } else { IntCC::Equal };
             let some = self.b.ins().icmp(cond, raw, none);
             return if tag == types::I8 { some } else { self.b.ins().uextend(tag, some) };
@@ -3487,8 +3497,7 @@ impl Cx<'_> {
         if self.prog.tagless_enum(inst) { return; }
         if let Some((at, scalar, none, empty)) = sd.discriminant_niche() {
             if discr == i128::from(empty) {
-                let ct = clif_ty(scalar).unwrap();
-                let value = self.b.ins().iconst(ct, none as i64);
+                let value = self.int_const(scalar, i128::from(none));
                 self.b.ins().store(mf(), value, addr, at as i32);
             }
             return;
@@ -3510,6 +3519,22 @@ impl Cx<'_> {
     fn try_operand_hint(&self, operand: &Expr, output: Option<Ty>) -> Option<Ty> {
         let operand = strip_paren(operand);
         let known = |&ty: &Ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty);
+        // The collection around a tuple comes from the outer context,
+        // even if a Result alias hides it behind a placeholder (R<_>).
+        if let Expr::MethodCall(_, method, generics, args, _) = operand
+            && method == "collect" && args.is_empty()
+            && let Some(out @ Ty::Struct(vector)) = output
+            && self.std_struct_name(vector) == "Vec"
+            && let [GArg::Ty(target)] = generics.as_slice()
+            && let Ok(Ty::Struct(wrapper)) = self.parse_ty(target)
+            && matches!(self.std_struct_name(wrapper), "Result" | "Option")
+        {
+            let mut args = self.prog.structs[wrapper as usize].args.clone();
+            if args.first() == Some(&Ty::Param(crate::program::HOLE)) {
+                args[0] = out;
+                return self.prog.instantiate(self.prog.base_of(wrapper), args).ok().map(Ty::Struct);
+            }
+        }
         if let Expr::MethodCall(receiver, method, generics, args, _) = operand
             && method == "try_into" && generics.is_empty() && args.is_empty()
             && let Some(target) = output.filter(known)
@@ -6272,6 +6297,21 @@ impl Cx<'_> {
                 return self.expr(ne, _expected);
             }
         }
+        // (`Info::default` as a value, of a type whose Default is a derive's or std's, which has no fn of the name
+        // (`repeat_with(Info::default)`, `unwrap_or_else(Vec::default)`): the prelude's `__exr_default::<Info>`, whose
+        // body the code generator makes for the type, as a call `Info::default()` is)
+        if q.is_none() && segs.len() >= 2 && segs.last().is_some_and(|s| s == "default")
+            && p.segs.last().unwrap().args.is_empty() && self.lookup(&segs[0]).is_none()
+            && (segs.len() == 2 || self.strip_mods_path(p).is_some_and(|q| q.segs.len() == 2))
+        {
+            let syn = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: p.global, segs: p.segs[..p.segs.len() - 1].to_vec(), pos: p.pos });
+            if let (Some(_), Some(&id)) = (self.parse_ty(&syn).ok().filter(|&t| self.prog.implements(t, "Default")), self.prog.index.get("__exr_default")) {
+                let mut np = crate::acg::path_of("__exr_default");
+                np.segs[0].args = vec![crate::parse::GArg::Ty(syn)];
+                let ne: &Expr = self.keep_expr(Expr::Path(None, np));
+                return self.fn_value(ne, id, _expected);
+            }
+        }
         // `crate::...::NAME` (const / static) by its last segment
         if segs.len() >= 2 && matches!(segs[0].as_str(), "crate" | "self") {
             let e: &Expr = self.keep_expr(path_expr(&p.segs.last().unwrap().name));
@@ -6331,18 +6371,6 @@ impl Cx<'_> {
                 Err(er) if er.ends_with("(unsupported path)") => unsupported_path(q.as_deref(), p),
                 r => r,
             };
-        }
-        // (`Info::default` as a value, of a type whose Default is a derive's or std's, which has no fn of the name
-        // (`repeat_with(Info::default)`, `unwrap_or_else(Vec::default)`): the prelude's `__exr_default::<Info>`, whose
-        // body the code generator makes for the type, as a call `Info::default()` is)
-        if q.is_none() && segs.len() == 2 && segs[1] == "default" && p.segs[1].args.is_empty() && self.lookup(&segs[0]).is_none() {
-            let syn = crate::parse::Ty::Path(None, crate::parse::Path { call_origin: None, global: false, segs: p.segs[..1].to_vec(), pos: p.pos });
-            if let (Some(_), Some(&id)) = (self.parse_ty(&syn).ok().filter(|&t| self.prog.implements(t, "Default")), self.prog.index.get("__exr_default")) {
-                let mut np = crate::acg::path_of("__exr_default");
-                np.segs[0].args = vec![crate::parse::GArg::Ty(syn)];
-                let ne: &Expr = self.keep_expr(Expr::Path(None, np));
-                return self.fn_value(ne, id, _expected);
-            }
         }
         // (`<S as Tr>::m` as a value: the impl's method, as for a call; asked only here, past every other reading)
         if let Some(q) = q {

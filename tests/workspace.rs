@@ -1431,6 +1431,51 @@ fn crate_cfgs_and_env() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Use a standalone process so the parallel scheduler can fork. The test
+/// runner itself has other threads and deliberately takes the serial path.
+#[test]
+fn parallel_workspace_interfaces_follow_the_dependency_graph() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_parallel_meta_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let put = |file: &str, source: &str| std::fs::write(dir.join(file), source).unwrap();
+    put("ws.txt", "lib leaf leaf.rs edition=2021\nlib left left.rs leaf edition=2021\nlib right right.rs leaf edition=2021\nbin app app.rs left right edition=2021\n");
+    put("leaf.rs", "pub fn leaf() -> u32 { 42 }");
+    put("left.rs", "pub fn left() -> u32 { leaf::leaf() + 1 }");
+    put("right.rs", "pub fn right() -> u32 { leaf::leaf() * 2 }");
+    put("app.rs", r#"fn main() { println!("{}", left::left() + right::right()); }"#);
+    let build = |out: &str, jobs: &str, extra: &[&str], expected: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .current_dir(&dir)
+            .env("ZUSTC_RMETA", "1")
+            .env("ZUSTC_RMETA_VERIFY", "1")
+            .args(["build", "ws.txt", "-o", out, "-j", jobs])
+            .args(extra).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let (got, _, code) = run(&dir.join(out).join("app"), &dir, 0);
+        assert_eq!((got.as_str(), code), (expected, Some(0)));
+    };
+    build("serial", "1", &[], "127\n");
+    build("parallel", "4", &[], "127\n");
+    build("uncached", "4", &["--no-cache"], "127\n");
+    for file in ["leaf.rmeta", "left.rmeta", "right.rmeta"] {
+        let bytes = |out: &str| std::fs::read(dir.join(out).join(file)).unwrap();
+        assert!(bytes("serial") == bytes("parallel"), "{file}");
+        assert!(!dir.join("uncached").join(file).exists());
+    }
+    // Only the application is stale. Two fresh siblings need their
+    // interfaces reconstructed from the same cached dependency.
+    for file in ["left.rmeta", "right.rmeta"] {
+        std::fs::remove_file(dir.join("parallel").join(file)).unwrap();
+    }
+    put("app.rs", r#"fn main() { println!("{}", left::left() + right::right() + 1); }"#);
+    build("parallel", "4", &[], "128\n");
+    assert!(dir.join("parallel/left.rmeta").exists() && dir.join("parallel/right.rmeta").exists());
+    put("leaf.rs", "pub fn leaf() -> u32 { 11 }");
+    build("parallel", "4", &[], "35\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// What serde_core's lib.rs does with its modules: a `#[macro_use] mod` whose macros the rest of the root calls (it
 /// goes where it is declared), and a macro that declares `pub mod de;` (de.rs beside the file that calls it).
 /// `zustc check` reports a line of the root as the root's own line, past the module put in its place; and edition

@@ -1367,9 +1367,12 @@ impl<'p> Solver<'p> {
     }
     /// The generic fns' values that calls through them gave all their types: the instance's fn pointer
     pub fn finish_gen_fns(&mut self) {
+        self.finish_gen_fns_from(0);
+    }
+    pub(crate) fn finish_gen_fns_from(&mut self, start: usize) {
         let iv = self.intrinsic_vals.clone();
         let intrinsic: Vec<u32> = iv.into_iter().map(|v| self.find(v)).collect();
-        for k in 0..self.gen_fns.len() {
+        for k in start..self.gen_fns.len() {
             let (v, _, Some((ps, rv))) = self.gen_fns[k].clone() else { continue };
             let r = self.find(v);
             if self.shape[r as usize].is_some() || intrinsic.contains(&r) {
@@ -5088,13 +5091,22 @@ impl<'p> Solver<'p> {
     pub fn ready_collects(&mut self) {
         let cs = std::mem::take(&mut self.collects);
         for (recv, r) in cs {
+            self.queue_collect(recv, r, true);
+        }
+    }
+
+    /// Resolve an explicit collection shape before its consumer can coerce
+    /// a borrowed item. Other pending collections may still need context.
+    pub fn queue_collect(&mut self, recv: u32, r: u32, written: bool) {
+        if written {
             let root = self.find(r);
             let known = matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Bx(_) | Shape::Known(Ty::Struct(_) | Ty::Box(_))));
             let rr = self.find(recv);
-            if !known || self.shape[rr as usize].is_none() || !self.collect_into(recv, r) {
-                self.collects.push((recv, r));
+            if known && self.shape[rr as usize].is_some() && self.collect_into(recv, r) {
+                return;
             }
         }
+        self.collects.push((recv, r));
     }
 
     /// A `collect`'s elements from its iterator's item (false: not known yet)

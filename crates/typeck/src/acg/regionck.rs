@@ -8156,6 +8156,14 @@ impl Cx<'_> {
             let mut tree = vec![r];
             tree.extend_from_slice(&rtr[k..]);
             tree
+        } else if let (Ty::Struct(sid), Expr::MethodCall(_, name, _, _, _)) = (t, e)
+            && matches!(name.as_str(), "to_vec" | "to_owned") && self.std_struct_name(sid) == "Vec"
+            && let Ty::Slice(elem) | Ty::Array(elem, _) = lt
+            && prog.structs[sid as usize].args.as_slice() == [*elem] && rtr.len() - k == n
+        {
+            // Copying the elements preserves their lifetimes independently
+            // of the borrow of the source slice.
+            rtr[k..].to_vec()
         } else if let (Ty::Struct(sid), Expr::MethodCall(_, name, _, args, _)) = (t, e)
             && name == "split" && prog.structs[prog.base_of(sid) as usize].name == "SplitChars"
         {

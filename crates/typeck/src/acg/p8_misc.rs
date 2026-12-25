@@ -145,6 +145,11 @@ impl Cx<'_> {
                 if self.prog.structs[sid as usize].args.get(..2) == Some(&[**k, **v][..])));
         self.bind("__exr_ext".into(), t, v);
         self.bk_def_named("__exr_ext", &srcs, iter_e.unwrap_or(arg));
+        // Keep the iterator alive through the call. As in a for loop,
+        // only the items can pass borrows to the destination collection.
+        if item.is_some_and(|ty| borrowck::holds_no_closure(self.prog, ty)) {
+            self.bk_iter_items("__exr_ext", &srcs);
+        }
         let r = Expr::Paren(receiver.clone());
         let method = if by_ref { "__extend_ref" } else if pair_refs { "__extend_pair_refs" } else { "extend" };
         let e = mcall(r, method, vec![path_expr("__exr_ext")]);

@@ -1,0 +1,4 @@
+None 3
+Some("αβ") Some("x🎵")
+Some("")
+Some([0, 1, 2]) None

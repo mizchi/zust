@@ -12,8 +12,8 @@ cache	2015.0	0.5	cf5550ec
 LSP session	4.3565	1	cf5550ec
 traits check	263.419	0.5	cf5550ec
 traits edit	257.794	0.5	cf5550ec
-crates no-op	2.856	2	cf5550ec
-crates edit	11.222	0.5	cf5550ec
+crates no-op	3.337	2	a123d55a
+crates edit	13.599	0.5	a123d55a
 patterns check	208.105	0.5	cf5550ec
 patterns edit	209.015	0.5	cf5550ec
 rw errors no-op	5.016	2	cf5550ec
@@ -21,7 +21,7 @@ rw errors edit-app	208.672	0.5	cf5550ec
 rw errors edit-type	251.739	0.5	cf5550ec
 rw derive no-op	7.217	2	cf5550ec
 rw derive edit-app	6819.029	0.5	cf5550ec
-rw derive edit-type	1820.664	0.5	cf5550ec
+rw derive edit-type	1782.109	0.5	6eeb1184
 rw async no-op	14.298	2	b7758230
 rw async edit-app	3992.562	0.5	b7758230
 rw async edit-type	2560.028	0.5	b7758230

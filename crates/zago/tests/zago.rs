@@ -1254,6 +1254,15 @@ pub fn {name}(_: TokenStream) -> TokenStream {{ "{value}u32".parse().unwrap() }}
     assert_eq!(got, expected);
     assert!(err.contains("proc-macro worker first_macro built by zustc"), "{err}");
     assert!(err.contains("proc-macro worker second_macro built by zustc"), "{err}");
+    // Both workers need the compiler's shim. Neither needs the other
+    // worker's object or its generated dispatch code.
+    assert_eq!(err.matches("reused host libraries: 1").count(), 1, "{err}");
+    let target = sc.0.join("uncached");
+    let (ok, got, err) = zago_no_server(&["run", "--offline", "--time", "--no-cache"], &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(got, expected);
+    assert!(!target.join("zust/debug/proc-macro-deps").exists());
+    assert!(!err.contains("reused host libraries: 1"), "{err}");
 }
 
 #[test]
@@ -2451,6 +2460,64 @@ pub fn run<T: 'static>(v: &Vec<T>) { crate::warn::hoisted(v); }
     let (ok, actual, err) = zago_no_server(&["run", "--offline"], &manifest, &sc.0.join("zust"));
     assert!(ok, "{err}");
     assert_eq!(actual, expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn rustc_build_dependency_uses_workspace_profile_and_reports_exit_status() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sc = Scratch::new("host-profile");
+    let workspace = |level| format!(r#"[workspace]
+members = ["app", "gen"]
+resolver = "2"
+[profile.dev.package.gen]
+opt-level = {level}
+[profile.release.package.gen]
+opt-level = "s"
+"#);
+    sc.write(&[
+        ("Cargo.toml", &workspace(3)),
+        ("app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[build-dependencies]\ngen={path='../gen'}\n"),
+        ("app/build.rs", r#"fn main() { println!("cargo:rustc-env=VALUE={}", gen::value()); }"#),
+        ("app/src/main.rs", r#"fn main() { println!("{}", env!("VALUE")); }"#),
+        ("gen/Cargo.toml", "[package]\nname='gen'\nversion='0.1.0'\nedition='2021'\n"),
+        ("gen/src/lib.rs", "pub fn value() -> i32 { 7 }"),
+        ("wrapper.sh", r#"#!/bin/sh
+if [ "$3" = gen ]; then
+    if [ "$KILL_GEN" = 1 ]; then kill -9 $$; fi
+    for arg in "$@"; do
+        case "$arg" in opt-level=*) echo "$arg" >> "$LOG";; esac
+    done
+fi
+exec "$@"
+"#),
+    ]);
+    let manifest = sc.0.join("app/Cargo.toml");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &sc.0.join("cargo-target"));
+    assert!(ok, "{err}");
+    let wrapper = sc.0.join("wrapper.sh");
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = sc.0.join("calls");
+    let build = |release: bool, kill: bool| {
+        let mut cmd = Command::new(ZAGO);
+        cmd.args(["build", "--build-script-compiler", "rustc", "--manifest-path"]).arg(&manifest)
+            .env("CARGO_TARGET_DIR", sc.0.join(if kill { "cold" } else { "target" }))
+            .env("RUSTC_WRAPPER", &wrapper).env_remove("RUSTC_WORKSPACE_WRAPPER")
+            .env("KILL_GEN", if kill { "1" } else { "0" }).env("LOG", &log);
+        if release { cmd.arg("--release"); }
+        run(&mut cmd)
+    };
+    for release in [false, false, true] {
+        let (ok, _, err) = build(release, false);
+        assert!(ok, "{err}");
+    }
+    sc.write(&[("Cargo.toml", &workspace(2))]);
+    let (ok, _, err) = build(false, false);
+    assert!(ok, "{err}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "opt-level=3\nopt-level=s\nopt-level=2\n");
+    let (ok, _, err) = build(false, true);
+    assert!(!ok && err.contains("gen v0.1.0") && err.contains("signal: 9"), "{err}");
 }
 
 /// rustc's host libraries are named by what they are built from: a proc macro whose dependency has a build script

@@ -1466,7 +1466,7 @@ impl Cx<'_> {
     /// Indexing and get/get_mut need the same evaluation order when the
     /// range is returned by a call. Bind it once before reading its fields.
     pub(crate) fn call_range_parts(&self, b: &Expr, k: &Expr) -> Option<(Vec<Stmt>, Box<Expr>, Expr)> {
-        if !matches!(strip_paren(k), Expr::MethodCall(..) | Expr::Call(..)) {
+        if !matches!(strip_paren(k), Expr::MethodCall(..) | Expr::Call(..) | Expr::Block(..)) {
             return None;
         }
         let Some(Ty::Struct(sid)) = self.peek(k) else { return None };
@@ -3966,7 +3966,9 @@ impl Cx<'_> {
                 // (`o.try_into()?` / `o.try_into().ok()?` for an integer the use asks for: that integer, as for
                 // `.try_into().unwrap()`. An argument of a path call made a method call (`u8::checked_mul(x,
                 // o.try_into().ok()?)`, #306) is lowered from a copy, which has no inference record of its own)
-                if let Some(t) = expected.filter(|t| t.is_int()) {
+                // The same context supplies N for a slice converted into
+                // an array, e.g. u64::from_le_bytes(bytes.try_into().ok()?).
+                if let Some(t) = expected.filter(|t| t.is_int() || matches!(t, Ty::Array(..))) {
                     let inner = match strip_paren(x) {
                         Expr::MethodCall(r, m, _, a, _) if m == "ok" && a.is_empty() => strip_paren(r),
                         y => y,
@@ -6302,6 +6304,17 @@ impl Cx<'_> {
                                     _ => None,
                                 }).collect();
                                 let (name, place) = (l.name.clone(), self.place_ty(l.ty, &lo.place.proj));
+                                // The capture of an &mut receiver is a reborrow
+                                // of *self. A static method result can outlive it.
+                                if let (Ty::Ref(_, receiver), [borrowck::Proj::Deref(_)]) = (l.ty, lo.place.proj.as_slice())
+                                    && crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
+                                        matches!(mode, crate::ast_closure::CaptureBorrow::Receiver)
+                                            && self.bk_capture_method_on(call, *receiver).is_some_and(|id| self.static_result(&self.prog.sigs[id as usize]))
+                                    })
+                                {
+                                    self.bk_confine_capture(c as *const Expr as usize, Some(ln), lo.place.local, sid);
+                                    continue;
+                                }
                                 if place.is_some_and(|place| crate::ast_closure::capture_discarded_calls_only(c, &name, &fs, &|call| self.bk_receiver_apart(call, place, fs.len()))) {
                                     self.bk.confined.insert(ln, sid);
                                     continue;
@@ -6344,6 +6357,7 @@ impl Cx<'_> {
                         let Some(lt) = self.place_ty(lt, &lo.place.proj) else { continue };
                         let local = lo.place.local;
                         let mutable = lo.mutable;
+                        if fs.is_empty() && self.bk_called_capture(c, local, &name, Some(ln), sid) { continue; }
                         if (fs.is_empty() && static_call == Some(name.as_str())) || self.bk_captureless_callable_receiver(c, &name, &fs) {
                             self.bk.eager_callback_loans.push(ln);
                             continue;
@@ -6376,6 +6390,10 @@ impl Cx<'_> {
                             continue;
                         }
                         let (copy, refs) = self.bk_ty(lt);
+                        if !mutable && fs.is_empty() && !refs && self.bk_slice_of_other_capture(c, &name) {
+                            self.bk.confined.insert(ln, sid);
+                            continue;
+                        }
                         // Mapping a captured Option or Result by value can pass
                         // on the references it holds, but cannot return the
                         // borrow of the slot that the callback reads it from.
@@ -6419,7 +6437,10 @@ impl Cx<'_> {
                                     && self.prog.user_trait_methods("clone").is_empty(),
                                 _ => false,
                             };
-                            if crate::ast_closure::index_copy_uses_only(c, &name, &cloned) {
+                            if crate::ast_closure::index_copy_uses_only(c, &name, &cloned)
+                                || (matches!(lt, Ty::Array(..)) || matches!(lt, Ty::Struct(s) if self.std_struct_name(s) == "Vec"))
+                                    && element.is_some_and(|t| self.bk_copies_capture_items(c, &name, t))
+                            {
                                 self.bk.confined.insert(ln, sid);
                                 self.bk.confined_as.insert(ln, local);
                                 continue;
@@ -6430,6 +6451,8 @@ impl Cx<'_> {
                             crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt, false)
                                 || self.bk_static_method_receiver(call),
                             crate::ast_closure::CaptureBorrow::MutableArgument(i) => self.bk_short_mutable_method_arg(call, i),
+                            crate::ast_closure::CaptureBorrow::Comparison => fs.is_empty() && self.bk_key_comparison(call, lt),
+                            crate::ast_closure::CaptureBorrow::ValueArgument(i) => fs.is_empty() && self.bk_lookup_argument(call, i, lt),
                             _ => false,
                         }) {
                             self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
@@ -6497,7 +6520,7 @@ impl Cx<'_> {
                             match mode {
                                 crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt, true),
                                 crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i),
-                                crate::ast_closure::CaptureBorrow::MutableArgument(_) => false,
+                                crate::ast_closure::CaptureBorrow::MutableArgument(_) | crate::ast_closure::CaptureBorrow::ValueArgument(_) | crate::ast_closure::CaptureBorrow::Callee | crate::ast_closure::CaptureBorrow::Comparison => false,
                             }
                         }) {
                             self.bk.confined.insert(ln, sid);
@@ -6516,6 +6539,7 @@ impl Cx<'_> {
                         if name.starts_with('<') || !cd.captures.contains(&name) {
                             continue;
                         }
+                        if self.bk_called_capture(c, local, &name, None, sid) { continue; }
                         if removal.is_some_and(|receiver| receiver != name) {
                             self.bk_confine_capture(c as *const Expr as usize, None, local, sid);
                             continue;
@@ -6523,8 +6547,11 @@ impl Cx<'_> {
                         if let Some(future) = self.pinned_future(lt, true).filter(|_| crate::ast_closure::pin_poll_uses_only(c, &name)) {
                             self.bk_confine_pin(c as *const Expr as usize, None, local, future, sid);
                         } else if matches!(lt, Ty::Ref(false, _))
-                            && crate::ast_closure::call_arg_uses_only(c, &name).is_some_and(|calls| calls.iter().all(|(callee, i, n)| {
+                            && (crate::ast_closure::call_arg_uses_only(c, &name).is_some_and(|calls| calls.iter().all(|(callee, i, n)| {
                                 self.callable_param_independent_inputs_of(callee, *n).contains(i)
+                            })) || crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
+                                matches!(mode, crate::ast_closure::CaptureBorrow::ValueArgument(i) if self.bk_lookup_argument(call, i, lt))
+                                    || matches!(mode, crate::ast_closure::CaptureBorrow::Comparison) && self.bk_key_comparison(call, lt)
                             }))
                         {
                             self.bk_confine_capture(c as *const Expr as usize, None, local, sid);
@@ -10045,7 +10072,7 @@ impl Cx<'_> {
                     if let Some(f) = k.checked_sub(2).and_then(|k| self.bk.frames.get_mut(k)) {
                         f.truncate(n);
                     }
-                } else if self.bk_on() && !self.bk.confined.is_empty() && raw_callee.1 == t
+                } else if self.bk_on() && self.bk_any_confined() && raw_callee.1 == t
                     && matches!(strip_paren(func), Expr::Path(None, _))
                     && let [borrowck::Src::Local(local)] = callee_srcs.as_slice()
                     && let Some(n) = outer_len && self.bk.frames.len() >= 2

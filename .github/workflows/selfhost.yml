@@ -10,7 +10,10 @@ on:
       - crates/**
       - src/**
       - tests/minclif.rs
-      - tests/selfhost/build_*.py
+      - tests/selfhost/**
+      - tests/probe/*.rs
+      - examples/*.rs
+      - tests/selfhost_syntax.sh
       - tests/selfhost.sh
       - tests/selfhost_minclif.sh
   push:
@@ -23,7 +26,10 @@ on:
       - crates/**
       - src/**
       - tests/minclif.rs
-      - tests/selfhost/build_*.py
+      - tests/selfhost/**
+      - tests/probe/*.rs
+      - examples/*.rs
+      - tests/selfhost_syntax.sh
       - tests/selfhost.sh
       - tests/selfhost_minclif.sh
   workflow_dispatch:
@@ -43,7 +49,8 @@ jobs:
     name: Self-host minclif
     runs-on: ubuntu-24.04
     # (with the build cache evicted, the seed compiler alone takes 3m40s to past 5m on a runner)
-    timeout-minutes: 10
+    # Also check the whole syntax bundle and build it twice, with and without -O.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -51,5 +58,5 @@ jobs:
       - name: Build seed compiler
         run: time cargo build --locked --release --bin zustc
       # (selfhost.sh runs selfhost_minclif.sh, between its link and enc steps)
-      - name: Compile and test the self-hosted parts (link, minclif backend, enc)
+      - name: Compile and test the self-hosted parts (link, minclif backend, enc, syntax)
         run: time tests/selfhost.sh
