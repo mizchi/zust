@@ -6086,7 +6086,9 @@ impl Inf<'_> {
             Expr::If(c, t, els) => {
                 let expected = self.aggregate_var(e);
                 self.scopes.push(vec![]);
-                self.expr(c);
+                let condition = self.expr(c);
+                let boolean = self.known(Ty::Bool);
+                self.unify(condition, boolean);
                 let t = self.block_expected(t, expected);
                 self.scopes.pop();
                 match els {
@@ -6105,7 +6107,9 @@ impl Inf<'_> {
             }
             Expr::While(_, c, b) => {
                 self.scopes.push(vec![]);
-                self.expr(c);
+                let condition = self.expr(c);
+                let boolean = self.known(Ty::Bool);
+                self.unify(condition, boolean);
                 self.block(b);
                 self.scopes.pop();
                 self.known(Ty::Unit)
@@ -11651,7 +11655,7 @@ impl Inf<'_> {
         // bindgen's `input_headers.split_last()` of a `Vec<Box<str>>`, whose `header.clone().into()` is a String)
         if callee.is_none() && (matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut"
             | "split_first" | "split_last" | "split_first_mut" | "split_last_mut") && args.is_empty()
-            || matches!(n, "get_unchecked" | "get_unchecked_mut") && args.len() == 1)
+            || matches!(n, "get_unchecked" | "get_unchecked_mut" | "split_at" | "split_at_mut") && args.len() == 1)
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
             && let Some(elem) = self.elem_of(rv)
         {
