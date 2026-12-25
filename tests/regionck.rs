@@ -1704,7 +1704,7 @@ fn borrowed_data_escapes_the_closure() {
 #[test]
 fn closures_borrow_the_copies_they_read() {
     let d = check("fn main() {\n    let f = {\n        let x = 0;\n        || x\n    };\n    let _ = f();\n}\n");
-    assert!(d.len() == 1 && d[0].0 == 4 && d[0].1.contains("does not live long enough"), "{d:?}");
+    assert!(d.len() == 1 && d[0].0 == 4 && d[0].1.contains("closure may outlive the current block") && d[0].1.contains("E0373"), "{d:?}");
     assert_eq!(check("fn main() {\n    let f = {\n        let x = 0;\n        move || x\n    };\n    let _ = f();\n    let y = 1;\n    let g = || y + 1;\n    let _ = (g(), y);\n}\n"), vec![]);
 }
 
