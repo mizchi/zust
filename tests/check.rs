@@ -3536,6 +3536,38 @@ fn main() {}
 }
 
 #[test]
+fn qualified_derived_default_as_function_item() {
+    let src = r#"
+mod inner { #[derive(Default)] pub struct U { pub x: u8 } }
+fn main() { let _: u8 = true.then(inner::U::default).unwrap().x; }
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    for prefix in ["inner", "self::inner", "crate::inner"] {
+        let diagnostics = check(&src.replace("then(inner", &format!("then({prefix}")));
+        assert!(diagnostics.is_empty(), "{prefix}: {diagnostics:?}");
+    }
+    let diagnostics = check(&src.replace("#[derive(Default)]", ""));
+    assert!(!diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        src.replace("then(inner", "then(missing"),
+        src.replace("fn main()", "mod other {} fn main()").replace("then(inner", "then(other"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0433")), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn reference_receiver_overloads_use_the_argument_type() {
+    let src = include_str!("acg/reference_compare.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let diagnostics = check(&src.replace("Wrapped(\"a\")", "Wrapped(3u8)"));
+    assert!(diagnostics.iter().any(|d| d.msg.contains("Wrapped<u8>")), "{diagnostics:?}");
+}
+
+#[test]
 fn copied_receivers_preserve_borrows_of_the_payload_and_callback() {
     let src = include_str!("acg/copied_method_receiver.rs");
     let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);

@@ -4982,6 +4982,28 @@ impl Cx<'_> {
         }
     }
 
+    /// A slice copied into a Vec retains the loans in the elements,
+    /// without retaining the borrow of the source allocation.
+    pub(crate) fn bk_slice_copies(&mut self, call: &Expr, recv: &Expr, elem: Ty, start: usize) {
+        let mut base = super::strip_paren(recv);
+        while let Expr::Ref(_, x) = base { base = super::strip_paren(x); }
+        if let Expr::Index(x, index, _) = base && matches!(**index, Expr::Range(..)) {
+            base = super::strip_paren(x);
+        }
+        let mut srcs = vec![];
+        self.bk_direct(base, &mut srcs);
+        if srcs.is_empty() { return; }
+        if matches!(self.peek(base), Some(Ty::Ref(..))) {
+            let copy = self.bk_copy_out_srcs(srcs, elem);
+            srcs = vec![Src::Local(copy)];
+        }
+        if let Some(frame) = self.bk.frames.last_mut() {
+            frame.truncate(start);
+            frame.extend_from_slice(&srcs);
+        }
+        self.bk.returned_calls.insert(call as *const Expr as usize, srcs);
+    }
+
     /// After an element of type u was read (`t[0]`), its sources being the frame's from `from`: one that is `Copy` and
     /// holds references, read through a local reference (`t: &Vec<&'a str>`), is copied out of what that points to
     pub(crate) fn bk_element_read(&mut self, e: &Expr, u: Ty, from: usize) {
