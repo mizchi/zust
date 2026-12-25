@@ -2299,6 +2299,16 @@ mod dependency {
         assert_eq!(hoisted_names_of(&plain, "imp"), ["imp__h0", "imp__h1"], "{plain}");
     }
 
+    #[test]
+    fn array_static_hoists_keep_the_owner_before_parenthesized_blocks() {
+        let dep = "static dep__TABLE: [bool; 2] = ({ const fn table() -> [bool; 2] { [true; 2] } table() });\n";
+        let own = hoisted_in(dep, &["dep"]);
+        let all = hoisted_in(&format!("fn app__f() {{ fn helper() {{}} helper() }}\n{dep}"), &["app", "dep"]);
+        let names = hoisted_names_of(&own, "table");
+        assert_eq!(names.len(), 1, "{own}");
+        assert_eq!(names, hoisted_names_of(&all, "table"), "{all}");
+    }
+
     /// Two blocks of one fn, a method of an impl and of a trait, and a fn in a nested fn of its name: a name each, the
     /// same whatever stands before the crate
     #[test]
@@ -4533,8 +4543,11 @@ impl<'a> StableHoist<'a> {
             while j > 0 {
                 match self.sym(j - 1) {
                     b')' | b']' => d += 1,
-                    b'(' | b'[' => d -= 1,
-                    b';' | b'{' | b'}' if d <= 0 => break,
+                    // An opener around the block itself has no matching
+                    // closer to its left. Do not let it cancel a later
+                    // bracket pair, e.g. in `static T: [u8; 2] = ({ ... })`.
+                    b'(' | b'[' => d = (d - 1).max(0),
+                    b';' | b'{' | b'}' if d == 0 => break,
                     _ => {}
                 }
                 j -= 1;
