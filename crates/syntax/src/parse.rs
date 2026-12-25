@@ -3154,7 +3154,17 @@ impl Parser<'_> {
             let sub = if self.eat_punct("@") { Some(Box::new(self.pat_one()?)) } else { None };
             return Ok(Pat::Ident(r, m, n, sub));
         }
+        let start = self.i;
         let path = self.path(false)?;
+        if let [owner, _, ..] = path.segs.as_slice()
+            && !owner.args.is_empty() && !path.global
+            && (crate::types::Ty::prim(&owner.name).is_some() || owner.name == "str")
+            && let Some(arg) = self.toks[start..self.i].get(4)
+        {
+            // The first argument follows the builtin name and the three
+            // tokens of the turbofish opener.
+            return Err(format!("{}:{}: {}", arg.line, arg.col + 1, crate::ast_types::builtin_args_err(owner)));
+        }
         if self.is_punct("!") {
             self.i += 1;
             if path.literal_macro_name().is_some() {
@@ -4092,6 +4102,10 @@ impl Parser<'_> {
                     }
                     let guard = if self.eat_ident("if") { Some(self.expr(true)?) } else { None };
                     if let Err(error) = self.expect_punct("=>") {
+                        if guard.is_none() && self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "+" | "-" | "*" | "/" | "%" | ".")) {
+                            let t = &self.toks[start];
+                            return Err(format!("{}:{}: expected a pattern, found an expression", t.line, t.col + 1));
+                        }
                         // In a guard a path followed by a brace can start a
                         // struct literal. Report an invalid first field there.
                         if guard.is_some() && self.is_open("{")

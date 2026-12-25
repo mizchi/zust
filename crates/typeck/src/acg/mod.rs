@@ -6759,7 +6759,10 @@ impl Cx<'_> {
                             Some(Pat::Lit(Box::new(e)))
                         } else { None };
                         match self.coverage(&[literal.as_ref().unwrap_or(pat)], place.ty()) {
-                            Some(Some(w)) => return err(SP, format!("refutable pattern in local binding: `{w}` not covered (E0005)")),
+                            Some(Some(w)) => {
+                                let missing = self.missing_patterns(&[literal.as_ref().unwrap_or(pat)], place.ty(), &w);
+                                return Err(self.at(*let_at, format!("refutable pattern in local binding: {missing} not covered (E0005)")));
+                            }
                             Some(None) => {}
                             // (a pattern coverage does not model (`let [Some(x)] = xs;`): tested at run time, a trap where it
                             // does not match, so nothing binds from a payload that is not there)
