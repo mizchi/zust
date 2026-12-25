@@ -4075,6 +4075,17 @@ impl Cx<'_> {
             self.zero(flag, Ty::Bool);
             return;
         }
+        // Moving the complete payload out of a boxed field clears the
+        // field's ownership flag. A later write through the same box must
+        // restore that flag without dropping the moved payload.
+        let e = if parts.is_none() && let Expr::Unary(op, inner, _) = strip_paren(e)
+            && op == "*" && matches!(strip_paren(inner), Expr::Field(..))
+            && let Some((_, ty, _)) = self.moved_root(inner)
+            && matches!(self.local_part(inner, ty), Some((_, Ty::Box(_), false)))
+        {
+            self.presplit_field(inner);
+            inner.as_ref()
+        } else { e };
         let e0 = e;
         let mut e = e;
         let mut via_field = false;
@@ -4371,6 +4382,7 @@ impl Cx<'_> {
                     self.presplit_scan(a);
                 }
             }
+            Expr::Unary(op, x, _) if op == "*" && field(x) => self.presplit_field(x),
             Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Unary(_, x, _) if field(x) => {}
             Expr::Index(x, i, _) | Expr::AssignOp(_, x, i, _) if field(x) => self.presplit_scan(i),
             Expr::Binary(op, l, r, _) if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
@@ -5118,13 +5130,22 @@ impl Cx<'_> {
         }
         // (a field of a local that a partial move split: the field gets a flag of its own, and its old value is dropped
         // when the flag says it is there)
-        if let Some(r) = self.assign_part(left) {
+        if let Some(r) = self.assign_part(left, None) {
             return Some(r);
         }
         // (`*b = v` of a Box local: what b holds is dropped only when it is there (`*b;` moved it out, which clears b's
         // flag); b holds a value again after it, as rustc re-initializes `*b`)
         if let (Expr::Unary(op, inner, _), Place::Mem(a, o, t)) = (strip_paren(left), p) {
             if op == "*" {
+                if matches!(strip_paren(inner), Expr::Field(..))
+                    && let Some((_, ty, flag)) = self.moved_root(inner)
+                    && let Some((off, field @ Ty::Box(payload), false)) = self.local_part(inner, ty)
+                    && *payload == t
+                    && self.parts.iter().any(|q| q.0 == flag && q.1 == off && q.2 == field)
+                {
+                    let addr = self.addr_plus(a, o);
+                    return self.assign_part(inner, Some((addr, t)));
+                }
                 if let Expr::Path(_, pp) = strip_paren(inner) {
                     if let Some((loc, Ty::Box(_))) = ident_of(pp).and_then(|id| self.lookup(id)) {
                         if let Some(flag) = self.flag_of_loc(loc) {
@@ -5204,7 +5225,7 @@ impl Cx<'_> {
 
     /// `x.a = v` with x a local split by a partial move (split_moved): x.a's own flag, split out of x's, after its old
     /// value is dropped if it is there
-    fn assign_part(&mut self, left: &Expr) -> Option<StackSlot> {
+    fn assign_part(&mut self, left: &Expr, payload: Option<(Value, Ty)>) -> Option<StackSlot> {
         if self.parts.is_empty() || !matches!(strip_paren(left), Expr::Field(..)) {
             return None;
         }
@@ -5258,7 +5279,8 @@ impl Cx<'_> {
         for (o, k, flag) in inner {
             self.emit_owned_drop(Owned { loc, ty: k, flag, depth: 0, off: o, extendable: true });
         }
-        self.emit_owned_drop(Owned { loc, ty: pt, flag: pf, depth: 0, off, extendable: true });
+        let (loc, ty, off) = payload.map_or((loc, pt, off), |(addr, ty)| (Loc::Ptr(addr), ty, 0));
+        self.emit_owned_drop(Owned { loc, ty, flag: pf, depth: 0, off, extendable: true });
         Some(pf)
     }
 
