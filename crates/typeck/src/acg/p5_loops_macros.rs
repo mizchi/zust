@@ -4017,11 +4017,44 @@ impl Cx<'_> {
         };
         let last = p.segs.last().unwrap();
         let name = last.name.clone();
-        if name == "unreachable" && self.prog.target.is_wasm()
+        if matches!(name.as_str(), "unreachable" | "memory_size") && self.prog.target.is_wasm()
             && let [root, arch, target, _] = p.segs.as_slice()
             && matches!(root.name.as_str(), "core" | "std") && arch.name == "arch" && target.name == "wasm32"
             && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none()
         {
+            if name == "memory_size" {
+                if self.const_fn || self.const_initializer {
+                    return err(p.pos, "cannot call non-const function `wasm32::memory_size` in a constant (E0015)");
+                }
+                // Rust also accepts the legacy const-generic spelling memory_size(0).
+                let named;
+                let index = match (&last.args[..], &cargs[..]) {
+                    ([], [e]) | ([GArg::Const(e)], []) => e,
+                    ([GArg::Ty(crate::parse::Ty::Path(None, path))], []) => {
+                        named = Expr::Path(None, path.clone());
+                        &named
+                    }
+                    _ => return err(p.pos, "`memory_size` takes one constant memory index"),
+                };
+                let mut inner = strip_paren(index);
+                while let Expr::Block(None, false, block) = inner
+                    && let [Stmt::Expr(tail, false)] = &block.stmts[..]
+                {
+                    inner = strip_paren(tail);
+                }
+                if let Expr::Lit(text, _) = inner
+                    && !matches!(lit::lit(text), Some(Lit::Int(i)) if i.suffix().is_empty() || i.suffix() == "u32")
+                {
+                    return err(p.pos, "`memory_size` expects a u32 memory index");
+                }
+                let value = self.resolve_const_turbofish_arg(index, Some("u32"))?;
+                if !matches!(value, Ty::Array(_, 0) | Ty::ConstArg(&0)) {
+                    return err(p.pos, "`memory_size` only supports memory index 0");
+                }
+                let f = self.b.import_function(crate::ir::WASM_MEMORY_SIZE, vec![PTR]);
+                let call = self.b.ins().call(f, &[]);
+                return Ok(Some((Some(self.b.inst_results(call)[0]), Ty::Usize)));
+            }
             if !cargs.is_empty() || !last.args.is_empty() {
                 return err(p.pos, "`unreachable` takes no arguments");
             }

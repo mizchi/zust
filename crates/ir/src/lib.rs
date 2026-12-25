@@ -27,6 +27,7 @@ pub fn wasm_export_name(symbol: &str) -> Option<&str> {
     symbol.strip_prefix(WASM_EXPORT_PREFIX)
 }
 
+pub const WASM_MEMORY_SIZE: &str = "\0intrinsic:wasm_memory_size";
 pub const WASM_STD_WRITE: &str = "\0runtime:write";
 pub const WASM_STD_PUTCHAR: &str = "\0runtime:putchar";
 pub const WASM_STD_FLUSH: &str = "\0runtime:fflush";

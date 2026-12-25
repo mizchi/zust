@@ -1998,6 +1998,11 @@ fn lower_op(b: &mut Body, op: &Op, res: &[u32]) -> Result<(), String> {
         Op::Call(f, args, rets) => {
             let name = b.fname.get(f.0 as usize).cloned().unwrap_or_default();
             match name.as_str() {
+                minclif::WASM_MEMORY_SIZE if args.is_empty() && res.len() == 1 => {
+                    // memory.size 0 returns i32. The IR keeps usize in i64.
+                    b.ops(&[0x3F, 0, 0xAD]);
+                    b.set_id(res[0])?;
+                }
                 // (bulk memory, for acg's own calls by name (struct copies): in place. Calls through the prelude's
                 // extern declarations are named only when the module is written, and go to the built-in functions)
                 "memcpy" | "memmove" | "memset" if args.len() == 3 => {

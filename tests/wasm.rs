@@ -129,6 +129,36 @@ fn wasm_process_abort_terminates_without_running_drops() {
 }
 
 #[test]
+fn wasm_memory_size_tracks_the_current_module() {
+    let dir = private_dir("zust_wasm_memory_size");
+    let src = dir.0.join("memory.rs");
+    let module = dir.0.join("memory.wasm");
+    for index in ["(1)", "::<1>()", "(n)", "(0u64)", "::<{0u64}>()", "()", "::<0>(0)"] {
+        std::fs::write(&src, format!(
+            "fn pages(n: u32) -> usize {{ core::arch::wasm32::memory_size{index} }} fn main() {{ let _ = pages(0); }}"
+        )).unwrap();
+        let err = build_wasm(&src, &module).expect_err(index);
+        assert!(err.contains("memory_size") || err.contains("cannot find constant"), "{index}: {err}");
+    }
+    std::fs::write(&src, r#"
+const MEMORY: u32 = 0;
+fn main() {
+    let before: usize = core::arch::wasm32::memory_size::<MEMORY>();
+    assert_eq!(before, std::arch::wasm32::memory_size(0));
+    let mut bytes = vec![0u8; 10_000_000];
+    bytes[0] = 42;
+    assert!(core::arch::wasm32::memory_size::<0>() > before);
+    assert_eq!(bytes[0], 42);
+}
+"#).unwrap();
+    build_wasm(&src, &module).unwrap();
+    if ready() {
+        let output = run_wasm(&module, &[], &dir.0).expect("memory_size probe timed out");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    }
+}
+
+#[test]
 fn wasm_overaligned_allocations_use_the_module_heap() {
     if !ready() {
         return;
