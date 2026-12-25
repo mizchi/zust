@@ -9356,6 +9356,19 @@ fn part100_builtin_methods_through_mut_references_to_shared_references() {
 }
 
 #[test]
+fn closure_escaping_a_block_is_diagnosed_at_its_creation() {
+    for (src, column, code) in [
+        ("fn main(){let c={let p=1;||p};c();}", 26, "E0373"),
+        ("fn main(){let c={let p=1;let z=||p;z};c();}", 32, "E0373"),
+        ("fn apply(f:impl Fn()->i32){f();}fn main(){apply({let p=1;||p});}", 60, "E0597"),
+        ("fn main(){let c={let p=1;Box::new(|| p)};c();}", 38, "E0597"),
+    ] {
+        let ds = Session::new(Options { jobs: 1, no_cache: true, edition: 2021, ..Options::default() }).check(src);
+        assert!(ds.iter().any(|d| d.col == column && d.msg.contains(code)), "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn returned_closure_borrows_the_binding_when_it_copies_a_shared_reference() {
     for body in ["h", "{ let x = h; x }", "{ let (x,) = (h,); x }"] {
         for result in [

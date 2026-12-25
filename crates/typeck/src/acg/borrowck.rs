@@ -2347,6 +2347,19 @@ impl Bk {
         }
     }
 
+    /// When a closure itself is bound outside the block, point at its
+    /// creation. A callback passed to a call instead borrows at the use
+    /// inside its body, as does a closure erased by a wrapper.
+    fn expired_loan(&self, ln: u32, name: &str, msg: String) -> BkError {
+        let lo = &self.loans[ln as usize];
+        if lo.capture && self.clo_at.iter().any(|&(ty, at)| at == lo.sp
+            && self.locals.iter().any(|l| l.ty == ty && l.name != TEMP))
+        {
+            return BkError { sp: lo.sp, msg: format!("closure may outlive the current block, but it borrows `{name}`, which is owned by the current block (E0373)") };
+        }
+        BkError { sp: self.cap_path_at.get(&ln).copied().unwrap_or(lo.sp), msg }
+    }
+
     /// Apply the events of one block (and report errors when errs is given). `live_out` is the liveness at the end of
     /// the block; the liveness at each event is recomputed backward from it
     /// moved_at_entry / drop_moved: the locals moved out on every path at the block's entry, and those both moved out
@@ -2532,7 +2545,7 @@ impl Bk {
                                         let hs = st.holds.iter().filter(|h| h.0 != *l && is_live(live, h.0) && h.1.binary_search(&ln).is_ok()).map(|h| h.0).collect();
                                         self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: hs, name: Some(name.clone()) });
                                     }
-                                    errs.push(BkError { sp: self.cap_path_at.get(&ln).copied().unwrap_or(lo.sp), msg: if sp.line == 0 { format!("`{name}` does not live long enough (dropped while still borrowed)") } else { format!("`{name}` does not live long enough (borrowed value dropped at {} while still borrowed)", at(self.origin, *sp)) } });
+                                    errs.push(self.expired_loan(ln, &name, if sp.line == 0 { format!("`{name}` does not live long enough (dropped while still borrowed)") } else { format!("`{name}` does not live long enough (borrowed value dropped at {} while still borrowed)", at(self.origin, *sp)) }));
                                 }
                             }
                         }
@@ -2675,7 +2688,7 @@ impl Bk {
                                     if !lo.capture {
                                         self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: vec![*l], name: Some(name.clone()) });
                                     }
-                                    errs.push(BkError { sp: self.cap_path_at.get(&ln).copied().unwrap_or(lo.sp), msg: format!("`{name}` does not live long enough (dropped while still borrowed)") });
+                                    errs.push(self.expired_loan(ln, &name, format!("`{name}` does not live long enough (dropped while still borrowed)")));
                                 }
                             }
                         }
@@ -2747,7 +2760,7 @@ impl Bk {
                                 if name != TEMP && !lo.capture {
                                     self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: vec![*l], name: Some(name.clone()) });
                                 }
-                                errs.push(BkError { sp: self.cap_path_at.get(&ln).copied().unwrap_or(lo.sp), msg: if name == TEMP { "temporary value dropped while borrowed (E0716)".to_string() } else { format!("`{name}` does not live long enough (dropped while still borrowed)") } });
+                                errs.push(self.expired_loan(ln, &name, if name == TEMP { "temporary value dropped while borrowed (E0716)".to_string() } else { format!("`{name}` does not live long enough (dropped while still borrowed)") }));
                             }
                         }
                         ls.extend(kept);
