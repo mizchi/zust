@@ -6579,7 +6579,7 @@ impl Cx<'_> {
     /// returning a borrow of its storage. After the first map copies out
     /// of each item, later adapters only see those copies. Check that no
     /// callback captures the collection a second time.
-    pub(crate) fn bk_copies_capture_items(&self, callback: &Expr, name: &str, item: Ty) -> bool {
+    pub(crate) fn bk_copies_capture_items(&self, callback: &Expr, name: &str, item: Ty, map: bool) -> bool {
         let Expr::Closure(_, params, _, body, _) = callback else { return false };
         let mut call = match strip_paren(body) {
             Expr::Block(None, false, block) => {
@@ -6595,6 +6595,24 @@ impl Cx<'_> {
                 return false;
             }
             call = strip_paren(recv);
+            // A standard map lookup lends its bucket through Option<&V>.
+            // Consuming that Option by copying V ends the bucket loan. Keep
+            // checking for a second use of the map, including in the key.
+            if map {
+                let Expr::MethodCall(source, get, _, inputs, _) = call else { return false };
+                let [key] = inputs.as_slice() else { return false };
+                if get != "get" || !matches!(strip_paren(source), Expr::Path(None, p) if ident_of(p) == Some(name))
+                    || has_macro(key) || mentions(key, name) || !self.prog.user_trait_methods(method).is_empty()
+                {
+                    return false;
+                }
+                return match (method.as_str(), args.as_slice()) {
+                    ("copied", []) => is_copy(self.prog, item, 0),
+                    ("cloned", []) => true,
+                    ("map", [f @ Expr::Closure(..)]) => self.bk_callback_copies_referent(Ty::Ref(false, super::intern(item)), f),
+                    _ => false,
+                };
+            }
             if let Expr::MethodCall(source, iter, _, inputs, _) = call
                 && iter == "iter" && inputs.is_empty()
                 && matches!(strip_paren(source), Expr::Path(None, p) if ident_of(p) == Some(name))
@@ -9902,9 +9920,28 @@ impl Cx<'_> {
                             if !adapter {
                                 self.bk_chain_caps(recv, out);
                             }
-                            if name == "find_map" {
-                                if let Some(ls) = args.first().and_then(|a| self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize))) {
-                                    out.extend(ls.iter().map(|&l| Src::Loan(l)));
+                        }
+                        if name == "find_map" && let Some(callback) = args.first()
+                            && let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(callback) as *const Expr as usize))
+                        {
+                            // A lookup into a captured map can supply a reference
+                            // even when the iterator lends its item. Do not add
+                            // unrelated predicate inputs to the returned value.
+                            fn borrows(e: &Expr, name: &str) -> bool {
+                                if matches!(e, Expr::Ref(_, x) if root_local(x) == Some(name)) {
+                                    return true;
+                                }
+                                let mut found = false;
+                                crate::ast_closure::each_child_pub(e, &mut |x| found |= !found && borrows(x, name));
+                                found
+                            }
+                            for &loan in ls {
+                                let place = &self.bk.loans[loan as usize].place;
+                                let local = &self.bk.locals[place.local as usize];
+                                let map = matches!(local.ty,
+                                    Ty::Struct(s) if matches!(self.std_struct_name(s), "HashMap" | "BTreeMap"));
+                                if mapped.unwrap_or(copies) || map || borrows(callback, &local.name) {
+                                    out.push(Src::Loan(loan));
                                 }
                             }
                         }
