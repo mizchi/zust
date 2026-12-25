@@ -1,1 +1,1 @@
-4:22: `local` does not live long enough (dropped while still borrowed)
+4:22: `local` does not live long enough (dropped while still borrowed) (E0597)

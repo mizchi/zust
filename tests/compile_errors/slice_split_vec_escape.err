@@ -1,1 +1,1 @@
-5:22: `bytes` does not live long enough (dropped while still borrowed)
+5:22: `bytes` does not live long enough (dropped while still borrowed) (E0597)
