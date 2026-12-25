@@ -13,10 +13,10 @@ export fn summary(p: Post) -> String {
   p.title + " by " + display(p.author) + ": " + p.replies.len().to_string() + " replies, score " + (total as i32).to_string()
 }
 
-export fn promote(u: User) -> User { User { admin: true, tags: u.tags.push("staff"), ..u } }
+export fn promote(u: User) -> User { User { ...u, admin: true, tags: u.tags.push("staff") } }
 
 export fn reply(p: Post, by: User, text: String) -> Post {
-  Post { replies: p.replies.push(Reply { by: by, text: text, tags: [], grid: [[1.0, 2.0], [3.0]] }), ..p }
+  Post { ...p, replies: p.replies.push(Reply { by: by, text: text, tags: [], grid: [[1.0, 2.0], [3.0]] }) }
 }
 
 // a type model.ts does not export, returned to TS
@@ -46,7 +46,7 @@ export fn area(s: Shape) -> f64 {
   }
 }
 export fn turn(s: Shape) -> Shape { match s { Circle(r) => Circle(r * 2.0), Rect(w, h) => Rect(h, w) } }
-export fn publish(d: Doc) -> Doc { Doc { status: Published, shapes: d.shapes.map(turn), ..d } }
+export fn publish(d: Doc) -> Doc { Doc { ...d, status: Published, shapes: d.shapes.map(turn) } }
 export fn total_area(d: Doc) -> f64 { d.shapes.fold(0.0, (a, s) => a + area(s)) }
 export fn same_shape(a: Shape, b: Shape) -> bool { a == b }
 export fn tile(t: Tile) -> f64 { match t { Square(s) => s, Empty => 0.0 } }
@@ -63,4 +63,4 @@ export fn sur_first() -> Sur { 𝒜a }
 // record holding both)
 @wasm export fn area_w(s: Shape) -> f64 { match s { Circle(r) => 3.0 * r * r, Rect(w, h) => w * h } }
 @wasm export fn label_w(s: Status) -> String { match s { Draft => "draft!", Published => "live" } }
-@wasm export fn publish_w(d: Doc) -> Doc { Doc { status: Published, shapes: d.shapes.map((s) => match s { Circle(r) => Circle(r * 2.0), Rect(w, h) => Rect(h, w) }), ..d } }
+@wasm export fn publish_w(d: Doc) -> Doc { Doc { ...d, status: Published, shapes: d.shapes.map((s) => match s { Circle(r) => Circle(r * 2.0), Rect(w, h) => Rect(h, w) }) } }

@@ -15,7 +15,7 @@ enum Shape { Polygon(Poly, i32), Empty }
 @wasm fn first_pts(ps: Array<Poly>) -> Array<f64> { ps[0].pts }
 
 // consumed whole (`..p` keeps its points): owned, and the caller moves it when it is dead there
-@wasm fn reweigh(p: Poly, w: f64) -> Poly { Poly { weight: w, ..p } }
+@wasm fn reweigh(p: Poly, w: f64) -> Poly { Poly { ...p, weight: w } }
 
 // matched by reference (the scrutinee is borrowed): `match *s { ZsShape::Polygon(ref p, n) => .. }`
 @wasm fn shape_area(s: Shape) -> f64 {

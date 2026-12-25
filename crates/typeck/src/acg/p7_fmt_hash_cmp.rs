@@ -337,7 +337,7 @@ impl Cx<'_> {
             Ty::Dyn(s) => self.dyn_has_fmt(s, debug) || (debug && self.prog.dyn_any_debug(s)),
             // (a raw pointer inside a value, `[*const u8; 2]` / a derived Debug's field: its address, with the helper
             // the prelude brings where the program writes a raw pointer type)
-            Ty::Ptr(_, i) => debug && self.ptr_debug_helper(i.is_fat(), matches!(*i, Ty::Dyn(_))).is_some(),
+            Ty::Ptr(_, i) => debug && self.ptr_debug_helper(i.is_unsized(), matches!(*i, Ty::Dyn(_))).is_some(),
             // (a fn pointer: its address, as a raw pointer's)
             Ty::Fn(_) => debug && self.ptr_debug_helper(false, false).is_some(),
             // (core::arch's vectors: std's `__m128i(a, b)`)
@@ -501,7 +501,14 @@ impl Cx<'_> {
 
     /// The body of a formatting macro. If dest is Some, write! (writes to that Formatter / String)
     pub(crate) fn fmt_macro(&mut self, p: &Path, g: &crate::parse::MacroArguments, name: &str) -> R<V> {
-        let _ = p;
+        // Panic lowering also calls this with a synthetic path_of("format")
+        // for the runtime failure branch. Only a source invocation allocates
+        // a String in the user's const expression.
+        if name == "format" && p.pos.line != 0 && self.user_code && !self.dead_stmt && (self.const_fn || self.const_initializer) {
+            let context = if self.const_initializer { "constants" } else { "constant functions" };
+            let message = format!("cannot call non-const function `format` in {context} (E0015)");
+            return Err(self.at(p.pos, message));
+        }
         let span = SP;
         if let Some(args) = self.macro_args_of(g) {
             return self.fmt_macro_args(args, name);
@@ -889,7 +896,7 @@ impl Cx<'_> {
                         }
                         _ => (v, t, pt),
                     };
-                    let ptr_debug = *debug && (matches!(pt, Ty::Ptr(_, i) if !i.is_fat()) || matches!(pt, Ty::Fn(_))) && self.prog.index.contains_key("__exr_fmt_ptr");
+                    let ptr_debug = *debug && (matches!(pt, Ty::Ptr(_, i) if !i.is_unsized()) || matches!(pt, Ty::Fn(_))) && self.prog.index.contains_key("__exr_fmt_ptr");
                     // (but a fn item's own type, `fn() {foo}`, has no Debug: only the fn pointer it coerces to has; nor
                     // has a value with one in it, `Some(foo)`, `[foo]`, `(foo, 1)`, a `let v = vec![foo];`)
                     if *debug && let Some(item) = all.get(*arg).and_then(|e| self.fn_item_within(e, 0)) && self.ty_holds_fn(pt) {
@@ -1581,11 +1588,11 @@ impl Cx<'_> {
                 let a = self.load_pointer_word(x, 0);
                 self.call_named("__exr_fmt_ptr", vec![Ty::Unit], &[(f, fref), (a, Ty::Usize)], span)?;
             }
-            Ty::Ptr(_, i) if debug && self.ptr_debug_helper(i.is_fat(), matches!(*i, Ty::Dyn(_))).is_some() => {
-                let h = self.ptr_debug_helper(i.is_fat(), matches!(*i, Ty::Dyn(_))).unwrap();
+            Ty::Ptr(_, i) if debug && self.ptr_debug_helper(i.is_unsized(), matches!(*i, Ty::Dyn(_))).is_some() => {
+                let h = self.ptr_debug_helper(i.is_unsized(), matches!(*i, Ty::Dyn(_))).unwrap();
                 let a = self.load_pointer_word(x, 0);
                 let mut args = vec![(f, fref), (a, Ty::Usize)];
-                if i.is_fat() {
+                if i.is_unsized() {
                     args.push((self.load_fat_metadata(x, 0), Ty::Usize));
                 }
                 self.call_named(h, vec![Ty::Unit], &args, span)?;

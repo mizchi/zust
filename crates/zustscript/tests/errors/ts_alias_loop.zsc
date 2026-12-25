@@ -1,0 +1,2 @@
+// expect: `Loop` is another name for a type that has `Loop` in it
+import type { Loop } from "../ts/unsupported.ts";

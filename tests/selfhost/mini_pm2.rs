@@ -55,6 +55,9 @@ pub mod proc_macro2 {
     }
 
     impl Ident {
+        pub fn new(name: &str, span: Span) -> Ident {
+            Ident { name: name.to_string(), span }
+        }
         pub fn span(&self) -> Span {
             self.span
         }
@@ -93,6 +96,9 @@ pub mod proc_macro2 {
     }
 
     impl Punct {
+        pub fn set_span(&mut self, span: Span) {
+            self.span = span;
+        }
         pub fn new(ch: char, spacing: Spacing) -> Punct {
             Punct { ch: ch, spacing: spacing, span: Span::call_site() }
         }
@@ -589,6 +595,9 @@ pub mod proc_macro2 {
     }
 
     impl TokenStream {
+        pub fn extend<I: IntoIterator<Item = TokenTree>>(&mut self, tokens: I) {
+            self.toks.extend(tokens);
+        }
         pub fn new() -> TokenStream {
             TokenStream { toks: Vec::new() }
         }

@@ -39,7 +39,7 @@
 //! zustc's borrow checker checks the Rust again, so a mistake here is a compile error, never unsafety.
 
 use crate::ast::*;
-use crate::check::{Builtin, Callee, Info, On, Ty};
+use crate::check::{Builtin, Callee, Info, On, Ty, anon_fields, anon_text, anon_types};
 use crate::js::inst_name;
 use crate::link::Files;
 use crate::own::{self, Live};
@@ -244,9 +244,10 @@ fn show(t: &Ty) -> String {
         Ty::Str => "String".into(),
         Ty::Jsx => "Jsx".into(),
         Ty::Array(e) => format!("Array<{}>", show(e)),
-        Ty::Tuple(ts) => format!("({})", ts.iter().map(show).collect::<Vec<_>>().join(", ")),
-        Ty::Fn(a, r) => format!("fn({}) -> {}", a.iter().map(show).collect::<Vec<_>>().join(", "), show(r)),
+        Ty::Tuple(ts) => format!("({}{})", ts.iter().map(show).collect::<Vec<_>>().join(", "), if ts.len() == 1 { "," } else { "" }),
+        Ty::Fn(a, r) => format!("({}) => {}", a.iter().map(show).collect::<Vec<_>>().join(", "), show(r)),
         Ty::Named(n, a) if a.is_empty() => n.clone(),
+        t if let Some(fs) = anon_types(t) => anon_text(&fs, show),
         Ty::Named(n, a) => format!("{n}<{}>", a.iter().map(show).collect::<Vec<_>>().join(", ")),
         Ty::Param(p) => p.clone(),
         t => scalar(t).unwrap_or("?").to_string(),
@@ -340,6 +341,10 @@ pub struct Lower<'a> {
 
 /// The Rust name of a record or enum: `ZsPoint`
 fn rs_type(n: &str) -> String {
+    // (a record without a name: from its fields' names, each after its length, so two cannot meet)
+    if let Some(fs) = anon_fields(n) {
+        return format!("__zs_Rec{}", fs.iter().map(|(f, o)| format!("_{}{}{f}", if *o { "o" } else { "" }, f.len())).collect::<String>());
+    }
     format!("Zs{n}")
 }
 
@@ -419,7 +424,89 @@ pub fn lower(items: &[Item], info: &Info, wanted: &[(String, Vec<Ty>)], target: 
 /// The entry points; the Rust the functions use; the other functions, each with its JS name
 type Lowered = (Vec<WFn>, String, Vec<(String, String)>);
 
+/// `let { x, y: py } = p;` as `let x = p.x; let py = p.y;`: Rust's own pattern would move out of what `p` borrows, and the
+/// ownership of a field that is read is known. None when no `let` takes a record apart
+fn records_apart(items: &[Item], info: &Info) -> Option<(Vec<Item>, Info)> {
+    fn only_records(p: &Pat) -> bool {
+        match p {
+            Pat::Record(_, fs, _, _) => fs.iter().all(|f| only_records(&f.1)),
+            p => matches!(p, Pat::Bind(..) | Pat::Wild),
+        }
+    }
+    let one = |s: &Stmt| matches!(s, Stmt::Let(p @ Pat::Record(..), ..) if only_records(p));
+    let (mut items, mut next, mut any) = (items.to_vec(), 0, false);
+    let mut each = |f: &mut dyn FnMut(&mut Expr)| items.iter_mut().for_each(|it| if let Item::Fn { body, .. } = it { each_expr_mut(body, f) });
+    each(&mut |e| {
+        next = next.max(e.id + 1);
+        any |= matches!(&e.kind, EK::Block(ss, _) if ss.iter().any(one));
+    });
+    if !any {
+        return None;
+    }
+    let mut info = info.clone();
+    fn go(p: &Pat, from: &Expr, info: &mut Info, next: &mut Id, out: &mut Vec<Stmt>) {
+        let Pat::Record(n, fs, _, _) = p else {
+            return out.push(Stmt::Let(p.clone(), None, from.clone()));
+        };
+        let r = &info.records[n];
+        let m: HashMap<String, Ty> = match &info.ty[&from.id] {
+            Ty::Named(_, targs) => r.params.iter().cloned().zip(targs.iter().cloned()).collect(),
+            _ => HashMap::new(),
+        };
+        let tys: HashMap<String, Ty> = r.fields.iter().map(|(f, t)| (f.clone(), subst_ty(t, &m))).collect();
+        for (f, p) in fs.iter().filter(|f| !matches!(f.1, Pat::Wild)) {
+            // (each read of `from` is an expression of its own)
+            let mut x = from.clone();
+            each_expr_mut(&mut x, &mut |e| {
+                info.ty.insert(*next, info.ty[&e.id].clone());
+                if let Some(c) = info.callee.get(&e.id).cloned() {
+                    info.callee.insert(*next, c);
+                }
+                e.id = *next;
+                *next += 1;
+            });
+            info.ty.insert(*next, tys[f].clone());
+            let read = Expr { id: *next, pos: from.pos, kind: EK::Field(Box::new(x), f.clone()) };
+            *next += 1;
+            go(p, &read, info, next, out);
+        }
+    }
+    each(&mut |e| {
+        let EK::Block(ss, _) = &mut e.kind else { return };
+        if !ss.iter().any(one) {
+            return;
+        }
+        let mut out = vec![];
+        for s in std::mem::take(ss) {
+            let Stmt::Let(p, _, x) = &s else {
+                out.push(s);
+                continue;
+            };
+            if !one(&s) {
+                out.push(s);
+                continue;
+            }
+            // (a local that no name of the pattern hides is read in place)
+            if matches!(&x.kind, EK::Var(n) if !own::pat_names(p).contains(n)) {
+                go(p, x, &mut info, &mut next, &mut out);
+                continue;
+            }
+            let name = format!("__zs_whole{next}");
+            let from = Expr { id: next, pos: x.pos, kind: EK::Var(name.clone()) };
+            next += 1;
+            info.ty.insert(from.id, info.ty[&x.id].clone());
+            info.callee.insert(from.id, Callee::Local);
+            out.push(Stmt::Let(Pat::Bind(name, x.pos), None, x.clone()));
+            go(p, &from, &mut info, &mut next, &mut out);
+        }
+        *ss = out;
+    });
+    Some((items, info))
+}
+
 fn lower_apart(items: &[Item], info: &Info, wanted: &[(String, Vec<Ty>)], target: Target) -> Result<Lowered, Vec<(Pos, String)>> {
+    let apart = records_apart(items, info);
+    let (items, info) = apart.as_ref().map_or((items, info), |a| (&a.0[..], &a.1));
     let fns: HashMap<&str, &Item> = items
         .iter()
         .filter_map(|it| match it {
@@ -1763,8 +1850,15 @@ impl<'a> Lower<'a> {
             }
             EK::Record(n, fields, base) => {
                 self.used.insert(n.clone());
+                // (Rust evaluates `..base` last: where that can be seen, it is a local before the fields)
+                let first = match base {
+                    Some(b) if own::base_first(fields, b) => Some(self.expr(b)?),
+                    _ => None,
+                };
                 let mut parts = fields.iter().map(|(f, x)| Ok(format!("{}: {}", local(f), self.expr(x)?))).collect::<LResult<Vec<_>>>()?;
-                if let Some(b) = base {
+                if first.is_some() {
+                    parts.push("..__zs_base".into());
+                } else if let Some(b) = base {
                     parts.push(format!("..{}", self.expr(b)?));
                 } else {
                     let left: Vec<String> = self.info.records[n].optional.iter().filter(|f| !fields.iter().any(|x| x.0 == **f)).cloned().collect();
@@ -1773,7 +1867,8 @@ impl<'a> Lower<'a> {
                         parts.push(format!("{}: {}::None", local(&f), rs_type("Option")));
                     }
                 }
-                val(format!("{} {{ {} }}", rs_type(n), parts.join(", ")))
+                let made = format!("{} {{ {} }}", rs_type(n), parts.join(", "));
+                val(first.map_or(made.clone(), |b| format!("{{ let __zs_base = {b}; {made} }}")))
             }
             EK::Tuple(_) => not_in_subset(pos, "a tuple"),
             EK::Await(_) | EK::Async(_) => not_in_subset(pos, "`await` / an async closure (a Promise is JS's)"),

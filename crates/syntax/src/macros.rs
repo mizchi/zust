@@ -14,6 +14,7 @@ use crate::macro_spans::{Context, MacroSpans, TokenOrigin};
 type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 use std::str::FromStr;
 
+mod alternatives;
 mod captures;
 mod splice;
 mod unused;
@@ -1158,6 +1159,10 @@ impl Drop for OpaqueScope {
     }
 }
 
+fn opaque_read() -> bool {
+    !opaque_off() && OPAQUE_WRITTEN.with(|c| c.get())
+}
+
 fn opaque_off() -> bool {
     OPAQUE_OFF.with(|c| c.get())
 }
@@ -1168,6 +1173,28 @@ fn opaque_off() -> bool {
 /// `$Rev: path` and `$Self: ty`). The arguments are read with the marker as a group without delimiters, whose tokens a
 /// transcription writes without them; when no rule matches that way, as the tokens alone, as before
 const OPAQUE_FRAGMENT: &str = "__zust_fragment";
+// Mark only the invisible groups written into generated exports. This
+// spelling occupies as many bytes as OPAQUE_FRAGMENT. Restoring it leaves
+// the consumer's source map and edition offsets unchanged.
+const EXPORTED_FRAGMENT: &str = "/*zust*/__zu_fg";
+
+fn transport_fragments(text: &mut String, exporting: bool) -> bool {
+    let (from, to) = if exporting { (OPAQUE_FRAGMENT, EXPORTED_FRAGMENT) } else { (EXPORTED_FRAGMENT, OPAQUE_FRAGMENT) };
+    if !text.contains(from) { return false; }
+    let mut changed = false;
+    let tokens = crate::lexer::tokenize(text.as_bytes());
+    for pair in tokens.windows(2) {
+        let (_, open, end_open) = pair[0];
+        let (kind, start, end) = pair[1];
+        if kind != 0 || &text[open..end_open] != "(" || end < from.len() { continue; }
+        let at = end - from.len();
+        if at >= end_open && at <= start && text.get(at..end) == Some(from) {
+            text.replace_range(at..end, to);
+            changed = true;
+        }
+    }
+    changed
+}
 
 fn is_opaque_marker(g: &proc_macro2::Group) -> bool {
     g.delimiter() == Delimiter::Parenthesis && matches!(g.stream().into_iter().next(), Some(TokenTree::Ident(i)) if i == OPAQUE_FRAGMENT)
@@ -1255,9 +1282,13 @@ fn opaque_match(rules: &[Rule], args: &[TokenTree], edition: impl Fn(&Rule) -> u
 /// made blank: the `(`, the name and the `)` of each, read as tokens (not in a string or a comment). The text keeps its
 /// length, so that the places recorded in it stay where they are
 pub(crate) fn blank_opaque_markers(text: &mut String) {
-    if !OPAQUE_WRITTEN.with(|c| c.get()) || opaque_off() || !text.contains(OPAQUE_FRAGMENT) {
+    if !opaque_read() || !text.contains(OPAQUE_FRAGMENT) {
         return;
     }
+    blank_fragment_groups(text);
+}
+
+fn blank_fragment_groups(text: &mut String) {
     let toks = crate::lexer::tokenize(text.as_bytes());
     let (close, _) = bracket_tables::<false>(text.as_bytes(), &toks);
     let mut blank = vec![];
@@ -1280,9 +1311,7 @@ pub(crate) fn blank_opaque_markers(text: &mut String) {
     *text = String::from_utf8(b).unwrap_or_default();
 }
 
-/// A text a proc macro takes, or another crate reads, with the markers of the fragments a transcription passed on blank
-/// (blank_opaque_markers): a proc macro takes the fragments' tokens, as rustc's invisible groups print, and a definition
-/// another crate expands gives its calls the tokens (that expansion writes no marker of its own there)
+/// A proc macro takes the fragments' tokens, as rustc's invisible groups print.
 pub(crate) fn without_opaque_markers(text: &str) -> std::borrow::Cow<'_, str> {
     let mut text = std::borrow::Cow::Borrowed(text);
     if text.contains(OPAQUE_FRAGMENT) {
@@ -1475,7 +1504,8 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str, in_pat
                     // These positions require a token, not an opaque parsed
                     // fragment whose printed text happens to look like one.
                     let field = i > 0 && punct(i - 1, '.') && (i == 1 || !punct(i - 2, '.'));
-                    let block = i > 0 && word(i - 1, "unsafe");
+                    let block = i > 0 && word(i - 1, "unsafe")
+                        || i >= 3 && punct(i - 3, '\'') && matches!(body[i - 2], Pt::Tok(TokenTree::Ident(_))) && punct(i - 1, ':');
                     let variant = variants && (i == 0 || punct(i - 1, ','));
                     if field || block || variant {
                         let issue = match fragment(pat, n) {
@@ -1588,6 +1618,12 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str, in_pat
 /// A committed fragment parse error, at the call (col counted from 0)
 #[cold]
 fn bad_fragment_error(line: usize, col: usize, name: &[u8], kind: &str) -> String {
+    if kind == "local ambiguity" {
+        return format!("{line}:{}: local ambiguity when calling macro `{}`: multiple parsing options", col + 1, String::from_utf8_lossy(name));
+    }
+    if kind == "multiple parses" {
+        return format!("{line}:{}: ambiguity: multiple successful parses", col + 1);
+    }
     if kind == "test attribute" {
         return format!("{line}:{}: macro attributes on expressions are unstable (E0658)", col + 1);
     }
@@ -1941,10 +1977,10 @@ fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>, spa
         return Some(error);
     }
     let mut args: Vec<TokenTree> = macro_arguments(arguments).ok()?.into_iter().collect();
-    if arguments.contains(OPAQUE_FRAGMENT) && !opaque_off() {
+    if arguments.contains(OPAQUE_FRAGMENT) && opaque_read() {
         args = opaque_fragments(&args, false);
     }
-    let best = rules?.iter().map(|r| literal_reach(&r.pat, &args, r.edition)).max()?;
+    let (best, rule) = rules?.iter().map(|r| (literal_reach(&r.pat, &args, r.edition), r)).max_by_key(|&(n, _)| n)?;
     let t = args.get(best).filter(|_| best > 0)?;
     let what = match t {
         TokenTree::Group(g) => match g.delimiter() {
@@ -1955,15 +1991,25 @@ fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>, spa
         },
         x => x.to_string(),
     };
+    // A path keyword followed by parentheses looks like an item with
+    // a missing introducer. The item parser rejects the name itself.
+    let msg = if matches!(rule.pat.get(best), Some(Pt::Var(_, k, _)) if k == "item")
+        && matches!(what.as_str(), "Self" | "self" | "super" | "crate")
+        && matches!(args.get(best + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+    {
+        format!("expected identifier, found keyword `{what}`")
+    } else {
+        format!("no rules expected `{what}`")
+    };
     if let Some((line, col)) = spans.and_then(|spans| spans.proc_location(a + span_start(t.span())?)) {
-        return Some(format!("{line}:{}: no rules expected `{what}`", col + 1));
+        return Some(format!("{line}:{}: {msg}", col + 1));
     }
     let lc = t.span().start();
     let base_line = text[..a].matches('\n').count() + 1;
     let base_col = a - text[..a].rfind('\n').map_or(0, |k| k + 1);
     let line = base_line + lc.line - 1;
     let col = if lc.line == 1 { base_col + lc.column } else { lc.column };
-    Some(format!("{line}:{}: no rules expected `{what}`", col + 1))
+    Some(format!("{line}:{}: {msg}", col + 1))
 }
 
 /// The rule expansion selects, used to locate a parse error in the selected transcriber.
@@ -1982,6 +2028,9 @@ pub fn matching_rule_in_edition(definition: &str, arguments: &str, edition: u16)
     })
 }
 fn match_pat(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>, edition: u16) -> bool {
+    if alternatives::overlaps(pat) && let Some(result) = alternatives::matches(pat, toks, binds, edition) {
+        return result;
+    }
     let mut statements = StatementMatcher { tokens: toks, source: None };
     match match_prefix(pat, toks, binds, None, true, edition, &mut statements) {
         Some(n) => n == toks.len(),
@@ -2367,7 +2416,7 @@ fn sep_text(t: &TokenTree, out: &mut String) {
 }
 
 fn tt_text(t: &TokenTree, out: &mut String) {
-    tt_text_with_editions(t, out, None, None);
+    tt_text_with_editions(t, out, None, None, None, false);
 }
 
 #[derive(Clone, Copy)]
@@ -2495,7 +2544,10 @@ fn continues_expression(next: Option<&Pt>, after: Option<&Pt>) -> bool {
     }
 }
 
-fn tt_text_with_editions(t: &TokenTree, out: &mut String, mut editions: Option<&mut DefinitionEditions<'_>>, metavariable: Option<FragmentOrigin>) {
+fn tt_text_with_editions(
+    t: &TokenTree, out: &mut String, mut editions: Option<&mut DefinitionEditions<'_>>, metavariable: Option<FragmentOrigin>,
+    macros: Option<&dyn Fn(&str) -> bool>, in_rules: bool,
+) {
     if let Some(editions) = editions.as_deref_mut() {
         editions.input_token(out.len(), t.span().byte_range(), metavariable);
     }
@@ -2505,16 +2557,29 @@ fn tt_text_with_editions(t: &TokenTree, out: &mut String, mut editions: Option<&
                 Delimiter::Parenthesis => ("(", ")"),
                 Delimiter::Brace => ("{", "}"),
                 Delimiter::Bracket => ("[", "]"),
+                Delimiter::None if in_rules => ("( __zust_fragment ", ")"),
                 Delimiter::None => ("", ""),
             };
             out.push_str(o);
             let mut xs = g.stream().into_iter().peekable();
+            let mut callee = None;
+            let mut bang = None;
             while let Some(x) = xs.next() {
-                let paren = opaque_ty_before_lt(&x, xs.peek());
+                // A captured expression can contain a still unexpanded macro call.
+                // Preserve invisible groups in that call, even before a '<'.
+                let nested = bang.take().unwrap_or(in_rules);
+                if let Some(macros) = macros {
+                    if let TokenTree::Ident(id) = &x && matches!(xs.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '!') {
+                        callee = Some(is_rules_macro(&id.to_string(), macros));
+                    } else if matches!(&x, TokenTree::Punct(p) if p.as_char() == '!') {
+                        bang = callee.take();
+                    }
+                }
+                let paren = !nested && opaque_ty_before_lt(&x, xs.peek());
                 if paren {
                     out.push('(');
                 }
-                tt_text_with_editions(&x, out, editions.as_deref_mut(), None);
+                tt_text_with_editions(&x, out, editions.as_deref_mut(), None, macros, nested);
                 if paren {
                     out.push_str(") ");
                 }
@@ -3145,12 +3210,16 @@ fn rules_callee(body: &[Pt], k: usize, rules_macro: &dyn Fn(&str) -> bool) -> Op
     if matches!(&body[first], Pt::Tok(TokenTree::Ident(seg)) if first < k - 2 && matches!(seg.to_string().as_str(), "std" | "core" | "alloc")) {
         return Some(false);
     }
+    Some(is_rules_macro(&name, rules_macro))
+}
+
+fn is_rules_macro(name: &str, rules_macro: &dyn Fn(&str) -> bool) -> bool {
     const BUILTINS: &[&str] = &[
         "stringify", "concat", "concat_idents", "concat_bytes", "format_args", "format_args_nl", "const_format_args",
         "include", "include_str", "include_bytes", "env", "option_env", "cfg", "line", "column", "file", "module_path",
         "compile_error", "asm", "global_asm", "naked_asm", "trace_macros", "log_syntax", "offset_of",
     ];
-    Some(!BUILTINS.contains(&name.as_str()) && rules_macro(&name))
+    !BUILTINS.contains(&name) && rules_macro(name)
 }
 
 /// The bindings a transcription reads: the match's, and over them, for each repetition being transcribed, its
@@ -3574,7 +3643,15 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                         if paren {
                             out.push('(');
                         }
-                        tt_text_with_editions(t, out, editions.as_deref_mut(), metavariable);
+                        let nested = if i >= 2 && matches!(&ts[i - 1], TokenTree::Punct(p) if p.as_char() == '!')
+                            && let TokenTree::Ident(id) = &ts[i - 2]
+                        {
+                            is_rules_macro(&id.to_string(), hygiene.rules_macro)
+                        } else {
+                            false
+                        };
+                        let macros = opaque_read().then_some(hygiene.rules_macro);
+                        tt_text_with_editions(t, out, editions.as_deref_mut(), metavariable, macros, nested);
                         if paren {
                             out.push_str(") ");
                         }
@@ -4013,6 +4090,11 @@ fn item_scope(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], depth: &[u
         if toks[k].0 == 1 && (t == b";" || t == b"{" || t == b"}") {
             return false;
         }
+        // The lexer separates the raw prefix. In `mod r#struct` the
+        // identifier must not hide the enclosing item list's keyword.
+        if toks[k].0 == 0 && b[..toks[k].1].ends_with(b"r#") {
+            continue;
+        }
         // (`extern "C" { .. }`: foreign items. `extern "C" fn f() {` meets `fn` first, going back)
         // (an `impl` that starts an item: not `impl Trait` in a type, `fn f() -> impl Display { m!() * 3 }`)
         let impl_head = || k == 0 || (toks[k - 1].0 == 1 && matches!(tk(k - 1), b";" | b"{" | b"}" | b"]")) || (toks[k - 1].0 == 0 && matches!(tk(k - 1), b"unsafe" | b"default"));
@@ -4286,13 +4368,19 @@ fn wrap_expanded_expression(body: &str, editions: &mut OriginMarks) -> String {
         {
             return paren(editions);
         }
-        // (one expression that a block-like one only begins, `if .. { .. } else { .. } as libc::c_int` (unsafe-libyaml's
-        // AS_HEX_AT!): in a block that `if` would end a statement, and the `as` after it would not parse)
-        let first = trimmed.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).next().unwrap_or("");
-        if matches!(first, "if" | "match" | "loop" | "while" | "for" | "unsafe")
-            && !matches!(expr, Expr::If(..) | Expr::Match(..) | Expr::While(..) | Expr::Loop(..) | Expr::For(..) | Expr::Block(..))
+        // An expression that starts with a block-like one, `if c { a } else { b } as c_int` (unsafe-libyaml's
+        // AS_HEX_AT): in a block its `if` would end a statement, so it is parenthesized there too.
+        let mut first = place;
+        while let Expr::Cast(x, _) | Expr::Binary(_, x, ..) | Expr::MethodCall(x, ..) | Expr::Field(x, ..) | Expr::Index(x, ..)
+            | Expr::Try(x) | Expr::Call(x, _) = first
         {
-            return paren(editions);
+            first = x;
+        }
+        if !std::ptr::eq(first, place)
+            && matches!(first, Expr::If(..) | Expr::Match(..) | Expr::Block(..) | Expr::Loop(..) | Expr::While(..) | Expr::For(..))
+        {
+            editions.iter_mut().for_each(|(at, _)| *at += 4);
+            return format!("({{ ({body}) }})");
         }
     }
     editions.iter_mut().for_each(|(at, _)| *at += 3);
@@ -4491,7 +4579,14 @@ fn collect_defs(
                 EXPORTED.with(|c| c.borrow_mut().push(name.clone()));
                 exported_here.push(name.clone());
                 if let Some(defs) = &mut generated_exports {
-                    defs.push_str(&without_opaque_markers(&text[toks[i].1..toks[ge].2]));
+                    let definition = &text[toks[i].1..toks[ge].2];
+                    if opaque_read() && definition.contains(OPAQUE_FRAGMENT) {
+                        let mut exported = definition.to_owned();
+                        transport_fragments(&mut exported, true);
+                        defs.push_str(&exported);
+                    } else {
+                        defs.push_str(definition);
+                    }
                     defs.push('\n');
                 }
             }
@@ -6375,6 +6470,16 @@ fn expand_joined(
     let error_lines = std::cell::OnceCell::new();
     let gated_macros = memchr::memmem::find(src.as_bytes(), b"allow_internal_").is_some();
     let mut text = rename_shadowed_macros(src, &mut origins, None, crate_module).unwrap_or_else(|| src.to_string());
+    if text.contains(EXPORTED_FRAGMENT) && let Some(at) = text.find(DEP_MACROS_MARKER) {
+        let mut dependencies = text.split_off(at);
+        if transport_fragments(&mut dependencies, false) {
+            OPAQUE_WRITTEN.with(|c| c.set(true));
+            if opaque_off() {
+                blank_fragment_groups(&mut dependencies);
+            }
+        }
+        text.push_str(&dependencies);
+    }
     let mut macros = MacroRules::default();
     let mut local_macros = LocalMacros::default();
     let mut first: HashMap<String, usize> = HashMap::default();
@@ -6626,6 +6731,15 @@ fn expand_joined(
                     if qualified && aliases.has_local_alias(key) {
                         return None;
                     }
+                    // A local location macro shadows the built-in only inside
+                    // the textual range of its definition. An aliased import
+                    // elsewhere must not change earlier uses.
+                    if !qualified && matches!(key, "module_path" | "file" | "line" | "column")
+                        && local_macros.names.contains_key(key)
+                        && local_macros.target(key, ident_start, &origins.edits).is_none()
+                    {
+                        return None;
+                    }
                     let direct = macros.get(key)?;
                     // A generated local macro can be defined at several sites. Its
                     // literal references belong to the definition visible here.
@@ -6814,10 +6928,18 @@ fn expand_joined(
                 let later = first.get(name).is_some_and(|&d| d != usize::MAX && toks[i].1 < d)
                     && !(0..toks.len().saturating_sub(1)).any(|k| toks[k].0 == 0 && tk(k) == b"use" && {
                         let mut j = k + 1;
-                        while j < toks.len() && !sym(j, b';') && !(toks[j].0 == 0 && tk(j) == name.as_bytes()) {
+                        // Only the imported name can supply a path-scoped
+                        // macro. `fmt` in `use std::fmt::Display` names a
+                        // module, and `use m as other` introduces only other.
+                        while j + 1 < toks.len() && !sym(j, b';') {
+                            if toks[j].0 == 0 && tk(j) == name.as_bytes()
+                                && (sym(j + 1, b';') || sym(j + 1, b',') || sym(j + 1, b'}'))
+                            {
+                                return true;
+                            }
                             j += 1;
                         }
-                        j < toks.len() && !sym(j, b';')
+                        false
                     });
                 // (`pub m!(..);` in an item list)
                 let vis = i >= 1 && toks[i - 1].0 == 0 && tk(i - 1) == b"pub";
@@ -6859,7 +6981,7 @@ fn expand_joined(
                     // read with their tokens, as before)
                     let mut opaque = None;
                     let off = opaque_off();
-                    if !off && arguments.contains(OPAQUE_FRAGMENT) {
+                    if arguments.contains(OPAQUE_FRAGMENT) && opaque_read() {
                         let kept = opaque_fragments(&args, true);
                         opaque = opaque_match(rules, &kept, |r| r.edition).map(|index| (index, kept));
                         args = opaque_fragments(&args, false);
@@ -8223,6 +8345,11 @@ fn find_calls(
                     let direct = || {
                         if !unqualified && aliases.is_some_and(|(aliases, _)| aliases.has_local_alias(key)) {
                             None
+                        } else if unqualified && matches!(key, "module_path" | "file" | "line" | "column")
+                            && local_macros.names.contains_key(key)
+                            && local_macros.target(key, name.span().byte_range().start, &origins.edits).is_none()
+                        {
+                            None
                         } else if unqualified && local_macros.names.get(key).is_some_and(|defs| defs.len() > 1)
                             && let Some(target) = local_macros.target(key, name.span().byte_range().start, &origins.edits)
                         {
@@ -8245,7 +8372,7 @@ fn find_calls(
                         // (as the fast expansion: the rule that takes the opaque fragments, else the tokens' rule)
                         let mut opaque = None;
                         let off = opaque_off();
-                        if !off && has_opaque_marker(&args) {
+                        if opaque_read() && has_opaque_marker(&args) {
                             let kept = opaque_fragments(&args, true);
                             opaque = opaque_match(rules, &kept, |_| 2021).map(|index| (index, kept));
                             args = opaque_fragments(&args, false);
@@ -9791,6 +9918,20 @@ macro_rules! install { () => { macro_rules! example { () => {} } } }
         assert!(out.contains("fn after() -> u32 { 41 }"), "{out}");
     }
 
+    #[test]
+    fn raw_identifiers_do_not_change_macro_item_scope() {
+        let src = "macro_rules! emit { () => { fn f() {} }; }
+            mod r#struct { emit!(); }
+            mod r#enum { emit!(); }
+            macro_rules! value { () => { 7 }; }
+            fn r#mod() -> i32 { value!() }";
+        let out = expand(src).unwrap().unwrap();
+        let compact: String = out.split_whitespace().collect();
+        assert!(compact.contains("modr#struct{fnf(){}}"), "{out}");
+        assert!(compact.contains("modr#enum{fnf(){}}"), "{out}");
+        assert!(compact.contains("fnr#mod()->i32{7}"), "{out}");
+    }
+
     /// A macro invoked in an `extern` block expands to items there (foreign fns), not to an expression: libc 0.2
     /// calls `cfg_if!` inside `extern "C" { .. }`, and cfg_if calls itself again behind `#[cfg(..)]` (`ci!` here has
     /// the same shape). An `extern "C" fn` body is still a block of statements
@@ -10055,6 +10196,20 @@ fn g() { include_str!(path!()); env!(path!()); stringify!(include!(path!())); }
         assert!(norm.contains("concat!(\"{n}\")"), "{norm}");
         assert!(norm.contains("k__mh=>format!(\"{k__mh:.w__mh$}\")+&format!(\"{n}\")"), "{norm}");
         assert!(crate::parse::parse_file(&out).is_ok(), "{norm}");
+    }
+
+    #[test]
+    fn forwarded_expression_preserves_a_nested_call_before_lt() {
+        let src = r#"
+            macro_rules! lt { (($x:ty) < end) => { 3 }; ($x:tt < end) => { 4 }; }
+            macro_rules! eval { ($e:expr) => { $e }; }
+            macro_rules! outer { ($t:ty, $op:tt) => { eval!(lt!($t $op end)) }; }
+            fn main() { let _ = outer!(u8, <); }
+        "#;
+        for result in [expand(src), expand_reference(src)] {
+            let text = result.unwrap().unwrap();
+            assert!(text.contains('4') && !text.contains(OPAQUE_FRAGMENT), "{text}");
+        }
     }
 
     /// A `ty` or `path` fragment passed on to another `macro_rules!` call is one token tree there (konst's

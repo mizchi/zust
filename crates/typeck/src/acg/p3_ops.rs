@@ -665,6 +665,15 @@ impl Cx<'_> {
             Expr::AssignOp(op, l, r, _) => (op.as_str(), &**l, &**r, true),
             _ => unreachable!(),
         };
+        if !self.texts.path_ops.is_empty() && let Expr::Binary(_, _, _, sp) = e
+            && self.texts.path_ops.contains(&(sp.at, crate::ast_infer::expr_hash(e)))
+        {
+            let callee = Expr::Path(None, crate::acg::path_of("__exr_path_cmp"));
+            let call = Expr::Call(Box::new(callee), vec![left.clone(), right.clone()]);
+            let zero = Expr::Lit("0i32".into(), Default::default());
+            let cmp = self.keep_expr(Expr::Binary(op.into(), Box::new(call), Box::new(zero), *sp));
+            return self.expr(cmp, expected);
+        }
         // (`s[r] == s[k]` with Range values: the operands as their written ranges (quick-xml, #304), so the comparison
         // sees the slices the type inference saw)
         if (matches!(left, Expr::Index(..)) || matches!(right, Expr::Index(..))) && crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
@@ -848,10 +857,29 @@ impl Cx<'_> {
                 }
                 // (a bound with the operator's right side, `A: Add<B>` / where `Ul: Add<Ur>` (typenum): as its method,
                 // `a.add(b)`, whose Rhs is the bound's, not the numeric path's `A + A`)
-                let rhs_arg = |b: &String| b.split_once('<').is_some_and(|(n, a)| n.rsplit("::").next().unwrap_or(n).trim() == want && !a.trim_start().starts_with("Output"));
+                let rhs_arg = |b: &str| b.split_once('<').is_some_and(|(n, a)| n.rsplit("::").next().unwrap_or(n).trim() == want && !a.trim_start().starts_with("Output"));
+                // (or a supertrait of a bound with it, `type MontyForm: MontyForm` of `trait MontyForm: Add<Output = Self> +
+                // for<'a> Add<&'a Self, Output = Self>` (crypto-bigint, crypto-primes' `one.clone() + &one`): not the
+                // numeric path, whose E0308 for the `&` right side is no error of rustc's. A placeholder's lookup does not
+                // find std's `add` through the supertrait, and its instance is then not checked, as one of a fn with the
+                // bound `T: Add<&T>` written on it is not)
+                fn super_rhs(prog: &Program, b: &str, rhs_arg: &dyn Fn(&str) -> bool, depth: u32) -> bool {
+                    let n = b.split('<').next().unwrap_or(b).trim();
+                    let n = n.rsplit("::").next().unwrap_or(n);
+                    let bare = |s: &str| -> String {
+                        let s = s.trim_start();
+                        match s.strip_prefix("for").map(str::trim_start).filter(|r| r.starts_with('<')).and_then(|r| r.split_once('>')) {
+                            Some((_, rest)) => rest.trim_start().to_string(),
+                            None => s.to_string(),
+                        }
+                    };
+                    depth < 8
+                        && (prog.trait_super_args.get(n).is_some_and(|(_, sups)| sups.iter().any(|s| rhs_arg(&bare(s))))
+                            || prog.trait_supers.get(n).is_some_and(|ss| ss.iter().any(|s| !s.starts_with('#') && super_rhs(prog, s, rhs_arg, depth + 1))))
+                }
                 // (and `a op= b` by a bound with the right side, `T: MulAssign<u8>` (moxcms' Rgb<T>): `a.mul_assign(b)`;
                 // not of a right side of the left's own type, which `T: MulAssign` may give as well)
-                if bs.iter().any(rhs_arg) && (!assign || self.peek(right).is_some_and(|r| r != lt)) {
+                if bs.iter().any(|b| rhs_arg(b) || super_rhs(prog, b, &rhs_arg, 0)) && (!assign || self.peek(right).is_some_and(|r| r != lt)) {
                     let m = if assign { format!("{}_assign", tr.to_ascii_lowercase()) } else { tr.to_ascii_lowercase() };
                     let ne = self.keep_expr(mcall(paren(left), &m, vec![right.clone()]));
                     // (a compound assignment reserves its mutable borrow while the right side is evaluated)
@@ -1407,6 +1435,16 @@ impl Cx<'_> {
         }
         let str_ref = Ty::Ref(false, intern(Ty::Str));
         if matches!(op, "==" | "!=") && lt != rt {
+            // PartialEq forwards a shared reference on each side of
+            // String == &str. The String's address and the str pair are
+            // already the representations needed by the text comparison.
+            if let (Ty::Ref(false, a), Ty::Ref(false, b)) = (lt, rt)
+                && matches!((*a, *b), (Ty::Struct(id), t) | (t, Ty::Struct(id))
+                    if t == str_ref && self.std_struct_name(id) == "String")
+            {
+                lt = *a;
+                rt = *b;
+            }
             // (`&String == &str` / `&&str == &str` too: after removing the reference)
             if let (Ty::Ref(_, Ty::Struct(_) | Ty::Ref(..)), true) = (lt, rt == str_ref) {
                 if let Ty::Ref(_, i) = lt {
@@ -1522,6 +1560,15 @@ impl Cx<'_> {
             let (ra, _) = self.ord_addr(r, rt);
             // A hand-written partial_cmp (no cmp): None makes all of them false
             if let Ty::Struct(sid) = t {
+                // Explicit PartialOrd<Rhs> impls live in the operator table
+                // even when Self and Rhs become equal after substitution.
+                if !self.prog.pord.is_empty() && self.prog.index.contains_key("__exr_pord_code") {
+                    let ids: Vec<_> = self.prog.cmp_impls_with_itself(sid, t, "PartialOrd").into_iter().map(|(id, _)| id).collect();
+                    if !ids.is_empty() && let Some((v, ret)) = self.trait_bin(&ids, la, t, ra, t, SP)? {
+                        let (c, _) = self.call_named("__exr_pord_code", vec![Ty::Unit], &[(v.unwrap(), Ty::Ref(false, intern(ret)))], SP)?;
+                        return Ok((Some(self.ord_code_test(c.unwrap(), op)), Ty::Bool));
+                    }
+                }
                 if !self.prog.is_tuple(self.prog.base_of(sid))
                     && self.prog.method(sid, "partial_cmp").is_some()
                     && self.prog.method(sid, "cmp").is_none()
@@ -1631,7 +1678,9 @@ impl Cx<'_> {
         if matches!(op, "==" | "!=") && lt == rt && matches!(lt, Ty::Ref(..)) {
             let (mut l, mut r, mut t) = (l, r, lt);
             while let Ty::Ref(_, i) = t {
-                if i.is_fat() || !matches!(i, Ty::Ref(..)) && !i.is_agg() {
+                // At the last step of `&&&str`, the address already points to
+                // the wide pair. Compare that aggregate just like a struct.
+                if !matches!(i, Ty::Ref(..)) && !i.is_agg() {
                     break;
                 }
                 if !i.is_agg() {
@@ -2041,7 +2090,14 @@ impl Cx<'_> {
     /// Whether a and b (values of type t; addresses for an aggregate) are equal (an i8 0/1)
     pub(crate) fn agg_eq(&mut self, a: Value, b: Value, t: Ty, span: Sp) -> R<Value> {
         if let Ty::Struct(sid) = t {
-            if let Some(id) = self.prog.method(sid, "eq") {
+            // (PartialEq's `eq(&self, other) -> bool`, where the name's first fn is another `eq`: crypto-bigint's
+            // associated `SignedInt::eq(a: &Self, b: &Self) -> Choice` beside its PartialEq impl)
+            // (and with no fn of the name, a program's `impl<Rhs> PartialEq<Rhs> for S`, which compares S with itself too)
+            let found = match self.prog.method(sid, "eq") {
+                Some(id) if self.prog.sigs[id as usize].has_self && self.prog.sigs[id as usize].ret == Ty::Bool => Some(id),
+                named => self.partial_eq_beside(sid, t, named.is_some()),
+            };
+            if let Some(id) = found {
                 let sig0 = self.prog.sigs[id as usize].clone();
                 let (fid, sig) = if sig0.is_generic() {
                     // eq of a generic impl (`impl<T: PartialEq> Vec<T>`): instantiate it
@@ -2060,6 +2116,35 @@ impl Cx<'_> {
             }
         }
         self.eq_at(a, b, t, span)
+    }
+
+    /// PartialEq's `fn eq(&self, other: &T) -> bool` for sid's type t itself, where the type's first fn named `eq` is
+    /// another (named) or it has none: of the fns of the name, its PartialEq impl's, else of a program's `impl<Rhs>
+    /// PartialEq<Rhs> for S` (peq). None for a derived PartialEq, which eq_at compares field by field, and where only
+    /// another trait's `eq(&self, &Self) -> bool` is there, which `==` does not call
+    #[inline(never)]
+    fn partial_eq_beside(&self, sid: u32, t: Ty, named: bool) -> Option<u32> {
+        let base = self.prog.base_of(sid);
+        if self.prog.is_tuple(sid) || self.prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "PartialEq")) {
+            return None;
+        }
+        if named {
+            let key = format!("{}::eq", self.prog.structs[base as usize].name);
+            let rhs = Ty::Ref(false, intern(t));
+            let of_partial_eq = |c: &u32| {
+                let sig = &self.prog.sigs[*c as usize];
+                let mut sol = vec![None; sig.generics.len()];
+                sig.has_self && sig.ret == Ty::Bool && sig.params.len() == 2 && self.prog.match_ty(sig.params[1], rhs, &mut sol)
+                    && sig.impl_trait.as_deref().is_some_and(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() == Some("PartialEq"))
+            };
+            if let Some(id) = self.prog.overloads.get(&key).and_then(|g| g.iter().copied().find(of_partial_eq)) {
+                return Some(id);
+            }
+        }
+        if self.prog.peq.is_empty() {
+            return None;
+        }
+        self.prog.cmp_impls_with_itself(sid, t, "PartialEq").first().map(|&(id, _)| id)
     }
 
     pub(crate) fn eq_at(&mut self, a: Value, b: Value, t: Ty, span: Sp) -> R<Value> {
@@ -2462,6 +2547,10 @@ impl Cx<'_> {
             let Expr::Call(func, args) = c else { return None };
             let Expr::Path(qself, p) = &**func else { return None };
             let last = p.segs.last()?;
+            // User functions shadow the intrinsic even in conditions folded before codegen.
+            if last.name == "needs_drop" && (!args.is_empty() || qself.is_some() || self.fn_item(func).is_some()) {
+                return None;
+            }
             if last.name == "__exr_is_copy"
                 && (!args.is_empty() || qself.is_some() || p.global || p.segs.len() != 1 || self.user_code && self.fn_item(func).is_some())
             {
@@ -2508,6 +2597,11 @@ impl Cx<'_> {
                     }
                     let c @ Expr::Call(..) = strip_paren(l) else { return None };
                     let (name, t) = targ(c)?;
+                    // Select the memory32 decimal converter without instantiating
+                    // the prelude's native libc calls (or vice versa).
+                    if !self.user_code && name == "size_of" && t == Ty::Usize {
+                        return Some((self.prog.pointer_size() as i64 == int_of(r)?) == (op == "=="));
+                    }
                     if name != "__exr_int_kind" || self.prog.has_param(t) {
                         return None;
                     }
@@ -2871,6 +2965,37 @@ impl Cx<'_> {
         r
     }
 
+    /// A field such as Decoder<R> can determine the target of reader.into()
+    /// before R is known. Infer only a unique concrete target from From impls.
+    fn field_into_target(&mut self, field: Ty, expr: &Expr, sol: &[Option<Ty>]) -> Option<Ty> {
+        let Ty::Struct(sid) = field else { return None };
+        let Expr::MethodCall(receiver, method, generics, args, _) = strip_paren(expr) else { return None };
+        if method != "into" || !generics.is_empty() || !args.is_empty() { return None; }
+        let prog = self.prog;
+        if prog.user_traits.contains("From") || prog.user_traits.contains("Into") { return None; }
+        let source = self.peek(receiver)?;
+        if prog.has_param(source) || self.inherent_into_on(source) { return None; }
+        let base = prog.base_of(sid);
+        let fits = |ty| prog.match_ty_exact(field, ty, &mut sol.to_vec());
+        let mut choice = (matches!(source, Ty::Struct(s) if prog.base_of(s) == base) && fits(source)).then_some(source);
+        // Include explicit Into impls as well as the blanket impl via From.
+        for tr in ["From", "Into"] {
+            for &(owner, ref args, count) in prog.impl_targs.get(tr).into_iter().flatten() {
+                let &[arg] = args.as_slice() else { continue };
+                let (input, target) = if tr == "From" { (arg, owner) } else { (owner, arg) };
+                if !matches!(target, Ty::Struct(s) if prog.base_of(s) == base) { continue; }
+                let mut params = vec![None; count];
+                if !prog.match_ty_exact(input, source, &mut params) { continue; }
+                let dest = prog.partial_subst(target, &params);
+                if prog.has_param(dest) { return None; }
+                if !fits(dest) { continue; }
+                if choice.is_some_and(|prev| prev != dest) { return None; }
+                choice = Some(dest);
+            }
+        }
+        choice
+    }
+
     /// Builds a struct (vi = None) / enum variant (vi = Some) value in a temporary. args is (field index,
     /// expression). A generic definition gets its instance from the expected type, then from the argument types
     pub(crate) fn adt_value(
@@ -3023,6 +3148,7 @@ impl Cx<'_> {
                         }
                     }
                     Some(self.prog.dyn_unmarked(self.prog.partial_subst(field, &sol))).filter(|&t| !self.prog.has_param(t))
+                        .or_else(|| self.field_into_target(field, e, &sol))
                 }
             };
             // (a field whose type is a type parameter not known yet (`P(v)`, `Some(v)`, `(v, 1)`, `P { t: v }` with
@@ -3867,7 +3993,11 @@ impl Cx<'_> {
             let fresh = own
                 && matches!(strip_paren(e), Expr::Array(_) | Expr::Repeat(..) | Expr::Call(..) | Expr::MethodCall(..) | Expr::Macro(..) | Expr::Struct(..) | Expr::Tuple(_));
             let block = own && matches!(strip_paren(e), Expr::Block(None, ..) | Expr::If(..) | Expr::Match(..));
-            let expected = expected_element.and_then(|element| self.indexed_method_result(e, element));
+            let expected = expected_element.and_then(|element| match strip_paren(e) {
+                // The result of [][index] supplies its otherwise unknown element type.
+                Expr::Array(values) if values.is_empty() => Some(Ty::Array(intern(element), 0)),
+                _ => self.indexed_method_result(e, element),
+            });
             match self.expr(e, expected)? {
                 (None, Ty::Never) => return Ok(None),
                 (Some(a), t) if t.is_agg() => {

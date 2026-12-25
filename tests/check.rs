@@ -2,6 +2,39 @@
 use zustc::{Options, Session};
 
 #[test]
+fn find_predicate_borrows_end_at_the_call() {
+    let source = r#"
+fn first(xs: &[i32]) -> Option<&i32> {
+    let found;
+    {
+        let c = 3;
+        found = xs.iter().find(|s| **s == c);
+    }
+    found
+}
+fn main() { assert_eq!(first(&[1, 3]), Some(&3)); }
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let escaping = "fn leak<'a>() -> Option<&'a i32> { let xs = vec![1, 3]; xs.iter().find(|s| **s == 3) }
+        fn main() { let _ = leak(); }";
+    let diagnostics = check(escaping);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot return a reference")), "{diagnostics:?}");
+}
+
+#[test]
+fn os_str_extension_ambiguity_is_distinct_from_str() {
+    let src = include_str!("acg/os_str_extension_methods.rs");
+    let mut session = Session::new(Options::default());
+    let diagnostics = session.check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let both = src.replace("impl Prefix for str", "impl Prefix for OsStr");
+    let diagnostics = session.check(&both);
+    assert!(diagnostics.iter().any(|error| error.msg.contains("E0034")), "{diagnostics:?}");
+}
+
+#[test]
 fn higher_ranked_reference_comparison_uses_the_exact_rhs() {
     let source = r#"
 fn compare<T>(left: &str, right: &T) -> bool
@@ -188,6 +221,43 @@ fn unused_io_trait_imports_and_the_test_harness() {
 }
 
 #[test]
+fn into_target_uses_its_declared_type_defaults() {
+    let source = include_str!("acg/default_into_target.rs");
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in ["Maybe::Known(Handle)", "true"] {
+        let diagnostics = check(&source.replace("encode(Handle)", &format!("encode({invalid})")));
+        assert!(format!("{diagnostics:?}").contains("Into<Maybe>"), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn into_option_keeps_explicit_types_and_constrains_numeric_literals() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = "fn parent<P: Into<Option<u32>>>(x: P) -> Option<u32> { x.into() }
+        fn main() { assert_eq!(parent(7), Some(7)); }";
+    for good in [
+        src.to_owned(),
+        src.replace("parent(7)", "parent(Some(7))"),
+        src.replace("u32", "f32").replace("7", "7.5"),
+        src.replace("<P: Into<Option<u32>>>(x: P)", "(x: impl Into<Option<u32>>)"),
+    ] {
+        let ds = check(&good);
+        assert!(ds.is_empty(), "{good}: {ds:?}");
+    }
+    let ds = check(&src.replace("parent(7)", "parent(7i32)"));
+    assert!(ds.iter().any(|d| d.msg.contains("i32") && d.msg.contains("Into<Option<u32>>")), "{ds:?}");
+}
+
+#[test]
+fn blanket_extension_method_infers_receiver_from_write() {
+    let src = include_str!("acg/write_extension.rs");
+    let ds = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
 fn into_option_infers_the_payload_of_none_when_unique() {
     let source = r#"
 struct Id;
@@ -203,6 +273,69 @@ fn main() { accept(None); }
     let ambiguous = source.replace("Into<Option<Id>>", "Into<Option<Option<Id>>>");
     let diagnostics = check(&ambiguous);
     assert!(diagnostics.iter().any(|d| d.msg.contains("type annotations needed")), "{diagnostics:?}");
+}
+
+#[test]
+fn borrowed_tuple_infers_a_function_pointer_input_from_an_associated_type() {
+    let source = r#"
+trait Promising {
+    type Resolution;
+}
+struct Value;
+impl Promising for Value {
+    type Resolution = Value;
+}
+struct Function<F>(F);
+trait Callable { type Ret; }
+trait Unary: Callable { type A; }
+impl<T, R> Callable for fn(T) -> R { type Ret = R; }
+impl<T, R> Unary for fn(T) -> R { type A = T; }
+impl<T, B, R> Callable for fn(T, B) -> R { type Ret = R; }
+impl<T, B, R> Unary for fn(T, B) -> R { type A = T; }
+trait Args<F: Callable> {}
+impl<A, R, F: Unary<Ret = R, A = A>> Args<F> for (&A,) {}
+impl<F: Callable> Function<F> {
+    fn call<A: Args<F>>(&self, _: A) {}
+}
+struct Promise<T = Value>(Option<T>);
+impl Promise {
+    fn new_typed<T: Promising>(
+        cb: &mut dyn FnMut(Function<fn(T)>, Function<fn(Value)>),
+    ) -> Promise<T::Resolution> {
+        fn take<T>(_: T) {}
+        cb(Function(take::<T>), Function(take::<Value>));
+        Promise(None)
+    }
+}
+fn main() {
+    let p: Promise = Promise::new_typed(&mut |resolve, reject| {
+        resolve.call((&Value,));
+        reject.call((&Value,));
+    });
+    println!("{}", p.0.is_none());
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let wrong = source.replace("Unary for fn(T) -> R { type A = T;", "Unary for fn(T) -> R { type A = R;");
+    let diagnostics = check(&wrong);
+    assert!(!diagnostics.is_empty(), "the argument cannot be the unit return type");
+}
+
+#[test]
+fn later_callback_hints_preserve_signature_mismatches() {
+    let source = include_str!("acg/callback_assignment_hint.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("Result<(), String>", "Result<bool, String>"),
+        source.replace("FnMut(T) -> Result<R, String>", "FnMut(T) -> Result<R, u8>"),
+        source.replace("FnMut(T) -> Result<R, String>", "Fn(T) -> Result<R, String>"),
+    ] {
+        assert!(!check(&invalid).is_empty(), "accepted {invalid}");
+    }
 }
 
 #[test]
@@ -488,6 +621,46 @@ fn main() {
             assert!(diagnostics.is_empty(), "`{body}`, edition {edition}: {diagnostics:?}");
         }
     }
+    for bound in ["PrimeField", "Field"] {
+        let source = source.replace("ratio<F: PrimeField>", &format!("ratio<F: {bound}>"));
+        for body in [
+            "F::invert(div) * num", "let x = F::invert(div); x * num", "let x: F = F::invert(div); x * num",
+            "<F as Field>::invert(div) * num", "<F as Field>::invert(div) * &F::invert(num)",
+            "Field::invert(div) * num", "F::invert(div).mul(num)",
+        ] {
+            let src = source.replace("    div.invert() * num\n", &format!("    {body}\n"));
+            let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&src);
+            assert!(diagnostics.is_empty(), "`{body}` with {bound}: {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
+fn default_method_uses_the_declared_self_conversion() {
+    let source = r#"
+struct Dispatch(i32);
+trait Subscriber {}
+impl<S: Subscriber + Send + Sync + 'static> From<S> for Dispatch {
+    fn from(_: S) -> Self { Self(1) }
+}
+fn set_default(d: &Dispatch) -> i32 { d.0 }
+fn set_global(d: Dispatch) -> i32 { d.0 }
+trait Init where Self: Into<Dispatch> {
+    fn local(self) -> i32 { set_default(&self.into()) }
+    fn global(self) -> i32 { set_global(self.into()) }
+}
+impl<T: Into<Dispatch>> Init for T {}
+fn main() {}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    for bound in ["where Self: Into<Dispatch>", ": Into<Dispatch>"] {
+        let diagnostics = check(&source.replace("where Self: Into<Dispatch>", bound));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for bound in [": Sized", "where Self: Into<i32>"] {
+        let diagnostics = check(&source.replace("where Self: Into<Dispatch>", bound));
+        assert!(diagnostics.iter().any(|d| d.msg.contains("Subscriber")), "{diagnostics:?}");
+    }
 }
 
 #[test]
@@ -625,6 +798,40 @@ fn main() { assert_eq!(twice(Counter(21)), 42); }
 }
 
 #[test]
+fn inherent_as_ref_precedes_slice_deref() {
+    let source = include_str!("acg/deref_slice_as_ref.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let own = format!("{source}\nimpl<A> Sample<A> {{ fn as_ref(&self) -> bool {{ false }} }}");
+    let diagnostics = check(&own);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("bool: IntoIterator")), "{diagnostics:?}");
+}
+
+#[test]
+fn infer_the_element_of_a_standard_as_ref_slice() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+        struct Chart;
+        impl Chart {
+            fn split<T, X: AsRef<[T]>>(&self, xs: X) -> usize { xs.as_ref().len() }
+        }
+        fn main() {
+            let items = [1i32, 2, 3, 4];
+            let c = Chart;
+            assert_eq!(c.split(&items[2..4]), 2);
+            assert_eq!(c.split(&items), 4);
+            assert_eq!(c.split(items), 4);
+            assert_eq!(c.split(vec![1i32, 2]), 2);
+        }
+    "#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&src.replace("c.split(&items[2..4])", "c.split::<u8, _>(&items[2..4])"));
+    assert!(ds.iter().any(|d| d.msg.contains("AsRef") && d.msg.contains("E0277")), "{ds:?}");
+}
+
+#[test]
 fn boxed_slice_as_ref_matches_its_element_type() {
     let source = r#"
 fn accept<T: AsRef<[u8]>>(_value: T) {}
@@ -642,6 +849,21 @@ fn main() {
 
     let diagnostics = check(&source.replace("AsRef<[u8]>", "AsRef<[u16]>"));
     assert!(diagnostics.iter().any(|d| d.msg.contains("Box<[u8]>: AsRef<[u16]>")), "{diagnostics:?}");
+}
+
+#[test]
+fn nested_iterator_infers_the_other_branch_and_checks_inherited_items() {
+    let source = include_str!("acg/nested_iterator_return.rs");
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("None.into_iter()", "Some(1u16).into_iter()"),
+        source.replace("Values<Item = u8>", "Values<Item = u16>"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(format!("{diagnostics:?}").contains("E0271"), "{diagnostics:?}");
+    }
 }
 
 #[test]
@@ -738,6 +960,16 @@ fn future_output_equality_rejects_conflicting_branches() {
 }
 
 #[test]
+fn slice_callback_checks_competing_bounds_before_instantiation() {
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let source = include_str!("acg/slice_callback_bounds.rs");
+    assert!(check(source).is_empty());
+    let ambiguous = source.replace("T: A>", "T: A + B>");
+    let errors = check(&ambiguous);
+    assert!(errors.iter().any(|d| d.msg.contains("E0034")), "{errors:?}");
+}
+
+#[test]
 fn iterator_callback_parameter_requires_the_method_bound() {
     let source = r#"
 trait BitBlock { fn count_ones(self) -> u32; }
@@ -807,6 +1039,60 @@ fn main() {}
     let diagnostics = Session::new(Options::default()).check(&wrong_argument);
     assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
     assert!(diagnostics[0].msg.contains("Service<u32>` is not satisfied (E0277)"), "{diagnostics:?}");
+}
+
+#[test]
+fn mapped_trait_object_lifetimes_keep_static_constraints_in_legacy_bounds() {
+    let valid = include_str!("acg/mapped_object_lifetimes.rs");
+    let invalid = r#"
+trait Arg<'a> { fn text(&self) -> &'a str; }
+struct Word<'a>(&'a str);
+impl<'a> Arg<'a> for Word<'a> { fn text(&self) -> &'a str { self.0 } }
+fn as_arg<'a, 'b>(t: &'b Word<'a>) -> &'b dyn Arg<'a> { t }
+fn show<'d, I: 'd>(args: I) where I: Iterator<Item = &'d dyn Arg<'static>> {
+    for arg in args { println!("{}", arg.text()); }
+}
+fn main() {
+    let s = String::from("abc");
+    show([Word(&s)].iter().map(as_arg));
+}
+"#;
+    for keyword in ["dyn ", ""] {
+        let check = |text: &str| Session::new(Options { edition: 2018, ..Options::default() }).check(&text.replace("dyn ", keyword));
+        let errors = check(valid);
+        assert!(errors.is_empty(), "{errors:?}");
+        let errors = check(invalid);
+        assert!(errors.iter().any(|d| d.msg.contains("E0271")), "{errors:?}");
+    }
+}
+
+#[test]
+fn impl_method_signatures_resolve_aliases_in_callable_objects() {
+    let source = r#"
+use std::rc::Rc;
+use std::result::Result as StdResult;
+trait Arg {
+    fn validator(&self) -> Option<&Rc<dyn Fn(String) -> Result<(), String>>>;
+}
+struct Flag;
+impl Arg for Flag {
+    fn validator(&self) -> Option<&Rc<dyn Fn(String) -> StdResult<(), String>>> { None }
+}
+fn main() { assert!(Flag.validator().is_none()); }
+"#;
+    let check = |text: &str| Session::new(Options::default()).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let borrowed = source.replace("Fn(String)", "Fn(&str)");
+    let diagnostics = check(&borrowed);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let different = borrowed.replacen("Fn(&str)", "Fn(&mut str)", 1);
+    assert!(check(&different).iter().any(|d| d.msg.contains("E0053")));
+    for wrong in ["StdResult<u8, String>", "StdResult<(), u8>"] {
+        let invalid = source.replace("StdResult<(), String>", wrong);
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0053")), "{diagnostics:?}");
+    }
 }
 
 #[test]
@@ -955,6 +1241,20 @@ fn call(f: Callback, n: Count) -> Count { unsafe { f(n) } }
     let wrong_abi = format!("{declarations}fn main() {{ let _: unsafe fn(Count) -> Count = foreign; }}");
     let diagnostics = check(&wrong_abi);
     assert!(diagnostics.iter().any(|error| error.msg.contains("mismatched types") && error.msg.contains("extern \"C\"")), "{diagnostics:?}");
+}
+
+#[test]
+fn assignment_coerces_the_constructor_argument_only() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let valid = include_str!("acg/boxed_assignment_coercion.rs");
+    let diagnostics = session.check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let stored = valid.replace("t = Some(inner);", "let boxed = Some(inner); t = boxed;");
+    let wrong = valid.replace("20u32", "20u64");
+    for source in [stored, wrong] {
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("mismatched types")), "{diagnostics:?}");
+    }
 }
 
 #[test]
@@ -1121,11 +1421,61 @@ fn clone_state_handler_requires_send_futures() {
 }
 
 #[test]
+fn function_pointer_bound_hints_require_matching_signatures() {
+    let source = include_str!("acg/function_pointer_bound_hint.rs");
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for incompatible in ["fn(T, T)", "fn(T) -> bool", "unsafe fn(T)", "extern \"C\" fn(T)"] {
+        let invalid = source.replace("Args<fn(T)>", &format!("Args<{incompatible}>"));
+        let diagnostics = check(&invalid);
+        assert!(!diagnostics.is_empty(), "accepted {incompatible}");
+    }
+}
+
+#[test]
+fn callable_object_arguments_preserve_the_whole_signature() {
+    let source = include_str!("acg/callable_object_argument.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for incompatible in ["FnMut(i32)", "FnMut() -> i32", "Fn()", "FnMut() + Send"] {
+        let invalid = source.replace("dyn FnMut()>>", &format!("dyn {incompatible}>>"));
+        let diagnostics = check(&invalid);
+        assert!(!diagnostics.is_empty(), "accepted {incompatible}");
+    }
+}
+
+#[test]
 fn callable_blankets_require_unique_applicable_impl() {
     let source = include_str!("acg/callable_blanket_methods.rs")
         .replace("Fut: Future", "Fut: ToString");
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
     assert!(diagnostics.iter().any(|d| d.msg.contains("E0034")), "{diagnostics:?}");
+}
+
+#[test]
+fn passing_a_bare_object_to_a_function_preserves_the_mapped_type() {
+    let source = r#"
+trait Arg<'a, 'b> { fn name(&self) -> &'b str; }
+struct Key<'a, 'b>(&'a str, &'b str);
+impl<'a, 'b> Arg<'a, 'b> for Key<'a, 'b> { fn name(&self) -> &'b str { self.1 } }
+fn missing(a: &Arg) -> bool { a.name() == "a" }
+fn main() {
+    fn as_obj<'a, 'b, T: Arg<'a, 'b>>(x: &T) -> &Arg<'a, 'b> { x }
+    let args = vec![Key("x", "a")];
+    if let Some(first) = args.iter().find(|k| k.0 == "x").map(as_obj)
+        .or(args.iter().find(|k| k.0 == "a").map(as_obj)) {
+        if missing(first) { println!("{}", first.name()); }
+    }
+}
+"#;
+    for edition in [2015, 2018] {
+        let check = |src: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{edition}: {diagnostics:?}");
+        assert!(!check(&source.replace("a: &Arg", "a: &mut Arg")).is_empty());
+    }
 }
 
 #[test]
@@ -1206,6 +1556,93 @@ fn main() { let _: u32 = Unit(); }
 "#;
     let errors = check(deref);
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn btree_set_get_borrows_the_stored_value() {
+    let source = r#"
+use std::collections::BTreeSet;
+fn main() {
+    let mut set = BTreeSet::new();
+    set.insert(1u32);
+    let entry = set.get(&1u32).unwrap();
+    set.remove(&1u32);
+    println!("{}", entry);
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{diagnostics:?}");
+}
+
+#[test]
+fn pinned_iteration_borrows_the_owner_and_preserves_element_lifetimes() {
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let valid = r#"
+use std::pin::Pin;
+fn from_owner(p: &Pin<Box<[u8; 2]>>) -> &u8 { p.iter().next().unwrap() }
+fn element<'a>(p: &Pin<Box<[&'a u8; 2]>>) -> &'a u8 { *p.iter().next().unwrap() }
+fn main() {}
+"#;
+    let diagnostics = check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for body in [
+        "let p = Box::pin([1u8, 2]); p",
+        "let p = Box::pin([1u8, 2]); let r = &p; r",
+        "Box::pin([1u8, 2])",
+    ] {
+        let diagnostics = check(&format!("fn bad() -> &'static u8 {{ {body}.iter().next().unwrap() }} fn main() {{}}"));
+        assert!(format!("{diagnostics:?}").contains("E0515"), "{diagnostics:?}");
+    }
+    let diagnostics = check("fn main() { let p = Box::pin([1u8]); let mut it = p.iter(); drop(p); let _ = it.next(); }");
+    assert!(format!("{diagnostics:?}").contains("cannot move out"), "{diagnostics:?}");
+}
+
+#[test]
+fn pinned_array_indexing_requires_unsafe_and_respects_unpin() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let valid = include_str!("acg/pinned_array_unchecked.rs");
+    let diagnostics = session.check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for method in ["get_unchecked", "get_unchecked_mut"] {
+        let source = format!("fn main() {{ let mut p = Box::pin([0u32]); let _ = p.{method}(0); }}");
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0133")), "{diagnostics:?}");
+    }
+    let immovable = "fn main() { let mut p = Box::pin([std::marker::PhantomPinned]); unsafe { let _ = p.get_unchecked_mut(0); } }";
+    let diagnostics = session.check(immovable);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0596")), "{diagnostics:?}");
+}
+
+#[test]
+fn constant_calls_and_drops_report_the_written_operation_once() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (src, line, col, message) in [
+        ("const S: String = format!(\"x\");", 1, 19, "cannot call non-const function `format` in constants (E0015)"),
+        ("const S: String = \"x\".to_string();", 1, 23, "cannot call non-const method `<str as ToString>::to_string` in constants (E0015)"),
+        ("fn f() -> u8 { 1 }\nconst C: u8 = f();", 2, 15, "cannot call non-const function `f` in constants (E0015)"),
+        ("const C: usize = {\n    let v = Vec::<u8>::new(); v.len() };", 2, 9, "destructor of `Vec<u8>` cannot be evaluated at compile-time (E0493)"),
+        ("const C: usize = { let /* name */\n    v = Vec::<u8>::new(); v.len() };", 2, 5, "destructor of `Vec<u8>` cannot be evaluated at compile-time (E0493)"),
+        ("const P: usize = &1 as *const i32 as usize;", 1, 18, "pointers cannot be cast to integers during const eval"),
+        ("mod m { extern \"C\" { pub static X: u8; } pub fn get(x: u8) -> u8 { x } }\nstatic N: u8 = m::get(m::X);", 2, 16, "cannot call non-const function `m::get` in statics (E0015)"),
+    ] {
+        let ds = session.check(&format!("{src}\nfn main() {{}}"));
+        assert_eq!(ds.len(), 1, "{src}: {ds:?}");
+        assert_eq!((ds[0].line, ds[0].col, ds[0].msg.as_str()), (line, col, message), "{src}");
+    }
+    let guard = r#"
+        const fn checked(ok: bool) -> usize {
+            if !ok { panic!(concat!("internal error: ", "out of range")) }
+            2
+        }
+        const N: usize = checked(true);
+        fn main() { let _ = N; }
+    "#;
+    let ds = session.check(guard);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = session.check("const fn bad() -> String { format!(\"x\") } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("cannot call non-const function `format`")), "{ds:?}");
+    let ds = session.check("const S: String = String::new(); fn main() { let _ = format!(\"x\"); }");
+    assert!(ds.is_empty(), "{ds:?}");
 }
 
 #[test]
@@ -1461,6 +1898,40 @@ fn main() {}"#;
 }
 
 #[test]
+fn future_layout_checks_projected_static_bounds() {
+    let valid = include_str!("acg/future_static_projection.rs");
+    let mut session = Session::new(Options { edition: 2021, ..Options::default() });
+    let errors = session.check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+    let borrowed = valid.replace("let mut conn", "let n = 42; let mut conn")
+        .replace("Server(std::future::ready(()))", "Server(&n)");
+    assert_ne!(borrowed, valid);
+    assert!(!session.check(&borrowed).is_empty());
+    let empty = valid.replace("Server(std::future::ready(()))", "Server(|| 42)");
+    let errors = session.check(&empty);
+    assert!(errors.is_empty(), "{errors:?}");
+    let capture = borrowed.replace("Server(&n)", "Server(|| n)");
+    assert!(!session.check(&capture).is_empty());
+}
+
+#[test]
+fn projection_inference_checks_the_selected_impl_lifetimes() {
+    let valid = include_str!("acg/projection_unrelated_lifetime.rs");
+    let check = |source: &str| Session::new(Options::default()).check(source);
+    let errors = check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+    let invalid = valid.replace("impl<T> Service<u8>", "impl<T: 'static> Service<u8>");
+    assert!(!check(&invalid).is_empty());
+    // The other argument's borrow need not satisfy the bound on T.
+    let independent = valid.replace("Wrapper<T>", "Wrapper<T, U>").replace("(T);", "(T, U);")
+        .replace("impl<T> Service<u8>", "impl<T: 'static, U> Service<u8>")
+        .replace("Wrapper(text.as_str())", "Wrapper(3u32, text.as_str())");
+    let errors = check(&independent);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!check(&independent.replace("3u32, text.as_str()", "text.as_str(), 3u32")).is_empty());
+}
+
+#[test]
 fn generic_receiver_reports_ambiguity_from_its_supertraits() {
     let source = r#"trait A { fn get(&self); }
 trait B: A { fn get(&self); }
@@ -1500,6 +1971,18 @@ fn generic_operators_require_bounds_even_when_a_concrete_call_works() {
     ] {
         let errors = check(source);
         assert!(errors.is_empty(), "{source}\n{errors:?}");
+    }
+}
+
+#[test]
+fn mapped_from_calls_use_the_declared_source_type() {
+    let source = include_str!("acg/closure_from_bound.rs");
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for bound in ["From<OsString>", "for<'s> From<&'s OsStr>"] {
+        let diagnostics = session.check(&source.replace(bound, "From<u32>"));
+        assert!(!diagnostics.is_empty(), "{bound}");
     }
 }
 
@@ -1909,6 +2392,290 @@ fn main() {
 }
 
 #[test]
+fn eq_beside_another_fn_named_eq_is_partial_eqs() {
+    // (`a == b` of a type with an associated `eq(a: &Self, b: &Self) -> Choice` beside its PartialEq impl, as
+    // crypto-bigint's SignedInt has, or an inherent `eq(&self, ..) -> Choice`, calls PartialEq's eq: it panicked on
+    // "index out of bounds", taking the first fn of the name)
+    let source = r#"
+#[derive(Clone, Copy, Debug)]
+pub struct Choice(u8);
+impl Choice {
+    pub const fn to_bool(self) -> bool { self.0 != 0 }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct S<const N: usize> { m: [u64; N] }
+impl<const N: usize> S<N> {
+    pub const fn eq(a: &Self, b: &Self) -> Choice { Choice((a.m[0] == b.m[0]) as u8) }
+}
+impl<const N: usize> PartialEq<u64> for S<N> {
+    fn eq(&self, _other: &u64) -> bool { false }
+}
+impl<const N: usize> PartialEq for S<N> {
+    fn eq(&self, other: &Self) -> bool { Self::eq(self, other).to_bool() }
+}
+impl<const N: usize> Eq for S<N> {}
+#[derive(Debug, PartialEq, Eq)]
+enum E { A(S<1>), B }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct D { m: u8 }
+impl D {
+    pub fn eq(&self, b: &Self) -> Choice { Choice((self.m != b.m) as u8) }
+}
+fn main() {
+    let a = S::<1> { m: [1] };
+    let b = S::<1> { m: [1] };
+    let c = S::<1> { m: [2] };
+    println!("{} {} {} {}", a == b, a == c, a == 5u64, S::eq(&a, &c).to_bool());
+    println!("{} {}", E::A(a) == E::A(c), E::A(a) == E::B);
+    println!("{} {} {}", vec![a, c] == vec![a, c], (a, 1) == (b, 1), Some(a) == None);
+    assert_eq!(a, b);
+    assert_ne!(a, c);
+    let x = D { m: 1 };
+    let y = D { m: 2 };
+    println!("{} {} {:?} {}", x == x, x == y, x.eq(&x), [x, y] == [x, y]);
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn an_unsigned_integer_divides_by_a_nonzero() {
+    // (std's `impl Rem<NonZero<u32>> for u32` and the other unsigned integers' `/`, `%`, `/=` and `%=` by a NonZero,
+    // crypto-primes' `residue % d` of a `d: NonZero<u32>` (mismatched types: expected `u32`, found `NonZero<u32>`), and
+    // an integer's `|` with one)
+    let source = r#"
+use std::num::NonZero;
+fn main() {
+    let d = NonZero::new(7u32).unwrap();
+    let x: u32 = 100;
+    let mut y = 50u64;
+    y %= NonZero::new(3u64).unwrap();
+    println!("{} {} {} {}", x % d, x / d, y, 5u8 | NonZero::new(2u8).unwrap());
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (a signed integer's are not std's: rustc's E0277, "cannot calculate the remainder of `i32` divided by `NonZero<i32>`")
+    let wrong = source.replace("7u32", "7i32").replace("let x: u32", "let x: i32").replace(", x / d", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 8), "{diagnostics:?}");
+}
+
+#[test]
+fn a_std_operator_trait_imported_in_another_module_is_not_in_scope() {
+    // (crypto-bigint's `modulus.shr(k)` of an inherent `BoxedUint::shr(&self, u32)` through a `&NonZero<BoxedUint>`,
+    // in a module that does not import `Shr` (cannot move out of dereference of `NonZero<BoxedUint>`): the trait's
+    // `shr(self)` is a candidate only where `Shr` is in scope)
+    let source = r#"
+mod m {
+    use core::ops::{Deref, Shr};
+    pub struct B(pub Vec<u64>);
+    impl B {
+        pub fn shr(&self, k: u32) -> B { B(self.0.iter().map(|x| x >> k).collect()) }
+    }
+    impl Shr<u32> for B {
+        type Output = B;
+        fn shr(self, k: u32) -> B { B(self.0.into_iter().map(|x| x << k).collect()) }
+    }
+    pub struct NonZero<T>(pub T);
+    impl<T> Deref for NonZero<T> {
+        type Target = T;
+        fn deref(&self) -> &T { &self.0 }
+    }
+}
+mod n {
+    use super::m::{B, NonZero};
+    pub fn f(m: &NonZero<B>) -> B { m.shr(1) }
+}
+fn main() {
+    let z = m::NonZero(m::B(vec![8, 4]));
+    println!("{:?}", n::f(&z).0);
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (with `Shr` imported there too, the by-value trait method comes first: rustc's E0507 at the receiver. In the same
+    // session, the body the same: the check's record and the fn's key take the operator traits in scope)
+    let wrong = source.replace("    use super::m::{B, NonZero};\n", "    use super::m::{B, NonZero};\n    use core::ops::Shr;\n");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 21 && d.col == 37 && d.msg.contains("E0507")), "{diagnostics:?}");
+}
+
+#[test]
+fn a_boxed_slices_as_mut_and_an_integer_aliass_constant_are_receivers() {
+    // (crypto-bigint's `self.limbs.as_mut().fill(Limb::ZERO)` of a `Box<[Limb]>`: the slice's method through `&mut *b`
+    // (no method `fill` on type `[Limb]`), so that a `b` not declared mutable is rustc's E0596 at the receiver; and
+    // `Word::MAX.ilog(radix.into())` of `type Word = u64` (no method `ilog` on type `u64`))
+    let source = r#"
+#[derive(Clone, Copy, Debug)]
+pub struct Limb(pub u64);
+pub type Word = u64;
+fn main() {
+    let mut b: Box<[Limb]> = vec![Limb(1), Limb(2)].into_boxed_slice();
+    b.as_mut().fill(Limb(0));
+    b.as_mut().reverse();
+    let n = b.as_ref().len();
+    let radix: u32 = 10;
+    println!("{:?} {} {}", b, n, Word::MAX.ilog(radix.into()));
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (one mutable use, which rustc points at: with two, it points at the declaration)
+    let wrong = source.replace("let mut b", "let b").replace("    b.as_mut().reverse();\n", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 7 && d.col == 5 && d.msg.contains("cannot borrow `*b` as mutable")), "{diagnostics:?}");
+}
+
+#[test]
+fn a_comparison_generic_over_its_right_hand_side_compares_the_type_with_itself() {
+    // (`impl<Rhs: L + ?Sized> PartialEq<Rhs> for B`, crypto-bigint's BoxedUint's: B is a PartialEq of itself by it,
+    // `a.eq(&a)` is that impl's eq (no method named `eq` found for `B`), and a derived `Odd<B>` compares, as a Vec of
+    // them does (the trait bound `Odd<B>: PartialEq` is not satisfied))
+    let source = r#"
+pub trait L { fn l(&self) -> &[u64]; }
+#[derive(Clone, Debug, PartialEq)]
+pub struct Odd<T>(T);
+#[derive(Clone, Debug)]
+pub struct B { l: Vec<u64> }
+impl L for B { fn l(&self) -> &[u64] { &self.l } }
+impl<Rhs: L + ?Sized> PartialEq<Rhs> for B {
+    fn eq(&self, o: &Rhs) -> bool { self.l.as_slice() == o.l() }
+}
+impl PartialEq<Odd<B>> for B {
+    fn eq(&self, o: &Odd<B>) -> bool { self.eq(&o.0) }
+}
+pub struct Key { primes: Vec<Odd<B>>, n: B }
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool { self.n == other.n && self.primes == other.primes }
+}
+fn need<T: PartialEq>(a: &T, b: &T) -> bool { a == b }
+fn main() {
+    let a = B { l: vec![1] };
+    let k = Key { primes: vec![Odd(a.clone())], n: a.clone() };
+    println!("{} {} {} {}", k == k, a.eq(&a), need(&a, &a), a == Odd(a.clone()));
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (without `B: L`, the impl is not for B: `self.eq(&o.0)` is rustc's E0277, "can't compare `B` with `B`")
+    let wrong = source.replace("impl L for B { fn l(&self) -> &[u64] { &self.l } }\n", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 11 && d.msg.contains("E0277")), "{diagnostics:?}");
+}
+
+#[test]
+fn a_comparison_generic_over_its_right_hand_side_asks_stds_bounds_and_its_where_clauses() {
+    // (`impl<Rhs: Copy> PartialEq<Rhs> for B` is a PartialEq of B by itself only where B is Copy, and
+    // `impl<Rhs> PartialEq<Rhs> for C where Vec<Rhs>: L` only where `Vec<C>: L`: std's derivable bounds and the where
+    // clauses on other than a parameter are asked of the solution, the program's traits' as before)
+    let source = r#"
+pub trait L {}
+#[derive(Clone, Copy)]
+pub struct B;
+impl<Rhs: Copy> PartialEq<Rhs> for B {
+    fn eq(&self, _: &Rhs) -> bool { true }
+}
+pub struct C;
+impl L for Vec<C> {}
+impl<Rhs> PartialEq<Rhs> for C where Vec<Rhs>: L {
+    fn eq(&self, _: &Rhs) -> bool { false }
+}
+fn need<T: PartialEq>(a: &T) -> bool { a == a }
+fn main() {
+    println!("{} {}", need(&B), need(&C));
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (B not Copy: rustc's E0277 "can't compare `B` with `B`"; no `impl L for Vec<C>`: rustc's E0277 "the trait bound
+    // `Vec<C>: L` is not satisfied")
+    let wrong = source.replace("#[derive(Clone, Copy)]", "#[derive(Clone)]");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 15 && d.msg.contains("`B: PartialEq`")), "{diagnostics:?}");
+    let wrong = source.replace("impl L for Vec<C> {}\n", "");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 14 && d.msg.contains("`C: PartialEq`")), "{diagnostics:?}");
+}
+
+#[test]
+fn an_iterators_chain_or_cmp_of_other_items_is_e0271_and_std_collections_chain() {
+    // (std's `chain` / `cmp` take `U: IntoIterator<Item = Self::Item>`: an argument of other items is E0271 at it,
+    // "type mismatch resolving `<[&str; 1] as IntoIterator>::Item == u8`". And std's other collections, `zip(&set)` /
+    // `chain(&map)` / `chain(heap)`, iterate as `&C`, `&mut C` and `C` do, not "`&HashSet<u8>: Iterator` is not
+    // satisfied")
+    let source = r#"
+use std::collections::*;
+fn main() {
+    let v = vec![1u8, 2];
+    let hs: HashSet<u8> = [3u8].into_iter().collect();
+    let bs: BTreeSet<u8> = [4u8, 5].into_iter().collect();
+    let mut hm: HashMap<u8, u8> = [(1u8, 2u8)].into_iter().collect();
+    let mut bm: BTreeMap<u8, u8> = [(3u8, 4u8)].into_iter().collect();
+    let bh: BinaryHeap<u8> = [6u8].into_iter().collect();
+    let ll: LinkedList<u8> = [8u8].into_iter().collect();
+    let n = (0..3u8).chain([1]).count()
+        + (0..3).chain([1u16]).count()
+        + v.iter().chain(&v).count()
+        + v.iter().copied().chain(Some(3)).count()
+        + "ab".chars().chain("cd".chars()).count()
+        + v.iter().chain(&hs).count()
+        + v.iter().zip(&bs).count()
+        + v.clone().into_iter().chain(hs.clone()).count()
+        + hm.iter().chain(&bm).count()
+        + v.iter().chain(&bh).count()
+        + v.iter().chain(&ll).count();
+    for (k, x) in hm.iter_mut().chain(&mut bm) {
+        *x += *k;
+    }
+    let o = (0..3u8).cmp([1, 2]).then(v.iter().cmp(&v)).then(v.iter().eq(&hs).cmp(&true));
+    println!("{n} {o:?} {bm:?}");
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    for (call, col, item) in [
+        ("(0..3u8).chain([\"a\"]).count()", 28, "<[&str; 1] as IntoIterator>::Item == u8"),
+        ("(0..3u8).chain(vec![1u16]).count()", 28, "<Vec<u16> as IntoIterator>::Item == u8"),
+        ("(0..3u8).chain(0..2u16).count()", 28, "<Range<u16> as IntoIterator>::Item == u8"),
+        ("(0..3u8).cmp([1u16])", 26, "<[u16; 1] as IntoIterator>::Item == u8"),
+        ("v.iter().chain([2u8]).count()", 28, "<[u8; 1] as IntoIterator>::Item == &u8"),
+        ("v.iter().chain(&hs).count()", 28, "<&HashSet<u16> as IntoIterator>::Item == &u8"),
+        ("(0..3u8).chain([1u16; 2]).count()", 28, "<[u16; 2] as IntoIterator>::Item == u8"),
+    ] {
+        let wrong = format!("fn main() {{\n    let v = vec![1u8];\n    let hs: std::collections::HashSet<u16> = Default::default();\n    let _ = {call};\n}}\n");
+        let diagnostics = session.check(&wrong);
+        assert!(diagnostics.first().is_some_and(|d| d.line == 4 && d.col == col && d.msg.contains(item) && d.msg.contains("E0271")), "{call}: {diagnostics:?}");
+    }
+
+    // (`&&C` is no IntoIterator, nor `&mut HashSet` by a trait of the program's with an `iter_mut` for it: rustc's
+    // E0277, as the bound's error)
+    let items = "    let v = vec![1u8];\n    let s: std::collections::HashSet<u8> = Default::default();\n    let r = &s;\n";
+    for call in ["v.iter().chain(&r).count()", "v.iter().zip(&r).count()"] {
+        let wrong = format!("fn main() {{\n{items}    let _ = {call};\n}}\n");
+        let diagnostics = session.check(&wrong);
+        assert!(diagnostics.first().is_some_and(|d| d.line == 5 && d.msg.contains("is not satisfied")), "{call}: {diagnostics:?}");
+    }
+    let wrong = "trait M { fn iter_mut(&mut self) -> std::vec::IntoIter<&mut u8>; }\nimpl M for std::collections::HashSet<u8> {\n    fn iter_mut(&mut self) -> std::vec::IntoIter<&mut u8> { Vec::new().into_iter() }\n}\nfn main() {\n    let mut v = vec![1u8];\n    let mut s: std::collections::HashSet<u8> = Default::default();\n    let _ = v.iter_mut().zip(&mut s).count();\n}\n";
+    let diagnostics = session.check(wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 8 && d.msg.contains("is not satisfied")), "{diagnostics:?}");
+}
+
+#[test]
 fn bufreader_satisfies_a_bufread_bound_without_direct_method_calls() {
     let source = r#"
 use std::{fs::File, io::{BufRead, BufReader}};
@@ -2278,6 +3045,57 @@ impl IntoPointer<*mut Other> for *mut Whole {
 }
 
 #[test]
+fn infer_trait_arguments_from_an_impl_for_a_reference() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+        use std::marker::PhantomData;
+        struct Item<D, C>(PhantomData<D>, C);
+        trait Point<C, Mapper = ()> { fn get(self) -> C; }
+        impl<D, C: Copy> Point<C> for &Item<D, C> { fn get(self) -> C { self.1 } }
+        trait Draw<D> {}
+        impl<D, C> Draw<D> for Item<D, C> {}
+        fn make<DB, C: Default>() -> Item<DB, C> { Item(PhantomData, C::default()) }
+        fn draw<D, E: Draw<D>>(d: D, e: E) -> u32 where for<'a> &'a E: Point<u32> { (&e).get() }
+        fn main() { println!("{}", draw(1u8, make())); }
+    "#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ambiguous = src.replace(
+        "impl<D, C: Copy> Point<C> for &Item<D, C> { fn get(self) -> C { self.1 } }",
+        "impl<D> Point<u32> for &Item<D, u16> { fn get(self) -> u32 { 0 } }
+         impl<D> Point<u32> for &Item<D, u64> { fn get(self) -> u32 { 1 } }",
+    );
+    for bad in [ambiguous, src.replace("for &Item", "for Item")] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.msg.contains("cannot infer") || d.msg.contains("trait bound")), "{ds:?}");
+    }
+    let ds = check("struct Path<C>(C);
+        trait Point<C> { fn get(self) -> C; }
+        impl<C: Copy> Point<C> for &Path<C> { fn get(self) -> C { self.0 } }
+        fn take<T, C>(p: T) -> C where for<'a> &'a T: Point<C> { (&p).get() }
+        fn main() { let x = take(Path(3u32)); println!(\"{}\", x); }");
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
+fn infer_subject_arguments_through_partial_trait_defaults() {
+    let src = "use std::marker::PhantomData;
+        trait Draw<D, B = ()> { fn code(&self) -> usize; }
+        struct Series<D>(PhantomData<D>);
+        impl<D> Draw<D> for Series<D> { fn code(&self) -> usize { 7 } }
+        fn run<D, E: Draw<D>>(_d: D, elem: E) -> usize { elem.code() }
+        fn main() { assert_eq!(run(4u32, Series(PhantomData)), 7); }";
+    for default in ["()", "D", "Self", "Vec<D>"] {
+        let good = src.replace("B = ()", &format!("B = {default}"));
+        let ds = Session::new(Options { jobs: 1, ..Options::default() }).check(&good);
+        assert!(ds.is_empty(), "{default}: {ds:?}");
+    }
+    let bad = src.replace("Draw<D> for", "Draw<D, bool> for").replace("Series(PhantomData)", "Series::<u32>(PhantomData)");
+    let ds = Session::new(Options { jobs: 1, ..Options::default() }).check(&bad);
+    assert!(ds.iter().any(|d| d.msg.contains("Draw") && d.msg.contains("E0277")), "{ds:?}");
+}
+
+#[test]
 fn trait_argument_inference_preserves_omitted_defaults() {
     let source = r#"
 use std::mem::MaybeUninit;
@@ -2578,6 +3396,58 @@ fn main() {}
 }
 
 #[test]
+fn copied_receivers_preserve_borrows_of_the_payload_and_callback() {
+    let src = include_str!("acg/copied_method_receiver.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let local = src.replace("let values", "let local = String::from(s); let values");
+    for (source, code) in [
+        (local.replace("Some(s)", "Some(local.as_str())"), "E0515"),
+        (local.replace("|name| Link { name }", "|_| Link { name: local.as_str() }"), "E0373"),
+    ] {
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(code)), "{diagnostics:?}");
+    }
+    let borrowed = src.replace("Some(s)", "Some(String::from(s))")
+        .replace("value.map(|name| Link { name })", "value.as_ref().map(|name| Link { name: name.as_str() })");
+    let diagnostics = check(&borrowed);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot move out of `values`")), "{diagnostics:?}");
+}
+
+#[test]
+fn taking_an_item_through_and_then_releases_only_the_queue_slot() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (queue, method) in [
+        ("std::vec::IntoIter<&'a str>", "next"),
+        ("Vec<&'a str>", "pop"),
+        ("std::collections::VecDeque<&'a str>", "pop_front"),
+    ] {
+        let src = format!("fn take<'a>(v: &mut Vec<{queue}>) -> Option<&'a str> {{
+            let e = v.get_mut(0).and_then(|q| q.{method}());
+            v.clear();
+            e
+        }} fn main() {{}}");
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+    let ds = check(r#"fn leak<'a>() -> Option<&'a str> {
+        let s = String::from("abc");
+        let mut v = vec![vec![s.as_str()].into_iter()];
+        v.get_mut(0).and_then(|q| q.next())
+    } fn main() {}"#);
+    assert!(ds.iter().any(|d| d.msg.contains("`s`") && d.msg.contains("E0515")), "{ds:?}");
+    let ds = check("struct IntoIter(String);
+        impl IntoIter { fn next(&mut self) -> Option<&str> { Some(&self.0) } }
+        fn take(v: &mut Vec<IntoIter>) -> Option<&str> {
+            let e = v.get_mut(0).and_then(|q| q.next());
+            v.clear();
+            e
+        } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("mutably borrowed")), "{ds:?}");
+}
+
+#[test]
 fn loop_loans_end_at_break_and_ref_patterns_copy_out_referents() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     // (the iterated loan is used where the loop asks for its next item: still live through a `continue`, a later
@@ -2607,6 +3477,114 @@ fn loop_loans_end_at_break_and_ref_patterns_copy_out_referents() {
         let ds = check(src);
         assert!(ds.is_empty(), "{src}: {ds:?}");
     }
+}
+
+#[test]
+fn and_then_can_map_a_captured_result_by_value() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // object::read::archive builds a symbol from two fallible lookups.
+    let valid = "struct Symbol<'a> { name: &'a [u8], offset: u32 }
+        fn f<'a>(offset: Result<&u32, ()>, n: &'a [u8]) -> Option<Result<Symbol<'a>, ()>> {
+            let name = Ok::<_, ()>(n);
+            Some(offset.and_then(|m| {
+                name.map(|name| Symbol { name, offset: *m })
+            }))
+        } fn main() {}";
+    let ds = check(valid);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&valid.replace("let name =", "let buf = n.to_vec(); let n = buf.as_slice(); let name ="));
+    assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{ds:?}");
+    let ds = check("fn f(n: &u8) -> Option<&Option<&u8>> {
+        let name = Some(n);
+        Some(1).and_then(|_| name.map(|_| &name))
+    } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("E0373")), "{ds:?}");
+}
+
+#[test]
+fn and_then_keeps_error_captures_only_if_the_error_can_hold_them() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // csv converts UTF-8 errors with a method of the record reader.
+    let ds = check("struct Reader<'a> { bytes: &'a [u8], index: u32 }
+        impl<'a> Reader<'a> {
+            fn next(&mut self) -> Result<&'a [u8], u32> { Ok(self.bytes) }
+            fn error(&self) -> u32 { self.index }
+            fn field(&mut self) -> Result<&'a str, u32> {
+                self.next().and_then(|bytes| {
+                    std::str::from_utf8(bytes).map_err(|_| self.error())
+                })
+            }
+        }
+        fn main() {}");
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check("fn f<'a>(bytes: &'a [u8]) -> Result<&'a str, &'a u32> {
+        let local = 42;
+        Ok(bytes).and_then(|b| std::str::from_utf8(b).map_err(|_| &local))
+    } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("E0373")), "{ds:?}");
+    let ds = check("fn f(bytes: &[u8]) -> Result<&str, u32> {
+        let local = bytes.to_vec();
+        Ok::<_, u32>(bytes).and_then(|_| std::str::from_utf8(&local).map_err(|_| 1))
+    } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("local")), "{ds:?}");
+}
+
+#[test]
+fn and_then_copying_a_reference_field_keeps_the_underlying_loan() {
+    for (binding, capture) in [("", ""), ("let holder = &holder;", ""), ("", "move ")] {
+        for bytes in ["input", "&local"] {
+            let src = format!("struct Holder<'a> {{ bytes: &'a [u8] }}
+                fn f(input: &[u8]) -> Result<&str, u32> {{
+                    let local = input.to_vec();
+                    let holder = Holder {{ bytes: {bytes} }};
+                    {binding}
+                    Ok::<_, u32>(input).and_then({capture}|_| {{
+                        std::str::from_utf8(holder.bytes).map_err(|_| 1)
+                    }})
+                }}
+                fn main() {{}}");
+            let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&src);
+            if bytes == "input" {
+                assert!(ds.is_empty(), "{src}: {ds:?}");
+            } else {
+                assert!(ds.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("local")), "{src}: {ds:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn and_then_keeps_the_loans_of_the_collection_selected_by_its_callback() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check("fn f(s: &[i32]) -> Option<&i32> {
+        let mut v = vec![1];
+        let val = v.first().and_then(|x| s.iter().find(|p| **p == *x));
+        v.clear();
+        val
+    } fn main() {}");
+    assert!(ds.is_empty(), "{ds:?}");
+    for (expr, error) in [
+        ("s.first().and_then(|x| v.iter().find(|p| **p == *x))", "closure may outlive"),
+        ("s.first().and_then(|_| v.first())", "closure may outlive"),
+        ("s.first().and_then(move |_| v.last())", "cannot return a reference"),
+        ("Ok::<_, ()>(s).and_then(|_| v.first().ok_or(())).ok()", "closure may outlive"),
+        ("v.first().and_then(|x| Some(x))", "cannot return a reference"),
+    ] {
+        let ds = check(&format!("fn f(s: &[i32]) -> Option<&i32> {{ let v = vec![1]; {expr} }} fn main() {{}}"));
+        assert!(ds.iter().any(|d| d.msg.contains(error)), "{expr}: {ds:?}");
+    }
+    let ds = check("fn f(s: &[Vec<u8>]) -> Option<&u8> {
+        let v = s.to_vec();
+        v.first().and_then(|s| s.first())
+    } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("cannot return a reference")), "{ds:?}");
+    let ds = check(r#"fn f(s: &[i32]) {
+        let mut v = vec![1];
+        let val = s.first().and_then(|x| v.iter().find(|p| **p == *x));
+        v.clear();
+        println!("{:?}", val);
+    } fn main() {}"#);
+    assert!(ds.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{ds:?}");
 }
 
 #[test]
@@ -2783,6 +3761,24 @@ fn generic_body_errors_with_cached_callers() {
 
 /// Errors in a closure's body are reported on the right line (even if it is not called), and disappear once fixed.
 /// Even after the checked mark is set, only the edited closure body is checked again
+#[test]
+fn callable_objects_require_compatible_arguments_and_output() {
+    for setup in [
+        "let f = |x: usize| x == 0;",
+        "fn is_zero(x: usize) -> bool { x == 0 } let f: fn(usize) -> bool = is_zero;",
+    ] {
+        let check = |target: &str| {
+            let src = format!("fn main() {{ {setup} let _ = &f as &dyn {target}; }}");
+            Session::new(Options { jobs: 1, ..Options::default() }).check(&src)
+        };
+        assert!(check("Fn(usize) -> bool").is_empty());
+        for (target, code) in [("Fn(u32) -> bool", "E0631"), ("Fn(usize) -> u64", "E0271")] {
+            let errors = check(target);
+            assert!(errors.iter().any(|d| d.msg.contains(code)), "{setup} {target}: {errors:?}");
+        }
+    }
+}
+
 #[test]
 fn closure_and_dyn_errors() {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/closures.rs"))
@@ -3556,6 +4552,30 @@ fn anonymous_constants_require_a_nongeneric_self_type() {
 }
 
 #[test]
+fn generic_array_length_and_default_diagnostics() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let generic = "generic parameters may not be used in const operations";
+    for (src, line, col, error) in [
+        ("fn bytes<const N:usize>() -> [u8; N + 1] { [0; N + 1] }\nfn main() {}", 1, 35, generic),
+        ("fn bytes<T>() -> [u8; std::mem::size_of::<T>()] { loop {} }\nfn main() {}", 1, 43, generic),
+        ("struct S<T>(T);\nimpl<T> S<T> {\n    const C: [u8; { std::mem::size_of::<T>() }] = [];\n}\nfn main() {}", 3, 41, generic),
+        ("fn run<T>() { let _ = [0u8; std::mem::size_of::<T>()]; }\nfn main() {}", 1, 29, "constant expression depends on a generic parameter"),
+        ("#![deny(non_upper_case_globals)]\nfn f<const n: usize>() {}\nfn main() {}", 2, 12, "upper case name"),
+        ("struct C<const N:usize = { let s = String::new(); let p = &s; drop(s); p.len() }>;\nfn main() {}", 1, 63, "E0658"),
+    ] {
+        let errors = session.check(src);
+        assert!(errors.iter().any(|e| (e.line, e.col) == (line, col) && e.msg.contains(error)), "{src}: {errors:?}");
+    }
+    for valid in [
+        "struct S(u32); impl S { fn bytes() -> [u8; std::mem::size_of::<Self>()] { [7; std::mem::size_of::<Self>()] } } fn main() {}",
+        "const fn drop(_: u8) {} struct C<const N:usize = { drop(1); 0 }>; fn main() {}",
+    ] {
+        let errors = session.check(valid);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+    }
+}
+
+#[test]
 fn stable_const_arguments_require_standalone_parameters() {
     let check = |source| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let valid = r#"
@@ -3837,6 +4857,21 @@ fn wf_bounds_held_by_bounds_where_clauses_and_supertraits() {
 /// `Sized` in its `?Sized`, unless another of its bounds has `Sized` as a supertrait (`Clone`); another parameter of the
 /// same item still does, and a `?Sized` in a string declares nothing
 #[test]
+fn unsized_diagnostics_point_to_bindings_types_and_calls() {
+    for (src, line, col, code) in [
+        ("fn main() {\n    let x: str = *\"a\";\n}", 2, 9, "E0277"),
+        ("fn h(s: &[u8]) {\n    let v = s[..];\n}\nfn main() {}", 2, 9, "E0277"),
+        ("fn f(_x: [u8]) {}\nfn main() {}", 1, 10, "E0277"),
+        ("fn f(_x: i32,\n    _y: [u8]) {}\nfn main() {}", 2, 9, "E0277"),
+        ("fn g<T>() {}\nfn main() {\n    g::<str>();\n}", 3, 9, "E0277"),
+        ("trait Tr { fn f(&self) -> [u8]; }\nfn h(t: &dyn Tr) {\n    let _ = t.f();\n}\nfn main() {}", 3, 13, "E0161"),
+    ] {
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.col == col && d.msg.contains(code)), "{src}: {diagnostics:?}");
+    }
+}
+
+#[test]
 fn wf_maybe_unsized_parameter_does_not_hold_sized() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let bad = "struct Sz<T: Sized>(T);\nstruct J<K: ?Sized> {\n    s: Box<Sz<K>>,\n}\nfn main() {}\n";
@@ -4068,7 +5103,7 @@ fn include_positions_like_rustc() {
         assert_eq!(build, want, "build {name}");
         let check = run(zustc().args(["check", "--edition=2021"]).arg(&f));
         let want = match included {
-            Some((file, call)) => format!("error: {}:{call}: {message} (in src/{file}:{at})\n", f.display()),
+            Some((file, call)) => format!("error: {}:{call}: {message} (in {}:{at})\n", f.display(), dir.join(file).display()),
             None => format!("error: {}:{at}: {message}\n", f.display()),
         };
         assert_eq!(check, want, "check {name}");
@@ -4087,7 +5122,7 @@ fn include_parse_error_is_at_the_call() {
     let f = dir.join("main.rs");
     std::fs::write(&f, "fn main() {\n    let _ = include!(\"auxiliary/shebang-expr.rs\");\n}\n").unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).args(["check", "--edition=2021"]).arg(&f).output().unwrap();
-    let want = format!("error: {}:2:13: expected an expression (found `#`) (in src/auxiliary/shebang-expr.rs:1:1)\n", f.display());
+    let want = format!("error: {}:2:13: expected an expression (found `#`) (in {}:1:1)\n", f.display(), dir.join("auxiliary/shebang-expr.rs").display());
     assert_eq!(String::from_utf8_lossy(&out.stderr), want);
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -4702,6 +5737,26 @@ fn rustc_splat_gates_parameters_in_definitions() {
 }
 
 #[test]
+fn encoding_custom_test_and_generic_const_gates() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for (feature, item, col) in [
+        ("cfi_encoding", r#"#[cfi_encoding = "3Bar"] pub struct Foo(i32);"#, 3),
+        ("custom_test_frameworks", "#[test_case] fn f() {}", 3),
+        ("custom_test_frameworks", "#![test_runner(main)]", 4),
+        ("custom_test_frameworks", r#"#![reexport_test_harness_main = "run"]"#, 4),
+        ("gca_min_const_items", "trait T { #[rustc_always_gca] const X: bool; }", 13),
+    ] {
+        let src = format!("{item}\nfn main() {{}}");
+        let errors = s.check(&src);
+        let error = &errors[0];
+        assert_eq!((error.line, error.col), (1, col), "{item}");
+        assert!(error.msg.contains("E0658"), "{item}: {}", error.msg);
+        assert!(s.check(&format!("#![feature({feature})]\n{src}")).is_empty(), "{item}");
+    }
+    assert!(s.check("fn main() { let _ = stringify!(#[rustc_always_gca]); }").is_empty());
+}
+
+#[test]
 fn linkage_attribute_argument_feature_gates() {
     let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
     let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
@@ -5094,6 +6149,32 @@ fn review100_capture_visibility_dyn_gat() {
 }
 
 #[test]
+fn attribute_values_and_crate_placement_report_the_original_error() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (src, line, col, message) in [
+        ("#![crate_type = make!()]\nmacro_rules! make { () => {\"lib\"} }\nfn main() {}", 1, 17, "attribute value must be a literal"),
+        ("#![crate_name =\n    concat!(\"a\", \"b\")]\nfn main() {}", 2, 5, "attribute value must be a literal"),
+        ("#![inline = \"\"]\nfn main() {}", 1, 4, "the `inline` attribute cannot be used on crates"),
+        ("#[my_attr = !]\nfn main() {}", 1, 14, "expected expression, found `]`"),
+        ("#[w = { extern crate alloc; }]\nfn main() {}", 1, 7, "attribute value must be a literal"),
+        ("#[crate_type = make!()]\nmacro_rules! make { () => {\"lib\"} }\nfn main() {}", 1, 1, "cannot find macro `make` in this scope"),
+    ] {
+        let errors = session.check(src);
+        assert!(errors.iter().any(|d| (d.line, d.col, d.msg.as_str()) == (line, col, message)), "{src}: {errors:?}");
+    }
+    for (src, message) in [
+        ("#![recursion_limit = concat!(\"1\", \"2\")]\nfn main() {}", "attribute value must be a literal"),
+        ("use ignore as cfg;\nfn main() {}", "name `cfg` is reserved in attribute namespace"),
+        ("#[must_not_suspend] struct No;\nfn main() {}", "the `must_not_suspend` attribute is an experimental feature"),
+    ] {
+        let errors = session.check(src);
+        assert!(errors.iter().any(|d| d.msg.contains(message)), "{src}: {errors:?}");
+    }
+    let valid = "#![crate_name = \"name\"]\n#![crate_type = \"lib\"]\n#[inline] pub fn f() {}";
+    assert!(session.check(valid).is_empty());
+}
+
+#[test]
 fn malformed_attribute_input() {
     // (a built-in attribute in a shape rustc cannot read, as rustc 1.100 reports it; a `cfg` predicate is read from
     // the source as written, as the configuring takes the attributes away)
@@ -5186,6 +6267,33 @@ fn crate_attribute_values() {
         Some((3, 15, "invalid `crate_type` value".into())),
     );
     assert_eq!(first("#![crate_name=\"valid\"]\n#![crate_type=\"bin\"]\nfn main() {}\n"), None);
+}
+
+#[test]
+fn generic_argument_errors_point_at_the_bad_path_or_argument() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
+    let missing = "missing generics for associated type `Tr::A` (E0107)";
+    for arg in ["T", "'a"] {
+        let src = format!("trait Tr {{ type A<{arg}>; }}\nfn f<X: Tr>(_x: X::A) {{}}\nfn main() {{}}");
+        assert_eq!(first(&src), Some((2, 20, missing.into())));
+    }
+    let message = "trait takes 0 generic arguments but 1 generic argument was supplied (E0107)";
+    for (sig, col) in [("fn f(_x: &dyn Tr<u8>)", 15), ("fn f(_x: impl Tr<u8>)", 15), ("fn f<X: Tr<u8>>()", 9)] {
+        assert_eq!(first(&format!("trait Tr {{}}\n{sig} {{}}\nfn main() {{}}")), Some((2, col, message.into())));
+    }
+    for (src, line, col, msg) in [
+        ("type X = u32<i32>;", 1, 14, "type arguments are not allowed on builtin type `u32` (E0109)"),
+        ("struct Bar;\ntrait Foo { type A; }\nfn baz<I: Foo>(_x: &<I as Foo<A = Bar>>::A) {}", 3, 31, "associated item constraints are not allowed here (E0229)"),
+        ("struct S<T>(T);\nimpl<T> S<T> { fn m() {} }\nfn main() { S::<u8, u8>::m(); }", 3, 13, "struct takes 1 generic argument but 2 generic arguments were supplied (E0107)"),
+        ("struct S<'a>(&'a u8);\nfn f<'a>(_x: S<'a, 'a>) {}\nfn main() {}", 2, 14, "struct takes 1 lifetime argument but 2 lifetime arguments were supplied (E0107)"),
+        ("struct S<T, U = u8>(T, U);\nfn main() { let _: S; }", 2, 20, "missing generics for struct `S` (E0107)"),
+    ] {
+        assert_eq!(first(src), Some((line, col, msg.into())), "{src}");
+    }
+    assert_eq!(first("trait Tr { type A<T>; } fn f<X: Tr>(_: X::A<u8>) {} fn main() {}"), None);
+    assert_eq!(first("trait Tr { type A; } fn f(_: impl Tr<A::<>: Copy>) {} fn main() {}"), None);
+    assert_eq!(first("trait Tr { type A; } fn f<X: Tr<A = u8>>(_: X::A) {} fn main() {}"), None);
 }
 
 #[test]
@@ -6866,7 +7974,11 @@ fn diff_markers_and_mismatched_delimiters() {
     assert_eq!(first("use std::{\n<<<<<<< HEAD\n    fmt,\n=======\n    io,\n>>>>>>> branch\n};\nfn main() {}\n"), marker(2), "in a use tree");
     // (not in a string or a comment)
     assert_eq!(first("fn main() {\n    let _s = \"\n<<<<<<< HEAD\n\";\n    /*\n<<<<<<< HEAD\n    */\n}\n"), None, "in a string");
-    let mismatch = |src: &str| first(src).map(|d| (d.0, d.2));
+    let mismatch = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).last().map(|d| (d.line, d.msg.clone()))
+    };
+    assert_eq!(first("impl A {\n    fn b(self>\n}\n\nfn main() {}\n"), Some((2, 9, "unclosed delimiter".to_string())));
     assert_eq!(mismatch("impl A {\n    fn b(self>\n}\n\nfn main() {}\n"), Some((3, "mismatched closing delimiter: `}`".to_string())), "brace for a paren");
     assert_eq!(
         mismatch("trait Foo {\n    fn bar() {\n        let x = foo();\n    )\n}\nfn main() {}\n"),
@@ -6993,6 +8105,35 @@ fn duplicate_items_in_an_impl() {
     );
     // (a `const fn` is a fn; items of other names)
     assert_eq!(first("struct S;\nimpl S {\n    const fn f() {}\n    const F: u8 = 0;\n}\nimpl S {\n    fn g() {}\n}\nfn main() {}\n"), None, "no duplicate");
+}
+
+#[test]
+fn infer_into_for_a_nested_field_only_with_a_unique_target() {
+    let session = || Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let header = "struct Input; struct Wrap<T>(T); struct Outer<T> { field: Wrap<T> }
+        impl From<Input> for Wrap<u8> { fn from(_: Input) -> Self { Wrap(7) } }";
+    let second = "impl From<Input> for Wrap<u16> { fn from(_: Input) -> Self { Wrap(9) } }";
+    for (extra, body, pass) in [
+        ("", "let _ = Outer { field: Input.into() };", true),
+        ("", "let _ = Outer { field: Wrap(1u8).into() };", true),
+        ("", "let _: Outer<u16> = Outer { field: Input.into() };", false),
+        ("", "let _ = Outer { field: 3u32.into() };", false),
+        (second, "let _ = Outer { field: Input.into() };", false),
+        (second, "let _: Outer<u16> = Outer { field: Input.into() };", true),
+        ("impl Input { fn into(self) -> Wrap<u16> { Wrap(9) } }", "let o = Outer { field: Input.into() }; let _: u16 = o.field.0;", true),
+    ] {
+        let src = format!("{header}\n{extra}\nfn main() {{ {body} }}");
+        let ds = session().check(&src);
+        assert_eq!(ds.is_empty(), pass, "{src}: {ds:?}");
+    }
+
+    // Recheck an unchanged caller when a conversion becomes ambiguous.
+    let mut warm = session();
+    for extra in ["", second, "", second] {
+        let src = format!("{header}\n{extra}\nfn main() {{ let _ = Outer {{ field: Input.into() }}; }}");
+        let ds = warm.check(&src);
+        assert_eq!(ds.is_empty(), extra.is_empty(), "{src}: {ds:?}");
+    }
 }
 
 #[test]
@@ -7234,6 +8375,44 @@ fn item_declarations_rustc_rejects() {
     assert_eq!(first(&format!("{foo}fn main() {{\n    let mut x = Foo;\n    x.drop();\n}}\n")), e(7, dtor), "a method call");
     assert_eq!(first(&format!("{foo}fn main() {{\n    Drop::drop(&mut Foo);\n}}\n")), e(6, dtor), "a path call");
     assert_eq!(first(&format!("{foo}fn main() {{\n    let x = Foo;\n    drop(x);\n}}\n")), None, "std's drop");
+}
+
+#[test]
+fn extending_with_copies_keeps_only_the_items_loans_after_the_call() {
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let src = "fn f<'a>(s: &'a str) -> Vec<&'a str> {
+        let mut out = vec![];
+        let names = vec![s];
+        out.extend(names.iter().copied());
+        drop(names);
+        out
+    } fn main() {}";
+    for good in [
+        src.to_owned(),
+        src.replace(".copied()", ".cloned()"),
+        src.replace(".copied()", ""),
+        src.replace("Vec<&", "std::collections::HashSet<&").replace("vec![]", "std::collections::HashSet::new()"),
+    ] {
+        let ds = check(&good);
+        assert!(ds.is_empty(), "{good}: {ds:?}");
+    }
+    for input in ["[s, text.as_str()]", "&[s, text.as_str()]"] {
+        let array = format!("fn take<'a>(s: &'a str) -> Vec<&'a str> {{
+            let text = String::from(s);
+            let mut out = vec![];
+            out.extend({input});
+            out
+        }} fn main() {{}}");
+        let ds = check(&array);
+        assert!(ds.iter().any(|d| d.msg.contains("`text`") && d.msg.contains("E0515")), "{ds:?}");
+        let ds = check(&array.replace("text.as_str()", "s"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    let leak = src.replace("let names = vec![s]", "let text = String::from(s); let names = vec![text.as_str()]");
+    let ds = check(&leak);
+    assert!(ds.iter().any(|d| d.msg.contains("`text`") && d.msg.contains("E0515")), "{ds:?}");
+    let ds = check(r#"fn main() { let mut v = vec!["x"]; v.extend(v.iter().copied()); }"#);
+    assert!(ds.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{ds:?}");
 }
 
 #[test]
@@ -7481,6 +8660,42 @@ fn names_defined_twice_in_one_item_or_by_macro_export() {
     assert_eq!(first("extern \"C\" {\n    fn foo();\n    pub\n    fn foo();\n}\nfn main() {}\n"), e(3, "foo"), "two foreign fns, at the `pub`");
     assert_eq!(first("#[macro_export]\nmacro_rules! foo { () => {} }\n#[macro_export]\nmacro_rules! foo { () => {} }\nfn main() {}\n"), e(4, "foo"), "two exported macros");
     assert_eq!(first("macro_rules! foo { () => {} }\nmacro_rules! foo { () => {} }\nfn main() { foo!(); }\n"), None, "a macro shadowing one, neither exported");
+}
+
+#[test]
+fn parser_reports_the_offending_token_and_recovers_labels() {
+    let errors = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).into_iter().map(|d| (d.line, d.col, d.msg)).collect::<Vec<_>>()
+    };
+    for (src, line, col, message) in [
+        ("fn main() {\n    let fn = 1;\n}", 2, 9, "expected identifier, found keyword `fn`"),
+        ("fn main() {\n    let x = (1, 2];\n}", 2, 13, "mismatched closing delimiter: `]`"),
+        ("fn main() {\n#[allow(dead_code foo)]\n    fn f() {}\n}", 2, 19, "expected one of `(`, `,`, `::`, or `=`, found `foo`"),
+        ("#![warn(clippy::style\n  unused)]\nfn main() {}", 2, 3, "expected one of `(`, `,`, `::`, or `=`, found `unused`"),
+        ("macro_rules! label { ($b:block) => { 'label: $b } }\nfn main() { label!({}); }", 1, 46, "cannot use a `block` macro fragment here"),
+        ("macro_rules! m { (const $id:item()) => {} }\nm!(const Self());\nfn main() {}", 2, 10, "expected identifier, found keyword `Self`"),
+        ("extern \"C\" pub const unsafe fn f() {}\nfn main() {}", 1, 12, "expected `fn`, found keyword `pub`"),
+        ("struct S;\nimpl S {\n    default do\n}\nfn main() {}", 3, 5, "`default` is not followed by an item"),
+    ] {
+        assert_eq!(errors(src), vec![(line, col, message.to_string())], "{src}");
+    }
+    let label = |line, col| (line, col, "labels cannot use keyword names".to_string());
+    assert_eq!(errors("fn main() {\n    'break: loop { break 'break; }\n}"), vec![label(2, 5), label(2, 26)]);
+    assert_eq!(errors("fn other() {}\n\nfn main() {\n    'break: loop {\n        continue 'break;\n        break 'break;\n    }\n}"),
+        vec![label(4, 5), label(5, 18), label(6, 15)]);
+    assert!(errors("#![allow(dead_code /* comment */, clippy :: style, reason = \"two words\")]\nfn main() {}").is_empty());
+    assert!(errors("macro_rules! label { ($b:block) => { 'label: { $b } } }\nfn main() { label!({}); }").is_empty());
+}
+
+#[test]
+fn unknown_prefix_names_the_cli_input() {
+    let f = std::env::temp_dir().join(format!("zust_prefix_{}.rs", std::process::id()));
+    std::fs::write(&f, "fn main() {\n    let _ = foo\"bar\";\n}").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).args(["check", "--no-cache", "--edition=2021"]).arg(&f).output().unwrap();
+    std::fs::remove_file(&f).unwrap();
+    assert!(!out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stderr), format!("error: {}:2:13: prefix `foo` is unknown\n", f.display()));
 }
 
 #[test]
@@ -8223,7 +9438,7 @@ fn literals_and_comments_a_file_ends_in() {
     assert_eq!(first("fn main() { let _ = (1; }\nconst S: &str = \"abc\n"), e(2, 17, "unterminated double quote string (E0765)"), "a mismatch before a string");
     assert_eq!(first("fn main() { let _ = (1; }\nconst S: &str = r#\"abc\n"), e(2, 17, "unterminated raw string (E0748)"), "a mismatch before a raw string");
     assert_eq!(first("fn main() { let _ = ([)]; }\n/*"), e(1, 27, "unexpected closing delimiter: `}`"), "an unexpected closing delimiter before a comment");
-    assert_eq!(first("fn main() { let _ = (1; }\n"), e(1, 25, "mismatched closing delimiter: `}`"), "a mismatch alone");
+    assert_eq!(first("fn main() { let _ = (1; }\n"), e(1, 21, "mismatched closing delimiter: `}`"), "a mismatch alone");
     assert_eq!(first("fn main() {\n    let c = '\"'; let l: &'static str = \"}\"; let r = r#\"\"\"#;\n").map(|d| d.2), Some("this file contains an unclosed delimiter".to_string()), "closed literals: the delimiter's error");
 }
 
@@ -8513,7 +9728,13 @@ fn const_overflow_and_division_by_zero_are_e0080_at_the_operation() {
     let src = "static mut A: u8 = 255 + 1;\nfn main() {}";
     assert_eq!(all(src), vec![max1(1, 20)]);
     let src = "const B: u8 = 255+1;\nconst A: u8 = if false { B } else { 255+1 };\nfn main() { let _ = A; }";
-    assert_eq!(all(src), vec![max1(1, 15), max1(2, 37)]);
+    assert_eq!(all(src), vec![max1(1, 15)]);
+    let src = "const C: u8 = if false { B } else { 1 / 0 };\nconst B: u8 = 255 + 1;\nfn main() {}";
+    assert_eq!(all(src), vec![max1(2, 15)]);
+    let src = "struct S;\nimpl S { const A: u8 = 255 + 1; }\nfn main() {}";
+    assert_eq!(all(src), vec![(2, 24, "this arithmetic operation will overflow".into())]);
+    let src = "struct S;\nimpl S {\n    #[warn(arithmetic_overflow)]\n    const WARN: u8 = 255 + 1;\n    const FAIL: u8 = 255 + 1;\n    #[allow(arithmetic_overflow)]\n    const ALLOW: u8 = 255 + 1;\n}\nfn main() {}";
+    assert_eq!(all(src), vec![(5, 22, "this arithmetic operation will overflow".into())]);
     let src = "struct S { bytes: [u8; 2] }\nconst _: u8 = 255+1;\nconst _: (u8, u8) = (1, 255+1);\nconst X: S = S { bytes: [0, 255+1] };\nfn main() {}";
     assert_eq!(all(src), vec![max1(2, 15), max1(3, 25), max1(4, 29)]);
     let src = "#![allow(arithmetic_overflow)]\nstruct T<X>(X);\nimpl<X> T<X> { const BAD: u8 = 255+1; }\nfn main() {}";
@@ -8753,7 +9974,7 @@ fn integer_ranges_in_exhaustiveness_and_usefulness() {
 
     let guarded = "fn main() { match 0u8 { 0..128 => {}, 128..=255 if true => {} } }";
     let errors = check(guarded);
-    assert!(errors.iter().any(|d| d.msg.contains("non-exhaustive patterns: `128`")), "{errors:?}");
+    assert!(errors.iter().any(|d| d.msg.contains("non-exhaustive patterns: `128_u8..=u8::MAX`")), "{errors:?}");
 
     let unreachable = "#![deny(unreachable_patterns)]\nfn main() { match -1i8 { -4..=4 => {}, -2..=2 => {}, _ => {} } }";
     let errors = check(unreachable);
@@ -8809,6 +10030,30 @@ fn range_patterns_need_ordered_constant_endpoints() {
 }
 
 #[test]
+fn missing_patterns_describe_whole_gaps_and_all_alternatives() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let mut check = |src: &str| s.check(&format!("{src}\nfn main() {{}}"));
+    for (src, line, col, message) in [
+        ("fn f(x: u8) {\n    match x { 0..=100 => {} 102..=255 => {} }\n}", 2, 11, "non-exhaustive patterns: `101_u8` not covered (E0004)"),
+        ("fn f(x: u8) { match x { 1 => (), 4..=30 => (), 100..=200 => () } }", 1, 21, "non-exhaustive patterns: `0_u8`, `2_u8..=3_u8`, `31_u8..=99_u8` and 1 more not covered (E0004)"),
+        ("fn f(v: &[u8]) {\n    let [a, b] = v;\n}", 2, 9, "refutable pattern in local binding: `&[]`, `&[_]` and `&[_, _, _, ..]` not covered (E0005)"),
+        ("const A: u8 = 1;\nfn f() {\n    let A = 2u8;\n}", 3, 9, "refutable pattern in local binding: `0_u8` and `2_u8..=u8::MAX` not covered (E0005)"),
+        ("fn f(x:u8) {\n    match x {\n        u8::<u8>::MAX => (), _ => () } }", 3, 14, "type arguments are not allowed on builtin type `u8` (E0109)"),
+        ("fn f(x: i32) {\n    match x { 1 + 1 => (), _ => () }\n}", 2, 15, "expected a pattern, found an expression"),
+        ("fn f(x: &[u8]) {\n    match x.len() { x.len() => (), _ => () }\n}", 2, 21, "expected a pattern, found an expression"),
+    ] {
+        let ds = check(src);
+        assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((line, col, message)), "{src}");
+    }
+    let ds = check("enum E { A(u8), B(u8) }\nfn f(e: E) {\n    match e {\n        E::A(x) | E::B(y) => ()\n    }\n}");
+    assert_eq!(ds.len(), 2, "{ds:?}");
+    for (d, (col, name)) in ds.iter().zip([(9, "y"), (19, "x")]) {
+        assert_eq!((d.line, d.col), (4, col));
+        assert_eq!(d.msg, format!("variable `{name}` is not bound in all patterns (E0408)"));
+    }
+}
+
+#[test]
 fn unreachable_slice_patterns() {
     // (rustc 1.100 under deny(unreachable_patterns): a slice pattern of `[T]` covered by the arms before it, by length
     // and elements; `[x, ..]` covers every length from 1 on)
@@ -8825,7 +10070,7 @@ fn unreachable_slice_patterns() {
     assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[u8]) {\n    match s {\n        b\"X\" => {}\n        b\"A\" | b\"B\" => {}\n        b\"B\" => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(6));
     assert_eq!(first("#![deny(unreachable_patterns)]\nconst AB: &[u16] = &[65, 66];\nfn f(s: &[u16]) {\n    match s {\n        AB => {}\n        [65, 66] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(6));
     assert_eq!(first("#![deny(unreachable_patterns)]\nconst BYTES: [u8; 2] = [65, 66];\nfn f(s: [u8; 2]) {\n    match s {\n        [65, 66] => {}\n        BYTES => {}\n        _ => {}\n    }\n}\nfn main() { f([0, 0]); }\n"), un(6));
-    assert_eq!(first("fn f(s: &[u8]) {\n    match s {\n        b\"\" => {}\n    }\n}\nfn main() { f(&[]); }\n"), Some((2, "non-exhaustive patterns: `&[_]` not covered (E0004)".to_string())));
+    assert_eq!(first("fn f(s: &[u8]) {\n    match s {\n        b\"\" => {}\n    }\n}\nfn main() { f(&[]); }\n"), Some((2, "non-exhaustive patterns: `&[_, ..]` not covered (E0004)".to_string())));
 }
 
 #[test]
@@ -8850,6 +10095,58 @@ fn a_macro_export_beside_a_reexport_of_std_s_macro() {
     };
     assert_eq!(first("pub use std::panic;\n\n#[macro_export]\nmacro_rules! panic { () => {} }\n\nfn main() {}\n"), Some((4, 1, "the name `panic` is defined multiple times (E0255)".to_string())));
     assert_eq!(first("pub use std::mem::swap;\n#[macro_export]\nmacro_rules! swap { () => {} }\nfn main() {}\n"), None);
+}
+
+#[test]
+fn restricted_reexports_keep_the_original_visibility_at_calls() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let valid = "use allow;\n#[allow(unused)] fn main() {}";
+    assert!(s.check(valid).is_empty());
+    let ds = s.check(&format!("#![deny(redundant_imports)]\n{valid}"));
+    assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((2, 5, "the item `allow` is imported redundantly")));
+    for module in ["env", "fs"] {
+        let call = if module == "env" { "temp_dir()" } else { "metadata(\"/\")" };
+        let src = format!("fn main() {{\n    let _ = {module}::{call};\n}}");
+        let ds = s.check(&src);
+        assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.as_str())),
+            Some((2, 13, format!("cannot find module or crate `{module}` in this scope (E0433)").as_str())));
+        for valid in [format!("use std::{module}; {src}"), src.replace("= ", "= std::"), src.replace("let _", &format!("use std::{module}; let _"))] {
+            assert!(s.check(&valid).is_empty(), "{valid}");
+        }
+    }
+    let src = "mod outer { mod inner { pub(super) fn f() -> u8 {7} } pub mod facade { pub use super::inner::*; } }\nuse outer::facade::*;\nfn main() { let _ = f(); }";
+    for vis in ["pub(super)", "pub(in crate::outer)"] {
+        let ds = s.check(&src.replace("pub(super)", vis));
+        assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((3, 21, "cannot find function `f` in this scope (E0425)")));
+    }
+    for valid in [src.replace("pub(super)", "pub(crate)"), src.replace("let _", "let f = || 42; if false {} let _"),
+        src.replace("let _", "fn f() {} let _"), "mod a { mod b { pub(super) fn f() {} } pub use self::b::*; pub fn g(){f();} } fn main(){ a::g(); }".to_string()] {
+        let ds = s.check(&valid);
+        assert!(ds.is_empty(), "{valid}: {ds:?}");
+    }
+}
+
+#[test]
+fn glob_reexports_cannot_expose_a_private_function_to_its_owner() {
+    let source = r#"
+mod p {
+    fn f() -> u32 { 1 }
+    pub fn g() -> u32 { crate::facade::f() }
+}
+mod facade { pub use crate::p::*; }
+fn main() { println!("{}", p::g()); }
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0425") && d.msg.contains("crate::facade")), "{diagnostics:?}");
+    for valid in [
+        source.replace("fn f()", "pub fn f()"),
+        source.replace("crate::facade::f()", "f()"),
+        source.replace("mod facade {", "mod facade { pub fn f() -> u32 { 2 }"),
+    ] {
+        let diagnostics = check(&valid);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
 }
 
 #[test]
@@ -10012,6 +11309,65 @@ fn a_mut_accessor_through_a_shared_slice_and_a_macro_call_after_a_string_with_sl
     assert_eq!(first(src).map(|x| (x.0, x.1)), Some((2, 36)));
 }
 
+#[test]
+fn unused_braces_reports_only_removable_written_blocks() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for (body, what) in [
+        ("if {true} {}", "`if` condition"),
+        ("while {false} {}", "`while` condition"),
+        ("for _ in {0..2} {}", "`for` iterator expression"),
+        ("drop({1 + 2});", "function argument"),
+        ("let _ = [1].get({0});", "method argument"),
+        ("let _ = [1][{0}];", "index expression"),
+        ("let _: [u8; {1 + 2}];", "const expression"),
+        ("let _ = [0; {3}];", "const expression"),
+        ("let mut x = 0; x = {1};", "assigned value"),
+        ("return {()};", "`return` value"),
+        ("loop { break {()}; }", "`break` value"),
+        ("{()}", "block return value"),
+    ] {
+        let src = format!("#![deny(unused_braces)]\nfn main() {{ {body} }}");
+        let ds = s.check(&src);
+        let col = "fn main() { ".len() + body.find(if what == "`break` value" { "{()" } else { "{" }).unwrap() + 1;
+        assert!(ds.iter().any(|d| d.line == 2 && d.col == col && d.msg == format!("unnecessary braces around {what}")), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(unused)] fn main() { if {true} {} }",
+        "#[deny(unused_braces)] fn main() { if {true} {} }",
+        "#![deny(warnings)] const N: u8 = {1}; fn main() { let _ = N; }",
+    ] {
+        assert!(s.check(src).iter().any(|d| d.msg.contains("unnecessary braces")), "{src}");
+    }
+    for src in [
+        "fn main() { if {true} {} }",
+        "#![deny(unused_braces)] #[allow(unused_braces)] fn main() { if {true} {} }",
+        "#![deny(unused_braces)] fn main() { if { let x = true; x } {} }",
+        "#![deny(unused_braces)] fn main() { if {\ntrue\n} {} }",
+        "#![deny(unused_braces)] fn main() { let _ = {0}; let _ = || {0}; let _ = [0; {1 + 2}]; }",
+        "#![deny(unused_braces)] fn main() { match {1} { _ => {()} } }",
+        "#![deny(unused_braces)] fn main() { if {return} {} }",
+        "#![deny(unused_braces)] fn main() { if unsafe {true} {} }",
+    ] {
+        let ds = s.check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn unused_lints_locate_initializers_and_safe_blocks_on_the_written_line() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for (src, at, msg) in [
+        ("#![deny(unused_unsafe)] fn main() { unsafe { let _ = 1; } }", "unsafe {", "unnecessary `unsafe`"),
+        ("#![deny(unused)] fn main() { unsafe { let _ = true; } }", "unsafe {", "unnecessary `unsafe`"),
+        ("#![deny(unused_assignments)] fn main() { let mut x = 1; x = 2; drop(x); }", "1;", "assigned to `x`"),
+        ("#![deny(keyword_idents)] fn main() { let gen = 1; }", "gen", "keyword in the 2024 edition"),
+    ] {
+        let ds = s.check(src);
+        let col = src.find(at).unwrap() + 1;
+        assert!(ds.iter().any(|d| d.line == 1 && d.col == col && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
+}
+
 /// unused_parens (#175), at rustc's places: denied by an item's own attribute (the issue's program, each of its five
 /// in turn as the ones before are blanked) or for the crate (also through `unused` and `warnings`), at the other places
 /// it looks at; not where rustc keeps them (a struct literal before a block, `(a + b) * c`, a tuple, `({ 0 } + 1)`,
@@ -10295,7 +11651,7 @@ fn constant_errors_at_their_place() {
     assert_eq!(first("const A: u8 = 1;\nconst C: u8 = 1u16;\nfn main() {}\n"), Some((2, 15)), "a constant's first line");
     assert_eq!(first("pub const X: (u8, u16) = (1,\n    2u8);\nfn main() {}\n"), Some((2, 5)), "a constant's second line");
     assert_eq!(first("fn id<T>(t: T) -> T {\n    t\n}\nstruct S<'y> {\n    f: &'y dyn for<'a> Fn(&'a u8) -> &'a u8,\n}\nunsafe impl<'y> Sync for S<'y> {}\nstatic X: &S = &S {\n    f: &id,\n};\nfn main() {}\n").map(|x| x.0), Some(9), "a generic fn as a higher-ranked trait object in a static");
-    assert_eq!(first("fn main() {\n    const C: u8 = 1u16;\n}\n"), Some((2, 1)), "a constant in a fn");
+    assert_eq!(first("fn main() {\n    const C: u8 = 1u16;\n}\n"), Some((2, 19)), "a constant in a fn");
 }
 
 #[test]
@@ -10362,7 +11718,7 @@ fn mut_self_method_stores_only_what_its_signature_lets() {
         let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
         s.check(src).first().map(|d| (d.line, d.msg.clone()))
     };
-    assert_eq!(check("struct H<'a> {\n    v: Vec<&'a u8>,\n}\nimpl<'a> H<'a> {\n    fn add(&mut self, x: &'a u8) {\n        self.v.push(x);\n    }\n}\nfn main() {\n    let mut h = H { v: vec![] };\n    {\n        let y = 1;\n        h.add(&y);\n    }\n    println!(\"{}\", h.v.len());\n}\n"), Some((13, "`y` does not live long enough (dropped while still borrowed)".to_string())));
+    assert_eq!(check("struct H<'a> {\n    v: Vec<&'a u8>,\n}\nimpl<'a> H<'a> {\n    fn add(&mut self, x: &'a u8) {\n        self.v.push(x);\n    }\n}\nfn main() {\n    let mut h = H { v: vec![] };\n    {\n        let y = 1;\n        h.add(&y);\n    }\n    println!(\"{}\", h.v.len());\n}\n"), Some((13, "`y` does not live long enough (dropped while still borrowed) (E0597)".to_string())));
     assert_eq!(check("struct H<'a> {\n    v: Vec<&'a u8>,\n    n: usize,\n}\nimpl<'a> H<'a> {\n    fn look(&mut self, x: &u8) -> usize {\n        self.n += *x as usize;\n        self.n\n    }\n}\nfn main() {\n    let z = 2;\n    let mut h = H { v: vec![&z], n: 0 };\n    {\n        let y = 1;\n        h.look(&y);\n    }\n    println!(\"{} {}\", h.v.len(), h.n);\n}\n"), None);
 }
 
@@ -11283,6 +12639,21 @@ fn map_entries_keep_the_map_borrowed() {
 }
 
 #[test]
+fn boxed_callable_forwarding_preserves_the_inner_signature() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(include_str!("acg/boxed_callable_forwarding.rs"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for target in ["FnOnce(i32)", "Fn(u8)", "FnMut(u8)", "FnOnce(u8) -> u8"] {
+        let source = format!("fn main() {{
+    let f: Box<dyn FnOnce(u8)> = Box::new(|_| {{}});
+    let _g: Box<dyn {target}> = Box::new(f);
+}}");
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.line == 3), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn dyn_callable_reference_requires_the_right_kind_and_signature() {
     let source = r#"
 fn require_fn<F: Fn(u8) -> u8>(_: F) {}
@@ -11781,6 +13152,84 @@ fn main() {}
 }
 
 #[test]
+fn closure_mutability_uses_applicable_default_methods_only() {
+    // The iterator extension needs &mut self, but PathBuf::join goes through Path.
+    let shared = r#"
+use std::path::{Path, PathBuf};
+trait Tools: Iterator {
+    fn join(&mut self, sep: &str) -> String where Self::Item: std::fmt::Display {
+        String::from(sep)
+    }
+}
+impl<T: ?Sized> Tools for T where T: Iterator {}
+struct ReportContext { output_directory: PathBuf }
+struct Id(String);
+impl Id { fn as_directory_name(&self)->&str {self.0.as_str()} }
+fn is_dir(p:&Path) -> bool { p.is_dir() }
+fn list(context:&ReportContext, all_ids:&[Id]) -> usize {
+    let all_ids = all_ids.iter().filter(|id| {
+        let id_dir = context.output_directory.join(id.as_directory_name());
+        is_dir(&id_dir)
+    }).collect::<Vec<_>>();
+    all_ids.len()
+}
+fn main() {
+    let ctx = ReportContext { output_directory: PathBuf::from(".") };
+    println!("{}",list(&ctx,&[Id(String::from("."))]));
+}
+"#;
+    let unique = r#"
+trait Change { fn modify(&mut self) {} }
+struct State;
+impl Change for State {}
+struct App { state: State }
+fn main() {
+    let app = App { state: State };
+    let mut update = || app.state.modify();
+    update();
+}
+"#;
+    for edition in [2018, 2021] {
+        let check = |source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+        let diagnostics = check(shared);
+        assert!(diagnostics.is_empty(), "{edition} {diagnostics:?}");
+        let diagnostics = check(unique);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("as mutable")), "{edition} {diagnostics:?}");
+    }
+}
+
+#[test]
+fn eager_map_only_releases_the_consumed_callback() {
+    let group = include_str!("acg/eager_map_nested_callback.rs");
+    let local = r#"
+fn escape<'a>() -> Option<(impl Fn() -> i32 + 'a, usize)> {
+    let n = 42;
+    Some(()).map(|_| (|| n, 3))
+}
+fn main() { let _ = escape(); }
+"#;
+    let field = r#"
+struct Parent<'a, F> { callback: F, s: &'a str }
+fn bad<'a>() -> Option<(&'a str, impl Fn() -> usize)> {
+    let owned = String::from("bad");
+    let p = Parent { callback: || 42, s: &owned };
+    let r = &p;
+    Some(()).map(|_| (r.s, r.callback))
+}
+fn main() { let _ = bad(); }
+"#;
+    for edition in [2018, 2021] {
+        let check = |source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+        let diagnostics = check(group);
+        assert!(diagnostics.is_empty(), "{edition} {diagnostics:?}");
+        for (source, code) in [(local, "E0373"), (field, "E0515")] {
+            let diagnostics = check(source);
+            assert!(diagnostics.iter().any(|d| d.msg.contains(code)), "{edition} {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
 fn collected_map_items_keep_borrows_from_the_iterator_when_used() {
     let source = r#"
 enum Output<'a> { Owned(Vec<u8>), Borrowed(&'a [u8]) }
@@ -11805,6 +13254,17 @@ fn main() {}
     let errors = Session::new(Options::default()).check(source);
     assert_eq!(errors.len(), 3, "{errors:?}");
     assert!(errors.iter().all(|error| error.msg.contains("E0515")), "{errors:?}");
+}
+
+#[test]
+fn pinned_inherent_method_wins_even_when_the_blanket_method_matches_arity() {
+    let src = include_str!("acg/pinned_inherent_method.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let invalid = src.replace("self.try_poll(cx, |fut, cx| fut.poll(cx))", "self.try_poll(cx)");
+    let diagnostics = check(&invalid);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("takes 2 arguments") && d.msg.contains("E0061")), "{diagnostics:?}");
 }
 
 #[test]
@@ -12996,6 +14456,46 @@ fn main() {
 }
 
 #[test]
+fn byte_string_comparisons_and_chained_predicates_work_without_array_literals() {
+    let mut session = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    // Keep the comparison fixtures free of square brackets. Byte strings alone
+    // must select the array / Vec implementations from the prelude.
+    for src in [
+        r#"fn f(x: &Vec<u8>) -> bool { x == b"atomic" } fn main() {}"#,
+        r##"fn f(x: &Vec<u8>) -> bool { x != br#"atomic"# } fn main() {}"##,
+        r#"fn f(s: &str) -> Option<usize> { s.as_bytes()[1..].starts_with(b"ab").then_some(1) } fn main() {}"#,
+        r#"fn f(s: &str) -> Option<usize> { s.as_bytes().starts_with(b"ab").then(|| s.len()) } fn main() {}"#,
+    ] {
+        let ds = session.check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn borrowed_queries_and_sequence_equality_leave_stored_types_intact() {
+    let mut session = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for body in [
+        "let mut m = HashMap::new(); let _ = m.get(\"x\"); m.insert(\"x\".to_owned(), 1);",
+        "let mut m = HashMap::new(); let _ = m.contains_key(\"x\"); m.insert(\"x\", 1);",
+        "let mut m = HashMap::new(); let _ = m.remove(\"x\"); m.insert(\"x\".to_owned(), 1);",
+        "let mut m = HashMap::new(); for name in &[vec![1u8]] { if name != b\"_\" { m.insert((0, name), ()); } }",
+    ] {
+        let src = format!("use std::collections::HashMap; fn main() {{ {body} }}");
+        let ds = session.check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+    for body in [
+        "let mut m = HashMap::new(); let _ = m.contains_key(\"x\"); m.insert(1i32, 1);",
+        "let mut m = HashMap::new(); let _: Option<&u8> = m.get(\"x\"); m.insert(\"x\".to_owned(), 1i32);",
+        "let mut m = HashMap::new(); m.insert(1u32, 1); let _ = m.get(\"x\");",
+    ] {
+        let src = format!("use std::collections::HashMap; fn main() {{ {body} }}");
+        let ds = session.check(&src);
+        assert!(!ds.is_empty(), "{src}");
+    }
+}
+
+#[test]
 fn borrowed_key_lookups_of_an_uncalled_generic_fn_are_not_reported() {
     // (serde_json's `Map::contains_key<Q>(&self, key: &Q) where String: Borrow<Q>, Q: Ord` of a `BTreeMap<String, _>`,
     // which nothing calls: its placeholder instance gives `&Q` to the prelude's `contains_key(&K)`. A gap of zustc's
@@ -13338,6 +14838,21 @@ fn main() { require_hash::<std::collections::LinkedList<fn()>>(); }
         let diagnostics = Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(source);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
+}
+
+#[test]
+fn indexing_an_empty_array_uses_the_expected_element_type() {
+    let source = r#"
+pub const fn fail(i: usize) -> ! { [][i] }
+pub const fn warn(o: Option<usize>) { if let Some(i) = o { [][i] } }
+pub fn number(i: usize) -> i32 { [][i] }
+fn main() { warn(None); }
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(!check("fn main() { let i = 0usize; let _ = [][i]; }").is_empty());
+    assert!(!check("fn f(i: bool) -> u8 { [][i] } fn main() { let _ = f(false); }").is_empty());
 }
 
 #[test]
@@ -16692,6 +18207,33 @@ fn moves_across_try_closure_patterns_and_trait_calls() {
 }
 
 #[test]
+fn legacy_callable_in_a_shared_pointer_obeys_edition_and_lint_level() {
+    let check = |source: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
+    for pointer in ["std::rc::Rc", "std::sync::Arc"] {
+        let source = format!(r#"
+use {pointer};
+#[derive(Clone)]
+struct Valued {{ validator: Option<Ptr<Fn(String) -> Result<(), String>>> }}
+fn main() {{
+    let v = Valued {{ validator: Some(Ptr::new(|s| if s.is_empty() {{ Err(s) }} else {{ Ok(()) }})) }};
+    assert!(v.clone().validator.unwrap()("ok".into()).is_ok());
+}}
+"#).replace("Ptr", pointer.rsplit("::").next().unwrap());
+        for edition in [2015, 2018] {
+            let ds = check(&source, edition);
+            assert!(ds.is_empty(), "{edition}: {ds:?}");
+            let ds = check(&format!("#![deny(bare_trait_objects)]\n{source}"), edition);
+            assert!(ds.iter().any(|d| d.msg.contains("bare_trait_objects")), "{edition}: {ds:?}");
+        }
+        for edition in [2021, 2024] {
+            assert!(!check(&source, edition).is_empty());
+            let ds = check(&source.replace("Fn(", "dyn Fn("), edition);
+            assert!(ds.is_empty(), "{edition}: {ds:?}");
+        }
+    }
+}
+
+#[test]
 fn bare_callable_objects_respect_edition_and_extension_traits_infer_float_receivers() {
     let check = |src: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
     let bare = "fn invoke(f: &mut FnMut(u32)) { f(5); } fn main() {}";
@@ -17615,6 +19157,21 @@ fn lifetime_dependent_self_predicates_and_private_uninhabited_fields() {
 }
 
 #[test]
+fn inferred_callable_cast_requires_the_closures_signature() {
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let src = include_str!("acg/callable_cast_output.rs");
+    assert!(check(src).is_empty());
+    for bad in [
+        src.replace("|at| data.get(at).copied()", "|_: usize| 0u8"),
+        src.replace("|at| data.get(at).copied()", "|_: u8| Some((1u32, 2u32))")
+            .replace("as &dyn Fn(usize)", "as &dyn Fn(u8)"),
+    ] {
+        let errors = check(&bad);
+        assert!(errors.iter().any(|d| d.msg.contains("mismatched types")), "{errors:?}");
+    }
+}
+
+#[test]
 fn forwarded_const_args_and_cast_closure_results() {
     let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
     let bound = "trait Needed{} fn take<T:Needed,const N:usize>(){} fn caller<const N:usize>(){take::<(),N>();} fn main(){}";
@@ -17633,6 +19190,42 @@ fn forwarded_const_args_and_cast_closure_results() {
     ] {
         let ds = check(&src);
         assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn boxed_task_callback_keeps_its_declared_fn_once_bound() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let valid = include_str!("acg/boxed_task_callback.rs");
+    let errors = session.check(valid);
+    assert!(errors.is_empty(), "{errors:?}");
+    let direct = "fn main() { let s = String::from(\"data\"); let mut f = Some(Box::new(move || drop(s))); f.take().unwrap()(); }";
+    let errors = session.check(direct);
+    assert!(errors.iter().any(|e| e.msg.contains("E0525")), "{errors:?}");
+}
+
+#[test]
+fn poll_fn_keeps_escaped_object_borrows() {
+    let mut session = Session::new(Options { jobs: 1, edition: 2024, ..Options::default() });
+    for valid in [include_str!("acg/poll_fn_pinned_branches.rs"), include_str!("acg/poll_projected_connection.rs")] {
+        let errors = session.check(valid);
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    let src = r#"
+use std::{future::poll_fn, task::Poll, fmt::Display};
+async fn run() {
+    let result;
+    {
+        let s = String::from("local");
+        result = poll_fn(|_| Poll::Ready(Box::new(&s) as Box<dyn Display>)).await;
+    }
+    println!("{}", result);
+}
+fn main() { let _f = run(); }
+"#;
+    for invalid in [src.to_string(), src.replace("dyn Display", "dyn Display + '_")] {
+        let errors = session.check(&invalid);
+        assert!(errors.iter().any(|e| e.msg.contains("does not live long enough")), "{errors:?}");
     }
 }
 
@@ -17790,6 +19383,22 @@ fn main() { let _ = Entry::<u8, u16>::ID; }
         assert!(ds.iter().any(|d| d.line == 6 && d.msg.contains("E0271")), "{ds:?}");
         let ds = check(&bad.replace("u16", "u8"));
         assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn later_receiver_constraints_settle_dependent_calls() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = include_str!("acg/deferred_receiver.rs");
+    for good in [src, include_str!("acg/static_option.rs")] {
+        let ds = check(good);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    // The two calls wait for the last push. Removing it leaves the
+    // receiver ambiguous, and choosing char gives mid a bool element.
+    for bad in [src.replace("v.push(4u32);", ""), src.replace("4u32", "'c'")] {
+        let ds = check(&bad);
+        assert!(!ds.is_empty(), "{bad}");
     }
 }
 
@@ -19152,4 +20761,798 @@ fn main() {}
 "#;
     let diagnostics = check(other_trait_first);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn a_fn_of_an_associated_type_through_a_qualified_path_gives_its_result_type() {
+    // (crypto-primes' lucas.rs, `let one = <T as UnsignedWithMontyForm>::MontyForm::one(&p); one.clone() + &one`:
+    // the parser gives the call as the projection's `<<T as UWith>::MontyForm>::one`, whose result's type the
+    // inference had no record of, and the operator was the numeric one (mismatched types: expected `M`, found `&M`))
+    let source = r#"
+use std::ops::Add;
+pub trait Monty: Clone + Add<Output = Self> + for<'a> Add<&'a Self, Output = Self> {
+    fn one(p: &u64) -> Self;
+    fn get(&self) -> u64;
+}
+pub trait UWith { type MontyForm: Monty; }
+#[derive(Clone, Debug)]
+pub struct M(u64);
+impl Add for M { type Output = M; fn add(self, o: M) -> M { M(self.0 + o.0) } }
+impl<'a> Add<&'a M> for M { type Output = M; fn add(self, o: &M) -> M { M(self.0 * 10 + o.0) } }
+impl Monty for M { fn one(p: &u64) -> M { M(*p) } fn get(&self) -> u64 { self.0 } }
+impl UWith for u64 { type MontyForm = M; }
+fn lucas<T: UWith>(p: u64) -> u64 {
+    let one = <T as UWith>::MontyForm::one(&p);
+    let two = one.clone() + &one;
+    two.get()
+}
+fn main() {
+    let concrete = <u64 as UWith>::MontyForm::one(&2);
+    println!("{} {}", lucas::<u64>(1), (concrete.clone() + &concrete).get());
+}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (the result is the associated type's, not a value of any type: rustc's E0308)
+    let wrong = source.replace("    let two = one.clone() + &one;\n", "    let _: () = one.clone();\n    let two = one.clone() + &one;\n");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 16), "{diagnostics:?}");
+}
+
+#[test]
+fn an_operator_bound_without_its_argument_beside_one_with_a_reference_takes_the_argument() {
+    // (crypto-primes' `X: Add<Output = X> + for<'a> Add<&'a X, Output = X>`: `a.clone() + a` is the bound without an
+    // argument's, whose Rhs is X, not the one with `&X`, which the instance's overload took (mismatched types: expected
+    // `&M`, found `M`))
+    let source = r#"
+use std::ops::Add;
+#[derive(Clone, Debug)]
+pub struct M(u64);
+impl Add for M { type Output = M; fn add(self, o: M) -> M { M(self.0 + o.0) } }
+impl<'a> Add<&'a M> for M { type Output = M; fn add(self, o: &M) -> M { M(self.0 * 10 + o.0) } }
+fn by_value<X: Clone + Add<Output = X> + for<'a> Add<&'a X, Output = X>>(a: X) -> X { a.clone() + a }
+fn by_ref<X: Clone + Add<Output = X> + for<'a> Add<&'a X, Output = X>>(a: X) -> X { a.clone() + &a }
+fn main() { println!("{:?} {:?}", by_value(M(3)), by_ref(M(3))); }
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (with the bound with `&X` alone, `a.clone() + a` is rustc's E0308 at `a`)
+    let wrong = source.replacen("Clone + Add<Output = X> + ", "Clone + ", 1);
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 7), "{diagnostics:?}");
+}
+
+#[test]
+fn a_struct_literal_through_an_alias_converts_by_its_instance() {
+    // (rsa's `SubjectPublicKeyInfoRef { .. }.try_into()` of `type SubjectPublicKeyInfoRef<'a> =
+    // SubjectPublicKeyInfo<AnyRef<'a>, BitStringRef<'a>>`: the literal's type, which the target's conversions are
+    // chosen by, was not known before it was compiled, and the target's other conversion was taken (mismatched types:
+    // expected `&[u8]`, found `SubjectPublicKeyInfo<..>`))
+    let source = r#"
+#[derive(Debug)]
+pub struct Document(Vec<u8>);
+#[derive(Debug)]
+pub struct Error;
+pub struct BitRef<'a>(&'a [u8]);
+impl TryFrom<&[u8]> for Document { type Error = Error; fn try_from(b: &[u8]) -> Result<Self, Error> { Ok(Document(b.to_vec())) } }
+pub struct Info<P, K> { p: P, k: K }
+pub type InfoRef<'a> = Info<u8, BitRef<'a>>;
+impl<'a> TryFrom<Info<u8, BitRef<'a>>> for Document {
+    type Error = Error;
+    fn try_from(info: Info<u8, BitRef<'a>>) -> Result<Self, Error> { let mut v = vec![info.p]; v.extend_from_slice(info.k.0); Ok(Document(v)) }
+}
+fn encode(k: &[u8]) -> Result<Document, Error> { InfoRef { p: 1, k: BitRef(k) }.try_into() }
+fn main() { println!("{:?}", encode(&[2, 3]).unwrap()); }
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (an alias to an instance without a conversion: rustc's E0271 at it, std's blanket `TryFrom<U>` of an `Into` one,
+    // whose Error is not this one)
+    let wrong = source.replace("pub type InfoRef<'a> = Info<u8, BitRef<'a>>;", "pub type InfoRef<'a> = Info<u16, BitRef<'a>>;");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 14), "{diagnostics:?}");
+}
+
+#[test]
+fn a_generic_fn_with_no_caller_is_checked_past_a_short_projection_call() {
+    // (crypto-primes' `T::MontyForm::one(&params)` in a fn nothing calls: its placeholder instance read the path as
+    // none ("cannot find value (unsupported path)"), and the rest of the body was not checked. It is
+    // `<T as UWith>::MontyForm::one(&params)` now, of the bound that declares the associated type)
+    let source = r#"
+pub trait Monty { fn one(p: &u64) -> Self; fn get(&self) -> u64; }
+pub trait UWith { type MontyForm: Monty; }
+pub fn f<T: UWith>(p: u64) -> u64 {
+    let one = T::MontyForm::one(&p);
+    let two = <T::MontyForm as Monty>::one(&p);
+    one.get() + two.get()
+}
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (rustc's E0308 after the call)
+    let wrong = source.replace("    one.get() + two.get()\n", "    let _: u8 = 5u16;\n    one.get() + two.get()\n");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.first().is_some_and(|d| d.line == 7), "{diagnostics:?}");
+}
+
+#[test]
+fn an_operator_by_a_supertrait_bound_with_a_reference_is_no_numeric_one() {
+    // (crypto-primes' lucas.rs:366 in a fn nothing calls: `one.clone() + &one` of an associated type bounded by a
+    // trait whose supertraits are `Add<Output = Self>` and `for<'a> Add<&'a Self, Output = Self>`. The numeric
+    // operator's "mismatched types: expected `<T as UWith>::MontyForm`, found `&..`" was no error of rustc's)
+    let source = r#"
+use std::ops::Add;
+pub trait Monty: Clone + Add<Output = Self> + for<'a> Add<&'a Self, Output = Self> {
+    fn one(p: &u64) -> Self;
+    fn get(&self) -> u64;
+}
+pub trait UWith { type MontyForm: Monty; }
+pub fn f<T: UWith>(p: u64) -> u64 {
+    let one = <T as UWith>::MontyForm::one(&p);
+    let two = one.clone() + &one;
+    let three = <<T as UWith>::MontyForm as Monty>::one(&p);
+    two.get() + (three.clone() + &three).get()
+}
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn a_constant_pattern_of_an_impl_for_every_instance_does_not_depend_on_the_parameter() {
+    // (x509-cert's `<CertificateInner<P> as FixedTag>::TAG` in der's derived Choice, of der's blanket `impl<'a, S:
+    // Sequence<'a>> FixedTag for S`: rustc evaluates it whatever P is, so it is no E0158)
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let ok = [
+        "pub trait FixedTag { const TAG: u8; }\npub struct S<P>(P);\nimpl<P> FixedTag for S<P> { const TAG: u8 = 1; }\n",
+        "pub trait Seq {}\npub trait FixedTag { const TAG: u8; }\nimpl<T: Seq> FixedTag for T { const TAG: u8 = 1; }\npub struct S<P>(P);\nimpl<P> Seq for S<P> {}\n",
+        "pub trait FixedTag { const TAG: u8 = 1; }\npub struct S<P>(P);\nimpl<P> FixedTag for S<P> {}\n",
+    ];
+    for prelude in ok {
+        let source = format!("{prelude}pub fn f<P>(x: u8) -> bool {{ match x {{ <S<P> as FixedTag>::TAG => true, _ => false }} }}\nfn main() {{}}\n");
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+    // (rustc's E0158: an initializer of the impl's parameter, an impl for one instance only)
+    let depends = [
+        "pub trait N { const N: u8; }\npub trait FixedTag { const TAG: u8; }\npub struct S<P>(P);\nimpl<P: N> FixedTag for S<P> { const TAG: u8 = P::N; }\npub fn f<P: N>(x: u8) -> bool { match x { <S<P> as FixedTag>::TAG => true, _ => false } }\n",
+        "pub trait FixedTag { const TAG: u8; }\npub struct S<P>(P);\nimpl FixedTag for S<u16> { const TAG: u8 = 1; }\npub fn f<P>(x: u8) -> bool where S<P>: FixedTag { match x { <S<P> as FixedTag>::TAG => true, _ => false } }\n",
+    ];
+    for prelude in depends {
+        let source = format!("{prelude}fn main() {{}}\n");
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("(E0158)"), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn try_from_and_try_into_take_std_s_blanket_impl_of_a_from_beside_a_try_from_of_another_type() {
+    // (der's derived Choice: `<Ia5StringRef>::try_from(variant)` with variant: &Ia5String, and
+    // `<Ia5StringRef>::decode(reader)?.try_into()?` into an Ia5String, with `TryFrom<AnyRef<'a>>` of each type and the
+    // From impls between them. "mismatched types: expected `AnyRef`" was no error of rustc's)
+    let source = r#"
+pub struct AnyRef<'a>(&'a [u8]);
+pub struct SRef<'a>(&'a str);
+pub struct S(String);
+pub struct E;
+impl From<std::convert::Infallible> for E { fn from(_: std::convert::Infallible) -> E { E } }
+impl<'a> TryFrom<AnyRef<'a>> for SRef<'a> { type Error = E; fn try_from(_: AnyRef<'a>) -> Result<SRef<'a>, E> { Err(E) } }
+impl<'a> TryFrom<AnyRef<'a>> for S { type Error = E; fn try_from(_: AnyRef<'a>) -> Result<S, E> { Err(E) } }
+impl<'a> From<SRef<'a>> for S { fn from(r: SRef<'a>) -> S { S(r.0.to_string()) } }
+impl<'a> From<&'a S> for SRef<'a> { fn from(s: &'a S) -> SRef<'a> { SRef(&s.0) } }
+pub trait Decode<'a>: Sized { type Error; fn decode(text: &'a str) -> Result<Self, Self::Error>; }
+pub trait DecodeValue<'a>: Sized { fn decode_value(text: &'a str) -> Result<Self, E>; }
+impl<'a, T: DecodeValue<'a>> Decode<'a> for T { type Error = E; fn decode(text: &'a str) -> Result<Self, E> { T::decode_value(text) } }
+impl<'a> DecodeValue<'a> for SRef<'a> { fn decode_value(text: &'a str) -> Result<Self, E> { Ok(SRef(text)) } }
+impl<'a> DecodeValue<'a> for S { fn decode_value(text: &'a str) -> Result<Self, E> { Ok(S(text.to_string())) } }
+pub enum D { A(S) }
+pub fn len(d: &D) -> Result<usize, E> { match d { D::A(variant) => Ok(<SRef>::try_from(variant)?.0.len() + SRef::try_from(variant)?.0.len()) } }
+pub fn decode(text: &str) -> Result<D, E> { Ok(D::A(<SRef>::decode(text)?.try_into()?)) }
+pub fn itself(text: &str) -> Result<D, E> { Ok(D::A(<S>::decode(text)?.try_into()?)) }
+fn main() {}
+"#;
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    // (rustc's E0308 after the conversion)
+    let wrong = source.replace("Ok(D::A(<SRef>::decode(text)?.try_into()?)) }", "let d = D::A(<SRef>::decode(text)?.try_into()?); let _: u8 = 5u16; Ok(d) }");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.len() == 1 && diagnostics[0].line == 18 && diagnostics[0].msg.contains("expected `u8`, found `u16`"), "{diagnostics:?}");
+
+    // (signature's SignatureEncoding: Self, a placeholder in the trait's default, converts by its own bound
+    // `TryInto<Self::Repr>`, not by the reflexive impl: "expected `<Self as SignatureEncoding>::Repr`, found `Self`"
+    // was no error of rustc's)
+    let source = r#"
+pub trait SignatureEncoding: Clone + Sized + for<'a> TryFrom<&'a [u8]> + TryInto<Self::Repr> {
+    type Repr: 'static + AsRef<[u8]> + Clone + Send + Sync;
+    fn to_bytes(&self) -> Self::Repr { self.clone().try_into().ok().expect("signature encoding error") }
+    fn encoded_len(&self) -> usize { self.to_bytes().as_ref().len() }
+}
+fn main() {}
+"#;
+    let diagnostics = session.check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let wrong = source.replace("{ self.clone()", "{ let _: u8 = 5u16; self.clone()");
+    let diagnostics = session.check(&wrong);
+    assert!(diagnostics.len() == 1 && diagnostics[0].line == 4 && diagnostics[0].msg.contains("expected `u8`, found `u16`"), "{diagnostics:?}");
+}
+
+#[test]
+fn an_expression_path_through_an_ambiguous_associated_type_is_e0221() {
+    // (`T::A::new()` where two of T's bounds declare A: rustc's E0221, at T, as for the type `T::A`. A path the
+    // program qualifies, a single bound, and two bounds that share the trait declaring A are no error)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let declarations = "pub trait M { fn new() -> Self; }\npub trait Plain { type A: M; }\npub trait Generic<X> { type A; }\n";
+    for (body, line, col) in [
+        ("pub fn f<T: Plain + Generic<u8>>() { let _a = T::A::new(); }", 4, 47),
+        ("pub fn f<T>() where T: Plain + Generic<u8> { let _a = T::A::new(); }", 4, 55),
+        ("pub struct W<T>(T);\nimpl<T: Plain + Generic<u8>> W<T> { pub fn f() { let _a = T::A::new(); } }", 5, 59),
+    ] {
+        let source = format!("{declarations}{body}\nfn main() {{}}\n");
+        let errors = check(&source);
+        assert!(errors.first().is_some_and(|d| d.line == line && d.col == col && d.msg.contains("ambiguous associated type `A` in bounds of `T` (E0221)")), "{source}\n{errors:?}");
+    }
+    for body in [
+        "pub fn f<T: Plain + Generic<u8>>() { let _a = <T as Plain>::A::new(); }",
+        "pub fn f<T: Plain>() { let _a = T::A::new(); }",
+    ] {
+        let source = format!("{declarations}{body}\nfn main() {{}}\n");
+        let errors = check(&source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+    }
+    let shared = "pub trait M { fn new() -> Self; }\npub trait Base { type A: M; }\npub trait Left: Base {}\npub trait Right: Base {}\npub fn f<T: Left + Right>() { let _a = T::A::new(); }\nfn main() {}\n";
+    let errors = check(shared);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn import_path_component_does_not_make_a_later_macro_visible() {
+    let check = |src: &str| Session::new(Options { edition: 2021, ..Options::default() }).check(src);
+    let src = "use std::fmt::Display;\nfmt!();\nmacro_rules! fmt { () => {} }\nfn main() {}";
+    let errors = check(src);
+    assert!(errors.iter().any(|e| e.line == 2 && e.msg.contains("cannot find macro `fmt`")), "{errors:?}");
+    let valid = check("mod a { run!(); macro_rules! run { () => {} } use run; } fn main() {}");
+    assert!(valid.is_empty(), "{valid:?}");
+}
+
+#[test]
+fn item_errors_match_in_check_and_build() {
+    for name in ["unused_const", "used_const", "static_and_assoc_const", "impl_self_copy", "impl_param_copy"] {
+        let path = std::path::Path::new("tests/compile_errors").join(name);
+        let src = std::fs::read_to_string(path.with_extension("rs")).unwrap();
+        let want = std::fs::read_to_string(path.with_extension("err")).unwrap();
+        let errors = Session::new(Options::default()).check(&src);
+        let got = errors.iter().map(|d| format!("{}:{}: {}", d.line, d.col, d.msg)).collect::<Vec<_>>();
+        assert_eq!(got.join("\n"), want.trim(), "{name}");
+    }
+    let check = |src: &str| Session::new(Options::default()).check(src);
+    let original = include_str!("compile_errors/impl_self_copy.rs");
+    let generic = include_str!("compile_errors/impl_param_copy.rs");
+    for ok in [
+        original.replace("struct S", "#[derive(Clone, Copy)] struct S"),
+        original.replace("Self: Copy", "Self: Sized"),
+        generic.replace("impl<X>", "impl<X: Copy>"),
+        generic.replace("for S<X> {", "for S<X> where X: Copy {"),
+        generic.replace("-> u32;", "-> u32 where Self: Copy;").replace("X: Copy", "Self: Copy"),
+    ] {
+        let errors = check(&ok);
+        assert!(errors.is_empty(), "{ok}\n{errors:?}");
+    }
+    let called = generic.replace("S(1u8)", "S(String::new()).get()");
+    assert!(check(&called).iter().any(|d| (d.line, d.col) == (10, 12) && d.msg.contains("E0276")));
+    let unsized_impl = original.replace("struct S(u32);\n", "").replace("for S {", "for str {")
+        .replace("Self: Copy", "Self: Sized").replace("self.0", "1").replace("println!(\"{}\", S(3).get());", "");
+    let errors = check(&unsized_impl);
+    assert!(errors.iter().any(|d| (d.line, d.col) == (9, 15) && d.msg.contains("E0276")), "{errors:?}");
+    assert!(errors.iter().any(|d| (d.line, d.col) == (9, 9) && d.msg.contains("E0277")), "{errors:?}");
+}
+
+#[test]
+fn receiver_steps_preserve_borrow_errors_and_fmt_ambiguity() {
+    let check = |src: &str| Session::new(Options { edition: 2021, ..Options::default() }).check(src);
+    let src = "trait Tc { fn abs(&mut self, x: &u8) -> u8; }
+impl Tc for u8 { fn abs(&mut self, x: &u8) -> u8 { *self + *x } }
+fn main() { let mut n = 3u8; n.abs(&n); }";
+    let errors = check(src);
+    assert!(errors.iter().any(|e| e.msg.contains("also borrowed as immutable")), "{errors:?}");
+    let copy = src.replace("x: &u8", "x: u8").replace("+ *x", "+ x").replace("abs(&n)", "abs(n)");
+    assert!(check(&copy).is_empty());
+    for (inherent, ext, target, code) in [
+        ("self", "&self", "&mut S", "E0507"),
+        ("self", "&mut self", "&S", "E0596"),
+    ] {
+        let src = format!("struct S(u32);
+trait Tr {{ fn m({ext}) -> u32; }}
+impl S {{ fn m({inherent}) -> u32 {{ 50 }} }}
+impl Tr for {target} {{ fn m({ext}) -> u32 {{ 1 }} }}
+fn main() {{ let s = S(7); (&&s).m(); }}");
+        let errors = check(&src);
+        assert!(errors.iter().any(|e| e.msg.contains(code)), "{src}\n{errors:?}");
+    }
+    for imports in ["Debug", "Debug, Display"] {
+        let src = format!("use std::fmt::{{self, {imports}}};
+struct W(&'static str);
+impl fmt::Display for W {{
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {{ self.0.fmt(f) }}
+}}
+fn main() {{}}");
+        let errors = check(&src);
+        assert!(errors.iter().any(|e| e.line == 4 && e.msg.contains("E0034")), "{src}\n{errors:?}");
+    }
+}
+
+#[test]
+fn imported_traits_at_the_same_receiver_step_are_ambiguous() {
+    for src in [
+        "trait ToPrimitive { fn to_int(&self) -> isize { 0 } }
+impl ToPrimitive for isize {}
+trait Add { fn to_int(&self) -> isize; fn sum(&self) -> isize; }
+impl Add for isize {
+    fn to_int(&self) -> isize { *self }
+    fn sum(&self) -> isize { self.to_int() }
+}
+fn main() {}",
+        "mod t {
+    pub trait A { fn val(&self) -> u8; }
+    pub trait B { fn val(&self) -> u16; }
+    impl A for u32 { fn val(&self) -> u8 { 1 } }
+    impl B for u32 { fn val(&self) -> u16 { 1000 } }
+}
+use t::{A, B};
+fn main() { let _ = 5u32.val(); }",
+        "mod a { pub trait ExtA { fn pick(&self) -> u8 { 1 } } impl<T> ExtA for T {} }
+mod b { pub trait ExtB { fn pick(&self) -> u32 { 1000 } } impl<T> ExtB for T {} }
+use a::ExtA;
+use b::ExtB;
+fn main() { let _ = 5u8.pick(); }",
+    ] {
+        let errors = Session::new(Options { edition: 2021, ..Options::default() }).check(src);
+        assert!(errors.iter().any(|e| e.msg.contains("E0034")), "{src}\n{errors:?}");
+    }
+}
+
+#[test]
+fn serde_yaml_and_unsafe_libyaml_forms_check() {
+    // (programs rustc accepts, each from a form serde_yaml or unsafe-libyaml uses; an error added to main is still
+    // reported at its line)
+    let sources = [
+        // (`index.to_owned().into()` where `Value: From<I::Owned>` and I is `?Sized + ToOwned` (serde_yaml's index_or_insert))
+        r#"
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value { Null, Int(i64), Str(String), Map(Vec<(Value, Value)>) }
+impl From<i8> for Value { fn from(n: i8) -> Value { Value::Int(n as i64) } }
+impl From<i64> for Value { fn from(n: i64) -> Value { Value::Int(n) } }
+impl From<String> for Value { fn from(s: String) -> Value { Value::Str(s) } }
+fn entry(map: &mut Vec<(Value, Value)>, k: Value) -> &mut Value { map.push((k, Value::Null)); &mut map.last_mut().unwrap().1 }
+pub fn index_or_insert<'a, I>(v: &'a mut Value, index: &I) -> &'a mut Value
+where I: ?Sized + ToOwned + std::fmt::Debug, Value: From<I::Owned> {
+    if let Value::Null = *v { *v = Value::Map(Vec::new()); }
+    match v {
+        Value::Map(map) => entry(map, index.to_owned().into()),
+        _ => panic!("{:?}", index),
+    }
+}
+fn main() {
+    let mut v = Value::Null;
+    *index_or_insert(&mut v, &Value::Int(1)) = Value::Str("a".into());
+    *index_or_insert(&mut v, "k") = Value::Int(2);
+    println!("{:?}", v);
+}
+"#,
+        // (the ExactSizeIterator of `char::escape_debug` (serde_yaml's emitter))
+        r#"
+fn main() {
+    let v = [1, 2, 3];
+    let w = v.windows(2);
+    let e = 'a'.escape_debug();
+    println!("{} {}", w.len(), ExactSizeIterator::len(&e));
+}
+"#,
+        // (a by-value method of an impl for `&mut D` or `&D` on a temporary, `make("a").bump()`)
+        r#"
+struct D { n: u8, name: String }
+impl Drop for D { fn drop(&mut self) { println!("drop {} {}", self.name, self.n); } }
+trait Bump { fn bump(self) -> u8; }
+impl Bump for &mut D { fn bump(self) -> u8 { self.n += 1; self.n } }
+trait Peek { fn peek(self) -> usize; }
+impl Peek for &D { fn peek(self) -> usize { self.name.len() } }
+fn make(name: &str) -> D { println!("make {}", name); D { n: 1, name: name.to_string() } }
+fn maybe(name: &str) -> Option<D> { Some(make(name)) }
+fn run() -> Option<u8> {
+    let a = make("a").bump();
+    println!("a {}", a);
+    let b = maybe("b")?.bump() + 1;
+    println!("b {}", b);
+    let c = make("c").peek();
+    println!("c {}", c);
+    Some(a + b)
+}
+fn main() { println!("{:?}", run()); }
+"#,
+        // (the same through a returned `D<'b>`, `self.jump(&mut pos).unwrap().deser_unit(v)` (serde_yaml's de.rs))
+        r#"
+pub trait Visitor { fn visit(self) -> u8; }
+pub trait Deser { fn deser_unit<V: Visitor>(self, v: V) -> Result<u8, ()>; }
+pub struct D<'a> { pos: &'a mut usize }
+impl<'a> D<'a> {
+    fn jump<'b>(&'b mut self, pos: &'b mut usize) -> Result<D<'b>, ()> { Ok(D { pos }) }
+    fn go<V: Visitor>(&mut self, v: V, mut pos: usize) -> Result<u8, ()> { self.jump(&mut pos).unwrap().deser_unit(v) }
+}
+impl<'a> Deser for &mut D<'a> { fn deser_unit<V: Visitor>(self, v: V) -> Result<u8, ()> { *self.pos += 1; Ok(v.visit()) } }
+struct U;
+impl Visitor for U { fn visit(self) -> u8 { 5 } }
+fn main() {
+    let mut p = 0;
+    let mut d = D { pos: &mut p };
+    println!("{:?}", d.go(U, 3));
+}
+"#,
+        // (`ptr::null` / `ptr::null_mut` as a value (unsafe-libyaml's `map_or_else(ptr::null, ..)`))
+        r#"
+use std::ptr;
+struct Tag(Vec<u8>);
+impl Tag { fn as_ptr(&self) -> *const u8 { self.0.as_ptr() } }
+fn main() {
+    let mut s: Option<Tag> = Some(Tag(vec![1]));
+    let tag = s.as_mut().map_or_else(ptr::null, |tag| { tag.0.push(0); tag.as_ptr() });
+    let n: *mut u8 = None::<u8>.map_or_else(ptr::null_mut, |_| ptr::null_mut());
+    println!("{} {}", tag.is_null(), n.is_null());
+}
+"#,
+        // (`hash` of a Box, Rc or Arc of a struct that derives Hash (serde_yaml's `Value::Tagged(v) => v.hash(state)`))
+        r#"
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::sync::Arc;
+#[derive(Hash)]
+pub struct S { a: u8, b: String }
+fn of<T: Hash + ?Sized>(t: &T) -> u64 { let mut h = DefaultHasher::new(); t.hash(&mut h); h.finish() }
+fn main() {
+    let s = S { a: 1, b: "x".into() };
+    let b = Box::new(S { a: 1, b: "x".into() });
+    let r = Rc::new(S { a: 1, b: "x".into() });
+    let a = Arc::new(S { a: 1, b: "x".into() });
+    let mut h = DefaultHasher::new(); b.hash(&mut h); let hb = h.finish();
+    let mut h = DefaultHasher::new(); (&b).hash(&mut h); let hbr = h.finish();
+    let mut h = DefaultHasher::new(); r.hash(&mut h); let hr = h.finish();
+    let mut h = DefaultHasher::new(); a.hash(&mut h); let ha = h.finish();
+    println!("{} {} {} {} {}", of(&s) == hb, hb == hbr, hr == hb, ha == hb, of(&b) == hb);
+    println!("{}", hb);
+}
+"#,
+        // (a macro whose expression starts with an `if`, `if .. { } else { } as i32` (unsafe-libyaml's AS_HEX_AT))
+        r#"
+macro_rules! HEX {
+    ($b:expr) => {
+        if $b >= b'A' && $b <= b'F' {
+            $b - b'A' + 10
+        } else {
+            $b - b'0'
+        } as i32
+    };
+}
+fn main() {
+    let x: u8 = b'B';
+    let y = b'7';
+    let o = ((HEX!(x) << 4) + HEX!(y)) as u8;
+    let p: i32 = HEX!(y);
+    println!("{} {}", o, p);
+}
+"#,
+        // (`addr_of_mut!` of a place behind a raw pointer's method, `*(*qp).head.wrapping_offset(1)` (unsafe-libyaml's DEQUEUE))
+        r#"
+#[derive(Copy, Clone)]
+struct Tok { a: i32 }
+struct Q { head: *mut Tok }
+fn main() {
+    let mut v = [Tok { a: 1 }, Tok { a: 2 }];
+    let mut q = Q { head: v.as_mut_ptr() };
+    let qp: *mut Q = &mut q;
+    let r = unsafe { core::ptr::addr_of_mut!(*(*qp).head.wrapping_offset(1)) };
+    let s = unsafe { core::ptr::addr_of_mut!(*{ (*qp).head }) };
+    let t = unsafe { core::ptr::addr_of_mut!(*{ let h = (*qp).head; h.wrapping_offset(1) }) };
+    println!("{} {} {}", unsafe { (*r).a }, unsafe { (*s).a }, unsafe { (*t).a });
+}
+"#,
+        // (`libc::c_int::MAX` and `libc::c_int::from(u)` through `pub use core::primitive::{i32 as c_int}` (unsafe-libyaml))
+        r#"
+mod libc {
+    pub use core::ffi::c_void;
+    pub use core::primitive::{i32 as c_int, i64 as c_long, u8 as c_uchar};
+}
+#[allow(non_camel_case_types)]
+type ptrdiff_t = i64;
+fn main() {
+    let m = libc::c_int::MAX;
+    let n: libc::c_long = 5;
+    let c: ptrdiff_t = 7;
+    let u: libc::c_uchar = 200;
+    println!("{} {} {} {}", m, n, c > ptrdiff_t::from(libc::c_int::MAX), libc::c_int::from(u));
+}
+"#,
+        // (`Debug::fmt(&msg, f)` of a String with Display and Debug both imported (serde_yaml's error.rs))
+        r#"
+use std::fmt::{self, Display, Debug};
+pub trait Expected { fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result; }
+impl Expected for &str {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result { formatter.write_str(self) }
+}
+struct ErrorImpl(String);
+impl ErrorImpl {
+    fn debug(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let msg = self.0.to_string();
+        Debug::fmt(&msg, f)?;
+        Display::fmt(&msg, f)?;
+        f.write_str(")")
+    }
+}
+impl Debug for ErrorImpl { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { self.debug(f) } }
+fn main() { println!("{:?}", ErrorImpl("a\"b".into())); let e: &dyn Expected = &"x"; let _ = e; }
+"#,
+    ];
+    for source in sources {
+        let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+        let line = source[..source.find("fn main() {").unwrap()].matches('\n').count() + 1;
+        let wrong = source.replacen("fn main() {", "fn main() { let _: u8 = 5u16;", 1);
+        let diagnostics = check(&wrong);
+        assert!(diagnostics.len() == 1 && diagnostics[0].line == line && diagnostics[0].msg.contains("expected `u8`, found `u16`"), "{wrong}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn escaping_borrows_and_higher_ranked_obligations_in_both_modes() {
+    let dir = std::env::temp_dir().join(format!("zust-borrow-pairs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let session = || Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let reject = |source: &str, reason: &str| {
+        let diagnostics = session().check(source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(reason)), "{source}\n{diagnostics:?}");
+        let error = session().build(source, &dir.join("bad")).unwrap_err();
+        assert!(error.contains(reason), "{source}\n{error}");
+    };
+    let accept = |source: &str| {
+        let diagnostics = session().check(source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+        session().build(source, &dir.join("good")).unwrap();
+    };
+
+    let source = r#"
+fn visit() {
+    let lines = vec![String::from("hi")];
+    let _ = lines.into_iter().filter_map(|ref line| Some(line.as_str())).count();
+}
+fn main() { visit(); }
+"#;
+    for view in ["line.as_str()", "line.as_bytes()", "line.trim()", "&line[..]", "&**line"] {
+        let owned = source.replace("line.as_str()", view);
+        reject(&owned, "E0515");
+        accept(&owned.replace("into_iter()", "iter()"));
+    }
+    let bytes = source.replace("String::from(\"hi\")", "vec![1u8]").replace("line.as_str()", "&**line");
+    reject(&bytes, "E0515");
+    accept(&bytes.replace("into_iter()", "iter()"));
+    for owned in ["line.len()", "line.clone()"] {
+        accept(&source.replace("line.as_str()", owned));
+    }
+
+    let source = r#"
+struct Bytes(Vec<u8>);
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.0 }
+}
+fn first(b: &Bytes) -> Option<&'static u8> { b.first() }
+fn main() {}
+"#;
+    reject(source, "lifetime may not live long enough");
+    accept(&source.replace("&'static u8", "&u8"));
+
+    let source = r#"
+fn once<S, T, F: FnOnce(S, T)>(f: F, s: S, t: T) { f(s, t) }
+fn escape() -> &'static [i32] {
+    let local = [1, 2];
+    let mut out: &'static [i32] = &[];
+    once(|mut z: &[i32], slot: &mut &[i32]| {
+        z = &local;
+        *slot = &local;
+    }, &[] as &[i32], &mut out);
+    out
+}
+fn main() { let _ = escape(); }
+"#;
+    reject(source, "does not live long enough");
+    accept(&source.replace("let local =", "static local: [i32; 2] ="));
+
+    let source = r#"
+use std::future::Future;
+trait LoadQuery<'a>: Sized {
+    type LoadFuture: Future;
+    fn get_future(self) -> Self::LoadFuture { loop {} }
+}
+impl<'a> LoadQuery<'a> for &'a u8 { type LoadFuture = std::future::Ready<()>; }
+fn send<T: Send>(_: T) {}
+async fn load<'a, T: LoadQuery<'a>>(v: T) { v.get_future().await; }
+async fn test() {
+    let x = 0u8;
+    send(load(&x));
+}
+fn main() {}
+"#;
+    reject(source, "not general enough");
+    accept(&source.replace("for &'a u8", "for &u8"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn iterator_borrow_bounds_preserve_distinct_query_types() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let source = include_str!("acg/borrowed_series.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    let bad = source.replace("Lines::new", "Lines::<u64, _>::new");
+    let ds = check(&bad);
+    assert!(ds.iter().any(|d| d.msg.contains("Draw") && d.msg.contains("not satisfied")), "{ds:?}");
+
+    let custom = r#"
+        use std::borrow::Borrow;
+        struct Item<T>(T);
+        impl<T> Borrow<T> for Item<T> { fn borrow(&self) -> &T { &self.0 } }
+        fn sum<R: Borrow<i32>, S: IntoIterator<Item = R>>(s: S) -> i32 {
+            s.into_iter().map(|e| *e.borrow()).sum()
+        }
+        fn main() { assert_eq!(sum(vec![Item(2i32), Item(3i32)]), 5); }
+    "#;
+    let ds = check(custom);
+    assert!(ds.is_empty(), "{ds:?}");
+    let no_impl = custom.lines().filter(|l| !l.contains("impl<T>")).collect::<Vec<_>>().join("\n");
+    let ds = check(&no_impl);
+    assert!(ds.iter().any(|d| d.msg.contains("Borrow<i32>") && d.msg.contains("not satisfied")), "{ds:?}");
+}
+
+#[test]
+fn vec_inference_keeps_competing_sources_ambiguous() {
+    let source = include_str!("acg/forwarded_vec_inference.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for competing in [
+        "impl From<Vec<(String, String)>> for Value { fn from(_: Vec<(String, String)>) -> Self { panic!() } }",
+        "impl Into<Value> for Vec<(String, String)> { fn into(self) -> Value { panic!() } }",
+    ] {
+        let diagnostics = check(&format!("{source}\n{competing}"));
+        let line = source.lines().position(|s| s.contains("vec![(")).unwrap() + 1;
+        assert!(diagnostics.iter().any(|d| d.line == line), "{diagnostics:?}");
+    }
+    let two_writers = source.replace("impl<T: std::io::Write> Sink for T { type Error = std::io::Error; }",
+        "impl Sink for &mut Vec<u8> { type Error = (); } impl Sink for &mut Vec<u16> { type Error = (); }");
+    let diagnostics = check(&two_writers);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot infer")), "{diagnostics:?}");
+}
+
+#[test]
+fn where_self_bound_implies_the_parent_of_a_blanket_impl() {
+    let source = r#"
+trait Ranged { type Value; }
+trait Discrete where Self: Ranged { fn first(&self) -> Self::Value; }
+trait Inverse: Ranged { fn unmap(&self) -> Self::Value; }
+impl<T: Discrete> Inverse for T {
+    fn unmap(&self) -> Self::Value { self.first() }
+}
+struct Axis;
+impl Ranged for Axis { type Value = i32; }
+impl Discrete for Axis { fn first(&self) -> i32 { 42 } }
+fn main() { assert_eq!(Axis.unmap(), 42); }
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (invalid, missing) in [
+        (source.replace("impl Ranged for Axis { type Value = i32; }", ""), "Axis: Ranged"),
+        (source.replace("where Self: Ranged", "").replace("first(&self) -> Self::Value", "first(&self) -> i32")
+            .replace("self.first()", "panic!()"), "T: Ranged"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(missing)), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn filter_predicates_are_dropped_when_collected_even_if_items_can_hold_closures() {
+    let check = |src: &str| Session::new(Options { edition: 2015, jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(r#"
+struct Entry<'a> { name: &'a str, callback: Option<Box<dyn Fn() + 'a>> }
+fn selected<'a>(items: &'a [Entry<'a>]) -> Vec<&'a Entry<'a>> {
+    let result;
+    {
+        let key = String::from("x");
+        result = items.iter().filter(|row| row.name == key.as_str()).collect::<Vec<_>>();
+    }
+    result
+}
+fn main() { assert_eq!(selected(&[Entry { name: "x", callback: None }]).len(), 1); }
+"#);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let lazy = check(r#"
+fn main() {
+    let result;
+    {
+        let key = String::from("x");
+        result = ["x"].iter().filter(|row| **row == key.as_str());
+    }
+    println!("{}", result.count());
+}
+"#);
+    assert!(lazy.iter().any(|d| d.msg.contains("does not live long enough")), "{lazy:?}");
+    let escaping = check(r#"
+fn leak<'a>() -> Vec<&'a str> {
+    let key = String::from("x");
+    ["x"].iter().filter(|row| **row == key.as_str()).map(|_| key.as_str()).collect::<Vec<_>>()
+}
+fn main() { let _ = leak(); }
+"#);
+    assert!(escaping.iter().any(|d| d.msg.contains("E0373")), "{escaping:?}");
+}
+
+#[test]
+fn legacy_object_lifetimes_survive_an_option_return_type() {
+    let source = r#"
+trait Arg<'a, 'b> { fn name(&self) -> &'b str; }
+struct Parser<'a, 'b> { args: Vec<Box<Arg<'a, 'b> + 'a>> }
+impl<'a, 'b> Parser<'a, 'b> {
+    fn first(&self) -> Option<&Arg<'a, 'b>> {
+        self.args.first().map(|x| &**x)
+    }
+}
+fn main() {
+    let parser = Parser { args: vec![] };
+    assert!(parser.first().is_none());
+}
+"#;
+    let check = |src: &str, edition| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(src);
+    for edition in [2015, 2018] {
+        let diagnostics = check(source, edition);
+        assert!(diagnostics.is_empty(), "{edition}: {diagnostics:?}");
+        assert!(!check(&source.replace("Option<&Arg<'a, 'b>>", "Option<&Arg>"), edition).is_empty());
+    }
+    assert!(!check(source, 2021).is_empty());
+    let explicit = source.replace("Box<Arg", "Box<dyn Arg").replace("&Arg", "&dyn Arg");
+    let diagnostics = check(&explicit, 2021);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn filter_map_removal_preserves_the_stored_values_loans() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = include_str!("acg/filter_map_removal.rs");
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let escaping = source.replace("let keys = vec!", "let local = String::from(\"held\"); let keys = vec!")
+        .replace("Link { name: s }", "Link { name: local.as_str() }");
+    let diagnostics = check(&escaping);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("local")), "{diagnostics:?}");
+    let borrowed = r#"
+fn main() {
+    let items = vec![1u32];
+    let refs = items.iter().filter_map(|n| Some(n)).collect::<Vec<_>>();
+    drop(items);
+    println!("{}", refs[0]);
+}
+"#;
+    let diagnostics = check(borrowed);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("borrowed")), "{diagnostics:?}");
 }

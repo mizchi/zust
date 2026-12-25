@@ -9,13 +9,10 @@ type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 
 /// The fns (and instances) a Blob refers to: its calls and address-takings, its vtables' slots, and the fn pointers
 /// in its data
-pub(super) fn blob_fns(b: &Blob) -> Vec<u32> {
-    let mut v: Vec<u32> = b.relocs.iter().filter_map(|r| match r.target { Target::Func(i) => Some(i), _ => None }).collect();
-    v.extend(b.vtables.iter().flatten().copied());
-    if !b.data_syms.is_empty() {
-        v.extend(b.data_fns());
-    }
-    v
+pub(super) fn blob_fns(b: &Blob) -> impl Iterator<Item = u32> + '_ {
+    b.relocs.iter().filter_map(|r| match r.target { Target::Func(i) => Some(i), _ => None })
+        .chain(b.vtables.iter().flatten().copied())
+        .chain(b.data_fns())
 }
 
 // Enter a variadic definition with its last internal parameter pointing
@@ -119,7 +116,17 @@ pub fn build_object(src0: &str, opt: bool) -> R<Vec<u8>> {
 
 /// The build path also places evaluation failures diagnosed while lowering a use.
 fn build_const_err(e: String, src: &str, a: &Analysis) -> String {
-    if e.ends_with("(E0080)") { const_err_line(e, src, a) } else { e }
+    if !e.ends_with("(E0080)") { return e; }
+    let from_use = e.starts_with("0:1: in constant `");
+    let placed = const_err_line(e, src, a);
+    if from_use {
+        // Codegen can reach a bad constant before the final initializer pass.
+        let mut errors = vec![placed];
+        collect_const_errors(a, src, &mut errors, false);
+        errors.join("\n")
+    } else {
+        placed
+    }
 }
 
 /// Makes an executable from source (no cache and no parallelism)
@@ -190,7 +197,7 @@ impl Session {
                                 // compiles that fn again. A closure's fn-pointer instance (request_fnptr) is written as
                                 // the closure's own, so the parent's code called the closure through a fn pointer
                                 // with its environment's parameter, and got the arguments wrong (#192))
-                                if !sendable(a, &*g, &blob_fns(&b)) {
+                                if !sendable(a, &*g, blob_fns(&b)) {
                                     buf.truncate(at);
                                     i += jobs;
                                     continue;
@@ -413,12 +420,16 @@ impl Session {
                     }
                 };
                 if !self.opts.no_cache {
-                    let mut e = vec![];
-                    {
-                                let g = insts.lock().unwrap();
-                                crate::build_cache::encode_blob(&b, &a.prog, &*g, &mut e);
-                            }
-                    self.put(keys[&id], e);
+                    // A function recompiled in the parent can still refer to
+                    // unresolved type arguments. Keep its code for this link
+                    // without persisting a record the reader cannot resolve.
+                    let g = insts.lock().unwrap();
+                    if nameable(a, &g, blob_fns(&b)) {
+                        let mut e = vec![];
+                        crate::build_cache::encode_blob(&b, &a.prog, &g, &mut e);
+                        drop(g);
+                        self.put(keys[&id], e);
+                    }
                 }
                 blobs.insert(id, b);
             }
@@ -495,13 +506,17 @@ impl Session {
         let mut errors = Vec::new();
         // (a name a constant's value writes that resolves to nothing: build_output looked before the code)
         collect_const_errors(a, src, &mut errors, false);
-        if let Some(err) = errors.into_iter().next() { return Err(err); }
+        if !errors.is_empty() { return Err(errors.join("\n")); }
         let insts = insts.into_inner().unwrap();
         self.record_bodies(a, &insts, &blobs);
         if let Some(tm) = tm {
             tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.list.len(), self.opts.jobs));
         }
-        emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, (self.opts.module_writer, &used_statics))
+        let object = emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, (self.opts.module_writer, &used_statics))?;
+        if self.ctx.deps.is_empty() && self.ctx.lib.is_none() {
+            check_unlinked(a, insts, &blobs)?;
+        }
+        Ok(object)
     }
 
     fn build_output(&mut self, src: &str, tm: &mut Timer) -> R<(Analysis, Vec<u8>, BuildReport)> {
@@ -518,6 +533,9 @@ impl Session {
         {
             return Err(error);
         }
+        let mut mismatches = Vec::new();
+        super::const_literal_errors(&a, src, &mut mismatches);
+        if !mismatches.is_empty() { return Err(mismatches.join("\n")); }
         let obj = self.compile_object(&a, src, &mut rep, Some(tm)).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
         if let Some(e) = &a.late_err {
             return Err(super::unhoist_err(&a, e.clone()));
@@ -868,6 +886,73 @@ fn shift_trap_lines(b: &mut Blob, from: u32, to: u32) -> bool {
     true
 }
 
+/// A body without a concrete caller is checked speculatively. Only
+/// propagate established obligations and ownership errors. A failed
+/// lowering, incomplete name resolution, or missing inference context
+/// here need not be a source error (e.g. asm or a DST coercion).
+fn definitive_body_error(error: &str) -> bool {
+    let message = error.split_once(": ").map_or(error, |(_, message)| message);
+    if let Some(types) = message.strip_prefix("mismatched types: expected `")
+        && let Some((expected, found)) = types.split_once("`, found `")
+    {
+        let found = found.split('`').next().unwrap_or("");
+        // Generic placeholders, region subtyping, unsizing and local
+        // aliases need the caller context before rejecting a coercion.
+        return ![expected, found].iter().any(|ty| ty.contains(['#', '\'', '[', '(', '*']))
+            && (expected.strip_prefix('&') == Some(found)
+                || expected.contains('<') && found.contains('<')
+                || crate::types::Ty::prim(expected).is_some());
+    }
+    ["(E0275)", "(E0277)", "(E0284)", "(E0373)", "(E0505)", "(E0512)", "(E0700)", "(E0716)", "(E0803)"]
+        .iter().any(|code| message.ends_with(code))
+        || message.starts_with("use of moved value")
+        || message.starts_with("cannot move out of")
+        || message.starts_with("lifetime may not live long enough")
+        || message.starts_with("implementation of `") && message.contains("is not general enough")
+        || message.starts_with("expected a `Fn") && message.contains("its bounds give it for one lifetime only")
+}
+
+/// Reachability controls what is linked. The rest of this crate still
+/// needs type and borrow checks. Reuse the build's instances so bodies
+/// which contributed code aren't checked twice, and use the same
+/// placeholders as check for generics that were never instantiated.
+fn check_unlinked(a: &Analysis, insts: Insts, emitted: &FxMap<u32, Blob>) -> R<()> {
+    let mut wave: Vec<_> = (0..a.prog.names.len() as u32)
+        .filter(|&id| a.prog.item_of[id as usize].is_some_and(|i| i < a.prog.prelude_from)
+            && !a.is_ext(id) && concrete(&a.prog, id as usize) && !emitted.contains_key(&id))
+        .collect();
+    let insts = Mutex::new(insts);
+    let mut checked = FxSet::default();
+    let mut mode = acg::Inline::default();
+    mode.check_only = true;
+    for generic in [false, true] {
+        if generic {
+            wave = placeholder_wave(a, &insts, false, None);
+        }
+        let mut depth = 0;
+        while !wave.is_empty() {
+            for id in wave.drain(..) {
+                if checked.insert(id) && !emitted.contains_key(&id) {
+                    if let Err(error) = compile_body(a, &insts, id, &mode)
+                        && definitive_body_error(&error)
+                    {
+                        return Err(error);
+                    }
+                }
+            }
+            let mut g = insts.lock().unwrap();
+            wave = std::mem::take(&mut g.pending);
+            if generic {
+                // As in check_bodies, follow closures but don't recursively
+                // instantiate generic callees with placeholder arguments.
+                depth += 1;
+                wave.retain(|&id| depth < 4 && a.prog.closures.contains_key(&g.body_of(id)));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compiles one fn (instance)
 fn compile_id(a: &Analysis, insts: &Mutex<Insts>, id: u32) -> R<Blob> {
     compile_id_req(a, insts, id).map(|r| r.0)
@@ -1072,7 +1157,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     if a.target.is_wasm() && let Some(backend) = a.cl {
         let mut imports: Vec<_> = reach.iter().filter_map(|&id| {
             let sig = prog.sigs.get(id as usize)?;
-            (sig.is_extern && crate::ir::wasm_import_name(&sig.symbol).1 != sig.symbol).then_some((id, sig))
+            (sig.is_extern && (sig.variadic || crate::ir::wasm_import_name(&sig.symbol).1 != sig.symbol)).then_some((id, sig))
         }).collect();
         imports.sort_unstable_by_key(|(id, _)| *id);
         for (id, sig) in imports {
@@ -1861,7 +1946,15 @@ fn wasm_c_slot(prog: &Program, builder: &mut crate::ir::Recorder, ty: Ty) -> cra
 fn wasm_c_wrapper(prog: &Program, sig: &crate::program::FnSig, backend: Backend, opt: bool, boundary: WasmCBoundary) -> R<Option<WasmFn>> {
     use crate::ir::{Recorder, Type};
 
-    if !sig.foreign_abi || sig.is_main || sig.variadic || sig.ret.is_fat() || sig.params.iter().any(|ty| ty.is_fat()) {
+    // C variadic imports receive one extra memory32 pointer even for an empty tail.
+    let mut packed;
+    let sig = if sig.variadic {
+        if !matches!(boundary, WasmCBoundary::Import(_)) { return Ok(None); }
+        packed = sig.clone();
+        packed.params.push(Ty::Usize);
+        &packed
+    } else { sig };
+    if !sig.foreign_abi || sig.is_main || sig.ret.is_fat() || sig.params.iter().any(|ty| ty.is_fat()) {
         return Ok(None);
     }
     if !std::iter::once(&sig.ret).chain(&sig.params).any(|ty| ty.is_agg() || ty.is_pointer_sized()) {
@@ -4195,6 +4288,156 @@ fn unwrap_workspace_lib<'a>(src: &'a str, spec: &CrateSpec) -> &'a str {
     src
 }
 
+/// The public interface omits private declarations. Only after lookup
+/// fails, check the defining crate's own expansion for an exact match.
+/// This must never make a hidden declaration a candidate for lookup.
+struct DependencyDiagnostics<'a> {
+    crates: &'a [CrateSpec],
+    loaded: &'a [Option<(String, crate::srcmap::SrcMap)>],
+    deps: &'a [usize],
+    files: HashMap<usize, Option<crate::parse::File>>,
+}
+
+impl DependencyDiagnostics<'_> {
+    fn scope(&mut self, lib: &str, modules: &[&str], name: &str) -> Option<&[crate::parse::Item]> {
+        let dep = *self.deps.iter().find(|&&k| self.crates[k].name == lib)?;
+        let (source, _) = self.loaded.get(dep)?.as_ref()?;
+        if !source.contains(name) { return None; }
+        let file = self.files.entry(dep).or_insert_with(|| {
+            crate::parse::parse_file(unwrap_workspace_lib(source, &self.crates[dep])).ok()
+        }).as_ref()?;
+        let mut scope = file.items.as_slice();
+        for &module in modules {
+            scope = scope.iter().find_map(|it| match &it.kind {
+                crate::parse::ItemKind::Mod(name, Some(body)) if name == module => Some(body.as_slice()),
+                _ => None,
+            })?;
+        }
+        Some(scope)
+    }
+
+    fn explain(&mut self, d: &Diagnostic, source: &str, map: &crate::srcmap::SrcMap) -> Option<(usize, String)> {
+        use crate::parse::ItemKind;
+        let message = d.msg.as_str();
+        if let Some(rest) = message.strip_prefix("no method named `") {
+            let (member, rest) = rest.split_once("` found for `")?;
+            let owner = rest.split_once('`')?.0;
+            return Some((d.col, self.method(owner, member, true)?));
+        }
+        let (path, is_trait) = if let Some(name) = message.strip_prefix("cannot find trait `").and_then(|s| s.strip_suffix('`')) {
+            let line = source.lines().nth(d.line.checked_sub(1)?)?;
+            let path = line.trim_start().strip_prefix("impl ")?.split_whitespace().next()?;
+            if path.rsplit_once("::")?.1 != name { return None; }
+            (path, true)
+        } else {
+            let path = message.strip_prefix("cannot find value `")?.strip_suffix("` (unsupported path)")?;
+            let (owner, member) = path.rsplit_once("::")?;
+            if owner.contains("__") {
+                return Some((d.col, self.method(owner, member, false)?));
+            }
+            (owner, false)
+        };
+        let (root, rest) = path.split_once("::")?;
+        let lib = map.externs.iter().find_map(|(_, item)| {
+            let (original, alias) = item.trim().trim_end_matches(';').split_once(" as ")?;
+            (alias == root).then(|| original.split_whitespace().next_back()).flatten()
+        }).unwrap_or(root);
+        let mut parts: Vec<_> = rest.split("::").collect();
+        let name = parts.pop()?;
+        let scope = self.scope(lib, &parts, name)?;
+        let kind = scope.iter().filter(|it| !it.vis).find_map(|it| match &it.kind {
+            ItemKind::Trait(n, ..) if is_trait && n == name => Some("trait"),
+            ItemKind::Enum(n, ..) if !is_trait && n == name => Some("enum"),
+            _ => None,
+        })?;
+        let line = source.lines().nth(d.line.checked_sub(1)?)?;
+        let col = line[..line.find(path)? + path.len() - name.len()].chars().count() + 1;
+        Some((col, format!("{kind} `{name}` is private (E0603)")))
+    }
+
+    fn method(&mut self, owner: &str, member: &str, dot: bool) -> Option<String> {
+        use crate::parse::{ItemKind, Ty};
+        let (lib, path) = owner.split_once("__")?;
+        let mut parts: Vec<_> = path.split("__").collect();
+        let ty = parts.pop()?;
+        let scope = self.scope(lib, &parts, member)?;
+        // Require the type and the inherent impl in the same module. Leave
+        // aliases, trait methods and conflicting specialized impls alone.
+        if !scope.iter().any(|it| matches!(&it.kind, ItemKind::Struct(n, ..) | ItemKind::Enum(n, ..) | ItemKind::Union(n, ..) if n == ty)) {
+            return None;
+        }
+        let mut found = None;
+        for item in scope {
+            let ItemKind::Impl(_, None, Ty::Path(None, path), items) = &item.kind else { continue };
+            if path.segs.len() != 1 || path.segs[0].name != ty { continue; }
+            for method in items {
+                let ItemKind::Fn(sig, _) = &method.kind else { continue };
+                if sig.name != member { continue; }
+                if method.vis || found.is_some() || dot && sig.recv.is_none() { return None; }
+                found = Some(if sig.recv.is_some() { "method" } else { "associated function" });
+            }
+        }
+        Some(format!("{} `{member}` is private (E0624)", found?))
+    }
+}
+
+/// A public alias can be imported like an ordinary name, but it cannot
+/// be invoked as an attribute or tool path. Limit this check to direct
+/// root imports and skip nested items and macro input token trees.
+fn imported_attribute_error(source: &str, dependency: &str, lib: &str) -> Option<String> {
+    if !["ignore as", "inline as", "rustfmt as", "clippy as"].iter().any(|s| dependency.contains(s))
+    {
+        return None;
+    }
+    fn root_tokens(text: &str) -> Vec<(usize, &str)> {
+        let tokens = crate::lexer::tokenize(text.as_bytes());
+        let ends = delimiter_ends(text.as_bytes(), &tokens);
+        let mut result = Vec::new();
+        let mut i = 0;
+        while i < tokens.len() {
+            let (_, a, b) = tokens[i];
+            let s = &text[a..b];
+            result.push((a, s));
+            if matches!(s, "{" | "[" | "(") {
+                if s == "[" && i > 0 && &text[tokens[i - 1].1..tokens[i - 1].2] == "#" {
+                    for &(_, a, b) in tokens.iter().take(ends[i]).skip(i + 1).take(3) {
+                        result.push((a, &text[a..b]));
+                    }
+                }
+                i = ends[i].saturating_add(1);
+            } else {
+                i += 1;
+            }
+        }
+        result
+    }
+    let exports = root_tokens(dependency);
+    let mut own = None;
+    for export in exports.windows(6) {
+        let &[(_, "pub"), (_, "use"), (_, name), (_, "as"), (_, alias), (_, ";")] = export else { continue };
+        let tool = matches!(name, "rustfmt" | "clippy");
+        if (!tool && !matches!(name, "inline" | "ignore")) || !source.contains(alias)
+            || exports.windows(2).any(|w| matches!(w[0].1, "mod" | "crate" | "macro") && w[1].1 == name)
+        {
+            continue;
+        }
+        let tokens = own.get_or_insert_with(|| root_tokens(source));
+        if !tokens.windows(6).any(|w| matches!(w, &[(_, "use"), (_, root), (_, ":"), (_, ":"), (_, item), (_, ";")] if root == lib && (item == alias || item == "*"))) {
+            continue;
+        }
+        for (i, &(_, token)) in tokens.iter().enumerate() {
+            if token == "#" && tokens.get(i + 1)?.1 == "[" && tokens.get(i + 2)?.1 == alias
+                && (!tool || tokens.get(i + 3)?.1 == ":" && tokens.get(i + 4)?.1 == ":")
+            {
+                let pos = crate::parse::pos_at(source, tokens[i + 2].0, crate::parse::Pos { line: 1, col: 0 });
+                let kind = if tool { "tool module" } else { "built-in attribute" };
+                return Some(format!("{}:{}: cannot use a {kind} through an import", pos.line, pos.col + 1));
+            }
+        }
+    }
+    None
+}
+
 /// In 2015 a dependency provided by the workspace is not in the extern
 /// prelude. A use path starts at the crate root even in a nested block.
 fn legacy_import_error(src: &str, map: &crate::srcmap::SrcMap, c: &CrateSpec) -> Option<String> {
@@ -4764,6 +5007,15 @@ impl Session {
                 let mut kept = bodies::BodyRecord::read(keeps_path.as_path());
                 kept.add_keeps(&needed);
                 kept.write(keeps_path.as_path());
+            }
+        }
+        if !diags.is_empty() && !deps.is_empty() {
+            let mut lookup = DependencyDiagnostics { crates, loaded, deps, files: HashMap::default() };
+            for d in &mut diags {
+                if d.line <= own_lines && let Some((col, message)) = lookup.explain(d, &src, &self.ctx.map) {
+                    d.col = col;
+                    d.msg = message;
+                }
             }
         }
         if let Some(p) = &marks {
@@ -5928,6 +6180,18 @@ impl Session {
                         }
                     }
                 }
+                if edition >= 2018 && text.contains("#[") && text.contains("use ") && text.contains("::")
+                    && let Some(error) = dependencies.iter().find_map(|&j| {
+                        let name = &crates[j].name;
+                        if !crates[i].deps.contains(name) || !text.contains(name) { return None; }
+                        let dep = &loaded[j].as_ref()?.0;
+                        imported_attribute_error(unwrap_workspace_lib(&text, &crates[i]), unwrap_workspace_lib(dep, &crates[j]), name)
+                    })
+                {
+                    let error = map.relocate_err(&error);
+                    if checking { prep_err[i] = Some(error); continue; }
+                    return Err(format!("crate `{}`: {error}", crates[i].name));
+                }
                 // (a local crate's text changed in one place its expansion copies as it is: the last expansion with the edit
                 // made in it (macros::splice_expansion), from the last text, kept beside it under the key of all but the
                 // text. ZUSTC_SPLICE_VERIFY: expanded again too, and compared. With proc macros, an edit outside the items
@@ -6020,6 +6284,23 @@ impl Session {
                     }
                     crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
                     let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
+                    let items = (can_splice && splice_check.is_none() && !pms.is_empty()).then(|| {
+                        let path = out_dir.join(format!("{}.pm-items", crates[i].name));
+                        // The splice key also covers absolute macro definition
+                        // offsets and line tables. Those move on an unrelated
+                        // edit. Individual calls use relative locations and
+                        // receive the expanded input and environment directly.
+                        let mut context = KeyHasher::new();
+                        context.add(&self.cid);
+                        context.add(&self.opts.backend_id());
+                        add_crate_cfg(&mut context, &crates[i], &self.opts, true);
+                        for &j in &dependencies {
+                            if crates[j].proc_macro.is_some() {
+                                add_crate_cfg(&mut context, &crates[j], &self.opts, true);
+                            }
+                        }
+                        (crate::pm::ItemCache::load(&mut pms, &path, &key_hex(context.finish())), path)
+                    });
                     let expanded = crate::macros::expand_workspace(&full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports).and_then(|expanded| {
                         let own = match expanded {
                             Some(mut result) => {
@@ -6050,7 +6331,10 @@ impl Session {
                         Ok(own)
                     });
                     match expanded {
-                        Ok(own) => own,
+                        Ok(own) => {
+                            if let Some((cache, path)) = items { cache.save(path); }
+                            own
+                        }
                         Err(e) if checking => {
                             prep_err[i] = Some(map.relocate_err(&e));
                             continue;

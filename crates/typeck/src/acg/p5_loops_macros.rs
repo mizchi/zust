@@ -2616,9 +2616,9 @@ impl Cx<'_> {
                     None => false,
                 };
                 if fmt && texts.len() >= 2 {
-                    let sp = crate::parse::Span { start: self.mstart, at: self.mbase };
-                    let message = crate::ast_closure::macro_tail_in(g)
-                        .unwrap_or_else(|| format!("({})", texts[1..].join(",")).into());
+                    let (message, at) = crate::ast_closure::macro_tail_after(g, 1, self.mbase)
+                        .unwrap_or_else(|| (format!("({})", texts[1..].join(",")).into(), self.mbase));
+                    let sp = crate::parse::Span { start: self.mstart, at };
                     let pm = Expr::Macro(path_of("panic"), message, sp);
                     let not = Expr::Unary("!".into(), Box::new(Expr::Paren(Box::new(c.clone()))), crate::parse::Span::default());
                     let body = crate::parse::Block { stmts: vec![crate::parse::Stmt::Expr(pm, true)], spos: Default::default() };
@@ -2694,17 +2694,20 @@ impl Cx<'_> {
                     let cmp = Expr::Binary(op.to_string(), Box::new(deref("__exr_l")), Box::new(deref("__exr_r")), crate::parse::Span::default());
                     let fail_src = if args.len() > 2 {
                         let fmt = format!("assertion `left {op} right` failed: {{}}\n  left: {{:?}}\n right: {{:?}}");
-                        let rest = crate::ast_closure::macro_tail_after(g, 2)
-                            .and_then(|tail| tail.get(1..tail.len().saturating_sub(1)).map(str::to_string))
-                            .unwrap_or_else(|| macro_arg_texts(g)[2..].join(","));
-                        format!("{{ let __exr_m = format!({rest}); __exr_panic_fmt::<()>(\"\", &format!({fmt:?}, __exr_m, __exr_l, __exr_r), {l}u32, {c}u32); }}")
+                        format!("{{ let __exr_m = (); __exr_panic_fmt::<()>(\"\", &format!({fmt:?}, __exr_m, __exr_l, __exr_r), {l}u32, {c}u32); }}")
                     } else {
                         let fmt = format!("assertion `left {op} right` failed\n  left: {{:?}}\n right: {{:?}}");
                         format!("{{ __exr_panic_fmt::<()>(\"\", &format!({fmt:?}, __exr_l, __exr_r), {l}u32, {c}u32); }}")
                     };
-                    let Expr::Block(_, _, fail) = crate::parse::parse_expr(&fail_src)? else {
+                    let Expr::Block(_, _, mut fail) = crate::parse::parse_expr(&fail_src)? else {
                         return err(SP, "internal: cannot build the assert_eq! message");
                     };
+                    if args.len() > 2 {
+                        let (message, at) = crate::ast_closure::macro_tail_after(g, 2, self.mbase)
+                            .unwrap_or_else(|| (format!("({})", macro_arg_texts(g)[2..].join(",")).into(), self.mbase));
+                        let sp = crate::parse::Span { start: self.mstart, at };
+                        fail.stmts[0] = let_stmt("__exr_m", Expr::Macro(path_of("format"), message, sp));
+                    }
                     // (a number literal only on the left: the right goes first and gives the left its type (`assert_eq!(2, n)`))
                     let num_lit = |e: &Expr| matches!(e, Expr::Lit(t, _) if matches!(lit::lit(t), Some(Lit::Int(_) | Lit::Float(_))));
                     let lets = if num_lit(a) && !num_lit(b) {
@@ -2842,8 +2845,7 @@ impl Cx<'_> {
                 let Some(x) = a.first() else {
                     return err(SP, format!("`{name}!` takes a place"));
                 };
-                // (the tree type inference read and recorded: `&raw mut *{ .. }` of unsafe-libyaml's DEQUEUE!, whose
-                // block's `q.head.wrapping_offset(1)` needs its records)
+                // (the `&raw` type inference read, kept by the invocation: the place's subexpressions with their types)
                 if let Some(args) = self.macro_args_of(g)
                     && let [raw @ Expr::RawRef(..)] = args.as_slice()
                 {
@@ -3597,6 +3599,12 @@ impl Cx<'_> {
             return false;
         }
 
+        self.declared_from_bound(target, source)
+    }
+
+    /// A standard From<Source> bound on the caller's target type.
+    pub(super) fn declared_from_bound(&self, target: Ty, source: Ty) -> bool {
+        let prog = self.prog;
         let matches_source = |bound: &str, env: &crate::program::TyEnv| {
             let Some((head, _)) = bound.split_once('<') else { return false };
             let head = head.trim().trim_start_matches("::");
@@ -4018,11 +4026,44 @@ impl Cx<'_> {
         };
         let last = p.segs.last().unwrap();
         let name = last.name.clone();
-        if name == "unreachable" && self.prog.target.is_wasm()
+        if matches!(name.as_str(), "unreachable" | "memory_size") && self.prog.target.is_wasm()
             && let [root, arch, target, _] = p.segs.as_slice()
             && matches!(root.name.as_str(), "core" | "std") && arch.name == "arch" && target.name == "wasm32"
             && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none()
         {
+            if name == "memory_size" {
+                if self.const_fn || self.const_initializer {
+                    return err(p.pos, "cannot call non-const function `wasm32::memory_size` in a constant (E0015)");
+                }
+                // Rust also accepts the legacy const-generic spelling memory_size(0).
+                let named;
+                let index = match (&last.args[..], &cargs[..]) {
+                    ([], [e]) | ([GArg::Const(e)], []) => e,
+                    ([GArg::Ty(crate::parse::Ty::Path(None, path))], []) => {
+                        named = Expr::Path(None, path.clone());
+                        &named
+                    }
+                    _ => return err(p.pos, "`memory_size` takes one constant memory index"),
+                };
+                let mut inner = strip_paren(index);
+                while let Expr::Block(None, false, block) = inner
+                    && let [Stmt::Expr(tail, false)] = &block.stmts[..]
+                {
+                    inner = strip_paren(tail);
+                }
+                if let Expr::Lit(text, _) = inner
+                    && !matches!(lit::lit(text), Some(Lit::Int(i)) if i.suffix().is_empty() || i.suffix() == "u32")
+                {
+                    return err(p.pos, "`memory_size` expects a u32 memory index");
+                }
+                let value = self.resolve_const_turbofish_arg(index, Some("u32"))?;
+                if !matches!(value, Ty::Array(_, 0) | Ty::ConstArg(&0)) {
+                    return err(p.pos, "`memory_size` only supports memory index 0");
+                }
+                let f = self.b.import_function(crate::ir::WASM_MEMORY_SIZE, vec![PTR]);
+                let call = self.b.ins().call(f, &[]);
+                return Ok(Some((Some(self.b.inst_results(call)[0]), Ty::Usize)));
+            }
             if !cargs.is_empty() || !last.args.is_empty() {
                 return err(p.pos, "`unreachable` takes no arguments");
             }
@@ -5119,7 +5160,7 @@ impl Cx<'_> {
     fn fn_value_with_owner(&mut self, e: &Expr, id: u32, expected: Option<Ty>, owner: Option<Ty>) -> R<V> {
         let Expr::Path(q, p) = e else { unreachable!() };
         // (an overloaded fn passed where a closure-trait bound gives its parameters: the one they fit)
-        let bound_params = self.fn_value_bound.take();
+        let (bound_params, bound_result) = self.fn_value_bound.take().unzip();
         if let Some(r) = self.reflexive_from_fn(e, bound_params.as_deref(), expected) {
             return r;
         }
@@ -5167,7 +5208,7 @@ impl Cx<'_> {
             }
         } else {
             match &bound_params {
-                Some(bp) => self.overload_fitting(id, bp),
+                Some(bp) => self.overload_fitting(id, bp, bound_result),
                 None => id,
             }
         };
@@ -5327,7 +5368,7 @@ impl Cx<'_> {
             if own {
                 return false;
             }
-            let id = self.overload_fitting(id, &[source]);
+            let id = self.overload_fitting(id, &[source], None);
             let sig = &self.prog.sigs[id as usize];
             !matches!(sig.params.as_slice(), [arg] if self.prog.match_ty_exact(*arg, source, &mut vec![None; sig.generics.len()]))
         })
@@ -5580,7 +5621,7 @@ impl Cx<'_> {
         }
         // (`Foo::from` of a type with no fn of the name, given a Foo: std's reflexive From)
         let bound = self.fn_value_bound.take();
-        if let Some(r) = self.reflexive_from_fn(e, bound.as_deref(), _expected) {
+        if let Some(r) = self.reflexive_from_fn(e, bound.as_ref().map(|(args, _)| args.as_slice()), _expected) {
             return r;
         }
         self.fn_value_bound = bound;
@@ -6016,7 +6057,7 @@ impl Cx<'_> {
             let inferred = if owner.args.is_empty() {
                 let receiver = match _expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied()) {
                     Some(Ty::Fn(signature)) => signature.params.first().copied(),
-                    _ => self.fn_value_bound.as_ref().and_then(|args| args.first().copied()),
+                    _ => self.fn_value_bound.as_ref().and_then(|(args, _)| args.first().copied()),
                 };
                 match receiver {
                     Some(Ty::Ref(false, value @ Ty::Struct(sid)))
@@ -6087,6 +6128,29 @@ impl Cx<'_> {
             let tuple = format!("({major}u8, {minor}u8, {patch}u8)");
             let ne: &Expr = self.keep_expr(crate::parse::parse_expr(&tuple).map_err(|e| self.at(p.pos, e))?);
             return self.expr(ne, _expected);
+        }
+        // (`ptr::null` / `ptr::null_mut` as a value, `tag.as_mut().map_or_else(ptr::null, |tag| tag.as_ptr())` (serde_yaml's
+        // emitter): the compiler's own fn has no item to name, so the prelude's `__exr_ptr_null`, with the type argument
+        // as written. Not a fn of the program's of that path)
+        if q.is_none() && !p.global && matches!(segs.last().map(String::as_str), Some("null" | "null_mut"))
+            && match segs.as_slice() {
+                [m, _] => m == "ptr",
+                [r, m, _] => matches!(r.as_str(), "std" | "core") && m == "ptr",
+                _ => false,
+            }
+            && p.segs[..p.segs.len() - 1].iter().all(|s| s.args.is_empty())
+            && self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_none()
+        {
+            let last = p.segs.last().unwrap();
+            let helper = if last.name == "null" { "__exr_ptr_null" } else { "__exr_ptr_null_mut" };
+            if self.prog.index.contains_key(helper) {
+                let mut seg = last.clone();
+                seg.name = helper.to_string();
+                seg.text = seg.text.replacen(last.name.as_str(), helper, 1);
+                let np = Path { call_origin: None, global: false, segs: vec![seg], pos: p.pos };
+                let ne: &Expr = self.keep_expr(Expr::Path(None, np));
+                return self.expr(ne, _expected);
+            }
         }
         // (`Self::MANTISSA_DIGITS` where Self is a primitive (zmij's `impl Float for f64`): the primitive's, by its name)
         if q.is_none() && segs.len() == 2 && segs[0] == "Self" {
@@ -6211,6 +6275,15 @@ impl Cx<'_> {
                 let e: &Expr = self.keep_expr(Expr::Path(None, np));
                 return self.expr(e, _expected);
             }
+        }
+        // (`core::primitive::i32::MAX`, as a module's `pub use core::primitive::{i32 as c_int}` is read through
+        // (unsafe-libyaml's `libc::c_int::MAX`): the primitive's, `i32::MAX`)
+        if q.is_none() && segs.len() >= 4 && matches!(segs[0].as_str(), "std" | "core") && segs[1] == "primitive"
+            && Ty::prim(&segs[2]).is_some() && p.segs[..2].iter().all(|s| s.args.is_empty())
+        {
+            let np = Path { call_origin: None, global: false, segs: p.segs[2..].to_vec(), pos: p.pos };
+            let e: &Expr = self.keep_expr(Expr::Path(None, np));
+            return self.expr(e, _expected);
         }
         // `std::time::UNIX_EPOCH` / `std::time::SystemTime::UNIX_EPOCH` / `core::time::Duration::MAX`: the prelude's item
         // by the path past std's modules (the lowercase segments), a type's constant with its type (#265); after the

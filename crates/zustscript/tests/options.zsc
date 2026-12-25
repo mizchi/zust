@@ -129,7 +129,7 @@ export fn parse_draft(d: Draft) -> Result<Todo, FormError> {
 }
 
 // (review of mizchi/zust#164) the order of evaluation around a `?`
-fn some_fn(ok: bool) -> Option<fn(i32) -> i32> {
+fn some_fn(ok: bool) -> Option<(i32) => i32> {
   note("callee");
   if ok { Some((x) => x + 1) } else { None }
 }
@@ -170,7 +170,7 @@ export async fn async_tail(r: Result<i32, String>) -> Result<i32, String> {
 }
 
 // the function of a range's map is evaluated after the bounds, as written
-fn mapper(ok: bool) -> Option<fn(i32) -> i32> {
+fn mapper(ok: bool) -> Option<(i32) => i32> {
   note("mapper");
   if ok { Some((i) => i * 3) } else { None }
 }

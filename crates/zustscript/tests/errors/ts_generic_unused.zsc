@@ -1,0 +1,2 @@
+// expect: `Unused` does not use its type parameter `T`
+import type { Unused } from "../ts/unsupported.ts";

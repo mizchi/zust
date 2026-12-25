@@ -18,22 +18,22 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-24 03:48 UTC on `b1b479b`: 600 of 887 crates build (84.4% of their downloads); 8294 errors in 278 packages.
+Survey of 2026-12-24 14:27 UTC on `f0e63a7`: 631 of 887 crates build (87.0% of their downloads); 7984 errors in 251 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 2.5% | 14 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 1.3% | 9 |
-| 3 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 1.1% | 9 |
-| 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | none yet (closed [#659](https://github.com/mizchi/zust/issues/659)) | 1.0% | 8 |
-| 5 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | none yet (closed [#254](https://github.com/mizchi/zust/issues/254)) | 0.6% | 6 |
-| 6 | unsupported expression in constant | none yet | 0.5% | 3 |
-| 7 | type annotations needed for an empty array | none yet | 0.4% | 0 |
-| 8 | false E0277: a bound zustc does not see | none yet (closed [#261](https://github.com/mizchi/zust/issues/261)) | 0.3% | 4 |
-| 9 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.3% | 1 |
-| 10 | x86_64 intrinsics zustc lacks | none yet (closed [#666](https://github.com/mizchi/zust/issues/666)) | 0.3% | 1 |
-| 11 | parser: syntax zustc does not parse | none yet (closed [#257](https://github.com/mizchi/zust/issues/257)) | 0.2% | 3 |
-| 12 | E0277: std impls the prelude lacks, found as a bound | none yet (closed [#661](https://github.com/mizchi/zust/issues/661)) | 0.2% | 0 |
+| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 1.9% | 12 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 1.2% | 9 |
+| 3 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 0.9% | 7 |
+| 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | none yet (closed [#659](https://github.com/mizchi/zust/issues/659)) | 0.6% | 4 |
+| 5 | unsupported expression in constant | none yet | 0.5% | 3 |
+| 6 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | none yet (closed [#254](https://github.com/mizchi/zust/issues/254)) | 0.4% | 5 |
+| 7 | false E0277: a bound zustc does not see | none yet (closed [#261](https://github.com/mizchi/zust/issues/261)) | 0.3% | 4 |
+| 8 | type annotations needed for an empty array | none yet | 0.3% | 0 |
+| 9 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.2% | 1 |
+| 10 | parser: syntax zustc does not parse | none yet (closed [#257](https://github.com/mizchi/zust/issues/257)) | 0.2% | 3 |
+| 11 | a macro call in item position | none yet (closed [#667](https://github.com/mizchi/zust/issues/667)) | 0.2% | 3 |
+| 12 | `…` needs a turbofish: `…` | none yet | 0.2% | 0 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -41,9 +41,9 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 |---|---|---:|---:|---|
 | T2 | [#144](https://github.com/mizchi/zust/issues/144) | 0.0% | 1 | `impl<T: Tr> Tr for &T` |
 
-The next tier of the ratchet, the top 400: 15 crates to make build, 24 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): constant_time_eq, aes, filetime, dirs, dirs-sys, crypto-bigint, ff, bstr, gimli, curve25519-dalek, prost-types, serde_with, tonic (+1), bindgen (+3), zip (+5).
+The next tier of the ratchet, the top 400: 1 crates to make build, 1 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): filetime.
 
-No issue yet, the next to file: mismatched types (to sort by cause) (2.5%, closed #259); methods zustc does not find (std methods the prelude lacks; … (1.3%, closed #256); value paths zustc cannot resolve (1.1%, closed #265); type parameters left unsolved (const generics, `_` in turbof… (1.0%, closed #659); a crate's own item zustc cannot find (resolution, cfg, a mac… (0.6%, closed #254).
+No issue yet, the next to file: mismatched types (to sort by cause) (1.9%, closed #259); methods zustc does not find (std methods the prelude lacks; … (1.2%, closed #256); value paths zustc cannot resolve (0.9%, closed #265); type parameters left unsolved (const generics, `_` in turbof… (0.6%, closed #659); unsupported expression in constant (0.5%).
 
 <!-- /crate-priorities -->
 
@@ -326,8 +326,7 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
     does not infer `V = v128` ("expected `T0`, found `v128`"); an annotation or an intrinsic's value does;
   - `fn f<'a>(x: &&'a T) -> &'a T { x }`: the deref coercion is applied, but the region check takes the outer
     reference's lifetime ("`'_` must outlive `'a`"). With elided lifetimes (`fn as_slice(&self) -> &[u8]`) it passes;
-  - `None => &[]` in a match whose type is `&'a [u8]`: "type annotations needed for an empty array";
-  - zustc's own parser counts the destructuring assignment `(a.x, a.y) = t;` as a `let` (tests/parse.rs).
+  - `None => &[]` in a match whose type is `&'a [u8]`: "type annotations needed for an empty array".
 - `cratebench/ui/run.py` does not run build scripts: a crate gets cargo's variables (`CARGO_PKG_*`) but not what its
   script would give (zago does both).
 - `x.as_ref()` on text takes the `AsRef` targets of all the bounds in scope, not those of `x`'s own parameter: in
@@ -371,22 +370,18 @@ error of each failing crate. Details and the order of the work: [docs/reports/20
 ## zago test against cargo test (cratebench)
 
 `cratebench/test.py` runs each cratebench crate's own tests under `cargo test` and `zago test`, and compares them
-test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if and adler2 match, and CI keeps them so
+test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if, adler2 and either match, and CI keeps them so
 (`--check`). Tracking issue for the rest: #200.
 
-- either's tests do not build under zago yet. Stdin and Stdout have their Read / Write impls now, and serde_core and
-  the std types it wanted (`CString` / `CStr`, net addresses, `SystemTime`, `LinkedList`, `RwLock`, `Weak`, `Bound`)
-  are there. The build used to stop in the dev-dependency serde_json's own dependency zmij, which builds in the
-  survey now (2026-12-14), so either needs a new run of `cratebench/test.py either --write`;
-  `cratebench/test_result.md` still shows its older error.
 - A method of a trait with several impls for one type that differ only in the trait's arguments is not chosen by a
   bound: `fn f<T: AsMut<[u8]>>(t: &mut T) { t.as_mut() }` with `T = Either<..>` (either's `AsMut<str>` /
   `AsMut<[Target]>` / `AsMut<Target>` ..) takes the first impl's `as_mut`, or cannot infer `Target`. The expected
   type chooses (`let x: u16 = s.get()`), and a bound does when the impls' arguments are concrete; an impl's trait
   arguments are not kept per method (FnSig has the trait's name only), so a generic one (`AsMut<[Target]>`) cannot
   be matched against the bound.
-- hex and itoa: their dev-dependency criterion needs two versions of one crate, which zago builds since
-  [#1005](https://github.com/mizchi/zust/pull/1005); they need a new run of `cratebench/test.py hex itoa --write`.
+- The remaining dev-dependency builds for hex and itoa fail in clap and ciborium respectively.
+  The first errors from the locked graphs are in `cratebench/test_result.md`. Compare them again
+  with `python3 cratebench/test.py hex itoa --write` as #200 advances.
 - Smaller gaps found on the way: inherent impls on instances of one type (associated fns, implicit `Sized`: #201),
   an integer literal's type from a later use (#202), a Cursor seek past `i64::MAX` (#203), `Read` / `BufRead`
   through `&mut &[u8]` (#173), and items the hoister misses (#198).
@@ -408,9 +403,5 @@ test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if and adler2 m
 - `bench/rust_ui.py --check` checks nothing without `--baseline`: it exits 0 whatever passes. CI runs
   `python3 bench/rust_ui.py --baseline bench/rust_ui_passing.txt --check`, which compares test by test and against
   `bench/rust_ui_ratchet.txt`; run that locally before pushing a change to the compiler.
-- `tests/parse.rs` (`parses_like_syn`) compares zust's parse of the repository's own sources with syn's. zust counts a
-  destructuring assignment (`(a, b) = (c, d);`) as a `let`, so writing one in zust's sources fails the test; assign
-  the parts one by one, through temporaries when a part reads another (`let t = b; b = a; a = t;` for
-  `(a, b) = (b, a)`).
 - `scripts/docs_check.sh --update` may leave the pair `docs/language.md` / `docs/ja/language.md` unjudged
   (`excerpt-budget`), and then fails with 3: the pair is large. A change there may need to be made smaller.

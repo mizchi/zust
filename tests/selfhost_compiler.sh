@@ -18,6 +18,8 @@ mkdir -p out/selfhost
 out=$(mktemp -d out/selfhost/compiler.XXXXXX)
 trap 'status=$?; if [ "$status" -eq 0 ]; then rm -rf "$out"; else echo "Self-host files: $out" >&2; fi' EXIT
 src="$out/compiler_main.rs"
+rustc --edition=2024 --test -A dead_code tests/selfhost/standins.rs -o "$out/standins"
+"$out/standins"
 python3 tests/selfhost/build_compiler.py "$out" > "$src"
 
 echo "Building stage 1 with the Cargo-built zustc (minclif)"

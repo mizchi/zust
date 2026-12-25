@@ -1,0 +1,2 @@
+// expect: declares no type or function `LIMIT`
+import { LIMIT } from "../ts_alias/model.ts";

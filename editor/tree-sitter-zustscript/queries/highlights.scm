@@ -49,6 +49,7 @@
 
 (parameter name: (identifier) @variable.parameter)
 (closure_parameter (identifier) @variable.parameter)
+(named_parameter name: (identifier) @variable.parameter)
 (field_identifier) @property
 (shorthand_field) @property
 
@@ -59,7 +60,7 @@
 (jsx_text) @text
 
 [
-  "=" "+=" "-=" "*=" "/=" "%=" "==" "!=" "<=" ">=" "&&" "||" "+" "-" "*" "/" "%" "!" "|>" "=>" "->" ".." "::" "&"
+  "=" "+=" "-=" "*=" "/=" "%=" "==" "!=" "<=" ">=" "&&" "||" "+" "-" "*" "/" "%" "!" "|>" "=>" "->" ".." "..." "::" "&"
 ] @operator
 (rust_punct) @operator
 (binary_expression operator: ["<" ">"] @operator)

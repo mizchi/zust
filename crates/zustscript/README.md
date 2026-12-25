@@ -144,7 +144,7 @@ enum Shape { Circle(f64), Square(f64) }    // データあり → { TAG: "Circle
 export fn visible(todos: Array<Todo>, f: Filter) -> Array<Todo> {
   todos |> .filter((t) => match f { All => true, Active => !t.done, Done => t.done })
 }
-fn toggle(t: Todo) -> Todo { Todo { done: !t.done, ..t } }   // 更新は新しい値を作る
+fn toggle(t: Todo) -> Todo { Todo { ...t, done: !t.done } }   // 更新は新しい値を作る
 
 // num-traits 相当: 数値の bound を持つ関数は型ごとに単相化される (sum$i32 / sum$f64 / ...)
 export fn sum<T: Num>(xs: Array<T>) -> T { xs.fold(T::zero(), (acc, x) => acc + x) }
@@ -153,7 +153,7 @@ export fn sum<T: Num>(xs: Array<T>) -> T { xs.fold(T::zero(), (acc, x) => acc + 
 export fn Row(props: RowProps) -> Jsx { <li><button type="button" onClick={() => props.onPick(props.sample.label)}>{props.sample.label}</button></li> }
 
 // JS の関数を手書きで宣言して取り込む (関数の型の自動取り込みはまだない)
-extern "react" fn useState<T>(init: T) -> (T, fn(T) -> ()) = "useState";
+extern "react" fn useState<T>(init: T) -> (T, (next: T) => ()) = "useState";
 // JS の値の型と、そのプロパティ・メソッド (下の「JS の値」)
 extern type Url = "URL" { host: String, fn href() -> String = "toString"; }
 
@@ -181,7 +181,7 @@ export fn total(shapes: Array<Shape>) -> f64 { shapes.fold(0.0, (acc, s) => acc 
 ```
 
 - 取り込めるもの
-  - レコード型と enum。取り込んだ型が使う型(`Shape` の `Point`)も一緒に入る
+  - レコード型と enum、型の別名。取り込んだ型が使う型(`Shape` の `Point`)も一緒に入る
   - `export fn`。コンポーネントも、`@wasm export fn` も(その JS の export を呼ぶ)
   - `@native export fn` と `export native fn`。呼べるのはネイティブコードだけ
 - ネイティブコード(`--target native` と `--emit-rust`)では、取り込んだ関数も含めて 1 つの Rust にまとめる。共通の `export fn` は、`@native` の関数からは Rust、JS からは相手の JS を呼ぶ。同じ名前の型・関数・補助の Rust が別のファイルにあってもぶつからない
@@ -196,7 +196,7 @@ export fn total(shapes: Array<Shape>) -> f64 { shapes.fold(0.0, (acc, s) => acc 
 
 ### TS の型の取り込み: `import type`
 
-取り込めるのはレコード型、文字列リテラルの union、共通のタグで判別できる union です。たとえば、TypeScript で処理の状態を次のように定義します。
+取り込めるのはレコード型、文字列リテラルの union、共通のタグで判別できる union と、型の別名(`type Id = number`)です。どれも型引数があってよい(`interface Page<T>`、下の「型引数」)。たとえば、TypeScript で処理の状態を次のように定義します。
 
 ```ts
 // model.ts
@@ -223,18 +223,62 @@ import type { User, Post } from "./model.ts";   // model.ts の interface / type
 export fn display(u: User) -> String { u.name + " #" + (u.id as i32).to_string() }
 ```
 
-- **レコード型** (src/tsimport.rs): `interface X { .. }` か `type X = { .. }` で、型引数と `extends` がないもの
-  - フィールドの型: `string` は `String`、`number` は `f64`(JS の number は倍精度。整数にするときは `as i32`)、`boolean` は `bool`、`bigint` は `i64`。配列(`T[]`、`readonly T[]`、`Array<T>`、`ReadonlyArray<T>`)と、同じファイルの別のレコード型
+- **レコード型** (src/tsimport.rs): `interface X { .. }` か `type X = { .. }` で、`extends` がないもの
+  - フィールドの型: `string` は `String`、`number` は `f64`(JS の number は倍精度。整数にするときは `as i32`)、`boolean` は `bool`、`bigint` は `i64`。配列(`T[]`、`readonly T[]`、`Array<T>`、`ReadonlyArray<T>`)、関数(`(id: number) => void`)、タプル(`[number, string]`)、`Float64Array` / `Float32Array` / `Int32Array` と、同じファイルの別のレコード型
   - 任意のフィールド `x?: T` と `x: T | undefined` は `Option<T>`。JS での値は同じなので変換はない。zustscript で作るときも、`x?: T` は TS と同じく省略できる(下の「任意のフィールド」)。`x: T | undefined` は `None` を書く。`null` は `undefined` と並んでいれば(`x?: T | null`)読める。`None` として読み、書くときは `undefined` になる。`None` と明示するとキーは残るので(`{ nick: undefined }`)、`exactOptionalPropertyTypes` の TS に渡す値では省略する。`T | null` だけのフィールドはエラー
   - 読み込む型が使う型(`Post` の `author: User`)も一緒に読む。export されていない型でもよい
-  - ファイルの残り(union、総称型など)は、import しない限り読まない。import した型が部分集合の外なら、TS のファイルのその位置でエラーになる(`` `Sub` extends another type ``、tests/errors/ts_*.zsc)
+  - ファイルの残りは、import しない限り読まない。import した型が部分集合の外なら、TS のファイルのその位置でエラーになる(`` `Sub` extends another type ``、tests/errors/ts_*.zsc)
   - パスは zsc のファイルからの相対パス。パッケージ(`"react"`)からはまだ読まない
 - **union は enum として読む**(JS では TS の値そのまま)
   - 文字列リテラルの union `type Status = "draft" | "published"`: データのない enum。バリアントはタグの先頭を大文字にした名前(`Draft`、`Published`)で、JS の値は TS の文字列そのもの(`"draft"`)
   - 判別キーつきの union `type Shape = { kind: "circle"; r: number } | { kind: "rect"; w: number; h: number }`: 全メンバーが同じ文字列リテラルのフィールド(タグ)を持つもの。メンバーはファイルの別のオブジェクト型の名前でもよい(`Square | { kind: "empty" }`)。バリアントは `Circle(f64)`、`Rect(f64, f64)` で、フィールドは TS のメンバーの順。パターン `Circle(r)` は `s.kind === "circle"` と `s.r` になり、`Circle(2.0)` は `{ kind: "circle", r: 2.0 }` を作る。`==` もタグとメンバー名で比べる
   - 読まないもの(エラー): 文字列とオブジェクトが混ざった union、共通のタグがない union、名前にならないタグ(`"in-progress"`)、大文字にすると同じになるタグ
   - TS から読んだ union も `@wasm` との境界を越える(TS の形のまま。数値だけならスロット、ほかは下の「バイト列で越える値」)
-- 読み込んだ型は、zustscript のレコードと同じに使える(フィールドの読み出し、`{ ..u }` の更新、`==`、`@wasm` との境界)
+- **型の別名**: `type Id = number` や `type OnPick = (id: Id, name: string) => void` は、使っている場所に中身を書いたのと同じに読む
+
+  ```ts
+  // model.ts
+  export type Id = number;
+  export type OnPick = (id: Id, name: string) => void;
+  export interface RowProps { id: Id; onPick: OnPick; nick?: string }
+  ```
+
+  ```zsc
+  import type { Id, OnPick, RowProps } from "./model.ts";
+
+  export fn next(id: Id) -> Id { id + 1.0 }
+  export fn pick(p: RowProps, on: OnPick) { on(next(p.id), p.nick.unwrap_or("")); }
+  ```
+
+  - 中身に書けるのは、フィールドの型、ほかの型の名前(`type Owner = User`)、`T | undefined`。`type Maybe = string | undefined` なら、`x?: Maybe` は `Option<String>`(`Option` は二重にならない)
+  - `.zsc` で使えるのは、import に書いた別名だけ。ほかの型や関数の中で使われているだけの別名は、中身に置き換えて読む(書かなくてよい)
+  - `.d.ts` は `import type { Id } from "./model.js"` で TS の別名をそのまま使う。`null` を含む別名(`string | null | undefined`)だけは、`string | undefined` と書く(zustscript の関数は `null` を受け取らないため)
+  - 読まないもの(エラー): ブランド型(`string & { __brand: "UserId" }`)、自分自身を含む別名、`Promise<T>` の別名の名前での import(TS の関数の戻り値に使われている時は読む)、再 export された別名
+- **型引数**: レコード、union、別名のどれにも `<T>` と `<T = string>` を書ける(tests/ts_generic)
+
+  ```ts
+  // model.ts
+  export interface User { id: number; name: string }
+  export type Handler<E = string> = (event: E) => void;
+  export interface Page<T> { items: T[]; next?: string }
+  export type Res<T> = { kind: "ok"; value: T } | { kind: "failed"; message: string };
+  export interface ListProps { page: Page<User>; onPick: Handler<User>; onKey: Handler }
+  ```
+
+  ```zsc
+  import type { Handler, ListProps, Page, Res, User } from "./model.ts";
+
+  export fn names(p: Page<User>) -> Array<String> { p.items.map((u) => u.name) }
+  export fn pick(p: ListProps) { p.page.items.map((u) => (p.onPick)(u)); }
+  export fn half(x: f64) -> Res<f64> { if x < 0.0 { Failed("negative") } else { Ok(x / 2.0) } }
+  export fn each<T>(xs: Page<T>, f: Handler<T>) { xs.items.map((x) => f(x)); }
+  ```
+
+  - 既定の型(`= string`)は、TS のファイルが型引数を省いた所(`onKey: Handler`)で使う。`.zsc` では型引数をすべて書く(`Handler<String>`)
+  - `.d.ts` でも TS の型を名前で使う。TS の型の引数の中の `f64` は、ブランド(`f64`)ではなく素の `number` にする(`Page<f64>` は `Page<number>`)。TS のコードが持つのは `Page<number>` の値で、`Page<f64>` としては渡せないため。`i32` などほかの数値はブランドのまま
+  - TS の型に `T | undefined` のフィールドがある(`interface Page<T> { first?: T }`)とき、その `T` に `Option` と `()` は入れられない(エラー)。`Some(None)` は JS では箱 `{ $some: true, .. }` になり、TS の型にないため。型を書いた所と式の型で調べるので、総称の関数の中だけで作る値(`fn f<T>(x: T)` の中の `Page<T>`)は対象外
+  - 読まないもの(エラー): `<T extends ..>`、使われていない型引数のある別名(`type Unused<T> = number`)、型引数の数が合わない所
+- 読み込んだ型は、zustscript のレコードと同じに使える(フィールドの読み出し、`{ ...u }` の更新、`==`、`@wasm` との境界)
 - JS の出力には何も足さない(レコードは素のオブジェクト)。`.d.ts` は自分で interface を書かず、`import type { User } from "./model.js"` で TS の型そのものを使う。TS 側は自分の値をそのまま渡せる(tests/ts/consumer.ts を tsc で検査)
   - export されていない型が `.d.ts` に出るときだけ、TS と同じ形(数値は素の `number`)の interface を書く。TS は構造で型を比べるので、同じ型として扱われる
 
@@ -252,11 +296,10 @@ export fn show(n: f64) -> String { label(n, Some("px")) }   // 省略すると�
 ```
 
 - 引数と戻り値の型を TS の宣言から読み、同じ型の `extern "./unit.js" fn` を書いたのと同じに扱う(src/tsfn.rs)。型は 1 か所に書けばよい
-- 読むもの: `export function f(..): T`、`export const f = (..): T => ..`、`export const f: (..) => T = ..`、`export { f }`。`async` と型引数(`<T>`)も使える
+- 読むもの: `export function f(..): T`、`export const f = (..): T => ..`、`export const f: (..) => T = ..`(型は別名でもよい: `export const f: OnPick = ..`)、`export { f }`。`async` と型引数(`<T>`)も使える
 - 型は `import type` と同じものに加えて次のもの
-  - 省略できる引数(`x?: T`、`x: T = 1`)と `x: T | undefined` は `Option<T>`。zustscript の呼び出しでは省略せず `None` を渡す
+  - 省略できる引数(`x?: T`、`x: T = 1`、`x?: T | null`)と `x: T | undefined` は `Option<T>`。zustscript の呼び出しでは省略せず `None` を渡す
   - 戻り値の `T | null`、`T | undefined` は `Option<T>`、`void` は `()`、`Promise<T>` は `Promise<T>`
-  - 関数 `(x: T) => U`、タプル `[T, U]`、`Float64Array` / `Float32Array` / `Int32Array`
   - 別の TS ファイルから import した型も、そのファイルまで読む(相対パスで、名前を変えていないもの)
 - `...rest` は渡さない
 - 配列の引数は、TS 側が `readonly T[]` でも `T[]` でも渡せる。zustscript の値は変わらない前提なので、受け取った配列を書き換える TS の関数には渡さない。`--check-externs` は `T[]` をエラーにするので、`readonly T[]` と書くと確かめられる
@@ -357,7 +400,7 @@ export fn sieve(n: i32) -> i32 {
   - 変数に入れるとき: ほかの誰かが持っているかもしれない配列(引数、呼び出しの結果、フィールドや要素)なら 1 回。新しく作った配列や、最後の使用で移した配列(`let t = a; a = b; b = t;`)はコピーしない
   - 変数の配列を外に残すとき: `seen.push(a)`、`let b = a`、クロージャや extern に渡すなど。最後の使用ならコピーしない。引数を読むだけの関数(同じファイルの中。推論する)と `@wasm` の関数に渡すときも、次の場合を除いてコピーしない
   - 読んだ配列が待っている間に、後の式がその要素を代入するとき: `f(a, { a[0] = 5; 1 })`、本体で `a[i] = v` をする `for x in a`。`f` が読むだけの関数でもコピーする
-- まだ書けないもの: `g[y][x] = v`(`let mut row = g[y]; row[x] = v; g[y] = row;` と書く。行のコピーが入る)、レコードのフィールドへの代入 `s.n = v`(`s = S { n: v, ..s }` と書く)
+- まだ書けないもの: `g[y][x] = v`(`let mut row = g[y]; row[x] = v; g[y] = row;` と書く。行のコピーが入る)、レコードのフィールドへの代入 `s.n = v`(`s = S { ...s, n: v }` と書く)
 
 `return` は、いちばん内側の関数かクロージャから値を返します(Rust と同じ)。
 
@@ -594,6 +637,71 @@ fn parse_all(xs: Array<String>) -> Option<Array<i32>> { xs.try_map((x) => x.trim
 - 分かっている違い: サロゲートペアの途中で切る文字列の `slice` は、JS では孤立したサロゲート、wasm では U+FFFD になる
 - まだないもの: 乱数、`enumerate`
 
+### 名前のないレコード: `{ x: 1 }`、`{ ...t, done: true }`
+
+1 か所でしか使わない戻り値や引数に、型の名前を付けずに済みます。レコードの値も、型の名前を書かずに作れます。
+
+```zsc
+type Todo = { id: i32, title: String, done: bool, note?: String }
+
+fn stats(ts: Array<Todo>) -> { total: i32, done: i32 } {
+  let done = ts.filter((t) => t.done).len();
+  { total: ts.len(), done }                              // 文の後なら、そのまま本体の値になる
+}
+fn first() -> String {
+  let t = { id: 1, title: "a", done: false };            // まだ型は決まっていない
+  save(t)                                                // Todo を受ける関数に渡したので Todo
+}
+fn toggle(t: Todo) -> Todo { { ...t, done: !t.done } }   // 更新。型は t の型
+fn Label(p: { text: String }) -> Jsx { <b style={{ color: "red" }}>{p.text}</b> }
+```
+
+- **リテラルは、使われる所の型になる**(数値のリテラルと同じ)。関数の終わりまで決まらなければ、名前のない型 `{ id: i32, title: String, done: bool }`。フィールドは、決まる前から読める
+- **`type Todo = ..` の型は名前で区別する**。同じ形の 2 つの型も別の型で、それぞれに `impl` を書ける
+  - 名前のない型は、フィールドの名前と型(順序は問わない)と `?` の印が同じなら同じ型
+  - 名前のない型の値を同じ形の `Stats` にするには、`Stats { ...s }`(`s` は変数)と書く。逆は、フィールドを書いて作る(`{ total: s.total, done: s.done }`)
+  - フィールドが多くても足りなくてもエラー(幅の部分型はない)。メッセージに、どのフィールドかが出る
+- **レコードかブロックか**は、書いた形だけで決まる: `{` の次が `名前:`、`名前,`、`...` ならレコード、ほかはブロック
+  - `{ x }` はブロックなので、値を書く所では警告する(レコードは `{ x, }`)。`{}` もブロックで、空のレコードはない
+  - 関数や `if` の本体の最初に `{ x: 1 }` と書くとエラー(`{ { x: 1 } }` と書く)
+  - JSX の属性では `style={{ color }}` もレコード
+- **更新 `...t`** は、最初に 1 つだけ書く。フィールドを足したり、型を変えたりはできない。`Todo { ...t, done: true }` とも書ける。前の書き方 `Todo { done: true, ..t }` はエラーになり、直し方が出る
+- **任意のフィールド**は、変数を通しても省略できる。`Some` を省けるのは、型が先に決まっている所(引数、`let t: Todo = ..`、フィールド)で書いたリテラルだけ
+- JS では、どれもただのオブジェクト。`.d.ts` では `{ readonly done: i32; readonly total: i32 }`(フィールドは名前の順)。`@wasm` と native では、フィールドの名前ごとに 1 つの Rust の struct になる
+- まだないもの: 名前のない型への `impl`、2 つ以上の `...`
+
+### 関数の型と型の別名: `(id: i32) => ()`、`type Id = i32`
+
+関数の型は TS と同じ形で書き、`.d.ts` にもそのまま出ます。よく使う型には `type` で別の名前を付けられます。
+
+```zsc
+type Id = i32
+type OnPick = (id: Id, name: String) => ()
+type Handler<E> = (event: E) => Option<String>
+type Env = Array<(String, f64)>
+type Step = (n: i32) => (m: i32) => i32                  // 関数を返す関数
+
+type RowProps = { id: Id, onPick: OnPick }
+fn adder(k: i32) -> (x: i32) => i32 { (x) => x + k }     // 宣言は `->`、型と値は `=>`
+```
+
+```ts
+export type Id = i32;
+export type OnPick = (id: Id, name: string) => void;
+export interface RowProps { readonly id: Id; readonly onPick: OnPick; }
+```
+
+- **引数の名前**は省ける(`(i32) => ()`。`.d.ts` では `a0`)。付けるなら全部に付ける。名前は `.d.ts` とエディタの表示に使うだけで、`(id: i32) => ()` と `(i32) => ()` は同じ型
+- 前の書き方 `fn(i32) -> ()` はエラーになり、直した形が出る
+- **`(T)` は `T` と同じ**。1 要素のタプルは `(T,)`(パターンの `(x)` と `(x,)` も同じ)
+- **`type X = { .. }` は新しい型を作り、ほかの `type` は別の名前を付けるだけ**
+  - `type Id = i32` の `Id` は `i32` とどこでも入れ替えられる。`UserId` と `PostId` を取り違えないようにする区別はしない(1 フィールドのレコードか enum を使う)
+  - 別名を定義する順序は問わない。自分自身を含む別名(`type F = Array<F>`)はエラー(レコードか enum なら書ける)
+  - レコードの別名 `type M = Meters` は型を書く所でだけ使える。`M { .. }`、`M::f()`、`impl M` は、元の名前で書く
+  - エラーメッセージには、別名ではなく元の型が出る
+- 別名も `import { OnPick } from "./lib.zsc"` で取り込める。取り込んだ関数や型の中で使われているだけの別名は入らないので、2 つのファイルがそれぞれ `type Id` を持っていてもよい。TS のファイルの別名(`type Id = number`)も同じ(「TS の型の取り込み」)
+- まだないもの: 関数の型の省ける引数(`(a?: i32) => ()`)
+
 ### パターン: `|`、ガード、レコード
 
 ```zsc
@@ -614,13 +722,16 @@ fn greet(u: User) -> String { let User { name, .. } = u; name }
 
 - `A | B` は入れ子にも書ける(`Some(Circle(_) | Square(_))`)。どの選択肢も同じ名前を同じ型で束縛する。名前を束縛する `|` にはガードを付けられない(腕を分ける)
 - ガード `pat if cond =>` は、パターンの名前を使える(`?` も書ける)。ガードのある腕は網羅性の検査では数えない
-- レコードのパターン `Point { x, y: py, .. }` は `match` / `if let` / `let` に書ける。書かないフィールドがあれば `..` で終える。`let` には `|` を書けない(`match` で書く)
+- レコードのパターン `Point { x, y: py, .. }` は `match` / `if let` / `let` と引数に書ける。型の名前は省ける(`{ x, .. }`)。`match` では、書かないフィールドがあれば `..` で終える。`let` と引数には一部だけを書けばよい
+- **引数での分解**: `fn title_of({ title }: Todo) -> String { title }`、`fn Row({ todo, onPick }: Props) -> Jsx { .. }`、`ps.map(({ x }) => x)`、`xs.map(((n, s)) => ..)`
+  - `fn` では型が要る。クロージャでは、渡す先から決まるなら省ける
+  - `let` と引数のパターンは必ず合うものだけ(`|` や値は `match` で書く)。2 つの引数で同じ名前は使えない
 - JS
   - `|` は 1 つの条件(`e.TAG === "A" || e.TAG === "B"`)。束縛は、合った選択肢でのその位置
   - ガードのある match はラベル付きのブロックで、腕ごとの `if` が合えばそこから抜ける
-  - `let` の分解は JS の分割代入(`const { name, age } = u;`)
-- Rust では Rust の `|`、ガード、構造体のパターン(`@wasm` での `let` の分解はまだない)
-- まだないもの: バリアントの `..`(`Rect(..)`)、クロージャの引数と `for` の分解
+  - `let` の分解は JS の分割代入(`const { name, age } = u;`)。`fn` の引数の分解は本体の最初の分割代入になり、引数の名前は、部品(引数 1 つで `Jsx` を返す)では `props`、ほかは `arg0`、`arg1`(`.d.ts` も同じ)。クロージャでは引数の位置のまま(`({ id }) => id`)
+- Rust では Rust の `|`、ガード、構造体のパターン。`let` と引数でのレコードの分解は、フィールドごとの `let`(タプルの分解はまだない)
+- まだないもの: バリアントの `..`(`Rect(..)`)、`for` の分解
 
 ### enum の JS での形: 名前付きフィールドと `@tag`
 
@@ -655,7 +766,7 @@ export type Shape = { readonly kind: "circle"; readonly r: f64 } | { readonly ki
 - 生成もパターンも名前で書く。順は自由で、`Circle { r }` は `r: r` の省略、`Rect { w, .. }` は残りを見ない。修飾して `Shape::Rect { .. }` とも書ける
   - 値は書いた順に評価する
   - 名前で宣言したバリアントは、位置では書けない(`Circle(1.0)` はエラー)。1 つの enum に両方の書き方のバリアントを置ける
-  - `Rect { w: 1.0, ..s }` のような更新は、まだ書けない(バリアントでの絞り込みがないため。提案 001)
+  - `Rect { ...s, w: 1.0 }` のような更新は、まだ書けない(バリアントでの絞り込みがないため。提案 001)
 - **TS から読んだ union も名前で書ける**: `Rect { w, h }`。TS の側でメンバーの順が変わっても意味が変わらない。位置での `Rect(w, h)` も今までどおり使える
 - `==`、`json_encode` / `json_decode`、`@wasm` との境界も、この形で読み書きする。数値と bool だけの enum は、どの形でもスロットで越える(速い)
 - フィールドの名前がタグのプロパティと同じもの、同じ文字列のタグが 2 つあるものはエラー。effect の enum と `Option` / `Result` には使えない
@@ -770,7 +881,7 @@ let who = handle greet() {
   - handler は 1 つの effect の操作をすべて受け持つ
   - effect の enum は型引数を持たない
   - コンポーネント(`-> Jsx`)は effect を持てない(描画は中断できない)
-- 将来の拡張: 関数型に effect 行 `fn(A) -> B / e` を足せば、`map` などに effect を通せる
+- 将来の拡張: 関数型に effect 行 `(A) => B / e` を足せば、`map` などに effect を通せる
   - 推論の不動点はそのまま使える
   - 生成側は「effect を持つクロージャはジェネレータ」「`map` は effect 付きの版」を足す形になる
   - 状態を `k` に通すスタイル(`(s) => k(x)(s)`)もここで書けるようになる
@@ -923,7 +1034,7 @@ import { read_text } from "std:fs";
     - スカラーだけのレコードと enum は、Rust では `#[derive(Clone, Copy, PartialEq)]` の struct / enum(`ZsVec2`、`ZsShape`)になり、値で渡す
     - 配列と、配列を含むレコード / enum は Copy にならない。借用、move、clone は zsc が推論する(次の「所有権の推論」)
     - JS との境界を越えられるのは、数値の配列、スカラーだけのレコード / enum、そして文字列や配列を含むレコードと、レコード・文字列・配列の配列(次の「バイト列で越える値」)
-  - 構文: `let` / `let mut` と代入、`while` / `for` / `break` / `continue`、`if`、`match`(数値、bool、enum のバリアント、入れ子のパターン)、レコードの生成・フィールド・`..base` での更新、`as`、`T::zero()` / `T::one()`
+  - 構文: `let` / `let mut` と代入、`while` / `for` / `break` / `continue`、`if`、`match`(数値、bool、enum のバリアント、入れ子のパターン)、レコードの生成・フィールド・`...base` での更新、`as`、`T::zero()` / `T::one()`
   - 配列の操作: `len` `map` `filter` `fold` `any` `all` `push` `concat`、添字、`range(a, b)`(Rust では配列を作らずイテレータ `a..b` になる)、上の「標準ライブラリ」のメソッド
   - 呼び出し: Rust に変換可能な通常の補助関数、他の `@wasm` 関数、`wasm fn`、再帰
   - 文字列: 引数は `&str`、戻り値は `String`。`+`、`==` と大小比較、`len` `to_upper` `trim` `contains` `split` と上の「標準ライブラリ」のメソッド、配列の `join`、整数と bool の `to_string`(次の「文字列と `==`」)
@@ -983,7 +1094,7 @@ type Poly = { pts: Array<f64>, weight: f64 }
 @wasm fn heavier(a: Poly, b: Poly) -> Poly { if total(a) >= total(b) { a } else { b } }
                                        // fn zs_heavier<'a>(a: &'a ZsPoly, b: &'a ZsPoly) -> &'a ZsPoly
 @wasm fn first_pts(ps: Array<Poly>) -> Array<f64> { ps[0].pts }         // fn zs_first_pts<'a>(ps: &'a [ZsPoly]) -> &'a [f64]
-@wasm fn reweigh(p: Poly, w: f64) -> Poly { Poly { weight: w, ..p } }   // fn zs_reweigh(p: ZsPoly, w: f64) -> ZsPoly
+@wasm fn reweigh(p: Poly, w: f64) -> Poly { Poly { ...p, weight: w } }   // fn zs_reweigh(p: ZsPoly, w: f64) -> ZsPoly
 ```
 
 - **引数のモード**: 読むだけの引数は借用(`&[T]` / `&ZsX`)。丸ごと消費する(返す、フィールドに入れる、所有する引数に渡す、`push` する)引数は所有(`Vec<T>` / `ZsX`)
@@ -1017,11 +1128,11 @@ type Poly = { pts: Array<f64>, weight: f64 }
 - 対象になる場所
   - `let mut` のローカル変数: `row = row.push(row[j] + 1)`(引数が同じ配列を読んでもよい。追加の前に評価する)
   - その場に書いた関数を取る `fold` の累積値: `xs.fold([], (acc, x) => acc.push(x))`
-  - これらに入ったレコードやタプルのフィールド: `s = S { items: s.items.push(x), ..s }`、`(p.0.push(x), p.1)`
+  - これらに入ったレコードやタプルのフィールド: `s = S { ...s, items: s.items.push(x) }`、`(p.0.push(x), p.1)`
 - 値: 与えられる値がいつも新しい配列(リテラル、`range(..)`、`map` / `filter` / `slice` / `push` などの結果)。引数や呼び出しの結果は、ほかの誰かが持っているかもしれないので外す
 - 使い方: 読むだけ(`len`、添字、`for`、配列のメソッドの受け手、演算子)か、最後の使用(その後は死んでいるので、どこへ渡してもよい)
   - クロージャが捕捉した累積値は外す(可変のローカル変数はもともと捕捉できない)
-  - 追加より後に評価する式が同じ配列を読むなら外す: `a.push(1).push(a.len())`、`S { items: s.items.push(x), n: s.items.len(), ..s }`
+  - 追加より後に評価する式が同じ配列を読むなら外す: `a.push(1).push(a.len())`、`S { ...s, items: s.items.push(x), n: s.items.len() }`
 - `for` の走査対象が読む変数を本体が代入するなら、外す。JS の `for .. of` は配列そのものを回るので、その場で足すと新しい要素まで回ってしまう
 - その場の push は `(acc.push(x), acc)`、concat は `$append(acc, ys)` になる。それ以外は、これまでどおり `[...acc, x]`
 - まだコピーするもの(要素数の 2 乗の時間がかかる)

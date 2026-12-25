@@ -1060,7 +1060,7 @@ fn self_name(a: &str, self_ty: Option<&TySyn>) -> String {
 
 /// E0109: `u32<i32>` / `str<'static>`, generic arguments on a builtin type
 #[cold]
-fn builtin_args_err(last: &crate::parse::Seg) -> String {
+pub(crate) fn builtin_args_err(last: &crate::parse::Seg) -> String {
     let kind = if last.args.iter().any(|a| matches!(a, GArg::Ty(_) | GArg::Const(_))) { "type" } else { "lifetime" };
     format!("{kind} arguments are not allowed on builtin type `{}` (E0109)", last.name)
 }

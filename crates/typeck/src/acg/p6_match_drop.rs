@@ -496,7 +496,7 @@ impl Cx<'_> {
                 }
                 // (reported after the body's type check, see non_exhaustive_match: the arms are still checked)
                 if self.non_exhaustive_match.is_none() {
-                    self.non_exhaustive_match = Some(self.at(expr_start(scrut), format!("non-exhaustive patterns: `{w}` not covered (E0004)")));
+                    self.non_exhaustive_match = Some(self.at(expr_start(scrut), format!("non-exhaustive patterns: {w} not covered (E0004)")));
                 }
             }
             if (!self.prog.range_gap_lints.is_empty() || !self.prog.range_overlap_lints.is_empty())
@@ -1384,6 +1384,7 @@ impl Cx<'_> {
                 };
                 name.is_some_and(|n| self.param_bound_traits(n).is_some())
             })
+            && !self.qself_const_evaluates(q, tr, &item.name)
         {
             return before(qp.pos);
         }
@@ -1396,6 +1397,56 @@ impl Cx<'_> {
             [.., t] => traits.contains(&t.name) && self.prog.trait_const_types.contains_key(&format!("{}::{}", t.name, item.name)),
         };
         if found { before(qp.pos) } else { None }
+    }
+
+    /// Whether `<S<P> as Tr>::C`, P a type parameter of the fn, is a const rustc evaluates to a pattern all the same:
+    /// the impl of Tr it takes is one whatever P is, an impl for every instance of S (`impl<P> Tr for S<P>`) or, with
+    /// none of S's, a blanket impl (der's `impl<'a, S: Sequence<'a>> FixedTag for S`), and that impl's C names none of
+    /// its parameters (x509-cert's `<CertificateInner<P> as FixedTag>::TAG` in der's derived Choice). rustc's E0158 is
+    /// of a C it cannot evaluate before P is known: one whose initializer names the impl's parameters (`const TAG: u8
+    /// = P::N;`), or of an impl for some instances only (`impl Tr for S<u16>`, with `where S<P>: Tr`). (An initializer
+    /// that names them, or `Self`, is taken as one rustc cannot evaluate, also where it can: `const TAG: u8 = Self::K;`)
+    fn qself_const_evaluates(&self, q: &crate::parse::Ty, tr: &[crate::parse::Seg], item: &str) -> bool {
+        let [.., t] = tr else { return false };
+        let Some(cs) = self.prog.const_by_last.get(item) else { return false };
+        let Ok(Ty::Struct(sid)) = self.parse_ty(q) else { return false };
+        let base = self.prog.base_of(sid);
+        let tail = |s: &str| -> String {
+            let s = s.split('<').next().unwrap_or(s).trim();
+            let s = s.rsplit("::").next().unwrap_or(s);
+            s.rsplit("__").next().unwrap_or(s).to_string()
+        };
+        let written = tail(&t.name);
+        let depends = |c: u32| self.prog.const_generics.get(&c).is_some_and(|g| g.init_uses_params || g.value_ty.is_some());
+        let own: Vec<Ty> = self.prog.impl_selfs.iter().filter(|((s, tr), _)| *s == base && tail(tr) == written)
+            .flat_map(|(_, impls)| impls.iter().map(|(st, ..)| *st)).collect();
+        if !own.is_empty() {
+            let every = |st: &Ty| match st {
+                Ty::Struct(s) => {
+                    let args = &self.prog.structs[*s as usize].args;
+                    args.iter().enumerate().all(|(i, a)| matches!(a, Ty::Param(_)) && !args[..i].contains(a))
+                }
+                _ => false,
+            };
+            if !own.iter().any(every) {
+                return false;
+            }
+            let name = &self.prog.structs[base as usize].name;
+            let of_s = |c: &u32| {
+                let n = self.prog.consts[*c as usize].name.as_str();
+                let owner = n.split_once(" as ").map(|x| x.0).unwrap_or_else(|| n.rsplit_once("::").map_or(n, |x| x.0));
+                owner == name
+            };
+            let mine: Vec<u32> = cs.iter().copied().filter(of_s).collect();
+            if mine.is_empty() {
+                // (the trait's default, of an impl that writes no C of its own: one whose initializer names no `Self`)
+                return self.prog.const_index.get(&format!("{}::{item}", t.name))
+                    .is_some_and(|&c| !depends(c) && !self.prog.consts[c as usize].expr.split(|ch: char| !ch.is_alphanumeric() && ch != '_').any(|w| w == "Self"));
+            }
+            return mine.into_iter().all(|c| !depends(c));
+        }
+        let blanket: Vec<u32> = cs.iter().copied().filter(|c| self.prog.blanket_consts.get(c).is_some_and(|(tr, ..)| tail(tr) == written)).collect();
+        !blanket.is_empty() && blanket.into_iter().all(|c| !depends(c))
     }
 
     /// A NaN constant matches nothing: rustc rejects it as a pattern.
@@ -2858,15 +2909,17 @@ impl Cx<'_> {
                     self.or_pat_names(a, &mut v)?;
                     each.push(v);
                 }
-                // (rustc's first error: the first alternative that lacks a name another binds, with the first such
-                // name of the others in order)
+                let mut missing = Vec::new();
                 for (i, v) in each.iter().enumerate() {
-                    let mut others = each.iter().enumerate().filter(|&(j, _)| j != i).flat_map(|(_, w)| w);
-                    if let Some((n, _, _)) = others.find(|n| !v.iter().any(|x| x.0 == n.0)) {
-                        let sp = at.get(i).copied().unwrap_or_default();
-                        return Err(self.at(sp, format!("variable `{n}` is not bound in all patterns (E0408)")));
+                    let mut seen = std::collections::HashSet::new();
+                    for (n, _, _) in each.iter().flatten() {
+                        if !v.iter().any(|x| x.0 == *n) && seen.insert(n) {
+                            let sp = at.get(i).copied().unwrap_or_default();
+                            missing.push(self.at(sp, format!("variable `{n}` is not bound in all patterns (E0408)")));
+                        }
                     }
                 }
+                if !missing.is_empty() { return Err(missing.join("\n")); }
                 // E0409 compares the written modes before match
                 // ergonomics makes two different bindings the same type.
                 for (i, bindings) in each.iter().enumerate().skip(1) {
@@ -5482,6 +5535,30 @@ impl Cx<'_> {
         if let Some(head) = head { self.restore_cleanup_head(head); }
     }
 
+    // Until the pointee returns from Drop, the allocation must be released
+    // by unwinding as well. Save the dynamic layout for a custom allocator.
+    pub(super) fn guard_allocation(&mut self, ptr: Value, ty: Ty, meta: Option<Value>) -> Option<Value> {
+        let global = self.global_hook("__exr_global_cleanup_allocation");
+        let helper = global.or_else(|| self.global_hook("__exr_cleanup_allocation"))?;
+        let head = self.save_cleanup_head()?;
+        let data = if global.is_some() {
+            let (size, align) = if let Some(meta) = meta {
+                self.unsized_size_align(meta, ty)
+            } else {
+                let (size, align) = self.prog.size_align(ty);
+                (self.b.ins().iconst(types::I64, size as i64), self.b.ins().iconst(types::I64, align as i64))
+            };
+            let layout = self.b.create_stack_slot(24, 8);
+            self.b.ins().stack_store(ptr, layout, 0);
+            self.b.ins().stack_store(size, layout, 8);
+            self.b.ins().stack_store(align, layout, 16);
+            self.b.ins().stack_addr(PTR, layout, 0)
+        } else { ptr };
+        let flag = self.new_flag(true);
+        self.register_cleanup_callback(data, flag, None, helper, Ty::U8);
+        Some(head)
+    }
+
     /// `__exr_drop_in_place::<T>(p: *mut T)` の本体
     pub(crate) fn drop_glue_body(&mut self, sig: &FnSig) -> R<()> {
         let entry = self.b.create_block();
@@ -5501,6 +5578,7 @@ impl Cx<'_> {
                 self.b.ins().brif(data, live, &[], out, &[]);
                 self.b.switch_to_block(live);
                 let vt = self.load_fat_metadata(p, 0);
+                let guard = self.guard_allocation(data, Ty::Dyn(tr), Some(vt));
                 let idx = self.vtable_drop_index(tr);
                 let dfn = self.b.ins().load(PTR, mf(), vt, 8 * idx as i32);
                 let call = self.b.create_block();
@@ -5513,6 +5591,7 @@ impl Cx<'_> {
                 self.b.ins().call_indirect(sr, dfn, &[data]);
                 self.b.ins().jump(done, &[]);
                 self.b.switch_to_block(done);
+                if let Some(head) = guard { self.restore_cleanup_head(head); }
                 self.free(data, Ty::Dyn(tr), Some(vt));
                 self.b.ins().jump(out, &[]);
                 self.b.switch_to_block(out);
@@ -5526,26 +5605,9 @@ impl Cx<'_> {
                 self.b.switch_to_block(live);
                 if self.needs_drop(**e) {
                     let n = self.load_fat_metadata(p, 0);
-                    let (size, _) = self.prog.size_align(**e);
-                    let i = self.b.declare_var(types::I64);
-                    let z = self.b.ins().iconst(types::I64, 0);
-                    self.b.def_var(i, z);
-                    let head = self.b.create_block();
-                    let body = self.b.create_block();
-                    let done = self.b.create_block();
-                    self.b.ins().jump(head, &[]);
-                    self.b.switch_to_block(head);
-                    let iv = self.b.use_var(i);
-                    let more = self.b.ins().icmp(IntCC::UnsignedLessThan, iv, n);
-                    self.b.ins().brif(more, body, &[], done, &[]);
-                    self.b.switch_to_block(body);
-                    let off = self.b.ins().imul_imm_s(iv, size as i64);
-                    let a = self.b.ins().iadd(ptr, off);
-                    self.drop_in_place(a, **e);
-                    let next = self.b.ins().iadd_imm_s(iv, 1);
-                    self.b.def_var(i, next);
-                    self.b.ins().jump(head, &[]);
-                    self.b.switch_to_block(done);
+                    let guard = self.guard_allocation(ptr, Ty::Slice(e), Some(n));
+                    self.drop_elems(ptr, n, **e);
+                    if let Some(head) = guard { self.restore_cleanup_head(head); }
                 }
                 // Default for Box<[T]> uses an aligned dangling pointer.
                 // Other empty boxes can still own a real allocation.
@@ -5567,7 +5629,9 @@ impl Cx<'_> {
                 self.b.ins().brif(ptr, live, &[], out, &[]);
                 self.b.switch_to_block(live);
                 let meta = self.load_fat_metadata(p, 0);
+                let guard = self.guard_allocation(ptr, *inner, Some(meta));
                 self.drop_dst_struct(ptr, meta, *inner)?;
+                if let Some(head) = guard { self.restore_cleanup_head(head); }
                 self.free(ptr, *inner, Some(meta));
                 self.b.ins().jump(out, &[]);
                 self.b.switch_to_block(out);
@@ -5576,9 +5640,18 @@ impl Cx<'_> {
                 let ptr = self.load_pointer_word(p, 0);
                 let live = self.b.create_block();
                 let out = self.b.create_block();
-                self.b.ins().brif(ptr, live, &[], out, &[]);
+                // Box<str> uses the same dangling address as Box<[u8]>.
+                // An empty string with reserved capacity still owns its buffer.
+                let allocated = if *inner == Ty::Str {
+                    self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, ptr, 1)
+                } else {
+                    ptr
+                };
+                self.b.ins().brif(allocated, live, &[], out, &[]);
                 self.b.switch_to_block(live);
+                let guard = if self.needs_drop(*inner) { self.guard_allocation(ptr, *inner, None) } else { None };
                 self.drop_in_place(ptr, *inner);
+                if let Some(head) = guard { self.restore_cleanup_head(head); }
                 let meta = if *inner == Ty::Str { Some(self.load_fat_metadata(p, 0)) } else { None };
                 self.free(ptr, *inner, meta);
                 self.b.ins().jump(out, &[]);
@@ -5626,6 +5699,17 @@ impl Cx<'_> {
                             .is_some_and(|&i| i < self.prog.prelude_from)
                         {
                             self.guard_drop_fields(sid, p)
+                        } else if self.std_struct_name(sid) == "Vec" && self.prog.index.contains_key("__exr_cleanup_head")
+                            && let [element] = self.prog.structs[sid as usize].args.as_slice()
+                            && self.needs_drop(*element)
+                        {
+                            // Vec::clear drops the tail. If that unwinds, free the
+                            // backing buffer using its capacity, not its length.
+                            let element = intern(*element);
+                            let fields = &self.prog.structs[sid as usize].fields;
+                            let ptr = self.load_pointer_word(p, fields[0].2 as i32);
+                            let cap = self.b.ins().load(types::I64, mf(), p, fields[1].2 as i32);
+                            self.guard_allocation(ptr, Ty::Slice(element), Some(cap))
                         } else { None };
                         self.call_abi(f, &fs, &[p]);
                         if let Some(head) = guard { self.restore_cleanup_head(head); }

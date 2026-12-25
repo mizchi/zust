@@ -1,0 +1,2 @@
+// expect: a function's type is written `(i32, (String) => i32) => ()`
+fn f(g: fn(i32, fn(String) -> i32) -> ()) -> i32 { 1 }

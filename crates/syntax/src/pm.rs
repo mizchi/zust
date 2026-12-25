@@ -23,6 +23,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::str::FromStr;
 use std::sync::Mutex;
 
+mod cache;
+pub use cache::ItemCache;
 mod worker;
 pub use worker::{Artifact, DylibFallback, Workers};
 
@@ -65,6 +67,7 @@ pub struct Lib {
     /// its crate name (`wasm_bindgen_macro`)
     pub name: String,
     backend: worker::Backend,
+    cache: Option<(crate::key::Key, ItemCache)>,
     /// its macros, as the server lists them
     pub macros: Vec<(String, Kind)>,
     pub derive_helpers: Vec<(String, String)>,
@@ -217,7 +220,7 @@ pub fn load(name: &str, dylib: &Path) -> Result<Lib, String> {
 }
 
 fn dylib_lib(name: &str, dylib: &Path, macros: Vec<(String, Kind)>) -> Lib {
-    Lib { name: name.into(), backend: worker::Backend::Dylib(dylib.into()), macros, derive_helpers: vec![], via: vec![], named: true }
+    Lib { name: name.into(), backend: worker::Backend::Dylib(dylib.into()), cache: None, macros, derive_helpers: vec![], via: vec![], named: true }
 }
 
 fn list(dylib: &Path) -> Result<Vec<(String, Kind)>, String> {
@@ -290,11 +293,24 @@ pub(crate) fn diagnostic_at(text: &str, offset: usize, message: &str) -> String 
 }
 
 pub(crate) fn expand_kind(lib: &Lib, kind: Kind, name: &str, attr: Option<&str>, body: &str, env: &[(String, String)]) -> Result<Expansion, ExpansionError> {
-    let mut out = match &lib.backend {
-        worker::Backend::Dylib(path) => expand_dylib(path, name, attr, body, env)?.into(),
-        worker::Backend::Worker { worker, fallback } => worker.lock().unwrap_or_else(|e| e.into_inner())
-            .expand_or_fallback(kind, name, attr, body, env, fallback.as_ref())?,
+    let mut cached = ItemCache::invocation(lib, kind, name, attr, body, env);
+    let mut out = if let Some(hit) = cached.as_ref().and_then(|(cache, key)| cache.take(*key)) {
+        hit
+    } else {
+        match &lib.backend {
+            worker::Backend::Dylib(path) => expand_dylib(path, name, attr, body, env)?.into(),
+            worker::Backend::Worker { worker, fallback } => {
+                let mut worker = worker.lock().unwrap_or_else(|e| e.into_inner());
+                let result = worker.expand_or_fallback(kind, name, attr, body, env, fallback.as_ref())?;
+                // A successful fallback is not an expansion by this worker.
+                if worker.dylib.is_some() { cached = None; }
+                result
+            }
+        }
     };
+    if let Some((cache, key)) = cached {
+        cache.record(key, &out);
+    }
     crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
     out.text = format!("{MARK} {}", out.text);
     for (offset, _) in &mut out.spans {
@@ -1538,7 +1554,7 @@ mod tests {
     fn uses_are_found_by_name() {
         let libs = vec![Lib {
             name: "pm".into(),
-            backend: worker::Backend::Dylib(PathBuf::new()),
+            backend: worker::Backend::Dylib(PathBuf::new()), cache: None,
             macros: vec![("route".into(), Kind::Attr), ("Error".into(), Kind::Derive), ("html".into(), Kind::Bang)],
             derive_helpers: vec![], via: vec![],
             named: true,

@@ -95,19 +95,25 @@ impl Cx<'_> {
         let iter_e: Option<&'static Expr> = iter_e.map(|e| self.keep_expr(e));
         self.scopes.push(vec![]);
         // An array is first put in a local and then iter() is called (since a literal `[1, 2].iter()` is not a place)
-        match (at, strip_paren(arg)) {
-            (Some(Ty::Array(..)), _) => {
-                let (v, t) = self.expr(arg, None)?;
-                self.bind("__exr_arr".into(), t, v);
-            }
+        let array = match (at, strip_paren(arg)) {
+            (Some(Ty::Array(..)), _) => Some(arg),
             (Some(Ty::Ref(_, Ty::Array(e, _))), Expr::Ref(_, inner)) => {
                 if self.needs_drop(**e) {
                     return err(SP, "`extend` with an array of values that need drop is not supported");
                 }
-                let (v, t) = self.expr(inner, None)?;
-                self.bind("__exr_arr".into(), t, v);
+                Some(inner.as_ref())
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some(array) = array {
+            // The iterator borrows the temporary, but a copied element
+            // still holds any references from the array expression.
+            self.bk_frame();
+            let value = self.expr(array, None);
+            let srcs = self.bk_frame_end();
+            let (v, t) = value?;
+            self.bind("__exr_arr".into(), t, v);
+            self.bk_def_named("__exr_arr", &srcs, array);
         }
         // (what the iterator holds (`v.iter()` of `v.extend(&v)`): the `__exr_ext` local holds it until the call)
         self.bk_frame();
@@ -549,6 +555,8 @@ impl Cx<'_> {
             return Ok(None);
         }
         let receiver_ty = self.peek(receiver);
+        // A derived Clone takes &S before autoderef can reach S::clone(self).
+        let derived_first = receiver_ty.is_some_and(|ty| self.prog.derived_clone_first(ty));
         // (a where clause of the fn's or of its impl's header gives the referent Clone, `impl<T> P<T> where P<T>:
         // Clone`: the value's clone, a `P<T>`, below)
         let by_where = matches!(receiver_ty, Some(Ty::Ref(false, i @ Ty::Struct(_))) if self.prog.where_clone(self.root, *i));
@@ -681,7 +689,7 @@ impl Cx<'_> {
                 t = *i;
             }
             if let Ty::Struct(sid) = t {
-                if self.prog.method(sid, "clone").is_some() || user_clone(sid) {
+                if !derived_first && (self.prog.method(sid, "clone").is_some() || user_clone(sid)) {
                     return Ok(None);
                 }
             }
@@ -702,7 +710,7 @@ impl Cx<'_> {
         let (a, t) = self.ord_addr(v, vt);
         // (when, after evaluating without knowing the type, it turns out to be a type with its own clone)
         if let Ty::Struct(sid) = t {
-            if let Some(id) = self.prog.method(sid, "clone") {
+            if !derived_first && let Some(id) = self.prog.method(sid, "clone") {
                 for source in sources {
                     self.bk.src(source);
                 }
@@ -1060,6 +1068,13 @@ impl Cx<'_> {
         if qself.is_none() && path.segs.len() == 1 || !self.prog.index.contains_key("__exr_default") {
             return Ok(None);
         }
+        // A user trait may declare a constructor named default, including
+        // a private trait called Default. Let normal trait dispatch select it.
+        if qself.is_none() && let [owner, _] = path.segs.as_slice()
+            && self.prog.user_traits.contains(&owner.name)
+        {
+            return Ok(None);
+        }
         // For `X::default()`, if X has its own default (a hand-written impl Default for X / its own fn), call it
         // (but not an impl for another instance of X: in bstr's `impl Default for Box<BStr>`, `Box::default()` where a
         // `Box<[u8]>` is expected is std's)
@@ -1392,7 +1407,10 @@ impl Cx<'_> {
             ty
         } else {
             let value_ty = decl.value_ty?;
-            let want = hint.filter(|&ty| !prog.has_param(ty))?;
+            // (with no type expected, the one the inference gave the use: a method's receiver,
+            // `Uint::MAX.shr_vartime(n)` of crypto-bigint's `impl<const LIMBS: usize> Uint<LIMBS> { const MAX: Self }`)
+            let inferred = || self.lets.get(&(p as *const Expr as usize)).copied().filter(|&ty| !has_hole(prog, ty));
+            let want = hint.filter(|&ty| !prog.has_param(ty)).or_else(inferred).filter(|&ty| !prog.has_param(ty))?;
             if !prog.match_ty_exact(value_ty, want, &mut sol) {
                 return None;
             }
@@ -1468,14 +1486,16 @@ impl Cx<'_> {
             }
         }
         if !prog.const_regions.is_empty() { self.rg_const_regions(p, ci, t); }
-        if matches!(t, Ty::Ref(false, Ty::Struct(_)))
+        if matches!(t, Ty::Ref(false, Ty::Struct(_) | Ty::Dyn(_)))
             && !has_hole(prog, t) && !prog.has_param(t)
             && !prog.const_generics.contains_key(&ci)
             && let Ok(data) = crate::ast_consteval::eval_promoted_src(prog, &src, t)
         {
             // Loading a shared constant reference must keep its pointee out of the stack frame.
             let address = self.data_addr_val(data)?;
-            return Ok((Some(self.load_pointer_word(address, 0)), t));
+            // Trait objects also carry the vtable emitted by the constant evaluator.
+            let value = if t.is_fat() { address } else { self.load_pointer_word(address, 0) };
+            return Ok((Some(value), t));
         }
         // Integer consts are folded (`u8::MAX.ilog10() as usize + 1` is not computed at every use). The evaluation is typed, so `!` is also
         // at the type's width (`!0u8` is 255). Out-of-range results (u128 bit patterns) and expressions that cannot be evaluated are computed at run time

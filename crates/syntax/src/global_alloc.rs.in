@@ -69,3 +69,8 @@ pub unsafe fn __core_realloc(ptr: *mut u8, layout: Layout, size: usize) -> *mut 
 pub unsafe fn __core_dealloc(ptr: *mut u8, layout: Layout) {
     unsafe { __EXR_ALLOCATOR.dealloc(ptr, layout) }
 }
+
+// The allocation cleanup reads the layout saved before entering Drop.
+fn __exr_global_cleanup_allocation<T>(p: *mut usize) {
+    unsafe { __exr_global_box_free(*p as *mut u8, *p.add(1), *p.add(2)); }
+}

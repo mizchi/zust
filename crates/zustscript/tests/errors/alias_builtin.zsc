@@ -1,0 +1,2 @@
+// expect: `String` is a built-in type: name this type otherwise
+type String = i32

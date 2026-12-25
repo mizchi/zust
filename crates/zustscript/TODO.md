@@ -33,7 +33,7 @@
 | 提案 | 状態 | 平均点の推移 |
 |---|---|---|
 | [001 バリアントの修飾と名前付きフィールド](evals/syntax/proposals/001-variants.md) | r5(評価前) | 3.67 → 3.54 → 3.71 → 3.79 |
-| [002 構造的なレコード型と TS 風の関数型](evals/syntax/proposals/002-anonymous-records.md) | r5(評価前) | 3.08 → 3.54 → 3.83 → 3.79 |
+| [002 構造的なレコード型と TS 風の関数型](evals/syntax/proposals/002-anonymous-records.md) | r5。実装済み(残り: 2 つ以上の `...`) | 3.08 → 3.54 → 3.83 → 3.79 |
 | [003 Option / Result、`?`、任意のフィールド](evals/syntax/proposals/003-option-result.md) | r2(評価前) | 3.38 |
 
 決めたことは、各提案の `results/<提案>/summary.md` の「決定(ユーザー)」の節にある。
@@ -44,7 +44,7 @@
 2. 004 を書く: or パターン(`A | B =>`)、match のガード(`if` つきの腕)、バリアントを関数の値として渡す(`xs.map(Some)`)
 3. 実装の順序を決める。003 は 001(候補つきの型変数)と 002(`Ty::Rec`)が前提
    - 001: パターンの Id と side table、候補つきの型変数、絞り込みのメタデータ、パターン行列の網羅性
-   - 002: `Ty::Rec`、`{` の 2 トークンの判定、struct 名を形から作る lower
+   - 002: 名前のないレコードの値と型は済み。引数での分解 `fn Row({ todo }: Props)`、TS 風の関数型 `(id: i32) => ()`、レコード以外の `type`(別名)も済み
    - 003: prelude、`?` の脱糖(型検査の後の AST の書き換え)、境界での `undefined` の変換
 
 ## 実用に向けて: 足りない機能の棚卸し(2026-11)
@@ -101,14 +101,14 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
      - 型つき配列(`F64Array` など)の新しいメソッド
      - zustc の制限への回避: [#207](https://github.com/mizchi/zust/issues/207)(`Wire::get` が `Vec::get` を隠す: helper の名前を `decode` にした)、[#208](https://github.com/mizchi/zust/issues/208)(`vec![..]` の中のクロージャ: `includes` / `index_of` はクロージャなしの補助関数)、[#209](https://github.com/mizchi/zust/issues/209)(`parse::<f64>` が `strtod` を要る: `to_f64` はグルーの JS で読む)
 6. **済: パターン**(README の「パターン」)。or パターン(`A | B =>`、入れ子も)、ガード(`n if n > 1 =>`)、レコードのパターン(`Point { x, .. }`。`match` / `if let` / `let`)
-   - 残り: バリアントの `..`(`Rect(..)`)、クロージャの引数と `for` の分解(`((a, b)) =>`、`for (i, x) in ..`)、`@wasm` での `let` の分解、`while let`
+   - 残り: バリアントの `..`(`Rect(..)`)、`for` の分解(`for (i, x) in ..`)、`@wasm` でのタプルの `let` の分解、`while let`
 7. **済: 例外**(README の「JS の値」)。`extern` の結果を `Result<T, String>`(メッセージ)か `Result<T, E>`(E は extern type: 投げた値)にすると、throw を `Err` で受ける。`Promise<Result<T, E>>` は reject も
    - 残り: zustscript の側で投げる手段(`panic` 相当)、境界の `pub fn` の `Result` を TS の例外にするか(下の 003 の未決事項)
 8. **済: `return` と `loop`**(README の「ローカルな可変性とループ」)。JS では式の中の `return` を `?` と同じく文として前に書き出す。Rust でも `return` / `loop`
    - 残り: `break value`、ラベルつきの `break`、`handle` の中の `return`、`@wasm` のクロージャの中の `return`
 9. **プログラムを書いて見つかったもの**(電卓、Todo アプリ、CSV の集計、ライフゲーム、粒子のシミュレーション、3 モジュールの非同期アプリ)。上の 5 / 6 以外で
-   - 型: 型の別名(`type Env = Array<(String, f64)>`)、enum のレコード形のバリアント(`Eq` / `Ord` の bound と `impl` は済)
-   - パターン: クロージャの引数の `((a, b)) =>`、`for (i, x) in ..`、`while let`(`let P { x, y } = p` は済)。網羅性で漏れたときのメッセージ(タプルや入れ子では「`_` を足す」としか言わない)
+   - 型: 済(`Eq` / `Ord` の bound、`impl`、enum の名前付きのフィールド、型の別名 `type Env = Array<(String, f64)>`、TS のファイルの別名の取り込み)
+   - パターン: `for (i, x) in ..`、`while let`(`let P { x, y } = p` と引数の分解は済)。網羅性で漏れたときのメッセージ(タプルや入れ子では「`_` を足す」としか言わない)
    - 文法: トップレベルの `const`、入れ子の `fn` と自分を呼ぶクロージャ、ビット演算子(`& | ^ << >>`)、`unwrap` / `panic`
    - JSX: 子の `Option<Jsx>`、`{...props}`、`cond && <x />`
    - `@wasm`: タプル、`Option` / `Result` の関数を取るメソッド(`map` など。`unwrap_or` `is_some` `ok` `ok_or` は済)
@@ -191,8 +191,9 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 ### 002 レコード
 
 - 公開関数の無名の戻り値の型に、`.d.ts` で名前を付けるか
-- `void` を `()` の別名として受け付けるか(型の位置だけ)
-- 総称的な無名のレコード `{ value: T }`。総称的な別名に Rust の総称の別名を出すか
+- 総称のレコードのフィールド `v: Option<T>` は `.d.ts` で `v?: T | undefined` になるので、`T` が `Option` のとき(`Box<Option<i32>>`)、JS の箱 `{ $some, _0 }` が型に出ない。引数と別名では出る
+- `void` を `()` の別名として受け付けるか(型の位置だけ)。今はエラーで `()` を勧める
+- 総称的な別名に Rust の総称の別名を出すか
 - spread を 2 つ以上書けるようにするか(`{ ...defaults, ...props }`)
 - **決定: レコードと enum の値の `==` は中身で比べる**(JS は `$eq`、`@wasm` は `derive(PartialEq)`。README の「文字列と `==`」)
 - TS から来た余分なプロパティ: JS 層では残り、`@wasm` と境界で作り直す型では落ちる
@@ -210,7 +211,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 
 - **済: 文字列の補間 `` `hi ${name}` ``**(README の「文字列と `==`」)。`@wasm` では `format!` を使わず `push_str` と `zs_push_int` で組み立てる。残り: `@wasm` の中の浮動小数点数の穴(下の P2)
 - モジュールと import(`import { a } from "./b.zsc"`、npm の型との接続)
-  - **済: TS のファイルのプレーンなレコード型を `import type` で読む**(README の「TS の型の取り込み」)。**任意のフィールドも**。残り: 総称型、`extends`、union(**済: 文字列リテラルの union と判別キーつきの union を enum として読む**。**済: その enum を `@wasm` との境界で渡す**。**済: zustscript の enum の表現を `@tag` で選べるようにする**)、パッケージの .d.ts からの読み込み、関数の型(`extern` の代わり)
+  - **済: TS のファイルのプレーンなレコード型を `import type` で読む**(README の「TS の型の取り込み」)。**任意のフィールドも**。**型の別名(`type Id = number`)と、関数とタプルのフィールドも**。**型引数(`interface Page<T>`、`type Handler<E = string>`、union も)**。残り: `extends`(型引数の制約も)、再 export と名前を変えた import、union(**済: 文字列リテラルの union と判別キーつきの union を enum として読む**。**済: その enum を `@wasm` との境界で渡す**。**済: zustscript の enum の表現を `@tag` で選べるようにする**)、パッケージの .d.ts からの読み込み、関数の型(`extern` の代わり)
   - **済: 文字列や配列を含むレコードを `@wasm` との境界で渡す**: 補助のパッケージ zustscript-helper(TS)と crate zustscript_helper(Rust)の、1 つの固定したバイト列の形式で(README の「バイト列で越える値」)。**済: enum もこの形式に載せる**。残り: typed array をこの形式に載せる、zustscript-helper を npm に公開する(今は helper/ts をそのまま置く)
 - ML 用途の文法: [docs/plan.md](docs/plan.md) の「TODO: ML 用途」
 

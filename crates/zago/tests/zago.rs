@@ -1095,10 +1095,11 @@ fn main() {
 #[test]
 fn zustc_proc_macro_worker_matches_cargo() {
     let sc = Scratch::new("proc-macro-worker");
-    let app = "use describe::Describe;\n#[derive(Describe)] struct Alpha { value: core::primitive::u8 }\n#[derive(Describe)] struct Beta;\nfn main() { println!(\"{} {}\", Alpha::describe(), Beta::describe()); }\n";
+    let app = "use describe::Describe;\n#[derive(Describe)] struct Alpha { value: core::primitive::u8 }\n#[derive(Describe)] struct Beta;\nmod marker;\nfn main() { let _ = line!(); println!(\"{} {}\", Alpha::describe(), Beta::describe()); }\n";
     sc.write(&[
         ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndescribe = { path = \"describe\" }\n[workspace]\n"),
         ("src/main.rs", app),
+        ("src/marker.rs", "pub fn marker() {}\n"),
         ("describe/Cargo.toml", "[package]\nname = \"describe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
         ("describe/src/suffix.rs", "pub fn value() -> &'static str { include_str!(\"../suffix.txt\") }\n"),
         ("describe/suffix.txt", ""),
@@ -1169,6 +1170,30 @@ pub fn describe(input: TokenStream) -> TokenStream {
     let (ok, _, err) = zago_no_server(&["build", "--time"], &manifest, &zust_target);
     assert!(ok && !err.contains("built by zustc") && !err.contains("expanded Describe") && !err.contains("started proc-macro worker"), "{err}");
 
+    // Moving the second invocation must not invalidate it. Reuse the
+    // first invocation on the next edit, even though it was a miss here.
+    // The extra line moves a module boundary and changes the crate's
+    // line! mapping, which must not invalidate the other invocation.
+    let edited = app.replace("primitive::u8", "primitive::u16,\n extra: u8");
+    sc.write(&[("src/main.rs", &edited)]);
+    let (ok, got, err) = zago_no_server(&["run", "--time"], &manifest, &zust_target);
+    assert!(ok && err.matches("expanded Describe").count() == 1, "{err}");
+    assert_eq!(got, want);
+    sc.write(&[("src/main.rs", &edited.replace("Beta", "Gamma"))]);
+    let (ok, got, err) = zago_no_server(&["run", "--time"], &manifest, &zust_target);
+    assert!(ok && err.matches("expanded Describe").count() == 1, "{err}");
+    assert_eq!(got, "Alpha Gamma\n");
+
+    // Touch a caller after both derives. Force fresh expansion too.
+    sc.write(&[("src/main.rs", &edited.replace("Beta", "Gamma").replace("{} {}", "{} + {}"))]);
+    let (ok, got, err) = zago_no_server(&["run", "--time"], &manifest, &zust_target);
+    assert!(ok && !err.contains("expanded Describe") && !err.contains("started proc-macro worker"), "{err}");
+    assert_eq!(got, "Alpha + Gamma\n");
+    let (ok, fresh, err) = zago_no_server(&["run", "--time", "--no-cache"], &manifest, &zust_target);
+    assert!(ok && err.matches("expanded Describe").count() == 2, "{err}");
+    assert_eq!(got, fresh);
+
+    sc.write(&[("src/main.rs", app)]);
     sc.write(&[("describe/suffix.txt", "+")]);
     let (ok, changed, err) = zago_no_server(&["run", "--time"], &manifest, &zust_target);
     assert!(ok && err.contains("built by zustc") && err.matches("expanded Describe").count() == 2, "{err}");
@@ -1590,6 +1615,18 @@ fn main() {
 fn zustc_proc_macro_worker_runs_serde_derive() {
     let sc = Scratch::new("proc-macro-worker-serde-derive");
     copy_dir(&repo().join("cratebench/realworld/apps/derive"), &sc.0);
+    // Parsing an empty literal returns Some((empty content, empty suffix)).
+    // A null data pointer in the first Box<str> used to turn that into None.
+    let main = sc.0.join("src/main.rs");
+    let mut source = std::fs::read_to_string(&main).unwrap();
+    source.push_str(r#"
+#[derive(Serialize, Deserialize)]
+pub struct ExplicitBounds {
+    #[serde(bound = "")]
+    pub value: u8,
+}
+"#);
+    std::fs::write(main, source).unwrap();
     let manifest = sc.0.join("Cargo.toml");
     let (ok, _, err) = cargo(&["fetch", "--locked"], &manifest, &sc.0.join("cargo"));
     assert!(ok, "cargo fetch: {err}");
@@ -2126,6 +2163,16 @@ pub fn forward_derive(item: TokenStream) -> TokenStream {
         assert!(!ok && err.contains(&format!("src/main.rs:{position}: span probe")), "{err}");
     }
 
+    // A cached function-like call retains input-relative offsets. Move it
+    // by editing an earlier invocation and check the new diagnostic line.
+    for (input, position) in [("1", "4:9"), ("2\n", "5:9")] {
+        let source = format!("fn main() {{\n    let _a = pm::forward!{{{input}}};\n    let _b = pm::forward!{{\n        missing\n    }};\n}}\n");
+        sc.write(&[("src/main.rs", &source)]);
+        let (ok, _, err) = zago_no_server(&["check", "--time", "--proc-macro-compiler", "zustc"], &manifest, &zust_target);
+        assert!(!ok && err.contains(&format!("src/main.rs:{position}: cannot find value `missing`")), "{err}");
+        assert_eq!(err.matches("expanded forward:").count(), if input == "1" { 2 } else { 1 }, "{err}");
+    }
+
     let unresolved = "cannot find value `missing`";
     for (source, file, position, message) in [
         ("fn main() {\n    let _value = pm::forward!{\n        missing\n    };\n}\n", "src/main.rs", "3:9", unresolved),
@@ -2323,9 +2370,26 @@ pub fn derive_seen(item: TokenStream) -> TokenStream {
     assert_eq!(actual, expected);
 }
 
-/// A `#[macro_export]` macro that another macro writes, with a type it passes on to a `macro_rules!` call in its body,
-/// is expanded the same in a crate that uses it (the marker of the fragment does not go with its definition), and that
-/// crate's own calls pass their fragments on
+#[test]
+fn proc_macro_group_of_the_marker_name_is_kept_where_no_marker_was_written() {
+    let sc = Scratch::new("proc-macro-marker-name");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\npm = { path = \"pm\" }\n[workspace]\n"),
+        ("src/main.rs", "macro_rules! id { ($x:tt) => { $x }; }\nfn main() { println!(\"{}\", pm::named!()); }\n"),
+        ("pm/Cargo.toml", "[package]\nname = \"pm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+        ("pm/src/lib.rs", "extern crate proc_macro;\nuse proc_macro::TokenStream;\n\n#[proc_macro]\npub fn named(_: TokenStream) -> TokenStream {\n    \"{ let __zust_fragment = 40; id!((__zust_fragment + 2)) }\".parse().unwrap()\n}\n"),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "42\n");
+    let (ok, actual, err) = zago_no_server(&["run"], &manifest, &sc.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, expected);
+}
+
+/// Generated exports retain the invisible token group around a forwarded type.
+/// A dependent can still forward its own types in the same expansion.
 #[test]
 fn generated_exported_macro_passes_its_type_on_in_a_dependent() {
     let sc = Scratch::new("generated-export-forwarded-type");
@@ -2333,7 +2397,7 @@ fn generated_exported_macro_passes_its_type_on_in_a_dependent() {
         ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep = { path = \"dep\" }\n[workspace]\n"),
         ("src/main.rs", "macro_rules! one { ($t:ty) => { 1 }; }\nmacro_rules! two { ($t:ty) => { one!($t) }; }\nfn main() { println!(\"{} {}\", dep::gen!(), two!(&u8)); }\n"),
         ("dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
-        ("dep/src/lib.rs", "#[macro_export]\nmacro_rules! size { ($t:ty) => { core::mem::size_of::<$t>() }; }\nmacro_rules! def { ($t:ty) => { #[macro_export] macro_rules! gen { () => { $crate::size!($t) }; } }; }\ndef!(Vec<u8>);\n"),
+        ("dep/src/lib.rs", "#[macro_export]\nmacro_rules! size { ($t:tt) => { core::mem::size_of::<$t>() }; }\nmacro_rules! def { ($t:ty) => { #[macro_export] macro_rules! gen { () => { $crate::size!($t) }; } }; }\ndef!(Vec<u8>);\n"),
     ]);
     let manifest = sc.0.join("Cargo.toml");
     let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo"));

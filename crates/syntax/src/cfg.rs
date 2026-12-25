@@ -1857,7 +1857,7 @@ pub fn fn_qualifier_order(src: &str) -> Option<String> {
                 }
             }
             let n = next_word(k);
-            n != b"safe" && rank(n).is_some_and(|r| r <= rank(q.as_bytes()).unwrap_or(0))
+            n == b"pub" || n != b"safe" && rank(n).is_some_and(|r| r <= rank(q.as_bytes()).unwrap_or(0))
         })
     });
     if !suspect {
@@ -1920,7 +1920,8 @@ pub fn fn_qualifier_order(src: &str) -> Option<String> {
             if q == b"fn" {
                 break true;
             }
-            let Some(r) = rank(q) else { break false };
+            // Visibility belongs before every qualifier.
+            let Some(r) = rank(q).or_else(|| (q == b"pub").then_some(-1)) else { break false };
             if bad.is_none() && r <= last && q != b"safe" {
                 bad = Some((k, q, last));
             }

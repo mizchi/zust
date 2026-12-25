@@ -245,7 +245,8 @@ pub fn link(key: PathBuf, src: &str, items: &[Item], info: &Info, modules: &[Rc<
                     }
                 }
                 Item::Fn { public, .. } | Item::NativeFn { public, .. } | Item::WasmFn { public, .. } => *public &= k == 0,
-                Item::Extern { zsc: Some(_), .. } => continue,
+                // (an alias is its type, everywhere after the check)
+                Item::Extern { zsc: Some(_), .. } | Item::Alias { .. } => continue,
                 _ => {}
             }
             out.items.push(it);
@@ -318,7 +319,7 @@ impl Shift<'_> {
                     *name = self.names.ty(name);
                     self.pos(pos);
                 }
-                Item::ImportType { pos, .. } => self.pos(pos),
+                Item::ImportType { pos, .. } | Item::Alias { pos, .. } => self.pos(pos),
                 Item::Fn { name, pos, body, .. } => {
                     self.rename(name);
                     self.pos(pos);

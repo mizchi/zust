@@ -1,0 +1,2 @@
+// expect: unknown type `void`: write `()`
+type F = (a: i32) => void

@@ -2271,7 +2271,8 @@ struct UseScopes<'a> {
     uses: Vec<(bool, bool)>,
     /// The blocks with a `use super::*;`: a module's body that has one sees its parent's imports
     super_globs: Vec<bool>,
-    /// The blocks with a `use crate::*;`: a module's body that has one sees its crate root's imports
+    /// The blocks with a `use crate::*;`: a module's body that has one sees the crate root's imports (flume's
+    /// select.rs, `self.2.store(true, Ordering::SeqCst)` with the root's `use std::sync::atomic::Ordering`)
     crate_globs: Vec<bool>,
     imports: Vec<(usize, usize)>,
     from_module: Vec<usize>,
@@ -2400,23 +2401,25 @@ impl UseScopes<'_> {
 
     /// Resolve a bare name against the closest block that imports it.
     fn bare_at(&self, i: usize) -> bool {
-        for (slot, module) in self.enclosing_blocks(i) {
+        let mut blocks = self.enclosing_blocks(i);
+        while let Some((slot, module)) = blocks.next() {
             let (from_m, other) = self.uses[slot];
             if from_m || other {
                 return from_m && !other;
             }
-            if module && !self.super_globs[slot] {
-                // (flume's `use crate::*;` in a module: the root's `use std::sync::atomic::Ordering` is its own. A
-                // dependency's root is the outermost module around it, its `pub mod name { .. }` in a workspace)
-                if self.crate_globs[slot] {
-                    let wrapper = self.enclosing_blocks(i).filter(|&(_, module)| module).last().map(|(s, _)| s);
-                    for root in wrapper.filter(|&s| s != slot).into_iter().chain([0]) {
-                        let (from_m, other) = self.uses[root];
-                        if from_m || other {
-                            return from_m && !other;
-                        }
-                    }
+            if module && self.crate_globs[slot] {
+                // (the crate's root: the source's, or the outermost module's around it where the root imports
+                // neither, a workspace's library in its `pub mod name { .. }` (module_path_at's `crate`))
+                let (from_m, other) = self.uses[0];
+                if !(from_m || other)
+                    && let Some((outer, _)) = blocks.filter(|&(_, module)| module).last()
+                {
+                    let (from_m, other) = self.uses[outer];
+                    return from_m && !other;
                 }
+                return from_m && !other;
+            }
+            if module && !self.super_globs[slot] {
                 return false;
             }
         }
@@ -2666,10 +2669,10 @@ fn use_scopes_base<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> UseScopesBa
             sc.imports.push((start, end));
             imports.push((at, slot, use_leaves(tree)));
             // (`use super::*;`: the module's parent's imports are its own too)
-            if tree.chars().filter(|c| !c.is_whitespace()).eq("super::*".chars()) {
+            let glob = || tree.chars().filter(|c| !c.is_whitespace());
+            if glob().eq("super::*".chars()) {
                 sc.super_globs[slot] = true;
-            }
-            if tree.chars().filter(|c| !c.is_whitespace()).eq("crate::*".chars()) {
+            } else if glob().eq("crate::*".chars()) {
                 sc.crate_globs[slot] = true;
             }
             next = j + 1;
@@ -3494,6 +3497,22 @@ mod tests {
         // (a fn's own definition, under the root's import)
         let src = "use std::fmt::Write;\nfn r<W: Write>(w: W) { fn inner() { struct Write; let _ = Write; } }\n";
         let want = "use std::fmt::__FWr;\nfn r<W: __FWr>(w: W) { fn inner() { struct Write; let _ = Write; } }\n";
+        assert_eq!(super::std_renames(src).as_deref(), Some(want));
+    }
+
+    /// A module's `use crate::*;` sees the crate root's imports (flume's select.rs: the root's
+    /// `use std::sync::atomic::Ordering`), and the modules between it and the root are not its scope
+    #[test]
+    fn std_renames_through_a_crate_glob() {
+        let src = "use std::sync::atomic::{AtomicBool, Ordering};\nmod a { use crate::*; pub fn f(b: &AtomicBool) { b.store(true, Ordering::SeqCst) } }\n";
+        let want = "use std::sync::atomic::{AtomicBool, __AtOrd_};\nmod a { use crate::*; pub fn f(b: &AtomicBool) { b.store(true, __AtOrd_::SeqCst) } }\n";
+        assert_eq!(super::std_renames(src).as_deref(), Some(want));
+        let src = "use std::sync::atomic::Ordering;\nmod a { use std::cmp::Ordering; mod b { use crate::*; fn f(_: Ordering) {} } fn g(_: Ordering) {} }\n";
+        let want = "use std::sync::atomic::__AtOrd_;\nmod a { use std::cmp::Ordering; mod b { use crate::*; fn f(_: __AtOrd_) {} } fn g(_: Ordering) {} }\n";
+        assert_eq!(super::std_renames(src).as_deref(), Some(want));
+        // (without the glob, a module does not see the root's import)
+        let src = "use std::sync::atomic::Ordering;\nmod a { fn f(_: Ordering) {} }\n";
+        let want = "use std::sync::atomic::__AtOrd_;\nmod a { fn f(_: Ordering) {} }\n";
         assert_eq!(super::std_renames(src).as_deref(), Some(want));
     }
 

@@ -192,3 +192,24 @@ fn parallel_codegen_keeps_editable_message_slots() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn object_cache_skips_oversized_calls_but_links_their_code() {
+    let dir = scratch("nested-object-calls");
+    let source = format!(
+        "fn wrap(f: impl Fn(i32) -> i32) -> impl Fn(i32) -> i32 {{ move |i| f(i + 1) }}\n\
+        fn main() {{ let f = |i| i; {} println!(\"{{}}\", f(0)); }}\n",
+        "let f = wrap(f);\n".repeat(15)
+    );
+    for (arg, expected) in [(0, "15\n"), (1, "16\n")] {
+        fs::write(dir.join("a.rs"), source.replace("f(0)", &format!("f({arg})"))).unwrap();
+        let out = cli(&dir, &["-j", "1", "a.rs", "-o", "a"]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(dir.join("a")).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(run.stdout, expected.as_bytes());
+        // Unbounded expansion of the shared closure arguments writes over 4 MiB.
+        assert!(fs::metadata(dir.join("a.cache")).unwrap().len() < 1024 * 1024);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

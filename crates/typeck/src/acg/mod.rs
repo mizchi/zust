@@ -1211,6 +1211,7 @@ impl<'p> Cx<'p> {
             clo_ret_param: vec![],
             clo_ret_from: vec![],
             clo_ret_no_caps: vec![],
+            opaque_closure_returns: vec![],
             poll_cx_apart: None,
             seg_self: None,
             seg_targs: None,
@@ -1551,10 +1552,10 @@ fn projected_capture_body(prog: &Program, body: u32, sig: &FnSig, f: &ItemFn) ->
 
 fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
     let line_base = origin.line_base;
-    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env, recheck_ret), fnmut_ret, where_bound, closure_param_bounds, opaque_unknown) = {
+    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env, recheck_ret), fnmut_ret, where_bound, path_callback, path_captures, closure_param_bounds, opaque_unknown) = {
         let g = insts.lock().unwrap();
         let b = g.body_of(id);
-        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id), g.recheck_ret.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.closure_param_bounds.get(&b).cloned(), g.opaque_unknown.contains(&id))
+        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id), g.recheck_ret.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.path_callbacks.contains(&b), g.path_captures.get(&b).cloned().unwrap_or_default(), g.closure_param_bounds.get(&b).cloned(), g.opaque_unknown.contains(&id))
     };
     if f.sig.quals.iter().any(|q| q.starts_with("extern ") && q != "extern \"Rust\"")
         && (sig.ret == Ty::Vec(512) || sig.params.contains(&Ty::Vec(512)))
@@ -1629,7 +1630,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     if let (Some(closure), Some(bounds)) = (prog.closures.get(&body_id), closure_param_bounds) {
         add_inferred_closure_params(prog, &mut gen_params, f, &sig, &env, closure.n_parent, fnptr, &bounds);
     }
-    let ((lets, _, _), margs, mut texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.line_base, origin.first_col)), f.sig.ret.as_ref());
+    let ((lets, _, _), margs, mut texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.line_base, origin.first_col)), f.sig.ret.as_ref(), path_callback, &path_captures);
     // (an inference E0689 at a method call, `5.abs()`: rustc's type check reports it at the call, so an error the check
     // finds before the call comes first, `W(3)` of a `struct W<A: Tr>` that no impl of Tr for an integer meets (E0277))
     let ambiguous = ambiguous.map(|(pos, message)| {
@@ -3023,9 +3024,9 @@ pub struct Cx<'p> {
     pub explicit_trait: Option<(String, String)>,
     /// an overload already chosen (`X::__ref_eq#1`, PartialEq's among a reference's `eq`s): pick_overload keeps it once
     pub keep_overload: std::cell::Cell<Option<u32>>,
-    /// The parameter types a closure-trait bound gives the argument being lowered (`F: FnMut(String) -> P` of
+    /// The input and result types a closure-trait bound gives the argument being lowered (`F: FnMut(String) -> P` of
     /// `.map(P::from)`): of an overloaded fn passed by its path, the one they fit
-    pub fn_value_bound: Option<Vec<Ty>>,
+    pub fn_value_bound: Option<(Vec<Ty>, Ty)>,
     pub closure_hint: Option<(Vec<Ty>, Option<Ty>)>,
     /// The type a raw pointer's `cast()` with no turbofish is expected to give (`Box::from_raw(p.cast())` where a
     /// `Box<[T; N]>` is returned), for when the type inference recorded none: taken by ptr_method
@@ -3060,6 +3061,8 @@ pub struct Cx<'p> {
     /// The closures whose result is made of none of their captures, as the body is written
     /// (borrowck::closure_value_uses): a call's result holds nothing the closure borrows
     pub clo_ret_no_caps: Vec<u32>,
+    /// Closure base types returning an opaque value from a call in this body.
+    pub opaque_closure_returns: Vec<u32>,
     /// Whether no `poll` method of the program has a result that borrows its context argument (Cx::polls_keep_context_apart)
     pub poll_cx_apart: Option<bool>,
     pub seg_self: Option<Ty>,
@@ -4268,7 +4271,18 @@ impl Cx<'_> {
             let elem = fill_let_holes(self.prog, elem, *inferred_element);
             return Ok(Ty::Array(intern(elem), n));
         }
-        self.parse_ty(written)
+        self.parse_ty(written).map_err(|e| {
+            if let crate::parse::Ty::Path(None, p) = written
+                && let Some(seg) = p.segs.last()
+                && let Some(name) = e.strip_prefix("missing generics for `").and_then(|m| m.strip_suffix('`'))
+                && name == seg.name && seg.args.is_empty()
+                && let Some(&id) = self.prog.struct_index.get(name)
+            {
+                let kind = if self.prog.structs[id as usize].is_enum { "enum" } else if self.prog.unions.contains(name) { "union" } else { "struct" };
+                return self.at(p.pos, format!("missing generics for {kind} `{name}` (E0107)"));
+            }
+            e
+        })
     }
 
     #[cold]
@@ -6757,7 +6771,10 @@ impl Cx<'_> {
                             Some(Pat::Lit(Box::new(e)))
                         } else { None };
                         match self.coverage(&[literal.as_ref().unwrap_or(pat)], place.ty()) {
-                            Some(Some(w)) => return err(SP, format!("refutable pattern in local binding: `{w}` not covered (E0005)")),
+                            Some(Some(w)) => {
+                                let missing = self.missing_patterns(&[literal.as_ref().unwrap_or(pat)], place.ty(), &w);
+                                return Err(self.at(*let_at, format!("refutable pattern in local binding: {missing} not covered (E0005)")));
+                            }
                             Some(None) => {}
                             // (a pattern coverage does not model (`let [Some(x)] = xs;`): tested at run time, a trap where it
                             // does not match, so nothing binds from a payload that is not there)
@@ -6815,6 +6832,24 @@ impl Cx<'_> {
                     // (`let Some(a) = i.next() else { .. }` of `i: I` with `I: Iterator`: a is an `I::Item`, found before
                     // the pattern binds, which may shadow i)
                     let next_item = if ann_ty.is_none() && (self.prog.gen_tracked() || !self.gen_params.is_empty()) { self.next_item(pat, init) } else { None };
+                    // A by-value struct pattern binds the same written types
+                    // as individual field projections. Capture them before shadowing.
+                    let mut written_fields = Vec::new();
+                    if let Pat::Struct(_, fields, _) = pat
+                        && !self.gen_params.is_empty() && !assignment
+                        && let Some(Ty::Struct(sid)) = match ann_ty {
+                            Some(ty) => self.gen_ann(ty),
+                            None => self.gen_ty(init, 0),
+                        }
+                    {
+                        for (name, field) in fields {
+                            if let Some(ty) = self.written_field_ty(sid, name)
+                                && self.prog.has_param(ty)
+                            {
+                                written_fields.push((field, ty));
+                            }
+                        }
+                    }
                     // Resolve the initializer before any binding can shadow its path.
                     let mut fn_items = vec![];
                     if ann_ty.is_none() && self.user_code && !assignment
@@ -6844,6 +6879,9 @@ impl Cx<'_> {
                         self.record_concrete_pattern(start);
                     }
                     self.bind_next_item(pat, next_item);
+                    for (field, ty) in written_fields {
+                        self.bind_written_item(field, Some((ty, false)));
+                    }
                     for (name, f) in fn_items {
                         if let Some((loc, Ty::Fn(_))) = self.lookup(name) {
                             self.rg.fn_item_locals.push((loc, f, true));
@@ -6907,7 +6945,7 @@ impl Cx<'_> {
                     let Some(init) = init else {
                         // (`let _: T;`: T must name a type (a well-formed one); nothing else happens)
                         if let Some(t) = ann_ty {
-                            let a = self.parse_ty(t)?;
+                            let a = self.parse_let_ty(t, st)?;
                             if self.user_code && let Some((x, tr)) = self.unmet_adt_bound(a, 0) {
                                 return Err(self.at(*let_at, self.unmet_adt_message(x, &tr)));
                             }
@@ -6944,7 +6982,7 @@ impl Cx<'_> {
                         Some((_, Err(e))) if e.contains(crate::traits::SOLVED_NO) || e.contains("(E0284)") => return Err(e),
                         // (and another number of type arguments than the type's parameters, as of a named binding:
                         // `let _: Cell<&str, "a">` (E0107))
-                        Some((_, Err(e))) if e.contains(" type arguments, but ") || e.starts_with("missing generics for `") => return Err(e),
+                        Some((_, Err(e))) if e.ends_with("(E0107)") || e.contains(" type arguments, but ") || e.starts_with("missing generics for `") => return Err(e),
                         _ => None,
                     };
                     // (a written type that names a struct of the program's whose parameter's bound does not hold, as of a
@@ -7173,6 +7211,25 @@ impl Cx<'_> {
                             .copied()
                             .filter(|t| !t.is_unsized()),
                     };
+                    // A by-value local must have a known size, even when
+                    // the initializer denotes a place, such as s[..] or *s.
+                    if self.user_code && let_at.line != 0 && let Some(expr) = init {
+                        let unsized_ty = match strip_paren(expr) {
+                            Expr::Unary(op, _, _) if op == "*" => ann.filter(|t| t.is_unsized()),
+                            Expr::Index(base, key, _) if ann_ty.is_none() && matches!(strip_paren(key), Expr::Range(..)) => {
+                                match self.peek(base).map(|t| self.strip_refs(t)) {
+                                    Some(Ty::Slice(e) | Ty::Array(e, _)) => Some(Ty::Slice(e)),
+                                    Some(Ty::Str) => Some(Ty::Str),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some(ty) = unsized_ty {
+                            let at = Sp { line: let_at.line, col: let_at.col + 4 };
+                            return Err(self.at(at, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(ty))));
+                        }
+                    }
                     // (assert_eq! の展開: 右の値の型は左と同じ)
                     // (nor a `vec!` of string literals: `assert_eq!(v, vec!["a"])` of a `v: Vec<String>` compares with
                     // a `Vec<&str>`, by `impl PartialEq<Vec<U>> for Vec<T>`)
@@ -7314,6 +7371,11 @@ impl Cx<'_> {
                     let ann = match ann {
                         Some(Ty::Ref(m, Ty::Slice(e))) if has_hole(self.prog, **e) => match self.peek(init) {
                             Some(Ty::Ref(_, Ty::Array(ae, _))) => Some(Ty::Ref(m, intern(Ty::Slice(*ae)))),
+                            // Keep the annotated slice type through the box deref, including for &mut [_].
+                            Some(Ty::Ref(_, Ty::Box(Ty::Slice(element)))) => {
+                                let element = fill_let_holes(self.prog, **e, **element);
+                                Some(Ty::Ref(m, intern(Ty::Slice(intern(element)))))
+                            }
                             _ => ann,
                         },
                         a => a,
@@ -8545,7 +8607,12 @@ impl Cx<'_> {
             }
             Expr::Struct(p, _, _) => {
                 let pp = PPath::of(p);
-                self.prog.struct_by_p(&pp, self.self_sid).or_else(|| self.prog.variant_by_p(&pp, self.self_sid).map(|v| v.0)).map(Ty::Struct)
+                self.prog.struct_by_p(&pp, self.self_sid).or_else(|| self.prog.variant_by_p(&pp, self.self_sid).map(|v| v.0))
+                    // (or the instance an alias names, `SubjectPublicKeyInfoRef { .. }.try_into()` of `type
+                    // SubjectPublicKeyInfoRef<'a> = SubjectPublicKeyInfo<AnyRef<'a>, BitStringRef<'a>>` (rsa's encoding.rs):
+                    // the conversion's impl is chosen by it)
+                    .or_else(|| self.alias_struct_instance(p))
+                    .map(Ty::Struct)
             }
             Expr::Binary(op, _, _, _) if is_cmp(op) || op == "&&" || op == "||" => Some(Ty::Bool),
             Expr::If(_, then, otherwise) => match then.stmts.last() {

@@ -450,8 +450,10 @@ def run_one_inner(path, kind, tmp):
             got = reported_lines(r.stderr, path if aux else None)
             # //~? matches an error by message without requiring a source line.
             any_line = re.findall(r"//~\?\s+(?:ERROR|error)[ \t]+([^\n]+)", text)
+            # compiletest renders $DIR as the source directory. Match the
+            # entire expected path, including every edge of a module cycle.
             if want & got or any_line and any(
-                expected.strip() in diagnostic
+                expected.strip().replace("$DIR/", os.path.dirname(path) + "/") in diagnostic
                 for diagnostic in r.stderr.splitlines() if diagnostic.startswith("error")
                 for expected in any_line if expected.strip()
             ):

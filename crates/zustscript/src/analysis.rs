@@ -170,6 +170,7 @@ pub fn analyze(src: &str, path: &Path, sources: &Sources, target: Target) -> Ana
     if found.is_empty() {
         let mut ck = Checker::new();
         ck.errors = named;
+        ck.warnings = std::mem::take(&mut parser.names.warnings);
         ck.notes = target.index.then(|| Notes::new(parser.names));
         ck.check_file(&items, target.rust);
         if let Some(d) = &decls {

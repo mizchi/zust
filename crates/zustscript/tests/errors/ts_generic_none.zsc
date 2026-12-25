@@ -1,0 +1,2 @@
+// expect: the type of `Plain.base` is not one zsc reads: `Base` takes 0 type argument(s)
+import type { Plain } from "../ts/unsupported.ts";

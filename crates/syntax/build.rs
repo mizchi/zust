@@ -392,6 +392,10 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
             if matches!(*tr, "Div" | "Rem" | "DivAssign" | "RemAssign" | "ShlAssign" | "ShrAssign") => Some("__wrap_div"),
         ["impl", "Neg", "for", "NonZero", _] => Some("__nz_ops"),
         ["impl", "T", "__ZeroablePrimitive", "BitOr", "Output", "T", "BitOr" | "BitOrAssign", .., "for", "NonZero", "T"] => Some("__nz_ops"),
+        // (an integer's `|` with a NonZero, and an unsigned integer's `/` and `%` by one and their assignments, `x % n`:
+        // the same, `__nz_ops` and `__nz_div`)
+        ["impl", "BitOr", "NonZero", _, "for", _] => Some("__nz_ops"),
+        ["impl", "Div" | "Rem" | "DivAssign" | "RemAssign", "NonZero", _, "for", _] => Some("__nz_div"),
         ["impl", "BitAnd" | "BitOr" | "BitAndAssign" | "BitOrAssign" | "Not", .., "for", "Ipv4Addr" | "Ipv6Addr"] => Some("__ip_ops"),
         // (a VecDeque's io, `impl Read for VecDeque<u8>`, and the writes through a shared standard stream or sink, `impl
         // Write for &Stdout`: only for a program whose own text names one (`__dq_read` and the others, `__stdio_ref`), not for every one
@@ -520,7 +524,23 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "__CowOsStr"] | ["impl", "Deref" | "__AsPathStr" | "Debug" | "AsRef" | "From", .., "for", "__CowOsStr"] => Some("__CowOsStr"),
         // (a `Cow<OsStr>`'s comparisons and a `Cow<T>`'s AsRef<T>: only for a program that compares one / names as_ref)
         ["impl", "PartialEq", .., "for", "__CowOsStr"] => Some("__cow_os_str_eq"),
-        ["impl", "T", "PartialEq", "PartialEq", .., "for", "Cow", "T"] => Some("__cow_slice_eq"),
+        ["impl", "PartialOrd", .., "for", "__CowOsStr"] => Some("__cow_os_str_ord"),
+        ["impl", "PartialOrd", .., "for", "__CowPath"] => Some("__cow_path_ord"),
+        // (and those of a `Cow<Path>` (and its From of a Path or PathBuf), a `Cow<CStr>`, a `Cow<[T]>` and a Cow of a
+        // sized value, its order and hash, and a `Cow<[T]>`'s collect: only for a program that compares one, names the
+        // traits or converts to one)
+        ["impl", "PartialEq", .., "for", "__CowPath"] => Some("__cow_path_cmp"),
+        ["impl", "From", .., "for", "__CowPath"] => Some("__cow_path_from"),
+        ["impl", "PartialEq" | "From", .., "for", "__CowOwned", "CStr", "CString"] => Some("__cow_cstr"),
+        // (their Debug, only for a program that has the Cow and formats with Debug: an impl with no gate is kept
+        // wherever its trait is, and keeps its type, a `Cow<Path>`'s PathBuf with it)
+        ["impl", "Debug", "for", "__CowPath"] => Some("__cow_path_debug"),
+        ["impl", "B", "Sized", "Debug", "O", "Debug", "Debug", "for", "__CowOwned", "B", "O"] => Some("__cow_owned_debug"),
+        // (std's `impl From<u8> for ExitCode`: only for a program that converts or bounds by From / Into)
+        ["impl", "From", "u8", "for", "ExitCode"] => Some("__exit_code_from"),
+        ["impl", "T", "PartialEq", "U", "U", "PartialEq", .., "for", "Cow", "T"] | ["impl", "T", "PartialEq", "PartialEq", "for", "Cow", "T"] => Some("__cow_slice_eq"),
+        ["impl", "T", "__FromIter", "for", "Cow", "T"] => Some("__cow_slice_from_iter"),
+        ["impl", "T", tr, .., "for", "__CowSized", "T"] if matches!(*tr, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash") => Some("__cow_sized_cmp"),
         ["impl", "T", "AsRef", "T", "for", "__CowSized", "T"] => Some("__cow_sized_asref"),
         // (std's `+` and `+=` of a `Cow<str>` with a `&str` or another Cow: only for a program that adds to a Cow)
         ["impl", "Add" | "AddAssign", .., "for", "__CowStr"] => Some("__cow_str_add"),

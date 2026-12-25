@@ -1,0 +1,2 @@
+// expect: a parameter of a function's type cannot be left out: write `a: Option<..>`
+type F = (a?: i32) => ()

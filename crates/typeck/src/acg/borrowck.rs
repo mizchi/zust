@@ -256,7 +256,8 @@ pub struct Bk {
     /// Loans that are live for a call but do not reach its result, by call address.
     pub call_result_excluded_loans: HashMap<usize, Vec<u32>>,
     /// Returned calls of a pinned receiver's method, or of a reference receiver's whose result names no region, use
-    /// the sources produced by call lowering, including an empty result.
+    /// the sources produced by call lowering, including an empty result. For callback
+    /// arguments the key is the closure expression and the sources exclude confined captures.
     pub(crate) returned_calls: HashMap<usize, Vec<Src>>,
     /// The copies of what a place receiver's references point to (bk_referent_copies) that a call's result holds in
     /// place of the receiver, by call address: bk_direct's sources for it (`{ let f = v.first(); f.map(|s| *s) }`)
@@ -1392,11 +1393,11 @@ fn at(origin: super::ItemOrigin, sp: Sp) -> String {
     format!("{line}:{col}")
 }
 
-/// Each block's position in the reverse postorder rustc's MIR borrow check visits blocks in, as far as the blocks
-/// show it: of a loop's test, the way out comes before the body (the successor that leads back to the test is explored
+/// Each block's reverse postorder position. For diagnostics, approximate rustc's MIR traversal:
+/// of a loop's test, the way out comes before the body (the successor that leads back to the test is explored
 /// first, so it comes after); of an `if`, the `else` before the `then` (the first successor is explored first).
 /// Unreachable blocks: last
-fn rustc_rpo<'s>(n: usize, succ: &dyn Fn(usize) -> &'s [usize]) -> Vec<usize> {
+fn block_rpo<'s>(n: usize, diagnostics: bool, succ: &dyn Fn(usize) -> &'s [usize]) -> Vec<usize> {
     let reaches = |from: usize, to: usize| -> bool {
         let (mut seen, mut q) = (vec![false; n], vec![from]);
         while let Some(b) = q.pop() {
@@ -1413,7 +1414,7 @@ fn rustc_rpo<'s>(n: usize, succ: &dyn Fn(usize) -> &'s [usize]) -> Vec<usize> {
     };
     let order = |b: usize| -> Vec<usize> {
         let mut s = succ(b).to_vec();
-        if s.len() == 2 && reaches(s[1], b) && !reaches(s[0], b) {
+        if diagnostics && s.len() == 2 && reaches(s[1], b) && !reaches(s[0], b) {
             s.swap(0, 1);
         }
         s
@@ -1666,7 +1667,7 @@ fn add_sorted(v: &mut Vec<u32>, x: u32) -> bool {
 }
 
 impl State {
-    fn join(&mut self, o: &State) -> bool {
+    fn join(&mut self, o: &State, slots: &mut [usize]) -> bool {
         let mut ch = false;
         for x in &o.inited {
             if let Err(i) = self.inited.binary_search(x) {
@@ -1689,8 +1690,22 @@ impl State {
                 ch = true;
             }
         }
+        // Use a scratch index for large joins. Slots from earlier joins
+        // are harmless: check the local as well as the position. Keep the
+        // insertion order of holds (including locals with no loans).
+        let indexed = self.holds.len() >= 16 && o.holds.len() >= 16;
+        if indexed {
+            for (i, (l, _)) in self.holds.iter().enumerate() {
+                slots[*l as usize] = i;
+            }
+        }
         for (l, ls) in &o.holds {
-            match self.holds.iter_mut().find(|h| h.0 == *l) {
+            let entry = if indexed {
+                self.holds.get_mut(slots[*l as usize]).filter(|h| h.0 == *l)
+            } else {
+                self.holds.iter_mut().find(|h| h.0 == *l)
+            };
+            match entry {
                 Some(h) => {
                     for x in ls {
                         if let Err(i) = h.1.binary_search(x) {
@@ -1823,15 +1838,20 @@ impl Bk {
         let ok = self.shadows.iter().map(|&(_, p)| {
             let defs = self.evs.iter().filter(|(_, e)| matches!(e, Ev::Def(l, s) if *l == p && !s.is_empty())).count();
             let flows = self.evs.iter().any(|(_, e)| matches!(e, Ev::Flow(l, s) if *l == p && !s.is_empty()));
-            !stores && defs == 1 && !flows && !self.held_by.iter().any(|h| h.1.contains(&p)) && !self.copy_masks.contains_key(&p)
+            // A loan held through a region that already occurs in the
+            // initializer is covered by its field's shadow. A new loan
+            // entering through the region still invalidates the split.
+            let extra = self.held_by.iter().any(|&(loan, ref holders)| holders.contains(&p)
+                && !self.evs.iter().any(|(_, e)| matches!(e, Ev::Def(l, s) if *l == p && s.contains(&Src::Loan(loan)))));
+            !stores && defs == 1 && !flows && !extra && !self.copy_masks.contains_key(&p)
         }).collect();
         *self.shadow_ok.borrow_mut() = ok;
     }
 
     /// Run the analyses. `nblocks` is the number of blocks of the function (block 0 is the entry)
-    pub fn check(&self, nblocks: usize, has_written_parameters: bool) -> Option<BkError> {
+    pub fn check(&self, nblocks: usize, has_written_parameters: bool) -> Vec<BkError> {
         if self.level == 0 || self.evs.is_empty() {
-            return None;
+            return vec![];
         }
         self.shadow_validity();
         if bk_debug() {
@@ -1948,7 +1968,7 @@ impl Bk {
             self.unused_mut(&used, has_written_parameters, &mut errs);
             // (the borrows of a local not `mut` reported as one error at its declaration: rustc reports them after the rest)
         errs.sort_by_key(|e| (e.msg.contains("is not declared as mutable") && self.locals.iter().any(|l| l.decl.line != 0 && l.decl == e.sp), e.sp.line, e.sp.col));
-            return errs.into_iter().next();
+            return errs;
         }
         let n = nblocks.max(1 + self.evs.iter().map(|e| e.0 .0 as usize).max().unwrap_or(0)).max(1 + self.edges.iter().map(|e| e.0 .0.max(e.1 .0) as usize).max().unwrap_or(0));
         // (each block's events, in order: counted first, so each block's list is allocated once)
@@ -2172,6 +2192,11 @@ impl Bk {
         // ---- moves and loans (forward)
         let mut st_in: Vec<Option<State>> = vec![None; n];
         st_in[0] = Some(State::default());
+        // For large CFGs visit acyclic predecessors before their join.
+        // A LIFO stack can otherwise walk the entire tail of a function
+        // for each arm of a match. Back edges still requeue as usual.
+        let rank = if n >= 32 { block_rpo(n, false, &succ) } else { vec![] };
+        let mut slots = if nl >= 16 { vec![0; nl] } else { vec![] };
         let mut work: Vec<usize> = vec![0];
         let mut on_work = vec![false; n];
         on_work[0] = true;
@@ -2190,14 +2215,14 @@ impl Bk {
             rounds += 1;
             if rounds > max_rounds {
                 debug_assert!(false, "borrow check: no fixpoint after {rounds} rounds");
-                return Some(BkError { sp: super::SP, msg: "internal: the borrow check did not reach a fixpoint".to_string() });
+                return vec![BkError { sp: super::SP, msg: "internal: the borrow check did not reach a fixpoint".to_string() }];
             }
             let mut st = st_in[b].clone().unwrap();
             self.run_block(&evs[b], &mut st, None, &live_out[row(b)], loans_on, &mut vec![], None, &drop_moved);
             let ns = succ(b).len();
             for (i, &s) in succ(b).iter().enumerate() {
                 let ch = match &mut st_in[s] {
-                    Some(x) => x.join(&st),
+                    Some(x) => x.join(&st, &mut slots),
                     slot @ None => {
                         // (the last successor takes the state: it is not used after)
                         *slot = Some(if i + 1 == ns { std::mem::take(&mut st) } else { st.clone() });
@@ -2206,7 +2231,12 @@ impl Bk {
                 };
                 if ch && !on_work[s] {
                     on_work[s] = true;
-                    work.push(s);
+                    if rank.is_empty() {
+                        work.push(s);
+                    } else {
+                        let i = work.partition_point(|&b| rank[b] > rank[s]);
+                        work.insert(i, s);
+                    }
                 }
             }
         }
@@ -2265,7 +2295,7 @@ impl Bk {
         if dup {
             // (the loops a block is in: a use in fewer of the loops the move is in comes first, as rustc's MIR has the
             // way out of a loop before its body, where zustc's loops over a range test at their end)
-            let pos = rustc_rpo(n, &succ);
+            let pos = block_rpo(n, true, &succ);
             let loops = natural_loops(n, &succ);
             let origin = self.origin;
             let move_block = |at: &str| (0..n).find(|&b| evs[b].iter().any(|e| matches!(e, Ev::Acc(_, Acc::Move, sp) if self::at(origin, *sp) == at)));
@@ -2293,7 +2323,7 @@ impl Bk {
         }
         // (the borrows of a local not `mut` reported as one error at its declaration: rustc reports them after the rest)
         errs.sort_by_key(|e| (e.msg.contains("is not declared as mutable") && self.locals.iter().any(|l| l.decl.line != 0 && l.decl == e.sp), e.sp.line, e.sp.col));
-        errs.into_iter().next()
+        errs
     }
 
     /// Report bindings that never need to be mutable, using the sorted set of bindings that do.
@@ -2530,7 +2560,15 @@ impl Bk {
                         if let Some(ln) = own {
                             let name = path_str(&self.locals, &BPlace { local: p.local, proj: vec![] });
                             if name != TEMP {
-                                errs.push(BkError { sp: self.loans[ln as usize].sp, msg: format!("`{name}` does not live long enough (dropped while still borrowed)") });
+                                let loan = &self.loans[ln as usize];
+                                let msg = if !loan.place.proj.is_empty()
+                                    && self.drop_owners.iter().any(|(l, path)| *l == p.local && path.is_empty())
+                                {
+                                    "borrow may still be in use when destructor runs (E0713)".to_string()
+                                } else {
+                                    format!("`{name}` does not live long enough (dropped while still borrowed)")
+                                };
+                                errs.push(BkError { sp: loan.sp, msg });
                             }
                         }
                     }
@@ -2672,7 +2710,19 @@ impl Bk {
                             }
                             // A returned loan may point to another value of the future's type.
                             // Keep the loans held by the pointee without unwrapping them again.
-                            contents.extend_from_slice(st.held(self.loans[loan as usize].place.local));
+                            let held = st.held(self.loans[loan as usize].place.local);
+                            if access.len() > 1 && access.contains(&loan) {
+                                // A second projection can carry the first access loan.
+                                for &inner in held {
+                                    if access.contains(&inner) {
+                                        contents.extend_from_slice(st.held(self.loans[inner as usize].place.local));
+                                    } else {
+                                        contents.push(inner);
+                                    }
+                                }
+                            } else {
+                                contents.extend_from_slice(held);
+                            }
                             false
                         });
                         ls.extend(contents);
@@ -2892,7 +2942,16 @@ impl Bk {
                             }) {
                                 errs.push(BkError { sp: *sp, msg: "captured variable cannot escape `FnMut` closure body (what is returned holds a mutable borrow of a capture)".to_string() });
                             }
-                            for &ln in &ls {
+                            // A closure parameter pattern such as |ref line| borrows
+                            // the owned argument. A view like line.as_str() reborrows
+                            // that argument through the binding. An argument containing
+                            // references can instead return a borrow of the input data.
+                            let owned_parameters = through[ls.len()..].iter().filter(|&&ln| {
+                                let place = &self.loans[ln as usize].place;
+                                let local = &self.locals[place.local as usize];
+                                !local.refs && synthetic_param(&local.name)
+                            });
+                            for &ln in ls.iter().chain(owned_parameters) {
                                 let lo = &self.loans[ln as usize];
                                 if lo.place.owned_len() == lo.place.proj.len() {
                                     if lo.capture && self.ret_data && lo.place.proj.is_empty() && matches!(self.locals[lo.place.local as usize].ty, Ty::Ref(false, _)) {
@@ -4680,6 +4739,23 @@ impl Cx<'_> {
     /// The loans held by a pinned future's value, as seen by its poll result.
     pub(crate) fn bk_pinned_contents(&mut self, pin: u32, future: Ty) -> u32 {
         let copy = self.bk_borrowed_contents(pin, future, BorrowedContents::Pin);
+        // In a Future::poll with an owned result, a projected pin can hold
+        // several Pin::as_mut access loans. Follow the handles back to the
+        // original owner while preserving what the pinned value borrows.
+        if !self.bk.pin_reborrows.is_empty()
+            && self.prog.sigs[self.root as usize].impl_trait.as_deref() == Some("Future")
+            && !self.prog.user_traits.contains("Future")
+            && !has_refs_with(self.prog, self.ret, true)
+        {
+            for &(loan, _) in &self.bk.pin_reborrows {
+                let place = &self.bk.loans[loan as usize].place;
+                let local = &self.bk.locals[place.local as usize];
+                if self.place_ty(local.ty, &place.proj).is_some_and(|ty| matches!(self.prog.pinned_reference(ty), Some((true, _))))
+                {
+                    self.bk.pin_access_loans.entry(copy).or_default().push(loan);
+                }
+            }
+        }
         if !self.bk.pin_reborrows.is_empty()
             && let Some(regions) = self.bk.by_loc.iter().find_map(|(loc, &local)| {
                 (local == pin).then(|| self.rg.locals.get(loc)).flatten()
@@ -4689,6 +4765,53 @@ impl Cx<'_> {
             self.bk.pin_copy_regions.push((copy, regions.clone()));
         }
         copy
+    }
+
+    /// A poll_fn can reborrow a tuple of pinned futures to poll each
+    /// branch. After the await, retain loans held by the futures, without
+    /// extending the temporary mutable access to their pins.
+    pub(crate) fn bk_await_pinned_tuple(&mut self, future: &Expr, output: Ty, from: usize) {
+        if !self.bk_on() || self.bk_mark() <= from { return; }
+        let Expr::Call(callee, args) = super::strip_paren(future) else { return };
+        let [closure] = args.as_slice() else { return };
+        let Some(id) = self.fn_item(callee) else { return };
+        if self.prog.names[id as usize] != "__exr_future_poll_fn"
+            || !self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.std_items_from)
+        {
+            return;
+        }
+        if !self.bk_ty(output).1 || has_refs_with(self.prog, output, true) { return; }
+        let Some(frame) = self.bk.frames.last() else { return };
+        let sources = frame[from..].to_vec();
+        for (k, src) in sources.into_iter().enumerate() {
+            let id = match src {
+                Src::Loan(loan) if self.bk.loans[loan as usize].capture => self.bk.loans[loan as usize].place.local,
+                Src::Loan(_) => continue,
+                Src::Local(l) => l,
+            };
+            let local = &self.bk.locals[id as usize];
+            let Ty::Ref(true, Ty::Struct(tuple)) = local.ty else { continue };
+            if !self.prog.is_tuple(*tuple)
+                || !crate::ast_closure::deref_uses_only_by(closure, &local.name, Some(&|_| false))
+            {
+                continue;
+            }
+            let mut pins = Vec::new();
+            for &ty in &self.prog.structs[*tuple as usize].args {
+                let pin = if let Ty::Ref(true, inner) = ty { *inner } else { ty };
+                if !matches!(self.prog.pinned_reference(pin), Some((true, _))) {
+                    pins.clear();
+                    break;
+                }
+                if !pins.contains(&pin) { pins.push(pin); }
+            }
+            if pins.is_empty() { continue; }
+            let mut contents = self.bk_copy_out_of(id, Ty::Struct(*tuple));
+            for pin in pins {
+                contents = self.bk_pinned_contents(contents, pin);
+            }
+            self.bk.frames.last_mut().unwrap()[from + k] = Src::Local(contents);
+        }
     }
 
     pub(crate) fn bk_pin_reborrow(&mut self, call: &Expr) {
@@ -5858,6 +5981,56 @@ impl Cx<'_> {
         self.prog.sigs[id as usize].has_self && self.bk_ret_skips_reference_region(id, 0)
     }
 
+    /// A temporary struct can carry independent loans into a shared method
+    /// call. Keep an explicit field borrow live for the arguments, but not
+    /// for a result naming only other lifetimes of the impl.
+    pub(crate) fn bk_literal_receiver_loans(&mut self, id: u32, owner: u32, fields: &[(String, Expr)], mark: (usize, usize)) -> Option<usize> {
+        use crate::types::{R_ELIDED_ADT, R_STATIC};
+        let sig = &self.prog.sigs[id as usize];
+        let rs = sig.regions.as_deref()?;
+        let base = self.prog.base_of(owner);
+        let adt = self.prog.adt_regions.get(&base)?;
+        let def = &self.prog.structs[owner as usize];
+        let ret = rs.slots.last()?;
+        if adt.lts.len() < 2 || adt.lts.len() != rs.self_slots.len()
+            || !matches!(sig.params.first(), Some(Ty::Ref(false, Ty::Struct(s))) if self.prog.base_of(*s) == base)
+            || !self.bk_ret_skips_self_region(id) || self.prog.has_param(sig.ret)
+            || sig.params.iter().skip(1).any(|&ty| self.prog.has_param(ty) || super::regionck::count(self.prog, ty, 0) != Some(0))
+            || !adt.outlives.is_empty() || !adt.ty_outlives.is_empty()
+            || !rs.outlives.is_empty() || !rs.ty_outlives.is_empty() || !rs.derived.is_empty() || !rs.derived_ty.is_empty()
+            || !ret.iter().all(|&c| c <= R_STATIC || c == R_ELIDED_ADT)
+            || super::regionck::count(self.prog, sig.ret, 0)? != ret.iter().filter(|&&c| c <= R_STATIC).count()
+            || self.bk.frames.len() != mark.0
+        {
+            return None;
+        }
+        let mut detached = Vec::new();
+        for (name, expr) in fields {
+            let expr = strip_paren(expr);
+            let Expr::Ref(_, place) = expr else { continue };
+            let Some(&loan) = self.bk.loan_of.get(&(&**place as *const Expr as usize)) else { continue };
+            let index = def.fields.iter().position(|f| f.0 == *name)?;
+            let Ty::Ref(_, inner) = def.fields[index].1 else { continue };
+            let slot = *adt.fields.get(index)?.first()? as usize;
+            let Some(&region) = rs.self_slots.get(slot) else { continue };
+            if region < R_STATIC && !ret.contains(&region) && super::regionck::count(self.prog, *inner, 0) == Some(0)
+                && adt.fields.iter().enumerate().all(|(i, codes)| i == index || !codes.contains(&(slot as u8)))
+            {
+                detached.push(Src::Loan(loan));
+            }
+        }
+        if detached.is_empty() { return None; }
+        let frame = self.bk.frames.last_mut()?;
+        let mut pos = 0;
+        frame.retain(|source| {
+            pos += 1;
+            pos <= mark.1 || !detached.contains(source)
+        });
+        let start = self.bk.call_temps.len();
+        self.bk_call_temp_all(&detached);
+        Some(start)
+    }
+
     /// A shared reference argument whose outer borrow cannot flow into the result.
     pub(crate) fn bk_ret_skips_argument_region(&self, id: u32, index: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
@@ -6201,6 +6374,22 @@ impl Cx<'_> {
                         }))
                 },
             )
+    }
+
+    pub(crate) fn bk_maps_capture_by_value(&self, callback: &Expr, name: &str) -> bool {
+        let Expr::Closure(_, _, _, body, _) = callback else { return false };
+        let call = match strip_paren(body) {
+            Expr::Block(None, false, block) => {
+                let [crate::parse::Stmt::Expr(value, false)] = block.stmts.as_slice() else { return false };
+                strip_paren(value)
+            }
+            call => call,
+        };
+        let Expr::MethodCall(receiver, method, _, args, _) = call else { return false };
+        let [inner @ Expr::Closure(..)] = args.as_slice() else { return false };
+        matches!(method.as_str(), "map" | "and_then")
+            && matches!(strip_paren(receiver), Expr::Path(None, p) if ident_of(p) == Some(name))
+            && !has_macro(inner) && !crate::ast_closure::free_vars(inner).iter().any(|var| var == name)
     }
 
     /// A captureless callable has no stored borrows. A method returning a fixed
@@ -6977,7 +7166,7 @@ impl Cx<'_> {
                 _ => None,
             },
             Expr::MethodCall(r, m, _, args, _) => match self.bk_rooted_at(r, n).and_then(|x| x.1).or_else(|| self.peek(r)).map(|t| self.strip_refs(t)) {
-                Some(Ty::Struct(sid)) => self.prog.self_method_of(sid, m).or_else(|| self.prog.self_default_method(sid, m)).map(|id| (&args[..], self.prog.sigs[id as usize].params.get(1..).unwrap_or(&[]))),
+                Some(Ty::Struct(sid)) => self.prog.self_method_of(sid, m).or_else(|| self.prog.applicable_self_default_method(sid, m)).map(|id| (&args[..], self.prog.sigs[id as usize].params.get(1..).unwrap_or(&[]))),
                 _ => None,
             },
             _ => None,
@@ -7029,7 +7218,7 @@ impl Cx<'_> {
                         sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(true, _)))
                     };
                     if let Ty::Struct(sid) = t
-                        && self.prog.self_method_of(sid, m).or_else(|| self.prog.self_default_method(sid, m)).is_some_and(mut_self)
+                        && self.prog.self_method_of(sid, m).or_else(|| self.prog.applicable_self_default_method(sid, m)).is_some_and(mut_self)
                     {
                         calls.push(p);
                     } else if let Ty::Ref(true, Ty::Struct(sid)) = t
@@ -7588,16 +7777,120 @@ impl Cx<'_> {
         }
     }
 
+    /// Get the cell behind a temporary write guard. A named guard
+    /// instead reaches the cell through its definition.
+    fn bk_guard_owner<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+        let guard = strip_paren(e);
+        let acquire = match guard {
+            Expr::MethodCall(r, name, _, _, _) if matches!(name.as_str(), "unwrap" | "expect") => strip_paren(r),
+            _ => guard,
+        };
+        if let Expr::MethodCall(cell, method, _, args, _) = acquire
+            && matches!(method.as_str(), "borrow_mut" | "try_borrow_mut") && args.is_empty()
+            && self.peek(cell).is_some_and(|t| self.is_refcell(t))
+        {
+            return Some(cell);
+        }
+        matches!(self.peek(guard), Some(Ty::Struct(sid)) if self.std_struct_name(sid) == "RefMut")
+            .then_some(guard)
+    }
+
+    /// The contents of Cell and RefCell are invariant. Storing through
+    /// a clone, a reference or a write guard constrains the original
+    /// cell's contents too. Follow definitions by local id so unrelated
+    /// cells with the same type stay separate.
+    fn bk_cell_store(&mut self, local: u32, srcs: &[Src]) {
+        let ty = |l: u32| self.strip_refs(self.bk.locals[l as usize].ty);
+        let kind = |l: u32| match ty(l) {
+            Ty::Struct(id) => self.std_struct_name(id),
+            _ => "",
+        };
+        let cell = |l: u32| match ty(l) {
+            Ty::Struct(id) if matches!(kind(l), "Rc" | "Arc") =>
+                matches!(self.prog.structs[id as usize].args.first(),
+                    Some(Ty::Struct(c)) if matches!(self.std_struct_name(*c), "RefCell" | "Cell")),
+            _ => matches!(kind(l), "RefCell" | "Cell"),
+        };
+        if !cell(local) && kind(local) != "RefMut" { return; }
+        let mut handles = vec![local];
+        let mut i = 0;
+        while let Some(&at) = handles.get(i) {
+            i += 1;
+            for (_, ev) in &self.bk.evs {
+                let Ev::Def(to, from) = ev else { continue };
+                for source in from {
+                    let Src::Local(src) = *source else { continue };
+                    if *to != at && src != at { continue; }
+                    let other = if *to == at { src } else { *to };
+                    if handles.contains(&other) { continue; }
+                    let guard = *to == at && kind(at) == "RefMut" && (cell(src) || kind(src) == "RefMut");
+                    if guard || cell(at) && ty(at) == ty(other) {
+                        handles.push(other);
+                    }
+                }
+            }
+        }
+        if handles.iter().any(|l| self.bk.params.contains(l)) {
+            self.bk_ev(Ev::Escape(srcs.to_vec()));
+        }
+        for &alias in &handles[1..] {
+            self.bk_ev(Ev::Flow(alias, srcs.to_vec()));
+        }
+    }
+
+    /// Storing &'a D<'a> into a Cell in D<'a> ties the borrow to
+    /// the region of the borrowed D itself. Its destructor must be
+    /// able to use that region even if the receiving D dies first.
+    fn bk_recursive_cell_store(&mut self, p: &BPlace, srcs: &[Src]) {
+        let [Proj::Field(name)] = p.proj.as_slice() else { return };
+        let ty @ Ty::Struct(id) = self.bk.locals[p.local as usize].ty else { return };
+        let Some(regions) = self.prog.adt_regions.get(&self.prog.base_of(id)) else { return };
+        if regions.lts.len() != 1 || !self.bk.drop_owners.iter().any(|(l, path)| *l == p.local && path.is_empty()) {
+            return;
+        }
+        let Some((index, (_, Ty::Struct(cell), _))) = self.prog.structs[id as usize].fields.iter()
+            .enumerate().find(|(_, f)| &f.0 == name) else { return };
+        if self.std_struct_name(*cell) != "Cell"
+            || !regions.fields.get(index).is_some_and(|slots| slots.ends_with(&[0, 0]))
+        {
+            return;
+        }
+        let [inner] = self.prog.structs[*cell as usize].args.as_slice() else { return };
+        let inner = match *inner {
+            Ty::Struct(opt) if self.std_struct_name(opt) == "Option" => self.prog.structs[opt as usize].args.first(),
+            _ => Some(inner),
+        };
+        if !matches!(inner, Some(Ty::Ref(_, t)) if **t == ty) { return; }
+        for &src in srcs {
+            let Src::Loan(ln) = src else { continue };
+            let target = &self.bk.loans[ln as usize].place;
+            if target.local != p.local && target.proj.is_empty() && self.bk.locals[target.local as usize].ty == ty {
+                self.bk_ev(Ev::Flow(target.local, vec![src]));
+            }
+        }
+    }
+
     /// What srcs borrow is stored into the local the place e is rooted at
     pub(crate) fn bk_flow_into(&mut self, e: &Expr, srcs: &[Src]) {
         if !self.bk_on() || srcs.is_empty() {
             return;
         }
+        // Calling a method through a write guard lowers the receiver
+        // to (&mut *guard). Route the method's stores to the cell.
+        let e = match strip_paren(e) {
+            Expr::Ref(true, inner) => match strip_paren(inner) {
+                Expr::Unary(op, guard, _) if op == "*" => self.bk_guard_owner(guard).unwrap_or(e),
+                _ => e,
+            },
+            _ => e,
+        };
         let place = self.bk_place(e).or_else(|| self.bk_chain_root(e));
         if let Some((p, _)) = place {
             let l = p.local;
             if self.bk.locals[l as usize].refs {
                 let srcs: Vec<Src> = srcs.iter().filter(|s| **s != Src::Local(l)).copied().collect();
+                self.bk_cell_store(l, &srcs);
+                self.bk_recursive_cell_store(&p, &srcs);
                 self.bk_ev(Ev::Flow(l, srcs));
             }
         }
@@ -8011,6 +8304,13 @@ impl Cx<'_> {
         if !self.bk_on() {
             return;
         }
+        if !srcs.is_empty() && self.bk.level >= 2
+            && let Expr::Unary(op, guard, _) = strip_paren(left)
+            && op == "*"
+            && let Some(owner) = self.bk_guard_owner(guard)
+        {
+            self.bk_flow_into(owner, srcs);
+        }
         // A store through a temporary write guard flows into the lock.
         // The borrow of the stored value can outlive the guard itself.
         if !srcs.is_empty() && self.bk.level >= 2
@@ -8236,6 +8536,21 @@ impl Cx<'_> {
             ("Result", [input, error]) if !has_refs(self.prog, *error, 0) => *input,
             _ => return false,
         };
+        // A queue yields its item by value. The item may carry loans
+        // stored in the queue, but cannot borrow the slot used to take it.
+        if let Ty::Ref(true, Ty::Struct(queue)) = input
+            && let Expr::Closure(_, params, _, body, _) = strip_paren(c)
+            && let [(Pat::Ident(false, false, binding, None), _)] = params.as_slice()
+            && let Expr::MethodCall(owner, method, generics, args, _) = strip_paren(body)
+            && generics.is_empty() && args.is_empty()
+            && matches!(strip_paren(owner), Expr::Path(None, p) if ident_of(p) == Some(binding))
+            && self.prog.user_trait_methods(method).is_empty()
+            && matches!((self.std_struct_name(*queue), method.as_str()),
+                ("IntoIter" | "Iter" | "IterMut", "next" | "next_back")
+                | ("Vec", "pop") | ("VecDeque", "pop_back" | "pop_front"))
+        {
+            return true;
+        }
         self.bk_callback_copies_referent(input, c)
     }
 
@@ -8611,6 +8926,85 @@ impl Cx<'_> {
         self.bk_map_output(value_tail(body), *output, copied, 0)
     }
 
+    /// In result.and_then(|x| convert(x).map_err(|e| ...)), the error
+    /// type is unchanged. Captures used only to build an owned error
+    /// therefore contribute no loans to the success value.
+    pub(crate) fn bk_owned_error_map(&mut self, receiver: Ty, callback: &Expr) {
+        let Ty::Struct(id) = self.strip_refs(receiver) else { return };
+        if self.std_struct_name(id) != "Result" { return; }
+        let [_, err] = self.prog.structs[id as usize].args.as_slice() else { return };
+        if has_refs(self.prog, *err, 0) { return; }
+        let callback = strip_paren(callback);
+        let Expr::Closure(_, _, _, body, _) = callback else { return };
+        let value = match strip_paren(body) {
+            Expr::Block(None, false, block) => {
+                let [crate::parse::Stmt::Expr(value, false)] = block.stmts.as_slice() else { return };
+                strip_paren(value)
+            }
+            value => value,
+        };
+        let Expr::MethodCall(base, method, _, args, _) = value else { return };
+        if method != "map_err" || !matches!(args.as_slice(), [Expr::Closure(..)]) { return; }
+        if let Some(ty) = self.peek(base)
+            && !matches!(self.strip_refs(ty), Ty::Struct(id) if self.std_struct_name(id) == "Result")
+        {
+            return;
+        }
+        let captures = crate::ast_closure::free_vars(callback);
+        let key = callback as *const Expr as usize;
+        if !closure_value_uses(base, &captures, 0) {
+            self.bk.referent_copies.insert(key, vec![]);
+            return;
+        }
+
+        // A shared reference field passed by value carries the loans of
+        // the field's owner, not the callback's borrow of the binding.
+        let Expr::Call(f, inputs) = strip_paren(base) else { return };
+        let [input] = inputs.as_slice() else { return };
+        if !matches!(strip_paren(f), Expr::Path(None, _)) || closure_value_uses(f, &captures, 0) {
+            return;
+        }
+        let Expr::Field(owner, ..) = strip_paren(input) else { return };
+        let Expr::Path(None, path) = strip_paren(owner) else { return };
+        if !ident_of(path).is_some_and(|name| captures.iter().any(|n| n == name)) { return; }
+        let Some((place, Some(Ty::Ref(false, _)))) = self.bk_place(input) else { return };
+        let local = match self.bk.locals[place.local as usize].ty {
+            Ty::Ref(_, inner) => self.bk_copy_out_of(place.local, *inner),
+            _ => place.local,
+        };
+        self.bk.referent_copies.insert(key, vec![local]);
+    }
+
+    /// A direct slice selection in Option::and_then returns a borrow of
+    /// the captured collection. The option's payload may still be used
+    /// by a find predicate, which does not supply the returned element.
+    pub(crate) fn bk_selects_capture(&self, receiver: Ty, callback: &Expr) -> bool {
+        let Ty::Struct(id) = receiver else { return false };
+        if self.std_struct_name(id) != "Option" { return false; }
+        let Expr::Closure(_, params, _, body, _) = strip_paren(callback) else { return false };
+        let [(pat, _)] = params.as_slice() else { return false };
+        let Expr::MethodCall(object, name, _, args, _) = strip_paren(body) else { return false };
+        let owner = match (name.as_str(), args.as_slice()) {
+            ("first" | "last", []) => object,
+            ("find", [predicate]) if matches!(strip_paren(predicate), Expr::Closure(..)) => {
+                let Expr::MethodCall(xs, iter, _, no_args, _) = strip_paren(object) else { return false };
+                if iter != "iter" || !no_args.is_empty() || !self.prog.user_trait_methods(iter).is_empty() { return false; }
+                xs
+            }
+            _ => return false,
+        };
+        let Expr::Path(None, path) = strip_paren(owner) else { return false };
+        let Some(local) = ident_of(path) else { return false };
+        let mut inputs = vec![];
+        crate::ast_closure::pat_idents(pat, &mut inputs);
+        if inputs.iter().any(|n| n == local) || !self.prog.user_trait_methods(name).is_empty() { return false; }
+        match self.peek(owner).map(|ty| self.strip_refs(ty)) {
+            Some(Ty::Slice(_) | Ty::Array(..)) => true,
+            Some(Ty::Struct(sid)) => self.std_struct_name(sid) == "Vec",
+            _ => false,
+        }
+    }
+
     /// A by-value enum map can end the receiver's loans at the call if
     /// neither its unchanged variant nor its callback can return them.
     pub(crate) fn bk_enum_map_detached(&self, receiver: Ty, callback: &Expr) -> bool {
@@ -8857,7 +9251,11 @@ impl Cx<'_> {
                 if let Some(id) = self.fn_item(f) {
                     let user = self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from);
                     for (i, a) in args.iter().enumerate() {
-                        if (user && self.bk_ret_from(id, i)) || (i == 0 && self.bk_cow_borrows_input(id)) || self.bk_param_flows(id, i) {
+                        if matches!(strip_paren(a), Expr::Closure(..))
+                            && let Some(sources) = self.bk.returned_calls.get(&(a as *const Expr as usize))
+                        {
+                            out.extend_from_slice(sources);
+                        } else if (user && self.bk_ret_from(id, i)) || (i == 0 && self.bk_cow_borrows_input(id)) || self.bk_param_flows(id, i) {
                             self.bk_direct(a, out);
                         }
                     }
@@ -8940,6 +9338,8 @@ impl Cx<'_> {
                             crate::ast_closure::pat_idents(p, &mut v);
                             v.iter().all(|n| !mentions(body, n))
                         }));
+                    let made = made || name == "and_then" && args.len() == 1
+                        && rt.is_some_and(|ty| self.bk_selects_capture(ty, &args[0]));
                     if let Some(cs) = self.bk.referent_copies.get(&(e as *const Expr as usize)) {
                         // (a callback copying out of what a place receiver's references point to: those copies)
                         out.extend(cs.iter().map(|&c| Src::Local(c)));
@@ -8997,15 +9397,24 @@ impl Cx<'_> {
                 // (not an Option's or a Result's `map`, which calls it there: its result holds the closure's value only,
                 // none of what it captures where that value is made of none of them, `.map(|name| format!("{prefix}_{name}")
                 // .into())` to a `Cow<'a, str>` (bindgen's sanitized_name))
-                let option_map = name == "map" && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
+                let option_map = matches!(name.as_str(), "map" | "and_then") && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
                     Some(Ty::Struct(id)) if matches!(self.std_struct_name(id), "Option" | "Result"));
-                let value_apart = |a: &Expr| option_map && matches!(super::strip_paren(a), c @ Expr::Closure(_, _, _, body, _)
-                    if !closure_value_uses(body, &crate::ast_closure::free_vars(c), 0));
-                for a in args.iter().filter(|a| holds && !value_apart(a)) {
+                for a in args.iter().filter(|_| holds || option_map) {
+                    if option_map && let c @ Expr::Closure(_, _, _, body, _) = super::strip_paren(a) {
+                        if name == "and_then" && let Some(copies) = self.bk.referent_copies.get(&(c as *const Expr as usize)) {
+                            out.extend(copies.iter().copied().map(Src::Local));
+                            continue;
+                        }
+                        if !closure_value_uses(body, &crate::ast_closure::free_vars(c), 0) {
+                            continue;
+                        }
+                    }
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
-                        let eager_map = !self.bk.eager_callback_loans.is_empty() && option_map;
-                        if eager_map {
-                            out.extend(ls.iter().copied().filter(|loan| !self.bk.eager_callback_loans.contains(loan)).map(Src::Loan));
+                        if option_map {
+                            // The callback itself cannot escape. A copied reference
+                            // still carries the loans of the captured value.
+                            out.extend(ls.iter().copied().filter(|loan| !self.bk.eager_callback_loans.contains(loan))
+                                .filter_map(|loan| self.bk_unconfined(Src::Loan(loan))));
                         } else {
                             out.extend(ls.iter().copied().map(Src::Loan));
                         }
@@ -9120,6 +9529,20 @@ impl Cx<'_> {
                 // (`V { r: x, ..s }` of `V<'a>`, not of `V<'a, 'b>`: rustc relates s's regions to the result's by
                 // the fields it gives))
                 if let Some(b) = base {
+                    if let Some(fields) = self.bk_value_fields(b).filter(|f| f.shadow && !f.option) {
+                        let def = &self.prog.structs[fields.owner as usize];
+                        let before = out.len();
+                        for (index, (name, ty, _)) in def.fields.iter().enumerate() {
+                            if fs.iter().any(|(n, _)| n == name) || !has_refs(self.prog, *ty, 0) { continue; }
+                            let Some((_, source)) = fields.fields.iter().find(|(i, _)| *i == index) else {
+                                out.truncate(before);
+                                self.bk_direct(b, out);
+                                return;
+                            };
+                            out.push(*source);
+                        }
+                        return;
+                    }
                     let kept = sid.is_none_or(|s| {
                         let sd = &self.prog.structs[s as usize];
                         let (mut given, mut written) = (vec![], false);
@@ -9255,7 +9678,8 @@ impl Cx<'_> {
             bk.held_by = hb;
         }
         let nblocks = self.b.n_blocks();
-        let r = bk.check(nblocks, self.rg.closure.is_none()).or_else(|| {
+        let mut errors = bk.check(nblocks, self.rg.closure.is_none()).into_iter();
+        let r = errors.next().or_else(|| {
             if self.const_fn && !self.prog.const_trait_impl {
                 let probe = self.origin.line_base as usize >= super::CONST_CHECK_LINE - 1;
                 return super::const_drop::check(self.prog, &bk, nblocks, probe);
@@ -9264,7 +9688,26 @@ impl Cx<'_> {
         });
         self.bk = bk;
         match r {
-            Some(e) => Err(self.at(e.sp, e.msg)),
+            Some(e) => {
+                // Preserve the first diagnostic for cascades. Independent
+                // writes and live-at-drop errors name distinct places.
+                let code = |m: &str| {
+                    if m.starts_with("cannot assign to `") && m.contains("because it is borrowed") { Some("E0506") }
+                    else if m.ends_with("does not live long enough (dropped while still borrowed)") { Some("E0597") }
+                    else { None }
+                };
+                let Some(kind) = code(&e.msg) else { return Err(self.at(e.sp, e.msg)); };
+                let mut messages = vec![];
+                let mut seen = vec![];
+                for e in std::iter::once(e).chain(errors) {
+                    if code(&e.msg) != Some(kind) { continue; }
+                    let Some(name) = e.msg.split('`').nth(1) else { continue; };
+                    if seen.iter().any(|n| n == name) { continue; }
+                    seen.push(name.to_string());
+                    messages.push(self.at(e.sp, format!("{} ({kind})", e.msg)));
+                }
+                Err(messages.join("\n"))
+            }
             None => Ok(()),
         }
     }

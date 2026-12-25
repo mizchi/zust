@@ -607,6 +607,90 @@ fn ts_optional_fields() {
     assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
+/// `d/consumer.ts` runs with the TS files `ms` as they are, and is checked with tsc when it is available
+fn run_consumer(d: &Path, ms: &[&str]) {
+    for m in ms {
+        std::fs::write(d.join(format!("{m}.js")), format!("export * from './{m}.ts';")).unwrap();
+    }
+    std::fs::write(d.join("package.json"), "{ \"type\": \"module\" }\n").unwrap();
+    assert_eq!(node(d, "await import('./consumer.ts');"), "ok\n");
+    for m in ms {
+        std::fs::remove_file(d.join(format!("{m}.js"))).unwrap();
+    }
+    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
+    if Command::new(&tsc).arg("--version").output().is_err() {
+        eprintln!("skipped tsc: no tsc (set TSC)");
+        return;
+    }
+    let o = Command::new(&tsc)
+        .current_dir(d)
+        .args(["--strict", "--noEmit", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "--allowImportingTsExtensions", "consumer.ts"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
+/// tests/ts_alias: TS's names for other types (`type Id = number`, `type OnPick = (id: Id) => void`), read in fields and
+/// functions as what they stand for, and by name in the zsc file and in another that imports from it. The .d.ts keeps
+/// TS's names, but not in a type that TS does not export (consumer.ts runs, and is checked with tsc when it is available)
+#[test]
+fn ts_aliases() {
+    let d = out_dir("ts_alias");
+    let from = root().join("tests/ts_alias");
+    for f in ["ids.ts", "model.ts", "app.zsc", "lib.zsc", "consumer.ts"] {
+        std::fs::copy(from.join(f), d.join(f)).unwrap();
+    }
+    for f in ["app.zsc", "lib.zsc"] {
+        let o = zsc(&d.join(f), &d, &[]);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let dts = |f: &str| std::fs::read_to_string(d.join(f)).unwrap();
+    for (f, want) in [
+        ("app.d.ts", "import type { Id } from \"./ids.js\";\nimport type { Figure, Ids, Label, OnPick, Owner, Props, Span, Step, User } from \"./model.js\";"),
+        ("app.d.ts", "export interface Row {\n  id: number;\n  label: (string | undefined);\n  nick?: (string | null | undefined);\n  on?: ((id: number, tags: (readonly string[])) => void);\n"),
+        ("app.d.ts", "  readonly span?: Span | undefined;"),
+        // (`Nick` may be `null` in TS)
+        ("app.d.ts", "export declare function shown(n?: string | undefined): Label;"),
+        ("app.d.ts", "export declare function all(xs: Ids, f: OnPick): boolean;"),
+        ("lib.d.ts", "import type { Id } from \"./ids.js\";\nimport type { OnPick } from \"./model.js\";\n\nexport declare function entry(id: Id, on: OnPick): Entry;"),
+    ] {
+        assert!(dts(f).contains(want), "{f}: {want}\n{}", dts(f));
+    }
+    run_consumer(&d, &["model", "ids"]);
+}
+
+/// tests/ts_generic: TS's types with type parameters (`interface Page<T>`, `type Handler<E = string>`, a union), with their
+/// arguments in the zsc file and in TS's own types. In the .d.ts an `f64` in the arguments of TS's type is `number`
+#[test]
+fn ts_generics() {
+    let d = out_dir("ts_generic");
+    let from = root().join("tests/ts_generic");
+    for f in ["page.ts", "model.ts", "app.zsc", "lib.zsc", "consumer.ts"] {
+        std::fs::copy(from.join(f), d.join(f)).unwrap();
+    }
+    for f in ["app.zsc", "lib.zsc"] {
+        let o = zsc(&d.join(f), &d, &[]);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    let dts = |f: &str| std::fs::read_to_string(d.join(f)).unwrap();
+    for (f, want) in [
+        ("app.d.ts", "import type { Grid, Res, Saved, User, Users, Visit } from \"./model.js\";\nimport type { Handler, Maybe, Page, Pair, Series } from \"./page.js\";"),
+        ("app.d.ts", "export type State<T> = { kind: \"refused\"; why: string } | { kind: \"at\"; cell: Cell<T> };"),
+        // (the defaults are written out: `range: Pair<T>`, `owner?: Cell`)
+        ("app.d.ts", "export interface Cell<T> {\n  value: T;\n  on: ((event: T) => void);\n  range: ([first: T, second: T]);\n"),
+        ("app.d.ts", "  more?: Cell<T>;\n  owner?: Cell<User>;\n"),
+        ("app.d.ts", "export type Numbers = Page<number>;"),
+        ("app.d.ts", "export declare function half(x: f64): Res<number, string>;"),
+        ("app.d.ts", "export declare function ends(p: Pair<number, string>): Pair<string, number>;"),
+        ("app.d.ts", "export declare function or<T>(x: Maybe<T>, d: T): T;"),
+        // (`Entry` is the .zsc file's own)
+        ("lib.d.ts", "export declare function entry(p: Page<number>, on: (a0: f64) => void): Entry<f64>;"),
+    ] {
+        assert!(dts(f).contains(want), "{f}: {want}\n{}", dts(f));
+    }
+    run_consumer(&d, &["model", "page"]);
+}
+
 /// tests/shape: an enum with named fields, `@tag(kind)` and `= "circle"` is the discriminated union TS code writes, in
 /// the JS, the .d.ts (tests/shape/consumer.ts, checked with tsc when it is available), JSON, `==` and across to wasm.
 /// The members of a union read from TS go by their names
@@ -791,6 +875,149 @@ fn optional_fields() {
         .output()
         .unwrap();
     assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
+/// tests/records: records without a name, as values and as types, in JS, in wasm and in a native program, from another
+/// module, in JSX, and what TS sees of them
+#[test]
+fn anonymous_records() {
+    let d = out_dir("records");
+    std::fs::create_dir_all(d.join("js")).unwrap();
+    let from = root().join("tests/records");
+    std::fs::copy(from.join("consumer.ts"), d.join("consumer.ts")).unwrap();
+    // (`--all-js` is given a copy of its file)
+    std::fs::copy(from.join("shapes.zsc"), d.join("js/shapes.zsc")).unwrap();
+    for (f, out, flags) in [
+        ("main.zsc", d.clone(), &[][..]),
+        ("shapes.zsc", d.clone(), &[]),
+        ("params.zsc", d.clone(), &[]),
+        ("wasm.zsc", d.clone(), &[]),
+        ("ui.zsc", d.clone(), &[]),
+        ("main.zsc", d.join("js"), &["--all-js"]),
+        ("shapes.zsc", d.join("js"), &["--all-js"]),
+        ("params.zsc", d.join("js"), &["--all-js"]),
+        ("wasm.zsc", d.join("js"), &["--all-js"]),
+        ("native/app.zsc", d.join("app"), &["--target", "native"]),
+    ] {
+        let o = compare_build(&from.join(f), &out, flags);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    for out in [d.clone(), d.join("js")] {
+        let o = Command::new("node").arg(from.join("run.mjs")).arg(&out).output().unwrap();
+        assert!(o.status.success(), "{}: {}", out.display(), String::from_utf8_lossy(&o.stderr));
+    }
+    assert_eq!(String::from_utf8(Command::new(d.join("app")).output().unwrap().stdout).unwrap(), "k3 1k3 mz 12s 12 k\n2/3 1 ann 62\n");
+    let js = std::fs::read_to_string(d.join("ui.js")).unwrap();
+    assert!(js.contains("note: \"n\"") && js.contains("title: { a: p.text }.a"), "{js}");
+    assert!(js.contains("style: { color, padding: 4 }"), "{js}");
+    assert!(js.contains("style: { color }"), "{js}");
+    // a component's parameter is `props`, another function's `arg0`; a closure's pattern is in the parameter's place
+    assert!(js.contains("function Row(props) {\n  const { todo: { title }, onPick, n } = props;"), "{js}");
+    let js = std::fs::read_to_string(d.join("params.js")).unwrap();
+    assert!(js.contains("function title_of(arg0) {\n  const { title } = arg0;"), "{js}");
+    assert!(js.contains(".map(({ id }) => id)") && js.contains(".map(([n, s]) => "), "{js}");
+    let dts = std::fs::read_to_string(d.join("params.d.ts")).unwrap();
+    assert!(dts.contains("add(arg0: Pt, arg1: readonly [i32, i32], n: i32): i32;"), "{dts}");
+    let dts = std::fs::read_to_string(d.join("shapes.d.ts")).unwrap();
+    assert!(dts.contains("count(xs: readonly boolean[]): { readonly done: i32; readonly total: i32 };"), "{dts}");
+    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
+    if Command::new(&tsc).arg("--version").output().is_err() {
+        eprintln!("skipped tsc: no tsc (set TSC)");
+        return;
+    }
+    let o = Command::new(&tsc)
+        .current_dir(&d)
+        .args(["--strict", "--noEmit", "--skipLibCheck", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "consumer.ts"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
+/// tests/aliases: `type OnPick = (id: Id, name: String) => ()` is another name for the type, in JS, in wasm and in a
+/// native program, from another module (which may have one of the same name), in JSX, and in the `.d.ts`
+#[test]
+fn aliases_and_function_types() {
+    let d = out_dir("aliases");
+    std::fs::create_dir_all(d.join("js")).unwrap();
+    let from = root().join("tests/aliases");
+    std::fs::copy(from.join("consumer.ts"), d.join("consumer.ts")).unwrap();
+    // (`--all-js` is given a copy of its file)
+    std::fs::copy(from.join("lib.zsc"), d.join("js/lib.zsc")).unwrap();
+    for (f, out, flags) in [
+        ("lib.zsc", d.clone(), &[][..]),
+        ("main.zsc", d.clone(), &[]),
+        ("wasm.zsc", d.clone(), &[]),
+        ("ui.zsc", d.clone(), &[]),
+        ("lib.zsc", d.join("js"), &["--all-js"]),
+        ("main.zsc", d.join("js"), &["--all-js"]),
+        ("wasm.zsc", d.join("js"), &["--all-js"]),
+        ("native/main.zsc", d.join("app"), &["--target", "native"]),
+    ] {
+        let o = compare_build(&from.join(f), &out, flags);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
+    }
+    for out in [d.clone(), d.join("js")] {
+        let o = Command::new("node").arg(from.join("run.mjs")).arg(&out).output().unwrap();
+        assert!(o.status.success(), "{}: {}", out.display(), String::from_utf8_lossy(&o.stderr));
+    }
+    let o = Command::new(d.join("app")).output().unwrap();
+    assert!(o.status.success(), "app: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(String::from_utf8(o.stdout).unwrap(), "3 3 5 4 -1 6 5 0\n");
+    let dts = |f: &str| std::fs::read_to_string(d.join(f)).unwrap();
+    for (f, want) in [
+        ("lib.d.ts", "export type OnPick = (id: Id, name: string) => void;"),
+        ("lib.d.ts", "export type Handler<E> = (event: E) => string | undefined;"),
+        ("lib.d.ts", "export type Entry = Pair<string, Id>;"),
+        ("lib.d.ts", "  readonly onPick?: OnPick | undefined;"),
+        ("lib.d.ts", "export declare function entries(ts: readonly Todo[]): readonly Entry[];"),
+        ("main.d.ts", "import type { Handler, Id, OnPick, Todo } from \"./lib.js\";"),
+        ("main.d.ts", "export type Kids = readonly Tree[];"),
+        ("main.d.ts", "export type Step = (n: i32) => (m: i32) => i32;"),
+        ("main.d.ts", "{ readonly TAG: \"Go\"; readonly _0: Handler<string>; readonly _1: Id };"),
+        ("main.d.ts", "export declare function picked(on: OnPick, ids: readonly Id[]): void;"),
+        ("main.d.ts", "export declare function handled<E>(h: Handler<E>, e: E): Maybe;"),
+        ("main.d.ts", "inner(x?: { readonly $some: true; readonly _0: undefined } | i32 | undefined): Opt<i32>;"),
+        ("main.d.ts", "export declare function later(f: () => Id): Promise<Env>;"),
+        ("main.d.ts", "export declare function parens(x: i32, f: (a0: i32) => i32): i32;"),
+        ("main.d.ts", "export declare function one_of(p: readonly [i32]): i32;"),
+        ("ui.d.ts", "List(props: { readonly initial: Id; readonly todos: readonly Todo[] }): $ReactElement;"),
+    ] {
+        assert!(dts(f).contains(want), "{f}: {want}\n{}", dts(f));
+    }
+    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
+    if Command::new(&tsc).arg("--version").output().is_err() {
+        eprintln!("skipped tsc: no tsc (set TSC)");
+        return;
+    }
+    let o = Command::new(&tsc)
+        .current_dir(&d)
+        .args(["--strict", "--noEmit", "--skipLibCheck", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "consumer.ts"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
+/// `{ x }` is a block. Where a value is written, it was likely meant as a record
+#[test]
+fn a_block_of_one_name_is_warned_of() {
+    let d = out_dir("record-block");
+    let f = d.join("w.zsc");
+    let build = |src: &str| {
+        std::fs::write(&f, src).unwrap();
+        let o = zsc(&f, &d, &[]);
+        assert!(o.status.success(), "{src}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8(o.stderr).unwrap()
+    };
+    let e = build("export fn g(x: i32) -> i32 { let y = { x }; y }");
+    assert!(e.contains("a block with only `x` is `x`: write `x`, or `{ x, }` for a record"), "{e}");
+    // (with the error it leads to)
+    std::fs::write(&f, "fn k(r: { x: i32 }) -> i32 { r.x }\nexport fn g(x: i32) -> i32 { k({ x }) }").unwrap();
+    let e = String::from_utf8(zsc(&f, &d, &[]).stderr).unwrap();
+    assert!(e.contains("warning: a block with only `x`") && e.contains("expected { x: i32 }, found i32"), "{e}");
+    for src in ["export fn g(x: i32) -> i32 { if x > 0 { x } else { x } }", "export fn g(x: i32) -> { x: i32 } { let y = { x, }; y }"] {
+        let e = build(src);
+        assert!(!e.contains("warning"), "{e}");
+    }
 }
 
 /// tests/modules: app.zsc imports types, functions, an `@wasm fn` and a component from shapes.zsc. Each module is

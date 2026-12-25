@@ -21,6 +21,8 @@ pub type Id = u32;
 /// Where the names are that the tree holds without a position. (An editor's questions need them, nothing else does)
 #[derive(Default)]
 pub struct Names {
+    /// what the parser warns of
+    pub warnings: Vec<(Pos, String)>,
     /// an expression's: a record literal's fields, a closure's parameters, the name after `::`, a `for`'s variable, the
     /// `let mut`s of a block, the continuations of a `handle`, an assigned local
     pub expr: HashMap<Id, Vec<Pos>>,
@@ -46,7 +48,10 @@ pub enum TyS {
     /// `Int`, `Array<T>`, `Todo`, a generic parameter
     Name(String, Vec<TyS>, Pos),
     Tuple(Vec<TyS>),
-    Fn(Vec<TyS>, Box<TyS>),
+    /// `{ x: f64, note?: String }`: the fields, which are optional (each with its `T`), and where
+    Rec(Vec<(String, TyS, bool, Pos)>),
+    /// `(id: i32) => ()`: the parameters, each with its name ("" when none is written), and the result
+    Fn(Vec<(String, TyS)>, Box<TyS>),
     Unit,
 }
 
@@ -110,7 +115,8 @@ pub enum EK {
     Match(Box<Expr>, Vec<Arm>),
     Block(Vec<Stmt>, Option<Box<Expr>>),
     Closure(Vec<(String, Option<TyS>)>, Box<Expr>),
-    /// `Todo { done: true, ..t }`
+    /// `Todo { ...t, done: true }`. The name is empty in one without (`{ x: 1 }`), until [`desugar_methods`] writes that
+    /// of the type it was given
     Record(String, Vec<(String, Expr)>, Option<Box<Expr>>),
     Array(Vec<Expr>),
     Tuple(Vec<Expr>),
@@ -365,7 +371,8 @@ pub struct TsFrom {
     /// each member as the TS file writes it (`readonly tags: string[]`): a type the file does not export is declared
     /// again in the `.d.ts` with these, so it is the same type to TS
     pub members: Vec<String>,
-    /// the fields TS may hold a `null` in (`zip?: string | null`): (the variant, or "" of a record; the field in JS)
+    /// the fields TS may hold a `null` in (`zip?: string | null`): (the variant, or "" of a record; the field in JS, or
+    /// "" of another name for a type)
     pub nulls: Vec<(String, String)>,
     /// an enum's union as the file writes it (`"draft" | "published"`), for the same
     pub text: String,
@@ -414,6 +421,8 @@ pub enum Item {
     /// (`from`: read from a TS file by an `import type`, see tsimport.rs)
     /// (`optional`: the fields written `note?: T`: an `Option<T>` a literal may leave out)
     Record { name: String, params: Vec<String>, fields: Vec<(String, TyS)>, optional: Vec<String>, pos: Pos, from: Option<TsFrom> },
+    /// `type OnToggle = (id: i32) => ()`: another name for a type that is not a record's fields (those are a type of their own)
+    Alias { name: String, params: Vec<String>, ty: TyS, pos: Pos, from: Option<TsFrom> },
     /// `import type { User, Post } from "./model.ts";` (replaced by the records before checking, see tsimport.rs)
     /// `import { greet, Shape } from "./lib.zsc";` (`values`: functions too; replaced by the types and `extern`s of
     /// the other module before checking, see zscimport.rs)
@@ -427,7 +436,7 @@ pub enum Item {
     /// (`is_async`: written `async fn`: its callers get a `Promise<T>` of its result `T`, and its body may `await`)
     /// (`only`: written `@js fn` / `@native fn`: it runs only there, see target.rs)
     Fn { name: String, public: bool, wasm: bool, simd: bool, only: Option<Only>, relaxed: bool, is_async: bool, generics: Vec<String>, bounds: Vec<(String, String)>, args: Vec<(String, TyS)>, ret: Option<TyS>, body: Expr, pos: Pos },
-    /// `extern "react" fn useState<T>(init: T) -> (T, fn(T) -> ()) = "useState";`
+    /// `extern "react" fn useState<T>(init: T) -> (T, (next: T) => ()) = "useState";`
     /// (`zsc`: Some: an `export fn` of another zustscript module (zscimport.rs): its values are zustscript's, not converted
     /// as JS's are)
     Extern { name: String, module: Option<String>, generics: Vec<String>, args: Vec<TyS>, ret: TyS, js: String, pos: Pos, zsc: Option<ZscFn> },
@@ -484,7 +493,7 @@ pub fn with_prelude(items: Vec<Item>) -> Vec<Item> {
     let mut out = vec![];
     for (name, ps, vs) in PRELUDE {
         let taken = items.iter().any(|it| match it {
-            Item::Record { name: n, .. } => n == name,
+            Item::Record { name: n, .. } | Item::Alias { name: n, .. } => n == name,
             Item::Enum { name: n, variants, .. } => n == name || variants.iter().any(|v| vs.iter().any(|pv| pv.0 == v.0)),
             _ => false,
         });
@@ -583,9 +592,31 @@ pub fn desugar_methods(items: &mut [Item], info: &mut crate::check::Info) {
             each_expr_mut(body, &mut |e| next = next.max(e.id + 1));
         }
     }
+    // (`{ x, y }` as a pattern: of the type of what it takes apart)
+    fn name_pat(p: &mut Pat, info: &crate::check::Info) {
+        match p {
+            Pat::Record(n, fs, _, pos) => {
+                if n.is_empty()
+                    && let Some(t) = info.pat_rec.get(pos)
+                {
+                    n.clone_from(t);
+                }
+                fs.iter_mut().for_each(|f| name_pat(&mut f.1, info));
+            }
+            Pat::Tuple(ps) | Pat::Variant(_, _, ps, _) | Pat::Or(ps) => ps.iter_mut().for_each(|p| name_pat(p, info)),
+            _ => {}
+        }
+    }
     for it in items.iter_mut() {
         let Item::Fn { body, .. } = it else { continue };
         each_expr_mut(body, &mut |e| {
+            match &mut e.kind {
+                _ if info.pat_rec.is_empty() => {}
+                EK::Block(ss, _) => ss.iter_mut().for_each(|s| if let Stmt::Let(p, ..) = s { name_pat(p, info) }),
+                EK::Match(_, arms) => arms.iter_mut().for_each(|a| name_pat(&mut a.pat, info)),
+                EK::Handle(_, arms) => arms.iter_mut().for_each(|a| a.pats.iter_mut().for_each(|p| name_pat(p, info))),
+                _ => {}
+            }
             if let Some((fname, ft)) = info.method_fn.remove(&e.id) {
                 let EK::Method(recv, _, args) = std::mem::replace(&mut e.kind, EK::Break) else { unreachable!() };
                 let id = next;
@@ -605,6 +636,26 @@ pub fn desugar_methods(items: &mut [Item], info: &mut crate::check::Info) {
                 && matches!(info.callee.get(&e.id), Some(crate::check::Callee::Fn))
             {
                 e.kind = EK::Var(format!("{tn}${c}"));
+            }
+            // (`Stats { ...s }` of a record without a name: the fields one by one, read before those written are evaluated)
+            if let Some(names) = info.spread.remove(&e.id) {
+                let EK::Record(_, fs, base) = &mut e.kind else { unreachable!() };
+                let b = base.take().unwrap();
+                for (k, (f, t)) in names.into_iter().enumerate() {
+                    let (from, id) = (next, next + 1);
+                    next += 2;
+                    info.ty.insert(from, info.ty[&b.id].clone());
+                    info.callee.insert(from, info.callee[&b.id].clone());
+                    info.ty.insert(id, t);
+                    let x = Expr { id: from, pos: b.pos, kind: b.kind.clone() };
+                    fs.insert(k, (f.clone(), Expr { id, pos: b.pos, kind: EK::Field(Box::new(x), f) }));
+                }
+            }
+            if let EK::Record(n, ..) = &mut e.kind
+                && n.is_empty()
+                && let Some(crate::check::Ty::Named(t, _)) = info.ty.get(&e.id)
+            {
+                n.clone_from(t);
             }
             if info.implicit_some.remove(&e.id) {
                 let (id, some) = (next, next + 1);

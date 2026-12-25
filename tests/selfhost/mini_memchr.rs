@@ -27,9 +27,16 @@ impl<'h> Iterator for Iter<'h> {
 pub fn memchr_iter<'h>(n: u8, h: &'h [u8]) -> Iter<'h> {
     Iter { n, h, pos: 0 }
 }
+pub fn memchr2(a: u8, b: u8, h: &[u8]) -> Option<usize> {
+    memchr2_iter(a, b, h).next()
+}
+pub fn memchr3(a: u8, b: u8, c: u8, h: &[u8]) -> Option<usize> {
+    memchr3_iter(a, b, c, h).next()
+}
 pub struct Iter2<'h> {
     a: u8,
     b: u8,
+    c: u8,
     h: &'h [u8],
     pos: usize,
 }
@@ -39,7 +46,7 @@ impl<'h> Iterator for Iter2<'h> {
         while self.pos < self.h.len() {
             let i = self.pos;
             self.pos += 1;
-            if self.h[i] == self.a || self.h[i] == self.b {
+            if self.h[i] == self.a || self.h[i] == self.b || self.h[i] == self.c {
                 return Some(i);
             }
         }
@@ -47,7 +54,10 @@ impl<'h> Iterator for Iter2<'h> {
     }
 }
 pub fn memchr2_iter<'h>(a: u8, b: u8, h: &'h [u8]) -> Iter2<'h> {
-    Iter2 { a, b, h, pos: 0 }
+    memchr3_iter(a, b, b, h)
+}
+pub fn memchr3_iter<'h>(a: u8, b: u8, c: u8, h: &'h [u8]) -> Iter2<'h> {
+    Iter2 { a, b, c, h, pos: 0 }
 }
 pub mod memmem {
     pub fn find(h: &[u8], n: &[u8]) -> Option<usize> {
@@ -102,6 +112,9 @@ pub mod memmem {
     impl<'n> Finder<'n> {
         pub fn new<B: ?Sized + AsRef<[u8]>>(n: &'n B) -> Finder<'n> {
             Finder { n: n.as_ref() }
+        }
+        pub fn needle(&self) -> &[u8] {
+            self.n
         }
         pub fn find(&self, h: &[u8]) -> Option<usize> {
             find(h, self.n)

@@ -25,7 +25,7 @@ export fn w_effects(n: i32) -> i32 {
 // records: update with spread, filter and map pipelines
 type Todo = { id: i32, done: bool, weight: i32 }
 
-fn toggle(t: Todo) -> Todo { Todo { done: !t.done, ..t } }
+fn toggle(t: Todo) -> Todo { Todo { ...t, done: !t.done } }
 
 export fn w_records(n: i32) -> i32 {
   let mut todos = [];

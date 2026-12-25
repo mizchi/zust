@@ -8110,6 +8110,19 @@ impl Cx<'_> {
                 v
             }
         };
+        // A reference to Pin<Box<[T; N]>> borrows the pin for iteration,
+        // while references inside T keep their own lifetimes. For Pin<&[T]>
+        // the inner pointer also contributes one region before T's.
+        if matches!(e, Expr::MethodCall(_, name, ..) if name == "iter")
+            && let Ty::Struct(pin) = lt
+            && prog.is_prelude_pin(pin)
+            && let Some(sequence @ (Ty::Slice(_) | Ty::Array(..))) = prog.unchecked_index_pointee(lt, false)
+        {
+            if matches!(prog.structs[pin as usize].args.as_slice(), [Ty::Ref(..)]) && k < rtr.len() {
+                k += 1;
+            }
+            lt = sequence;
+        }
         let tree = if let (Ty::Struct(sid), Expr::MethodCall(_, name, _, _, _)) = (t, e)
             && name == "iter" && self.std_struct_name(sid) == "Iter"
             && matches!(lt, Ty::Slice(_) | Ty::Array(..))

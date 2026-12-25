@@ -1351,18 +1351,22 @@ pub struct File {
 
 // ---------------------------------------------------------------- Parsing
 
-/// Opening delimiters retained when parsing an item for unused_parens. The expression
+/// Opening delimiters retained when parsing an item for unused_parens and unused_braces. The expression
 /// keys identify the inner boxes owned by the returned syntax tree.
 #[derive(Default)]
 pub struct ParsedParens {
     pub expressions: crate::fxhash::FxMap<usize, usize>,
     pub patterns: Vec<usize>,
+    /// Single-line expression blocks, keyed by the statement allocation.
+    pub blocks: crate::fxhash::FxMap<usize, usize>,
+    pub array_lengths: Vec<usize>,
 }
 
 type ClosureRange = (Pos, std::ops::Range<usize>);
 
 pub struct Parser<'a> {
     parens: Option<Box<ParsedParens>>,
+    label_errors: Option<&'a mut Vec<Pos>>,
     closure_ranges: Option<&'a mut Vec<ClosureRange>>,
     macro_spans: Option<(&'a crate::macro_spans::MacroSpans, usize)>,
     /// A macro may capture syntax and discard it. Name resolution, type checks and
@@ -1516,7 +1520,8 @@ fn parse_file_recording(
     macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>, trait_member: bool,
 ) -> R<(File, Option<Box<ParsedParens>>)> {
     let toks = tokenize_source(src, fragment)?;
-    let mut p = Parser { parens, closure_ranges: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, trait_member, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
+    let mut labels = Vec::new();
+    let mut p = Parser { label_errors: (!fragment).then_some(&mut labels), parens, closure_ranges: None, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: !fragment, in_async: false, in_extern: false, trait_member, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
     let mut attrs = Vec::new();
     while p.is_punct("#") && p.peek_is(1, "!") {
         attrs.push(p.attr()?);
@@ -1526,6 +1531,10 @@ fn parse_file_recording(
         items.push(p.item()?);
     }
     p.require_struct_bases()?;
+    if let Some(labels) = p.label_errors && !labels.is_empty() {
+        return Err(labels.iter().map(|pos| format!("{}:{}: labels cannot use keyword names", pos.line, pos.col + 1))
+            .collect::<Vec<_>>().join("\n"));
+    }
     if !fragment && let Some(d) = p.deferred {
         return Err(format!("\u{7}{d}"));
     }
@@ -1538,7 +1547,7 @@ pub fn statement_ends(src: &str, starts: impl IntoIterator<Item = usize>) -> R<V
     let mut toks = tokenize(src)?;
     Ok(starts.into_iter().map(|start| {
         let i = toks.partition_point(|tok| (tok.lo as usize) < start);
-        let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
+        let mut p = Parser { label_errors: None, parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
         let end = if p.stmt().is_ok() && p.i > i {
             Some(p.toks.get(p.i).map_or(src.len(), |tok| tok.lo as usize))
         } else {
@@ -1562,7 +1571,7 @@ impl MacroStatements {
 
     pub(crate) fn statement_end(&mut self, start: usize) -> Option<usize> {
         let i = self.toks.partition_point(|tok| (tok.lo as usize) < start);
-        let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut self.toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
+        let mut p = Parser { label_errors: None, parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut self.toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
         let end = (p.stmt_mode(true).is_ok() && p.i > i)
             .then(|| p.toks.get(p.i).map_or(self.len, |tok| tok.lo as usize));
         self.toks = p.toks;
@@ -1611,7 +1620,7 @@ pub(crate) fn closure_field_separator(src: &str) -> Option<usize> {
 /// An include in expression position can lint and discard the remainder.
 pub(crate) fn expression_prefix(src: &str) -> Option<(Expr, usize)> {
     let toks = tokenize_source(src, true).ok()?;
-    let mut p = Parser { parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
+    let mut p = Parser { label_errors: None, parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks, i: 0, init_text: String::new(), base: Pos::default(), async_on: false, in_async: true, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
     let e = p.expr(true).ok()?;
     Some((e, p.toks.get(p.i).map_or(src.len(), |tok| tok.lo as usize)))
 }
@@ -1636,7 +1645,7 @@ pub(crate) fn parse_expr_with_closure_ranges(src: &str) -> R<(Expr, Vec<ClosureR
 
 fn parse_recording_closures(src: &str, base: Pos, fragment: bool, allow_struct: bool, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>, closure_ranges: Option<&mut Vec<ClosureRange>>) -> R<Expr> {
     let toks = tokenize(src)?;
-    let mut p = Parser { parens: None, closure_ranges, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
+    let mut p = Parser { label_errors: None, parens: None, closure_ranges, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
     let e = p.expr(allow_struct)?;
     if p.i < p.toks.len() {
         return Err(p.err("unexpected token after expression"));
@@ -1656,7 +1665,7 @@ pub fn parse_pat_guard_at(src: &str, base: Pos) -> Option<(Pat, Option<Expr>)> {
 
 pub(crate) fn parse_pat_guard_at_with_spans(src: &str, base: Pos, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> Option<(Pat, Option<Expr>)> {
     let toks = tokenize(src).ok()?;
-    let mut p = Parser { parens: None, closure_ranges: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
+    let mut p = Parser { label_errors: None, parens: None, closure_ranges: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
     // The first token must be valid at the start of a `pat` macro fragment.
     if p.is_punct("..=") {
         return None;
@@ -1828,11 +1837,11 @@ impl Parser<'_> {
         if let Some(t) = self.tok(0).filter(|t| t.kind == TokKind::Ident) {
             if reserved_kw(&t.text, true) {
                 let k = t.text.clone();
-                return Err(self.err(&format!("expected identifier, found keyword `{k}`")));
+                return Err(self.err_plain(&format!("expected identifier, found keyword `{k}`")));
             }
             if unused_kw(&t.text) {
                 let k = t.text.clone();
-                return Err(self.err(&format!("expected identifier, found reserved keyword `{k}`")));
+                return Err(self.err_plain(&format!("expected identifier, found reserved keyword `{k}`")));
             }
         }
         self.ident()
@@ -2587,7 +2596,7 @@ impl Parser<'_> {
             self.i += 1;
             let t = self.ty()?;
             if self.eat_punct(";") {
-                let n = self.array_length()?;
+                let n = self.array_length(true)?;
                 self.expect_close("]")?;
                 return Ok(Ty::Array(Box::new(t), Box::new(n)));
             }
@@ -2793,7 +2802,7 @@ impl Parser<'_> {
             let at = self.i;
             path = self.path(true)?;
             if !self.fragment {
-                constraint_check(&self.toks, &path, at)?;
+                constraint_check(&self.toks[..self.i], &path, at)?;
             }
         }
         if !self.eat_close_angle() {
@@ -3164,7 +3173,17 @@ impl Parser<'_> {
             let sub = if self.eat_punct("@") { Some(Box::new(self.pat_one()?)) } else { None };
             return Ok(Pat::Ident(r, m, n, sub));
         }
+        let start = self.i;
         let path = self.path(false)?;
+        if let [owner, _, ..] = path.segs.as_slice()
+            && !owner.args.is_empty() && !path.global
+            && (crate::types::Ty::prim(&owner.name).is_some() || owner.name == "str")
+            && let Some(arg) = self.toks[start..self.i].get(4)
+        {
+            // The first argument follows the builtin name and the three
+            // tokens of the turbofish opener.
+            return Err(format!("{}:{}: {}", arg.line, arg.col + 1, crate::ast_types::builtin_args_err(owner)));
+        }
         if self.is_punct("!") {
             self.i += 1;
             if path.literal_macro_name().is_some() {
@@ -3236,7 +3255,8 @@ impl Parser<'_> {
             let n = path.segs[0].name.clone();
             // (a keyword is no binding: `let extern = 0;`; `Self` / `self` are a unit struct and a receiver here)
             if reserved_kw(&n, false) {
-                return Err(self.err(&format!("expected identifier, found keyword `{n}`")));
+                let t = &self.toks[self.i - 1];
+                return Err(format!("{}:{}: expected identifier, found keyword `{n}`", t.line, t.col + 1));
             }
             // (`let box = 0;`: `box` starts a box pattern, whose pattern is missing)
             if n == "box" {
@@ -3648,10 +3668,24 @@ impl Parser<'_> {
     }
 
     /// rustc's `eat_label`: a lifetime where a label goes (`'static: loop`, `break '_`) whose name is a keyword, at it
-    fn keyword_label(&self) -> Option<String> {
-        let t = self.tok(0).filter(|t| t.kind == TokKind::Lifetime && !t.joint)?;
+    fn keyword_label(&mut self) -> R<bool> {
+        let Some(t) = self.toks.get(self.i).filter(|t| t.kind == TokKind::Lifetime && !t.joint) else { return Ok(false) };
         let n = &t.text[1..];
-        (n == "_" || reserved_kw(n, true) || unused_kw(n)).then(|| format!("{}:{}: labels cannot use keyword names", t.line, t.col + 1))
+        if !(n == "_" || reserved_kw(n, true) || unused_kw(n)) { return Ok(false); }
+        let Some(errors) = &mut self.label_errors else {
+            return Err(self.err_plain("labels cannot use keyword names"));
+        };
+        errors.push(Pos { line: t.line, col: t.col });
+        Ok(true)
+    }
+
+    fn jump_label(&mut self) -> R<Option<String>> {
+        if self.keyword_label()? {
+            // Already diagnosed as a label, so skip the lifetime keyword check.
+            self.i += 1;
+            return Ok(Some(self.toks[self.i - 1].text.clone()));
+        }
+        self.lifetime()
     }
 
     fn label(&mut self) -> Option<String> {
@@ -3829,9 +3863,17 @@ impl Parser<'_> {
     }
 
     /// An expression that must be a constant (E0572 for a `return` in it)
-    fn array_length(&mut self) -> R<Expr> {
+    fn array_length(&mut self, in_type: bool) -> R<Expr> {
         let start = self.i;
         let mut expr = self.const_expr()?;
+        if let Some(delims) = &mut self.parens
+            && let Expr::Block(None, false, block) = &expr
+            // Repeat expressions only lint braces around literal counts.
+            && (in_type || matches!(block.stmts.as_slice(), [Stmt::Expr(Expr::Lit(..), false)]))
+            && let Some(&open) = delims.blocks.get(&(block.stmts.as_ptr() as usize))
+        {
+            delims.array_lengths.push(open);
+        }
         if matches!(&expr, Expr::Block(None, _, _) | Expr::Const(_))
             && crate::ast_types::const_expr_text(&expr).is_none()
             && let Expr::Block(_, _, block) | Expr::Const(block) = &mut expr
@@ -3914,9 +3956,7 @@ impl Parser<'_> {
                 return Ok(Expr::Lit(t.text, lp));
             }
             TokKind::Lifetime => {
-                if let Some(e) = self.keyword_label() {
-                    return Err(e);
-                }
+                self.keyword_label()?;
                 let l = self.label();
                 if self.eat_ident("loop") {
                     let b = self.block()?;
@@ -3976,7 +4016,7 @@ impl Parser<'_> {
                     }
                     let first = self.expr(true)?;
                     if self.eat_punct(";") {
-                        let n = self.array_length()?;
+                        let n = self.array_length(false)?;
                         self.expect_close("]")?;
                         return Ok(Expr::Repeat(Box::new(first), Box::new(n)));
                     }
@@ -3993,7 +4033,14 @@ impl Parser<'_> {
                     self.expect_close("]")?;
                     return Ok(Expr::Array(v));
                 }
-                return Ok(Expr::Block(None, false, self.block()?));
+                let block = self.block()?;
+                if let Some(delims) = &mut self.parens
+                    && self.toks[self.i - 1].line == t.line
+                    && matches!(block.stmts.as_slice(), [Stmt::Expr(_, false)])
+                {
+                    delims.blocks.insert(block.stmts.as_ptr() as usize, t.lo as usize);
+                }
+                return Ok(Expr::Block(None, false, block));
             }
             TokKind::Punct => {
                 if t.text == "|" {
@@ -4102,6 +4149,10 @@ impl Parser<'_> {
                     }
                     let guard = if self.eat_ident("if") { Some(self.expr(true)?) } else { None };
                     if let Err(error) = self.expect_punct("=>") {
+                        if guard.is_none() && self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "+" | "-" | "*" | "/" | "%" | ".")) {
+                            let t = &self.toks[start];
+                            return Err(format!("{}:{}: expected a pattern, found an expression", t.line, t.col + 1));
+                        }
                         // In a guard a path followed by a brace can start a
                         // struct literal. Report an invalid first field there.
                         if guard.is_some() && self.is_open("{")
@@ -4114,6 +4165,9 @@ impl Parser<'_> {
                         if self.peek_is(0, "}") || guard.is_some() && self.is_punct(",") {
                             let t = &self.toks[start];
                             return Err(format!("{}:{}: `match` arm with no body", t.line, t.col + 1));
+                        }
+                        if guard.is_none() && let Some(t) = self.tok(0).filter(|t| t.kind == TokKind::Lit) {
+                            return Err(self.err_plain(&format!("expected one of `...`, `..=`, `..`, `=>`, `if`, or `|`, found `{}`", t.text)));
                         }
                         return Err(error);
                     }
@@ -4186,11 +4240,8 @@ impl Parser<'_> {
             "break" => {
                 let kw = self.pos();
                 self.i += 1;
-                if let Some(e) = self.keyword_label() {
-                    return Err(e);
-                }
                 let lp = self.pos();
-                let l = self.lifetime()?;
+                let l = self.jump_label()?;
                 let pos = if l.is_some() { lp } else { kw };
                 let v = if self.expr_follows() && !(self.is_open("{") && !ss) { Some(Box::new(self.expr(ss)?)) } else { None };
                 return Ok(Expr::Break(l, v, pos));
@@ -4198,11 +4249,8 @@ impl Parser<'_> {
             "continue" => {
                 let kw = self.pos();
                 self.i += 1;
-                if let Some(e) = self.keyword_label() {
-                    return Err(e);
-                }
                 let lp = self.pos();
-                let l = self.lifetime()?;
+                let l = self.jump_label()?;
                 return Ok(Expr::Continue(l.clone(), if l.is_some() { lp } else { kw }));
             }
             "let" => {
@@ -4888,7 +4936,7 @@ impl Parser<'_> {
                 let st = self.i;
                 let t = if self.is_ident("dyn") || self.is_ident("for") { self.ty()? } else { self.ty_no_bounds()? };
                 if !self.fragment && let Ty::Path(None, p) = &t {
-                    constraint_check(&self.toks, p, st)?;
+                    constraint_check(&self.toks[..self.i], p, st)?;
                 }
                 if self.i > st + 1 {
                     let higher_ranked = binder.iter().any(|arg| matches!(arg, GArg::Lifetime(l)
@@ -5844,8 +5892,13 @@ fn no_end_err(toks: &[Tok], at: usize) -> String {
 /// E0229: `<I as Foo<A = Bar>>::A`, `where T<Bogus = Foo>: A`, an associated item's constraint where a path names a
 /// type, or a trait it is not a bound of. st: the path's first token
 fn constraint_check(toks: &[Tok], p: &Path, st: usize) -> R<()> {
-    if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(..)))) {
-        return Err(constraint_err(toks, st));
+    if let Some(name) = p.segs.iter().flat_map(|s| &s.args).find_map(|a| match a {
+        GArg::Bind(name, _) => Some(name),
+        _ => None,
+    }) {
+        let at = (st + 1..toks.len()).find(|&i| toks[i].kind == TokKind::Ident && toks[i].text == *name
+            && toks.get(i + 1).is_some_and(|next| matches!(next.text.as_str(), "=" | ":" | "<"))).unwrap_or(st);
+        return Err(constraint_err(toks, at));
     }
     Ok(())
 }

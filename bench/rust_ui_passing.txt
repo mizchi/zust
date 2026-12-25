@@ -619,6 +619,7 @@ compile-fail	async-await/async-drop/ex-ice1.rs
 compile-fail	async-await/async-error-span.rs
 check-pass	async-await/async-fn-elided-impl-lifetime-parameter.rs
 compile-fail	async-await/async-fn-path-elision.rs
+run-pass	async-await/async-fn-size-moved-locals.rs
 run-pass	async-await/async-fn-size-uninit-locals.rs
 run-pass	async-await/async-fn-size.rs
 compile-fail	async-await/async-fn/closure-arg-type-mismatch.rs
@@ -849,6 +850,7 @@ compile-fail	async-await/unsized-across-await.rs
 compile-fail	async-await/unused-lifetime.rs
 compile-fail	attributes/ambiguous_derive_helpers.rs
 compile-fail	attributes/attr-bad-crate-attr.rs
+compile-fail	attributes/attr-eq-token-tree.rs
 compile-fail	attributes/attr-order-deprecated.rs
 compile-fail	attributes/attr-order-must-use.rs
 compile-fail	attributes/attrs-on-params.rs
@@ -860,10 +862,12 @@ compile-fail	attributes/check-builtin-attr-ice.rs
 compile-fail	attributes/check-cfg_attr-ice.rs
 compile-fail	attributes/cold-attribute-application-54044.rs
 compile-fail	attributes/crate-name-empty.rs
+compile-fail	attributes/crate-name-macro-call.rs
 compile-fail	attributes/crate-only-as-outer.rs
 compile-fail	attributes/crate-root-path-in-different-file.rs
 compile-fail	attributes/crate-type-delimited.rs
 compile-fail	attributes/crate-type-empty.rs
+compile-fail	attributes/crate-type-macro-call.rs
 compile-fail	attributes/crate-type-macro-empty.rs
 compile-fail	attributes/crate-type-macro-not-crate.rs
 compile-fail	attributes/crate-type-macro-not-found.rs
@@ -903,6 +907,7 @@ compile-fail	attributes/issue-90873.rs
 check-pass	attributes/key-value-expansion-scope-pass.rs
 compile-fail	attributes/key-value-expansion-scope.rs
 compile-fail	attributes/link-name-on-static.rs
+compile-fail	attributes/lint_on_root.rs
 compile-fail	attributes/main-removed-1.rs
 compile-fail	attributes/malformed-must_use.rs
 compile-fail	attributes/malformed-reprs.rs
@@ -932,6 +937,7 @@ build-pass	attributes/unsafe/unsafe-attributes.rs
 compile-fail	attributes/unsafe/unsafe-nonexistent-attribute.rs
 compile-fail	attributes/unsafe/unsafe-safe-attribute.rs
 compile-fail	attributes/unsafe/unsafe-safe-attribute_diagnostic.rs
+compile-fail	attributes/unused-item-in-attr.rs
 compile-fail	attributes/use-doc-alias-name.rs
 check-pass	attributes/used/used-not-dead-code-lint.rs
 run-pass	attributes/used_with_archive.rs
@@ -1740,6 +1746,7 @@ check-pass	cfg/expanded-cfg.rs
 compile-fail	cfg/invalid-cli-cfg-pred.rs
 compile-fail	cfg/nested-cfg-attr-conditional-compilation.rs
 compile-fail	cfg/path-kw-as-cfg-pred.rs
+compile-fail	cfg/reserved-macro-names-rename.rs
 run-pass	cfg/struct-field-empty.rs
 compile-fail	cfg/suggest-alternative-name-on-target.rs
 compile-fail	cfg/suggest-any-or-all.rs
@@ -2837,6 +2844,7 @@ compile-fail	consts/issue-104768.rs
 run-pass	consts/issue-105536-const-val-roundtrip-ptr-eq.rs
 check-pass	consts/issue-13837.rs
 run-pass	consts/issue-13902.rs
+compile-fail	consts/issue-16538.rs
 run-pass	consts/issue-17074.rs
 compile-fail	consts/issue-17458.rs
 run-pass	consts/issue-17718-borrow-interior.rs
@@ -3452,6 +3460,8 @@ compile-fail	dst/dst-bad-coerce2.rs
 compile-fail	dst/dst-bad-coerce3.rs
 compile-fail	dst/dst-bad-coerce4.rs
 compile-fail	dst/dst-bad-coercions.rs
+compile-fail	dst/dst-bad-deep-2.rs
+compile-fail	dst/dst-bad-deep.rs
 run-pass	dst/dst-coerce-rc.rs
 run-pass	dst/dst-coercions.rs
 run-pass	dst/dst-deref-mut.rs
@@ -4015,6 +4025,7 @@ compile-fail	feature-gates/feature-gate-cfg_overflow_checks.rs
 compile-fail	feature-gates/feature-gate-cfg_sanitize.rs
 compile-fail	feature-gates/feature-gate-cfg_target_object_format.rs
 compile-fail	feature-gates/feature-gate-cfg_ub_checks.rs
+compile-fail	feature-gates/feature-gate-cfi_encoding.rs
 compile-fail	feature-gates/feature-gate-check-nested-macro-invocation.rs
 compile-fail	feature-gates/feature-gate-clflushopt_target_feature.rs
 compile-fail	feature-gates/feature-gate-closure_lifetime_binder.rs
@@ -4024,6 +4035,7 @@ compile-fail	feature-gates/feature-gate-const-c-variadic.rs
 compile-fail	feature-gates/feature-gate-contracts.rs
 compile-fail	feature-gates/feature-gate-custom_attribute.rs
 compile-fail	feature-gates/feature-gate-custom_attribute2.rs
+compile-fail	feature-gates/feature-gate-custom_test_frameworks.rs
 compile-fail	feature-gates/feature-gate-decl_macro.rs
 compile-fail	feature-gates/feature-gate-deref_patterns.rs
 compile-fail	feature-gates/feature-gate-derive-coerce-pointee.rs
@@ -4087,6 +4099,7 @@ compile-fail	feature-gates/feature-gate-macro-guard-matcher.rs
 compile-fail	feature-gates/feature-gate-macro-metavar-expr-concat.rs
 compile-fail	feature-gates/feature-gate-marker_trait_attr.rs
 compile-fail	feature-gates/feature-gate-may-dangle.rs
+compile-fail	feature-gates/feature-gate-mgca-type-const-syntax.rs
 compile-fail	feature-gates/feature-gate-min_const_fn.rs
 compile-fail	feature-gates/feature-gate-more-qualified-paths.rs
 compile-fail	feature-gates/feature-gate-move_expr.rs
@@ -4161,6 +4174,7 @@ compile-fail	feature-gates/feature-gate-xop_target_feature.rs
 compile-fail	feature-gates/feature-gate-yeet_expr-in-cfg.rs
 compile-fail	feature-gates/feature-gate-yeet_expr.rs
 compile-fail	feature-gates/feature-gated-feature-in-macro-arg.rs
+compile-fail	feature-gates/issue-43106-gating-of-builtin-attrs-error.rs
 check-pass	feature-gates/issue-43106-gating-of-deprecated.rs
 compile-fail	feature-gates/issue-43106-gating-of-derive-2.rs
 compile-fail	feature-gates/issue-43106-gating-of-derive.rs
@@ -4551,6 +4565,7 @@ run-pass	generics/generic-tag.rs
 run-pass	generics/generic-temporary.rs
 check-pass	generics/generic-trait-method-params-2311.rs
 run-pass	generics/generic-tup.rs
+compile-fail	generics/generic-type-less-params-with-defaults.rs
 compile-fail	generics/generic-type-more-params-with-defaults.rs
 compile-fail	generics/generic-type-params-forward-mention.rs
 compile-fail	generics/generic-type-params-name-repr.rs
@@ -5137,6 +5152,9 @@ compile-fail	imports/extern-with-ambiguous-1.rs
 compile-fail	imports/extern-with-ambiguous-2.rs
 compile-fail	imports/extern-with-ambiguous-3.rs
 check-pass	imports/gensymed.rs
+compile-fail	imports/glob-conflict-cross-crate-1.rs
+compile-fail	imports/glob-conflict-cross-crate-2.rs
+compile-fail	imports/glob-conflict-cross-crate-3.rs
 check-pass	imports/glob-cycles.rs
 compile-fail	imports/glob-resolve1.rs
 run-pass	imports/global-path-resolution-drop.rs
@@ -5196,6 +5214,7 @@ compile-fail	imports/issue-114682-3.rs
 compile-fail	imports/issue-114682-4.rs
 compile-fail	imports/issue-114682-6.rs
 check-pass	imports/issue-119369.rs
+compile-fail	imports/issue-13404.rs
 compile-fail	imports/issue-1697.rs
 check-pass	imports/issue-18083.rs
 compile-fail	imports/issue-19498.rs
@@ -5286,6 +5305,7 @@ compile-fail	imports/private-std-reexport-suggest-public.rs
 compile-fail	imports/private-types-suggested-without-extern-crate-56175.rs
 compile-fail	imports/pub-reexport-empty.rs
 run-pass	imports/pub-use-link-errors-9968.rs
+compile-fail	imports/redundant-import-lang-prelude-attr.rs
 compile-fail	imports/redundant-import-lang-prelude.rs
 check-pass	imports/redundant-import-undetected-macro-use-prelude.rs
 run-pass	imports/reexport-star.rs
@@ -5309,6 +5329,7 @@ check-pass	imports/underscore-imports/intercrate.rs
 compile-fail	imports/underscore-imports/shadow.rs
 compile-fail	imports/underscore-imports/unused-2018.rs
 compile-fail	imports/unnamed_pub_trait.rs
+compile-fail	imports/unresolved-imports-used.rs
 compile-fail	imports/unresolved-seg-after-ambiguous.rs
 run-pass	imports/unused-cross-crate-import.rs
 run-pass	imports/unused-extern-crate.rs
@@ -6022,6 +6043,7 @@ check-pass	lint/issue-14837.rs
 build-pass	lint/issue-1866.rs
 check-pass	lint/issue-19102.rs
 run-pass	lint/issue-20343.rs
+compile-fail	lint/issue-17718-const-naming.rs
 compile-fail	lint/issue-30302.rs
 compile-fail	lint/issue-35075.rs
 check-pass	lint/issue-47775-nested-macro-unnecessary-parens-arg.rs
@@ -6106,6 +6128,7 @@ check-pass	lint/missing-copy-implementations-non-exhaustive.rs
 check-pass	lint/missing-debug-implementations-lint/impl-debug-for-project.rs
 check-pass	lint/missing-doc-unsugard-doc-attr-10853.rs
 check-pass	lint/missing-docs-private-trait.rs
+compile-fail	lint/must_not_suspend/feature-gate-must_not_suspend.rs
 check-pass	lint/must_not_suspend/gated.rs
 check-pass	lint/non-local-defs/convoluted-locals-131474-with-mods.rs
 check-pass	lint/non-local-defs/convoluted-locals-131474.rs
@@ -6178,6 +6201,7 @@ compile-fail	lint/suggestions.rs
 run-pass	lint/test-allow-dead-extern-static-no-warning.rs
 check-pass	lint/trivial-cast-ice.rs
 check-pass	lint/trivial-casts-dyn-any-issue-148219.rs
+compile-fail	lint/suspicious-double-ref-op.rs
 compile-fail	lint/trivial-casts.rs
 compile-fail	lint/trivial_casts.rs
 check-pass	lint/type-overflow.rs
@@ -6248,6 +6272,7 @@ compile-fail	lint/unused/must_use-array.rs
 compile-fail	lint/unused/must_use-pin.rs
 compile-fail	lint/unused/must_use-result-unit-uninhabited.rs
 compile-fail	lint/unused/must_use-trait.rs
+compile-fail	lint/unused/must_use-tuple.rs
 compile-fail	lint/unused/must_use-unit.rs
 run-pass	lint/unused/no-unused-parens-return-block.rs
 check-pass	lint/unused/underscore-capture-issue-149889.rs
@@ -7738,6 +7763,7 @@ compile-fail	parser/cfg-keyword-lifetime.rs
 compile-fail	parser/chained-comparison-suggestion.rs
 compile-fail	parser/char/whitespace-character-literal.rs
 compile-fail	parser/character-indexing-bug-in-splice-lines-69130.rs
+compile-fail	parser/circular_modules_main.rs
 compile-fail	parser/class-implements-bad-trait.rs
 compile-fail	parser/closure-return-syntax.rs
 compile-fail	parser/colon-in-tuple-struct.rs
@@ -7877,6 +7903,7 @@ compile-fail	parser/inverted-parameters.rs
 compile-fail	parser/issue-116781.rs
 compile-fail	parser/issue-12187-1.rs
 compile-fail	parser/issue-12187-2.rs
+compile-fail	parser/issues/circular-module-with-doc-comment-issue-97589/circular-module-with-doc-comment-issue-97589.rs
 compile-fail	parser/issues/closure-recovery-across-statements-issue-127223.rs
 compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-1.rs
 compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-2.rs
@@ -8073,6 +8100,7 @@ compile-fail	parser/issues/issue-87217-keyword-order/wrong-async.rs
 compile-fail	parser/issues/issue-87217-keyword-order/wrong-const-async-unsafe-abi.rs
 compile-fail	parser/issues/issue-87217-keyword-order/wrong-const-unsafe-abi.rs
 compile-fail	parser/issues/issue-87217-keyword-order/wrong-const.rs
+compile-fail	parser/issues/issue-87217-keyword-order/wrong-pub-const-unsafe-abi.rs
 compile-fail	parser/issues/issue-87217-keyword-order/wrong-unsafe-abi.rs
 compile-fail	parser/issues/issue-87217-keyword-order/wrong-unsafe.rs
 compile-fail	parser/issues/issue-87635.rs
@@ -8172,6 +8200,7 @@ check-pass	parser/macro/extern-abi-from-mac-literal-frag.rs
 compile-fail	parser/macro/issue-33569.rs
 compile-fail	parser/macro/issue-37113.rs
 compile-fail	parser/macro/issue-37234.rs
+compile-fail	parser/macro/kw-in-const-item-pos-recovery-149692.rs
 compile-fail	parser/macro/kw-in-item-pos-recovery-149692.rs
 compile-fail	parser/macro/kw-in-item-pos-recovery-151238.rs
 compile-fail	parser/macro/lit-err-in-macro.rs
@@ -8772,11 +8801,14 @@ check-pass	privacy/generic_struct_field_projection.rs
 run-pass	privacy/impl-privacy-cross-crate-1.rs
 run-pass	privacy/impl-privacy-cross-crate-2.rs
 check-pass	privacy/import-list-stem-visibility-issue-119126.rs
+compile-fail	privacy/imported-enum-is-private.rs
 compile-fail	privacy/inaccessible-private-fields-76077.rs
 compile-fail	privacy/inaccessible-private-fields-trailing-comma-149787.rs
 compile-fail	privacy/issue-111220-2-tuple-struct-fields-projection.rs
 compile-fail	privacy/issue-111220-tuple-struct-fields.rs
 build-pass	privacy/issue-117997.rs
+compile-fail	privacy/issue-11593.rs
+compile-fail	privacy/issue-119463.rs
 compile-fail	privacy/issue-13641.rs
 compile-fail	privacy/issue-17718-const-privacy.rs
 compile-fail	privacy/issue-29161.rs
@@ -8793,6 +8825,7 @@ build-pass	privacy/issue-92755.rs
 compile-fail	privacy/legacy-ctor-visibility.rs
 compile-fail	privacy/locally-pub-private-module-access.rs
 compile-fail	privacy/no-ice-on-inference-failure.rs
+compile-fail	privacy/non-exhaustive-with-private-fields-147513.rs
 run-pass	privacy/priv-impl-prim-ty.rs
 compile-fail	privacy/priv-in-bad-locations.rs
 compile-fail	privacy/privacy-in-paths.rs
@@ -8809,10 +8842,12 @@ compile-fail	privacy/private-field-access-in-mutex-54062.rs
 compile-fail	privacy/private-field-access-violation-3763.rs
 compile-fail	privacy/private-field-struct-construction-76077.rs
 compile-fail	privacy/private-field-ty-err.rs
+compile-fail	privacy/private-fields-diagnostic-issue-151408.rs
 compile-fail	privacy/private-impl-method.rs
 compile-fail	privacy/private-in-public-ill-formed.rs
 compile-fail	privacy/private-inferred-type-1.rs
 compile-fail	privacy/private-item-simple.rs
+compile-fail	privacy/private-method-cross-crate.rs
 compile-fail	privacy/private-method-inherited.rs
 run-pass	privacy/private-method-rpass.rs
 compile-fail	privacy/private-method.rs
@@ -8836,6 +8871,7 @@ run-pass	privacy/required-pub-in-blocks.rs
 check-pass	privacy/restricted/private-in-public.rs
 compile-fail	privacy/restricted/relative-2018.rs
 compile-fail	privacy/restricted/struct-literal-field.rs
+compile-fail	privacy/restricted/test.rs
 compile-fail	privacy/sealed-traits/false-sealed-traits-note.rs
 compile-fail	privacy/sealed-traits/private-trait-non-local.rs
 compile-fail	privacy/sealed-traits/private-trait.rs
@@ -8848,6 +8884,7 @@ compile-fail	privacy/suggest-making-field-public.rs
 compile-fail	privacy/suggest-new-projection-ice.rs
 compile-fail	privacy/trait-object-method-error.rs
 check-pass	privacy/trait_more_private_than_item.rs
+compile-fail	privacy/ufcs-cross-crate.rs
 compile-fail	privacy/union-field-privacy-1.rs
 compile-fail	privacy/union-field-privacy-2.rs
 compile-fail	privacy/unnameable_types.rs
@@ -8857,6 +8894,8 @@ check-pass	privacy/use-in-impl-scope-12729.rs
 compile-fail	privacy/useless-pub.rs
 check-pass	privacy/where-pub-type-impls-priv-trait.rs
 check-pass	proc-macro/allowed-signatures.rs
+compile-fail	privacy/xc-private-method.rs
+compile-fail	privacy/xc-private-method2.rs
 compile-fail	proc-macro/attribute.rs
 compile-fail	proc-macro/bad-projection.rs
 compile-fail	proc-macro/define-two.rs
@@ -8991,6 +9030,7 @@ compile-fail	recursion/recursion_limit/empty.rs
 compile-fail	recursion/recursion_limit/invalid-attribute-105700.rs
 compile-fail	recursion/recursion_limit/invalid_digit.rs
 compile-fail	recursion/recursion_limit/invalid_digit_type.rs
+compile-fail	recursion/recursion_limit/invalid_macro.rs
 compile-fail	recursion/recursion_limit/no-value.rs
 compile-fail	recursion/recursion_limit/overflow.rs
 compile-fail	recursion/recursion_limit/zero.rs
@@ -9734,6 +9774,7 @@ check-pass	rust-2018/uniform-paths/ambiguity-nested.rs
 check-pass	rust-2018/uniform-paths/ambiguity.rs
 check-pass	rust-2018/uniform-paths/block-scoped-shadow-nested.rs
 check-pass	rust-2018/uniform-paths/block-scoped-shadow.rs
+compile-fail	rust-2018/uniform-paths/cross-crate.rs
 compile-fail	rust-2018/uniform-paths/issue-54253.rs
 check-pass	rust-2018/uniform-paths/issue-55779.rs
 compile-fail	rust-2018/uniform-paths/issue-87932.rs
@@ -10933,6 +10974,7 @@ compile-fail	traits/const-traits/gate.rs
 check-pass	traits/const-traits/group-traits.rs
 compile-fail	traits/const-traits/ice-120503-async-const-method.rs
 compile-fail	traits/const-traits/macro-const-trait-bound-theoretical-regression.rs
+compile-fail	traits/const-traits/partial/attr-gate.rs
 check-pass	traits/const-traits/static-const-trait-bound.rs
 check-pass	traits/const-traits/trait-method-ptr-in-consts-ice.rs
 compile-fail	traits/const-traits/trivial-const-ice-149278.rs

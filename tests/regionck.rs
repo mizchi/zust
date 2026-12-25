@@ -3,6 +3,121 @@
 use zustc::{Options, Session};
 
 #[test]
+fn temporary_receiver_keeps_only_the_result_fields_loan_after_the_call() {
+    let source = include_str!("acg/temporary_receiver_loans.rs");
+    let valid = check(source);
+    assert!(valid.is_empty(), "{valid:?}");
+    for invalid in [
+        source.replace(".get(0)?", ".get(ret.len())?"),
+        source.replace("impl<'a, 'b,", "impl<'a: 'b, 'b,"),
+        source.replace("Context<'a, 'b, T> {\n    fn get", "Context<'b, 'b, T> {\n    fn get"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|(_, d)| d.contains("borrow")), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn stores_across_cell_handles_constrain_the_same_contents() {
+    let program = |make: &str, store: &str, read: &str| format!(r#"
+use std::cell::RefCell;
+use std::rc::Rc;
+fn main() {{
+    let c = Rc::new(RefCell::new(None::<&String>));
+    let d = {make};
+    {{
+        let local = String::new();
+        {store}
+    }}
+    {read}
+}}"#);
+    let read = r#"println!("{:?}", c.borrow());"#;
+    let write = "*d.borrow_mut() = Some(&local);";
+    for (make, store) in [
+        ("c.clone()", write),
+        ("Rc::clone(&c)", "let mut guard = d.borrow_mut(); *guard = Some(&local);"),
+        ("c.clone().clone()", "*d.try_borrow_mut().unwrap() = Some(&local);"),
+        ("c.clone()", "d.borrow_mut().replace(&local);"),
+        ("c.clone()", "d.replace(Some(&local));"),
+        ("&c", write),
+    ] {
+        let ds = check(&program(make, store, read));
+        assert!(ds.iter().any(|(line, msg)| *line == 9 && msg.contains("`local` does not live long enough")), "{make}, {store}: {ds:?}");
+    }
+    let reversed = program("c.clone()", "*c.borrow_mut() = Some(&local);", "drop(d.borrow());");
+    let ds = check(&reversed);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("`local` does not live long enough")), "{ds:?}");
+    let push = program("c.clone()", "d.borrow_mut().push(&local);", read).replace("None::<&String>", "Vec::new()");
+    let ds = check(&push);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("`local` does not live long enough")), "{ds:?}");
+    let ds = check("fn f<'a>(c: &std::cell::RefCell<Option<&'a String>>) {
+        let local = String::new();
+        *c.borrow_mut() = Some(&local);
+    } fn main() {}");
+    assert!(ds.iter().any(|(_, msg)| msg.contains("`local` does not live long enough")), "{ds:?}");
+    for valid in [
+        program("Rc::new(RefCell::new(None::<&String>))", write, read),
+        program("c.clone()", write, ""),
+        program("c.clone()", &format!("{write} {read}"), ""),
+    ] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{valid}: {ds:?}");
+    }
+}
+
+#[test]
+fn recursive_cell_loans_and_independent_writes_report_each_place() {
+    let cycle = r#"use std::cell::Cell;
+struct D<'a>(Cell<Option<&'a D<'a>>>);
+impl Drop for D<'_> { fn drop(&mut self) {} }
+fn main() {
+    let d1 = D(Cell::new(None));
+    let d2 = D(Cell::new(None));
+    d1.0.set(Some(&d2));
+    d2.0.set(Some(&d1));
+}"#;
+    errors_at(cycle, &[(7, "`d2` does not live long enough"), (8, "`d1` does not live long enough")], "cycle");
+    errors_at(&cycle.replace("d1.0.set(Some(&d2));", ""), &[(8, "(E0597)")], "only the later drop");
+    errors_at(&cycle.replace("impl Drop for D<'_> { fn drop(&mut self) {} }", ""), &[], "no destructor");
+    errors_at(r#"fn main() {
+    let mut x = 1;
+    let a = &x;
+    x = 2;
+    println!("{}", a);
+    let mut y = 1;
+    let b = &y;
+    y = 2;
+    println!("{}", b);
+}"#, &[(4, "(E0506)"), (8, "(E0506)")], "independent assignments");
+    errors_at(r#"use std::cell::Cell;
+struct V<'a> { cell: Cell<Option<&'a String>>, text: String }
+impl Drop for V<'_> { fn drop(&mut self) {} }
+fn main() {
+    let d = V { cell: Cell::new(None), text: String::new() };
+    d.cell.set(Some(&d.text));
+}"#, &[(6, "destructor runs (E0713)")], "field still borrowed at drop");
+}
+
+#[test]
+fn struct_update_keeps_only_the_inherited_regions() {
+    let program = |init: &str, result: &str| format!("struct V<'a, 'b> {{ r: &'a String, q: &'b String }}
+fn f<'a>(a: &'a String) -> V<'a, 'a> {{
+    let local = String::new();
+    let mut s = V {{ {init} }};
+    {result}
+}}
+fn main() {{}}");
+    for result in ["V { r: a, ..s }", "let v = V { r: a, ..s }; v"] {
+        let valid = check(&program("r: &local, q: a", result));
+        assert!(valid.is_empty(), "{valid:?}");
+        for init in ["r: a, q: &local", "r: &local, q: &local"] {
+            errors_at(&program(init, result), &[(5, "(E0515)")], "inherited field");
+        }
+        errors_at(&program("r: &local, q: a", &format!("s.q = &local; {result}")), &[(5, "(E0515)")], "mutated base");
+    }
+}
+
+#[test]
 fn named_variant_pattern_preserves_field_regions() {
     let src = r#"
 enum Ticket<'a, 'b> {
@@ -9258,15 +9373,15 @@ fn part99_generic_structs_that_cannot_hold_this_bodys_closures() {
     // parameter is the caller's, never the type of a closure this body makes (cordyceps' `self.try_lock_consumer().map(|_|
     // Consumer { q: self })` in `impl<T> MpscQueue<T>`, rustc 1.97 accepts each))
     errors_at("pub struct Q<T> {\n    v: T,\n    locked: bool,\n}\npub struct Consumer<'a, T> {\n    q: &'a Q<T>,\n}\nimpl<T> Q<T> {\n    fn try_lock_consumer(&self) -> Option<()> {\n        if self.locked { None } else { Some(()) }\n    }\n    pub fn try_consume(&self) -> Option<Consumer<'_, T>> {\n        self.try_lock_consumer().map(|_| Consumer { q: self })\n    }\n}\npub struct E<'a, T> {\n    r: &'a T,\n    n: u8,\n}\npub fn d<'a, T>(t: &'a T) -> Option<E<'a, T>> {\n    let n = 3u8;\n    Some(()).map(|_| E { r: t, n })\n}\nfn main() {}\n", &[], "generic");
-    // (one whose field holds the closure itself, or a boxed one, still borrows what it captures: zustc reports it at
-    // both closures of each line, rustc once, on the line)
-    errors_at("pub struct W<F> {\n    f: F,\n}\npub fn b() -> Option<W<impl Fn() -> u8>> {\n    let x = 1u8;\n    Some(()).map(|_| W { f: || x })\n}\npub struct D<'a> {\n    f: Box<dyn Fn() -> u8 + 'a>,\n}\npub fn c<'a>(_v: &'a u8) -> D<'a> {\n    let x = 1u8;\n    Some(()).map(|_| D { f: Box::new(|| x) }).unwrap()\n}\nfn main() {}\n", &[(6, "closure may outlive"), (6, "closure may outlive"), (13, "closure may outlive"), (13, "closure may outlive")], "closure");
+    // (one whose field holds the closure itself, or a boxed one, still borrows what it captures: only the inner
+    // closure escapes the map call and triggers E0373, as in rustc)
+    errors_at("pub struct W<F> {\n    f: F,\n}\npub fn b() -> Option<W<impl Fn() -> u8>> {\n    let x = 1u8;\n    Some(()).map(|_| W { f: || x })\n}\npub struct D<'a> {\n    f: Box<dyn Fn() -> u8 + 'a>,\n}\npub fn c<'a>(_v: &'a u8) -> D<'a> {\n    let x = 1u8;\n    Some(()).map(|_| D { f: Box::new(|| x) }).unwrap()\n}\nfn main() {}\n", &[(6, "closure may outlive"), (13, "closure may outlive")], "closure");
     // (fields of the prelude's types and raw pointers, read by their instances' fields too: cordyceps' `MpscQueue<T>`
     // with `AtomicPtr<T>`, `UnsafeCell<*mut T>` and `NonNull<T>` fields, rustc 1.97 accepts it)
     errors_at("use std::cell::UnsafeCell;\nuse std::ptr::NonNull;\nuse std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};\npub struct Links<T> {\n    next: AtomicPtr<T>,\n}\npub unsafe trait Linked<L> {\n    type Handle;\n}\n#[repr(align(64))]\npub struct CachePadded<T>(T);\npub struct MpscQueue<T: Linked<Links<T>>> {\n    head: CachePadded<AtomicPtr<T>>,\n    tail: CachePadded<UnsafeCell<*mut T>>,\n    has_consumer: CachePadded<AtomicBool>,\n    stub_is_static: bool,\n    stub: NonNull<T>,\n}\npub struct Consumer<'q, T: Linked<Links<T>>> {\n    q: &'q MpscQueue<T>,\n}\nimpl<T: Linked<Links<T>>> MpscQueue<T> {\n    fn try_lock_consumer(&self) -> Option<()> {\n        if self.has_consumer.0.swap(true, Ordering::AcqRel) { None } else { Some(()) }\n    }\n    pub fn try_consume(&self) -> Option<Consumer<'_, T>> {\n        self.try_lock_consumer().map(|_| Consumer { q: self })\n    }\n}\nfn main() {}\n", &[], "prelude fields");
-    // (a prelude type whose type argument is the closure still holds it (rustc 1.97's E0597 at lines 4 and 8): zustc
-    // reports it at both closures of each line, as the constructor's result holds its argument of a type parameter)
-    errors_at("use std::cell::{Cell, UnsafeCell};\npub fn a() -> Option<Cell<impl Fn() -> u8>> {\n    let x = 1u8;\n    Some(()).map(|_| Cell::new(|| x))\n}\npub fn b() -> Option<UnsafeCell<impl Fn() -> u8>> {\n    let x = 1u8;\n    Some(()).map(|_| UnsafeCell::new(|| x))\n}\nfn main() {}\n", &[(4, "closure may outlive"), (4, "closure may outlive"), (8, "closure may outlive"), (8, "closure may outlive")], "prelude closure");
+    // (a prelude type whose type argument is the closure still holds it (rustc 1.97's E0597 at lines 4 and 8).
+    // As above, only the inner closure escapes the map call.)
+    errors_at("use std::cell::{Cell, UnsafeCell};\npub fn a() -> Option<Cell<impl Fn() -> u8>> {\n    let x = 1u8;\n    Some(()).map(|_| Cell::new(|| x))\n}\npub fn b() -> Option<UnsafeCell<impl Fn() -> u8>> {\n    let x = 1u8;\n    Some(()).map(|_| UnsafeCell::new(|| x))\n}\nfn main() {}\n", &[(4, "closure may outlive"), (8, "closure may outlive")], "prelude closure");
 }
 
 #[test]
@@ -12433,9 +12548,15 @@ fn part131_ranges_as_values() {
     part118_cases(&[
         ("fn f() -> u8 {\n    let r = 0..3u8;\n    let s = 1..=4u8;\n    r.start + r.end + *s.start() + *s.end() + (0..5usize).len() as u8\n}\n", None, None),
         ("fn f() -> u32 {\n    let range = 0..1;\n    let r = range;\n    let x = range.start;\n    x + r.end\n}\n", Some((4, "use of moved value")), Some((4, "use of moved value"))),
-        ("fn f() -> i32 {\n    let r = {\n        let a = 42;\n        let b = 42;\n        &a..&b\n    };\n    *r.start + *r.end\n}\n", Some((5, "`a` does not live long enough")), Some((5, "`a` does not live long enough"))),
         ("fn f(v: &[u8]) -> &[u8] {\n    let r = 1..v.len();\n    &v[r]\n}\n", None, None),
     ]);
+    for edition in [2021, 2024] {
+        let ds = check_ed("fn f() -> i32 {\n    let r = {\n        let a = 42;\n        let b = 42;\n        &a..&b\n    };\n    *r.start + *r.end\n}\nfn main() {}", edition);
+        assert_eq!(ds.len(), 2, "{ds:?}");
+        for ((line, msg), name) in ds.iter().zip(["a", "b"]) {
+            assert!(*line == 5 && msg.contains(&format!("`{name}` does not live long enough")) && msg.contains("(E0597)"), "{ds:?}");
+        }
+    }
 }
 
 #[test]
@@ -25997,6 +26118,44 @@ fn run() {
         (src, err, err),
         (&src.replace("'static ", ""), None, None),
         (&src.replace("*out = &a", "*out = &[1, 2]"), None, None),
+    ]);
+}
+
+#[test]
+fn coercing_a_copied_inner_reference_still_borrows_its_owner() {
+    let src = r#"fn find<'a>() -> Option<&'a str> {
+    let text = String::from("local");
+    let values = vec![&text];
+    for v in &values { return Some(v); }
+    None
+}
+"#;
+    let err = Some((4, "cannot return a reference to a local variable"));
+    part118_cases(&[
+        (src, err, err),
+        (&src.replace("str>", "[u32]>").replace("String::from(\"local\")", "vec![1u32]"), err, err),
+    ]);
+}
+
+#[test]
+fn extend_from_slice_keeps_element_borrows_after_moving_the_source() {
+    let src = r#"fn run() {
+    let mut values = Vec::new();
+    {
+        let text = String::from("hi");
+        let source = Some(vec![text.as_str()]);
+        if let Some(ref items) = source {
+            values.extend_from_slice(items);
+        }
+        drop(source);
+    }
+    println!("{}", values[0]);
+}
+"#;
+    let err = Some((5, "does not live long enough"));
+    part118_cases(&[
+        (src, err, err),
+        (&src.replace("text.as_str()", r#""hello""#), None, None),
     ]);
 }
 

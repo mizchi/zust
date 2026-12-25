@@ -38,7 +38,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool, has_
     {
         return true;
     }
-    if attrs && has_use && edition >= 2018 && (has(b"use inline") || has(b"use rustfmt") || has(b"use clippy")) {
+    if has_use && edition >= 2018 && (has(b"as cfg") || attrs && (has(b"use inline") || has(b"use ignore") || has(b"use rustfmt") || has(b"use clippy"))) {
         return true;
     }
     if has_bang && has_use && has(b"use ") && (has(b"macro_export") || has(b"::*") && (has(b"macro_rules") || has(b"prelude"))) {
@@ -73,7 +73,8 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool, has_
         if let Some(rest) = input.strip_prefix("allow") {
             let args = rest.trim_start();
             return args.starts_with(['[', '{', ':']) || args.strip_prefix('(').is_some_and(|args| {
-                args.split(')').next().is_some_and(|list| list.contains(['-', ':', '=', '(']))
+                args.split(')').next().is_some_and(|list| list.contains(['-', ':', '=', '(', '/'])
+                    || list.split(',').any(|entry| entry.trim().contains(char::is_whitespace)))
             });
         }
         input.starts_with("deny") || input.starts_with("forbid") || input.starts_with("warn")
@@ -82,7 +83,8 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool, has_
             || input.starts_with('/') || input.starts_with("cfg_attr")
             || input.starts_with("doc") && input[3..].trim_start().strip_prefix('=').is_some_and(|s| s.trim_start().starts_with('$'))
             || input.starts_with("macro_use") || input.starts_with("target_feature") || input.starts_with("track_caller")
-            || input.starts_with("deprecated") || input.starts_with("link(") || input.starts_with("crate_type")
+            || input.starts_with("deprecated") || input.starts_with("link(") || input.starts_with("crate_type") || input.starts_with("crate_name")
+            || input.starts_with("recursion_limit") || input.starts_with("type_length_limit")
             || input.starts_with("inline") && input.split_once(']').is_some_and(|(_, tail)| {
                 let tail = tail.trim_start();
                 tail.starts_with("struct") || tail.starts_with("enum") || tail.starts_with("union")
@@ -288,6 +290,10 @@ fn entry_point(src: &str) -> bool {
     })
 }
 
+pub(super) fn prelude_attribute(name: &str) -> bool {
+    matches!(name, "allow" | "warn" | "deny" | "forbid" | "expect" | "ignore" | "inline" | "deprecated")
+}
+
 pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Option<String> {
     let migration = edition < 2024 && (src.contains("keyword_idents") || src.contains("_compatibility"));
     let paths = edition < 2018 && (src.contains("absolute_paths_not_starting_with_crate") || src.contains("rust_2018_compatibility"));
@@ -309,7 +315,7 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
     if src.contains("missing_copy_implementations") && let Some(issue) = missing_copy(src) {
         return Some(issue);
     }
-    let unused_unsafe = src.contains("unused_unsafe");
+    let unused_unsafe = src.contains("unsafe") && (src.contains("unused") || src.contains("warnings"));
     let has_imports = src.contains("use ");
     let shadows_derive = src.contains("as derive");
     let snake_modules = src.contains("non_snake_case") || src.contains("nonstandard_style");
@@ -347,12 +353,18 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
         }
         // Built-in attributes and tool modules can be named in imports,
         // but invoking them through an alias is not allowed.
-        if name == "use" && edition >= 2018 && matches!(next, "inline" | "rustfmt" | "clippy") && word(k + 2) == "as"
+        if name == "use" && edition >= 2018 && matches!(next, "inline" | "ignore" | "cfg_attr" | "non_exhaustive" | "rustfmt" | "clippy") && word(k + 2) == "as"
             && !(0..tokens.len()).any(|j| matches!(word(j), "mod" | "crate" | "macro") && word(j + 1) == next)
         {
+            let attr = !matches!(next, "rustfmt" | "clippy");
+            let alias = word(k + 3);
+            if attr && matches!(alias, "cfg" | "cfg_attr") && alias != next {
+                let pos = crate::parse::pos_at(src, tokens[k + 3].1, crate::parse::Pos { line: 1, col: 0 });
+                return Some(format!("{}:{}: name `{alias}` is reserved in attribute namespace", pos.line, pos.col + 1));
+            }
             let ends = close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens));
             let end = (0..k).rev().find(|&j| word(j) == "{" && ends[j] > k).map_or(tokens.len(), |j| ends[j]);
-            builtin_imports.push((word(k + 3), end, next == "inline"));
+            builtin_imports.push((alias, end, attr));
         }
         if name == "[" && prev == "#" {
             for &(alias, end, attr) in &builtin_imports {
@@ -492,6 +504,19 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                 if attr == "inline" && matches!(word(i), "struct" | "enum" | "union") {
                     return issue(k, &format!("the `inline` attribute cannot be used on {}s", word(i)));
                 }
+                // A lint list takes paths, with an optional trailing reason.
+                // Check the tokens before whitespace is removed from lint names.
+                if matches!(attr, "allow" | "warn" | "deny" | "forbid" | "expect") && word(k + 2) == "(" {
+                    let mut j = k + 3;
+                    while j + 1 < ends[k + 2] {
+                        if matches!(word(j), "(" | "{" | "[") { j = ends[j].saturating_add(1); continue; }
+                        if tokens[j].0 == 0 && tokens[j + 1].0 == 0 {
+                            let pos = crate::parse::pos_at(src, tokens[j + 1].1, crate::parse::Pos { line: 1, col: 0 });
+                            return Some(format!("{}:{}: expected one of `(`, `,`, `::`, or `=`, found `{}`", pos.line, pos.col + 1, word(j + 1)));
+                        }
+                        j += 1;
+                    }
+                }
                 if matches!(attr, "deprecated" | "link") && word(k + 2) == "(" {
                     let mut j = k + 3;
                     while j + 3 < ends[k] {
@@ -502,11 +527,18 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                         j += 1;
                     }
                 }
-                if matches!(attr, "crate_type" | "crate_name") && word(k + 2) == "="
-                    && word(k + 4) == "!" && word(i) == "macro_rules" && word(i + 2) == word(k + 3)
-                    && !src[..tokens[k].1].contains("macro_rules")
-                {
-                    return issue(k, &format!("cannot find macro `{}` in this scope", word(k + 3)));
+                if matches!(attr, "crate_type" | "crate_name" | "recursion_limit" | "type_length_limit") && word(k + 2) == "=" && word(k + 4) == "!" {
+                    // Crate identity must be a literal even if a macro of
+                    // this name would otherwise be available for expansion.
+                    if prev == "!" {
+                        let pos = crate::parse::pos_at(src, tokens[k + 3].1, crate::parse::Pos { line: 1, col: 0 });
+                        return Some(format!("{}:{}: attribute value must be a literal", pos.line, pos.col + 1));
+                    }
+                    if word(i) == "macro_rules" && word(i + 2) == word(k + 3)
+                        && !src[..tokens[k].1].contains("macro_rules")
+                    {
+                        return issue(k, &format!("cannot find macro `{}` in this scope", word(k + 3)));
+                    }
                 }
                 // A macro definition is gone by the time gated_attr checks other items.
                 if word(i) == "macro_rules" && word(k + 1).starts_with("rustc_") && !src.contains("rustc_attrs") {
@@ -528,11 +560,12 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             continue;
         }
         let pos = tokens[k].1;
-        let error = |msg: &str| {
+        let error_at = |pos: usize, msg: &str| {
             let line = src[..pos].matches('\n').count() + 1;
             let col = pos - src[..pos].rfind('\n').map_or(0, |p| p + 1) + 1;
             Some(format!("{line}:{col}: {msg}"))
         };
+        let error = |msg: &str| error_at(pos, msg);
         if edition >= 2021 && name == "." && next == "." && word(k + 2) == "."
             && tokens[k].2 == tokens[k + 1].1 && tokens[k + 1].2 == tokens[k + 2].1
             && !matches!(prev, "(" | "," | "[" | "{" | "=" | ":" | ";" | ">" | "return")
@@ -885,6 +918,14 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                 }
                 declared && j > k
             };
+            if edition >= 2018 && word(k + 2) == ";"
+                && prelude_attribute(next)
+                && !(0..tokens.len()).any(|j| matches!(word(j), "mod" | "crate" | "macro" | "fn" | "struct" | "enum" | "trait" | "type") && word(j + 1) == next)
+                && level(src, pos, "redundant_imports", "", 1)
+            {
+                let at = crate::parse::pos_at(src, tokens[k + 1].1, crate::parse::Pos { line: 1, col: 0 });
+                return Some(format!("{}:{}: the item `{next}` is imported redundantly", at.line, at.col + 1));
+            }
             if (primitive || local) && level(src, pos, "redundant_imports", "", 1) {
                 let imported = if primitive { word(k + 7) } else { next };
                 return error(&format!("the item `{imported}` is imported redundantly"));
@@ -941,7 +982,7 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
             && word(k + 2) == ":" && next.chars().any(char::is_lowercase)
             && level(src, pos, "non_upper_case_globals", "nonstandard_style", 1)
         {
-            return error(&format!("const parameter `{next}` should have an upper case name"));
+            return error_at(tokens[k + 1].1, &format!("const parameter `{next}` should have an upper case name"));
         }
         // In a destructuring let, a same-name binding may be written once,
         // even when the pattern has `ref` or `mut`. Exclude value expressions.
@@ -1169,6 +1210,12 @@ fn unsafe_block_lint(src: &str, toks: &[(u8, usize, usize)], ends: &[usize], k: 
             }
             "set_len" | "get_unchecked" | "get_unchecked_mut" | "unwrap_unchecked"
                 if word(j - 1) == "." && word(j + 1) == "(" => required = true,
+            "let" if toks[j + 1].0 == 0 && word(j + 2) == "=" => {
+                // Still inspect the initializer for operations requiring unsafe.
+                j += 3;
+                continue;
+            }
+            _ if toks[j].0 == 1 && src.as_bytes()[toks[j].1].is_ascii_digit() => {}
             "async" | "await" | "{" | "}" | ";" | "(" | ")" | "," | "true" | "false" => {}
             "." if word(j + 1) == "await" => {}
             _ if toks[j].0 == 2 => {}
@@ -1183,7 +1230,8 @@ fn unsafe_block_lint(src: &str, toks: &[(u8, usize, usize)], ends: &[usize], k: 
         else { return None };
     if !level(src, toks[at].1, "unused_unsafe", "unused", 1) { return None; }
     let line = src[..toks[at].1].matches('\n').count() + 1;
-    Some(format!("{line}:1: unnecessary `unsafe` block"))
+    let col = src[..toks[at].1].rsplit_once('\n').map_or(&src[..toks[at].1], |(_, row)| row).chars().count() + 1;
+    Some(format!("{line}:{col}: unnecessary `unsafe` block"))
 }
 
 /// Resolve imports against modules introduced by expansion. A written

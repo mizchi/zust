@@ -1,0 +1,2 @@
+// expect: `P` does not use its type parameter `T`
+type P<T> = (i32, i32)

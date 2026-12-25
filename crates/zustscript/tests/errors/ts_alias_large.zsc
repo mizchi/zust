@@ -1,0 +1,2 @@
+// expect: `Wide` is not a type zsc reads: it is too large
+import type { Wide } from "../ts/unsupported.ts";

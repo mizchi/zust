@@ -3,21 +3,31 @@
 //!
 //! zsc reads the subset of TS a zustscript record can be: an `interface` (or a `type X = { .. }`) without type
 //! parameters or `extends`, whose fields are `string`, `number` (`f64`), `boolean`, `bigint` (`i64`), optional ones
-//! (`x?: T` and `x: T | undefined`: `Option<T>`), arrays of those (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`), and other such types of the
-//! same file, or of one it imports them from. A type the import needs is read with it (and can be named in the zsc file too). Everything else in
-//! the file is skipped; a type the import needs that is not in the subset is an error at its place in the TS file.
+//! (`x?: T` and `x: T | undefined`: `Option<T>`), arrays of those (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`),
+//! functions and tuples of them, and other such types of the same file, or of one it imports them from. A type the
+//! import needs is read with it (and can be named in the zsc file too). Everything else in the file is skipped; a type
+//! the import needs that is not in the subset is an error at its place in the TS file.
+//!
+//! Any other `type X = ..` is another name for a type: `type Id = number`, `type OnPick = (id: Id) => void`. Where one is
+//! used, it is read as if what it stands for were written there (tsfn.rs, `Reader::alias`); it is a name in the zsc file
+//! only when the import names it.
+//!
+//! A type may have type parameters (`interface Page<T>`, `type Handler<E> = ..`), and a parameter a default, which is read
+//! where TS leaves the argument out (`Reader::args`).
 //!
 //! The JS output needs nothing (a record is a plain object); the `.d.ts` imports the TS type instead of declaring
 //! its own, so TS sees one type.
 
 use crate::analysis::{Expanded, Sources};
 use crate::ast::{Item, Pos, TsEnum, TsFrom, TyS};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 #[path = "tsfn.rs"]
 mod tsfn;
-use tsfn::FnDecl;
+use tsfn::{FnDecl, Reader};
 
 /// An error in a TS file (or, with `file: None`, at an import of the zsc file)
 pub struct TsError {
@@ -266,8 +276,9 @@ fn lex(src: &str) -> Vec<Tok> {
 /// A declaration of the TS file: where its body starts (`{` of an interface, the token after `=` of a type alias)
 struct Decl {
     pos: Pos,
-    /// `interface X<..>` / `type X<..>`: the type parameters' `<`
-    generic: bool,
+    params: Vec<TParam>,
+    /// a type parameter that is not `T` or `T = ..`
+    bad_param: Option<Pos>,
     extends: bool,
     interface: bool,
     exported: bool,
@@ -276,7 +287,72 @@ struct Decl {
     again: Option<Pos>,
 }
 
-const PLAIN: &str = "zsc reads plain records and unions from TS for now";
+/// A type parameter of a declaration, and where its default starts (`T = string`)
+struct TParam {
+    name: String,
+    pos: Pos,
+    default: Option<usize>,
+}
+
+/// The type parameters whose `<` is at `k`, the first that is not `T` or `T = ..`, and the token after the `>`
+fn type_params(toks: &[Tok], k: usize) -> (Vec<TParam>, Option<Pos>, usize) {
+    let (mut params, mut bad) = (vec![], None);
+    let mut j = k + 1;
+    loop {
+        let t = &toks[j.min(toks.len() - 1)];
+        match &t.t {
+            T::P(',') => j += 1,
+            T::P('>') => return (params, bad, j + 1),
+            // (`$`: no name in Rust)
+            T::Ident(n) if !n.contains('$') && matches!(toks[j + 1].t, T::P(',' | '>' | '=')) => {
+                let default = (toks[j + 1].t == T::P('=')).then_some(j + 2);
+                params.push(TParam { name: n.clone(), pos: t.pos, default });
+                j = type_end(toks, default.unwrap_or(j + 1));
+            }
+            // (not closed)
+            T::P(';') | T::Eof => return (params, Some(bad.unwrap_or(t.pos)), j),
+            _ => {
+                bad = bad.or(Some(t.pos));
+                j = type_end(toks, j + 1);
+            }
+        }
+    }
+}
+
+/// The `,` or `>` after a type that starts at `k`, among type parameters or arguments (or where the declaration ends)
+fn type_end(toks: &[Tok], mut k: usize) -> usize {
+    let mut angle = 0;
+    while k < toks.len() {
+        match toks[k].t {
+            T::P('=') if toks[k + 1].t == T::P('>') => k += 1,
+            T::P('(' | '[' | '{') => k = k.max(tsfn::matching(toks, k)),
+            T::P('<') => angle += 1,
+            T::P(',' | '>') if angle == 0 => break,
+            T::P('>') => angle -= 1,
+            T::P(';') | T::Eof => break,
+            _ => {}
+        }
+        k += 1;
+    }
+    k.min(toks.len() - 1)
+}
+
+/// The token after the type arguments at `k`, if there are any
+fn past_args(toks: &[Tok], mut k: usize) -> usize {
+    if toks[k.min(toks.len() - 1)].t != T::P('<') {
+        return k;
+    }
+    loop {
+        k = type_end(toks, k + 1);
+        match toks[k].t {
+            T::P(',') => {}
+            T::P('>') => return k + 1,
+            _ => return k,
+        }
+    }
+}
+
+const PLAIN: &str = "zsc reads plain records, unions and other names for types from TS for now";
 const TYPES: &str = "string, number, boolean, bigint, arrays, and the file's other records and unions";
 
 #[derive(Clone)]
@@ -297,9 +373,17 @@ struct Member {
     text: String,
 }
 
-/// A declaration read: a record (its fields, its members' text), or an enum (its variants, how its values look in
-/// JS, the union's text)
+/// A type a declaration uses: the file that names it, the name, and where
+struct Use {
+    file: PathBuf,
+    name: String,
+    pos: Pos,
+}
+
+/// A declaration read: a record (its fields, its members' text), an enum (its variants, how its values look in JS, the
+/// union's text), or another name for a type (and whether TS may hold a `null` in it)
 enum Read {
+    Alias(TyS, bool),
     Record(Vec<(String, TyS)>, Vec<String>, Vec<String>, Vec<(String, String)>),
     Enum(Vec<(String, Vec<TyS>)>, TsEnum, String, Vec<(String, String)>),
 }
@@ -308,6 +392,9 @@ enum Read {
 const MAX_NEST: usize = 50;
 
 struct TsFile {
+    /// its place in `Files`
+    at: PathBuf,
+    id: usize,
     path: String,
     src: String,
     chars: Vec<char>,
@@ -319,7 +406,7 @@ struct TsFile {
 }
 
 impl TsFile {
-    fn read(path: &Path, sources: &Sources) -> Result<TsFile, String> {
+    fn read(path: &Path, id: usize, sources: &Sources) -> Result<TsFile, String> {
         let src = sources.read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let toks = lex(&src);
         // (the top-level declarations: `interface X` and `type X =` outside any braces, brackets or parentheses)
@@ -337,7 +424,10 @@ impl TsFile {
                         let before = |n: usize, w: &str| k >= n && matches!(&toks[k - n].t, T::Ident(x) if x == w);
                         let exported = before(1, "export") || (before(1, "declare") && before(2, "export"));
                         let mut j = k + 2;
-                        let generic = toks[j].t == T::P('<');
+                        let (mut params, mut bad_param) = (vec![], None);
+                        if toks[j].t == T::P('<') {
+                            (params, bad_param, j) = type_params(&toks, j);
+                        }
                         // (to the body: past `<..>` and `extends ..`)
                         let mut extends = false;
                         let mut angle = 0;
@@ -364,7 +454,7 @@ impl TsFile {
                                     d.again.get_or_insert(*pos);
                                 }
                                 None => {
-                                    decls.insert(name.clone(), Decl { pos: *pos, generic, extends, interface, exported, body: j, again: None });
+                                    decls.insert(name.clone(), Decl { pos: *pos, params, bad_param, extends, interface, exported, body: j, again: None });
                                 }
                             }
                         }
@@ -425,7 +515,7 @@ impl TsFile {
         let chars = src.chars().collect();
         let fns = tsfn::functions(&toks, &listed);
         let imports = tsfn::imports(&toks);
-        Ok(TsFile { path: path.display().to_string(), src, chars, toks, decls, fns, imports })
+        Ok(TsFile { at: path.to_path_buf(), id, path: path.display().to_string(), src, chars, toks, decls, fns, imports })
     }
 
     fn err(&self, pos: Pos, msg: impl Into<String>) -> TsError {
@@ -437,14 +527,14 @@ impl TsFile {
         self.decls.contains_key(n) || self.imports.get(n).is_some_and(|(_, there)| there == n)
     }
 
-    /// The checks every declaration passes: one declaration, no type parameters, no `extends`
+    /// The checks every declaration passes: one declaration, plain type parameters, no `extends`
     fn plain_decl(&self, name: &str) -> Result<&Decl, TsError> {
         let d = &self.decls[name];
         if let Some(p) = d.again {
             return Err(self.err(p, format!("`{name}` is declared more than once: {PLAIN} (TS merges the declarations; write them as one)")));
         }
-        if d.generic {
-            return Err(self.err(d.pos, format!("`{name}` has type parameters: {PLAIN} (no type parameters, no `extends`)")));
+        if let Some(p) = d.bad_param {
+            return Err(self.err(p, format!("a type parameter of `{name}` is not a plain name: {PLAIN} (`<T>` and `<T = string>`, without `extends`)")));
         }
         if d.extends {
             return Err(self.err(d.pos, format!("`{name}` extends another type: {PLAIN} (write its fields out)")));
@@ -452,10 +542,87 @@ impl TsFile {
         Ok(d)
     }
 
-    /// Declaration `name` as a record or an enum, and the names of the file's types it uses
-    fn decl(&self, name: &str) -> Result<(Read, Vec<(String, Pos)>), TsError> {
+    /// The type that `name` is another name for, when that is one of this file (`type A = B`, `type A<T> = B<T>`)
+    fn renames(&self, name: &str) -> Option<&str> {
+        let d = &self.decls[name];
+        match &self.toks[d.body.min(self.toks.len() - 1)].t {
+            T::Ident(n) if !d.interface && self.ends(past_args(&self.toks, d.body + 1)) && self.decls.contains_key(n) && !d.params.iter().any(|p| p.name == *n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// The declaration that `name` is, or is another name for
+    fn object_of<'a>(&'a self, name: &'a str) -> &'a str {
+        std::iter::successors(Some(name), |n| self.renames(n)).take(MAX_NEST).last().unwrap_or(name)
+    }
+
+    /// Does the declaration of a type end before token `k`
+    fn ends(&self, k: usize) -> bool {
+        let t = &self.toks[k.min(self.toks.len() - 1)];
+        matches!(t.t, T::P(';') | T::Eof) || t.nl && !matches!(t.t, T::P('|' | '&'))
+    }
+
+    /// Is `name` an object type with a field of a string literal type (a union's member)
+    fn tagged(&self, name: &str) -> bool {
+        let d = &self.decls[self.object_of(name)];
+        let (mut depth, mut tag) = (0, false);
+        for (k, t) in self.toks.iter().enumerate().skip(d.body) {
+            match t.t {
+                T::P('{' | '(' | '[') => depth += 1,
+                T::P('}' | ')' | ']') => depth -= 1,
+                T::P(':') if depth == 1 && matches!(self.toks[k + 1].t, T::Str(_)) && (matches!(self.toks[k + 2].t, T::P(';' | ',' | '}')) || self.toks[k + 2].nl) => tag = true,
+                _ => {}
+            }
+            if depth == 0 {
+                return tag && (d.interface || self.ends(k + 1));
+            }
+        }
+        false
+    }
+
+    /// Is `type name = ..` another name for a type: not an object, a union of string literals, or one of objects
+    fn is_alias(&self, name: &str) -> bool {
+        let d = &self.decls[name];
+        if d.interface || d.bad_param.is_some() || d.again.is_some() {
+            return false;
+        }
+        let t = |k: usize| &self.toks[k.min(self.toks.len() - 1)].t;
+        let mut k = d.body;
+        // (`("a" | "b")` is what is in it; `(x: number) => void` and `(string)[]` are not)
+        if *t(k) == T::P('(') {
+            let end = tsfn::matching(&self.toks, k);
+            if matches!(t(end + 1), T::P('=' | '[')) {
+                return true;
+            }
+            k += 1;
+        }
+        k += (*t(k) == T::P('|')) as usize;
+        match t(k) {
+            T::Str(_) | T::P('{') => false,
+            T::Ident(n) if self.decls.contains_key(n) && !d.params.iter().any(|p| p.name == *n) => {
+                let k = past_args(&self.toks, k + 1);
+                match t(k) {
+                    // (`User | undefined`, but not `Circle | Rect`)
+                    T::P('|') => matches!(t(k + 1), T::Ident(n) if n == "undefined" || n == "null"),
+                    _ => !self.tagged(n),
+                }
+            }
+            _ => true,
+        }
+    }
+
+    /// Declaration `name` as a record, an enum or another name for a type, and the types it uses
+    fn decl(self: &Rc<Self>, name: &str, files: &Files) -> Result<(Read, Vec<Use>), TsError> {
         let d = self.plain_decl(name)?;
-        let mut uses = vec![];
+        let mut r = Reader::new(self, name, files);
+        r.generics = d.params.iter().map(|p| p.name.clone()).collect();
+        if self.is_alias(name) {
+            let (ty, null) = r.alias_decl(d.body)?;
+            if let Some(p) = d.params.iter().find(|p| !tsfn::has_name(&ty, &p.name)) {
+                return Err(self.err(p.pos, format!("`{name}` does not use its type parameter `{}`: zsc reads another name for a type with the parameters it uses", p.name)));
+            }
+            return Ok((Read::Alias(ty, null), r.uses));
+        }
         // (an interface, or `type X = { .. }` that is only the object: a record)
         let k = d.body;
         if d.interface && self.toks[k].t != T::P('{') {
@@ -463,7 +630,7 @@ impl TsFile {
         }
         let object = d.interface || (self.toks[k].t == T::P('{') && !matches!(self.toks[self.close(k)? + 1].t, T::P('|')));
         if object {
-            let (members, close) = self.object(if d.interface { k } else { k }, name, &mut uses)?;
+            let (members, close) = self.object(k, name, &mut r)?;
             // (`type X = { .. } & ..`: the whole alias must be the object)
             // (or a conditional type: `type X = { .. } extends Y ? .. : ..`)
             let goes_on = matches!(self.toks[close + 1].t, T::P('&' | '[' | '.' | '<')) || matches!(&self.toks[close + 1].t, T::Ident(e) if e == "extends");
@@ -482,9 +649,9 @@ impl TsFile {
                 texts.push(m.text);
                 fields.push((m.name, t));
             }
-            return Ok((Read::Record(fields, optional, texts, nulls), uses));
+            return Ok((Read::Record(fields, optional, texts, nulls), r.uses));
         }
-        self.union(name, k, &mut uses).map(|r| (r, uses))
+        self.union(name, k, &mut r).map(|e| (e, r.uses))
     }
 
     /// The index of the `}` closing the `{` at `k`
@@ -508,7 +675,7 @@ impl TsFile {
     }
 
     /// The members of the object type whose `{` is at `k`, and the index of its `}`
-    fn object(&self, mut k: usize, owner: &str, uses: &mut Vec<(String, Pos)>) -> Result<(Vec<Member>, usize), TsError> {
+    fn object(&self, mut k: usize, owner: &str, r: &mut Reader) -> Result<(Vec<Member>, usize), TsError> {
         k += 1;
         let mut members = vec![];
         loop {
@@ -546,7 +713,7 @@ impl TsFile {
                 _ => return Err(self.err(self.toks[k].pos, format!("`{owner}.{f}` is not `field: type` (a method is not read): {PLAIN}"))),
             }
             k += 1;
-            let from = self.toks[k].start;
+            let from = k;
             // (a string literal type: the tag of a union's member)
             let next;
             let mut null = false;
@@ -557,59 +724,27 @@ impl TsFile {
                 }
                 _ => {
                     let t;
-                    (t, null, next) = self.field_ty(k, optional, uses, owner, f)?;
+                    (t, null, next) = r.field(k, optional, owner, f)?;
                     Fty::Ty(t)
                 }
             };
-            let text: String = self.chars[from..self.toks[next - 1].end].iter().collect();
+            let text = r.text(from, next - 1);
             k = next;
             // (`;`, `,`, or the end of the line, as TS separates members)
             match &self.toks[k].t {
                 T::P(';' | ',' | '}') => {}
                 _ if self.toks[k].nl => {}
-                _ => return Err(self.err(self.toks[k].pos, format!("the type of `{owner}.{f}` is not one zsc reads: {PLAIN} ({TYPES})"))),
+                _ => return Err(self.err(self.toks[k].pos, format!("the type of `{owner}.{f}` is not one zsc reads: {PLAIN} ({TYPES}, functions and tuples of them)"))),
             }
             members.push(Member { name: f.clone(), ty, optional, null, text: format!("{}{f}{}: {text}", if ro { "readonly " } else { "" }, if optional { "?" } else { "" }) });
         }
         Ok((members, k))
     }
 
-    /// The type of a field at `k`, and the token after it. `x?: T` and `x: T | undefined` are an `Option<T>`, whose JS
-    /// value is just that. `null` beside them is `None` too
-    fn field_ty(&self, start: usize, optional: bool, uses: &mut Vec<(String, Pos)>, owner: &str, f: &str) -> Result<(TyS, bool, usize), TsError> {
-        let (mut null, mut undefined, mut ty) = (None, optional, None);
-        let mut k = start;
-        loop {
-            match &self.toks[k].t {
-                T::Ident(n) if n == "undefined" => undefined = true,
-                T::Ident(n) if n == "null" => null = Some(self.toks[k].pos),
-                _ if ty.is_none() => {
-                    let (t, next) = self.ty(k, uses, owner, f)?;
-                    ty = Some(t);
-                    k = next - 1;
-                }
-                _ => return Err(self.err(self.toks[k].pos, format!("the type of `{owner}.{f}` is a union: {PLAIN} (of a field, `T | undefined`; a union of literals or objects by a name of its own)"))),
-            }
-            k += 1;
-            if self.toks[k].t != T::P('|') {
-                break;
-            }
-            k += 1;
-        }
-        let pos = self.toks[start].pos;
-        match (ty, undefined, null) {
-            (Some(t), false, None) => Ok((t, false, k)),
-            // (`None` is written as `undefined`)
-            (Some(_), false, Some(p)) => Err(self.err(p, format!("`{owner}.{f}` takes `null` but not `undefined`, which zsc writes for `None` (write `{f}: T | null | undefined`)"))),
-            (Some(t), true, _) => Ok((TyS::Name("Option".into(), vec![t], pos), null.is_some(), k)),
-            (None, ..) => Err(self.err(pos, format!("the type of `{owner}.{f}` is not one zsc reads: {PLAIN} ({TYPES})"))),
-        }
-    }
-
     /// `type X = "a" | "b"` (an enum without data: the strings are its values) or `type X = { kind: "a"; .. } | ..`
     /// (each member an object, or the name of one in the file, with a field of a string literal type, the same in
     /// every member: the enum's tag)
-    fn union(&self, name: &str, body: usize, uses: &mut Vec<(String, Pos)>) -> Result<Read, TsError> {
+    fn union(&self, name: &str, body: usize, r: &mut Reader) -> Result<Read, TsError> {
         let mut k = body;
         // (`type X = ("a" | "b")`: the parentheses close before anything that would go on)
         let paren = self.toks[k].t == T::P('(');
@@ -619,7 +754,6 @@ impl TsFile {
         if self.toks[k].t == T::P('|') {
             k += 1;
         }
-        let src = |a: usize, b: usize| -> String { self.chars[self.toks[a].start..self.toks[b].end].iter().collect() };
         let mut lits: Vec<(String, Pos)> = vec![];
         let mut objs: Vec<(Vec<Member>, Pos)> = vec![];
         // (each member as the file writes it; a named one as its object, so the union reads the same anywhere)
@@ -629,30 +763,34 @@ impl TsFile {
             match &t.t {
                 T::Str(v) => {
                     lits.push((v.clone(), t.pos));
-                    texts.push(src(k, k));
+                    texts.push(r.text(k, k));
                     k += 1;
                 }
                 T::P('{') => {
-                    let (ms, close) = self.object(k, name, uses)?;
+                    let (ms, close) = self.object(k, name, r)?;
                     objs.push((ms, t.pos));
-                    texts.push(src(k, close));
+                    texts.push(r.text(k, close));
                     k = close + 1;
                 }
                 // (a member named: an object type of the file, read for its shape)
-                T::Ident(n) if self.decls.contains_key(n) => {
+                T::Ident(n) if self.decls.contains_key(n) && !r.generics.contains(n) => {
+                    let (n, scope, next) = r.member(k)?;
+                    let n = n.as_str();
                     let d = self.plain_decl(n)?;
-                    let b = if d.interface || self.toks[d.body].t == T::P('{') { d.body } else {
+                    let b = if self.toks[d.body.min(self.toks.len() - 1)].t == T::P('{') { d.body } else {
                         return Err(self.err(t.pos, format!("`{n}`, a member of `{name}`, is not an object type: {PLAIN}")));
                     };
-                    let (ms, close) = self.object(b, n, uses)?;
+                    let outer = r.enter(scope);
+                    let (ms, close) = self.object(b, n, r)?;
                     // (the whole declaration must be the object: not `type A = { .. } & ..`)
                     let goes_on = matches!(self.toks[close + 1].t, T::P('&' | '[' | '.' | '<' | '|')) || matches!(&self.toks[close + 1].t, T::Ident(e) if e == "extends");
                     if !d.interface && goes_on {
                         return Err(self.err(self.toks[close + 1].pos, format!("`{n}`, a member of `{name}`, is not only an object type: {PLAIN}")));
                     }
                     objs.push((ms, t.pos));
-                    texts.push(src(b, close));
-                    k += 1;
+                    texts.push(r.text(b, close));
+                    r.enter(outer);
+                    k = next;
                 }
                 _ => return Err(self.err(t.pos, format!("`{name}` is not a record or a union zsc reads: {PLAIN} (an object type, a union of string literals, or a union of objects with a string tag field)"))),
             }
@@ -726,98 +864,49 @@ impl TsFile {
             _ => Err(self.err(self.toks[body].pos, format!("`{name}` mixes string literals and objects: zsc reads a union of either"))),
         }
     }
-
-    /// A field's type from token `k`: the type and the token after it
-    fn ty(&self, k: usize, uses: &mut Vec<(String, Pos)>, rec: &str, f: &str) -> Result<(TyS, usize), TsError> {
-        self.ty_at(k, uses, rec, f, 0)
-    }
-
-    fn ty_at(&self, mut k: usize, uses: &mut Vec<(String, Pos)>, rec: &str, f: &str, depth: usize) -> Result<(TyS, usize), TsError> {
-        if depth > MAX_NEST {
-            return Err(self.err(self.toks[k].pos, format!("the type of `{rec}.{f}` is nested too deeply")));
-        }
-        let bad = |t: &Tok| self.err(t.pos, format!("the type of `{rec}.{f}` is not one zsc reads: {PLAIN} ({TYPES})"));
-        let t = &self.toks[k];
-        let readonly = matches!(&t.t, T::Ident(r) if r == "readonly");
-        if readonly {
-            k += 1;
-        }
-        let t = &self.toks[k];
-        let pos = t.pos;
-        let mut ty = match &t.t {
-            T::Ident(n) => {
-                k += 1;
-                match n.as_str() {
-                    "string" => TyS::Name("String".into(), vec![], pos),
-                    "number" => TyS::Name("f64".into(), vec![], pos),
-                    "boolean" => TyS::Name("bool".into(), vec![], pos),
-                    "bigint" => TyS::Name("i64".into(), vec![], pos),
-                    "Array" | "ReadonlyArray" => {
-                        if self.toks[k].t != T::P('<') {
-                            return Err(bad(&self.toks[k]));
-                        }
-                        let (e, next) = self.ty_at(k + 1, uses, rec, f, depth + 1)?;
-                        if self.toks[next].t != T::P('>') {
-                            return Err(bad(&self.toks[next]));
-                        }
-                        k = next + 1;
-                        TyS::Name("Array".into(), vec![e], pos)
-                    }
-                    _ if self.has_type(n) && self.toks[k].t != T::P('<') => {
-                        uses.push((n.clone(), pos));
-                        TyS::Name(n.clone(), vec![], pos)
-                    }
-                    _ if self.toks[k].t == T::P('<') || matches!(self.toks[k].t, T::P('.')) => return Err(bad(t)),
-                    _ => return Err(self.err(pos, format!("`{n}` (the type of `{rec}.{f}`) is not declared in this file, or imported by this name from another TS file"))),
-                }
-            }
-            T::P('(') => {
-                let (inner, next) = self.ty_at(k + 1, uses, rec, f, depth + 1)?;
-                if self.toks[next].t != T::P(')') {
-                    return Err(bad(&self.toks[next]));
-                }
-                k = next + 1;
-                inner
-            }
-            _ => return Err(bad(t)),
-        };
-        let mut arrays = 0;
-        while self.toks[k].t == T::P('[') && self.toks[k + 1].t == T::P(']') {
-            ty = TyS::Name("Array".into(), vec![ty], pos);
-            arrays += 1;
-            k += 2;
-            if arrays > MAX_NEST {
-                return Err(self.err(pos, format!("the type of `{rec}.{f}` is nested too deeply")));
-            }
-        }
-        // (`readonly` goes on an array type only)
-        if readonly && arrays == 0 {
-            return Err(bad(&self.toks[k]));
-        }
-        // (a `|` after the whole of a field's type: see `field_ty`)
-        if matches!(self.toks[k].t, T::P('&' | '[' | '<' | '.')) || depth > 0 && self.toks[k].t == T::P('|') {
-            return Err(bad(&self.toks[k]));
-        }
-        Ok((ty, k))
-    }
 }
 
 /// The TS files read, each once
 struct Files<'a> {
-    files: HashMap<PathBuf, TsFile>,
+    /// (by each path it is read by, `lib/../a.ts` too, and the canonical one)
+    files: RefCell<HashMap<PathBuf, Rc<TsFile>>>,
+    /// (each file's specifiers looked up)
+    modules: RefCell<HashMap<(PathBuf, String), Option<PathBuf>>>,
     sources: &'a Sources,
 }
 
-impl Files<'_> {
-    fn read(&mut self, path: &Path) -> Result<&TsFile, String> {
-        if !self.files.contains_key(path) {
-            self.files.insert(path.to_path_buf(), TsFile::read(path, self.sources)?);
+impl<'a> Files<'a> {
+    fn new(sources: &'a Sources) -> Files<'a> {
+        Files { files: RefCell::default(), modules: RefCell::default(), sources }
+    }
+
+    fn read(&self, path: &Path) -> Result<Rc<TsFile>, String> {
+        if let Some(f) = self.files.borrow().get(path) {
+            return Ok(f.clone());
         }
-        Ok(&self.files[path])
+        let key = self.sources.key(path);
+        let mut files = self.files.borrow_mut();
+        let f = match files.get(&key) {
+            Some(f) => f.clone(),
+            None => Rc::new(TsFile::read(path, files.len(), self.sources)?),
+        };
+        files.insert(path.to_path_buf(), f.clone());
+        files.insert(key, f.clone());
+        Ok(f)
     }
 
     /// The file that the TS file `from` means by `spec`
     fn module(&self, from: &Path, spec: &str) -> Option<PathBuf> {
+        let at = (from.to_path_buf(), spec.to_string());
+        if let Some(found) = self.modules.borrow().get(&at) {
+            return found.clone();
+        }
+        let found = self.find(from, spec);
+        self.modules.borrow_mut().insert(at, found.clone());
+        found
+    }
+
+    fn find(&self, from: &Path, spec: &str) -> Option<PathBuf> {
         if !spec.starts_with("./") && !spec.starts_with("../") {
             return None;
         }
@@ -828,34 +917,56 @@ impl Files<'_> {
         let named = [".ts", ".tsx", ".mts", ".cts"].iter().any(|e| spec.ends_with(e)).then(|| spec.to_string());
         named.into_iter().chain(ends.iter().map(|e| format!("{stem}{e}"))).map(|f| at.join(f)).find(|p| self.sources.read(p).is_ok())
     }
-}
 
-impl Files<'_> {
-    /// Can the type `name` of the module `spec` that `from` imports be read, with all it uses
-    fn readable(&mut self, from: &Path, spec: &str, name: &str) -> bool {
-        let mut todo = vec![(from.to_path_buf(), spec.to_string(), name.to_string())];
-        let mut seen = HashSet::new();
-        while let Some((from, spec, name)) = todo.pop() {
-            let Some(there) = self.module(&from, &spec) else { return false };
-            let Ok(f) = self.read(&there) else { return false };
-            if !f.decls.get(&name).is_some_and(|d| d.exported) {
-                return false;
-            }
-            let mut here = vec![name];
-            while let Some(n) = here.pop() {
-                if !seen.insert((there.clone(), n.clone())) {
-                    continue;
-                }
-                let Ok((_, uses)) = f.decl(&n) else { return false };
-                for (u, _) in uses {
-                    match f.decls.contains_key(&u) {
-                        true => here.push(u),
-                        false => todo.push((there.clone(), f.imports[&u].0.clone(), u)),
+    /// The file that declares the type `n` of `f`: `f`, or the one it imports it from. The error: why it cannot be read
+    fn home(&self, f: &Rc<TsFile>, n: &str) -> Result<Rc<TsFile>, String> {
+        if f.decls.contains_key(n) {
+            return Ok(f.clone());
+        }
+        let (spec, _) = &f.imports[n];
+        let Some(there) = self.module(&f.at, spec) else {
+            return Err(format!("`{n}` is imported from \"{spec}\": zsc reads types from TS files with a relative path, and this is not one that it finds"));
+        };
+        match self.read(&there) {
+            Ok(t) if t.decls.get(n).is_some_and(|d| d.exported) => Ok(t),
+            _ => Err(format!("\"{spec}\" does not declare and export the type `{n}` itself (zsc does not follow a re-export)")),
+        }
+    }
+
+    /// The types and functions of the file `path` that can be read, with all the types they use
+    fn readable(&self, path: &Path) -> Vec<String> {
+        let Ok(file) = self.read(path) else { return vec![] };
+        // (each type and function read, and who uses it)
+        let mut users: HashMap<(usize, String), Vec<(usize, String)>> = HashMap::new();
+        let mut bad: Vec<(usize, String)> = vec![];
+        let names: Vec<&String> = file.decls.keys().chain(file.fns.keys().filter(|n| file.fn_decl(n, self).is_some())).collect();
+        let mut todo: Vec<(Rc<TsFile>, String)> = names.iter().map(|n| (file.clone(), n.to_string())).collect();
+        while let Some((f, n)) = todo.pop() {
+            let me = (f.id, n.clone());
+            let uses = if f.decls.contains_key(&n) { f.decl(&n, self).map(|d| d.1) } else { f.function(&n, self).map(|s| s.uses) };
+            let Ok(uses) = uses else {
+                bad.push(me);
+                continue;
+            };
+            for u in uses {
+                match self.read(&u.file).and_then(|from| self.home(&from, &u.name)) {
+                    Ok(there) => {
+                        let id = (there.id, u.name.clone());
+                        if !users.contains_key(&id) && there.id != file.id {
+                            todo.push((there, u.name));
+                        }
+                        users.entry(id).or_default().push(me.clone());
                     }
+                    Err(_) => bad.push(me.clone()),
                 }
             }
         }
-        true
+        let mut gone: HashSet<(usize, String)> = HashSet::new();
+        while let Some(b) = bad.pop() {
+            bad.extend(users.remove(&b).unwrap_or_default());
+            gone.insert(b);
+        }
+        names.into_iter().filter(|n| !gone.contains(&(file.id, n.to_string()))).cloned().collect()
     }
 }
 
@@ -867,6 +978,12 @@ struct Ask {
     named: bool,
 }
 
+impl From<Use> for Ask {
+    fn from(u: Use) -> Ask {
+        Ask { file: u.file, name: u.name, pos: u.pos, named: false }
+    }
+}
+
 /// Replaces each import from a TS file with the types it names (and those they use) and the functions, as `extern
 /// fn`s. `base`: the zsc file's directory (an import's path is relative to it). An import with an error brings what it
 /// can.
@@ -874,12 +991,12 @@ pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
     let mut out = vec![];
     let mut errs: Vec<TsError> = vec![];
     let mut failed = vec![];
-    let mut files = Files { files: HashMap::new(), sources };
+    let files = Files::new(sources);
     // (a type read once even when two imports, or two records, need it)
     let mut done: HashSet<(PathBuf, String)> = HashSet::new();
     // (and a TS type already here, brought in with a function of another zustscript module: that file's type, once)
     for it in &items {
-        if let Item::Record { name, from: Some(f), .. } | Item::Enum { name, from: Some(f), .. } = it {
+        if let Item::Record { name, from: Some(f), .. } | Item::Enum { name, from: Some(f), .. } | Item::Alias { name, from: Some(f), .. } = it {
             if f.zsc.is_none() {
                 done.insert((f.path.clone(), name.clone()));
             }
@@ -905,7 +1022,7 @@ pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
         };
         let mut todo: Vec<Ask> = vec![];
         for (n, npos) in names {
-            let Some(d) = f.fns.get(&n).filter(|_| !f.decls.contains_key(&n)) else {
+            let Some(d) = f.fn_decl(&n, &files) else {
                 todo.push(Ask { file: path.clone(), name: n, pos: npos, named: true });
                 continue;
             };
@@ -914,9 +1031,9 @@ pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
             } else if !d.exported {
                 errs.push(TsError { file: None, pos: npos, msg: format!("`{from}` does not export `{n}` (TS could not import it either)") });
             } else {
-                match f.function(&n) {
+                match f.function(&n, &files) {
                     Ok(s) => {
-                        todo.extend(s.uses.into_iter().map(|(name, pos)| Ask { file: path.clone(), name, pos, named: false }));
+                        todo.extend(s.uses.into_iter().map(Ask::from));
                         out.push(Item::Extern { name: n.clone(), module: Some(js_name(&from)), generics: s.generics, args: s.args, ret: s.ret, js: n, pos: npos, zsc: None });
                     }
                     Err(e) => errs.push(e),
@@ -925,26 +1042,16 @@ pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
         }
         let mut recs = vec![];
         while let Some(Ask { file, name: n, pos: p, named }) = todo.pop() {
-            let f = &files.files[&file];
+            let f = files.read(&file).expect("read before");
             let Some(d) = f.decls.get(&n) else {
                 if named {
                     errs.push(TsError { file: None, pos: p, msg: format!("`{from}` declares no type or function `{n}` (an `interface`, a `type`, a `function` or a `const` that is one)") });
                     continue;
                 }
                 // (`has_type` said so: another file's)
-                let (spec, _) = f.imports[&n].clone();
-                let Some(there) = files.module(&file, &spec) else {
-                    errs.push(f.err(p, format!("`{n}` is imported from \"{spec}\": zsc reads types from TS files with a relative path, and this is not one that it finds")));
-                    continue;
-                };
-                let known = match files.read(&there) {
-                    Ok(t) => t.decls.get(&n).is_some_and(|d| d.exported),
-                    Err(_) => false,
-                };
-                if known {
-                    todo.push(Ask { file: there, name: n, pos: p, named: false });
-                } else {
-                    errs.push(files.files[&file].err(p, format!("\"{spec}\" does not declare and export the type `{n}` itself (zsc does not follow a re-export)")));
+                match files.home(&f, &n) {
+                    Ok(there) => todo.push(Ask { file: there.at.clone(), name: n, pos: p, named: false }),
+                    Err(msg) => errs.push(f.err(p, msg)),
                 }
                 continue;
             };
@@ -957,18 +1064,23 @@ pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
                 continue;
             }
             let exported = d.exported;
+            let params: Vec<String> = d.params.iter().map(|p| p.name.clone()).collect();
             // (a type read because another uses it is placed at the import, for errors in the zsc file)
             let at = if named { p } else { pos };
-            let more = |uses: Vec<(String, Pos)>| uses.into_iter().map(|(name, pos)| Ask { file: file.clone(), name, pos, named: false }).collect::<Vec<_>>();
-            match f.decl(&n) {
+            match f.decl(&n, &files) {
                 Ok((Read::Record(fields, optional, members, nulls), uses)) => {
-                    todo.extend(more(uses));
-                    recs.push(Item::Record { name: n, params: vec![], fields, optional, pos: at, from: Some(TsFrom { path: abs, exported, members, nulls, text: String::new(), repr: None, zsc: None }) });
+                    todo.extend(uses.into_iter().map(Ask::from));
+                    recs.push(Item::Record { name: n, params, fields, optional, pos: at, from: Some(TsFrom { path: abs, exported, members, nulls, text: String::new(), repr: None, zsc: None }) });
                 }
                 Ok((Read::Enum(variants, repr, text, nulls), uses)) => {
-                    todo.extend(more(uses));
+                    todo.extend(uses.into_iter().map(Ask::from));
                     let variants = variants.into_iter().map(|(v, ts)| (v, ts, None)).collect();
-                    recs.push(Item::Enum { name: n, params: vec![], variants, pos: at, from: Some(TsFrom { path: abs, exported, members: vec![], nulls, text, repr: Some(repr), zsc: None }), shape: None });
+                    recs.push(Item::Enum { name: n, params, variants, pos: at, from: Some(TsFrom { path: abs, exported, members: vec![], nulls, text, repr: Some(repr), zsc: None }), shape: None });
+                }
+                Ok((Read::Alias(ty, null), uses)) => {
+                    todo.extend(uses.into_iter().map(Ask::from));
+                    let nulls = if null { vec![(String::new(), String::new())] } else { vec![] };
+                    recs.push(Item::Alias { name: n, params, ty, pos: at, from: Some(TsFrom { path: abs, exported, members: vec![], nulls, text: String::new(), repr: None, zsc: None }) });
                 }
                 Err(e) => errs.push(e),
             }
@@ -980,28 +1092,14 @@ pub fn expand(items: Vec<Item>, base: &Path, sources: &Sources) -> Expanded {
 
 /// The types and functions a TS file declares that can be read, with all the types they use
 pub fn declared(path: &Path, sources: &Sources) -> Vec<String> {
-    let Ok(f) = TsFile::read(path, sources) else { return vec![] };
-    let mut good: HashMap<&String, Vec<String>> = f.decls.keys().filter_map(|n| Some((n, f.decl(n).ok()?.1.into_iter().map(|u| u.0).collect()))).collect();
-    let fns = f.fns.keys().filter(|n| !f.decls.contains_key(*n));
-    good.extend(fns.filter_map(|n| Some((n, f.function(n).ok()?.uses.into_iter().map(|u| u.0).collect::<Vec<_>>()))));
-    // (a type of another file: read with it)
-    let mut files = Files { files: HashMap::new(), sources };
-    let used: HashSet<&String> = good.values().flatten().filter(|u| !f.decls.contains_key(*u)).collect();
-    let foreign: HashSet<String> = used.into_iter().filter(|u| files.readable(path, &f.imports[*u].0, u)).cloned().collect();
-    loop {
-        let bad: Vec<&String> = good.iter().filter(|(_, uses)| uses.iter().any(|u| !good.contains_key(u) && !foreign.contains(u))).map(|(n, _)| *n).collect();
-        if bad.is_empty() {
-            return good.into_keys().cloned().collect();
-        }
-        bad.iter().for_each(|n| drop(good.remove(n)));
-    }
+    Files::new(sources).readable(path)
 }
 
 /// A TS file's text, and where it declares the type or function `name`
 pub fn declared_at(path: &Path, name: &str, sources: &Sources) -> Option<(String, Pos)> {
-    let f = TsFile::read(path, sources).ok()?;
+    let f = TsFile::read(path, 0, sources).ok()?;
     let pos = f.decls.get(name).map(|d| d.pos).or(f.fns.get(name).map(|d| d.pos))?;
-    Some((f.src, pos))
+    Some((f.src.clone(), pos))
 }
 
 /// The module specifier of TS file `ts` from directory `dir` (where the `.d.ts` is written), as TS resolves it from

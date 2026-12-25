@@ -1,0 +1,2 @@
+// expect: a record type has a field
+export fn g(x: {}) -> i32 { 1 }

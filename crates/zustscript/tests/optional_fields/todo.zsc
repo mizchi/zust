@@ -3,7 +3,7 @@ import type { User } from "./user.ts";
 
 export enum Kind { Home, Work(String) }
 export type Place = { city: String, zip?: String }
-export type Todo = { id: i32, title: String, note?: String, tags?: Array<String>, due?: i32, kind?: Kind, at?: Place, on?: fn(i32) -> i32, twice?: Option<i32>, seen: Option<bool> }
+export type Todo = { id: i32, title: String, note?: String, tags?: Array<String>, due?: i32, kind?: Kind, at?: Place, on?: (i32) => i32, twice?: Option<i32>, seen: Option<bool> }
 type Box<T> = { name: String, value?: T }
 
 fn todo(id: i32) -> Todo { Todo { id, title: `t${id}`, seen: None } }
@@ -17,15 +17,15 @@ export fn full() -> Todo {
 export fn options(s: String, t: Todo) -> Array<Todo> {
   let note = maybe(s);
   let half = Todo { id: 3, title: "o", note, tags: t.tags, due: Some(5), kind: None, seen: None };
-  [half, Todo { note: maybe(s), due: if s.is_empty() { None } else { Some(s.len()) }, ..half },
-   Todo { note: match s.len() { 0 => None, _ => Some("m") }, due: if s.is_empty() { 0 } else { 1 }, twice: None, ..half }]
+  [half, Todo { ...half, note: maybe(s), due: if s.is_empty() { None } else { Some(s.len()) } },
+   Todo { ...half, note: match s.len() { 0 => None, _ => Some("m") }, due: if s.is_empty() { 0 } else { 1 }, twice: None }]
 }
-export fn with_note(t: Todo, s: String) -> Todo { Todo { note: s, ..t } }
+export fn with_note(t: Todo, s: String) -> Todo { Todo { ...t, note: s } }
 export fn note(t: Todo) -> String { match t { Todo { note: Some(n), .. } => n, _ => "-" } }
 export fn call(t: Todo) -> i32 { match t.on { Some(f) => f(1), None => -1 } }
 export fn same() -> Array<bool> {
   let p = Place { city: "a" };
-  [p == Place { city: "a", zip: None }, p == Place { zip: "1", ..p }]
+  [p == Place { city: "a", zip: None }, p == Place { ...p, zip: "1" }]
 }
 export fn json() -> String { json_encode(Place { city: "Rome" }) }
 export fn place(s: String) -> Result<Place, String> { json_decode(s) }

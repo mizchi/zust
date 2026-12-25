@@ -1,0 +1,2 @@
+// expect: name all the parameters of a function's type, or none
+type F = (a: i32, String) => ()

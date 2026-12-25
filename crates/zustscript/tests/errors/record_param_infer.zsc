@@ -1,0 +1,2 @@
+// expect: cannot infer the type of the record taken apart here
+export fn f() -> i32 { let g = ({ a }) => a; g({ a: 1 }) }
