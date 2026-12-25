@@ -4855,7 +4855,7 @@ fn hoist_name_namespace(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> u8 {
 
 /// Tokens that a local or generic binding shadows when an item is renamed. Both renamers
 /// use the same type contexts, so a value binding cannot hide a type in a generic argument.
-fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[&[u8]], generic_aliases: Option<&LSet<Vec<u8>>>, item_pattern: &dyn Fn(usize) -> bool, loop_binding: &dyn Fn(usize) -> bool) -> Vec<u8> {
+fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[&[u8]], generic_aliases: Option<&LSet<Vec<u8>>>, item_pattern: &dyn Fn(usize) -> bool, loop_binding: &dyn Fn(usize) -> bool, pattern_binding: Option<&dyn Fn(usize) -> bool>) -> Vec<u8> {
     let tok = |k: usize| &s[toks[k].1..toks[k].2];
     let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && tok(k) == w;
@@ -5070,6 +5070,54 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             }
             q
         };
+        // (where the names of a `let` at q, whose pattern ends at n, are bound: from its statement's end to its block's)
+        let let_scope = |q: usize, n: usize, b: usize, be: usize| {
+            // (the end of the innermost block around the `let`)
+            let mut d = 0usize;
+            let mut o = q;
+            let mut until = be;
+            while o > b {
+                o -= 1;
+                if is_sym(o, b'}') {
+                    d += 1;
+                } else if is_sym(o, b'{') {
+                    if d == 0 {
+                        until = close[o];
+                        break;
+                    }
+                    d -= 1;
+                }
+            }
+            // (the name itself, then after its statement: `let release = release(1);` calls the item. An
+            // `if let` / `while let` binds in its body only: from its `{`, not in its scrutinee)
+            let cond = q > b + 1 && (is_id(q - 1, b"if") || is_id(q - 1, b"while") || is_sym(q - 1, b'&'));
+            // (the scrutinee's own blocks are not the body: `= { 3 } {`, after an operator, and the block of
+            // a `match` / `if` / `loop` .. in it)
+            let mut pend = 0usize;
+            let mut j = n + 1;
+            while j < be && !is_sym(j, b';') {
+                if cond && is_sym(j, b'{') {
+                    // (not the `>` of a turbofish, `= None::<u8> {`)
+                    let turbofish = is_sym(j - 1, b'>') && (n + 1..j - 1).any(|i| is_sym(i, b'<') && path_separator(i - 2) && turbofish_end(toks, s, i) == Some(j - 1));
+                    let after_op = toks[j - 1].0 == 1 && b"=+-*/%&|^!<>,([".contains(&s[toks[j - 1].1]) && !turbofish;
+                    if (pend > 0 || after_op) && close[j] != usize::MAX {
+                        pend = pend.saturating_sub(1);
+                        j = close[j] + 1;
+                        continue;
+                    }
+                    break;
+                }
+                if cond && toks[j].0 == 0 && matches!(tok(j), b"match" | b"if" | b"while" | b"for" | b"loop" | b"unsafe" | b"async" | b"else") {
+                    pend += 1;
+                }
+                if (is_sym(j, b'(') || is_sym(j, b'[') || (!cond && is_sym(j, b'{'))) && close[j] != usize::MAX {
+                    j = close[j];
+                }
+                j += 1;
+            }
+            let until = if cond && j < be && is_sym(j, b'{') && close[j] != usize::MAX { close[j] } else { until };
+            (j, until)
+        };
         // (no name to bind: nothing for a function to make local)
         let mut fi = if renamed_names.is_empty() && !has_generic_aliases { fns.len() } else { 0 };
         let mut k = 0;
@@ -5118,50 +5166,55 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     // (a plain name: `let FnvHasher(mut h) = ..` is a pattern of the struct)
                     let plain = n + 1 < be && (is_sym(n + 1, b'=') || is_sym(n + 1, b';') || annotation_colon(n + 1));
                     if n < be && toks[n].0 == 0 && plain && is_renamed(tok(n)) && !item_pattern(n) {
-                        // (the end of the innermost block around the `let`)
-                        let mut d = 0usize;
-                        let mut o = q;
-                        let mut until = be;
-                        while o > b {
-                            o -= 1;
-                            if is_sym(o, b'}') {
-                                d += 1;
-                            } else if is_sym(o, b'{') {
-                                if d == 0 {
-                                    until = close[o];
-                                    break;
-                                }
-                                d -= 1;
-                            }
-                        }
-                        // (the name itself, then after its statement: `let release = release(1);` calls the item. An
-                        // `if let` / `while let` binds in its body only: from its `{`, not in its scrutinee)
-                        let cond = q > b + 1 && (is_id(q - 1, b"if") || is_id(q - 1, b"while") || is_sym(q - 1, b'&'));
-                        // (the scrutinee's own blocks are not the body: `= { 3 } {`, after an operator, and the block of
-                        // a `match` / `if` / `loop` .. in it)
-                        let mut pend = 0usize;
-                        let mut j = n + 1;
-                        while j < be && !is_sym(j, b';') {
-                            if cond && is_sym(j, b'{') {
-                                let after_op = toks[j - 1].0 == 1 && b"=+-*/%&|^!<>,([".contains(&s[toks[j - 1].1]);
-                                if (pend > 0 || after_op) && close[j] != usize::MAX {
-                                    pend = pend.saturating_sub(1);
-                                    j = close[j] + 1;
-                                    continue;
-                                }
-                                break;
-                            }
-                            if cond && toks[j].0 == 0 && matches!(tok(j), b"match" | b"if" | b"while" | b"for" | b"loop" | b"unsafe" | b"async" | b"else") {
-                                pend += 1;
-                            }
-                            if (is_sym(j, b'(') || is_sym(j, b'[') || (!cond && is_sym(j, b'{'))) && close[j] != usize::MAX {
-                                j = close[j];
-                            }
-                            j += 1;
-                        }
-                        let until = if cond && j < be && is_sym(j, b'{') && close[j] != usize::MAX { close[j] } else { until };
+                        let (j, until) = let_scope(q, n, b, be);
                         bound.push((tok(n), n, n));
                         bound.push((tok(n), j, until));
+                    } else if let Some(binding) = pattern_binding && !plain {
+                        // (a pattern, `let (read, write) = ..` / `if let Some(read) = ..`: up to its `=`, or its type)
+                        let mut end = q + 1;
+                        while end < be && !matches!(tok(end), b"=" | b";" | b"}") && !annotation_colon(end) {
+                            if close[end] != usize::MAX { end = close[end]; }
+                            end += 1;
+                        }
+                        let names = pattern_names(q + 1, end, binding);
+                        if !names.is_empty() {
+                            let (j, until) = let_scope(q, end - 1, b, be);
+                            for n in names {
+                                bound.push((tok(n), n, n));
+                                bound.push((tok(n), j, until));
+                            }
+                        }
+                    }
+                } else if let Some(binding) = pattern_binding && is_id(q, b"match") {
+                    // (its arms, `Some(read) if read > 1 => read,`: each pattern's names in its guard and body)
+                    let open = loop_body(q + 1, be);
+                    if !(open < be && is_sym(open, b'{') && close[open] != usize::MAX) { continue; }
+                    let end = close[open];
+                    let arrow = |i: usize| is_sym(i, b'=') && is_sym(i + 1, b'>') && toks[i].2 == toks[i + 1].1;
+                    let mut i = open + 1;
+                    while i < end {
+                        let first = i;
+                        let mut guard = None;
+                        while i < end && !arrow(i) {
+                            if guard.is_none() && is_id(i, b"if") { guard = Some(i); }
+                            if close[i] != usize::MAX { i = close[i]; }
+                            i += 1;
+                        }
+                        let from = guard.unwrap_or(i);
+                        let mut to = i + 2;
+                        if to < end && is_sym(to, b'{') && close[to] != usize::MAX {
+                            to = close[to];
+                        } else {
+                            while to < end && !is_sym(to, b',') {
+                                if close[to] != usize::MAX { to = close[to]; }
+                                to += 1;
+                            }
+                        }
+                        for n in pattern_names(first, from, binding) {
+                            bound.push((tok(n), n, n));
+                            bound.push((tok(n), from, to.min(end)));
+                        }
+                        i = to + 1;
                     }
                 } else if is_id(q, b"for") {
                     let mut sep = q + 1;
@@ -5171,7 +5224,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                         sep += 1;
                     }
                     if sep >= be || !is_id(sep, b"in") { continue; }
-                    let names = pattern_names(q + 1, sep, loop_binding);
+                    let names = pattern_names(q + 1, sep, &|j| loop_binding(j) || pattern_binding.is_some_and(|binding| binding(j)));
                     if names.is_empty() { continue; }
                     let body = loop_body(sep + 1, be);
                     if body < be && is_sym(body, b'{') && close[body] != usize::MAX {
@@ -6261,7 +6314,7 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             && renames.iter().any(|r| r.0 == block && r.0 < k && k < r.1 && r.2 == name));
         let scoped_names: Vec<&[u8]> = renames.iter().filter(|r| owner_names.is_some() || lifted_anons.contains(&r.0))
             .map(|r| r.2.as_slice()).collect();
-        let scoped_bindings = if scoped_names.is_empty() { vec![] } else { local_binding_tokens(s, &toks, &scoped_names, None, &item_pattern, &|k| !item_pattern(k)) };
+        let scoped_bindings = if scoped_names.is_empty() { vec![] } else { local_binding_tokens(s, &toks, &scoped_names, None, &item_pattern, &|k| !item_pattern(k), None) };
         let mut local_toks = vec![false; toks.len()];
         let unscoped_names: LSet<&[u8]> = renames.iter().filter(|r| !lifted_anons.contains(&r.0)).map(|r| r.2.as_slice()).collect();
         for k in 0..toks.len() {
@@ -8498,7 +8551,7 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| w == "fmt") && may_have_module_function(src, "fmt", "write") {
                 return true;
             }
-            if stmt.contains("copy") && may_have_module_function(stmt, "fs", "copy") {
+            if ["copy", "read", "write"].iter().any(|f| stmt.contains(f) && may_have_module_function(stmt, "fs", f)) {
                 return true;
             }
             // (or one under its own name that another std fn has too, `use core::slice::from_ref;`)
@@ -8518,6 +8571,14 @@ fn unaliased_file_copy_import_keeps_its_module() {
         let renamed = rename_module_collisions(&source).unwrap();
         assert!(renamed.contains("fn f() { std::fs::copy("), "{renamed}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unaliased_file_read_and_write_imports_leave_locals() {
+    let source = "use std::fs::{read, r#write};\nfn f(p: &str) { if let Some(read) = g() { read(1); } match h() { (write, _) if write > 1 => write, _ => 2 }; write(p, read(p)); }";
+    let renamed = rename_module_collisions(source).unwrap();
+    assert!(renamed.contains("if let Some(read) = g() { read(1); } match h() { (write, _) if write > 1 => write, _ => 2 }; std::fs::write(p, std::fs::read(p));"), "{renamed}");
 }
 
 #[cfg(test)]
@@ -8642,6 +8703,12 @@ fn numeric_module_consts(module: &[u8]) -> &'static [&'static str] {
         b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize" | b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize" => &["MIN", "MAX"],
         _ => &[],
     }
+}
+
+/// Whether std has another fn of this one's name in another module (`fs::read` and `ptr::read`): an import of it is
+/// kept to its path
+fn is_shared_std_fn(module: Option<&[u8]>, name: &[u8]) -> bool {
+    matches!((module, name), (Some(b"slice"), b"from_ref" | b"from_mut") | (Some(b"fs"), b"copy" | b"read" | b"write") | (Some(b"ptr"), b"replace"))
 }
 
 fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
@@ -8814,7 +8881,7 @@ fn rename_module_collisions_pass(
     } else {
         src.match_indices('#').any(|(at, _)| {
             at > 0 && s[at - 1] == b'r'
-                && [b"fs".as_slice(), b"copy", b"future", b"Ready", b"Pending"].iter().any(|name| s[at + 1..].starts_with(name))
+                && [b"fs".as_slice(), b"copy", b"read", b"write", b"future", b"Ready", b"Pending"].iter().any(|name| s[at + 1..].starts_with(name))
         })
     };
     let mut toks = tokenize_shared(s);
@@ -9078,7 +9145,7 @@ fn rename_module_collisions_pass(
                 // Flatten a qualified alias to its declaration even where another alias shadows its name.
                 || is_id(d.2 - 1, b"type")
                 // Preserve the distinction between a program's fs::copy and the prelude helper.
-                || d.0 == b"copy" && mods[d.1].0.last().is_some_and(|n| n == b"fs"))
+                || matches!(d.0.as_slice(), b"copy" | b"read" | b"write") && mods[d.1].0.last().is_some_and(|n| n == b"fs"))
         {
             let nn = if entry { b"main".to_vec() } else { new_name(d.1, &d.0) };
             renamed_map.insert((d.1, d.0.as_slice()), nn.clone());
@@ -10146,8 +10213,7 @@ fn rename_module_collisions_pass(
                 continue;
             }
             // Keep imports of shared function names tied to the module they name.
-            let by_path = matches!((mpath.last().map(|m| m.as_slice()), name[0].as_slice()),
-                (Some(b"slice"), b"from_ref" | b"from_mut") | (Some(b"fs"), b"copy") | (Some(b"ptr"), b"replace"));
+            let by_path = is_shared_std_fn(mpath.last().map(|m| m.as_slice()), &name[0]);
             // (a block's `use std::slice::from_ref;` beside the module's own `fn from_ref` shadows it there: renamed, in
             //  every namespace)
             let renames = (local != name[0] || by_path) && !(own && in_block.is_some() && !by_path);
@@ -10531,7 +10597,18 @@ fn rename_module_collisions_pass(
             matches!(names.item_at(sc, sc, n, NS_VALUE), GlobHit::None)
                 && !block_imports_of(n).any(|b| b.0 < k && k < b.1 && b.2 == n && b.4 == sc && b.5 & NS_VALUE != 0)
         };
-        local_tok = local_binding_tokens(s, &toks, &renamed_names, Some(&value_variant_aliases), &|_| false, &loop_binding);
+        // (the std fns imported under their own names whose names are kept to their paths, `use std::fs::read;`: a fn is
+        // no pattern, so `Some(read)` and `let (read, write) = ..` bind locals)
+        let imported_fns: LSet<&[u8]> = imports.iter().map(|i| (bare_name(&i.1), i.2.as_slice()))
+            .chain(block_imports.iter().map(|i| (bare_name(&i.2), i.3.as_slice())))
+            .filter(|(local, path)| {
+                let mut path = path.rsplit(|&b| b == b':').filter(|seg| !seg.is_empty());
+                path.next() == Some(*local) && is_shared_std_fn(path.next(), local)
+            })
+            .map(|(local, _)| local).collect();
+        let pattern_binding = |k: usize| imported_fns.contains(tok(k));
+        local_tok = local_binding_tokens(s, &toks, &renamed_names, Some(&value_variant_aliases), &|_| false, &loop_binding,
+            (!imported_fns.is_empty()).then_some(&pattern_binding));
     }
     // A declaration in a block can shadow a module's import in the type namespace. Keep the spelling of these
     // declarations, which have no value constructor of their own, until the item hoister runs.
