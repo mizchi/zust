@@ -8429,6 +8429,9 @@ impl Cx<'_> {
         } else {
             false
         };
+        if self.bk_on() && method == "and_then" && margs.len() == 1 {
+            self.bk_owned_error_map(recv_ty, &margs[0]);
+        }
         let detached_enum_map = self.bk_on() && matches!(method, "map" | "and_then")
             && self.prog.sigs[id as usize].impl_trait.is_none()
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)

@@ -8782,21 +8782,50 @@ impl Cx<'_> {
     /// In result.and_then(|x| convert(x).map_err(|e| ...)), the error
     /// type is unchanged. Captures used only to build an owned error
     /// therefore contribute no loans to the success value.
-    fn bk_owned_error_map(&self, receiver: &Expr, body: &Expr, captures: &[String]) -> bool {
-        let Some(Ty::Struct(id)) = self.peek(receiver).map(|t| self.strip_refs(t)) else { return false };
-        if self.std_struct_name(id) != "Result" { return false; }
-        let [_, err] = self.prog.structs[id as usize].args.as_slice() else { return false };
-        if has_refs(self.prog, *err, 0) { return false; }
+    pub(crate) fn bk_owned_error_map(&mut self, receiver: Ty, callback: &Expr) {
+        let Ty::Struct(id) = self.strip_refs(receiver) else { return };
+        if self.std_struct_name(id) != "Result" { return; }
+        let [_, err] = self.prog.structs[id as usize].args.as_slice() else { return };
+        if has_refs(self.prog, *err, 0) { return; }
+        let callback = strip_paren(callback);
+        let Expr::Closure(_, _, _, body, _) = callback else { return };
         let value = match strip_paren(body) {
             Expr::Block(None, false, block) => {
-                let [crate::parse::Stmt::Expr(value, false)] = block.stmts.as_slice() else { return false };
+                let [crate::parse::Stmt::Expr(value, false)] = block.stmts.as_slice() else { return };
                 strip_paren(value)
             }
             value => value,
         };
-        matches!(value, Expr::MethodCall(base, method, _, args, _)
-            if method == "map_err" && matches!(args.as_slice(), [Expr::Closure(..)])
-                && !closure_value_uses(base, captures, 0))
+        let Expr::MethodCall(base, method, _, args, _) = value else { return };
+        if method != "map_err" || !matches!(args.as_slice(), [Expr::Closure(..)]) { return; }
+        if let Some(ty) = self.peek(base)
+            && !matches!(self.strip_refs(ty), Ty::Struct(id) if self.std_struct_name(id) == "Result")
+        {
+            return;
+        }
+        let captures = crate::ast_closure::free_vars(callback);
+        let key = callback as *const Expr as usize;
+        if !closure_value_uses(base, &captures, 0) {
+            self.bk.referent_copies.insert(key, vec![]);
+            return;
+        }
+
+        // A shared reference field passed by value carries the loans of
+        // the field's owner, not the callback's borrow of the binding.
+        let Expr::Call(f, inputs) = strip_paren(base) else { return };
+        let [input] = inputs.as_slice() else { return };
+        if !matches!(strip_paren(f), Expr::Path(None, _)) || closure_value_uses(f, &captures, 0) {
+            return;
+        }
+        let Expr::Field(owner, ..) = strip_paren(input) else { return };
+        let Expr::Path(None, path) = strip_paren(owner) else { return };
+        if !ident_of(path).is_some_and(|name| captures.iter().any(|n| n == name)) { return; }
+        let Some((place, Some(Ty::Ref(false, _)))) = self.bk_place(input) else { return };
+        let local = match self.bk.locals[place.local as usize].ty {
+            Ty::Ref(_, inner) => self.bk_copy_out_of(place.local, *inner),
+            _ => place.local,
+        };
+        self.bk.referent_copies.insert(key, vec![local]);
     }
 
     /// A direct slice selection in Option::and_then returns a borrow of
@@ -9223,13 +9252,16 @@ impl Cx<'_> {
                 // .into())` to a `Cow<'a, str>` (bindgen's sanitized_name))
                 let option_map = matches!(name.as_str(), "map" | "and_then") && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
                     Some(Ty::Struct(id)) if matches!(self.std_struct_name(id), "Option" | "Result"));
-                let value_apart = |a: &Expr| option_map && matches!(super::strip_paren(a), c @ Expr::Closure(_, _, _, body, _)
-                    if {
-                        let captures = crate::ast_closure::free_vars(c);
-                        !closure_value_uses(body, &captures, 0)
-                            || name == "and_then" && self.bk_owned_error_map(recv, body, &captures)
-                    });
-                for a in args.iter().filter(|a| (holds || option_map) && !value_apart(a)) {
+                for a in args.iter().filter(|_| holds || option_map) {
+                    if option_map && let c @ Expr::Closure(_, _, _, body, _) = super::strip_paren(a) {
+                        if name == "and_then" && let Some(copies) = self.bk.referent_copies.get(&(c as *const Expr as usize)) {
+                            out.extend(copies.iter().copied().map(Src::Local));
+                            continue;
+                        }
+                        if !closure_value_uses(body, &crate::ast_closure::free_vars(c), 0) {
+                            continue;
+                        }
+                    }
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
                         if option_map {
                             // The callback itself cannot escape. A copied reference

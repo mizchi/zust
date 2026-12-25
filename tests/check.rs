@@ -3381,6 +3381,30 @@ fn and_then_keeps_error_captures_only_if_the_error_can_hold_them() {
 }
 
 #[test]
+fn and_then_copying_a_reference_field_keeps_the_underlying_loan() {
+    for (binding, capture) in [("", ""), ("let holder = &holder;", ""), ("", "move ")] {
+        for bytes in ["input", "&local"] {
+            let src = format!("struct Holder<'a> {{ bytes: &'a [u8] }}
+                fn f(input: &[u8]) -> Result<&str, u32> {{
+                    let local = input.to_vec();
+                    let holder = Holder {{ bytes: {bytes} }};
+                    {binding}
+                    Ok::<_, u32>(input).and_then({capture}|_| {{
+                        std::str::from_utf8(holder.bytes).map_err(|_| 1)
+                    }})
+                }}
+                fn main() {{}}");
+            let ds = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&src);
+            if bytes == "input" {
+                assert!(ds.is_empty(), "{src}: {ds:?}");
+            } else {
+                assert!(ds.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("local")), "{src}: {ds:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn and_then_keeps_the_loans_of_the_collection_selected_by_its_callback() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     let ds = check("fn f(s: &[i32]) -> Option<&i32> {
