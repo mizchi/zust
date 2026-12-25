@@ -5118,7 +5118,31 @@ impl Session {
             }
         }
         let deref_members = !shadows.is_empty();
-        if deref_members || !self.ctx.map.inputs.is_empty() && has_mod_word && prog.overloads.values().any(|group| {
+        // A private inherent method in a dependency is not a candidate
+        // for a call from this crate. Keep it for the dependency's own calls.
+        let mut ref_members = false;
+        if (own_lines != 0 || has_mod_word) && !(prog.ref_impls.is_empty() && prog.ref_impl_pats.is_empty()) {
+            for name in &prog.names {
+                let Some((owner, method)) = name.rsplit_once("::__ref_") else { continue };
+                let Some(&id) = prog.index.get(&format!("{owner}::{method}")) else { continue };
+                let sig = &prog.sigs[id as usize];
+                if sig.has_self && sig.impl_trait.is_none()
+                    && let Some(i) = prog.item_of[id as usize].map(|i| i as usize)
+                    && let Some(item) = items.get(i)
+                    && i < user_src
+                    && let Some(text) = src.get(item.start..item.end)
+                    && leading_pub(text).is_none_or(|at| text.as_bytes().get(skip_space(text.as_bytes(), at + 3)) == Some(&b'('))
+                {
+                    if own_lines != 0 && item.line > own_lines {
+                        prog.private_dep_methods.insert(id);
+                    } else {
+                        // Reference impls are stored separately from overloads.
+                        ref_members = true;
+                    }
+                }
+            }
+        }
+        if deref_members || ref_members && has_mod_word && fpriv.is_none() || !self.ctx.map.inputs.is_empty() && has_mod_word && prog.overloads.values().any(|group| {
             group.iter().any(|&id| prog.sigs[id as usize].impl_trait.is_some() && prog.sigs[id as usize].has_self)
                 && group.iter().any(|&id| {
                     let sig = &prog.sigs[id as usize];
@@ -5164,12 +5188,12 @@ impl Session {
                 crate::prep::hoisted_at(&marks, it.line).unwrap_or(it.line) as u32
             }).collect();
         }
-        if scoped_methods {
+        if scoped_methods || !prog.private_dep_methods.is_empty() {
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };
         }
         let fpriv = fpriv.take().filter(|privacy| !privacy.fields.is_empty() || !privacy.methods.is_empty());
         if !prog.trait_scopes.is_empty() || !prog.own_src.is_empty() || fpriv.is_some()
-            || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods() || scoped_blankets
+            || !prog.os_string_ext_scopes.is_empty() || prog.has_scoped_scalar_methods() || scoped_blankets || !prog.private_dep_methods.is_empty()
         {
             prog.item_lines = items.iter().map(|it| it.line as u32).collect();
         }

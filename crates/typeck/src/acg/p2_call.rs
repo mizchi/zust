@@ -3380,6 +3380,18 @@ impl Cx<'_> {
             if self.prog.self_method_at(sid, method, wrap).is_none_or(|id| self.prog.sigs[id as usize].impl_trait.is_none())
                 && self.prog.self_default_method(sid, method).is_none()
             {
+                // A visible trait method on the reference itself is still a
+                // candidate when the referent's inherent method is private.
+                if wrap.is_some()
+                    && let Some(id) = self.prog.method(sid, &format!("__ref_{method}"))
+                    && let sig = &self.prog.sigs[id as usize]
+                    && matches!(sig.self_ty, Some(Ty::Ref(m, _)) if wrap == Some(m))
+                    && let Some(tr) = sig.impl_trait.as_deref()
+                    && !self.prog.ref_trait_hidden(tr)
+                    && let Some(result) = self.prim_trait_method(e, expected)?
+                {
+                    return Ok(result);
+                }
                 // An inaccessible method does not hide a visible one on a Deref target.
                 if let Some(Ty::Struct(target)) = self.deref_target(sid)
                     && target != sid && !self.prog.inherent_method_hidden(target, method)
@@ -6151,7 +6163,11 @@ impl Cx<'_> {
                 let head = b.split('<').next().and_then(|b| b.rsplit("::").next()).map(str::trim);
                 crate::program::index_trait_bit(head.unwrap_or("")) & bit != 0
             };
+            // The implemented trait is in scope inside its own methods,
+            // including a fully qualified impl without a use declaration.
+            let implemented = self.prog.sigs[self.root as usize].impl_trait.as_deref();
             let in_scope = self.prog.index_imports & bit != 0
+                || matches!((method, implemented), ("index", Some("Index")) | ("index_mut", Some("IndexMut")))
                 || self.concrete_generic_inst && self.parameter_bounds(recv).is_some_and(|bs| bs.iter().any(bound_names));
             // (std indexes a sequence by a `usize` or a range only: by another key, `[T; N]: Index<K>` is an impl of
             // the program's or an error, which the method lookup gives)
@@ -10458,7 +10474,9 @@ impl Cx<'_> {
         };
         // (also a generic impl's, whose self names its parameters: `impl<const N: usize> Uint<N> { fn shr(&self, u32) }`'s
         // for an `&Uint<2>` beside `impl<const N: usize> Shr<i32> for &Uint<N>`, crypto-bigint's `lhs.shr(i)`)
-        let takes_at = |c: u32| self.self_param_at(c, at);
+        let takes_at = |c: u32| self.self_param_at(c, at)
+            && (self.prog.sigs[c as usize].impl_trait.is_some()
+                || !matches!(x, Ty::Struct(sid) if self.prog.inherent_method_hidden(sid, m)));
         if own.is_some_and(takes_at) {
             return true;
         }

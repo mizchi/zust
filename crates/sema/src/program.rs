@@ -1424,6 +1424,8 @@ pub struct Program {
     /// The program's inline modules and the fields of its structs and unions it may not see everywhere, for E0616
     /// (set by the driver where it reads the modules)
     pub field_priv: Option<Box<FieldPriv>>,
+    /// Non-public inherent dependency methods competing with reference impls.
+    pub private_dep_methods: FxSet<u32>,
     /// Tuple field visibility from the combined source of a workspace crate.
     pub tuple_field_priv: Option<Box<FieldPriv>>,
     /// Lines of prepared items in that source, before hoisting.
@@ -3923,6 +3925,7 @@ impl Program {
             && self.own_src.is_empty()
             && self.field_priv.as_deref().is_none_or(|privacy| privacy.methods.is_empty() && privacy.fields.is_empty())
             && self.tuple_field_priv.is_none()
+            && self.private_dep_methods.is_empty()
         {
             return None;
         }
@@ -5130,6 +5133,7 @@ impl Program {
             has_mods: false,
             has_dyn: false,
             field_priv: None,
+            private_dep_methods: FxSet::default(),
             tuple_field_priv: None,
             tuple_field_item_lines: Vec::new(),
             trait_clone_fns: false,
@@ -28111,6 +28115,12 @@ impl Program {
 
     /// Whether the inherent method is private at the item being compiled.
     pub fn inherent_method_hidden(&self, sid: u32, method: &str) -> bool {
+        if !self.private_dep_methods.is_empty()
+            && self.method_scope_line(None).is_some_and(|line| line != 0 && line <= self.own_last_line)
+            && self.method(sid, method).is_some_and(|id| self.private_dep_methods.contains(&id))
+        {
+            return true;
+        }
         let Some(privacy) = self.field_priv.as_deref() else { return false };
         let base = self.base_of(sid);
         let owner = self.structs[base as usize].name.as_str();
