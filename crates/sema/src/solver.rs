@@ -5091,13 +5091,22 @@ impl<'p> Solver<'p> {
     pub fn ready_collects(&mut self) {
         let cs = std::mem::take(&mut self.collects);
         for (recv, r) in cs {
+            self.queue_collect(recv, r, true);
+        }
+    }
+
+    /// Resolve an explicit collection shape before its consumer can coerce
+    /// a borrowed item. Other pending collections may still need context.
+    pub fn queue_collect(&mut self, recv: u32, r: u32, written: bool) {
+        if written {
             let root = self.find(r);
             let known = matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Bx(_) | Shape::Known(Ty::Struct(_) | Ty::Box(_))));
             let rr = self.find(recv);
-            if !known || self.shape[rr as usize].is_none() || !self.collect_into(recv, r) {
-                self.collects.push((recv, r));
+            if known && self.shape[rr as usize].is_some() && self.collect_into(recv, r) {
+                return;
             }
         }
+        self.collects.push((recv, r));
     }
 
     /// A `collect`'s elements from its iterator's item (false: not known yet)
