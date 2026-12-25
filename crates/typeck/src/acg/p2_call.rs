@@ -16897,6 +16897,14 @@ impl Cx<'_> {
                 unmarked_exp[i] = Some(um);
             }
             let mut exp = Some(um).filter(|&t| !defer_dyn && !self.prog.has_param(t));
+            // The prelude implements the Debug builders generically. Their
+            // arguments are coercion sites for &dyn Debug in std.
+            if prelude_callee && matches!(pt, Ty::Ref(false, Ty::Param(_)))
+                && matches!(strip_paren(a), Expr::If(..) | Expr::Match(..))
+                && matches!(self.prog.names[id as usize].as_str(), "DebugStruct::field" | "DebugTuple::field" | "DebugTuple::entry" | "DebugMap::entry")
+            {
+                exp = Some(Ty::Ref(false, intern(Ty::Dyn(crate::types::intern_str("Debug")))));
+            }
             // With Borrow in scope, the argument of RefCell::borrow(r.borrow())
             // selects Rc<T>'s Borrow<T> before autoderef reaches T's methods.
             // The outer parameter can still contain unsolved type variables.
@@ -20578,11 +20586,16 @@ impl Cx<'_> {
                 }
             }) && (!slice || !self.prog.ref_trait_hidden(tr))
         };
+        let levels = std::iter::successors(Some(rt), |t| match t { Ty::Ref(_, i) => Some(**i), _ => None });
         let fits = cands.iter().filter_map(|(pattern, tr)| {
             let Ty::Ref(mutable, _) = *pattern else { return None };
             let receiver = Ty::Ref(mutable, intern(x));
             let matched = if same(*pattern, receiver) {
                 *pattern
+            } else if matches!(pattern, Ty::Ref(_, Ty::Ref(..))) && self.prog.has_param(*pattern) {
+                // Bind T at the receiver level satisfying the impl, before
+                // applying the method's own autoref for &self.
+                levels.clone().find(|&level| self.prog.ref_impl_pat_holds(level, tr))?
             } else if slice && self.prog.has_param(*pattern) && self.prog.ref_impl_pat_holds(receiver, tr) {
                 receiver
             } else {
@@ -20597,7 +20610,6 @@ impl Cx<'_> {
         // (of impls for `&X` and for `&mut X`, the one for a level of the receiver: `self.baz()` of the trait's
         // default with `self: &&mut X` in `impl Foo for &mut X`'s body beside `impl Foo for &X`
         // (resolve/pointer-type-impls-14254))
-        let levels = std::iter::successors(Some(rt), |t| match t { Ty::Ref(_, i) => Some(**i), _ => None });
         let (r, tr) = match one(fits.clone()) {
             Some(fit) => fit,
             None => one(fits.filter(|&(r, _)| levels.clone().any(|l| same(l, r))))?,
