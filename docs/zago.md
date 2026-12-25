@@ -183,10 +183,15 @@ dylib and expands each use:
     item keeps its other derives.
 - **Its output is read again**, so the macros it uses expand in turn, outermost first as rustc does. The arguments of
   a macro call are not read before the call expands.
-- **Caching.** The expansions are kept with the crate's other preprocessing. A rebuilt dylib expands again.
+- **Caching.** A local crate also keeps the previous expansion of each proc-macro invocation. If a source
+  edit requires preprocessing again, unchanged calls can reuse their output and input-relative token locations.
+  A change to the invocation text, attribute arguments, environment, macro build or preprocessing context
+  invalidates the corresponding entries. Repeated calls with identical inputs keep separate entries in order.
+  For macros that depend on external files or process state outside these inputs, use `--no-cache` to force
+  fresh expansion.
 - **Not yet.**
-  - Every span is the call site's. zustc has no hygiene for proc-macro output, and an error in an expansion points at
-    the use.
+  - Proc-macro output lacks full hygiene. Toolchain server expansions use call-site locations. The native worker
+    can preserve locations from input tokens as described below.
   - A proc macro among a build script's build-dependencies: rustc builds that script.
 
 When the rustc path has no server (`ZUSTC_PROC_MACRO_SRV` set and empty, or a toolchain without it), a proc-macro dependency is a
@@ -271,8 +276,9 @@ Each cold run used a new target directory with the shared store disabled.
 | Edit outside the derive input | 697 ms | 322 ms |
 | Edit to a derive input | 653 ms | 333 ms |
 
-The no-op run reuses the worker executable and runs zero expansions. Both edited runs expand the two derives again
-because the expansion cache works at crate granularity. These wall times include tool startup. In this environment
+At the time of that experiment the no-op run reused the worker and both edited runs expanded both derives.
+The current [worker test](../crates/zago/tests/zago.rs) counts zero expansions for an edit to the caller,
+one for changing just one derived struct, and two after a change to the macro implementation. These wall times include tool startup. In this environment
 `rustc --print sysroot` alone took 114 ms (median of five).
 
 The derive using `syn` and `quote` took the following wall times in the same environment, with the shared store

@@ -1169,6 +1169,28 @@ pub fn describe(input: TokenStream) -> TokenStream {
     let (ok, _, err) = zago_no_server(&["build", "--time"], &manifest, &zust_target);
     assert!(ok && !err.contains("built by zustc") && !err.contains("expanded Describe") && !err.contains("started proc-macro worker"), "{err}");
 
+    // Moving the second invocation must not invalidate it. Reuse the
+    // first invocation on the next edit, even though it was a miss here.
+    let edited = app.replace("primitive::u8", "primitive::u16");
+    sc.write(&[("src/main.rs", &edited)]);
+    let (ok, got, err) = zago_no_server(&["run", "--time"], &manifest, &zust_target);
+    assert!(ok && err.matches("expanded Describe").count() == 1, "{err}");
+    assert_eq!(got, want);
+    sc.write(&[("src/main.rs", &edited.replace("Beta", "Gamma"))]);
+    let (ok, got, err) = zago_no_server(&["run", "--time"], &manifest, &zust_target);
+    assert!(ok && err.matches("expanded Describe").count() == 1, "{err}");
+    assert_eq!(got, "Alpha Gamma\n");
+
+    // Touch a caller after both derives. Force fresh expansion too.
+    sc.write(&[("src/main.rs", &edited.replace("Beta", "Gamma").replace("{} {}", "{} + {}"))]);
+    let (ok, got, err) = zago_no_server(&["run", "--time"], &manifest, &zust_target);
+    assert!(ok && !err.contains("expanded Describe") && !err.contains("started proc-macro worker"), "{err}");
+    assert_eq!(got, "Alpha + Gamma\n");
+    let (ok, fresh, err) = zago_no_server(&["run", "--time", "--no-cache"], &manifest, &zust_target);
+    assert!(ok && err.matches("expanded Describe").count() == 2, "{err}");
+    assert_eq!(got, fresh);
+
+    sc.write(&[("src/main.rs", app)]);
     sc.write(&[("describe/suffix.txt", "+")]);
     let (ok, changed, err) = zago_no_server(&["run", "--time"], &manifest, &zust_target);
     assert!(ok && err.contains("built by zustc") && err.matches("expanded Describe").count() == 2, "{err}");
@@ -2136,6 +2158,16 @@ pub fn forward_derive(item: TokenStream) -> TokenStream {
         assert!(!ok && err.contains("error: span probe") && err.contains(&format!("src/main.rs:{position}")), "{err}");
         let (ok, _, err) = zago_no_server(&["check", "--proc-macro-compiler", "zustc"], &manifest, &zust_target);
         assert!(!ok && err.contains(&format!("src/main.rs:{position}: span probe")), "{err}");
+    }
+
+    // A cached function-like call retains input-relative offsets. Move it
+    // by editing an earlier invocation and check the new diagnostic line.
+    for (input, position) in [("1", "4:9"), ("2\n", "5:9")] {
+        let source = format!("fn main() {{\n    let _a = pm::forward!{{{input}}};\n    let _b = pm::forward!{{\n        missing\n    }};\n}}\n");
+        sc.write(&[("src/main.rs", &source)]);
+        let (ok, _, err) = zago_no_server(&["check", "--time", "--proc-macro-compiler", "zustc"], &manifest, &zust_target);
+        assert!(!ok && err.contains(&format!("src/main.rs:{position}: cannot find value `missing`")), "{err}");
+        assert_eq!(err.matches("expanded forward:").count(), if input == "1" { 2 } else { 1 }, "{err}");
     }
 
     let unresolved = "cannot find value `missing`";

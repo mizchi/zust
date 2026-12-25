@@ -6113,6 +6113,10 @@ impl Session {
                     }
                     crate::macros::EXPORTED.with(|c| c.borrow_mut().clear());
                     let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
+                    let items = (can_splice && splice_check.is_none() && !pms.is_empty()).then(|| {
+                        let path = out_dir.join(format!("{}.pm-items", crates[i].name));
+                        (crate::pm::ItemCache::load(&mut pms, &path, &rkey), path)
+                    });
                     let expanded = crate::macros::expand_workspace(&full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports).and_then(|expanded| {
                         let own = match expanded {
                             Some(mut result) => {
@@ -6143,7 +6147,10 @@ impl Session {
                         Ok(own)
                     });
                     match expanded {
-                        Ok(own) => own,
+                        Ok(own) => {
+                            if let Some((cache, path)) = items { cache.save(path); }
+                            own
+                        }
                         Err(e) if checking => {
                             prep_err[i] = Some(map.relocate_err(&e));
                             continue;
