@@ -2444,7 +2444,7 @@ impl Session {
             return Err(e);
         }
         // (E0116, E0118, E0091: an inherent impl's self type, a type alias's parameters)
-        if let Some(e) = item_decl_err(&src, &items[..user_src], self.ctx.deps.is_empty()) {
+        if let Some(e) = item_decl_err(&src, src0, &marks, &items[..user_src], self.ctx.deps.is_empty()) {
             return Err(e);
         }
         // (the dependencies' items in a workspace crate's source: past its own lines, and not hoisted out of them. The
@@ -27524,7 +27524,7 @@ fn impl_projection_cycle(src: &str, items: &[SrcItem], index: usize, text: &str)
 /// dependencies) or of a type parameter (E0118), a type parameter of a type alias that the alias's type does not
 /// name (E0091: `type Foo<T> = u32;`; a lifetime or a const parameter may go unused, and so may the parameters of an
 /// `impl Trait` alias)
-fn item_decl_err(src: &str, items: &[SrcItem], foreign: bool) -> Option<String> {
+fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcItem], foreign: bool) -> Option<String> {
     use crate::lexer::ItemKind as K;
     let mut aliases = None;
     // (the program's types and traits with lifetime parameters, read once when an impl is met)
@@ -27553,28 +27553,19 @@ fn item_decl_err(src: &str, items: &[SrcItem], foreign: bool) -> Option<String> 
         }
         let text = src.get(it.start..it.end).unwrap_or("");
         let t = item_text(text);
-        if t.starts_with("async") {
-            // (E0726: an `async fn`'s parameter of a type with lifetime parameters written without them)
+        let is_async = t.starts_with("async");
+        if is_async || it.kind == K::ImplHeader {
             let l = lts.get_or_insert_with(|| lt_names(src, items));
-            if !l.is_empty() {
-                if let Some(e) = elided_async_lt(it, text, t, l) {
-                    return Some(e);
-                }
+            if !l.is_empty() && (is_async || it.idents.iter().any(|&(a, e)| src.get(a as usize..e as usize).is_some_and(|w| l.contains(w))))
+                && let Some(e) = elided_lt(src, orig, marks, items, it, l)
+            {
+                return Some(e);
             }
-            continue;
         }
-        if matches!(it.kind, K::ImplMember(_)) {
+        if is_async || matches!(it.kind, K::ImplMember(_)) {
             continue;
         }
         if let Some(rest) = t.strip_prefix("impl") {
-            // (E0726: `impl MyTrait for Foo` of a `Foo<'a>` / a `MyTrait<'a>`)
-            let l = lts.get_or_insert_with(|| lt_names(src, items));
-            // (only an impl whose header names one of them: by its identifiers)
-            if !l.is_empty() && it.idents.iter().any(|&(a, e)| src.get(a as usize..e as usize).is_some_and(|w| l.contains(w))) {
-                if let Some(e) = elided_impl_lt(text, it, rest, l) {
-                    return Some(e);
-                }
-            }
             if let Some(e) = inherent_impl_err(src, items, it, rest, foreign, &mut aliases) {
                 return Some(e);
             }
@@ -27645,41 +27636,77 @@ fn lt_names<'a>(src: &'a str, items: &[SrcItem]) -> crate::fxhash::FxSet<&'a str
     out
 }
 
-/// E0726 of an impl header (the text past `impl`): its trait's or self type's path names one of `lts` with no
-/// arguments
+/// Check a path's lifetime arguments in an impl header or async function input.
+/// Function pointer inputs have their own elision rules, so stop at a fn type.
 #[cold]
-fn elided_impl_lt(text: &str, it: &SrcItem, rest: &str, lts: &crate::fxhash::FxSet<&str>) -> Option<String> {
-    let r = rest.trim_start();
-    let b = r.as_bytes();
-    let mut i = 0;
-    if b.first() == Some(&b'<') {
-        let mut d = 0;
-        while i < b.len() {
-            match b[i] {
-                b'<' => d += 1,
-                b'>' if i > 0 && b[i - 1] != b'-' => d -= 1,
-                _ => {}
+fn elided_lt(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcItem], it: &SrcItem, lts: &crate::fxhash::FxSet<&str>) -> Option<String> {
+    use crate::lexer::ItemKind as K;
+    use crate::parse::{Bound, GArg, GParam, Generics, ItemKind, Path, Pos, Ty, parse_file};
+
+    struct Check<'a> {
+        lts: &'a crate::fxhash::FxSet<&'a str>,
+        params: Vec<&'a str>,
+    }
+    impl<'a> Check<'a> {
+        fn add_params(&mut self, g: &'a Generics) {
+            self.params.extend(g.params.iter().filter_map(|p| match p {
+                GParam::Ty(name, ..) => Some(name.as_str()),
+                _ => None,
+            }));
+        }
+        fn path(&self, p: &Path) -> Option<Pos> {
+            let last = p.segs.last()?;
+            let name = last.name.as_str();
+            if self.lts.contains(name) && !(p.segs.len() == 1 && self.params.contains(&name))
+                && last.fn_args.is_none() && !last.args.iter().any(|a| matches!(a, GArg::Lifetime(_)))
+            {
+                return Some(p.pos);
             }
-            i += 1;
-            if d == 0 {
-                break;
+            p.segs.iter().flat_map(|s| &s.args).find_map(|a| match a {
+                GArg::Ty(t) | GArg::Bind(_, t) => self.ty(t),
+                _ => None,
+            })
+        }
+        fn ty(&self, t: &Ty) -> Option<Pos> {
+            match t {
+                Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => self.ty(i),
+                Ty::Tuple(ts) => ts.iter().find_map(|t| self.ty(t)),
+                Ty::Path(q, p) => q.as_deref().and_then(|t| self.ty(t)).or_else(|| self.path(p)),
+                Ty::Dyn(bounds) | Ty::Impl(bounds) => bounds.iter().find_map(|b| match b {
+                    Bound::Trait(_, p) => self.path(p),
+                    _ => None,
+                }),
+                _ => None,
             }
         }
     }
-    let head = &r[i.min(r.len())..];
-    let head = &head[..head.find('{').unwrap_or(head.len())];
-    let head = &head[..head.find(" where ").unwrap_or(head.len())];
-    for part in head.split(" for ") {
-        let p = part.trim_start().trim_start_matches(['&', ' ']);
-        let p = p.strip_prefix("dyn ").unwrap_or(p).trim_start();
-        let end = p.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(p.len());
-        let name = p[..end].rsplit("::").next().unwrap_or("");
-        if lts.contains(name) && !p[end..].trim_start().starts_with('<') {
-            let line = it.line + text[..text.len() - rest.len()].matches('\n').count();
-            return Some(format!("{line}:1: implicit elided lifetime not allowed here (E0726)"));
+
+    let text = src.get(it.start..it.end)?;
+    let header = |h: &SrcItem| parse_file(&format!("{}}}", &src[h.start..h.end])).ok();
+    let file = if it.kind == K::ImplHeader { header(it)? } else { parse_file(text).ok()? };
+    let parent;
+    let mut check = Check { lts, params: Vec::new() };
+    let pos = match &file.items.first()?.kind {
+        ItemKind::Impl(g, tr, ty, _) => {
+            check.add_params(g);
+            tr.as_ref().and_then(|(_, p)| check.path(p)).or_else(|| check.ty(ty))
         }
-    }
-    None
+        ItemKind::Fn(sig, _) => {
+            check.add_params(&sig.generics);
+            if let K::ImplMember(i) = it.kind {
+                parent = header(items.get(i as usize)?)?;
+                if let ItemKind::Impl(g, ..) = &parent.items.first()?.kind {
+                    check.add_params(g);
+                }
+            }
+            sig.params.iter().find_map(|(_, t)| check.ty(t))
+        }
+        _ => None,
+    }?;
+    let start = line_start_at(text, pos.line.checked_sub(1)? as usize)?;
+    let off = start + text[start..].char_indices().nth(pos.col as usize)?.0;
+    let (line, col) = item_pos(src, orig, marks, it, off);
+    Some(format!("{line}:{col}: implicit elided lifetime not allowed here (E0726)"))
 }
 
 /// An `async fn`'s body as written: the parser makes it `{ __exr_async(move || { body }) }`
@@ -28214,42 +28241,6 @@ fn recursive_async_method(src: &str, items: &[SrcItem], ext: &[bool], sums: &[Su
             let line = prefix.bytes().filter(|&c| c == b'\n').count() + 1;
             let col = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
             return Some(relocate(format!("{line}:{col}: recursion in an async fn requires boxing (E0733)"), item, src));
-        }
-    }
-    None
-}
-
-/// E0726 of an `async fn` (the item's text, and t past its attributes and visibility): a parameter's type naming one
-/// of `lts` with no arguments
-#[cold]
-fn elided_async_lt(it: &SrcItem, text: &str, t: &str, lts: &crate::fxhash::FxSet<&str>) -> Option<String> {
-    {
-        let Some(r) = t.strip_prefix("async").filter(|r| r.trim_start().starts_with("fn ")) else { return None };
-        let Some(open) = r.find('(') else { return None };
-        let mut d = 0i32;
-        let close = r[open..].char_indices().find(|&(_, c)| {
-            match c {
-                '(' => d += 1,
-                ')' => d -= 1,
-                _ => {}
-            }
-            d == 0
-        });
-        let Some((cl, _)) = close else { return None };
-        let params = &r[open + 1..open + cl];
-        let mut k = 0;
-        while k < params.len() {
-            let w = &params[k..];
-            let n = w.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(w.len());
-            if n == 0 {
-                k += w.chars().next().map_or(1, |c| c.len_utf8());
-                continue;
-            }
-            if lts.contains(&w[..n]) && !w[n..].trim_start().starts_with('<') {
-                let line = it.line + text[..text.len() - t.len()].matches('\n').count();
-                return Some(format!("{line}:1: implicit elided lifetime not allowed here (E0726)"));
-            }
-            k += n;
         }
     }
     None

@@ -2532,7 +2532,7 @@ impl Bk {
                                         let hs = st.holds.iter().filter(|h| h.0 != *l && is_live(live, h.0) && h.1.binary_search(&ln).is_ok()).map(|h| h.0).collect();
                                         self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: hs, name: Some(name.clone()) });
                                     }
-                                    errs.push(BkError { sp: lo.sp, msg: if sp.line == 0 { format!("`{name}` does not live long enough (dropped while still borrowed)") } else { format!("`{name}` does not live long enough (borrowed value dropped at {} while still borrowed)", at(self.origin, *sp)) } });
+                                    errs.push(BkError { sp: self.cap_path_at.get(&ln).copied().unwrap_or(lo.sp), msg: if sp.line == 0 { format!("`{name}` does not live long enough (dropped while still borrowed)") } else { format!("`{name}` does not live long enough (borrowed value dropped at {} while still borrowed)", at(self.origin, *sp)) } });
                                 }
                             }
                         }
@@ -2675,7 +2675,7 @@ impl Bk {
                                     if !lo.capture {
                                         self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: vec![*l], name: Some(name.clone()) });
                                     }
-                                    errs.push(BkError { sp: lo.sp, msg: format!("`{name}` does not live long enough (dropped while still borrowed)") });
+                                    errs.push(BkError { sp: self.cap_path_at.get(&ln).copied().unwrap_or(lo.sp), msg: format!("`{name}` does not live long enough (dropped while still borrowed)") });
                                 }
                             }
                         }
@@ -2747,7 +2747,7 @@ impl Bk {
                                 if name != TEMP && !lo.capture {
                                     self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: vec![*l], name: Some(name.clone()) });
                                 }
-                                errs.push(BkError { sp: lo.sp, msg: if name == TEMP { "temporary value dropped while borrowed (E0716)".to_string() } else { format!("`{name}` does not live long enough (dropped while still borrowed)") } });
+                                errs.push(BkError { sp: self.cap_path_at.get(&ln).copied().unwrap_or(lo.sp), msg: if name == TEMP { "temporary value dropped while borrowed (E0716)".to_string() } else { format!("`{name}` does not live long enough (dropped while still borrowed)") } });
                             }
                         }
                         ls.extend(kept);
@@ -6363,6 +6363,24 @@ impl Cx<'_> {
             )
     }
 
+    /// A non-move closure that returns a shared reference by name,
+    /// or copies it into an inferred binding, borrows the binding.
+    /// A typed reference binding can instead reborrow the pointee.
+    fn bk_reads_reference_slot(body: &Expr, name: &str) -> bool {
+        fn reads(e: &Expr, name: &str) -> bool {
+            match strip_paren(e) {
+                Expr::Path(None, p) => ident_of(p) == Some(name),
+                Expr::Tuple(items) => items.iter().any(|x| reads(x, name)),
+                _ => false,
+            }
+        }
+        if crate::ast_closure::binds_name(body, name, 0) { return false; }
+        if reads(value_tail(body), name) { return true; }
+        matches!(strip_paren(body), Expr::Block(_, _, block) if block.stmts.iter().any(|s| {
+            matches!(s, crate::parse::Stmt::Let(_, None, Some(init), _, _) if reads(init, name))
+        }))
+    }
+
     /// A captureless callable has no stored borrows. A method returning a fixed
     /// associated type can use it without lending the receiver's place to the result.
     pub(crate) fn bk_captureless_callable_receiver(&self, callback: &Expr, name: &str, fields: &[String]) -> bool {
@@ -6908,7 +6926,9 @@ impl Cx<'_> {
                     self.bk.src(Src::Loan(ln));
                     continue;
                 }
-                if !(copy && !capture_by_value && pt.is_some_and(|t| !matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Fn(_)))) {
+                let reads_slot = matches!(pt, Some(Ty::Ref(false, _))) && p.proj.is_empty()
+                    && Self::bk_reads_reference_slot(body, n);
+                if !(copy && !capture_by_value && (reads_slot || pt.is_some_and(|t| !matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Fn(_))))) {
                     self.bk_acc_place(p, if copy { Acc::Read } else { Acc::Move }, sp);
                     continue;
                 }
