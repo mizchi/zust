@@ -840,7 +840,14 @@ impl Cx<'_> {
                     } else {
                         r.clone()
                     };
-                    let (av, at) = self.expr(&a[0], None)?;
+                    // A lookup borrows its key only through the call. Lowering
+                    // it early for Borrow<Q> must not attach it to the result.
+                    self.bk_frame();
+                    let value = self.expr(&a[0], None);
+                    let key_sources = self.bk_frame_end_quiet();
+                    let (av, at) = value?;
+                    let temps = self.bk.call_temps.len();
+                    self.bk_call_temp_all(&key_sources);
                     let name = format!("__bk_arg{}", self.keep.len());
                     self.bind(name.clone(), at, av);
                     let arg = Expr::Path(None, path_of(&name));
@@ -859,7 +866,9 @@ impl Cx<'_> {
                     if let Some(t) = self.lets.get(&(e as *const Expr as usize)).copied() {
                         self.lets.insert(ne as *const Expr as usize, t);
                     }
-                    return self.method_call(ne, expected);
+                    let result = self.method_call(ne, expected);
+                    self.bk_call_temps_end(temps);
+                    return result;
                 }
             }
         }
@@ -14709,7 +14718,15 @@ impl Cx<'_> {
         // Parser| pf(p))` with `F: FnOnce(&mut Parser) -> Option<T>`))
         let own_param = |t: Ty| match t {
             Ty::Param(k) => s.self_ty.is_some_and(|st| !self.prog.has_param(st)) && s.generics.get(k as usize).is_some_and(|(name, bs)| {
-                let named_lt = |b: &String| b.match_indices('\'').any(|(i, _)| !(b[i + 1..].starts_with('_') || b[i + 1..].starts_with("static")));
+                // A method-local lifetime in Into<Text<'t>> does not tie
+                // the converted argument to the impl's receiver lifetime.
+                let named_lt = |b: &String| super::named_lifetimes(b).any(|(_, lt)| {
+                    !matches!(lt, "'_" | "'static") && !r.is_some_and(|r| {
+                        r.lts.iter().position(|l| l == lt).is_some_and(|index| {
+                            index >= r.outer as usize && !r.outlives.iter().any(|&(x, y)| x as usize == index || y as usize == index)
+                        })
+                    })
+                });
                 !bs.iter().any(named_lt) && !r.is_some_and(|r| r.ty_outlives.iter().any(|(x, c)| x == name && *c != R_STATIC))
             }),
             _ => false,

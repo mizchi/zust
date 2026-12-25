@@ -831,6 +831,7 @@ impl Cx<'_> {
             if stmt_block == m as *const Expr as usize && !coerced {
                 self.bk_discard(&arm.body);
             }
+            let arm_temps = self.bk.stmt_temps.len();
             let body = self.expr(&arm.body, result_ty.or(expected).or(arm_common));
             self.bk.stmt_block = stmt_block;
             let sources = self.bk_frame_end_quiet();
@@ -870,6 +871,11 @@ impl Cx<'_> {
                 self.bk_branch_value(value, &arm.body);
             }
             self.drop_tail_temps(t0, (v, t));
+            // An arm returning an owned value drops its intermediate
+            // temporaries (e.g. a lock guard) before its pattern bindings.
+            if self.bk_on() && t != Ty::Never && !self.bk_ty(t).1 {
+                self.bk_temps_end(arm_temps);
+            }
             for _ in 0..guard_scopes { self.pop_scope(); }
             self.pop_scope();
             // (an arm whose type is not that of the arms before it: at its body's tail, as rustc points; an empty
