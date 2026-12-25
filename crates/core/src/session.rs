@@ -30588,6 +30588,19 @@ impl Session {
                 d.push(Diagnostic::parse(&u));
             }
         }
+        // (a type parameter's E0599 at a call, which rustc reports of the generic fn alone: not also an instance's
+        // error of the method at that place, `x.add_assign(y)` of a `T: Copy` and its `u8` instance, `it.sorted()`
+        // of a `T: Iterator` and its `IntoIter<u32>` one)
+        let held: Vec<(usize, usize, &str)> = d.iter().filter(|x| x.msg.ends_with("in the current scope (E0599)") && x.msg.contains("` found for type parameter `"))
+            .filter_map(|x| Some((x.line, x.col, x.msg.strip_prefix("no method named `")?.split('`').next()?)))
+            .collect();
+        if !held.is_empty() {
+            let of_instance = |msg: &str, m: &str| msg.strip_prefix("no method `").and_then(|r| r.strip_prefix(m)).is_some_and(|r| r.starts_with("` on type `"))
+                || msg.strip_prefix("no method named `").and_then(|r| r.strip_prefix(m)).is_some_and(|r| r.starts_with("` found for `"));
+            let drop: Vec<bool> = d.iter().map(|x| held.iter().any(|&(l, c, m)| x.line == l && x.col == c && of_instance(&x.msg, m))).collect();
+            let mut drop = drop.into_iter();
+            d.retain(|_| !drop.next().unwrap_or(false));
+        }
         d.sort_by(|x, y| (x.line, x.col).cmp(&(y.line, y.col)));
         d.dedup();
         self.drop_later(a);
@@ -32545,7 +32558,137 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
             matches!(sig.ret, Ty::Param(_))
                 && p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(literal_tail)
         };
-        let (recheck, mut recheck_static, recheck_env, recheck_ret) = match made.get(&(id as u32)) {
+        // (or whose body calls a method on a parameter of a type parameter's type, by value or by reference, that the
+        // parameter's bounds surely do not give (acg::bounds_surely_lack): rustc's E0599 for `x.len()` of an `x: T`
+        // with `T: Clone`, whatever the instances' types have. The calls `.m(` after a name first, then the fn's
+        // parameters)
+        let checks_method = || {
+            // (no parameter of a type parameter's type, the receiver aside: nothing to look for)
+            if !sig.params.iter().skip(usize::from(sig.has_self)).any(|&t| {
+                let mut t = t;
+                while let Ty::Ref(_, i) = t {
+                    t = *i;
+                }
+                matches!(t, Ty::Param(_))
+            }) {
+                return false;
+            }
+            let Some(it) = p.item_of[id].filter(|&ii| ii < p.prelude_from && !a.ext_items.get(ii as usize).copied().unwrap_or(false)).and_then(|ii| a.items.get(ii as usize)) else {
+                return false;
+            };
+            // (the names the signature declares and the types they write, `x: T` / `x: &T` / `mut x: &'a mut T`: in the
+            // text before the body's `{`, each `:`'s name and what follows it to its `,` or `)`, its references peeled)
+            let head = a.src[it.start..it.end].split('{').next().unwrap_or("");
+            let mut decls: Vec<(&str, &str)> = vec![];
+            let mut from = 0;
+            while let Some(off) = head[from..].find(':') {
+                let at = from + off;
+                from = at + 1;
+                if head[at + 1..].starts_with(':') {
+                    from = at + 2;
+                    continue;
+                }
+                let name_end = head[..at].trim_end().len();
+                let name_start = head[..name_end].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').len();
+                if name_start == name_end || head[..name_start].ends_with('\'') {
+                    continue;
+                }
+                let rest = &head[at + 1..];
+                let (mut depth, mut prev) = (0i32, ' ');
+                let end = rest
+                    .char_indices()
+                    .find(|&(_, c)| {
+                        let stop = depth == 0 && matches!(c, ',' | ')');
+                        match c {
+                            '(' | '[' | '<' => depth += 1,
+                            ')' | ']' => depth -= 1,
+                            '>' if prev != '-' => depth -= 1,
+                            _ => {}
+                        }
+                        prev = c;
+                        stop
+                    })
+                    .map_or(rest.len(), |(i, _)| i);
+                let mut t = rest[..end].trim();
+                let t = loop {
+                    if let Some(r) = t.strip_prefix('&') {
+                        t = r.trim_start();
+                    } else if let Some(r) = t.strip_prefix('\'') {
+                        t = r.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_start();
+                    } else if let Some(r) = t.strip_prefix("mut ") {
+                        t = r.trim_start();
+                    } else {
+                        break t;
+                    }
+                };
+                decls.push((&head[name_start..name_end], t));
+            }
+            // (none of a type parameter's type nor an `impl Trait`: nothing to look for)
+            if !decls.iter().any(|&(_, t)| t.starts_with("impl ") || sig.generics.iter().any(|(g, _)| g == t)) {
+                return false;
+            }
+            // (one of a type parameter's type is told here; one of an `impl Trait` argument's, `__implN`, by the fn's
+            // parameters below)
+            let mut called: Vec<(&str, &str)> = vec![];
+            for &(start, end) in &it.idents {
+                let (start, end) = (start as usize, end as usize);
+                let before = a.src[it.start..start].trim_end();
+                let Some(head) = before.strip_suffix('.') else { continue };
+                if head.ends_with('.') || !a.src[end..it.end].trim_start().starts_with('(') {
+                    continue;
+                }
+                let receiver = &head[head.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').len()..];
+                let method = &a.src[start..end];
+                if receiver.is_empty() || receiver == "self" || receiver.starts_with(|c: char| c.is_ascii_digit()) {
+                    continue;
+                }
+                let Some(&(_, t)) = decls.iter().find(|&&(n, _)| n == receiver) else { continue };
+                if t.starts_with("impl ") {
+                    if sig.generics.iter().any(|(g, bs)| g.starts_with("__impl") && acg::bounds_surely_lack(p, bs, method)) {
+                        called.push((receiver, method));
+                    }
+                } else if sig.generics.iter().find(|(g, _)| g == t).is_some_and(|(_, bs)| acg::bounds_surely_lack(p, bs, method)) {
+                    return true;
+                }
+            }
+            if called.is_empty() {
+                return false;
+            }
+            let Ok(function) = fn_ast(a, id as u32) else { return false };
+            fn peeled(mut t: &crate::parse::Ty) -> &crate::parse::Ty {
+                while let crate::parse::Ty::Ref(_, _, inner) = t {
+                    t = inner;
+                }
+                t
+            }
+            // (an `impl Trait` argument's parameter, `__implN`: the k-th of them for the k-th argument, where the arguments
+            // write each at their top)
+            let impls = sig.generics.iter().filter(|(g, _)| g.starts_with("__impl")).count();
+            let by_order = function.sig.params.iter().filter(|(_, ty)| matches!(peeled(ty), crate::parse::Ty::Impl(_))).count() == impls
+                && function.sig.params.iter().map(|(_, ty)| crate::parse::ty_text(ty).matches("impl ").count()).sum::<usize>() == impls;
+            let mut k = 0;
+            function.sig.params.iter().any(|(pat, ty)| {
+                let t = peeled(ty);
+                let generic = match t {
+                    crate::parse::Ty::Impl(_) => {
+                        k += 1;
+                        if !by_order {
+                            return false;
+                        }
+                        sig.generics.iter().filter(|(g, _)| g.starts_with("__impl")).nth(k - 1)
+                    }
+                    crate::parse::Ty::Path(None, path) => match path.segs.as_slice() {
+                        [seg] => sig.generics.iter().find(|(g, _)| *g == seg.name),
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                let crate::parse::Pat::Ident(_, _, name, None) = pat else { return false };
+                let Some((_, bounds)) = generic else { return false };
+                called.iter().any(|&(receiver, method)| receiver == name && acg::bounds_surely_lack(p, bounds, method))
+            })
+        };
+        let (mut recheck, mut recheck_static, mut recheck_env, mut recheck_ret, recheck_method) = match made.get(&(id as u32)) {
             // A build only needs additional work for bodies which didn't
             // produce an instance. A placeholder may lack information used
             // by a real instance, such as an associated constant's layout.
@@ -32562,15 +32705,16 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
                     b.contains('<') && !b.trim_start().starts_with("for") && crate::ast_summary::parse_fn_bound(b).is_none() && bound_names_lt(b)
                 });
                 let literal = literal_ret();
-                if !moves && !statics && !env && !checks_unsized_result && !checks_field && !literal {
+                let method = checks_method();
+                if !moves && !statics && !env && !checks_unsized_result && !checks_field && !literal && !method {
                     if !wanted() {
                         continue;
                     }
                     skipped = true;
                 }
-                (moves, statics, env, literal)
+                (moves, statics, env, literal, method)
             }
-            None => (false, false, false, false),
+            None => (false, false, false, false, false),
         };
         // (not a dependency's: `is_ext` knows only concrete fns, the item's flag tells)
         if !p.item_of[id].is_some_and(|ii| ii < p.prelude_from && !a.ext_items.get(ii as usize).copied().unwrap_or(false)) {
@@ -32824,18 +32968,25 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
             }))
         });
         let check_moves = calls_bound && (consumes_receiver() || derived_parameter());
+        // (one left out for the calls of its bounds' methods is still checked for its calls of what they do not give
+        // (recheck_method), and only those are reported)
+        let mut method_alone = false;
         if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result && !checks_field
             && !checks_projection_return() && !checks_bound_ambiguity() && !check_moves)
         {
-            if !skipped && !wanted() {
-                continue;
+            if recheck_method && !skipped {
+                (recheck, recheck_static, recheck_env, recheck_ret, method_alone) = (false, false, false, false, true);
+            } else {
+                if !skipped && !wanted() {
+                    continue;
+                }
+                skipped = true;
             }
-            skipped = true;
         }
         // (one checked for that alone, of which no instance is made: only what a type parameter must outlive is reported
         // too. A placeholder's bound methods' results are not its instances' types (`(*b).into()` of `T: Into<u32>`,
         // "expected PotentialCodePoint, found T" in icu_collections))
-        if (calls_bound || checks_unsized_result || checks_field && made.contains_key(&(id as u32))) && !skipped {
+        if (calls_bound || checks_unsized_result || checks_field && made.contains_key(&(id as u32))) && !skipped && !method_alone {
             recheck_static = true;
         }
         // (a where clause of the fn's on a reference to a parameter, `for<'a> &'a V: Trait`: the trait's methods are
@@ -32881,6 +33032,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
             }
             if recheck_ret {
                 g.recheck_ret.insert(iid);
+            }
+            if recheck_method {
+                g.recheck_method.insert(iid);
             }
             if wheres {
                 g.where_bound.insert(iid);

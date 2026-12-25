@@ -21064,3 +21064,89 @@ fn main() {
         assert!(error.contains(message), "{source}\n{error}");
     }
 }
+
+#[test]
+fn methods_a_type_parameters_bounds_do_not_give() {
+    // (rustc's E0599 at a generic fn's body, for a method that its type parameter's bounds, and their supertraits,
+    // surely do not give, whatever the parameter is: whether nothing calls the fn or its instances' types have the
+    // method (`h(vec![1u8])` of `fn h<I: Clone>(it: I) -> usize { it.len() }`))
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, at, method) in [
+        ("fn h<I: Clone>(it: I) -> usize {\n    it.len()\n}\nfn main() {}\n", (2, 8), "len"),
+        ("fn h<I: Clone>(it: I) -> usize {\n    it.len()\n}\nfn main() { println!(\"{}\", h(vec![1u8])); }\n", (2, 8), "len"),
+        ("fn h<T>(x: T) -> usize {\n    x.len()\n}\nfn main() { println!(\"{}\", h(vec![1u8])); }\n", (2, 7), "len"),
+        ("fn h<I: Iterator<Item = u8>>(mut it: I) -> Option<u8> {\n    it.next_back()\n}\nfn main() { let _ = h(vec![1u8].into_iter()); }\n", (2, 8), "next_back"),
+        ("fn h<I: Iterator<Item = u8>>(mut it: I) -> Option<u8> {\n    it.rfind(|_| true)\n}\nfn main() { let _ = h(vec![1u8].into_iter()); }\n", (2, 8), "rfind"),
+        ("trait T { fn a(&self) -> usize; }\nimpl T for Vec<u8> { fn a(&self) -> usize { 1 } }\nfn h<I: Clone>(it: I) -> usize {\n    it.a()\n}\nfn main() { println!(\"{}\", h(vec![1u8])); }\n", (4, 8), "a"),
+        ("use std::fmt::Display;\nfn h<T: Display>(x: &T) -> usize {\n    x.len()\n}\nfn main() { println!(\"{}\", h(&String::from(\"a\"))); }\n", (3, 7), "len"),
+        ("struct S;\nimpl S {\n    fn f<T: Clone>(&self, x: T) -> usize {\n        x.len()\n    }\n}\nfn main() { println!(\"{}\", S.f(vec![1])); }\n", (4, 11), "len"),
+        ("fn h<T: PartialOrd>(a: T, b: T) -> T {\n    a.max(b)\n}\nfn main() { println!(\"{}\", h(1, 2)); }\n", (2, 7), "max"),
+        ("fn h<T: std::fmt::Debug>(mut x: T) {\n    x.push(1);\n}\nfn main() { h(vec![1u8]); }\n", (2, 7), "push"),
+        ("trait A { fn a(&self) -> u8; }\ntrait B: A {}\nfn h<T: B>(x: T) -> u8 {\n    x.b()\n}\nfn main() {}\n", (4, 7), "b"),
+        ("fn h<T: Ord>(x: T) -> T {\n    x.abs()\n}\nfn main() { println!(\"{}\", h(-1i32)); }\n", (2, 7), "abs"),
+        ("fn h<T: std::fmt::Debug>(x: T) -> String {\n    x.to_string()\n}\nfn main() { println!(\"{}\", h(1)); }\n", (2, 7), "to_string"),
+        ("fn h(it: impl Clone) -> usize {\n    it.len()\n}\nfn main() { println!(\"{}\", h(vec![1u8])); }\n", (2, 8), "len"),
+        // (and not also the error of an instance whose type lacks the method too, `u8`'s `add_assign` with no `use`
+        // of AddAssign, an IntoIter's `sorted`)
+        ("fn h<T: Copy>(mut x: T, y: T) {\n    x.add_assign(y);\n}\nfn main() { h(1u8, 2u8); }\n", (2, 7), "add_assign"),
+        ("fn h<T: Iterator<Item = u32>>(it: T) -> Vec<u32> {\n    it.sorted()\n}\nfn main() { let _ = h(vec![1u32].into_iter()); }\n", (2, 8), "sorted"),
+    ] {
+        let diagnostics = check(source);
+        assert!(
+            diagnostics.len() == 1 && diagnostics.iter().any(|d| (d.line, d.col) == at && d.msg.contains(&format!("no method named `{method}` found for type parameter")) && d.msg.ends_with("(E0599)")),
+            "{source}\n{diagnostics:?}"
+        );
+    }
+    // (what the bounds give, through supertraits, std's blanket impls and the program's, or a Deref bound; a method of
+    // a local that shadows the parameter; and std's traits whose methods are not all known)
+    let accepted = r#"
+use std::fmt::{Debug, Display};
+use std::io::Write;
+trait Area { fn area(&self) -> f64; }
+struct Sq(f64);
+impl Area for Sq { fn area(&self) -> f64 { self.0 * self.0 } }
+trait Ext { fn twice(&self) -> u32; }
+impl<T: Clone> Ext for T { fn twice(&self) -> u32 { 2 } }
+trait A { fn a(&self) -> u8; }
+trait B: A {}
+impl A for u8 { fn a(&self) -> u8 { *self } }
+impl B for u8 {}
+trait Cast where Self: AsRef<str> {}
+impl Cast for String {}
+trait Dup where Self: Clone {}
+impl Dup for u8 {}
+trait Num: Copy {}
+impl Num for u8 {}
+fn a1<T: AsRef<str>>(x: T) -> usize { x.as_ref().len() }
+fn a2<T: Into<String>>(x: T) -> String { x.into() }
+fn a3<T: std::ops::Deref<Target = str>>(x: T) -> usize { x.len() }
+fn a4<T: Iterator<Item = u8>>(it: T) -> Vec<u8> { it.collect() }
+fn a5<W: Write>(w: &mut W) { w.write_all(b"x").unwrap(); w.flush().unwrap(); }
+fn a6<T: Ord + Copy>(a: T, b: T) -> T { a.max(b) }
+fn a7<E: std::error::Error>(e: E) -> String { e.to_string() }
+fn a8<T: Area>(x: &T) -> f64 { x.area() }
+fn a9<T: Clone>(x: T) -> u32 { x.twice() }
+fn a10<T: B>(x: T) -> u8 { x.a() }
+fn a11<T>(x: T) -> usize where T: AsRef<[u8]> { x.as_ref().len() }
+fn a12<T: Clone>(x: T) -> usize { let x = vec![1]; let _ = x.clone(); x.len() }
+fn a13<T: Display>(x: &T) -> String { x.to_string() }
+fn a14<T: Clone + Debug>(x: &T) -> String { format!("{:?}", x.clone()) }
+fn a15<I: DoubleEndedIterator<Item = u32>>(mut it: I) -> Option<u32> { it.next_back() }
+fn a16<T: std::hash::Hash + Clone>(x: T) -> u64 { use std::hash::Hasher; let mut h = std::collections::hash_map::DefaultHasher::new(); x.clone().hash(&mut h); h.finish() }
+fn a17<T: Copy + Into<u64>>(x: T) -> u64 { x.into() }
+fn a18<T: std::ops::Add<Output = T> + Copy>(x: T) -> T { x.add(x) }
+fn a19<T: Cast>(x: &T) -> usize { x.as_ref().len() }
+fn a20<T: Dup>(x: &T) -> T { x.clone() }
+fn a21<T: Num>(x: T) -> T { x.clone() }
+fn main() {
+    println!("{} {} {} {:?}", a1("abc"), a2("abc"), a3(String::from("abcd")), a4(vec![1u8, 2].into_iter()));
+    let mut v: Vec<u8> = vec![];
+    a5(&mut v);
+    println!("{:?} {} {} {} {} {}", v, a6(3, 4), a7(std::fmt::Error), a8(&Sq(2.0)), a9(1u8), a10(9u8));
+    println!("{} {} {} {} {:?} {} {} {}", a11(vec![1u8, 2]), a12(1u8), a13(&"hi"), a14(&vec![2]), a15(vec![1u32, 2].into_iter()), a16(3u8) > 0, a17(5u8), a18(2u8));
+    println!("{} {} {}", a19(&String::from("ab")), a20(&1u8), a21(2u8));
+}
+"#;
+    let diagnostics = check(accepted);
+    assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+}

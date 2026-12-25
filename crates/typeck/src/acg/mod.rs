@@ -1552,10 +1552,10 @@ fn projected_capture_body(prog: &Program, body: u32, sig: &FnSig, f: &ItemFn) ->
 
 fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
     let line_base = origin.line_base;
-    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env, recheck_ret), fnmut_ret, where_bound, path_callback, closure_param_bounds, opaque_unknown) = {
+    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env, recheck_ret, recheck_method), fnmut_ret, where_bound, path_callback, closure_param_bounds, opaque_unknown) = {
         let g = insts.lock().unwrap();
         let b = g.body_of(id);
-        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id), g.recheck_ret.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.path_callbacks.contains(&b), g.closure_param_bounds.get(&b).cloned(), g.opaque_unknown.contains(&id))
+        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id), g.recheck_ret.contains(&id), g.recheck_method.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.path_callbacks.contains(&b), g.closure_param_bounds.get(&b).cloned(), g.opaque_unknown.contains(&id))
     };
     if f.sig.quals.iter().any(|q| q.starts_with("extern ") && q != "extern \"Rust\"")
         && (sig.ret == Ty::Vec(512) || sig.params.contains(&Ty::Vec(512)))
@@ -1833,8 +1833,14 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (one whose bounds' trait arguments name its lifetimes: the regions of a callee's bound one of them proves
     // (rg_env_bound_args), "lifetime may not live long enough")
     let non_const_ref_eq = |e: &str| e.ends_with(p3_ops::NON_CONST_REF_EQ);
-    if recheck || recheck_static.is_some() || recheck_env || recheck_ret {
+    // (one whose body calls a method on a parameter of a type parameter's type that its bounds surely do not give:
+    // the rigid errors, which the `kept` of each of these are)
+    if recheck || recheck_static.is_some() || recheck_env || recheck_ret || recheck_method {
+        let method_alone = recheck_method && !recheck && recheck_static.is_none() && !recheck_env && !recheck_ret;
         let kept = |e: &String| {
+            if method_alone {
+                return e.contains(RIGID_METHOD_BOUND) && e.contains("found for type parameter `");
+            }
             // A generic function without a concrete instance can still contain an
             // ordinary type mismatch (for example, assigning an integer to a String).
             let concrete_mismatch = recheck_static == Some(false) && e.split_once("mismatched types: expected `")

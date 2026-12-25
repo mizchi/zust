@@ -2705,6 +2705,10 @@ pub struct Insts {
     /// in a literal for (`-> T { () }`, session's placeholder_wave): checked for the mismatch of that, which an
     /// instance with `()` for T hides; type mismatches only
     pub recheck_ret: FxSet<u32>,
+    /// Of those, the instances of fns that instances were made of whose body calls a method on a parameter of a type
+    /// parameter's type that its bounds surely do not give (session's placeholder_wave): checked for that, which
+    /// instances whose types have the method hide; the rigid errors only
+    pub recheck_method: FxSet<u32>,
     /// Of those, the instances made only for the editor's table of types (session's placeholder_wave with
     /// `record`): fns zustc check does not check with placeholders. Their types are recorded, nothing is reported;
     /// so are the closures they request
@@ -3006,6 +3010,7 @@ impl Insts {
             recheck_static: FxMap::default(),
             recheck_env: FxSet::default(),
             recheck_ret: FxSet::default(),
+            recheck_method: FxSet::default(),
             record_only: FxSet::default(),
             where_bound: FxSet::default(),
             kind_free: FxSet::default(),

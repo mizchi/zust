@@ -1665,6 +1665,12 @@ impl TraitDb {
         self.instantiated_bound(p, t, b, declaration, implementation, false)
     }
 
+    /// The supertraits a program's trait writes, its header's and its `where Self:` clauses' (`trait Cast where
+    /// Self: AsRef<Value>`), as written
+    pub fn written_supers(&self, tr: &str) -> &[String] {
+        self.assoc_supers.get(tr).map_or(&[], Vec::as_slice)
+    }
+
     /// Direct supertraits whose written arguments can be checked by the solver.
     pub fn parameterized_supertraits<'a>(&'a self, p: &'a Program, child: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
         self.assoc_supers.get(child).into_iter().flatten().filter_map(move |bound| {
