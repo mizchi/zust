@@ -1435,6 +1435,16 @@ impl Cx<'_> {
         }
         let str_ref = Ty::Ref(false, intern(Ty::Str));
         if matches!(op, "==" | "!=") && lt != rt {
+            // PartialEq forwards a shared reference on each side of
+            // String == &str. The String's address and the str pair are
+            // already the representations needed by the text comparison.
+            if let (Ty::Ref(false, a), Ty::Ref(false, b)) = (lt, rt)
+                && matches!((*a, *b), (Ty::Struct(id), t) | (t, Ty::Struct(id))
+                    if t == str_ref && self.std_struct_name(id) == "String")
+            {
+                lt = *a;
+                rt = *b;
+            }
             // (`&String == &str` / `&&str == &str` too: after removing the reference)
             if let (Ty::Ref(_, Ty::Struct(_) | Ty::Ref(..)), true) = (lt, rt == str_ref) {
                 if let Ty::Ref(_, i) = lt {
