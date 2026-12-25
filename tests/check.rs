@@ -2978,6 +2978,26 @@ fn main() {}
 }
 
 #[test]
+fn copied_receivers_preserve_borrows_of_the_payload_and_callback() {
+    let src = include_str!("acg/copied_method_receiver.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let local = src.replace("let values", "let local = String::from(s); let values");
+    for (source, code) in [
+        (local.replace("Some(s)", "Some(local.as_str())"), "E0515"),
+        (local.replace("|name| Link { name }", "|_| Link { name: local.as_str() }"), "E0373"),
+    ] {
+        let diagnostics = check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains(code)), "{diagnostics:?}");
+    }
+    let borrowed = src.replace("Some(s)", "Some(String::from(s))")
+        .replace("value.map(|name| Link { name })", "value.as_ref().map(|name| Link { name: name.as_str() })");
+    let diagnostics = check(&borrowed);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot move out of `values`")), "{diagnostics:?}");
+}
+
+#[test]
 fn loop_loans_end_at_break_and_ref_patterns_copy_out_referents() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     // (the iterated loan is used where the loop asks for its next item: still live through a `continue`, a later
