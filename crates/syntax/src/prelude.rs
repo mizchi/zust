@@ -7086,14 +7086,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 } {
                     continue;
                 }
-                // (io::Read's `chain` only for a program that has Read in scope or names it: a `.chain(..)` resolves to
-                // it only so. h2's `(&mut buf).chain(..)` of a Cursor is bytes' Buf::chain, with no Read in scope: with
-                // Read's taken, the call went to tokio's AsyncReadExt::chain, whose bound the argument does not meet)
+                // (io::Read's `chain` only for a program that has Read in scope or names it, and has no `chain` of its
+                // own (nor of its dependencies'): with another trait's `chain` in reach a `.chain(..)` is not told
+                // apart by the traits in scope. h2's `(&mut buf).chain(..)` of a Cursor, bytes' Buf::chain, went to
+                // tokio's AsyncReadExt::chain with Read's taken, its bound unmet)
                 if name.as_deref() == Some("chain") && {
                     let hd = &items()[h as usize].0;
                     hd.kind == ItemKind::TraitHeader
                         && hd.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).skip_while(|&w| w != "trait").nth(1) == Some("Read")
-                } && !*read_in_scope.get_or_insert_with(|| sc.any_pre("io_read_in_scope", &["Read"], &has_io_read_in_scope)) {
+                } && !*read_in_scope.get_or_insert_with(|| !sc.has("fn chain") && sc.any_pre("io_read_in_scope", &["Read"], &has_io_read_in_scope)) {
                     continue;
                 }
                 // (but ExactSizeIterator's own declaration for the ranges' `len`, whose impls are taken alone)
