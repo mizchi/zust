@@ -233,6 +233,31 @@ fn into_target_uses_its_declared_type_defaults() {
 }
 
 #[test]
+fn into_option_keeps_explicit_types_and_constrains_numeric_literals() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = "fn parent<P: Into<Option<u32>>>(x: P) -> Option<u32> { x.into() }
+        fn main() { assert_eq!(parent(7), Some(7)); }";
+    for good in [
+        src.to_owned(),
+        src.replace("parent(7)", "parent(Some(7))"),
+        src.replace("u32", "f32").replace("7", "7.5"),
+        src.replace("<P: Into<Option<u32>>>(x: P)", "(x: impl Into<Option<u32>>)"),
+    ] {
+        let ds = check(&good);
+        assert!(ds.is_empty(), "{good}: {ds:?}");
+    }
+    let ds = check(&src.replace("parent(7)", "parent(7i32)"));
+    assert!(ds.iter().any(|d| d.msg.contains("i32") && d.msg.contains("Into<Option<u32>>")), "{ds:?}");
+}
+
+#[test]
+fn blanket_extension_method_infers_receiver_from_write() {
+    let src = include_str!("acg/write_extension.rs");
+    let ds = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
 fn into_option_infers_the_payload_of_none_when_unique() {
     let source = r#"
 struct Id;
@@ -19218,6 +19243,22 @@ fn main() { let _ = Entry::<u8, u16>::ID; }
         assert!(ds.iter().any(|d| d.line == 6 && d.msg.contains("E0271")), "{ds:?}");
         let ds = check(&bad.replace("u16", "u8"));
         assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
+fn later_receiver_constraints_settle_dependent_calls() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = include_str!("acg/deferred_receiver.rs");
+    for good in [src, include_str!("acg/static_option.rs")] {
+        let ds = check(good);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    // The two calls wait for the last push. Removing it leaves the
+    // receiver ambiguous, and choosing char gives mid a bool element.
+    for bad in [src.replace("v.push(4u32);", ""), src.replace("4u32", "'c'")] {
+        let ds = check(&bad);
+        assert!(!ds.is_empty(), "{bad}");
     }
 }
 

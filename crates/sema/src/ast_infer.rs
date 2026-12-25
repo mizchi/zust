@@ -551,6 +551,8 @@ struct Inf<'p> {
     /// (`x.as_()` of num-traits' `AsPrimitive<u8> for u32`, `AsPrimitive<f32> for u32`, ..): the candidates and the
     /// result variable, which a later use decides (finish_result_overloads)
     result_overloads: Vec<(Vec<u32>, u32, Option<crate::parse::Pos>)>,
+    /// Overload group, receiver, arguments and result of a call awaiting a receiver type.
+    pending_methods: Vec<(u32, u32, Vec<u32>, u32)>,
     array_receivers: Vec<(u32, String)>,
     diverging_arguments: Vec<u32>,
     extend_map_items: Vec<(u32, u32)>,
@@ -913,6 +915,7 @@ fn infer_block(
         unary_sum: None,
         sum_lets: vec![],
         adt_into_conversions: vec![],
+        pending_methods: vec![],
         result_overloads: vec![],
         array_receivers: vec![],
         diverging_arguments: vec![],
@@ -1122,6 +1125,7 @@ fn infer_block(
     s.finish_box_try_into();
     s.finish_vec_into_conversions();
     s.finish_unsize();
+    s.finish_pending_methods();
     s.finish_late_bounds();
     s.s.finish_bound_hints(s.gen_root);
     s.finish_cow_borrows();
@@ -1139,6 +1143,7 @@ fn infer_block(
     s.finish_int_into_conversions();
     s.finish_adt_into_conversions();
     s.finish_result_overloads();
+    s.finish_pending_methods();
     for (item, element) in std::mem::take(&mut s.extend_map_items) {
         s.extend_map_item(item, element);
     }
@@ -9252,6 +9257,28 @@ impl Inf<'_> {
         self.known(t)
     }
 
+    /// A later use can identify a method's receiver. Link the result back
+    /// to the original call, which may in turn settle another receiver.
+    fn finish_pending_methods(&mut self) {
+        let mut pending = std::mem::take(&mut self.pending_methods);
+        while !pending.is_empty() {
+            let before = pending.len();
+            pending.retain_mut(|(group, recv, args, result)| {
+                if !self.known_in_full(*recv, 0) { return true; }
+                let Some(id) = self.pick_inherent_overload(*group, *recv) else { return true };
+                let sig = &self.prog.sigs[id as usize];
+                if sig.params.len() != args.len() + 1 || !sig.self_ty.is_some_and(|ty| self.fits(*recv, ty, 0)) {
+                    return false;
+                }
+                let inferred = self.apply_recv(Some(id), std::mem::take(args), *recv);
+                self.unify(*result, inferred);
+                false
+            });
+            if pending.len() == before { break; }
+        }
+        self.pending_methods = pending;
+    }
+
     /// apply_recv of id, or of the impls result_overloads_of gives, whose result a later use decides
     fn apply_recv_overloaded(&mut self, id: u32, avs: Vec<u32>, rv: u32) -> u32 {
         let Some(cands) = self.turbofish.is_none().then(|| self.result_overloads_of(id)).flatten() else {
@@ -11780,6 +11807,12 @@ impl Inf<'_> {
         // A partially known receiver can select an impl when its shape rules out all others.)
         if let Some(id) = callee {
             callee = self.pick_inherent_overload(id, rv);
+            if callee.is_none() && tf.is_empty() && !self.known_in_full(rv, 0) {
+                let avs = self.argument_vars(args, None, Some(rv), tf, None, expected);
+                let result = self.var();
+                self.pending_methods.push((id, rv, avs, result));
+                return result;
+            }
         }
         // (`b.clone()` of a Box or an array: the receiver's own type, its variables kept (`Box::new(22).clone()`
         // where a `Box<isize>` is wanted: the literal is not settled to i32 here))
