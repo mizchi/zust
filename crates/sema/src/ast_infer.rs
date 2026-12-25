@@ -6859,18 +6859,19 @@ impl Inf<'_> {
         if let Some(Ty::Struct(ks)) = self.resolve(i) {
             let ks0 = self.prog.base_of(ks);
             let own = self.prog.struct_item.get(ks0 as usize).is_some_and(|&x| x < self.prog.prelude_from);
-            if own && self.prog.fns_named("index").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&Ty::Struct(ks)))) {
-                // (an impl for `[u8]` or `str` whose Output is a slice of it, `impl Index<Span> for [u8] { type Output =
-                // [u8]; }` (regex-automata): that Output, by the impl whose Self is the base's)
-                if let Some(base) = self.resolve(d)
-                    && let Some((_, _, out)) = self.prog.index_method(base, Ty::Struct(ks), "index")
-                    && !self.prog.has_param(out)
-                {
-                    return self.known(out);
-                }
-                if let Some(e) = self.elem_of(b) {
-                    return e;
-                }
+            // A generic Index<K> can return K::Data. Match both operands
+            // before defaulting the key to usize, even if no impl spells
+            // this concrete key in its signature.
+            if own && let Some(base) = self.resolve(d)
+                && let Some((_, _, out)) = self.prog.index_method(base, Ty::Struct(ks), "index")
+                && !self.prog.has_param(out) && !self.prog.mentions_assoc(out)
+            {
+                return self.known(out);
+            }
+            if own && self.prog.fns_named("index").is_some_and(|fs| fs.iter().any(|&f| self.prog.sigs[f as usize].params.get(1) == Some(&Ty::Struct(ks))))
+                && let Some(e) = self.elem_of(b)
+            {
+                return e;
             }
         }
         // A range can index a slice reached through the receiver's Deref.

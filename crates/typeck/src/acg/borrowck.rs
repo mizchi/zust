@@ -5944,6 +5944,56 @@ impl Cx<'_> {
         self.prog.sigs[id as usize].has_self && self.bk_ret_skips_reference_region(id, 0)
     }
 
+    /// A temporary struct can carry independent loans into a shared method
+    /// call. Keep an explicit field borrow live for the arguments, but not
+    /// for a result naming only other lifetimes of the impl.
+    pub(crate) fn bk_literal_receiver_loans(&mut self, id: u32, owner: u32, fields: &[(String, Expr)], mark: (usize, usize)) -> Option<usize> {
+        use crate::types::{R_ELIDED_ADT, R_STATIC};
+        let sig = &self.prog.sigs[id as usize];
+        let rs = sig.regions.as_deref()?;
+        let base = self.prog.base_of(owner);
+        let adt = self.prog.adt_regions.get(&base)?;
+        let def = &self.prog.structs[owner as usize];
+        let ret = rs.slots.last()?;
+        if adt.lts.len() < 2 || adt.lts.len() != rs.self_slots.len()
+            || !matches!(sig.params.first(), Some(Ty::Ref(false, Ty::Struct(s))) if self.prog.base_of(*s) == base)
+            || !self.bk_ret_skips_self_region(id) || self.prog.has_param(sig.ret)
+            || sig.params.iter().skip(1).any(|&ty| self.prog.has_param(ty) || super::regionck::count(self.prog, ty, 0) != Some(0))
+            || !adt.outlives.is_empty() || !adt.ty_outlives.is_empty()
+            || !rs.outlives.is_empty() || !rs.ty_outlives.is_empty() || !rs.derived.is_empty() || !rs.derived_ty.is_empty()
+            || !ret.iter().all(|&c| c <= R_STATIC || c == R_ELIDED_ADT)
+            || super::regionck::count(self.prog, sig.ret, 0)? != ret.iter().filter(|&&c| c <= R_STATIC).count()
+            || self.bk.frames.len() != mark.0
+        {
+            return None;
+        }
+        let mut detached = Vec::new();
+        for (name, expr) in fields {
+            let expr = strip_paren(expr);
+            let Expr::Ref(_, place) = expr else { continue };
+            let Some(&loan) = self.bk.loan_of.get(&(&**place as *const Expr as usize)) else { continue };
+            let index = def.fields.iter().position(|f| f.0 == *name)?;
+            let Ty::Ref(_, inner) = def.fields[index].1 else { continue };
+            let slot = *adt.fields.get(index)?.first()? as usize;
+            let Some(&region) = rs.self_slots.get(slot) else { continue };
+            if region < R_STATIC && !ret.contains(&region) && super::regionck::count(self.prog, *inner, 0) == Some(0)
+                && adt.fields.iter().enumerate().all(|(i, codes)| i == index || !codes.contains(&(slot as u8)))
+            {
+                detached.push(Src::Loan(loan));
+            }
+        }
+        if detached.is_empty() { return None; }
+        let frame = self.bk.frames.last_mut()?;
+        let mut pos = 0;
+        frame.retain(|source| {
+            pos += 1;
+            pos <= mark.1 || !detached.contains(source)
+        });
+        let start = self.bk.call_temps.len();
+        self.bk_call_temp_all(&detached);
+        Some(start)
+    }
+
     /// A shared reference argument whose outer borrow cannot flow into the result.
     pub(crate) fn bk_ret_skips_argument_region(&self, id: u32, index: usize) -> bool {
         let sig = &self.prog.sigs[id as usize];
