@@ -14496,6 +14496,16 @@ impl Debug for PathBuf {
 pub trait __AsPathStr {
     fn __as_path_str(&self) -> &str;
 }
+impl<'a> __AsPathStr for Component<'a> {
+    fn __as_path_str(&self) -> &str {
+        (*self).as_os_str()
+    }
+}
+impl<'a> __AsPathStr for Components<'a> {
+    fn __as_path_str(&self) -> &str {
+        self.as_path()
+    }
+}
 impl __AsPathStr for str {
     fn __as_path_str(&self) -> &str {
         self
