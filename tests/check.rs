@@ -8151,14 +8151,14 @@ fn items_of_one_name_in_two_blocks_of_a_fn() {
 #[test]
 fn std_trait_path_beside_a_program_trait_of_its_name() {
     // (from #153's review: `std::string::ToString::to_string(&42u8)` names std's trait, and rustc prints 42. Read as
-    // its last two segments it was the program's own `trait ToString`, which printed "local". zustc leaves such a std
-    // path unread, an error, rather than calling the other trait; the unqualified `ToString::to_string` is the
-    // program's, as in rustc)
+    // its last two segments it was the program's own `trait ToString`, which printed "local". The prelude declares
+    // std's ToString (for elliptic-curve's `impl ToString for PublicKey<C>`), so the program's own is renamed apart
+    // and the std path is std's trait: no error, and acg's std_to_string_path_beside_a_program_trait prints 42 as
+    // rustc does; the unqualified `ToString::to_string` is the program's, as in rustc)
     let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
     let src = "trait ToString {\n    fn to_string(&self) -> String;\n}\nimpl ToString for u8 {\n    fn to_string(&self) -> String {\n        \"local\".into()\n    }\n}\nfn main() {\n    println!(\"{}\", std::string::ToString::to_string(&42u8));\n    println!(\"{}\", ToString::to_string(&42u8));\n}\n";
     let d = s.check(src);
-    assert_eq!(d.first().map(|d| (d.line, d.col, d.msg.clone())), Some((10, 20, "cannot find value `std::string::ToString::to_string` (unsupported path)".to_string())));
-    assert_eq!(d.len(), 1, "{:?}", d.iter().map(|d| &d.msg).collect::<Vec<_>>());
+    assert!(d.is_empty(), "{:?}", d.iter().map(|d| &d.msg).collect::<Vec<_>>());
 }
 
 #[test]

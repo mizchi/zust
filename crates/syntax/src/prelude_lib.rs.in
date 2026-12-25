@@ -23408,6 +23408,11 @@ pub trait Borrow {
 pub trait BorrowMut {
     fn borrow_mut(&mut self) -> &mut Self;
 }
+// A program can implement ToString for its own types by hand, as elliptic-curve's `impl<C> ToString for PublicKey<C>`
+// does (declared only where it does: OP_TRAITS); std's ToString of a Display is the type check's own.
+pub trait ToString {
+    fn to_string(&self) -> String;
+}
 // A program can implement ToOwned for its own borrowed types, such as winnow's BStr.
 pub trait ToOwned {
     type Owned;
