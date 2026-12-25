@@ -2790,11 +2790,9 @@ impl Cx<'_> {
             "matches" => {
                 let (e, pat, guard) = crate::ast_closure::matches_parts_in(g, self.mbase).ok_or("matches!: cannot parse `(expr, pattern)`")?;
                 // (use the same expression type inference read, if there is one: its type records are looked up by address)
-                let e: &Expr = match self.macro_args_of(g) {
-                    Some(v) if !v.is_empty() => v[0],
-                    _ => self.keep_expr(e),
-                };
-                let guard: Option<&Expr> = guard.map(|g| self.keep_expr(g));
+                let kept = self.macro_args_of(g);
+                let e = kept.as_ref().and_then(|v| v.first()).copied().unwrap_or_else(|| self.keep_expr(e));
+                let guard = kept.as_ref().and_then(|v| v.get(1)).copied().or_else(|| guard.map(|g| self.keep_expr(g)));
                 // (a reparsed expression: type inference records are looked up by position)
                 self.in_fmt_args += 1;
                 let expected = self.qualified_pattern_literal_ty(e, &[&pat]);
@@ -2813,8 +2811,7 @@ impl Cx<'_> {
                 self.pat_bind(&pat, place, BindMode::Move)?;
                 self.owned.truncate(n_owned);
                 if let Some(g) = guard {
-                    let (c, _) = self.expr(g, Some(Ty::Bool))?;
-                    if let Some(c) = c {
+                    if let Some(c) = self.guard_condition(g)? {
                         self.require(c, no);
                     }
                 }
