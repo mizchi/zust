@@ -1167,7 +1167,10 @@ fn may_exit(e: &Expr, depth: u32, opaque_macros: bool) -> bool {
     match e {
         Expr::Return(..) | Expr::Try(_) => true,
         Expr::Closure(..) | Expr::Lit(..) | Expr::Path(..) | Expr::Continue(..) | Expr::StructRest(_) => false,
-        Expr::Macro(_, toks, _) => opaque_macros || toks.contains("return") || toks.contains('?'),
+        // Do not mistake a format specifier like `{:?}` in a string
+        // literal for a try expression that can leave the closure.
+        Expr::Macro(_, toks, _) => opaque_macros || (toks.contains("return") || toks.contains('?'))
+            && crate::lexer::tokenize(toks.as_bytes()).iter().any(|&(_, a, b)| matches!(&toks[a..b], "return" | "?")),
         Expr::Paren(x) | Expr::Unary(_, x, _) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Field(x, ..) | Expr::Cast(x, _) | Expr::Let(_, x) => visit(x),
         Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) | Expr::Assign(a, b, _) | Expr::AssignOp(_, a, b, _) | Expr::Repeat(a, b) => visit(a) || visit(b),
         Expr::Call(f, args) => visit(f) || args.iter().any(visit),
@@ -6407,6 +6410,33 @@ impl Cx<'_> {
         matches!(strip_paren(body), Expr::Block(_, _, block) if block.stmts.iter().any(|s| {
             matches!(s, crate::parse::Stmt::Let(_, None, Some(init), _, _) if reads(init, name))
         }))
+    }
+
+    /// An assertion preceding the value can read a capture without
+    /// supplying any part of that value. Keep early exits conservative.
+    pub(crate) fn bk_assertion_only(c: &Expr, name: &str) -> bool {
+        let Expr::Closure(_, _, _, body, _) = c else { return false };
+        let Expr::Block(None, false, block) = strip_paren(body) else { return false };
+        let Some((crate::parse::Stmt::Expr(tail, false), prefix)) = block.stmts.split_last() else { return false };
+        !prefix.is_empty() && prefix.iter().all(|s| {
+            matches!(s, crate::parse::Stmt::Expr(e @ Expr::Macro(path, ..), true)
+                if matches!(path.segs.as_slice(), [m] if matches!(m.name.as_str(), "debug_assert" | "assert"))
+                    && !may_exit(e, 0, false))
+        }) && !has_macro(tail) && !mentions(tail, name)
+    }
+
+    /// A callable taken out of an Option by value can pass on its
+    /// contents, but no borrow of the slot it was removed from.
+    pub(crate) fn bk_calls_taken_value(&self, c: &Expr, name: &str, ty: Ty) -> bool {
+        let Ty::Struct(sid) = ty else { return false };
+        if self.std_struct_name(sid) != "Option" { return false; }
+        let Expr::Closure(_, _, _, body, _) = c else { return false };
+        let Expr::Call(f, args) = strip_paren(body) else { return false };
+        let Expr::MethodCall(taken, unwrap, _, xs, _) = strip_paren(f) else { return false };
+        let Expr::MethodCall(slot, take, _, ys, _) = strip_paren(taken) else { return false };
+        unwrap == "unwrap" && take == "take" && xs.is_empty() && ys.is_empty()
+            && matches!(strip_paren(slot), Expr::Path(None, p) if super::ident_of(p) == Some(name))
+            && args.iter().all(|arg| !has_macro(arg) && !mentions(arg, name))
     }
 
     pub(crate) fn bk_maps_capture_by_value(&self, callback: &Expr, name: &str) -> bool {

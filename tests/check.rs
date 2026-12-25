@@ -21374,6 +21374,53 @@ fn main() {
 }
 
 #[test]
+fn consumed_fallback_only_lends_from_its_result() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(&format!("{src}\nfn main() {{}}"));
+    for src in [
+        r#"fn f(s: &str, i: usize) -> &str {
+            s.get(i..).unwrap_or_else(|| panic!("bad index {i:?}"))
+        }"#,
+        r#"struct Key { index: usize, id: u32 }
+        fn f(s: &[u32], key: Key) -> &u32 {
+            s.get(key.index).filter(|s| **s == key.id).unwrap_or_else(|| { panic!("bad {:?}", key.id); })
+        }"#,
+        r#"fn f<T>(s: &[T], mid: usize) -> (&[T], &[T]) {
+            s.split_at_checked(mid).unwrap_or_else(|| {
+                debug_assert!(false, "out of bounds: {mid}");
+                (s, &[])
+            })
+        }"#,
+        r#"fn f<'a>(f: impl FnOnce(Option<u8>) -> &'a str) -> &'a str {
+            let mut f = Some(f);
+            let r: Result<&'a str, ()> = Err(());
+            r.unwrap_or_else(|_| (f.take().unwrap())(None))
+        }"#,
+    ] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+    for body in [
+        r#"debug_assert!(false, "{s}"); s.as_str()"#,
+        r#"debug_assert!(return s.as_str()); """#,
+        r#"panic!("{:?}", return s.as_str());"#,
+    ] {
+        let ds = check(&format!(r#"fn f<'a>(r: Option<&'a str>) -> &'a str {{
+            let s = String::from("a");
+            r.unwrap_or_else(|| {{ {body} }})
+        }}"#));
+        assert!(ds.iter().any(|d| d.msg.contains("E0373")), "{body}: {ds:?}");
+    }
+    let ds = check(r#"fn f<'a>() -> &'a str {
+        let s = String::from("s");
+        let t = Some(s.as_str());
+        let mut f = Some(|| t.unwrap());
+        let r: Result<&str, ()> = Err(());
+        r.unwrap_or_else(|_| (f.take().unwrap())())
+    }"#);
+    assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{ds:?}");
+}
+
+#[test]
 fn cloned_capture_keeps_the_inner_reference_but_releases_the_receiver() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = r#"

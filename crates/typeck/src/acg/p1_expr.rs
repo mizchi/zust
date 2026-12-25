@@ -6287,6 +6287,15 @@ impl Cx<'_> {
                         }).collect();
                         let Some(l) = self.bk.locals.get(lo.place.local as usize) else { continue };
                         let (name, lt) = (l.name.clone(), l.ty);
+                        if Self::bk_assertion_only(c, &name) {
+                            self.bk.confined.insert(ln, sid);
+                            continue;
+                        }
+                        if fs.is_empty() && self.bk_calls_taken_value(c, &name, lt) {
+                            self.bk.confined.insert(ln, sid);
+                            self.bk.confined_as.insert(ln, lo.place.local);
+                            continue;
+                        }
                         if let Some(receiver) = removal && fs.is_empty() {
                             if receiver == name {
                                 self.bk.confined.insert(ln, sid);
