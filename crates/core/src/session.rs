@@ -5415,6 +5415,11 @@ impl Session {
             let mut leaves = Vec::new();
             use_tree_names(tree, &toks, &close, 0, &mut Vec::new(), &mut leaves);
             for (alias, path, _, module_only) in leaves {
+                // (a `use` through std's str or char module, which a path through a module of the program's may then
+                // name, `m::str::from_utf8` of `mod m { pub use core::{str, char}; }` (bigdecimal's `stdlib`): fn_by_p)
+                for seg in path.iter().chain([&alias]) {
+                    prog.float_mod_uses |= match *seg { b"str" => 4, b"char" => 8, _ => 0 };
+                }
                 if module_only { continue; }
                 let (owner, name) = if alias == b"*" {
                     (path.last(), alias)
@@ -5637,6 +5642,11 @@ impl Session {
                 if float_paths {
                     for w in words {
                         prog.float_mod_uses |= match w { "f32" => 1, "f64" => 2, _ => 0 };
+                        // (and the float consts it names, and a `consts` of a glob, which a module's `super::LOG2_10`
+                        // reads (acg's value paths), and the consts acg's float_const_name gives by their names)
+                        if float_paths && !self.checking && (w == "consts" || crate::ast_infer::std_float_const(w)) {
+                            prog.use_names.insert(w.to_string());
+                        }
                     }
                 }
             }

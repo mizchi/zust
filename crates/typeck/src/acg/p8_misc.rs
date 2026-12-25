@@ -1930,6 +1930,16 @@ impl Cx<'_> {
         if self.lookup(&n).is_some() || self.prog.const_index.contains_key(&n) {
             return None;
         }
+        // (the 6 that imports through a module of the program's need, `use stdlib::f64::consts::LOG2_10` (bigdecimal):
+        // only where a `use` of the program names the const, or a `consts` for a glob (`use std::f64::consts::*`), as
+        // rustc's E0425 is otherwise)
+        if self.user_code
+            && matches!(n.as_str(), "FRAC_PI_8" | "FRAC_1_PI" | "FRAC_2_PI" | "FRAC_2_SQRT_PI" | "LOG2_10" | "LOG10_2")
+            && !self.prog.use_names.contains(&n)
+            && !self.prog.use_names.contains("consts")
+        {
+            return None;
+        }
         Some(match n.as_str() {
             "PI" => 3.141592653589793_f64,
             "E" => 2.718281828459045_f64,
@@ -1944,6 +1954,14 @@ impl Cx<'_> {
             "FRAC_1_SQRT_2" => 0.7071067811865476_f64,
             "LOG2_E" => 1.4426950408889634_f64,
             "LOG10_E" => 0.4342944819032518_f64,
+            // (and the rest of std::f64::consts's stable ones, `use stdlib::f64::consts::LOG2_10` through a module
+            // that re-exports std's f64 (bigdecimal))
+            "FRAC_PI_8" => std::f64::consts::FRAC_PI_8,
+            "FRAC_1_PI" => std::f64::consts::FRAC_1_PI,
+            "FRAC_2_PI" => std::f64::consts::FRAC_2_PI,
+            "FRAC_2_SQRT_PI" => std::f64::consts::FRAC_2_SQRT_PI,
+            "LOG2_10" => std::f64::consts::LOG2_10,
+            "LOG10_2" => std::f64::consts::LOG10_2,
             _ => return None,
         })
     }

@@ -1453,7 +1453,9 @@ pub struct Program {
     /// though zustc may not have it (`use std::convert::identity;`)
     pub use_names: FxSet<String>,
     /// The float modules the program's `use` declarations name (1 `f32`, 2 `f64`; read only where the source writes a
-    /// `::consts::` path): `f32::consts::PI` is the module's then, E0223 otherwise
+    /// `::consts::` path): `f32::consts::PI` is the module's then, E0223 otherwise. And std's str and char modules (4
+    /// `str`, 8 `char`; of the program's module-level `use`s, any of whose paths goes through one): a path through a
+    /// module of the program's, `m::str::f`, may be std's re-exported then (fn_by_p)
     pub float_mod_uses: u8,
     /// std's free fns the program's top-level `use`s bring in by their names, with their module and own name: `use
     /// std::fs::{read_link, read_to_string};` gives (read_link, fs, read_link) and (read_to_string, fs, ..), `use
@@ -31862,9 +31864,20 @@ impl Program {
                 return Some(id);
             }
         }
-        // (`str::from_utf8` with `use core::str;`: the module's fn, as `std::str::from_utf8`)
-        if p.segs.len() == 2 && !p.global && matches!(p.segs[0].name.as_str(), "str" | "char") && !p.segs[0].args {
-            let mut q = p.clone();
+        // (`str::from_utf8` with `use core::str;`: the module's fn, as `std::str::from_utf8`. And through a module of the
+        // program's that re-exports std's, `m::str::from_utf8` of `mod m { pub use std::str; }` (bigdecimal's `stdlib`):
+        // the flattened program has no `m::str`, which the path's modules stripped leave as `str::from_utf8`. Where a
+        // `use` names std's str: not `m::str::from_utf8` of a `mod m {}`, rustc's E0433)
+        let reexported = if p.segs.len() > 2 && self.float_mod_uses & 12 != 0 && resolved.is_none() {
+            self.strip_mods_p(p).filter(|q| {
+                q.segs.len() == 2 && self.float_mod_uses & if q.segs[0].name == "str" { 4 } else if q.segs[0].name == "char" { 8 } else { 0 } != 0
+            })
+        } else {
+            None
+        };
+        let short = reexported.as_ref().unwrap_or(p);
+        if short.segs.len() == 2 && !short.global && matches!(short.segs[0].name.as_str(), "str" | "char") && !short.segs[0].args {
+            let mut q = short.clone();
             q.segs.insert(0, q.segs[0].clone());
             q.segs[0].name = "core".into();
             if let Some(r) = self.fn_by_p_inner(&q, self_sid).or_else(|| self.strip_mods_p(&q).and_then(|q| self.fn_by_p_inner(&q, self_sid))) {

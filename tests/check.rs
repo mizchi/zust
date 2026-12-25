@@ -21800,3 +21800,31 @@ fn main() {
     let diagnostics = check(accepted);
     assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
 }
+
+#[test]
+fn std_modules_through_a_programs_module() {
+    // (bigdecimal's `stdlib`: std's str, char and f64 re-exported by a module of the program and reached through it,
+    // `stdlib::str::from_utf8`, and a const the crate root imports from it read as `super::LOG2_10` through `use
+    // crate::*`; an error where the module has no such item, rustc's E0433 (E0425 for the const, and for the const
+    // with no `use`), or imports it privately, E0603. The places are rustc 1.101's, but for E0433's and E0425's: rustc's is the path's item, zustc's
+    // is its start)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let accepted = "mod stdlib {\n    pub use std::{char, f64, str};\n}\nmod deep {\n    pub mod inner {\n        pub use core::str;\n    }\n}\nuse stdlib::f64::consts::LOG2_10;\nuse stdlib::str::FromStr;\nmod arith {\n    #[allow(unused_imports)]\n    use crate::*;\n    pub mod decimal {\n        pub fn digits(bits: u64) -> u64 {\n            (bits as f64 / super::LOG2_10) as u64\n        }\n    }\n}\nfn main() {\n    let c = stdlib::char::from_digit(7, 10).unwrap();\n    let s = deep::inner::str::from_utf8(b\"xy\").unwrap();\n    println!(\"{} {} {} {:.3} {}\", c, s, i32::from_str(\"4\").unwrap(), LOG2_10, arith::decimal::digits(64));\n}\n";
+    let diagnostics = check(accepted);
+    assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+    let missing = "mod m {\n    pub fn g() {}\n}\nfn main() {\n    m::g();\n    let s = m::str::from_utf8(b\"ab\").unwrap();\n    println!(\"{}\", s);\n}\n";
+    let diagnostics = check(missing);
+    assert!(diagnostics.len() == 1 && (diagnostics[0].line, diagnostics[0].col) == (6, 13), "{missing}\n{diagnostics:?}");
+    let unimported = "mod a {\n    pub fn f() -> f64 {\n        super::LOG2_10\n    }\n}\nfn main() {\n    println!(\"{}\", a::f());\n}\n";
+    let diagnostics = check(unimported);
+    assert!(diagnostics.len() == 1 && (diagnostics[0].line, diagnostics[0].col) == (3, 9), "{unimported}\n{diagnostics:?}");
+    let bare = "fn main() {\n    println!(\"{}\", LOG2_10);\n}\n";
+    let diagnostics = check(bare);
+    assert!(diagnostics.len() == 1 && (diagnostics[0].line, diagnostics[0].col) == (2, 20), "{bare}\n{diagnostics:?}");
+    let private = "mod m {\n    use std::str;\n    pub fn g() -> &'static str {\n        str::from_utf8(b\"a\").unwrap()\n    }\n}\nfn main() {\n    let s = m::str::from_utf8(b\"ab\").unwrap();\n    println!(\"{} {}\", s, m::g());\n}\n";
+    let diagnostics = check(private);
+    assert!(
+        diagnostics.len() == 1 && (diagnostics[0].line, diagnostics[0].col) == (8, 16) && diagnostics[0].msg == "module import `str` is private (E0603)",
+        "{private}\n{diagnostics:?}"
+    );
+}

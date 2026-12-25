@@ -129,7 +129,7 @@ pub fn std_float_const(n: &str) -> bool {
     matches!(
         n,
         "PI" | "E" | "TAU" | "SQRT_2" | "LN_2" | "LN_10" | "FRAC_PI_2" | "FRAC_PI_3" | "FRAC_PI_4" | "FRAC_PI_6" | "FRAC_1_SQRT_2"
-            | "LOG2_E" | "LOG10_E"
+            | "LOG2_E" | "LOG10_E" | "FRAC_PI_8" | "FRAC_1_PI" | "FRAC_2_PI" | "FRAC_2_SQRT_PI" | "LOG2_10" | "LOG10_2"
     )
 }
 

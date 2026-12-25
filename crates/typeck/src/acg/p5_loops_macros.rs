@@ -6265,6 +6265,18 @@ impl Cx<'_> {
             let e: &Expr = self.keep_expr(path_expr(&p.segs.last().unwrap().name));
             return self.expr(e, _expected);
         }
+        // (`super::LOG2_10`, one of std's float consts that the module above imports: bigdecimal's arithmetic/decimal.rs
+        // reads the crate root's `use stdlib::f64::consts::LOG2_10` through arithmetic/mod.rs's `use crate::*`. By its
+        // name, where the path's modules strip off, as `crate::LOG2_10` is, and a `use` of the program names it: not
+        // the E0425 of one that no module imports)
+        if q.is_none() && segs.len() >= 2 && segs[0] == "super" && self.prog.use_names.contains(segs[segs.len() - 1].as_str())
+            && let Some(one) = self.strip_mods_path(p).filter(|q| q.segs.len() == 1)
+        {
+            let one: &Expr = self.keep_expr(Expr::Path(None, Path { pos: p.pos, ..one }));
+            if self.float_const_name(one).is_some() {
+                return self.expr(one, _expected);
+            }
+        }
         // (`V::Half::BYTES` / `Self::Guard::new` (aho-corasick, parking_lot, #265): the instance's associated type's item,
         // `V16::BYTES`)
         if q.is_none() {
