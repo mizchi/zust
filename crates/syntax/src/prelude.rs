@@ -7199,7 +7199,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                         && hd.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).skip_while(|&w| w != "trait").nth(1) == Some("Read")
                 } && !*read_in_scope.get_or_insert_with(|| {
                     !sc.any_pre("fn_chain", &["fn chain"], &has_fn_chain)
-                        && sc.any_pre("io_read_in_scope", &["Read", "io::prelude", "io::*"], &has_io_read_in_scope)
+                        && sc.any_pre("io_read_in_scope", &["Read", "io::prelude", "io::*", "prelude::*"], &has_io_read_in_scope)
                 }) {
                     continue;
                 }
@@ -8202,8 +8202,9 @@ fn has_io_read_in_scope(src: &str) -> bool {
         || src.contains("io::*")
         || crate::lexer::match_indices_mm(src, "io::Read").any(|(at, n)| ends_word(at + n.len()))
         || crate::lexer::match_indices_mm(src, "io::{").any(|(at, _)| {
+            // (`use std::io::{self, Read}`, and `use std::io::{self, prelude::*}`)
             let list = &src[at..at + src[at..].find('}').unwrap_or(src.len() - at)];
-            crate::lexer::match_indices_mm(list, "Read").any(|(i, n)| {
+            list.contains("prelude::*") || crate::lexer::match_indices_mm(list, "Read").any(|(i, n)| {
                 !list.as_bytes()[..i].last().is_some_and(word) && !list.as_bytes().get(i + n.len()).is_some_and(word)
             })
         })
