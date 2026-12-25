@@ -1801,6 +1801,18 @@ mod caller {
     }
 
     #[test]
+    fn a_dependency_cannot_resolve_a_consumers_root_module() {
+        let src = "mod fmt { pub struct Result; }\n\
+                   pub mod dep { mod inner { use core::fmt; pub fn f() -> fmt::Result { loop {} } } }\n\
+                   pub mod other { pub struct Item; }\n\
+                   pub mod user { pub fn take(_: other::Item) {} }";
+        let names = ["dep", "other", "user"].map(String::from);
+        let got = super::flatten_modules_in(src, &names).unwrap();
+        assert!(got.contains("dep__inner__f() -> core::fmt::Result"), "{got}");
+        assert!(got.contains("user__take(_: other__Item)"), "{got}");
+    }
+
+    #[test]
     fn a_standard_macro_import_does_not_shadow_an_external_module() {
         let src = "mod thread_local { pub struct ThreadLocal; }
                    mod user { use thread_local::ThreadLocal; use std::thread_local;
@@ -9739,10 +9751,11 @@ fn rename_module_collisions_pass(
             if rest.len() > 1 && rest.last().is_some_and(|name| name == b"atomic") && trie.get(base, &rest[..1]).is_some() {
                 return None;
             }
-            if let Some(croot) = croot
-                && let Some(i) = trie.get(croot, rest)
-            {
-                return Some(i);
+            if let Some(croot) = croot {
+                // A wrapper can see sibling crates at the joined root,
+                // never a module of the consuming binary. In particular
+                // its own fmt import must not bind to the binary's mod fmt.
+                return trie.get(croot, rest).or_else(|| trie.get(ModTrie::ROOT, rest).filter(|&m| in_crate(m)));
             }
             base = ModTrie::ROOT;
         }
