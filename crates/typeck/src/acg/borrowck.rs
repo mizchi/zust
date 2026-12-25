@@ -9921,6 +9921,30 @@ impl Cx<'_> {
                                 self.bk_chain_caps(recv, out);
                             }
                         }
+                        if name == "find_map" && let Some(callback) = args.first()
+                            && let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(callback) as *const Expr as usize))
+                        {
+                            // A lookup into a captured map can supply a reference
+                            // even when the iterator lends its item. Do not add
+                            // unrelated predicate inputs to the returned value.
+                            fn borrows(e: &Expr, name: &str) -> bool {
+                                if matches!(e, Expr::Ref(_, x) if root_local(x) == Some(name)) {
+                                    return true;
+                                }
+                                let mut found = false;
+                                crate::ast_closure::each_child_pub(e, &mut |x| found |= !found && borrows(x, name));
+                                found
+                            }
+                            for &loan in ls {
+                                let place = &self.bk.loans[loan as usize].place;
+                                let local = &self.bk.locals[place.local as usize];
+                                let map = matches!(local.ty,
+                                    Ty::Struct(s) if matches!(self.std_struct_name(s), "HashMap" | "BTreeMap"));
+                                if mapped.unwrap_or(copies) || map || borrows(callback, &local.name) {
+                                    out.push(Src::Loan(loan));
+                                }
+                            }
+                        }
                     } else if matches!(rt, Some(Ty::Str | Ty::Slice(_))) && self.peek(e).is_some_and(|t| {
                         matches!(t, Ty::Struct(s) if is_view(self.prog, s))
                             // (any str method's result that holds references holds the str: `s.trim()`,
@@ -9941,14 +9965,8 @@ impl Cx<'_> {
                 // .into())` to a `Cow<'a, str>` (bindgen's sanitized_name))
                 let option_map = matches!(name.as_str(), "map" | "and_then") && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
                     Some(Ty::Struct(id)) if matches!(self.std_struct_name(id), "Option" | "Result"));
-                // find_map consumes the callback immediately, even when it
-                // borrows its item. Track the references in its result in
-                // both cases, including values copied out of a captured map.
-                let eager = option_map || name == "find_map"
-                    && self.prog.user_trait_methods(name).is_empty()
-                    && self.peek(e).is_some_and(|t| has_refs(self.prog, t, 0));
-                for a in args.iter().filter(|_| holds || eager) {
-                    if eager && let c @ Expr::Closure(_, _, _, body, _) = super::strip_paren(a) {
+                for a in args.iter().filter(|_| holds || option_map) {
+                    if option_map && let c @ Expr::Closure(_, _, _, body, _) = super::strip_paren(a) {
                         if name == "and_then" && let Some(copies) = self.bk.referent_copies.get(&(c as *const Expr as usize)) {
                             out.extend(copies.iter().copied().map(Src::Local));
                             continue;
@@ -9958,7 +9976,7 @@ impl Cx<'_> {
                         }
                     }
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
-                        if eager {
+                        if option_map {
                             // The callback itself cannot escape. A copied reference
                             // still carries the loans of the captured value.
                             out.extend(ls.iter().copied().filter(|loan| !self.bk.eager_callback_loans.contains(loan))

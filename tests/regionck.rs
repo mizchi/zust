@@ -26887,6 +26887,19 @@ fn main() {}
 }
 
 #[test]
+fn find_map_distinguishes_callback_state_from_a_returned_reference() {
+    let source = r#"fn select<'a>(xs: &'a [usize], limit: usize) -> Option<&'a usize> {
+    let keep = |x| if limit > 1 { Some(x) } else { None };
+    xs.iter().find_map(|x| keep(x))
+}
+fn main() {}"#;
+    errors_at(source, &[], "the predicate reads limit");
+    let escape = source.replace("let keep = |x| if limit > 1 { Some(x) } else { None };", "")
+        .replace("keep(x)", "Some(&limit)");
+    errors_at(&escape, &[(3, "E0373")], "the result borrows limit");
+}
+
+#[test]
 fn find_map_copies_map_values_but_keeps_their_borrows() {
     for map in ["HashMap", "BTreeMap"] {
         let source = format!(r#"use std::collections::{map};
