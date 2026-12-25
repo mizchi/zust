@@ -6282,6 +6282,17 @@ impl Cx<'_> {
                                     _ => None,
                                 }).collect();
                                 let (name, place) = (l.name.clone(), self.place_ty(l.ty, &lo.place.proj));
+                                // The capture of an &mut receiver is a reborrow
+                                // of *self. A static method result can outlive it.
+                                if let (Ty::Ref(_, receiver), [borrowck::Proj::Deref(_)]) = (l.ty, lo.place.proj.as_slice())
+                                    && crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
+                                        matches!(mode, crate::ast_closure::CaptureBorrow::Receiver)
+                                            && self.bk_capture_method_on(call, *receiver).is_some_and(|id| self.static_result(&self.prog.sigs[id as usize]))
+                                    })
+                                {
+                                    self.bk_confine_capture(c as *const Expr as usize, Some(ln), lo.place.local, sid);
+                                    continue;
+                                }
                                 if place.is_some_and(|place| crate::ast_closure::capture_discarded_calls_only(c, &name, &fs, &|call| self.bk_receiver_apart(call, place, fs.len()))) {
                                     self.bk.confined.insert(ln, sid);
                                     continue;

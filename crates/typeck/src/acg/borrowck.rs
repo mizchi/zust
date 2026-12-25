@@ -6827,7 +6827,7 @@ impl Cx<'_> {
             && sig.ret_from >> 63 == 1 && sig.ret_from & crate::types::OPAQUE_FROM == 0 && !self.bk_ret_from(id, index)
     }
 
-    fn bk_capture_method_on(&self, call: &Expr, ty: Ty) -> Option<u32> {
+    pub(super) fn bk_capture_method_on(&self, call: &Expr, ty: Ty) -> Option<u32> {
         let Expr::MethodCall(_, name, generics, args, _) = call else { return None };
         let Ty::Struct(sid) = ty else { return None };
         if !generics.is_empty() || self.prog.is_placeholder(sid) || self.prog.has_deref(sid)
