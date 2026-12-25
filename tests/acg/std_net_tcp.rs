@@ -32,6 +32,7 @@ fn main() {
             if i == 1 {
                 break;
             }
+            c.write_all(&b).unwrap();
         }
         out
     });
@@ -65,7 +66,11 @@ fn main() {
     // (the address forms)
     let by_tuple = TcpStream::connect(("127.0.0.1", addr.port())).unwrap();
     (&by_tuple).write_all(&[7]).unwrap();
-    // (the second connection is accepted after the first is read, so the server's order is fixed)
+    // A completed connect does not guarantee acceptance order. Wait
+    // until the server has read the first byte before connecting again.
+    let mut ack = [0u8; 1];
+    (&by_tuple).read_exact(&mut ack).unwrap();
+    assert_eq!(ack, [7]);
     let text = format!("localhost:{}", addr.port());
     let found: Vec<SocketAddr> = text.to_socket_addrs().unwrap().collect();
     println!("resolved {}", found.iter().any(|a| a.port() == addr.port()));

@@ -1466,7 +1466,7 @@ impl Cx<'_> {
     /// Indexing and get/get_mut need the same evaluation order when the
     /// range is returned by a call. Bind it once before reading its fields.
     pub(crate) fn call_range_parts(&self, b: &Expr, k: &Expr) -> Option<(Vec<Stmt>, Box<Expr>, Expr)> {
-        if !matches!(strip_paren(k), Expr::MethodCall(..) | Expr::Call(..)) {
+        if !matches!(strip_paren(k), Expr::MethodCall(..) | Expr::Call(..) | Expr::Block(..)) {
             return None;
         }
         let Some(Ty::Struct(sid)) = self.peek(k) else { return None };
