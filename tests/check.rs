@@ -13116,6 +13116,73 @@ fn main() { let _ = bad(); }
 }
 
 #[test]
+fn collecting_copies_releases_storage_but_keeps_element_loans() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let source = r#"
+use std::collections::HashSet;
+fn remove(mut free: HashSet<&str>) {
+    let out: Vec<&str> = free.iter().copied().filter(|n| free.contains(n)).collect();
+    for n in out { free.remove(n); }
+}
+fn main() {}
+"#;
+    for method in ["copied", "cloned"] {
+        let ds = check(&source.replace("copied", method));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    // The next iteration still needs the set, even with an unused binding.
+    let borrowing = source.replace(".copied().filter(|n| free.contains(n))", "")
+        .replace("Vec<&str>", "Vec<&&str>").replace("free.remove(n);", "free.clear();");
+    let ds = check(&borrowing);
+    assert!(ds.iter().any(|d| d.msg.contains("E0502")), "{ds:?}");
+    let ds = check(&borrowing.replace("free.clear();", "free.clear(); break;"));
+    assert!(ds.is_empty(), "{ds:?}");
+
+    let ds = check(r#"
+use std::collections::HashSet;
+fn main() {
+    let s = String::from("s");
+    let mut free = HashSet::new();
+    free.insert(s.as_str());
+    let out: Vec<&str> = free.iter().copied().collect();
+    free.clear();
+    drop(s);
+    println!("{out:?}");
+}
+"#);
+    assert!(ds.iter().any(|d| d.msg.contains("cannot move out of `s`")), "{ds:?}");
+}
+
+#[test]
+fn consumed_filter_releases_the_predicates_mutable_callable() {
+    let source = r#"
+fn find(mut sc: usize, need: Vec<&str>) {
+    let mut pred = |n: &str| { sc += n.len(); sc > 0 };
+    let out: Vec<&str> = need.iter()
+        .filter(|n| pred(n))
+        .filter_map(|_| Some(&["s"]))
+        .flatten()
+        .copied()
+        .collect();
+    sc += 1;
+    println!("{sc} {out:?}");
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    for invalid in [
+        source.replace("sc += 1;", r#"sc += 1; pred("again");"#),
+        source.replace("let out: Vec<&str>", "let iter").replace(".collect();", ";")
+            .replace("println!", "let out: Vec<&str> = iter.collect(); println!"),
+    ] {
+        let ds = check(&invalid);
+        assert!(ds.iter().any(|d| d.msg.contains("cannot use `sc`")), "{ds:?}");
+    }
+}
+
+#[test]
 fn collected_map_items_keep_borrows_from_the_iterator_when_used() {
     let source = r#"
 enum Output<'a> { Owned(Vec<u8>), Borrowed(&'a [u8]) }
