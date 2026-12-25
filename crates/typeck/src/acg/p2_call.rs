@@ -1272,6 +1272,13 @@ impl Cx<'_> {
             return false;
         }
         let t = Ty::Struct(sid);
+        // A conditional trait impl on Cow<T> must also hold for its
+        // particular T before it can displace a method reached by Deref.
+        if self.prog.is_prelude_cow_sized(sid)
+            && sg.impl_trait.as_deref().is_some_and(|tr| !self.prog.impl_applies(t, tr))
+        {
+            return true;
+        }
         // (an impl that fits by its self type but whose bounds do not hold of this instance, `impl<P: PrefilterI +
         // ?Sized> PrefilterI for Arc<P>` on an `Arc<dyn Strategy>` (regex-automata's `self.imp.strat.memory_usage()`):
         // not this receiver's either; reuse the self match when testing the bounds)

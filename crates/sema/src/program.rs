@@ -14244,6 +14244,9 @@ impl Program {
                 if self.sigs[d as usize].has_body
                     && (!self_only || self.sigs[d as usize].has_self)
                     && self.names[d as usize].path_tail() == Some(name)
+                    // Excluding a conditional Cow override also excludes
+                    // the default method from the same inapplicable impl.
+                    && (self.cow_sized_base != Some(sid) || self.impl_applies(Ty::Struct(instance), tr))
                     && allowed(d)
                 {
                     others.push((d, tr.as_str()));
@@ -22324,6 +22327,10 @@ impl Program {
                 break;
             }
         }
+    }
+
+    pub fn is_prelude_cow_sized(&self, sid: u32) -> bool {
+        self.cow_sized_base == Some(self.base_of(sid))
     }
 
     /// The standard Cow variants have the same indexes in each representation.
