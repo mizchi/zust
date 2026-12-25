@@ -8021,6 +8021,32 @@ fn item_declarations_rustc_rejects() {
 }
 
 #[test]
+fn extending_with_copies_keeps_only_the_items_loans_after_the_call() {
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let src = "fn f<'a>(s: &'a str) -> Vec<&'a str> {
+        let mut out = vec![];
+        let names = vec![s];
+        out.extend(names.iter().copied());
+        drop(names);
+        out
+    } fn main() {}";
+    for good in [
+        src.to_owned(),
+        src.replace(".copied()", ".cloned()"),
+        src.replace(".copied()", ""),
+        src.replace("Vec<&", "std::collections::HashSet<&").replace("vec![]", "std::collections::HashSet::new()"),
+    ] {
+        let ds = check(&good);
+        assert!(ds.is_empty(), "{good}: {ds:?}");
+    }
+    let leak = src.replace("let names = vec![s]", "let text = String::from(s); let names = vec![text.as_str()]");
+    let ds = check(&leak);
+    assert!(ds.iter().any(|d| d.msg.contains("`text`") && d.msg.contains("E0515")), "{ds:?}");
+    let ds = check(r#"fn main() { let mut v = vec!["x"]; v.extend(v.iter().copied()); }"#);
+    assert!(ds.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{ds:?}");
+}
+
+#[test]
 fn returns_ranges_and_receivers_rustc_rejects() {
     // (E0572, E0586, E0185 / E0186, at the lines rustc 1.100 reports them)
     let first = |src: &str| {

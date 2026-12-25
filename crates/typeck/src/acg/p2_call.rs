@@ -8540,6 +8540,23 @@ impl Cx<'_> {
         }
         if into_recv {
             let mut srcs = self.bk_frame_end();
+            // The iterator is live during extend, but only the copied
+            // items can carry loans into the destination collection.
+            if matches!(method, "extend" | "__extend_ref")
+                && matches!(self.std_struct_name(sid), "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque" | "LinkedList")
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
+                && let [arg] = margs.as_slice()
+                && let Some((place, Some(Ty::Struct(iter)))) = self.bk_place(arg)
+                && place.proj.is_empty()
+                && (method == "__extend_ref" || matches!(self.std_struct_name(iter), "Copied" | "Cloned"))
+                && let Some(&item) = self.prog.structs[sid as usize].args.first()
+            {
+                for src in &mut srcs {
+                    if *src == borrowck::Src::Local(place.local) {
+                        *src = borrowck::Src::Local(self.bk_copy_out_of(place.local, item));
+                    }
+                }
+            }
             // Vec clones the slice's elements. Only their loans can
             // escape the call, not the borrow used to read the slice.
             if method == "extend_from_slice" && self.std_struct_name(sid) == "Vec"
