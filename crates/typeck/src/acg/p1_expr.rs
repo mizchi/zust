@@ -3336,6 +3336,25 @@ impl Cx<'_> {
                 // (nll/closure-requirements/propagate-multiple-requirements.rs))
                 let to = match (to, expected) {
                     (Ty::Param(h), Some(e @ Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_)))) if h == crate::program::HOLE => e,
+                    // In `&f as &dyn Fn(A) -> _` the enclosing expression
+                    // may supply the output. Preserve all explicit bounds.
+                    (Ty::Ref(m, Ty::Dyn(written)), Some(target @ Ty::Ref(n, Ty::Dyn(want))))
+                        if m == n && written.contains('_') => {
+                        let (a, send, sync) = crate::types::dyn_autos(written);
+                        let (b, send2, sync2) = crate::types::dyn_autos(want);
+                        if send == send2 && sync == sync2
+                            && let Some((kind, args, crate::types::TySyn::Infer)) = crate::ast_summary::parse_fn_bound(a)
+                            && let Some((other, inputs, _)) = crate::ast_summary::parse_fn_bound(b)
+                            && kind == other && args == inputs
+                            && let Some(source) = self.peek(x)
+                            && let Some(actual) = self.closure_sig(self.strip_refs(source))
+                            && self.dyn_fn_sig(want).is_ok_and(|required| required == actual)
+                        {
+                            target
+                        } else {
+                            to
+                        }
+                    }
                     (Ty::Ref(mutable, Ty::Slice(Ty::Param(crate::program::HOLE))), _) => {
                         // Later match arms or uses can determine an earlier `&[] as &[_]`.
                         let inferred = self.lets.get(&(e as *const Expr as usize)).copied();
@@ -11241,9 +11260,9 @@ impl Cx<'_> {
         if let Expr::Path(None, p) = &**func {
             if let Some(np) = self.prog.prim_alias_path(p, &self.env) {
                 let ne: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, np)), cargs.clone()));
-                if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
-                    self.lets.insert(ne as *const Expr as usize, t);
-                }
+                // The call's arguments are clones too. A nested try_into
+                // can depend on the inferred array length at its own site.
+                self.copy_lets(c, ne);
                 return self.call(ne, expected);
             }
         }

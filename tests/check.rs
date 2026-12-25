@@ -18377,6 +18377,21 @@ fn lifetime_dependent_self_predicates_and_private_uninhabited_fields() {
 }
 
 #[test]
+fn inferred_callable_cast_requires_the_closures_signature() {
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let src = include_str!("acg/callable_cast_output.rs");
+    assert!(check(src).is_empty());
+    for bad in [
+        src.replace("|at| data.get(at).copied()", "|_: usize| 0u8"),
+        src.replace("|at| data.get(at).copied()", "|_: u8| Some((1u32, 2u32))")
+            .replace("as &dyn Fn(usize)", "as &dyn Fn(u8)"),
+    ] {
+        let errors = check(&bad);
+        assert!(errors.iter().any(|d| d.msg.contains("mismatched types")), "{errors:?}");
+    }
+}
+
+#[test]
 fn forwarded_const_args_and_cast_closure_results() {
     let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
     let bound = "trait Needed{} fn take<T:Needed,const N:usize>(){} fn caller<const N:usize>(){take::<(),N>();} fn main(){}";
