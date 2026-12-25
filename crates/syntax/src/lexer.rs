@@ -2669,6 +2669,27 @@ mod aliased {
     /// `#[test] fn foo`; whether it may is E0603's check); a glob still brings only what is visible
     /// (tests/ui test-attrs/issue-52557.rs: `use a::*; use b::*;` with b's `foo` private is a's `foo`)
     #[test]
+    fn pattern_paths_follow_prelude_reexports_in_a_wrapped_dependency() {
+        let src = "mod d {
+    pub mod exports {
+        pub use core::{option::Option::{Some, None}, result::Result::{Ok, Err}, ops::Range};
+    }
+}
+fn run(value: Option<u32>) -> Result<u32, u32> {
+    let ::d::exports::Range { start, end } = 0..10;
+    match value {
+        ::d::exports::Some(n) => ::d::exports::Ok(n + start),
+        ::d::exports::None => ::d::exports::Err(end),
+    }
+}
+";
+        let out = ren(src);
+        for path in ["ops::Range", "option::Option::Some", "option::Option::None", "result::Result::Ok", "result::Result::Err"] {
+            assert!(out.contains(&format!("core::{path}")), "{out}");
+        }
+    }
+
+    #[test]
     fn a_path_names_a_private_item() {
         let src = "mod a {\n    pub fn foo() -> bool { true }\n}\nmod b {\n    fn foo() {}\n}\nuse a::*;\nuse b::*;\npub fn conflict() { let _: bool = foo(); }\nfn run() { b::foo(); }\nfn main() {}\n";
         let out = rename_module_collisions_in(src, &[]).unwrap();
@@ -8835,6 +8856,12 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| !numeric_module_consts(w.as_bytes()).is_empty()) {
                 return true;
             }
+            if root_tail.is_some() && (stmt.contains("Option") && words().any(|w| matches!(w, "Some" | "None"))
+                || stmt.contains("Result") && words().any(|w| matches!(w, "Ok" | "Err"))
+                || stmt.contains("ops") && words().any(|w| w == "Range"))
+            {
+                return true;
+            }
             if stmt.contains("future") && words().any(|w| matches!(w, "Ready" | "Pending")) {
                 return true;
             }
@@ -10662,6 +10689,20 @@ fn rename_module_collisions_pass(
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
                 && (!path.get(1).is_some_and(|p| p == b"sync" || p == b"future" || p == b"hint") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
+            // Exported macros refer back to these patterns through the
+            // defining crate, even if the re-export keeps the original name.
+            if std_item && reexport && in_block.is_none() && matches!(mpath[0].as_slice(), b"std" | b"core") {
+                let ns = match (&mpath[1..], name[0].as_slice()) {
+                    ([m, ty], b"Some" | b"None") if m == b"option" && ty == b"Option" => NS_VALUE,
+                    ([m, ty], b"Ok" | b"Err") if m == b"result" && ty == b"Result" => NS_VALUE,
+                    ([m], b"Range") if m == b"ops" => NS_TYPE,
+                    _ => 0,
+                };
+                if ns != 0 {
+                    add(local, path.join(b"::".as_slice()), ns);
+                    continue;
+                }
+            }
             if std_item && reexport && in_block.is_none() && name[0].starts_with(b"__")
                 && let Some(original) = standard_type_export(&mpath[mpath.len() - 1], &name[0])
             {

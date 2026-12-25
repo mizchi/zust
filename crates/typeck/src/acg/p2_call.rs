@@ -9592,7 +9592,7 @@ impl Cx<'_> {
                     && prog.item_of.get(c as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)
                     && match s.self_ty {
                         // Consider extension methods only when their trait may hold for this receiver.
-                        Some(Ty::Param(_)) | None if m == "collect" => {
+                        Some(Ty::Param(_)) | None if matches!(m, "collect" | "filter_map") => {
                             s.trait_of.as_deref().or(s.impl_trait.as_deref()).is_none_or(|tr| {
                                 !prog.tdb.excludes_rigid(prog, base, tr)
                             })
@@ -17038,7 +17038,16 @@ impl Cx<'_> {
                     }
                 }
             }
-            if let (Some((bps, bret)), Expr::Closure(..)) = (&fb, strip_paren(a)) {
+            // Macro expansions can wrap the callback in a block. A sole
+            // tail expression receives the same callable bound, with no
+            // preceding statement that could consume its closure hint.
+            let mut callback = strip_paren(a);
+            while let Expr::Block(None, false, block) = callback
+                && let [Stmt::Expr(tail, false)] = block.stmts.as_slice()
+            {
+                callback = strip_paren(tail);
+            }
+            if let (Some((bps, bret)), Expr::Closure(..)) = (&fb, callback) {
                 let ps: Vec<_> = bps.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
                 // A speculative result can supply a closure instance before the
                 // receiver fixes the bound's argument types. Infer it again if they differ.
