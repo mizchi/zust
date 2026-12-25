@@ -8083,7 +8083,7 @@ impl Cx<'_> {
             }
             // (std's Borrow, by the function's bound `K: Borrow<Q>`: `&Q`)
             if m == "borrow" && a.is_empty() {
-                if let Some((_, t)) = self.borrow_rewrite(r, None, false, span.at) {
+                if let Some((_, t)) = self.borrow_rewrite(r, None, false, Some(span.at)) {
                     return Some(t);
                 }
             }
@@ -8615,14 +8615,12 @@ impl Cx<'_> {
                             Ty::Ref(_, inner @ (Ty::Str | Ty::Slice(_))) if !self.prog.has_param(*inner) => Some(Ty::Ref(m, inner)),
                             _ => None,
                         })
-                        // (or to a Vec or a String: the range of that, globset's `self.tokens[start..].is_empty()` of
-                        // `struct Tokens(Vec<Token>)` with `type Target = Vec<Token>`)
+                        // (or to an array or a std Vec, the range of its element: `&self.buf[a..]` of blake3's
+                        // `Aligned64: Deref<Target = [u8; 64]>`, `self.tokens[start..].is_empty()` of globset's
+                        // `Tokens: Deref<Target = Vec<Token>>`; or to a String, the str's)
+                        .or_else(|| self.sized_seq_deref_of(sid).map(|slice| Ty::Ref(m, intern(slice))))
                         .or_else(|| match self.deref_target(sid)? {
-                            Ty::Struct(target) => match self.vec_fields(target) {
-                                Some((_, _, e)) => Some(Ty::Ref(m, intern(Ty::Slice(intern(e))))),
-                                None if self.builtin_string(Ty::Struct(target)) => Some(Ty::Ref(m, intern(Ty::Str))),
-                                None => None,
-                            },
+                            target @ Ty::Struct(_) if self.builtin_string(target) => Some(Ty::Ref(m, intern(Ty::Str))),
                             _ => None,
                         }),
                     },

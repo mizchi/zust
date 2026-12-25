@@ -654,20 +654,35 @@ fn char_set_patterns_among_more_arguments() {
     assert!(past_first_arg("v)").is_none());
 }
 
-/// Whether h is the header of the Iterator trait or an Iterator impl (or IntoIter's Drop)
-fn is_iterator_trait(h: usize) -> bool {
-    // (computed once per item: the selection asks for each impl member on every build)
-    static T: OnceLock<Vec<bool>> = OnceLock::new();
+/// The iterator traits a header names: bit 0, the Iterator trait or an Iterator impl (or IntoIter's Drop); bit 1, an
+/// impl that names DoubleEndedIterator; bit 2, one that names ExactSizeIterator (bit 0's "Iterator" is neither)
+fn iterator_names(h: usize) -> u8 {
+    // (computed once per item, in one pass: the selection asks for each impl member on every build)
+    static T: OnceLock<Vec<u8>> = OnceLock::new();
     T.get_or_init(|| {
         items()
             .iter()
             // (asked for headers only: other items are not scanned)
             .map(|(it, _, _)| {
-                matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader)
-                    && it.idents.iter().any(|&(a, b)| matches!(&PRELUDE[a as usize..b as usize], "Iterator" | "IntoIter"))
+                let imp = match it.kind {
+                    ItemKind::ImplHeader => true,
+                    ItemKind::TraitHeader => false,
+                    _ => return 0,
+                };
+                it.idents.iter().fold(0, |m, &(a, b)| match &PRELUDE[a as usize..b as usize] {
+                    "Iterator" | "IntoIter" => m | 1,
+                    "DoubleEndedIterator" if imp => m | 2,
+                    "ExactSizeIterator" if imp => m | 4,
+                    _ => m,
+                })
             })
             .collect()
     })[h]
+}
+
+/// Whether h is the header of the Iterator trait or an Iterator impl (or IntoIter's Drop)
+fn is_iterator_trait(h: usize) -> bool {
+    iterator_names(h) & 1 != 0
 }
 
 /// The prelude iterator methods with vtable entries. Keep these declarations
@@ -7284,6 +7299,17 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 if fmt_impl && !user_align {
                     continue;
                 }
+            }
+            // (and of an impl that names DoubleEndedIterator or ExactSizeIterator, `impl<I: DoubleEndedIterator +
+            // ExactSizeIterator> DoubleEndedIterator for Take<I>`, `impl<T> ExactSizeIterator for __IterEmpty<T>`: only
+            // where the trait's declaration is taken, above (ExactSizeIterator's for a range's `len` too). Not for a
+            // program whose own `next_back` brings the prelude's methods of the name and iterates nothing ("cannot find
+            // trait `DoubleEndedIterator`"))
+            if !iter_lib && let ItemKind::ImplMember(h) = it.kind
+                && let m = iterator_names(h as usize)
+                && (m & 2 != 0 || m & 4 != 0 && !range_len)
+            {
+                continue;
             }
             // The same for the methods of `impl Iterator for X` and the methods that make iterators
             if let ItemKind::ImplMember(h) = it.kind {

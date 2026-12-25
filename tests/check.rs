@@ -23026,3 +23026,50 @@ fn main() {}
     let diagnostics = check(&without);
     assert!(diagnostics.len() == 1 && diagnostics[0].msg.ends_with("(E0277)"), "{diagnostics:?}");
 }
+
+#[test]
+fn std_text_impls_and_scoped_borrow_fail_where_rustc_does() {
+    // (typed-path's impls for OsStr and str, env_logger's Borrow imported by another module only, whoami's Cow and
+    // `Option<&[u8]> == Some(&[u8; 2])`, and signal-hook's `Arc<dyn Wake>` beside `impl<W: AsFd> Wake for W` are accepted
+    // (tests/probe/std_text_impls_and_scoped_imports.rs); these variants are rustc's errors still)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    // (a `&self.buf.borrow()` of an Rc<RefCell<_>> where this module imports std's Borrow: E0277)
+    let e3 = "use std::borrow::Borrow;\nuse std::cell::RefCell;\nuse std::rc::Rc;\npub struct Buffer { pub v: Vec<u8> }\npub struct Writer;\nimpl Writer {\n    pub fn print(&self, buf: &Buffer) -> usize { buf.v.len() }\n}\npub struct Formatter { buf: Rc<RefCell<Buffer>> }\nimpl Formatter {\n    fn print(&self, w: &Writer) -> usize { w.print(&self.buf.borrow()) }\n}\nfn main() {\n    let f = Formatter { buf: Rc::new(RefCell::new(Buffer { v: vec![1] })) };\n    println!(\"{}\", f.print(&Writer));\n}\n";
+    let diagnostics = check(e3);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("`Rc<RefCell<Buffer>>: Borrow<Buffer>`"), "{e3}\n{diagnostics:?}");
+    // (`Option<&[u8]> == Some(&[u16; 2])`: E0308)
+    let q2 = "fn eq(s: &str, lang: [u16; 2]) -> bool {\n    let l = s.split('-').next().map(|s| s.as_bytes());\n    l == Some(&lang)\n}\nfn main() { println!(\"{}\", eq(\"en\", [1, 2])); }\n";
+    let diagnostics = check(q2);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("mismatched types"), "{q2}\n{diagnostics:?}");
+    // (two impls for OsStr, one written as a path: E0119)
+    let t4 = "use std::ffi::OsStr;\nuse std::marker::PhantomData;\npub struct Path<T> { _e: PhantomData<T>, inner: [u8] }\nimpl<T> AsRef<Path<T>> for OsStr {\n    fn as_ref(&self) -> &Path<T> { unsafe { &*(self.as_encoded_bytes() as *const [u8] as *const Path<T>) } }\n}\nimpl<T> AsRef<Path<T>> for std::ffi::OsStr {\n    fn as_ref(&self) -> &Path<T> { unsafe { &*(self.as_encoded_bytes() as *const [u8] as *const Path<T>) } }\n}\nfn main() {}\n";
+    let diagnostics = check(t4);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("conflicting implementations"), "{t4}\n{diagnostics:?}");
+    // (`f(&w)` of an `Arc<dyn Wake>` for `T: AsFd`: E0277)
+    let s4 = "use std::os::fd::AsFd;\nuse std::sync::Arc;\ntrait Wake { fn wake(&self) -> i32; }\nimpl Wake for std::fs::File { fn wake(&self) -> i32 { 1 } }\nfn f<T: AsFd>(_t: &T) -> i32 { 2 }\nfn main() {\n    let w: Arc<dyn Wake> = Arc::new(std::fs::File::open(\"/dev/null\").unwrap());\n    println!(\"{}\", f(&w));\n}\n";
+    let diagnostics = check(s4);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("`Arc<dyn Wake>: AsFd`"), "{s4}\n{diagnostics:?}");
+    // (`Arc<String>: AsRawFd` where the program names File: E0277)
+    let s21 = "use std::os::fd::AsRawFd;\nuse std::sync::Arc;\nfn f<T: AsRawFd>(_t: &T) -> i32 { 2 }\nfn h(_f: std::fs::File) {}\nfn g(w: Arc<String>) -> i32 { f(&w) }\nfn main() {}\n";
+    let diagnostics = check(s21);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("`Arc<String>: AsRawFd`"), "{s21}\n{diagnostics:?}");
+}
+
+#[test]
+fn sized_impl_parameters_of_unsized_types_fail_where_rustc_does() {
+    // (a method of an `Arc<dyn Tr>` beside `impl<T: Tr> Tr for Arc<T>` is the object's
+    // (tests/probe/slice_helpers_of_vecs_and_sized_deref_ranges.rs); the impl is still none of its, for a `X: Tr`)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    // (`f(&a)` of an `Arc<dyn Tr>` for `fn f<X: Tr>`, with `impl<T> Tr for Arc<T>`: E0277)
+    let a = "use std::sync::Arc;\ntrait Tr { fn go(&self) -> u32; }\nimpl Tr for u32 { fn go(&self) -> u32 { *self } }\nimpl<T> Tr for Arc<T> { fn go(&self) -> u32 { 100 } }\nfn f<X: Tr>(x: &X) -> u32 { x.go() }\nfn main() {\n    let a: Arc<dyn Tr> = Arc::new(3u32);\n    println!(\"{}\", f(&a));\n}\n";
+    let diagnostics = check(a);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("`Arc<dyn Tr>: Tr`"), "{a}\n{diagnostics:?}");
+    // (the same of a `Box<dyn Tr>` with `impl<T: Tr> Tr for Box<T>`: E0277)
+    let b = "trait Tr { fn go(&self) -> u32; }\nimpl Tr for u32 { fn go(&self) -> u32 { *self } }\nimpl<T: Tr> Tr for Box<T> { fn go(&self) -> u32 { (**self).go() + 100 } }\nfn f<X: Tr>(x: &X) -> u32 { x.go() }\nfn main() {\n    let a: Box<dyn Tr> = Box::new(3u32);\n    println!(\"{}\", f(&a));\n}\n";
+    let diagnostics = check(b);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("`Box<dyn Tr>: Tr`"), "{b}\n{diagnostics:?}");
+    // (with `T: Tr + ?Sized` the impl is the object's: accepted)
+    let c = "use std::sync::Arc;\ntrait Tr { fn go(&self) -> u32; }\nimpl Tr for u32 { fn go(&self) -> u32 { *self } }\nimpl<T: Tr + ?Sized> Tr for Arc<T> { fn go(&self) -> u32 { (**self).go() + 100 } }\nfn f<X: Tr>(x: &X) -> u32 { x.go() }\nfn main() {\n    let a: Arc<dyn Tr> = Arc::new(3u32);\n    println!(\"{}\", f(&a));\n}\n";
+    let diagnostics = check(c);
+    assert!(diagnostics.is_empty(), "{c}\n{diagnostics:?}");
+}
