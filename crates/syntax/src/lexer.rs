@@ -1167,6 +1167,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cyclic_module_alias_keeps_glob_formatting_traits() {
+        // An alias can hide the root module it imports from. Its resolution
+        // oscillates while an unrelated formatting re-export stays in scope.
+        let mut src = String::from("pub mod x { pub mod y {} }\nmod traits { pub use std::fmt::Display; }\n");
+        for i in 0..24 {
+            src.push_str(&format!("pub trait T{i} {{}}\nuse std::fmt::Debug as D{i};\n"));
+        }
+        src.push_str("mod consumer {\nuse x::y as x;\nuse traits::*;\nfn f() {}\n}\n");
+        let line = src.lines().position(|l| l.contains("fn f")).unwrap() as u32 + 1;
+        let scopes = fmt_trait_scopes(&src, None);
+        assert!(scopes.iter().any(|&(start, end, flags)| start.0 <= line && line <= end.0 && flags & 1 != 0), "{scopes:?}");
+    }
+
+    #[test]
     fn crate_root_standard_aliases_do_not_leak_between_dependencies() {
         let src = "mod a { mod inside { type E = crate::sys::Error; } use std::io as sys; }\n                   mod b { use std::fs as sys; type F = crate::sys::File; }\n                   fn f() { use std::io as sys; let _ = crate::sys::Result; }";
         let out = qualify_crate_std_aliases(src, &["a".into(), "b".into()], &mut vec![]).unwrap();
@@ -2314,6 +2328,20 @@ fn dep__two<T>() -> u32 { fn imp<U>() -> u32 { fn imp() -> u32 { 5 } imp() } imp
             let flat = flatten_modules(&src).unwrap_or(src);
             let out = hoist_nested_items(&flat).unwrap_or(flat);
             assert!(out.contains("extern crate self as me; const N: u8 = 7; impl A"), "{out}");
+        }
+    }
+
+    #[test]
+    fn where_subject_after_shift_is_not_a_binding_key() {
+        let source = b"fn shift(n: u8) -> u8 { n << 1 } fn use_it<T>() where T: Copy, Alias<T>: Tr<Item: Clone> {}";
+        let tokens = tokenize(source);
+        let table = angle_scopes(&tokens, source);
+        for (k, &(_, start, end)) in tokens.iter().enumerate() {
+            let name = &source[start..end];
+            if name == b"Alias" || name == b"Item" {
+                assert_eq!(assoc_binding_key(&tokens, source, k), name == b"Item");
+                assert_eq!(table[k], name == b"Item");
+            }
         }
     }
 
@@ -4847,6 +4875,11 @@ fn in_angle_scope_within(toks: &[(u8, usize, usize)], s: &[u8], k: usize, limit:
         if k - i > limit {
             return None;
         }
+        // A where clause starts a new predicate list. An unmatched
+        // comparison in a preceding body cannot introduce a binding here.
+        if depth == 0 && toks[i].0 == 0 && &s[toks[i].1..toks[i].2] == b"where" {
+            return Some((false, k - i));
+        }
         match sym(i) {
             Some(b'<') if depth == 0 => return Some((true, k - i)),
             Some(b'(' | b'[' | b'{' | b';') if depth == 0 => return Some((false, k - i)),
@@ -4875,6 +4908,11 @@ fn angle_scopes(toks: &[(u8, usize, usize)], s: &[u8]) -> Vec<bool> {
             }
             Some(b')' | b']' | b'}') => {
                 open.pop();
+            }
+            _ if toks[i].0 == 0 && &s[toks[i].1..toks[i].2] == b"where" => {
+                if let Some(top) = open.last_mut() {
+                    top.1 = true;
+                }
             }
             Some(b';') => {
                 if let Some(top) = open.last_mut() {
@@ -7986,7 +8024,13 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     };
     // Recompute bindings at each step to account for named imports that shadow a glob's bindings.
     let max_passes = (uses.len() + 1) * (traits.len() + 1) + 1;
-    for _ in 0..max_passes {
+    // A glob can introduce the alias that changes its own resolution on
+    // the next pass. Detect cycles by comparing the complete ordered state
+    // with a checkpoint at powers of two. Skip whole periods only, so the
+    // final bindings are identical to running the original pass limit.
+    let mut checkpoint = None;
+    let mut pass = 0;
+    while pass < max_passes {
         let ix = index(&aliases, &type_imports, &imported);
         let mut next: Vec<Imported> = vec![];
         let mut next_at: LMap<(usize, Vec<u8>, String), usize> = LMap::default();
@@ -8085,6 +8129,16 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
             break;
         }
         drop(ix);
+        if pass >= 4 && pass.is_power_of_two() {
+            checkpoint = Some((pass, imported, aliases, type_imports));
+        }
+        pass += 1;
+        if let Some((start, old, old_aliases, old_types)) = &checkpoint
+            && *old == next && *old_aliases == next_aliases && *old_types == next_type_imports
+        {
+            let period = pass - start;
+            pass = max_passes - (max_passes - pass) % period;
+        }
         imported = next;
         aliases = next_aliases;
         type_imports = next_type_imports;

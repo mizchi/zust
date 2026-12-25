@@ -861,6 +861,19 @@ impl<'p> Solver<'p> {
                             matches!(s.shape[r as usize], Some(Shape::Slc(_) | Shape::Known(Ty::Str)))
                         };
                         if !coerce && ((base(self, x).is_some() && seq(self, y)) || (base(self, y).is_some() && seq(self, x))) {
+                            // The references stay distinct, but a known Deref
+                            // target [T] can determine the callee's slice element.
+                            let (wrapper, slice) = if seq(self, y) { (x, y) } else { (y, x) };
+                            let slice = self.find(slice);
+                            if let Some(Shape::Slc(element)) = self.shape[slice as usize]
+                                && !self.known_in_full(element, 0)
+                                && let Some(ty) = self.resolve(wrapper)
+                                && let Some(Ty::Slice(target)) = self.prog.own_deref_target(ty)
+                                && !self.prog.has_param(*target)
+                            {
+                                let item = self.known(*target);
+                                self.unify(element, item);
+                            }
                             return;
                         }
                         // (`&RefCell<Max>` and `&RefCell<Sum>`, each coerced to a `&RefCell<dyn Obs>`: not one type)
@@ -886,6 +899,31 @@ impl<'p> Solver<'p> {
                 self.link(a, b);
             }
             (Some(Shape::Known(x)), Some(Shape::Known(y))) if x == y => self.link(a, b),
+            // A generic callback used before a later assignment can still
+            // acquire its signature from the concrete destination.
+            (Some(Shape::Known(Ty::Dyn(x))), Some(Shape::Known(Ty::Dyn(y))))
+                if !self.dyn_fn_args.is_empty()
+                    && matches!(x.split_once('(').map(|p| p.0.trim()), Some("Fn" | "FnMut" | "FnOnce"))
+                    && x.split_once('(').map(|p| p.0.trim()) == y.split_once('(').map(|p| p.0.trim()) =>
+            {
+                let (generic, concrete, name) = if self.prog.has_param(Ty::Dyn(x)) { (a, b, y) } else { (b, a, x) };
+                let (_, send_x, sync_x) = crate::types::dyn_autos(x);
+                let (_, send_y, sync_y) = crate::types::dyn_autos(y);
+                if (send_x, sync_x) == (send_y, sync_y) && !self.prog.has_param(Ty::Dyn(name))
+                    && let Some((start, n)) = self.dyn_signature_vars(generic)
+                    && let Some((params, ret)) = self.closure_sig(Ty::Dyn(name))
+                    && params.len() == n as usize
+                    && params.iter().chain([&ret]).enumerate().all(|(i, &ty)| {
+                        self.fit_compat(FitBind::Var(self.adt_args[start as usize + i]), FitBind::Ty(ty), 0)
+                    })
+                {
+                    for (i, ty) in params.into_iter().chain([ret]).enumerate() {
+                        let known = self.known(ty);
+                        self.unify(self.adt_args[start as usize + i], known);
+                    }
+                    self.link(generic, concrete);
+                }
+            }
             // (a callee's `dyn clam<A>` given a `dyn clam<isize>`: A is isize, `f(d, c.x)` with `fn f<A>(x: Box<dyn
             // clam<A>>, a: A)` then types the literal of c.x)
             (Some(Shape::Known(Ty::Dyn(_))), Some(Shape::Known(Ty::Dyn(_)))) if !self.dyn_args.is_empty() => self.dyn_args_unify(a, b),
@@ -4236,10 +4274,18 @@ impl<'p> Solver<'p> {
         }
         // (a closure's type, its body inferred by now, is known with its captures: nom's `many0(|i| self.string(i))`
         // of `F: Parser<I, O, E>`)
+        let open_pointer = matches!(self.shape[root as usize], Some(Shape::Adt(base, ..)) if self.prog.is_tuple(base))
+            && args.iter().any(|&arg| {
+                let r = self.find(arg);
+                matches!(self.shape[r as usize], Some(Shape::Fnp(..))) && !self.known_in_full(r, 0)
+            });
         if !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..)))
             || self.known_in_full_m::<true>(root, 0, &mut Default::default()))
         {
-            return self.hint_known_subject_args(root, tr, args, caller);
+            let inferred = self.hint_known_subject_args(root, tr, args, caller);
+            if inferred || !open_pointer {
+                return inferred;
+            }
         }
         if literal && !args.iter().all(|&arg| self.known_in_full(arg, 0)) {
             return false;
@@ -4317,7 +4363,7 @@ impl<'p> Solver<'p> {
         // (an impl whose where clause puts a part of its type under a trait with a callable blanket impl: nom's `impl<I,
         // O, E, A: Parser<I, O, E>, B: Parser<I, O, E>> Alt<I, O, E> for (A, B)`, whose parts are parsers still open)
         let callable_parts = prog.tdb.has_callable_signatures() && matches!(*st, Ty::Struct(sid) if prog.is_tuple(sid));
-        if (self.deferred_opaque.is_some() || open_callable || callable_parts)
+        if (self.deferred_opaque.is_some() || open_callable || callable_parts || open_pointer)
             && let Some((predicates, callables)) = prog.tdb.impl_head_bounds(tr, *st, params, *n)
         {
             if open_callable {
@@ -4333,6 +4379,11 @@ impl<'p> Solver<'p> {
             for predicate in predicates {
                 let (Ty::Param(index), Some(args)) = (predicate.ty, predicate.args.as_ref()) else { continue };
                 let Some(Some(subject)) = vars.get(index as usize).copied() else { continue };
+                if open_pointer && predicate.eqs_read && predicate.hr.is_none() && args.is_empty()
+                    && !predicate.eqs.is_empty()
+                {
+                    self.hint_pointer_bindings(subject, predicate, &vars);
+                }
                 if !predicate.eqs_read || !predicate.eqs.is_empty() || predicate.hr.is_some() {
                     continue;
                 }
@@ -4369,6 +4420,29 @@ impl<'p> Solver<'p> {
         true
     }
 
+    // In `impl<A, F: Unary<Input=A>> Args<F> for (&A,)`, the tuple supplies A.
+    // A unique function pointer impl can link that type to an unresolved input of F.
+    fn hint_pointer_bindings(&mut self, subject: u32, bound: &crate::traits::Pred, vars: &[Option<u32>]) {
+        let r = self.find(subject);
+        let Some(Shape::Fnp(start, count, _)) = self.shape[r as usize] else { return };
+        let Some(clauses) = self.prog.tdb.clauses.get(&bound.tr) else { return };
+        let mut matching = clauses.iter().filter(|c| c.self_ty.is_none_or(|ty| self.fits(r, ty, 0)));
+        let (Some(clause), None) = (matching.next(), matching.next()) else { return };
+        let Some(Ty::Fn(signature)) = clause.self_ty else { return };
+        if !clause.exact || !clause.where_ok || clause.args.as_deref() != Some(&[]) { return }
+        let slots = start..start + count + 1;
+        for (name, rhs) in &bound.eqs {
+            let Ty::Param(g) = *rhs else { continue };
+            let Some(Some(actual)) = vars.get(g as usize) else { continue };
+            let Some((_, formal @ Ty::Param(_))) = clause.assocs.iter().find(|(key, _)| key == name) else { continue };
+            for (ty, slot) in signature.params.iter().chain([&signature.ret]).zip(slots.clone()) {
+                if ty == formal {
+                    self.unify(self.adt_args[slot as usize], *actual);
+                }
+            }
+        }
+    }
+
     pub(crate) fn opaque_witness(&mut self, value: u32) -> Option<&DeferredOpaque> {
         let count = self.deferred_opaque.as_ref()?.len();
         let root = self.find(value);
@@ -4391,6 +4465,21 @@ impl<'p> Solver<'p> {
         }
         let r = self.find(v);
         let prog = self.prog;
+        // An impl `impl<T: Bound> Adapter for T` forwards the same
+        // variable, including references like &mut Vec<_>. Only follow
+        // it if every other impl has an incompatible self type.
+        if matches!(self.shape[r as usize], Some(Shape::Ref(..)))
+            && prog.tdb.user.contains(tr)
+            && let Some(clauses) = prog.tdb.clauses.get(tr)
+            && let Some(clause) = clauses.iter().find(|c| c.self_ty == Some(Ty::Param(0)))
+            && clause.exact && clause.where_ok && clause.n == 1 && clause.args.as_deref() == Some(&[])
+            && let [bound] = clause.body.as_slice()
+            && bound.ty == Ty::Param(0) && bound.tr != tr && bound.args.as_deref() == Some(&[])
+            && bound.eqs_read && bound.eqs.is_empty()
+            && clauses.iter().all(|c| c.item == clause.item || c.self_ty.is_some_and(|ty| !self.fits(v, ty, 0)))
+        {
+            return self.hint_impl(v, &bound.tr, depth + 1);
+        }
         // (`copy_all(src, &mut out)` of a `let mut out = Vec::new()` for a `W: Write`: std's `impl<W: Write + ?Sized>
         // Write for &mut W` passes the bound on to what the reference points at, where `impl Write for Vec<u8>` is
         // the one impl that fits)
@@ -4777,6 +4866,14 @@ impl<'p> Solver<'p> {
                 true
             }
             (Some(Shape::Known(t)), p) => self.fits_ty(t, p, depth, fit),
+            // A partly inferred function pointer can occur inside an
+            // adapter argument. Match the entire signature before unifying.
+            (Some(Shape::Fnp(start, count, abi)), Ty::Fn(f)) => {
+                count as usize == f.params.len() && abi == f.qualifiers()
+                    && f.params.iter().chain([&f.ret]).enumerate().all(|(i, &ty)| {
+                        self.fits_in(self.adt_args[start as usize + i], ty, depth + 1, fit)
+                    })
+            }
             (Some(Shape::Adt(b, st, l)), Ty::Struct(sid)) => {
                 if prog.base_of(sid) != b {
                     return false;

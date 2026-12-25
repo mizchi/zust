@@ -9,13 +9,10 @@ type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 
 /// The fns (and instances) a Blob refers to: its calls and address-takings, its vtables' slots, and the fn pointers
 /// in its data
-pub(super) fn blob_fns(b: &Blob) -> Vec<u32> {
-    let mut v: Vec<u32> = b.relocs.iter().filter_map(|r| match r.target { Target::Func(i) => Some(i), _ => None }).collect();
-    v.extend(b.vtables.iter().flatten().copied());
-    if !b.data_syms.is_empty() {
-        v.extend(b.data_fns());
-    }
-    v
+pub(super) fn blob_fns(b: &Blob) -> impl Iterator<Item = u32> + '_ {
+    b.relocs.iter().filter_map(|r| match r.target { Target::Func(i) => Some(i), _ => None })
+        .chain(b.vtables.iter().flatten().copied())
+        .chain(b.data_fns())
 }
 
 // Enter a variadic definition with its last internal parameter pointing
@@ -200,7 +197,7 @@ impl Session {
                                 // compiles that fn again. A closure's fn-pointer instance (request_fnptr) is written as
                                 // the closure's own, so the parent's code called the closure through a fn pointer
                                 // with its environment's parameter, and got the arguments wrong (#192))
-                                if !sendable(a, &*g, &blob_fns(&b)) {
+                                if !sendable(a, &*g, blob_fns(&b)) {
                                     buf.truncate(at);
                                     i += jobs;
                                     continue;
@@ -423,12 +420,16 @@ impl Session {
                     }
                 };
                 if !self.opts.no_cache {
-                    let mut e = vec![];
-                    {
-                                let g = insts.lock().unwrap();
-                                crate::build_cache::encode_blob(&b, &a.prog, &*g, &mut e);
-                            }
-                    self.put(keys[&id], e);
+                    // A function recompiled in the parent can still refer to
+                    // unresolved type arguments. Keep its code for this link
+                    // without persisting a record the reader cannot resolve.
+                    let g = insts.lock().unwrap();
+                    if nameable(a, &g, blob_fns(&b)) {
+                        let mut e = vec![];
+                        crate::build_cache::encode_blob(&b, &a.prog, &g, &mut e);
+                        drop(g);
+                        self.put(keys[&id], e);
+                    }
                 }
                 blobs.insert(id, b);
             }

@@ -196,6 +196,46 @@ fn fmt_import_invalidates() {
 }
 
 #[test]
+fn hoisted_fmt_uses_the_imports_of_the_enclosing_function() {
+    let dir = std::env::temp_dir().join(format!("zust_hoisted_fmt_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    let cache = dir.join("p.cache");
+    let source = r#"
+mod unrelated {
+    use std::fmt::Display;
+    pub fn marker<T:Display>(_: T) {}
+}
+fn main() {
+    struct Wrap(&'static str);
+    impl std::fmt::Debug for Wrap {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+    unrelated::marker(1);
+    println!("{:?}", Wrap("inner"));
+}
+"#;
+    for local in [false, true, false] {
+        let mut session = Session::new(Options { jobs: 1, ..Default::default() });
+        session.load_cache(&cache);
+        if local {
+            let ambiguous = source.replace("fn main() {", "fn main() { use std::fmt::Display;");
+            let error = session.build(&ambiguous, &out).err().expect("both traits in scope");
+            assert!(error.contains("E0034"), "{error}");
+        } else {
+            session.build(source, &out).unwrap();
+            let run = std::process::Command::new(&out).output().unwrap();
+            assert!(run.status.success());
+            assert_eq!(run.stdout, b"\"inner\"\n");
+        }
+        session.save_cache(&cache).unwrap();
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn fmt_import_invalidates_an_inlined_helper() {
     let dir = std::env::temp_dir().join(format!("d2cache_inline_fmt_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

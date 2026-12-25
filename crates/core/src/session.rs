@@ -3712,6 +3712,7 @@ impl Session {
         // The CMSE calling conventions can also be named by a function
         // pointer nested in a signature or expression.
         let cmse = memchr::memmem::find(user_bytes, b"cmse-nonsecure-").is_some();
+        let gca = item_attrs && memchr::memmem::find(user_bytes, b"rustc_always_gca").is_some();
         let loop_hints = item_attrs && memchr::memmem::find(user_bytes, b"rustc_unroll").is_some();
         let splat = item_attrs && memchr::memmem::find(user_bytes, b"rustc_splat").is_some();
         if has_attrs && let Some(e) = stripped_item_attr_gate(src0, self.ctx.own_lines as usize, !cfg.target.is_wasm()) {
@@ -3746,6 +3747,11 @@ impl Session {
                 if let Some(e) = end.and_then(|end| gated_attr(&src, it.start, end, !cfg.target.is_wasm(), &mut feats, None)) {
                     return Err(e);
                 }
+            }
+            if gca && (sums[i].trait_decl.is_some() || sums[i].impl_self.is_some()) && head.contains("rustc_always_gca")
+                && let Some(e) = gated_attr(&src, it.start, it.end, !cfg.target.is_wasm(), &mut feats, Some((src0, it, "rustc_always_gca")))
+            {
+                return Err(e);
             }
             if !ext && loop_hints && head.contains("rustc_unroll")
                 && let Some(e) = gated_attr(&src, it.start, it.end, !cfg.target.is_wasm(), &mut feats, Some((src0, it, "rustc_unroll")))
@@ -4500,8 +4506,8 @@ impl Session {
                         let col = src[..at].rsplit('\n').next().unwrap_or("").chars().count() + 1;
                         return format!("{line}:{col}: cannot find type `{ret}` in this scope (E0412)");
                     }
-                    // Layout can encounter a generic Self before the const-argument checks.
-                    if e.contains("cannot find constant `Self::")
+                    // Layout can encounter a generic length before the const-argument checks.
+                    if (e.contains("cannot find constant `") || e.contains("cannot evaluate `") && e.contains("in a constant"))
                         && let Some(error) = gated_declarations(src0, &src, &items[..user_src], &sums, &ext_items, ol, &marks, self.edition())
                     {
                         return error;
@@ -5655,6 +5661,26 @@ impl Session {
             prog.fmt_imports = fmt_imports(&src, decls());
             if prog.fmt_imports != 0 {
                 prog.fmt_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt trait scopes", lexer::fmt_trait_scopes);
+                // Local impls are hoisted past the original source. Keep the
+                // imports at their definition, including scopes inside the
+                // impl, instead of falling back to every module's imports.
+                let original = prog.fmt_scopes.len();
+                for (i, &(start, written)) in marks.iter().enumerate() {
+                    let end = marks.get(i + 1).map_or_else(|| {
+                        items[..user_src].last().map_or(start, |it| {
+                            it.line + memchr::memchr_iter(b'\n', &sb[it.start..it.end]).count()
+                        })
+                    }, |m| m.0 - 1);
+                    let lo = (written as u32, 0);
+                    let hi = (written.saturating_add(end.saturating_sub(start)) as u32, u32::MAX);
+                    for j in 0..original {
+                        let (a, b, bits) = prog.fmt_scopes[j];
+                        if a <= hi && lo <= b {
+                            let shift = |(line, col): (u32, u32)| (start as u32 + (line - lo.0), col);
+                            prog.fmt_scopes.push((shift(a.max(lo)), shift(b.min(hi)), bits));
+                        }
+                    }
+                }
             }
         }
         if may_use(b"_assign") {
@@ -13392,6 +13418,11 @@ fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], ma
 /// An error of an item's own text at its place in src: its line, and on its first line its column too (an impl's member
 /// starts after its indentation)
 fn relocate(e: String, it: &SrcItem, src: &str) -> String {
+    // Signature errors raised while summarizing an item can point to the
+    // complete parameter type even when its AST only records the inner path.
+    if e.starts_with('\u{6}') {
+        return name_line(&format!("{}:1: {e}", it.line), src, std::slice::from_ref(it));
+    }
     if let Some((l, rest)) = e.split_once(':') {
         if let Ok(l) = l.parse::<usize>() {
             if l == 1 {
@@ -15764,7 +15795,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             "type_const", "define_opaque", "align", "loop_match", "const_continue", "sanitize", "no_sanitize", "export_stable", "rustc_align",
             "async_trait", "allow_internal_unstable", "allow_internal_unsafe", "compiler_builtins", "needs_allocator", "panic_runtime",
             "needs_panic_runtime", "profiler_runtime", "no_core", "prelude_import", "rustc_std_internal_symbol", "unstable_feature_bound",
-            "rustc_main", "test_runner", "reexport_test_harness_main", "default", "main", "plugin", "plugin_registrar",
+            "rustc_main", "cfi_encoding", "test_case", "test_runner", "reexport_test_harness_main", "default", "main", "plugin", "plugin_registrar",
             "zust_test_entry",
         ];
         // (`rustc_*`: rustc's internal attributes; without `#![feature(rustc_attrs)]` the gate's E0658, at the same
@@ -15975,6 +16006,15 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
                     }
                 }
             }
+        }
+        if matches!(name, "test_runner" | "reexport_test_harness_main")
+            && !enabled_features(head).iter().any(|f| f == "custom_test_frameworks")
+        {
+            let pos = at + head[at..].find(name).unwrap_or(0);
+            let line = head[..pos].matches('\n').count() + 1;
+            let start = head[..pos].rfind('\n').map_or(0, |i| i + 1);
+            let col = head[start..pos].chars().count() + 1;
+            return Some(format!("{line}:{col}: custom test frameworks are an unstable feature (E0658)"));
         }
         // (the attribute macros an item takes, not a crate: `#![derive(Debug)]`)
         if matches!(name, "derive" | "test" | "test_case" | "bench" | "global_allocator") {
@@ -25334,6 +25374,8 @@ fn fits_check_record(prog: &Program, ty: Ty, remaining: &mut usize) -> bool {
     }
     *remaining -= 1;
     match ty {
+        // A nested unresolved argument has no stable name in a cache entry.
+        Ty::Param(_) => false,
         Ty::Ref(_, t) | Ty::Ptr(_, t) | Ty::Slice(t) | Ty::Box(t) | Ty::Array(t, _) => fits_check_record(prog, *t, remaining),
         Ty::Assoc(a) => fits_check_record(prog, a.base, remaining),
         Ty::Fn(f) => f.params.iter().chain([&f.ret]).all(|&t| fits_check_record(prog, t, remaining)),
@@ -25349,20 +25391,20 @@ const CHECK_RECORD_NODES: usize = 4096;
 
 /// The instances' arguments name no type parameter. One that does (`Option<<T0>::Item>::unwrap` of a projection left
 /// unknown, #313) has no name the cache can write: the encoder has no code for a parameter, and panicked
-fn nameable(a: &Analysis, g: &Insts, ids: &[u32]) -> bool {
+fn nameable(a: &Analysis, g: &Insts, mut ids: impl Iterator<Item = u32>) -> bool {
     let mut remaining = CHECK_RECORD_NODES;
-    ids.iter().all(|&i| g.get(i).is_none_or(|inst| inst.args.iter().all(|&t| {
+    ids.all(|i| g.get(i).is_none_or(|inst| inst.args.iter().all(|&t| {
         fits_check_record(&a.prog, t, &mut remaining) && !a.prog.has_param(t)
     })))
 }
 
 /// Whether the instances ids (of a forked child's) can be sent to the parent: their type arguments have a written form
 /// the cache's encoding takes (types_enc: not a type parameter, not one only inference has)
-fn sendable(a: &Analysis, g: &Insts, ids: &[u32]) -> bool {
+fn sendable(a: &Analysis, g: &Insts, mut ids: impl Iterator<Item = u32>) -> bool {
     // (not a closure's fn-pointer instance (request_fnptr): the encoding writes it as the closure's own instance, which
     // the parent would request instead)
     let mut remaining = CHECK_RECORD_NODES;
-    ids.iter().all(|&i| g.get(i).is_none_or(|inst| !inst.fnptr && inst.args.iter().all(|&t| {
+    ids.all(|i| g.get(i).is_none_or(|inst| !inst.fnptr && inst.args.iter().all(|&t| {
         fits_check_record(&a.prog, t, &mut remaining) && syn_sendable(&a.prog.ty_syn(t))
     })))
 }
@@ -25449,7 +25491,7 @@ impl Session {
             {
                 let g = insts.lock().unwrap();
                 // (an instance it requested that the cache cannot name: not cached)
-                if !nameable(a, &*g, &req) {
+                if !nameable(a, &*g, req.iter().copied()) {
                     return Ok((req, None));
                 }
                 crate::build_cache::encode_blob(&b, &a.prog, &*g, &mut e);
@@ -25495,7 +25537,7 @@ impl Session {
                                 // it does not return in req)
                                 let mut all: Vec<u32> = g.pending[p0..].to_vec();
                                 all.extend(req.iter().filter(|i| !all.contains(i)).copied().collect::<Vec<u32>>());
-                                if sendable(a, &*g, &all) {
+                                if sendable(a, &*g, all.iter().copied()) {
                                     crate::build_cache::encode_blob(&check_blob(b, &all), &a.prog, &*g, &mut e);
                                 }
                             }
@@ -25517,7 +25559,7 @@ impl Session {
                             {
                                 let g = insts.lock().unwrap();
                                 let made = g.pending[p0..].to_vec();
-                                if sendable(a, &*g, &made) {
+                                if sendable(a, &*g, made.iter().copied()) {
                                     let b = Blob { clo_facts: g.facts_since(l0), ..acg::Compiled::empty_blob() };
                                     crate::build_cache::encode_blob(&check_blob(b, &made), &a.prog, &*g, &mut e);
                                 }
@@ -30575,7 +30617,7 @@ impl Session {
                         let g = insts.lock().unwrap();
                         // (an instance the record cannot name (nameable): no record is kept, and the next check checks
                         // everything again, as a check without one does)
-                        if !nameable(&a, &*g, &[id]) {
+                        if !nameable(&a, &*g, std::iter::once(id)) {
                             unnamed = true;
                             continue;
                         }
@@ -40252,6 +40294,8 @@ fn lint_bits_for_edition(p: &Program, edition: u16, cast_lints: (bool, bool)) ->
 
 /// The attributes behind a feature gate, and the feature
 const GATED: &[(&str, &str)] = &[
+    ("cfi_encoding", "cfi_encoding"),
+    ("rustc_always_gca", "gca_min_const_items"),
     ("default_lib_allocator", "allocator_internals"),
     ("export_stable", "export_stable"),
     ("ffi_const", "ffi_const"),
@@ -40499,7 +40543,7 @@ const GENERIC_SELF_CONST: &str = "generic `Self` types are currently not permitt
 /// Check restricted const arguments and references to const parameters in patterns.
 /// Compare the symbolic arguments before substitution. Two different
 /// const parameters can happen to be instantiated with the same value.
-fn const_signature_error(item: &crate::parse::Item, values: &[&str]) -> Option<(crate::parse::Pos, &'static str)> {
+fn const_signature_error(item: &crate::parse::Item, values: &[&str], prelude_drop: impl Fn() -> bool) -> Option<(crate::parse::Pos, &'static str)> {
     use crate::parse::{GArg, GParam, ItemKind as Parsed, Ty as Written, expr_pos};
     fn bare(e: &Expr) -> &Expr {
         if let Expr::Block(None, false, b) = e && let [Stmt::Expr(x, false)] = b.stmts.as_slice() { x } else { e }
@@ -40569,6 +40613,28 @@ fn const_signature_error(item: &crate::parse::Item, values: &[&str]) -> Option<(
     };
     generics.params.iter().find_map(|param| {
         let GParam::Const(_, _, Some(default)) = param else { return None };
+        // Const defaults are checked even when no instantiation needs the
+        // value. An explicit call to std::mem::drop is not const-stable.
+        let drop_call = |e: &Expr| {
+            let Expr::Call(f, _) = e else { return None };
+            let Expr::Path(None, path) = crate::acg::strip_paren(f) else { return None };
+            match path.segs.as_slice() {
+                [fun] if fun.name == "drop" && !path.global && !values.contains(&"drop") && prelude_drop() => {}
+                [root, module, fun] if matches!(root.name.as_str(), "core" | "std")
+                    && module.name == "mem" && fun.name == "drop" => {}
+                _ => return None,
+            }
+            Some((path.pos, "cannot call conditionally-const function `std::mem::drop` in constants (E0658)"))
+        };
+        if let Expr::Block(_, _, block) = default.as_ref() {
+            for stmt in &block.stmts {
+                match stmt {
+                    Stmt::Let(pat, ..) if crate::ast_closure::pat_binds_name_pub(pat, "drop") => break,
+                    Stmt::Expr(expr, _) => if let Some(issue) = drop_call(expr) { return Some(issue); },
+                    _ => {}
+                }
+            }
+        }
         let Expr::Call(f, _) = bare(default) else { return None };
         matches!(crate::acg::strip_paren(f), Expr::Closure(..))
             .then(|| (expr_pos(f), "cannot call non-const closure in constants (E0015)"))
@@ -40669,7 +40735,10 @@ fn check_const_arguments_and_patterns(
                 Fields::Unit => None,
             } { return Some(e); }
         }
-        if !values.is_empty() && let Some((at, message)) = const_signature_error(parsed, &values) {
+        if !values.is_empty() && let Some((at, message)) = const_signature_error(parsed, &values, || {
+            !sums.iter().any(|s| s.fns.iter().any(|(name, _)| name == "drop"))
+                && !written_use_of(original, "drop") && !written_glob_use(original)
+        }) {
             return Some(relocate(format!("{}:{}: {message}", at.line.max(1), at.col + 1), item, src));
         }
         // An unbraced ambiguous name in a generic argument resolves in
@@ -40946,8 +41015,8 @@ fn const_argument_in_expr(e: &Expr, names: ConstArgumentParameters<'_>) -> Optio
         // Repeat lengths use distinct inference rules, including the legacy
         // acceptance of repeat lengths such as `[0; Self::LEN]`.
         Expr::Repeat(_, len) if !names.self_type_only => {
-            if !names.types.is_empty() && let Some(at) = const_expr_type_parameter(len, names.types) {
-                return Some((at, GENERIC_REPEAT_LENGTH));
+            if !names.types.is_empty() && const_expr_type_parameter(len, names.types).is_some() {
+                return Some((crate::parse::expr_pos(len), GENERIC_REPEAT_LENGTH));
             }
             const_argument_expression(len, names)
         }
@@ -41128,7 +41197,7 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
         }
         let name = tx(j);
         if let Some((_, _, attr)) = nested {
-            if name != attr || (attr == "rustc_splat" && depth_at(k) != 1) {
+            if name != attr || (matches!(attr, "rustc_splat" | "rustc_always_gca") && depth_at(k) != 1) {
                 continue;
             }
         } else if name == "rustc_splat" && depth_at(k) > 1 {
@@ -41293,7 +41362,7 @@ fn gated_attr(src: &str, from: usize, to: usize, elf: bool, feats: &mut Option<V
         }
         let Some((feat, msg, pos)) = linkage.or_else(|| attr_gate(name, &args).map(|(f, m)| {
             let pos = match name {
-                "bench" | "export_stable" | "rustc_align_static" | "allow_internal_unsafe" | "allow_internal_unstable" => from + toks[j].1,
+                "test_case" | "cfi_encoding" | "rustc_always_gca" | "bench" | "export_stable" | "rustc_align_static" | "allow_internal_unsafe" | "allow_internal_unstable" => from + toks[j].1,
                 "rustc_splat" if nested.is_some() => from + toks[path_start].1,
                 _ => attr_start,
             };
@@ -41360,6 +41429,7 @@ fn attr_gate(name: &str, args: &[&str]) -> Option<(&'static str, String)> {
         "needs_allocator" => experimental("allocator_internals"),
         "panic_runtime" => experimental("panic_runtime"),
         "needs_panic_runtime" => experimental("needs_panic_runtime"),
+        "test_case" => Some(("custom_test_frameworks", "use of unstable library feature `custom_test_frameworks`: custom test frameworks are an unstable feature".into())),
         "bench" => Some(("test", "use of unstable library feature `test`: `bench` is a part of custom test frameworks which are unstable".into())),
         "export_stable" => experimental("export_stable"),
         "rustc_align_static" => experimental("static_align"),

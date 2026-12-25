@@ -852,6 +852,16 @@ impl<'s> Check<'s> {
                     return Some(error);
                 }
                 let scope = scope.without_self_diagnostic();
+                // (`T::A::f()`, an expression's path through T's associated type A: rustc's E0221 where two of T's
+                // bounds declare A, as for the type `T::A`, at T)
+                if base.is_none() && !path.global
+                    && let [parameter, member, _, ..] = path.segs.as_slice()
+                    && parameter.args.is_empty() && parameter.fn_args.is_none() && member.args.is_empty()
+                    && self.ambiguous(scope, &parameter.name, &member.name)
+                {
+                    let message = format!("ambiguous associated type `{}` in bounds of `{}` (E0221)", display(&member.name), parameter.name);
+                    return Some(Error::new(path.pos, &parameter.name, message));
+                }
                 return base.as_ref().and_then(|ty| self.ty(ty, scope)).or_else(|| self.path_args(path, scope));
             }
             Expr::MethodCall(_, _, args, _, _) => {

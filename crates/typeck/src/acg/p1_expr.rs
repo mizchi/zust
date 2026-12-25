@@ -1634,23 +1634,26 @@ impl Cx<'_> {
         let coerced = match (expected, strip_paren(e)) {
             (Some(Ty::Ref(_, w)), Expr::Path(None, p)) if self.bk.on && self.bk.level >= 2 && !matches!(w, Ty::Ref(..) | Ty::Param(_)) => {
                 match ident_of(p).and_then(|n| self.bk_local_of(n)).map(|l| (l, self.bk.locals[l as usize].ty)) {
-                    Some((l, Ty::Ref(_, u @ Ty::Ref(false, i)))) if *i == w => self.bk.frames.last().map(|f| (self.bk.frames.len(), f.len(), l, *u)),
+                    // The copy also precedes a further coercion of the inner
+                    // reference, e.g. an item of &Vec<&String> returned as &str.
+                    Some((l, Ty::Ref(_, Ty::Ref(false, i)))) if *i == w
+                        || matches!(w, Ty::Str) && self.builtin_string(**i)
+                        || matches!((**i, *w), (Ty::Struct(s), Ty::Slice(item))
+                            if self.std_struct_name(s) == "Vec" && self.prog.structs[s as usize].args.as_slice() == [*item]) =>
+                    {
+                        self.bk.frames.last().map(|f| (self.bk.frames.len(), f.len(), l))
+                    }
                     _ => None,
                 }
             }
             _ => None,
         };
         let r = self.expr_inner(e, expected);
-        if let (Some((n, k, l, u)), true) = (coerced, self.bk_on()) {
+        if let (Some((n, k, l)), true) = (coerced, self.bk_on()) {
             if self.bk.frames.len() == n && self.bk.frames.last().is_some_and(|f| f[k..].contains(&borrowck::Src::Local(l))) {
-                let c = self.bk_copy_out_of(l, u);
-                if let Some(f) = self.bk.frames.last_mut() {
-                    for s in f[k..].iter_mut() {
-                        if *s == borrowck::Src::Local(l) {
-                            *s = borrowck::Src::Local(c);
-                        }
-                    }
-                }
+                // Return checking also reads the expression directly, so
+                // remember the copied local as well as updating this frame.
+                self.bk_autoderef(e, k);
             }
         }
         if let (Some((n, k)), Ok((_, t))) = (mark, &r) {
@@ -2595,7 +2598,7 @@ impl Cx<'_> {
                 let p = p?;
                 // (`*slice` as a value: its size is not known; only a place (a pattern, `&*s`) can be one)
                 if p.ty().is_unsized() {
-                    return err(expr_start(e), format!("the size for values of type `{}` cannot be known at compilation time", self.prog.tn(p.ty())));
+                    return err(expr_start(e), format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(p.ty())));
                 }
                 if self.prog.const_array_pointer_element(x).is_some() && !self.prog.implements(p.ty(), "Copy") {
                     return err(expr_start(e), "cannot move out of a raw pointer (E0507)");
@@ -2636,7 +2639,9 @@ impl Cx<'_> {
                 if self.bk_on() {
                     self.bk.awaited.insert(e as *const Expr as usize, call);
                 }
+                let from = self.bk_mark();
                 let value = self.expr(call, expected)?;
+                self.bk_await_pinned_tuple(future, value.1, from);
                 if by_mut_ref && let Some((place, _)) = self.bk_place(future) {
                     // Polling the referent uses a borrow internally; the await operand still moves its reference.
                     self.bk_acc_place(place, borrowck::Acc::Move, err_pos(future));
@@ -2653,6 +2658,7 @@ impl Cx<'_> {
                         .or(expected),
                     _ => expected,
                 };
+                let from = self.bk_mark();
                 let (value, ty) = self.expr(future, want)?;
                 if let (Some(value), Ty::Struct(sid)) = (value, ty) {
                     if self.prog.is_std_ready(sid) {
@@ -2673,7 +2679,11 @@ impl Cx<'_> {
                             }
                             Ok(result)
                         }
-                        _ => self.call_named("__exr_await", vec![ty], &[(value, ty)], span.at),
+                        _ => {
+                            let result = self.call_named("__exr_await", vec![ty], &[(value, ty)], span.at)?;
+                            self.bk_await_pinned_tuple(future, result.1, from);
+                            Ok(result)
+                        }
                     };
                 }
                 if let Some(value) = value
@@ -2707,7 +2717,20 @@ impl Cx<'_> {
                     Expr::Ref(*m, Box::new(Expr::Index(Box::new(yb), Box::new(Expr::Range(None, None, false)), crate::parse::Span::default())))
                 };
                 let ne: &Expr = self.keep_expr(ne);
-                self.expr(ne, expected)
+                let result = self.expr(ne, expected)?;
+                // The return check walks the original &*place. Preserve the
+                // loan created by the lowered as_str() or range borrow there.
+                if self.bk_on() {
+                    let mut sources = Vec::new();
+                    self.bk_direct_pub(ne, &mut sources);
+                    if let Some(loan) = sources.into_iter().find_map(|src| match src {
+                        borrowck::Src::Loan(loan) => Some(loan),
+                        _ => None,
+                    }) {
+                        self.bk.loan_of.insert(&**x as *const Expr as usize, loan);
+                    }
+                }
+                Ok(result)
             }
             // (deref coercion of a guard: `&g` where a `&T` (or `&[U]` / `&str` of a Vec / String T) is expected, with
             // g a RefCell's Ref / RefMut or a MutexGuard: `&*g`)
@@ -7575,7 +7598,7 @@ impl Cx<'_> {
     /// A call through a function pointer / vtable
     pub(crate) fn indirect_call(&mut self, callee: Indirect, params: &[Ty], ret: Ty, args: &[&Expr], span: Sp) -> R<V> {
         if self.user_code && ret.is_unsized() {
-            return err(span, format!("cannot move a value of type `{}` (E0161)", self.prog.tn(ret)));
+            return Err(self.at(span, format!("cannot move a value of type `{}` (E0161)", self.prog.tn(ret))));
         }
         let variadic = matches!(callee, Indirect::Ptr(_, _, true));
         let (args, tail) = if variadic && args.len() > params.len() { args.split_at(params.len()) } else { (args, &[][..]) };
@@ -8530,7 +8553,7 @@ impl Cx<'_> {
                 object: fat, index: slot, caller, receiver_by_address: pin.is_some() || owned_receiver.is_some(), receiver_drop,
                 declaration: Some(decl),
             },
-            &ps, ret, &args, SP,
+            &ps, ret, &args, if ret.is_unsized() { expr_start(recv) } else { SP },
         );
         if let Some(t0) = hold {
             self.bk_call_temps_end(t0);
@@ -10535,6 +10558,25 @@ impl Cx<'_> {
         })
     }
 
+    /// `S::try_from(x)` / `<S>::try_from(x)` where the program converts x's type into S (`impl From<X> for S`, or
+    /// `impl Into<S> for X`): std's blanket `impl<T, U: Into<T>> TryFrom<U> for T`, `Ok(x.into())`, never an error.
+    /// Also beside S's own TryFrom of another type, which the path names otherwise (der's derived Choice:
+    /// `<Ia5StringRef>::try_from(&ia5)` with `impl TryFrom<AnyRef<'a>> for Ia5StringRef<'a>` and `impl From<&'a
+    /// Ia5String> for Ia5StringRef<'a>`, "mismatched types: expected `AnyRef`")
+    fn try_from_by_from(&mut self, target: Ty, x: &Expr) -> Option<R<V>> {
+        if !matches!(target, Ty::Struct(_)) || ["From", "Into", "TryFrom", "TryInto"].iter().any(|t| self.prog.user_traits.contains(*t)) {
+            return None;
+        }
+        let source = self.peek(x)?;
+        if source == target || [source, target].iter().any(|&t| self.prog.has_param(t) || self.prog.names_placeholder(t, 0)) || !self.prog.program_converts(source, target) {
+            return None;
+        }
+        let result = self.result_of(target, "Infallible")?;
+        let into = mcall(x.clone(), "into", vec![]);
+        let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![into]));
+        Some(self.expr(ok, Some(result)))
+    }
+
     /// `T::A::f` of a type parameter T whose instance is a placeholder, A an associated type that one trait of its
     /// bounds declares (its supertraits too, Program::assoc_bounds_of) and that trait written with no arguments: the
     /// path `<<T as Tr>::A>::f`, as the parser reads `<T as Tr>::A::f`. Only where f is a fn of n parameters that a
@@ -10551,10 +10593,16 @@ impl Cx<'_> {
             return None;
         }
         let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
-        let mut declaring = bounds.iter().map(|b| b.trim()).filter(|b| !b.contains('<') && !b.starts_with(['?', '\'']) && !b.starts_with("for"))
-            .filter(|b| self.prog.assoc_bounds_of(b.path_tail().unwrap_or(b), &assoc.name).is_some());
+        // (each bound that declares A, a bound written with arguments too: two of them make `T::A` ambiguous, rustc's
+        // E0221, which this does not read as either)
+        let head = |b: &str| -> String {
+            let b = b.split('<').next().unwrap_or(b).trim();
+            b.path_tail().unwrap_or(b).to_string()
+        };
+        let mut declaring = bounds.iter().map(|b| b.trim()).filter(|b| !b.starts_with(['?', '\'']) && !b.starts_with("for"))
+            .filter(|b| self.prog.assoc_bounds_of(&head(b), &assoc.name).is_some());
         let tr = declaring.next()?;
-        if declaring.next().is_some() {
+        if declaring.next().is_some() || tr.contains('<') {
             return None;
         }
         let tail = |b: &str| -> String {
@@ -11918,6 +11966,11 @@ impl Cx<'_> {
                         return self.owned_slice_try_into(x, rs, n);
                     }
                 }
+                if let Some(target) = self.path_owner_ty(p)
+                    && let Some(converted) = self.try_from_by_from(target, x)
+                {
+                    return converted;
+                }
                 // An impl for a primitive may call a different TryFrom impl imported from another crate.
                 if n == 2 && p.segs[0].name == "Self" && p.segs[1].args.is_empty() && self.callee(func).is_none()
                     && let Some(target) = self.env.self_ty.filter(|ty| ty.is_int())
@@ -11995,6 +12048,15 @@ impl Cx<'_> {
         {
             let ok = self.keep_expr(Expr::Call(Box::new(path_expr("Ok")), vec![arg.clone()]));
             return self.expr(ok, Some(result));
+        }
+        // (`<S>::try_from(x)`: as `S::try_from(x)` above, std's blanket TryFrom of the program's From)
+        if let (Expr::Path(Some(owner), path), [arg]) = (strip_paren(func), cargs.as_slice())
+            && let [method] = path.segs.as_slice()
+            && method.name == "try_from" && method.args.is_empty()
+            && let Ok(target) = self.parse_ty(owner)
+            && let Some(converted) = self.try_from_by_from(target, arg)
+        {
+            return converted;
         }
         // The standard reflexive conversion accepts a reference of the exact target type.
         if let (Expr::Path(Some(owner), path), [arg]) = (strip_paren(func), cargs.as_slice())

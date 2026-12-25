@@ -1,5 +1,6 @@
 # cratebench のクレートのうち、zago test が cargo test とテストごとに一致するもの (cratebench/test.py --check が守る。--write は足すだけ)
 adler2
 cfg-if
+either
 fnv
 rustc-hash

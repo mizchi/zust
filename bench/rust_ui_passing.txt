@@ -3452,6 +3452,8 @@ compile-fail	dst/dst-bad-coerce2.rs
 compile-fail	dst/dst-bad-coerce3.rs
 compile-fail	dst/dst-bad-coerce4.rs
 compile-fail	dst/dst-bad-coercions.rs
+compile-fail	dst/dst-bad-deep-2.rs
+compile-fail	dst/dst-bad-deep.rs
 run-pass	dst/dst-coerce-rc.rs
 run-pass	dst/dst-coercions.rs
 run-pass	dst/dst-deref-mut.rs
@@ -4015,6 +4017,7 @@ compile-fail	feature-gates/feature-gate-cfg_overflow_checks.rs
 compile-fail	feature-gates/feature-gate-cfg_sanitize.rs
 compile-fail	feature-gates/feature-gate-cfg_target_object_format.rs
 compile-fail	feature-gates/feature-gate-cfg_ub_checks.rs
+compile-fail	feature-gates/feature-gate-cfi_encoding.rs
 compile-fail	feature-gates/feature-gate-check-nested-macro-invocation.rs
 compile-fail	feature-gates/feature-gate-clflushopt_target_feature.rs
 compile-fail	feature-gates/feature-gate-closure_lifetime_binder.rs
@@ -4024,6 +4027,7 @@ compile-fail	feature-gates/feature-gate-const-c-variadic.rs
 compile-fail	feature-gates/feature-gate-contracts.rs
 compile-fail	feature-gates/feature-gate-custom_attribute.rs
 compile-fail	feature-gates/feature-gate-custom_attribute2.rs
+compile-fail	feature-gates/feature-gate-custom_test_frameworks.rs
 compile-fail	feature-gates/feature-gate-decl_macro.rs
 compile-fail	feature-gates/feature-gate-deref_patterns.rs
 compile-fail	feature-gates/feature-gate-derive-coerce-pointee.rs
@@ -4087,6 +4091,7 @@ compile-fail	feature-gates/feature-gate-macro-guard-matcher.rs
 compile-fail	feature-gates/feature-gate-macro-metavar-expr-concat.rs
 compile-fail	feature-gates/feature-gate-marker_trait_attr.rs
 compile-fail	feature-gates/feature-gate-may-dangle.rs
+compile-fail	feature-gates/feature-gate-mgca-type-const-syntax.rs
 compile-fail	feature-gates/feature-gate-min_const_fn.rs
 compile-fail	feature-gates/feature-gate-more-qualified-paths.rs
 compile-fail	feature-gates/feature-gate-move_expr.rs
@@ -4161,6 +4166,7 @@ compile-fail	feature-gates/feature-gate-xop_target_feature.rs
 compile-fail	feature-gates/feature-gate-yeet_expr-in-cfg.rs
 compile-fail	feature-gates/feature-gate-yeet_expr.rs
 compile-fail	feature-gates/feature-gated-feature-in-macro-arg.rs
+compile-fail	feature-gates/issue-43106-gating-of-builtin-attrs-error.rs
 check-pass	feature-gates/issue-43106-gating-of-deprecated.rs
 compile-fail	feature-gates/issue-43106-gating-of-derive-2.rs
 compile-fail	feature-gates/issue-43106-gating-of-derive.rs

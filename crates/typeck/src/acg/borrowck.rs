@@ -2673,7 +2673,19 @@ impl Bk {
                             }
                             // A returned loan may point to another value of the future's type.
                             // Keep the loans held by the pointee without unwrapping them again.
-                            contents.extend_from_slice(st.held(self.loans[loan as usize].place.local));
+                            let held = st.held(self.loans[loan as usize].place.local);
+                            if access.len() > 1 && access.contains(&loan) {
+                                // A second projection can carry the first access loan.
+                                for &inner in held {
+                                    if access.contains(&inner) {
+                                        contents.extend_from_slice(st.held(self.loans[inner as usize].place.local));
+                                    } else {
+                                        contents.push(inner);
+                                    }
+                                }
+                            } else {
+                                contents.extend_from_slice(held);
+                            }
                             false
                         });
                         ls.extend(contents);
@@ -2893,7 +2905,16 @@ impl Bk {
                             }) {
                                 errs.push(BkError { sp: *sp, msg: "captured variable cannot escape `FnMut` closure body (what is returned holds a mutable borrow of a capture)".to_string() });
                             }
-                            for &ln in &ls {
+                            // A closure parameter pattern such as |ref line| borrows
+                            // the owned argument. A view like line.as_str() reborrows
+                            // that argument through the binding. An argument containing
+                            // references can instead return a borrow of the input data.
+                            let owned_parameters = through[ls.len()..].iter().filter(|&&ln| {
+                                let place = &self.loans[ln as usize].place;
+                                let local = &self.locals[place.local as usize];
+                                !local.refs && synthetic_param(&local.name)
+                            });
+                            for &ln in ls.iter().chain(owned_parameters) {
                                 let lo = &self.loans[ln as usize];
                                 if lo.place.owned_len() == lo.place.proj.len() {
                                     if lo.capture && self.ret_data && lo.place.proj.is_empty() && matches!(self.locals[lo.place.local as usize].ty, Ty::Ref(false, _)) {
@@ -4681,6 +4702,23 @@ impl Cx<'_> {
     /// The loans held by a pinned future's value, as seen by its poll result.
     pub(crate) fn bk_pinned_contents(&mut self, pin: u32, future: Ty) -> u32 {
         let copy = self.bk_borrowed_contents(pin, future, BorrowedContents::Pin);
+        // In a Future::poll with an owned result, a projected pin can hold
+        // several Pin::as_mut access loans. Follow the handles back to the
+        // original owner while preserving what the pinned value borrows.
+        if !self.bk.pin_reborrows.is_empty()
+            && self.prog.sigs[self.root as usize].impl_trait.as_deref() == Some("Future")
+            && !self.prog.user_traits.contains("Future")
+            && !has_refs_with(self.prog, self.ret, true)
+        {
+            for &(loan, _) in &self.bk.pin_reborrows {
+                let place = &self.bk.loans[loan as usize].place;
+                let local = &self.bk.locals[place.local as usize];
+                if self.place_ty(local.ty, &place.proj).is_some_and(|ty| matches!(self.prog.pinned_reference(ty), Some((true, _))))
+                {
+                    self.bk.pin_access_loans.entry(copy).or_default().push(loan);
+                }
+            }
+        }
         if !self.bk.pin_reborrows.is_empty()
             && let Some(regions) = self.bk.by_loc.iter().find_map(|(loc, &local)| {
                 (local == pin).then(|| self.rg.locals.get(loc)).flatten()
@@ -4690,6 +4728,53 @@ impl Cx<'_> {
             self.bk.pin_copy_regions.push((copy, regions.clone()));
         }
         copy
+    }
+
+    /// A poll_fn can reborrow a tuple of pinned futures to poll each
+    /// branch. After the await, retain loans held by the futures, without
+    /// extending the temporary mutable access to their pins.
+    pub(crate) fn bk_await_pinned_tuple(&mut self, future: &Expr, output: Ty, from: usize) {
+        if !self.bk_on() || self.bk_mark() <= from { return; }
+        let Expr::Call(callee, args) = super::strip_paren(future) else { return };
+        let [closure] = args.as_slice() else { return };
+        let Some(id) = self.fn_item(callee) else { return };
+        if self.prog.names[id as usize] != "__exr_future_poll_fn"
+            || !self.prog.item_of[id as usize].is_some_and(|i| i >= self.prog.std_items_from)
+        {
+            return;
+        }
+        if !self.bk_ty(output).1 || has_refs_with(self.prog, output, true) { return; }
+        let Some(frame) = self.bk.frames.last() else { return };
+        let sources = frame[from..].to_vec();
+        for (k, src) in sources.into_iter().enumerate() {
+            let id = match src {
+                Src::Loan(loan) if self.bk.loans[loan as usize].capture => self.bk.loans[loan as usize].place.local,
+                Src::Loan(_) => continue,
+                Src::Local(l) => l,
+            };
+            let local = &self.bk.locals[id as usize];
+            let Ty::Ref(true, Ty::Struct(tuple)) = local.ty else { continue };
+            if !self.prog.is_tuple(*tuple)
+                || !crate::ast_closure::deref_uses_only_by(closure, &local.name, Some(&|_| false))
+            {
+                continue;
+            }
+            let mut pins = Vec::new();
+            for &ty in &self.prog.structs[*tuple as usize].args {
+                let pin = if let Ty::Ref(true, inner) = ty { *inner } else { ty };
+                if !matches!(self.prog.pinned_reference(pin), Some((true, _))) {
+                    pins.clear();
+                    break;
+                }
+                if !pins.contains(&pin) { pins.push(pin); }
+            }
+            if pins.is_empty() { continue; }
+            let mut contents = self.bk_copy_out_of(id, Ty::Struct(*tuple));
+            for pin in pins {
+                contents = self.bk_pinned_contents(contents, pin);
+            }
+            self.bk.frames.last_mut().unwrap()[from + k] = Src::Local(contents);
+        }
     }
 
     pub(crate) fn bk_pin_reborrow(&mut self, call: &Expr) {
