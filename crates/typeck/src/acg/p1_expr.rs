@@ -2387,8 +2387,24 @@ impl Cx<'_> {
                     return err(SP, "this variant has fields: use `E::V(..)` or `E::V { .. }`");
                 }
                 self.variant_targs_allowed(p, "unit variant")?;
-                // `None::<u32>`: a variant with written type arguments
-                let expected = expected.or_else(|| {
+                // `None::<u32>`: a variant with written type arguments (before an expected type of another shape,
+                // `&None::<()>` given as `&dyn Debug`, regex-automata's `map.entry(&key, &None::<()>)`)
+                let same_enum = matches!(expected, Some(Ty::Struct(e)) if self.prog.base_of(e) == self.prog.base_of(sid));
+                // (and against the expected instance: `let x: Option<u16> = None::<u8>;` is E0308. Not Cow's, whose
+                // instances of an unsized type are its own, variant_value)
+                if same_enum && self.prog.struct_index.get("Cow") != Some(&self.prog.base_of(sid))
+                    && let Some(args) = p.segs.iter().rev().find_map(|s| if s.args.is_empty() { None } else { Some(&s.args) }) {
+                    let ts: Vec<Option<Ty>> = args
+                        .iter()
+                        .filter_map(|a| match a {
+                            GArg::Ty(crate::parse::Ty::Infer) => Some(None),
+                            GArg::Ty(t) => Some(self.parse_ty(t).ok().filter(|&t| !has_hole(self.prog, t))),
+                            _ => None,
+                        })
+                        .collect();
+                    self.turbofish_vs_expected(sid, &ts, expected)?;
+                }
+                let expected = expected.filter(|_| same_enum).or_else(|| {
                     let args = p.segs.iter().rev().find_map(|s| if s.args.is_empty() { None } else { Some(&s.args) })?;
                     let mut ts = vec![];
                     for a in args {
@@ -2397,7 +2413,7 @@ impl Cx<'_> {
                         }
                     }
                     self.prog.instantiate(self.prog.base_of(sid), ts).ok().map(Ty::Struct)
-                }).or_else(|| {
+                }).or(expected).or_else(|| {
                     // A let chain clones its branches. Recover the inferred type of a generic
                     // unit variant such as `None` from the expression's stable hash.
                     if self.prog.structs[sid as usize].generics.is_empty() || self.texts.types.is_empty() {
@@ -12454,6 +12470,11 @@ impl Cx<'_> {
                         })
                         .collect();
                     if ts.len() == self.prog.structs[self.prog.base_of(sid) as usize].generics.len() {
+                        // (`let y: Option<u16> = Some::<u8>(1)`: the turbofish against the expected instance. Not Cow's,
+                        // as of a unit variant)
+                        if self.prog.struct_index.get("Cow") != Some(&self.prog.base_of(sid)) {
+                            self.turbofish_vs_expected(sid, &ts, expected)?;
+                        }
                         self.adt_targs = Some(ts);
                     }
                 }

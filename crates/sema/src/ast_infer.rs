@@ -2065,16 +2065,37 @@ impl Inf<'_> {
         }
         let id = self.prog.method(sid, &member.name)?;
         let overloads = self.prog.overloads.get(&self.prog.names[id as usize]);
-        let mut fits = overloads.map(Vec::as_slice).unwrap_or(std::slice::from_ref(&id)).iter().copied().filter(|&id| {
+        let fits: Vec<u32> = overloads.map(Vec::as_slice).unwrap_or(std::slice::from_ref(&id)).iter().copied().filter(|&id| {
             let sig = &self.prog.sigs[id as usize];
             let mut sol = vec![None; sig.generics.len()];
             sig.self_ty.is_some_and(|st| self.prog.match_ty(st, ty, &mut sol)) && self.prog.impl_bounds_hold(id, ty)
-        });
+        }).collect();
         // (several of the same signature, as the fns of two traits' impls of one name, `String::json_schema` of
         // schemars' JsonSchema beside another trait's: any gives the types)
-        let first = fits.next()?;
+        let first = *fits.first()?;
         let same = |a: &crate::program::FnSig, b: &crate::program::FnSig| a.generics.is_empty() && b.generics.is_empty() && a.params == b.params && a.ret == b.ret;
-        fits.all(|other| same(&self.prog.sigs[first as usize], &self.prog.sigs[other as usize])).then_some(first)
+        if fits.iter().all(|&other| same(&self.prog.sigs[first as usize], &self.prog.sigs[other as usize])) {
+            return Some(first);
+        }
+        // (of other signatures, the one of the trait whose bound on the parameter declares the fn, `E::it(v)` with `E:
+        // E1` of a type with E1's `it` and E2's (bound_static_fn))
+        let (decl, _, _) = self.bound_static_fn(p)?;
+        let base = |t: &str| t.split('<').next().unwrap_or(t).trim().rsplit("::").next().unwrap_or("").to_string();
+        let tr = base(self.prog.names[decl as usize].rsplit_once("::")?.0);
+        let mut of = fits.into_iter().filter(|&f| self.prog.sigs[f as usize].impl_trait.as_deref().is_some_and(|t| base(t) == tr));
+        let one = of.next()?;
+        of.next().is_none().then_some(one)
+    }
+
+    /// Whether id is a trait's declaration `fn f(..) -> impl Tr;` (its result a hidden associated type, or a placeholder;
+    /// ast_summary) and owner, the type a parameter's path names it on, is a type of the program's, not a parameter
+    /// or a placeholder: the result is that type's impl's
+    fn rpitit_on_type(&self, id: u32, owner: Ty) -> bool {
+        let sig = &self.prog.sigs[id as usize];
+        !sig.has_body
+            && sig.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) == crate::types::OPAQUE_FROM
+            && matches!(owner, Ty::Struct(sid) if !self.prog.is_placeholder(sid))
+            && !self.prog.has_param(owner)
     }
 
     /// An associated function supplied by a parameter's bound may have no method
@@ -8465,10 +8486,13 @@ impl Inf<'_> {
             }
         }
         // A generic call uses its declared trait bound even when a blanket impl also supplies the same function name.
+        // (not a declaration's `-> impl Tr` on a type, `E::iter_slice(..)` of an instance with E = LittleEndian
+        // (bigdecimal): its result is the impl's method's, which the path finds as the type's, param_static_fn)
         if !self.env.params.is_empty()
             && let Expr::Path(None, path) = f
             && let Some((id, owner, types)) = self.bound_static_fn(path)
             && self.prog.sigs[id as usize].params.len() == args.len()
+            && !self.rpitit_on_type(id, owner)
         {
             let mut pre = vec![Some(self.known(owner))];
             pre.extend(types.into_iter().map(|ty| Some(self.known(ty))));

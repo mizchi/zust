@@ -20574,3 +20574,345 @@ fn main() {
     let diagnostics = check(borrowed);
     assert!(diagnostics.iter().any(|d| d.msg.contains("borrowed")), "{diagnostics:?}");
 }
+
+#[test]
+fn fmt_builders_take_dyn_debug() {
+    // (std's DebugStruct / DebugTuple / DebugList / DebugSet / DebugMap take `&dyn Debug`: each arm of a `match` given
+    // to one is coerced to it (serde_yaml's value/debug.rs), and a value with no Debug, or a str, is E0277)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let accepted = r#"
+use std::fmt::{self, Debug};
+struct Num<'a>(&'a i64);
+impl<'a> Debug for Num<'a> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "n{}", self.0) } }
+struct M(Vec<(i64, bool)>);
+impl Debug for M {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        let mut debug = formatter.debug_map();
+        for (k, v) in &self.0 {
+            let tmp;
+            debug.entry(match *v { true => v, false => { tmp = Num(k); &tmp } }, k);
+            debug.key(if *v { k } else { &0 }).value(&"x");
+        }
+        debug.finish()?;
+        let n = self.0.len();
+        formatter.debug_struct("M").field("n", match n { 0 => &"none", _ => &n }).finish()?;
+        formatter.debug_tuple("T").field(&1u8).field(&Some("a")).finish()?;
+        formatter.debug_list().entry(&1).entry(&"two").entries(self.0.iter()).finish()?;
+        formatter.debug_set().entry(&'c').entries([1, 2].iter()).finish()
+    }
+}
+fn main() { println!("{:?}", M(vec![(1, true), (2, false)])); }
+"#;
+    let diagnostics = check(accepted);
+    assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+    for (source, line, msg) in [
+        (
+            r#"
+use std::fmt;
+struct NoDbg;
+struct S { a: NoDbg }
+impl fmt::Debug for S {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_struct("S").field("a", &self.a).finish() }
+}
+fn main() { println!("{:?}", S { a: NoDbg }); }
+"#,
+            6,
+            "the trait `Debug` is not implemented for `NoDbg`",
+        ),
+        (
+            r#"
+use std::fmt;
+struct S { name: String }
+impl fmt::Debug for S {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_tuple("S").field(self.name.as_str()).finish() }
+}
+fn main() { println!("{:?}", S { name: "x".into() }); }
+"#,
+            5,
+            "the size for values of type `str` cannot be known at compilation time",
+        ),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.len() == 1 && diagnostics[0].line == line && diagnostics[0].msg.contains(msg), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn variant_turbofish_beside_an_expected_type() {
+    // (a variant's turbofish where the expected type is another one's, `&None::<()>` given as `&dyn Debug`
+    // (regex-automata's `map.entry(&key, &None::<()>)`), and against the expected instance of its enum, E0308)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for accepted in [
+        r#"
+use std::fmt::Debug;
+type O = Option<u8>;
+fn f<T>() -> Option<T> { None::<T> }
+fn h() -> Option<u8> { None::<u8> }
+fn q() -> Option<u8> { let v = Some::<u8>(1)?; Some(v) }
+fn r(c: bool) -> Result<u8, String> { if c { Ok::<u8, String>(1) } else { Err::<_, String>("e".into()) } }
+fn g(_: &dyn Debug) {}
+fn main() {
+    let a: Option<&dyn Debug> = Some(&1u8);
+    let v: Vec<Option<u8>> = vec![None::<u8>, Some::<u8>(2)];
+    let c = v.len() > 1;
+    let m = match c { true => None::<u8>, false => Some(1) };
+    let b: Option<Box<dyn Fn() -> u8>> = Some::<Box<dyn Fn() -> u8>>(Box::new(|| 3));
+    let s: Option<&str> = Some::<&'static str>("a");
+    let o: O = None::<u8>;
+    let o2: Option<u8> = Option::<u8>::None;
+    let sl: Option<&[u8]> = Some::<&[u8]>(&[1, 2]);
+    let i: Option<i64> = Some::<i64>(1);
+    let e: Result<u8, String> = Ok::<_, String>(1);
+    let w: Option<Vec<u8>> = Some::<Vec<_>>(vec![1]);
+    let x: Option<Option<u8>> = Some::<Option<u8>>(None::<u8>);
+    g(&None::<()>); g(&Some::<u8>(1)); g(&Option::<u8>::None); g(&Ok::<u8, ()>(1));
+    let k: &dyn Debug = &Err::<(), &str>("x");
+    println!("{a:?} {v:?} {m:?} {} {s:?} {o:?} {o2:?} {sl:?} {i:?} {e:?} {w:?} {x:?} {k:?} {:?} {:?} {:?} {:?} {:?}",
+        b.map_or(0, |f| f()), f::<u8>(), h(), q(), r(true), r(false));
+}
+"#,
+        r#"
+use std::fmt;
+struct S(Vec<Option<(usize, usize)>>);
+impl fmt::Debug for S {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (i, g) in self.0.iter().enumerate() {
+            match g {
+                None => map.entry(&i, &None::<()>),
+                Some(span) => map.entry(&i, &span),
+            };
+        }
+        map.finish()
+    }
+}
+fn main() {
+    println!("{:?}", S(vec![None, Some((1, 2))]));
+    let mut s = String::new();
+    use std::fmt::Write;
+    write!(s, "{:?}", None::<u8>).unwrap();
+    let o: &dyn fmt::Debug = &None::<()>;
+    println!("{s} {o:?}");
+}
+"#,
+    ] {
+        let diagnostics = check(accepted);
+        assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+    }
+    for (source, line, found) in [
+        ("\nfn main() {\n    let a: Result<u16, ()> = Ok::<u8, ()>(1);\n    let _ = a;\n}\n", 3, "Result<u8, ()>"),
+        ("\nfn h() -> Option<u16> { None::<u8> }\nfn main() { let _ = h(); }\n", 2, "Option<u8>"),
+        ("\nfn main() {\n    let v: Vec<Option<u16>> = vec![None, None::<u8>];\n    let _ = v;\n}\n", 3, "Option<u8>"),
+        ("\nfn main() {\n    let x: Option<&dyn std::fmt::Debug> = Some::<&u8>(&1);\n    let _ = x;\n}\n", 3, "Option<&u8>"),
+        ("\nfn main() {\n    let x: Option<u16> = Option::<u8>::None;\n    let _ = x;\n}\n", 3, "Option<u8>"),
+    ] {
+        let diagnostics = check(source);
+        assert!(
+            diagnostics.len() == 1 && diagnostics[0].line == line && diagnostics[0].msg.contains("mismatched types") && diagnostics[0].msg.contains(found),
+            "{source}\n{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn rpitit_through_a_type_parameter() {
+    // (a trait's method declared `-> impl Tr` called through a type parameter: of its own type parameters
+    // (bigdecimal's `E::iter_slice(..)`), of an instance whose type has another trait's method of the name, and the
+    // bounds the declaration writes asked at the signature of a generic fn whose value it is)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for accepted in [
+        r#"
+use std::marker::PhantomData;
+trait LeIter<'a, D>: Iterator<Item = D> + ExactSizeIterator + DoubleEndedIterator {}
+impl<'a, D> LeIter<'a, &'a D> for std::slice::Iter<'a, D> {}
+impl<'a, D> LeIter<'a, &'a D> for std::iter::Rev<std::slice::Iter<'a, D>> {}
+trait Endianness: Copy + Default {
+    fn iter_slice<D>(digits: &[D]) -> impl LeIter<'_, &D>;
+}
+#[derive(Copy, Clone, Default)]
+struct Little;
+#[derive(Copy, Clone, Default)]
+struct Big;
+impl Endianness for Little { fn iter_slice<D>(digits: &[D]) -> impl LeIter<'_, &D> { digits.iter() } }
+impl Endianness for Big { fn iter_slice<D>(digits: &[D]) -> impl LeIter<'_, &D> { digits.iter().rev() } }
+trait Radix { type Base: Copy + std::fmt::Debug; }
+struct R10;
+impl Radix for R10 { type Base = u32; }
+struct DigitVec<R: Radix, E: Endianness> { digits: Vec<R::Base>, _p: PhantomData<E> }
+impl<R: Radix, E: Endianness> DigitVec<R, E> {
+    fn iter_le(&self) -> impl LeIter<'_, &R::Base> { E::iter_slice(&self.digits[..]) }
+    fn first(&self) -> Option<R::Base> { self.iter_le().next().copied() }
+}
+fn main() {
+    let a: DigitVec<R10, Little> = DigitVec { digits: vec![1, 2, 3], _p: PhantomData };
+    let b: DigitVec<R10, Big> = DigitVec { digits: vec![1, 2, 3], _p: PhantomData };
+    println!("{:?} {:?} {} {:?}", a.first(), b.first(), a.iter_le().len(), b.iter_le().rev().collect::<Vec<_>>());
+}
+"#,
+        r#"
+trait E1 { fn it(v: &[u32]) -> impl Iterator<Item = &u32>; }
+trait E2 { fn it<D>(v: &[D]) -> impl Iterator<Item = &D>; }
+struct L;
+impl E1 for L { fn it(v: &[u32]) -> impl Iterator<Item = &u32> { v.iter() } }
+impl E2 for L { fn it<D>(v: &[D]) -> impl Iterator<Item = &D> { v.iter() } }
+fn a<'a, E: E1 + 'a>(v: &'a [u32]) -> impl Iterator<Item = &'a u32> + 'a { E::it(v) }
+fn b<'a, E: E2 + 'a>(v: &'a [u32]) -> impl Iterator<Item = &'a u32> + 'a { E::it(v) }
+fn c<'a, E: E2 + 'a, T>(v: &'a [T]) -> impl Iterator<Item = &'a T> + 'a { E::it(v) }
+fn d<E: E2>(v: &[u32]) -> u32 { E::it(v).copied().sum() }
+fn main() {
+    let v = [1u32, 2];
+    println!("{} {} {} {}", a::<L>(&v).count(), b::<L>(&v).count(), c::<L, u32>(&v).count(), d::<L>(&v));
+}
+"#,
+        r#"
+use std::fmt::Display;
+trait E2 { fn name<D: Display>(d: D) -> impl Display; }
+struct L;
+impl E2 for L { fn name<D: Display>(d: D) -> impl Display { format!("<{d}>") } }
+fn c<E: E2>() -> impl ToString { E::name(1u8) }
+fn main() { println!("{}", c::<L>().to_string()); }
+"#,
+        r#"
+trait E1 { fn it(n: u32) -> impl Iterator<Item = u32> + Clone; }
+trait E3 { fn it(n: u8) -> impl DoubleEndedIterator<Item = u8>; }
+struct L;
+impl E1 for L { fn it(n: u32) -> impl Iterator<Item = u32> + Clone { 0..n } }
+impl E3 for L { fn it(n: u8) -> impl DoubleEndedIterator<Item = u8> { 0..n } }
+fn a<E: E1>() -> impl Iterator<Item = u32> + Clone { E::it(3) }
+fn b<E: E3>() -> impl Iterator<Item = u8> { E::it(3) }
+fn main() { println!("{} {}", a::<L>().clone().count(), b::<L>().sum::<u8>()); }
+"#,
+        r#"
+use std::fmt::Debug;
+#[derive(Debug)]
+struct Oops;
+impl std::fmt::Display for Oops { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "oops") } }
+impl std::error::Error for Oops {}
+trait Mk { fn mk() -> impl std::error::Error; }
+struct L;
+impl Mk for L { fn mk() -> impl std::error::Error { Oops } }
+fn c<E: Mk>() -> impl Debug { E::mk() }
+fn main() { println!("{:?}", c::<L>()); }
+"#,
+        r#"
+trait Mk { fn f() -> impl Fn(u8) -> u8; }
+struct L;
+impl Mk for L { fn f() -> impl Fn(u8) -> u8 { |x| x + 1 } }
+fn c<E: Mk>() -> impl Fn(u8) -> u8 { E::f() }
+fn main() { println!("{}", c::<L>()(1)); }
+"#,
+        r#"
+trait Mk { fn f(&self) -> impl Iterator<Item = u8>; }
+struct L;
+impl Mk for L { fn f(&self) -> impl Iterator<Item = u8> { 0..3 } }
+struct W<E>(E);
+impl<E: Mk> W<E> { fn g(&self) -> impl Iterator<Item = u8> + '_ { self.0.f() } fn h() -> impl std::fmt::Display { 1 } }
+fn main() { println!("{} {}", W(L).g().count(), W::<L>::h()); }
+"#,
+    ] {
+        let diagnostics = check(accepted);
+        assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+    }
+    for (source, line, message) in [
+        (r#"
+use std::fmt::Display;
+trait E2 { fn name<D: Display>(d: D) -> impl Display; }
+struct L;
+impl E2 for L { fn name<D: Display>(d: D) -> impl Display { format!("<{d}>") } }
+fn c<E: E2>(v: &[u32]) -> impl Iterator<Item = u32> { let _ = v; E::name(1u8) }
+fn main() { println!("{}", c::<L>(&[1]).count()); }
+"#, 6, "`impl Display` is not an iterator"),
+        (r#"
+trait E1 { fn it(v: &[u32]) -> impl Iterator<Item = &u32>; }
+struct L;
+impl E1 for L { fn it(v: &[u32]) -> impl Iterator<Item = &u32> { v.iter() } }
+fn c<'a, E: E1 + 'a>(v: &'a [u32]) -> impl Iterator<Item = &'a u8> + 'a { E::it(v) }
+fn main() { println!("{}", c::<L>(&[1]).count()); }
+"#, 5, "expected `impl Iterator<Item = &u32>` to be an iterator that yields `&u8`, but it yields `&u32`"),
+        (r#"
+trait Mk { fn f() -> impl Clone; }
+struct L;
+impl Mk for L { fn f() -> impl Clone { 1u8 } }
+fn c<E: Mk>() -> impl Copy { E::f() }
+fn main() { let _ = c::<L>(); }
+"#, 5, "`impl Clone: Copy`"),
+        (r#"
+trait Mk { fn f() -> impl ExactSizeIterator<Item = u8>; }
+struct L;
+impl Mk for L { fn f() -> impl ExactSizeIterator<Item = u8> { vec![1u8].into_iter() } }
+fn c<E: Mk>() -> impl Iterator<Item = u16> { E::f() }
+fn main() { let _ = c::<L>().count(); }
+"#, 5, "yields `u16`, but it yields `u8`"),
+        (r#"
+trait Mk { fn f() -> impl Iterator<Item = &'static mut u8>; }
+struct L;
+impl Mk for L { fn f() -> impl Iterator<Item = &'static mut u8> { std::iter::empty() } }
+fn c<E: Mk>() -> impl Iterator<Item = &'static mut u8> { E::f() }
+fn d<E: Mk>() -> impl Iterator<Item = &'static u8> { E::f() }
+fn main() { let _ = c::<L>().count(); let _ = d::<L>().count(); }
+"#, 6, "yields `&u8`, but it yields `&mut u8`"),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.len() == 1 && diagnostics[0].line == line && diagnostics[0].msg.contains(message), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn double_ended_adapters_need_their_bounds() {
+    // (the prelude's Skip / StepBy / Fuse / Inspect / Peekable go from the back as std's (bigdecimal's
+    // `self.iter().enumerate().skip(n).rev()`, tests/probe/double_ended_adapters.rs), where std's bounds hold: an
+    // iterator of no exact length, or with no next_back, is an error of the build, as is rfold's of one)
+    let dir = std::env::temp_dir().join(format!("zust-double-ended-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let build = |source: &str, name: &str| Session::new(Options { jobs: 1, ..Options::default() }).build(source, &dir.join(name));
+    let accepted = r#"
+fn main() {
+    let v: Vec<u64> = vec![1, 2, 3, 4, 5];
+    let a: Vec<(usize, &u64)> = v.iter().enumerate().skip(2).rev().collect();
+    let b: Vec<u64> = v.iter().copied().skip(1).step_by(2).rev().collect();
+    let c: Vec<&u64> = v.iter().fuse().inspect(|_| {}).peekable().rev().collect();
+    let d = v.iter().zip(v.iter().skip(1)).rev().map(|(x, y)| x + y).rfold(0, |s, x| s * 10 + x);
+    println!("{:?} {:?} {:?} {}", a, b, c, d);
+}
+"#;
+    let diagnostics = check(accepted);
+    assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+    build(accepted, "good").unwrap();
+    // (their next_back is taken for a program that goes from the back through one: in the chain, through a local a
+    // `let` of one holds, a field or a result of one of their types, or one passed as a DoubleEndedIterator; and a
+    // program's own `skip` beside another iterator's `rev()`)
+    let through = r#"
+struct W<'a> { it: std::iter::Peekable<std::slice::Iter<'a, u8>> }
+struct P { pos: usize }
+impl P { fn skip(&mut self, n: usize) { self.pos += n; } }
+fn mk(v: &[u8]) -> impl DoubleEndedIterator<Item = &u8> + '_ { v.iter().skip(1) }
+fn last<I: DoubleEndedIterator>(mut i: I) -> Option<I::Item> { i.next_back() }
+fn main() {
+    let v = vec![1u8, 2, 3, 4];
+    let a = v.iter().skip(1);
+    let b: Vec<&u8> = a.rev().collect();
+    let mut w = W { it: v.iter().peekable() };
+    let c = v.iter().fuse();
+    let d: Vec<&u8> = c.rev().collect();
+    let mut p = P { pos: 0 };
+    p.skip(2);
+    let e = v.iter().rev().find(|x| **x == 1);
+    println!("{:?} {:?} {:?} {:?} {:?} {:?} {}", b, w.it.next_back(), d, mk(&v).rev().next(), last(v.iter().step_by(2)), e, p.pos);
+}
+"#;
+    let diagnostics = check(through);
+    assert!(diagnostics.is_empty(), "{through}\n{diagnostics:?}");
+    build(through, "through").unwrap();
+    for (source, message) in [
+        ("fn main() {\n    let v = vec![1, 2, 3];\n    let it = v.iter().filter(|x| **x > 1);\n    println!(\"{:?}\", it.skip(1).rev().next());\n}\n", "ExactSizeIterator` is not satisfied"),
+        ("fn main() {\n    let v = vec![1, 2, 3];\n    println!(\"{:?}\", v.iter().filter(|x| **x > 1).step_by(2).rev().next());\n}\n", "ExactSizeIterator` is not satisfied"),
+        ("fn main() {\n    let s = \"h\u{e9}llo\";\n    println!(\"{:?}\", s.char_indices().skip(1).rev().next());\n}\n", "ExactSizeIterator` is not satisfied"),
+        ("fn main() {\n    let v = vec![1, 2, 3];\n    let mut p = v.iter().take_while(|x| **x < 3).peekable();\n    println!(\"{:?}\", p.next_back());\n}\n", "no method named `next_back`"),
+        ("fn main() {\n    let v = vec![1, 2, 3];\n    let r: Vec<&i32> = v.iter().take_while(|x| **x < 3).fuse().rev().collect();\n    println!(\"{:?}\", r);\n}\n", "no method named `next_back`"),
+        ("fn main() {\n    let v = vec![1, 2, 3];\n    println!(\"{:?}\", v.iter().scan(0, |s, x| { *s += x; Some(*s) }).rfold(0, |a, x| a + x));\n}\n", "no method named `next_back`"),
+    ] {
+        let error = build(source, "bad").unwrap_err();
+        assert!(error.contains(message), "{source}\n{error}");
+    }
+}

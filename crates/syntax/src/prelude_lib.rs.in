@@ -4579,6 +4579,18 @@ pub trait ExactSizeIterator: Iterator {
 // each type, which `rev()` calls by name)
 pub trait DoubleEndedIterator: Iterator {
     fn next_back(&mut self) -> Option<Self::Item>;
+    // (std's default, for a program's impl: n items off the back and then the next one. The prelude's own iterators
+    // take `__exr_nth_back`)
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let mut n = n;
+        while let Some(x) = self.next_back() {
+            if n == 0 {
+                return Some(x);
+            }
+            n -= 1;
+        }
+        None
+    }
 }
 
 // (a marker: the default method only lets the selection find the trait)
@@ -4987,6 +4999,17 @@ pub trait Iterator {
             i += 1;
         }
         r
+    }
+    // (std's DoubleEndedIterator::rfold, the items from the back, here Iterator's, as rfind and rposition: the prelude's
+    // iterators give next_back as their own method, and one with none fails where it is folded)
+    fn rfold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, f: F) -> B {
+        let mut it = self;
+        let mut f = f;
+        let mut acc = init;
+        while let Some(x) = it.next_back() {
+            acc = f(acc, x);
+        }
+        acc
     }
     // (the last one the predicate takes, as rposition: from the front, the predicate seeing every item; roxmltree)
     fn rfind<P: FnMut(&Self::Item) -> bool>(&mut self, p: P) -> Option<Self::Item> {
@@ -5977,6 +6000,12 @@ impl<T> ExactSizeIterator for __IterOnce<T> {
         self.v.is_some() as usize
     }
 }
+// (std's DoubleEndedIterator of Once and OnceWith: the one item from either end)
+impl<T> __IterOnce<T> {
+    pub fn next_back(&mut self) -> Option<T> {
+        self.v.take()
+    }
+}
 pub type __I1<T> = __IterOnce<T>;
 pub fn __core_once<T>(v: T) -> __IterOnce<T> {
     __IterOnce { v: Some(v) }
@@ -6635,6 +6664,66 @@ impl<J: ExactSizeIterator + DoubleEndedIterator> Enumerate<J> {
     pub fn next_back(&mut self) -> Option<(usize, J::Item)> {
         let x = self.iter.next_back()?;
         Some((self.n + self.iter.len(), x))
+    }
+}
+
+// (std's DoubleEndedIterator of Skip, while more than the n skipped are left: bigdecimal's
+// `self.iter().enumerate().skip(n).rev()`)
+impl<J: ExactSizeIterator + DoubleEndedIterator> Skip<J> {
+    pub fn next_back(&mut self) -> Option<J::Item> {
+        if self.iter.len() > self.n { self.iter.next_back() } else { None }
+    }
+}
+
+// (std's of StepBy: the last of the items it would give, `len % step` from the back, less one while the first is
+// still to come)
+impl<J: ExactSizeIterator + DoubleEndedIterator> StepBy<J> {
+    pub fn next_back(&mut self) -> Option<J::Item> {
+        let rem = self.iter.len() % self.step;
+        let n = if self.first { if rem == 0 { self.step - 1 } else { rem - 1 } } else { rem };
+        for _ in 0..n {
+            self.iter.next_back()?;
+        }
+        self.iter.next_back()
+    }
+}
+
+// (std's of Fuse, Inspect and Peekable. A peeked item is the front one: it goes last, and a peeked None ends both
+// ends)
+impl<J: DoubleEndedIterator> Fuse<J> {
+    pub fn next_back(&mut self) -> Option<J::Item> {
+        let r = match &mut self.iter {
+            Some(it) => it.next_back(),
+            None => return None,
+        };
+        if r.is_none() {
+            self.iter = None;
+        }
+        r
+    }
+}
+
+impl<J: DoubleEndedIterator, F: FnMut(&J::Item)> Inspect<J, F> {
+    pub fn next_back(&mut self) -> Option<J::Item> {
+        let x = self.iter.next_back()?;
+        (self.f)(&x);
+        Some(x)
+    }
+}
+
+impl<J: DoubleEndedIterator, T> Peekable<J, T> {
+    pub fn next_back(&mut self) -> Option<T> {
+        if self.has {
+            if self.peeked.is_none() {
+                return None;
+            }
+            match self.iter.next_back() {
+                Some(x) => Some(x),
+                None => self.peeked.take(),
+            }
+        } else {
+            self.iter.next_back()
+        }
     }
 }
 
@@ -7722,8 +7811,10 @@ pub struct DebugStruct {
     kind: u8,
 }
 
+// (std's builders take `&dyn Debug`, as these do: each arm of a `match` given to one is coerced to it, serde_yaml's
+// `debug.entry(match k { Value::Bool(b) => b, Value::Number(n) => { tmp = ..; &tmp } .. }, v)`)
 impl DebugStruct {
-    pub fn field<T>(&mut self, name: &str, v: &T) -> &mut DebugStruct {
+    pub fn field(&mut self, name: &str, v: &dyn Debug) -> &mut DebugStruct {
         let f = unsafe { &mut *self.f };
         __exr_dbg_item::<()>(f, self.n, name);
         __exr_debug(v, f);
@@ -7788,7 +7879,7 @@ pub struct DebugTuple {
 }
 
 impl DebugTuple {
-    pub fn field<T>(&mut self, v: &T) -> &mut DebugTuple {
+    pub fn field(&mut self, v: &dyn Debug) -> &mut DebugTuple {
         self.entry(v)
     }
     pub fn entry<T>(&mut self, v: &T) -> &mut DebugTuple {
@@ -7847,7 +7938,10 @@ pub struct DebugMap {
 }
 
 impl DebugMap {
-    pub fn entry<K, V>(&mut self, k: &K, v: &V) -> &mut DebugMap {
+    pub fn entry(&mut self, k: &dyn Debug, v: &dyn Debug) -> &mut DebugMap {
+        self.__entry(k, v)
+    }
+    fn __entry<K, V>(&mut self, k: &K, v: &V) -> &mut DebugMap {
         let f = unsafe { &mut *self.f };
         __exr_dbg_item::<()>(f, self.n, "");
         __exr_debug(k, f);
@@ -7860,7 +7954,7 @@ impl DebugMap {
     pub fn entries<K, V, I: Iterator<Item = (K, V)>>(&mut self, it: I) -> &mut DebugMap {
         let mut it = it;
         while let Some((k, v)) = it.next() {
-            self.entry(&k, &v);
+            self.__entry(&k, &v);
         }
         self
     }
@@ -41161,7 +41255,7 @@ pub struct DebugList {
 }
 
 impl DebugList {
-    pub fn entry<T>(&mut self, v: &T) -> &mut DebugList {
+    pub fn entry(&mut self, v: &dyn Debug) -> &mut DebugList {
         self.__dl.entry(v);
         self
     }
@@ -41182,7 +41276,7 @@ pub struct DebugSet {
 }
 
 impl DebugSet {
-    pub fn entry<T>(&mut self, v: &T) -> &mut DebugSet {
+    pub fn entry(&mut self, v: &dyn Debug) -> &mut DebugSet {
         self.__ds.entry(v);
         self
     }
@@ -41199,14 +41293,14 @@ impl DebugSet {
 }
 
 impl DebugMap {
-    pub fn key<K>(&mut self, k: &K) -> &mut DebugMap {
+    pub fn key(&mut self, k: &dyn Debug) -> &mut DebugMap {
         let f = unsafe { &mut *self.f };
         __exr_dbg_item::<()>(f, self.n, "");
         __exr_debug(k, f);
         f.buf.push_str(": ");
         self
     }
-    pub fn value<V>(&mut self, v: &V) -> &mut DebugMap {
+    pub fn value(&mut self, v: &dyn Debug) -> &mut DebugMap {
         let f = unsafe { &mut *self.f };
         __exr_debug(v, f);
         __exr_dbg_item_end::<()>(f);
@@ -43008,6 +43102,15 @@ impl<T, F: FnOnce() -> T> Iterator for __IterOnceWith<T, F> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let n = if self.f.is_some() { 1 } else { 0 };
         (n, Some(n))
+    }
+}
+
+impl<T, F: FnOnce() -> T> __IterOnceWith<T, F> {
+    pub fn next_back(&mut self) -> Option<T> {
+        match self.f.take() {
+            Some(f) => Some(f()),
+            None => None,
+        }
     }
 }
 

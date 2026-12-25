@@ -6043,7 +6043,8 @@ impl Cx<'_> {
             && self.prog.method(sid, "nth_back").is_none()
             && self.prog.method(sid, "next_back").is_some()
             && self.prog.fns_named("__exr_nth_back").is_some()
-            && !self.prog.fns_named("nth_back").is_some_and(|fs| fs.iter().any(|&c| self.prog.item_of.get(c as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)))
+            // (a trait of the program's that declares one: not the program's own impl of std's DoubleEndedIterator)
+            && self.prog.user_trait_methods("nth_back").is_empty()
         {
             let it = match t {
                 Ty::Ref(true, _) => (*recv).clone(),

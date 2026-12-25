@@ -11943,6 +11943,117 @@ fn param_binding_error(prog: &Program, id: u32, env: &[(Ty, Vec<String>)], t: Ty
     None
 }
 
+/// rustc's error at the signature of a generic fn whose value is a call of a trait's method declared `-> impl Tr`
+/// through one of its type parameters, `E::name(1u8)` with `E: E2` and `fn name<D: Display>(d: D) -> impl Display;`:
+/// the hidden type is the method's hidden associated type (ast_summary's RPITIT_PREFIX) whatever the instance, and its
+/// traits are the bounds the declaration writes. A std trait of the fn's `impl` that they do not give (by their
+/// supertraits; one zustc does not know gives it) is E0277, "`impl Display` is not an iterator"; an `Item` of the fn's
+/// `Iterator<Item = X>` that the declaration's `Iterator<Item = Y>` gives another value, X and Y each of primitive types
+/// and references (not of the method's or the fn's parameters, lifetimes aside), E0271. The traits asked are std's that
+/// no blanket impl gives another trait's type (not `ToString` of `impl Display`), not the program's
+fn rpitit_param_error(prog: &Program, f: &ItemFn, sig: &crate::program::FnSig, at: &str) -> Option<String> {
+    const ASKED: [&str; 13] = ["Iterator", "DoubleEndedIterator", "ExactSizeIterator", "Display", "Debug", "Clone", "Copy", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Default"];
+    let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret else { return None };
+    let Some(Stmt::Expr(Expr::Call(callee, _), false)) = f.block.stmts.last() else { return None };
+    let Expr::Path(None, p) = callee.as_ref() else { return None };
+    if p.global || p.segs.len() != 2 || !p.segs[0].args.is_empty() || p.segs[0].fn_args.is_some() {
+        return None;
+    }
+    let (param, m) = (p.segs[0].name.as_str(), p.segs[1].name.as_str());
+    let (_, bounds) = sig.generics.iter().find(|g| g.0 == param)?;
+    let base = |b: &str| -> String {
+        let n = b.split('<').next().unwrap_or(b).trim();
+        n.rsplit("::").next().unwrap_or(n).to_string()
+    };
+    // (the one trait among the parameter's bounds with a method m)
+    let mut found = None;
+    for b in bounds {
+        let tr = base(b);
+        if prog.traits.get(tr.as_str()).into_iter().flatten().any(|&d| prog.names[d as usize].rsplit("::").next().and_then(|n| n.split('#').next()) == Some(m)) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(tr);
+        }
+    }
+    let decl = prog.assoc_bounds.get(&(found?, format!("{}{m}", crate::types::RPITIT_PREFIX)))?;
+    let names = crate::ast_summary::bound_names(bs).ok()?;
+    // (as rustc shows it: `impl Display`, without the Sized that ast_summary puts last, a reference's type after its
+    // `&` and without its lifetime, `&u32` of `& 'a u32`)
+    let tidy = |x: &str| -> String {
+        let t = crate::traits::bound_text(x).replace("? ", "?").replace(" (", "(").replace("( ", "(").replace(" )", ")");
+        let mut out = String::with_capacity(t.len());
+        let mut rest = t.as_str();
+        while let Some(k) = rest.find("& ") {
+            out.push_str(&rest[..=k]);
+            rest = &rest[k + 2..];
+            if let Some(l) = rest.strip_prefix('\'') {
+                let end = l.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(l.len());
+                rest = l[end..].trim_start();
+            }
+        }
+        out.push_str(rest);
+        out
+    };
+    let written: Vec<String> = decl.iter().filter(|d| !d.starts_with('\'') && d.as_str() != "Sized").map(|x| tidy(x)).collect();
+    let shown = format!("impl {}", if written.is_empty() { "Sized".to_string() } else { written.join(" + ") });
+    for b in &names {
+        let tr = base(b);
+        if !ASKED.contains(&tr.as_str()) || prog.tdb.user.contains(tr.as_str()) {
+            continue;
+        }
+        if !decl.iter().any(|d| prog.bound_implies(d, &[tr.as_str()], true, 0)) {
+            return Some(format!("{at}{} (E0277)", crate::traits::not_held(&shown, &tr)));
+        }
+    }
+    // (a bound's tokens, lifetimes left out: `Iterator < Item = & 'a u8 >` is `Iterator < Item = & u8 >`)
+    let tokens = |b: &str| -> Vec<String> {
+        let mut v: Vec<String> = vec![];
+        let cs: Vec<char> = b.chars().collect();
+        let mut k = 0;
+        while k < cs.len() {
+            let c = cs[k];
+            if c.is_whitespace() {
+                k += 1;
+            } else if c == '\'' || c.is_alphanumeric() || c == '_' {
+                let start = k;
+                k += 1;
+                while k < cs.len() && (cs[k].is_alphanumeric() || cs[k] == '_') {
+                    k += 1;
+                }
+                if c != '\'' {
+                    v.push(cs[start..k].iter().collect());
+                }
+            } else {
+                v.push(c.to_string());
+                k += 1;
+            }
+        }
+        v
+    };
+    // (the value of `Item` a bound of an iterator trait binds alone: its tokens, of primitive types and references)
+    let item = |b: &str| -> Option<Vec<String>> {
+        let t = tokens(b);
+        if t.len() < 6 || !matches!(t[0].as_str(), "Iterator" | "DoubleEndedIterator" | "ExactSizeIterator") || t[1] != "<" || t[2] != "Item" || t[3] != "=" || t.last()? != ">" {
+            return None;
+        }
+        let v = &t[4..t.len() - 1];
+        let plain = |x: &String| matches!(x.as_str(), "&" | "mut" | "str" | "bool" | "char" | "String" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "f32" | "f64");
+        (v.iter().all(plain) && v.last().is_some_and(|x| x != "&" && x != "mut")).then(|| v.to_vec())
+    };
+    let show = |v: &[String]| v.iter().map(|x| if x == "mut" { "mut ".to_string() } else { x.clone() }).collect::<String>();
+    let declared: Vec<Vec<String>> = decl.iter().filter_map(|d| item(d)).collect();
+    let [given] = declared.as_slice() else { return None };
+    for b in &names {
+        if let Some(want) = item(b)
+            && &want != given
+        {
+            return Some(format!("{at}expected `{shown}` to be an iterator that yields `{}`, but it yields `{}` (E0271)", show(&want), show(given)));
+        }
+    }
+    None
+}
+
 /// A type's text with each projection's trait written without its bindings: `<T as Pair<Left = u8>>::Right` is
 /// `<T as Pair>::Right` (a trait's arguments other than bindings kept: `<T as Tr<u8, A = u16>>::B` is `<T as Tr<u8>>::B`)
 fn projection_traits_unbound(s: &str) -> String {
@@ -12569,9 +12680,18 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
             .filter(|&t| !prog.has_param(t) && !has_hole_ty(t))?;
         Some((t, env))
     };
+    // (whether a trait of the program declares a method `-> impl Tr` of a hidden associated type, rpitit_param_error)
+    let rpitit = prog.assoc_bounds.keys().any(|(_, n)| n.starts_with(crate::types::RPITIT_PREFIX));
     for &id in &prog.opaque {
         let sig = &prog.sigs[id as usize];
         let Some(ii) = prog.item_of[id as usize].map(|i| i as usize).filter(|&i| i < items.len() && !ext.get(i).is_some_and(|&e| e)) else { continue };
+        if rpitit && sig.is_generic()
+            && whole_word(&blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or("")), "return").is_none()
+            && let Some(f) = parse_fn(src, &items[ii])?
+            && let Some(e) = rpitit_param_error(prog, &f, sig, &format!("{}:1: ", items[ii].line))
+        {
+            return Ok(Some(e));
+        }
         // (the fn's syntax, once parsed for placeholder_hidden)
         let mut parsed = None;
         let mut env = vec![];
