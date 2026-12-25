@@ -6665,6 +6665,11 @@ impl Session {
         let mut par = self.opts.jobs.min(stale.len()).max(1);
         if std::env::var_os("ZUSTC_RMETA").is_some_and(|v| v != "0") {
             let t = now_ns();
+            // Workspace editor checks can keep the consumer's chunks
+            // between overlays as well as reading prepared dependencies.
+            if checking && self.record_types && self.ws_only.is_some() {
+                self.sel.prep.keep_from_first();
+            }
             self.ws_rmeta = vec![None; crates.len()];
             pending = vec![false; crates.len()];
             for &(i, _) in &stale {
