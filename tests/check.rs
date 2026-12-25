@@ -2979,6 +2979,39 @@ impl IntoPointer<*mut Other> for *mut Whole {
 }
 
 #[test]
+fn infer_trait_arguments_from_an_impl_for_a_reference() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = r#"
+        use std::marker::PhantomData;
+        struct Item<D, C>(PhantomData<D>, C);
+        trait Point<C, Mapper = ()> { fn get(self) -> C; }
+        impl<D, C: Copy> Point<C> for &Item<D, C> { fn get(self) -> C { self.1 } }
+        trait Draw<D> {}
+        impl<D, C> Draw<D> for Item<D, C> {}
+        fn make<DB, C: Default>() -> Item<DB, C> { Item(PhantomData, C::default()) }
+        fn draw<D, E: Draw<D>>(d: D, e: E) -> u32 where for<'a> &'a E: Point<u32> { (&e).get() }
+        fn main() { println!("{}", draw(1u8, make())); }
+    "#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ambiguous = src.replace(
+        "impl<D, C: Copy> Point<C> for &Item<D, C> { fn get(self) -> C { self.1 } }",
+        "impl<D> Point<u32> for &Item<D, u16> { fn get(self) -> u32 { 0 } }
+         impl<D> Point<u32> for &Item<D, u64> { fn get(self) -> u32 { 1 } }",
+    );
+    for bad in [ambiguous, src.replace("for &Item", "for Item")] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.msg.contains("cannot infer") || d.msg.contains("trait bound")), "{ds:?}");
+    }
+    let ds = check("struct Path<C>(C);
+        trait Point<C> { fn get(self) -> C; }
+        impl<C: Copy> Point<C> for &Path<C> { fn get(self) -> C { self.0 } }
+        fn take<T, C>(p: T) -> C where for<'a> &'a T: Point<C> { (&p).get() }
+        fn main() { let x = take(Path(3u32)); println!(\"{}\", x); }");
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
 fn infer_subject_arguments_through_partial_trait_defaults() {
     let src = "use std::marker::PhantomData;
         trait Draw<D, B = ()> { fn code(&self) -> usize; }
@@ -3314,6 +3347,38 @@ fn copied_receivers_preserve_borrows_of_the_payload_and_callback() {
         .replace("value.map(|name| Link { name })", "value.as_ref().map(|name| Link { name: name.as_str() })");
     let diagnostics = check(&borrowed);
     assert!(diagnostics.iter().any(|d| d.msg.contains("cannot move out of `values`")), "{diagnostics:?}");
+}
+
+#[test]
+fn taking_an_item_through_and_then_releases_only_the_queue_slot() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    for (queue, method) in [
+        ("std::vec::IntoIter<&'a str>", "next"),
+        ("Vec<&'a str>", "pop"),
+        ("std::collections::VecDeque<&'a str>", "pop_front"),
+    ] {
+        let src = format!("fn take<'a>(v: &mut Vec<{queue}>) -> Option<&'a str> {{
+            let e = v.get_mut(0).and_then(|q| q.{method}());
+            v.clear();
+            e
+        }} fn main() {{}}");
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+    let ds = check(r#"fn leak<'a>() -> Option<&'a str> {
+        let s = String::from("abc");
+        let mut v = vec![vec![s.as_str()].into_iter()];
+        v.get_mut(0).and_then(|q| q.next())
+    } fn main() {}"#);
+    assert!(ds.iter().any(|d| d.msg.contains("`s`") && d.msg.contains("E0515")), "{ds:?}");
+    let ds = check("struct IntoIter(String);
+        impl IntoIter { fn next(&mut self) -> Option<&str> { Some(&self.0) } }
+        fn take(v: &mut Vec<IntoIter>) -> Option<&str> {
+            let e = v.get_mut(0).and_then(|q| q.next());
+            v.clear();
+            e
+        } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("mutably borrowed")), "{ds:?}");
 }
 
 #[test]

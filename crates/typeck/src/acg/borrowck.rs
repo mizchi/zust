@@ -8561,6 +8561,21 @@ impl Cx<'_> {
             ("Result", [input, error]) if !has_refs(self.prog, *error, 0) => *input,
             _ => return false,
         };
+        // A queue yields its item by value. The item may carry loans
+        // stored in the queue, but cannot borrow the slot used to take it.
+        if let Ty::Ref(true, Ty::Struct(queue)) = input
+            && let Expr::Closure(_, params, _, body, _) = strip_paren(c)
+            && let [(Pat::Ident(false, false, binding, None), _)] = params.as_slice()
+            && let Expr::MethodCall(owner, method, generics, args, _) = strip_paren(body)
+            && generics.is_empty() && args.is_empty()
+            && matches!(strip_paren(owner), Expr::Path(None, p) if ident_of(p) == Some(binding))
+            && self.prog.user_trait_methods(method).is_empty()
+            && matches!((self.std_struct_name(*queue), method.as_str()),
+                ("IntoIter" | "Iter" | "IterMut", "next" | "next_back")
+                | ("Vec", "pop") | ("VecDeque", "pop_back" | "pop_front"))
+        {
+            return true;
+        }
         self.bk_callback_copies_referent(input, c)
     }
 

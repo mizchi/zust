@@ -2677,7 +2677,7 @@ impl Inf<'_> {
         if ret == Ty::Param(crate::program::HOLE) && self.defer != 0 {
             self.queue_opaque_call(id, r, &mut pv);
         }
-        if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) {
+        if prog.sigs[id as usize].generics.iter().any(|g| !g.1.is_empty()) || prog.fn_preds.contains_key(&id) {
             self.bound_hints.push((id, pv.clone()));
         }
         if self.prog.path_result_ok == Some(id)
