@@ -3137,15 +3137,19 @@ impl Cx<'_> {
         }
         if method == "as_deref" && gargs.is_empty() && margs.is_empty() && self.explicit_trait.is_none()
             && let Some(receiver_ty) = self.peek(recv)
-            && let Ty::Struct(option) = self.strip_refs(receiver_ty)
-            && self.std_struct_name(option) == "Option"
-            && let [Ty::Struct(payload)] = self.prog.structs[option as usize].args.as_slice()
+            && let Ty::Struct(container) = self.strip_refs(receiver_ty)
+            && let Some(helper) = (match self.std_struct_name(container) {
+                "Option" => Some("__exr_option_as_deref"),
+                "Result" => Some("__exr_result_as_deref"),
+                _ => None,
+            })
+            && let [Ty::Struct(payload), ..] = self.prog.structs[container as usize].args.as_slice()
             && self.prog.implements(Ty::Struct(*payload), "Deref")
-            && self.prog.self_method_of(option, method).is_none_or(|id| !self.self_fits(id, Ty::Struct(option)))
-            && self.prog.index.contains_key("__exr_option_as_deref")
+            && self.prog.self_method_of(container, method).is_none_or(|id| !self.self_fits(id, Ty::Struct(container)))
+            && self.prog.index.contains_key(helper)
         {
             let arg = if matches!(receiver_ty, Ty::Ref(..)) { (**recv).clone() } else { Expr::Ref(false, recv.clone()) };
-            let call = self.keep_expr(Expr::Call(Box::new(path_expr("__exr_option_as_deref")), vec![arg]));
+            let call = self.keep_expr(Expr::Call(Box::new(path_expr(helper)), vec![arg]));
             return self.expr(call, expected);
         }
         // (a value of a type parameter's associated type: the method its bounds give, `map.end()` of `S::SerializeMap`)
@@ -5512,6 +5516,14 @@ impl Cx<'_> {
             if let Some(r) = self.derived_cmp_method(recv, method, &margs[0], expected, msp.start)? {
                 return Ok(r);
             }
+            if matches!(&*method, "eq" | "ne") && gargs.is_empty()
+                && matches!(self.peek(recv).map(|t| self.strip_refs(t)), Some(Ty::Struct(id)) if self.std_struct_name(id) == "__CowStr")
+                && matches!(self.peek(&margs[0]), Some(Ty::Ref(_, Ty::Ref(false, Ty::Str))))
+                && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "PartialEq")
+                && !user_trait_method(self, method)
+            {
+                return self.cmp_method_as_op(recv, method, &margs[0]);
+            }
             // Raw-pointer ordering compares both data and metadata, just
             // like the built-in ordering operators on these same pointers.
             if matches!(&*method, "lt" | "le" | "gt" | "ge")
@@ -6618,6 +6630,10 @@ impl Cx<'_> {
                 // A predicate whose type was unknown during probing can now
                 // use bool's then/then_some. Bind the evaluated value once.
                 (Some(v), t) if matches!(t, Ty::Vec(_) | Ty::Ptr(..) | Ty::Fn(_))
+                    // An associated conversion such as T::from(0) can resolve to
+                    // a scalar only here. Retry its trait method on the bound value.
+                    || (t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char))
+                        && self.prog.prim_self_method(t, method).is_some()
                     || t == Ty::Bool && matches!(method, "then" | "then_some") => {
                     // (the temporary's loan, as prim_trait_method records it: a `&self` result does not outlive it)
                     if let Some(id) = self.prog.prim_self_method(t, method) {
