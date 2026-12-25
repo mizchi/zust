@@ -85,6 +85,7 @@ LINUX_CONSUMERS = {
 }
 NATIVE_MACRO_PROBES = Path(HERE) / "native_macro_probes"
 MACRO_COMPANIONS = {
+    "wasm-bindgen-macro": {"wasm-bindgen": ""},
     "clap_derive": {"clap": ""},
     "darling_macro": {"darling": "", "syn": ""},
     "futures-macro": {"futures": ""},
@@ -360,6 +361,8 @@ def probe_dependency(r):
 
 
 def macro_source(row):
+    if row.get("kind") == "other-platform" and not row.get("native"):
+        return None
     source = NATIVE_MACRO_PROBES / f'{row["name"]}.rs'
     return source if not row["features"] and source.is_file() else None
 
@@ -697,6 +700,17 @@ def probe_macro_consumer(r, d, jobs, out, worker):
         out.update(status="timeout" if code is None else "runtime-fail", first_error=first[:300])
 
 
+def probe_flags(row, target, jobs):
+    flags = ["-j", str(jobs)]
+    if target == WASM_TARGET:
+        flags += ["--offline", "--locked", "--target", target]
+    if row.get("native"):
+        flags += ["--proc-macro-compiler", "zustc", "--time"]
+    elif target == WASM_TARGET:
+        flags += ["--proc-macro-compiler", "rustc"]
+    return flags
+
+
 def probe_in(r, d, work, jobs, tests, out, packages):
     name = r["name"]
     # (cargo drops what this probe does not use from the shared lock, and keeps the versions)
@@ -736,9 +750,7 @@ def probe_in(r, d, work, jobs, tests, out, packages):
         packages[key(p)] = dict(name=p["name"], version=p["version"], errors=None, unchecked=None,
                                 lines=lines_of(os.path.join(dirs[p["id"]], "src")) or lines_of(dirs[p["id"]]))
     env = {"CARGO_TARGET_DIR": os.path.join(d, "target")}
-    flags = ["-j", str(jobs)]
-    if target == WASM_TARGET:
-        flags += ["--offline", "--locked", "--target", target, "--proc-macro-compiler", "rustc"]
+    flags = probe_flags(r, target, jobs)
     code, _, err, _ = sh([ZAGO, "check", *flags], cwd=d, env=env, timeout=r.get("limit", TIMEOUT))
     (Path(d) / "check.log").write_text(err)
     if code is None:
@@ -834,7 +846,7 @@ def run_probes(rows, work, parallel, tests):
     todo = []
     top, protected = ratchet.load(PASSING) if PASSING.exists() else (0, set())
     for r in rows:
-        if not probed(r):
+        if not probed(r) and not r.get("native"):
             crates[r["id"]] = base(r)
         elif r["rank"] <= top or ratchet.profile(r) in protected:
             todo.append(r)
@@ -907,6 +919,20 @@ def verify_wasm_consumer(rows, work, name):
     if result["status"] != "builds":
         sys.exit(f"Wasm {name} {result['status']}: {result['first_error']}")
     print(f"Wasm consumer: {name} {row['version']} builds for {WASM_TARGET}.")
+
+
+def cmd_native(a):
+    """Check every rank, including host builds of platform-specific libraries."""
+    rows = [r | {"native": True} for r in read_list() if r["rank"] <= a.top]
+    if (not 0 < a.top <= n_top() or sorted(r["rank"] for r in rows) != list(range(1, a.top + 1))
+            or len({dir_of(r) for r in rows}) != a.top):
+        sys.exit("Expected one distinct probe per requested rank")
+    work = survey_work(a.work)
+    crates, _, _ = run_probes(rows, work, a.parallel, False)
+    failures = [r["id"] for r in rows if crates.get(r["id"], {}).get("status") != "builds"]
+    print(f"Native proc macros: {a.top - len(failures)}/{a.top} builds. Logs in {work}/probes")
+    if failures:
+        sys.exit("Failed or skipped: " + ", ".join(failures))
 
 
 def cmd_verify(a):
@@ -1733,6 +1759,10 @@ def main():
     p.add_argument("--work")
     p.add_argument("--commit")
     p.add_argument("--history", action="store_true")
+    p = sub.add_parser("native", help="build every rank with zustc proc macros and no skipped probes")
+    p.add_argument("--top", type=int, default=300)
+    p.add_argument("-j", "--parallel", type=int, default=max(1, (os.cpu_count() or 2) // 2))
+    p.add_argument("--work")
     p = sub.add_parser("verify", help="build the protected crate profiles")
     p.add_argument("-j", "--parallel", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     p.add_argument("--work")
@@ -1741,7 +1771,7 @@ def main():
     p.add_argument("--commit")
     p.add_argument("--history", action="store_true")
     a = ap.parse_args()
-    {"list": cmd_list, "lock": cmd_lock, "run": cmd_run, "verify": cmd_verify, "report": cmd_report}[a.cmd](a)
+    {"list": cmd_list, "lock": cmd_lock, "run": cmd_run, "native": cmd_native, "verify": cmd_verify, "report": cmd_report}[a.cmd](a)
 
 
 if __name__ == "__main__":
