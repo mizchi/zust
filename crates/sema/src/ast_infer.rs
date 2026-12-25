@@ -508,6 +508,7 @@ struct Inf<'p> {
     path_slice_vars: crate::fxhash::FxSet<u32>,
     path_to_owned_calls: Vec<u64>,
     path_callbacks: Vec<usize>,
+    path_captures: crate::fxhash::FxMap<usize, Vec<String>>,
     path_ops: Vec<(crate::parse::Pos, u64)>,
     as_ref_text_results: crate::fxhash::FxMap<usize, crate::program::TextTarget>,
     os_texts: Option<Box<OsTextHints>>,
@@ -650,6 +651,7 @@ pub struct TextTypes {
     pub types: crate::fxhash::FxMap<u64, Option<Ty>>,
     pub path_to_owned: Vec<u64>,
     pub path_callbacks: Vec<usize>,
+    pub path_captures: crate::fxhash::FxMap<usize, Vec<String>>,
     pub path_ops: Vec<(crate::parse::Pos, u64)>,
     pub as_ref_text_results: crate::fxhash::FxMap<usize, crate::program::TextTarget>,
     pub opaque_call_types: Option<Box<Vec<OpaqueCallTypes>>>,
@@ -700,7 +702,7 @@ pub fn infer_ctx(
     ret: Option<Ty>,
     root: Option<(u32, u32)>,
 ) -> Full {
-    infer_ctx_margs(prog, recv, params, body, sig, env, extra, ret, root, &[], None, None, false).0
+    infer_ctx_margs(prog, recv, params, body, sig, env, extra, ret, root, &[], None, None, false, &[]).0
 }
 
 /// infer_ctx of a fn whose result is written as an `impl Trait` (`written`): the bindings of its bounds constrain the
@@ -717,7 +719,7 @@ pub fn infer_ctx_opaque(
     written: Option<&PTy>,
     root: Option<(u32, u32)>,
 ) -> Full {
-    infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, &[], (ret, written), root, &[], false, None, false).0
+    infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, &[], (ret, written), root, &[], false, None, false, &[]).0
 }
 
 /// infer_ctx と同じで、読んだマクロの引数も返す
@@ -736,12 +738,13 @@ pub fn infer_ctx_margs(
     source_origin: Option<(u32, u32)>,
     written: Option<&PTy>,
     path_callback: bool,
+    path_captures: &[String],
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
     // (a result written with an `impl Trait` in it, `-> Option<impl Iterator<Item = u32>>` too: its bindings
     // constrain the body's types, as the hidden type's inference has them, infer_ctx_opaque. The program's own fns
     // only: the prelude's are written with their literals' types)
     let written = written.filter(|ty| crate::ast_summary::has_impl(ty, 0) && root.is_some_and(|(fn_id, _)| prog.is_user_fn(fn_id)));
-    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, (ret, written), root, gen_params, ordered, source_origin, path_callback);
+    let run = |ordered| infer_block(prog, recv, params, body, (&sig.params, &sig.generics), env, extra, (ret, written), root, gen_params, ordered, source_origin, path_callback, path_captures);
     let mut result = run(false);
     if result.3.is_some() { result.3 = run(true).3; }
     result
@@ -756,13 +759,13 @@ pub fn const_pointee(prog: &Program, e: &Expr) -> Option<Ty> {
 
 /// Infer the types within a constant initializer, with its own local bindings and expected type.
 pub fn infer_const(prog: &Program, env: &TyEnv, body: &Block, want: Option<Ty>) -> (Full, MacroArgs, TextTypes) {
-    let (inferred, margs, texts, _) = infer_block(prog, false, &[], body, (&[], &[]), env, &[], (want, None), None, &[], false, None, false);
+    let (inferred, margs, texts, _) = infer_block(prog, false, &[], body, (&[], &[]), env, &[], (want, None), None, &[], false, None, false, &[]);
     (inferred, margs, texts)
 }
 
 /// Infer local types for the interpreter of an already instantiated const function.
 pub(crate) fn const_fn_locals(prog: &Program, env: &TyEnv, body: &Block, args: &[(String, Ty)], result: Ty) -> LetTypes {
-    let ((locals, _, _), _, _, _) = infer_block(prog, false, &[], body, (&[], &[]), env, args, (Some(result), None), None, &[], false, None, false);
+    let ((locals, _, _), _, _, _) = infer_block(prog, false, &[], body, (&[], &[]), env, args, (Some(result), None), None, &[], false, None, false, &[]);
     locals
 }
 
@@ -788,7 +791,7 @@ pub fn infer_opaque_return(
     infer_block(
         prog, recv, params, body,
         (&sig.params, &sig.generics), env, &[], (expected, written),
-        Some((root, 0)), &[], false, None, false,
+        Some((root, 0)), &[], false, None, false, &[],
     ).0.1
 }
 
@@ -807,6 +810,7 @@ fn infer_block(
     ordered_arguments: bool,
     source_origin: Option<(u32, u32)>,
     path_callback: bool,
+    path_captures: &[String],
 ) -> (Full, MacroArgs, TextTypes, Option<(crate::parse::Pos, String)>) {
     let clo_root = root.map(|(r, base)| (r, base, body as *const Block));
     // (inference outside the fn's compilation (an opaque return's) sees the trait imports its compilation sees)
@@ -888,6 +892,7 @@ fn infer_block(
         path_slice_vars: Default::default(),
         path_to_owned_calls: Vec::new(),
         path_callbacks: Vec::new(),
+        path_captures: Default::default(),
         path_ops: Vec::new(),
         as_ref_text_results: Default::default(),
         os_texts: None,
@@ -943,6 +948,9 @@ fn infer_block(
     for (n, t) in extra {
         let v = s.known(*t);
         s.scopes[0].push((n.clone(), v));
+        if path_captures.contains(n) {
+            s.path_values.insert(v, PathNesting::PATH);
+        }
     }
     if prog.track_path_values
         && !extra.is_empty()
@@ -1352,6 +1360,7 @@ fn infer_block(
         types: texts,
         path_to_owned: s.path_to_owned_calls,
         path_callbacks: s.path_callbacks,
+        path_captures: s.path_captures,
         path_ops: s.path_ops,
         as_ref_text_results: s.as_ref_text_results,
         os_string_calls: s.os_texts.map_or_else(Box::default, |hints| hints.calls.into_boxed_slice()),
@@ -8886,6 +8895,15 @@ impl Inf<'_> {
                     let caps: Option<Vec<u32>> = cd.captures.iter().map(|n| self.lookup(n)).collect();
                     let free: Vec<usize> = ps.iter().enumerate().filter(|(_, p)| p.1.as_ref().is_none_or(crate::ast_summary::has_infer)).map(|(i, _)| i).collect();
                     if let Some(caps) = caps {
+                        // Path is lowered to str. Record the lexical binding before
+                        // the closure environment loses that distinction.
+                        if !self.path_values.is_empty() {
+                            let paths: Vec<_> = cd.captures.iter().zip(&caps)
+                                .filter(|(_, v)| self.is_path(**v)).map(|(name, _)| name.clone()).collect();
+                            if !paths.is_empty() {
+                                self.path_captures.insert(c as *const Expr as usize, paths);
+                            }
+                        }
                         self.clo_info.insert(st, (fid, caps, free, c as *const Expr));
                         captures_registered = true;
                     }
