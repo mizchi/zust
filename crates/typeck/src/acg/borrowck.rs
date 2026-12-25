@@ -7758,6 +7758,16 @@ impl Cx<'_> {
                         Some(_) => {}
                         None => self.bk_direct(bp, &mut srcs),
                     }
+                } else if !before && !by_lt && matches!(sig.params[j], Ty::Ref(true, Ty::Param(_)))
+                    && let Some(Ty::Ref(true, target)) = self.peek(b)
+                {
+                    // swap(&mut dst, slot.as_mut().unwrap()) can transfer
+                    // the contents of the slot, but not the access loan.
+                    let mut source = vec![];
+                    self.bk_direct(b, &mut source);
+                    if !source.is_empty() {
+                        srcs.push(Src::Local(self.bk_copy_out_srcs(source, *target)));
+                    }
                 } else {
                     self.bk_direct(b, &mut srcs);
                 }

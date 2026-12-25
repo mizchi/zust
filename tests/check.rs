@@ -21305,3 +21305,70 @@ fn main() {
     let diagnostics = check(borrowed);
     assert!(diagnostics.iter().any(|d| d.msg.contains("borrowed")), "{diagnostics:?}");
 }
+
+#[test]
+fn swap_moves_the_reference_stored_in_the_slot() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (init, slot) in [
+        ("vec![Some(area)]", "split[0].as_mut().unwrap()"),
+        ("vec![area]", "split.get_mut(0).unwrap()"),
+    ] {
+        let source = format!(r#"
+fn take<'a>(mut area: &'a str) -> &'a str {{
+    let mut split = {init};
+    std::mem::swap(&mut area, {slot});
+    area
+}}
+fn main() {{}}
+"#);
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let invalid = source.replace("let mut split", "let local = String::from(\"x\"); let mut split")
+            .replace(init, &init.replace("area", "local.as_str()"));
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("local")), "{diagnostics:?}");
+    }
+}
+
+#[test]
+fn reference_ord_and_iterator_require_matching_types() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for source in [
+        "fn main() { let x = 1i32; let y = 2; let a = &x; let b = &y; let _: &i32 = a.min(b); }",
+        "fn main() { let x = 1i32; let _: &i32 = (&x).max(&2); }",
+        "fn main() { let _: f32 = (&1f32).max(2.0); }",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for source in [
+        "fn main() { let _ = (&1i32).max(2); }",
+        "fn main() { let _: i32 = (&1i32).min(&2); }",
+        "fn f(x: &dyn Iterator<Item = u8>) { let _ = x.into_iter(); } fn main() {}",
+        "trait Other {} fn f(x: &mut dyn Other) { let _ = x.into_iter(); } fn main() {}",
+    ] {
+        assert!(!check(source).is_empty(), "accepted {source}");
+    }
+}
+
+#[test]
+fn borrow_infers_an_open_outer_reference_parameter() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+use std::rc::Rc;
+use std::cell::RefCell;
+use std::borrow::Borrow;
+fn main() {
+    let r = Rc::new(RefCell::new(1i32));
+    let n = *RefCell::borrow(r.borrow());
+    assert_eq!(n, 1);
+}
+"#;
+    for owner in ["std::rc::Rc", "std::sync::Arc"] {
+        let src = source.replace("std::rc::Rc", owner).replace("Rc::new", &format!("{}::new", owner.rsplit("::").next().unwrap()));
+        let diagnostics = check(&src);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(!check(&src.replace("use std::borrow::Borrow;", "")).is_empty());
+        assert!(!check(&src.replace("RefCell::borrow", "RefCell::<u8>::borrow")).is_empty());
+    }
+}

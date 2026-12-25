@@ -11326,6 +11326,11 @@ impl Inf<'_> {
         // Self, by std's `impl<I: Iterator + ?Sized> Iterator for &mut I` (cc))
         let boxed = matches!(self.shape[root as usize], Some(Shape::Known(Ty::Dyn(_) | Ty::Box(Ty::Dyn(_)))))
             .then(|| if matches!(self.resolve(r), Some(Ty::Ref(true, Ty::Dyn(_)))) { r } else { self.auto_deref(r, None).0 });
+        if n == "into_iter" && args.is_empty() && tf.is_empty() && named_trait.is_none()
+            && boxed == Some(r) && self.resolve(r).is_some_and(|ty| self.prog.is_dyn_iterator_wrapper(ty))
+        {
+            return r;
+        }
         if let Some(boxed) = boxed
             && let Some(t @ (Ty::Box(Ty::Dyn(_)) | Ty::Ref(true, Ty::Dyn(_)))) = self.resolve(boxed)
             && let Some(id) = self.prog.boxed_dyn_iterator_method(t, n)
@@ -13024,6 +13029,13 @@ impl Inf<'_> {
 
     /// 整数 / &str / 生ポインタの組み込みメソッドの型
     fn scalar_method(&mut self, name: &str, tf: &[GArg], args: &[Expr], r: u32, rv: u32, avs: Vec<u32>) -> u32 {
+        if matches!(name, "min" | "max") && let [other] = avs.as_slice()
+            && let Some(Ty::Ref(false, inner)) = self.resolve(r)
+            && (inner.is_int() || matches!(*inner, Ty::Bool | Ty::Char))
+        {
+            self.unify(*other, r);
+            return r;
+        }
         let root = self.find(rv);
         let recv_ty = match self.shape[root as usize] {
             Some(Shape::Known(t)) => Some(t),

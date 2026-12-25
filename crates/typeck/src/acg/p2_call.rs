@@ -4112,6 +4112,9 @@ impl Cx<'_> {
         }
         if method == "into_iter" && margs.is_empty() && gargs.is_empty() {
             let ty = box_receiver.or_else(|| self.peek(recv));
+            if ty.is_some_and(|ty| self.prog.is_dyn_iterator_wrapper(ty)) && self.explicit_trait.is_none() {
+                return self.expr(recv, expected);
+            }
             // Resolve I: IntoIterator on the generic receiver before
             // applying the edition fallback for a concrete array or box.
             let via_bound = matches!(ty, Some(Ty::Array(..) | Ty::Box(Ty::Slice(_))))
@@ -5935,7 +5938,7 @@ impl Cx<'_> {
                 && self.explicit_trait.as_ref().is_none_or(|(m, tr)| m == method && tr == "Ord" && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some("Ord")))
                 && let Some(t) = self.peek(recv)
                 && match t {
-                    Ty::Ref(false, i) => matches!(*i, Ty::Str),
+                    Ty::Ref(false, i) => i.is_int() || matches!(*i, Ty::Bool | Ty::Char | Ty::Str),
                     Ty::Array(..) => !self.lacks_cmp(t, &|| Some(t), "Ord", 0),
                     _ => false,
                 }
@@ -16894,6 +16897,21 @@ impl Cx<'_> {
                 unmarked_exp[i] = Some(um);
             }
             let mut exp = Some(um).filter(|&t| !defer_dyn && !self.prog.has_param(t));
+            // With Borrow in scope, the argument of RefCell::borrow(r.borrow())
+            // selects Rc<T>'s Borrow<T> before autoderef reaches T's methods.
+            // The outer parameter can still contain unsolved type variables.
+            if exp.is_none() && self.prog.borrow_imported && !self.prog.user_traits.contains("Borrow")
+                && let Ty::Ref(false, Ty::Struct(want)) = um
+                && let Expr::MethodCall(receiver, method, generics, args, _) = strip_paren(a)
+                && method == "borrow" && args.is_empty() && generics.is_empty()
+                && let Some(Ty::Struct(owner)) = self.peek(receiver)
+                && matches!(self.std_struct_name(owner), "Rc" | "Arc")
+                && let Some(&target @ Ty::Struct(actual)) = self.prog.structs[owner as usize].args.first()
+                && self.prog.base_of(actual) == self.prog.base_of(*want)
+                && self.prog.match_ty(um, Ty::Ref(false, intern(target)), &mut sol.clone())
+            {
+                exp = Some(Ty::Ref(false, intern(target)));
+            }
             if exp.is_none()
                 && let Ty::Ref(mutable, Ty::Param(parameter)) = pt
                 && sol.get(*parameter as usize).is_some_and(Option::is_none)
