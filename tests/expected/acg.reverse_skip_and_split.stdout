@@ -1,0 +1,7 @@
+Some("d") Some("b") Some("c") None
+["d", "c"]
+None
+Some("") Some("") Some("b")
+Some("αβ") Some("水") None
+["か", "ü", "x"] か,,ü🍰x
+Some("")

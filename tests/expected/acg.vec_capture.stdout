@@ -1,0 +1,7 @@
+0 1
+drop 1
+drop 2
+3 0
+[(2, Some("field"))]
+["kept"] ["kept"] ["kept"] ["kept"]
+["kept", "kept"]

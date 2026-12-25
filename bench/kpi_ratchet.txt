@@ -21,7 +21,7 @@ rw errors edit-app	208.672	0.5	cf5550ec
 rw errors edit-type	251.739	0.5	cf5550ec
 rw derive no-op	7.217	2	cf5550ec
 rw derive edit-app	6819.029	0.5	cf5550ec
-rw derive edit-type	1820.664	0.5	cf5550ec
+rw derive edit-type	1782.109	0.5	6eeb1184
 rw async no-op	14.298	2	b7758230
 rw async edit-app	3992.562	0.5	b7758230
 rw async edit-type	2560.028	0.5	b7758230

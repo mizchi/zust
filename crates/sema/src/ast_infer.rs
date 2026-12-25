@@ -4823,6 +4823,7 @@ impl Inf<'_> {
                 | Expr::Call(..)
                 | Expr::MethodCall(..)
                 | Expr::Match(..)
+                | Expr::If(..)
                 | Expr::Path(..)
                 | Expr::Macro(..)
                 | Expr::Try(_)
@@ -5174,6 +5175,15 @@ impl Inf<'_> {
                 let dynish = |s: Option<Shape>| matches!(s, Some(Shape::Known(Ty::Dyn(_))));
                 let known = |this: &Self, f: u32| this.shape[f as usize].is_some() || this.int_lit[f as usize] || this.float_lit[f as usize];
                 let (sl, sr) = (self.shape[fl as usize], self.shape[fr as usize]);
+                // String has heterogeneous PartialEq impls. Leave an open closure
+                // argument for its call sites, e.g. |name| field.name == name.
+                if self.clo_depth != 0 && known(self, fl) != known(self, fr)
+                    && let Some(Shape::Known(Ty::Struct(id))) = sl.or(sr)
+                    && self.prog.structs[id as usize].name == "String"
+                    && self.prog.is_prelude_ty(Ty::Struct(id))
+                {
+                    return self.known(Ty::Bool);
+                }
                 if known(self, fl) && known(self, fr) && dynish(sl) != dynish(sr) {
                     if dynish(sl) {
                         self.object_literal(l, r, "PartialEq");
@@ -6697,10 +6707,12 @@ impl Inf<'_> {
         if name == "matches" {
             // (コード生成も同じ構文木を使う: margs に入れて、そのアドレスで型を記録する)
             let k = g.as_ptr() as usize;
-            if let Some((x, pat, _)) = ast_closure::matches_parts_in(g, self.mbase) {
+            if let Some((x, pat, guard)) = ast_closure::matches_parts_in(g, self.mbase) {
                 let ki = *self.margs.entry(k).or_insert_with(|| {
                     let ki = self.keep.len();
-                    self.keep.push(vec![x]);
+                    let mut expressions = vec![x];
+                    expressions.extend(guard);
+                    self.keep.push(expressions);
                     ki
                 });
                 let x: *const Expr = &self.keep[ki][0];
@@ -6723,6 +6735,14 @@ impl Inf<'_> {
                 self.pat(&pat, value, None);
                 self.pos_record = position_records;
                 self.no_record -= 1;
+                // The guard sees the pattern bindings. Keep its expression
+                // beside the scrutinee so lowering can reuse inferred types.
+                if let Some(guard) = self.keep[ki].get(1).map(|g| g as *const Expr) {
+                    // SAFETY: each entry of keep owns a stable expression buffer.
+                    let condition = self.expr(unsafe { &*guard });
+                    let boolean = self.known(Ty::Bool);
+                    self.unify(condition, boolean);
+                }
                 self.scopes.pop();
             }
             return self.known(Ty::Bool);
@@ -6835,7 +6855,9 @@ impl Inf<'_> {
         }
         // (a Range value, `s[r.clone()]` with `r: Range<usize>` (quick-xml, #304), indexes as the written range does)
         // (of a sequence or a string only: a type of the program's indexed by a Range is its own Index impl's)
-        let range_val = matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..))
+        let mut pre_i = None;
+        let maybe_range = matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::Call(..) | Expr::Block(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..));
+        let range_val = maybe_range
             && {
                 let d = self.deref_expr(b);
                 let r = self.find(d);
@@ -6848,6 +6870,7 @@ impl Inf<'_> {
             }
             && {
                 let v = self.expr(ix);
+                pre_i = Some(v);
                 self.is_range_value(v)
             };
         if matches!(ix, Expr::Range(..)) || range_val {
@@ -6919,7 +6942,6 @@ impl Inf<'_> {
         }
         let d = self.deref_expr(b);
         let r = self.find(d);
-        let mut pre_i = None;
         // A tuple of Bound values is also an index of collections such as IndexMap that implement Index themselves.
         if let Some(&helper) = self.prog.index.get("__exr_slice_bound_pair")
             && let Some(base @ Ty::Struct(_)) = self.resolve(d)
@@ -6928,7 +6950,7 @@ impl Inf<'_> {
             if let Some((_, _, output)) = self.prog.index_method(base, key, "index")
                 && !self.prog.has_param(output) && self.only_bound_pair_index(base, key)
             {
-                let i = self.expr(ix);
+                let i = pre_i.unwrap_or_else(|| self.expr(ix));
                 if self.infer_slice_bound_pair(i) {
                     return self.known(output);
                 }
@@ -7029,7 +7051,7 @@ impl Inf<'_> {
             }
         }
         // A range can index a slice reached through the receiver's Deref.
-        if matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..))
+        if maybe_range
             && let Some(Ty::Struct(sid)) = self.resolve(d)
             && self.prog.deref_to_seq.contains(&self.prog.base_of(sid))
             && self.is_range_value(i)
@@ -7040,7 +7062,7 @@ impl Inf<'_> {
         }
         // (a Range value indexing a base whose type is not known yet, `(**self)[index]` through a Deref impl in an
         // instance of `impl<I: SliceIndex<[T]>> Index<I>` (smallvec): not a usize; the base's type decides later)
-        if matches!(ix, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..)) && self.resolve(d).is_none() && self.is_range_value(i) {
+        if maybe_range && self.resolve(d).is_none() && self.is_range_value(i) {
             return self.var();
         }
         // (an index of a type parameter bounded by std's SliceIndex, in the generic body itself: a usize or a range,
@@ -11467,7 +11489,7 @@ impl Inf<'_> {
             // (the collection's elements from the item, as at the other `collect`s below: `let v: Vec<_> =
             // it.collect()` of `it: &mut dyn Iterator<Item = &str>`, then `v[0].len()`)
             if n == "collect" {
-                self.collects.push((rv, result));
+                self.s.queue_collect(rv, result, !tf.is_empty());
             }
             return result;
         }
@@ -12336,7 +12358,7 @@ impl Inf<'_> {
                     // of `I: Iterator`, a `Vec<I::Item>`; std's `collect` only, not a method of that name of a trait
                     // of the program's, whose result need not hold the receiver's items)
                     if n == "collect" && self.prog.item_of[d as usize].is_none_or(|item| item >= self.prog.prelude_from) {
-                        self.collects.push((rv, result));
+                        self.s.queue_collect(rv, result, !tf.is_empty());
                     }
                     return result;
                 }
@@ -12697,7 +12719,7 @@ impl Inf<'_> {
         if n == "collect"
             && callee.is_none_or(|id| self.prog.item_of[id as usize].is_none_or(|item| item >= self.prog.prelude_from))
         {
-            self.collects.push((rv, r));
+            self.s.queue_collect(rv, r, !tf.is_empty());
         }
         // (`it.unzip()`: the two Vecs of the halves of its Item, `(usize, &str)` into `(Vec<usize>, Vec<&str>)`, as
         // rustc's `Extend` impls give them; the prelude's `unzip<A, B>` does not say so, and a use that coerces an
