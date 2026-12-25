@@ -1559,10 +1559,10 @@ fn projected_capture_body(prog: &Program, body: u32, sig: &FnSig, f: &ItemFn) ->
 
 fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origin: ItemOrigin, inl: &Inline, force_rg: bool, rerun_out: &mut bool) -> R<(Compiled, Vec<u32>)> {
     let line_base = origin.line_base;
-    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env, recheck_ret), fnmut_ret, where_bound, path_callback, path_captures, closure_param_bounds, opaque_unknown) = {
+    let (sig, env, body_id, fnptr, inst_args, clo_rg, lenient, (recheck, recheck_static, recheck_env, recheck_ret, recheck_method), fnmut_ret, where_bound, path_callback, path_captures, closure_param_bounds, opaque_unknown) = {
         let g = insts.lock().unwrap();
         let b = g.body_of(id);
-        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id), g.recheck_ret.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.path_callbacks.contains(&b), g.path_captures.get(&b).cloned().unwrap_or_default(), g.closure_param_bounds.get(&b).cloned(), g.opaque_unknown.contains(&id))
+        (g.sig(prog, id).clone(), g.env(prog, id), b, g.get(id).is_some_and(|i| i.fnptr), g.get(id).map(|i| i.args.clone()), g.closure_rg.get(&b).cloned(), g.lenient, (g.recheck.contains(&id), g.recheck_static.get(&id).copied(), g.recheck_env.contains(&id), g.recheck_ret.contains(&id), g.recheck_method.contains(&id)), g.kind_free.contains(&b), g.where_bound.contains(&id), g.path_callbacks.contains(&b), g.path_captures.get(&b).cloned().unwrap_or_default(), g.closure_param_bounds.get(&b).cloned(), g.opaque_unknown.contains(&id))
     };
     if f.sig.quals.iter().any(|q| q.starts_with("extern ") && q != "extern \"Rust\"")
         && (sig.ret == Ty::Vec(512) || sig.params.contains(&Ty::Vec(512)))
@@ -1635,7 +1635,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let distinguish_bound_receivers = needs_bound_receiver(prog, root);
     let mut gen_params = gen_params_of(prog, f, root, body_id, distinguish_bound_receivers);
     if let (Some(closure), Some(bounds)) = (prog.closures.get(&body_id), closure_param_bounds) {
-        add_inferred_closure_params(prog, &mut gen_params, f, &sig, &env, closure.n_parent, fnptr, &bounds);
+        add_inferred_closure_params(prog, &mut gen_params, f, &sig, &env, closure.n_parent, fnptr, &bounds, &extra);
     }
     let ((lets, _, _), margs, mut texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.scope_line_base, origin.first_col)), f.sig.ret.as_ref(), path_callback, &path_captures);
     // (an inference E0689 at a method call, `5.abs()`: rustc's type check reports it at the call, so an error the check
@@ -1840,8 +1840,14 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     // (one whose bounds' trait arguments name its lifetimes: the regions of a callee's bound one of them proves
     // (rg_env_bound_args), "lifetime may not live long enough")
     let non_const_ref_eq = |e: &str| e.ends_with(p3_ops::NON_CONST_REF_EQ);
-    if recheck || recheck_static.is_some() || recheck_env || recheck_ret {
+    // (one whose body calls a method on a parameter of a type parameter's type that its bounds surely do not give:
+    // the rigid errors, which the `kept` of each of these are)
+    if recheck || recheck_static.is_some() || recheck_env || recheck_ret || recheck_method {
+        let method_alone = recheck_method && !recheck && recheck_static.is_none() && !recheck_env && !recheck_ret;
         let kept = |e: &String| {
+            if method_alone {
+                return e.contains(RIGID_METHOD_BOUND) && e.contains("found for type parameter `");
+            }
             // A generic function without a concrete instance can still contain an
             // ordinary type mismatch (for example, assigning an integer to a String).
             let concrete_mismatch = recheck_static == Some(false) && e.split_once("mismatched types: expected `")
@@ -9361,11 +9367,12 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
 /// is the instance's Item)
 fn add_inferred_closure_params(
     prog: &Program, params: &mut Vec<(String, Ty)>, f: &ItemFn, sig: &FnSig, env: &TyEnv, parent_count: usize, fnptr: bool,
-    bounds: &[(u8, u8)],
+    bounds: &[(u8, u8)], captures: &[(String, Ty)],
 ) {
     for &(input, parameter) in bounds {
         let written = crate::program::closure_origin_ty((input, parameter));
-        let input = (input & crate::program::CLOSURE_INPUT) as usize + usize::from(!fnptr);
+        let slot = input & crate::program::CLOSURE_INPUT;
+        let input = slot as usize + usize::from(!fnptr);
         let parent = parameter as usize;
         let instance = |ty: Ty| match written {
             Ty::Param(_) => env.params.get(parent).is_some_and(|bound| bound.1 == ty),
@@ -9375,8 +9382,20 @@ fn add_inferred_closure_params(
                 !prog.has_param(item) && item == ty
             }
         };
-        if parent < parent_count
-            && sig.params.get(input).is_some_and(|&ty| instance(ty))
+        if parent >= parent_count {
+            continue;
+        }
+        // (a capture's, CLOSURE_CAPTURE: the environment's field of the slot)
+        if slot >= crate::program::CLOSURE_CAPTURE {
+            if let Some((name, ty)) = captures.get((slot - crate::program::CLOSURE_CAPTURE) as usize)
+                && instance(*ty)
+                && !params.iter().any(|(n, _)| n == name)
+            {
+                params.push((name.clone(), written));
+            }
+            continue;
+        }
+        if sig.params.get(input).is_some_and(|&ty| instance(ty))
             && let Some((Pat::Ident(false, _, name, None), _)) = f.sig.params.get(input)
         {
             params.push((name.clone(), written));
