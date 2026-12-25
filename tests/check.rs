@@ -1566,6 +1566,38 @@ fn pinned_array_indexing_requires_unsafe_and_respects_unpin() {
 }
 
 #[test]
+fn constant_calls_and_drops_report_the_written_operation_once() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (src, line, col, message) in [
+        ("const S: String = format!(\"x\");", 1, 19, "cannot call non-const function `format` in constants (E0015)"),
+        ("const S: String = \"x\".to_string();", 1, 23, "cannot call non-const method `<str as ToString>::to_string` in constants (E0015)"),
+        ("fn f() -> u8 { 1 }\nconst C: u8 = f();", 2, 15, "cannot call non-const function `f` in constants (E0015)"),
+        ("const C: usize = {\n    let v = Vec::<u8>::new(); v.len() };", 2, 9, "destructor of `Vec<u8>` cannot be evaluated at compile-time (E0493)"),
+        ("const C: usize = { let /* name */\n    v = Vec::<u8>::new(); v.len() };", 2, 5, "destructor of `Vec<u8>` cannot be evaluated at compile-time (E0493)"),
+        ("const P: usize = &1 as *const i32 as usize;", 1, 18, "pointers cannot be cast to integers during const eval"),
+        ("mod m { extern \"C\" { pub static X: u8; } pub fn get(x: u8) -> u8 { x } }\nstatic N: u8 = m::get(m::X);", 2, 16, "cannot call non-const function `m::get` in statics (E0015)"),
+    ] {
+        let ds = session.check(&format!("{src}\nfn main() {{}}"));
+        assert_eq!(ds.len(), 1, "{src}: {ds:?}");
+        assert_eq!((ds[0].line, ds[0].col, ds[0].msg.as_str()), (line, col, message), "{src}");
+    }
+    let guard = r#"
+        const fn checked(ok: bool) -> usize {
+            if !ok { panic!(concat!("internal error: ", "out of range")) }
+            2
+        }
+        const N: usize = checked(true);
+        fn main() { let _ = N; }
+    "#;
+    let ds = session.check(guard);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = session.check("const fn bad() -> String { format!(\"x\") } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("cannot call non-const function `format`")), "{ds:?}");
+    let ds = session.check("const S: String = String::new(); fn main() { let _ = format!(\"x\"); }");
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
 fn constant_initializers_preserve_unsafe_call_errors() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let source = "const unsafe fn flip(x: u32) -> u32 { !x }\nconst VALUE: u32 = {\n    flip(1)\n};\nfn main() {}";
