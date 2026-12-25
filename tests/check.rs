@@ -9362,6 +9362,29 @@ fn a_macro_export_beside_a_reexport_of_std_s_macro() {
 }
 
 #[test]
+fn glob_reexports_cannot_expose_a_private_function_to_its_owner() {
+    let source = r#"
+mod p {
+    fn f() -> u32 { 1 }
+    pub fn g() -> u32 { crate::facade::f() }
+}
+mod facade { pub use crate::p::*; }
+fn main() { println!("{}", p::g()); }
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0425") && d.msg.contains("crate::facade")), "{diagnostics:?}");
+    for valid in [
+        source.replace("fn f()", "pub fn f()"),
+        source.replace("crate::facade::f()", "f()"),
+        source.replace("mod facade {", "mod facade { pub fn f() -> u32 { 2 }"),
+    ] {
+        let diagnostics = check(&valid);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn a_modules_items_without_indentation_are_not_the_roots_beside_its_imports() {
     // (`use crate::s::A;` beside module s's `pub struct A;` written without indentation is no clash: rustc runs
     // these. A clash of the root's own is found past them: E0255 at the root's `struct A`, E0252 at the second `B`)
@@ -13858,6 +13881,21 @@ fn main() { require_hash::<std::collections::LinkedList<fn()>>(); }
         let diagnostics = Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(source);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
+}
+
+#[test]
+fn indexing_an_empty_array_uses_the_expected_element_type() {
+    let source = r#"
+pub const fn fail(i: usize) -> ! { [][i] }
+pub const fn warn(o: Option<usize>) { if let Some(i) = o { [][i] } }
+pub fn number(i: usize) -> i32 { [][i] }
+fn main() { warn(None); }
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(!check("fn main() { let i = 0usize; let _ = [][i]; }").is_empty());
+    assert!(!check("fn f(i: bool) -> u8 { [][i] } fn main() { let _ = f(false); }").is_empty());
 }
 
 #[test]
