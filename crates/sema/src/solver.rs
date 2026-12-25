@@ -661,6 +661,31 @@ impl<'p> Solver<'p> {
 
     pub(crate) fn unify_assigned(&mut self, target: u32, source: u32) {
         let (target, source) = (self.find(target), self.find(source));
+        // Assignment of Some(&Box<T>) to an Option<&T> can coerce the
+        // constructor argument. Linking the containers first would change
+        // the inferred destination to Option<&Box<T>> at its earlier uses.
+        if let (Some(Shape::Adt(a, left, count)), Some(Shape::Adt(b, right, n))) =
+            (self.shape[target as usize], self.shape[source as usize])
+            && a == b && count == n
+        {
+            for index in 0..count {
+                let dest = self.find(self.adt_args[(left + index) as usize]);
+                let src = self.find(self.adt_args[(right + index) as usize]);
+                let (Some(Shape::Ref(false, to)), Some(Shape::Ref(_, from))) =
+                    (self.shape[dest as usize], self.shape[src as usize]) else { continue };
+                let from = self.find(from);
+                if let Some(Shape::Bx(inner)) = self.shape[from as usize]
+                    && let Some(expected) = self.resolve(to)
+                    && self.resolve(inner) == Some(expected)
+                {
+                    // Keep constraints on the other parameters (e.g. Result's E).
+                    for i in 0..count {
+                        self.unify(self.adt_args[(left + i) as usize], self.adt_args[(right + i) as usize]);
+                    }
+                    return;
+                }
+            }
+        }
         if !self.coerce_object_reference(target, source) {
             self.unify_roots(target, source);
         }
@@ -682,7 +707,23 @@ impl<'p> Solver<'p> {
             let to = self.find(to);
             let from = self.find(from);
             match (self.shape[to as usize], self.shape[from as usize]) {
-                (Some(Shape::Known(Ty::Dyn(_))), Some(Shape::Known(Ty::Dyn(_)))) => {}
+                (Some(Shape::Known(Ty::Dyn(target))), Some(Shape::Known(Ty::Dyn(source)))) => {
+                    // An elided lifetime on a trait argument does not replace
+                    // the explicit lifetimes on the object supplied by the caller.
+                    let (formal, target_send, target_sync) = crate::types::dyn_autos(target);
+                    let (actual, send, sync) = crate::types::dyn_autos(source);
+                    if (target_send, target_sync) == (send, sync)
+                        && let Some(args) = actual.strip_prefix(formal)
+                            .and_then(|s| s.trim().strip_prefix('<')?.strip_suffix('>'))
+                        && args.split(',').all(|arg| {
+                            arg.trim().strip_prefix('\'').is_some_and(|name| {
+                                !name.is_empty() && name.chars().all(|c| c == '_' || c.is_alphanumeric())
+                            })
+                        })
+                    {
+                        return true;
+                    }
+                }
                 (Some(Shape::Known(Ty::Dyn(bound))), Some(actual)) => {
                     if matches!(actual, Shape::Clo(..)) {
                         self.unify(to, from);
@@ -861,6 +902,19 @@ impl<'p> Solver<'p> {
                             matches!(s.shape[r as usize], Some(Shape::Slc(_) | Shape::Known(Ty::Str)))
                         };
                         if !coerce && ((base(self, x).is_some() && seq(self, y)) || (base(self, y).is_some() && seq(self, x))) {
+                            // The references stay distinct, but a known Deref
+                            // target [T] can determine the callee's slice element.
+                            let (wrapper, slice) = if seq(self, y) { (x, y) } else { (y, x) };
+                            let slice = self.find(slice);
+                            if let Some(Shape::Slc(element)) = self.shape[slice as usize]
+                                && !self.known_in_full(element, 0)
+                                && let Some(ty) = self.resolve(wrapper)
+                                && let Some(Ty::Slice(target)) = self.prog.own_deref_target(ty)
+                                && !self.prog.has_param(*target)
+                            {
+                                let item = self.known(*target);
+                                self.unify(element, item);
+                            }
                             return;
                         }
                         // (`&RefCell<Max>` and `&RefCell<Sum>`, each coerced to a `&RefCell<dyn Obs>`: not one type)

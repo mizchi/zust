@@ -619,6 +619,7 @@ compile-fail	async-await/async-drop/ex-ice1.rs
 compile-fail	async-await/async-error-span.rs
 check-pass	async-await/async-fn-elided-impl-lifetime-parameter.rs
 compile-fail	async-await/async-fn-path-elision.rs
+run-pass	async-await/async-fn-size-moved-locals.rs
 run-pass	async-await/async-fn-size-uninit-locals.rs
 run-pass	async-await/async-fn-size.rs
 compile-fail	async-await/async-fn/closure-arg-type-mismatch.rs
@@ -3452,6 +3453,8 @@ compile-fail	dst/dst-bad-coerce2.rs
 compile-fail	dst/dst-bad-coerce3.rs
 compile-fail	dst/dst-bad-coerce4.rs
 compile-fail	dst/dst-bad-coercions.rs
+compile-fail	dst/dst-bad-deep-2.rs
+compile-fail	dst/dst-bad-deep.rs
 run-pass	dst/dst-coerce-rc.rs
 run-pass	dst/dst-coercions.rs
 run-pass	dst/dst-deref-mut.rs

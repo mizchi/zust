@@ -1,0 +1,51 @@
+name: Self-host (full)
+
+on:
+  schedule:
+    - cron: '37 3 * * *'
+  workflow_dispatch:
+  pull_request:
+    types: [labeled, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: selfhost-full-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_PROFILE_RELEASE_LTO: "off"
+
+jobs:
+  selfhost:
+    name: ${{ matrix.name }}
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'selfhost')
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: zago-workspace
+            job: workspace
+            minutes: 30
+          - name: bundle
+            job: bundle
+            minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Check ratchet logic
+        run: python3 tests/selfhost/test_ratchet.py
+      - name: Build seed tools
+        run: cargo build --locked --release -p zustc --bin zustc -p zago --bin zago
+      - name: Compare with the recorded result
+        run: python3 tests/selfhost/ratchet.py ${{ matrix.job }} --check
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: selfhost-${{ matrix.job }}-logs
+          path: out/selfhost/full/*.log
+          if-no-files-found: ignore

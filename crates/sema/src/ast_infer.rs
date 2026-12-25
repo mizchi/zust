@@ -341,14 +341,21 @@ fn item_call<'e>(prog: &Program, e: &'e Expr) -> Option<&'e Expr> {
         .then_some(&**iterator)
 }
 
-fn into_bound_target(prog: &Program, bounds: &[String], env: &TyEnv, edition: u16) -> Option<Ty> {
+// Retain the spelling alongside the resolved type: OsString and String
+// share their representation but have different method sets.
+fn resolved_into_bound(prog: &Program, bounds: &[String], env: &TyEnv, edition: u16) -> Option<(Ty, TySyn)> {
     let mut candidates = bounds.iter().filter(|bound| crate::traits::trait_name(bound) == "Into");
     let (_, args) = crate::ast_summary::bound_args(candidates.next()?)?;
-    let [target] = &args[..] else { return None };
-    if candidates.next().is_some() {
+    if args.len() != 1 || candidates.next().is_some() {
         return None;
     }
-    prog.resolve_env_edition(target, env, edition).ok().filter(|ty| !prog.has_param(*ty))
+    let written = args.into_iter().next()?;
+    let target = prog.resolve_env_edition(&written, env, edition).ok()?;
+    (!prog.has_param(target)).then_some((target, written))
+}
+
+fn into_bound_target(prog: &Program, bounds: &[String], env: &TyEnv, edition: u16) -> Option<Ty> {
+    Some(resolved_into_bound(prog, bounds, env, edition)?.0)
 }
 
 fn path1(name: &str) -> Path {
@@ -5989,7 +5996,16 @@ impl Inf<'_> {
                         self.unify_written(v, t);
                     }
                     v
-                } else if let Some(Ok((sid, arity))) = prog.generic_record_alias(p, self.env, self.edition) {
+                } else if let Some(Ok((sid, arity))) = prog.generic_record_alias(p, self.env, self.edition).or_else(|| {
+                    // A concrete alias such as Matcher = MatchSet<Field> fixes
+                    // the field types even when its initializer is a local.
+                    let [name] = p.segs.as_slice() else { return None };
+                    if !name.args.is_empty() || self.env.params.iter().any(|(n, _)| *n == name.name) {
+                        return None;
+                    }
+                    let Ty::Struct(sid) = prog.concrete_alias_instance(&name.name, self.edition)? else { return None };
+                    (!prog.structs[sid as usize].is_enum).then_some(Ok((sid, 0)))
+                }) {
                     // One variable per alias parameter preserves equality between repeated arguments such as Pair<T, T>.
                     let mut params = vec![None; arity];
                     let v = self.known_g(Ty::Struct(sid), &mut params);
@@ -6211,7 +6227,7 @@ impl Inf<'_> {
                 {
                     let receiver = self.expr(recv);
                     self.pre_recv = Some((recv.as_ref() as *const Expr as usize, receiver));
-                    if self.os_texts.as_ref().and_then(|hints| hints.values.get(&receiver)) == Some(&crate::program::OsText::Borrowed)
+                    if self.os_texts.as_ref().is_some_and(|hints| hints.values.contains_key(&receiver))
                     {
                         let selected = self.prog.os_str_extension(name);
                         if selected != Ok(None) && (self.no_record == 0 || self.pos_record > 0)
@@ -6977,7 +6993,7 @@ impl Inf<'_> {
 
     /// The target of the `Into<X>` bound of the one type parameter of the generic fn's whose instance type the
     /// receiver's is, other than that type (found from the bindings the body writes with the parameter, gen_vars)
-    fn param_into_target(&mut self, receiver: u32) -> Option<Ty> {
+    fn param_into_target(&mut self, receiver: u32) -> Option<(Ty, TySyn)> {
         let root = self.gen_root?;
         let generics = &self.prog.sigs.get(root as usize)?.generics;
         if self.gen_vars.is_empty() || !generics.iter().any(|(_, bounds)| bounds.iter().any(|b| b.contains("Into"))) {
@@ -6999,7 +7015,7 @@ impl Inf<'_> {
             }
         }
         let mut targets = generics.iter().zip(&instance).filter(|&(_, it)| *it == Some(t))
-            .filter_map(|((_, bounds), _)| into_bound_target(self.prog, bounds, self.env, self.edition));
+            .filter_map(|((_, bounds), _)| resolved_into_bound(self.prog, bounds, self.env, self.edition));
         let target = targets.next()?;
         // (the bound's target the receiver's own type too: std's `impl<T> From<T> for T`, as rustc's body takes it,
         // `(*self).into()` of `T: Into<ItemId>` with T = ItemId, not a `From<_> for ItemId` impl's source)
@@ -10025,9 +10041,13 @@ impl Inf<'_> {
             // (in a generic fn's instance, a receiver of the type its one parameter with an `Into<X>` bound is: X, as
             // rustc's body takes the bound before std's `impl<T> Into<T> for T`, `xs.iter().map(|&x| x.into())
             // .sum::<f64>()` of `T: Into<f64>` with T = f32)
-            if let Some(target) = self.param_into_target(receiver) {
+            if let Some((target, written)) = self.param_into_target(receiver) {
                 let _ = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
-                return self.known(target);
+                let result = self.known(target);
+                if self.prog.track_os_text() && let Some(kind) = self.prog.os_text_type(&written) {
+                    self.set_os_text(result, kind);
+                }
+                return result;
             }
             // (or of a type a where clause bounds with one `Into<X>`: X, the where clause before the other impls
             // (`fut.await.map_err(|e| e.into())?` of `C::Error: Into<BoxError>`); for a receiver not known yet, at
@@ -10592,6 +10612,16 @@ impl Inf<'_> {
         if let Ty::Ref(true, inner) = written {
             written = *inner;
         }
+        // A parameter written as &mut Peekable<I> yields I::Item,
+        // just as the expression it.peekable() does.
+        if let Ty::Struct(id) = written {
+            let base = prog.base_of(id);
+            if prog.structs[base as usize].name == "Peekable"
+                && prog.struct_item.get(base as usize).is_some_and(|&item| item >= prog.prelude_from)
+            {
+                written = *prog.structs[id as usize].args.first()?;
+            }
+        }
         let Ty::Param(k) = written else { return None };
         let generics = &prog.sigs.get(self.gen_root? as usize)?.generics;
         let (_, bounds) = generics.get(k as usize)?;
@@ -11027,42 +11057,6 @@ impl Inf<'_> {
                 }
                 return self.array_into_iter_type(element, xs.len() as u32);
             }
-            // Only infer places here. Inferring a method-chain receiver again below would repeat the whole chain.
-            let mut place = recv;
-            while let Expr::Paren(inner) = place {
-                place = inner;
-            }
-            if matches!(place, Expr::Path(..) | Expr::Field(..) | Expr::Index(..)) {
-                let receiver = self.expr(recv);
-                let root = self.find(receiver);
-                if let Some(Shape::Arr(element, len)) = self.shape[root as usize] {
-                    return self.array_into_iter_type(element, len);
-                }
-                if let Some(Ty::Array(element, len)) = self.resolve(receiver) {
-                    let element = self.known(*element);
-                    return self.array_into_iter_type(element, len);
-                }
-                let r = receiver;
-                // (a reference to a collection whose own into_iter takes it by value, `v.into_iter()` of `v: &Vec<T>`:
-                // std's `impl IntoIterator for &Vec<T>`, the slice's iterator, not the Vec's by value (regex-automata's
-                // `Properties::union(&props)` with `let mut it = props.into_iter().peekable()`))
-                if let Some(t @ Ty::Ref(_, Ty::Struct(_))) = self.resolve(r) {
-                    if let Some(it) = self.prog.std_into_iter_assoc(t, "IntoIter").filter(|&it| it != t) {
-                        return self.known(it);
-                    }
-                }
-                // (an iterator's, std's `impl<I: Iterator> IntoIterator for I`: itself, `streams.into_iter().map(..)` of
-                // an instance's `I = Once<T>` (proc-macro2's Extend<TokenStream>, which quote calls))
-                let root = self.find(r);
-                let sid = match self.shape[root as usize] {
-                    Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
-                    Some(Shape::Adt(b, _, _)) => Some(b),
-                    _ => None,
-                };
-                if sid.is_some_and(|sid| self.prog.method(sid, "next").is_some() && self.prog.method(sid, "into_iter").is_none()) {
-                    return r;
-                }
-            }
         }
         // `v.get(a..b)`: Option<&[T]>
         if (n == "get" || n == "get_mut")
@@ -11164,6 +11158,43 @@ impl Inf<'_> {
             None
         };
         let r = receiver.unwrap_or_else(|| self.expr(recv));
+        // A method or function can also return an array. Use the receiver
+        // inferred above so a nested method chain is visited only once.
+        if n == "into_iter" && args.is_empty() && self.prog.struct_index.contains_key("IntoIter") {
+            let root = self.find(r);
+            if let Some(Shape::Arr(element, len)) = self.shape[root as usize] {
+                return self.array_into_iter_type(element, len);
+            }
+            if let Some(Ty::Array(element, len)) = self.resolve(r) {
+                let element = self.known(*element);
+                return self.array_into_iter_type(element, len);
+            }
+            let mut place = recv;
+            while let Expr::Paren(inner) = place {
+                place = inner;
+            }
+            if matches!(place, Expr::Path(..) | Expr::Field(..) | Expr::Index(..)) {
+                // (a reference to a collection whose own into_iter takes it by value, `v.into_iter()` of `v: &Vec<T>`:
+                // std's `impl IntoIterator for &Vec<T>`, the slice's iterator, not the Vec's by value (regex-automata's
+                // `Properties::union(&props)` with `let mut it = props.into_iter().peekable()`))
+                if let Some(t @ Ty::Ref(_, Ty::Struct(_))) = self.resolve(r) {
+                    if let Some(it) = self.prog.std_into_iter_assoc(t, "IntoIter").filter(|&it| it != t) {
+                        return self.known(it);
+                    }
+                }
+                // (an iterator's, std's `impl<I: Iterator> IntoIterator for I`: itself, `streams.into_iter().map(..)` of
+                // an instance's `I = Once<T>` (proc-macro2's Extend<TokenStream>, which quote calls))
+                let root = self.find(r);
+                let sid = match self.shape[root as usize] {
+                    Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
+                    Some(Shape::Adt(b, _, _)) => Some(b),
+                    _ => None,
+                };
+                if sid.is_some_and(|sid| self.prog.method(sid, "next").is_some() && self.prog.method(sid, "into_iter").is_none()) {
+                    return r;
+                }
+            }
+        }
         // A repeat's Copy obligation is evaluated after method lookup.
         // A still unknown result extracted from its element needs a type
         // before we can choose a method on that result.
@@ -11686,7 +11717,7 @@ impl Inf<'_> {
         }
         // A struct that dereferences to a sequence can use its iteration, chunking and splitting methods.
         if callee.is_none() && hops > 0
-            && (matches!(n, "iter" | "iter_mut" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "align_to" | "align_to_mut" | "utf8_chunks" | "escape_ascii") && args.is_empty()
+            && (matches!(n, "iter" | "iter_mut" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" | "align_to" | "align_to_mut" | "utf8_chunks" | "escape_ascii" | "trim_ascii" | "trim_ascii_start" | "trim_ascii_end") && args.is_empty()
                 || matches!(n, "split" | "rsplit" | "split_mut" | "split_at" | "split_at_mut") && args.len() == 1)
         {
             let root = self.find(rv);
@@ -12375,6 +12406,23 @@ impl Inf<'_> {
                 }
             }
         }
+        // The first Extend impl can constrain an unknown receiver to
+        // Set<Set<T>> when both T and Set<T> are valid item patterns.
+        // Let later uses determine the receiver before selecting the impl.
+        if n == "extend" && avs.len() == 1 && tf.is_empty()
+            && let Some(id) = callee
+            && let sig = &prog.sigs[id as usize]
+            && sig.impl_trait.as_deref() == Some("Extend") && !prog.user_traits.contains("Extend")
+            && sig.ret == Ty::Unit && self.resolve(rv).is_none()
+            && let Some(item) = self.resolve(avs[0]).and_then(|arg| self.extend_item(arg))
+            && let Some(impls) = prog.impl_targs.get("Extend")
+            && impls.iter().filter(|(owner, args, generics)| {
+                Some(*owner) == sig.self_ty && matches!(args.as_slice(), [element]
+                    if prog.match_ty_exact(*element, item, &mut vec![None; *generics]))
+            }).nth(1).is_some()
+        {
+            return self.known(Ty::Unit);
+        }
         let callee = callee.map(|id| self.pick_by_trait_args(id, &avs, 1));
         if tf.is_empty() && let Some(id) = callee && self.result_overloads_of(id).is_some() {
             return self.apply_recv_overloaded(id, avs, rv);
@@ -12592,7 +12640,7 @@ impl Inf<'_> {
                 self.apply_recv(Some(id), avs, array)
             }
             // (the prelude's `__exr_slice_<n>(s, ..)`, its T the element: `Option<(&T, &[T])>`, `SliceSplitN<T, F>`)
-            "as_ptr_range" | "as_mut_ptr_range" | "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_inclusive" | "split_mut" | "splitn" | "rsplitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "utf8_chunks" | "escape_ascii"
+            "as_ptr_range" | "as_mut_ptr_range" | "split_first" | "split_first_mut" | "split_last" | "split_last_mut" | "split_at_checked" | "split_at_mut_checked" | "split_at_unchecked" | "split_at_mut_unchecked" | "split" | "rsplit" | "split_inclusive" | "split_mut" | "splitn" | "rsplitn" | "strip_prefix" | "strip_suffix" | "windows" | "chunks" | "chunks_exact" | "chunks_mut" | "chunks_exact_mut" | "rchunks" | "rchunks_exact" | "rchunks_mut" | "rchunks_exact_mut" | "utf8_chunks" | "escape_ascii" | "trim_ascii" | "trim_ascii_start" | "trim_ascii_end"
                 if self.prog.index.contains_key(&format!("__exr_slice_{n}")) =>
             {
                 let id = self.prog.index[&format!("__exr_slice_{n}")];

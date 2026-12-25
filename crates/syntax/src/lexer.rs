@@ -2645,6 +2645,25 @@ mod aliased {
         assert!(out.contains("{ d__helper() }"), "{out}");
     }
 
+    #[test]
+    fn each_glob_is_limited_by_the_importers_visibility() {
+        let src = "mod d {
+    pub mod p {
+        fn f() -> u32 { 1 }
+        pub mod inside {
+            use crate::facade::*;
+            pub fn call() -> u32 { f() }
+        }
+    }
+    pub mod other { pub fn f() -> u32 { 2 } }
+    pub mod facade { pub use crate::p::*; pub use crate::other::*; }
+}
+fn main() {}
+";
+        let out = ren(src);
+        assert!(out.contains("call() -> u32 { d__other__f() }"), "{out}");
+    }
+
     /// Review of #147 (2): a braced struct is a type only, so `T()` calls a globbed fn T; a call is in the value
     /// namespace (`facade::T()` with a type alias T and a fn T); a type alias's right-hand side is a type's place
     #[test]
@@ -2668,6 +2687,27 @@ mod aliased {
     /// A path to a module's private item still names it (the test harness calls `b::foo()` for a private
     /// `#[test] fn foo`; whether it may is E0603's check); a glob still brings only what is visible
     /// (tests/ui test-attrs/issue-52557.rs: `use a::*; use b::*;` with b's `foo` private is a's `foo`)
+    #[test]
+    fn pattern_paths_follow_prelude_reexports_in_a_wrapped_dependency() {
+        let src = "mod d {
+    pub mod exports {
+        pub use core::{option::Option::{Some, None}, result::Result::{Ok, Err}, ops::Range};
+    }
+}
+fn run(value: Option<u32>) -> Result<u32, u32> {
+    let ::d::exports::Range { start, end } = 0..10;
+    match value {
+        ::d::exports::Some(n) => ::d::exports::Ok(n + start),
+        ::d::exports::None => ::d::exports::Err(end),
+    }
+}
+";
+        let out = ren(src);
+        for path in ["ops::Range", "option::Option::Some", "option::Option::None", "result::Result::Ok", "result::Result::Err"] {
+            assert!(out.contains(&format!("core::{path}")), "{out}");
+        }
+    }
+
     #[test]
     fn a_path_names_a_private_item() {
         let src = "mod a {\n    pub fn foo() -> bool { true }\n}\nmod b {\n    fn foo() {}\n}\nuse a::*;\nuse b::*;\npub fn conflict() { let _: bool = foo(); }\nfn run() { b::foo(); }\nfn main() {}\n";
@@ -8835,6 +8875,12 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| !numeric_module_consts(w.as_bytes()).is_empty()) {
                 return true;
             }
+            if root_tail.is_some() && (stmt.contains("Option") && words().any(|w| matches!(w, "Some" | "None"))
+                || stmt.contains("Result") && words().any(|w| matches!(w, "Ok" | "Err"))
+                || stmt.contains("ops") && words().any(|w| w == "Range"))
+            {
+                return true;
+            }
             if stmt.contains("future") && words().any(|w| matches!(w, "Ready" | "Pending")) {
                 return true;
             }
@@ -10280,6 +10326,20 @@ fn rename_module_collisions_pass(
     }
     let variant_names: LSet<&[u8]> = variant_toks.iter().filter(|_| variant_aliases).map(|&i| tok(i)).collect();
     // (the namespaces of the names `use` imports: (scope, name) -> namespaces)
+    // Two named imports can bind the same identifier independently.
+    // Keep the first plain binding for unclassified uses and give the
+    // second the same namespace key used by split re-exports.
+    fn import_key(bindings: &mut LMap<(usize, Vec<u8>), u8>, scope: usize, local: Vec<u8>, ns: u8) -> Vec<u8> {
+        let key = (scope, local.clone());
+        if (ns == NS_TYPE || ns == NS_VALUE) && bindings.get(&key) == Some(&(NS_ANY ^ ns)) {
+            let split = ns_key(&local, ns);
+            bindings.insert((scope, split.clone()), ns);
+            split
+        } else {
+            bindings.insert(key, ns);
+            local
+        }
+    }
     let mut import_ns: LMap<(usize, Vec<u8>), u8> = LMap::default();
     let mut import_pub: Vec<(usize, Vec<u8>)> = vec![];
     // A variant's owner can itself be a type import, including a subsequent use or a re-export.
@@ -10546,8 +10606,8 @@ fn rename_module_collisions_pass(
         let mut add = |local: Vec<u8>, nn: Vec<u8>, ns: u8| match in_block {
             Some((o, c)) => block_imports.push((o, c, local, nn, sc, ns)),
             None => {
-                import_ns.insert((sc, local.clone()), ns);
-                imports.push((sc, local, nn));
+                let key = import_key(&mut import_ns, sc, local, ns);
+                imports.push((sc, key, nn));
             }
         };
         // Inner globs can shadow either name brought in by an enclosing standard glob.
@@ -10662,6 +10722,20 @@ fn rename_module_collisions_pass(
             let std_item = matches!(mpath[0].as_slice(), b"std" | b"core" | b"alloc")
                 && (!path.get(1).is_some_and(|p| p == b"sync" || p == b"future" || p == b"hint") || use_lead(k)
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
+            // Exported macros refer back to these patterns through the
+            // defining crate, even if the re-export keeps the original name.
+            if std_item && reexport && in_block.is_none() && matches!(mpath[0].as_slice(), b"std" | b"core") {
+                let ns = match (&mpath[1..], name[0].as_slice()) {
+                    ([m, ty], b"Some" | b"None") if m == b"option" && ty == b"Option" => NS_VALUE,
+                    ([m, ty], b"Ok" | b"Err") if m == b"result" && ty == b"Result" => NS_VALUE,
+                    ([m], b"Range") if m == b"ops" => NS_TYPE,
+                    _ => 0,
+                };
+                if ns != 0 {
+                    add(local, path.join(b"::".as_slice()), ns);
+                    continue;
+                }
+            }
             if std_item && reexport && in_block.is_none() && name[0].starts_with(b"__")
                 && let Some(original) = standard_type_export(&mpath[mpath.len() - 1], &name[0])
             {
@@ -10841,9 +10915,22 @@ fn rename_module_collisions_pass(
             //  name taken again in the next, with both. syn's `use crate::{Ident}` of the root's `pub use
             //  crate::ident::Ident;`, a fn there and proc_macro2's struct, whose struct the root's `Ident#t` names)
             let found_now: Vec<(usize, Vec<u8>)> = hits.iter().map(|h| (h.0 .0, h.0 .1.clone())).collect();
+            // A glob can give an answer before an explicit re-export
+            // of the same name is ready. Resolve the upstream imports
+            // first, including when the explicit chain takes several rounds.
+            let mut waiting = LSet::default();
+            if !names.adj.is_empty() {
+                for p in rest.iter().chain(hits.iter().map(|h| &h.0)) {
+                    if p.4.is_none() && names.adj.contains_key(&p.0) {
+                        waiting.insert((p.0, p.1.clone()));
+                    }
+                }
+            }
+            let provisional = |m: usize, name: &[u8]| !waiting.is_empty() && waiting.contains(&(m, name.to_vec()));
+            let progress = hits.iter().any(|(p, ..)| !provisional(p.2, &p.3));
             for (p, nn, ns, second) in hits {
                 let defer = second.is_none() && p.5 == NS_ANY && (ns == NS_TYPE || ns == NS_VALUE) && found_now.contains(&(p.2, ns_key(&p.3, NS_ANY ^ ns)));
-                if defer {
+                if defer || progress && provisional(p.2, &p.3) {
                     rest.push(p);
                     continue;
                 }
@@ -10958,8 +11045,8 @@ fn rename_module_collisions_pass(
             match p.4 {
                 Some((o, c)) => block_imports.push((o, c, p.1, nn, p.0, ns)),
                 None => {
-                    import_ns.insert((p.0, p.1.clone()), ns);
-                    imports.push((p.0, p.1, nn));
+                    let key = import_key(&mut import_ns, p.0, p.1, ns);
+                    imports.push((p.0, key, nn));
                 }
             }
         }
@@ -11177,6 +11264,24 @@ fn rename_module_collisions_pass(
         // the capture names the item as a path would. Only a name in upper case: a lower-case capture is far more often
         // a local, which this pass does not see inside the string)
         if toks[k].0 == 2 && !skip[k] && matches!(s[toks[k].1], b'"' | b'r') && format_string_arg(&toks, s, k) {
+            // In format!("{item}", item = item()) only the call names a
+            // module item. Explicit labels also shadow implicit captures.
+            let mut labels = Vec::new();
+            let mut depth = 0;
+            for j in k + 1..toks.len() {
+                match tok(j) {
+                    b"(" | b"[" | b"{" => depth += 1,
+                    b")" | b"]" | b"}" if depth == 0 => break,
+                    b")" | b"]" | b"}" => depth -= 1,
+                    b"," if depth == 0 && j + 3 < toks.len() && toks[j + 1].0 == 0
+                        && is_sym(j + 2, b'=') && !is_sym(j + 3, b'=') =>
+                    {
+                        skip[j + 1] = true;
+                        labels.push(tok(j + 1));
+                    }
+                    _ => {}
+                }
+            }
             let lit = tok(k);
             let mut out: Vec<u8> = Vec::with_capacity(lit.len());
             let (mut i, mut changed) = (0, false);
@@ -11192,7 +11297,9 @@ fn rename_module_collisions_pass(
                     while e < lit.len() && is_ident_cont(lit[e]) {
                         e += 1;
                     }
-                    if matches!(lit.get(e), Some(b'}') | Some(b':')) && interest.contains(&name_hash(&lit[st..e])) {
+                    if matches!(lit.get(e), Some(b'}') | Some(b':')) && interest.contains(&name_hash(&lit[st..e]))
+                        && !labels.contains(&&lit[st..e])
+                    {
                         // (a block's import of the name first, the nearest, as for a name written as a path)
                         let (sc, name) = (scope_of(k), &lit[st..e]);
                         let local = local_value_block(name, k, sc);
@@ -12736,6 +12843,20 @@ impl<'a> Names<'a> {
         t == usize::MAX || (viewer != usize::MAX && self.mods[viewer].0.starts_with(&self.mods[t].0))
     }
 
+    /// A private item must be visible to the caller and to each module
+    /// importing it. Their common ancestor has exactly that visibility.
+    fn glob_viewer(&self, viewer: usize, importer: usize) -> usize {
+        if viewer == importer || self.within(importer, viewer) { return viewer; }
+        let mut node = self.trie.node(importer);
+        while node != ModTrie::ROOT {
+            if let Some(owner) = self.trie.module[node as usize] && self.within(viewer, owner) {
+                return owner;
+            }
+            node = self.trie.parent(node);
+        }
+        usize::MAX
+    }
+
     /// m's child module seg, or one m imports by name (glibc's `bits` has `pub(crate) use super::sysdeps::..::{types};`),
     /// that viewer sees
     fn child(&self, viewer: usize, m: usize, seg: &[u8]) -> Option<usize> {
@@ -12817,6 +12938,7 @@ impl<'a> Names<'a> {
         self.modules.borrow_mut().insert(key.clone(), ModHit::None);
         let mut found = ModHit::None;
         let inner = self.within(viewer, m);
+        let viewer = self.glob_viewer(viewer, m);
         for entry in globs.iter().filter(|entry| inner || self.vis.globs.contains(entry)) {
             let t = entry.1;
             let r = match self.child(viewer, t, seg) {
@@ -12905,6 +13027,7 @@ impl<'a> Names<'a> {
         self.items.borrow_mut().insert(key.clone(), GlobHit::None);
         let mut found = GlobHit::None;
         let inner = self.within(viewer, m);
+        let viewer = self.glob_viewer(viewer, m);
         for entry in globs.iter().filter(|entry| inner || self.vis.globs.contains(entry)) {
             let r = self.item_at(viewer, entry.1, n, want);
             if !add_hit(&mut found, r) {

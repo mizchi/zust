@@ -1062,6 +1062,13 @@ impl Cx<'_> {
         if qself.is_none() && path.segs.len() == 1 || !self.prog.index.contains_key("__exr_default") {
             return Ok(None);
         }
+        // A user trait may declare a constructor named default, including
+        // a private trait called Default. Let normal trait dispatch select it.
+        if qself.is_none() && let [owner, _] = path.segs.as_slice()
+            && self.prog.user_traits.contains(&owner.name)
+        {
+            return Ok(None);
+        }
         // For `X::default()`, if X has its own default (a hand-written impl Default for X / its own fn), call it
         // (but not an impl for another instance of X: in bstr's `impl Default for Box<BStr>`, `Box::default()` where a
         // `Box<[u8]>` is expected is std's)

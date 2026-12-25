@@ -180,6 +180,23 @@ impl Cx<'_> {
             || self.prog.structs[sid as usize].args.iter().any(|&a| matches!(a, Ty::Struct(x) if self.copies_items(x, depth + 1)))
     }
 
+    /// A collected item can contain a closure, but it cannot contain
+    /// the predicate of a Filter in the consumed adapter chain.
+    fn collected_predicates(&self, mut recv: &Expr) -> Vec<usize> {
+        let mut predicates = Vec::new();
+        while let Expr::MethodCall(inner, method, _, args, _) = strip_paren(recv) {
+            let Some(Ty::Struct(sid)) = self.peek(recv) else { break };
+            let adapter = crate::prelude::unrenamed(self.std_struct_name(sid));
+            match (method.as_str(), adapter, args.as_slice()) {
+                ("filter", "Filter", [callback]) => predicates.push(strip_paren(callback) as *const Expr as usize),
+                ("map", "Map", [_]) | ("filter_map", "FilterMap", [_]) => {}
+                _ => break,
+            }
+            recv = inner;
+        }
+        predicates
+    }
+
     /// Locate the vector storage borrows from which this map only copies items.
     fn collected_map_slots(&self, recv: &Expr) -> Vec<(borrowck::BPlace, Sp)> {
         let prelude = |e| self.peek(e).and_then(|ty| match ty {
@@ -187,7 +204,9 @@ impl Cx<'_> {
             _ => None,
         });
         let Expr::MethodCall(iter, method, _, args, _) = strip_paren(recv) else { return vec![] };
-        if method != "map" || prelude(recv) != Some("Map") || self.own_collect(iter, "map") {
+        if !matches!((method.as_str(), prelude(recv)), ("map", Some("Map")) | ("filter_map", Some("FilterMap")))
+            || self.own_collect(iter, method)
+        {
             return vec![];
         }
         let [closure] = args.as_slice() else { return vec![] };
@@ -215,13 +234,47 @@ impl Cx<'_> {
             }
             let Ty::Struct(sid) = self.peek(vector)? else { return None };
             let [item] = self.prog.structs[sid as usize].args.as_slice() else { return None };
-            if !copied && !(matches!(item, Ty::Ref(false, _)) && self.map_copies_shared_ref(pattern, body, *item)) {
+            if !copied && !(matches!(item, Ty::Ref(false, _)) && self.map_copies_shared_ref(pattern, body, *item))
+                && !(borrowck::is_proven_copy(self.prog, *item) && self.map_removes_by_key(pattern, body))
+            {
                 return None;
             }
             let (place, _) = self.bk_place(vector)?;
             let pos = err_pos(vector);
             (pos.line != 0).then_some((place, pos))
         }).collect()
+    }
+
+    /// Standard map removal returns the stored value. A key made of
+    /// local reads and copies cannot contribute a loan to that value.
+    pub(super) fn removal_receiver<'b>(&self, body: &'b Expr) -> Option<&'b str> {
+        let Expr::MethodCall(map, method, _, args, _) = strip_paren(body) else { return None };
+        let [key] = args.as_slice() else { return None };
+        let Expr::Path(None, path) = strip_paren(map) else { return None };
+        let receiver = ident_of(path)?;
+        let Expr::Ref(false, value) = strip_paren(key) else { return None };
+        let read = |arg: &Expr| {
+            let arg = match strip_paren(arg) {
+                Expr::Unary(op, item, _) if op == "*" => strip_paren(item),
+                other => other,
+            };
+            matches!(arg, Expr::Path(None, p) if ident_of(p).is_some_and(|n| n != receiver))
+        };
+        if !match strip_paren(value) {
+            Expr::Tuple(items) => items.iter().all(read),
+            other => read(other),
+        } {
+            return None;
+        }
+        (method == "remove" && !self.own_collect(map, method)
+            && matches!(self.peek(map), Some(Ty::Struct(sid))
+                if matches!(crate::prelude::unrenamed(self.std_struct_name(sid)), "HashMap" | "BTreeMap")))
+            .then_some(receiver)
+    }
+
+    fn map_removes_by_key(&self, pattern: &Pat, body: &Expr) -> bool {
+        let Pat::Ident(false, _, name, None) = pattern else { return false };
+        self.removal_receiver(body).is_some_and(|receiver| receiver != name)
     }
 
     /// The callback reads an `&&T` only by copying the inner `&T`.
@@ -888,17 +941,22 @@ impl Cx<'_> {
         } else {
             None
         };
-        let map_slots = if self.bk_on()
+        let (map_slots, predicates) = if self.bk_on()
             && let Expr::MethodCall(recv, method, _, args, _) = e
             && method == "collect" && args.is_empty()
         {
             let slots = self.collected_map_slots(recv);
-            if !slots.is_empty() && self.own_collect(recv, method) { vec![] } else { slots }
+            let predicates = self.collected_predicates(recv);
+            if (!slots.is_empty() || !predicates.is_empty()) && self.own_collect(recv, method) {
+                (vec![], vec![])
+            } else {
+                (slots, predicates)
+            }
         } else {
-            vec![]
+            (vec![], vec![])
         };
         let map_first_loan = self.bk.loans.len();
-        if copy_out.is_some() || drained_from.is_some() || !map_slots.is_empty() {
+        if copy_out.is_some() || drained_from.is_some() || !map_slots.is_empty() || !predicates.is_empty() {
             self.bk_frame();
         }
         // (a method call is a value: a `&mut` place around it (`&mut *s.0.borrow_mut()`) does not make its receiver a
@@ -939,8 +997,15 @@ impl Cx<'_> {
                 }
                 self.bk.src(source);
             }
-        } else if copy_out.is_some() || !map_slots.is_empty() {
+        } else if copy_out.is_some() || !map_slots.is_empty() || !predicates.is_empty() {
             let mut srcs = self.bk.frames.pop().unwrap_or_default();
+            let mut loans = Vec::new();
+            if !predicates.is_empty() && r.as_ref().is_ok_and(|&(_, ty)| matches!(ty, Ty::Struct(sid)
+                if matches!(crate::prelude::unrenamed(self.std_struct_name(sid)), "Vec" | "BTreeMap" | "HashMap")))
+            {
+                loans.extend(predicates.iter().filter_map(|key| self.bk.cap_loans.get(key)).flatten()
+                    .copied().filter(|&id| id as usize >= map_first_loan));
+            }
             let collected_vec = |ty| {
                 let Ty::Struct(sid) = ty else { return false };
                 let sid = match crate::prelude::unrenamed(self.std_struct_name(sid)) {
@@ -954,17 +1019,17 @@ impl Cx<'_> {
                 crate::prelude::unrenamed(self.std_struct_name(sid)) == "Vec"
             };
             if !map_slots.is_empty() && r.as_ref().is_ok_and(|&(_, ty)| collected_vec(ty)) {
-                let loans: Vec<u32> = map_slots.iter().filter_map(|(place, pos)| {
+                loans.extend(map_slots.iter().filter_map(|(place, pos)| {
                     let mut candidates = self.bk.loans.iter().enumerate().skip(map_first_loan).filter(|(_, loan)| {
                         !loan.mutable && !loan.capture && *place == loan.place && *pos == loan.sp
                     });
                     let (id, _) = candidates.next()?;
                     candidates.next().is_none().then_some(id as u32)
-                }).collect();
+                }));
+            }
+            if !loans.is_empty() {
                 srcs.retain(|src| !matches!(src, borrowck::Src::Loan(id) if loans.contains(id)));
-                if !loans.is_empty() {
-                    self.bk.call_result_excluded_loans.insert(e as *const Expr as usize, loans);
-                }
+                self.bk.call_result_excluded_loans.insert(e as *const Expr as usize, loans);
             }
             // (an iterator's item: the result's type, or what its `Option` holds, when it is not the iterator itself)
             let u = copy_out.and_then(|u| u.or_else(|| match r.as_ref().ok().map(|x| x.1) {
@@ -2178,6 +2243,16 @@ impl Cx<'_> {
         // trait its `impl for &mut T` takes, hyper-timeout's ReadFut beside tokio's `impl AsyncRead for &mut T`)
         let param = match self.gen_ty(recv, 0).and_then(|ty| self.prog.pinned_reference(ty)).map(|(m, t)| (m, self.strip_refs(t))) {
             Some((_, Ty::Param(k))) => k,
+            // A projection can return a struct holding Pin<&mut F>. Look up
+            // the field on the declared result before substituting F.
+            _ if let Expr::Field(base, field, _) = strip_paren(recv)
+                && let Expr::MethodCall(receiver, method, generics, args, _) = strip_paren(base)
+                && generics.is_empty()
+                && let Some(declared) = self.declared_pinned_receiver(receiver)
+                && let Some((_, target)) = self.prog.pinned_reference(declared)
+                && let Some(Ty::Struct(result)) = self.inherent_result_for(target, method, args.len())
+                && let Some((ty, _)) = self.prog.field(self.prog.base_of(result), field)
+                && let Some((_, Ty::Param(k))) = self.prog.pinned_reference(self.prog.subst(ty, &self.prog.structs[result as usize].args)) => k,
             _ if let Expr::MethodCall(receiver, method, generics, args, _) = strip_paren(recv)
                 && generics.is_empty()
                 && let Some(declared) = self.declared_pinned_receiver(receiver)
@@ -2402,7 +2477,11 @@ impl Cx<'_> {
             if !hit {
                 continue;
             }
-            for b in bs {
+            // A default method may rely on `Self: Into<T>` even if
+            // the only visible From impl imposes stronger bounds.
+            let inherited = sig.trait_of.as_deref().filter(|_| g == "Self")
+                .and_then(|tr| self.prog.trait_super_args.get(tr));
+            for b in bs.iter().chain(inherited.into_iter().flat_map(|(_, bounds)| bounds)) {
                 let n = b.split('<').next().unwrap_or(b).trim();
                 if n.rsplit("::").next() != Some(trait_name) || !b.contains('<') {
                     continue;
@@ -2940,7 +3019,13 @@ impl Cx<'_> {
                 Ok(None) => return err(msp.at, format!("no method named `{method}` found for type `OsStr` in the current scope (E0599)")),
                 Err(()) => return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")),
             };
-            let args: Vec<_> = std::iter::once(recv.as_ref()).chain(margs.iter()).collect();
+            // Autoref before coercing an owned OsString to the shared OsStr receiver.
+            let receiver = if matches!(self.peek(recv), Some(Ty::Struct(_))) {
+                self.keep_expr(Expr::Ref(false, recv.clone()))
+            } else {
+                recv.as_ref()
+            };
+            let args: Vec<_> = std::iter::once(receiver).chain(margs.iter()).collect();
             let tf = (!gargs.is_empty()).then_some(gargs.as_slice());
             let previous = self.keep_overload.replace(Some(id));
             let result = self.call_fn(id, None, &args, tf, expected, msp.at);
@@ -6690,6 +6775,11 @@ impl Cx<'_> {
         let pin_self = |t: Ty| matches!(t, Ty::Struct(s) if prog.structs[prog.base_of(s) as usize].name == "Pin"
             && prog.struct_item.get(prog.base_of(s) as usize).is_some_and(|&i| i >= prog.prelude_from));
         let no_pin_self = self.user_code && pin_base.is_none() && !matches!(p0_ty, Ty::Ref(_, i) if pin_self(*i));
+        let pinned_inherent = pin_target_method.is_some_and(|(_, method)| method.is_ok_and(|id| {
+            let sig = &prog.sigs[id as usize];
+            sig.impl_trait.is_none() && sig.trait_of.is_none()
+        }));
+        let declared_pin_bounds = pinned_inherent.then(|| self.pinned_bounds(recv)).flatten().map(<[_]>::to_vec);
         let fits_pin = |id: u32, owner: u32| {
             let sig = &prog.sigs[id as usize];
             let Some(pin) = pin_base else {
@@ -6697,6 +6787,13 @@ impl Cx<'_> {
             };
             match sig.params.first().copied() {
                 Some(t @ Ty::Struct(s)) if prog.base_of(s) == pin => {
+                    // A blanket trait method on Pin must not hide a pointee's
+                    // inherent method taking that very Pin by value.
+                    if pinned_inherent && prog.base_of(owner) == pin && let Some(tr) = &sig.impl_trait
+                        && !declared_pin_bounds.as_ref().is_some_and(|bounds| bounds.iter().any(|b| b.split('<').next().unwrap_or(b).trim() == tr))
+                    {
+                        return false;
+                    }
                     // The original Pin receiver step already checked concrete methods on this pointee.
                     if sig.trait_of.is_none() && pin_target.is_some_and(|(_, target)| target == owner || (sig.impl_trait.is_some() && pin_target_method.is_some() && prog.base_of(target) == pin))
                         && pin_target_method != Some((owner, Ok(id)))
@@ -9572,7 +9669,7 @@ impl Cx<'_> {
                     && prog.item_of.get(c as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)
                     && match s.self_ty {
                         // Consider extension methods only when their trait may hold for this receiver.
-                        Some(Ty::Param(_)) | None if m == "collect" => {
+                        Some(Ty::Param(_)) | None if matches!(m, "collect" | "filter_map") => {
                             s.trait_of.as_deref().or(s.impl_trait.as_deref()).is_none_or(|tr| {
                                 !prog.tdb.excludes_rigid(prog, base, tr)
                             })
@@ -17018,7 +17115,16 @@ impl Cx<'_> {
                     }
                 }
             }
-            if let (Some((bps, bret)), Expr::Closure(..)) = (&fb, strip_paren(a)) {
+            // Macro expansions can wrap the callback in a block. A sole
+            // tail expression receives the same callable bound, with no
+            // preceding statement that could consume its closure hint.
+            let mut callback = strip_paren(a);
+            while let Expr::Block(None, false, block) = callback
+                && let [Stmt::Expr(tail, false)] = block.stmts.as_slice()
+            {
+                callback = strip_paren(tail);
+            }
+            if let (Some((bps, bret)), Expr::Closure(..)) = (&fb, callback) {
                 let ps: Vec<_> = bps.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect();
                 // A speculative result can supply a closure instance before the
                 // receiver fixes the bound's argument types. Infer it again if they differ.
@@ -17133,8 +17239,7 @@ impl Cx<'_> {
                 && sig0.ret_from & crate::types::OPAQUE_FROM == 0
                 && matches!(pt, Ty::Param(k) if !names_param(self.prog, sig0.ret, k, 0));
             let callback_output = takes_callback && borrowck::holds_no_closure(self.prog, self.prog.partial_subst(sig0.ret, &sol));
-            // Keep the result's loans, including any closure it holds. End only the
-            // borrow needed to invoke a captureless receiver inside the callback.
+            // Eager map consumes this callback even when its result holds another closure.
             let eager_map = takes_callback
                 && matches!(self.prog.names[id as usize].as_str(),
                     "Option::map" | "Result::map" | "__p_Option::map" | "__p_Result::map")
@@ -17245,7 +17350,9 @@ impl Cx<'_> {
                         if excluded || eager_only {
                             continue;
                         }
-                        let source = if filter_callback_captures { self.bk_unconfined(source) } else { Some(source) };
+                        let consumed = eager_map && matches!(source, borrowck::Src::Loan(loan)
+                            if self.bk.confined.get(&loan).is_some_and(|&owner| r.as_ref().is_ok_and(|value| value.1 == Ty::Struct(owner))));
+                        let source = if filter_callback_captures || consumed { self.bk_unconfined(source) } else { Some(source) };
                         if let Some(source) = source {
                             // A returned call can carry the callback's output even though
                             // the callback type itself does not occur in the result.
@@ -17948,8 +18055,18 @@ impl Cx<'_> {
             for &k in ks {
                 if let Some(t) = sol0.get(k).copied().flatten() {
                     if self.prog.maybe_unsized(t) {
-                        let n = crate::traits::display_ty(self.prog, t);
-                        return Err(self.at(span, format!("the size for values of type `{n}` cannot be known at compilation time {}", crate::traits::SOLVED_NO)));
+                        let written = turbofish.and_then(|args| {
+                            let arg = args.iter().filter(|a| !matches!(a, GArg::Lifetime(_))).nth(k)?;
+                            let GArg::Ty(ty) = arg else { return None };
+                            Some(ty)
+                        });
+                        let at = written.and_then(crate::wf::pos_of).unwrap_or(span);
+                        let n = match written {
+                            Some(crate::parse::Ty::Path(None, path)) if let Some(name) = ident_of(path)
+                                && self.env.params.iter().any(|(param, value)| param == name && *value == t) => name.to_string(),
+                            _ => crate::traits::display_ty(self.prog, t),
+                        };
+                        return Err(self.at(at, format!("the size for values of type `{n}` cannot be known at compilation time {}", crate::traits::SOLVED_NO)));
                     }
                 }
             }

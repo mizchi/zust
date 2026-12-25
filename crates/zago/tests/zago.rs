@@ -1590,6 +1590,18 @@ fn main() {
 fn zustc_proc_macro_worker_runs_serde_derive() {
     let sc = Scratch::new("proc-macro-worker-serde-derive");
     copy_dir(&repo().join("cratebench/realworld/apps/derive"), &sc.0);
+    // Parsing an empty literal returns Some((empty content, empty suffix)).
+    // A null data pointer in the first Box<str> used to turn that into None.
+    let main = sc.0.join("src/main.rs");
+    let mut source = std::fs::read_to_string(&main).unwrap();
+    source.push_str(r#"
+#[derive(Serialize, Deserialize)]
+pub struct ExplicitBounds {
+    #[serde(bound = "")]
+    pub value: u8,
+}
+"#);
+    std::fs::write(main, source).unwrap();
     let manifest = sc.0.join("Cargo.toml");
     let (ok, _, err) = cargo(&["fetch", "--locked"], &manifest, &sc.0.join("cargo"));
     assert!(ok, "cargo fetch: {err}");

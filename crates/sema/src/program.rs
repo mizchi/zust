@@ -26,7 +26,28 @@ pub const TEST_ENTRY: &str = "__zust_test_entry";
 
 /// A pre-2021 bare trait path keeps its lifetime arguments in the region summary.
 /// Once its name resolves to a trait, use the same type and slots as an explicit dyn object.
-fn bare_sig_lifetimes(aliases: &FxMap<String, (Vec<String>, TySyn)>, syn: &TySyn, ty: &mut Ty, slots: &mut Vec<u8>, lts: &[String]) {
+fn bare_sig_lifetimes(prog: &Program, syn: &TySyn, ty: &mut Ty, slots: &mut Vec<u8>, lts: &[String]) {
+    // Option has an elided ADT slot before its sole argument. Resolve
+    // the inner pointer as in a direct signature and preserve that slot.
+    if let (TySyn::App(path, args), Ty::Struct(sid)) = (syn, *ty)
+        && path == "Option" && let [arg] = args.as_slice()
+        && slots.first() == Some(&crate::types::R_ELIDED_ADT)
+        && let base = prog.base_of(sid)
+        && prog.struct_index.get("Option") == Some(&base)
+        && prog.struct_item.get(base as usize).is_some_and(|&item| item >= prog.std_items_from)
+        && let &[item] = prog.structs[sid as usize].args.as_slice()
+        && matches!(item, Ty::Ref(_, Ty::Dyn(_)) | Ty::Ptr(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)))
+    {
+        let mut resolved = item;
+        let mut inner_slots = slots[1..].to_vec();
+        bare_sig_lifetimes(prog, arg, &mut resolved, &mut inner_slots, lts);
+        if resolved != item && let Ok(id) = prog.instantiate(base, vec![resolved]) {
+            *ty = Ty::Struct(id);
+            slots.truncate(1);
+            slots.extend(inner_slots);
+        }
+        return;
+    }
     let (name, inner, offset) = match (syn, *ty) {
         (TySyn::Ref(_, inner), Ty::Ref(_, Ty::Dyn(n))) => (n, inner.as_ref(), 1),
         (TySyn::Ptr(_, inner), Ty::Ptr(_, Ty::Dyn(n))) => (n, inner.as_ref(), 0),
@@ -36,7 +57,7 @@ fn bare_sig_lifetimes(aliases: &FxMap<String, (Vec<String>, TySyn)>, syn: &TySyn
     let TySyn::Named(written) = inner else { return };
     // An alias already resolves to a complete type. Its written lifetime
     // arguments belong to the alias and must not be appended to the object.
-    if aliases.contains_key(written) || name.contains(['<', '+', ' ']) { return; }
+    if prog.aliases.contains_key(written) || name.contains(['<', '+', ' ']) { return; }
     let Some(codes) = slots.get(offset..).filter(|c| !c.is_empty()) else { return };
     let names: Option<Vec<&str>> = codes.iter().map(|&c| match c {
         R_STATIC => Some("'static"), R_ELIDED => Some("'_"), _ => lts.get(c as usize).map(String::as_str),
@@ -7295,13 +7316,17 @@ impl Program {
                     });
                     f.ret_from = f.ret_from & !crate::types::SELF_PROJ_FROM | borrows as u64;
                 }
-                if p.edition < 2021 {
-                    let f = p.sigs.last_mut().unwrap();
-                    if let Some(r) = f.regions.as_mut().and_then(std::sync::Arc::get_mut) {
-                        for ((syn, ty), slots) in ss.params.iter().zip(&mut f.params).chain(std::iter::once((&ss.ret, &mut f.ret))).zip(&mut r.slots) {
-                            bare_sig_lifetimes(&p.aliases, syn, ty, slots, &r.lts);
+                if p.edition < 2021 && let Some(mut regions) = p.sigs.last_mut().unwrap().regions.take() {
+                    if let Some(r) = std::sync::Arc::get_mut(&mut regions) {
+                        for (i, (syn, slots)) in ss.params.iter().chain([&ss.ret]).zip(&mut r.slots).enumerate() {
+                            let f = p.sigs.last().unwrap();
+                            let mut ty = f.params.get(i).copied().unwrap_or(f.ret);
+                            bare_sig_lifetimes(&p, syn, &mut ty, slots, &r.lts);
+                            let f = p.sigs.last_mut().unwrap();
+                            *f.params.get_mut(i).unwrap_or(&mut f.ret) = ty;
                         }
                     }
+                    p.sigs.last_mut().unwrap().regions = Some(regions);
                 }
                 if ss.panic_handler {
                     p.panic_handler = Some(p.names.len() as u32 - 1);
@@ -10966,7 +10991,12 @@ impl Program {
                 .or_else(|| self.struct_index.get(x).filter(|&&xs| self.structs[xs as usize].generics.is_empty()).copied().map(Ty::Struct))
                 .or_else(|| Ty::prim(x))
                 .or_else(|| {
-                    if !x.contains('<') { return None; }
+                    // A bare generic name can still be a complete target, e.g.
+                    // Into<Maybe> for enum Maybe<T = Value>. Resolve its defaults
+                    // before matching From, Into or the reflexive conversion.
+                    if !x.contains('<') && !self.struct_index.get(x).is_some_and(|id| self.struct_defaults.contains_key(id)) {
+                        return None;
+                    }
                     let (_, args) = crate::ast_summary::bound_args(tr)?;
                     let [arg] = args.as_slice() else { return None };
                     self.resolve(arg).ok()

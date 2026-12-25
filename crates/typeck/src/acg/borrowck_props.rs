@@ -120,7 +120,7 @@ fn join_is_the_union_and_reports_changes() {
     for a0 in &all {
         for b in &all {
             let mut a = a0.clone();
-            let ch = a.join(b);
+            let ch = a.join(b, &mut [0; 16]);
             assert!(well_formed(&a), "{a0:?} join {b:?} = {a:?}");
             let (sa, so, sb) = (sets(&a), sets(a0), sets(b));
             for i in 0..5 {
@@ -131,9 +131,9 @@ fn join_is_the_union_and_reports_changes() {
                 assert_eq!(sa, so, "{a0:?} join {b:?}");
             }
             // (and the loop stops: joining b, or a itself, again reports no change)
-            assert!(!a.join(b), "{a0:?} join {b:?} twice");
+            assert!(!a.join(b, &mut [0; 16]), "{a0:?} join {b:?} twice");
             let c = a.clone();
-            assert!(!a.join(&c));
+            assert!(!a.join(&c, &mut [0; 16]));
             n += 1;
         }
     }
@@ -233,4 +233,36 @@ fn fixpoint_does_not_give_up() {
     let e = bk.check(4, false).expect("E0506 not found");
     assert_eq!(e.sp, sp(1000), "{}", e.msg);
     assert!(e.msg.contains("because it is borrowed"), "{}", e.msg);
+}
+
+#[test]
+fn large_joins_preserve_order_and_ignore_stale_indices() {
+    let mut slots = [usize::MAX; 48];
+    for start in [16, 0, 8] {
+        let mut a = State::default();
+        let mut b = State::default();
+        a.holds = (start..start + 24).map(|l| (l, vec![2])).collect();
+        b.holds = (0..32).rev().map(|l| (l, vec![1, 2])).collect();
+        let mut expected = a.holds.clone();
+        for (local, loans) in &b.holds {
+            match expected.iter_mut().find(|h| h.0 == *local) {
+                Some(h) => h.1.clone_from(loans),
+                None => expected.push((*local, loans.clone())),
+            }
+        }
+        assert!(a.join(&b, &mut slots));
+        assert_eq!(a.holds, expected);
+        assert!(!a.join(&b, &mut slots));
+        assert_eq!(a.holds, expected);
+    }
+}
+
+#[test]
+fn reverse_postorder_ranks_diamond_and_loop_header() {
+    let edges: &[&[usize]] = &[&[1, 2], &[3], &[3], &[4, 5], &[3], &[], &[]];
+    let rank = super::block_rpo(edges.len(), false, &|i| edges[i]);
+    for (a, b) in [(0, 1), (0, 2), (1, 3), (2, 3), (3, 4), (3, 5)] {
+        assert!(rank[a] < rank[b]);
+    }
+    assert_eq!(rank[6], usize::MAX);
 }

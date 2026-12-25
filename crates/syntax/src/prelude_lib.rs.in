@@ -143,6 +143,25 @@ fn __exr_fnref_mut3<F, A, B, C, R>(f: &mut F, a: A, b: B, c: C) -> R {
     (*f)(a, b, c)
 }
 
+// FnOnce owns the inner Box. The outer call frees its storage after
+// invoking the shim, without dropping the moved-out value a second time.
+fn __exr_fnref_once0<F, R>(f: *mut F) -> R {
+    let inner = unsafe { f.read() };
+    inner()
+}
+fn __exr_fnref_once1<F, A, R>(f: *mut F, a: A) -> R {
+    let inner = unsafe { f.read() };
+    inner(a)
+}
+fn __exr_fnref_once2<F, A, B, R>(f: *mut F, a: A, b: B) -> R {
+    let inner = unsafe { f.read() };
+    inner(a, b)
+}
+fn __exr_fnref_once3<F, A, B, C, R>(f: *mut F, a: A, b: B, c: C) -> R {
+    let inner = unsafe { f.read() };
+    inner(a, b, c)
+}
+
 // core::cmp / core::mem / core::ptr の関数。ユーザが同じ名前の関数を定義してもぶつからないよう
 // `__core_` を付けて置き、`core::cmp::max` などのパス (と未定義の名前) からだけ引く
 pub fn __core_min<T: Ord>(a: T, b: T) -> T {
@@ -2132,9 +2151,12 @@ impl<T: Ord> Vec<T> {
 impl<T> Vec<T> {
     // (the buffer becomes the Box's: a Box<[T]> is its (pointer, length) and frees the pointer)
     pub fn into_boxed_slice(self) -> Box<[T]> {
+        // A null pointer is the None niche, even inside a tuple.
+        // Match the aligned dangling pointer used by Box<[T]>::default.
         let p = self.ptr;
         let n = self.len;
         __core_forget(self);
+        let p = if p.is_null() { core::mem::align_of::<T>() as *mut T } else { p };
         unsafe { __core_transmute::<(*mut T, usize), Box<[T]>>((p, n)) }
     }
     pub fn fill_with<F: FnMut() -> T>(&mut self, make: F) {
@@ -4026,6 +4048,7 @@ pub fn __exr_box_slice_into_vec<T>(boxed: Box<[T]>) -> Vec<T> {
 // (`Box<str>::into_string` (zustc lowers the call to it): the bytes back as a String, their length its capacity)
 pub fn __exr_boxstr_into_string(b: Box<str>) -> String {
     let (p, n) = unsafe { __core_transmute::<Box<str>, (*mut u8, usize)>(b) };
+    let p = if n == 0 && p as usize == 1 { 0 as *mut u8 } else { p };
     String { vec: Vec { ptr: p, cap: n, len: n } }
 }
 
@@ -4418,6 +4441,7 @@ impl String {
         let p = self.vec.ptr;
         let n = self.vec.len;
         __core_forget(self);
+        let p = if p.is_null() { 1 as *mut u8 } else { p };
         unsafe { __core_transmute::<(*mut u8, usize), Box<str>>((p, n)) }
     }
     // (any range of usize, `s.replace_range(..n, "")` too (iana-time-zone))
@@ -4517,6 +4541,9 @@ impl String {
     /// `ToOwned` of a String (its `Clone`): `lib.to_owned()` with `lib: &String`
     pub fn to_owned(&self) -> String {
         self.clone()
+    }
+    pub fn clone_into(&self, target: &mut String) {
+        self.as_str().clone_into(target);
     }
     pub fn eq(&self, other: &String) -> bool {
         self.vec.eq(&other.vec)
@@ -23706,6 +23733,9 @@ pub trait BorrowMut {
 pub trait ToOwned {
     type Owned;
     fn to_owned(&self) -> Self::Owned;
+    fn clone_into(&self, target: &mut Self::Owned) {
+        *target = self.to_owned();
+    }
 }
 pub fn __exr_to_owned_clone<T: Clone>(value: &T) -> T {
     Clone::clone(value)
@@ -39822,6 +39852,10 @@ impl String {
 
 // (str's methods std has that zustc does not build in)
 impl str {
+    pub fn clone_into(&self, target: &mut String) {
+        target.clear();
+        target.push_str(self);
+    }
     pub fn trim_prefix<P: __StrTrimPattern>(&self, prefix: P) -> &str {
         match prefix.__strip_prefix_of(self) {
             Some(rest) => rest,

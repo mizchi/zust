@@ -5638,7 +5638,14 @@ impl Cx<'_> {
                 let ptr = self.load_pointer_word(p, 0);
                 let live = self.b.create_block();
                 let out = self.b.create_block();
-                self.b.ins().brif(ptr, live, &[], out, &[]);
+                // Box<str> uses the same dangling address as Box<[u8]>.
+                // An empty string with reserved capacity still owns its buffer.
+                let allocated = if *inner == Ty::Str {
+                    self.b.ins().icmp_imm(IntCC::UnsignedGreaterThan, ptr, 1)
+                } else {
+                    ptr
+                };
+                self.b.ins().brif(allocated, live, &[], out, &[]);
                 self.b.switch_to_block(live);
                 let guard = if self.needs_drop(*inner) { self.guard_allocation(ptr, *inner, None) } else { None };
                 self.drop_in_place(ptr, *inner);

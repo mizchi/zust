@@ -2381,11 +2381,12 @@ impl Session {
                 !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_')
             })
         });
-        // Projected record literals in a single-file build need the original module privacy.
+        // Projected record literals and glob re-exports in a single-file build
+        // need the original module privacy before flattening.
         // Search the expanded user source so that ordinary uses of Self as a type keep the fast path.
         let standalone_privacy = self.ctx.standalone_path && self.ctx.map.inputs.len() == 1 && modules && {
             let end = items[..user_src].last().map_or(0, |item| item.end);
-            src[..end].match_indices("Self").any(|(at, name)| {
+            (has_use && src0.contains("::*")) || src[..end].match_indices("Self").any(|(at, name)| {
                 crate::cfg::trim_trivia(&src[at + name.len()..end]).starts_with("::")
             })
         };
@@ -13418,6 +13419,11 @@ fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], ma
 /// An error of an item's own text at its place in src: its line, and on its first line its column too (an impl's member
 /// starts after its indentation)
 fn relocate(e: String, it: &SrcItem, src: &str) -> String {
+    // Signature errors raised while summarizing an item can point to the
+    // complete parameter type even when its AST only records the inner path.
+    if e.starts_with('\u{6}') {
+        return name_line(&format!("{}:1: {e}", it.line), src, std::slice::from_ref(it));
+    }
     if let Some((l, rest)) = e.split_once(':') {
         if let Ok(l) = l.parse::<usize>() {
             if l == 1 {
@@ -18490,6 +18496,12 @@ fn private_path(
     } else {
         imps.iter().skip(1).flatten().filter(|x| x.glob != 2 && !x.name.is_empty() && !matches!(x.vis, PVis::Pub | PVis::Crate)).map(|x| x.name).collect()
     };
+    let private_functions: FxSet<&[u8]> = if globs == 0 || unknown_mods {
+        FxSet::default()
+    } else {
+        items.iter().skip(1).flatten().filter(|it| it.kind == "function" && !matches!(it.vis, PVis::Pub | PVis::Crate))
+            .map(|it| it.name).collect()
+    };
     let restricted_globs = !unknown_mods && imps.iter().skip(1).flatten()
         .any(|x| x.glob == 2 && !matches!(x.vis, PVis::Pub | PVis::Crate));
     let reexp_on = !unknown_mods && mods.len() > 1 && imps.iter().flatten().any(|x| x.glob <= 1 && !matches!(x.vis, PVis::Priv));
@@ -18532,7 +18544,7 @@ fn private_path(
     // available as unqualified names. Resolve candidates before flattening.
     let named_types = (standalone || own_tokens < n) && !unknown_mods && mods.len() > 1
         && items.iter().skip(1).flatten().any(|it| matches!(it.kind, "tuple struct" | "enum" | "unit struct" | "struct"));
-    let mut amb = (named_types || amb_on || entry_needs_lookup || priv_on || assoc_on || !imp_priv_names.is_empty() || restricted_globs || reexp_on || cycle_on || !ctor_names.is_empty()).then(make_resolver);
+    let mut amb = (named_types || !private_functions.is_empty() || amb_on || entry_needs_lookup || priv_on || assoc_on || !imp_priv_names.is_empty() || restricted_globs || reexp_on || cycle_on || !ctor_names.is_empty()).then(make_resolver);
     // (the names a glob may bring: the program's items, enum variants and import names; for E0451 alone, the names a
     // literal's path starts with: those structs' and the modules')
     let mut amb_names: FxSet<&[u8]> = FxSet::default();
@@ -19089,7 +19101,8 @@ fn private_path(
                     }
                     any
                 };
-                if amb.is_some() && (amb_on || lit || member || via_import || ctor) {
+                let glob_call = t(x + 1) == b"(" && private_functions.contains(t(x));
+                if amb.is_some() && (amb_on || lit || member || via_import || ctor || glob_call) {
                     let mut all = vec![raw(k)];
                     let mut y = raw(k);
                     while t(y + 1) == b":" && t(y + 2) == b":" && is_id(y + 3) {
@@ -19103,6 +19116,12 @@ fn private_path(
                             APath::Defs(d) if ambiguous_in(&d, a.site_ns(raw(k), x)) => keep(amb_msg(x)),
                             _ => {}
                         }
+                    }
+                    if glob_call && let Some(a) = amb.as_mut() && free!(a, raw(k))
+                        && a.hidden_glob_function(m, &all)
+                    {
+                        let module = all[..all.len() - 1].iter().map(|&i| String::from_utf8_lossy(t(i))).collect::<Vec<_>>().join("::");
+                        keep(Some((x, format!("cannot find function `{}` in module `{module}` (E0425)", String::from_utf8_lossy(t(x))))));
                     }
                     // (E0603: a private import on the path, `a::b::S` with `use x::S;` in b)
                     if via_import && amb.as_ref().is_some_and(|a| free!(a, raw(k))) {
@@ -20119,6 +20138,38 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
             None
         }
     }
+    /// Flattening can make a private function visible to its own module
+    /// through a sibling's glob. Check the glob at its declaration site.
+    fn hidden_glob_function(&mut self, viewer: usize, path: &[usize]) -> bool {
+        let Some((&last, prefix)) = path.split_last() else { return false };
+        if prefix.is_empty() { return false; }
+        let APath::Defs(defs) = self.path(viewer, prefix, false, 1) else { return false };
+        let [(_, d)] = defs.as_slice() else { return false };
+        let module = self.items[d.m as usize][d.i as usize].child;
+        if module == usize::MAX || !self.imps[module].iter().any(|imp| imp.glob == 2) {
+            return false;
+        }
+        let name = self.t(last);
+        self.unknown = false;
+        if !self.lookup(module, name, viewer, 2).is_some_and(|defs| defs.is_empty()) || self.unknown {
+            return false;
+        }
+        for j in 0..self.imps[module].len() {
+            let imp = &self.imps[module][j];
+            if imp.glob != 2 || !self.visible(module, &imp.vis, viewer) { continue; }
+            if let Some((source, None)) = self.glob_target(module, j)
+                && self.named[source].get(name).is_some_and(|ids| ids.iter().any(|&i| {
+                    let item = &self.items[source][i as usize];
+                    item.kind == "function" && self.visible(source, &item.vis, viewer)
+                        && !self.visible(source, &item.vis, module)
+                }))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// what the path of segment tokens `segs` written in module `cur` names (`root`: from the crate root), its last
     /// segment in the namespaces `want`
     fn path(&mut self, cur: usize, segs: &[usize], root: bool, want: u8) -> APath {
