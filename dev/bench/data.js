@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798219389768,
+  "lastUpdate": 1798219400490,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -609684,6 +609684,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/2026dec999faa2d6caa08c71429c541d2ca391ce"
         },
         "date": 1798211134291,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "7aa7c02c5e0cdd213d7a539d6cb208db0ae5de38",
+          "message": "Stabilize builtin macro calls and nested items in array initializers across crate interfaces (#2733)\n\nPart of #1287 and #1290.",
+          "timestamp": "2026-12-25T22:47:21+09:00",
+          "tree_id": "95cad49798545a9d936597d9ff07cb16425eb2ef",
+          "url": "https://github.com/mizchi/zust/commit/7aa7c02c5e0cdd213d7a539d6cb208db0ae5de38"
+        },
+        "date": 1798219398949,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
