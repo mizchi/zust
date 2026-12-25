@@ -8445,7 +8445,7 @@ impl Cx<'_> {
         // (or whose callback makes its result of what the references in the receiver point to (bk_clo_copies_referent):
         // `v.first().map(|s| *s)` of a `Vec<&str>`, `m.first_key_value().map(|(k, v)| (*k, *v))`)
         let copies_referent = self.bk_on() && matches!(e, Expr::MethodCall(_, m, _, a, _) if matches!(m.as_str(), "map" | "and_then")
-            && a.first().is_some_and(|c| self.bk_clo_copies_referent(recv_ty, c)));
+            && a.first().is_some_and(|c| self.bk_clo_copies_referent(recv, recv_ty, c)));
         let referent = copies_referent || matches!(e, Expr::MethodCall(_, m, _, a, _) if matches!(m.as_str(), "map" | "and_then")
             && a.first().is_some_and(|c| self.bk_clo_referent_call(c) || self.bk_clo_reborrows_referent(c, recv_ty)))
             && matches!(recv_ty, Ty::Struct(s) if matches!(self.std_struct_name(s), "Option" | "Result"));

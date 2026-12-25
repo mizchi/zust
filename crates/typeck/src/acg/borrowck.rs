@@ -267,6 +267,8 @@ pub struct Bk {
     autoderef: HashMap<usize, u32>,
     /// Closure captures evaluated by Result::map_err, which can flow only into Err.
     pub result_error_captures: HashMap<usize, Vec<u32>>,
+    /// An immutable Result from ok_or(&place) and its error's sources.
+    borrowed_errors: Vec<(u32, u32)>,
     /// Confined callback loans of a standard FilterMap value, by the call that constructed it.
     pub filter_map_callback_loans: HashMap<usize, Vec<u32>>,
     /// The iterable expression of a tuple-pattern loop and the sources of its Zip operands.
@@ -8160,6 +8162,25 @@ impl Cx<'_> {
             return;
         }
         if let Some(l) = self.bk_local_of(n) {
+            // Mapping Ok may copy through its outer reference. Preserve
+            // the unmodified Err separately, even if its type also occurs in Ok.
+            if let Expr::MethodCall(recv, method, _, args, _) = strip_paren(init)
+                && method == "ok_or" && self.bk.locals[l as usize].mutable == Some(false)
+                && let [arg] = args.as_slice()
+                && matches!(strip_paren(arg), Expr::Ref(false, _))
+                && let Ty::Struct(result) = self.bk.locals[l as usize].ty
+                && self.std_struct_name(result) == "Result"
+                && let Some(Ty::Struct(option)) = self.peek(recv)
+                && self.std_struct_name(option) == "Option"
+                && let [_, error @ Ty::Ref(false, _)] = self.prog.structs[result as usize].args.as_slice()
+            {
+                let mut sources = vec![];
+                self.bk_direct(arg, &mut sources);
+                if !sources.is_empty() {
+                    let held = self.bk_scope_sources(*error, sources);
+                    self.bk.borrowed_errors.push((l, held));
+                }
+            }
             if !(self.bk.call_fields.is_empty() && self.bk.local_fields.is_empty())
                 && let Some(fields) = self.bk_value_fields(init).cloned()
             {
@@ -8566,14 +8587,17 @@ impl Cx<'_> {
     /// names none of its parameter's outer region (`fn de<'a>(s: &&'a str) -> &'a str`). The result holds what the
     /// receiver's references point to, not their loans (rustc's `v.first().map(|s| *s)` of a `Vec<&str>`, then
     /// `v.clear()`)
-    pub(crate) fn bk_clo_copies_referent(&self, receiver: Ty, c: &Expr) -> bool {
+    pub(crate) fn bk_clo_copies_referent(&self, recv: &Expr, receiver: Ty, c: &Expr) -> bool {
         let Ty::Struct(id) = receiver else { return false };
         if self.prog.has_param(receiver) {
             return false;
         }
         let input = match (self.std_struct_name(id), self.prog.structs[id as usize].args.as_slice()) {
             ("Option", [input]) => *input,
-            ("Result", [input, error]) if !has_refs(self.prog, *error, 0) => *input,
+            ("Result", [input, error]) if !has_refs(self.prog, *error, 0)
+                || !self.bk.borrowed_errors.is_empty() && self.bk_place(recv).is_some_and(|(place, _)| {
+                    place.proj.is_empty() && self.bk.borrowed_errors.iter().any(|&(l, _)| l == place.local)
+                }) => *input,
             _ => return false,
         };
         // A queue yields its item by value. The item may carry loans
@@ -8619,6 +8643,10 @@ impl Cx<'_> {
         for s in srcs {
             match s {
                 Src::Local(l) if self.bk.locals[l as usize].ty == receiver => {
+                    if let Some(&(_, error)) = self.bk.borrowed_errors.iter().find(|&&(local, _)| local == l) {
+                        copies.push(error);
+                        out.push(Src::Local(error));
+                    }
                     for &u in &us {
                         let c = self.bk_copy_out_of(l, u);
                         copies.push(c);
@@ -9397,7 +9425,7 @@ impl Cx<'_> {
                                 && args.first().is_some_and(|a| Self::clo_copies_out(a) || self.bk_clo_referent_call(a)
                                     || self.peek(recv).is_some_and(|rt| self.bk_clo_reborrows_referent(a, rt))))
                             || matches!(name.as_str(), "map" | "and_then")
-                                && args.first().zip(self.peek(recv)).is_some_and(|(a, t)| self.bk_clo_copies_referent(t, a))
+                                && args.first().zip(self.peek(recv)).is_some_and(|(a, t)| self.bk_clo_copies_referent(recv, t, a))
                             || name != "as_str" && self.bk_copies_items(recv)
                             // (a callback that copies out of its items' referents, taken out of the chain by value:
                             // `x.iter().map(|a| a.clone()).collect()` of a `Vec<&str>` returned, as at a `let`
