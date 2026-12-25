@@ -14334,6 +14334,10 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], ext: &[bool
                     let lifetime = lifetime_arg(b, t[p.0]);
                     // (`Type = ..`, `Type: ..`, and a generic associated type's `Assoc<'r> = ..` past its own arguments)
                     let mut q = p.0 + 1;
+                    // A constraint can use a turbofish too: Take<Item::<>: Bound>.
+                    if sym(q, b':') && sym(q + 1, b':') && sym(q + 2, b'<') {
+                        q += 2;
+                    }
                     if t[p.0].0 == 0 && sym(q, b'<') {
                         q = angle_parts(&t, b, q).map_or(q, |(_, close)| close + 1);
                     }

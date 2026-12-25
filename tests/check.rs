@@ -5813,6 +5813,7 @@ fn generic_argument_errors_point_at_the_bad_path_or_argument() {
         assert_eq!(first(src), Some((line, col, msg.into())), "{src}");
     }
     assert_eq!(first("trait Tr { type A<T>; } fn f<X: Tr>(_: X::A<u8>) {} fn main() {}"), None);
+    assert_eq!(first("trait Tr { type A; } fn f(_: impl Tr<A::<>: Copy>) {} fn main() {}"), None);
     assert_eq!(first("trait Tr { type A; } fn f<X: Tr<A = u8>>(_: X::A) {} fn main() {}"), None);
 }
 
