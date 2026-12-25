@@ -338,7 +338,9 @@ Mutants the tests miss are written to `mutants.out/missed.txt`; add tests to kil
 ## CI and the benchmark dashboard
 
 - `.github/workflows/ci.yml` runs a release build, the tests (`cargo nextest run --release --workspace --profile ci`
-  and the doc tests), `tests/compare.sh` and the tests/ui baseline check on every push and pull request. Its test job
+  and the doc tests), `tests/compare.sh` and the tests/ui baseline check on pushes to main and on every push to a pull
+  request. A new push cancels the run of a pull request, but not one on main: main's goes to its end, and then the
+  newest of the pushes since is tested, not each of them. Its test job
   runs on two runners side by side: each builds the workspace and runs half of the tests (`--partition slice:1/2`
   and `slice:2/2`, every other test), the first half then the doc tests, `tests/compare.sh`, cratebench,
   formal/connect and the tests/ui check, the second AArch64 under qemu (optional: a failure there is a warning). A
