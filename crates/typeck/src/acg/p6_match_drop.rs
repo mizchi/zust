@@ -246,6 +246,24 @@ impl Cx<'_> {
         }
     }
 
+    pub(super) fn guard_condition(&mut self, c: &Expr) -> R<Option<Value>> {
+        // (a guard is a terminating scope: its temporaries go away before the arm or the next one runs, also
+        // their drops: `_ if D(&x).ok() => { x = 2; }` drops the D before the arm, seeing x = 1)
+        let (t0, bk0) = (self.temps.len(), self.bk.stmt_temps.len());
+        // A guard's condition borrows while it runs. The match result
+        // can borrow only from the arm that produces it.
+        self.bk_frame();
+        let condition = self.expr(c, Some(Ty::Bool));
+        self.bk_frame_end_quiet();
+        let (c, ct) = condition?;
+        self.same(SP, ct, Ty::Bool)?;
+        if c.is_some() {
+            self.drop_temps(t0);
+        }
+        self.bk_temps_end(bk0);
+        Ok(c)
+    }
+
     pub(crate) fn match_(&mut self, m: &Expr, expected: Option<Ty>) -> R<V> {
         self.match_with_scrutinee(m, expected, None)
     }
@@ -301,12 +319,14 @@ impl Cx<'_> {
         if arms.iter().any(per_alt) {
             let mut out = vec![];
             let mut groups: Vec<u32> = vec![];
+            let mut origins = vec![];
             let mut changed = false;
             for (ai, a) in arms.iter().enumerate() {
                 // (counted before they are made: a tuple of `true | false` fields in tuples of them is 2^n alternatives)
                 let alts = if per_alt(a) && (2..=32).contains(&alt_count(&a.pat)) { or_alts(&a.pat) } else { vec![] };
                 if alts.len() < 2 || alts.len() > 32 {
                     out.push(a.clone());
+                    origins.push((ai, false));
                     groups.push(u32::MAX);
                     continue;
                 }
@@ -318,10 +338,12 @@ impl Cx<'_> {
                 self.or_pat_names(&alts[0], &mut first)?;
                 for (k, p) in alts.into_iter().enumerate() {
                     let mut body = a.body.clone();
+                    let mut rebound = false;
                     if k > 0 && first.len() > 1 && !binds_by_ref(&p) {
                         let mut mine = vec![];
                         self.or_pat_names(&p, &mut mine)?;
                         if mine != first {
+                            rebound = true;
                             let pat = Pat::Tuple(first.iter().map(|(n, _, m)| Pat::Ident(false, *m, n.clone(), None)).collect());
                             let init = Expr::Tuple(first.iter().map(|(n, _, _)| path_expr(n)).collect());
                             body = Expr::Block(
@@ -338,11 +360,38 @@ impl Cx<'_> {
                         }
                     }
                     out.push(crate::parse::Arm { pat: p, pos: a.pos, guard: a.guard.clone(), body });
+                    origins.push((ai, rebound));
                     groups.push(ai as u32);
                 }
             }
             if changed {
                 let m2 = self.keep_expr(Expr::Match(scrut.clone(), out));
+                // Inference keys are addresses. Copy them after the new
+                // arms have reached their final positions, including the
+                // original body inside a synthetic binding-order block.
+                let Expr::Match(subject, expanded) = m2 else { unreachable!() };
+                let mut original = vec![];
+                let mut copied = vec![];
+                let mut record = |from: &Expr, to: &Expr| {
+                    super::p3_ops::expr_type_keys(from, &mut original);
+                    super::p3_ops::expr_type_keys(to, &mut copied);
+                };
+                record(scrut, subject);
+                for ((index, rebound), arm) in origins.into_iter().zip(expanded) {
+                    let src = &arms[index];
+                    if let (Some(from), Some(to)) = (&src.guard, &arm.guard) {
+                        record(from, to);
+                    }
+                    let body = if rebound {
+                        let Expr::Block(_, _, block) = &arm.body else { unreachable!() };
+                        let Stmt::Expr(inner, _) = &block.stmts[1] else { unreachable!() };
+                        inner
+                    } else {
+                        &arm.body
+                    };
+                    record(&src.body, body);
+                }
+                super::p3_ops::copy_types(&mut self.lets, original, copied);
                 self.or_groups.insert(m2 as *const Expr as usize, groups);
                 // (the region check follows the arms that were lowered)
                 if self.rg_on() {
@@ -765,21 +814,7 @@ impl Cx<'_> {
                         }
                         continue;
                     }
-                    // (a guard is a terminating scope: its temporaries go away before the arm or the next one runs, also
-                    // their drops: `_ if D(&x).ok() => { x = 2; }` drops the D before the arm, seeing x = 1)
-                    let (t0, bk0) = (self.temps.len(), self.bk.stmt_temps.len());
-                    // A guard's condition borrows while it runs. The match result
-                    // can borrow only from the arm that produces it.
-                    self.bk_frame();
-                    let condition = self.expr(c, Some(Ty::Bool));
-                    self.bk_frame_end_quiet();
-                    let (c, ct) = condition?;
-                    self.same(SP, ct, Ty::Bool)?;
-                    if c.is_some() {
-                        self.drop_temps(t0);
-                    }
-                    self.bk_temps_end(bk0);
-                    if let Some(c) = c {
+                    if let Some(c) = self.guard_condition(c)? {
                         self.require(c, failure);
                     }
                 }
@@ -831,6 +866,7 @@ impl Cx<'_> {
             if stmt_block == m as *const Expr as usize && !coerced {
                 self.bk_discard(&arm.body);
             }
+            let arm_temps = self.bk.stmt_temps.len();
             let body = self.expr(&arm.body, result_ty.or(expected).or(arm_common));
             self.bk.stmt_block = stmt_block;
             let sources = self.bk_frame_end_quiet();
@@ -870,6 +906,11 @@ impl Cx<'_> {
                 self.bk_branch_value(value, &arm.body);
             }
             self.drop_tail_temps(t0, (v, t));
+            // An arm returning an owned value drops its intermediate
+            // temporaries (e.g. a lock guard) before its pattern bindings.
+            if self.bk_on() && t != Ty::Never && !self.bk_ty(t).1 {
+                self.bk_temps_end(arm_temps);
+            }
             for _ in 0..guard_scopes { self.pop_scope(); }
             self.pop_scope();
             // (an arm whose type is not that of the arms before it: at its body's tail, as rustc points; an empty
