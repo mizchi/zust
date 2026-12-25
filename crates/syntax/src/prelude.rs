@@ -1181,6 +1181,17 @@ fn owner(h: usize) -> Option<&'static str> {
     items()[h].0.owner
 }
 
+/// The fmt builder whose inherent impl has header h (`DebugStruct` of `impl DebugStruct`)
+fn fmt_builder_of(h: usize) -> Option<&'static str> {
+    match items()[h].0.idents {
+        [(a0, b0), (a, b)] if &PRELUDE[*a0 as usize..*b0 as usize] == "impl" => {
+            let w = &PRELUDE[*a as usize..*b as usize];
+            matches!(w, "DebugStruct" | "DebugTuple" | "DebugList" | "DebugSet" | "DebugMap").then_some(w)
+        }
+        _ => None,
+    }
+}
+
 /// The word after `for` in header h: the self type's name of a trait impl (`Map` of `impl<I, F, B> Debug for Map<I, F, B>`)
 fn impl_self_word(h: usize) -> Option<&'static str> {
     let idents = items()[h].0.idents;
@@ -3623,6 +3634,45 @@ fn with_global_allocator(mut out: String, name: &str) -> String {
 }
 
 /// select_with, its texts looked for by part where deps has a dependencies' part (PreludeScan::by_part)
+/// Whether the call from the back (`.rev()`, `.next_back()`, `.rfold(`, `.nth_back(`) at `at` of a text goes through an
+/// adapter whose next_back is gated_impl's `__adapter_back`: in the chain before it (back to its statement's `;` or the
+/// bracket it is in, closures' bodies in the chain included), or in a `let` before it of the local it is called on
+/// (`let it = v.iter().skip(1); it.rev()`)
+fn back_through_adapter_at(t: &str, at: usize) -> bool {
+    const ADAPTERS: [&str; 5] = [".skip(", ".step_by(", ".fuse(", ".inspect(", ".peekable("];
+    let has = |w: &[u8]| ADAPTERS.iter().any(|a| memchr::memmem::find(w, a.as_bytes()).is_some());
+    let b = t.as_bytes();
+    let (mut i, mut depth, low) = (at, 0u32, at.saturating_sub(4000));
+    while i > low {
+        match b[i - 1] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' if depth == 0 => break,
+            b'(' | b'[' | b'{' => depth -= 1,
+            b';' if depth == 0 => break,
+            _ => {}
+        }
+        i -= 1;
+    }
+    if has(&b[i..at]) {
+        return true;
+    }
+    let name_at = b[..at].iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
+    let name = &b[name_at..at];
+    if name.is_empty() || name[0].is_ascii_digit() {
+        return false;
+    }
+    let lo = name_at.saturating_sub(20000);
+    memchr::memmem::find_iter(&b[lo..name_at], b"let ").any(|d| {
+        let mut rest = &b[lo + d + 4..];
+        if rest.starts_with(b"mut ") {
+            rest = &rest[4..];
+        }
+        rest.starts_with(name)
+            && rest.get(name.len()).is_some_and(|c| matches!(c, b' ' | b'=' | b':'))
+            && has(&rest[..memchr::memchr(b';', rest).unwrap_or(rest.len())])
+    })
+}
+
 pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCache, deps: Option<&mut crate::front::DepMemo>) -> String {
     let all = items();
     cache.items = None;
@@ -3902,6 +3952,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let range_default = ["Default", "default", "unwrap_or_default", "take"].iter().any(|name| need.contains(name));
     let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
         && (need.contains("next_back") || need.contains("rev"));
+    // Reuse the sum/product scan for a named output. An Option alias or
+    // a separate annotation can also select the collection at a distance.
+    if need.contains("collect") && (sc.any_at_by_part("optional collection", "collect", &|src, at| sum_into_option_at(src, at, 7))
+        || sc.any_at_by_part("possible optional collection type", "Option", &|src, at| {
+            src[at + 6..].trim_start().strip_prefix('<').is_some_and(|s| !s.trim_start().starts_with('&'))
+        }))
+    {
+        need.insert("__option_from_iter");
+    }
     // Other prelude helpers can introduce Result even when user collects are infallible.
     if need.contains("collect") && (need.contains("Result") || need.contains("Ok") || need.contains("Err")
         || sc.has_text("?") && sc.any("result_collect_try_token", &|src| {
@@ -4659,8 +4718,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if sc.has("strip_prefix") {
             need.extend(["__PathStripPrefix", "__exr_path_strip_prefix", "StripPrefixError", "Error", "Formatter", "__FmtError", "__exr_path_trim_end"]);
         }
-        if sc.has("Path") && sc.any("Path", &|src| names_word(src, "Path")) {
-            need.insert("__exr_path_cmp");
+        if sc.has("Path") && sc.any("Path", &|src| names_word(src, "Path"))
+            || sc.has("PathBuf") && (sc.has("starts_with") || sc.has("ends_with") || sc.has("sort") || sc.has("sort_unstable"))
+        {
+            need.extend(["__exr_path_cmp", "as_path"]);
+            if sc.has("sort") || sc.has("sort_unstable") {
+                need.extend(["sort_by", "__exr_path_order", "__exr_path_buf_order"]);
+            }
             if sc.has("starts_with") { need.insert("__exr_path_starts_with"); }
             if sc.has("ends_with") { need.insert("__exr_path_ends_with"); }
         }
@@ -4890,6 +4954,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         need.contains("String")
             || sc.has(&format!("\".{n}("))
+            // A string returned by replace may never be named. Option and
+            // Cell only take one argument, and mem::replace is a free function.
+            || n == "replace" && !no_std && crate::lexer::match_indices_mm(sc.src, n).any(|(i, name)| {
+                str_method_call_at(sc.src, i, name, false)
+                    && skip_trivia(&sc.src[i + name.len()..]).strip_prefix('(').and_then(past_first_arg)
+                        .is_some_and(|rest| !skip_trivia(rest).starts_with(')'))
+            })
             || matches!(n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case") && (sc.has("&str") || sc.has("&'static str")) && !no_std
     };
     let found: Vec<&'static str> = need
@@ -4995,6 +5066,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (the `split`s found by the index, as the `Box`es above)
     if need.contains("split") && sc.has("split") && sc.any_text_match("split", |i| split_by_str_at(src, i)) {
         need.extend(["__exr_str_split_str", "Iterator"]);
+    }
+    if need.contains("split") && (need.contains("next_back") || need.contains("rev") || need.contains("DoubleEndedIterator")) {
+        need.extend(["CharIndices", "DoubleEndedIterator", "next_back"]);
     }
     if need.contains("Split") || need.contains("split") && sc.any_pre("split_char_set", &["split"], &|src| may_use_char_set(src, "split")) {
         need.extend(["__exr_str_split_chars", "Iterator", "next"]);
@@ -5195,8 +5269,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("drain") && need.contains("VecDeque") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound", "DqIntoIter"]);
     }
-    // (String::replace_range and Vec::splice take any range of usize)
-    if need.contains("replace_range") || need.contains("splice") {
+    if need.contains("extract_if") {
+        need.extend(["__VecExtractIf", "__std_slice_range", "__std_slice_index_fail", "Iterator", "next", "Drop"]);
+    }
+    // These methods accept any range of usize.
+    if need.contains("replace_range") || need.contains("splice") || need.contains("extract_if") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
     cache.vec_drain = sc.has("vec::Drain");
@@ -6196,7 +6273,22 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ".keys().len()", ".values().len()", ".values_mut().len()", ".iter().len()", ".iter_mut().len()", ".into_keys().len()",
         ".into_values().len()", ".bytes().len()", ".drain().len()", ".fuse().len()",
     ];
-    if sc.has("ExactSizeIterator") && sc.crate_may_have("ExactSizeIterator") || ESI_LEN.iter().any(|t| sc.has_crate(t)) {
+    // (and for one that goes from the back through Skip / StepBy / Fuse / Inspect / Peekable: their own next_back,
+    // gated_impl's `__adapter_back`, and the `len` Zip's, StepBy's and Skip's next_back take
+    // (`v.iter().zip(v.iter().skip(1)).rev()`). Where the program writes one of their types or DoubleEndedIterator
+    // (`-> impl DoubleEndedIterator` of a `skip(1)`, one passed to a fn bounded by it), or goes from the back in a
+    // chain that takes one (back_through_adapter_at); not for a program's own `self.skip(1)` and another iterator's
+    // `rev()` (+0.28% of the patterns check KPI))
+    let adapter_back = (need.contains("next_back") || need.contains("rev"))
+        && ["skip", "step_by", "fuse", "inspect", "peekable", "Skip", "StepBy", "Fuse", "Inspect", "Peekable"].iter().any(|n| need.contains(n))
+        && (["Skip", "StepBy", "Fuse", "Inspect", "Peekable", "DoubleEndedIterator"].iter().any(|t| sc.has(t))
+            || [("rev", ".rev()"), ("next_back", ".next_back()"), ("rfold", ".rfold("), ("nth_back", ".nth_back(")].iter().any(|&(n, pat)| {
+                need.contains(n) && sc.any_at_by_part("prelude: from the back through an adapter", pat, &back_through_adapter_at)
+            }));
+    if adapter_back {
+        need.insert("__adapter_back");
+    }
+    if sc.has("ExactSizeIterator") && sc.crate_may_have("ExactSizeIterator") || ESI_LEN.iter().any(|t| sc.has_crate(t)) || adapter_back {
         need.insert("__more_esi");
     }
     // (an io::ErrorKind's Display, `__errorkind_display`: for a program whose own text names ErrorKind or an error's kind)
@@ -6268,6 +6360,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("__CowSized") && need.contains("as_ref") && !need.contains("__cow_sized_asref") {
         op_impls.push("AsRef");
         need.insert("__cow_sized_asref");
+    }
+    // (and of a Cow whose owned type is another, `Cow<'_, JNIStr>` given for an `impl AsRef<JNIStr>` (jni))
+    if need.contains("__CowOwned") && (need.contains("AsRef") || need.contains("as_ref")) {
+        op_impls.push("AsRef");
+        need.insert("__cow_owned_asref");
     }
     // (a Cow's comparisons, by an operator, a comparing macro or a bound naming the trait (`X: PartialOrd<&Path>`))
     let cow_cmp = |sc: &mut PreludeScan| {
@@ -6733,6 +6830,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             changed = true;
             need.extend(["type_id", "TypeId"]);
         }
+        // (fmt's builders take `&dyn Debug`: with one made, the shim through which a number, a bool or a str given to
+        // it is formatted (`debug.entry(&k, &true)`), and the trait. In the loop, as a builder can come in through
+        // another prelude item: `unreachable!()`'s panic, in a program that names no Debug)
+        if !need.contains("__exr_dyn_debug") && ["DebugStruct", "DebugTuple", "DebugList", "DebugSet", "DebugMap"].iter().any(|n| need.contains(n)) {
+            changed = true;
+            need.extend(["__exr_dyn_debug", "Debug"]);
+        }
         // (std's Pointer: `{:p}` of a type of the program's, and `fmt::Pointer::fmt(&r, f)` of a reference)
         if fmt_radix & 0x40 == 0 && need.contains("Pointer") {
             fmt_radix |= 0x40;
@@ -6965,6 +7069,22 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             // (nor is an impl's member whose owner the program does not use, whatever the gates below say: asked next,
             // as many members of common names (`fmt`, `eq`, `default`) belong to types few programs use)
             if let ItemKind::ImplMember(h) = it.kind && owner(h as usize).is_some_and(|o| !need.contains(o)) {
+                continue;
+            }
+            // (nor fmt's builders' methods without a builder made, `f.debug_struct(..)` and the rest: their names are
+            // common words (`field`, `entry`, `key`, `value`), and as they take `&dyn Debug`, one taken for a program
+            // that formats nothing would want a Debug it does not have (`struct Foo { field: .. }` of tests/ui
+            // consts/packed_pattern.rs). DebugTuple's also for DebugList's and DebugSet's, which are made of one)
+            if let ItemKind::ImplMember(h) = it.kind
+                && let Some(b) = fmt_builder_of(h as usize)
+                && !match b {
+                    "DebugStruct" => need.contains("debug_struct"),
+                    "DebugTuple" => ["debug_tuple", "debug_list", "debug_set"].iter().any(|n| need.contains(n)),
+                    "DebugList" => need.contains("debug_list"),
+                    "DebugSet" => need.contains("debug_set"),
+                    _ => need.contains("debug_map"),
+                }
+            {
                 continue;
             }
             // (std's functions of common names: `thread::current()` / `thread::park()` only with `thread` written,
@@ -7494,6 +7614,15 @@ fn full_ranges_select_the_unit_struct_without_a_type_name() {
 
 #[cfg(test)]
 #[test]
+fn optional_collection_helper_follows_the_collection_target() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap()).contains("struct __ExrOptionValues");
+    assert!(!picked("fn f() { let _: Option<&str> = Some(\"s\"); let _: Vec<_> = (0..3).collect(); }"));
+    assert!(picked("fn f() { let s = [Some('c')].into_iter().collect::<Option<String>>(); }"));
+    assert!(picked("type Maybe<T> = Option<T>; fn f() -> Maybe<String> { [Some('c')].into_iter().collect() }"));
+}
+
+#[cfg(test)]
+#[test]
 fn range_default_selects_its_trait_with_the_impl() {
     let impl_header = "impl<T: Default> Default for Range<T>";
     let ordinary = "fn f() { let values: Vec<_> = (1..3).collect(); }";
@@ -7961,6 +8090,19 @@ fn selects_str_matches_and_split_terminator_str_only_for_their_callers() {
         assert_eq!(prelude.contains("fn __exr_str_matches_char"), matches, "{source}");
         assert_eq!(prelude.contains("fn __exr_str_split_terminator_str"), terminator_str, "{source}");
         assert_eq!(prelude.contains("impl Iterator for __SplitTerminatorStr"), terminator_str, "{source}");
+    }
+}
+
+#[test]
+fn selects_str_replace_for_two_argument_methods() {
+    for (source, expected) in [
+        (r#"fn f(t: &str) -> bool { t.replace(",", "").is_empty() }"#, true),
+        ("fn f(t: &str, a: &str, b: &str) { t.replace /* gap */ (a, b); }", true),
+        ("fn f(t: &mut Option<(i32, i32)>) { t.replace((1, 2), /* trailing */); }", false),
+        ("fn f(t: &mut i32) { std::mem::replace(t, 1); }", false),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        assert_eq!(select(source, &items).contains("fn __exr_str_replace<"), expected, "{source}");
     }
 }
 

@@ -1244,6 +1244,22 @@ mod tests {
     }
 
     #[test]
+    fn cfg_interpolation_belongs_to_the_macros_token_input() {
+        let check = |src| malformed_cfg(src, None, &CfgSet::default());
+        assert_eq!(check("let value = quote!(cfg!(#tokens));"), None);
+        assert_eq!(check("syn::parse_quote! { #[cfg(#condition)] }"), None);
+        assert_eq!(check("tokens![#[cfg_attr(#pred, test)] fn f() {}]"), None);
+        for src in [
+            "#[cfg(#condition)] fn f() {}",
+            "if !(cfg!(#tokens)) {}",
+            "println!(cfg!(#tokens));",
+            "quote!(cfg!(#tokens)); cfg!(#tokens)",
+        ] {
+            assert!(check(src).is_some(), "{src}");
+        }
+    }
+
+    #[test]
     fn cfg_does_not_hide_attributes_in_use_trees() {
         for source in [
             "use crate::{\n    #[cfg(all())] item,\n};",
@@ -2446,6 +2462,31 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
         });
         defs.iter().any(|&(o, e)| o < i && i < e)
     };
+    // A quoted predicate may contain interpolation tokens. Only decide
+    // whether it is macro input on this uncommon path. Outside a macro
+    // the same tokens must still report a malformed predicate.
+    let mut quoted = None;
+    let mut in_macro_input = |pos: usize| {
+        let ranges = quoted.get_or_insert_with(|| {
+            let toks = crate::lexer::tokenize(b);
+            let token = |i: usize| &b[toks[i].1..toks[i].2];
+            let mut ranges = vec![];
+            let mut i = 0;
+            while i + 2 < toks.len() {
+                if toks[i].0 == 0 && token(i + 1) == b"!" && is_open(token(i + 2))
+                    && !crate::lexer::is_keyword(token(i)) && !expr_macro(token(i)) && !matches!(token(i), b"cfg_select" | b"cfg")
+                {
+                    let end = matching(b, &toks, i + 2);
+                    ranges.push((toks[i + 2].1, toks[end].2));
+                    i = end + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            ranges
+        });
+        ranges.iter().any(|&(start, end)| start < pos && pos < end)
+    };
     let denied = |lint: &str, group: &str| {
         let mut deny = false;
         for (_, attr) in leading_inner_attrs(src) {
@@ -2537,6 +2578,9 @@ pub fn malformed_cfg(src: &str, kept: Option<&str>, c: &CfgSet) -> Option<String
                 }
             }
         } {
+            continue;
+        }
+        if inner.contains('#') && in_macro_input(start) {
             continue;
         }
         let entries = attr_entries(&inner);

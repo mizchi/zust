@@ -1456,7 +1456,9 @@ pub struct Program {
     /// though zustc may not have it (`use std::convert::identity;`)
     pub use_names: FxSet<String>,
     /// The float modules the program's `use` declarations name (1 `f32`, 2 `f64`; read only where the source writes a
-    /// `::consts::` path): `f32::consts::PI` is the module's then, E0223 otherwise
+    /// `::consts::` path): `f32::consts::PI` is the module's then, E0223 otherwise. And std's str and char modules (4
+    /// `str`, 8 `char`; of the program's module-level `use`s, any of whose paths goes through one): a path through a
+    /// module of the program's, `m::str::f`, may be std's re-exported then (fn_by_p)
     pub float_mod_uses: u8,
     /// std's free fns the program's top-level `use`s bring in by their names, with their module and own name: `use
     /// std::fs::{read_link, read_to_string};` gives (read_link, fs, read_link) and (read_to_string, fs, ..), `use
@@ -2722,6 +2724,10 @@ pub struct Insts {
     /// in a literal for (`-> T { () }`, session's placeholder_wave): checked for the mismatch of that, which an
     /// instance with `()` for T hides; type mismatches only
     pub recheck_ret: FxSet<u32>,
+    /// Of those, the instances of fns that instances were made of whose body calls a method on a parameter of a type
+    /// parameter's type that its bounds surely do not give (session's placeholder_wave): checked for that, which
+    /// instances whose types have the method hide; the rigid errors only
+    pub recheck_method: FxSet<u32>,
     /// Of those, the instances made only for the editor's table of types (session's placeholder_wave with
     /// `record`): fns zustc check does not check with placeholders. Their types are recorded, nothing is reported;
     /// so are the closures they request
@@ -2767,6 +2773,9 @@ pub struct Insts {
 /// itself; with ITEM_OF_PARAM, its Item, which its bounds make std's Iterator's (`a` of `i.map(|a| ..)` with `i: I`, an
 /// `I::Item`); with REF_TO_ORIGIN, a shared reference to that (`a` of `i.filter(|a| ..)`)
 pub const CLOSURE_INPUT: u8 = 0x3f;
+/// (an input from this on names the closure's capture of that slot, in its struct's field order, instead: one whose
+///  type the enclosing generic body writes with a type parameter, `b` of `|b| x.and_then(|p| b.checked_mul(&p))`)
+pub const CLOSURE_CAPTURE: u8 = 0x20;
 pub const REF_TO_ORIGIN: u8 = 0x40;
 pub const ITEM_OF_PARAM: u8 = 0x80;
 
@@ -3025,6 +3034,7 @@ impl Insts {
             recheck_static: FxMap::default(),
             recheck_env: FxSet::default(),
             recheck_ret: FxSet::default(),
+            recheck_method: FxSet::default(),
             record_only: FxSet::default(),
             where_bound: FxSet::default(),
             kind_free: FxSet::default(),
@@ -7831,16 +7841,12 @@ impl Program {
             if matches!(sn.as_str(), "__fnptr" | "__ptr" | "__never") {
                 // (a std trait for a fn pointer / raw pointer / `!`: none of them is local (E0117))
                 const STD: &[&str] = &["Display", "Debug", "Clone", "Copy", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Default", "Drop", "Iterator", "From", "Into", "Add", "Sub", "Mul", "Div", "Deref", "Send", "Sync", "Fn", "FnMut", "FnOnce"];
-                // (unless the program's own type is one of the trait's arguments, through a reference or not: jni's
-                // `impl From<&AutoElements<..>> for *mut T`)
-                let local_arg = sm.impl_trait_args.iter().any(|a| {
-                    let mut a = a;
-                    while let TySyn::Ref(_, inner) = a {
-                        a = &**inner;
-                    }
-                    matches!(a, TySyn::Named(n) | TySyn::App(n, _) if sums[..user.min(sums.len())].iter().any(|s| s.structs.iter().any(|d| d.0 == *n) || s.enums.iter().any(|d| d.0 == *n)))
-                });
-                if STD.contains(&tr.as_str()) && !local_arg {
+                // (but one whose trait argument is the crate's type, with no bare parameter before it, is rustc's orphan
+                // rule's: jni's `impl<T, R> From<&AutoElements<T, R>> for *mut T`, whose T the pointer covers)
+                let local_arg = sm.impl_trait_args.iter().position(|a| syn_local_type(a, sums, user, dependency_items));
+                let gs: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                let local_trait_arg = local_arg.is_some_and(|k| !sm.impl_trait_args[..k].iter().any(|a| syn_uncovered_param(a, &gs)));
+                if STD.contains(&tr.as_str()) && !local_trait_arg {
                     return Err(format!("{}:1: only traits defined in the current crate can be implemented for arbitrary types (E0117)", it.line));
                 }
                 let t = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &[]).ok());
@@ -8249,14 +8255,11 @@ impl Program {
                 // (the declaration of the same name first: a method may be named `__ref_m` itself)
                 let decl_name = |d: u32| p.names[d as usize].path_tail().unwrap_or("");
                 let ds = p.traits.get(tr).map(|v| v.as_slice()).unwrap_or(&[]);
-                let refs_only = |mut pre: &str| {
-                    let some = !pre.is_empty();
-                    while let Some(r) = pre.strip_prefix("__ref_") {
-                        pre = r;
-                    }
-                    some && pre.is_empty()
-                };
-                let found = ds.iter().find(|&&d| decl_name(d) == m).or_else(|| ds.iter().find(|&&d| m.strip_suffix(decl_name(d)).is_some_and(refs_only)));
+                // (`__ref_` once a level of the reference, and nothing else: jni's `kind_from_raw` of `impl<T> Reference
+                // for &T` is not the trait's `raw`)
+                let found = ds.iter().find(|&&d| decl_name(d) == m).or_else(|| ds.iter().find(|&&d| {
+                    m.strip_suffix(decl_name(d)).is_some_and(|pre| !pre.is_empty() && pre.split("__ref_").all(str::is_empty))
+                }));
                 let Some(&d) = found else { continue };
                 let m = p.names[d as usize].path_tail().unwrap_or(m);
                 let ds = &p.sigs[d as usize];
@@ -16790,7 +16793,16 @@ impl Program {
         }
         let name = ty.name.as_str();
         let prim = if self.aliases.contains_key(name) {
-            self.prim_of_name(name)
+            let prim = self.prim_of_name(name);
+            // (an alias of a projection that names a primitive, bigdecimal's fn-local `type BaseDouble = <RADIX_10p19_u64
+            //  as RadixType>::BaseDouble;` of `BaseDouble::from(*lo)`: that primitive's path, `u128::from(*lo)`)
+            match self.aliases.get(&prim) {
+                Some((g, syn @ crate::types::TySyn::Assoc(..))) if g.is_empty() => match self.resolve_env(syn, env) {
+                    Ok(t) if !self.has_param(t) => self.tn(t),
+                    _ => prim,
+                },
+                _ => prim,
+            }
         } else {
             // Imported C aliases also resolve as primitives when used as types.
             let ffi = name.starts_with("c_").then(|| crate::ast_types::ffi_alias(name)).flatten()?;
@@ -25779,6 +25791,33 @@ impl Program {
         }
     }
 
+    /// subst, with Self's associated types (`Self::Output`, Param(0)'s) those of the impl of trait tr with these trait
+    /// arguments, where one impl's are: of `<JString as Desc<JClass>>::lookup`, `impl<T: AsRef<JNIStr>> Desc<JClass>
+    /// for T`'s `Auto<JClass>`, not `impl<T: AsRef<T>> Desc<T> for T`'s `Self` (jni), which assoc_of, with no trait
+    /// arguments, takes
+    pub fn subst_self_projections(&self, t: Ty, args: &[Ty], tr: &str, targs: &[Ty]) -> Ty {
+        let go = |x: Ty| self.subst_self_projections(x, args, tr, targs);
+        match t {
+            Ty::Assoc(a) if a.base == Ty::Param(0) => args.first().copied()
+                .filter(|&owner| !self.has_param(owner))
+                .and_then(|owner| self.unique_assoc_of_targs(owner, tr, targs, &a.name))
+                .unwrap_or_else(|| self.subst(t, args)),
+            Ty::Ref(m, i) => Ty::Ref(m, intern(go(*i))),
+            Ty::Ptr(m, i) => Ty::Ptr(m, intern(go(*i))),
+            Ty::Slice(i) => Ty::Slice(intern(go(*i))),
+            Ty::Box(i) => Ty::Box(intern(go(*i))),
+            Ty::Struct(sid) if self.has_param(t) => {
+                let sd = &self.structs[sid as usize];
+                let na: Vec<Ty> = sd.args.iter().map(|&a| go(a)).collect();
+                match self.instantiate(sd.base.unwrap(), na) {
+                    Ok(id) => Ty::Struct(id),
+                    Err(_) => self.subst(t, args),
+                }
+            }
+            t => self.subst(t, args),
+        }
+    }
+
     /// Replaces only the known type parameters (unknown ones stay Param)
     pub fn partial_subst(&self, t: Ty, sol: &[Option<Ty>]) -> Ty {
         let args: Vec<Ty> = (0..sol.len())
@@ -29418,6 +29457,34 @@ fn bound_args(b: &str) -> Option<(&str, Vec<&str>)> {
 /// bindings (`sub`; `side` is the impl whose bound it is, `c_side` c's). Only when no downstream crate could write
 /// such an impl: none of the arguments, nor c, is a parameter, or a reference to or a Box or Pin of one (a downstream
 /// crate's type there would be its own, `impl Foo<Mine> for Q<X>`); otherwise the bound may hold
+/// A type local to the crate for rustc's orphan rule: a struct or enum the crate declares (not a dependency's), or a
+/// reference to, a Box or a Pin of one (the fundamental wrappers)
+fn syn_local_type(t: &TySyn, sums: &[Summary], user: usize, dependency_items: &[bool]) -> bool {
+    match t {
+        TySyn::Named(n) | TySyn::App(n, _) => {
+            if let TySyn::App(_, a) = t && a.len() == 1 && matches!(n.path_tail().unwrap_or(n), "Box" | "Pin") {
+                return syn_local_type(&a[0], sums, user, dependency_items);
+            }
+            sums[..user.min(sums.len())].iter().enumerate().any(|(i, s)| {
+                dependency_items.get(i) != Some(&true) && (s.structs.iter().any(|d| d.0 == *n) || s.enums.iter().any(|d| d.0 == *n))
+            })
+        }
+        TySyn::Ref(_, i) => syn_local_type(i, sums, user, dependency_items),
+        _ => false,
+    }
+}
+
+/// A type parameter of an impl (gs: their names) that no type covers, for rustc's orphan rule: the parameter, or a
+/// reference to, a Box or a Pin of it
+fn syn_uncovered_param(t: &TySyn, gs: &[&str]) -> bool {
+    match t {
+        TySyn::Named(n) => gs.contains(&n.as_str()),
+        TySyn::Ref(_, i) => syn_uncovered_param(i, gs),
+        TySyn::App(n, a) if a.len() == 1 && matches!(n.path_tail().unwrap_or(n), "Box" | "Pin") => syn_uncovered_param(&a[0], gs),
+        _ => false,
+    }
+}
+
 /// Whether a downstream crate's type may stand at t, a type of the overlap of two impls with their parameters vars: a
 /// parameter, or a reference to, a Box or a Pin of one (where the downstream crate's impls are its own), or a type
 /// not read here
@@ -29640,6 +29707,11 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
         return !sums.iter().any(|s| s.impl_trait.as_deref() == Some(b) && s.impl_self_ty.as_ref().is_none_or(|st| erased_may_be(s, st) || applies(s, st)));
     }
     if let Some(x) = b.strip_prefix("Into<").and_then(|r| r.strip_suffix('>')).map(str::trim) {
+        // (of a type with lifetimes only, `Into<JObject<'local>>` (jni): the type's, whatever the lifetimes are)
+        let x = match bound_args(x) {
+            Some((name, args)) if !args.is_empty() && args.iter().all(|a| a.starts_with('\'')) => name,
+            _ => x,
+        };
         // (through the program's alias with no parameters, `type SharedString = Cow<'static, str>;` (metrics): the
         // type it names, whose impls of From decide)
         let mut x = x.to_string();
@@ -31663,6 +31735,24 @@ impl Program {
             }
             found = Some((sid as u32, vi));
         }
+        // (else the one of std's enums sharing the name that a glob names, a block's `use std::num::FpCategory::*;`
+        //  beside std's `Component::Normal`)
+        if found.is_none() {
+            for sid in 0..self.structs.len() {
+                let sd = &self.structs[sid];
+                if !sd.is_enum || sd.base.is_some() || self.struct_item.get(sid).is_none_or(|&ii| ii < self.prelude_from) {
+                    continue;
+                }
+                let Some(vi) = sd.variants.iter().position(|v| v.name == n) else { continue };
+                if !self.use_leaves.iter().any(|(o, m)| m == "*" && *o == sd.name) {
+                    continue;
+                }
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((sid as u32, vi));
+            }
+        }
         found
     }
 
@@ -32249,9 +32339,20 @@ impl Program {
                 return Some(id);
             }
         }
-        // (`str::from_utf8` with `use core::str;`: the module's fn, as `std::str::from_utf8`)
-        if p.segs.len() == 2 && !p.global && matches!(p.segs[0].name.as_str(), "str" | "char") && !p.segs[0].args {
-            let mut q = p.clone();
+        // (`str::from_utf8` with `use core::str;`: the module's fn, as `std::str::from_utf8`. And through a module of the
+        // program's that re-exports std's, `m::str::from_utf8` of `mod m { pub use std::str; }` (bigdecimal's `stdlib`):
+        // the flattened program has no `m::str`, which the path's modules stripped leave as `str::from_utf8`. Where a
+        // `use` names std's str: not `m::str::from_utf8` of a `mod m {}`, rustc's E0433)
+        let reexported = if p.segs.len() > 2 && self.float_mod_uses & 12 != 0 && resolved.is_none() {
+            self.strip_mods_p(p).filter(|q| {
+                q.segs.len() == 2 && self.float_mod_uses & if q.segs[0].name == "str" { 4 } else if q.segs[0].name == "char" { 8 } else { 0 } != 0
+            })
+        } else {
+            None
+        };
+        let short = reexported.as_ref().unwrap_or(p);
+        if short.segs.len() == 2 && !short.global && matches!(short.segs[0].name.as_str(), "str" | "char") && !short.segs[0].args {
+            let mut q = short.clone();
             q.segs.insert(0, q.segs[0].clone());
             q.segs[0].name = "core".into();
             if let Some(r) = self.fn_by_p_inner(&q, self_sid).or_else(|| self.strip_mods_p(&q).and_then(|q| self.fn_by_p_inner(&q, self_sid))) {

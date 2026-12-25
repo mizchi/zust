@@ -13,6 +13,7 @@ python3 cratebench/survey/survey.py run                 # every crate of crates.
 python3 cratebench/survey/survey.py run tokio serde     # some of them (the others' results are kept)
 python3 cratebench/survey/survey.py run --tests         # also the own tests of the crates that build
 python3 cratebench/survey/survey.py report              # CRATES_SUPPORT.md again from results.json
+python3 cratebench/survey/survey.py native --top 300   # require zustc proc macros at every rank
 python3 cratebench/survey/survey.py verify              # CI ratchet: the required tier and the protected profiles
 ```
 
@@ -33,6 +34,16 @@ versions move the numbers as much as zustc does. `list --extend` keeps the crate
 downloads) and appends the most downloaded crates the list does not have yet: the list grows without changing what
 the ratchet protects. A plain `list` ranks every crate again, with its latest version; the ratchet then requires the
 new list's top N, so it can fail on a crate that entered it.
+
+## Native proc-macro coverage
+
+Run `survey.py native --top 300 --work /tmp/zust-native` on x86-64 Linux. Every rank must build.
+The command passes `--proc-macro-compiler zustc` to checks and builds, including the host workers
+for Wasm targets. A skipped probe fails the run. The normal survey and its published results stay unchanged.
+The same Wasm consumers run here. Other platform-specific libraries are built as dependencies on Linux
+with their default features. Some have little or no code on this host. This does not test Windows or Apple
+linking or execution. Build scripts keep their normal compiler selection.
+Inspect each package's `check.log` and `build.log` under the work directory's `probes` directory.
 
 ## Crate support ratchet
 

@@ -42,6 +42,46 @@ fn temporary_receiver_keeps_only_the_result_fields_loan_after_the_call() {
 }
 
 #[test]
+fn a_named_slice_lookup_keeps_the_source_loan_and_releases_the_offsets() {
+    let text = r#"
+fn word(text: &str) -> &str {
+    let mut tokens = vec![(0u8, 1usize, 3usize)];
+    let get = |k: usize| if k < tokens.len() && tokens[k].0 == 0 {
+        &text[tokens[k].1..tokens[k].2]
+    } else { "" };
+    let result = get(0);
+    tokens.clear();
+    result
+}
+fn main() { println!("{}", word("abcd")); }
+"#;
+    let bytes = r#"
+fn word(text: &[u8]) -> &[u8] {
+    let tokens = vec![(0u8, 1usize, 3usize)];
+    let get = |k: usize| tokens.get(k).map_or(&b""[..], |&(_, a, b)| &text[a..b]);
+    let result = get(0);
+    result
+}
+fn main() { println!("{:?}", word(b"abcd")); }
+"#;
+    for source in [text, bytes] {
+        let diagnostics = check(source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for invalid in [
+        text.replace("tokens.clear();", "tokens.clear(); let _ = get(0);"),
+        text.replace("let get =", "let owned = text.to_string(); let text = owned.as_str(); let get ="),
+        bytes.replace("let get =", "let owned = text.to_vec(); let text = owned.as_slice(); let get ="),
+        bytes.replace("let get =", "let owned = text.to_vec(); let get =")
+            .replace("&text[a..b]", "&text[a..{ if b > 0 {return &owned[..]} b }]"),
+        "fn word(text: &[u8]) -> &[u8] {let tokens = vec![1u8,2,3]; let get=|k:usize| if k<tokens.len(){&tokens[k..]}else{&text[..0]};let result=get(0); result}fn main(){}".to_owned(),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|(_, d)| d.contains("borrow") || d.contains("local variable") || d.contains("outlive")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn returned_collections_keep_loans_of_their_elements() {
     let program = |value: &str| format!(r#"
 fn f<'a>() -> Vec<&'a str> {{
@@ -1368,6 +1408,63 @@ fn casts() {
 }
 
 #[test]
+fn matches_guards_capture_only_the_fields_they_read() {
+    let source = r#"
+struct Context { text: String, count: i32 }
+impl Context {
+    fn run(&mut self, value: Option<i32>) {
+        let ok = |x: Option<i32>| matches!(x, Some(t) if self.text.len() > t as usize);
+        for item in [value, value] {
+            if ok(item) { self.count += 1; }
+        }
+    }
+}
+fn main() { Context { text: "hi".into(), count: 0 }.run(Some(1)); }
+"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("self.count += 1", "self.text = String::new()"),
+        source.replace("t as usize", "t as usize && self.count > t"),
+        source.replace("x, Some(t)", "Some(self.count), Some(t)"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|(_, d)| d.contains("borrow")), "{diagnostics:?}");
+    }
+    let moved = source.replace("x, Some(t) if self.text.len() > t as usize", "self.text, text if !text.is_empty()");
+    let diagnostics = check(&moved);
+    assert!(diagnostics.iter().any(|(_, d)| d.contains("move")), "{diagnostics:?}");
+}
+
+#[test]
+fn mapped_loop_items_can_outlive_the_vector_of_shared_references() {
+    let source = r#"
+fn word(text: &str) -> Option<&str> {
+    let mut parts = vec![text];
+    let mut found = None;
+    for x in parts.iter().map(|x| x.trim()) {
+        if found.replace(x).is_some() { return None; }
+    }
+    parts.clear();
+    found
+}
+fn main(){println!("{:?}",word("  hi "));}
+"#;
+    for read in ["x.trim()", "(*x).trim_start()", "x.trim_end()", "*x"] {
+        let diagnostics = check(&source.replace("x.trim()", read));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for invalid in [
+        source.replace("if found.", "parts.clear(); if found."),
+        source.replace("vec![text]", "vec![text.to_string()]"),
+        source.replace("let mut parts = vec![text];", "let owned = text.to_string(); let mut parts = vec![owned.as_str()];"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|(_, d)| d.contains("borrow") || d.contains("local variable")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn tuple_match_after_a_closure_keeps_the_two_input_loans_separate() {
     let source = r#"fn pick(s: &str) -> &str {
     let n = 1;
@@ -1414,6 +1511,28 @@ fn main() {}"#;
         src.replace("table: &'a Table", "table: &'a mut Table").replace("text.clear()", "table.names.clear()"),
     ] {
         errors_at(&bad, &[(12, "also borrowed as immutable")], "the returned reference remains live");
+    }
+}
+
+#[test]
+fn copying_items_out_of_a_captured_vector_preserves_only_their_underlying_loans() {
+    let src = include_str!("acg/guarded_candidate_lookup.rs");
+    errors_at(src, &[], "copied candidate references survive the vector");
+    for items in [
+        "v.iter().map(|s| s.as_str()).next()",
+        "v.iter().map(|s| &s[..]).next()",
+        "v.iter().map(|s| s.len()).map(|_| v[0].as_str()).next()",
+        "v.iter().map(|_| v[0].as_str()).next()",
+    ] {
+        let src = format!(r#"fn pick(s: &str) -> Option<&str> {{
+    let v = vec![s.to_owned()];
+    let find = || {items};
+    let selected = find()?;
+    Some(selected)
+}}
+fn main() {{}}"#);
+        let errors = check(&src);
+        assert!(errors.iter().any(|(_, m)| m.contains("E0373")), "{items}: {errors:?}");
     }
 }
 
@@ -9413,6 +9532,36 @@ fn part96_self_assoc_types_of_trait_impl_methods() {
 }
 
 #[test]
+fn named_filter_items_keep_input_loans_without_capturing_the_predicate() {
+    let source = r#"
+fn find(xs: &[u8], mut n: u8) -> Option<&u8> {
+    let mut it = xs.iter().filter(|x| **x == n);
+    it.next()
+}
+fn main() {}"#;
+    for valid in [
+        source.to_owned(),
+        source.replace("it.next()", "let (Some(x), None) = (it.next(), it.next()) else { return None }; Some(x)"),
+        source.replace("it.next()", "let x = it.next(); n += 1; x"),
+        source.replace("it.next()", "it.next_back()"),
+        source.replace("filter", "take_while"),
+        source.replace("filter", "skip_while"),
+        source.replace("filter(|x| **x == n)", "inspect(|x| { let _ = **x == n; })"),
+    ] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{valid}: {ds:?}");
+    }
+    for (invalid, message) in [
+        (source.replace("it.next()", "let x = it.next(); n += 1; it.next(); x"), "borrow"),
+        (source.replace("let mut it = xs", "let v = vec![1, 2]; let mut it = v"), "local variable"),
+        (source.replace("filter(|x| **x == n)", "map(|_| &n).filter(|x| **x == 0)"), "outlive"),
+    ] {
+        let ds = check(&invalid);
+        assert!(ds.iter().any(|(_, d)| d.contains(message)), "{invalid}: {ds:?}");
+    }
+}
+
+#[test]
 fn temporary_iterator_result_keeps_the_items_own_borrows() {
     let src = include_str!("acg/iterator_temporary_drop_independent_item.rs");
     errors_at(src, &[], "the iterator drops before the decoder is used again");
@@ -14822,6 +14971,36 @@ fn main() {}
     for (source, expected) in cases {
         let errors = check(source);
         assert!(errors.iter().any(|(_, msg)| msg.contains(expected)), "{errors:?}");
+    }
+}
+
+#[test]
+fn collected_static_references_release_the_reborrow_of_self() {
+    let source = r#"
+struct Session<'a>(i32, &'a str);
+impl Session<'_> {
+    fn keep(&mut self, _: i32) -> &'static i32 { &42 }
+    fn bump(&mut self) { self.0 += 1; }
+    fn run(&mut self) {
+        let values: Vec<(usize, &i32)> = vec![(0, 1)].into_iter()
+            .map(|(i, x)| (i, &*self.keep(x))).collect();
+        self.bump();
+        println!("{:?}", values);
+    }
+}
+fn main() { Session(0, "a").run(); }
+"#;
+    for valid in [source.to_owned(), source.replace("&*self.keep(x)", "self.keep(x)")] {
+        let diagnostics = check(&valid);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for invalid in [
+        source.replace("&'static i32 { &42 }", "&i32 { &self.0 }"),
+        source.replace("&*self.keep(x)", "if x > 0 { self.keep(x) } else { &self.0 }"),
+        source.replace(": Vec<(usize, &i32)>", "").replace(".collect()", "").replace(", values);", ", values.collect::<Vec<_>>());"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|(_, d)| d.contains("borrow")), "{diagnostics:?}");
     }
 }
 
@@ -25816,6 +25995,56 @@ fn part243_by_value_self_of_a_type_with_lifetimes() {
 }
 
 #[test]
+fn copied_scrutinee_through_deref_releases_storage_and_preserves_element_loans() {
+    let source = r#"
+#[derive(Clone, Copy)]
+enum Item<'a> { Ref(&'a i32) }
+struct Solver<'a> { entries: Vec<Option<Item<'a>>> }
+struct Wrap<'a>(Solver<'a>);
+impl<'a> std::ops::Deref for Wrap<'a> {
+    type Target = Solver<'a>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+impl<'a> std::ops::DerefMut for Wrap<'a> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 }
+}
+impl Wrap<'static> {
+    fn read(&mut self) -> Option<i32> {
+        match self.entries[0]? {
+            Item::Ref(x) => { self.entries.clear(); Some(*x) }
+        }
+    }
+}
+fn main() {
+    let mut i = 3;
+    let mut s = Wrap(Solver { entries: vec![Some(Item::Ref(&i))] });
+    match s.entries[0] {
+        Some(Item::Ref(x)) => { s.entries.clear(); println!("{}", x); }
+        None => {}
+    }
+}"#;
+    for valid in [
+        source.to_owned(),
+        source.replace("s.entries.clear()", "drop(s)"),
+        source.replace("Item::Ref(x) =>", "Item::Ref(ref x) =>").replace("Some(*x)", "Some(**x)"),
+    ] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    for invalid in [
+        source.replace("s.entries.clear()", "drop(s); i += 1"),
+        source.replace("Some(Item::Ref(x))", "Some(Item::Ref(ref x))"),
+        source.replace("match s.entries", "match &s.entries"),
+        source.replace("self.entries[0]?", "self.entries[0]")
+            .replace("Item::Ref(x) =>", "None => None, Some(Item::Ref(ref x)) =>")
+            .replace("Some(*x)", "Some(**x)"),
+    ] {
+        let ds = check(&invalid);
+        assert!(ds.iter().any(|(_, d)| d.contains("borrow")), "{ds:?}");
+    }
+}
+
+#[test]
 fn part244_by_value_self_of_a_copy_deref_target() {
     // (a method that takes `self` by value, found on what the receiver derefs to: a Copy target is copied out, whatever
     // the receiver is (`rc.get()` of an `Rc<C>`, `r.unwrap()` of an `Rc<Option<u8>>`, a program's Deref to a Copy C),
@@ -26717,6 +26946,23 @@ fn main() {}
 }
 
 #[test]
+fn temporary_borrows_are_separate_from_references_retained_by_the_result_or_receiver() {
+    let src = include_str!("acg/owned_callback_results.rs");
+    let valid = check_ed(src, 2024);
+    assert!(valid.is_empty(), "{valid:?}");
+    for (from, to, message) in [
+        ("add<'t>", "add<'t: 'c>", "text"),
+        ("fn nodes(&self) -> &'a", "fn nodes(&self) -> &", "self.count"),
+        ("fn nodes(&self)", "fn nodes(&'a self)", "self.count"),
+        ("let key = Name", "let map = HashMap::from([(Name(b\"a\".to_vec()), 1u32)]); let key = Name", "map"),
+    ] {
+        let invalid = src.replace(from, to);
+        let errors = check_ed(&invalid, 2024);
+        assert!(errors.iter().any(|(_, m)| m.contains(&format!("`{message}`"))), "{from}: {errors:?}");
+    }
+}
+
+#[test]
 fn recursive_cell_stores_through_elements_with_destructors() {
     let vec = r#"use std::cell::Cell;
 struct Guard<T>(T);
@@ -26790,4 +27036,59 @@ fn mixed_borrow_diagnostics_are_ordered_and_distinguish_shadowed_locals() {
         assert_eq!((d.line, d.col), (line, col), "{d:?}");
         assert!(d.msg.contains(code), "{d:?}");
     }
+}
+
+#[test]
+fn collected_find_maps_copy_fields_without_lending_the_captured_vector() {
+    let source = r#"fn main() {
+    let a = 1usize;
+    let args = vec![&a];
+    let refs: Vec<_> = {
+        let kept = vec![(0usize, &a)];
+        args.iter().enumerate().map(|(i, a)| kept.iter().find(|k| k.0 == i).map(|k| k.1).unwrap_or(*a)).collect()
+    };
+    println!("{:?}", refs);
+}"#;
+    errors_at(source, &[], "the stored pointer is copied");
+    for field in ["&k.0", "&kept[0].0"] {
+        errors_at(&source.replace("|k| k.1", &format!("|k| {field}")), &[(6, "E0597")], "storage is borrowed");
+    }
+    let saved = source.replace("let refs", "let mut save = None; let refs")
+        .replace("k.0 == i", "{ save = Some(*k); k.0 == i }")
+        .replace("println!", "println!(\"{:?}\", save); println!");
+    errors_at(&saved, &[(6, "E0597")], "the predicate saves a pointer to the item");
+}
+
+#[test]
+fn collected_nested_maps_forward_references_from_copied_options() {
+    let source = r#"fn main() {
+    let mut v = vec![(1usize, Some((2usize, "a")))];
+    let sites: Vec<_> = v.iter().map(|&(n, at)| {
+        let root = n + 1;
+        at.map(|(j, s)| (j + root, s.trim()))
+    }).collect();
+    v.clear();
+    println!("{:?}", sites);
+}"#;
+    errors_at(source, &[], "copy the Option out of the tuple");
+    errors_at(&source.replace("s.trim()", "&v[0].0"), &[(7, "E0502")], "the map captures v again");
+    let extra = source.replace("let sites", "let mut other = 0; let sites")
+        .replace("s.trim()", "&other").replace("v.clear()", "other = 1");
+    errors_at(&extra, &[(7, "E0506")], "the nested map borrows another local");
+}
+
+#[test]
+fn checked_subslices_borrow_the_original_storage() {
+    for view in ["get(..2)", "strip_prefix(b\"a\")", "strip_suffix(b\"b\")", "as_slice().get(..2)"] {
+        let returned = format!("fn f() -> Option<&'static [u8]> {{ let v = vec![97u8, 98]; v.{view} }} fn main() {{}}");
+        errors_at(&returned, &[(1, "E0515")], view);
+        let temp = format!(r#"fn main() {{ let x = vec![97u8, 98].{view}; println!("{{:?}}", x); }}"#);
+        errors_at(&temp, &[(1, "E0716")], view);
+    }
+    errors_at(r#"fn ok(v: &[u8]) -> Option<&[u8]> { v.strip_prefix(b"a")?.get(..2) }
+fn bad() -> Option<&'static [u8]> { let v = vec![97u8, 98]; v.strip_prefix(b"a")?.get(..2) }
+fn wrapped() -> Option<&'static [u8]> { let v = vec![97u8, 98]; Some(v.strip_prefix(b"a")?) }
+fn changed(mut v: Vec<u8>) { let row = |n: usize| n..n+2; let x = &v[row(0)]; v.clear(); println!("{:?}", x); }
+fn main() {}
+"#, &[(2, "E0515"), (3, "E0515"), (4, "E0502")], "the receiver survives range and try lowering");
 }

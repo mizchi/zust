@@ -693,6 +693,9 @@ impl Cx<'_> {
                 {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
                 }
+                if !matches!(rt, Ty::Array(..)) && matches!(f, "__exr_slice_strip_prefix" | "__exr_slice_strip_suffix") {
+                    self.bk_slice_view(mc, mc_recv, false);
+                }
                 // A split iterator also keeps the borrow of a Vec's storage across the slice coercion.
                 if vec_slice && matches!(f, "__exr_slice_split" | "__exr_slice_rsplit" | "__exr_slice_split_inclusive") {
                     self.bk_builtin_recv(mc, mc_recv, false, true);
@@ -889,12 +892,16 @@ impl Cx<'_> {
                     return err(SP, "cannot infer the target type of `try_into`");
                 };
                 // (`&s[..]` → `&[T; N]` / `&mut [T; N]` stays a reference (no copy))
-                let (n, by_ref) = match dt {
-                    Ty::Array(_, n) => (n, false),
-                    Ty::Ref(_, Ty::Array(_, n)) => (*n, true),
+                let (target, n, by_ref) = match dt {
+                    Ty::Array(target, n) => (*target, n, false),
+                    Ty::Ref(_, Ty::Array(target, n)) => (**target, *n, true),
                     _ => return err(SP, "`try_into` on a slice is only supported into arrays"),
                 };
-                let (base, len, _) = self.indexable(&*mc_recv)?;
+                let (base, len, elem) = self.indexable(&*mc_recv)?;
+                self.same(SP, elem, target)?;
+                if !by_ref && !self.bk_ty(elem).0 {
+                    return err(SP, "converting a slice to an owned array requires Copy elements");
+                }
                 let out = self.temp(Ty::Struct(rs));
                 let vs = &self.prog.structs[rs as usize].variants;
                 let okv = vs.iter().position(|v| v.name == "Ok").unwrap();
@@ -934,9 +941,7 @@ impl Cx<'_> {
                 if name == "get_mut" && matches!(self.peek(&*mc_recv), Some(Ty::Ref(false, _))) {
                     return Err(self.at(expr_start(&mc_recv), MUT_THROUGH_SHARED.to_string()));
                 }
-                if matches!(rt, Ty::Array(..)) {
-                    self.bk_builtin_recv(mc, mc_recv, name == "get_mut", true);
-                }
+                self.bk_slice_view(mc, mc_recv, name == "get_mut");
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let (lo, hi) = self.range_bounds(rg, len)?;
                 // (`..=usize::MAX`: its end + 1 wraps to 0; None, as the str's get)
@@ -3121,6 +3126,23 @@ pub(crate) const INT_BUILTINS: &[&str] = &[
 ];
 
 impl Cx<'_> {
+    /// A checked subslice keeps the storage loan, including when a
+    /// temporary Vec is coerced to a slice before the method is lowered.
+    pub(crate) fn bk_slice_view(&mut self, call: &Expr, receiver: &Expr, mutable: bool) {
+        if !self.bk_on() { return; }
+        let mut source = strip_paren(receiver);
+        if let Expr::MethodCall(owner, method, _, args, _) = source
+            && matches!(method.as_str(), "as_slice" | "as_mut_slice") && args.is_empty()
+            && matches!(self.peek(owner).map(|t| self.strip_refs(t)), Some(Ty::Struct(s)) if self.std_struct_name(s) == "Vec")
+        {
+            source = strip_paren(owner);
+        }
+        self.bk_builtin_recv(call, source, mutable, true);
+        if let Some(ty @ Ty::Struct(s)) = self.peek(source) && self.std_struct_name(s) == "Vec" {
+            self.bk_builtin_temp_borrow(call, source, ty);
+        }
+    }
+
     pub(crate) fn bk_builtin_temp_borrow(&mut self, mc: &Expr, source: &Expr, ty: Ty) {
         if is_place_expr(source) || self.peek(source) != Some(ty) { return; }
         let key = source as *const Expr as usize;

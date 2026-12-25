@@ -3785,6 +3785,24 @@ impl Cx<'_> {
             Ok(Some(p)) => Some(p.ty()),
             _ => None,
         };
+        // Deref can borrow a wrapper while reading a field or indexing
+        // its vector. Copying the value keeps only the element's loans.
+        // A ref pattern after ? borrows the unwrapped temporary below.
+        if let Some(t @ Ty::Struct(_)) = scrut_t
+            && self.bk.frames.last().is_some_and(|f| f.iter().any(|s| matches!(s, Src::Loan(_))))
+            && match strip_paren(e) {
+                Expr::Try(inner) => matches!(strip_paren(inner), Expr::Index(..) | Expr::Field(..)),
+                Expr::Index(..) | Expr::Field(..) => !pats.iter().any(|pat| pat_binds_ref(pat)),
+                _ => false,
+            }
+            && let (true, refs) = self.bk_ty(t)
+        {
+            let sources = self.bk_frame_end_quiet();
+            self.bk_frame();
+            if refs {
+                self.bk_copy_out(&sources, t);
+            }
+        }
         // (a `ref` binding under a `&` / `&mut` pattern borrows what the scrutinee points to, not the temporary that
         // holds the reference: unless that is `&e` of a temporary itself, which the `let` extends)
         let of_temp = matches!(strip_paren(e), Expr::Ref(_, i) if !super::is_place_expr(i));
@@ -4109,6 +4127,10 @@ impl Cx<'_> {
     /// local (Bk::iter_items) the loop's `next()` results hold when they cannot hold a closure: `for &arg in
     /// args.iter().filter(|a| show(self.use_long, a)) { v.push(arg) }` then `self.f(&mut ..)` (clap's write_args)
     pub(crate) fn bk_iter_items(&mut self, name: &str, srcs: &[Src]) {
+        self.bk_iter_items_excluding(name, srcs, &[]);
+    }
+
+    pub(super) fn bk_iter_items_excluding(&mut self, name: &str, srcs: &[Src], excluded: &[u32]) {
         if !self.bk_on() {
             return;
         }
@@ -4122,10 +4144,11 @@ impl Cx<'_> {
             ty @ Ty::Struct(_) => self.bk_adapted_mut_iterator(ty, 0),
             _ => None,
         };
-        if borrowed.is_none() && !self.bk_any_confined() {
+        if excluded.is_empty() && borrowed.is_none() && !self.bk_any_confined() {
             return;
         }
         let items: Vec<Src> = srcs.iter().copied().filter_map(|s| {
+            if matches!(s, Src::Loan(id) if excluded.contains(&id)) { return None; }
             if let (Some(ty), Src::Loan(loan)) = (borrowed, s) {
                 let lo = &self.bk.loans[loan as usize];
                 if lo.mutable && lo.place.proj.is_empty() && self.bk.locals[lo.place.local as usize].ty == ty {
@@ -5097,7 +5120,7 @@ impl Cx<'_> {
     }
 
     /// The innermost frame's sources from `from` hold local c in place of local l
-    fn bk_replace_src(&mut self, from: usize, l: u32, c: u32) {
+    pub(super) fn bk_replace_src(&mut self, from: usize, l: u32, c: u32) {
         for s in self.bk.frames.last_mut().and_then(|f| f.get_mut(from..)).into_iter().flatten() {
             if *s == Src::Local(l) {
                 *s = Src::Local(c);
@@ -5732,7 +5755,18 @@ impl Cx<'_> {
     /// The event for the receiver (a `&mut self` borrow is two-phase: the caller records it after the arguments)
     pub(crate) fn bk_recv_ev(&mut self, recv: &Expr, recv_ty: Ty, flows: bool) -> Option<Ev> {
         self.bk.recv_through_shared = None;
-        let Some((mut p, t)) = self.bk_place(recv) else { return None };
+        let (mut p, t) = self.bk_place(recv).or_else(|| {
+            // Accessing a target field through DerefMut borrows the whole
+            // wrapper. The field is not a disjoint projection of it.
+            let Expr::Field(base, name, _) = strip_paren(recv) else { return None };
+            if !matches!(recv_ty, Ty::Ref(true, _)) { return None; }
+            let (place, ty) = self.bk_place(base)?;
+            let Ty::Struct(id) = self.strip_refs(ty?) else { return None };
+            if self.prog.field(id, name).is_some() || self.prog.method(id, "deref_mut").is_none() {
+                return None;
+            }
+            Some((place, ty))
+        })?;
         let sp = err_pos(recv);
         match recv_ty {
             Ty::Ref(m, target) => {
@@ -6451,6 +6485,27 @@ impl Cx<'_> {
         {
             return true;
         }
+        // A shared getter may return a reference stored in the receiver
+        // with an impl lifetime, independent of the closure's reborrow.
+        if keep_held && let Ty::Ref(_, Ty::Struct(sid)) = receiver
+            && let Expr::MethodCall(_, name, generics, args, _) = call
+            && generics.is_empty() && args.is_empty()
+            && self.prog.ref_own_method(receiver, name).is_none()
+            && self.prog.user_trait_methods(name).is_empty()
+            && let Some(id) = self.prog.self_method_of(*sid, name)
+            && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            && let sig = &self.prog.sigs[id as usize]
+            && sig.impl_trait.is_none() && sig.trait_of.is_none() && !sig.is_generic()
+            && matches!(sig.params.as_slice(), [Ty::Ref(false, Ty::Struct(s))] if s == sid)
+            && matches!(sig.ret, Ty::Ref(false, _))
+            && let Some(regions) = sig.regions.as_deref()
+            && let [input, output] = regions.slots.as_slice()
+            && input.first() == Some(&crate::types::R_ELIDED)
+            && regions.ret_proj.is_empty() && !output.is_empty()
+            && output.iter().all(|&code| code < regions.outer)
+        {
+            return true;
+        }
         let (Expr::MethodCall(_, name, generics, args, _), Ty::Struct(sid)) = (call, receiver) else { return false };
         // (a trait's method of the name that takes `&self` / `&mut self` comes after an inherent `&self` one, which the
         // receiver's type must have (below): bitflags' `Flags::contains` beside its types' own `contains`)
@@ -6531,6 +6586,50 @@ impl Cx<'_> {
         }) && !has_macro(tail) && !mentions(tail, name)
     }
 
+    /// A token table can determine the range of a returned slice without
+    /// supplying its storage. Check every exit and keep the slice owner's loan.
+    pub(super) fn bk_slice_of_other_capture(&self, callback: &Expr, name: &str) -> bool {
+        let Expr::Closure(_, _, _, body, _) = callback else { return false };
+        let slice = |value: &Expr| {
+            let Expr::Ref(false, place) = strip_paren(value) else { return false };
+            let Expr::Index(base, range, _) = strip_paren(place) else { return false };
+            if !matches!(strip_paren(range), Expr::Range(..)) { return false; }
+            let Expr::Path(None, path) = strip_paren(base) else { return false };
+            let Some(owner) = ident_of(path) else { return false };
+            owner != name && matches!(self.lookup(owner), Some((_, Ty::Ref(false, Ty::Str | Ty::Slice(_)))))
+                && !crate::ast_closure::binds_name(callback, owner, 0)
+        };
+        let empty = |value: &Expr| match value_tail(value) {
+            Expr::Lit(..) => true,
+            Expr::Ref(false, place) => match strip_paren(place) {
+                Expr::Array(items) => items.is_empty(),
+                Expr::Index(base, range, _) => matches!(strip_paren(base), Expr::Lit(..))
+                    && matches!(strip_paren(range), Expr::Range(None, None, _)),
+                _ => false,
+            },
+            _ => false,
+        };
+        let independent = match strip_paren(body) {
+            Expr::If(_, then, Some(other)) if empty(other) || slice(value_tail(other)) => {
+                matches!(then.stmts.as_slice(), [crate::parse::Stmt::Expr(value, false)] if slice(value))
+            }
+            Expr::MethodCall(recv, method, _, args, _) if method == "map_or" => {
+                // A Vec lookup passes offsets to the inner closure. Its exits
+                // need a separate check as may_exit stops at nested closures.
+                matches!(args.as_slice(), [default, Expr::Closure(_, _, _, value, _)]
+                    if empty(default) && slice(value) && !may_exit(value, 0, true))
+                    && matches!(strip_paren(recv), Expr::MethodCall(table, get, _, _, _)
+                        if get == "get" && matches!(strip_paren(table), Expr::Path(None, p) if ident_of(p) == Some(name)))
+                    && matches!(self.lookup(name), Some((_, Ty::Struct(id))) if self.std_struct_name(id) == "Vec")
+                    && !crate::ast_closure::binds_name(callback, name, 0)
+                    && self.prog.user_trait_methods(method).is_empty()
+                    && self.prog.user_trait_methods("get").is_empty()
+            }
+            other => slice(other),
+        };
+        independent && !may_exit(body, 0, true)
+    }
+
     /// A callable taken out of an Option by value can pass on its
     /// contents, but no borrow of the slot it was removed from.
     pub(crate) fn bk_calls_taken_value(&self, c: &Expr, name: &str, ty: Ty) -> bool {
@@ -6552,6 +6651,53 @@ impl Cx<'_> {
         let Expr::MethodCall(slot, take, _, ys, _) = strip_paren(taken) else { return false };
         unwrap == "unwrap" && take == "take" && xs.is_empty() && ys.is_empty()
             && matches!(strip_paren(slot), Expr::Path(None, p) if super::ident_of(p) == Some(name))
+    }
+
+    /// A named closure can pick from a captured collection without
+    /// returning a borrow of its storage. After the first map copies out
+    /// of each item, later adapters only see those copies. Check that no
+    /// callback captures the collection a second time.
+    pub(crate) fn bk_copies_capture_items(&self, callback: &Expr, name: &str, item: Ty) -> bool {
+        let Expr::Closure(_, params, _, body, _) = callback else { return false };
+        let mut call = match strip_paren(body) {
+            Expr::Block(None, false, block) => {
+                let [crate::parse::Stmt::Expr(value, false)] = block.stmts.as_slice() else { return false };
+                strip_paren(value)
+            }
+            call => call,
+        };
+        let mut outer_map = None;
+        for _ in 0..16 {
+            let Expr::MethodCall(recv, method, _, args, _) = call else { return false };
+            if args.iter().any(|arg| has_macro(arg) || crate::ast_closure::free_vars(arg).iter().any(|var| var == name)) {
+                return false;
+            }
+            call = strip_paren(recv);
+            if let Expr::MethodCall(source, iter, _, inputs, _) = call
+                && iter == "iter" && inputs.is_empty()
+                && matches!(strip_paren(source), Expr::Path(None, p) if ident_of(p) == Some(name))
+            {
+                return match (method.as_str(), args.as_slice()) {
+                    ("copied", []) => is_copy(self.prog, item, 0),
+                    ("map", [f @ Expr::Closure(..)]) => self.bk_callback_copies_referent(Ty::Ref(false, super::intern(item)), f),
+                    // find yields an Option of the same reference. Require
+                    // its immediate consumer to copy through that reference.
+                    ("find", [pred @ Expr::Closure(..)]) if self.prog.user_trait_methods("find").is_empty() => {
+                        // Either callback could store the item in a capture.
+                        // Only allow predicate inputs from the outer parameters.
+                        outer_map.is_some_and(|f| crate::ast_closure::free_vars(f).is_empty()
+                            && crate::ast_closure::free_vars(pred).iter().all(|var| params.iter().any(|(p, _)| pat_binds(p, var)))
+                            && self.bk_callback_copies_referent(Ty::Ref(false, super::intern(item)), f))
+                    }
+                    _ => false,
+                };
+            }
+            outer_map = match (method.as_str(), args.as_slice()) {
+                ("map", [f @ Expr::Closure(..)]) => Some(f),
+                _ => None,
+            };
+        }
+        false
     }
 
     pub(crate) fn bk_maps_capture_by_value(&self, callback: &Expr, name: &str) -> bool {
@@ -6827,7 +6973,7 @@ impl Cx<'_> {
             && sig.ret_from >> 63 == 1 && sig.ret_from & crate::types::OPAQUE_FROM == 0 && !self.bk_ret_from(id, index)
     }
 
-    fn bk_capture_method_on(&self, call: &Expr, ty: Ty) -> Option<u32> {
+    pub(super) fn bk_capture_method_on(&self, call: &Expr, ty: Ty) -> Option<u32> {
         let Expr::MethodCall(_, name, generics, args, _) = call else { return None };
         let Ty::Struct(sid) = ty else { return None };
         if !generics.is_empty() || self.prog.is_placeholder(sid) || self.prog.has_deref(sid)
@@ -7708,7 +7854,23 @@ impl Cx<'_> {
         }
         // (the arguments read at their positions in the source: a use's position is reported (E0597 at
         // `println!("{:?}", p)`'s `p`))
-        if let Expr::Macro(_, g, msp) = e {
+        if let Expr::Macro(path, g, msp) = e {
+            // A guarded matches! has a pattern in the argument list. Walk
+            // its two expressions separately to preserve disjoint captures.
+            if path.segs.last().is_some_and(|m| m.name == "matches")
+                && let Some((arg, pat, Some(guard))) = crate::ast_closure::matches_parts_in(g, msp.at)
+            {
+                if let Some((place, ty)) = self.bk_rooted_at(&arg, n) {
+                    out.push((seen, None, CapMode::Use, super::SP));
+                    self.bk_pat_cap(&pat, &place, ty, err_pos(&arg), out);
+                } else {
+                    self.bk_cap_paths(&arg, n, out);
+                }
+                if !crate::ast_closure::pat_binds_name_pub(&pat, n) {
+                    self.bk_cap_paths(&guard, n, out);
+                }
+                return;
+            }
             match crate::ast_closure::macro_args_at(g, msp.at) {
                 Some(args) => {
                     for a in &args {
@@ -8445,6 +8607,13 @@ impl Cx<'_> {
                     self.bk.dropck_locals.push(l);
                 }
             }
+            // Only the adapter retains the predicate captures.
+            if self.bk_any_confined()
+                && let Ty::Struct(id) = self.bk.locals[l as usize].ty
+                && matches!(self.std_struct_name(id), "Filter" | "TakeWhile" | "SkipWhile" | "Inspect")
+            {
+                self.bk_iter_items(n, srcs);
+            }
             if self.bk.locals[l as usize].refs {
                 // (a local of a type that cannot hold a closure (`let r: Vec<&str> = v.iter().filter(..).collect();`):
                 // not what the closures whose results hold no reference borrow (Bk::confined))
@@ -8610,6 +8779,9 @@ impl Cx<'_> {
         let Some((p, pt)) = self.bk_place(strip_paren(left)) else { return };
         let l = p.local;
         let whole = p.proj.is_empty();
+        if whole {
+            self.bk.iter_items.remove(&l);
+        }
         // (a reference to what holds references (`&mut &u8`): see Ev::Store)
         let deep = matches!(pt, Some(Ty::Ref(_, i)) if self.bk_ty(*i).1);
         // (`*x = ..` / `x.f = ..` through a reference parameter: what is stored outlives the function)
@@ -8901,7 +9073,8 @@ impl Cx<'_> {
                     let ([f], [_, callback, _]) = (args.as_slice(), self.prog.structs[sid as usize].args.as_slice()) else { return false };
                     let Some((params, _)) = self.closure_sig(*callback) else { return false };
                     let [input] = params.as_slice() else { return false };
-                    return !self.prog.has_param(*input) && self.bk_callback_copies_referent(*input, f);
+                    return !self.prog.has_param(*input) && (self.bk_callback_copies_referent(*input, f)
+                        || self.bk_maps_copied_item(r, *input, f));
                 }
                 ("filter", "Filter") | ("take", "Take") | ("skip", "Skip") | ("rev", "Rev") | ("fuse", "Fuse") | ("step_by", "StepBy")
                 | ("take_while", "TakeWhile") | ("skip_while", "SkipWhile") | ("inspect", "Inspect") => e = strip_paren(r),
@@ -8909,6 +9082,49 @@ impl Cx<'_> {
             }
         }
         false
+    }
+
+    /// In v.iter().map(|&(_, opt)| opt.map(...)), all bindings
+    /// come from a copy of the item. Check for another path to v
+    /// through a capture before releasing its storage loan.
+    fn bk_maps_copied_item(&self, iter: &Expr, input: Ty, callback: &Expr) -> bool {
+        let Expr::Closure(_, params, _, body, _) = strip_paren(callback) else { return false };
+        let [(pat @ Pat::Ref(false, _), _)] = params.as_slice() else { return false };
+        let Expr::MethodCall(x, method, _, args, _) = value_tail(body) else { return false };
+        if method != "map" || may_exit(body, 0, true) || has_macro(body) {
+            return false;
+        }
+        let [Expr::Closure(_, inner, _, result, _)] = args.as_slice() else { return false };
+        let [(binding, _)] = inner.as_slice() else { return false };
+        // A second capture may itself be borrowed by the result. Only
+        // detach references forwarded from the nested callback's input.
+        let forwarded = |e: &Expr| {
+            self.peek(e).is_some_and(|t| !self.prog.has_param(t) && !has_refs(self.prog, t, 0))
+                || crate::ast_closure::free_vars(e).iter().all(|n| pat_binds(binding, n))
+        };
+        match strip_paren(result) {
+            Expr::Tuple(items) if items.iter().all(forwarded) => {}
+            value if forwarded(value) => {}
+            _ => return false,
+        }
+        let Expr::Path(None, p) = strip_paren(x) else { return false };
+        let Some(name) = ident_of(p) else { return false };
+        if let Expr::Block(None, false, block) = strip_paren(body)
+            && !block.stmts.iter().rev().skip(1).all(|stmt| {
+                matches!(stmt, crate::parse::Stmt::Let(p, _, _, _, _) if !pat_binds(p, name))
+            })
+        {
+            return false;
+        }
+        let Some(Ty::Struct(id)) = self.peek(x) else { return false };
+        let Expr::MethodCall(source, m, _, a, _) = strip_paren(iter) else { return false };
+        let Expr::Path(None, path) = strip_paren(source) else { return false };
+        let Some(local) = ident_of(path) else { return false };
+        let (mut refs, mut copies) = (vec![], vec![]);
+        m == "iter" && a.is_empty() && matches!(self.std_struct_name(id), "Option" | "Result")
+            && self.bk_referent_bindings(pat, input, 0, &mut refs, &mut copies, 0)
+            && refs.is_empty() && copies.contains(&name)
+            && !crate::ast_closure::free_vars(callback).iter().any(|var| var == local)
     }
 
     /// A callback whose input is of type input that makes its result of what the references in its input point to
@@ -9648,6 +9864,11 @@ impl Cx<'_> {
             // followed otherwise))
             Expr::Call(f, args) if args.len() == 1 && matches!(&**f, Expr::Path(None, p) if p.segs.len() == 2 && p.segs[0].name == "Box" && p.segs[1].name == "new") => {
                 self.bk_direct(&args[0], out)
+            }
+            Expr::Try(x) if matches!(strip_paren(x), Expr::MethodCall(_, m, ..)
+                if matches!(m.as_str(), "strip_prefix" | "strip_suffix" | "get" | "get_mut")) =>
+            {
+                self.bk_direct(strip_paren(x), out);
             }
             Expr::Macro(..) => {
                 if let Some(srcs) = self.bk.returned_calls.get(&(e as *const Expr as usize)) {

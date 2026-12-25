@@ -375,6 +375,34 @@ class WasmSurveyTests(unittest.TestCase):
 
 
 class NativeMacroSurveyTests(unittest.TestCase):
+    def test_native_wasm_macro_consumer_is_separate_from_the_published_survey(self):
+        profile = row("wasm-bindgen-macro", kind="other-platform") | dict(downloads=1, category="other")
+        self.assertNotIn("probe", survey.base(profile))
+        self.assertEqual(survey.base(profile | {"native": True})["probe"], "native-proc-macro")
+
+    def test_native_requires_workers_for_host_and_wasm(self):
+        for target in (survey.TARGET, survey.WASM_TARGET):
+            flags = survey.probe_flags({"native": True}, target, 2)
+            self.assertEqual(flags[flags.index("--proc-macro-compiler") + 1], "zustc")
+            self.assertNotIn("rustc", flags)
+            self.assertEqual("--target" in flags, target == survey.WASM_TARGET)
+        self.assertIn("rustc", survey.probe_flags({}, survey.WASM_TARGET, 2))
+
+    def test_native_counts_skips_as_failures_and_attempts_other_platforms(self):
+        rows = [row("windows-sys", kind="other-platform") | dict(downloads=1, category="other")]
+        args = SimpleNamespace(top=1, work=None, parallel=1)
+        with (TemporaryDirectory() as work, patch.object(survey, "survey_work", return_value=work),
+              patch.object(survey, "read_list", return_value=rows),
+              patch.object(survey, "probe", return_value=(survey.base(rows[0]), {})) as run,
+              contextlib.redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(SystemExit, "windows-sys"):
+                survey.cmd_native(args)
+            self.assertTrue(run.call_args.args[0]["native"])
+            args.top = 2
+            with self.assertRaisesRegex(SystemExit, "distinct probe"):
+                survey.cmd_native(args)
+
+
     def test_native_compiler_panic_counts_once_in_reports(self):
         message = "thread 'main' panicked at src/compiler.rs:1:2:\ncompiler invariant\nbacktrace note"
         profile = row("sample") | dict(rank=1, downloads=42, kind="proc-macro", category="other")
