@@ -20908,3 +20908,27 @@ fn main() {
     let diagnostics = check(borrowed);
     assert!(diagnostics.iter().any(|d| d.msg.contains("borrowed")), "{diagnostics:?}");
 }
+
+#[test]
+fn swap_moves_the_reference_stored_in_the_slot() {
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (init, slot) in [
+        ("vec![Some(area)]", "split[0].as_mut().unwrap()"),
+        ("vec![area]", "split.get_mut(0).unwrap()"),
+    ] {
+        let source = format!(r#"
+fn take<'a>(mut area: &'a str) -> &'a str {{
+    let mut split = {init};
+    std::mem::swap(&mut area, {slot});
+    area
+}}
+fn main() {{}}
+"#);
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let invalid = source.replace("let mut split", "let local = String::from(\"x\"); let mut split")
+            .replace(init, &init.replace("area", "local.as_str()"));
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("local")), "{diagnostics:?}");
+    }
+}
