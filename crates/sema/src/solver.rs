@@ -861,6 +861,19 @@ impl<'p> Solver<'p> {
                             matches!(s.shape[r as usize], Some(Shape::Slc(_) | Shape::Known(Ty::Str)))
                         };
                         if !coerce && ((base(self, x).is_some() && seq(self, y)) || (base(self, y).is_some() && seq(self, x))) {
+                            // The references stay distinct, but a known Deref
+                            // target [T] can determine the callee's slice element.
+                            let (wrapper, slice) = if seq(self, y) { (x, y) } else { (y, x) };
+                            let slice = self.find(slice);
+                            if let Some(Shape::Slc(element)) = self.shape[slice as usize]
+                                && !self.known_in_full(element, 0)
+                                && let Some(ty) = self.resolve(wrapper)
+                                && let Some(Ty::Slice(target)) = self.prog.own_deref_target(ty)
+                                && !self.prog.has_param(*target)
+                            {
+                                let item = self.known(*target);
+                                self.unify(element, item);
+                            }
                             return;
                         }
                         // (`&RefCell<Max>` and `&RefCell<Sum>`, each coerced to a `&RefCell<dyn Obs>`: not one type)

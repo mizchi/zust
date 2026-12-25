@@ -1342,12 +1342,9 @@ fn parse_sig(sig: &PSig, is_extern: bool, is_main: bool, owner: Option<&Owner>) 
         // (E0277: a parameter's value needs a size; a trait's declaration without a body does not)
         if !owner.is_some_and(|o| o.is_trait) && !is_extern {
             if let Some(u) = unsized_value(t) {
-                // (at the parameter's type, as rustc)
-                let m = format!("the size for values of type `{u}` cannot be known at compilation time (E0277)");
-                return Err(match crate::wf::pos_of(t) {
-                    Some(p) => format!("{}:{}: {m}", p.line, p.col + 1),
-                    None => m,
-                });
+                // Use the start of the full type, including the opening bracket of a slice.
+                let index = k + usize::from(sig.recv.is_some());
+                return Err(format!("\u{6}p{index}\u{6}the size for values of type `{u}` cannot be known at compilation time (E0277)"));
             }
         }
         // An `impl Trait` in argument position is an unnamed type parameter

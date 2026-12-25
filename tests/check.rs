@@ -4363,6 +4363,21 @@ fn wf_bounds_held_by_bounds_where_clauses_and_supertraits() {
 /// `Sized` in its `?Sized`, unless another of its bounds has `Sized` as a supertrait (`Clone`); another parameter of the
 /// same item still does, and a `?Sized` in a string declares nothing
 #[test]
+fn unsized_diagnostics_point_to_bindings_types_and_calls() {
+    for (src, line, col, code) in [
+        ("fn main() {\n    let x: str = *\"a\";\n}", 2, 9, "E0277"),
+        ("fn h(s: &[u8]) {\n    let v = s[..];\n}\nfn main() {}", 2, 9, "E0277"),
+        ("fn f(_x: [u8]) {}\nfn main() {}", 1, 10, "E0277"),
+        ("fn f(_x: i32,\n    _y: [u8]) {}\nfn main() {}", 2, 9, "E0277"),
+        ("fn g<T>() {}\nfn main() {\n    g::<str>();\n}", 3, 9, "E0277"),
+        ("trait Tr { fn f(&self) -> [u8]; }\nfn h(t: &dyn Tr) {\n    let _ = t.f();\n}\nfn main() {}", 3, 13, "E0161"),
+    ] {
+        let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+        assert!(diagnostics.iter().any(|d| d.line == line && d.col == col && d.msg.contains(code)), "{src}: {diagnostics:?}");
+    }
+}
+
+#[test]
 fn wf_maybe_unsized_parameter_does_not_hold_sized() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let bad = "struct Sz<T: Sized>(T);\nstruct J<K: ?Sized> {\n    s: Box<Sz<K>>,\n}\nfn main() {}\n";

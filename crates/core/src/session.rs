@@ -13418,6 +13418,11 @@ fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], ma
 /// An error of an item's own text at its place in src: its line, and on its first line its column too (an impl's member
 /// starts after its indentation)
 fn relocate(e: String, it: &SrcItem, src: &str) -> String {
+    // Signature errors raised while summarizing an item can point to the
+    // complete parameter type even when its AST only records the inner path.
+    if e.starts_with('\u{6}') {
+        return name_line(&format!("{}:1: {e}", it.line), src, std::slice::from_ref(it));
+    }
     if let Some((l, rest)) = e.split_once(':') {
         if let Ok(l) = l.parse::<usize>() {
             if l == 1 {

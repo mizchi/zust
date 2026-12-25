@@ -2598,7 +2598,7 @@ impl Cx<'_> {
                 let p = p?;
                 // (`*slice` as a value: its size is not known; only a place (a pattern, `&*s`) can be one)
                 if p.ty().is_unsized() {
-                    return err(expr_start(e), format!("the size for values of type `{}` cannot be known at compilation time", self.prog.tn(p.ty())));
+                    return err(expr_start(e), format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(p.ty())));
                 }
                 if self.prog.const_array_pointer_element(x).is_some() && !self.prog.implements(p.ty(), "Copy") {
                     return err(expr_start(e), "cannot move out of a raw pointer (E0507)");
@@ -7598,7 +7598,7 @@ impl Cx<'_> {
     /// A call through a function pointer / vtable
     pub(crate) fn indirect_call(&mut self, callee: Indirect, params: &[Ty], ret: Ty, args: &[&Expr], span: Sp) -> R<V> {
         if self.user_code && ret.is_unsized() {
-            return err(span, format!("cannot move a value of type `{}` (E0161)", self.prog.tn(ret)));
+            return Err(self.at(span, format!("cannot move a value of type `{}` (E0161)", self.prog.tn(ret))));
         }
         let variadic = matches!(callee, Indirect::Ptr(_, _, true));
         let (args, tail) = if variadic && args.len() > params.len() { args.split_at(params.len()) } else { (args, &[][..]) };
@@ -8553,7 +8553,7 @@ impl Cx<'_> {
                 object: fat, index: slot, caller, receiver_by_address: pin.is_some() || owned_receiver.is_some(), receiver_drop,
                 declaration: Some(decl),
             },
-            &ps, ret, &args, SP,
+            &ps, ret, &args, if ret.is_unsized() { expr_start(recv) } else { SP },
         );
         if let Some(t0) = hold {
             self.bk_call_temps_end(t0);
