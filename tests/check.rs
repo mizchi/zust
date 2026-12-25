@@ -599,6 +599,34 @@ fn main() {
 }
 
 #[test]
+fn default_method_uses_the_declared_self_conversion() {
+    let source = r#"
+struct Dispatch(i32);
+trait Subscriber {}
+impl<S: Subscriber + Send + Sync + 'static> From<S> for Dispatch {
+    fn from(_: S) -> Self { Self(1) }
+}
+fn set_default(d: &Dispatch) -> i32 { d.0 }
+fn set_global(d: Dispatch) -> i32 { d.0 }
+trait Init where Self: Into<Dispatch> {
+    fn local(self) -> i32 { set_default(&self.into()) }
+    fn global(self) -> i32 { set_global(self.into()) }
+}
+impl<T: Into<Dispatch>> Init for T {}
+fn main() {}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    for bound in ["where Self: Into<Dispatch>", ": Into<Dispatch>"] {
+        let diagnostics = check(&source.replace("where Self: Into<Dispatch>", bound));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    for bound in [": Sized", "where Self: Into<i32>"] {
+        let diagnostics = check(&source.replace("where Self: Into<Dispatch>", bound));
+        assert!(diagnostics.iter().any(|d| d.msg.contains("Subscriber")), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn enum_field_keeps_its_generic_into_bound() {
     let source = r#"
 struct Code(u32);
