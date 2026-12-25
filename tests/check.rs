@@ -104,6 +104,40 @@ fn item_compile_error_reports_its_message_at_the_macro_name() {
 }
 
 #[test]
+fn standard_crate_aliases_resolve_renamed_imports_in_impl_headers() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+        extern crate alloc as std_alloc;
+        mod alloc {
+            pub mod vec {
+                use std_alloc::vec::Vec as StdVec;
+                pub struct TryVec<T>(StdVec<T>);
+                impl<T> TryVec<T> {
+                    pub fn drain(&mut self) -> std_alloc::vec::Drain<'_, T> {
+                        self.0.drain(..)
+                    }
+                }
+                impl<T> From<TryVec<T>> for StdVec<T> {
+                    fn from(v: TryVec<T>) -> Self { v.0 }
+                }
+            }
+        }
+        fn main() {}
+    "#;
+    for src in [
+        "extern crate alloc as a; mod m { mod a { pub struct Local; } fn f() -> a::Local { a::Local } } fn main() {}",
+        source,
+        "extern crate core as c; use c::option::Option as Opt; fn f() -> Opt<u8> { None } fn main() {}",
+        "extern crate alloc as a; use a::vec::Vec as V; fn f() -> V<u8> { V::new() } fn main() {}",
+    ] {
+        let errors = check(src);
+        assert!(errors.is_empty(), "{src}: {errors:?}");
+    }
+    let bad = "extern crate alloc as a; use alloc::vec::Vec as V; fn main() {}";
+    assert!(check(bad).iter().any(|d| d.msg.contains("unresolved import")));
+}
+
+#[test]
 fn imports_of_keywords_and_std_crates_resolve_as_rustc_does() {
     let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
     let first = |edition: u16, source: &str| check(edition, source).first().map(|d| (d.line, d.col, d.msg.clone()));
@@ -6661,6 +6695,7 @@ fn restricted_visibility_requires_an_ancestor_module() {
     for (edition, source, line, message) in [
         (2021, "mod sibling {}\nmod m { pub(in crate::sibling) struct S; }\nfn main() {}", 2, "ancestor modules (E0742)"),
         (2021, "mod m { pub(in m) struct S; }\nfn main() {}", 1, "relative paths are not supported in visibilities"),
+        (2021, "extern crate alloc as a;\nmod m { pub(in crate::a::vec) extern crate alloc as v; }\nfn main() {}", 2, "ancestor modules (E0742)"),
         (2021, "mod m { pub(in ::core) struct S; }\nfn main() {}", 1, "ancestor modules (E0742)"),
         (2015, "enum E {}\npub(in E) struct S;\nfn main() {}", 2, "expected module, found enum `::E` (E0577)"),
         (2015, "pub /* comment */ ( in /* another */ missing ) mod m {}\nfn main() {}", 1, "cannot find module or crate `missing`"),
