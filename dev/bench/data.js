@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798176535331,
+  "lastUpdate": 1798176545786,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -373168,6 +373168,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 612.324,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "fa2061ce75b2fec25f395767562602026790b2c2",
+          "message": "Diagnose unnecessary expression braces and safe literal bindings under denied lints (#2657)\n\nFixes #74.\n\nThe only failing required test is regionck::part12_review_3, a stack overflow also reproduced on unmodified main fb1536a33 with rustc 1.101.0 and CARGO_PROFILE_RELEASE_LTO=off (2 MiB fails, 2.25 MiB passes).",
+          "timestamp": "2026-12-25T13:19:38+09:00",
+          "tree_id": "99c0c69b4b3a27a8d28238795d8c90d931c3bb26",
+          "url": "https://github.com/mizchi/zust/commit/fa2061ce75b2fec25f395767562602026790b2c2"
+        },
+        "date": 1798176544272,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.022,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.819,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 2.36,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 23.383,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 0.974,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.063,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 3.882,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 570.42,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 523.211,
             "unit": "MiB"
           }
         ]
