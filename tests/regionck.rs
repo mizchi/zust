@@ -1299,6 +1299,62 @@ fn tuples_and_ref_bindings() {
     assert_eq!(check("fn pair<'a>(x: &'a u8, y: &'a u8) -> (&'a u8, &'a u8) { (x, y) }\nfn main() { let (a, b) = (1, 2); let p = pair(&a, &b); let ref q = p.0; println!(\"{} {}\", p.1, q); }\n"), vec![]);
 }
 
+#[test]
+fn guarded_lookup_keeps_the_map_borrow_and_releases_the_key() {
+    let src = r#"use std::collections::HashMap;
+struct Table { names: HashMap<String, String>, blocked: Vec<String> }
+fn lookup<'a>(table: &'a Table, text: &'a mut String) -> Option<&'a str> {
+    let key = text.as_str();
+    let result = None.or_else(|| {
+        if matches!(key, "a" | "b") || table.blocked.iter().any(|name| name == key) {
+            return None;
+        }
+        if !table.names.contains_key(key) { return None; }
+        Some(table.names.get(key)?.as_str())
+    });
+    text.clear();
+    result
+}
+fn main() {}"#;
+    errors_at(src, &[], "comparisons and queries do not return the key");
+    for bad in [
+        src.replace("return None;", "return Some(key);"),
+        src.replace("Some(table.names.get(key)?.as_str())", "Some(key)"),
+        src.replace("table: &'a Table", "table: &'a mut Table").replace("text.clear()", "table.names.clear()"),
+    ] {
+        errors_at(&bad, &[(12, "also borrowed as immutable")], "the returned reference remains live");
+    }
+}
+
+#[test]
+fn named_lookup_results_borrow_the_receiver_but_not_an_elided_key() {
+    let src = r#"struct Table(String);
+impl Table {
+    fn get(&self, key: &str) -> Option<&str> { Some(&self.0) }
+}
+fn run(text: &mut String, table: &mut Table) {
+    let key = text.as_str();
+    let lookup = || table.get(key);
+    let preferred = || lookup();
+    let result = true.then(preferred).flatten().or_else(|| table.get(key));
+    if let Some(value) = result {
+        text.clear();
+        println!("{}", value);
+    }
+}
+fn main() {}"#;
+    errors_at(src, &[], "the lookup returns only data from the table");
+    for bad in [
+        src.replace("text.clear()", "table.0.clear()"),
+        src.replace("preferred = || lookup()", "preferred = || Some(key)"),
+        src.replace("text.clear();", "text.clear(); let _ = lookup();"),
+        src.replace("fn get(&self, key: &str) -> Option<&str> { Some(&self.0) }",
+                    "fn get<'a>(&self, key: &'a str) -> Option<&'a str> { Some(key) }"),
+    ] {
+        errors_at(&bad, &[(11, "also borrowed as immutable")], "the receiver, key or callback is still live");
+    }
+}
+
 /// A trait object's lifetime: written, or the default (the reference around it, the type parameter's one bound,
 /// else 'static in a signature)
 #[test]

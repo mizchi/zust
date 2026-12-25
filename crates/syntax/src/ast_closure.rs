@@ -2045,6 +2045,9 @@ pub enum CaptureBorrow {
     Receiver,
     Argument(usize),
     MutableArgument(usize),
+    ValueArgument(usize),
+    Comparison,
+    Callee,
 }
 
 /// A capture is read by value or borrowed by a call that cannot retain the borrow.
@@ -2062,10 +2065,14 @@ pub fn capture_uses_only(c: &Expr, n: &str, fs: &[String], by_value: bool, short
         if !short_borrow(call, i) {
             return false;
         }
-        if let CaptureBorrow::MutableArgument(_) = i {
+        if let CaptureBorrow::MutableArgument(_) | CaptureBorrow::ValueArgument(_) = i {
             // A receiver resolved outside the closure must still name the same binding.
             let Expr::MethodCall(receiver, ..) = call else { return false };
-            let Expr::Path(None, path) = unparen(receiver) else { return false };
+            let mut place = unparen(receiver);
+            if matches!(i, CaptureBorrow::ValueArgument(_)) {
+                while let Expr::Field(parent, ..) = place { place = unparen(parent); }
+            }
+            let Expr::Path(None, path) = place else { return false };
             return matches!(path.segs.as_slice(), [seg] if !path.global && !shadowed(&seg.name)
                 && !binds_name_or_item(body, &seg.name, 0, true) && seg.args.is_empty());
         }
@@ -2159,6 +2166,33 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
         Expr::Unary(op, x, _) if op == "*" && rooted_at(x, n, fs) => *ok = false,
         Expr::Match(x, arms) if rooted_at(x, n, fs) && arms.iter().any(|arm| pat_binds_by_ref(&arm.pat)) => *ok = false,
         Expr::Let(pat, x) if rooted_at(x, n, fs) && pat_binds_by_ref(pat) => *ok = false,
+        Expr::Macro(path, args, pos) if path.segs.last().is_some_and(|seg| seg.name == "matches")
+            && short_borrow(e, CaptureBorrow::Comparison)
+            && matches_parts_in(args, pos.at).is_some_and(|(expr, _, guard)| guard.is_none() && is_path(&expr, n, fs)) =>
+        {
+            *seen = true;
+        }
+        Expr::Binary(op, left, right, _) if matches!(op.as_str(), "==" | "!=")
+            && (is_path(left, n, fs) || is_path(right, n, fs)) && short_borrow(e, CaptureBorrow::Comparison) =>
+        {
+            *seen = true;
+            for operand in [left, right] {
+                if !is_path(operand, n, fs) { value_walk(operand, n, fs, by_value, short_borrow, ok, seen, d + 1); }
+            }
+        }
+        // A comparison closure may itself escape. Only look through a
+        // call known to consume it and yield a boolean.
+        Expr::MethodCall(receiver, method, _, args, _) if matches!(method.as_str(), "any" | "all")
+            && let [Expr::Closure(_, params, _, body, _)] = args.as_slice()
+            && let [(Pat::Ident(false, _, arg, None), _)] = params.as_slice()
+            && let Expr::Binary(op, left, right, _) = unparen(body)
+            && matches!(op.as_str(), "==" | "!=")
+            && (is_name(left, arg) && is_path(right, n, fs) || is_path(left, n, fs) && is_name(right, arg))
+            && short_borrow(e, CaptureBorrow::Comparison) =>
+        {
+            *seen = true;
+            value_walk(receiver, n, fs, by_value, short_borrow, ok, seen, d + 1);
+        }
         Expr::Macro(path, args, pos) => {
             if args.split(|ch: char| !(ch.is_alphanumeric() || ch == '_')).any(|w| w == n) {
                 if let Some(arguments) = print_value_arguments(path, args, pos.at).filter(|_| by_value) {
@@ -2188,14 +2222,18 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
             }
         }
         Expr::Call(callee, args) | Expr::MethodCall(callee, _, _, args, _) => {
-            if matches!(e, Expr::MethodCall(..)) && rooted_at(callee, n, fs) {
+            if matches!(e, Expr::Call(..)) && is_path(callee, n, fs) && short_borrow(e, CaptureBorrow::Callee) {
+                *seen = true;
+            } else if matches!(e, Expr::MethodCall(..)) && rooted_at(callee, n, fs) {
                 *ok = is_path(callee, n, fs) && short_borrow(e, CaptureBorrow::Receiver);
                 *seen |= *ok;
             } else {
                 value_walk(callee, n, fs, by_value, short_borrow, ok, seen, d + 1);
             }
             for (i, arg) in args.iter().enumerate() {
-                if let Expr::Ref(mutable, x) = unparen(arg)
+                if is_path(arg, n, fs) && short_borrow(e, CaptureBorrow::ValueArgument(i)) {
+                    *seen = true;
+                } else if let Expr::Ref(mutable, x) = unparen(arg)
                     && is_path(x, n, fs)
                     && short_borrow(e, if *mutable { CaptureBorrow::MutableArgument(i) } else { CaptureBorrow::Argument(i) })
                 {
