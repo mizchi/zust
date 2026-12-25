@@ -677,6 +677,32 @@ impl Cx<'_> {
         // (`s[r] == s[k]` with Range values: the operands as their written ranges (quick-xml, #304), so the comparison
         // sees the slices the type inference saw)
         if (matches!(left, Expr::Index(..)) || matches!(right, Expr::Index(..))) && crate::ast_infer::RANGE_VALUES.load(std::sync::atomic::Ordering::Relaxed) {
+            // A comparison borrows its left place while computing the right.
+            // Evaluate each range once, in order, before comparing the views.
+            if let Expr::Binary(op, _, _, span) = e
+                && is_cmp(op)
+                && (self.call_range_index(left).is_some() || self.call_range_index(right).is_some())
+            {
+                // Before borrowing, distinguish [T] from &[T]. Both
+                // would otherwise be compared as fat pointers.
+                if self.user_code && let (Some(a), Some(b)) = (self.peek(left), self.peek(right))
+                    && matches!((a, b), (Ty::Slice(_), Ty::Ref(_, Ty::Slice(_))) | (Ty::Ref(_, Ty::Slice(_)), Ty::Slice(_)))
+                {
+                    return Err(self.at(self.op_pos(e), format!("can't compare `{}` with `{}` (E0277)", self.prog.tn(a), self.prog.tn(b))));
+                }
+                let mut stmts = vec![];
+                let mut borrow = |name: &str, value: Expr| {
+                    let init = Expr::Ref(false, Box::new(value));
+                    let pat = crate::parse::Pat::Ident(false, false, name.into(), None);
+                    stmts.push(crate::parse::Stmt::Let(pat, None, Some(init), None, Default::default()));
+                    Box::new(Expr::Unary("*".into(), Box::new(path_expr(name)), Default::default()))
+                };
+                let l = borrow("cmp#lhs", left.clone());
+                let r = borrow("cmp#rhs", right.clone());
+                stmts.push(crate::parse::Stmt::Expr(Expr::Binary(op.clone(), l, r, *span), false));
+                let blk = self.keep_expr(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }));
+                return self.expr(blk, expected);
+            }
             let (nl, nr) = (self.range_value_index(left), self.range_value_index(right));
             if nl.is_some() || nr.is_some() {
                 let l = Box::new(nl.unwrap_or_else(|| left.clone()));
