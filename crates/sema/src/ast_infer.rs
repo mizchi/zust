@@ -779,6 +779,12 @@ pub fn infer_opaque_return(
     // Callers from other modules can request an instance. Infer its body
     // with the private fields and trait methods in its defining scope.
     let _scope = prog.scope_guard(root);
+    // Use Result<_, E> as the expected shape, but keep the original
+    // Result<impl Iterator<Item = T>, E> to constrain the hidden iterator.
+    let expected = expected.or_else(|| {
+        let ty = written.filter(|ty| !matches!(ty, PTy::Impl(_)))?;
+        prog.opaque_decl(ty, env)
+    });
     infer_block(
         prog, recv, params, body,
         (&sig.params, &sig.generics), env, &[], (expected, written),
@@ -2307,7 +2313,14 @@ impl Inf<'_> {
                         {
                             self.s.future_output_var(var)
                         } else {
-                            match self.projection_var(var, &seg.name, &trait_args, name) {
+                            let owner = if name == "Item" && trait_args.is_empty() && !self.prog.user_traits.contains("Iterator")
+                                && self.prog.bound_implies(&seg.name, &["Iterator"], false, 0)
+                            {
+                                "Iterator"
+                            } else {
+                                &seg.name
+                            };
+                            match self.projection_var(var, owner, &trait_args, name) {
                                 // (std's `IntoIterator` of a collection whose element is not known yet, `-> impl
                                 // IntoIterator<Item = u8> { None }`: its element, which the binding gives)
                                 None if seg.name == "IntoIterator" && name == "Item" && trait_args.is_empty()
@@ -2337,7 +2350,7 @@ impl Inf<'_> {
             PTy::Path(None, path) => {
                 let Some(seg) = path.segs.last() else { return };
                 let Some(Shape::Adt(base, start, len)) = self.shape[root as usize] else { return };
-                if self.prog.struct_index.get(&seg.name) != Some(&base) {
+                if self.prog.struct_index.get(&seg.name).copied().or_else(|| self.prog.alias_renames_adt(&seg.name)) != Some(base) {
                     return;
                 }
                 let args = seg.args.iter().filter(|arg| matches!(arg, GArg::Ty(_) | GArg::Const(_)));

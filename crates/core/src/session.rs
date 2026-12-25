@@ -8083,13 +8083,9 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                         (Some(at), m) => format!("{}:{}: {m}", it.line + at.line as usize - 1, at.col + 1),
                     });
                 }
-                // (an `impl` result kept as written, its bindings what each instance's body is inferred with: `fn
-                // k<T>() -> impl Iterator<Item = u8> { std::iter::empty() }` is `Empty<u8>`)
-                let holed = f.sig.ret.as_ref().map(|t| match t {
-                    crate::parse::Ty::Impl(_) => t.clone(),
-                    _ => opaque_holes(t),
-                });
-                prog.opaque_generic.insert(id, std::sync::Arc::new((f.sig.params.clone(), f.block.clone(), f.sig.recv.is_some(), holed)));
+                // Keep nested bindings as well. Only the expected type used to
+                // infer the enclosing constructor needs holes for its opaques.
+                prog.opaque_generic.insert(id, std::sync::Arc::new((f.sig.params.clone(), f.block.clone(), f.sig.recv.is_some(), f.sig.ret.clone())));
                 prog.sigs[id as usize].ret = Ty::Param(crate::program::HOLE);
                 done[k] = true;
                 progress = true;
@@ -8098,7 +8094,7 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             // (`-> Result<(), impl Debug>`: the declared type with a hole for each `impl`, which the body fills)
             // (`Self` in it, `Result<ScopeGuard<Self, impl FnMut(&mut Self)>, _>` (hashbrown's prepare_resize): the
             // name, which the env gives the impl's self type)
-            let decl = f.sig.ret.as_ref().filter(|t| !matches!(t, crate::parse::Ty::Impl(_))).and_then(|t| prog.opaque_decl(&opaque_holes(t), &env));
+            let decl = f.sig.ret.as_ref().filter(|t| !matches!(t, crate::parse::Ty::Impl(_))).and_then(|t| prog.opaque_decl(t, &env));
             // (`-> impl Iterator<Item = u32> { 0..3 }`: a range at the tail is a Range of the declared Item, so its
             // literals take that type)
             let decl = decl.or_else(|| {
@@ -12375,8 +12371,7 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
         }
         // (std's `Iterator<Item = X>` of a hidden type whose items are another type, `-> impl Iterator<Item = &mut str>`
         // of `self.0.iter_mut()` on a `Box<[u8]>` (iterators/rpit-method-chain-no-ice.rs))
-        if !user
-            && n == "Iterator"
+        if b.contains('=') && prog.bound_implies(n, &["Iterator"], false, 0)
             && !["Iterator", "IntoIterator"].iter().any(|n| prog.tdb.user.contains(*n))
             && let [(name, want)] = crate::ast_summary::assoc_bindings(b).as_slice()
             && name == "Item"
@@ -12891,7 +12886,9 @@ fn nested_opaque_bound_error(prog: &Program, src: &str, item: &SrcItem, ret: &cr
                             let base = &prog.structs[prog.base_of(sid) as usize].name;
                             let base = base.split('<').next().unwrap_or(base);
                             let args = &prog.structs[sid as usize].args;
-                            (base.rsplit("::").next() == Some(seg.name.as_str()) && args.len() == tys.len()).then(|| args.clone())
+                            let direct = base.rsplit("::").next() == Some(seg.name.as_str()) && args.len() == tys.len();
+                            let renamed = || prog.alias_renames_adt(&seg.name) == Some(prog.base_of(sid)) && tys.len() <= args.len();
+                            (direct || renamed()).then(|| args.clone())
                         }
                         _ => None,
                     });
@@ -42138,28 +42135,6 @@ fn self_use_hidden(f: &ItemFn, me: &str, ret: &crate::parse::Ty) -> Option<crate
         return None;
     }
     fill(ret, &binds, 0)
-}
-
-/// `-> Result<(), impl Debug>`: the declared type with a hole for each `impl`, which the body fills
-fn opaque_holes(t: &crate::parse::Ty) -> crate::parse::Ty {
-    use crate::parse::{GArg, Ty as P};
-    match t {
-        P::Impl(_) => P::Infer,
-        P::Ref(l, m, i) => P::Ref(l.clone(), *m, Box::new(opaque_holes(i))),
-        P::Tuple(v) => P::Tuple(v.iter().map(opaque_holes).collect()),
-        P::Path(q, p) => {
-            let mut p = p.clone();
-            for s in &mut p.segs {
-                for a in &mut s.args {
-                    if let GArg::Ty(t) = a {
-                        *t = opaque_holes(t);
-                    }
-                }
-            }
-            P::Path(q.clone(), p)
-        }
-        t => t.clone(),
-    }
 }
 
 /// The program a workspace crate's last analysis kept at path, decoded on a thread (prog_prefetch)

@@ -3580,15 +3580,12 @@ impl Insts {
                 params: b.generics.iter().map(|g| g.0.clone()).zip(args.iter().copied()).collect(),
                 self_ty: sig.self_ty,
             };
-            let (written, nested) = match body.3.as_ref() {
-                Some(ty @ crate::parse::Ty::Impl(_)) => (Some(ty), None),
-                nested => (None, nested.and_then(|ty| prog.opaque_decl(ty, &env))),
-            };
-            let r = crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, written), &body.1, &sig, &env, nested, base);
+            let written = body.3.as_ref();
+            let r = crate::ast_infer::infer_opaque_return(prog, (body.2, &body.0, written), &body.1, &sig, &env, None, base);
             match r.filter(|&t| !prog.has_param(t)) {
                 Some(t) => {
                     // (a result that is an `impl` itself: the traits of its bounds)
-                    if (written.is_some() || body.3.is_none()) && let Some(binds) = prog.opaque_binds.get(&base) {
+                    if matches!(written, None | Some(crate::parse::Ty::Impl(_))) && let Some(binds) = prog.opaque_binds.get(&base) {
                         self.opaque_hidden.entry(t).or_default().extend(binds.iter().map(|(tr, _)| tr.clone()));
                     }
                     sig.ret = t;
@@ -26569,8 +26566,29 @@ impl Program {
     /// The declared type of a generic fn's `impl` return with its holes (Program::opaque_generic), as this instance's
     /// env resolves it: `Self` the impl's self type
     pub fn opaque_decl(&self, t: &crate::parse::Ty, env: &TyEnv) -> Option<Ty> {
+        /// `-> Result<(), impl Debug>`: the declared type with a hole for each `impl`, which the body fills
+        fn opaque_holes(t: &crate::parse::Ty) -> crate::parse::Ty {
+            use crate::parse::{GArg, Ty as P};
+            match t {
+                P::Impl(_) => P::Infer,
+                P::Ref(l, m, i) => P::Ref(l.clone(), *m, Box::new(opaque_holes(i))),
+                P::Tuple(v) => P::Tuple(v.iter().map(opaque_holes).collect()),
+                P::Path(q, p) => {
+                    let mut p = p.clone();
+                    for s in &mut p.segs {
+                        for a in &mut s.args {
+                            if let GArg::Ty(t) = a {
+                                *t = opaque_holes(t);
+                            }
+                        }
+                    }
+                    P::Path(q.clone(), p)
+                }
+                t => t.clone(),
+            }
+        }
         let me = TySyn::Named("Self".into());
-        let ts = crate::ast_types::tysyn(t, Some(&me)).ok()?;
+        let ts = crate::ast_types::tysyn(&opaque_holes(t), Some(&me)).ok()?;
         self.resolve_env(&ts, env).ok()
     }
 
