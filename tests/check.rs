@@ -12278,6 +12278,17 @@ fn main() {}
 }
 
 #[test]
+fn pinned_inherent_method_wins_even_when_the_blanket_method_matches_arity() {
+    let src = include_str!("acg/pinned_inherent_method.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let invalid = src.replace("self.try_poll(cx, |fut, cx| fut.poll(cx))", "self.try_poll(cx)");
+    let diagnostics = check(&invalid);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("takes 2 arguments") && d.msg.contains("E0061")), "{diagnostics:?}");
+}
+
+#[test]
 fn a_pin_receiver_bound_does_not_hide_an_unpinned_extension_method() {
     let source = r#"
 use std::future::Future;

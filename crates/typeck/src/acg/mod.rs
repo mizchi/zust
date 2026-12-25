@@ -7337,6 +7337,11 @@ impl Cx<'_> {
                     let ann = match ann {
                         Some(Ty::Ref(m, Ty::Slice(e))) if has_hole(self.prog, **e) => match self.peek(init) {
                             Some(Ty::Ref(_, Ty::Array(ae, _))) => Some(Ty::Ref(m, intern(Ty::Slice(*ae)))),
+                            // Keep the annotated slice type through the box deref, including for &mut [_].
+                            Some(Ty::Ref(_, Ty::Box(Ty::Slice(element)))) => {
+                                let element = fill_let_holes(self.prog, **e, **element);
+                                Some(Ty::Ref(m, intern(Ty::Slice(intern(element)))))
+                            }
                             _ => ann,
                         },
                         a => a,

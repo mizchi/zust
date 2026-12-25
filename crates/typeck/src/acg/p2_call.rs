@@ -2152,6 +2152,16 @@ impl Cx<'_> {
         // trait its `impl for &mut T` takes, hyper-timeout's ReadFut beside tokio's `impl AsyncRead for &mut T`)
         let param = match self.gen_ty(recv, 0).and_then(|ty| self.prog.pinned_reference(ty)).map(|(m, t)| (m, self.strip_refs(t))) {
             Some((_, Ty::Param(k))) => k,
+            // A projection can return a struct holding Pin<&mut F>. Look up
+            // the field on the declared result before substituting F.
+            _ if let Expr::Field(base, field, _) = strip_paren(recv)
+                && let Expr::MethodCall(receiver, method, generics, args, _) = strip_paren(base)
+                && generics.is_empty()
+                && let Some(declared) = self.declared_pinned_receiver(receiver)
+                && let Some((_, target)) = self.prog.pinned_reference(declared)
+                && let Some(Ty::Struct(result)) = self.inherent_result_for(target, method, args.len())
+                && let Some((ty, _)) = self.prog.field(self.prog.base_of(result), field)
+                && let Some((_, Ty::Param(k))) = self.prog.pinned_reference(self.prog.subst(ty, &self.prog.structs[result as usize].args)) => k,
             _ if let Expr::MethodCall(receiver, method, generics, args, _) = strip_paren(recv)
                 && generics.is_empty()
                 && let Some(declared) = self.declared_pinned_receiver(receiver)
@@ -6617,6 +6627,11 @@ impl Cx<'_> {
         let pin_self = |t: Ty| matches!(t, Ty::Struct(s) if prog.structs[prog.base_of(s) as usize].name == "Pin"
             && prog.struct_item.get(prog.base_of(s) as usize).is_some_and(|&i| i >= prog.prelude_from));
         let no_pin_self = self.user_code && pin_base.is_none() && !matches!(p0_ty, Ty::Ref(_, i) if pin_self(*i));
+        let pinned_inherent = pin_target_method.is_some_and(|(_, method)| method.is_ok_and(|id| {
+            let sig = &prog.sigs[id as usize];
+            sig.impl_trait.is_none() && sig.trait_of.is_none()
+        }));
+        let declared_pin_bounds = pinned_inherent.then(|| self.pinned_bounds(recv)).flatten().map(<[_]>::to_vec);
         let fits_pin = |id: u32, owner: u32| {
             let sig = &prog.sigs[id as usize];
             let Some(pin) = pin_base else {
@@ -6624,6 +6639,13 @@ impl Cx<'_> {
             };
             match sig.params.first().copied() {
                 Some(t @ Ty::Struct(s)) if prog.base_of(s) == pin => {
+                    // A blanket trait method on Pin must not hide a pointee's
+                    // inherent method taking that very Pin by value.
+                    if pinned_inherent && prog.base_of(owner) == pin && let Some(tr) = &sig.impl_trait
+                        && !declared_pin_bounds.as_ref().is_some_and(|bounds| bounds.iter().any(|b| b.split('<').next().unwrap_or(b).trim() == tr))
+                    {
+                        return false;
+                    }
                     // The original Pin receiver step already checked concrete methods on this pointee.
                     if sig.trait_of.is_none() && pin_target.is_some_and(|(_, target)| target == owner || (sig.impl_trait.is_some() && pin_target_method.is_some() && prog.base_of(target) == pin))
                         && pin_target_method != Some((owner, Ok(id)))
