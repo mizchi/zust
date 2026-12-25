@@ -4890,6 +4890,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         need.contains("String")
             || sc.has(&format!("\".{n}("))
+            // A string returned by replace may never be named. Option and
+            // Cell only take one argument, and mem::replace is a free function.
+            || n == "replace" && !no_std && crate::lexer::match_indices_mm(sc.src, n).any(|(i, name)| {
+                str_method_call_at(sc.src, i, name, false)
+                    && skip_trivia(&sc.src[i + name.len()..]).strip_prefix('(').and_then(past_first_arg)
+                        .is_some_and(|rest| !skip_trivia(rest).starts_with(')'))
+            })
             || matches!(n, "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case") && (sc.has("&str") || sc.has("&'static str")) && !no_std
     };
     let found: Vec<&'static str> = need
@@ -7952,6 +7959,19 @@ fn selects_str_matches_and_split_terminator_str_only_for_their_callers() {
         assert_eq!(prelude.contains("fn __exr_str_matches_char"), matches, "{source}");
         assert_eq!(prelude.contains("fn __exr_str_split_terminator_str"), terminator_str, "{source}");
         assert_eq!(prelude.contains("impl Iterator for __SplitTerminatorStr"), terminator_str, "{source}");
+    }
+}
+
+#[test]
+fn selects_str_replace_for_two_argument_methods() {
+    for (source, expected) in [
+        (r#"fn f(t: &str) -> bool { t.replace(",", "").is_empty() }"#, true),
+        ("fn f(t: &str, a: &str, b: &str) { t.replace /* gap */ (a, b); }", true),
+        ("fn f(t: &mut Option<(i32, i32)>) { t.replace((1, 2), /* trailing */); }", false),
+        ("fn f(t: &mut i32) { std::mem::replace(t, 1); }", false),
+    ] {
+        let items = crate::lexer::split(source).unwrap();
+        assert_eq!(select(source, &items).contains("fn __exr_str_replace<"), expected, "{source}");
     }
 }
 

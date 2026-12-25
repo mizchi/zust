@@ -392,6 +392,20 @@ fn main() {
 }
 
 #[test]
+fn matches_guard_uses_pattern_bindings_and_requires_a_boolean() {
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let source = r#"fn main() { let _ = matches!(Some("abc"), Some(n) if n.replace("a", "b").contains('b')); }"#;
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let invalid = source.replace(".contains('b')", "");
+    let diagnostics = check(&invalid);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("bool")), "{diagnostics:?}");
+    let invalid = source.replace("; }", "; let _ = n; }");
+    let diagnostics = check(&invalid);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot find value")), "{diagnostics:?}");
+}
+
+#[test]
 fn later_callback_hints_preserve_signature_mismatches() {
     let source = include_str!("acg/callback_assignment_hint.rs");
     let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);

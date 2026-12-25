@@ -6679,10 +6679,12 @@ impl Inf<'_> {
         if name == "matches" {
             // (コード生成も同じ構文木を使う: margs に入れて、そのアドレスで型を記録する)
             let k = g.as_ptr() as usize;
-            if let Some((x, pat, _)) = ast_closure::matches_parts_in(g, self.mbase) {
+            if let Some((x, pat, guard)) = ast_closure::matches_parts_in(g, self.mbase) {
                 let ki = *self.margs.entry(k).or_insert_with(|| {
                     let ki = self.keep.len();
-                    self.keep.push(vec![x]);
+                    let mut expressions = vec![x];
+                    expressions.extend(guard);
+                    self.keep.push(expressions);
                     ki
                 });
                 let x: *const Expr = &self.keep[ki][0];
@@ -6705,6 +6707,14 @@ impl Inf<'_> {
                 self.pat(&pat, value, None);
                 self.pos_record = position_records;
                 self.no_record -= 1;
+                // The guard sees the pattern bindings. Keep its expression
+                // beside the scrutinee so lowering can reuse inferred types.
+                if let Some(guard) = self.keep[ki].get(1).map(|g| g as *const Expr) {
+                    // SAFETY: each entry of keep owns a stable expression buffer.
+                    let condition = self.expr(unsafe { &*guard });
+                    let boolean = self.known(Ty::Bool);
+                    self.unify(condition, boolean);
+                }
                 self.scopes.pop();
             }
             return self.known(Ty::Bool);

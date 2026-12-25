@@ -246,6 +246,24 @@ impl Cx<'_> {
         }
     }
 
+    pub(super) fn guard_condition(&mut self, c: &Expr) -> R<Option<Value>> {
+        // (a guard is a terminating scope: its temporaries go away before the arm or the next one runs, also
+        // their drops: `_ if D(&x).ok() => { x = 2; }` drops the D before the arm, seeing x = 1)
+        let (t0, bk0) = (self.temps.len(), self.bk.stmt_temps.len());
+        // A guard's condition borrows while it runs. The match result
+        // can borrow only from the arm that produces it.
+        self.bk_frame();
+        let condition = self.expr(c, Some(Ty::Bool));
+        self.bk_frame_end_quiet();
+        let (c, ct) = condition?;
+        self.same(SP, ct, Ty::Bool)?;
+        if c.is_some() {
+            self.drop_temps(t0);
+        }
+        self.bk_temps_end(bk0);
+        Ok(c)
+    }
+
     pub(crate) fn match_(&mut self, m: &Expr, expected: Option<Ty>) -> R<V> {
         self.match_with_scrutinee(m, expected, None)
     }
@@ -765,21 +783,7 @@ impl Cx<'_> {
                         }
                         continue;
                     }
-                    // (a guard is a terminating scope: its temporaries go away before the arm or the next one runs, also
-                    // their drops: `_ if D(&x).ok() => { x = 2; }` drops the D before the arm, seeing x = 1)
-                    let (t0, bk0) = (self.temps.len(), self.bk.stmt_temps.len());
-                    // A guard's condition borrows while it runs. The match result
-                    // can borrow only from the arm that produces it.
-                    self.bk_frame();
-                    let condition = self.expr(c, Some(Ty::Bool));
-                    self.bk_frame_end_quiet();
-                    let (c, ct) = condition?;
-                    self.same(SP, ct, Ty::Bool)?;
-                    if c.is_some() {
-                        self.drop_temps(t0);
-                    }
-                    self.bk_temps_end(bk0);
-                    if let Some(c) = c {
+                    if let Some(c) = self.guard_condition(c)? {
                         self.require(c, failure);
                     }
                 }
