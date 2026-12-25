@@ -12,11 +12,8 @@ compile-fail	associated-types/hr-associated-type-projection-1.rs
 compile-fail	impl-trait/in-trait/default-body-type-err.rs
 compile-fail	lint/unused/must_use-tuple.rs
 compile-fail	lint/issue-17718-const-naming.rs
-compile-fail	imports/unresolved-imports-used.rs
-compile-fail	imports/redundant-import-lang-prelude-attr.rs
 compile-fail	keyword/extern/keyword-extern-as-identifier-use.rs
 compile-fail	cfg/reserved-macro-names-rename.rs
-compile-fail	imports/issue-13404.rs
 compile-fail	simd/portable-intrinsics-arent-exposed.rs
 compile-fail	attributes/crate-name-macro-call.rs
 compile-fail	attributes/lint_on_root.rs
@@ -67,9 +64,6 @@ compile-fail	cross-crate/private-by-default.rs
 compile-fail	diagnostic-width/tab-column-numbers.rs
 compile-fail	error-emitter/no-method-empty-span.rs
 compile-fail	extern/issue-80074.rs
-compile-fail	imports/glob-conflict-cross-crate-1.rs
-compile-fail	imports/glob-conflict-cross-crate-2.rs
-compile-fail	imports/glob-conflict-cross-crate-3.rs
 compile-fail	macros/cross-crate-nested-macro-rules-span.rs
 compile-fail	methods/method-on-ambiguous-numeric-type.rs
 compile-fail	modules/issue-1920-1.rs
@@ -77,8 +71,6 @@ compile-fail	modules/issue-1920-3.rs
 compile-fail	privacy/imported-enum-is-private.rs
 compile-fail	privacy/issue-11593.rs
 compile-fail	privacy/issue-119463.rs
-compile-fail	privacy/non-exhaustive-with-private-fields-147513.rs
-compile-fail	privacy/private-fields-diagnostic-issue-151408.rs
 compile-fail	privacy/private-method-cross-crate.rs
 compile-fail	privacy/restricted/test.rs
 compile-fail	privacy/ufcs-cross-crate.rs

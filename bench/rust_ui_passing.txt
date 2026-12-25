@@ -5144,6 +5144,9 @@ compile-fail	imports/extern-with-ambiguous-1.rs
 compile-fail	imports/extern-with-ambiguous-2.rs
 compile-fail	imports/extern-with-ambiguous-3.rs
 check-pass	imports/gensymed.rs
+compile-fail	imports/glob-conflict-cross-crate-1.rs
+compile-fail	imports/glob-conflict-cross-crate-2.rs
+compile-fail	imports/glob-conflict-cross-crate-3.rs
 check-pass	imports/glob-cycles.rs
 compile-fail	imports/glob-resolve1.rs
 run-pass	imports/global-path-resolution-drop.rs
@@ -5203,6 +5206,7 @@ compile-fail	imports/issue-114682-3.rs
 compile-fail	imports/issue-114682-4.rs
 compile-fail	imports/issue-114682-6.rs
 check-pass	imports/issue-119369.rs
+compile-fail	imports/issue-13404.rs
 compile-fail	imports/issue-1697.rs
 check-pass	imports/issue-18083.rs
 compile-fail	imports/issue-19498.rs
@@ -5293,6 +5297,7 @@ compile-fail	imports/private-std-reexport-suggest-public.rs
 compile-fail	imports/private-types-suggested-without-extern-crate-56175.rs
 compile-fail	imports/pub-reexport-empty.rs
 run-pass	imports/pub-use-link-errors-9968.rs
+compile-fail	imports/redundant-import-lang-prelude-attr.rs
 compile-fail	imports/redundant-import-lang-prelude.rs
 check-pass	imports/redundant-import-undetected-macro-use-prelude.rs
 run-pass	imports/reexport-star.rs
@@ -5316,6 +5321,7 @@ check-pass	imports/underscore-imports/intercrate.rs
 compile-fail	imports/underscore-imports/shadow.rs
 compile-fail	imports/underscore-imports/unused-2018.rs
 compile-fail	imports/unnamed_pub_trait.rs
+compile-fail	imports/unresolved-imports-used.rs
 compile-fail	imports/unresolved-seg-after-ambiguous.rs
 run-pass	imports/unused-cross-crate-import.rs
 run-pass	imports/unused-extern-crate.rs
@@ -8800,6 +8806,7 @@ build-pass	privacy/issue-92755.rs
 compile-fail	privacy/legacy-ctor-visibility.rs
 compile-fail	privacy/locally-pub-private-module-access.rs
 compile-fail	privacy/no-ice-on-inference-failure.rs
+compile-fail	privacy/non-exhaustive-with-private-fields-147513.rs
 run-pass	privacy/priv-impl-prim-ty.rs
 compile-fail	privacy/priv-in-bad-locations.rs
 compile-fail	privacy/privacy-in-paths.rs
@@ -8816,6 +8823,7 @@ compile-fail	privacy/private-field-access-in-mutex-54062.rs
 compile-fail	privacy/private-field-access-violation-3763.rs
 compile-fail	privacy/private-field-struct-construction-76077.rs
 compile-fail	privacy/private-field-ty-err.rs
+compile-fail	privacy/private-fields-diagnostic-issue-151408.rs
 compile-fail	privacy/private-impl-method.rs
 compile-fail	privacy/private-in-public-ill-formed.rs
 compile-fail	privacy/private-inferred-type-1.rs

@@ -4241,6 +4241,7 @@ fn workspace_non_exhaustive_applies_only_outside_the_defining_crate() {
     let lib = r#"
 #[non_exhaustive] pub enum State { Ready }
 #[non_exhaustive] pub struct Data { pub n: u8 }
+#[non_exhaustive] pub struct Hidden { pub n: u8, other: u8 }
 pub enum Event { #[non_exhaustive] Record { n: u8 }, Done }
 pub fn local(s: State) -> Data { match s { State::Ready => Data { n: 0 } } }
 "#;
@@ -4255,6 +4256,8 @@ pub fn local(s: State) -> Data { match s { State::Ready => Data { n: 0 } } }
         (nested, true, "E0004"),
         ("fn f(x: State) { match x { State::Ready => (), _ => () } }", true, ""),
         ("fn f() { let _ = Data { n: 0 }; }", true, "E0639"),
+        ("extern crate dep; fn f() { let _ = dep::Hidden { n: 0 }; }", true, "E0639"),
+        ("extern crate dep; fn f() { let _ = dep::Hidden { n: 0 }; }", false, "private fields"),
         ("fn f() { let _ = Event::Record { n: 1 }; }", true, "E0639"),
         ("fn f(x: Event) { match x { Event::Record { .. } => (), Event::Done => () } }", true, ""),
     ] {

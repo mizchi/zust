@@ -288,6 +288,10 @@ fn entry_point(src: &str) -> bool {
     })
 }
 
+pub(super) fn prelude_attribute(name: &str) -> bool {
+    matches!(name, "allow" | "warn" | "deny" | "forbid" | "expect" | "ignore" | "inline" | "deprecated")
+}
+
 pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Option<String> {
     let migration = edition < 2024 && (src.contains("keyword_idents") || src.contains("_compatibility"));
     let paths = edition < 2018 && (src.contains("absolute_paths_not_starting_with_crate") || src.contains("rust_2018_compatibility"));
@@ -886,6 +890,14 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
                 }
                 declared && j > k
             };
+            if edition >= 2018 && word(k + 2) == ";"
+                && prelude_attribute(next)
+                && !(0..tokens.len()).any(|j| matches!(word(j), "mod" | "crate" | "macro" | "fn" | "struct" | "enum" | "trait" | "type") && word(j + 1) == next)
+                && level(src, pos, "redundant_imports", "", 1)
+            {
+                let at = crate::parse::pos_at(src, tokens[k + 1].1, crate::parse::Pos { line: 1, col: 0 });
+                return Some(format!("{}:{}: the item `{next}` is imported redundantly", at.line, at.col + 1));
+            }
             if (primitive || local) && level(src, pos, "redundant_imports", "", 1) {
                 let imported = if primitive { word(k + 7) } else { next };
                 return error(&format!("the item `{imported}` is imported redundantly"));

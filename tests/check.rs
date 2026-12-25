@@ -9473,6 +9473,35 @@ fn a_macro_export_beside_a_reexport_of_std_s_macro() {
 }
 
 #[test]
+fn restricted_reexports_keep_the_original_visibility_at_calls() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let valid = "use allow;\n#[allow(unused)] fn main() {}";
+    assert!(s.check(valid).is_empty());
+    let ds = s.check(&format!("#![deny(redundant_imports)]\n{valid}"));
+    assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((2, 5, "the item `allow` is imported redundantly")));
+    for module in ["env", "fs"] {
+        let call = if module == "env" { "temp_dir()" } else { "metadata(\"/\")" };
+        let src = format!("fn main() {{\n    let _ = {module}::{call};\n}}");
+        let ds = s.check(&src);
+        assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.as_str())),
+            Some((2, 13, format!("cannot find module or crate `{module}` in this scope (E0433)").as_str())));
+        for valid in [format!("use std::{module}; {src}"), src.replace("= ", "= std::"), src.replace("let _", &format!("use std::{module}; let _"))] {
+            assert!(s.check(&valid).is_empty(), "{valid}");
+        }
+    }
+    let src = "mod outer { mod inner { pub(super) fn f() -> u8 {7} } pub mod facade { pub use super::inner::*; } }\nuse outer::facade::*;\nfn main() { let _ = f(); }";
+    for vis in ["pub(super)", "pub(in crate::outer)"] {
+        let ds = s.check(&src.replace("pub(super)", vis));
+        assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((3, 21, "cannot find function `f` in this scope (E0425)")));
+    }
+    for valid in [src.replace("pub(super)", "pub(crate)"), src.replace("let _", "let f = || 42; if false {} let _"),
+        src.replace("let _", "fn f() {} let _"), "mod a { mod b { pub(super) fn f() {} } pub use self::b::*; pub fn g(){f();} } fn main(){ a::g(); }".to_string()] {
+        let ds = s.check(&valid);
+        assert!(ds.is_empty(), "{valid}: {ds:?}");
+    }
+}
+
+#[test]
 fn glob_reexports_cannot_expose_a_private_function_to_its_owner() {
     let source = r#"
 mod p {

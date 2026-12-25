@@ -2401,8 +2401,15 @@ impl Session {
         // alongside local glob imports before module flattening.
         let workspace_privacy = self.ctx.own_lines > 0 && !self.ctx.deps.is_empty() && self.ctx.lib.is_none()
             && !self.ctx.map.externs.is_empty();
-        let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy || workspace_privacy)
-            && ((modules || aliased_modules) && (src0.contains("::") || has_use && src0.contains("use self")) || has_restricted_visibility(src0)
+        // The prelude supplies unqualified std helpers. A bare module path
+        // still has to resolve in the source before flattening.
+        let std_paths = standalone && self.ctx.map.inputs.len() <= 1 && ["env", "fs"].iter().any(|name| {
+            src0.match_indices(name).any(|(at, _)| src0[at + name.len()..].trim_start().starts_with("::")
+                && !src0[..at].trim_end().ends_with("::")
+                && !src0[..at].ends_with(|c: char| c == '_' || c.is_alphanumeric()))
+        });
+        let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy || workspace_privacy || std_paths)
+            && (std_paths || (modules || aliased_modules) && (src0.contains("::") || has_use && src0.contains("use self")) || has_restricted_visibility(src0)
                 || workspace_privacy && src0.contains("type ")
                 || standalone && !modules && has_use && memchr::memmem::find(src0.as_bytes(), b"trait ").is_some()
                     && memchr::memmem::find_iter(src0.as_bytes(), b"use ").any(|at| src0.as_bytes().get(at + 4).is_some_and(u8::is_ascii_uppercase))
@@ -18564,6 +18571,9 @@ fn private_path(
         }
         amb_names.extend(imps.iter().flatten().map(|x| x.name).filter(|x| !x.is_empty()));
     }
+    if standalone {
+        amb_names.extend([b"env".as_slice(), b"fs"]);
+    }
     let mut constructors = FxSet::default();
     let mut variant_defs = FxSet::default();
     let mut inner_types = FxSet::default();
@@ -19049,6 +19059,13 @@ fn private_path(
             if is_id(k) && t(k + 1) == b":" && t(k + 2) == b":" && (is_id(k + 3) || t(k + 3) == b"<") && !(after_colons(k) || matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"'")) {
                 // (a path can reach a module of the program only from one of their names, `crate`, `self` or `super`)
                 let first = t(raw(k));
+                if standalone && matches!(first, b"env" | b"fs") && closed(m, first) && !opaque[m]
+                    && !items[m].iter().any(|it| it.name == first)
+                    && !extern_names(externs).any(|name| name.as_bytes() == first)
+                    && !bound.contains(first) && free!(make_resolver(), k)
+                {
+                    keep(Some((k, format!("cannot find module or crate `{}` in this scope (E0433)", String::from_utf8_lossy(first)))));
+                }
                 let reads = matches!(first, b"crate" | b"self" | b"super") || mod_names.contains_key(first) || m == 0 && dependency_aliases.contains_key(first);
                 let mut segs = if reads { vec![raw(k)] } else { vec![] };
                 let mut j = k;
@@ -19319,6 +19336,18 @@ fn private_path(
                         None => {}
                     }
                 }
+            }
+            // A glob cannot extend a function's visibility. Require a
+            // resolved source and a missing local value before diagnosing.
+            if standalone && !private_functions.is_empty() && t(k + 1) == b"(" && private_functions.contains(t(k))
+                && !after_colons(k) && !matches!(t(k.wrapping_sub(1)), b"." | b"$" | b"fn" | b"!" | b"#")
+                && !opaque[m] && !binds[m].contains(t(k)) && let Some(a) = amb.as_mut()
+                && free!(a, k) && a.restricted_glob_function(m, t(k))
+                // A callable local or parameter shadows any glob. Only
+                // inspect enclosing blocks for the otherwise missing name.
+                && !a.local_callable(lo, k)
+            {
+                keep(Some((k, format!("cannot find function `{}` in this scope (E0425)", String::from_utf8_lossy(t(k))))));
             }
             // (E0659: a name a glob of the module brings, where a path of one segment names it)
             if has_glob && is_id(k) && amb_names.contains(t(k)) && amb.as_ref().is_some_and(|a| free!(a, k)) {
@@ -20140,6 +20169,47 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
             None
         }
     }
+    fn local_callable(&self, lo: usize, call: usize) -> bool {
+        let mut depth = 0;
+        for k in (lo..call).rev() {
+            match self.t(k) {
+                b"}" => depth += 1,
+                b"{" if depth > 0 => depth -= 1,
+                b"fn" if depth == 0 && self.is_id(k + 1) => break,
+                _ => {}
+            }
+            if depth > 0 { continue; }
+            if self.t(k) == self.t(call) && (matches!(self.t(k.wrapping_sub(1)), b"let" | b"|" | b"mut" | b"ref")
+                || self.t(k + 1) == b":" && self.t(k + 2) != b":"
+                || matches!(self.t(k.wrapping_sub(1)), b"(" | b",") && matches!(self.t(k + 1), b"," | b")" | b"|"))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn restricted_glob_function(&mut self, viewer: usize, name: &'a [u8]) -> bool {
+        if !self.imps[viewer].iter().any(|imp| imp.glob == 2) { return false; }
+        self.unknown = false;
+        if !self.lookup(viewer, name, viewer, 2).is_some_and(|defs| defs.is_empty()) || self.unknown {
+            return false;
+        }
+        for j in 0..self.imps[viewer].len() {
+            if self.imps[viewer][j].glob != 2 { continue; }
+            let Some((source, None)) = self.glob_target(viewer, j) else { continue };
+            if let Some(defs) = self.lookup(source, name, source, 2)
+                && let [(_, d)] = defs.as_slice()
+                && self.items[d.m as usize][d.i as usize].kind == "function"
+                && matches!(self.items[d.m as usize][d.i as usize].vis, PVis::Super | PVis::In(_))
+                && !self.def_visible(*d, viewer)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Flattening can make a private function visible to its own module
     /// through a sibling's glob. Check the glob at its declaration site.
     fn hidden_glob_function(&mut self, viewer: usize, path: &[usize]) -> bool {
@@ -20550,6 +20620,15 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
         // `if`, `in` or a parameter's `:`)
         let after = self.t(e + 1);
         let pattern = matches!(after, b"|" | b"if" | b"in" | b":") || after == b"=" && self.t(e + 2) != b"=";
+        // External non-exhaustive structs cannot be constructed even
+        // when the supplied fields are all public. This precedes E0451.
+        if !pattern && it.kind == "struct" && self.toks[it.at].1 >= self.own_end
+            && (0..it.at).rev().take_while(|&i| !matches!(self.t(i), b";" | b"{" | b"}")).any(|i| {
+                i >= 2 && self.t(i) == b"non_exhaustive" && self.t(i - 1) == b"[" && self.t(i - 2) == b"#"
+            })
+        {
+            return Some((segs[0], "cannot create non-exhaustive struct using struct expression (E0639)".into(), false));
+        }
         let mut named: Vec<&[u8]> = vec![];
         let mut first: Option<(usize, String, bool)> = None;
         let mut rest = false;
@@ -21942,6 +22021,9 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String],
         let t = t.strip_prefix("pub ").unwrap_or(t);
         let Some(rest) = t.strip_prefix("use ") else { continue };
         let rest = rest.trim_start().trim_start_matches("::");
+        if edition >= 2018 && written_syntax::prelude_attribute(rest.trim_end_matches(';').trim_end()) {
+            continue;
+        }
         if edition == 2015 && (rest.trim_end_matches(';') == "core" || rest.starts_with("core as "))
             && !src.contains("extern crate core") && !src.contains("mod core") && !src.contains("as core")
             && !src.contains("no_std") && !deps.iter().any(|d| d == "core")
@@ -22067,7 +22149,16 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String],
         let named = named(&f) || original != f && named(original)
             || body.contains('*') || body.contains('$') || body.contains("include!");
         if !named {
-            return Some(format!("{line}:1: unresolved import `{m}::{f}` (E0432)"));
+            let col = src.lines().nth(line.saturating_sub(1)).and_then(|row| {
+                let toks = crate::lexer::tokenize(row.as_bytes());
+                let word = |i| toks.get(i).map_or("", |&(_, a, b)| &row[a..b]);
+                let root = (1..toks.len()).find(|&k| word(k - 1) == "use" && word(k) == m)?;
+                let at = if word(root + 3) == "{" {
+                    (root + 4..toks.len()).take_while(|&k| word(k) != "}").find(|&k| word(k) == f)?
+                } else { root };
+                Some(row[..toks[at].1].chars().count() + 1)
+            }).unwrap_or(1);
+            return Some(format!("{line}:{col}: unresolved import `{m}::{f}` (E0432)"));
         }
     }
     first_err.map(first_msg)
