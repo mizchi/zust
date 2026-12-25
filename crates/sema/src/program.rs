@@ -22329,6 +22329,14 @@ impl Program {
                 let ty = self.instantiate(self.cow_sized_base?, vec![*borrowed]).ok()?;
                 (self.struct_index.get("__CowOwned") == Some(&self.base_of(ty))).then_some(ty)
             }
+            Ty::Struct(id)
+                if infer_sized && self.structs[base as usize].variants[variant].name == "Owned"
+                    && !self.has_param(argument) && !self.maybe_unsized(argument)
+                    && self.struct_item.get(self.base_of(id) as usize).is_some_and(|&item| item < self.prelude_from)
+                    && self.implements(argument, "Clone") =>
+            {
+                self.instantiate(self.cow_sized_base?, vec![argument]).ok()
+            }
             Ty::Ref(_, borrowed)
                 if infer_sized && self.structs[base as usize].variants[variant].name == "Borrowed"
                     && !self.has_param(*borrowed) && !self.maybe_unsized(*borrowed) =>

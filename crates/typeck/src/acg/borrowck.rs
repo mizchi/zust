@@ -3834,7 +3834,10 @@ impl Cx<'_> {
         }
         // (`let ref mut x = 5;` / `let ref x = f();`: a temporary the `let` extends, which goes away with the block's
         // locals (returning x is E0515). Not a constant one, as `let x = &5;` (`let ref x = 5;`))
-        if self.bk.level >= 2 && !promoted && in_let && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) {
+        // Destructuring a reference returned by a call borrows the fields
+        // behind it. A top-level `ref x` still borrows the temporary itself.
+        let let_through_ref = through_ref && pats.iter().all(|p| matches!(p, Pat::Struct(..) | Pat::TupleStruct(..) | Pat::Tuple(..) | Pat::Slice(..)));
+        if self.bk.level >= 2 && !promoted && in_let && !let_through_ref && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) {
             let m = pats.iter().any(|p| binds_ref_mut(p));
             if m || made_temp(self.prog, e) {
                 let id = self.bk.locals.len() as u32;

@@ -14386,6 +14386,13 @@ impl Cx<'_> {
                 && let Some(slot) = sig.generics.iter().position(|param| param.0 == "__VecElem")
                 && sol[slot].is_none_or(|ty| has_hole(self.prog, ty))
                 && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.normalize(iter, "Iterator", "Item"))
+                    .or_else(|| {
+                        // A zip adapter can have a known pair in the predicate's
+                        // &Item input even when the projection is unresolved.
+                        let (inputs, _) = self.closure_sig(*arg_tys.get(1)?)?;
+                        let [Ty::Ref(false, item)] = inputs.as_slice() else { return None };
+                        Some(**item)
+                    })
                 && !matches!(item, Ty::Ref(..))
                 && !has_hole(self.prog, item)
                 && sol[slot].is_none_or(|hint| crate::acg::hole_fits(self.prog, hint, item))
