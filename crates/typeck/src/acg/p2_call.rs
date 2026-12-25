@@ -9754,10 +9754,12 @@ impl Cx<'_> {
     }
 
     /// std's Borrow is imported where the call at pos is (Program::borrow_scopes), or somewhere in the program where
-    /// no scope was read
+    /// no scope was read or the position is not the combined source's: a dependency's generic body instantiated here
+    /// has its lines tagged from that crate's start (line_base_for; plotters' `RefCell::borrow(backend.borrow())` of an
+    /// `Rc<RefCell<DB>>` with criterion's SVGBackend)
     pub(crate) fn borrow_imported_at(&self, pos: Sp) -> bool {
         let prog = self.prog;
-        if !prog.borrow_imported || prog.borrow_scopes.is_empty() {
+        if !prog.borrow_imported || prog.borrow_scopes.is_empty() || self.origin.line_base >= 1 << 20 {
             return prog.borrow_imported;
         }
         let (line, column) = self.origin.diagnostic_pos(pos);

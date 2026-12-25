@@ -4990,3 +4990,57 @@ fn main() {
     let (_, err, code) = run(&target.join("app"), &dir, 0);
     assert_eq!(code, Some(0), "{err}");
 }
+
+// A dependency's generic body instantiated by another crate is compiled with its lines tagged from that crate's start
+// (Analysis::line_base_for): `x.borrow()` there is std's Borrow's by the program's import, as in its own crate, not by
+// a scope of the combined source's lines (plotters' `RefCell::borrow(backend.borrow())` of an `Rc<RefCell<DB>>`, with
+// criterion's SVGBackend)
+#[test]
+fn dependency_generic_body_borrow_uses_its_own_borrow_import() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("dependency_borrow_import");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib plot plot.rs\nlib svg svg.rs plot\nbin app app.rs plot svg\n").unwrap();
+    std::fs::write(dir.join("plot.rs"), r#"
+pub mod area {
+    use crate::Backend;
+    use std::borrow::Borrow;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    pub struct Area<B> {
+        pub backend: Rc<RefCell<B>>,
+        pub width: u32,
+    }
+    impl<B: Backend> Area<B> {
+        fn with_rc_cell(backend: Rc<RefCell<B>>) -> Self {
+            let (x, y) = RefCell::borrow(backend.borrow()).size();
+            Area { backend, width: x + y }
+        }
+    }
+    impl<B: Backend> From<B> for Area<B> {
+        fn from(backend: B) -> Self {
+            Self::with_rc_cell(Rc::new(RefCell::new(backend)))
+        }
+    }
+}
+pub trait Backend {
+    fn size(&self) -> (u32, u32);
+}
+pub trait IntoArea: Backend + Sized {
+    fn into_area(self) -> area::Area<Self> {
+        self.into()
+    }
+}
+impl<T: Backend> IntoArea for T {}
+"#).unwrap();
+    std::fs::write(dir.join("svg.rs"), "pub struct Svg;\nimpl plot::Backend for Svg {\n    fn size(&self) -> (u32, u32) {\n        (1, 2)\n    }\n}\n").unwrap();
+    std::fs::write(dir.join("app.rs"), "use plot::{Backend, IntoArea};\nfn main() {\n    let area = svg::Svg.into_area();\n    println!(\"{} {}\", area.width, area.backend.borrow().size().0);\n}\n").unwrap();
+    let crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, no_cache: true, ..Default::default() });
+    let target = dir.join("target");
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check.iter().all(|c| c.errors.is_empty() && c.blocked_by.is_none()), "{check:?}");
+    session.build_workspace(&crates, &target).unwrap();
+    let (stdout, stderr, code) = run(&target.join("app"), &dir, 0);
+    assert_eq!((stdout.as_str(), code), ("3 1\n", Some(0)), "{stderr}");
+}
