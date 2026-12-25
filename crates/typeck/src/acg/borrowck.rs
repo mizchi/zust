@@ -9380,6 +9380,65 @@ impl Cx<'_> {
         false
     }
 
+    /// An inline Vec drain moves elements, and copied iteration reads
+    /// them by value. A captureless map of those values can only pass on
+    /// references stored in the Vec, never the borrow of its allocation.
+    pub(super) fn bk_extend_values(&self, arg: &Expr) -> Option<u32> {
+        let mut it = strip_paren(arg);
+        let mut copied = false;
+        if let Expr::MethodCall(recv, method, _, args, _) = it && method == "map" {
+            let [f @ Expr::Closure(..)] = args.as_slice() else { return None };
+            if has_macro(f) || !crate::ast_closure::free_vars(f).is_empty()
+                || !matches!(self.peek(it), Some(Ty::Struct(s)) if self.std_struct_name(s) == "Map")
+            {
+                return None;
+            }
+            copied = Self::clo_copies_out(f);
+            it = strip_paren(recv);
+        }
+        if let Expr::MethodCall(recv, method, _, args, _) = it
+            && matches!(method.as_str(), "copied" | "cloned") && args.is_empty()
+            && matches!(self.peek(it), Some(Ty::Struct(s)) if matches!(self.std_struct_name(s), "Copied" | "Cloned"))
+        {
+            copied = true;
+            it = strip_paren(recv);
+        }
+        let Expr::MethodCall(source, method, _, args, _) = it else { return None };
+        let (place, Some(Ty::Struct(vec))) = self.bk_place(source)? else { return None };
+        if self.std_struct_name(vec) != "Vec" || !place.proj.iter().all(|p| matches!(p, Proj::Field(_))) {
+            return None;
+        }
+        match (method.as_str(), args.as_slice()) {
+            ("drain", [_]) => Some(place.local),
+            ("iter", []) if copied => Some(place.local),
+            _ => None,
+        }
+    }
+
+    /// In indices.iter().map(|&i| word(i)), a local closure taking a
+    /// scalar can only supply references from its own captures. Keep
+    /// those sources while releasing the iterator's storage.
+    pub(crate) fn bk_mapped_callee(&self, adapter: &Expr) -> Option<Vec<Src>> {
+        let Expr::MethodCall(_, method, _, args, _) = strip_paren(adapter) else { return None };
+        if method != "map" || !matches!(self.peek(adapter), Some(Ty::Struct(s)) if self.std_struct_name(s) == "Map") {
+            return None;
+        }
+        let [Expr::Closure(_, params, _, body, _)] = args.as_slice() else { return None };
+        let [(pat, _)] = params.as_slice() else { return None };
+        let Expr::Call(f, args) = strip_paren(body) else { return None };
+        let Expr::Path(None, path) = strip_paren(f) else { return None };
+        let name = ident_of(path)?;
+        let [arg] = args.as_slice() else { return None };
+        if pat_binds(pat, name) || may_exit(arg, 0, true) || has_macro(arg) {
+            return None;
+        }
+        let local = self.bk_local_of(name)?;
+        let (inputs, _) = self.closure_sig(self.bk.locals[local as usize].ty)?;
+        let [input] = inputs.as_slice() else { return None };
+        if !input.is_int() { return None; }
+        Some(vec![Src::Local(local)])
+    }
+
     /// In offsets.iter().map(|&i| &text[i..]).collect(), the collected
     /// slices borrow the captured text. Keep its loans apart from the
     /// iterator's loans before the collect call consumes the adapter.

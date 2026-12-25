@@ -1386,6 +1386,55 @@ fn late_static() {
     assert_eq!(check("struct Foo { x: &'static u32 }\nstatic N: u32 = 1;\nfn keep(_: &'static u32) {}\nfn main() {\n    let foo = Foo { x: &N };\n    keep(&N);\n    keep(&5);\n    let _ = foo.x;\n}\n"), vec![]);
 }
 
+#[test]
+fn collected_words_keep_the_lookup_closures_captured_storage() {
+    let source = r#"fn main() {
+    let mut text = String::from("abc");
+    let result = {
+        let word = |i: usize| &text[i..];
+        let indices = vec![0usize];
+        indices.iter().map(|&j| word(j)).collect::<Vec<_>>()
+    };
+    println!("{:?}", result);
+}"#;
+    errors_at(source, &[], "copy the index, borrow the text");
+    errors_at(&source.replace("println!", "text.clear(); println!"), &[(8, "E0502")], "keep the text borrowed");
+    let local = source.replace("let word =", "let text = String::from(\"short\"); let word =");
+    errors_at(&local, &[(4, "E0373")], "the lookup closure cannot lend a local outside the block");
+    let borrowed = source.replace("let word = |i: usize| &text[i..];", "")
+        .replace("indices.iter()", "let word = |i: usize| &indices[i]; indices.iter()");
+    errors_at(&borrowed, &[(6, "E0373")], "the closure itself borrows the indices");
+}
+
+#[test]
+fn extending_with_owned_vec_elements_releases_the_source_storage() {
+    let source = r#"struct Positions { offsets: Vec<usize> }
+fn main() {
+    let mut types = vec![];
+    {
+        let mut p = Positions { offsets: vec![0, 1] };
+        types.extend(p.offsets.drain(..).map(|o| (o, "const expression")));
+    }
+    println!("{:?}", types);
+}"#;
+    for chain in ["drain(..).map(|o|", "iter().copied().map(|o|", "iter().cloned().map(|o|", "iter().map(|&o|"] {
+        errors_at(&source.replace("drain(..).map(|o|", chain), &[], chain);
+    }
+    errors_at(&source.replace("drain(..)", "iter()"), &[(6, "E0597")], "the item still borrows the vector");
+    let escaped = r#"fn main() {
+    let mut saved: Vec<&usize> = Vec::new();
+    {
+        let local = 1usize;
+        let mut values = vec![&local];
+        saved.extend(values.drain(..));
+    }
+    println!("{:?}", saved);
+}"#;
+    for chain in ["drain(..)", "iter().copied()", "iter().map(|&x| x)"] {
+        errors_at(&escaped.replace("drain(..)", chain), &[(5, "E0597")], chain);
+    }
+}
+
 /// A local that keeps a loan of a value already dead, through a call of the program's fn whose result borrows from
 /// its argument
 #[test]
