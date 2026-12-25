@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798166535382,
+  "lastUpdate": 1798166545342,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -605603,6 +605603,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/68cd059e9af1d0ed85ade160e26b79afdc6f9125"
         },
         "date": 1798162431412,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 99.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2621,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7613,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "2c3cc44593bb03c0973c3e7c9174a74f9a51ddf5",
+          "message": "Preserve Some for empty boxed strings and slices and infer fields in tracing-subscriber (#2628)\n\nPart of #2305, #5 and #29.",
+          "timestamp": "2026-12-25T10:26:12+09:00",
+          "tree_id": "a211308e4918f57a375c93b84488aae0645a8477",
+          "url": "https://github.com/mizchi/zust/commit/2c3cc44593bb03c0973c3e7c9174a74f9a51ddf5"
+        },
+        "date": 1798166544066,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
