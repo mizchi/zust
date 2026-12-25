@@ -559,6 +559,9 @@ fn predict_why(rec: &PrepRecord, made: Made, key: u64, src: &str, spans_in: Opti
         if why == "r2" {
             return Err(why);
         }
+        if let Some(prediction) = predict_rename(rec, made, src, spans_in) {
+            return Ok(prediction);
+        }
         let log = std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some();
         let r = predict_in_literal(rec, made, src, spans_in);
         if log {
@@ -572,6 +575,53 @@ fn predict_why(rec: &PrepRecord, made: Made, key: u64, src: &str, spans_in: Opti
             r
         })
         .map_err(|_| why)
+    })
+}
+
+/// A renamed field can occur many times in a derive expansion, on
+/// lines that preparation rewrote. Equal byte widths preserve offsets.
+/// This is a prediction only: the complete text, spans, column shifts
+/// and module scopes still have to agree with the full preparation.
+fn predict_rename(rec: &PrepRecord, made: Made, src: &str, spans: Option<&MacroSpans>) -> Option<Predicted> {
+    let old = rec.input.as_bytes();
+    if old.len() != src.len() {
+        return None;
+    }
+    let p = common_prefix(old, src.as_bytes());
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    if !word(*old.get(p)?) {
+        return None;
+    }
+    let start = old[..p].iter().rposition(|&c| !word(c)).map_or(0, |i| i + 1);
+    let end = p + old[p..].iter().take_while(|&&c| word(c)).count();
+    let was = &rec.input[start..end];
+    let now = src.get(start..end)?;
+    if was.len() < 3 || old[start].is_ascii_digit() || now.as_bytes()[0].is_ascii_digit()
+        || !now.bytes().all(word) || rec.spans_in.as_ref() != spans
+    {
+        return None;
+    }
+    // Every occurrence must change in the same way. Check this before
+    // allocating any of the predicted outputs.
+    let mut prev = 0;
+    for i in memchr::memmem::find_iter(old, was.as_bytes()) {
+        if old[prev..i] != src.as_bytes()[prev..i] || src.get(i..i + was.len())? != now {
+            return None;
+        }
+        prev = i + was.len();
+    }
+    if old[prev..] != src.as_bytes()[prev..] {
+        return None;
+    }
+    let scope = made.scope.map(|sc| Box::new(ModuleScopeSource {
+        source: sc.source.replace(was, now),
+        offsets: sc.offsets.clone(),
+    }));
+    Some(Predicted {
+        text: made.text.replace(was, now),
+        fix: made.fix.to_vec(),
+        spans: made.spans.cloned(),
+        scope,
     })
 }
 
@@ -1406,6 +1456,41 @@ pub(crate) fn key(crates: &[String], cfg: Option<&crate::cfg::CfgSet>, expanded:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn predict_repeated_field_renames_in_expanded_lines() {
+        let input = "pub mod dep {\nstruct Row { amount: u32 } impl Row { fn read(&self) -> u32 { self.amount } }\n}\n";
+        let after = input.replace("amount", "number");
+        let crates = vec!["dep".to_string()];
+        let prepare = |src: &str| {
+            let mut memo = crate::prep::PrepMemo::default();
+            memo.expanded = true;
+            memo.spec_keep = true;
+            let mut fix = vec![];
+            let text = crate::prep::prep(src, &crates, &mut fix, None, &mut memo).unwrap();
+            (text, fix, memo.spec_new.unwrap())
+        };
+        let (_, _, mut rec) = prepare(input);
+        let (expected, fix, full) = prepare(&after);
+        let guess = predict(&rec, rec.key, &after, None).unwrap();
+        assert_eq!(guess.text, full.text);
+        assert_eq!(guess.fix, full.fix);
+        assert_eq!(guess.scope, full.scope);
+        assert!(predict(&rec, rec.key, &input.replacen("amount", "number", 1), None).is_none());
+        assert!(predict(&rec, rec.key, &input.replace("amount", "value"), None).is_none());
+
+        rec.text.push_str("\nfn stale() {}\n");
+        let mut memo = crate::prep::PrepMemo::default();
+        memo.expanded = true;
+        memo.spec_keep = true;
+        memo.spec_record = Some(rec);
+        let mut actual_fix = vec![];
+        let _ = crate::prep::prep(&after, &crates, &mut actual_fix, None, &mut memo).unwrap();
+        assert_eq!(memo.finish_speculation(), Some(false));
+        actual_fix.clear();
+        let text = crate::prep::prep(&after, &crates, &mut actual_fix, None, &mut memo).unwrap();
+        assert_eq!((text, actual_fix), (expected, fix));
+    }
 
     #[test]
     fn shifted_macro_lines_are_verified_before_hoisting() {
