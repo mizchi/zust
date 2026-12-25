@@ -3834,7 +3834,10 @@ impl Cx<'_> {
         }
         // (`let ref mut x = 5;` / `let ref x = f();`: a temporary the `let` extends, which goes away with the block's
         // locals (returning x is E0515). Not a constant one, as `let x = &5;` (`let ref x = 5;`))
-        if self.bk.level >= 2 && !promoted && in_let && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) {
+        // Destructuring a reference returned by a call borrows the fields
+        // behind it. A top-level `ref x` still borrows the temporary itself.
+        let let_through_ref = through_ref && pats.iter().all(|p| matches!(p, Pat::Struct(..) | Pat::TupleStruct(..) | Pat::Tuple(..) | Pat::Slice(..)));
+        if self.bk.level >= 2 && !promoted && in_let && !let_through_ref && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) {
             let m = pats.iter().any(|p| binds_ref_mut(p));
             if m || made_temp(self.prog, e) {
                 let id = self.bk.locals.len() as u32;
@@ -6864,7 +6867,10 @@ impl Cx<'_> {
         };
         let Some(id) = self.fn_item(callee) else { return false };
         let sig = &self.prog.sigs[id as usize];
-        if sig.has_self || sig.is_extern || sig.is_unsafe || sig.impl_trait.is_some() || sig.trait_of.is_some()
+        // A resolved associated function on a concrete trait impl has the same
+        // lifetime evidence as an inherent one. A trait declaration alone
+        // cannot tell us which implementation will run.
+        if sig.has_self || sig.is_extern || sig.is_unsafe || sig.trait_of.is_some() || !sig.has_body
             || sig.is_generic() || self.prog.overloads.contains_key(self.prog.names[id as usize].as_str())
             || self.prog.item_of[id as usize].is_none_or(|i| i >= self.prog.prelude_from)
             || sig.ret_from >> 63 != 1 || self.bk_ret_from(id, arg)

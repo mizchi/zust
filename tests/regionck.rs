@@ -27092,3 +27092,29 @@ fn changed(mut v: Vec<u8>) { let row = |n: usize| n..n+2; let x = &v[row(0)]; v.
 fn main() {}
 "#, &[(2, "E0515"), (3, "E0515"), (4, "E0502")], "the receiver survives range and try lowering");
 }
+
+#[test]
+fn let_ref_field_through_call_borrows_the_referent() {
+    let source = r#"
+struct Record { value: String }
+enum Node { A(Record), B }
+fn get(x: &Node) -> &Node { x }
+fn field(x: &Node) -> Option<&String> {
+    let Node::A(Record { ref value }) = get(x) else { return None };
+    Some(value)
+}
+fn main() {}
+"#;
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+
+    let ds = check(r#"
+fn view(s: &String) -> &String { s }
+fn bad<'a>(s: &'a String) -> &'a &'a String {
+    let ref whole = view(s);
+    whole
+}
+fn main() {}
+"#);
+    assert!(ds.iter().any(|(_, m)| m.contains("E0515")), "{ds:?}");
+}

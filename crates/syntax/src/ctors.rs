@@ -587,8 +587,13 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 _ => "",
             };
             if !blanket.is_empty() && (is_sym(p, b'(') || is_sym(p, b','))
-                && (ty == "String" && name == "to_string" || ty.starts_with(|c: char| c.is_ascii_uppercase()) && declares_type(src, ty))
-                && !src.contains(&format!("fn {name}"))
+                && (ty == "String" && name == "to_string" || ty.rsplit("__").next().is_some_and(|leaf| leaf.starts_with(|c: char| c.is_ascii_uppercase())) && declares_type(src, ty))
+                // A dependency may define the method for an unrelated type.
+                // Keep the concrete function item if this owner defines it.
+                && !(src.contains(&format!("fn {name}")) && (ty == "String" ||
+                    impls.get_or_insert_with(|| impl_extents(s, &toks)).iter().any(|(lo, hi, owner)| {
+                        owner == ty && (*lo..hi.saturating_sub(1)).any(|i| tok(i) == b"fn" && tok(i + 1) == name.as_bytes())
+                    })))
             {
                 repl.push((toks[start].1, toks[last].2, format!("(|__fv| {blanket}::{name}(__fv))")));
                 k = last + 1;
@@ -1031,6 +1036,15 @@ mod tests {
     fn a_slice_of_a_tuple_struct_stays_a_type() {
         let source = "struct Wrapper(u8); fn f(xs: &[Wrapper]) -> [Option<u8>; 1] { let _ = xs; [Some; 1].map(|f| f(1)) }";
         assert_eq!(rewrite_ctor_values(source, false), None);
+    }
+
+    #[test]
+    fn blanket_display_method_of_a_flattened_type() {
+        let source = "struct tokens__Id; struct Other; impl Other { fn to_string(&self) {} } fn f() { items.map(tokens__Id::to_string); }";
+        let expected = source.replace("tokens__Id::to_string", "(|__fv| ToString::to_string(__fv))");
+        assert_eq!(rewrite_ctor_values(source, true), Some(expected));
+        let own = source.replace("impl Other", "impl tokens__Id");
+        assert_eq!(rewrite_ctor_values(&own, true), None);
     }
 
     #[test]
