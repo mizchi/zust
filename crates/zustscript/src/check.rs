@@ -209,6 +209,9 @@ pub struct Info {
     /// the fields of TS types that may hold a `null`: (the type, the variant or "", the field in JS). Read, it is a
     /// `None` like another: `undefined`
     pub nulls: HashSet<(String, String, String)>,
+    /// the types with type parameters that are a TS file's, and which of the parameters TS has as `T | undefined` in
+    /// it: `Some` of an `Option` or of `()` is a box in JS, which TS does not know
+    pub ts_generic: HashMap<String, HashSet<usize>>,
     /// each `?`: the enum of its value (`Option` / `Result`)
     pub tries: HashMap<Id, String>,
     /// `Stats { ...s }` where `s` is a record without a name: the fields it takes from it
@@ -390,6 +393,9 @@ pub struct Checker {
     /// the keys of written `Map` / `Set` types, with the bounds where they are written: checked once every enum's
     /// variants are known
     key_checks: Vec<(Pos, Ty, HashMap<String, String>)>,
+    /// the types written, and those of the expressions, in a file with some `Info::ts_generic`; and the errors given
+    ts_checks: Vec<(Pos, Ty)>,
+    ts_said: HashSet<String>,
     eq_low: std::cell::Cell<usize>,
     eq_pending: std::cell::RefCell<(Vec<Ty>, HashMap<Ty, usize>)>,
     bound_checks: Vec<(Pos, Ty, String)>,
@@ -627,6 +633,8 @@ impl Checker {
             cover_memo: Default::default(),
             json_memo: Default::default(),
             key_checks: vec![],
+            ts_checks: vec![],
+            ts_said: HashSet::new(),
             eq_low: std::cell::Cell::new(usize::MAX),
             eq_pending: Default::default(),
             bound_checks: vec![],
@@ -1215,7 +1223,9 @@ impl Checker {
                             return Ty::Unit;
                         };
                         arity(self, want);
-                        Ty::Named(n.clone(), args)
+                        let t = Ty::Named(n.clone(), args);
+                        self.ts_check(*pos, &t);
+                        t
                     }
                 }
             }
@@ -1307,7 +1317,87 @@ impl Checker {
         let keys: Vec<Ty> = keys.iter().filter(|k| has_param(k)).map(|k| Self::subst_params(k, &m)).collect();
         let t = Self::subst_params(t, &m);
         self.key_checks.extend(keys.into_iter().map(|k| (pos, k, self.bounds.clone())));
+        self.ts_check(pos, &t);
         t
+    }
+
+    fn ts_check(&mut self, pos: Pos, t: &Ty) {
+        if !self.info.ts_generic.is_empty() {
+            self.ts_checks.push((pos, t.clone()));
+        }
+    }
+
+    /// Which type parameters each of TS's types has as `T | undefined`, there or in another of them it has a value of
+    fn ts_optionals(&mut self) {
+        fn walk(t: &Ty, params: &[String], of: &HashMap<String, HashSet<usize>>, found: &mut HashSet<usize>) {
+            let mut add = |t: &Ty| {
+                if let Ty::Param(p) = t {
+                    found.extend(params.iter().position(|q| q == p));
+                }
+            };
+            match t {
+                Ty::Named(n, a) => {
+                    if crate::js::is_option(t) {
+                        add(&a[0]);
+                    }
+                    for k in of.get(n).into_iter().flatten() {
+                        a.get(*k).into_iter().for_each(&mut add);
+                    }
+                    a.iter().for_each(|t| walk(t, params, of, found));
+                }
+                Ty::Array(a) => walk(a, params, of, found),
+                Ty::Tuple(ts) => ts.iter().for_each(|t| walk(t, params, of, found)),
+                Ty::Fn(a, r) => a.iter().chain([&**r]).for_each(|t| walk(t, params, of, found)),
+                _ => {}
+            }
+        }
+        loop {
+            let mut more = vec![];
+            for (n, had) in &self.info.ts_generic {
+                let mut found = had.clone();
+                let (params, ts): (&[String], Vec<&Ty>) = if let Some(r) = self.info.records.get(n) {
+                    (&r.params, r.fields.iter().map(|f| &f.1).collect())
+                } else if let Some(e) = self.info.enums.get(n) {
+                    (&e.params, e.variants.iter().flat_map(|v| &v.1).collect())
+                } else {
+                    continue;
+                };
+                ts.into_iter().for_each(|t| walk(t, params, &self.info.ts_generic, &mut found));
+                if found.len() > had.len() {
+                    more.push((n.clone(), found));
+                }
+            }
+            if more.is_empty() {
+                return;
+            }
+            self.info.ts_generic.extend(more);
+        }
+    }
+
+    /// The errors of the types in `ts_checks`: `Page<Option<i32>>`, when TS has `first?: T` in `Page<T>`
+    fn check_ts_types(&mut self) {
+        fn find<'a>(t: &'a Ty, of: &HashMap<String, HashSet<usize>>) -> Option<(&'a Ty, usize)> {
+            match t {
+                Ty::Named(n, a) => {
+                    let bad = of.get(n).and_then(|ks| ks.iter().copied().filter(|k| a.get(*k).is_some_and(crate::js::boxable)).min());
+                    bad.map(|k| (t, k)).or_else(|| a.iter().find_map(|t| find(t, of)))
+                }
+                Ty::Array(a) => find(a, of),
+                Ty::Tuple(ts) => ts.iter().find_map(|t| find(t, of)),
+                Ty::Fn(a, r) => a.iter().chain([&**r]).find_map(|t| find(t, of)),
+                _ => None,
+            }
+        }
+        for (pos, t) in std::mem::take(&mut self.ts_checks) {
+            let t = self.resolve(&t);
+            let Some((bad, k)) = find(&t, &self.info.ts_generic) else { continue };
+            let Ty::Named(n, a) = bad else { unreachable!() };
+            let (shown, arg) = (self.show(bad), self.show(&a[k]));
+            let p = self.info.records.get(n).map(|r| &r.params).or(self.info.enums.get(n).map(|e| &e.params)).map_or("T", |ps| &ps[k]).to_string();
+            if self.ts_said.insert(shown.clone()) {
+                self.err(pos, format!("`{shown}`: `{n}` is a TS type with a `{p} | undefined` in it, where TS cannot tell `Some` of {arg} from `None`: `{p}` cannot be an `Option` or `()`"));
+            }
+        }
     }
 
     /// `M` is another name for `Meters`
@@ -1402,6 +1492,14 @@ impl Checker {
         }
         if duplicate_names {
             return;
+        }
+        for it in items {
+            if let Item::Record { name, params, from: Some(f), .. } | Item::Enum { name, params, from: Some(f), .. } | Item::Alias { name, params, from: Some(f), .. } = it
+                && f.zsc.is_none()
+                && !params.is_empty()
+            {
+                self.info.ts_generic.insert(name.clone(), HashSet::new());
+            }
         }
         self.aliases(items);
         for it in items {
@@ -1533,6 +1631,10 @@ impl Checker {
                 }
                 Item::WasmRaw(..) | Item::NativeRaw(..) | Item::ImportType { .. } | Item::Alias { .. } => {}
             }
+        }
+        if !self.info.ts_generic.is_empty() {
+            self.ts_optionals();
+            self.check_ts_types();
         }
         let mut errs = vec![];
         infer_effects(items, &mut self.info, &mut errs);
@@ -1698,6 +1800,7 @@ impl Checker {
                 self.subst[w as usize] = Some(Ty::F64);
             }
         }
+        self.check_ts_types();
         for (pos, t) in std::mem::take(&mut self.pat_recs) {
             if let Ty::Named(n, _) = self.resolve(&t) {
                 self.info.pat_rec.insert(pos, n);
@@ -2233,6 +2336,7 @@ impl Checker {
 
     fn infer(&mut self, e: &Expr, expect: Option<&Ty>) -> Ty {
         let t = self.infer_kind(e, expect);
+        self.ts_check(e.pos, &t);
         self.tys.push((e.id, t.clone()));
         t
     }

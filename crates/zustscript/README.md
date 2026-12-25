@@ -196,7 +196,7 @@ export fn total(shapes: Array<Shape>) -> f64 { shapes.fold(0.0, (acc, s) => acc 
 
 ### TS の型の取り込み: `import type`
 
-取り込めるのはレコード型、文字列リテラルの union、共通のタグで判別できる union と、型の別名(`type Id = number`)です。たとえば、TypeScript で処理の状態を次のように定義します。
+取り込めるのはレコード型、文字列リテラルの union、共通のタグで判別できる union と、型の別名(`type Id = number`)です。どれも型引数があってよい(`interface Page<T>`、下の「型引数」)。たとえば、TypeScript で処理の状態を次のように定義します。
 
 ```ts
 // model.ts
@@ -223,11 +223,11 @@ import type { User, Post } from "./model.ts";   // model.ts の interface / type
 export fn display(u: User) -> String { u.name + " #" + (u.id as i32).to_string() }
 ```
 
-- **レコード型** (src/tsimport.rs): `interface X { .. }` か `type X = { .. }` で、型引数と `extends` がないもの
+- **レコード型** (src/tsimport.rs): `interface X { .. }` か `type X = { .. }` で、`extends` がないもの
   - フィールドの型: `string` は `String`、`number` は `f64`(JS の number は倍精度。整数にするときは `as i32`)、`boolean` は `bool`、`bigint` は `i64`。配列(`T[]`、`readonly T[]`、`Array<T>`、`ReadonlyArray<T>`)、関数(`(id: number) => void`)、タプル(`[number, string]`)、`Float64Array` / `Float32Array` / `Int32Array` と、同じファイルの別のレコード型
   - 任意のフィールド `x?: T` と `x: T | undefined` は `Option<T>`。JS での値は同じなので変換はない。zustscript で作るときも、`x?: T` は TS と同じく省略できる(下の「任意のフィールド」)。`x: T | undefined` は `None` を書く。`null` は `undefined` と並んでいれば(`x?: T | null`)読める。`None` として読み、書くときは `undefined` になる。`None` と明示するとキーは残るので(`{ nick: undefined }`)、`exactOptionalPropertyTypes` の TS に渡す値では省略する。`T | null` だけのフィールドはエラー
   - 読み込む型が使う型(`Post` の `author: User`)も一緒に読む。export されていない型でもよい
-  - ファイルの残り(union、総称型など)は、import しない限り読まない。import した型が部分集合の外なら、TS のファイルのその位置でエラーになる(`` `Sub` extends another type ``、tests/errors/ts_*.zsc)
+  - ファイルの残りは、import しない限り読まない。import した型が部分集合の外なら、TS のファイルのその位置でエラーになる(`` `Sub` extends another type ``、tests/errors/ts_*.zsc)
   - パスは zsc のファイルからの相対パス。パッケージ(`"react"`)からはまだ読まない
 - **union は enum として読む**(JS では TS の値そのまま)
   - 文字列リテラルの union `type Status = "draft" | "published"`: データのない enum。バリアントはタグの先頭を大文字にした名前(`Draft`、`Published`)で、JS の値は TS の文字列そのもの(`"draft"`)
@@ -253,7 +253,31 @@ export fn display(u: User) -> String { u.name + " #" + (u.id as i32).to_string()
   - 中身に書けるのは、フィールドの型、ほかの型の名前(`type Owner = User`)、`T | undefined`。`type Maybe = string | undefined` なら、`x?: Maybe` は `Option<String>`(`Option` は二重にならない)
   - `.zsc` で使えるのは、import に書いた別名だけ。ほかの型や関数の中で使われているだけの別名は、中身に置き換えて読む(書かなくてよい)
   - `.d.ts` は `import type { Id } from "./model.js"` で TS の別名をそのまま使う。`null` を含む別名(`string | null | undefined`)だけは、`string | undefined` と書く(zustscript の関数は `null` を受け取らないため)
-  - 読まないもの(エラー): 型引数のある別名(`Handler<E>`)、ブランド型(`string & { __brand: "UserId" }`)、自分自身を含む別名、`Promise<T>` の別名の名前での import(TS の関数の戻り値に使われている時は読む)、再 export された別名
+  - 読まないもの(エラー): ブランド型(`string & { __brand: "UserId" }`)、自分自身を含む別名、`Promise<T>` の別名の名前での import(TS の関数の戻り値に使われている時は読む)、再 export された別名
+- **型引数**: レコード、union、別名のどれにも `<T>` と `<T = string>` を書ける(tests/ts_generic)
+
+  ```ts
+  // model.ts
+  export interface User { id: number; name: string }
+  export type Handler<E = string> = (event: E) => void;
+  export interface Page<T> { items: T[]; next?: string }
+  export type Res<T> = { kind: "ok"; value: T } | { kind: "failed"; message: string };
+  export interface ListProps { page: Page<User>; onPick: Handler<User>; onKey: Handler }
+  ```
+
+  ```zsc
+  import type { Handler, ListProps, Page, Res, User } from "./model.ts";
+
+  export fn names(p: Page<User>) -> Array<String> { p.items.map((u) => u.name) }
+  export fn pick(p: ListProps) { p.page.items.map((u) => (p.onPick)(u)); }
+  export fn half(x: f64) -> Res<f64> { if x < 0.0 { Failed("negative") } else { Ok(x / 2.0) } }
+  export fn each<T>(xs: Page<T>, f: Handler<T>) { xs.items.map((x) => f(x)); }
+  ```
+
+  - 既定の型(`= string`)は、TS のファイルが型引数を省いた所(`onKey: Handler`)で使う。`.zsc` では型引数をすべて書く(`Handler<String>`)
+  - `.d.ts` でも TS の型を名前で使う。TS の型の引数の中の `f64` は、ブランド(`f64`)ではなく素の `number` にする(`Page<f64>` は `Page<number>`)。TS のコードが持つのは `Page<number>` の値で、`Page<f64>` としては渡せないため。`i32` などほかの数値はブランドのまま
+  - TS の型に `T | undefined` のフィールドがある(`interface Page<T> { first?: T }`)とき、その `T` に `Option` と `()` は入れられない(エラー)。`Some(None)` は JS では箱 `{ $some: true, .. }` になり、TS の型にないため。型を書いた所と式の型で調べるので、総称の関数の中だけで作る値(`fn f<T>(x: T)` の中の `Page<T>`)は対象外
+  - 読まないもの(エラー): `<T extends ..>`、使われていない型引数のある別名(`type Unused<T> = number`)、型引数の数が合わない所
 - 読み込んだ型は、zustscript のレコードと同じに使える(フィールドの読み出し、`{ ...u }` の更新、`==`、`@wasm` との境界)
 - JS の出力には何も足さない(レコードは素のオブジェクト)。`.d.ts` は自分で interface を書かず、`import type { User } from "./model.js"` で TS の型そのものを使う。TS 側は自分の値をそのまま渡せる(tests/ts/consumer.ts を tsc で検査)
   - export されていない型が `.d.ts` に出るときだけ、TS と同じ形(数値は素の `number`)の interface を書く。TS は構造で型を比べるので、同じ型として扱われる

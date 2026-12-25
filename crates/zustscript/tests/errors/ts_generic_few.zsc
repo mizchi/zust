@@ -1,0 +1,2 @@
+// expect: the type of `Few.entry` is not one zsc reads: `Entry` takes 2 type argument(s)
+import type { Few } from "../ts/unsupported.ts";

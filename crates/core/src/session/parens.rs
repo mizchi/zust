@@ -1,4 +1,4 @@
-//! `#![deny(unused_parens)]`: parentheses around an expression that rustc finds unnecessary, in the places its lint
+//! `unused_parens` and `unused_braces`: delimiters around an expression that rustc finds unnecessary, in the places its lint
 //! looks at (an `if` / `while` condition, a `match` scrutinee or arm, a `let` scrutinee or value, a `for` iterator, a
 //! `return` / `break` value, an assigned value, an index, an argument, a closure's body, a block's value, a const's
 //! value), and not where removing them would read differently (a struct literal in a condition, `({ 0 } + 1)`).
@@ -55,6 +55,7 @@ impl At {
 
 #[derive(Default)]
 struct Found {
+    braces: bool,
     positions: ParsedParens,
     expressions: Vec<(usize, At)>,
 }
@@ -125,8 +126,21 @@ fn kept(e: &Expr, at: At) -> bool {
     }
 }
 
-/// The parentheses directly at a place, unless rustc keeps them
+/// The delimiters directly at a place, unless rustc keeps them
 fn check(v: &Expr, at: At, out: &mut Found) {
+    if out.braces {
+        // Blocks used as scrutinees, arm bodies,
+        // or closure bodies are intentional even if they contain one expression.
+        if matches!(at, At::If | At::While | At::For | At::Assigned | At::Return | At::Break | At::Index | At::FnArg | At::MethodArg | At::BlockValue)
+            && let Expr::Block(None, false, b) = v
+            && let [Stmt::Expr(inner, false)] = b.stmts.as_slice()
+            && let Some(&open) = out.positions.blocks.get(&(b.stmts.as_ptr() as usize))
+            && !kept(inner, at)
+        {
+            out.expressions.push((open, at));
+        }
+        return;
+    }
     let Expr::Paren(inner) = v else { return };
     if kept(inner, at) {
         return;
@@ -147,7 +161,7 @@ fn cond(c: &Expr, at: At, out: &mut Found) {
 /// rustc's check of a statement: a `let`'s value, a block's value
 fn stmt_own(s: &Stmt, out: &mut Found) {
     match s {
-        Stmt::Let(_, _, Some(e), els, _) => check(e, if els.is_some() { At::LetElse } else { At::Assigned }, out),
+        Stmt::Let(_, _, Some(e), els, _) if !out.braces => check(e, if els.is_some() { At::LetElse } else { At::Assigned }, out),
         Stmt::Expr(e, false) => check(e, At::BlockValue, out),
         _ => {}
     }
@@ -305,12 +319,13 @@ pub(super) fn apply_surrounding(at: &mut Levels, around: &[ScopedLevel], pos: us
     }
 }
 
-/// The first unnecessary parentheses in the crate's own fns (on its first `own_lines` lines; all of them at 0) and its
+/// The first unnecessary delimiters in the crate's own fns (on its first `own_lines` lines; all of them at 0) and its
 /// consts' and statics' values, where the lint is denied: by the crate's levels, then those of the modules, impls and
 /// traits around (levels_around: original byte ranges), then the attributes in the item's text. `line:col: unnecessary
-/// parentheses around ..`, at the `(`
-pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(usize, usize)], own_lines: usize, crate_levels: Levels, around: &[ScopedLevel],
+/// ... around ..`, at the opening delimiter
+pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(usize, usize)], own_lines: usize, lint: &str, crate_levels: Levels, around: &[ScopedLevel],
     locations: &impl Fn() -> Option<crate::macro_spans::MacroSpans>) -> Option<String> {
+    let braces = lint == "unused_braces";
     let spans = std::cell::OnceCell::new();
     // (the starts of the lines of the source as written, read once something is found: the crate's own (the items
     // looked at are on them), not its dependencies' megabytes after them)
@@ -360,20 +375,24 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(u
         if text.contains("#[cfg") {
             continue;
         }
-        let attrs = if text.contains("unused") || text.contains("warnings") { super::lint_attrs(text, "unused_parens") } else { vec![] };
+        let attrs = if text.contains("unused") || text.contains("warnings") { super::lint_attrs(text, lint) } else { vec![] };
         if !denied(crate_levels) && !scope_marked && attrs.is_empty() {
             continue;
         }
         // (parentheses around types, of any item)
-        if !text.contains('(') {
+        if !text.contains(if braces { '{' } else { '(' }) {
             continue;
         }
         let tokens = crate::lexer::tokenize(text.as_bytes());
-        let types = type_parens(text, &tokens);
-        let mut found = Found::default();
+        let mut types = if braces { vec![] } else { type_parens(text, &tokens) };
+        let mut found = Found { braces, ..Found::default() };
         let mut function_body = false;
-        if exprs {
-            if let Ok((f, positions)) = crate::parse::parse_file_with_parens(text) {
+        if exprs || braces && text.contains('[') {
+            if let Ok((f, mut positions)) = crate::parse::parse_file_with_parens(text) {
+                if braces {
+                    positions.patterns.clear();
+                    types.extend(positions.array_lengths.drain(..).map(|o| (o, "const expression")));
+                }
                 found.positions = positions;
                 match f.items.first().map(|i| &i.kind) {
                     Some(crate::parse::ItemKind::Fn(_, Some(b))) => {
@@ -449,7 +468,7 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(u
                 if denied_at(original) {
                     *first = Some((o, what));
                 }
-            } else if what == At::FnArg.what()
+            } else if !braces && what == At::FnArg.what()
                 && let Some(map) = spans.get_or_init(locations)
                 && let Some((l, c)) = map.proc_location(abs)
                 && l as usize == line && !map.from_template(abs)
@@ -478,7 +497,8 @@ pub(super) fn first_unused(src: &str, src0: &str, items: &[SrcItem], marks: &[(u
             let ls = src[..abs].rfind('\n').map_or(0, |k| k + 1);
             let line = it.line + text[..o].matches('\n').count();
             let col = src[ls..abs].chars().count() + 1;
-            return Some(format!("{line}:{col}: unnecessary parentheses around {what}"));
+            let delimiters = if braces { "braces" } else { "parentheses" };
+            return Some(format!("{line}:{col}: unnecessary {delimiters} around {what}"));
         }
     }
     None
@@ -506,8 +526,8 @@ fn head_start(b: &[u8]) -> usize {
 }
 
 /// The crate's levels of the lint: by its inner attributes, in its head (before its first item), in order
-pub(super) fn crate_levels(src0: &str) -> Levels {
-    crate_levels_in_group(src0, "unused_parens", "unused", (1, false))
+pub(super) fn crate_levels(src0: &str, lint: &str) -> Levels {
+    crate_levels_in_group(src0, lint, "unused", (1, false))
 }
 
 /// The crate's levels of the lint n of a group (`at` its default levels), as crate_levels

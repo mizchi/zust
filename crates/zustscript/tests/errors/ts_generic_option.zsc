@@ -1,0 +1,3 @@
+// expect: `List<Option<f64>>`: `List` is a TS type with a `T | undefined` in it
+import type { List } from "../ts/unsupported.ts";
+export fn f(xs: List<Option<f64>>) -> i32 { xs.items.len() }

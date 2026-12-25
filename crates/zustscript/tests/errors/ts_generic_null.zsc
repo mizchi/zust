@@ -1,0 +1,2 @@
+// expect: `null` and `undefined` are read in the whole of a parameter, a result or a field
+import type { Holed } from "../ts/unsupported.ts";

@@ -1,2 +1,2 @@
-// expect: `Box` has type parameters
+// expect: a type parameter of `Box` is not a plain name
 import type { Box } from "../ts/unsupported.ts";

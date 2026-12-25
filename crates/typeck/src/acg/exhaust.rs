@@ -182,7 +182,78 @@ impl Cx<'_> {
     /// Some(witness) when the arms (those without a guard) do not cover `ty`
     pub(crate) fn non_exhaustive(&self, arms: &[crate::parse::Arm], pats: &[&crate::parse::Pat], ty: Ty) -> Option<String> {
         let pats: Vec<&crate::parse::Pat> = arms.iter().zip(pats).filter_map(|(a, &p)| a.guard.is_none().then_some(p)).collect();
-        self.non_exhaustive_pats(&pats, ty)
+        let missing = self.non_exhaustive_pats(&pats, ty)?;
+        Some(self.missing_patterns(&pats, ty, &missing))
+    }
+
+    /// Render additional witnesses only after usefulness has proved a gap.
+    /// Nested patterns still use the original recursive witness.
+    pub(super) fn missing_patterns(&self, pats: &[&Pat], ty: Ty, fallback: &str) -> String {
+        let single = || format!("`{fallback}`");
+        let base = Self::strip_ref(ty);
+        if !matches!(base, Ty::Slice(..)) && !base.is_int() || matches!(base, Ty::Usize | Ty::Isize) {
+            return single();
+        }
+        let mut rows = vec![];
+        for pat in pats {
+            let Ok(head) = self.norm(pat, ty, 0) else { return single() };
+            expand_or(&[head], &mut rows);
+        }
+        let prefix = if matches!(ty, Ty::Ref(..)) { "&" } else { "" };
+        let mut gaps = vec![];
+        if let Some(domain) = int_domain(base) {
+            let mut ranges = vec![];
+            for row in &rows {
+                let N::Int(range) = &row[0] else { return single() };
+                ranges.push(**range);
+            }
+            ranges.sort_unstable();
+            let name = self.prog.tn(base);
+            let point = |n| format!("{}_{name}", domain.witness(base, n));
+            let mut add = |lo, hi| {
+                let value = if lo == hi {
+                    point(lo)
+                } else {
+                    let from = if lo == 0 && base.signed() { format!("{name}::MIN") } else { point(lo) };
+                    let to = if hi == domain.last { format!("{name}::MAX") } else { point(hi) };
+                    format!("{from}..={to}")
+                };
+                gaps.push(format!("`{prefix}{value}`"));
+            };
+            let mut next = Some(0u128);
+            for (lo, hi) in ranges {
+                let Some(start) = next else { break };
+                if lo > start { add(start, lo - 1); }
+                if hi >= start { next = hi.checked_add(1); }
+            }
+            if let Some(start) = next.filter(|&n| n <= domain.last) {
+                add(start, domain.last);
+            }
+        } else {
+            let Ok(top) = slice_top(rows.iter().map(|r| &r[0])) else { return single() };
+            if top == 0 || top > 64 { return single(); }
+            for row in &rows {
+                let N::Slice(parts) = &row[0] else { return single() };
+                if parts.0.iter().chain(parts.1.iter().flatten()).any(|n| !matches!(n, N::Wild)) {
+                    return single();
+                }
+            }
+            for len in 0..=top {
+                if rows.iter().any(|r| slice_fields(&r[0], len).is_some()) { continue; }
+                let mut items = vec!["_"; len];
+                if len == top { items.push(".."); }
+                gaps.push(format!("`{prefix}[{}]`", items.join(", ")));
+            }
+        }
+        match gaps.len() {
+            0 => single(),
+            1 => gaps.pop().unwrap(),
+            2 | 3 => {
+                let last = gaps.pop().unwrap();
+                format!("{} and {last}", gaps.join(", "))
+            }
+            n => format!("{} and {} more", gaps[..3].join(", "), n - 3),
+        }
     }
 
     /// Some(witness) when the patterns do not cover `ty` (a `let` pattern that is refutable, E0005)

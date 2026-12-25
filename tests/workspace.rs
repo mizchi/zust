@@ -33,6 +33,29 @@ fn run(exe: &Path, dir: &Path, n: usize) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn reexported_attributes_and_tools_cannot_be_invoked_through_an_import() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_attr_reexports_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("workspace.txt");
+    std::fs::write(&ws, "lib defs defs.rs\nbin app app.rs defs\n").unwrap();
+    std::fs::write(dir.join("defs.rs"), "pub use ignore as attr;\npub use rustfmt as tool;\npub type Byte = u8;\n").unwrap();
+    let crates = read_workspace(&ws).unwrap();
+    let mut session = Session::new(Options { edition: 2021, ..Options::default() });
+    for (input, kind) in [("#[attr]", "built-in attribute"), ("#[tool::skip]", "tool module"), ("", "")] {
+        std::fs::write(dir.join("app.rs"), format!("use defs::*;\n{input}\nfn main() {{ let _: Byte = 1; }}\n")).unwrap();
+        let checks = session.check_workspace(&crates, &dir.join("target"), vec![]).unwrap();
+        if kind.is_empty() {
+            assert!(checks.iter().all(|c| c.errors.is_empty()), "{checks:?}");
+        } else {
+            let message = format!("app.rs:2:3: cannot use a {kind} through an import");
+            assert!(checks[1].errors.iter().any(|e| e.contains(&message)), "{checks:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn reexported_builtin_macros_in_static_data() {
     use zustc::session::{Options, Session, read_workspace};
 
@@ -4305,6 +4328,51 @@ pub mod records {
             assert!(errors.is_empty(), "{body}: {errors:?}");
         } else {
             assert!(errors.iter().any(|e| e.contains(message)), "{body}: {errors:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn workspace_hidden_members_are_distinct_from_missing_names() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_hidden_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let manifest = dir.join("workspace.txt");
+    std::fs::write(&manifest, "lib dep dep.rs edition=2021\nbin app app.rs dep edition=2021\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), r#"
+trait Secret {}
+enum Hidden { Value }
+pub mod inner {
+    pub struct Handle { pub n: u8 }
+    impl Handle {
+        fn read(&self) -> u8 { self.n }
+        fn new() -> Self { Handle { n: 0 } }
+        pub fn access(&self) -> u8 { self.read() }
+    }
+}
+pub struct Handle { pub n: u8 }
+"#).unwrap();
+    let app = dir.join("app.rs");
+    std::fs::write(&app, "fn main() {}").unwrap();
+    let crates = zustc::session::read_workspace(&manifest).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options::default());
+    for (body, expected) in [
+        ("fn main() { lib::inner::Handle { n: 1 }.read(); }", "method `read` is private (E0624)"),
+        ("fn main() { lib::inner::Handle::new(); }", "associated function `new` is private (E0624)"),
+        ("fn main() { lib::inner::Handle { n: 1 }.access(); }", ""),
+        ("fn main() { lib::Handle { n: 1 }.read(); }", "no method named `read`"),
+        ("fn main() { lib::inner::Handle { n: 1 }.unknown(); }", "no method named `unknown`"),
+        ("fn main() { let _ = lib::Hidden::Value; }", "enum `Hidden` is private (E0603)"),
+        ("struct S;\nimpl lib::Secret for S {}\nfn main() {}", "trait `Secret` is private (E0603)"),
+    ] {
+        let src = format!("extern crate dep as lib;\n{body}\n");
+        let result = session.check_workspace_with(&crates, &dir.join("target"), vec![], None, &[(app.clone(), src)]).unwrap();
+        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
+        if expected.is_empty() {
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains(expected)), "{body}: {errors:?}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

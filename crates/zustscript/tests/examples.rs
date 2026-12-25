@@ -607,6 +607,29 @@ fn ts_optional_fields() {
     assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
 }
 
+/// `d/consumer.ts` runs with the TS files `ms` as they are, and is checked with tsc when it is available
+fn run_consumer(d: &Path, ms: &[&str]) {
+    for m in ms {
+        std::fs::write(d.join(format!("{m}.js")), format!("export * from './{m}.ts';")).unwrap();
+    }
+    std::fs::write(d.join("package.json"), "{ \"type\": \"module\" }\n").unwrap();
+    assert_eq!(node(d, "await import('./consumer.ts');"), "ok\n");
+    for m in ms {
+        std::fs::remove_file(d.join(format!("{m}.js"))).unwrap();
+    }
+    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
+    if Command::new(&tsc).arg("--version").output().is_err() {
+        eprintln!("skipped tsc: no tsc (set TSC)");
+        return;
+    }
+    let o = Command::new(&tsc)
+        .current_dir(d)
+        .args(["--strict", "--noEmit", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "--allowImportingTsExtensions", "consumer.ts"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+}
+
 /// tests/ts_alias: TS's names for other types (`type Id = number`, `type OnPick = (id: Id) => void`), read in fields and
 /// functions as what they stand for, and by name in the zsc file and in another that imports from it. The .d.ts keeps
 /// TS's names, but not in a type that TS does not export (consumer.ts runs, and is checked with tsc when it is available)
@@ -633,25 +656,39 @@ fn ts_aliases() {
     ] {
         assert!(dts(f).contains(want), "{f}: {want}\n{}", dts(f));
     }
-    for m in ["model", "ids"] {
-        std::fs::write(d.join(format!("{m}.js")), format!("export * from './{m}.ts';")).unwrap();
+    run_consumer(&d, &["model", "ids"]);
+}
+
+/// tests/ts_generic: TS's types with type parameters (`interface Page<T>`, `type Handler<E = string>`, a union), with their
+/// arguments in the zsc file and in TS's own types. In the .d.ts an `f64` in the arguments of TS's type is `number`
+#[test]
+fn ts_generics() {
+    let d = out_dir("ts_generic");
+    let from = root().join("tests/ts_generic");
+    for f in ["page.ts", "model.ts", "app.zsc", "lib.zsc", "consumer.ts"] {
+        std::fs::copy(from.join(f), d.join(f)).unwrap();
     }
-    std::fs::write(d.join("package.json"), "{ \"type\": \"module\" }\n").unwrap();
-    assert_eq!(node(&d, "await import('./consumer.ts');"), "ok\n");
-    for m in ["model.js", "ids.js"] {
-        std::fs::remove_file(d.join(m)).unwrap();
+    for f in ["app.zsc", "lib.zsc"] {
+        let o = zsc(&d.join(f), &d, &[]);
+        assert!(o.status.success(), "{f}: {}", String::from_utf8_lossy(&o.stderr));
     }
-    let tsc = std::env::var("TSC").unwrap_or_else(|_| "tsc".into());
-    if Command::new(&tsc).arg("--version").output().is_err() {
-        eprintln!("skipped tsc: no tsc (set TSC)");
-        return;
+    let dts = |f: &str| std::fs::read_to_string(d.join(f)).unwrap();
+    for (f, want) in [
+        ("app.d.ts", "import type { Grid, Res, Saved, User, Users, Visit } from \"./model.js\";\nimport type { Handler, Maybe, Page, Pair, Series } from \"./page.js\";"),
+        ("app.d.ts", "export type State<T> = { kind: \"refused\"; why: string } | { kind: \"at\"; cell: Cell<T> };"),
+        // (the defaults are written out: `range: Pair<T>`, `owner?: Cell`)
+        ("app.d.ts", "export interface Cell<T> {\n  value: T;\n  on: ((event: T) => void);\n  range: ([first: T, second: T]);\n"),
+        ("app.d.ts", "  more?: Cell<T>;\n  owner?: Cell<User>;\n"),
+        ("app.d.ts", "export type Numbers = Page<number>;"),
+        ("app.d.ts", "export declare function half(x: f64): Res<number, string>;"),
+        ("app.d.ts", "export declare function ends(p: Pair<number, string>): Pair<string, number>;"),
+        ("app.d.ts", "export declare function or<T>(x: Maybe<T>, d: T): T;"),
+        // (`Entry` is the .zsc file's own)
+        ("lib.d.ts", "export declare function entry(p: Page<number>, on: (a0: f64) => void): Entry<f64>;"),
+    ] {
+        assert!(dts(f).contains(want), "{f}: {want}\n{}", dts(f));
     }
-    let o = Command::new(&tsc)
-        .current_dir(&d)
-        .args(["--strict", "--noEmit", "--target", "es2022", "--module", "nodenext", "--moduleResolution", "nodenext", "--allowImportingTsExtensions", "consumer.ts"])
-        .output()
-        .unwrap();
-    assert!(o.status.success(), "tsc:\n{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    run_consumer(&d, &["model", "page"]);
 }
 
 /// tests/shape: an enum with named fields, `@tag(kind)` and `= "circle"` is the discriminated union TS code writes, in
