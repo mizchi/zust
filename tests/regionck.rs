@@ -26885,3 +26885,34 @@ fn changed(mut v: Vec<u8>) { let row = |n: usize| n..n+2; let x = &v[row(0)]; v.
 fn main() {}
 "#, &[(2, "E0515"), (3, "E0515"), (4, "E0502")], "the receiver survives range and try lowering");
 }
+
+#[test]
+fn find_map_copies_map_values_but_keeps_their_borrows() {
+    for map in ["HashMap", "BTreeMap"] {
+        let source = format!(r#"use std::collections::{map};
+fn lookup<'a>(mut bad: {map}<&'a str, &'a str>, names: Vec<String>) {{
+    if let Some(c) = names.iter().find_map(|s| bad.get(s.as_str()).copied()) {{
+        bad.clear();
+        println!("{{:?}}", c);
+    }}
+}}
+fn main() {{}}"#);
+        for op in [".copied()", ".cloned()", ".map(|v| *v)", ".map(|&v| v)"] {
+            errors_at(&source.replace(".copied()", op), &[], op);
+        }
+        for op in ["", ".map(|v| v)", ".map(|_| bad.get(s.as_str()).unwrap())"] {
+            errors_at(&source.replace(".copied()", op), &[(4, "E0502")], "the map is borrowed");
+        }
+        let escape = format!(r#"use std::collections::{map};
+fn main() {{
+    let saved = {{
+        let mut bad = {map}::new();
+        let local = 1;
+        bad.insert(0, &local);
+        [0].iter().find_map(|key| bad.get(key).copied())
+    }};
+    println!("{{:?}}", saved);
+}}"#);
+        errors_at(&escape, &[(6, "E0597")], "the copy borrows local");
+    }
+}
