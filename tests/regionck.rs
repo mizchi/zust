@@ -670,6 +670,58 @@ fn check(src: &str) -> Vec<(usize, String)> {
 }
 
 #[test]
+fn disjoint_capture_stops_at_an_overloaded_index() {
+    let src = r#"
+struct Node { n: u8 }
+struct Tree([Node; 2]);
+impl std::ops::Index<usize> for Tree {
+    type Output = Node;
+    fn index(&self, i: usize) -> &Node { &self.0[i] }
+}
+struct S { tree: Tree, v: Vec<u8>, n: u8 }
+impl S {
+    fn f(&mut self) {
+        let mut cb = || { self.n += self.tree[0].n; };
+        self.v.push(1);
+        cb();
+    }
+}
+fn main() {}
+"#;
+    let check = |src: &str, edition| Session::new(Options { jobs: 1, no_cache: true, edition, ..Options::default() }).check(src);
+    let ds = check(src, 2021);
+    assert!(ds.is_empty(), "{ds:?}");
+    assert!(!check(src, 2018).is_empty());
+    for (bad, msg) in [
+        (src.replace("self.v.push(1)", "self.tree = Tree([Node { n: 0 }, Node { n: 1 }])"), "E0506"),
+        (src.replace("self.v.push(1)", "self.n += 2"), "mutably borrowed"),
+        (src.replace("tree[0]", "tree[self.v.len()]"), "E0502"),
+    ] {
+        let ds = check(&bad, 2021);
+        assert!(ds.iter().any(|d| d.msg.contains(msg)), "{ds:?}");
+    }
+}
+
+#[test]
+fn enum_conversion_in_map_does_not_borrow_the_copy_in_the_result() {
+    let src = r#"
+#[derive(Copy, Clone)]
+enum Kind { A, B }
+impl Kind { fn unknown(self) -> Kind { Kind::B } }
+fn convert<'a>(o: Option<&'a str>, kind: Kind) -> Option<(Kind, &'a str)> {
+    o.map(|s| (kind.unknown(), s))
+}
+fn main() {}
+"#;
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let borrowed = src.replace("fn unknown(self) -> Kind { Kind::B }", "fn unknown(&self) -> &Kind { self }")
+        .replace("(Kind, &'a str)", "(&'a Kind, &'a str)");
+    let ds = check(&borrowed);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("E0373")), "{ds:?}");
+}
+
+#[test]
 fn inferred_scope_lifetimes_survive_nested_move_closures() {
     let source = r#"
 use std::marker::PhantomData;
