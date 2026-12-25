@@ -27289,3 +27289,17 @@ fn main() {
 }"#;
     errors_at(src, &[(9, "E0502")], "a reference returned before the tuple tail still escapes");
 }
+
+#[test]
+fn coercing_a_shared_reference_into_a_collection_keeps_the_inner_loan() {
+    let src = r#"fn main() {
+    let mut text = String::from("name");
+    let item = &text;
+    let key = &item;
+    let mut saved: Vec<&String> = Vec::new();
+    saved.push(key);
+    text.clear();
+    println!("{:?}", saved);
+}"#;
+    errors_at(src, &[(7, "E0502")], "the collection still borrows the original string");
+}

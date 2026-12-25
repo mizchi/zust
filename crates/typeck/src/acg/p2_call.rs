@@ -17966,13 +17966,26 @@ impl Cx<'_> {
             } else {
                 None
             };
+            // A shared reference coerced through another shared reference
+            // copies the inner pointer. Keep the outer loan for the call,
+            // but only the copied reference escapes into a collection.
             let referent = if self.bk_on() && !top_ref && !ref_self && !apart
-                && matches!(pt, Ty::Ref(false, pointee) if sig0.regions.is_some() || matches!(pointee, Ty::Param(_)))
                 && matches!(strip_paren(a), Expr::Path(None, _))
-                && !store_args.contains(&(i + skip))
-                && self.bk_ret_skips_argument_region(id, i + skip)
                 && let Some((place, Some(Ty::Ref(false, inner)))) = self.bk_place(a)
                 && place.proj.is_empty()
+                && (matches!(pt, Ty::Ref(false, pointee) if sig0.regions.is_some() || matches!(pointee, Ty::Param(_)))
+                    && !store_args.contains(&(i + skip))
+                    && self.bk_ret_skips_argument_region(id, i + skip)
+                    || exp.is_some_and(|expected| {
+                        let mut current = *inner;
+                        while let Ty::Ref(false, next) = current {
+                            if current == expected {
+                                return true;
+                            }
+                            current = *next;
+                        }
+                        false
+                    }))
             {
                 Some((place.local, *inner))
             } else {
