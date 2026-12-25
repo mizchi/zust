@@ -10,7 +10,7 @@
 //! Only the program's own traits are judged, and a name two of its traits share is left alone.
 
 use crate::parse::{Bound, GArg, GParam, Generics, ItemKind, Path, Ty};
-use std::collections::HashMap;
+use crate::fxhash::FxMap;
 
 /// std traits that require `Self: Sized` or name `Self` as an argument: a trait with one as a supertrait is not dyn
 /// compatible
@@ -225,7 +225,7 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], external: &[bool
     }
     memo.head = head;
     memo.reason = reason;
-    let mut traits: HashMap<String, Option<(bool, Vec<String>)>> = HashMap::new();
+    let mut traits: FxMap<String, Option<(bool, Vec<String>)>> = FxMap::default();
     for (name, r) in reasons {
         // (two traits of one name: neither is judged)
         traits.entry(name).and_modify(|e| *e = None).or_insert(Some(r));
@@ -236,7 +236,7 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], external: &[bool
     // (through supertraits of the program's: a fixpoint)
     // (each trait that is not, with the one rustc names: the trait whose own definition makes it so, through its
     // supertraits: `dyn Child` of `trait Child: Super` names `Super`)
-    let mut bad: HashMap<&str, &str> = traits.iter().filter_map(|(n, r)| r.as_ref().filter(|r| r.0).map(|_| (n.as_str(), n.as_str()))).collect();
+    let mut bad: FxMap<&str, &str> = traits.iter().filter_map(|(n, r)| r.as_ref().filter(|r| r.0).map(|_| (n.as_str(), n.as_str()))).collect();
     loop {
         let mut changed = false;
         for (n, r) in &traits {
@@ -703,7 +703,7 @@ pub(super) fn overlapping_object_impl(
     prog: &crate::program::Program, src: &str, items: &[crate::lexer::SrcItem],
     sums: &[crate::types::Summary], ext: &[bool],
 ) -> Option<String> {
-    let mut heads = HashMap::new();
+    let mut heads = FxMap::default();
     for ((it, sm), &external) in items.iter().zip(sums).zip(ext) {
         let Some(crate::types::TySyn::Dyn(object)) = &sm.impl_self_ty else { continue };
         let Some(tr) = &sm.impl_trait else { continue };
