@@ -2745,6 +2745,32 @@ fn main() {
 }
 
 #[test]
+fn private_inherent_method_leaves_imported_reference_trait_visible() {
+    let src = r#"
+mod arena {
+    pub struct B;
+    impl B { fn grow(&self) -> u8 { 1 } }
+    pub trait Alloc { fn grow(&self) -> u32; }
+    impl Alloc for &B { fn grow(&self) -> u32 { 2 } }
+    pub fn inside(b: &B) -> u8 { b.grow() }
+}
+use arena::Alloc;
+fn main() {
+    let b = &arena::B;
+    let outside: u32 = b.grow();
+    assert_eq!((outside, arena::inside(b)), (2, 1));
+}
+"#;
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    for bad in [src.replace("use arena::Alloc;", ""), src.replace("Alloc for &B", "Alloc for &mut B")] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.msg.contains("E0624")), "{ds:?}");
+    }
+}
+
+#[test]
 fn explicit_slice_index_calls_keep_the_receivers_index_bound() {
     let source = r#"
 use std::ops::{Index, IndexMut};
