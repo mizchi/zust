@@ -3873,6 +3873,28 @@ fn two_written(p: &Program, a: &Clause, b: &Clause) -> bool {
     if a.alias.is_none() && b.alias.is_none() {
         return false;
     }
+    // (one self type of the prelude's, written as two of std's text types it makes one: `impl<T> AsRef<Path<T>> for
+    // OsStr` beside `impl<T> AsRef<Path<T>> for str`, typed-path's, are impls for two types in Rust, generic or not)
+    if a.self_ty == b.self_ty && let Some(t) = a.self_ty {
+        let plain = match t {
+            Ty::Str => Some("str"),
+            Ty::Struct(s) if p.struct_index.get("String") == Some(&s) => Some("String"),
+            _ => None,
+        };
+        fn written<'c>(c: &'c Clause, plain: Option<&'c str>) -> Option<&'c str> {
+            match c.alias.as_ref().and_then(|h| h.first()) {
+                Some(text) => Some(text.as_str()),
+                None => plain,
+            }
+        }
+        if plain.is_some()
+            && let (Some(x), Some(y)) = (written(a, plain), written(b, plain))
+            && x != y
+            && [x, y].iter().all(|w| matches!(*w, "str" | "OsStr" | "Path" | "String" | "OsString"))
+        {
+            return true;
+        }
+    }
     if let (Some(a_args), Some(b_args)) = (&a.args, &b.args) {
         let written = |head: &Option<Vec<String>>, index: usize| match head {
             Some(types) => match types.get(index + 1).map(String::as_str) {

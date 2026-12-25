@@ -1488,6 +1488,8 @@ pub struct Program {
     pub borrow_imported: bool,
     /// Source scopes that import the standard BorrowMut trait.
     pub borrow_mut_scopes: Vec<crate::lexer::UseScope>,
+    /// The scopes std's Borrow is imported in, where borrow_imported (lexer::borrow_scopes): borrow_imported_at
+    pub borrow_scopes: Vec<crate::lexer::UseScope>,
     /// Source scopes that bind the standard trait under the name `Borrow`.
     pub borrow_name_scopes: Vec<crate::lexer::TraitScope>,
     /// a constant with a lowercase name exists (`const or: usize`): an identifier pattern of any case may name one;
@@ -5166,6 +5168,7 @@ impl Program {
             index_imports: 0,
             borrow_imported: false,
             borrow_mut_scopes: vec![],
+            borrow_scopes: vec![],
             borrow_name_scopes: vec![],
             impl_selfs: FxMap::default(),
             user_traits: FxSet::default(),
@@ -10308,15 +10311,22 @@ impl Program {
     fn impl_certainty(&self, t: Ty, tr: &str) -> Certainty {
         let Ty::Struct(sid) = t else { return Certainty::Yes };
         let b = self.base_of(sid);
+        let b_sid = b;
         match self.impl_selfs.get(&(b, tr.to_string())) {
             Some(v) if b != sid => Certainty::any(v.iter().map(|(st, n, bounds)| {
                 let mut sol = vec![None; *n];
                 if !(self.match_ty(*st, t, &mut sol) && self.refs_agree(*st, t, 0)) {
                     return Certainty::No;
                 }
-                // (a bound of a trait of the program's holds by its impls; std's are not checked)
+                // (a bound of a trait of the program's holds by its impls; std's are not checked, but for std's fd
+                // traits of the prelude's impls that forward them, whose impls the prelude has all of: `impl<T: AsFd +
+                // ?Sized> AsFd for Arc<T>` is no `Arc<dyn Wake>`'s, so `w.wake()` of an `Arc<dyn Wake>` with `impl<W:
+                // AsFd> Wake for W` is the object's (signal-hook's `write.wake_readers()`))
                 Certainty::all(bounds.iter().map(|(i, b)| match sol.get(*i).copied().flatten() {
                     Some(a) if self.user_traits.contains(b) => self.goal(a, b),
+                    Some(a) if (tr.ends_with("AsFd") || tr.ends_with("AsRawFd")) && b == tr && matches!(crate::prelude::unrenamed(tr), "AsFd" | "AsRawFd")
+                        && self.struct_item.get(b_sid as usize).is_some_and(|&i| i >= self.prelude_from)
+                        && !self.has_param(a) && !self.names_placeholder(a, 0) => self.goal(a, b),
                     _ => Certainty::Yes,
                 }))
             })),
@@ -10623,6 +10633,18 @@ impl Program {
             && let Some((name, args)) = crate::ast_summary::bound_args(tr) && name == "From" && let [arg] = args.as_slice()
             && let Ok(src) = self.resolve(arg)
             && self.std_box_from(*inner, src)
+        {
+            return true;
+        }
+        // (and a Cow of str's Into, by std's `impl<T, U: From<T>> Into<U> for T`: `E: Into<Box<dyn Error + Send +
+        // Sync>>` of `io::Error::new(kind, message)` with a `Cow<'static, str>` message, whoami's. Not an error type's,
+        // whose `'static` the object asks: `Borrowed<'a>` of a local is none)
+        if tr.starts_with("Into")
+            && matches!(t, Ty::Struct(s) if self.structs[self.base_of(s) as usize].name.ends_with("__CowStr") && self.is_prelude_struct(s)
+                && crate::prelude::unrenamed(&self.structs[self.base_of(s) as usize].name) == "__CowStr")
+            && let Some((name, args)) = crate::ast_summary::bound_args(tr) && name == "Into" && let [arg] = args.as_slice()
+            && let Ok(Ty::Box(inner)) = self.resolve(arg)
+            && self.std_box_from(*inner, t)
         {
             return true;
         }
@@ -12933,6 +12955,14 @@ impl Program {
         let item = self.item_of.get(id as usize).copied().flatten()? as usize;
         let line = *self.item_lines.get(item)?;
         Some((line.checked_sub(1)?, self.trait_import_item_cols.get(item).copied().unwrap_or_default()))
+    }
+
+    /// Whether std's Borrow is in scope at a position (trait_import_position's): borrow_imported, by the scopes of its
+    /// imports where they are known. A `use std::borrow::Borrow;` of one module is not another's: env_logger's
+    /// `writer.print(&self.buf.borrow())` of an `Rc<RefCell<Buffer>>` is RefCell's `borrow`
+    pub fn borrow_imported_at(&self, at: (u32, u32)) -> bool {
+        self.borrow_imported && (self.borrow_scopes.is_empty()
+            || self.borrow_scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi).is_some_and(|&(_, _, mask)| mask != 0))
     }
 
     pub fn trait_import_position(&self, line: u32, column: u32) -> (u32, u32) {
