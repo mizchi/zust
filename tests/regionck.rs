@@ -768,6 +768,20 @@ fn check(src: &str) -> Vec<(usize, String)> {
 }
 
 #[test]
+fn const_constructor_moves_associated_value_into_its_result() {
+    let defs = "trait Inner { type Outer; } struct Wrap<T: Inner> { outer: T::Outer }";
+    let ds = check(&format!("{defs} impl<T: Inner> Wrap<T> {{
+        pub const fn new(outer: T::Outer) -> Self {{ Self {{ outer }} }}
+    }} fn main() {{}}"));
+    assert!(ds.is_empty(), "{ds:?}");
+
+    let ds = check(&format!("{defs} impl<T: Inner> Wrap<T> {{
+        pub const fn discard(outer: T::Outer) {{}}
+    }} fn main() {{}}"));
+    assert!(ds.iter().any(|(_, msg)| msg.contains("E0493")), "{ds:?}");
+}
+
+#[test]
 fn disjoint_capture_stops_at_an_overloaded_index() {
     let src = r#"
 struct Node { n: u8 }

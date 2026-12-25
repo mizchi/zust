@@ -4117,6 +4117,10 @@ impl Cx<'_> {
         // A predicate on the entire wrapper permits copies even when its
         // derive's bounds on the individual parameters cannot be proved.
         let copy = (is_copy(self.prog, t, 0) && !self.reference_projection_moves(t)) || self.has_structured_bound("Copy", t, &[]);
+        // Const drop checking tracks an unconstrained associated type as
+        // drop-bearing. Moving it into the result transfers that obligation.
+        let copy = copy && !(self.const_fn && matches!(t, Ty::Struct(id) if self.prog.structs[id as usize].placeholder.is_some())
+            && super::const_drop::type_always_drops(self.prog, t));
         let r = (copy, has_refs(self.prog, t, 0));
         self.bk.ty_info.insert(t, r);
         r

@@ -12546,7 +12546,7 @@ impl Cx<'_> {
                     return clif_ty(sig.ret);
                 }
                 if sig.foreign_abi && !self.prog.target.is_wasm() && !sig.params.iter().any(|t| t.is_agg()) {
-                    return native_c_enum_scalar(self.prog, sig.ret);
+                    return native_c_result_scalar(self.prog, sig.ret);
                 }
                 None
             };
@@ -19218,7 +19218,7 @@ impl Cx<'_> {
                 let p = it.next().unwrap();
                 let classes = if let Some(scalar) = c_scalar_result(self.prog, sig) {
                     Some(vec![scalar])
-                } else if !sig.extern_rust && !self.prog.target.is_wasm() && let Some(tag) = native_c_enum_scalar(self.prog, sig.ret) {
+                } else if !sig.extern_rust && !self.prog.target.is_wasm() && let Some(tag) = native_c_result_scalar(self.prog, sig.ret) {
                     Some(vec![tag])
                 } else if sig.extern_rust && sig.ret.is_fat() {
                     Some(vec![PTR, PTR])
