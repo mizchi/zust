@@ -1146,8 +1146,10 @@ struct OpaqueScope(bool, bool);
 
 impl OpaqueScope {
     fn new(src: &str) -> Self {
-        let off = src.contains(OPAQUE_FRAGMENT)
-            && crate::lexer::tokenize_shared(src.as_bytes()).iter().any(|&(kind, start, end)| kind == 0 && &src[start..end] == OPAQUE_FRAGMENT);
+        let off = (src.contains(OPAQUE_FRAGMENT) || src.contains(CALLBACK_CRATE))
+            && crate::lexer::tokenize_shared(src.as_bytes()).iter().any(|&(kind, start, end)| {
+                kind == 0 && matches!(&src[start..end], OPAQUE_FRAGMENT | CALLBACK_CRATE)
+            });
         OpaqueScope(OPAQUE_OFF.with(|c| c.replace(off)), OPAQUE_WRITTEN.with(|c| c.replace(false)))
     }
 }
@@ -1173,6 +1175,21 @@ fn opaque_off() -> bool {
 /// `$Rev: path` and `$Self: ty`). The arguments are read with the marker as a group without delimiters, whose tokens a
 /// transcription writes without them; when no rule matches that way, as the tokens alone, as before
 const OPAQUE_FRAGMENT: &str = "__zust_fragment";
+
+// A callback may forward $crate as a single token through ty, path, or tt
+// fragments before generating an exported macro. At that point the referring
+// crate is still the defining one, even if the caller also defines this type.
+const CALLBACK_CRATE: &str = "__zust_callback_crate";
+
+fn resolve_callback_crate(text: &mut String, replacement: &str) {
+    if opaque_off() || !text.contains(CALLBACK_CRATE) { return; }
+    let padded = format!("{replacement:<width$}", width = CALLBACK_CRATE.len());
+    for (kind, start, end) in crate::lexer::tokenize(text.as_bytes()) {
+        if kind == 0 && &text[start..end] == CALLBACK_CRATE {
+            text.replace_range(start..end, &padded);
+        }
+    }
+}
 // Mark only the invisible groups written into generated exports. This
 // spelling occupies as many bytes as OPAQUE_FRAGMENT. Restoring it leaves
 // the consumer's source map and edition offsets unchanged.
@@ -1282,6 +1299,7 @@ fn opaque_match(rules: &[Rule], args: &[TokenTree], edition: impl Fn(&Rule) -> u
 /// made blank: the `(`, the name and the `)` of each, read as tokens (not in a string or a comment). The text keeps its
 /// length, so that the places recorded in it stay where they are
 pub(crate) fn blank_opaque_markers(text: &mut String) {
+    resolve_callback_crate(text, "crate");
     if !opaque_read() || !text.contains(OPAQUE_FRAGMENT) {
         return;
     }
@@ -1314,7 +1332,7 @@ fn blank_fragment_groups(text: &mut String) {
 /// A proc macro takes the fragments' tokens, as rustc's invisible groups print.
 pub(crate) fn without_opaque_markers(text: &str) -> std::borrow::Cow<'_, str> {
     let mut text = std::borrow::Cow::Borrowed(text);
-    if text.contains(OPAQUE_FRAGMENT) {
+    if text.contains(OPAQUE_FRAGMENT) || text.contains(CALLBACK_CRATE) {
         blank_opaque_markers(text.to_mut());
     }
     text
@@ -3205,7 +3223,7 @@ fn transcribe_h(rule: &Rule, binds: &HashMap<String, Bind>, out: &mut String, ed
         &longer
     };
     let hygiene = Hygiene { locals: &lets, items: &[], suffix, keep: &keep, functions: &template.functions, rules_macro, in_rules_call: false, in_stringify: false };
-    transcribe(&rule.body, &bindings, out, hygiene, editions, true, false)
+    transcribe(&rule.body, &bindings, out, hygiene, editions, true, "crate")
 }
 
 /// Whether the group at body[k] is the arguments of a `macro_rules!` macro's call, `m!(..)` / `$crate::m!(..)`:
@@ -3353,7 +3371,7 @@ fn hygienic_fn_params(body: &[Pt], binds: &Binds<'_>) -> Vec<HygienicParams> {
     result
 }
 
-fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>, mut editions: Option<&mut DefinitionEditions<'_>>, mark_metavariable: bool, preserve_crate: bool) -> Result<(), String> {
+fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>, mut editions: Option<&mut DefinitionEditions<'_>>, mark_metavariable: bool, crate_token: &'static str) -> Result<(), String> {
     let Hygiene { locals, suffix, keep, .. } = hygiene;
     let functions = hygienic_fn_params(body, binds);
     // Free items can be used inside another item's body. Locals and labels
@@ -3455,8 +3473,17 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
             }
             Pt::Group(d, inner, _) => {
                 // A generated macro resolves `$crate` when its own rules are expanded.
-                let preserve_crate = preserve_crate || k >= 3 && punct(k - 2, '!')
-                    && matches!(&body[k - 3], Pt::Tok(TokenTree::Ident(kw)) if kw == "macro_rules");
+                let crate_token = if k >= 3 && punct(k - 2, '!')
+                    && matches!(&body[k - 3], Pt::Tok(TokenTree::Ident(kw)) if kw == "macro_rules")
+                {
+                    "$crate"
+                } else if k >= 2 && punct(k - 1, '!') && matches!(&body[k - 2], Pt::Var(..))
+                    && crate_token == "crate" && !opaque_off()
+                {
+                    CALLBACK_CRATE
+                } else {
+                    crate_token
+                };
                 let (o, c) = match d {
                     Delimiter::Parenthesis => ("(", ")"),
                     Delimiter::Brace => ("{", "}"),
@@ -3537,22 +3564,22 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                         }
                     }
                     if parts.is_empty() {
-                        transcribe(inner, binds, out, scope, editions.as_deref_mut(), true, preserve_crate)?;
+                        transcribe(inner, binds, out, scope, editions.as_deref_mut(), true, crate_token)?;
                     } else {
                         let mut last = 0;
                         for (j, n) in &parts {
                             fixed.clear();
                             fixed.extend_from_slice(&inner[last..*j]);
-                            transcribe(&fixed, binds, out, scope, editions.as_deref_mut(), true, preserve_crate)?;
+                            transcribe(&fixed, binds, out, scope, editions.as_deref_mut(), true, crate_token)?;
                             out.push_str(&format!("{n}: {n}{suffix} "));
                             last = j + 1;
                         }
                         fixed.clear();
                         fixed.extend_from_slice(&inner[last..]);
-                        transcribe(&fixed, binds, out, scope, editions.as_deref_mut(), true, preserve_crate)?;
+                        transcribe(&fixed, binds, out, scope, editions.as_deref_mut(), true, crate_token)?;
                     }
                 } else {
-                    transcribe(inner, binds, out, scope, editions.as_deref_mut(), true, preserve_crate)?;
+                    transcribe(inner, binds, out, scope, editions.as_deref_mut(), true, crate_token)?;
                 }
                 if let Some(editions) = editions.as_deref_mut() {
                     editions.struct_fields = outer_fields.unwrap_or(false);
@@ -3714,7 +3741,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                 // (`$crate::m::f` は `crate::m::f`: モジュールは平らにして最後のセグメントで引く)
                 None => {
                     if name == "crate" {
-                        out.push_str(if preserve_crate { "$crate" } else { "crate" });
+                        out.push_str(crate_token);
                     } else {
                         if let Some(e) = editions.as_deref_mut() {
                             e.template_token(out.len(), || span_start(*var_span));
@@ -3736,7 +3763,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                         unbound(n, true);
                     }
                     out.push_str("$(");
-                    transcribe(inner, binds, out, hygiene, editions.as_deref_mut(), true, preserve_crate)?;
+                    transcribe(inner, binds, out, hygiene, editions.as_deref_mut(), true, crate_token)?;
                     out.push_str(") ");
                     if let Some(s) = sep {
                         sep_text(s, out);
@@ -3773,7 +3800,7 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                             }
                         }
                     }
-                    transcribe(inner, &Binds::Layer(layer, binds), out, hygiene, editions.as_deref_mut(), mark_metavariable, preserve_crate)?;
+                    transcribe(inner, &Binds::Layer(layer, binds), out, hygiene, editions.as_deref_mut(), mark_metavariable, crate_token)?;
                 }
             }
         }
@@ -4621,8 +4648,9 @@ fn collect_defs(
                 exported_here.push(name.clone());
                 if let Some(defs) = &mut generated_exports {
                     let definition = &text[toks[i].1..toks[ge].2];
-                    if opaque_read() && definition.contains(OPAQUE_FRAGMENT) {
+                    if !opaque_off() && (opaque_read() && definition.contains(OPAQUE_FRAGMENT) || definition.contains(CALLBACK_CRATE)) {
                         let mut exported = definition.to_owned();
+                        resolve_callback_crate(&mut exported, "$crate");
                         transport_fragments(&mut exported, true);
                         defs.push_str(&exported);
                     } else {
@@ -10381,6 +10409,13 @@ fn g() { include_str!(path!()); env!(path!()); stringify!(include!(path!())); }
             let norm: String = out.split_whitespace().collect();
             assert!(norm.contains("(__zust_fragment+2)") && norm.contains("u8"), "{norm}");
         }
+    }
+
+    #[test]
+    fn callback_marker_as_a_user_identifier() {
+        let src = "macro_rules! id { ($x:ident) => { $x }; } fn f() { let __zust_callback_crate = 42; id!(__zust_callback_crate) }";
+        let out = expand_cfg(src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
+        assert_eq!(out.matches("__zust_callback_crate").count(), 2, "{out}");
     }
 
     /// A body's own `let ptr` is renamed for hygiene, but not the path `ptr::read` (yoke's `unsafe_complex_yoke_impl!`);

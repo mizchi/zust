@@ -968,6 +968,11 @@ impl Analysis {
             let hi = if hi.0 > last { (last - line_base + 2, 0) } else { (hi.0 - line_base + 1, hi.1) };
             Some((lo, hi))
         };
+        for &(lo, hi, bits) in &self.prog.any_import_scopes {
+            if let Some(range) = relative(lo, hi) {
+                h.add(&(range, bits));
+            }
+        }
         // (each scope's names by one key of them, made once: every fn's key takes the scopes over it, and the root's names
         // every trait the crate has in scope there)
         let scopes = self.prog.trait_import_scope_list();
@@ -5034,7 +5039,7 @@ impl Session {
                 }
             }
         }
-        if !self.ctx.dep_ranges.is_empty() && !prog.blanket_all.is_empty() {
+        if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || !prog.overloads.is_empty()) {
             prog.defer_blanket_imports(src0, self.ctx.lib.as_deref(), &crates, &self.ctx.dep_ranges);
         }
         let scoped_blankets = prog.has_scoped_blanket_methods();
@@ -5664,7 +5669,7 @@ impl Session {
                 })
                 .collect::<Vec<u32>>()
         };
-        if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || has_unit_impl || !prog.non_exhaustive.is_empty()) {
+        if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || scoped_blankets || has_unit_impl || !prog.non_exhaustive.is_empty()) {
             prog.item_crate = item_crates();
         }
         // (and, for any blanket method, the crates that see the trait it is of: a dependency's body does not call the
@@ -5853,6 +5858,14 @@ impl Session {
             let bits = use_imports(&src, decls(), "ops", |n| crate::program::op_trait_bit(n) | crate::program::index_trait_bit(n) << 12);
             prog.op_imports = bits & 0x0fff;
             prog.index_imports = bits >> 12 & 3;
+        }
+        if may_use(b"type_id") && may_use(b"any") && prog.has_receiver_competition("type_id") {
+            prog.any_import_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "any import scopes", lexer::any_import_scopes);
+            prog.trait_import_item_cols.clone_from(&item_cols);
+            if prog.item_lines.is_empty() {
+                prog.item_lines = items.iter().map(|it| it.line as u32).collect();
+            }
+            prog.trait_import_hoists.clone_from(&marks);
         }
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program
         // calls a `borrow`)
@@ -7142,11 +7155,15 @@ impl Session {
         });
         let imported_try_into = legacy_try_into && prog.use_names.contains("TryInto");
         let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty() || !prog.borrow_mut_scopes.is_empty()
-            || !prog.borrow_scopes.is_empty() || !prog.borrow_name_scopes.is_empty() || deferred_trait_import_key.is_some() || scoped_io_methods
+            || !prog.borrow_scopes.is_empty() || !prog.any_import_scopes.is_empty() || !prog.borrow_name_scopes.is_empty()
+            || deferred_trait_import_key.is_some() || scoped_io_methods
             || blanket_check_key.is_some() || imported_try_into).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.trait_import_scopes);
+            if !prog.any_import_scopes.is_empty() {
+                hash.add(&prog.any_import_scopes);
+            }
             if !prog.borrow_mut_scopes.is_empty() {
                 hash.add(&prog.borrow_mut_scopes);
             }
@@ -8099,6 +8116,7 @@ fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::
         prog.opaque_return_bounds.entry(id).or_insert(bounds);
     }
     let Some(r @ crate::parse::Ty::Impl(bs)) = ret else { return };
+    prog.record_path_iterator(id, bs);
     prog.opaque_shown.entry(id).or_insert_with(|| crate::parse::ty_text(r));
     // (a result that captures no lifetime of the caller's: Program::opaque_static, as the fn's summary has it)
     let st = crate::regions::opaque_static_code(bs);
@@ -24206,6 +24224,7 @@ impl Session {
                     || scalar_scopes && a.prog.may_call_scoped_scalar_method(source)
                     || io_scopes && a.prog.may_call_scoped_io_method(source)
                     || borrow_scopes && source.contains("borrow")
+                    || !a.prog.any_import_scopes.is_empty() && source.contains("type_id")
                 {
                     match a.item_trait_scope_key(item) {
                         Some(k) => h.add(&k),

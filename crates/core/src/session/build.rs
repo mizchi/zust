@@ -966,7 +966,7 @@ struct ObjectGraph {
     functions: FxSet<u32>,
     statics: FxMap<u32, crate::ast_consteval::DataVal>,
     /// A reference copied from another static points at its original backing data.
-    copied_refs: FxMap<u32, (u32, usize)>,
+    copied_refs: FxMap<u32, (u32, usize, i64)>,
     vtables: FxMap<crate::ast_consteval::StaticVtable, Vec<u32>>,
     /// A library's statics taken as roots only because a dependent's code may name them: one that cannot be
     /// evaluated is left out (it is an error where this crate's code names it, as it was)
@@ -1024,9 +1024,9 @@ impl ObjectGraph {
         use crate::ast_consteval::DRef;
         let c = &a.prog.consts[ci as usize];
         let expr = crate::parse::parse_expr(&c.expr)?;
-        if let Some((owner, steps, value)) = crate::ast_consteval::copied_static_ref(&a.prog, &expr, c.ty) {
+        if let Some((owner, steps, offset, value)) = crate::ast_consteval::copied_static_ref(&a.prog, &expr, c.ty) {
             statics.push(owner);
-            self.copied_refs.insert(ci, (owner, steps));
+            self.copied_refs.insert(ci, (owner, steps, offset));
             self.statics.insert(ci, value);
             return Ok(());
         }
@@ -1323,10 +1323,10 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         {
             shared_thread_statics.push(symbol.clone());
         }
-        if let Some(&(owner, level)) = graph.copied_refs.get(&ci) {
+        if let Some(&(owner, level, offset)) = graph.copied_refs.get(&ci) {
             todo.push(owner);
             let target = format!("{}.ref.{level}", static_name(owner));
-            datas.push((symbol, dv.bytes, vec![(0, target, 0)], exported));
+            datas.push((symbol, dv.bytes, vec![(0, target, offset)], exported));
             continue;
         }
         let backing = matches!(c.ty, Ty::Ref(..)).then(|| (symbol.clone(), 0, exported));

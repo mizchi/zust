@@ -570,7 +570,35 @@ fn c_scalar_result(prog: &Program, sig: &FnSig) -> Option<Type> {
     if sig.params.iter().any(|t| t.is_agg()) {
         return None;
     }
-    native_c_enum_scalar(prog, sig.ret)
+    native_c_result_scalar(prog, sig.ret)
+}
+
+/// On System V x86-64 a record with one integer or floating-point
+/// field occupying the entire record returns in that field's register.
+fn native_c_result_scalar(prog: &Program, ty: Ty) -> Option<Type> {
+    let Ty::Struct(id) = ty else { return None };
+    let sd = &prog.structs[id as usize];
+    if sd.is_enum {
+        return native_c_enum_scalar(prog, ty);
+    }
+    if prog.target.is_aarch64() || prog.target.is_wasm() || prog.is_tuple(id) || sd.symbolic
+        || prog.unions.contains(&prog.structs[prog.base_of(id) as usize].name)
+    {
+        return None;
+    }
+    // Generic ABI records can carry unused unit fields. They occupy no
+    // register, but the record must still match the scalar's full layout.
+    let mut fields = sd.fields.iter().filter(|(_, ty, _)| prog.size_align(*ty).0 != 0);
+    let (_, field, 0) = fields.next()? else { return None };
+    if fields.next().is_some() {
+        return None;
+    }
+    if !matches!(field, Ty::I8 | Ty::U8 | Ty::I16 | Ty::U16 | Ty::I32 | Ty::U32 | Ty::I64 | Ty::U64 | Ty::F32 | Ty::F64)
+        || prog.size_align(*field) != (sd.size, sd.align)
+    {
+        return None;
+    }
+    clif_ty(*field)
 }
 
 /// Native C-compatible enum results are carried directly in a register,
@@ -8368,7 +8396,9 @@ impl Cx<'_> {
             }
             Expr::Index(b, ix, _) if !matches!(&**ix, Expr::Range(..)) => {
                 let mut t = self.peek(b)?;
-                if let Some(key @ Ty::Struct(_)) = self.peek(ix)
+                // A borrowed key can select a different Output from a positional index
+                // (e.g. map[&key][field] with separate Index<usize> and Index<&Q> impls).
+                if let Some(key @ (Ty::Struct(_) | Ty::Ref(..))) = self.peek(ix)
                     && let Some((_, _, out)) = self.prog.index_method(t, key, "index")
                     && !self.prog.has_param(out)
                 {

@@ -5118,3 +5118,67 @@ fn main() { println!("{}", dep::decode(4, 1u32)); }
     assert_eq!(actual, expected);
     assert_eq!(actual, "14\n");
 }
+
+#[test]
+fn same_named_extensions_on_result_follow_the_callers_import() {
+    let (got, want) = zustc_and_rustc(
+        "result_extension_imports",
+        &[
+            ("reader.rs", r#"pub struct Error;
+pub type Result<T> = core::result::Result<T, Error>;
+pub(crate) trait Context { fn code(self) -> u16; }
+impl<T> Context for Result<T> {
+    fn code(self) -> u16 { 11 }
+}
+pub fn own() -> u16 { let r: Result<u8> = Ok(1); r.code() }
+"#),
+            ("report.rs", r#"pub trait Context { fn code(self) -> u16; }
+impl<T, E> Context for Result<T, E> {
+    fn code(self) -> u16 { 22 }
+}
+"#),
+            ("app.rs", r#"use report::Context;
+fn main() {
+    let value: reader::Result<u8> = Ok(2);
+    println!("{} {}", reader::own(), value.code());
+}"#),
+            ("ws.txt", "lib reader reader.rs edition=2021\nlib report report.rs edition=2021\nbin app app.rs reader report edition=2021\n"),
+        ],
+    );
+    assert_eq!(want, "11 22\n");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn callback_tokens_keep_their_defining_crate_in_generated_exports() {
+    let (got, want) = zustc_and_rustc(
+        "callback_generated_export",
+        &[
+            ("provider.rs", r#"pub struct Tag(pub u32);
+macro_rules! describe {
+    ($callback:ident) => { $callback! { $crate::Tag } };
+}
+macro_rules! make {
+    ($($tokens:tt)*) => {
+        #[macro_export]
+        macro_rules! visit {
+            ($cb:ident) => { $cb!($($tokens)*); };
+        }
+    };
+}
+describe!(make);
+"#),
+            ("app.rs", r#"struct Tag;
+mod nested {
+    macro_rules! handler {
+        ($ty:ty) => { pub fn run(value: $ty) -> u32 { value.0 } };
+    }
+    provider::visit!(handler);
+}
+fn main() { println!("{}", nested::run(provider::Tag(42))); }"#),
+            ("ws.txt", "lib provider provider.rs edition=2021\nbin app app.rs provider edition=2021\n"),
+        ],
+    );
+    assert_eq!(want, "42\n");
+    assert_eq!(got, want);
+}

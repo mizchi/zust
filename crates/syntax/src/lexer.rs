@@ -2229,6 +2229,13 @@ const _: () = { struct Inner(u32); impl PublicType for Flag { type Internal = In
     }
 
     #[test]
+    fn hoisting_preserves_qualified_associated_constants() {
+        let src = "fn f() { const BITS: u32 = 3; (<u32>::BITS, <T as Width>::BITS, BITS) }\nfn g() { const BITS: u32 = 4; BITS }";
+        let out = hoist_nested_items(src).unwrap();
+        assert!(out.contains("(<u32>::BITS, <T as Width>::BITS, BITS__h0)"), "{out}");
+    }
+
+    #[test]
     fn foreign_declarations_bind_in_the_enclosing_block() {
         let src = r#"
 mod dependency {
@@ -5375,6 +5382,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             let body = b < toks.len() && is_sym(b, b'{') && close[b] != usize::MAX;
             let be = if body { close[b] } else { b.min(toks.len() - 1) };
             let mut loop_bindings = vec![];
+            let mut closure_parameters = vec![];
             for q in pattern_names(p + 1, pe, &parameter_binding) {
                 bound.push((tok(q), q, q));
                 if body { bound.push((tok(q), b + 1, be)); }
@@ -5544,6 +5552,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                         }
                         c += 1;
                     }
+                    closure_parameters.push(q + 1..c);
                     // (most closures' parameters have no such name: nothing more to read of them)
                     if !renamed_in(unnamed, q + 1, c.min(be)) {
                         continue;
@@ -5583,6 +5592,14 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 // (only a type comes after `*mut` / `*const` and `->`: `fn mktime(tm: *mut tm)` names the struct tm there,
                 //  not the parameter)
                 let type_only = |q: usize| {
+                    // In a function body, `field: &name` may borrow a local.
+                    // A let annotation is marked separately in type_ctx.
+                    let amp = if q > 0 && is_id(q - 1, b"mut") { q.checked_sub(2) } else { q.checked_sub(1) };
+                    if amp.is_some_and(|i| i > b + 1 && is_sym(i, b'&') && annotation_colon(i - 1)
+                        && toks[i - 2].0 == 0 && hoist_field_label(toks, s, i - 2)
+                        && !closure_parameters.iter().any(|r| r.contains(&q))) {
+                        return false;
+                    }
                     q >= 2 && (is_id(q - 1, b"mut") || is_id(q - 1, b"const")) && is_sym(q - 2, b'*')
                         || q >= 2 && is_sym(q - 1, b'>') && is_sym(q - 2, b'-')
                         // (`fn f(t: &t)` / `&'a t` / `&mut t`: a reference type after a `:`)
@@ -6724,6 +6741,13 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         // (num-traits' cast.rs) is i32's; `v.len()` beside a nested `fn len` is the method. A module's `inner::Foo`
         // is the nested item, and a range's `..MIN` too)
         let after_path = |k: usize| {
+            // A qualified associated item such as <u32>::BITS or
+            // <T as Trait>::LIMIT cannot refer to a block-local constant.
+            if k >= 3 && is_sym(k - 3, b">") && is_sym(k - 2, b":") && is_sym(k - 1, b":")
+                && toks[k - 2].2 == toks[k - 1].1
+            {
+                return true;
+            }
             let mut root = k;
             while root >= 3 && is_sym(root - 1, b":") && is_sym(root - 2, b":")
                 && toks[root - 2].2 == toks[root - 1].1 && toks[root - 3].0 == 0
@@ -8482,6 +8506,16 @@ pub fn os_string_ext_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) ->
         // (`ffi::*`, `ffi::OsStringExt`, or the platform's prelude, which has it: tar's `use std::os::unix::prelude::*`)
         u8::from(matches!(tail, [module] if (module == b"ffi" || module == b"prelude") && binding == b"*")
             || matches!(tail, [module, name] if (module == b"ffi" || module == b"prelude") && name == b"OsStringExt"))
+    })
+}
+
+pub fn any_import_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
+    trait_import_scopes(src, tokens, |path, binding| {
+        u8::from(match path {
+            [root, module, name] => matches!(root.as_slice(), b"std" | b"core") && module == b"any" && name == b"Any",
+            [root, module] => matches!(root.as_slice(), b"std" | b"core") && module == b"any" && binding == b"*",
+            _ => false,
+        })
     })
 }
 

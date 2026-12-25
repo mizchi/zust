@@ -2082,6 +2082,14 @@ pub fn capture_uses_only(c: &Expr, n: &str, fs: &[String], by_value: bool, short
             return false;
         }
         if let CaptureBorrow::MutableArgument(_) | CaptureBorrow::ValueArgument(_) = i {
+            // A resolved free function has no receiver. Check the callee
+            // name for shadowing just as we do for method receivers.
+            if matches!(i, CaptureBorrow::MutableArgument(_))
+                && let Expr::Call(callee, _) = call
+                && let Expr::Path(None, path) = unparen(callee)
+            {
+                return matches!(path.segs.as_slice(), [seg] if !path.global && !shadowed(&seg.name));
+            }
             // A receiver resolved outside the closure must still name the same binding.
             let Expr::MethodCall(receiver, ..) = call else { return false };
             let mut place = unparen(receiver);
