@@ -21724,3 +21724,46 @@ fn main() {
     let invalid = source.replace("worker.join().unwrap()", "let _: u32 = worker.join().unwrap()");
     assert!(!check(&invalid).is_empty());
 }
+
+#[test]
+fn closure_capture_projects_the_matching_concrete_impl() {
+    let source = r#"use std::ops::Range;
+trait Axis { type Desc; }
+struct Narrow;
+struct Wide;
+impl Axis for Range<f32> { type Desc = Narrow; }
+impl Axis for Range<f64> { type Desc = Wide; }
+struct Chart<T>(T);
+fn make<X: Axis>(_: X) -> Chart<X::Desc> { panic!() }
+trait Draw<T> {}
+impl Draw<Wide> for u32 {}
+impl<T> Chart<T> { fn draw<E: Draw<T>>(&mut self, _: E) {} }
+fn main() {
+    let mut chart = make(0.0f64..1.0);
+    let mut run = || { chart.draw(1u32); };
+    run();
+}"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    for input in ["0.0f64", "0.0"] {
+        let diagnostics = check(&source.replace("0.0f64", input));
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+    let diagnostics = check(&source.replace("0.0f64", "0.0f32"));
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0277")), "{diagnostics:?}");
+}
+
+#[test]
+fn boxed_slice_default_methods_require_mutable_access() {
+    let source = include_str!("acg/boxed_slice_default_method.rs");
+    let source = source.split("    let r =").next().unwrap().to_owned() + "}";
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(&source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("let mut data", "let data"),
+        source.replace("data.write(3)", "let shared = &data; shared.write(3)"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("mut")), "{diagnostics:?}");
+    }
+}

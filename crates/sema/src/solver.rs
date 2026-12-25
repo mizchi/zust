@@ -1814,6 +1814,15 @@ impl<'p> Solver<'p> {
                     }
                     return None;
                 };
+                // Several impls can share an ADT head but have different
+                // concrete arguments. Do not bake the first impl's output
+                // into a closure capture while the receiver is still open.
+                if def.ngen == 0 && defs.clone().any(|other| other.trait_name == def.trait_name && other.self_ty != def.self_ty) {
+                    if !self.known_in_full(v, 0) { return None; }
+                    let receiver = self.resolve(v)?;
+                    let value = prog.assoc_of(receiver, qualified)?;
+                    return Some(self.known(value));
+                }
                 let Ty::Struct(ssid) = def.self_ty else { return None };
                 let sargs = prog.structs[ssid as usize].args.clone();
                 let vars = self.adt_vars_of(st, l);
