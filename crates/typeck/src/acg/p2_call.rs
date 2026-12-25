@@ -218,8 +218,20 @@ impl Cx<'_> {
         predicates
     }
 
+    /// A captured loan of the same vector still matters. Only remove the
+    /// unambiguous shared borrow introduced at the iter() receiver itself.
+    pub(super) fn map_storage_loans(&self, slots: &[(borrowck::BPlace, Sp)], first: usize) -> Vec<u32> {
+        slots.iter().filter_map(|(place, pos)| {
+            let mut candidates = self.bk.loans.iter().enumerate().skip(first).filter(|(_, loan)| {
+                !loan.mutable && !loan.capture && *place == loan.place && *pos == loan.sp
+            });
+            let (id, _) = candidates.next()?;
+            candidates.next().is_none().then_some(id as u32)
+        }).collect()
+    }
+
     /// Locate the vector storage borrows from which this map only copies items.
-    fn collected_map_slots(&self, recv: &Expr) -> Vec<(borrowck::BPlace, Sp)> {
+    pub(super) fn collected_map_slots(&self, recv: &Expr) -> Vec<(borrowck::BPlace, Sp)> {
         let prelude = |e| self.peek(e).and_then(|ty| match ty {
             Ty::Struct(sid) => Some(crate::prelude::unrenamed(self.std_struct_name(sid))),
             _ => None,
@@ -312,6 +324,16 @@ impl Cx<'_> {
         let binding = |e: &Expr| matches!(strip_paren(e), Expr::Path(None, p) if ident_of(p) == Some(name.as_str()));
         let deref = |e: &Expr| matches!(strip_paren(e), Expr::Unary(op, x, _) if op == "*" && binding(x));
         if deref(body) {
+            return true;
+        }
+        // str trimming borrows the text, not the slot containing &str.
+        if let Expr::MethodCall(receiver, method, generics, args, _) = body
+            && matches!(item, Ty::Ref(false, Ty::Str))
+            && matches!(method.as_str(), "trim" | "trim_start" | "trim_end")
+            && (binding(receiver) || deref(receiver))
+            && args.is_empty() && generics.is_empty()
+            && self.prog.user_trait_methods(method).is_empty()
+        {
             return true;
         }
         let Expr::Call(f, args) = body else { return false };
@@ -1065,13 +1087,7 @@ impl Cx<'_> {
                 crate::prelude::unrenamed(self.std_struct_name(sid)) == "Vec"
             };
             if !map_slots.is_empty() && r.as_ref().is_ok_and(|&(_, ty)| collected_vec(ty)) {
-                loans.extend(map_slots.iter().filter_map(|(place, pos)| {
-                    let mut candidates = self.bk.loans.iter().enumerate().skip(map_first_loan).filter(|(_, loan)| {
-                        !loan.mutable && !loan.capture && *place == loan.place && *pos == loan.sp
-                    });
-                    let (id, _) = candidates.next()?;
-                    candidates.next().is_none().then_some(id as u32)
-                }));
+                loans.extend(self.map_storage_loans(&map_slots, map_first_loan));
             }
             if !loans.is_empty() {
                 srcs.retain(|src| !matches!(src, borrowck::Src::Loan(id) if loans.contains(id)));
