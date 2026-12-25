@@ -277,11 +277,20 @@ impl Cx<'_> {
     /// references) whose K is a program's type with an `impl Borrow<Q> for K`, and those impls' `borrow`s with their Q
     /// (#304). Only where m is a lookup or removal method of that collection.
     fn borrow_key_fns(&self, r: &Expr, m: &str) -> Option<(Ty, Vec<(u32, Ty)>)> {
-        let Ty::Struct(ms) = self.strip_refs(self.peek(r)?) else { return None };
+        let receiver = self.strip_refs(self.peek(r)?);
+        let Ty::Struct(mut ms) = receiver else { return None };
+        // Resolve a pure guard place before its later rewrite to (&*guard).
+        // That expression is no longer a pure place for the Borrow lookup.
+        if m == "get" && let Some((_, Ty::Struct(target), _)) = self.guard_of(receiver)
+            && self.prog.self_method(ms, m).is_none() && self.prog.self_default_method(ms, m).is_none()
+        {
+            ms = target;
+        }
         let base = self.prog.base_of(ms);
         let lookup = match self.prog.structs[base as usize].name.as_str() {
             "HashMap" => matches!(m, "get" | "get_mut" | "get_key_value" | "contains_key" | "remove"),
-            "HashSet" | "BTreeSet" => matches!(m, "contains" | "remove"),
+            "HashSet" => matches!(m, "contains" | "remove"),
+            "BTreeSet" => matches!(m, "get" | "contains" | "remove"),
             _ => false,
         };
         if !lookup || self.prog.struct_item.get(base as usize).is_none_or(|&i| i < self.prog.prelude_from) {

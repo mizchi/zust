@@ -1405,6 +1405,22 @@ fn main() { let _: u32 = Unit(); }
 }
 
 #[test]
+fn btree_set_get_borrows_the_stored_value() {
+    let source = r#"
+use std::collections::BTreeSet;
+fn main() {
+    let mut set = BTreeSet::new();
+    set.insert(1u32);
+    let entry = set.get(&1u32).unwrap();
+    set.remove(&1u32);
+    println!("{}", entry);
+}
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{diagnostics:?}");
+}
+
+#[test]
 fn pinned_array_indexing_requires_unsafe_and_respects_unpin() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let valid = include_str!("acg/pinned_array_unchecked.rs");

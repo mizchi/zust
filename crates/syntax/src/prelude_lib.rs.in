@@ -29307,6 +29307,10 @@ impl<T> BTreeSet<T> {
             true
         }
     }
+    pub fn get(&self, x: &T) -> Option<&T> {
+        let (i, found) = self.bs_find(x);
+        if found { self.v.get(i) } else { None }
+    }
     pub fn contains(&self, x: &T) -> bool {
         self.bs_find(x).1
     }
@@ -29327,6 +29331,9 @@ impl<T> BTreeSet<T> {
             i += 1;
         }
         None
+    }
+    pub fn __get_by_borrow<Q: ?Sized + PartialEq, F: Fn(&T) -> &Q>(&self, q: &Q, f: F) -> Option<&T> {
+        self.v.get(self.__find_by_borrow(q, f)?)
     }
     pub fn __contains_by_borrow<Q: ?Sized + PartialEq, F: Fn(&T) -> &Q>(&self, q: &Q, f: F) -> bool {
         self.__find_by_borrow(q, f).is_some()
