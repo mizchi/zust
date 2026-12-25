@@ -18,6 +18,54 @@ fn temporary_receiver_keeps_only_the_result_fields_loan_after_the_call() {
 }
 
 #[test]
+fn stores_across_cell_handles_constrain_the_same_contents() {
+    let program = |make: &str, store: &str, read: &str| format!(r#"
+use std::cell::RefCell;
+use std::rc::Rc;
+fn main() {{
+    let c = Rc::new(RefCell::new(None::<&String>));
+    let d = {make};
+    {{
+        let local = String::new();
+        {store}
+    }}
+    {read}
+}}"#);
+    let read = r#"println!("{:?}", c.borrow());"#;
+    let write = "*d.borrow_mut() = Some(&local);";
+    for (make, store) in [
+        ("c.clone()", write),
+        ("Rc::clone(&c)", "let mut guard = d.borrow_mut(); *guard = Some(&local);"),
+        ("c.clone().clone()", "*d.try_borrow_mut().unwrap() = Some(&local);"),
+        ("c.clone()", "d.borrow_mut().replace(&local);"),
+        ("c.clone()", "d.replace(Some(&local));"),
+        ("&c", write),
+    ] {
+        let ds = check(&program(make, store, read));
+        assert!(ds.iter().any(|(line, msg)| *line == 9 && msg.contains("`local` does not live long enough")), "{make}, {store}: {ds:?}");
+    }
+    let reversed = program("c.clone()", "*c.borrow_mut() = Some(&local);", "drop(d.borrow());");
+    let ds = check(&reversed);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("`local` does not live long enough")), "{ds:?}");
+    let push = program("c.clone()", "d.borrow_mut().push(&local);", read).replace("None::<&String>", "Vec::new()");
+    let ds = check(&push);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("`local` does not live long enough")), "{ds:?}");
+    let ds = check("fn f<'a>(c: &std::cell::RefCell<Option<&'a String>>) {
+        let local = String::new();
+        *c.borrow_mut() = Some(&local);
+    } fn main() {}");
+    assert!(ds.iter().any(|(_, msg)| msg.contains("`local` does not live long enough")), "{ds:?}");
+    for valid in [
+        program("Rc::new(RefCell::new(None::<&String>))", write, read),
+        program("c.clone()", write, ""),
+        program("c.clone()", &format!("{write} {read}"), ""),
+    ] {
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{valid}: {ds:?}");
+    }
+}
+
+#[test]
 fn named_variant_pattern_preserves_field_regions() {
     let src = r#"
 enum Ticket<'a, 'b> {

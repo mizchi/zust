@@ -7740,16 +7740,87 @@ impl Cx<'_> {
         }
     }
 
+    /// Get the cell behind a temporary write guard. A named guard
+    /// instead reaches the cell through its definition.
+    fn bk_guard_owner<'e>(&self, e: &'e Expr) -> Option<&'e Expr> {
+        let guard = strip_paren(e);
+        let acquire = match guard {
+            Expr::MethodCall(r, name, _, _, _) if matches!(name.as_str(), "unwrap" | "expect") => strip_paren(r),
+            _ => guard,
+        };
+        if let Expr::MethodCall(cell, method, _, args, _) = acquire
+            && matches!(method.as_str(), "borrow_mut" | "try_borrow_mut") && args.is_empty()
+            && self.peek(cell).is_some_and(|t| self.is_refcell(t))
+        {
+            return Some(cell);
+        }
+        matches!(self.peek(guard), Some(Ty::Struct(sid)) if self.std_struct_name(sid) == "RefMut")
+            .then_some(guard)
+    }
+
+    /// The contents of Cell and RefCell are invariant. Storing through
+    /// a clone, a reference or a write guard constrains the original
+    /// cell's contents too. Follow definitions by local id so unrelated
+    /// cells with the same type stay separate.
+    fn bk_cell_store(&mut self, local: u32, srcs: &[Src]) {
+        let ty = |l: u32| self.strip_refs(self.bk.locals[l as usize].ty);
+        let kind = |l: u32| match ty(l) {
+            Ty::Struct(id) => self.std_struct_name(id),
+            _ => "",
+        };
+        let cell = |l: u32| match ty(l) {
+            Ty::Struct(id) if matches!(kind(l), "Rc" | "Arc") =>
+                matches!(self.prog.structs[id as usize].args.first(),
+                    Some(Ty::Struct(c)) if matches!(self.std_struct_name(*c), "RefCell" | "Cell")),
+            _ => matches!(kind(l), "RefCell" | "Cell"),
+        };
+        if !cell(local) && kind(local) != "RefMut" { return; }
+        let mut handles = vec![local];
+        let mut i = 0;
+        while let Some(&at) = handles.get(i) {
+            i += 1;
+            for (_, ev) in &self.bk.evs {
+                let Ev::Def(to, from) = ev else { continue };
+                for source in from {
+                    let Src::Local(src) = *source else { continue };
+                    if *to != at && src != at { continue; }
+                    let other = if *to == at { src } else { *to };
+                    if handles.contains(&other) { continue; }
+                    let guard = *to == at && kind(at) == "RefMut" && (cell(src) || kind(src) == "RefMut");
+                    if guard || cell(at) && ty(at) == ty(other) {
+                        handles.push(other);
+                    }
+                }
+            }
+        }
+        if handles.iter().any(|l| self.bk.params.contains(l)) {
+            self.bk_ev(Ev::Escape(srcs.to_vec()));
+        }
+        for &alias in &handles[1..] {
+            self.bk_ev(Ev::Flow(alias, srcs.to_vec()));
+        }
+    }
+
     /// What srcs borrow is stored into the local the place e is rooted at
     pub(crate) fn bk_flow_into(&mut self, e: &Expr, srcs: &[Src]) {
         if !self.bk_on() || srcs.is_empty() {
             return;
         }
+        // Calling a method through a write guard lowers the receiver
+        // to (&mut *guard). Route the method's stores to the cell.
+        let e = match strip_paren(e) {
+            Expr::Ref(true, inner) => match strip_paren(inner) {
+                Expr::Unary(op, guard, _) if op == "*" => self.bk_guard_owner(guard).unwrap_or(e),
+                _ => e,
+            },
+            _ => e,
+        };
         let place = self.bk_place(e).or_else(|| self.bk_chain_root(e));
         if let Some((p, _)) = place {
             let l = p.local;
             if self.bk.locals[l as usize].refs {
                 let srcs: Vec<Src> = srcs.iter().filter(|s| **s != Src::Local(l)).copied().collect();
+                self.bk_cell_store(l, &srcs);
                 self.bk_ev(Ev::Flow(l, srcs));
             }
         }
@@ -8162,6 +8233,13 @@ impl Cx<'_> {
     pub(crate) fn bk_assign(&mut self, left: &Expr, srcs: &[Src]) {
         if !self.bk_on() {
             return;
+        }
+        if !srcs.is_empty() && self.bk.level >= 2
+            && let Expr::Unary(op, guard, _) = strip_paren(left)
+            && op == "*"
+            && let Some(owner) = self.bk_guard_owner(guard)
+        {
+            self.bk_flow_into(owner, srcs);
         }
         // A store through a temporary write guard flows into the lock.
         // The borrow of the stored value can outlive the guard itself.
