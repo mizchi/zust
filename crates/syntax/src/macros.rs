@@ -6183,7 +6183,7 @@ fn expand_with_alias_hint(
 
 #[cold]
 fn macro_expansion_error(src: &str, error: String) -> String {
-    if BAD_DEF.with(|bad| bad.get()) && error.contains(": no rules ")
+    if BAD_DEF.with(|bad| bad.get()) && (error.contains(": no rules ") || error.ends_with(": unexpected end of macro invocation"))
         && let Some(definition_error) = macro_def_err(src)
     {
         return definition_error;
