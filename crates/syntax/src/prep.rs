@@ -1070,7 +1070,7 @@ pub struct PrepMemo {
 }
 
 impl PrepMemo {
-    /// Whether the last call of `prep` with this memo reused the chunks it kept (the incremental path)
+    /// Whether the last call of `prep` used the incremental path with retained or prepared chunks
     pub fn was_incremental(&self) -> bool {
         self.inc
     }
@@ -3003,7 +3003,9 @@ fn prepare_input(
     let scope_lines = (memo.rmeta_from > 0).then_some(memo.rmeta_from);
     // (the dependencies' prepared interfaces, their chunks' output spans with them, as prep takes them without spans)
     let needs_scope_source = memo.expanded_lint_source.is_some() || memo.module_scope_source.is_some();
-    if !memo.rmeta.is_empty() && !needs_scope_source && !memo.keep_first {
+    // A span-aware preparation does not retain incremental chunks.
+    // An editor session can still reuse the interfaces' span patterns.
+    if !memo.rmeta.is_empty() && !needs_scope_source {
         let src1 = start.as_deref().unwrap_or(src);
         let mut out = spans.clone();
         if let Some((text, fx, _, _)) = prep_reusing(src1, crates, cfg, &memo.rmeta, memo.rmeta_from, Some(&mut out))? {
@@ -3175,20 +3177,32 @@ fn prep_inc(src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, memo
         *c += 1;
     }
     let mut outs: Vec<Option<ChunkOut>> = (0..nchunk).map(|_| None).collect();
-    if memo.fp == fp && !memo.out.is_empty() {
-        memo.inc = true;
-        let mut missing = vec![false; nchunk];
-        let mut any = false;
+    let warm = memo.fp == fp && !memo.out.is_empty();
+    // An edit that changes item heads invalidates the session's chunks,
+    // but a dependency can still supply a matching interface chunk.
+    // Never substitute the consumer's own text from an interface.
+    let mut reused = false;
+    if warm || !memo.rmeta.is_empty() {
         for j in 0..nchunk {
-            match memo.out.remove(&keys[j]) {
-                Some(o) => outs[j] = Some(o),
-                None => {
-                    missing[j] = true;
-                    any = true;
+            if warm {
+                outs[j] = memo.out.remove(&keys[j]);
+            }
+            if outs[j].is_none() && lines[j] >= memo.rmeta_from {
+                let key = (hs[j], starts[j].1);
+                if let Some(chunk) = memo.rmeta.iter().find_map(|dep| dep.out.get(&key)) {
+                    let out = &chunk.out;
+                    outs[j] = Some(ChunkOut {
+                        text: out.text.clone(), pieces: out.pieces.clone(), fix: out.fix.clone(), spans: None,
+                    });
+                    reused = true;
                 }
             }
         }
-        if any {
+    }
+    if warm || reused {
+        memo.inc = true;
+        let missing: Vec<bool> = outs.iter().map(Option::is_none).collect();
+        if missing.iter().any(|&m| m) {
             // Preprocess a source where only the changed chunks stay as they are and the rest is skeleton, and cut out the changed chunks' lines
             let mut red = String::with_capacity(src.len() / 2);
             for j in 0..nchunk {
@@ -3230,8 +3244,8 @@ fn prep_inc(src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, memo
         let all = vec![true; nchunk];
         let Some(got) = split_out(&p, &lines, &f, &all) else { return Ok(None) };
         outs = got;
-        memo.fp = fp;
     }
+    memo.fp = fp;
     let Some(got) = outs.iter().map(Option::as_ref).collect::<Option<Vec<&ChunkOut>>>() else { return Ok(None) };
     let (text, fx) = assemble(&got, &lines, src.len());
     memo.out = FxMap::default();
@@ -3630,6 +3644,36 @@ mod tests {
         // still fail verification against the unpruned text.
         let err = run(Rmeta::from_bytes(&bytes).unwrap()).unwrap_err();
         assert!(err.to_string().contains("differs from the full preprocessing"), "{err}");
+    }
+
+    #[test]
+    fn edits_reuse_dependency_chunks_after_item_changes() {
+        use super::{PrepMemo, Rmeta, marked, prep, prep_full, rmeta};
+        let dep = "pub mod dep {\npub fn value() -> u32 { fn local() -> u32 { 4 } local() }\n}\n\n";
+        let r = rmeta(dep, &["dep".into()], None, &[], 0).unwrap().unwrap();
+        let mut memo = PrepMemo::default();
+        memo.keep_from_first();
+        memo.rmeta.push(std::sync::Arc::new(Rmeta::from_bytes(&r.to_bytes()).unwrap()));
+        let names = ["dep".into(), ":dep=dep".into()];
+        for own in [
+            "fn read() -> u32 { dep::value() }",
+            "fn read() -> u32 { dep::value() + 1 }",
+            "struct Added;\nfn read() -> u32 { dep::value() + 1 }",
+        ] {
+            let src = format!("{own}\n\n{dep}");
+            memo.rmeta_from = own.lines().count() + 1;
+            let mut fix = vec![];
+            let text = prep(&src, &names, &mut fix, None, &mut memo).unwrap();
+            let mut full_fix = vec![];
+            assert_eq!(text, marked(prep_full(&src, &names, &mut full_fix, None).unwrap()));
+            assert_eq!(fix, full_fix);
+            assert!(memo.was_incremental(), "{own}");
+        }
+        // The same bytes in an open document belong to the consumer.
+        memo.forget();
+        memo.rmeta_from = dep.lines().count();
+        prep(dep, &names, &mut vec![], None, &mut memo).unwrap();
+        assert!(!memo.was_incremental());
     }
 
     /// A dependency crate's chunks come out the same in a dependent's source (prep_reusing, with its prepared
