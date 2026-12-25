@@ -4953,3 +4953,37 @@ fn main() {
     assert_eq!(want, "11 22\n");
     assert_eq!(got, want);
 }
+
+#[test]
+fn callback_tokens_keep_their_defining_crate_in_generated_exports() {
+    let (got, want) = zustc_and_rustc(
+        "callback_generated_export",
+        &[
+            ("provider.rs", r#"pub struct Tag(pub u32);
+macro_rules! describe {
+    ($callback:ident) => { $callback! { $crate::Tag } };
+}
+macro_rules! make {
+    ($($tokens:tt)*) => {
+        #[macro_export]
+        macro_rules! visit {
+            ($cb:ident) => { $cb!($($tokens)*); };
+        }
+    };
+}
+describe!(make);
+"#),
+            ("app.rs", r#"struct Tag;
+mod nested {
+    macro_rules! handler {
+        ($ty:ty) => { pub fn run(value: $ty) -> u32 { value.0 } };
+    }
+    provider::visit!(handler);
+}
+fn main() { println!("{}", nested::run(provider::Tag(42))); }"#),
+            ("ws.txt", "lib provider provider.rs edition=2021\nbin app app.rs provider edition=2021\n"),
+        ],
+    );
+    assert_eq!(want, "42\n");
+    assert_eq!(got, want);
+}
