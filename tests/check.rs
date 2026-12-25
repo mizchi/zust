@@ -3378,6 +3378,16 @@ fn main() {}
 }
 
 #[test]
+fn reference_receiver_overloads_use_the_argument_type() {
+    let src = include_str!("acg/reference_compare.rs");
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(src);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let diagnostics = check(&src.replace("Wrapped(\"a\")", "Wrapped(3u8)"));
+    assert!(diagnostics.iter().any(|d| d.msg.contains("Wrapped<u8>")), "{diagnostics:?}");
+}
+
+#[test]
 fn copied_receivers_preserve_borrows_of_the_payload_and_callback() {
     let src = include_str!("acg/copied_method_receiver.rs");
     let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);

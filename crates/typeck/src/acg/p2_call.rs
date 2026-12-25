@@ -10425,6 +10425,17 @@ impl Cx<'_> {
         })
     }
 
+    /// The probe determines the receiver step. Implementations for the
+    /// same reference and trait can still differ in their argument types.
+    fn reference_overload(&self, id: u32, t: Ty, args: &[Expr]) -> u32 {
+        if args.is_empty() || self.prog.overloads.is_empty() { return id; }
+        let Some(args) = args.iter().map(|arg| self.peek(arg)).collect::<Option<Vec<_>>>() else { return id };
+        let mut types = vec![t];
+        types.extend(args);
+        let matched = self.overload_fitting(id, &types, None);
+        if self.prog.sigs[matched as usize].impl_trait == self.prog.sigs[id as usize].impl_trait { matched } else { id }
+    }
+
     /// Whether X (a struct or a primitive) has a method named m of its own, or of a trait's impl for X, whose self is
     /// at, a reference to X (`&self` at `&X`): the probe takes it at that step before an impl for `&X` there
     fn own_method_at(&self, x: Ty, at: Ty, m: &str) -> bool {
@@ -10474,22 +10485,7 @@ impl Cx<'_> {
         if let Some(m) = autoref {
             a0 = Expr::Ref(m, Box::new(a0));
         }
-        // The probe determines the receiver step. Implementations for the
-        // same reference type can still differ in their argument types.
-        let id = if !margs.is_empty() && k == n && autoref.is_none()
-            && let Some(args) = margs.iter().map(|arg| self.peek(arg)).collect::<Option<Vec<_>>>()
-        {
-            let mut types = vec![t];
-            types.extend(args);
-            let matched = self.overload_fitting(id, &types, None);
-            if self.prog.sigs[matched as usize].impl_trait == self.prog.sigs[id as usize].impl_trait {
-                matched
-            } else {
-                id
-            }
-        } else {
-            id
-        };
+        let id = if k == n && autoref.is_none() { self.reference_overload(id, t, margs) } else { id };
         let f = self.prog.names[id as usize].clone();
         let mut args = vec![a0];
         args.extend(margs.iter().cloned());
@@ -10951,6 +10947,7 @@ impl Cx<'_> {
             if let Some(o) = shadow {
                 // Keep the original argument expressions and their inferred
                 // types, including unit constructors such as PhantomData.
+                let o = self.reference_overload(o, t, margs);
                 return self.ref_impl_call(recv, o, 0, None, gargs, margs, expected, *msp).map(Some);
             }
             if let Some(id) = outer {
