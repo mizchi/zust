@@ -4278,6 +4278,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("replace") && sc.has("ptr") {
         need.insert("ptr_replace");
     }
+    // (`__core_assert_unchecked`, which the lexer writes for `core::hint::assert_unchecked(c)` in a module (rapidhash's
+    // `util::hints::assume`), looked up as `assert_unchecked`: a name the rewritten source no longer has)
+    if sc.has_text("__core_assert_unchecked") {
+        need.insert("assert_unchecked");
+    }
     // (`__core_slice_from_ref` / `_mut`, looked up as `slice_from_ref` / `slice_from_mut`. Only for a program that
     // names `from_ref` / `from_mut` (ptr's, `__core_from_ref`, is in need then): a look in need, not a search of the
     // whole source on every build)
