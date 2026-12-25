@@ -5904,6 +5904,14 @@ impl Cx<'_> {
                 return Err(self.at(msp.at, m));
             }
             if let Some(Ty::Struct(sid)) = self.peek(recv) {
+                // (a type parameter's whose bounds surely do not give it, `a.max(b)` with `T: PartialOrd`, in a
+                // placeholder instance whose environment is its bounds: rustc's E0599, as of the other methods)
+                if self.user_code && self.env_rigid && self.rg.inst_args.iter().any(|&ty| self.prog.is_placeholder_ty(ty))
+                    && self.prog.is_placeholder(sid) && self.bounds_surely_lack(Ty::Struct(sid), method)
+                {
+                    let tn = self.prog.tn(Ty::Struct(sid));
+                    return Err(self.at(msp.at, format!("no method named `{method}` found for type parameter `{tn}` in the current scope {}", super::RIGID_METHOD_BOUND)));
+                }
                 if self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none()
                     && !self.deref_lacks_cmp(Ty::Struct(sid), method, "Ord")
                 {
