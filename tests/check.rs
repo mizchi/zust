@@ -3299,6 +3299,28 @@ fn loop_loans_end_at_break_and_ref_patterns_copy_out_referents() {
 }
 
 #[test]
+fn and_then_can_map_a_captured_result_by_value() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // object::read::archive builds a symbol from two fallible lookups.
+    let valid = "struct Symbol<'a> { name: &'a [u8], offset: u32 }
+        fn f<'a>(offset: Result<&u32, ()>, n: &'a [u8]) -> Option<Result<Symbol<'a>, ()>> {
+            let name = Ok::<_, ()>(n);
+            Some(offset.and_then(|m| {
+                name.map(|name| Symbol { name, offset: *m })
+            }))
+        } fn main() {}";
+    let ds = check(valid);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&valid.replace("let name =", "let buf = n.to_vec(); let n = buf.as_slice(); let name ="));
+    assert!(ds.iter().any(|d| d.msg.contains("E0515")), "{ds:?}");
+    let ds = check("fn f(n: &u8) -> Option<&Option<&u8>> {
+        let name = Some(n);
+        Some(1).and_then(|_| name.map(|_| &name))
+    } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("E0373")), "{ds:?}");
+}
+
+#[test]
 fn and_then_keeps_the_loans_of_the_collection_selected_by_its_callback() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     let ds = check("fn f(s: &[i32]) -> Option<&i32> {

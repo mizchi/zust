@@ -6363,6 +6363,22 @@ impl Cx<'_> {
             )
     }
 
+    pub(crate) fn bk_maps_capture_by_value(&self, callback: &Expr, name: &str) -> bool {
+        let Expr::Closure(_, _, _, body, _) = callback else { return false };
+        let call = match strip_paren(body) {
+            Expr::Block(None, false, block) => {
+                let [crate::parse::Stmt::Expr(value, false)] = block.stmts.as_slice() else { return false };
+                strip_paren(value)
+            }
+            call => call,
+        };
+        let Expr::MethodCall(receiver, method, _, args, _) = call else { return false };
+        let [inner @ Expr::Closure(..)] = args.as_slice() else { return false };
+        matches!(method.as_str(), "map" | "and_then")
+            && matches!(strip_paren(receiver), Expr::Path(None, p) if ident_of(p) == Some(name))
+            && !has_macro(inner) && !crate::ast_closure::free_vars(inner).iter().any(|var| var == name)
+    }
+
     /// A captureless callable has no stored borrows. A method returning a fixed
     /// associated type can use it without lending the receiver's place to the result.
     pub(crate) fn bk_captureless_callable_receiver(&self, callback: &Expr, name: &str, fields: &[String]) -> bool {
