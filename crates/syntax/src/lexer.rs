@@ -3741,7 +3741,7 @@ pub(crate) fn rename_raw_mods_with_spans(src: &str, spans: Option<&mut MacroSpan
 }
 
 /// Whether n is a keyword of Rust (strict, reserved or of an edition): a name that needs `r#` to be an identifier
-fn is_keyword(n: &[u8]) -> bool {
+pub(crate) fn is_keyword(n: &[u8]) -> bool {
     matches!(
         n,
         b"as" | b"break" | b"const" | b"continue" | b"crate" | b"else" | b"enum" | b"extern" | b"false" | b"fn" | b"for" | b"if"
