@@ -7745,6 +7745,7 @@ compile-fail	parser/cfg-keyword-lifetime.rs
 compile-fail	parser/chained-comparison-suggestion.rs
 compile-fail	parser/char/whitespace-character-literal.rs
 compile-fail	parser/character-indexing-bug-in-splice-lines-69130.rs
+compile-fail	parser/circular_modules_main.rs
 compile-fail	parser/class-implements-bad-trait.rs
 compile-fail	parser/closure-return-syntax.rs
 compile-fail	parser/colon-in-tuple-struct.rs
@@ -7884,6 +7885,7 @@ compile-fail	parser/inverted-parameters.rs
 compile-fail	parser/issue-116781.rs
 compile-fail	parser/issue-12187-1.rs
 compile-fail	parser/issue-12187-2.rs
+compile-fail	parser/issues/circular-module-with-doc-comment-issue-97589/circular-module-with-doc-comment-issue-97589.rs
 compile-fail	parser/issues/closure-recovery-across-statements-issue-127223.rs
 compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-1.rs
 compile-fail	parser/issues/diagnostics-parenthesized-type-arguments-issue-120892-2.rs
@@ -8080,6 +8082,7 @@ compile-fail	parser/issues/issue-87217-keyword-order/wrong-async.rs
 compile-fail	parser/issues/issue-87217-keyword-order/wrong-const-async-unsafe-abi.rs
 compile-fail	parser/issues/issue-87217-keyword-order/wrong-const-unsafe-abi.rs
 compile-fail	parser/issues/issue-87217-keyword-order/wrong-const.rs
+compile-fail	parser/issues/issue-87217-keyword-order/wrong-pub-const-unsafe-abi.rs
 compile-fail	parser/issues/issue-87217-keyword-order/wrong-unsafe-abi.rs
 compile-fail	parser/issues/issue-87217-keyword-order/wrong-unsafe.rs
 compile-fail	parser/issues/issue-87635.rs
@@ -8179,6 +8182,7 @@ check-pass	parser/macro/extern-abi-from-mac-literal-frag.rs
 compile-fail	parser/macro/issue-33569.rs
 compile-fail	parser/macro/issue-37113.rs
 compile-fail	parser/macro/issue-37234.rs
+compile-fail	parser/macro/kw-in-const-item-pos-recovery-149692.rs
 compile-fail	parser/macro/kw-in-item-pos-recovery-149692.rs
 compile-fail	parser/macro/kw-in-item-pos-recovery-151238.rs
 compile-fail	parser/macro/lit-err-in-macro.rs

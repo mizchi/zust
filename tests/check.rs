@@ -4677,7 +4677,7 @@ fn include_positions_like_rustc() {
         assert_eq!(build, want, "build {name}");
         let check = run(zustc().args(["check", "--edition=2021"]).arg(&f));
         let want = match included {
-            Some((file, call)) => format!("error: {}:{call}: {message} (in src/{file}:{at})\n", f.display()),
+            Some((file, call)) => format!("error: {}:{call}: {message} (in {}:{at})\n", f.display(), dir.join(file).display()),
             None => format!("error: {}:{at}: {message}\n", f.display()),
         };
         assert_eq!(check, want, "check {name}");
@@ -4696,7 +4696,7 @@ fn include_parse_error_is_at_the_call() {
     let f = dir.join("main.rs");
     std::fs::write(&f, "fn main() {\n    let _ = include!(\"auxiliary/shebang-expr.rs\");\n}\n").unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).args(["check", "--edition=2021"]).arg(&f).output().unwrap();
-    let want = format!("error: {}:2:13: expected an expression (found `#`) (in src/auxiliary/shebang-expr.rs:1:1)\n", f.display());
+    let want = format!("error: {}:2:13: expected an expression (found `#`) (in {}:1:1)\n", f.display(), dir.join("auxiliary/shebang-expr.rs").display());
     assert_eq!(String::from_utf8_lossy(&out.stderr), want);
     std::fs::remove_dir_all(&dir).ok();
 }
