@@ -8869,7 +8869,7 @@ fn renames_std(src: &str) -> bool {
             let r = r.strip_prefix("::").unwrap_or(r);
             let r = r.trim_start();
             let root_tail = ["std", "core", "alloc"].iter().find_map(|root| r.strip_prefix(root)).map(str::trim_start);
-            if root_tail.is_some_and(|tail| tail.starts_with(';')) {
+            if root_tail.is_some_and(|tail| tail.starts_with(';') || tail.starts_with("as ")) {
                 return true;
             }
             let standard_root = r.starts_with("Option::") || r.starts_with("Result::")
@@ -9799,6 +9799,10 @@ fn rename_module_collisions_pass(
     let mut alias_pub: Vec<(usize, Vec<u8>)> = vec![];
     // (a `use` in a block (a fn body) names the module in that block only: (its `{`, its `}`, the name, the module))
     let mut block_alias: Vec<(usize, usize, Vec<u8>, usize, usize)> = vec![];
+    // cfg lowers renamed standard crates to absolute imports. Resolve
+    // later uses through them without changing the spelling checked by
+    // import diagnostics, including imports in child modules.
+    let mut standard_roots = LMap::default();
     let mut atomic_module_aliases = LSet::default();
     let mut explicit_atomic_imports = Vec::new();
     let mut sync_uses = Vec::new();
@@ -9827,6 +9831,13 @@ fn rename_module_collisions_pass(
         let block = block_of[k];
         let lead = use_lead(k);
         for (i, (path, local)) in items.iter().enumerate() {
+            if lead && block == own && sc == crate_root(sc)
+                && let [name] = path.as_slice()
+                && matches!(name.as_slice(), b"std" | b"core" | b"alloc")
+                && local != name && local != b"_"
+            {
+                standard_roots.insert((sc, local.clone()), name.clone());
+            }
             if local.as_slice() == b"*" {
                 glob_uses.push((sc, k, path.clone(), pub_before(&toks, s, k), lead));
                 continue;
@@ -10559,6 +10570,17 @@ fn rename_module_collisions_pass(
     let use_names = names_with!(&final_globs, &no_imports);
     for (&(k, _), (mut items, selfs)) in use_ranges.iter().zip(std::mem::take(&mut walked)) {
         let sc = scope_of(k);
+        if !standard_roots.is_empty() {
+            let root = crate_root(sc);
+            for (path, _) in &mut items {
+                if let [first, _, ..] = path.as_mut_slice()
+                    && let Some(name) = standard_roots.get(&(root, first.clone()))
+                    && (use_lead(k) || resolve_path(sc, std::slice::from_ref(first), k, &use_names, false).is_none())
+                {
+                    first.clone_from(name);
+                }
+            }
+        }
         if !sync_aliases.is_empty() {
             for (path, _) in &mut items {
                 if let Some(full) = resolve_sync(k, path, use_lead(k), &use_names, &sync_aliases) {

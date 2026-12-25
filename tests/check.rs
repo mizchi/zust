@@ -104,6 +104,34 @@ fn item_compile_error_reports_its_message_at_the_macro_name() {
 }
 
 #[test]
+fn standard_crate_aliases_resolve_renamed_imports_in_impl_headers() {
+    let check = |source: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    let source = r#"
+        extern crate alloc as std_alloc;
+        mod alloc {
+            pub mod vec {
+                use std_alloc::vec::Vec as StdVec;
+                pub struct TryVec<T>(StdVec<T>);
+                impl<T> From<TryVec<T>> for StdVec<T> {
+                    fn from(v: TryVec<T>) -> Self { v.0 }
+                }
+            }
+        }
+        fn main() {}
+    "#;
+    for src in [
+        source,
+        "extern crate core as c; use c::option::Option as Opt; fn f() -> Opt<u8> { None } fn main() {}",
+        "extern crate alloc as a; use a::vec::Vec as V; fn f() -> V<u8> { V::new() } fn main() {}",
+    ] {
+        let errors = check(src);
+        assert!(errors.is_empty(), "{src}: {errors:?}");
+    }
+    let bad = "extern crate alloc as a; use alloc::vec::Vec as V; fn main() {}";
+    assert!(check(bad).iter().any(|d| d.msg.contains("unresolved import")));
+}
+
+#[test]
 fn imports_of_keywords_and_std_crates_resolve_as_rustc_does() {
     let check = |edition: u16, source: &str| Session::new(Options { edition, jobs: 1, ..Options::default() }).check(source);
     let first = |edition: u16, source: &str| check(edition, source).first().map(|d| (d.line, d.col, d.msg.clone()));
