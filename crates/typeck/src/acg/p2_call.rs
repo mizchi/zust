@@ -2877,7 +2877,7 @@ impl Cx<'_> {
     }
 
     /// An inherent `into` whose receiver matches the method probe before conversions.
-    fn inherent_into_on(&self, r: Ty) -> bool {
+    pub(super) fn inherent_into_on(&self, r: Ty) -> bool {
         match r {
             // (a placeholder bounded by a trait of the program's that declares `into`: a bound's method is a candidate
             // of the parameter's own, ahead of std's blanket Into (`t.into()` of a `T: MyInto`))
@@ -6528,7 +6528,10 @@ impl Cx<'_> {
                 // methods (#256))
                 // (and a fn item's or pointer's, `Parser::parse_str(Num::parse, s)` of syn's `impl<F: FnOnce(ParseStream)
                 // -> Result<T>> Parser for F`: the method its type has, through the local)
-                (Some(v), t @ (Ty::Vec(_) | Ty::Ptr(..) | Ty::Fn(_))) => {
+                // A predicate whose type was unknown during probing can now
+                // use bool's then/then_some. Bind the evaluated value once.
+                (Some(v), t) if matches!(t, Ty::Vec(_) | Ty::Ptr(..) | Ty::Fn(_))
+                    || t == Ty::Bool && matches!(method, "then" | "then_some") => {
                     // (the temporary's loan, as prim_trait_method records it: a `&self` result does not outlive it)
                     if let Some(id) = self.prog.prim_self_method(t, method) {
                         if let (Some(Ty::Ref(m, _)), true) = (self.prog.sigs[id as usize].params.first().copied(), self.bk_on()) {
