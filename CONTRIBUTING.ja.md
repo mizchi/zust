@@ -352,8 +352,10 @@ origin/main からの差分の行だけを変異させ、テストで見つか�
   同じになる。ベースの値はキャッシュするので、一度測ったベースは測り直さない。`bench/kpi_pr.py` が
   pull request のコメントを 1 件だけ保ち、更新する。そこには KPI ごとのベースとの差と、push ごとの行 (前の push との差つき) が載る。1% を超えて増えた KPI には印を付け、
   警告を出す。head が `bench/kpi_ratchet.txt` の上限を許容幅より超えると、ジョブは失敗する (`bench/kpi_ratchet.py`)。
-  main への push ごとに、`ratchet` ジョブが main の下回った上限をその値まで下げ、CI を飛ばすコミットにする。上限は
-  測った環境でだけ使う。環境が変わったら何も確かめず、次の main への push で測り直す。
+  main への push では、`ratchet` ジョブが main の下回った上限をその値まで下げ、CI を飛ばすコミットにする。上限は
+  測った環境でだけ使う。環境が変わったら何も確かめず、次の main への push で測り直す。新しい push は、pull request の
+  実行は取り消すが、main の実行は取り消さない。main の実行は最後まで走り、次に測るのはその間の push のうち最新の
+  ものだけになる (push ごとには測らない)。
 - `.github/workflows/kpi-realworld.yml`: main への push ごとに走る。pull request ごとには重すぎる `rw-async` と
   `rw-service` を、それぞれ別のランナーで測る。main の値を上限と比べ (超えたら警告)、`ratchet` ジョブと同じく、main が
   下回った上限を下げる。新しい push でも、走っている回は取り消さない。

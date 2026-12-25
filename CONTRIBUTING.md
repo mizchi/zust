@@ -363,9 +363,10 @@ Mutants the tests miss are written to `mutants.out/missed.txt`; add tests to kil
   `bench/kpi_pr.py` then keeps one comment on the pull request up to date: the change of each KPI against
   the base, and one row per push with the change against the push before. A KPI that grows by more than 1% is marked and gives a warning.
   A head above a ceiling of `bench/kpi_ratchet.txt` by more than its tolerance fails the job (`bench/kpi_ratchet.py`),
-  and on every push to main the `ratchet` job lowers the ceilings that main measures below, in a commit of its own that
+  and on a push to main the `ratchet` job lowers the ceilings that main measures below, in a commit of its own that
   skips CI. The ceilings hold in the environment they were measured in: in another one nothing is checked, and the
-  next push to main measures them anew.
+  next push to main measures them anew. A new push cancels the run of a pull request, but not one on main: main's goes
+  to its end, and then the newest of the pushes since is measured, not each of them.
 - `.github/workflows/kpi-realworld.yml` runs on every push to main: `rw-async` and `rw-service`, too slow for every pull
   request, each on a runner of its own. Main's counts are checked against their ceilings (one above is a warning), and
   the ceilings main measures below are lowered, as the `ratchet` job does. A new push does not cancel a run of it.
