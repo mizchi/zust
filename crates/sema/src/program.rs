@@ -22245,7 +22245,11 @@ impl Program {
     }
 
     fn relayout_instances(&mut self) {
-        for _ in 0..8 {
+        // An instance reached through a pointer can precede the layout of
+        // its argument. In reverse order a size change can propagate just
+        // one by-value edge per pass. Bound the path by the initial table
+        // size, since non-regular recursion can keep creating new instances.
+        for _ in 0..self.structs.len().max(8) {
             let mut ids: Vec<(u32, u32, Vec<Ty>)> =
                 self.structs.inst.lock().unwrap().iter().map(|((b, a), &id)| (id, *b, a.clone())).collect();
             ids.sort_by_key(|x| x.0);
