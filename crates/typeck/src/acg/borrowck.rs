@@ -8779,6 +8779,26 @@ impl Cx<'_> {
         self.bk_map_output(value_tail(body), *output, copied, 0)
     }
 
+    /// In result.and_then(|x| convert(x).map_err(|e| ...)), the error
+    /// type is unchanged. Captures used only to build an owned error
+    /// therefore contribute no loans to the success value.
+    fn bk_owned_error_map(&self, receiver: &Expr, body: &Expr, captures: &[String]) -> bool {
+        let Some(Ty::Struct(id)) = self.peek(receiver).map(|t| self.strip_refs(t)) else { return false };
+        if self.std_struct_name(id) != "Result" { return false; }
+        let [_, err] = self.prog.structs[id as usize].args.as_slice() else { return false };
+        if has_refs(self.prog, *err, 0) { return false; }
+        let value = match strip_paren(body) {
+            Expr::Block(None, false, block) => {
+                let [crate::parse::Stmt::Expr(value, false)] = block.stmts.as_slice() else { return false };
+                strip_paren(value)
+            }
+            value => value,
+        };
+        matches!(value, Expr::MethodCall(base, method, _, args, _)
+            if method == "map_err" && matches!(args.as_slice(), [Expr::Closure(..)])
+                && !closure_value_uses(base, captures, 0))
+    }
+
     /// A direct slice selection in Option::and_then returns a borrow of
     /// the captured collection. The option's payload may still be used
     /// by a find predicate, which does not supply the returned element.
@@ -9204,7 +9224,11 @@ impl Cx<'_> {
                 let option_map = matches!(name.as_str(), "map" | "and_then") && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
                     Some(Ty::Struct(id)) if matches!(self.std_struct_name(id), "Option" | "Result"));
                 let value_apart = |a: &Expr| option_map && matches!(super::strip_paren(a), c @ Expr::Closure(_, _, _, body, _)
-                    if !closure_value_uses(body, &crate::ast_closure::free_vars(c), 0));
+                    if {
+                        let captures = crate::ast_closure::free_vars(c);
+                        !closure_value_uses(body, &captures, 0)
+                            || name == "and_then" && self.bk_owned_error_map(recv, body, &captures)
+                    });
                 for a in args.iter().filter(|a| (holds || option_map) && !value_apart(a)) {
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
                         if option_map {

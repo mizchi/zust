@@ -3353,6 +3353,34 @@ fn and_then_can_map_a_captured_result_by_value() {
 }
 
 #[test]
+fn and_then_keeps_error_captures_only_if_the_error_can_hold_them() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // csv converts UTF-8 errors with a method of the record reader.
+    let ds = check("struct Reader<'a> { bytes: &'a [u8], index: u32 }
+        impl<'a> Reader<'a> {
+            fn next(&mut self) -> Result<&'a [u8], u32> { Ok(self.bytes) }
+            fn error(&self) -> u32 { self.index }
+            fn field(&mut self) -> Result<&'a str, u32> {
+                self.next().and_then(|bytes| {
+                    std::str::from_utf8(bytes).map_err(|_| self.error())
+                })
+            }
+        }
+        fn main() {}");
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check("fn f<'a>(bytes: &'a [u8]) -> Result<&'a str, &'a u32> {
+        let local = 42;
+        Ok(bytes).and_then(|b| std::str::from_utf8(b).map_err(|_| &local))
+    } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("E0373")), "{ds:?}");
+    let ds = check("fn f(bytes: &[u8]) -> Result<&str, u32> {
+        let local = bytes.to_vec();
+        Ok::<_, u32>(bytes).and_then(|_| std::str::from_utf8(&local).map_err(|_| 1))
+    } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("local")), "{ds:?}");
+}
+
+#[test]
 fn and_then_keeps_the_loans_of_the_collection_selected_by_its_callback() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     let ds = check("fn f(s: &[i32]) -> Option<&i32> {
