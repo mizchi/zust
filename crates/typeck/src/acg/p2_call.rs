@@ -17731,8 +17731,15 @@ impl Cx<'_> {
             let iterator_predicate = i + skip == 1
                 && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
                 && matches!(self.prog.names[id as usize].rsplit_once("::"), Some(("Iterator", "partition" | "find")));
+            // A standard map lookup borrows the search key for the call.
+            // Its returned references come from the collection, even if
+            // the key was already a reference stored in a local.
+            let lookup_key = i + skip == 1 && !ref_self
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                && matches!(self.prog.names[id as usize].rsplit_once("::"),
+                    Some(("HashMap" | "BTreeMap", "get" | "get_mut" | "get_key_value" | "__get_by_borrow" | "__get_mut_by_borrow")));
             let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
-                && (iterator_predicate || ((if top_ref { matches!(pt, Ty::Ref(..)) && !flows } else { !self.bk_ret_from(id, i + skip) })
+                && (lookup_key || iterator_predicate || ((if top_ref { matches!(pt, Ty::Ref(..)) && !flows } else { !self.bk_ret_from(id, i + skip) })
                     && ((!top_ref && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0)
                         || self.elided_argument_apart(id, &sig0, i + skip, pt)))
                         // A fully described argument's regions can be independent of the result even with an
