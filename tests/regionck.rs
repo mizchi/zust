@@ -1265,6 +1265,35 @@ fn tuples_and_ref_bindings() {
     assert_eq!(check("fn pair<'a>(x: &'a u8, y: &'a u8) -> (&'a u8, &'a u8) { (x, y) }\nfn main() { let (a, b) = (1, 2); let p = pair(&a, &b); let ref q = p.0; println!(\"{} {}\", p.1, q); }\n"), vec![]);
 }
 
+#[test]
+fn named_lookup_results_borrow_the_receiver_but_not_an_elided_key() {
+    let src = r#"struct Table(String);
+impl Table {
+    fn get(&self, key: &str) -> Option<&str> { Some(&self.0) }
+}
+fn run(text: &mut String, table: &mut Table) {
+    let key = text.as_str();
+    let lookup = || table.get(key);
+    let preferred = || lookup();
+    let result = true.then(preferred).flatten().or_else(|| table.get(key));
+    if let Some(value) = result {
+        text.clear();
+        println!("{}", value);
+    }
+}
+fn main() {}"#;
+    errors_at(src, &[], "the lookup returns only data from the table");
+    for bad in [
+        src.replace("text.clear()", "table.0.clear()"),
+        src.replace("preferred = || lookup()", "preferred = || Some(key)"),
+        src.replace("text.clear();", "text.clear(); let _ = lookup();"),
+        src.replace("fn get(&self, key: &str) -> Option<&str> { Some(&self.0) }",
+                    "fn get<'a>(&self, key: &'a str) -> Option<&'a str> { Some(key) }"),
+    ] {
+        errors_at(&bad, &[(11, "E0502")], "the receiver, key or callback is still live");
+    }
+}
+
 /// A trait object's lifetime: written, or the default (the reference around it, the type parameter's one bound,
 /// else 'static in a signature)
 #[test]
