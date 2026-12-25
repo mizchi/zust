@@ -1,2 +1,2 @@
-// expect: `Handler` has type parameters
+// expect: a type parameter of `Handler` is not a plain name
 import type { Handler } from "../ts/unsupported.ts";

@@ -107,7 +107,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 8. **済: `return` と `loop`**(README の「ローカルな可変性とループ」)。JS では式の中の `return` を `?` と同じく文として前に書き出す。Rust でも `return` / `loop`
    - 残り: `break value`、ラベルつきの `break`、`handle` の中の `return`、`@wasm` のクロージャの中の `return`
 9. **プログラムを書いて見つかったもの**(電卓、Todo アプリ、CSV の集計、ライフゲーム、粒子のシミュレーション、3 モジュールの非同期アプリ)。上の 5 / 6 以外で
-   - 型: 済(`Eq` / `Ord` の bound、`impl`、enum の名前付きのフィールド、型の別名 `type Env = Array<(String, f64)>`)。残り: TS のファイルの別名(`type Id = number`、`type OnPick = (id: number) => void`)の取り込み
+   - 型: 済(`Eq` / `Ord` の bound、`impl`、enum の名前付きのフィールド、型の別名 `type Env = Array<(String, f64)>`、TS のファイルの別名の取り込み)
    - パターン: `for (i, x) in ..`、`while let`(`let P { x, y } = p` と引数の分解は済)。網羅性で漏れたときのメッセージ(タプルや入れ子では「`_` を足す」としか言わない)
    - 文法: トップレベルの `const`、入れ子の `fn` と自分を呼ぶクロージャ、ビット演算子(`& | ^ << >>`)、`unwrap` / `panic`
    - JSX: 子の `Option<Jsx>`、`{...props}`、`cond && <x />`
@@ -211,7 +211,7 @@ zsc に小さなコードを通して確かめた(機能ごとに 1 つの `.zsc
 
 - **済: 文字列の補間 `` `hi ${name}` ``**(README の「文字列と `==`」)。`@wasm` では `format!` を使わず `push_str` と `zs_push_int` で組み立てる。残り: `@wasm` の中の浮動小数点数の穴(下の P2)
 - モジュールと import(`import { a } from "./b.zsc"`、npm の型との接続)
-  - **済: TS のファイルのプレーンなレコード型を `import type` で読む**(README の「TS の型の取り込み」)。**任意のフィールドも**。**型の別名(`type Id = number`)と、関数とタプルのフィールドも**。残り: 総称型と型引数のある別名、`extends`、再 export と名前を変えた import、union(**済: 文字列リテラルの union と判別キーつきの union を enum として読む**。**済: その enum を `@wasm` との境界で渡す**。**済: zustscript の enum の表現を `@tag` で選べるようにする**)、パッケージの .d.ts からの読み込み、関数の型(`extern` の代わり)
+  - **済: TS のファイルのプレーンなレコード型を `import type` で読む**(README の「TS の型の取り込み」)。**任意のフィールドも**。**型の別名(`type Id = number`)と、関数とタプルのフィールドも**。**型引数(`interface Page<T>`、`type Handler<E = string>`、union も)**。残り: `extends`(型引数の制約も)、再 export と名前を変えた import、union(**済: 文字列リテラルの union と判別キーつきの union を enum として読む**。**済: その enum を `@wasm` との境界で渡す**。**済: zustscript の enum の表現を `@tag` で選べるようにする**)、パッケージの .d.ts からの読み込み、関数の型(`extern` の代わり)
   - **済: 文字列や配列を含むレコードを `@wasm` との境界で渡す**: 補助のパッケージ zustscript-helper(TS)と crate zustscript_helper(Rust)の、1 つの固定したバイト列の形式で(README の「バイト列で越える値」)。**済: enum もこの形式に載せる**。残り: typed array をこの形式に載せる、zustscript-helper を npm に公開する(今は helper/ts をそのまま置く)
 - ML 用途の文法: [docs/plan.md](docs/plan.md) の「TODO: ML 用途」
 
