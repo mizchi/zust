@@ -1351,12 +1351,15 @@ pub struct File {
 
 // ---------------------------------------------------------------- Parsing
 
-/// Opening delimiters retained when parsing an item for unused_parens. The expression
+/// Opening delimiters retained when parsing an item for unused_parens and unused_braces. The expression
 /// keys identify the inner boxes owned by the returned syntax tree.
 #[derive(Default)]
 pub struct ParsedParens {
     pub expressions: crate::fxhash::FxMap<usize, usize>,
     pub patterns: Vec<usize>,
+    /// Single-line expression blocks, keyed by the statement allocation.
+    pub blocks: crate::fxhash::FxMap<usize, usize>,
+    pub array_lengths: Vec<usize>,
 }
 
 type ClosureRange = (Pos, std::ops::Range<usize>);
@@ -2577,7 +2580,7 @@ impl Parser<'_> {
             self.i += 1;
             let t = self.ty()?;
             if self.eat_punct(";") {
-                let n = self.array_length()?;
+                let n = self.array_length(true)?;
                 self.expect_close("]")?;
                 return Ok(Ty::Array(Box::new(t), Box::new(n)));
             }
@@ -3829,9 +3832,17 @@ impl Parser<'_> {
     }
 
     /// An expression that must be a constant (E0572 for a `return` in it)
-    fn array_length(&mut self) -> R<Expr> {
+    fn array_length(&mut self, in_type: bool) -> R<Expr> {
         let start = self.i;
         let mut expr = self.const_expr()?;
+        if let Some(delims) = &mut self.parens
+            && let Expr::Block(None, false, block) = &expr
+            // Repeat expressions only lint braces around literal counts.
+            && (in_type || matches!(block.stmts.as_slice(), [Stmt::Expr(Expr::Lit(..), false)]))
+            && let Some(&open) = delims.blocks.get(&(block.stmts.as_ptr() as usize))
+        {
+            delims.array_lengths.push(open);
+        }
         if matches!(&expr, Expr::Block(None, _, _) | Expr::Const(_))
             && crate::ast_types::const_expr_text(&expr).is_none()
             && let Expr::Block(_, _, block) | Expr::Const(block) = &mut expr
@@ -3976,7 +3987,7 @@ impl Parser<'_> {
                     }
                     let first = self.expr(true)?;
                     if self.eat_punct(";") {
-                        let n = self.array_length()?;
+                        let n = self.array_length(false)?;
                         self.expect_close("]")?;
                         return Ok(Expr::Repeat(Box::new(first), Box::new(n)));
                     }
@@ -3993,7 +4004,14 @@ impl Parser<'_> {
                     self.expect_close("]")?;
                     return Ok(Expr::Array(v));
                 }
-                return Ok(Expr::Block(None, false, self.block()?));
+                let block = self.block()?;
+                if let Some(delims) = &mut self.parens
+                    && self.toks[self.i - 1].line == t.line
+                    && matches!(block.stmts.as_slice(), [Stmt::Expr(_, false)])
+                {
+                    delims.blocks.insert(block.stmts.as_ptr() as usize, t.lo as usize);
+                }
+                return Ok(Expr::Block(None, false, block));
             }
             TokKind::Punct => {
                 if t.text == "|" {

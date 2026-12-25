@@ -1566,6 +1566,38 @@ fn pinned_array_indexing_requires_unsafe_and_respects_unpin() {
 }
 
 #[test]
+fn constant_calls_and_drops_report_the_written_operation_once() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (src, line, col, message) in [
+        ("const S: String = format!(\"x\");", 1, 19, "cannot call non-const function `format` in constants (E0015)"),
+        ("const S: String = \"x\".to_string();", 1, 23, "cannot call non-const method `<str as ToString>::to_string` in constants (E0015)"),
+        ("fn f() -> u8 { 1 }\nconst C: u8 = f();", 2, 15, "cannot call non-const function `f` in constants (E0015)"),
+        ("const C: usize = {\n    let v = Vec::<u8>::new(); v.len() };", 2, 9, "destructor of `Vec<u8>` cannot be evaluated at compile-time (E0493)"),
+        ("const C: usize = { let /* name */\n    v = Vec::<u8>::new(); v.len() };", 2, 5, "destructor of `Vec<u8>` cannot be evaluated at compile-time (E0493)"),
+        ("const P: usize = &1 as *const i32 as usize;", 1, 18, "pointers cannot be cast to integers during const eval"),
+        ("mod m { extern \"C\" { pub static X: u8; } pub fn get(x: u8) -> u8 { x } }\nstatic N: u8 = m::get(m::X);", 2, 16, "cannot call non-const function `m::get` in statics (E0015)"),
+    ] {
+        let ds = session.check(&format!("{src}\nfn main() {{}}"));
+        assert_eq!(ds.len(), 1, "{src}: {ds:?}");
+        assert_eq!((ds[0].line, ds[0].col, ds[0].msg.as_str()), (line, col, message), "{src}");
+    }
+    let guard = r#"
+        const fn checked(ok: bool) -> usize {
+            if !ok { panic!(concat!("internal error: ", "out of range")) }
+            2
+        }
+        const N: usize = checked(true);
+        fn main() { let _ = N; }
+    "#;
+    let ds = session.check(guard);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = session.check("const fn bad() -> String { format!(\"x\") } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("cannot call non-const function `format`")), "{ds:?}");
+    let ds = session.check("const S: String = String::new(); fn main() { let _ = format!(\"x\"); }");
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
 fn constant_initializers_preserve_unsafe_call_errors() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let source = "const unsafe fn flip(x: u32) -> u32 { !x }\nconst VALUE: u32 = {\n    flip(1)\n};\nfn main() {}";
@@ -10842,6 +10874,65 @@ fn a_mut_accessor_through_a_shared_slice_and_a_macro_call_after_a_string_with_sl
     // (the program's definition, not one in a comment before it (CodeRabbit on #224))
     let src = "// macro_rules! bad { () => { let x = ; } }\nmacro_rules! bad { () => { let x = ; } }\nfn main() { bad!{} }\n";
     assert_eq!(first(src).map(|x| (x.0, x.1)), Some((2, 36)));
+}
+
+#[test]
+fn unused_braces_reports_only_removable_written_blocks() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for (body, what) in [
+        ("if {true} {}", "`if` condition"),
+        ("while {false} {}", "`while` condition"),
+        ("for _ in {0..2} {}", "`for` iterator expression"),
+        ("drop({1 + 2});", "function argument"),
+        ("let _ = [1].get({0});", "method argument"),
+        ("let _ = [1][{0}];", "index expression"),
+        ("let _: [u8; {1 + 2}];", "const expression"),
+        ("let _ = [0; {3}];", "const expression"),
+        ("let mut x = 0; x = {1};", "assigned value"),
+        ("return {()};", "`return` value"),
+        ("loop { break {()}; }", "`break` value"),
+        ("{()}", "block return value"),
+    ] {
+        let src = format!("#![deny(unused_braces)]\nfn main() {{ {body} }}");
+        let ds = s.check(&src);
+        let col = "fn main() { ".len() + body.find(if what == "`break` value" { "{()" } else { "{" }).unwrap() + 1;
+        assert!(ds.iter().any(|d| d.line == 2 && d.col == col && d.msg == format!("unnecessary braces around {what}")), "{src}: {ds:?}");
+    }
+    for src in [
+        "#![deny(unused)] fn main() { if {true} {} }",
+        "#[deny(unused_braces)] fn main() { if {true} {} }",
+        "#![deny(warnings)] const N: u8 = {1}; fn main() { let _ = N; }",
+    ] {
+        assert!(s.check(src).iter().any(|d| d.msg.contains("unnecessary braces")), "{src}");
+    }
+    for src in [
+        "fn main() { if {true} {} }",
+        "#![deny(unused_braces)] #[allow(unused_braces)] fn main() { if {true} {} }",
+        "#![deny(unused_braces)] fn main() { if { let x = true; x } {} }",
+        "#![deny(unused_braces)] fn main() { if {\ntrue\n} {} }",
+        "#![deny(unused_braces)] fn main() { let _ = {0}; let _ = || {0}; let _ = [0; {1 + 2}]; }",
+        "#![deny(unused_braces)] fn main() { match {1} { _ => {()} } }",
+        "#![deny(unused_braces)] fn main() { if {return} {} }",
+        "#![deny(unused_braces)] fn main() { if unsafe {true} {} }",
+    ] {
+        let ds = s.check(src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn unused_lints_locate_initializers_and_safe_blocks_on_the_written_line() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    for (src, at, msg) in [
+        ("#![deny(unused_unsafe)] fn main() { unsafe { let _ = 1; } }", "unsafe {", "unnecessary `unsafe`"),
+        ("#![deny(unused)] fn main() { unsafe { let _ = true; } }", "unsafe {", "unnecessary `unsafe`"),
+        ("#![deny(unused_assignments)] fn main() { let mut x = 1; x = 2; drop(x); }", "1;", "assigned to `x`"),
+        ("#![deny(keyword_idents)] fn main() { let gen = 1; }", "gen", "keyword in the 2024 edition"),
+    ] {
+        let ds = s.check(src);
+        let col = src.find(at).unwrap() + 1;
+        assert!(ds.iter().any(|d| d.line == 1 && d.col == col && d.msg.contains(msg)), "{src}: {ds:?}");
+    }
 }
 
 /// unused_parens (#175), at rustc's places: denied by an item's own attribute (the issue's program, each of its five
