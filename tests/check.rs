@@ -18952,6 +18952,22 @@ fn main() { let _ = Entry::<u8, u16>::ID; }
 }
 
 #[test]
+fn later_receiver_constraints_settle_dependent_calls() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let src = include_str!("acg/deferred_receiver.rs");
+    for good in [src, include_str!("acg/static_option.rs")] {
+        let ds = check(good);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    // The two calls wait for the last push. Removing it leaves the
+    // receiver ambiguous, and choosing char gives mid a bool element.
+    for bad in [src.replace("v.push(4u32);", ""), src.replace("4u32", "'c'")] {
+        let ds = check(&bad);
+        assert!(!ds.is_empty(), "{bad}");
+    }
+}
+
+#[test]
 fn deferred_trait_receiver_keeps_assignment_inputs_distinct() {
     let src = r#"
 trait Store<A, B>: Sized { fn put(self, a: Option<A>, b: Option<B>) {} }
