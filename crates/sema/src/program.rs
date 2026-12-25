@@ -10462,10 +10462,13 @@ impl Program {
                 // (a bound of a trait of the program's holds by its impls; std's are not checked, but for std's fd
                 // traits of the prelude's impls that forward them, whose impls the prelude has all of: `impl<T: AsFd +
                 // ?Sized> AsFd for Arc<T>` is no `Arc<dyn Wake>`'s, so `w.wake()` of an `Arc<dyn Wake>` with `impl<W:
-                // AsFd> Wake for W` is the object's (signal-hook's `write.wake_readers()`))
+                // AsFd> Wake for W` is the object's (signal-hook's `write.wake_readers()`)); and for tr itself of a
+                // trait object of the program's trait, whatever tr is: `Arc<dyn Report>` is no Error by std's `impl<T:
+                // Error + ?Sized> Error for Arc<T>`, so `impl<E: Error> Report for E` is not its)
                 Certainty::all(bounds.iter().map(|(i, b)| match sol.get(*i).copied().flatten() {
                     Some(a) if self.user_traits.contains(b) => self.goal(a, b),
                     Some(a) if matches!(tr.as_bytes(), [.., b'F', b'd']) && b == tr && self.fd_forwarding_bound(tr, b_sid, a) => self.goal(a, b),
+                    Some(a) if b.path_tail().unwrap_or(b) == tr && self.own_object(a) => self.goal(a, tr),
                     _ => Certainty::Yes,
                 }))
             })),
