@@ -27092,3 +27092,13 @@ fn changed(mut v: Vec<u8>) { let row = |n: usize| n..n+2; let x = &v[row(0)]; v.
 fn main() {}
 "#, &[(2, "E0515"), (3, "E0515"), (4, "E0502")], "the receiver survives range and try lowering");
 }
+
+#[test]
+fn slice_comparison_requires_a_unique_rhs_for_empty_arrays() {
+    let ambiguous = "#[derive(PartialEq)]
+enum Val { A }
+impl PartialEq<u8> for Val { fn eq(&self, _: &u8) -> bool { false } }
+fn f(x: &[Val]) -> bool { x == [] }";
+    let err = Some((4, "type annotations needed"));
+    part118_cases(&[(ambiguous, err, err)]);
+}

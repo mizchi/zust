@@ -6313,7 +6313,11 @@ impl Cx<'_> {
             && self.prog.method(sid, "nth_back").is_none()
             && self.prog.method(sid, "next_back").is_some()
             && self.prog.fns_named("__exr_nth_back").is_some()
-            && !self.prog.fns_named("nth_back").is_some_and(|fs| fs.iter().any(|&c| self.prog.item_of.get(c as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)))
+            // A method on an unrelated iterator does not replace this
+            // receiver's default. Keep applicable extension methods.
+            && !self.prog.applicable_self_default_method(sid, method).is_some_and(|id|
+                self.prog.item_of[id as usize].is_some_and(|i| i < self.prog.prelude_from)
+                    && !self.struct_trait_out_of_scope(id, sid, method))
         {
             let it = match t {
                 Ty::Ref(true, _) => (*recv).clone(),
