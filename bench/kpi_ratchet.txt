@@ -10,11 +10,11 @@ edit one fn	205.756	0.5	cf5550ec
 check	12.832	0.5	d3406fbd
 cache	2015.0	0.5	cf5550ec
 LSP session	4.3565	1	cf5550ec
-traits check	2.3	0.5	d3406fbd
+traits check	2.278	0.5	31a016b4
 traits edit	257.794	0.5	cf5550ec
 crates no-op	3.337	2	a123d55a
 crates edit	13.599	0.5	a123d55a
-patterns check	8.097	0.5	d3406fbd
+patterns check	7.728	0.5	31a016b4
 patterns edit	209.015	0.5	cf5550ec
 rw errors no-op	5.016	2	cf5550ec
 rw errors edit-app	208.672	0.5	cf5550ec
