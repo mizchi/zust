@@ -11578,6 +11578,19 @@ impl Inf<'_> {
                 return result;
             }
         }
+        // Carry the element through pinned and boxed sequences before
+        // numeric fallback can turn a following Cell::get() into i32.
+        if matches!(n, "get_unchecked" | "get_unchecked_mut") && args.len() == 1
+            && let Some(mut receiver) = self.resolve(rv)
+        {
+            while let Ty::Ref(_, inner) = receiver {
+                receiver = *inner;
+            }
+            if let Some(Ty::Array(element, _) | Ty::Slice(element)) = prog.unchecked_index_pointee(receiver, n.ends_with("_mut")) {
+                let elem = self.known(*element);
+                return self.seq_method(rv, elem, n, tf, args);
+            }
+        }
         // (and `split_first` / `split_last` of a Vec, the prelude's `__exr_slice_<n>`: `Option<(&T, &[T])>` of its T,
         // bindgen's `input_headers.split_last()` of a `Vec<Box<str>>`, whose `header.clone().into()` is a String)
         if callee.is_none() && (matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut"
