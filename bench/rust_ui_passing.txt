@@ -8791,11 +8791,14 @@ check-pass	privacy/generic_struct_field_projection.rs
 run-pass	privacy/impl-privacy-cross-crate-1.rs
 run-pass	privacy/impl-privacy-cross-crate-2.rs
 check-pass	privacy/import-list-stem-visibility-issue-119126.rs
+compile-fail	privacy/imported-enum-is-private.rs
 compile-fail	privacy/inaccessible-private-fields-76077.rs
 compile-fail	privacy/inaccessible-private-fields-trailing-comma-149787.rs
 compile-fail	privacy/issue-111220-2-tuple-struct-fields-projection.rs
 compile-fail	privacy/issue-111220-tuple-struct-fields.rs
 build-pass	privacy/issue-117997.rs
+compile-fail	privacy/issue-11593.rs
+compile-fail	privacy/issue-119463.rs
 compile-fail	privacy/issue-13641.rs
 compile-fail	privacy/issue-17718-const-privacy.rs
 compile-fail	privacy/issue-29161.rs
@@ -8832,6 +8835,7 @@ compile-fail	privacy/private-impl-method.rs
 compile-fail	privacy/private-in-public-ill-formed.rs
 compile-fail	privacy/private-inferred-type-1.rs
 compile-fail	privacy/private-item-simple.rs
+compile-fail	privacy/private-method-cross-crate.rs
 compile-fail	privacy/private-method-inherited.rs
 run-pass	privacy/private-method-rpass.rs
 compile-fail	privacy/private-method.rs
@@ -8855,6 +8859,7 @@ run-pass	privacy/required-pub-in-blocks.rs
 check-pass	privacy/restricted/private-in-public.rs
 compile-fail	privacy/restricted/relative-2018.rs
 compile-fail	privacy/restricted/struct-literal-field.rs
+compile-fail	privacy/restricted/test.rs
 compile-fail	privacy/sealed-traits/false-sealed-traits-note.rs
 compile-fail	privacy/sealed-traits/private-trait-non-local.rs
 compile-fail	privacy/sealed-traits/private-trait.rs
@@ -8867,6 +8872,7 @@ compile-fail	privacy/suggest-making-field-public.rs
 compile-fail	privacy/suggest-new-projection-ice.rs
 compile-fail	privacy/trait-object-method-error.rs
 check-pass	privacy/trait_more_private_than_item.rs
+compile-fail	privacy/ufcs-cross-crate.rs
 compile-fail	privacy/union-field-privacy-1.rs
 compile-fail	privacy/union-field-privacy-2.rs
 compile-fail	privacy/unnameable_types.rs
@@ -8876,6 +8882,8 @@ check-pass	privacy/use-in-impl-scope-12729.rs
 compile-fail	privacy/useless-pub.rs
 check-pass	privacy/where-pub-type-impls-priv-trait.rs
 check-pass	proc-macro/allowed-signatures.rs
+compile-fail	privacy/xc-private-method.rs
+compile-fail	privacy/xc-private-method2.rs
 compile-fail	proc-macro/attribute.rs
 compile-fail	proc-macro/bad-projection.rs
 compile-fail	proc-macro/define-two.rs
