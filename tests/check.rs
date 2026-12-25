@@ -8039,6 +8039,18 @@ fn extending_with_copies_keeps_only_the_items_loans_after_the_call() {
         let ds = check(&good);
         assert!(ds.is_empty(), "{good}: {ds:?}");
     }
+    for input in ["[s, text.as_str()]", "&[s, text.as_str()]"] {
+        let array = format!("fn take<'a>(s: &'a str) -> Vec<&'a str> {{
+            let text = String::from(s);
+            let mut out = vec![];
+            out.extend({input});
+            out
+        }} fn main() {{}}");
+        let ds = check(&array);
+        assert!(ds.iter().any(|d| d.msg.contains("`text`") && d.msg.contains("E0515")), "{ds:?}");
+        let ds = check(&array.replace("text.as_str()", "s"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
     let leak = src.replace("let names = vec![s]", "let text = String::from(s); let names = vec![text.as_str()]");
     let ds = check(&leak);
     assert!(ds.iter().any(|d| d.msg.contains("`text`") && d.msg.contains("E0515")), "{ds:?}");
