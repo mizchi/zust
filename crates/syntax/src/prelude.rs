@@ -4996,6 +4996,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("split") && sc.has("split") && sc.any_text_match("split", |i| split_by_str_at(src, i)) {
         need.extend(["__exr_str_split_str", "Iterator"]);
     }
+    if need.contains("split") && (need.contains("next_back") || need.contains("rev") || need.contains("DoubleEndedIterator")) {
+        need.extend(["CharIndices", "DoubleEndedIterator", "next_back"]);
+    }
     if need.contains("Split") || need.contains("split") && sc.any_pre("split_char_set", &["split"], &|src| may_use_char_set(src, "split")) {
         need.extend(["__exr_str_split_chars", "Iterator", "next"]);
     }

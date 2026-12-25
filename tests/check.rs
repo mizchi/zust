@@ -20562,6 +20562,17 @@ fn main() {
 }
 
 #[test]
+fn skip_reverses_only_exact_size_double_ended_iterators() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let ds = check(include_str!("acg/reverse_skip_and_split.rs"));
+    assert!(ds.is_empty(), "{ds:?}");
+    for source in ["(0..5).filter(|x| *x != 3)", "(0..)"] {
+        let ds = check(&format!("fn main() {{ let _ = {source}.skip(1).next_back(); }}"));
+        assert!(ds.iter().any(|d| d.msg.contains("ExactSizeIterator")), "{source}: {ds:?}");
+    }
+}
+
+#[test]
 fn an_array_written_as_a_chain_argument_is_iterated_by_value() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     // (`.chain([s.len()])` and `.zip([n, n + 1])` iterate the array by value, with its owning iterator, whose
