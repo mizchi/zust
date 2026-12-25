@@ -24,8 +24,10 @@ fn always_drops(prog: &Program, ty: Ty, depth: u8) -> bool {
         Ty::Struct(id) => {
             let base = prog.base_of(id);
             let definition = &prog.structs[id as usize];
+            // (not one the borrow checker takes for Copy, whose moves it then does not record: an associated type of
+            // an impl's parameter, tower's `const fn called(fut: S::Future) -> Self { Self::Called { fut } }`)
             if definition.placeholder.is_some() {
-                return !prog.implements(ty, "Copy");
+                return !prog.implements(ty, "Copy") && !super::borrowck::is_copy(prog, ty, 0);
             }
             let name = &prog.structs[base as usize].name;
             if prog.unions.contains(name)

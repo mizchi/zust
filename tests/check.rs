@@ -1284,6 +1284,24 @@ fn const_drop_checks_live_values() {
     let enum_drop = check("enum E { A } impl Drop for E { fn drop(&mut self) {} } const VALUE: u32 = (E::A, 2).1;");
     assert_eq!(enum_drop.len(), 1, "{enum_drop:?}");
     assert!(enum_drop[0].msg.contains("destructor of `E`"), "{enum_drop:?}");
+    // (an associated type of an impl's parameter moved into the result: tower's `const fn called(fut: S::Future) ->
+    // Self { Self::Called { fut } }` of `impl<S: Service<Req>, Req> State<S, Req>`, a struct's literal, the value
+    // itself)
+    let moved = "trait Tr<R> { type A; }
+enum State<T: Tr<R>, R> { Called { fut: T::A }, Done(Option<R>) }
+impl<T: Tr<R>, R> State<T, R> {
+    const fn called(fut: T::A) -> Self { Self::Called { fut } }
+    const fn id(fut: T::A) -> T::A { fut }
+}
+struct W<T: Tr<u8>> { x: T::A }
+impl<T: Tr<u8>> W<T> {
+    const fn new(x: T::A) -> Self { Self { x } }
+}";
+    let diagnostics = check(moved);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (one a free fn drops is E0493 still)
+    let dropped = check("trait Tr<R> { type A; }\nconst fn dropped<T: Tr<u8>>(x: T::A) {}");
+    assert_eq!(dropped.iter().map(|d| (d.line, d.msg.contains("E0493"))).collect::<Vec<_>>(), [(3, true)], "{dropped:?}");
 }
 
 #[test]
