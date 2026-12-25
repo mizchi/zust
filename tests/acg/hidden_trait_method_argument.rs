@@ -57,6 +57,10 @@ mod syn {
     impl crate::quote::Token for Member {}
 }
 mod codegen {
+    use std::slice::*;
+    pub fn count(i: Iter<'_, u8>) -> usize {
+        i.count()
+    }
     use crate::syn::spanned::Spanned;
     pub struct A {
         pub rust_name: crate::syn::Member,
@@ -69,6 +73,7 @@ mod codegen {
     }
 }
 fn main() {
+    println!("{}", codegen::count([1u8, 2].iter()));
     codegen::A {
         rust_name: syn::Member,
     }

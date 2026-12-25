@@ -13904,6 +13904,20 @@ impl Program {
         self.self_default_method_inner::<true>(sid, name, |_| true, false)
     }
 
+    /// A nominal impl can be visible only speculatively through a glob.
+    /// Prefer the named trait when its blanket implementation applies.
+    pub fn named_blanket_over_glob(&self, sid: u32, name: &str, id: u32) -> Option<u32> {
+        if !self.blanket.contains_key(name) { return None; }
+        let tr = self.sigs[id as usize].impl_trait.as_deref()?;
+        if !self.tdb.user.contains(tr) || self.struct_trait_named(tr) { return None; }
+        self.self_default_method_matching(sid, name, |other| {
+            let sig = &self.sigs[other as usize];
+            other != id && sig.impl_trait.as_deref().or(sig.trait_of.as_deref())
+                .is_some_and(|tr| self.tdb.user.contains(tr) && self.struct_trait_named(tr) && !self.struct_trait_hidden(tr))
+                && self.blanket_applies(other, Ty::Struct(sid))
+        })
+    }
+
     /// Select a default or blanket method whose obligations can hold at the receiver.
     pub fn self_default_method_matching(&self, sid: u32, name: &str, allowed: impl FnMut(u32) -> bool) -> Option<u32> {
         self.self_default_method_inner::<false>(sid, name, allowed, false)

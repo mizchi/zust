@@ -7561,6 +7561,13 @@ impl Cx<'_> {
             // both give S a `foo` and only B is imported is B's, whichever impl the lookup took first. Kept for the
             // call, whose pick_overload would take the first of the impls' group again)
             let found = match found {
+                Some(id) if !explicit && self.user_code && !check_bound && prog.blanket.contains_key(&name)
+                    && !self.struct_trait_named_at(id, sid)
+                    && let Some(other) = prog.named_blanket_over_glob(sid, &name, id)
+                    && fits_pin(other, sid) && self.self_fits(other, receiver) => {
+                        self.keep_overload.set(Some(other));
+                        Some(other)
+                    }
                 Some(id) if !explicit && self.user_code && (!prog.own_src.is_empty() || prog.expanded_struct_trait_source.is_some())
                     && self.struct_trait_out_of_scope(id, sid, &name) => {
                     let visible = |c: u32| {

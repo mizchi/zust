@@ -11786,13 +11786,8 @@ impl Inf<'_> {
         if self.named_trait.is_none() && prog.blanket.contains_key(n)
             && let (Some(sid), Some(id)) = (sid, callee)
             && let Some(tr) = prog.sigs[id as usize].impl_trait.as_deref()
-            && prog.tdb.user.contains(tr) && prog.struct_trait_hidden(tr)
             && !self.body_root().is_some_and(|root| prog.sigs[root as usize].impl_trait.as_deref() == Some(tr))
-            && let Some(visible) = prog.self_default_method_matching(sid, n, |other| {
-                let sig = &prog.sigs[other as usize];
-                other != id && sig.impl_trait.as_deref().or(sig.trait_of.as_deref())
-                    .is_some_and(|name| prog.struct_trait_named(name) && !prog.struct_trait_hidden(name))
-            })
+            && let Some(visible) = prog.named_blanket_over_glob(sid, n, id)
         {
             callee = Some(visible);
         }
