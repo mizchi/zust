@@ -1,0 +1,11 @@
+[String; 2] from Vec<String>: TryFrom
+&[i32; 3] from &[i32]: TryFrom
+&mut [i32; 3] from &mut [i32]: TryFrom
+Box<[i32; 3]> from Box<[i32]>: TryFrom
+Box<[i32; 3]> from Vec<i32>: TryFrom
+[1, 2, 3]
+Err(["x", "y"])
+[4, 5, 6]
+[70, 8]
+[1, 2]
+Err([9])

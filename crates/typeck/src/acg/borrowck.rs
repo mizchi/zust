@@ -1008,7 +1008,8 @@ fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
                     traits.iter().any(|tr| tr == "Copy") && traits.iter().any(|tr| tr == "Clone")
                 }) && sd.args.iter().copied().all(part)
             } else {
-                // (std's ManuallyDrop<T> is Copy when T is, and the prelude's has no impl: its field says)
+                // (std's ManuallyDrop<T> is Copy when T is, and the prelude's has no impl: its field says; and std's
+                // derived Copy of iter::RepeatWith<F>, its closure's)
                 // (an instance the impl's where clause bindings exclude, `impl<T: Copy> Copy for S<T> where S<T>:
                 // Tr<Out = T>` of `S<u8>` whose `Out` is `S<u8>`: moved (issue-25700))
                 prog.impls.contains(&(base, "Copy".to_string())) && (base == sid || !prog.copy_impl_excluded(t))
@@ -1016,7 +1017,7 @@ fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
                     && (sd.args.is_empty() || prog.is_prelude_struct(base)
                         || !prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "Copy"))
                         || sd.args.iter().copied().all(part))
-                    || prog.structs[base as usize].name == "ManuallyDrop" && prog.is_prelude_struct(base)
+                    || matches!(prog.structs[base as usize].name.as_str(), "ManuallyDrop" | "__IterRepeatWith") && prog.is_prelude_struct(base)
             };
             has_copy && sd.fields.iter().all(|f| part(f.1))
                 && sd.variants.iter().all(|v| v.fields.iter().all(|f| part(f.1)))

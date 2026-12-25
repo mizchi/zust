@@ -314,6 +314,8 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "GetDisjointMutError" | "IntoInnerError" | "IntoStringError" | "JoinPathsError" | "LineWriter" | "NumBuffer"
             | "TrySendError" | "Vars" | "WriterPanicked" | "__FromBytesWithNulErrorKind" | "__FsTryLockError" | "__IoEmpty" | "ErrorKind"
             | "__IterOnceWith" | "__ProcOutput" | "c_void" | "Context" => Some(w),
+            // (and their Debug / Display / Error / io impls: not with every program that formats or reads)
+            "AllocError" | "__IoChain" | "__DbgPathList" | "__IterRepeatWith" => Some(w),
             // (an async body's stack and its thread's coroutine state: only with async)
             "__CoroOwner" | "__CoroTls" => Some(w),
             // (std::num's NonZero types: their impls only with them)
@@ -536,6 +538,17 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // wherever its trait is, and keeps its type, a `Cow<Path>`'s PathBuf with it)
         ["impl", "Debug", "for", "__CowPath"] => Some("__cow_path_debug"),
         ["impl", "B", "Sized", "Debug", "O", "Debug", "Debug", "for", "__CowOwned", "B", "O"] => Some("__cow_owned_debug"),
+        // (the len of a Take of iter::repeat / repeat_with: only for a program that has the source; the impl's owner,
+        // Take, is every adapter program's)
+        ["impl", "T", "Clone", "Take", "__IterRepeat", "T"] => Some("__IterRepeat"),
+        ["impl", "T", "F", "FnMut", "T", "Take", "__IterRepeatWith", "T", "F"] => Some("__IterRepeatWith"),
+        // (String's TryFrom of bytes and of a CString: only for a program that converts so (prelude::select), and has a
+        // CString for the second)
+        ["impl", "TryFrom", "Vec", "u8", "for", "String"] => Some("__string_try_from_bytes"),
+        [.., "IntoIterator", "for", "PathBuf"] => Some("__PathIter"),
+        ["impl", "TryFrom", "CString", "for", "String"] => Some("__string_try_from_cstring"),
+        // (a path's Components' comparisons: only for a program that has them and compares (prelude::select))
+        [.., "for", "Components"] if words.iter().any(|w| matches!(*w, "PartialEq" | "Eq" | "PartialOrd" | "Ord")) => Some("__components_cmp"),
         // (std's `impl From<u8> for ExitCode`: only for a program that converts or bounds by From / Into)
         ["impl", "From", "u8", "for", "ExitCode"] => Some("__exit_code_from"),
         ["impl", "T", "PartialEq", "U", "U", "PartialEq", .., "for", "Cow", "T"] | ["impl", "T", "PartialEq", "PartialEq", "for", "Cow", "T"] => Some("__cow_slice_eq"),
@@ -568,6 +581,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "Default", "Default", "for", "RefCell", "T"] => Some("__refcell_default"),
         ["impl", "T", "Default", "Default", "for", "Range", "T"] => Some("__range_default"),
         ["impl", "T", "Default", "for", "RepeatN", "T"] => Some("__repeat_n_default"),
+        ["impl", "T", "Default", "Default", "for", "LazyCell" | "LazyLock", "T"] => Some("__lazy_default"),
         // (Chain's and Fuse's own `default`, std's Default of them, which their zero is not: only for a program that
         // names one with Default)
         ["impl", "A", "Default", "B", "Default", "Chain", "A", "B"] | ["impl", "I", "Default", "Fuse", "I"] => Some("__iter_default"),

@@ -1229,7 +1229,7 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "TakeWhile" => (ITER, &["TakeWhile"]),
         "SkipWhile" => (ITER, &["SkipWhile"]),
         "Scan" => (ITER, &["Scan"]),
-        "Chain" => (&["iter::", "io::"], &["Chain"]),
+        "Chain" => (ITER, &["Chain"]),
         "Fuse" => (ITER, &["Fuse"]),
         "Cycle" => (ITER, &["Cycle"]),
         "StepBy" => (ITER, &["StepBy"]),
@@ -1254,6 +1254,9 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "__IterRepeat" => (NO, &["Repeat"]),
         "RepeatN" => (NO, &["RepeatN"]),
         "__IterSuccessors" => (NO, &["Successors"]),
+        "__IterOnceWith" => (ITER, &["OnceWith", "once_with"]),
+        "__IterRepeatWith" => (ITER, &["RepeatWith", "repeat_with"]),
+        "__IterFromFn" => (ITER, &["FromFn", "from_fn"]),
         "__IterEmpty" => (NO, &["Empty"]),
         "__FutReady" => (NO, &["Ready"]),
         "__FutPending" => (NO, &["Pending"]),
@@ -4671,6 +4674,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         if need.contains("__exr_path_cmp") || sc.has("components") || sc.has("Component") || sc.has("Components") || sc.has("path::Iter") || need.contains("__exr_path_strip_prefix")
             || sc.has("iter") && (sc.has("Path::") || sc.has("std::path") || sc.has("&Path"))
+            // (a PathBuf's IntoIterator by reference, `for part in &path_buf`)
+            || sc.has("PathBuf") && (sc.has("in &") || sc.has("IntoIterator") || sc.has("into_iter"))
         {
             need.extend(["components", "Component", "Components", "PrefixComponent", "__PathIter", "__PathComponents", "as_os_str",
                          "iter", "DoubleEndedIterator", "next_back", "FusedIterator"]);
@@ -5507,7 +5512,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (`io::repeat(byte)`: its reader, IoRepeat, not Iterator's `repeat`. Asked of the items' names first: a search of
     // the text for a word it does not have looks at every place of the word's rarest letter)
-    if need.contains("repeat") && sc.has("io") && sc.any("io_repeat", &|src| crate::lexer::may_have_module_function(src, "io", "repeat") && has_module_function(src, b"io", b"repeat")) {
+    // (and `io::Repeat` written as a type, ast_types' IoRepeat)
+    if (need.contains("repeat") && sc.has("io") && sc.any("io_repeat", &|src| crate::lexer::may_have_module_function(src, "io", "repeat") && has_module_function(src, b"io", b"repeat")))
+        || sc.has("io::Repeat")
+    {
         need.extend(["__exr_io_repeat", "IoRepeat", "Read", "read", "IoError", "Result"]);
     }
     let env_path = sc.has("env::");
@@ -5549,6 +5557,22 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("iter::") && (sc.has("Once") || sc.has("__I1")) {
         if sc.has("__I1") { need.insert("__I1"); }
         need.extend(["__IterOnce", "Iterator", "next"]);
+    }
+    // (`ascii::EscapeDefault` written as a type: the prelude's AsciiEscape (ast_types))
+    if sc.has("ascii::EscapeDefault") || sc.has("__AsciiEscDef") {
+        need.extend(["AsciiEscape", "Iterator", "next"]);
+        if sc.has("__AsciiEscDef") {
+            need.insert("__AsciiEscDef");
+        }
+    }
+    // (`iter::RepeatWith<F>` / `OnceWith<F>` / `FromFn<F>` written as types: the prelude's (ast_types), with no
+    // constructor call written)
+    if sc.has("iter::") {
+        for (w, owner) in [("RepeatWith", "__IterRepeatWith"), ("OnceWith", "__IterOnceWith"), ("FromFn", "__IterFromFn")] {
+            if sc.has(w) && sc.any(w, &|src| names_word(src, w)) {
+                need.extend([owner, "Iterator", "next"]);
+            }
+        }
     }
     if sc.has("iter::") && (sc.has("repeat") || sc.has("once") || sc.has("empty") || sc.has("successors") || sc.has("from_fn")) {
         need.extend(["Iterator", "next"]);
@@ -5696,6 +5720,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
+    }
+    // (io's Lines / Bytes / Chain named by their paths, `io::Lines<&[u8]>`: the prelude's types and their traits)
+    for (path, owner, tr) in [("io::Lines", "IoLines", "BufRead"), ("io::Bytes", "IoBytes", "Read"), ("io::Chain", "__IoChain", "Read")] {
+        if sc.has(path) {
+            need.extend([owner, tr, "Iterator", "next"]);
+        }
     }
     // (Read's `take(limit)` and the __IoTake it makes: only beside a `take`, which Iterator's and Option's are too,
     // and an io path, which std's Read is named through: not for a `Perm::Read` variant beside an iterator's take)
@@ -6048,6 +6078,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     {
         need.extend(["__iter_default", "default"]);
     }
+    // (std's Default of the lazy cells, `T::default` their function: with trait Default's declaration)
+    let lazy_default = (need.contains("LazyCell") || need.contains("LazyLock"))
+        && (need.contains("Default") || need.contains("default"));
+    if lazy_default {
+        need.extend(["Default", "default", "__lazy_default"]);
+    }
     let lock_default = (need.contains("Mutex") || need.contains("RwLock"))
         && (need.contains("Default") || need.contains("default"));
     if lock_default {
@@ -6080,7 +6116,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default || dyn_cmp_super;
     // (the gates that keep `trait Default`'s declaration without a comparison impl of the program's, and so whether
     // the prelude holds it: an impl of Default of the prelude's own needs it)
-    let default_exc = refcell_default || random_state_default || rc_default || repeat_n_default;
+    let default_exc = refcell_default || random_state_default || rc_default || repeat_n_default || lazy_default;
     let default_decl = cmp_impl || default_exc;
     let mut op_impls: Vec<&str> = user_impls.iter().map(String::as_str).filter(|t| OP_TRAITS.contains(t)).collect();
     // Generic operators need their trait declarations to type-check an operation without a concrete implementation.
@@ -6290,6 +6326,22 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 need.insert(gate);
             }
         }
+        cmp_impl = true;
+    }
+    // (String's TryFrom of bytes / of a CString, for a program that converts to a String by TryFrom / TryInto)
+    if ["try_from", "try_into", "TryFrom", "TryInto"].iter().any(|n| need.contains(n)) && sc.has("String") {
+        if sc.has("u8") {
+            need.extend(["__string_try_from_bytes", "FromUtf8Error", "from_utf8"]);
+        }
+        if need.contains("CString") {
+            need.extend(["__string_try_from_cstring", "IntoStringError", "into_string"]);
+        }
+    }
+    // (a path's Components compared, sorted or kept in a BTreeMap: their comparisons, with the traits' declarations)
+    if need.contains("Components")
+        && (cow_cmp(&mut sc) || ["<", ">", "cmp", "sort", "Ord", "BTree", "max", "min", "Eq"].iter().any(|t| sc.has(t)))
+    {
+        need.extend(["__components_cmp", "partial_cmp", "cmp", "eq", "__exr_ord_i32", "__exr_pord_code", "Ordering"]);
         cmp_impl = true;
     }
     let cow_from = ["From", "from", "Into", "into"].iter().any(|n| need.contains(n));
