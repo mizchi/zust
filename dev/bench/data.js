@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798158128744,
+  "lastUpdate": 1798158139586,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -604861,6 +604861,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9c95aa90b07de2a73cd1cb01126eb952b718c730"
         },
         "date": 1798153250210,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 99.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2621,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7613,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "baecfa1cf37ac3ae863c5ef22f12239def56d25b",
+          "message": "Skip object cache writes for unresolved and oversized call arguments (#2608)\n\nPart of #2496 and #2497.\n\nBoth test shards passed. The only crate ratchet failure, tokio[full] E0525, reproduces unchanged on the CI base c67edaaaf0. Tracked by #2606.",
+          "timestamp": "2026-12-25T07:55:07+09:00",
+          "tree_id": "46fe31abaea6a34a411829aa1f571221540c0d31",
+          "url": "https://github.com/mizchi/zust/commit/baecfa1cf37ac3ae863c5ef22f12239def56d25b"
+        },
+        "date": 1798158137927,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
