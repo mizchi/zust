@@ -6360,7 +6360,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             || sc.has("String as std::convert::TryFrom")
             || sc.any_pre("try_into_string", &["try_into"], &has_try_into_string);
         let bound = |sc: &mut PreludeScan, src: &str| ["TryFrom<", "TryFrom<std::", "TryFrom<alloc::"].iter().any(|p| sc.has(&format!("{p}{src}>")));
-        if sc.has("u8") && (named || bound(&mut sc, "Vec<u8>") || bound(&mut sc, "vec::Vec<u8>")) {
+        if named || bound(&mut sc, "Vec<u8>") || bound(&mut sc, "vec::Vec<u8>") {
             need.extend(["__string_try_from_bytes", "FromUtf8Error", "from_utf8"]);
         }
         if need.contains("CString") && (named || bound(&mut sc, "CString") || bound(&mut sc, "ffi::CString")) {
@@ -7094,7 +7094,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     let hd = &items()[h as usize].0;
                     hd.kind == ItemKind::TraitHeader
                         && hd.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).skip_while(|&w| w != "trait").nth(1) == Some("Read")
-                } && !*read_in_scope.get_or_insert_with(|| !sc.has("fn chain") && sc.any_pre("io_read_in_scope", &["Read"], &has_io_read_in_scope)) {
+                } && !*read_in_scope.get_or_insert_with(|| {
+                    !sc.any_pre("fn_chain", &["fn chain"], &has_fn_chain)
+                        && sc.any_pre("io_read_in_scope", &["Read", "io::prelude", "io::*"], &has_io_read_in_scope)
+                }) {
                     continue;
                 }
                 // (but ExactSizeIterator's own declaration for the ranges' `len`, whose impls are taken alone)
@@ -8111,9 +8114,15 @@ fn has_try_into_string(src: &str) -> bool {
         if src.as_bytes()[..at].last().is_some_and(word) || src.as_bytes().get(at + n.len()).is_some_and(word) {
             return false;
         }
-        let stmt = &src[src[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1)..at];
-        stmt.contains(": String") || stmt.contains("Result<String")
+        let stmt: String = src[src[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1)..at].split_whitespace().collect();
+        stmt.contains(":String") || stmt.contains("Result<String")
     })
+}
+
+/// Whether the source declares a fn `chain` (bytes' Buf::chain, tokio's AsyncReadExt::chain). (Not `fn chain_id`)
+fn has_fn_chain(src: &str) -> bool {
+    crate::lexer::match_indices_mm(src, "fn chain")
+        .any(|(at, n)| !src.as_bytes().get(at + n.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_'))
 }
 
 /// Whether an array is written as the argument of a `.chain(..)` / `.zip(..)` (x509-cert's `find(s, b).chain([s.len()])`):

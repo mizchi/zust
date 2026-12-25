@@ -966,6 +966,12 @@ pub(crate) fn is_proven_copy(prog: &Program, t: Ty) -> bool {
     copy_kind::<true>(prog, t, 0)
 }
 
+/// Whether t is a closure that holds a capture by reference (a pointer field)
+fn captures_by_ref(prog: &Program, t: Ty) -> bool {
+    matches!(t, Ty::Struct(c) if prog.closure_of_struct.contains_key(&prog.base_of(c))
+        && prog.structs[c as usize].fields.iter().any(|f| matches!(f.1, Ty::Ptr(..))))
+}
+
 fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
     if depth > 16 {
         return !STRICT;
@@ -1009,7 +1015,8 @@ fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
                 }) && sd.args.iter().copied().all(part)
             } else {
                 // (std's ManuallyDrop<T> is Copy when T is, and the prelude's has no impl: its field says; and std's
-                // derived Copy of iter::RepeatWith<F>, its closure's)
+                // derived Copy of iter::RepeatWith<F>, its closure's, for a closure that holds no reference: a capture
+                // by reference is a pointer field, by `&mut` too (`repeat_with(|| { n += 1; n })`, moved))
                 // (an instance the impl's where clause bindings exclude, `impl<T: Copy> Copy for S<T> where S<T>:
                 // Tr<Out = T>` of `S<u8>` whose `Out` is `S<u8>`: moved (issue-25700))
                 prog.impls.contains(&(base, "Copy".to_string())) && (base == sid || !prog.copy_impl_excluded(t))
@@ -1017,7 +1024,9 @@ fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
                     && (sd.args.is_empty() || prog.is_prelude_struct(base)
                         || !prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "Copy"))
                         || sd.args.iter().copied().all(part))
-                    || matches!(prog.structs[base as usize].name.as_str(), "ManuallyDrop" | "__IterRepeatWith") && prog.is_prelude_struct(base)
+                    || prog.structs[base as usize].name == "ManuallyDrop" && prog.is_prelude_struct(base)
+                    || prog.structs[base as usize].name == "__IterRepeatWith" && prog.is_prelude_struct(base)
+                        && !sd.fields.iter().any(|f| captures_by_ref(prog, f.1))
             };
             has_copy && sd.fields.iter().all(|f| part(f.1))
                 && sd.variants.iter().all(|v| v.fields.iter().all(|f| part(f.1)))

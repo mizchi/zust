@@ -9718,11 +9718,20 @@ impl Program {
             {
                 Some(true)
             }
-            // (std's derived Copy of iter::RepeatWith<F>: the closure's; the prelude's first argument is the item type)
+            // (std's derived Copy of iter::RepeatWith<F>: the closure's; the prelude's first argument is the item type.
+            // Not of a closure that holds a capture by reference, a pointer, `&mut` ones among them: `repeat_with(||
+            // { n += 1; n })` is not Copy)
             (Ty::Struct(sid), "Copy")
                 if base_name(t) == Some("__IterRepeatWith") && self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from) =>
             {
-                Some(self.structs[sid as usize].args.get(1).is_some_and(|&a| self.implements(a, "Copy")))
+                let by_ref = |c: u32| {
+                    let cs = &self.structs[c as usize];
+                    cs.fields.iter().any(|f| matches!(f.1, Ty::Ptr(..))) || cs.args.iter().any(|a| matches!(a, Ty::Ptr(..)))
+                };
+                Some(self.structs[sid as usize].args.get(1).is_some_and(|&a| {
+                    self.implements(a, "Copy")
+                        && !matches!(a, Ty::Struct(c) if self.closure_of_struct.contains_key(&self.base_of(c)) && by_ref(c))
+                }))
             }
             // (and `ManuallyDrop<T>` when T is, as std's `impl<T: Copy + ?Sized> Copy for ManuallyDrop<T>`: the prelude's
             // has no impl, a ManuallyDrop being moved bitwise as any value is)
