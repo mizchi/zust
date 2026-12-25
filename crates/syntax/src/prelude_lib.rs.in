@@ -6837,6 +6837,12 @@ impl<I: ExactSizeIterator, F: FnMut(&I::Item)> ExactSizeIterator for Inspect<I, 
         self.iter.len()
     }
 }
+impl<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Skip<I> {
+    fn next_back(&mut self) -> Option<I::Item> {
+        if self.iter.len() <= self.n { return None; }
+        self.iter.next_back()
+    }
+}
 impl<I: ExactSizeIterator> ExactSizeIterator for Skip<I> {
     fn len(&self) -> usize {
         self.iter.len().saturating_sub(self.n)
@@ -33843,6 +33849,23 @@ impl<F: FnMut(char) -> bool> Iterator for SplitFn<F> {
         }
         self.done = true;
         Some(rest)
+    }
+}
+
+impl<F: FnMut(char) -> bool> DoubleEndedIterator for SplitFn<F> {
+    fn next_back(&mut self) -> Option<&str> {
+        if self.done { return None; }
+        let end = self.len;
+        let mut chars = CharIndices { ptr: self.p, i: self.i, len: end };
+        while let Some((at, c)) = chars.next_back() {
+            if (self.f)(c) {
+                self.len = at;
+                let start = at + __exr_char_len_utf8::<()>(c);
+                return Some(__exr_sub::<()>(unsafe { self.p.add(start) }, end - start));
+            }
+        }
+        self.done = true;
+        Some(__exr_sub::<()>(unsafe { self.p.add(self.i) }, end - self.i))
     }
 }
 
