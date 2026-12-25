@@ -2374,6 +2374,27 @@ fn main() {
 }
 
 #[test]
+fn equality_between_different_instances_preserves_constructor_arguments() {
+    let source = r#"
+        struct Text<T>(T);
+        impl<A: AsRef<str>, B: AsRef<str>> PartialEq<Text<B>> for Text<A> {
+            fn eq(&self, rhs: &Text<B>) -> bool { self.0.as_ref() == rhs.0.as_ref() }
+        }
+        fn equal(x: &str, y: &Text<String>) -> bool {
+            &Text(x) == y && y == &Text(x) && &Text(x) != &Text(String::from("other"))
+        }
+        fn main() { assert!(equal("x", &Text(String::from("x")))); }
+    "#;
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&source.replace("B: AsRef<str>", "B: AsRef<str> + Copy"));
+    assert!(ds.iter().any(|d| d.msg.contains("String: Copy")), "{ds:?}");
+    let same = source.replace(", B: AsRef<str>", "").replace("Text<B>", "Text<A>");
+    assert!(!check(&same).is_empty());
+}
+
+#[test]
 fn eq_beside_another_fn_named_eq_is_partial_eqs() {
     // (`a == b` of a type with an associated `eq(a: &Self, b: &Self) -> Choice` beside its PartialEq impl, as
     // crypto-bigint's SignedInt has, or an inherent `eq(&self, ..) -> Choice`, calls PartialEq's eq: it panicked on

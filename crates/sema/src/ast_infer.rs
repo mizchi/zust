@@ -5091,6 +5091,12 @@ impl Inf<'_> {
                 k
             }
             "==" | "!=" => {
+                if adt && !self.prog.peq.is_empty()
+                    && let (Some(lhs), Some(rhs)) = (self.resolve(l), self.resolve(r))
+                    && self.prog.cross_instance_eq(lhs, rhs)
+                {
+                    return self.known(Ty::Bool);
+                }
                 let (fl, fr) = (self.find(l), self.find(r));
                 // (an object against a value of another type, `*a == 1` of an `a: &dyn Foo` with `trait Foo:
                 // PartialEq<i32>`: the supertrait's right-hand side, not one type)
