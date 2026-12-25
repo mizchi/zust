@@ -3156,7 +3156,12 @@ impl TraitDb {
         for e in pr.eqs.iter_mut() {
             e.1 = p.subst(e.1, inst);
         }
-        let mut cx = Cx { db: self, p, search: Search::default(), steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
+        // Compare the same application as the inferred bound. An impl
+        // with a different trailing argument does not meet the default.
+        let expand_trait_defaults = pr.args.as_ref().is_some_and(|args| !args.is_empty())
+            && p.has_trait_type_defaults(&pr.tr);
+        let search = Search { expand_trait_defaults, ..Search::default() };
+        let mut cx = Cx { db: self, p, search, steps: 0, strict: false, rigid_env: false, norm_depth: 0 };
         cx.solve_pred(FUEL, &pr)
     }
 }
