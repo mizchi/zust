@@ -12743,6 +12743,34 @@ fn main() {}
 }
 
 #[test]
+fn parser_blanket_impl_recovers_input_output_and_error_from_the_callable() {
+    let src = r#"
+trait Parser<I, O, E> {
+    fn next(&mut self, input: &mut I) -> Result<O, E>;
+    fn parse(&mut self, mut input: I) -> Result<O, E> { self.next(&mut input) }
+}
+impl<I, O, E, F: FnMut(&mut I) -> Result<O, E>> Parser<I, O, E> for F {
+    fn next(&mut self, input: &mut I) -> Result<O, E> { self(input) }
+}
+fn read(input: &mut u8) -> Result<u32, ()> { Ok(*input as u32) }
+fn wrap<I, O, E, F: Parser<I, O, E>>(f: F) -> impl Parser<I, O, E> { f }
+fn main() {
+    let _ = read.parse(4u8);
+    let _ = read.next(&mut 4u8);
+    let _ = wrap(wrap(read)).parse(4u8);
+    let _ = wrap(|i: &mut u8| read(i)).parse(4u8);
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let ds = check(&src.replace("wrap(wrap(read)).parse(4u8)", "wrap(read).parse(4u32)"));
+    assert!(ds.iter().any(|d| d.msg.contains("expected `u8`")), "{ds:?}");
+    let ds = check("trait T { fn apply(&mut self) {} } impl<F: FnMut(u8)> T for F {} fn f(_: u32) {} fn main() { f.apply() }");
+    assert!(!ds.is_empty(), "the argument of FnMut must match");
+}
+
+#[test]
 fn callable_blanket_impl_fills_unwritten_closure_inputs() {
     let source = r#"
 struct Uri;

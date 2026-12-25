@@ -5271,6 +5271,18 @@ impl Cx<'_> {
             // and of a `()`, block-buffer's `self.pos.zeroize()` of an `Eager`'s `type Pos = ()`)
             if !own && matches!(bsig.params.first(), Some(Ty::Ref(true, _))) && pt.is_some_and(|t| (scalar(t) || t == Ty::Unit) && holds(t)) {
                 let by_mut = paren(Expr::Ref(true, Box::new(Expr::clone(recv))));
+                // Probing an inserted &mut around a function item loses its
+                // signature. Apply the verified callable impl directly.
+                if let Some(ft @ Ty::Fn(f)) = pt && !f.is_unsafe && !f.foreign_abi && !f.variadic
+                    && self.fn_item(strip_paren(recv)).is_some()
+                    && bsig.impl_trait.as_deref().or(bsig.trait_of.as_deref())
+                        .is_some_and(|tr| prog.tdb.callable_blanket_matches(prog, ft, tr))
+                {
+                    self.fn_item_method_error(bid, ft, method)?;
+                    self.check_unsafe_call(bid, msp.start)?;
+                    let args: Vec<&Expr> = std::iter::once(&by_mut).chain(margs).collect();
+                    return self.call_fn(bid, None, &args, tf, expected, msp.at);
+                }
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(by_mut), method.to_string(), gargs.clone(), margs.clone(), msp));
                 return self.expr(ne, expected);
             }
@@ -13216,6 +13228,16 @@ impl Cx<'_> {
             if let Some(view) = crate::traits::standard_borrow_view(self.prog, st) && view != st {
                 candidates.push(vec![view]);
             }
+        }
+        // A blanket impl on a callable can determine its trait arguments
+        // through the Fn signature alone, e.g. F: FnMut(&mut I) -> Result<O, E>.
+        if (matches!(st, Ty::Fn(f) if !f.is_unsafe && !f.foreign_abi && !f.variadic) && !self.prog.fnptr_impls.iter().any(|(_, t)| t == tr)
+            || matches!(st, Ty::Struct(id) if self.prog.is_closure(self.prog.base_of(id))))
+            && let Some(&count) = self.prog.trait_ngen.get(tr)
+            && count > 1
+            && let Some(args) = self.prog.tdb.callable_receiver_trait_args(self.prog, st, tr, &vec![None; count - 1])
+        {
+            candidates.push(args);
         }
         for (receiver, args, generics) in self.prog.impl_targs.get(tr).into_iter().flatten() {
             let mut solution = vec![None; *generics];
