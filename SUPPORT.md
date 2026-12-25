@@ -5,7 +5,7 @@ directories named in the comment next to the number (`ui:`), or compile-fail (`c
 `bench/rust_ui.py` can ask zustc to handle (no nightly features, auxiliary crates that are proc macros or have nightly
 features, special flags or targets other than Linux x86-64), so 100% does not mean every test of a directory
 passes. They were measured
-<!-- measured -->2026-12-25, 68cd059<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
+<!-- measured -->2026-12-25, a5f8f2b<!-- /measured --> by CI on each push to main (bench.yml runs `bench/rust_ui.py`, then
 `scripts/update_readme.py` writes them here). The totals for each kind of test are in the
 [README](README.md#coverage-of-rustcs-test-suite), the subset of the language in prose is in
 [docs/language.md](docs/language.md), and the [reports](docs/reports/) explain each step.
@@ -80,7 +80,7 @@ alias); let chains, also in match guards; inline `const { .. }`, `&raw const` / 
 | area | pass tests | does not work yet |
 |---|---:|---|
 | the prelude (zustc's own small std; the list is below the table) | — | `std::panic::Location::caller` ([tracked-trait-obj](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/rfcs/rfc-2091-track-caller/tracked-trait-obj.rs)); `type_name` gives the type's short name, not its path ([type-name-intrinsic-usage-61894](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/typeck/type-name-intrinsic-usage-61894.rs)); `thread::park_timeout` ([park-timeout-wakeup-59020](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/tests/ui/std/park-timeout-wakeup-59020.rs)) |
-| async / await | <!-- ui:async-await -->99.2% (125 / 126) | an `async fn` runs at once and returns its value: it is not lowered to a state machine that `poll`s, and there is no executor or real `Waker`. Futures implemented and polled by hand work |
+| async / await | <!-- ui:async-await -->100.0% (126 / 126) | an `async fn` runs at once and returns its value: it is not lowered to a state machine that `poll`s, and there is no executor or real `Waker`. Futures implemented and polled by hand work |
 | threads | <!-- ui:threads-sendsync -->100.0% (58 / 58) | `thread::scope`; poisoning (a panic does not unwind). OS threads (pthreads) run in parallel: atomic `Arc` and atomics, `Mutex` / `Condvar` / `RwLock` / `Once` / `OnceLock` / `park` on futexes, `mpsc`, `thread_local!` per thread, `thread::Builder` |
 | iterators | <!-- ui:iterators -->100.0% (18 / 18) | `iter::empty()` cannot infer its item from the target |
 | FFI | <!-- ui:abi -->100.0% (47 / 47) | structs by value, other ABIs; scalars only |

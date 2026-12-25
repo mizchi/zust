@@ -2783,7 +2783,7 @@ impl Parser<'_> {
             let at = self.i;
             path = self.path(true)?;
             if !self.fragment {
-                constraint_check(&self.toks, &path, at)?;
+                constraint_check(&self.toks[..self.i], &path, at)?;
             }
         }
         if !self.eat_close_angle() {
@@ -3154,7 +3154,17 @@ impl Parser<'_> {
             let sub = if self.eat_punct("@") { Some(Box::new(self.pat_one()?)) } else { None };
             return Ok(Pat::Ident(r, m, n, sub));
         }
+        let start = self.i;
         let path = self.path(false)?;
+        if let [owner, _, ..] = path.segs.as_slice()
+            && !owner.args.is_empty() && !path.global
+            && (crate::types::Ty::prim(&owner.name).is_some() || owner.name == "str")
+            && let Some(arg) = self.toks[start..self.i].get(4)
+        {
+            // The first argument follows the builtin name and the three
+            // tokens of the turbofish opener.
+            return Err(format!("{}:{}: {}", arg.line, arg.col + 1, crate::ast_types::builtin_args_err(owner)));
+        }
         if self.is_punct("!") {
             self.i += 1;
             if path.literal_macro_name().is_some() {
@@ -4092,6 +4102,10 @@ impl Parser<'_> {
                     }
                     let guard = if self.eat_ident("if") { Some(self.expr(true)?) } else { None };
                     if let Err(error) = self.expect_punct("=>") {
+                        if guard.is_none() && self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "+" | "-" | "*" | "/" | "%" | ".")) {
+                            let t = &self.toks[start];
+                            return Err(format!("{}:{}: expected a pattern, found an expression", t.line, t.col + 1));
+                        }
                         // In a guard a path followed by a brace can start a
                         // struct literal. Report an invalid first field there.
                         if guard.is_some() && self.is_open("{")
@@ -4878,7 +4892,7 @@ impl Parser<'_> {
                 let st = self.i;
                 let t = if self.is_ident("dyn") || self.is_ident("for") { self.ty()? } else { self.ty_no_bounds()? };
                 if !self.fragment && let Ty::Path(None, p) = &t {
-                    constraint_check(&self.toks, p, st)?;
+                    constraint_check(&self.toks[..self.i], p, st)?;
                 }
                 if self.i > st + 1 {
                     let higher_ranked = binder.iter().any(|arg| matches!(arg, GArg::Lifetime(l)
@@ -5834,8 +5848,13 @@ fn no_end_err(toks: &[Tok], at: usize) -> String {
 /// E0229: `<I as Foo<A = Bar>>::A`, `where T<Bogus = Foo>: A`, an associated item's constraint where a path names a
 /// type, or a trait it is not a bound of. st: the path's first token
 fn constraint_check(toks: &[Tok], p: &Path, st: usize) -> R<()> {
-    if p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Bind(..)))) {
-        return Err(constraint_err(toks, st));
+    if let Some(name) = p.segs.iter().flat_map(|s| &s.args).find_map(|a| match a {
+        GArg::Bind(name, _) => Some(name),
+        _ => None,
+    }) {
+        let at = (st + 1..toks.len()).find(|&i| toks[i].kind == TokKind::Ident && toks[i].text == *name
+            && toks.get(i + 1).is_some_and(|next| matches!(next.text.as_str(), "=" | ":" | "<"))).unwrap_or(st);
+        return Err(constraint_err(toks, at));
     }
     Ok(())
 }

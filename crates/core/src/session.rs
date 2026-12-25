@@ -230,7 +230,7 @@ fn untag_lines(e: &str, shift: u32) -> String {
     let mut i = 0;
     while i < b.len() {
         // (a number followed by `:` and a digit, at the start or after `at ` / ` (at `)
-        let at_start = i == 0 || e[..i].ends_with("at ");
+        let at_start = i == 0 || b[i - 1] == b'\n' || e[..i].ends_with("at ");
         if at_start && b[i].is_ascii_digit() {
             let mut j = i;
             while j < b.len() && b[j].is_ascii_digit() {
@@ -8083,13 +8083,9 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
                         (Some(at), m) => format!("{}:{}: {m}", it.line + at.line as usize - 1, at.col + 1),
                     });
                 }
-                // (an `impl` result kept as written, its bindings what each instance's body is inferred with: `fn
-                // k<T>() -> impl Iterator<Item = u8> { std::iter::empty() }` is `Empty<u8>`)
-                let holed = f.sig.ret.as_ref().map(|t| match t {
-                    crate::parse::Ty::Impl(_) => t.clone(),
-                    _ => opaque_holes(t),
-                });
-                prog.opaque_generic.insert(id, std::sync::Arc::new((f.sig.params.clone(), f.block.clone(), f.sig.recv.is_some(), holed)));
+                // Keep nested bindings as well. Only the expected type used to
+                // infer the enclosing constructor needs holes for its opaques.
+                prog.opaque_generic.insert(id, std::sync::Arc::new((f.sig.params.clone(), f.block.clone(), f.sig.recv.is_some(), f.sig.ret.clone())));
                 prog.sigs[id as usize].ret = Ty::Param(crate::program::HOLE);
                 done[k] = true;
                 progress = true;
@@ -8098,7 +8094,7 @@ fn resolve_opaque(prog: &mut Program, src: &str, items: &[SrcItem]) -> R<()> {
             // (`-> Result<(), impl Debug>`: the declared type with a hole for each `impl`, which the body fills)
             // (`Self` in it, `Result<ScopeGuard<Self, impl FnMut(&mut Self)>, _>` (hashbrown's prepare_resize): the
             // name, which the env gives the impl's self type)
-            let decl = f.sig.ret.as_ref().filter(|t| !matches!(t, crate::parse::Ty::Impl(_))).and_then(|t| prog.opaque_decl(&opaque_holes(t), &env));
+            let decl = f.sig.ret.as_ref().filter(|t| !matches!(t, crate::parse::Ty::Impl(_))).and_then(|t| prog.opaque_decl(t, &env));
             // (`-> impl Iterator<Item = u32> { 0..3 }`: a range at the tail is a Range of the declared Item, so its
             // literals take that type)
             let decl = decl.or_else(|| {
@@ -12486,8 +12482,7 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
         }
         // (std's `Iterator<Item = X>` of a hidden type whose items are another type, `-> impl Iterator<Item = &mut str>`
         // of `self.0.iter_mut()` on a `Box<[u8]>` (iterators/rpit-method-chain-no-ice.rs))
-        if !user
-            && n == "Iterator"
+        if b.contains('=') && prog.bound_implies(n, &["Iterator"], false, 0)
             && !["Iterator", "IntoIterator"].iter().any(|n| prog.tdb.user.contains(*n))
             && let [(name, want)] = crate::ast_summary::assoc_bindings(b).as_slice()
             && name == "Item"
@@ -13011,7 +13006,9 @@ fn nested_opaque_bound_error(prog: &Program, src: &str, item: &SrcItem, ret: &cr
                             let base = &prog.structs[prog.base_of(sid) as usize].name;
                             let base = base.split('<').next().unwrap_or(base);
                             let args = &prog.structs[sid as usize].args;
-                            (base.rsplit("::").next() == Some(seg.name.as_str()) && args.len() == tys.len()).then(|| args.clone())
+                            let direct = base.rsplit("::").next() == Some(seg.name.as_str()) && args.len() == tys.len();
+                            let renamed = || prog.alias_renames_adt(&seg.name) == Some(prog.base_of(sid)) && tys.len() <= args.len();
+                            (direct || renamed()).then(|| args.clone())
                         }
                         _ => None,
                     });
@@ -14414,7 +14411,7 @@ fn first_trait_arity_error(src: &str, orig: &str, items: &[SrcItem], ext: &[bool
 /// ext: the dependencies' items (ext_items): their traits are read, their bounds not checked (their own builds did)
 fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
     let decl = trait_arities(src, items);
-    if !decl.values().any(|d| d.is_some_and(|(r, _)| r > 0)) {
+    if decl.is_empty() {
         return None;
     }
     let plural = |n: usize| if n == 1 { "generic argument" } else { "generic arguments" };
@@ -14456,6 +14453,10 @@ fn first_bound_arity_error(src: &str, orig: &str, items: &[SrcItem], ext: &[bool
                     let lifetime = lifetime_arg(b, t[p.0]);
                     // (`Type = ..`, `Type: ..`, and a generic associated type's `Assoc<'r> = ..` past its own arguments)
                     let mut q = p.0 + 1;
+                    // A constraint can use a turbofish too: Take<Item::<>: Bound>.
+                    if sym(q, b':') && sym(q + 1, b':') && sym(q + 2, b'<') {
+                        q += 2;
+                    }
                     if t[p.0].0 == 0 && sym(q, b'<') {
                         q = angle_parts(&t, b, q).map_or(q, |(_, close)| close + 1);
                     }
@@ -14702,6 +14703,18 @@ fn first_gat_use_error(prog: &Program, src: &str, orig: &str, items: &[SrcItem],
             if k >= 3 && sym(k - 1, b':') && sym(k - 2, b':') {
                 if w(k - 3) == "Self" && !(k >= 5 && sym(k - 4, b':') && sym(k - 5, b':')) {
                     tr = self_trait;
+                } else if !w(k - 3).is_empty() && !sums[i].fns.is_empty()
+                    && !(k >= 5 && sym(k - 4, b':') && sym(k - 5, b':'))
+                    && fn_body_start(text).is_none_or(|start| t[k].1 < start)
+                {
+                    // X::A in a signature. Look up the parameter's own bounds
+                    // (including where clauses), never a namesake in the body.
+                    let mut owners = const_generic_parameters(i, it, sums)
+                        .filter(|(param, _)| param == w(k - 3))
+                        .flat_map(|(_, bounds)| bounds)
+                        .map(|bound| bound.split('<').next().unwrap_or(bound).trim())
+                        .filter(|&owner| gats.contains_key(&(owner, name)));
+                    tr = owners.next().filter(|_| owners.next().is_none());
                 } else if sym(k - 3, b'>') {
                     if let Some(o) = opener(k - 3) {
                         if o + 2 == k - 3 && w(o + 1) == "Self" {
@@ -15907,7 +15920,7 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
     let unknown = |name: &str| {
         const BUILTIN: &[&str] = &[
             "cfg", "cfg_attr", "test", "ignore", "should_panic", "bench", "derive", "automatically_derived", "macro_export", "macro_use",
-            "proc_macro", "proc_macro_derive", "proc_macro_attribute", "allow", "warn", "deny", "forbid", "expect", "deprecated", "must_use",
+            "proc_macro", "proc_macro_derive", "proc_macro_attribute", "allow", "warn", "deny", "forbid", "expect", "deprecated", "must_use", "must_not_suspend",
             "link", "link_name", "link_ordinal", "no_link", "repr", "export_name", "link_section", "no_mangle", "used", "crate_name",
             "crate_type", "no_builtins", "no_main", "no_std", "no_implicit_prelude", "recursion_limit", "type_length_limit", "windows_subsystem",
             "inline", "cold", "no_builtins", "target_feature", "track_caller", "instruction_set", "doc", "path", "non_exhaustive", "panic_handler",
@@ -16138,6 +16151,20 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
             let start = head[..pos].rfind('\n').map_or(0, |i| i + 1);
             let col = head[start..pos].chars().count() + 1;
             return Some(format!("{line}:{col}: custom test frameworks are an unstable feature (E0658)"));
+        }
+        // The crate identity and limits are needed before macro expansion. Unlike an
+        // outer attribute, an inner name or type cannot use even concat!.
+        if matches!(name, "crate_name" | "crate_type" | "recursion_limit" | "type_length_limit")
+            && let Some(rhs) = crate::cfg::trim_trivia(input).strip_prefix('=')
+            && let value = crate::cfg::trim_trivia(rhs)
+            && matches!(crate::parse::parse_expr(value), Ok(Expr::Macro(..) | Expr::Path(..) | Expr::Block(..)))
+        {
+            let pos = crate::parse::pos_at(head, value.as_ptr().addr() - head.as_ptr().addr(), crate::parse::Pos { line: 1, col: 0 });
+            return Some(format!("{}:{}: attribute value must be a literal", pos.line, pos.col + 1));
+        }
+        if name == "inline" {
+            let pos = crate::parse::pos_at(head, name.as_ptr().addr() - head.as_ptr().addr(), crate::parse::Pos { line: 1, col: 0 });
+            return Some(format!("{}:{}: the `inline` attribute cannot be used on crates", pos.line, pos.col + 1));
         }
         // (the attribute macros an item takes, not a crate: `#![derive(Debug)]`)
         if matches!(name, "derive" | "test" | "test_case" | "bench" | "global_allocator") {
@@ -16691,6 +16718,24 @@ fn malformed_attr(src0: &str, expanded_lints: Option<&str>, split: &str, items: 
                 let configured = src0.contains("cfg_attr") && src0.lines().nth(line.saturating_sub(1))
                     .is_some_and(|l| l.contains('!') && !l.contains('#'));
                 if text[at..].starts_with("#[") || configured {
+                    // Diagnose malformed name-value input before looking
+                    // up the attribute. A block is an expression, but never
+                    // an attribute literal. A lone negation lacks an operand.
+                    if let Some(rhs) = crate::cfg::trim_trivia(input).strip_prefix('=') {
+                        let value = crate::cfg::trim_trivia(rhs);
+                        let issue = if value.strip_prefix('!').is_some_and(|v| crate::cfg::trim_trivia(v).is_empty()) || value.is_empty() {
+                            Some((input.len(), "expected expression, found `]`"))
+                        } else if value.starts_with('{') {
+                            Some((input.len() - value.len(), "attribute value must be a literal"))
+                        } else {
+                            None
+                        };
+                        if let Some((offset, msg)) = issue {
+                            let at = input.as_ptr().addr() - text.as_ptr().addr() + offset;
+                            let pos = crate::parse::pos_at(text, at, crate::parse::Pos { line: it.line as u32, col: 0 });
+                            return Some(format!("{}:{}: {msg}", pos.line, pos.col + 1));
+                        }
+                    }
                     let name_off = name.as_ptr() as usize - split.as_ptr() as usize;
                     let col = split[..name_off].rsplit('\n').next().unwrap_or("").chars().count() + 1;
                     return Some(format!("{line}:{col}: cannot find attribute `{name}` in this scope"));
@@ -28947,6 +28992,15 @@ fn summary_syntax_error(original: &str, src: &str, item: &SrcItem, message: &str
         let prefix = &text[..at];
         (item.line + prefix.matches('\n').count(), src[..item.start + at].rsplit('\n').next().unwrap_or("").chars().count() + 1)
     };
+    if message.ends_with("(E0109)") && let Some((_, rest)) = message.split_once("arguments are not allowed on builtin type `")
+        && let Some((name, _)) = rest.split_once('`')
+    {
+        let tokens = crate::lexer::tokenize(text.as_bytes());
+        if let Some(w) = tokens.windows(3).find(|w| &text[w[0].1..w[0].2] == name && &text[w[1].1..w[1].2] == "<") {
+            let (line, col) = locate(w[2].1);
+            return Some(format!("{line}:{col}: {message}"));
+        }
+    }
     if message.contains("unsupported type") && text.contains("derive") && text.contains('!') {
         // A macro in a field's type must expand before derive can
         // inspect the field. This also applies to tuple fields.
@@ -30490,6 +30544,14 @@ impl Session {
             if x.msg.ends_with("(E0408)") {
                 x.col = self.ctx.map.fix_col(x.line as u32, x.col.saturating_sub(1) as u32) as usize + 1;
             }
+            if x.msg.ends_with("(E0005)") && let Some(row) = src.lines().nth(x.line.saturating_sub(1))
+                && let Some((offset, _)) = row.char_indices().nth(x.col.saturating_sub(1))
+                && let Some(rest) = row[offset..].strip_prefix("let")
+            {
+                let start = rest.as_ptr().addr() - src.as_ptr().addr();
+                let pos = crate::parse::pos_at(src, skip_space(src.as_bytes(), start), crate::parse::Pos { line: 1, col: 0 });
+                (x.line, x.col) = (pos.line as usize, pos.col as usize + 1);
+            }
             if let Some(n) = x.msg.strip_prefix("cannot find value `").and_then(|r| r.split('`').next()) {
                 if let Some((l, c)) = macro_arg_at(src, x.line, x.col, n) {
                     x.line = l;
@@ -30768,6 +30830,7 @@ impl Session {
                                         }
                                     }
                                 }
+                                None if e.ends_with("(E0408)") => errs.extend(e.lines().map(str::to_owned)),
                                 None => errs.push(const_err_line(e, src, &a)),
                             }
                             ok = false;
@@ -40473,6 +40536,7 @@ const GATED: &[(&str, &str)] = &[
     ("fundamental", "fundamental"),
     ("move_size_limit", "large_assignments"),
     ("marker", "marker_trait_attr"),
+    ("must_not_suspend", "must_not_suspend"),
     ("no_core", "no_core"),
     ("optimize", "optimize_attribute"),
     ("patchable_function_entry", "patchable_function_entry"),
@@ -42258,28 +42322,6 @@ fn self_use_hidden(f: &ItemFn, me: &str, ret: &crate::parse::Ty) -> Option<crate
         return None;
     }
     fill(ret, &binds, 0)
-}
-
-/// `-> Result<(), impl Debug>`: the declared type with a hole for each `impl`, which the body fills
-fn opaque_holes(t: &crate::parse::Ty) -> crate::parse::Ty {
-    use crate::parse::{GArg, Ty as P};
-    match t {
-        P::Impl(_) => P::Infer,
-        P::Ref(l, m, i) => P::Ref(l.clone(), *m, Box::new(opaque_holes(i))),
-        P::Tuple(v) => P::Tuple(v.iter().map(opaque_holes).collect()),
-        P::Path(q, p) => {
-            let mut p = p.clone();
-            for s in &mut p.segs {
-                for a in &mut s.args {
-                    if let GArg::Ty(t) = a {
-                        *t = opaque_holes(t);
-                    }
-                }
-            }
-            P::Path(q.clone(), p)
-        }
-        t => t.clone(),
-    }
 }
 
 /// The program a workspace crate's last analysis kept at path, decoded on a thread (prog_prefetch)

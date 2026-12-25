@@ -2,11 +2,8 @@
 # bench/rust_ui.py leaves them out of the baseline and of "newly passing". Remove a line once zustc reports the
 # error the test is about.
 compile-fail	generic-associated-types/issue-74684-2.rs
-compile-fail	generics/generic-type-less-params-with-defaults.rs
 compile-fail	suggestions/dont-wrap-ambiguous-receivers.rs
 compile-fail	borrowck/cannot-return-ref-to-temporary-format-args.rs
-compile-fail	attributes/crate-type-macro-call.rs
-compile-fail	recursion/recursion_limit/invalid_macro.rs
 compile-fail	wf/wf-misc-methods-issue-28609.rs
 compile-fail	associated-types/hr-associated-type-projection-1.rs
 compile-fail	impl-trait/in-trait/default-body-type-err.rs
@@ -15,23 +12,16 @@ compile-fail	lint/issue-17718-const-naming.rs
 compile-fail	imports/unresolved-imports-used.rs
 compile-fail	imports/redundant-import-lang-prelude-attr.rs
 compile-fail	keyword/extern/keyword-extern-as-identifier-use.rs
-compile-fail	cfg/reserved-macro-names-rename.rs
 compile-fail	imports/issue-13404.rs
 compile-fail	simd/portable-intrinsics-arent-exposed.rs
-compile-fail	attributes/crate-name-macro-call.rs
-compile-fail	attributes/lint_on_root.rs
 compile-fail	associated-types/issue-59324.rs
 compile-fail	layout/issue-84108.rs
 compile-fail	typeck/issue-75889.rs
 compile-fail	extern/extern-crate-visibility.rs
 compile-fail	suggestions/impl-trait-missing-lifetime-gated.rs
-compile-fail	attributes/attr-eq-token-tree.rs
-compile-fail	attributes/unused-item-in-attr.rs
 compile-fail	conditional-compilation/cfg_accessible-unstable.rs
 compile-fail	const-generics/mgca/bad-type_const-syntax.rs
-compile-fail	lint/must_not_suspend/feature-gate-must_not_suspend.rs
 compile-fail	traits/const-traits/const_derives/derive-const-gate.rs
-compile-fail	traits/const-traits/partial/attr-gate.rs
 compile-fail	pattern/non-structural-match-types-cycle-err.rs
 compile-fail	pattern/non-structural-match-types.rs
 compile-fail	cast/ptr-to-trait-obj-drop-principal.rs
@@ -88,7 +78,6 @@ compile-fail	resolve/enums-are-namespaced-xc.rs
 compile-fail	resolve/issue-30535.rs
 compile-fail	resolve/issue-3907.rs
 compile-fail	resolve/privacy-struct-ctor.rs
-compile-fail	rust-2018/uniform-paths/cross-crate.rs
 compile-fail	structs/struct-variant-privacy-xc.rs
 compile-fail	typeck/suggest-trait-reexported-as-not-doc-visible.rs
 compile-fail	use/issue-18986.rs

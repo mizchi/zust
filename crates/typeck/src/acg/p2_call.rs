@@ -4570,6 +4570,44 @@ impl Cx<'_> {
                 self.try_into_hint = Some(t);
             }
         }
+        // Shared slice methods borrow the array behind Pin<Box<_>> or
+        // Pin<&_>. Make that deref explicit so the normal slice path
+        // records the borrow of the original place, including outer refs.
+        if matches!(method, "iter" | "len" | "is_empty") && margs.is_empty() && gargs.is_empty()
+            && self.explicit_trait.is_none()
+            && let Some(receiver_ty) = receiver_type
+            && let pin @ Ty::Struct(sid) = self.strip_refs(receiver_ty)
+            && self.prog.is_prelude_pin(sid)
+            && self.prog.self_method(sid, method).is_none()
+            && self.prog.self_default_method(sid, method).is_none()
+            && let Some(sequence @ (Ty::Array(..) | Ty::Slice(_))) = self.prog.unchecked_index_pointee(pin, false)
+        {
+            let mut place = paren(recv.clone());
+            let mut ty = receiver_ty;
+            while let Ty::Ref(_, inner) = ty {
+                place = Expr::Unary("*".into(), Box::new(place), msp);
+                ty = *inner;
+            }
+            let target = Expr::Unary("*".into(), Box::new(place), msp);
+            let call = self.keep_expr(Expr::MethodCall(Box::new(paren(target)), method.to_owned(), vec![], vec![], msp));
+            let Expr::MethodCall(place, ..) = call else { unreachable!() };
+            self.lets.insert(&**place as *const Expr as usize, sequence);
+            if let Expr::Paren(inner) = &**place {
+                self.lets.insert(&**inner as *const Expr as usize, sequence);
+            }
+            let result = self.expr(call, expected)?;
+            self.rg_alias_call(call, e);
+            if method == "iter" {
+                if !matches!(receiver_ty, Ty::Ref(..)) && !is_place_expr(recv) {
+                    self.bk_builtin_temp_borrow(e, recv, receiver_ty);
+                    self.rg_autoref_result(e, recv, receiver_ty, result.1, true);
+                } else {
+                    self.bk_builtin_recv(e, recv, false, true);
+                    self.rg_builtin(e, recv, result.1);
+                }
+            }
+            return Ok(result);
+        }
         // Lower unchecked indexing of arrays, slices, strings and Vecs through
         // ordinary indexing, while requiring an unsafe context.
         if matches!(method, "get_unchecked" | "get_unchecked_mut") && margs.len() == 1 {
@@ -8403,7 +8441,13 @@ impl Cx<'_> {
             self.ref_recv_apart_begin(recv_mark)
         } else {
             let split = (detached_collect || detached_enum_map).then_some(true).or_else(|| referent.then_some(false));
-            let apart = self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, split);
+            let apart = self.recv_apart_begin(id, recv_ty, recv_mark, via_deref, split).or_else(|| {
+                if self.bk_on() && !via_deref && let Expr::Struct(_, fields, None) = strip_paren(recv) {
+                    self.bk_literal_receiver_loans(id, sid, fields, recv_mark)
+                } else {
+                    None
+                }
+            });
             if apart.is_some() && copies_referent && !detached_enum_map && recv_is_place && self.bk.frames.len() == recv_mark.0 {
                 self.bk_referent_copies(e, recv_ty, recv_mark.1);
             }

@@ -804,6 +804,21 @@ fn main() {
 }
 
 #[test]
+fn nested_iterator_infers_the_other_branch_and_checks_inherited_items() {
+    let source = include_str!("acg/nested_iterator_return.rs");
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("None.into_iter()", "Some(1u16).into_iter()"),
+        source.replace("Values<Item = u8>", "Values<Item = u16>"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(format!("{diagnostics:?}").contains("E0271"), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn opaque_future_infers_inherited_output_binding() {
     let source = r#"
 use std::{future::{self, Future}, pin::Pin, task::{Context, Poll}};
@@ -1509,6 +1524,29 @@ fn main() {
 "#;
     let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     assert!(diagnostics.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{diagnostics:?}");
+}
+
+#[test]
+fn pinned_iteration_borrows_the_owner_and_preserves_element_lifetimes() {
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let valid = r#"
+use std::pin::Pin;
+fn from_owner(p: &Pin<Box<[u8; 2]>>) -> &u8 { p.iter().next().unwrap() }
+fn element<'a>(p: &Pin<Box<[&'a u8; 2]>>) -> &'a u8 { *p.iter().next().unwrap() }
+fn main() {}
+"#;
+    let diagnostics = check(valid);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for body in [
+        "let p = Box::pin([1u8, 2]); p",
+        "let p = Box::pin([1u8, 2]); let r = &p; r",
+        "Box::pin([1u8, 2])",
+    ] {
+        let diagnostics = check(&format!("fn bad() -> &'static u8 {{ {body}.iter().next().unwrap() }} fn main() {{}}"));
+        assert!(format!("{diagnostics:?}").contains("E0515"), "{diagnostics:?}");
+    }
+    let diagnostics = check("fn main() { let p = Box::pin([1u8]); let mut it = p.iter(); drop(p); let _ = it.next(); }");
+    assert!(format!("{diagnostics:?}").contains("cannot move out"), "{diagnostics:?}");
 }
 
 #[test]
@@ -3434,6 +3472,24 @@ fn generic_body_errors_with_cached_callers() {
 
 /// Errors in a closure's body are reported on the right line (even if it is not called), and disappear once fixed.
 /// Even after the checked mark is set, only the edited closure body is checked again
+#[test]
+fn callable_objects_require_compatible_arguments_and_output() {
+    for setup in [
+        "let f = |x: usize| x == 0;",
+        "fn is_zero(x: usize) -> bool { x == 0 } let f: fn(usize) -> bool = is_zero;",
+    ] {
+        let check = |target: &str| {
+            let src = format!("fn main() {{ {setup} let _ = &f as &dyn {target}; }}");
+            Session::new(Options { jobs: 1, ..Options::default() }).check(&src)
+        };
+        assert!(check("Fn(usize) -> bool").is_empty());
+        for (target, code) in [("Fn(u32) -> bool", "E0631"), ("Fn(usize) -> u64", "E0271")] {
+            let errors = check(target);
+            assert!(errors.iter().any(|d| d.msg.contains(code)), "{setup} {target}: {errors:?}");
+        }
+    }
+}
+
 #[test]
 fn closure_and_dyn_errors() {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/closures.rs"))
@@ -5708,6 +5764,32 @@ fn review100_capture_visibility_dyn_gat() {
 }
 
 #[test]
+fn attribute_values_and_crate_placement_report_the_original_error() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    for (src, line, col, message) in [
+        ("#![crate_type = make!()]\nmacro_rules! make { () => {\"lib\"} }\nfn main() {}", 1, 17, "attribute value must be a literal"),
+        ("#![crate_name =\n    concat!(\"a\", \"b\")]\nfn main() {}", 2, 5, "attribute value must be a literal"),
+        ("#![inline = \"\"]\nfn main() {}", 1, 4, "the `inline` attribute cannot be used on crates"),
+        ("#[my_attr = !]\nfn main() {}", 1, 14, "expected expression, found `]`"),
+        ("#[w = { extern crate alloc; }]\nfn main() {}", 1, 7, "attribute value must be a literal"),
+        ("#[crate_type = make!()]\nmacro_rules! make { () => {\"lib\"} }\nfn main() {}", 1, 1, "cannot find macro `make` in this scope"),
+    ] {
+        let errors = session.check(src);
+        assert!(errors.iter().any(|d| (d.line, d.col, d.msg.as_str()) == (line, col, message)), "{src}: {errors:?}");
+    }
+    for (src, message) in [
+        ("#![recursion_limit = concat!(\"1\", \"2\")]\nfn main() {}", "attribute value must be a literal"),
+        ("use ignore as cfg;\nfn main() {}", "name `cfg` is reserved in attribute namespace"),
+        ("#[must_not_suspend] struct No;\nfn main() {}", "the `must_not_suspend` attribute is an experimental feature"),
+    ] {
+        let errors = session.check(src);
+        assert!(errors.iter().any(|d| d.msg.contains(message)), "{src}: {errors:?}");
+    }
+    let valid = "#![crate_name = \"name\"]\n#![crate_type = \"lib\"]\n#[inline] pub fn f() {}";
+    assert!(session.check(valid).is_empty());
+}
+
+#[test]
 fn malformed_attribute_input() {
     // (a built-in attribute in a shape rustc cannot read, as rustc 1.100 reports it; a `cfg` predicate is read from
     // the source as written, as the configuring takes the attributes away)
@@ -5800,6 +5882,33 @@ fn crate_attribute_values() {
         Some((3, 15, "invalid `crate_type` value".into())),
     );
     assert_eq!(first("#![crate_name=\"valid\"]\n#![crate_type=\"bin\"]\nfn main() {}\n"), None);
+}
+
+#[test]
+fn generic_argument_errors_point_at_the_bad_path_or_argument() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));
+    let missing = "missing generics for associated type `Tr::A` (E0107)";
+    for arg in ["T", "'a"] {
+        let src = format!("trait Tr {{ type A<{arg}>; }}\nfn f<X: Tr>(_x: X::A) {{}}\nfn main() {{}}");
+        assert_eq!(first(&src), Some((2, 20, missing.into())));
+    }
+    let message = "trait takes 0 generic arguments but 1 generic argument was supplied (E0107)";
+    for (sig, col) in [("fn f(_x: &dyn Tr<u8>)", 15), ("fn f(_x: impl Tr<u8>)", 15), ("fn f<X: Tr<u8>>()", 9)] {
+        assert_eq!(first(&format!("trait Tr {{}}\n{sig} {{}}\nfn main() {{}}")), Some((2, col, message.into())));
+    }
+    for (src, line, col, msg) in [
+        ("type X = u32<i32>;", 1, 14, "type arguments are not allowed on builtin type `u32` (E0109)"),
+        ("struct Bar;\ntrait Foo { type A; }\nfn baz<I: Foo>(_x: &<I as Foo<A = Bar>>::A) {}", 3, 31, "associated item constraints are not allowed here (E0229)"),
+        ("struct S<T>(T);\nimpl<T> S<T> { fn m() {} }\nfn main() { S::<u8, u8>::m(); }", 3, 13, "struct takes 1 generic argument but 2 generic arguments were supplied (E0107)"),
+        ("struct S<'a>(&'a u8);\nfn f<'a>(_x: S<'a, 'a>) {}\nfn main() {}", 2, 14, "struct takes 1 lifetime argument but 2 lifetime arguments were supplied (E0107)"),
+        ("struct S<T, U = u8>(T, U);\nfn main() { let _: S; }", 2, 20, "missing generics for struct `S` (E0107)"),
+    ] {
+        assert_eq!(first(src), Some((line, col, msg.into())), "{src}");
+    }
+    assert_eq!(first("trait Tr { type A<T>; } fn f<X: Tr>(_: X::A<u8>) {} fn main() {}"), None);
+    assert_eq!(first("trait Tr { type A; } fn f(_: impl Tr<A::<>: Copy>) {} fn main() {}"), None);
+    assert_eq!(first("trait Tr { type A; } fn f<X: Tr<A = u8>>(_: X::A) {} fn main() {}"), None);
 }
 
 #[test]
@@ -9373,7 +9482,7 @@ fn integer_ranges_in_exhaustiveness_and_usefulness() {
 
     let guarded = "fn main() { match 0u8 { 0..128 => {}, 128..=255 if true => {} } }";
     let errors = check(guarded);
-    assert!(errors.iter().any(|d| d.msg.contains("non-exhaustive patterns: `128`")), "{errors:?}");
+    assert!(errors.iter().any(|d| d.msg.contains("non-exhaustive patterns: `128_u8..=u8::MAX`")), "{errors:?}");
 
     let unreachable = "#![deny(unreachable_patterns)]\nfn main() { match -1i8 { -4..=4 => {}, -2..=2 => {}, _ => {} } }";
     let errors = check(unreachable);
@@ -9429,6 +9538,30 @@ fn range_patterns_need_ordered_constant_endpoints() {
 }
 
 #[test]
+fn missing_patterns_describe_whole_gaps_and_all_alternatives() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let mut check = |src: &str| s.check(&format!("{src}\nfn main() {{}}"));
+    for (src, line, col, message) in [
+        ("fn f(x: u8) {\n    match x { 0..=100 => {} 102..=255 => {} }\n}", 2, 11, "non-exhaustive patterns: `101_u8` not covered (E0004)"),
+        ("fn f(x: u8) { match x { 1 => (), 4..=30 => (), 100..=200 => () } }", 1, 21, "non-exhaustive patterns: `0_u8`, `2_u8..=3_u8`, `31_u8..=99_u8` and 1 more not covered (E0004)"),
+        ("fn f(v: &[u8]) {\n    let [a, b] = v;\n}", 2, 9, "refutable pattern in local binding: `&[]`, `&[_]` and `&[_, _, _, ..]` not covered (E0005)"),
+        ("const A: u8 = 1;\nfn f() {\n    let A = 2u8;\n}", 3, 9, "refutable pattern in local binding: `0_u8` and `2_u8..=u8::MAX` not covered (E0005)"),
+        ("fn f(x:u8) {\n    match x {\n        u8::<u8>::MAX => (), _ => () } }", 3, 14, "type arguments are not allowed on builtin type `u8` (E0109)"),
+        ("fn f(x: i32) {\n    match x { 1 + 1 => (), _ => () }\n}", 2, 15, "expected a pattern, found an expression"),
+        ("fn f(x: &[u8]) {\n    match x.len() { x.len() => (), _ => () }\n}", 2, 21, "expected a pattern, found an expression"),
+    ] {
+        let ds = check(src);
+        assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((line, col, message)), "{src}");
+    }
+    let ds = check("enum E { A(u8), B(u8) }\nfn f(e: E) {\n    match e {\n        E::A(x) | E::B(y) => ()\n    }\n}");
+    assert_eq!(ds.len(), 2, "{ds:?}");
+    for (d, (col, name)) in ds.iter().zip([(9, "y"), (19, "x")]) {
+        assert_eq!((d.line, d.col), (4, col));
+        assert_eq!(d.msg, format!("variable `{name}` is not bound in all patterns (E0408)"));
+    }
+}
+
+#[test]
 fn unreachable_slice_patterns() {
     // (rustc 1.100 under deny(unreachable_patterns): a slice pattern of `[T]` covered by the arms before it, by length
     // and elements; `[x, ..]` covers every length from 1 on)
@@ -9445,7 +9578,7 @@ fn unreachable_slice_patterns() {
     assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[u8]) {\n    match s {\n        b\"X\" => {}\n        b\"A\" | b\"B\" => {}\n        b\"B\" => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(6));
     assert_eq!(first("#![deny(unreachable_patterns)]\nconst AB: &[u16] = &[65, 66];\nfn f(s: &[u16]) {\n    match s {\n        AB => {}\n        [65, 66] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(6));
     assert_eq!(first("#![deny(unreachable_patterns)]\nconst BYTES: [u8; 2] = [65, 66];\nfn f(s: [u8; 2]) {\n    match s {\n        [65, 66] => {}\n        BYTES => {}\n        _ => {}\n    }\n}\nfn main() { f([0, 0]); }\n"), un(6));
-    assert_eq!(first("fn f(s: &[u8]) {\n    match s {\n        b\"\" => {}\n    }\n}\nfn main() { f(&[]); }\n"), Some((2, "non-exhaustive patterns: `&[_]` not covered (E0004)".to_string())));
+    assert_eq!(first("fn f(s: &[u8]) {\n    match s {\n        b\"\" => {}\n    }\n}\nfn main() { f(&[]); }\n"), Some((2, "non-exhaustive patterns: `&[_, ..]` not covered (E0004)".to_string())));
 }
 
 #[test]
@@ -18400,6 +18533,21 @@ fn lifetime_dependent_self_predicates_and_private_uninhabited_fields() {
     for (src, code) in [(stream.replace("where Self:Source", ""), "cannot find associated type"), (hidden.to_owned(),"E0004"), (pin.to_owned(),"E0004")] {
         let ds = check(&src);
         assert!(ds.iter().any(|d| d.msg.contains(code)), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn inferred_callable_cast_requires_the_closures_signature() {
+    let check = |src: &str| Session::new(Options { edition: 2024, jobs: 1, ..Options::default() }).check(src);
+    let src = include_str!("acg/callable_cast_output.rs");
+    assert!(check(src).is_empty());
+    for bad in [
+        src.replace("|at| data.get(at).copied()", "|_: usize| 0u8"),
+        src.replace("|at| data.get(at).copied()", "|_: u8| Some((1u32, 2u32))")
+            .replace("as &dyn Fn(usize)", "as &dyn Fn(u8)"),
+    ] {
+        let errors = check(&bad);
+        assert!(errors.iter().any(|d| d.msg.contains("mismatched types")), "{errors:?}");
     }
 }
 
