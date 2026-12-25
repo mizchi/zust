@@ -6,9 +6,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+# (a new push to a pull request replaces the run of the one before. Not on main: it moves more often than a run takes
+# with its wait for runners, so each push cancelled the run before it and none tested main (92 in a row on 2026-12-24
+# and 25), and what broke main showed in the pull requests alone. A run on main goes to its end; GitHub keeps one pending
+# at most, the newest)
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always

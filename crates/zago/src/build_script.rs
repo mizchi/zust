@@ -520,6 +520,24 @@ impl<'a> Runner<'a> {
         self.ids.borrow().get(a).cloned().unwrap_or_else(|| file_fp(a))
     }
 
+    /// Host artifacts default to level zero even for a release target.
+    /// Package overrides take priority over the host build override.
+    fn host_opt_level(&self, n: Node) -> R<String> {
+        use crate::toml::{get, Value};
+        let pkg = &self.g.pkgs[n.0];
+        let profile = if self.release { "release" } else { "dev" };
+        let lookup = |name: &str| get(&self.g.profiles, &[profile, "package", name, "opt-level"]);
+        let value = lookup(&pkg.m.name)
+            .or_else(|| if pkg.member { None } else { lookup("*") })
+            .or_else(|| get(&self.g.profiles, &[profile, "build-override", "opt-level"]));
+        match value {
+            None => Ok("0".into()),
+            Some(Value::Integer(n @ 0..=3)) => Ok(n.to_string()),
+            Some(Value::String(s)) if matches!(s.as_str(), "s" | "z") => Ok(s.clone()),
+            _ => Err(format!("invalid opt-level for `{}` in profile `{profile}`", pkg.m.name)),
+        }
+    }
+
     fn compile_rustc(&self, n: Node, script: &Path, dir: &Path, closure: &[Node], outs: &BTreeMap<Node, Option<Output>>) -> R<PathBuf> {
         let deps_dir = self.out.join("build").join("deps");
         let art = self.host_libs_rustc(closure, outs)?;
@@ -528,7 +546,9 @@ impl<'a> Runner<'a> {
         mkdir(&rd)?;
         let exe = rd.join("build-script-build");
         let mut c = rustc_command(self.g.pkgs[n.0].member);
-        c.args(["--crate-name", "build_script_build", "--edition", &pk.edition, "--crate-type", "bin", "--emit=link", "--cap-lints", "allow", "-C", "opt-level=0", "-o"]).arg(&exe);
+        c.args(["--crate-name", "build_script_build", "--edition", &pk.edition, "--crate-type", "bin", "--emit=link", "--cap-lints", "allow"]);
+        let da = if self.release { "debug-assertions=off" } else { "debug-assertions=on" };
+        c.args(["-C", &format!("opt-level={}", self.host_opt_level(n)?), "-C", da, "-o"]).arg(&exe);
         c.arg("-L").arg(format!("dependency={}", deps_dir.display()));
         for f in &self.r.nodes[&n].features {
             c.args(["--cfg", &format!("feature=\"{f}\"")]);
@@ -647,10 +667,10 @@ impl<'a> Runner<'a> {
             Some(d) if !d.is_empty() => script_out.replace(d.as_str(), "$OUT_DIR"),
             _ => script_out,
         };
-        // (debug assertions as cargo's profile has them: off in a release build, although the host code is built at
-        //  opt-level 0, where rustc turns them on)
+        // An optimization override must not implicitly toggle debug assertions.
+        let opt = format!("opt-level={}", self.host_opt_level(m)?);
         let da = if self.release { "debug-assertions=off" } else { "debug-assertions=on" };
-        let h = hash(&[&rustc_id(), &self.g.pkgs[m.0].id, &feats.join(","), &deps_fp.join(","), &script_out, &out_fp, da]);
+        let h = hash(&[&rustc_id(), &self.g.pkgs[m.0].id, &feats.join(","), &deps_fp.join(","), &script_out, &out_fp, da, &opt]);
         let pm = lib.is_proc_macro();
         let file = deps_dir.join(format!("lib{}-{h}.{}", lib.name, if pm { "so" } else { "rlib" }));
         // (rustc's dep-info: the files it read outside the package, `include_str!("../../shared.txt")`, count too)
@@ -679,7 +699,7 @@ impl<'a> Runner<'a> {
         if !fresh {
             let mut c = rustc_command(self.g.pkgs[m.0].member);
             c.args(["--crate-name", &lib.name, "--edition", &lib.edition, "--crate-type", if pm { "proc-macro" } else { "lib" }, "--emit=link,dep-info", "--cap-lints", "allow"]);
-            c.args(["-C", "opt-level=0", "-C", da, "-C", &format!("metadata={}", b.h), "-C", &format!("extra-filename=-{}", b.h), "--out-dir"]).arg(deps_dir);
+            c.args(["-C", &opt, "-C", da, "-C", &format!("metadata={}", b.h), "-C", &format!("extra-filename=-{}", b.h), "--out-dir"]).arg(deps_dir);
             c.arg("-L").arg(format!("dependency={}", deps_dir.display()));
             // (the target directory's path, under which are the OUT_DIR files it includes, as one name: the library
             //  is then the same file in every project, and one from the store fits the dependents built here)
@@ -1254,7 +1274,12 @@ fn rustc_id() -> String {
 fn run_rustc(mut c: Command, what: &str) -> R<()> {
     let o = c.output().map_err(|e| format!("rustc ({what}): {e}"))?;
     if !o.status.success() {
-        return Err(format!("rustc could not compile {what}:\n{}", tail(&String::from_utf8_lossy(&o.stderr))));
+        let mut message = format!("rustc could not compile {what} ({})", o.status);
+        if !o.stderr.is_empty() {
+            message.push_str(":\n");
+            message.push_str(&tail(&String::from_utf8_lossy(&o.stderr)));
+        }
+        return Err(message);
     }
     Ok(())
 }

@@ -379,9 +379,9 @@ test by test (`cratebench/test_result.md`). fnv, rustc-hash, cfg-if, adler2 and 
   type chooses (`let x: u16 = s.get()`), and a bound does when the impls' arguments are concrete; an impl's trait
   arguments are not kept per method (FnSig has the trait's name only), so a generic one (`AsMut<[Target]>`) cannot
   be matched against the bound.
-- The remaining dev-dependency builds for hex and itoa fail in clap and ciborium respectively.
-  The first errors from the locked graphs are in `cratebench/test_result.md`. Compare them again
-  with `python3 cratebench/test.py hex itoa --write` as #200 advances.
+- All 11 itoa tests match Cargo and are covered by the cratebench CI check. The hex dev-dependency
+  build reaches Criterion's parallel sort on a boxed slice (#200). Refresh its row with
+  `python3 cratebench/test.py hex --write` after resolving the remaining failures.
 - Smaller gaps found on the way: inherent impls on instances of one type (associated fns, implicit `Sized`: #201),
   an integer literal's type from a later use (#202), a Cursor seek past `i64::MAX` (#203), `Read` / `BufRead`
   through `&mut &[u8]` (#173), and items the hoister misses (#198).

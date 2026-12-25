@@ -5027,6 +5027,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("match_indices") {
         need.extend(["__exr_str_match_indices", "__exr_str_match_indices_fn", "__MatchIndicesFn", "Iterator", "next"]);
     }
+    if need.contains("__MatchIndicesFn") && (need.contains("next_back") || need.contains("rev") || need.contains("DoubleEndedIterator")) {
+        need.extend(["CharIndices", "DoubleEndedIterator", "next_back"]);
+    }
     if need.contains("split_inclusive") {
         need.extend(["__exr_str_split_inclusive", "__exr_str_split_inclusive_char", "__exr_str_split_inclusive_fn", "__SplitInclusiveStr", "__SplitInclusiveFn", "Iterator", "next"]);
     }
@@ -6334,7 +6337,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.insert("__rc_as_deref");
     }
     if need.contains("as_deref") {
-        need.extend(["Deref", "deref", "__exr_option_as_deref"]);
+        need.extend(["Deref", "deref", "__exr_option_as_deref", "__exr_result_as_deref"]);
     }
     if need.contains("__pin_from_box") {
         op_impls.push("From");

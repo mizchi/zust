@@ -1428,9 +1428,12 @@ impl<'p> Solver<'p> {
     }
     /// The generic fns' values that calls through them gave all their types: the instance's fn pointer
     pub fn finish_gen_fns(&mut self) {
+        self.finish_gen_fns_from(0);
+    }
+    pub(crate) fn finish_gen_fns_from(&mut self, start: usize) {
         let iv = self.intrinsic_vals.clone();
         let intrinsic: Vec<u32> = iv.into_iter().map(|v| self.find(v)).collect();
-        for k in 0..self.gen_fns.len() {
+        for k in start..self.gen_fns.len() {
             let (v, _, Some((ps, rv))) = self.gen_fns[k].clone() else { continue };
             let r = self.find(v);
             if self.shape[r as usize].is_some() || intrinsic.contains(&r) {
@@ -1875,6 +1878,15 @@ impl<'p> Solver<'p> {
                     }
                     return None;
                 };
+                // Several impls can share an ADT head but have different
+                // concrete arguments. Do not bake the first impl's output
+                // into a closure capture while the receiver is still open.
+                if def.ngen == 0 && defs.clone().any(|other| other.trait_name == def.trait_name && other.self_ty != def.self_ty) {
+                    if !self.known_in_full(v, 0) { return None; }
+                    let receiver = self.resolve(v)?;
+                    let value = prog.assoc_of(receiver, qualified)?;
+                    return Some(self.known(value));
+                }
                 let Ty::Struct(ssid) = def.self_ty else { return None };
                 let sargs = prog.structs[ssid as usize].args.clone();
                 let vars = self.adt_vars_of(st, l);

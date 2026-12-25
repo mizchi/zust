@@ -6,8 +6,8 @@ name: KPI (realworld)
 # counts are checked against their ceilings in bench/kpi_ratchet.txt (one above its ceiling is a ::warning::), and the
 # ceilings main measures below by more than their tolerance are lowered, in a commit on main that skips CI.
 #
-# Its own concurrency group, which a new push does not cancel (kpi.yml's does): main moves more often than every 15
-# minutes, and a run cancelled each time would never measure. GitHub keeps one run pending at most, the newest.
+# Its own concurrency group, which a new push does not cancel (nor does it kpi.yml's on main): main moves more often than
+# every 15 minutes, and a run cancelled each time would never measure. GitHub keeps one run pending at most, the newest.
 on:
   push:
     branches: [main]

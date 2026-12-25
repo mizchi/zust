@@ -504,6 +504,13 @@ pub fn __exr_option_as_deref<T: Deref>(option: &Option<T>) -> Option<&T::Target>
     }
 }
 
+pub fn __exr_result_as_deref<T: Deref, E>(result: &Result<T, E>) -> Result<&T::Target, &E> {
+    match result {
+        Ok(value) => Ok(Deref::deref(value)),
+        Err(error) => Err(error),
+    }
+}
+
 // (`r.as_deref()` / `r.as_deref_mut()` of a Result: what its Ok value derefs to, the error by reference
 // (parking_lot_core's build script, `match env::var("..").as_deref() { Ok("1") => .. }`). An overload for each
 // kind of Ok value, as an Option's above)
@@ -31734,6 +31741,24 @@ impl<F: FnMut(char) -> bool> Iterator for __MatchIndicesFn<F> {
     }
 }
 
+impl<F: FnMut(char) -> bool> DoubleEndedIterator for __MatchIndicesFn<F> {
+    fn next_back(&mut self) -> Option<(usize, &str)> {
+        let mut it = CharIndices { ptr: self.p, i: self.i, len: self.len };
+        while let Some((k, c)) = it.next_back() {
+            let n = self.len - k;
+            self.len = k;
+            let hit = match &self.set {
+                Some(set) => set.contains(&c),
+                None => (self.f)(c),
+            };
+            if hit {
+                return Some((k, __exr_sub::<()>(unsafe { self.p.add(k) }, n)));
+            }
+        }
+        None
+    }
+}
+
 fn __exr_str_match_indices_fn<G, F: FnMut(char) -> bool>(s: &str, f: F) -> __MatchIndicesFn<F> {
     __MatchIndicesFn { p: s.as_ptr(), len: s.len(), i: 0, f: f, set: None }
 }
@@ -31783,6 +31808,15 @@ impl<F: FnMut(char) -> bool> Iterator for __MatchesFn<F> {
     type Item = &str;
     fn next(&mut self) -> Option<&str> {
         match self.0.next() {
+            Some((_, m)) => Some(m),
+            None => None,
+        }
+    }
+}
+
+impl<F: FnMut(char) -> bool> DoubleEndedIterator for __MatchesFn<F> {
+    fn next_back(&mut self) -> Option<&str> {
+        match self.0.next_back() {
             Some((_, m)) => Some(m),
             None => None,
         }

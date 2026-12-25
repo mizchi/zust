@@ -195,5 +195,5 @@ pub(super) fn check(prog: &Program, bk: &Bk, nblocks: usize, probe: bool) -> Opt
     }
     let (local, sp) = first?;
     let ty = prog.tn(bk.locals[local].ty).replace('#', "");
-    Some(BkError { sp, msg: format!("destructor of `{ty}` cannot be evaluated at compile-time (E0493)") })
+    Some(BkError { binding: None, sp, msg: format!("destructor of `{ty}` cannot be evaluated at compile-time (E0493)") })
 }
