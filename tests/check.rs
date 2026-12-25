@@ -3299,6 +3299,40 @@ fn loop_loans_end_at_break_and_ref_patterns_copy_out_referents() {
 }
 
 #[test]
+fn and_then_keeps_the_loans_of_the_collection_selected_by_its_callback() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let ds = check("fn f(s: &[i32]) -> Option<&i32> {
+        let mut v = vec![1];
+        let val = v.first().and_then(|x| s.iter().find(|p| **p == *x));
+        v.clear();
+        val
+    } fn main() {}");
+    assert!(ds.is_empty(), "{ds:?}");
+    for (expr, error) in [
+        ("s.first().and_then(|x| v.iter().find(|p| **p == *x))", "closure may outlive"),
+        ("s.first().and_then(|_| v.first())", "closure may outlive"),
+        ("s.first().and_then(move |_| v.last())", "cannot return a reference"),
+        ("Ok::<_, ()>(s).and_then(|_| v.first().ok_or(())).ok()", "closure may outlive"),
+        ("v.first().and_then(|x| Some(x))", "cannot return a reference"),
+    ] {
+        let ds = check(&format!("fn f(s: &[i32]) -> Option<&i32> {{ let v = vec![1]; {expr} }} fn main() {{}}"));
+        assert!(ds.iter().any(|d| d.msg.contains(error)), "{expr}: {ds:?}");
+    }
+    let ds = check("fn f(s: &[Vec<u8>]) -> Option<&u8> {
+        let v = s.to_vec();
+        v.first().and_then(|s| s.first())
+    } fn main() {}");
+    assert!(ds.iter().any(|d| d.msg.contains("cannot return a reference")), "{ds:?}");
+    let ds = check(r#"fn f(s: &[i32]) {
+        let mut v = vec![1];
+        let val = s.first().and_then(|x| v.iter().find(|p| **p == *x));
+        v.clear();
+        println!("{:?}", val);
+    } fn main() {}"#);
+    assert!(ds.iter().any(|d| d.msg.contains("also borrowed as immutable")), "{ds:?}");
+}
+
+#[test]
 fn a_callback_reborrowing_through_a_shared_reference_copies_it_out() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     let program = |body: &str| format!("use std::collections::HashMap; struct E(u32); struct A<'a> {{ m: HashMap<u8, &'a E>, n: u32 }}

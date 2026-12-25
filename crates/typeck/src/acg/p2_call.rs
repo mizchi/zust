@@ -8429,13 +8429,17 @@ impl Cx<'_> {
         } else {
             false
         };
-        let detached_enum_map = self.bk_on() && method == "map"
+        let detached_enum_map = self.bk_on() && matches!(method, "map" | "and_then")
             && self.prog.sigs[id as usize].impl_trait.is_none()
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
             && recv_mark.0 == self.bk.frames.len()
             && self.bk.frames.last().is_some_and(|frame| frame.len() > recv_mark.1)
             && margs.len() == 1
-            && self.bk_enum_map_detached(recv_ty, &margs[0]);
+            && if method == "and_then" {
+                self.bk_selects_capture(recv_ty, &margs[0])
+            } else {
+                self.bk_enum_map_detached(recv_ty, &margs[0])
+            };
         let apart = if ref_rvalue {
             self.ref_recv_apart_begin(recv_mark)
         } else {

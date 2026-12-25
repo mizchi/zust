@@ -8763,6 +8763,36 @@ impl Cx<'_> {
         self.bk_map_output(value_tail(body), *output, copied, 0)
     }
 
+    /// A direct slice selection in Option::and_then returns a borrow of
+    /// the captured collection. The option's payload may still be used
+    /// by a find predicate, which does not supply the returned element.
+    pub(crate) fn bk_selects_capture(&self, receiver: Ty, callback: &Expr) -> bool {
+        let Ty::Struct(id) = receiver else { return false };
+        if self.std_struct_name(id) != "Option" { return false; }
+        let Expr::Closure(_, params, _, body, _) = strip_paren(callback) else { return false };
+        let [(pat, _)] = params.as_slice() else { return false };
+        let Expr::MethodCall(object, name, _, args, _) = strip_paren(body) else { return false };
+        let owner = match (name.as_str(), args.as_slice()) {
+            ("first" | "last", []) => object,
+            ("find", [predicate]) if matches!(strip_paren(predicate), Expr::Closure(..)) => {
+                let Expr::MethodCall(xs, iter, _, no_args, _) = strip_paren(object) else { return false };
+                if iter != "iter" || !no_args.is_empty() || !self.prog.user_trait_methods(iter).is_empty() { return false; }
+                xs
+            }
+            _ => return false,
+        };
+        let Expr::Path(None, path) = strip_paren(owner) else { return false };
+        let Some(local) = ident_of(path) else { return false };
+        let mut inputs = vec![];
+        crate::ast_closure::pat_idents(pat, &mut inputs);
+        if inputs.iter().any(|n| n == local) || !self.prog.user_trait_methods(name).is_empty() { return false; }
+        match self.peek(owner).map(|ty| self.strip_refs(ty)) {
+            Some(Ty::Slice(_) | Ty::Array(..)) => true,
+            Some(Ty::Struct(sid)) => self.std_struct_name(sid) == "Vec",
+            _ => false,
+        }
+    }
+
     /// A by-value enum map can end the receiver's loans at the call if
     /// neither its unchanged variant nor its callback can return them.
     pub(crate) fn bk_enum_map_detached(&self, receiver: Ty, callback: &Expr) -> bool {
@@ -9096,6 +9126,8 @@ impl Cx<'_> {
                             crate::ast_closure::pat_idents(p, &mut v);
                             v.iter().all(|n| !mentions(body, n))
                         }));
+                    let made = made || name == "and_then" && args.len() == 1
+                        && rt.is_some_and(|ty| self.bk_selects_capture(ty, &args[0]));
                     if let Some(cs) = self.bk.referent_copies.get(&(e as *const Expr as usize)) {
                         // (a callback copying out of what a place receiver's references point to: those copies)
                         out.extend(cs.iter().map(|&c| Src::Local(c)));
@@ -9153,11 +9185,11 @@ impl Cx<'_> {
                 // (not an Option's or a Result's `map`, which calls it there: its result holds the closure's value only,
                 // none of what it captures where that value is made of none of them, `.map(|name| format!("{prefix}_{name}")
                 // .into())` to a `Cow<'a, str>` (bindgen's sanitized_name))
-                let option_map = name == "map" && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
+                let option_map = matches!(name.as_str(), "map" | "and_then") && matches!(self.peek(recv).map(|ty| self.strip_refs(ty)),
                     Some(Ty::Struct(id)) if matches!(self.std_struct_name(id), "Option" | "Result"));
                 let value_apart = |a: &Expr| option_map && matches!(super::strip_paren(a), c @ Expr::Closure(_, _, _, body, _)
                     if !closure_value_uses(body, &crate::ast_closure::free_vars(c), 0));
-                for a in args.iter().filter(|a| holds && !value_apart(a)) {
+                for a in args.iter().filter(|a| (holds || option_map) && !value_apart(a)) {
                     if let Some(ls) = self.bk.cap_loans.get(&(super::strip_paren(a) as *const Expr as usize)) {
                         if option_map {
                             // The callback itself cannot escape. A copied reference
