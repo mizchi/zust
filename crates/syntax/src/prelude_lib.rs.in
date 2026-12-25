@@ -14011,6 +14011,14 @@ pub fn __exr_path_ends_with<P: __AsPathStr>(path: &str, child: P) -> bool {
     true
 }
 
+pub fn __exr_path_order(left: &&str, right: &&str) -> Ordering {
+    __exr_ordering::<()>(__exr_path_cmp(*left, *right))
+}
+
+pub fn __exr_path_buf_order(left: &PathBuf, right: &PathBuf) -> Ordering {
+    __exr_ordering::<()>(__exr_path_cmp(left.as_path(), right.as_path()))
+}
+
 pub fn __exr_path_cmp(left: &str, right: &str) -> i32 {
     let mut a = Components::new(left);
     let mut b = Components::new(right);
