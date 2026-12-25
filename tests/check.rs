@@ -5769,6 +5769,22 @@ fn a_numbers_own_try_into_is_only_for_its_target() {
 }
 
 #[test]
+fn a_default_fn_checks_the_arguments_it_types() {
+    // (tests/acg/default_fn_types_its_arguments.rs has the calls that are accepted)
+    let items = "mod m { pub struct H; pub struct G; } trait P { fn go(n: &mut u64) -> u64 { *n } } impl P for m::H {}";
+    for (body, want) in [
+        ("let mut n = 0u32; m::H::go(&mut n);", "mismatched types"),
+        ("let mut n = 0u32; <m::H as P>::go(&mut n);", "mismatched types"),
+        // (a type without the impl)
+        ("let mut n = 0; m::G::go(&mut n);", "go"),
+    ] {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        let msg = s.check(&format!("{items} fn main() {{ {body} }}")).first().map(|d| d.msg.clone());
+        assert!(msg.as_ref().is_some_and(|msg| msg.contains(want)), "{body}: {msg:?}");
+    }
+}
+
+#[test]
 fn a_borrow_that_ends_in_a_closure_is_not_in_its_result() {
     // (rustc accepts the first of each and rejects the second)
     let check = |src: &str| {

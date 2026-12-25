@@ -7851,7 +7851,7 @@ impl Cx<'_> {
             Some(i) => self.prog.fn_of_path_self(i, p, &self.env),
             // (`S::f()` where f is a default fn of a trait S implements)
             None => {
-                let i = self.path_self_ty(p).and_then(|t| by_ty(t, &p.segs[1].name))
+                let i = self.default_fn_owner(p).and_then(|t| by_ty(t, &p.segs.last()?.name))
                     .or_else(|| self.prog.inferred_default_constructor(p).map(|(_, id)| id))?;
                 self.prog.sigs[i as usize].trait_of.as_ref()?;
                 i
@@ -8009,6 +8009,11 @@ impl Cx<'_> {
         let segs = p.segs[..p.segs.len() - 1].to_vec();
         let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: p.global, segs, pos: Default::default() });
         self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))
+    }
+
+    /// The type whose trait's default fn a path calls, `H::f` / `m::H::f` (not `m::Tr::f`, which names the trait)
+    pub(crate) fn default_fn_owner(&self, p: &Path) -> Option<Ty> {
+        self.path_owner_ty(p).filter(|t| p.segs.len() <= 2 || !matches!(t, Ty::Dyn(_)))
     }
 
     /// 関数 id (インスタンスも) を呼ぶための参照

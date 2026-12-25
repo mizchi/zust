@@ -2799,6 +2799,12 @@ impl Cx<'_> {
                         return err(SP, "cannot find the result type of `try_into`");
                     };
                     rs
+                } else if let Some(Ty::Struct(std)) = self.result_of(dt, "TryFromIntError")
+                    && matches!(self.prog.structs[rs as usize].args.get(1), Some(&Ty::Struct(error)) if !self.prog.is_prelude_struct(error))
+                {
+                    // (`let r: Result<u8, No> = n.try_into();`: the error is std's, whatever type of the program's is
+                    // written there, which the caller then finds to differ)
+                    std
                 } else {
                     rs
                 };

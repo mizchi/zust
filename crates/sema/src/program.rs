@@ -12952,6 +12952,39 @@ impl Program {
         Some((base, decl, candidates))
     }
 
+    /// The default fn named `name` of a trait of the program's that t implements (of the trait tr, where one is named),
+    /// where no impl of t's gives a fn of that name and only one trait does: `H::parse(..)` of `trait Fh { fn parse(..)
+    /// { .. } } impl Fh for H {}`
+    pub fn default_assoc_fn(&self, t: Ty, name: &str, tr: Option<&str>) -> Option<u32> {
+        let own = match t {
+            Ty::Struct(sid) => self.method(sid, name),
+            t => self.prim_method(t, name),
+        };
+        if let Some(own) = own.filter(|&id| self.sigs[id as usize].trait_of.is_none()) {
+            // (beside an inherent `H::parse`, `<H as Fh>::parse` is still the default: only Fh's impl's own comes first)
+            let of_trait = |id: u32| self.sigs[id as usize].impl_trait.as_deref().is_some_and(|i| tr == i.split('<').next().unwrap_or(i).trim().path_tail());
+            let group = self.names[own as usize].split('#').next().unwrap_or("");
+            if tr.is_none() || of_trait(own) || self.overloads.get(group).is_some_and(|ids| ids.iter().any(|&id| of_trait(id))) {
+                return None;
+            }
+        }
+        let mut found = self.user_traits.iter().filter(|&t| tr.is_none_or(|tr| t == tr)).filter_map(|tr| {
+            let id = self.traits.get(tr)?.iter().copied().find(|&d| self.sigs[d as usize].has_body && self.names[d as usize].path_tail() == Some(name))?;
+            self.implements(t, tr).then_some(id)
+        });
+        found.next().filter(|_| found.next().is_none())
+    }
+
+    /// The arguments of the trait tr's one impl for t, `u8` of `impl P<u8> for H` (none where it has several, or a
+    /// generic one)
+    pub fn only_impl_args(&self, t: Ty, tr: &str) -> Option<&[Ty]> {
+        let mut impls = self.impl_targs.get(tr)?.iter().filter(|(of, _, generics)| *generics > 0 || *of == t);
+        match (impls.next(), impls.next()) {
+            (Some((_, args, 0)), None) => Some(args),
+            _ => None,
+        }
+    }
+
     /// A trait's default constructor through an owner whose generic arguments are inferred.
     pub fn inferred_default_constructor(&self, path: &crate::parse::Path) -> Option<(u32, u32)> {
         let [owner, method] = path.segs.as_slice() else { return None };
