@@ -27092,3 +27092,29 @@ fn changed(mut v: Vec<u8>) { let row = |n: usize| n..n+2; let x = &v[row(0)]; v.
 fn main() {}
 "#, &[(2, "E0515"), (3, "E0515"), (4, "E0502")], "the receiver survives range and try lowering");
 }
+
+#[test]
+fn reader_iter_retaining_mutable_borrow_and_restricted_callback() {
+    let loan = "struct Reader<'a>(&'a str);
+struct Items<'a,'me>(&'me mut Reader<'a>);
+impl<'a,'me> Iterator for Items<'a,'me> {
+    type Item = Result<&'me str,()>;
+    fn next(&mut self) -> Option<Self::Item> { None }
+}
+impl<'a> Reader<'a> {
+    fn iter<'me>(&'me mut self) -> Result<Items<'a,'me>,()> { Ok(Items(self)) }
+    fn read(&mut self) -> &'a str { self.0 }
+}
+fn collect<'a>(r: &'a mut Reader<'a>) -> Result<(Vec<&'a str>, &'a str),()> {
+    let xs = r.iter()?.collect::<Result<_,_>>()?;
+    let y = r.read();
+    Ok((xs,y))
+}";
+    let callback = "struct Reader<'a>(&'a str);
+fn run<'a>(r: &mut Reader<'a>, f: fn(&mut Reader<'a>)) { f(r); }
+fn only_static(r: &'static mut Reader<'static>) {}
+fn call(r: &mut Reader<'static>) { run(r, only_static); }";
+    let borrowed = Some((13, "mutably borrowed"));
+    let restricted = Some((4, "lifetime may not live long enough"));
+    part118_cases(&[(loan, borrowed, borrowed), (callback, restricted, restricted)]);
+}

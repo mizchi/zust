@@ -11938,6 +11938,10 @@ impl Cx<'_> {
         if !matches!(sig.params.first(), Some(Ty::Ref(true, _))) || sig.impl_trait.is_some()
             || !r.outlives.is_empty() || !r.ty_outlives.is_empty() || data >= r.outer || loan < r.outer
             || loan as usize >= r.lts.len() || r.slots.last().is_none_or(|v| v.as_slice() != [R_ELIDED_ADT, data, loan])
+            || !r.derived.is_empty() || !r.derived_ty.is_empty() || !r.ret_proj.is_empty()
+            || self.prog.fn_where_hr.contains_key(&id) || self.prog.fn_preds.contains_key(&id)
+            || sig.generics.iter().flat_map(|(_, bounds)| bounds).any(|bound| bound.contains(&r.lts[loan as usize]))
+            || r.slots[1..r.slots.len() - 1].iter().any(|slot| slot.contains(&loan))
         {
             return false;
         }
@@ -11957,7 +11961,13 @@ impl Cx<'_> {
         }
         let Ty::Struct(item) = def.value else { return false };
         let args = &self.prog.structs[item as usize].args;
-        self.std_struct_name(item) == "Result" && matches!(args.as_slice(), [Ty::Param(_), err] if !borrowck::has_refs(self.prog, *err, 0))
+        // An unbound type parameter is chosen by the caller. Verify it is
+        // passed unchanged from the method to the iterator and its item.
+        let Ty::Struct(head) = def.self_ty else { return false };
+        let [Ty::Param(_)] = self.prog.structs[*output as usize].args.as_slice() else { return false };
+        let [param @ Ty::Param(_)] = self.prog.structs[head as usize].args.as_slice() else { return false };
+        self.std_struct_name(item) == "Result"
+            && matches!(args.as_slice(), [value, err] if value == param && !borrowck::has_refs(self.prog, *err, 0))
     }
 
     /// The receiver's sources (from recv_mark) of an iterator's items (items_of_iterated) when it iterates `&mut X` of
