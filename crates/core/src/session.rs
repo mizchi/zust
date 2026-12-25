@@ -2766,7 +2766,10 @@ impl Session {
             miss.sort_unstable_by_key(|&(i, _)| i);
             // (多ければ fork して分けて作る: 子 k は j % jobs == k のものを作り、直列化して返す)
             // (not in a process of more threads than this one: single_threaded)
-            let jobs = if !cfg!(target_arch = "wasm32") && single_threaded() { self.opts.jobs.min(miss.len() / 32).max(1) } else { 1 };
+            // Only inspect /proc when enough work is queued to fork. The
+            // status text includes counters that vary between serial runs.
+            let jobs = self.opts.jobs.min(miss.len() / 32);
+            let jobs = if jobs > 1 && !cfg!(target_arch = "wasm32") && single_threaded() { jobs } else { 1 };
             let mut got: Vec<Option<Summary>> = vec![None; miss.len()];
             if jobs > 1 {
                 let mut kids: Vec<(i32, i32)> = vec![];
