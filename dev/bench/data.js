@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798195462350,
+  "lastUpdate": 1798195473807,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -374080,6 +374080,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 436.801,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "6eeb11840aa14166117b2fe3bc443ebca0b6b794",
+          "message": "Respect reference impl visibility and fully qualified Index scopes (#2691)\n\nPart of #2262, #200 and #2.",
+          "timestamp": "2026-12-25T18:08:07+09:00",
+          "tree_id": "a3457ab1539e72d4f537eb3be8df919f8f0c5ab7",
+          "url": "https://github.com/mizchi/zust/commit/6eeb11840aa14166117b2fe3bc443ebca0b6b794"
+        },
+        "date": 1798195471803,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.419,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.771,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 4.908,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 52.966,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 4.489,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.426,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 10.164,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 837.633,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 552.816,
             "unit": "MiB"
           }
         ]
