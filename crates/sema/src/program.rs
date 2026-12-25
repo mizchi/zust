@@ -2759,6 +2759,9 @@ pub struct Insts {
 /// itself; with ITEM_OF_PARAM, its Item, which its bounds make std's Iterator's (`a` of `i.map(|a| ..)` with `i: I`, an
 /// `I::Item`); with REF_TO_ORIGIN, a shared reference to that (`a` of `i.filter(|a| ..)`)
 pub const CLOSURE_INPUT: u8 = 0x3f;
+/// (an input from this on names the closure's capture of that slot, in its struct's field order, instead: one whose
+///  type the enclosing generic body writes with a type parameter, `b` of `|b| x.and_then(|p| b.checked_mul(&p))`)
+pub const CLOSURE_CAPTURE: u8 = 0x20;
 pub const REF_TO_ORIGIN: u8 = 0x40;
 pub const ITEM_OF_PARAM: u8 = 0x80;
 
@@ -16701,7 +16704,16 @@ impl Program {
         }
         let name = ty.name.as_str();
         let prim = if self.aliases.contains_key(name) {
-            self.prim_of_name(name)
+            let prim = self.prim_of_name(name);
+            // (an alias of a projection that names a primitive, bigdecimal's fn-local `type BaseDouble = <RADIX_10p19_u64
+            //  as RadixType>::BaseDouble;` of `BaseDouble::from(*lo)`: that primitive's path, `u128::from(*lo)`)
+            match self.aliases.get(&prim) {
+                Some((g, syn @ crate::types::TySyn::Assoc(..))) if g.is_empty() => match self.resolve_env(syn, env) {
+                    Ok(t) if !self.has_param(t) => self.tn(t),
+                    _ => prim,
+                },
+                _ => prim,
+            }
         } else {
             // Imported C aliases also resolve as primitives when used as types.
             let ffi = name.starts_with("c_").then(|| crate::ast_types::ffi_alias(name)).flatten()?;
@@ -31379,6 +31391,24 @@ impl Program {
                 return None;
             }
             found = Some((sid as u32, vi));
+        }
+        // (else the one of std's enums sharing the name that a glob names, a block's `use std::num::FpCategory::*;`
+        //  beside std's `Component::Normal`)
+        if found.is_none() {
+            for sid in 0..self.structs.len() {
+                let sd = &self.structs[sid];
+                if !sd.is_enum || sd.base.is_some() || self.struct_item.get(sid).is_none_or(|&ii| ii < self.prelude_from) {
+                    continue;
+                }
+                let Some(vi) = sd.variants.iter().position(|v| v.name == n) else { continue };
+                if !self.use_leaves.iter().any(|(o, m)| m == "*" && *o == sd.name) {
+                    continue;
+                }
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((sid as u32, vi));
+            }
         }
         found
     }

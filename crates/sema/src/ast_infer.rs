@@ -519,6 +519,9 @@ struct Inf<'p> {
     vec_into_conversions: Vec<(u32, u32)>,
     /// Unsuffixed integer receivers and the result variables of their Into calls.
     int_into_conversions: Vec<(u32, u32)>,
+    /// A compound assignment's sides whose left no use had typed yet, `den *= i` (binary_vars): unified at the end of
+    /// the body, where nothing else gave the left one
+    open_assign_ops: Vec<(u32, u32)>,
     /// The prelude's `sum` / `product` of an iterator over numbers or references to them: (S's variable, the
     /// number's, the method call's position in the program's code) (sum_of_numbers, finish_sums, finish_open_sums)
     sums: Vec<(u32, u32, Option<(crate::parse::Pos, &'static str)>)>,
@@ -901,6 +904,7 @@ fn infer_block(
         box_try_into: vec![],
         vec_into_conversions: vec![],
         int_into_conversions: vec![],
+        open_assign_ops: vec![],
         sums: vec![],
         ambiguity: None,
         open_constructors: Vec::new(),
@@ -1082,6 +1086,12 @@ fn infer_block(
     let tail = s.block_expected(body, expected);
     let ret = s.ret;
     s.unify(tail, ret);
+    for (left, right) in std::mem::take(&mut s.open_assign_ops) {
+        let root = s.find(left) as usize;
+        if s.shape[root].is_none() && !s.int_lit[root] && !s.float_lit[root] {
+            s.unify(left, right);
+        }
+    }
     // (the where clauses' Into targets before the `?`s' defaults: an async block's error type is then the target,
     // not the error of another `?` in it)
     for (source, result) in std::mem::take(&mut s.pred_intos) {
@@ -1776,7 +1786,18 @@ impl Inf<'_> {
         if !self.prog.const_by_last.contains_key(*c) {
             return None;
         }
-        let base = self.prog.base_of(*self.prog.struct_index.get(*ty)?);
+        // (through an alias of the type, `R10p19::RADIX` of `type R10p19 = RADIX_10p19_u64;` (bigdecimal): the type's)
+        let named;
+        let ty = if self.prog.aliases.contains_key(*ty) {
+            named = self.prog.prim_of_name(ty);
+            if let Some(&ci) = self.prog.const_index.get(format!("{named}::{c}").as_str()) {
+                return Some(ci);
+            }
+            named.as_str()
+        } else {
+            ty
+        };
+        let base = self.prog.base_of(*self.prog.struct_index.get(ty)?);
         let mut found = None;
         for (sid, tr) in &self.prog.impls {
             if *sid == base && let Some(&ci) = self.prog.const_index.get(format!("{tr}::{c}").as_str()) {
@@ -2062,6 +2083,19 @@ impl Inf<'_> {
         let written = prog.path_self(path, self.env).filter(|&ty| params_are_holes(prog, ty))?;
         let mut solved = vec![None; sig.generics.len()];
         prog.match_ty_exact(pattern, written, &mut solved).then_some(solved)
+    }
+
+    /// The provided fn of a trait of the program's that the type a path names implements, `R64::put` of `trait Radix {
+    /// fn put(n: &mut Self::Base) {..} }` and `impl Radix for R64 { type Base = u64; }`: the trait's declaration
+    fn provided_by_type_path(&self, p: &Path) -> Option<u32> {
+        let method = p.segs.last()?;
+        if !method.args.is_empty() {
+            return None;
+        }
+        let Some(Ty::Struct(sid)) = self.prog.path_self(p, self.env).filter(|&ty| !self.prog.has_param(ty)) else { return None };
+        let id = self.prog.default_method(sid, &method.name)?;
+        let sig = &self.prog.sigs[id as usize];
+        (sig.trait_of.as_ref().is_some_and(|tr| self.prog.user_traits.contains(tr.as_str())) && sig.has_body).then_some(id)
     }
 
     fn fn_by(&self, p: &Path) -> Option<u32> {
@@ -5287,7 +5321,17 @@ impl Inf<'_> {
                     }
                 }
                 if !matches!(op, "<<=" | ">>=") {
-                    self.unify(l, r);
+                    // (a left side no use typed yet, `den *= i` of a `let mut den = 1u8.into();` that a later `&mut
+                    //  den` makes a BigUint (bigdecimal's exp.rs): rustc's `?T: MulAssign<u64>`, which does not make it
+                    //  the right side's type. That waits for the end of the body (open_assign_ops))
+                    let root = self.find(l) as usize;
+                    if self.shape[root].is_none() && !self.int_lit[root] && !self.float_lit[root]
+                        && self.resolve(r).is_some_and(|t| t.is_int() || t.is_float())
+                    {
+                        self.open_assign_ops.push((l, r));
+                    } else {
+                        self.unify(l, r);
+                    }
                 }
                 self.known(Ty::Unit)
             }
@@ -8588,6 +8632,14 @@ impl Inf<'_> {
             }
             _ => None,
         };
+        // (a trait's provided fn through a type's path, `R64::put(&mut c)` of `trait Radix { type Base; fn put(n: &mut
+        //  Self::Base) {..} }` with `impl Radix for R64 { type Base = u64; }`, which no impl of R64's declares: the
+        //  trait's, whose Self the type is (below))
+        let callee = match (callee, f) {
+            (None, Expr::Path(None, p)) if p.segs.len() >= 2 && !self.prog.user_traits.is_empty()
+                && !ident(p).is_some_and(|n| self.lookup(n).is_some()) => self.provided_by_type_path(p),
+            _ => callee,
+        };
         if callee.is_none()
             && let Expr::Path(None, path) = f
             && let Some((base, id)) = self.prog.inferred_default_constructor(path)
@@ -8770,6 +8822,20 @@ impl Inf<'_> {
                     self.constrain_written_owner(id, p);
                 }
             }
+            // (a trait's provided fn through a type's path, `R64::put(&mut c)` of `trait Radix { type Base; fn put(n: &mut
+            //  Self::Base) {..} }` with `impl Radix for R64 { type Base = u64; }` (bigdecimal's
+            //  `RADIX_10p19_u64::addassign_carry(&mut d0, &mut carry)`): Self is that type, whose impl's `Self::Base` the
+            //  arguments' literals take, as rustc's)
+            if self.prog.sigs[id as usize].trait_of.is_some()
+                && let Expr::Path(None, p) = f
+                && p.segs.len() >= 2
+                && !self.pre_pv.iter().any(|&(index, _)| index == 0)
+                && let Some(owner) = self.prog.path_self(p, self.env)
+                    .filter(|&ty| matches!(ty, Ty::Struct(_)) && !self.prog.has_param(ty))
+            {
+                let owner = self.known(owner);
+                self.pre_pv.push((0, owner));
+            }
             let sig = &self.prog.sigs[id as usize];
             let mut sol: Vec<Option<Ty>> = vec![None; sig.generics.len()];
             let mut any = false;
@@ -8950,6 +9016,24 @@ impl Inf<'_> {
                                 .filter(|(_, v)| self.is_path(**v)).map(|(name, _)| name.clone()).collect();
                             if !paths.is_empty() {
                                 self.path_captures.insert(c as *const Expr as usize, paths);
+                            }
+                        }
+                        // (and its captures whose types the generic body writes with a type parameter, not one of the
+                        //  root's own parameters (ClosureDef::param_caps): an enclosing closure's input, `b` of `|b|
+                        //  x.and_then(|p| b.checked_mul(&p))`, CLOSURE_CAPTURE)
+                        if self.gen_root.is_some() && !self.gen_vars.is_empty() {
+                            let origins: Vec<(u8, u8)> = caps.iter().enumerate().filter_map(|(slot, &v)| {
+                                if cd.param_caps.get(slot).is_some_and(|&pc| pc != 0) { return None; }
+                                let slot = u8::try_from(slot).ok().filter(|&slot| slot < crate::program::CLOSURE_CAPTURE)?;
+                                let (flags, parameter) = match self.gen_vars.iter().rev().find(|g| g.0 == v)?.1 {
+                                    Ty::Param(parameter) => (0, parameter),
+                                    Ty::Ref(false, Ty::Param(parameter)) => (crate::program::REF_TO_ORIGIN, *parameter),
+                                    _ => return None,
+                                };
+                                Some((crate::program::CLOSURE_CAPTURE + slot | flags, parameter))
+                            }).collect();
+                            if !origins.is_empty() {
+                                self.note_closure_origins(c, origins, true);
                             }
                         }
                         self.clo_info.insert(st, (fid, caps, free, c as *const Expr));
@@ -9976,6 +10060,12 @@ impl Inf<'_> {
     }
 
     fn method_call(&mut self, recv: &Expr, n: &str, tf: &Vec<GArg>, args: &[Expr], at: crate::parse::Pos) -> u32 {
+        // (a callback of std's Option or Result, `x.and_then(|b| b.checked_mul(&p))` of `x: Option<T>`: its input is
+        //  the receiver's T as written, so a method of T's bounds is the bound's, not the instance's inherent one; before
+        //  the receiver's type is known, `T::try_from(b).ok().and_then(..)`)
+        if self.gen_root.is_some() && !args.is_empty() && tf.is_empty() {
+            self.note_wrapped_callback_bounds(recv, n, args);
+        }
         // (`Cell::from_mut(s).as_slice_of_cells()` of a slice: a `&[Cell<T>]` over its elements, the lowering's
         // `__exr_cell_slice_of(s)`)
         if n == "as_slice_of_cells" && args.is_empty() && self.prog.index.contains_key("__exr_cell_slice_of") {
@@ -10984,12 +11074,113 @@ impl Inf<'_> {
                     let written = if self.prog.num_trait_methods.is_empty() { None } else { self.written_iterator_item(receiver) };
                     written.map(|parameter| (0, parameter)).or_else(|| self.written_item_origin(receiver))
                 }))?;
-                let input = u8::try_from(i).ok().filter(|&input| input <= crate::program::CLOSURE_INPUT)?;
+                let input = u8::try_from(i).ok().filter(|&input| input < crate::program::CLOSURE_CAPTURE)?;
                 if flags & reference != 0 { return None; }
                 Some((input | flags | reference, parameter))
             }).collect::<Vec<_>>();
             if !origins.is_empty() {
-                self.closure_param_bounds.insert(callback as *const Expr as usize, origins);
+                self.note_closure_origins(callback, origins, false);
+            }
+        }
+    }
+
+    /// closure_param_bounds of a closure: its inputs' (or its captures', CLOSURE_CAPTURE), in place of those noted
+    /// before, beside the others
+    fn note_closure_origins(&mut self, closure: &Expr, origins: Vec<(u8, u8)>, captures: bool) {
+        let noted = self.closure_param_bounds.entry(closure as *const Expr as usize).or_default();
+        noted.retain(|&(input, _)| ((input & crate::program::CLOSURE_INPUT) >= crate::program::CLOSURE_CAPTURE) != captures);
+        noted.extend(origins);
+    }
+
+    /// The base and the type arguments, as the generic body writes them, of a value of std's Option or Result:
+    /// a binding's (gen_ty), `r.ok()` / `r.err()` of such a Result, and `T::try_from(x)` of a bounded type parameter
+    /// (std's TryFrom's: its error left unknown, as the unit)
+    fn gen_wrapped(&self, e: &Expr, depth: u32) -> Option<(u32, Vec<Ty>)> {
+        let prog = self.prog;
+        let option = *prog.struct_index.get("Option")?;
+        let result = *prog.struct_index.get("Result")?;
+        if depth > 8 || prog.user_traits.contains("TryFrom") {
+            return None;
+        }
+        match crate::program::strip_parens(e) {
+            Expr::MethodCall(r, m, generic_args, arguments, _) if generic_args.is_empty() && arguments.is_empty() && matches!(m.as_str(), "ok" | "err") => {
+                let (base, args) = self.gen_wrapped(r, depth + 1)?;
+                if base != result || args.len() != 2 || !prog.user_trait_methods(m).is_empty() {
+                    return None;
+                }
+                Some((option, vec![args[usize::from(m == "err")]]))
+            }
+            Expr::Call(callee, arguments) if arguments.len() == 1 => {
+                let Expr::Path(None, p) = &**callee else { return None };
+                let [owner, method] = p.segs.as_slice() else { return None };
+                if method.name != "try_from" || !owner.args.is_empty() || !method.args.is_empty() || !prog.user_trait_methods("try_from").is_empty() {
+                    return None;
+                }
+                // (std's TryFrom::try_from of a bounded type parameter, directly or through a trait of the program's)
+                let generics = &prog.sigs.get(self.gen_root? as usize)?.generics;
+                let i = generics.iter().position(|(name, bounds)| name == &owner.name && !bounds.is_empty())?;
+                Some((result, vec![Ty::Param(i as u8), Ty::Unit]))
+            }
+            e => {
+                let Ty::Struct(sid) = self.gen_ty(e, depth + 1)? else { return None };
+                let sd = &prog.structs[sid as usize];
+                let base = sd.base?;
+                (base == option || base == result).then(|| (base, sd.args.clone()))
+            }
+        }
+    }
+
+    /// The inputs of a callback of a method of std's Option or Result (gen_wrapped) that are the receiver's type
+    /// parameter as written, or a reference to it (closure_param_bounds, as note_iterator_callback_bounds)
+    fn note_wrapped_callback_bounds(&mut self, receiver: &Expr, method: &str, args: &[Expr]) {
+        use crate::types::TySyn;
+
+        if !args.iter().any(|argument| matches!(crate::program::strip_parens(argument), Expr::Closure(_, inputs, ..) if inputs.iter().any(|(_, annotation)| annotation.is_none()))) {
+            return;
+        }
+        let prog = self.prog;
+        let Some((base, written)) = self.gen_wrapped(receiver, 0) else { return };
+        let Some(id) = prog.self_method(base, method) else { return };
+        let sig = &prog.sigs[id as usize];
+        if sig.trait_of.is_some() || prog.item_of[id as usize].is_none_or(|item| item < prog.prelude_from) {
+            return;
+        }
+        let (Some(owner), Some(Ty::Struct(self_sid))) = (sig.impl_of, sig.self_ty) else { return };
+        let self_args = &prog.structs[self_sid as usize].args;
+        if prog.base_of(owner) != base || self_args.len() != written.len() {
+            return;
+        }
+        // (the impl's parameter of the name, `T` of `impl<T> Option<T>`: the receiver's argument in its place)
+        let argument_of = |name: &str| -> Option<Ty> {
+            let j = sig.generics.iter().position(|(g, _)| g == name)?;
+            written.get(self_args.iter().position(|&a| a == Ty::Param(j as u8))?).copied()
+        };
+        for (&formal, argument) in sig.params.iter().skip(1).zip(args) {
+            let Ty::Param(index) = formal else { continue };
+            let callback = crate::program::strip_parens(argument);
+            let Expr::Closure(_, inputs, _, _, _) = callback else { continue };
+            let Some((_, bounds)) = sig.generics.get(index as usize) else { continue };
+            let Some((_, parameters, _)) = bounds.iter().find_map(|bound| crate::ast_summary::parse_fn_bound(bound)) else { continue };
+            let origins = inputs.iter().zip(&parameters).enumerate().filter_map(|(i, ((_, annotation), formal))| {
+                if annotation.is_some() { return None; }
+                let (ty, outer) = match formal {
+                    TySyn::Named(name) => (argument_of(name)?, 0),
+                    TySyn::Ref(false, inner) => match &**inner {
+                        TySyn::Named(name) => (argument_of(name)?, crate::program::REF_TO_ORIGIN),
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                let (flags, parameter) = match ty {
+                    Ty::Param(parameter) => (0, parameter),
+                    Ty::Ref(false, Ty::Param(parameter)) if outer == 0 => (crate::program::REF_TO_ORIGIN, *parameter),
+                    _ => return None,
+                };
+                let input = u8::try_from(i).ok().filter(|&input| input < crate::program::CLOSURE_CAPTURE)?;
+                Some((input | flags | outer, parameter))
+            }).collect::<Vec<_>>();
+            if !origins.is_empty() {
+                self.note_closure_origins(callback, origins, false);
             }
         }
     }
@@ -13558,6 +13749,9 @@ impl Inf<'_> {
             // (an operator trait's method on a number, which the code generator makes the operator: the number's own
             // type, its operand too but a shift's, `h.bitxor(i).wrapping_mul(K)` (rustc-hash))
             "shl" | "shr" if avs.len() == 1 => rv,
+            // (and a unary one's, `(scale as i128).neg()` (bigdecimal): the number's type, which a literal's variable it
+            // is assigned to takes, `let mut exp = 0; exp = (scale as i128).neg();`)
+            "neg" | "not" if avs.is_empty() => rv,
             _ if op_trait_method(name, avs.len()) => {
                 for a in avs {
                     self.unify(a, rv);

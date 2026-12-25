@@ -22223,3 +22223,22 @@ fn std_modules_through_a_programs_module() {
         "{private}\n{diagnostics:?}"
     );
 }
+
+#[test]
+fn bound_methods_in_option_callbacks_and_a_blocks_std_glob() {
+    // (bigdecimal's impl_cmp.rs: a method of a type parameter's bound, `checked_mul(&self, &Self)`, called on a callback's
+    // input of std's Option or Result, `T::try_from(b).ok().and_then(|b| ..)`, and on an enclosing callback's input it
+    // captures, is the bound's, not the instance's inherent `u64::checked_mul(self, u64)`; parsing.rs: a block's glob of
+    // std's FpCategory beside std's Component, both with a variant `Normal`, gives the pattern `Normal` FpCategory's. A
+    // name no alternative's variant is stays a binding: rustc's E0408, at the alternative without it)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let accepted = "use std::convert::TryFrom;\nuse std::path::{Component, Path};\ntrait CheckedMul: Sized {\n    fn checked_mul(&self, v: &Self) -> Option<Self>;\n}\nimpl CheckedMul for u64 {\n    fn checked_mul(&self, v: &u64) -> Option<u64> {\n        u64::checked_mul(*self, *v)\n    }\n}\ntrait Prim: CheckedMul + Copy + TryFrom<u32> {}\nimpl Prim for u64 {}\nfn of_option<T: Prim>(x: Option<T>, p: T) -> Option<T> {\n    x.and_then(|b| b.checked_mul(&p))\n}\nfn of_try_from<T: Prim>(p: Option<T>) -> Option<T> {\n    T::try_from(3).ok().and_then(|b| p.and_then(|q| b.checked_mul(&q)))\n}\nfn class(n: f32) -> u8 {\n    use std::num::FpCategory::*;\n    match n.classify() {\n        Nan => 1,\n        Infinite => 2,\n        Subnormal => 3,\n        Normal | Zero => 4,\n    }\n}\nfn main() {\n    let normal = Path::new(\"/a\").components().filter(|c| matches!(c, Component::Normal(_))).count();\n    println!(\"{:?} {:?} {} {}\", of_option(Some(3u64), 4), of_try_from(Some(5u64)), class(1.0), normal);\n}\n";
+    let diagnostics = check(accepted);
+    assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+    let unbound = "use std::path::{Component, Path};\nfn f(n: f32, k: u8) -> u8 {\n    use std::num::FpCategory::*;\n    match n.classify() {\n        Nan => 1,\n        Normal | k => k,\n        _ => 0,\n    }\n}\nfn main() {\n    let normal = Path::new(\"/a\").components().filter(|c| matches!(c, Component::Normal(_))).count();\n    println!(\"{} {}\", f(1.0, 4), normal);\n}\n";
+    let diagnostics = check(unbound);
+    assert!(
+        diagnostics.len() == 1 && (diagnostics[0].line, diagnostics[0].col) == (6, 9) && diagnostics[0].msg == "variable `k` is not bound in all patterns (E0408)",
+        "{unbound}\n{diagnostics:?}"
+    );
+}

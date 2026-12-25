@@ -5459,8 +5459,12 @@ impl Session {
             let start = it.end - rest.len();
             // A block import was qualified before hoisting. It cannot make an
             // unqualified variant visible to a sibling block or another function.
+            // (but the lexer qualifies only the variants of the program's own enums: a block's glob of a std enum's,
+            //  bigdecimal's `fn f() { use stdlib::num::FpCategory::*; match n.classify() { Normal | Zero => .. } }`,
+            //  stays a leaf, for which of std's enums sharing the variant's name, `Component::Normal`, it names)
             let line_start = src[..it.start].rfind('\n').map_or(0, |i| i + 1);
-            if src[line_start..it.start].starts_with(crate::prep::HOIST_MARK) { continue; }
+            let hoisted = src[line_start..it.start].starts_with(crate::prep::HOIST_MARK);
+            if hoisted && !src[start..it.end].contains("::*") { continue; }
             let tree = src[start..it.end].as_bytes();
             let toks = lexer::tokenize(tree);
             let close = delimiter_ends(tree, &toks);
@@ -5481,6 +5485,15 @@ impl Session {
                 let Some(owner) = owner.and_then(|o| std::str::from_utf8(o).ok()) else { continue };
                 let upper = owner.starts_with(|c: char| c.is_ascii_uppercase());
                 let is_enum = || prog.struct_index.get(owner).is_some_and(|&id| prog.structs[id as usize].is_enum);
+                if hoisted {
+                    let std_enum = prog.struct_index.get(owner).is_some_and(|&id| {
+                        prog.structs[id as usize].is_enum && prog.struct_item.get(id as usize).is_some_and(|&item| item >= prog.prelude_from)
+                    });
+                    if alias == b"*" && std_enum {
+                        prog.use_leaves.push((owner.to_owned(), "*".to_owned()));
+                    }
+                    continue;
+                }
                 if !upper && !is_enum() { continue; }
                 prog.use_prefixes.push(owner.to_owned());
                 if alias == name {

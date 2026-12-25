@@ -1635,7 +1635,7 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     let distinguish_bound_receivers = needs_bound_receiver(prog, root);
     let mut gen_params = gen_params_of(prog, f, root, body_id, distinguish_bound_receivers);
     if let (Some(closure), Some(bounds)) = (prog.closures.get(&body_id), closure_param_bounds) {
-        add_inferred_closure_params(prog, &mut gen_params, f, &sig, &env, closure.n_parent, fnptr, &bounds);
+        add_inferred_closure_params(prog, &mut gen_params, f, &sig, &env, closure.n_parent, fnptr, &bounds, &extra);
     }
     let ((lets, _, _), margs, mut texts, ambiguous) = crate::ast_infer::infer_ctx_margs(prog, f.sig.recv.is_some(), &f.sig.params, &f.block, &sig, &env, &extra, Some(sig.ret), Some((root, base_k)), &gen_params, Some((origin.scope_line_base, origin.first_col)), f.sig.ret.as_ref(), path_callback, &path_captures);
     // (an inference E0689 at a method call, `5.abs()`: rustc's type check reports it at the call, so an error the check
@@ -9367,11 +9367,12 @@ pub(crate) fn gen_params_of(prog: &Program, f: &ItemFn, root: u32, body_id: u32,
 /// is the instance's Item)
 fn add_inferred_closure_params(
     prog: &Program, params: &mut Vec<(String, Ty)>, f: &ItemFn, sig: &FnSig, env: &TyEnv, parent_count: usize, fnptr: bool,
-    bounds: &[(u8, u8)],
+    bounds: &[(u8, u8)], captures: &[(String, Ty)],
 ) {
     for &(input, parameter) in bounds {
         let written = crate::program::closure_origin_ty((input, parameter));
-        let input = (input & crate::program::CLOSURE_INPUT) as usize + usize::from(!fnptr);
+        let slot = input & crate::program::CLOSURE_INPUT;
+        let input = slot as usize + usize::from(!fnptr);
         let parent = parameter as usize;
         let instance = |ty: Ty| match written {
             Ty::Param(_) => env.params.get(parent).is_some_and(|bound| bound.1 == ty),
@@ -9381,8 +9382,20 @@ fn add_inferred_closure_params(
                 !prog.has_param(item) && item == ty
             }
         };
-        if parent < parent_count
-            && sig.params.get(input).is_some_and(|&ty| instance(ty))
+        if parent >= parent_count {
+            continue;
+        }
+        // (a capture's, CLOSURE_CAPTURE: the environment's field of the slot)
+        if slot >= crate::program::CLOSURE_CAPTURE {
+            if let Some((name, ty)) = captures.get((slot - crate::program::CLOSURE_CAPTURE) as usize)
+                && instance(*ty)
+                && !params.iter().any(|(n, _)| n == name)
+            {
+                params.push((name.clone(), written));
+            }
+            continue;
+        }
+        if sig.params.get(input).is_some_and(|&ty| instance(ty))
             && let Some((Pat::Ident(false, _, name, None), _)) = f.sig.params.get(input)
         {
             params.push((name.clone(), written));

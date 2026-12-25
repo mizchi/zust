@@ -6638,9 +6638,11 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             k >= 3
                 && tok(k - 1) == b":"
                 && tok(k - 2) == b":"
-                && toks[k - 3].0 == 0
                 && (members.contains(tok(k)) || prefix.is_some_and(|p| p.members().contains(tok(k))))
-                && (tok(k - 3) == b"Self" || type_name(tok(k - 3)))
+                && (toks[k - 3].0 == 0 && (tok(k - 3) == b"Self" || type_name(tok(k - 3)))
+                    // (and a qualified path's, `<RADIX_10p19_u64 as RadixType>::BaseDouble` of a crate's fn-local `type
+                    //  BaseDouble = ..` (bigdecimal's radix.rs): the trait's associated type, not the alias)
+                    || is_sym(k - 3, b">"))
         };
         let mut variant_ref = |k: usize| {
             if k < 3 || tok(k - 1) != b":" || tok(k - 2) != b":" {
@@ -11887,9 +11889,29 @@ fn rename_module_collisions_pass(
                 }
                 false
             };
+            // (nor a match arm's pattern, `Normal | Zero =>`: a value's place or a binding's, bigdecimal's `use
+            //  num_traits::Zero;` beside a fn's `use std::num::FpCategory::*;`, whose variant the name is. The tokens to
+            //  the arm's `=>` or guard are names, paths, `|` and closing parentheses)
+            let arm_pattern = || {
+                let mut q = k + 1;
+                while q < toks.len() && q < k + 64 {
+                    if is_sym(q, b'=') && q + 1 < toks.len() && is_sym(q + 1, b'>') && toks[q].2 == toks[q + 1].1 {
+                        return true;
+                    }
+                    if is_id(q, b"if") {
+                        return true;
+                    }
+                    let bar = is_sym(q, b'|') && !(q + 1 < toks.len() && is_sym(q + 1, b'|') && toks[q].2 == toks[q + 1].1);
+                    if !(bar || is_sym(q, b':') || is_sym(q, b')') || toks[q].0 == 0 && !is_id(q, b"as")) {
+                        return false;
+                    }
+                    q += 1;
+                }
+                false
+            };
             let nn = nn.filter(|_| {
                 leading || is_def || prim || j != k || w != NS_ANY || k == 0 || k + 1 >= toks.len()
-                    || is_sym(k + 1, b':') || is_sym(k + 1, b'<') || !(value_place() || call_arg())
+                    || is_sym(k + 1, b':') || is_sym(k + 1, b'<') || !(value_place() || call_arg() || arm_pattern())
                     || !matches!(names.item_at(sc, sc, n, NS_VALUE), GlobHit::None) || in_block().is_some()
                     || alias_rhs() || type_paren() || generic_default()
             });
