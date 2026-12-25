@@ -5429,7 +5429,7 @@ fn b2() { let mut v = vec![1, 2]; let n = D(&*v).0.len(); v.push(n as i32); }
 fn b3() { let mut v = vec![1, 2]; match D(&*v).0.len() { n => { v.push(n as i32); } } }
 fn b4() { let mut v = vec![1, 2]; if let Some(_) = D(&*v).0.first() { v.push(1); } }
 fn main() { b1(); b2(); b3(); b4(); }
-"#, &[(3, r#"cannot borrow `v` as mutable because it is also borrowed as immutable"#), (5, r#"`v` does not live long enough"#), (6, r#"`v` does not live long enough"#)], "dr4");
+"#, &[(3, r#"cannot borrow `v` as mutable because it is also borrowed as immutable"#), (5, r#"`v` does not live long enough"#), (5, "E0502"), (6, r#"`v` does not live long enough"#), (6, "E0502")], "dr4");
     // (the scopes that end such temporaries, where rustc ends them: a statement, a block's tail, the condition of an
     // `if` / `while`, a guard, a loop that is a statement or a tail; none of these is an error in rustc 1.97)
     errors_at(r#"struct D<'a>(&'a [i32]);
