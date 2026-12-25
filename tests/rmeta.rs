@@ -83,9 +83,22 @@ fn prepared_interfaces_build_as_the_full_preparation() {
             ("app.rs", "fn main() { println!(\"{:?} {}\", opts::run(), shapes::Shape::Explicit(5).code()); }\n"),
         ],
     );
+    // SAFETY: this binary runs just this test. Reset the process
+    // environment before the first build even on a verification CI job.
+    unsafe {
+        std::env::remove_var("ZUSTC_RMETA");
+        std::env::remove_var("ZUSTC_RMETA_VERIFY");
+    }
     let want = build_and_run(&dir, "full");
     assert_eq!(want, "(Some(3), 7, 3) 5\n");
-    // SAFETY: this binary's only test, before its builds read the variables
+    // SAFETY: as above
+    unsafe { std::env::set_var("ZUSTC_RMETA", "0") };
+    assert_eq!(build_and_run(&dir, "off"), want);
+    for path in ["opts.rmeta", "shapes.rmeta"] {
+        assert!(!dir.join("full").join(path).exists());
+        assert!(!dir.join("off").join(path).exists());
+    }
+    // SAFETY: as above
     unsafe {
         std::env::set_var("ZUSTC_RMETA", "1");
         std::env::set_var("ZUSTC_RMETA_VERIFY", "1");

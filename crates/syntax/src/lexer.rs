@@ -1188,6 +1188,19 @@ mod tests {
     }
 
     #[test]
+    fn module_aliases_ignore_collisions_in_other_crates() {
+        let library = "mod a { use std::thread; fn f() { thread::yield_now(); } }";
+        let other = "mod b { mod thread {} }";
+        let crates = ["a".to_string(), "b".to_string()];
+        for text in [format!("{library} {other}"), format!("{other} {library}")] {
+            assert_eq!(super::expand_module_aliases_with_spans(&text, &crates, None), None);
+        }
+        let same = "mod a { mod thread {} mod worker { use std::thread; fn f() { thread::yield_now(); } } }";
+        let expected = same.replace("thread::yield_now", "std::thread::yield_now");
+        assert_eq!(super::expand_module_aliases_with_spans(same, &crates, None), Some(expected));
+    }
+
+    #[test]
     fn crate_root_standard_aliases_do_not_leak_between_dependencies() {
         let src = "mod a { mod inside { type E = crate::sys::Error; } use std::io as sys; }\n                   mod b { use std::fs as sys; type F = crate::sys::File; }\n                   fn f() { use std::io as sys; let _ = crate::sys::Result; }";
         let out = qualify_crate_std_aliases(src, &["a".into(), "b".into()], &mut vec![]).unwrap();
@@ -5809,7 +5822,7 @@ pub fn opener_of(c: u8) -> u8 {
 }
 
 /// The tokens that name a member an `impl` / `trait` block declares, `impl S { fn len(&self) .. }` (hoist_parts_at)
-fn hoist_member_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<bool> {
+pub(crate) fn hoist_member_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<bool> {
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let mut m = vec![false; toks.len()];
     // (0: another block, 1: an impl's or trait's body, 2: a block within a header, a const argument's
@@ -12081,7 +12094,7 @@ pub(crate) fn flatten_modules_paths_with_spans(
     }
     let std_alias = qualify_crate_std_aliases_with_spans(src, crates, fix, spans.as_deref_mut());
     let src = std_alias.as_deref().unwrap_or(src);
-    expand_module_aliases_with_spans(src, spans).or(std_alias)
+    expand_module_aliases_with_spans(src, crates, spans).or(std_alias)
 }
 
 /// The later passes of flatten_modules_fix_with_spans: the modules' names renamed where they collide, and the
@@ -12097,10 +12110,10 @@ pub(crate) fn flatten_modules_core_with_spans(
 /// module's path instead (`crate::arch::generic::memchr::Iter`), which the flattening of modules renames. None if
 /// there is none.
 pub fn expand_module_aliases(src: &str) -> Option<String> {
-    expand_module_aliases_with_spans(src, None)
+    expand_module_aliases_with_spans(src, &[], None)
 }
 
-fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> Option<String> {
+fn expand_module_aliases_with_spans(src: &str, crates: &[String], spans: Option<&mut MacroSpans>) -> Option<String> {
     if memchr::memmem::find(src.as_bytes(), b"mod").is_none() || memchr::memmem::find(src.as_bytes(), b"use").is_none() {
         return None;
     }
@@ -12117,9 +12130,19 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
     let mut blocks: Vec<(usize, usize)> = vec![];
     let mut stack: Vec<(usize, i32)> = vec![];
     let mut open: Vec<usize> = vec![];
+    // A module in another dependency cannot shadow a standard module
+    // in this one. Track the outer crate wrappers as disjoint intervals.
+    let mut wrapper = None;
+    let mut wrappers = Vec::new();
+    let mut local_modules = LSet::default();
     let mut depth = 0i32;
     for k in 0..toks.len() {
         if is_id(k) && tk(k) == b"mod" && is_id(k + 1) && is_sym(k + 2, b'{') {
+            if depth == 0 && crates.iter().any(|c| c.as_bytes() == tk(k + 1)) {
+                wrapper = Some(k + 2);
+            } else if !crates.is_empty() {
+                local_modules.insert((wrapper, tk(k + 1)));
+            }
             declared_in.push((tk(k + 1), open.last().copied()));
             stack.push((k + 2, depth + 1));
         } else if is_sym(k, b'{') {
@@ -12132,6 +12155,10 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             if stack.last().is_some_and(|&(_, d)| d == depth) {
                 let (o, _) = stack.pop().unwrap();
                 ranges.push((o, k));
+                if wrapper == Some(o) {
+                    wrappers.push((o, k));
+                    wrapper = None;
+                }
             }
             depth -= 1;
         }
@@ -12218,6 +12245,13 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         let (lo, hi) = sc.map_or((0, toks.len()), |(o, c)| (o + 1, c));
         // (the modules inside it do not see the name)
         let inner: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(o, c)| lo <= o && c < hi && Some((o, c)) != sc).collect();
+        let root = wrappers.get(wrappers.partition_point(|&(_, close)| close < k))
+            .filter(|&&(open, _)| open < k).map(|&(open, _)| open);
+        let local = |name: &[u8]| if crates.is_empty() {
+            declared_names.contains(name)
+        } else {
+            local_modules.contains(&(root, name))
+        };
         for (path, alias) in binds {
             let Some(last) = path.last() else { continue };
             if path.len() < 2 || matches!(alias.as_slice(), b"*" | b"_") {
@@ -12226,7 +12260,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             // The standard macro can share its name with the external `thread_local` crate.
             // Its import has no effect on paths in the type namespace.
             if matches!(path.as_slice(), [root, name] if root == b"std" && name == b"thread_local")
-                && !declared_in.iter().any(|&(name, _)| name == b"std")
+                && !local(b"std")
             {
                 continue;
             }
@@ -12235,7 +12269,10 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             // (and a name given to a module of std's that the program has none of, `use std::io as imp;`: only where the
             //  scope's own `use`s go on from it, a facade's `pub use self::imp::{Error, Write};` (serde_json's `io`),
             //  which the modules' resolution then follows to std's paths; elsewhere the name is resolved as before)
-            let declared = declared_names.contains(last.as_slice());
+            let declared = match path[0].as_slice() {
+                b"std" | b"core" | b"alloc" | b"super" | b"self" | b"crate" => local(last),
+                _ => declared_names.contains(last.as_slice()),
+            };
             let facade = !declared && alias != last && matches!(path[0].as_slice(), b"std" | b"core" | b"alloc");
             if path.first() == Some(last) || !(declared || facade) {
                 continue;
