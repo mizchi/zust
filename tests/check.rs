@@ -221,6 +221,18 @@ fn unused_io_trait_imports_and_the_test_harness() {
 }
 
 #[test]
+fn into_target_uses_its_declared_type_defaults() {
+    let source = include_str!("acg/default_into_target.rs");
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in ["Maybe::Known(Handle)", "true"] {
+        let diagnostics = check(&source.replace("encode(Handle)", &format!("encode({invalid})")));
+        assert!(format!("{diagnostics:?}").contains("Into<Maybe>"), "{diagnostics:?}");
+    }
+}
+
+#[test]
 fn into_option_infers_the_payload_of_none_when_unique() {
     let source = r#"
 struct Id;

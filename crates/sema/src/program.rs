@@ -10991,7 +10991,12 @@ impl Program {
                 .or_else(|| self.struct_index.get(x).filter(|&&xs| self.structs[xs as usize].generics.is_empty()).copied().map(Ty::Struct))
                 .or_else(|| Ty::prim(x))
                 .or_else(|| {
-                    if !x.contains('<') { return None; }
+                    // A bare generic name can still be a complete target, e.g.
+                    // Into<Maybe> for enum Maybe<T = Value>. Resolve its defaults
+                    // before matching From, Into or the reflexive conversion.
+                    if !x.contains('<') && !self.struct_index.get(x).is_some_and(|id| self.struct_defaults.contains_key(id)) {
+                        return None;
+                    }
                     let (_, args) = crate::ast_summary::bound_args(tr)?;
                     let [arg] = args.as_slice() else { return None };
                     self.resolve(arg).ok()
