@@ -25424,6 +25424,25 @@ impl Program {
         self.item_of.get(id as usize).copied().flatten().is_some_and(|item| item < self.prelude_from)
     }
 
+    /// The program's own `impl TryInto<target> for u16`: its try_into and the `Result<target, E>` it returns, for a
+    /// scalar source type (std's TryInto of a number is the one its TryFrom gives)
+    pub fn scalar_try_into(&self, source: Ty, target: Ty) -> Option<(u32, Ty)> {
+        self.scalar_try_intos(source).find(|&(_, result)| matches!(result, Ty::Struct(r) if self.structs[r as usize].args.first() == Some(&target)))
+    }
+
+    /// Every `impl TryInto<..>` the program writes for the scalar source type: (try_into, its result type)
+    pub fn scalar_try_intos(&self, source: Ty) -> impl Iterator<Item = (u32, Ty)> + '_ {
+        let scalar = source.is_int() || source.is_float() || matches!(source, Ty::Bool | Ty::Char);
+        let key = if scalar { format!("{}::try_into", self.tn(source)) } else { String::new() };
+        let first = self.index.get(&key).copied();
+        let others = self.overloads.get(&key).map_or(&[][..], |ids| ids.as_slice());
+        first.into_iter().chain(others.iter().copied()).filter_map(|id| {
+            let sig = &self.sigs[id as usize];
+            let of_trait = sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().path_tail() == Some("TryInto"));
+            (of_trait && !sig.is_generic() && self.is_user_fn(id)).then_some((id, sig.ret))
+        })
+    }
+
     /// Whether the struct (an instance of one) is the prelude's, not a program's own of the name
     pub fn is_prelude_struct(&self, sid: u32) -> bool {
         self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)

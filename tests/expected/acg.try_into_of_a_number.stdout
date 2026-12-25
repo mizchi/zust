@@ -1,0 +1,8 @@
+true
+Ok(X64) Err(Unknown(1))
+Ok(Arm64) Err(Unknown(2))
+X64 Err(3)
+Unknown(9)
+Wide(8) Ok(10)
+5 true
+Ok(Arm64) 98

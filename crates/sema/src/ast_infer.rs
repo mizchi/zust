@@ -542,8 +542,9 @@ struct Inf<'p> {
     /// A `char` conversion's success and error variables. The destination selects the error type.
     char_try_into: Vec<(u32, u32)>,
     /// An integer's `try_into()` in a program with its own `impl TryFrom<..> for X`: the success and error variables,
-    /// and TryFromIntError. The destination selects the error type: X's impl's `Error`, or TryFromIntError
-    int_try_into: Vec<(u32, u32, u32)>,
+    /// and TryFromIntError. The destination selects the error type: X's impl's `Error`, or TryFromIntError. (Also one in
+    /// a program with its own `impl TryInto<X> for u16`, whose try_into's error it is; the first is the receiver's type)
+    int_try_into: Vec<(u32, u32, u32, u32)>,
     /// `x as *const _` / `x as *mut _`: the pointee's variable and the operand's, for the end of the fn (rustc checks
     /// a cast last: the hole is the operand's pointee only where nothing else has said what it is)
     ptr_casts: Vec<(u32, u32)>,
@@ -1053,6 +1054,11 @@ fn infer_block(
         }
     }
     for (dst, error) in std::mem::take(&mut s.char_try_into) {
+        if let Some(own) = s.own_try_into_error(Ty::Char, dst) {
+            let known = s.known(own);
+            s.unify(error, known);
+            continue;
+        }
         if let Some(name) = s.resolve(dst).and_then(crate::types::char_to_int_error) {
             if let Some(&id) = s.prog.struct_index.get(name) {
                 let known = s.known(Ty::Struct(id));
@@ -1060,13 +1066,14 @@ fn infer_block(
             }
         }
     }
-    for (dst, error, int_error) in std::mem::take(&mut s.int_try_into) {
-        let own = match s.resolve(dst) {
+    for (source, dst, error, int_error) in std::mem::take(&mut s.int_try_into) {
+        let direct = s.resolve(source).and_then(|source| s.own_try_into_error(source, dst));
+        let own = direct.or_else(|| match s.resolve(dst) {
             Some(t @ Ty::Struct(sid)) if s.prog.struct_item.get(s.prog.base_of(sid) as usize).is_some_and(|&i| i < s.prog.prelude_from) => {
                 s.prog.assoc_of(t, "Error")
             }
             _ => None,
-        };
+        });
         let known = s.known(own.unwrap_or(Ty::Struct(int_error)));
         s.unify(error, known);
     }
@@ -2845,6 +2852,15 @@ impl Inf<'_> {
             choice = Some(source);
         }
         choice
+    }
+
+    /// The error of the program's own `impl TryInto<X> for u16`, for a scalar source and the target's variable
+    fn own_try_into_error(&mut self, source: Ty, target: u32) -> Option<Ty> {
+        let target = self.resolve(target)?;
+        match self.prog.scalar_try_into(source, target)? {
+            (_, Ty::Struct(result)) => self.prog.structs[result as usize].args.get(1).copied(),
+            _ => None,
+        }
     }
 
     /// The element of each `Box<[T]>` try_into'd into a `Box<[E; N]>`: E
@@ -10270,7 +10286,10 @@ impl Inf<'_> {
                 // (a raw pointer's own method before a trait's of the name that a blanket impl gives every type:
                 // `(*ptr).as_mut_ptr().write(value)` beside tokio's `impl<W: AsyncWrite + ?Sized> AsyncWriteExt for W`)
                 let ptr_own = matches!(t, Ty::Ptr(..)) && raw_ptr_method(n);
-                if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !prim_own && !ptr_own && !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
+                // (a char's try_into goes by its target, std's integers or the program's `impl TryInto<M> for char`,
+                // as an integer's does)
+                let char_try_into = t == Ty::Char && n == "try_into" && avs.is_empty() && !self.prog.tdb.user.contains("TryInto");
+                if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !prim_own && !ptr_own && !char_try_into && !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
                     return self.apply_recv_overloaded(id, avs, rv);
                 }
                 // (a method of an impl for the reference the receiver is, `impl Tr for &str`'s `"x".m()`: Self is the
@@ -11325,12 +11344,12 @@ impl Inf<'_> {
                     // the target is known, `let e: Result<Even, _> = 8u32.try_into()`)
                     let prog = self.prog;
                     let own_impl = prog.sigs.iter().enumerate().any(|(id, sig)| {
-                        sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next() == Some("TryFrom"))
+                        sig.impl_trait.as_deref().is_some_and(|t| matches!(t.split('<').next(), Some("TryFrom" | "TryInto")))
                             && prog.item_of.get(id).copied().flatten().is_some_and(|i| i < prog.prelude_from)
                     });
                     if own_impl {
                         let e = self.var();
-                        self.int_try_into.push((t, e, eb));
+                        self.int_try_into.push((rv, t, e, eb));
                         return self.adt(rb, vec![t, e]);
                     }
                     let e = self.known(Ty::Struct(eb));

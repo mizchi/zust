@@ -5752,6 +5752,23 @@ fn trait_objects_written_by_aliases_keep_their_references_apart() {
 }
 
 #[test]
+fn a_numbers_own_try_into_is_only_for_its_target() {
+    // (tests/acg/try_into_of_a_number.rs has the ones that are the program's impl)
+    let items = "struct M; struct No; impl TryInto<M> for u16 { type Error = No; fn try_into(self) -> Result<M, No> { Err(No) } }";
+    for (body, want) in [
+        // (another number has no impl)
+        ("let _m: Result<M, _> = 1u32.try_into();", "`try_into` is only supported between integer types"),
+        // (the error is the impl's)
+        ("let _m: Result<M, ()> = 1u16.try_into();", "mismatched types"),
+        ("let _m: Result<u8, No> = 1u16.try_into();", "mismatched types"),
+    ] {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        let msg = s.check(&format!("{items} fn main() {{ {body} }}")).first().map(|d| d.msg.clone());
+        assert!(msg.as_ref().is_some_and(|msg| msg.contains(want)), "{body}: {msg:?}");
+    }
+}
+
+#[test]
 fn a_borrow_that_ends_in_a_closure_is_not_in_its_result() {
     // (rustc accepts the first of each and rejects the second)
     let check = |src: &str| {

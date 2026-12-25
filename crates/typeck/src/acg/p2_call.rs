@@ -4953,6 +4953,28 @@ impl Cx<'_> {
         // `x.try_into()` into `Result<U, E>` where U implements TryFrom (`impl TryFrom<&str> for Alphabet`): `U::try_from(x)`,
         // as std's blanket `impl<T, U: TryFrom<T>> TryInto<U> for T` gives it. Integers and slices are handled elsewhere
         if method == "try_into" && margs.is_empty() {
+            // (a number's own impl, `impl TryInto<MachineTypes> for u16` (ar_archive_writer), where its target is the
+            // one wanted: by the expected type, the inference's record or the unwrap's; another target is std's)
+            if gargs.is_empty()
+                && (self.edition() >= 2021 || self.prog.use_names.contains("TryInto"))
+                && self.explicit_trait.is_none()
+                && !self.prog.tdb.user.contains("TryInto")
+                && let Some(source) = self.peek(recv)
+                && self.prog.scalar_try_intos(source).next().is_some()
+            {
+                let recorded = self.lets.get(&(e as *const Expr as usize)).copied();
+                let target = expected.or(recorded).and_then(|t| match t {
+                    Ty::Struct(rs) if self.prog.structs[self.prog.base_of(rs) as usize].name == "Result" => self.prog.structs[rs as usize].args.first().copied(),
+                    _ => None,
+                });
+                if let Some((id, result)) = target.or(self.try_into_hint).and_then(|t| self.prog.scalar_try_into(source, t)) {
+                    self.try_into_hint = None;
+                    let overload = self.keep_overload.replace(Some(id));
+                    let converted = self.call_fn(id, None, &[recv], None, Some(result), msp.start);
+                    self.keep_overload.set(overload);
+                    return converted;
+                }
+            }
             // (a receiver's own try_into, also through references (`(&source).try_into()`), is that method)
             let recv_own = match self.peek(recv).map(|t| self.strip_refs(t)) {
                 Some(Ty::Struct(sid)) => self.prog.method(sid, "try_into").is_some(),
