@@ -18,6 +18,40 @@ fn temporary_receiver_keeps_only_the_result_fields_loan_after_the_call() {
 }
 
 #[test]
+fn returned_collections_keep_loans_of_their_elements() {
+    let program = |value: &str| format!(r#"
+fn f<'a>() -> Vec<&'a str> {{
+    let s = String::from("s");
+    let v = [s.as_str()];
+    {value}
+}}
+fn main() {{}}"#);
+    for value in [
+        "vec![s.as_str()]",
+        "vec![v[0]; 2]",
+        "v.into_iter().collect()",
+        "[s.as_str()].into_iter().collect()",
+        "v.into_iter().map(|x| x).collect()",
+        "(&v).iter().cloned().collect()",
+        "vec![s.as_str()].iter().copied().collect()",
+        "[s.as_str()].iter().copied().collect()",
+        r#"v.into_iter().map(|x| { if x.is_empty() { return x; } "ok" }).collect()"#,
+    ] {
+        let src = program(value);
+        let ds = check_ed(&src, 2021);
+        assert!(ds.iter().any(|(_, m)| m.contains("E0515")), "{value}: {ds:?}");
+        let src = src.replace("fn f<'a>()", "fn f<'a>(s: &'a str)")
+            .replace(r#"let s = String::from("s");"#, "").replace("s.as_str()", "s");
+        let ds = check_ed(&src, 2021);
+        assert!(ds.is_empty(), "{value}: {ds:?}");
+    }
+    for value in [r#"v.into_iter().map(|_| "ok").collect()"#, r#"vec!["ok"; s.len()]"#] {
+        let ds = check_ed(&program(value), 2021);
+        assert!(ds.is_empty(), "{value}: {ds:?}");
+    }
+}
+
+#[test]
 fn stores_across_cell_handles_constrain_the_same_contents() {
     let program = |make: &str, store: &str, read: &str| format!(r#"
 use std::cell::RefCell;

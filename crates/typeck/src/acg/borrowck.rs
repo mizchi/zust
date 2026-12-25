@@ -8903,6 +8903,11 @@ impl Cx<'_> {
         if may_exit(body, 0, true) {
             return None;
         }
+        // A map returning a literal need not retain the input's loans.
+        // Check the entire body above for other exits before using its tail.
+        if matches!(strip_paren(value_tail(body)), Expr::Lit(..)) {
+            return Some(false);
+        }
         // A stateless conversion of an owned copy of a str cannot
         // carry the iterator's loan, even if the output type can borrow.
         if let [(Pat::Ident(false, false, param, None), _)] = params.as_slice()
@@ -9186,6 +9191,12 @@ impl Cx<'_> {
     fn bk_held(&self, e: &Expr, out: &mut Vec<Src>) {
         match e {
             Expr::Paren(x) | Expr::MethodCall(x, ..) => self.bk_held(x, out),
+            Expr::Array(_) | Expr::Repeat(..) => self.bk_direct(e, out),
+            Expr::Macro(..) => {
+                if let Some(srcs) = self.bk.returned_calls.get(&(e as *const Expr as usize)) {
+                    out.extend_from_slice(srcs);
+                }
+            }
             // Explicitly borrowing the array before iterating it does
             // not erase the loans held in the copied elements.
             Expr::Ref(_, x) if matches!(self.peek(x), Some(Ty::Array(..))) => self.bk_direct(x, out),
