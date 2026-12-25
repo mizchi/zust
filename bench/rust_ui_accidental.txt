@@ -70,7 +70,6 @@ compile-fail	extern/issue-80074.rs
 compile-fail	imports/glob-conflict-cross-crate-1.rs
 compile-fail	imports/glob-conflict-cross-crate-2.rs
 compile-fail	imports/glob-conflict-cross-crate-3.rs
-compile-fail	macros/cross-crate-nested-macro-rules-span.rs
 compile-fail	methods/method-on-ambiguous-numeric-type.rs
 compile-fail	modules/issue-1920-1.rs
 compile-fail	modules/issue-1920-3.rs
