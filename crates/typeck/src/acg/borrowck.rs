@@ -1167,7 +1167,10 @@ fn may_exit(e: &Expr, depth: u32, opaque_macros: bool) -> bool {
     match e {
         Expr::Return(..) | Expr::Try(_) => true,
         Expr::Closure(..) | Expr::Lit(..) | Expr::Path(..) | Expr::Continue(..) | Expr::StructRest(_) => false,
-        Expr::Macro(_, toks, _) => opaque_macros || toks.contains("return") || toks.contains('?'),
+        // Do not mistake a format specifier like `{:?}` in a string
+        // literal for a try expression that can leave the closure.
+        Expr::Macro(_, toks, _) => opaque_macros || (toks.contains("return") || toks.contains('?'))
+            && crate::lexer::tokenize(toks.as_bytes()).iter().any(|&(_, a, b)| matches!(&toks[a..b], "return" | "?")),
         Expr::Paren(x) | Expr::Unary(_, x, _) | Expr::Ref(_, x) | Expr::RawRef(_, x) | Expr::Field(x, ..) | Expr::Cast(x, _) | Expr::Let(_, x) => visit(x),
         Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) | Expr::Assign(a, b, _) | Expr::AssignOp(_, a, b, _) | Expr::Repeat(a, b) => visit(a) || visit(b),
         Expr::Call(f, args) => visit(f) || args.iter().any(visit),
@@ -2352,6 +2355,19 @@ impl Bk {
         }
     }
 
+    /// When a closure itself is bound outside the block, point at its
+    /// creation. A callback passed to a call instead borrows at the use
+    /// inside its body, as does a closure erased by a wrapper.
+    fn expired_loan(&self, ln: u32, name: &str, msg: String) -> BkError {
+        let lo = &self.loans[ln as usize];
+        if lo.capture && self.clo_at.iter().any(|&(ty, at)| at == lo.sp
+            && self.locals.iter().any(|l| l.ty == ty && l.name != TEMP))
+        {
+            return BkError { sp: lo.sp, msg: format!("closure may outlive the current block, but it borrows `{name}`, which is owned by the current block (E0373)") };
+        }
+        BkError { sp: self.cap_path_at.get(&ln).copied().unwrap_or(lo.sp), msg }
+    }
+
     /// Apply the events of one block (and report errors when errs is given). `live_out` is the liveness at the end of
     /// the block; the liveness at each event is recomputed backward from it
     /// moved_at_entry / drop_moved: the locals moved out on every path at the block's entry, and those both moved out
@@ -2537,7 +2553,7 @@ impl Bk {
                                         let hs = st.holds.iter().filter(|h| h.0 != *l && is_live(live, h.0) && h.1.binary_search(&ln).is_ok()).map(|h| h.0).collect();
                                         self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: hs, name: Some(name.clone()) });
                                     }
-                                    errs.push(BkError { sp: lo.sp, msg: if sp.line == 0 { format!("`{name}` does not live long enough (dropped while still borrowed)") } else { format!("`{name}` does not live long enough (borrowed value dropped at {} while still borrowed)", at(self.origin, *sp)) } });
+                                    errs.push(self.expired_loan(ln, &name, if sp.line == 0 { format!("`{name}` does not live long enough (dropped while still borrowed)") } else { format!("`{name}` does not live long enough (borrowed value dropped at {} while still borrowed)", at(self.origin, *sp)) }));
                                 }
                             }
                         }
@@ -2688,7 +2704,7 @@ impl Bk {
                                     if !lo.capture {
                                         self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: vec![*l], name: Some(name.clone()) });
                                     }
-                                    errs.push(BkError { sp: lo.sp, msg: format!("`{name}` does not live long enough (dropped while still borrowed)") });
+                                    errs.push(self.expired_loan(ln, &name, format!("`{name}` does not live long enough (dropped while still borrowed)")));
                                 }
                             }
                         }
@@ -2760,7 +2776,7 @@ impl Bk {
                                 if name != TEMP && !lo.capture {
                                     self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: vec![*l], name: Some(name.clone()) });
                                 }
-                                errs.push(BkError { sp: lo.sp, msg: if name == TEMP { "temporary value dropped while borrowed (E0716)".to_string() } else { format!("`{name}` does not live long enough (dropped while still borrowed)") } });
+                                errs.push(self.expired_loan(ln, &name, if name == TEMP { "temporary value dropped while borrowed (E0716)".to_string() } else { format!("`{name}` does not live long enough (dropped while still borrowed)") }));
                             }
                         }
                         ls.extend(kept);
@@ -6328,7 +6344,8 @@ impl Cx<'_> {
 
     /// A shared receiver borrow is confined to a call with no other arguments when its
     /// result has no regions, or every region of its result is explicitly static.
-    pub(crate) fn bk_short_shared_receiver(&self, call: &Expr, receiver: Ty) -> bool {
+    /// With keep_held, the caller propagates references inside the receiver.
+    pub(crate) fn bk_short_shared_receiver(&self, call: &Expr, receiver: Ty, keep_held: bool) -> bool {
         // (a scalar's method with no arguments whose result holds no reference (`offset.into()`, `n.to_be()`): it
         // has nowhere to keep a borrow of the scalar; object's `names(..).map(|name| Sym { name, off: offset.into() })`)
         if (receiver.is_int() || receiver.is_float() || matches!(receiver, Ty::Bool | Ty::Char))
@@ -6343,9 +6360,10 @@ impl Cx<'_> {
         if !generics.is_empty() || self.prog.user_trait_methods(name).iter().any(|(_, by_ref)| by_ref.is_none()) {
             return false;
         }
-        // (a derived `Clone`'s `clone()` of a type that holds no reference: a new value with nowhere to keep the borrow,
-        // `|registry| registry.start_close(id.clone())` (tracing-subscriber))
-        if name == "clone" && args.is_empty() && !has_refs(self.prog, receiver, 0)
+        // A derived clone carries references held in the captured value,
+        // independently of the borrow used to invoke Clone::clone. Keep the
+        // captured local as a source via confined_as when it holds references.
+        if name == "clone" && args.is_empty() && (keep_held || !has_refs(self.prog, receiver, 0))
             && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == "Clone"))
             && self.prog.self_method_of(sid, name).is_none()
         {
@@ -6374,6 +6392,60 @@ impl Cx<'_> {
                         }))
                 },
             )
+    }
+
+    /// A non-move closure that returns a shared reference by name,
+    /// or copies it into an inferred binding, borrows the binding.
+    /// A typed reference binding can instead reborrow the pointee.
+    fn bk_reads_reference_slot(body: &Expr, name: &str) -> bool {
+        fn reads(e: &Expr, name: &str) -> bool {
+            match strip_paren(e) {
+                Expr::Path(None, p) => ident_of(p) == Some(name),
+                Expr::Tuple(items) => items.iter().any(|x| reads(x, name)),
+                _ => false,
+            }
+        }
+        if crate::ast_closure::binds_name(body, name, 0) { return false; }
+        if reads(value_tail(body), name) { return true; }
+        matches!(strip_paren(body), Expr::Block(_, _, block) if block.stmts.iter().any(|s| {
+            matches!(s, crate::parse::Stmt::Let(_, None, Some(init), _, _) if reads(init, name))
+        }))
+    }
+
+    /// An assertion preceding the value can read a capture without
+    /// supplying any part of that value. Keep early exits conservative.
+    pub(crate) fn bk_assertion_only(c: &Expr, name: &str) -> bool {
+        let Expr::Closure(_, _, _, body, _) = c else { return false };
+        let Expr::Block(None, false, block) = strip_paren(body) else { return false };
+        let Some((crate::parse::Stmt::Expr(tail, false), prefix)) = block.stmts.split_last() else { return false };
+        !prefix.is_empty() && prefix.iter().all(|s| {
+            matches!(s, crate::parse::Stmt::Expr(e @ Expr::Macro(path, ..), true)
+                if matches!(path.segs.as_slice(), [m] if matches!(m.name.as_str(), "debug_assert" | "assert"))
+                    && !may_exit(e, 0, false))
+        }) && !has_macro(tail) && !mentions(tail, name)
+    }
+
+    /// A callable taken out of an Option by value can pass on its
+    /// contents, but no borrow of the slot it was removed from.
+    pub(crate) fn bk_calls_taken_value(&self, c: &Expr, name: &str, ty: Ty) -> bool {
+        let Ty::Struct(sid) = ty else { return false };
+        if self.std_struct_name(sid) != "Option" { return false; }
+        let Expr::Closure(_, _, _, body, _) = c else { return false };
+        let taken_value = match strip_paren(body) {
+            Expr::Call(f, args) if args.iter().all(|arg| !has_macro(arg) && !mentions(arg, name)) => strip_paren(f),
+            // A first binding of the same name shadows the slot for
+            // the rest of the callback, including all return paths.
+            Expr::Block(None, false, block) => {
+                let Some(crate::parse::Stmt::Let(crate::parse::Pat::Ident(false, _, binding, None), _, Some(init), None, _)) = block.stmts.first() else { return false };
+                if binding != name { return false; }
+                strip_paren(init)
+            }
+            _ => return false,
+        };
+        let Expr::MethodCall(taken, unwrap, _, xs, _) = taken_value else { return false };
+        let Expr::MethodCall(slot, take, _, ys, _) = strip_paren(taken) else { return false };
+        unwrap == "unwrap" && take == "take" && xs.is_empty() && ys.is_empty()
+            && matches!(strip_paren(slot), Expr::Path(None, p) if super::ident_of(p) == Some(name))
     }
 
     pub(crate) fn bk_maps_capture_by_value(&self, callback: &Expr, name: &str) -> bool {
@@ -6937,7 +7009,9 @@ impl Cx<'_> {
                     self.bk.src(Src::Loan(ln));
                     continue;
                 }
-                if !(copy && !capture_by_value && pt.is_some_and(|t| !matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Fn(_)))) {
+                let reads_slot = matches!(pt, Some(Ty::Ref(false, _))) && p.proj.is_empty()
+                    && Self::bk_reads_reference_slot(body, n);
+                if !(copy && !capture_by_value && (reads_slot || pt.is_some_and(|t| !matches!(t, Ty::Ref(..) | Ty::Ptr(..) | Ty::Fn(_))))) {
                     self.bk_acc_place(p, if copy { Acc::Read } else { Acc::Move }, sp);
                     continue;
                 }

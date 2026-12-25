@@ -150,7 +150,7 @@ impl Known {
         }
     }
 
-    fn imply_outlives(&mut self, ty: &PTy, region: &str) {
+    pub(crate) fn imply_outlives(&mut self, ty: &PTy, region: &str) {
         let (mut lifetimes, mut params, mut vague) = (vec![], vec![], false);
         self.components(ty, &mut lifetimes, &mut params, &mut vague, 0);
         self.pairs.extend(lifetimes.into_iter().chain(params).map(|component| (component, region.to_string())));
