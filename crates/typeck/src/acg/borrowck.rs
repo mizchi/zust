@@ -1393,11 +1393,11 @@ fn at(origin: super::ItemOrigin, sp: Sp) -> String {
     format!("{line}:{col}")
 }
 
-/// Each block's position in the reverse postorder rustc's MIR borrow check visits blocks in, as far as the blocks
-/// show it: of a loop's test, the way out comes before the body (the successor that leads back to the test is explored
+/// Each block's reverse postorder position. For diagnostics, approximate rustc's MIR traversal:
+/// of a loop's test, the way out comes before the body (the successor that leads back to the test is explored
 /// first, so it comes after); of an `if`, the `else` before the `then` (the first successor is explored first).
 /// Unreachable blocks: last
-fn rustc_rpo<'s>(n: usize, succ: &dyn Fn(usize) -> &'s [usize]) -> Vec<usize> {
+fn block_rpo<'s>(n: usize, diagnostics: bool, succ: &dyn Fn(usize) -> &'s [usize]) -> Vec<usize> {
     let reaches = |from: usize, to: usize| -> bool {
         let (mut seen, mut q) = (vec![false; n], vec![from]);
         while let Some(b) = q.pop() {
@@ -1414,7 +1414,7 @@ fn rustc_rpo<'s>(n: usize, succ: &dyn Fn(usize) -> &'s [usize]) -> Vec<usize> {
     };
     let order = |b: usize| -> Vec<usize> {
         let mut s = succ(b).to_vec();
-        if s.len() == 2 && reaches(s[1], b) && !reaches(s[0], b) {
+        if diagnostics && s.len() == 2 && reaches(s[1], b) && !reaches(s[0], b) {
             s.swap(0, 1);
         }
         s
@@ -1667,7 +1667,7 @@ fn add_sorted(v: &mut Vec<u32>, x: u32) -> bool {
 }
 
 impl State {
-    fn join(&mut self, o: &State) -> bool {
+    fn join(&mut self, o: &State, slots: &mut [usize]) -> bool {
         let mut ch = false;
         for x in &o.inited {
             if let Err(i) = self.inited.binary_search(x) {
@@ -1690,8 +1690,22 @@ impl State {
                 ch = true;
             }
         }
+        // Use a scratch index for large joins. Slots from earlier joins
+        // are harmless: check the local as well as the position. Keep the
+        // insertion order of holds (including locals with no loans).
+        let indexed = self.holds.len() >= 16 && o.holds.len() >= 16;
+        if indexed {
+            for (i, (l, _)) in self.holds.iter().enumerate() {
+                slots[*l as usize] = i;
+            }
+        }
         for (l, ls) in &o.holds {
-            match self.holds.iter_mut().find(|h| h.0 == *l) {
+            let entry = if indexed {
+                self.holds.get_mut(slots[*l as usize]).filter(|h| h.0 == *l)
+            } else {
+                self.holds.iter_mut().find(|h| h.0 == *l)
+            };
+            match entry {
                 Some(h) => {
                     for x in ls {
                         if let Err(i) = h.1.binary_search(x) {
@@ -2173,6 +2187,11 @@ impl Bk {
         // ---- moves and loans (forward)
         let mut st_in: Vec<Option<State>> = vec![None; n];
         st_in[0] = Some(State::default());
+        // For large CFGs visit acyclic predecessors before their join.
+        // A LIFO stack can otherwise walk the entire tail of a function
+        // for each arm of a match. Back edges still requeue as usual.
+        let rank = if n >= 32 { block_rpo(n, false, &succ) } else { vec![] };
+        let mut slots = if nl >= 16 { vec![0; nl] } else { vec![] };
         let mut work: Vec<usize> = vec![0];
         let mut on_work = vec![false; n];
         on_work[0] = true;
@@ -2198,7 +2217,7 @@ impl Bk {
             let ns = succ(b).len();
             for (i, &s) in succ(b).iter().enumerate() {
                 let ch = match &mut st_in[s] {
-                    Some(x) => x.join(&st),
+                    Some(x) => x.join(&st, &mut slots),
                     slot @ None => {
                         // (the last successor takes the state: it is not used after)
                         *slot = Some(if i + 1 == ns { std::mem::take(&mut st) } else { st.clone() });
@@ -2207,7 +2226,12 @@ impl Bk {
                 };
                 if ch && !on_work[s] {
                     on_work[s] = true;
-                    work.push(s);
+                    if rank.is_empty() {
+                        work.push(s);
+                    } else {
+                        let i = work.partition_point(|&b| rank[b] > rank[s]);
+                        work.insert(i, s);
+                    }
                 }
             }
         }
@@ -2266,7 +2290,7 @@ impl Bk {
         if dup {
             // (the loops a block is in: a use in fewer of the loops the move is in comes first, as rustc's MIR has the
             // way out of a loop before its body, where zustc's loops over a range test at their end)
-            let pos = rustc_rpo(n, &succ);
+            let pos = block_rpo(n, true, &succ);
             let loops = natural_loops(n, &succ);
             let origin = self.origin;
             let move_block = |at: &str| (0..n).find(|&b| evs[b].iter().any(|e| matches!(e, Ev::Acc(_, Acc::Move, sp) if self::at(origin, *sp) == at)));
