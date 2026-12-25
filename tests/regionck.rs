@@ -26378,3 +26378,24 @@ fn main() {}
 "#;
     errors_at(leak, &[(5, "E0515")], "the error still holds the reference");
 }
+
+#[test]
+fn recursive_cell_stores_through_elements_with_destructors() {
+    let vec = r#"use std::cell::Cell;
+struct Guard<T>(T);
+impl<T> Drop for Guard<T> { fn drop(&mut self) {} }
+struct Node<'a> { edges: Vec<Guard<Cell<Option<&'a Node<'a>>>>> }
+fn main() {
+    let a = Node { edges: vec![Guard(Cell::new(None))] };
+    let b = Node { edges: vec![Guard(Cell::new(None))] };
+    let c = Node { edges: vec![Guard(Cell::new(None))] };
+    a.edges[0].0.set(Some(&b));
+    b.edges[0].0.set(Some(&c));
+    c.edges[0].0.set(Some(&a));
+}"#;
+    let array = vec.replace("Vec<Guard<Cell<Option<&'a Node<'a>>>>>", "[Guard<Cell<Option<&'a Node<'a>>>>; 1]").replace("vec![", "[");
+    for src in [vec, &array] {
+        errors_at(src, &[(9, "`b` does not live long enough"), (10, "`c` does not live long enough"), (11, "`a` does not live long enough")], "element destructor");
+        errors_at(&src.replace("impl<T> Drop for Guard<T> { fn drop(&mut self) {} }", ""), &[], "no element destructor");
+    }
+}

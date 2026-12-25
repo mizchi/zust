@@ -7884,20 +7884,35 @@ impl Cx<'_> {
     /// the region of the borrowed D itself. Its destructor must be
     /// able to use that region even if the receiving D dies first.
     fn bk_recursive_cell_store(&mut self, p: &BPlace, srcs: &[Src]) {
-        let [Proj::Field(name)] = p.proj.as_slice() else { return };
+        let [Proj::Field(name), rest @ ..] = p.proj.as_slice() else { return };
         let ty @ Ty::Struct(id) = self.bk.locals[p.local as usize].ty else { return };
         let Some(regions) = self.prog.adt_regions.get(&self.prog.base_of(id)) else { return };
-        if regions.lts.len() != 1 || !self.bk.drop_owners.iter().any(|(l, path)| *l == p.local && path.is_empty()) {
-            return;
-        }
-        let Some((index, (_, Ty::Struct(cell), _))) = self.prog.structs[id as usize].fields.iter()
+        if regions.lts.len() != 1 { return; }
+        let Some((index, (_, field, _))) = self.prog.structs[id as usize].fields.iter()
             .enumerate().find(|(_, f)| &f.0 == name) else { return };
-        if self.std_struct_name(*cell) != "Cell"
-            || !regions.fields.get(index).is_some_and(|slots| slots.ends_with(&[0, 0]))
-        {
-            return;
+        if !regions.fields.get(index).is_some_and(|slots| slots.ends_with(&[0, 0])) { return; }
+        // The destructor observing the recursive borrow can belong to
+        // an element stored in the owner, e.g. Vec<Guard<Cell<...>>>.
+        let mut observes = self.bk.drop_owners.iter().any(|(l, path)| *l == p.local && path.is_empty());
+        let mut current = *field;
+        for step in rest {
+            current = match (step, current) {
+                (Proj::Index, Ty::Array(t, _)) => *t,
+                (Proj::Index, Ty::Struct(s)) if self.prelude_vec(s) => {
+                    let Some(&element) = self.prog.structs[s as usize].args.first() else { return };
+                    element
+                }
+                (Proj::Field(n), Ty::Struct(s)) => {
+                    observes |= self.user_drop_name(s).is_some();
+                    let Some(f) = self.prog.structs[s as usize].fields.iter().find(|f| &f.0 == n) else { return };
+                    f.1
+                }
+                _ => return,
+            };
         }
-        let [inner] = self.prog.structs[*cell as usize].args.as_slice() else { return };
+        let Ty::Struct(cell) = current else { return };
+        if !observes || self.std_struct_name(cell) != "Cell" { return; }
+        let [inner] = self.prog.structs[cell as usize].args.as_slice() else { return };
         let inner = match *inner {
             Ty::Struct(opt) if self.std_struct_name(opt) == "Option" => self.prog.structs[opt as usize].args.first(),
             _ => Some(inner),
