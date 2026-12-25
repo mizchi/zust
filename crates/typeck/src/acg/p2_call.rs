@@ -6124,7 +6124,11 @@ impl Cx<'_> {
                 let head = b.split('<').next().and_then(|b| b.rsplit("::").next()).map(str::trim);
                 crate::program::index_trait_bit(head.unwrap_or("")) & bit != 0
             };
+            // The implemented trait is in scope inside its own methods,
+            // including a fully qualified impl without a use declaration.
+            let implemented = self.prog.sigs[self.root as usize].impl_trait.as_deref();
             let in_scope = self.prog.index_imports & bit != 0
+                || matches!((method, implemented), ("index", Some("Index")) | ("index_mut", Some("IndexMut")))
                 || self.concrete_generic_inst && self.parameter_bounds(recv).is_some_and(|bs| bs.iter().any(bound_names));
             // (std indexes a sequence by a `usize` or a range only: by another key, `[T; N]: Index<K>` is an impl of
             // the program's or an error, which the method lookup gives)

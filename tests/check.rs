@@ -2771,6 +2771,36 @@ fn main() {
 }
 
 #[test]
+fn fully_qualified_index_impl_brings_only_its_own_trait_into_scope() {
+    let source = r#"
+        struct Key(usize);
+        struct Tree<T> { items: Vec<T> }
+        impl<T> std::ops::Index<Key> for Tree<T> {
+            type Output = T;
+            fn index(&self, k: Key) -> &T { self.items.index(k.0) }
+        }
+        impl<T> std::ops::IndexMut<Key> for Tree<T> {
+            fn index_mut(&mut self, k: Key) -> &mut T { self.items.index_mut(k.0) }
+        }
+        fn main() {
+            let mut tree = Tree { items: vec![1u8] };
+            tree[Key(0)] = 3;
+            assert_eq!(tree[Key(0)], 3);
+        }
+    "#;
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    for bad in [
+        source.replace("fn main()", "fn f(v: &mut Vec<u8>) { v.index_mut(0); } fn main()"),
+        source.replace("self.items.index_mut", "self.items.index(0); self.items.index_mut"),
+    ] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.msg.contains("no method") && d.msg.contains("index")), "{ds:?}");
+    }
+}
+
+#[test]
 fn explicit_slice_index_calls_keep_the_receivers_index_bound() {
     let source = r#"
 use std::ops::{Index, IndexMut};
