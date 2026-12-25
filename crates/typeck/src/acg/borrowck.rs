@@ -6658,11 +6658,31 @@ impl Cx<'_> {
         self.bk_capture_method_on(call, self.peek(receiver)?)
     }
 
+    pub(crate) fn bk_key_comparison(&self, expr: &Expr, input: Ty) -> bool {
+        if !matches!(input, Ty::Ref(false, Ty::Str)) { return false; }
+        match expr {
+            Expr::MethodCall(iter, method, _, _, _) => {
+                self.prog.user_trait_methods(method).is_empty()
+                    && matches!(self.peek(iter), Some(ty @ Ty::Struct(id))
+                        if !self.std_struct_name(id).is_empty() && self.is_iterator_ty(ty))
+                    && self.peek(expr) == Some(Ty::Bool)
+            }
+            Expr::Binary(..) | Expr::Macro(..) => true,
+            _ => false,
+        }
+    }
+
     /// An elided shared input to an inherent method with &self has a
     /// fresh lifetime. Even an elided output is tied to self, not the key.
     pub(crate) fn bk_lookup_argument(&self, call: &Expr, arg: usize, input: Ty) -> bool {
         let Expr::MethodCall(receiver, ..) = call else { return false };
         let Some(ty) = self.peek(receiver) else { return false };
+        if let Ty::Struct(map) = self.strip_refs(ty)
+            && matches!(self.std_struct_name(map), "HashMap" | "BTreeMap")
+            && matches!(call, Expr::MethodCall(_, method, _, args, _) if matches!(method.as_str(), "get" | "contains_key") && args.len() == 1)
+        {
+            return true;
+        }
         let Some(id) = self.bk_capture_method_on(call, self.strip_refs(ty)) else { return false };
         let sig = &self.prog.sigs[id as usize];
         let index = arg + 1;

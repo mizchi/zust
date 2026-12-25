@@ -1266,6 +1266,33 @@ fn tuples_and_ref_bindings() {
 }
 
 #[test]
+fn guarded_lookup_keeps_the_map_borrow_and_releases_the_key() {
+    let src = r#"use std::collections::HashMap;
+struct Table { names: HashMap<String, String>, blocked: Vec<String> }
+fn lookup<'a>(table: &'a Table, text: &'a mut String) -> Option<&'a str> {
+    let key = text.as_str();
+    let result = None.or_else(|| {
+        if matches!(key, "a" | "b") || table.blocked.iter().any(|name| name == key) {
+            return None;
+        }
+        if !table.names.contains_key(key) { return None; }
+        Some(table.names.get(key)?.as_str())
+    });
+    text.clear();
+    result
+}
+fn main() {}"#;
+    errors_at(src, &[], "comparisons and queries do not return the key");
+    for bad in [
+        src.replace("return None;", "return Some(key);"),
+        src.replace("Some(table.names.get(key)?.as_str())", "Some(key)"),
+        src.replace("table: &'a Table", "table: &'a mut Table").replace("text.clear()", "table.names.clear()"),
+    ] {
+        errors_at(&bad, &[(12, "also borrowed as immutable")], "the returned reference remains live");
+    }
+}
+
+#[test]
 fn named_lookup_results_borrow_the_receiver_but_not_an_elided_key() {
     let src = r#"struct Table(String);
 impl Table {

@@ -6390,6 +6390,7 @@ impl Cx<'_> {
                             crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt)
                                 || self.bk_static_method_receiver(call),
                             crate::ast_closure::CaptureBorrow::MutableArgument(i) => self.bk_short_mutable_method_arg(call, i),
+                            crate::ast_closure::CaptureBorrow::Comparison => fs.is_empty() && self.bk_key_comparison(call, lt),
                             crate::ast_closure::CaptureBorrow::ValueArgument(i) => fs.is_empty() && self.bk_lookup_argument(call, i, lt),
                             _ => false,
                         }) {
@@ -6458,7 +6459,7 @@ impl Cx<'_> {
                             match mode {
                                 crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt),
                                 crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i),
-                                crate::ast_closure::CaptureBorrow::MutableArgument(_) | crate::ast_closure::CaptureBorrow::ValueArgument(_) | crate::ast_closure::CaptureBorrow::Callee => false,
+                                crate::ast_closure::CaptureBorrow::MutableArgument(_) | crate::ast_closure::CaptureBorrow::ValueArgument(_) | crate::ast_closure::CaptureBorrow::Callee | crate::ast_closure::CaptureBorrow::Comparison => false,
                             }
                         }) {
                             self.bk.confined.insert(ln, sid);
@@ -6489,6 +6490,7 @@ impl Cx<'_> {
                                 self.callable_param_independent_inputs_of(callee, *n).contains(i)
                             })) || crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
                                 matches!(mode, crate::ast_closure::CaptureBorrow::ValueArgument(i) if self.bk_lookup_argument(call, i, lt))
+                                    || matches!(mode, crate::ast_closure::CaptureBorrow::Comparison) && self.bk_key_comparison(call, lt)
                             }))
                         {
                             self.bk_confine_capture(c as *const Expr as usize, None, local, sid);
