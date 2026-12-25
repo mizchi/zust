@@ -17315,8 +17315,18 @@ impl Cx<'_> {
         }
         let Expr::MethodCall(r, m, ..) = strip_paren(e) else { return None };
         let receiver = self.strip_refs(self.gen_ty(r, depth + 1)?);
-        for b in self.declared_type_bounds(receiver)? {
-            let head = b.split('<').next().unwrap_or(b).trim();
+        // (the bounds' traits, then their supertraits: `self.size()` of `trait Q: Sh`, with `Sh`'s `fn size(&self) ->
+        // Self::Word`)
+        let mut heads: Vec<&str> = self.declared_type_bounds(receiver)?.iter().map(|b| b.split('<').next().unwrap_or(b).trim()).collect();
+        let mut next = 0;
+        while let Some(&head) = heads.get(next) {
+            next += 1;
+            for sup in self.prog.trait_supers.get(head).into_iter().flatten() {
+                let sup = sup.split('<').next().unwrap_or(sup).trim();
+                if !heads.contains(&sup) {
+                    heads.push(sup);
+                }
+            }
             // (only a trait whose associated types have bounds of their own: those choose the methods)
             if !self.prog.has_assoc_bounds(head) {
                 continue;
@@ -17354,6 +17364,11 @@ impl Cx<'_> {
     fn declared_type_bounds(&self, ty: Ty) -> Option<&[String]> {
         match ty {
             Ty::Param(index) => Some(&self.prog.sigs.get(self.root as usize)?.generics.get(index as usize)?.1),
+            // (a projection that names its trait, as one of a name two modules' traits have does (object's
+            // `elf::FileHeader` and `xcoff::FileHeader`): that trait's declaration)
+            Ty::Assoc(projection) if let (name, Some(tr)) = crate::ast_types::split_trait_assoc(&projection.name) => {
+                self.prog.assoc_bounds_of(tr, name).map(Vec::as_slice)
+            }
             Ty::Assoc(projection) => self.declared_type_bounds(projection.base)?.iter().find_map(|bound| {
                 let head = bound.split('<').next().unwrap_or(bound).trim();
                 self.prog.assoc_bounds_of(head, &projection.name).or_else(|| {
@@ -17721,6 +17736,19 @@ impl Cx<'_> {
                     && let Some((item, false)) = self.gen_iter_item(iterator, depth + 1)
                 {
                     return Some(item);
+                }
+                // (and of a call whose declared result holds the associated type, `self.sec().unwrap()` of `fn sec(&self) ->
+                // Option<&Self::Sec>`)
+                if matches!((m.as_str(), arguments.len()), ("unwrap" | "unwrap_unchecked", 0) | ("expect", 1)) && generic_args.is_empty()
+                    && self.prog.user_trait_methods(m).is_empty()
+                    && let Some(t) = self.gen_bound_assoc_ret(r, true, depth + 1).or_else(|| {
+                        // (one more level of it: `self.sec().unwrap().unwrap()` of a `Result<Option<&Self::Sec>, E>`)
+                        let Ty::Struct(sid) = self.gen_ty(r, depth + 1)? else { return None };
+                        let t = matches!(self.std_struct_name(sid), "Option" | "Result").then(|| self.prog.structs[sid as usize].args.first().copied())??;
+                        matches!(self.strip_refs(t), Ty::Assoc(_)).then_some(t)
+                    })
+                {
+                    return Some(t);
                 }
                 if matches!(m.as_str(), "get_mut" | "as_mut") && generic_args.is_empty() && arguments.is_empty()
                     && let Some(known) = self.gen_ty(r, depth + 1)
