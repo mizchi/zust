@@ -15666,6 +15666,12 @@ impl Cx<'_> {
         if self.prog.has_param(target) || has_hole(self.prog, target) {
             return None;
         }
+        // (none where the program's own `impl Into<target> for U` takes the form too: `impl Into<Value> for Vec<(String,
+        // String)>` beside `impl From<Vec<(Value, Value)>> for Value` leaves `vec![(a.into(), b.into())].into()`
+        // ambiguous, as rustc's E0283)
+        if self.prog.impl_targs.get("Into").into_iter().flatten().any(|(input, args, _)| args.as_slice() == [target] && self.fits_form(x, *input, 0)) {
+            return None;
+        }
         let key = format!("{}::from", self.prog.structs[self.prog.base_of(sid) as usize].name);
         let group = self.prog.overloads.get(&key)?;
         let mut fits = group.iter().copied().filter(|&c| {
