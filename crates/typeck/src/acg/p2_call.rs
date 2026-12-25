@@ -17034,11 +17034,12 @@ impl Cx<'_> {
             // references or values and whose result holds no reference (`eq: impl FnMut(&T) -> bool` of `fn get(&self,
             // ..) -> Option<&T>`): what it borrows cannot reach the result, so it is held until the call only, as hashbrown's
             // `self.map.table.get(hash, |(k, _)| is_match(k))` bound to a local and returned)
-            let partition_predicate = i + skip == 1
+            // Iterator::find and partition consume the predicate. Only the iterator can supply returned items.
+            let iterator_predicate = i + skip == 1
                 && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
-                && self.prog.names[id as usize].rsplit_once("::") == Some(("Iterator", "partition"));
+                && matches!(self.prog.names[id as usize].rsplit_once("::"), Some(("Iterator", "partition" | "find")));
             let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
-                && (partition_predicate || ((if top_ref { matches!(pt, Ty::Ref(..)) && !flows } else { !self.bk_ret_from(id, i + skip) })
+                && (iterator_predicate || ((if top_ref { matches!(pt, Ty::Ref(..)) && !flows } else { !self.bk_ret_from(id, i + skip) })
                     && ((!top_ref && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0)
                         || self.elided_argument_apart(id, &sig0, i + skip, pt)))
                         // A fully described argument's regions can be independent of the result even with an

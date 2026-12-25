@@ -5661,6 +5661,26 @@ impl Session {
             prog.fmt_imports = fmt_imports(&src, decls());
             if prog.fmt_imports != 0 {
                 prog.fmt_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt trait scopes", lexer::fmt_trait_scopes);
+                // Local impls are hoisted past the original source. Keep the
+                // imports at their definition, including scopes inside the
+                // impl, instead of falling back to every module's imports.
+                let original = prog.fmt_scopes.len();
+                for (i, &(start, written)) in marks.iter().enumerate() {
+                    let end = marks.get(i + 1).map_or_else(|| {
+                        items[..user_src].last().map_or(start, |it| {
+                            it.line + memchr::memchr_iter(b'\n', &sb[it.start..it.end]).count()
+                        })
+                    }, |m| m.0 - 1);
+                    let lo = (written as u32, 0);
+                    let hi = (written.saturating_add(end.saturating_sub(start)) as u32, u32::MAX);
+                    for j in 0..original {
+                        let (a, b, bits) = prog.fmt_scopes[j];
+                        if a <= hi && lo <= b {
+                            let shift = |(line, col): (u32, u32)| (start as u32 + (line - lo.0), col);
+                            prog.fmt_scopes.push((shift(a.max(lo)), shift(b.min(hi)), bits));
+                        }
+                    }
+                }
             }
         }
         if may_use(b"_assign") {
