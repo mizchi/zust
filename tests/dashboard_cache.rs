@@ -213,3 +213,42 @@ fn object_cache_skips_oversized_calls_but_links_their_code() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn successful_check_reuses_only_identical_self_contained_inputs() {
+    let dir = scratch("unchanged-check");
+    let check = || cli(&dir, &["check", "--time", "a.rs"]);
+    let hit = |out: &Output| String::from_utf8_lossy(&out.stderr).contains("fresh (unchanged check input)");
+    let source = dir.join("a.rs");
+    fs::write(&source, "fn main() { let _: u8 = 1; }").unwrap();
+    let first = check();
+    assert!(first.status.success() && !hit(&first));
+    let second = check();
+    assert!(second.status.success() && hit(&second));
+    let bypass = cli(&dir, &["check", "--time", "--no-cache", "a.rs"]);
+    assert!(bypass.status.success() && !hit(&bypass));
+
+    // A changed source with the same path, size and mtime is a miss.
+    let modified = fs::metadata(&source).unwrap().modified().unwrap();
+    fs::write(&source, "fn main() { let _: u8 = x; }").unwrap();
+    fs::File::open(&source).unwrap().set_modified(modified).unwrap();
+    for _ in 0..2 {
+        let out = check();
+        assert!(!out.status.success() && !hit(&out));
+    }
+
+    for (root, file) in [
+        ("mod x; fn main() { x::f(); }", "x.rs"),
+        ("include!(\"item.rs\"); fn main() { f(); }", "item.rs"),
+    ] {
+        fs::write(&source, root).unwrap();
+        fs::write(dir.join(file), "pub fn f() {}").unwrap();
+        for _ in 0..2 {
+            let out = check();
+            assert!(out.status.success() && !hit(&out), "{root} {out:?}");
+        }
+        fs::write(dir.join(file), "pub fn f() { let _: u8 = false; }").unwrap();
+        assert!(!check().status.success(), "{root}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

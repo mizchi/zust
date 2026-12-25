@@ -2702,6 +2702,19 @@ fn main() {}
         assert!(out.contains("call() -> u32 { d__other__f() }"), "{out}");
     }
 
+    #[test]
+    fn qualified_function_argument_and_record_share_a_reexport() {
+        let src = "mod d {
+    pub mod tokens { pub struct Ident { pub n: i32 } }
+    mod ident { pub use crate::tokens::Ident; pub fn Ident(n: i32) -> Ident { Ident { n } } }
+    pub use crate::ident::Ident;
+}
+fn apply(f: fn(d::Ident)) { run(d::Ident); look.peek(d::Ident); }";
+        let out = ren(src);
+        assert!(out.contains("fn(d__tokens__Ident)"), "{out}");
+        assert!(out.contains("run(d__ident__Ident); look.peek(d__ident__Ident)"), "{out}");
+    }
+
     /// Review of #147 (2): a braced struct is a type only, so `T()` calls a globbed fn T; a call is in the value
     /// namespace (`facade::T()` with a type alias T and a fn T); a type alias's right-hand side is a type's place
     #[test]
@@ -3741,7 +3754,7 @@ pub(crate) fn rename_raw_mods_with_spans(src: &str, spans: Option<&mut MacroSpan
 }
 
 /// Whether n is a keyword of Rust (strict, reserved or of an edition): a name that needs `r#` to be an identifier
-fn is_keyword(n: &[u8]) -> bool {
+pub(crate) fn is_keyword(n: &[u8]) -> bool {
     matches!(
         n,
         b"as" | b"break" | b"const" | b"continue" | b"crate" | b"else" | b"enum" | b"extern" | b"false" | b"fn" | b"for" | b"if"
@@ -6651,9 +6664,11 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             k >= 3
                 && tok(k - 1) == b":"
                 && tok(k - 2) == b":"
-                && toks[k - 3].0 == 0
                 && (members.contains(tok(k)) || prefix.is_some_and(|p| p.members().contains(tok(k))))
-                && (tok(k - 3) == b"Self" || type_name(tok(k - 3)))
+                && (toks[k - 3].0 == 0 && (tok(k - 3) == b"Self" || type_name(tok(k - 3)))
+                    // (and a qualified path's, `<RADIX_10p19_u64 as RadixType>::BaseDouble` of a crate's fn-local `type
+                    //  BaseDouble = ..` (bigdecimal's radix.rs): the trait's associated type, not the alias)
+                    || is_sym(k - 3, b">"))
         };
         let mut variant_ref = |k: usize| {
             if k < 3 || tok(k - 1) != b":" || tok(k - 2) != b":" {
@@ -7738,6 +7753,21 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
     let is_id = |k: usize, w: &[u8]| toks[k].0 == 0 && tok(k) == w;
+    // (the tokens the two walks below stop at, the braces and the words of trait_scope_skeleton: a few of a source's,
+    // found once, by their first byte first. The walks pass over the others)
+    let mut stops: Vec<usize> = Vec::with_capacity(toks.len() / 8);
+    for (k, &(kind, a, z)) in toks.iter().enumerate() {
+        let stop = match s[a] {
+            b'{' | b'}' => kind == 1,
+            b'm' | b't' | b's' | b'e' | b'u' => {
+                kind == 0 && matches!(&s[a..z], b"mod" | b"trait" | b"struct" | b"enum" | b"union" | b"type" | b"use")
+            }
+            _ => false,
+        };
+        if stop {
+            stops.push(k);
+        }
+    }
     // (modules: path, opening `{`, closing `}`; as rename_module_collisions_fix finds them)
     let mut mods: Vec<(Vec<Vec<u8>>, usize, usize, bool)> = vec![];
     let mut stack: Vec<(usize, i32)> = vec![];
@@ -7745,15 +7775,19 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     let mut traits: Vec<(Vec<u8>, usize, bool)> = vec![];
     let mut types: Vec<(Vec<u8>, usize, bool)> = vec![];
     let mut depth = 0i32;
-    let mut k = 0;
-    while k < toks.len() {
+    // (the first token not read yet)
+    let mut from = 0;
+    for &k in &stops {
+        if k < from {
+            continue;
+        }
         if is_id(k, b"mod") && k + 2 < toks.len() && toks[k + 1].0 == 0 && is_sym(k + 2, b'{') {
             let mut path = stack.last().map(|&(m, _)| mods[m].0.clone()).unwrap_or_default();
             path.push(tok(k + 1).to_vec());
             mods.push((path, k + 2, usize::MAX, LEXICAL && pub_before(toks, s, k)));
             stack.push((mods.len() - 1, depth));
             depth += 1;
-            k += 3;
+            from = k + 3;
             continue;
         }
         if is_sym(k, b'{') {
@@ -7774,7 +7808,6 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
                 types.push((tok(k + 1).to_vec(), scope, pub_before(toks, s, k)));
             }
         }
-        k += 1;
     }
     // (the flattened name: `a__b__M`, or `M` at the root, which keeps its name)
     let flat = |m: usize, n: &[u8]| -> String {
@@ -7904,8 +7937,11 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     let mut scopes = vec![root_slot];
     let mut modules = mods.iter().enumerate().peekable();
     let mut module = usize::MAX;
-    let mut k = 0;
-    while k < toks.len() {
+    let mut from = 0;
+    for &k in &stops {
+        if k < from {
+            continue;
+        }
         if LEXICAL && is_sym(k, b'{') {
             if modules.peek().is_some_and(|(_, m)| m.1 == k) {
                 module = modules.next().unwrap().0;
@@ -7953,9 +7989,8 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
                 };
                 uses.push(Import { scope, module, path, name, binding, public });
             }
-            k = end;
+            from = end + 1;
         }
-        k += 1;
     }
     // A private binding may be imported by a descendant of its module.
     let accessible = |from: usize, owner: usize, public: bool| {
@@ -11483,6 +11518,38 @@ fn rename_module_collisions_pass(
                 && j + 1 < toks.len()
                 && (is_sym(j + 1, b',') || is_sym(j + 1, b')') || is_sym(j + 1, b'<'))
         };
+        let path_argument = |k: usize, after: usize| {
+            if !(k >= 1 && (is_sym(k - 1, b'(') || is_sym(k - 1, b',')) && after < toks.len() && (is_sym(after, b')') || is_sym(after, b','))) {
+                return false;
+            }
+            let (mut q, mut d, mut steps) = (k, 0i32, 0);
+            while q > 0 && steps < 400 {
+                q -= 1;
+                steps += 1;
+                if is_sym(q, b')') || is_sym(q, b']') || is_sym(q, b'}') {
+                    d += 1;
+                } else if is_sym(q, b'[') || is_sym(q, b'{') || (is_sym(q, b';') && d == 0) {
+                    if d == 0 {
+                        return false;
+                    }
+                    d -= 1;
+                } else if is_sym(q, b'(') {
+                    if d == 0 {
+                        // (not a fn pointer's type, `fn(u8)`, nor a tuple struct's or variant's fields,
+                        //  `struct u8x2(u8, u8);` / `enum E { lower(u8) }`)
+                        // A named function's parameter list can include commas inside a type argument.
+                        let declaration = (q >= 2 && matches!(tok(q - 2), b"fn" | b"struct" | b"union"))
+                            || (q >= 1 && variant_tok[q - 1]);
+                        // (nor a reference's lifetime, `&'pin (BytesMut)`: a parenthesized type)
+                        let lifetime = q >= 1 && toks[q - 1].1 >= 1 && s[toks[q - 1].1 - 1] == b'\'';
+                        return q >= 1 && toks[q - 1].0 == 0 && s[toks[q - 1].1].is_ascii_lowercase()
+                            && !is_id(q - 1, b"fn") && !declaration && !lifetime;
+                    }
+                    d -= 1;
+                }
+            }
+            false
+        };
         // In a record expression the colon introduces a value. The same
         // punctuation in a declaration introduces a type.
         // Reject declaration blocks before scanning backwards over fields.
@@ -11610,7 +11677,9 @@ fn rename_module_collisions_pass(
                     } else if want == NS_ANY && after + 1 < toks.len() && is_sym(after, b'.') && !is_sym(after + 1, b'.') {
                         NS_VALUE
                     } else if want == NS_ANY && names.split_ns(m, &segs[cut]) {
-                        NS_TYPE
+                        // A path passed to a call can name a function reexported
+                        // alongside a record of the same name.
+                        if path_argument(start, after) { NS_VALUE } else { NS_TYPE }
                     } else {
                         want
                     };
@@ -11710,38 +11779,7 @@ fn rename_module_collisions_pass(
             //  unless a type of that name shadows it: getrandom's `pub fn u32() -> Result<u32, Error>` is a value, and
             //  the `u32` beside it stays the type (#254). A call, `u32()`, is the fn, and so is a call's argument by
             //  itself, `.map_or(x, char)`: a lowercase name before the `(` calls a fn or method, whose arguments are values
-            let call_arg = || {
-                if !(k >= 1 && (is_sym(k - 1, b'(') || is_sym(k - 1, b',')) && k + 1 < toks.len() && (is_sym(k + 1, b')') || is_sym(k + 1, b','))) {
-                    return false;
-                }
-                let (mut q, mut d, mut steps) = (k, 0i32, 0);
-                while q > 0 && steps < 400 {
-                    q -= 1;
-                    steps += 1;
-                    if is_sym(q, b')') || is_sym(q, b']') || is_sym(q, b'}') {
-                        d += 1;
-                    } else if is_sym(q, b'[') || is_sym(q, b'{') || (is_sym(q, b';') && d == 0) {
-                        if d == 0 {
-                            return false;
-                        }
-                        d -= 1;
-                    } else if is_sym(q, b'(') {
-                        if d == 0 {
-                            // (not a fn pointer's type, `fn(u8)`, nor a tuple struct's or variant's fields,
-                            //  `struct u8x2(u8, u8);` / `enum E { lower(u8) }`)
-                            // A named function's parameter list can include commas inside a type argument.
-                            let declaration = (q >= 2 && matches!(tok(q - 2), b"fn" | b"struct" | b"union"))
-                                || (q >= 1 && variant_tok[q - 1]);
-                            // (nor a reference's lifetime, `&'pin (BytesMut)`: a parenthesized type)
-                            let lifetime = q >= 1 && toks[q - 1].1 >= 1 && s[toks[q - 1].1 - 1] == b'\'';
-                            return q >= 1 && toks[q - 1].0 == 0 && s[toks[q - 1].1].is_ascii_lowercase()
-                                && !is_id(q - 1, b"fn") && !declaration && !lifetime;
-                        }
-                        d -= 1;
-                    }
-                }
-                false
-            };
+            let call_arg = || path_argument(k, k + 1);
             // (and so is a value in an expression's place: a `let`'s or an assignment's, `let f = u32;` (not a binding or
             //  a default among generics, `Iterator<Item = u8>` / `<T = u8>`), an operand of a comparison, `f == u32` /
             //  `u32 != f` / `f <= u32` (fn pointers compare; arithmetic on them is no Rust), an arm's, `=> u32`, and after
@@ -11902,9 +11940,33 @@ fn rename_module_collisions_pass(
                 }
                 false
             };
+            // (nor a match arm's pattern, `Normal | Zero =>`: a value's place or a binding's, bigdecimal's `use
+            //  num_traits::Zero;` beside a fn's `use std::num::FpCategory::*;`, whose variant the name is. The tokens to
+            //  the arm's `=>` or guard are names, paths, `|` and closing parentheses)
+            let arm_pattern = || {
+                let mut q = k + 1;
+                while q < toks.len() && q < k + 64 {
+                    if is_sym(q, b'=') && q + 1 < toks.len() && is_sym(q + 1, b'>') && toks[q].2 == toks[q + 1].1 {
+                        return true;
+                    }
+                    if is_id(q, b"if") {
+                        return true;
+                    }
+                    let bar = is_sym(q, b'|') && !(q + 1 < toks.len() && is_sym(q + 1, b'|') && toks[q].2 == toks[q + 1].1);
+                    if !(bar || is_sym(q, b':') || is_sym(q, b')') || toks[q].0 == 0 && !is_id(q, b"as")) {
+                        return false;
+                    }
+                    q += 1;
+                }
+                false
+            };
             let nn = nn.filter(|_| {
                 leading || is_def || prim || j != k || w != NS_ANY || k == 0 || k + 1 >= toks.len()
-                    || is_sym(k + 1, b':') || is_sym(k + 1, b'<') || !(value_place() || call_arg())
+                    || is_sym(k + 1, b':') || is_sym(k + 1, b'<')
+                    // (an arm's pattern only for an import: the scope's own type, icu_locale_core's `CalendarAlgorithm::Hijri(
+                    //  HijriCalendarAlgorithm) => { if let Some(v2) = HijriCalendarAlgorithm { .. } }` of its enum_keyword!, is
+                    //  a binding whose uses in the arm take the renaming as the pattern does)
+                    || !(value_place() || call_arg() || arm_pattern() && renamed_in(sc, n).is_none())
                     || !matches!(names.item_at(sc, sc, n, NS_VALUE), GlobHit::None) || in_block().is_some()
                     || alias_rhs() || type_paren() || generic_default()
             });

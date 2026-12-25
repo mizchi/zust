@@ -4167,7 +4167,8 @@ pub const DEP_MACROS_MARKER: &str = "\n// __zustc_dep_macros__\n";
 
 /// How deep macro expansion may go: the crate's `#![recursion_limit = "N"]`, else rustc's default, 128
 pub fn recursion_limit(src: &str) -> usize {
-    if memchr::memmem::find(src.as_bytes(), b"recursion_limit").is_none() {
+    // (an attribute's `#` first: a source with none is not searched for the name)
+    if memchr::memchr(b'#', src.as_bytes()).is_none() || memchr::memmem::find(src.as_bytes(), b"recursion_limit").is_none() {
         return 128;
     }
     // (by tokens, so a comment or a string that spells the attribute changes nothing)

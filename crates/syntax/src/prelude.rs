@@ -1181,6 +1181,17 @@ fn owner(h: usize) -> Option<&'static str> {
     items()[h].0.owner
 }
 
+/// The fmt builder whose inherent impl has header h (`DebugStruct` of `impl DebugStruct`)
+fn fmt_builder_of(h: usize) -> Option<&'static str> {
+    match items()[h].0.idents {
+        [(a0, b0), (a, b)] if &PRELUDE[*a0 as usize..*b0 as usize] == "impl" => {
+            let w = &PRELUDE[*a as usize..*b as usize];
+            matches!(w, "DebugStruct" | "DebugTuple" | "DebugList" | "DebugSet" | "DebugMap").then_some(w)
+        }
+        _ => None,
+    }
+}
+
 /// The word after `for` in header h: the self type's name of a trait impl (`Map` of `impl<I, F, B> Debug for Map<I, F, B>`)
 fn impl_self_word(h: usize) -> Option<&'static str> {
     let idents = items()[h].0.idents;
@@ -3626,6 +3637,45 @@ fn with_global_allocator(mut out: String, name: &str) -> String {
 }
 
 /// select_with, its texts looked for by part where deps has a dependencies' part (PreludeScan::by_part)
+/// Whether the call from the back (`.rev()`, `.next_back()`, `.rfold(`, `.nth_back(`) at `at` of a text goes through an
+/// adapter whose next_back is gated_impl's `__adapter_back`: in the chain before it (back to its statement's `;` or the
+/// bracket it is in, closures' bodies in the chain included), or in a `let` before it of the local it is called on
+/// (`let it = v.iter().skip(1); it.rev()`)
+fn back_through_adapter_at(t: &str, at: usize) -> bool {
+    const ADAPTERS: [&str; 5] = [".skip(", ".step_by(", ".fuse(", ".inspect(", ".peekable("];
+    let has = |w: &[u8]| ADAPTERS.iter().any(|a| memchr::memmem::find(w, a.as_bytes()).is_some());
+    let b = t.as_bytes();
+    let (mut i, mut depth, low) = (at, 0u32, at.saturating_sub(4000));
+    while i > low {
+        match b[i - 1] {
+            b')' | b']' | b'}' => depth += 1,
+            b'(' | b'[' | b'{' if depth == 0 => break,
+            b'(' | b'[' | b'{' => depth -= 1,
+            b';' if depth == 0 => break,
+            _ => {}
+        }
+        i -= 1;
+    }
+    if has(&b[i..at]) {
+        return true;
+    }
+    let name_at = b[..at].iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
+    let name = &b[name_at..at];
+    if name.is_empty() || name[0].is_ascii_digit() {
+        return false;
+    }
+    let lo = name_at.saturating_sub(20000);
+    memchr::memmem::find_iter(&b[lo..name_at], b"let ").any(|d| {
+        let mut rest = &b[lo + d + 4..];
+        if rest.starts_with(b"mut ") {
+            rest = &rest[4..];
+        }
+        rest.starts_with(name)
+            && rest.get(name.len()).is_some_and(|c| matches!(c, b' ' | b'=' | b':'))
+            && has(&rest[..memchr::memchr(b';', rest).unwrap_or(rest.len())])
+    })
+}
+
 pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut SelectCache, deps: Option<&mut crate::front::DepMemo>) -> String {
     let all = items();
     cache.items = None;
@@ -6254,7 +6304,22 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         ".keys().len()", ".values().len()", ".values_mut().len()", ".iter().len()", ".iter_mut().len()", ".into_keys().len()",
         ".into_values().len()", ".bytes().len()", ".drain().len()", ".fuse().len()",
     ];
-    if sc.has("ExactSizeIterator") && sc.crate_may_have("ExactSizeIterator") || ESI_LEN.iter().any(|t| sc.has_crate(t)) {
+    // (and for one that goes from the back through Skip / StepBy / Fuse / Inspect / Peekable: their own next_back,
+    // gated_impl's `__adapter_back`, and the `len` Zip's, StepBy's and Skip's next_back take
+    // (`v.iter().zip(v.iter().skip(1)).rev()`). Where the program writes one of their types or DoubleEndedIterator
+    // (`-> impl DoubleEndedIterator` of a `skip(1)`, one passed to a fn bounded by it), or goes from the back in a
+    // chain that takes one (back_through_adapter_at); not for a program's own `self.skip(1)` and another iterator's
+    // `rev()` (+0.28% of the patterns check KPI))
+    let adapter_back = (need.contains("next_back") || need.contains("rev"))
+        && ["skip", "step_by", "fuse", "inspect", "peekable", "Skip", "StepBy", "Fuse", "Inspect", "Peekable"].iter().any(|n| need.contains(n))
+        && (["Skip", "StepBy", "Fuse", "Inspect", "Peekable", "DoubleEndedIterator"].iter().any(|t| sc.has(t))
+            || [("rev", ".rev()"), ("next_back", ".next_back()"), ("rfold", ".rfold("), ("nth_back", ".nth_back(")].iter().any(|&(n, pat)| {
+                need.contains(n) && sc.any_at_by_part("prelude: from the back through an adapter", pat, &back_through_adapter_at)
+            }));
+    if adapter_back {
+        need.insert("__adapter_back");
+    }
+    if sc.has("ExactSizeIterator") && sc.crate_may_have("ExactSizeIterator") || ESI_LEN.iter().any(|t| sc.has_crate(t)) || adapter_back {
         need.insert("__more_esi");
     }
     // (an io::ErrorKind's Display, `__errorkind_display`: for a program whose own text names ErrorKind or an error's kind)
@@ -6326,6 +6391,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("__CowSized") && need.contains("as_ref") && !need.contains("__cow_sized_asref") {
         op_impls.push("AsRef");
         need.insert("__cow_sized_asref");
+    }
+    // (and of a Cow whose owned type is another, `Cow<'_, JNIStr>` given for an `impl AsRef<JNIStr>` (jni))
+    if need.contains("__CowOwned") && (need.contains("AsRef") || need.contains("as_ref")) {
+        op_impls.push("AsRef");
+        need.insert("__cow_owned_asref");
     }
     // (a Cow's comparisons, by an operator, a comparing macro or a bound naming the trait (`X: PartialOrd<&Path>`))
     let cow_cmp = |sc: &mut PreludeScan| {
@@ -6816,6 +6886,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             changed = true;
             need.extend(["type_id", "TypeId"]);
         }
+        // (fmt's builders take `&dyn Debug`: with one made, the shim through which a number, a bool or a str given to
+        // it is formatted (`debug.entry(&k, &true)`), and the trait. In the loop, as a builder can come in through
+        // another prelude item: `unreachable!()`'s panic, in a program that names no Debug)
+        if !need.contains("__exr_dyn_debug") && ["DebugStruct", "DebugTuple", "DebugList", "DebugSet", "DebugMap"].iter().any(|n| need.contains(n)) {
+            changed = true;
+            need.extend(["__exr_dyn_debug", "Debug"]);
+        }
         // (std's Pointer: `{:p}` of a type of the program's, and `fmt::Pointer::fmt(&r, f)` of a reference)
         if fmt_radix & 0x40 == 0 && need.contains("Pointer") {
             fmt_radix |= 0x40;
@@ -7048,6 +7125,22 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             // (nor is an impl's member whose owner the program does not use, whatever the gates below say: asked next,
             // as many members of common names (`fmt`, `eq`, `default`) belong to types few programs use)
             if let ItemKind::ImplMember(h) = it.kind && owner(h as usize).is_some_and(|o| !need.contains(o)) {
+                continue;
+            }
+            // (nor fmt's builders' methods without a builder made, `f.debug_struct(..)` and the rest: their names are
+            // common words (`field`, `entry`, `key`, `value`), and as they take `&dyn Debug`, one taken for a program
+            // that formats nothing would want a Debug it does not have (`struct Foo { field: .. }` of tests/ui
+            // consts/packed_pattern.rs). DebugTuple's also for DebugList's and DebugSet's, which are made of one)
+            if let ItemKind::ImplMember(h) = it.kind
+                && let Some(b) = fmt_builder_of(h as usize)
+                && !match b {
+                    "DebugStruct" => need.contains("debug_struct"),
+                    "DebugTuple" => ["debug_tuple", "debug_list", "debug_set"].iter().any(|n| need.contains(n)),
+                    "DebugList" => need.contains("debug_list"),
+                    "DebugSet" => need.contains("debug_set"),
+                    _ => need.contains("debug_map"),
+                }
+            {
                 continue;
             }
             // (std's functions of common names: `thread::current()` / `thread::park()` only with `thread` written,

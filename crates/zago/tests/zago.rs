@@ -1254,6 +1254,15 @@ pub fn {name}(_: TokenStream) -> TokenStream {{ "{value}u32".parse().unwrap() }}
     assert_eq!(got, expected);
     assert!(err.contains("proc-macro worker first_macro built by zustc"), "{err}");
     assert!(err.contains("proc-macro worker second_macro built by zustc"), "{err}");
+    // Both workers need the compiler's shim. Neither needs the other
+    // worker's object or its generated dispatch code.
+    assert_eq!(err.matches("reused host libraries: 1").count(), 1, "{err}");
+    let target = sc.0.join("uncached");
+    let (ok, got, err) = zago_no_server(&["run", "--offline", "--time", "--no-cache"], &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(got, expected);
+    assert!(!target.join("zust/debug/proc-macro-deps").exists());
+    assert!(!err.contains("reused host libraries: 1"), "{err}");
 }
 
 #[test]

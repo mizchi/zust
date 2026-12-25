@@ -11789,6 +11789,11 @@ fn bounds_imports_and_macro_error_places() {
     let tag = "trait Tag<const C: char> {}\nfn f<T: Tag<'x'>>(_t: T) {}\n";
     assert_eq!(first(&format!("{tag}fn main() {{}}\n")), None);
     assert_eq!(first(&format!("{tag}fn g<T: Tag<'x', 'y'>>(_t: T) {{}}\nfn main() {{}}\n")), Some((3, 9, "trait takes 1 generic argument but 2 generic arguments were supplied (E0107)".to_string())));
+    // (the arguments past a space, a line break or a comment)
+    for gap in [" ", "\n    ", " /* a */ ", "// b\n"] {
+        let e = first(&format!("{tag}fn g<T: Tag{gap}<'x', 'y'>>(_t: T) {{}}\nfn main() {{}}\n"));
+        assert_eq!(e, Some((3, 9, "trait takes 1 generic argument but 2 generic arguments were supplied (E0107)".to_string())), "{gap:?}");
+    }
     let pair = "#[allow(non_camel_case_types)]\ntrait pair<A, B> {}\n";
     assert_eq!(first(&format!("{pair}fn main() {{\n    let pair = 1;\n    let _r = (1 + pair < 3);\n}}\n")), None);
     assert_eq!(first(&format!("{pair}fn g<T: pair<u8>>() {{}}\nfn main() {{}}\n")), Some((3, 9, "trait takes 2 generic arguments but 1 generic argument was supplied (E0107)".to_string())));
@@ -22107,4 +22112,504 @@ fn boxed_slice_default_methods_require_mutable_access() {
         let diagnostics = check(&invalid);
         assert!(diagnostics.iter().any(|d| d.msg.contains("mut")), "{diagnostics:?}");
     }
+}
+
+#[test]
+fn fmt_builders_take_dyn_debug() {
+    // (std's DebugStruct / DebugTuple / DebugList / DebugSet / DebugMap take `&dyn Debug`: each arm of a `match` given
+    // to one is coerced to it (serde_yaml's value/debug.rs), and a value with no Debug, or a str, is E0277)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let accepted = r#"
+use std::fmt::{self, Debug};
+struct Num<'a>(&'a i64);
+impl<'a> Debug for Num<'a> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "n{}", self.0) } }
+struct M(Vec<(i64, bool)>);
+impl Debug for M {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        let mut debug = formatter.debug_map();
+        for (k, v) in &self.0 {
+            let tmp;
+            debug.entry(match *v { true => v, false => { tmp = Num(k); &tmp } }, k);
+            debug.key(if *v { k } else { &0 }).value(&"x");
+        }
+        debug.finish()?;
+        let n = self.0.len();
+        formatter.debug_struct("M").field("n", match n { 0 => &"none", _ => &n }).finish()?;
+        formatter.debug_tuple("T").field(&1u8).field(&Some("a")).finish()?;
+        formatter.debug_list().entry(&1).entry(&"two").entries(self.0.iter()).finish()?;
+        formatter.debug_set().entry(&'c').entries([1, 2].iter()).finish()
+    }
+}
+fn main() { println!("{:?}", M(vec![(1, true), (2, false)])); }
+"#;
+    let diagnostics = check(accepted);
+    assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+    for (source, line, msg) in [
+        (
+            r#"
+use std::fmt;
+struct NoDbg;
+struct S { a: NoDbg }
+impl fmt::Debug for S {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_struct("S").field("a", &self.a).finish() }
+}
+fn main() { println!("{:?}", S { a: NoDbg }); }
+"#,
+            6,
+            "the trait `Debug` is not implemented for `NoDbg`",
+        ),
+        (
+            r#"
+use std::fmt;
+struct S { name: String }
+impl fmt::Debug for S {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { f.debug_tuple("S").field(self.name.as_str()).finish() }
+}
+fn main() { println!("{:?}", S { name: "x".into() }); }
+"#,
+            5,
+            "the size for values of type `str` cannot be known at compilation time",
+        ),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.len() == 1 && diagnostics[0].line == line && diagnostics[0].msg.contains(msg), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn variant_turbofish_beside_an_expected_type() {
+    // (a variant's turbofish where the expected type is another one's, `&None::<()>` given as `&dyn Debug`
+    // (regex-automata's `map.entry(&key, &None::<()>)`), and against the expected instance of its enum, E0308)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for accepted in [
+        r#"
+use std::fmt::Debug;
+type O = Option<u8>;
+fn f<T>() -> Option<T> { None::<T> }
+fn h() -> Option<u8> { None::<u8> }
+fn q() -> Option<u8> { let v = Some::<u8>(1)?; Some(v) }
+fn r(c: bool) -> Result<u8, String> { if c { Ok::<u8, String>(1) } else { Err::<_, String>("e".into()) } }
+fn g(_: &dyn Debug) {}
+fn main() {
+    let a: Option<&dyn Debug> = Some(&1u8);
+    let v: Vec<Option<u8>> = vec![None::<u8>, Some::<u8>(2)];
+    let c = v.len() > 1;
+    let m = match c { true => None::<u8>, false => Some(1) };
+    let b: Option<Box<dyn Fn() -> u8>> = Some::<Box<dyn Fn() -> u8>>(Box::new(|| 3));
+    let s: Option<&str> = Some::<&'static str>("a");
+    let o: O = None::<u8>;
+    let o2: Option<u8> = Option::<u8>::None;
+    let sl: Option<&[u8]> = Some::<&[u8]>(&[1, 2]);
+    let i: Option<i64> = Some::<i64>(1);
+    let e: Result<u8, String> = Ok::<_, String>(1);
+    let w: Option<Vec<u8>> = Some::<Vec<_>>(vec![1]);
+    let x: Option<Option<u8>> = Some::<Option<u8>>(None::<u8>);
+    g(&None::<()>); g(&Some::<u8>(1)); g(&Option::<u8>::None); g(&Ok::<u8, ()>(1));
+    let k: &dyn Debug = &Err::<(), &str>("x");
+    println!("{a:?} {v:?} {m:?} {} {s:?} {o:?} {o2:?} {sl:?} {i:?} {e:?} {w:?} {x:?} {k:?} {:?} {:?} {:?} {:?} {:?}",
+        b.map_or(0, |f| f()), f::<u8>(), h(), q(), r(true), r(false));
+}
+"#,
+        r#"
+use std::fmt;
+struct S(Vec<Option<(usize, usize)>>);
+impl fmt::Debug for S {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let mut map = f.debug_map();
+        for (i, g) in self.0.iter().enumerate() {
+            match g {
+                None => map.entry(&i, &None::<()>),
+                Some(span) => map.entry(&i, &span),
+            };
+        }
+        map.finish()
+    }
+}
+fn main() {
+    println!("{:?}", S(vec![None, Some((1, 2))]));
+    let mut s = String::new();
+    use std::fmt::Write;
+    write!(s, "{:?}", None::<u8>).unwrap();
+    let o: &dyn fmt::Debug = &None::<()>;
+    println!("{s} {o:?}");
+}
+"#,
+    ] {
+        let diagnostics = check(accepted);
+        assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+    }
+    for (source, line, found) in [
+        ("\nfn main() {\n    let a: Result<u16, ()> = Ok::<u8, ()>(1);\n    let _ = a;\n}\n", 3, "Result<u8, ()>"),
+        ("\nfn h() -> Option<u16> { None::<u8> }\nfn main() { let _ = h(); }\n", 2, "Option<u8>"),
+        ("\nfn main() {\n    let v: Vec<Option<u16>> = vec![None, None::<u8>];\n    let _ = v;\n}\n", 3, "Option<u8>"),
+        ("\nfn main() {\n    let x: Option<&dyn std::fmt::Debug> = Some::<&u8>(&1);\n    let _ = x;\n}\n", 3, "Option<&u8>"),
+        ("\nfn main() {\n    let x: Option<u16> = Option::<u8>::None;\n    let _ = x;\n}\n", 3, "Option<u8>"),
+    ] {
+        let diagnostics = check(source);
+        assert!(
+            diagnostics.len() == 1 && diagnostics[0].line == line && diagnostics[0].msg.contains("mismatched types") && diagnostics[0].msg.contains(found),
+            "{source}\n{diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn rpitit_through_a_type_parameter() {
+    // (a trait's method declared `-> impl Tr` called through a type parameter: of its own type parameters
+    // (bigdecimal's `E::iter_slice(..)`), of an instance whose type has another trait's method of the name, and the
+    // bounds the declaration writes asked at the signature of a generic fn whose value it is)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for accepted in [
+        r#"
+use std::marker::PhantomData;
+trait LeIter<'a, D>: Iterator<Item = D> + ExactSizeIterator + DoubleEndedIterator {}
+impl<'a, D> LeIter<'a, &'a D> for std::slice::Iter<'a, D> {}
+impl<'a, D> LeIter<'a, &'a D> for std::iter::Rev<std::slice::Iter<'a, D>> {}
+trait Endianness: Copy + Default {
+    fn iter_slice<D>(digits: &[D]) -> impl LeIter<'_, &D>;
+}
+#[derive(Copy, Clone, Default)]
+struct Little;
+#[derive(Copy, Clone, Default)]
+struct Big;
+impl Endianness for Little { fn iter_slice<D>(digits: &[D]) -> impl LeIter<'_, &D> { digits.iter() } }
+impl Endianness for Big { fn iter_slice<D>(digits: &[D]) -> impl LeIter<'_, &D> { digits.iter().rev() } }
+trait Radix { type Base: Copy + std::fmt::Debug; }
+struct R10;
+impl Radix for R10 { type Base = u32; }
+struct DigitVec<R: Radix, E: Endianness> { digits: Vec<R::Base>, _p: PhantomData<E> }
+impl<R: Radix, E: Endianness> DigitVec<R, E> {
+    fn iter_le(&self) -> impl LeIter<'_, &R::Base> { E::iter_slice(&self.digits[..]) }
+    fn first(&self) -> Option<R::Base> { self.iter_le().next().copied() }
+}
+fn main() {
+    let a: DigitVec<R10, Little> = DigitVec { digits: vec![1, 2, 3], _p: PhantomData };
+    let b: DigitVec<R10, Big> = DigitVec { digits: vec![1, 2, 3], _p: PhantomData };
+    println!("{:?} {:?} {} {:?}", a.first(), b.first(), a.iter_le().len(), b.iter_le().rev().collect::<Vec<_>>());
+}
+"#,
+        r#"
+trait E1 { fn it(v: &[u32]) -> impl Iterator<Item = &u32>; }
+trait E2 { fn it<D>(v: &[D]) -> impl Iterator<Item = &D>; }
+struct L;
+impl E1 for L { fn it(v: &[u32]) -> impl Iterator<Item = &u32> { v.iter() } }
+impl E2 for L { fn it<D>(v: &[D]) -> impl Iterator<Item = &D> { v.iter() } }
+fn a<'a, E: E1 + 'a>(v: &'a [u32]) -> impl Iterator<Item = &'a u32> + 'a { E::it(v) }
+fn b<'a, E: E2 + 'a>(v: &'a [u32]) -> impl Iterator<Item = &'a u32> + 'a { E::it(v) }
+fn c<'a, E: E2 + 'a, T>(v: &'a [T]) -> impl Iterator<Item = &'a T> + 'a { E::it(v) }
+fn d<E: E2>(v: &[u32]) -> u32 { E::it(v).copied().sum() }
+fn main() {
+    let v = [1u32, 2];
+    println!("{} {} {} {}", a::<L>(&v).count(), b::<L>(&v).count(), c::<L, u32>(&v).count(), d::<L>(&v));
+}
+"#,
+        r#"
+use std::fmt::Display;
+trait E2 { fn name<D: Display>(d: D) -> impl Display; }
+struct L;
+impl E2 for L { fn name<D: Display>(d: D) -> impl Display { format!("<{d}>") } }
+fn c<E: E2>() -> impl ToString { E::name(1u8) }
+fn main() { println!("{}", c::<L>().to_string()); }
+"#,
+        r#"
+trait E1 { fn it(n: u32) -> impl Iterator<Item = u32> + Clone; }
+trait E3 { fn it(n: u8) -> impl DoubleEndedIterator<Item = u8>; }
+struct L;
+impl E1 for L { fn it(n: u32) -> impl Iterator<Item = u32> + Clone { 0..n } }
+impl E3 for L { fn it(n: u8) -> impl DoubleEndedIterator<Item = u8> { 0..n } }
+fn a<E: E1>() -> impl Iterator<Item = u32> + Clone { E::it(3) }
+fn b<E: E3>() -> impl Iterator<Item = u8> { E::it(3) }
+fn main() { println!("{} {}", a::<L>().clone().count(), b::<L>().sum::<u8>()); }
+"#,
+        r#"
+use std::fmt::Debug;
+#[derive(Debug)]
+struct Oops;
+impl std::fmt::Display for Oops { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "oops") } }
+impl std::error::Error for Oops {}
+trait Mk { fn mk() -> impl std::error::Error; }
+struct L;
+impl Mk for L { fn mk() -> impl std::error::Error { Oops } }
+fn c<E: Mk>() -> impl Debug { E::mk() }
+fn main() { println!("{:?}", c::<L>()); }
+"#,
+        r#"
+trait Mk { fn f() -> impl Fn(u8) -> u8; }
+struct L;
+impl Mk for L { fn f() -> impl Fn(u8) -> u8 { |x| x + 1 } }
+fn c<E: Mk>() -> impl Fn(u8) -> u8 { E::f() }
+fn main() { println!("{}", c::<L>()(1)); }
+"#,
+        r#"
+trait Mk { fn f(&self) -> impl Iterator<Item = u8>; }
+struct L;
+impl Mk for L { fn f(&self) -> impl Iterator<Item = u8> { 0..3 } }
+struct W<E>(E);
+impl<E: Mk> W<E> { fn g(&self) -> impl Iterator<Item = u8> + '_ { self.0.f() } fn h() -> impl std::fmt::Display { 1 } }
+fn main() { println!("{} {}", W(L).g().count(), W::<L>::h()); }
+"#,
+    ] {
+        let diagnostics = check(accepted);
+        assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+    }
+    for (source, line, message) in [
+        (r#"
+use std::fmt::Display;
+trait E2 { fn name<D: Display>(d: D) -> impl Display; }
+struct L;
+impl E2 for L { fn name<D: Display>(d: D) -> impl Display { format!("<{d}>") } }
+fn c<E: E2>(v: &[u32]) -> impl Iterator<Item = u32> { let _ = v; E::name(1u8) }
+fn main() { println!("{}", c::<L>(&[1]).count()); }
+"#, 6, "`impl Display` is not an iterator"),
+        (r#"
+trait E1 { fn it(v: &[u32]) -> impl Iterator<Item = &u32>; }
+struct L;
+impl E1 for L { fn it(v: &[u32]) -> impl Iterator<Item = &u32> { v.iter() } }
+fn c<'a, E: E1 + 'a>(v: &'a [u32]) -> impl Iterator<Item = &'a u8> + 'a { E::it(v) }
+fn main() { println!("{}", c::<L>(&[1]).count()); }
+"#, 5, "expected `impl Iterator<Item = &u32>` to be an iterator that yields `&u8`, but it yields `&u32`"),
+        (r#"
+trait Mk { fn f() -> impl Clone; }
+struct L;
+impl Mk for L { fn f() -> impl Clone { 1u8 } }
+fn c<E: Mk>() -> impl Copy { E::f() }
+fn main() { let _ = c::<L>(); }
+"#, 5, "`impl Clone: Copy`"),
+        (r#"
+trait Mk { fn f() -> impl ExactSizeIterator<Item = u8>; }
+struct L;
+impl Mk for L { fn f() -> impl ExactSizeIterator<Item = u8> { vec![1u8].into_iter() } }
+fn c<E: Mk>() -> impl Iterator<Item = u16> { E::f() }
+fn main() { let _ = c::<L>().count(); }
+"#, 5, "yields `u16`, but it yields `u8`"),
+        (r#"
+trait Mk { fn f() -> impl Iterator<Item = &'static mut u8>; }
+struct L;
+impl Mk for L { fn f() -> impl Iterator<Item = &'static mut u8> { std::iter::empty() } }
+fn c<E: Mk>() -> impl Iterator<Item = &'static mut u8> { E::f() }
+fn d<E: Mk>() -> impl Iterator<Item = &'static u8> { E::f() }
+fn main() { let _ = c::<L>().count(); let _ = d::<L>().count(); }
+"#, 6, "yields `&u8`, but it yields `&mut u8`"),
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.len() == 1 && diagnostics[0].line == line && diagnostics[0].msg.contains(message), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
+fn double_ended_adapters_need_their_bounds() {
+    // (the prelude's Skip / StepBy / Fuse / Inspect / Peekable go from the back as std's (bigdecimal's
+    // `self.iter().enumerate().skip(n).rev()`, tests/probe/double_ended_adapters.rs), where std's bounds hold: an
+    // iterator of no exact length, or with no next_back, is an error of the build, as is rfold's of one)
+    let dir = std::env::temp_dir().join(format!("zust-double-ended-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let build = |source: &str, name: &str| Session::new(Options { jobs: 1, ..Options::default() }).build(source, &dir.join(name));
+    let accepted = r#"
+fn main() {
+    let v: Vec<u64> = vec![1, 2, 3, 4, 5];
+    let a: Vec<(usize, &u64)> = v.iter().enumerate().skip(2).rev().collect();
+    let b: Vec<u64> = v.iter().copied().skip(1).step_by(2).rev().collect();
+    let c: Vec<&u64> = v.iter().fuse().inspect(|_| {}).peekable().rev().collect();
+    let d = v.iter().zip(v.iter().skip(1)).rev().map(|(x, y)| x + y).rfold(0, |s, x| s * 10 + x);
+    println!("{:?} {:?} {:?} {}", a, b, c, d);
+}
+"#;
+    let diagnostics = check(accepted);
+    assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+    build(accepted, "good").unwrap();
+    // (their next_back is taken for a program that goes from the back through one: in the chain, through a local a
+    // `let` of one holds, a field or a result of one of their types, or one passed as a DoubleEndedIterator; and a
+    // program's own `skip` beside another iterator's `rev()`)
+    let through = r#"
+struct W<'a> { it: std::iter::Peekable<std::slice::Iter<'a, u8>> }
+struct P { pos: usize }
+impl P { fn skip(&mut self, n: usize) { self.pos += n; } }
+fn mk(v: &[u8]) -> impl DoubleEndedIterator<Item = &u8> + '_ { v.iter().skip(1) }
+fn last<I: DoubleEndedIterator>(mut i: I) -> Option<I::Item> { i.next_back() }
+fn main() {
+    let v = vec![1u8, 2, 3, 4];
+    let a = v.iter().skip(1);
+    let b: Vec<&u8> = a.rev().collect();
+    let mut w = W { it: v.iter().peekable() };
+    let c = v.iter().fuse();
+    let d: Vec<&u8> = c.rev().collect();
+    let mut p = P { pos: 0 };
+    p.skip(2);
+    let e = v.iter().rev().find(|x| **x == 1);
+    println!("{:?} {:?} {:?} {:?} {:?} {:?} {}", b, w.it.next_back(), d, mk(&v).rev().next(), last(v.iter().step_by(2)), e, p.pos);
+}
+"#;
+    let diagnostics = check(through);
+    assert!(diagnostics.is_empty(), "{through}\n{diagnostics:?}");
+    build(through, "through").unwrap();
+    for (source, message) in [
+        ("fn main() {\n    let v = vec![1, 2, 3];\n    let it = v.iter().filter(|x| **x > 1);\n    println!(\"{:?}\", it.skip(1).rev().next());\n}\n", "ExactSizeIterator` is not satisfied"),
+        ("fn main() {\n    let v = vec![1, 2, 3];\n    println!(\"{:?}\", v.iter().filter(|x| **x > 1).step_by(2).rev().next());\n}\n", "ExactSizeIterator` is not satisfied"),
+        ("fn main() {\n    let s = \"h\u{e9}llo\";\n    println!(\"{:?}\", s.char_indices().skip(1).rev().next());\n}\n", "ExactSizeIterator` is not satisfied"),
+        ("fn main() {\n    let v = vec![1, 2, 3];\n    let mut p = v.iter().take_while(|x| **x < 3).peekable();\n    println!(\"{:?}\", p.next_back());\n}\n", "no method named `next_back`"),
+        ("fn main() {\n    let v = vec![1, 2, 3];\n    let r: Vec<&i32> = v.iter().take_while(|x| **x < 3).fuse().rev().collect();\n    println!(\"{:?}\", r);\n}\n", "no method named `next_back`"),
+        ("fn main() {\n    let v = vec![1, 2, 3];\n    println!(\"{:?}\", v.iter().scan(0, |s, x| { *s += x; Some(*s) }).rfold(0, |a, x| a + x));\n}\n", "no method named `next_back`"),
+    ] {
+        let error = build(source, "bad").unwrap_err();
+        assert!(error.contains(message), "{source}\n{error}");
+    }
+}
+
+#[test]
+fn methods_a_type_parameters_bounds_do_not_give() {
+    // (rustc's E0599 at a generic fn's body, for a method that its type parameter's bounds, and their supertraits,
+    // surely do not give, whatever the parameter is: whether nothing calls the fn or its instances' types have the
+    // method (`h(vec![1u8])` of `fn h<I: Clone>(it: I) -> usize { it.len() }`))
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (source, at, method) in [
+        ("fn h<I: Clone>(it: I) -> usize {\n    it.len()\n}\nfn main() {}\n", (2, 8), "len"),
+        ("fn h<I: Clone>(it: I) -> usize {\n    it.len()\n}\nfn main() { println!(\"{}\", h(vec![1u8])); }\n", (2, 8), "len"),
+        ("fn h<T>(x: T) -> usize {\n    x.len()\n}\nfn main() { println!(\"{}\", h(vec![1u8])); }\n", (2, 7), "len"),
+        ("fn h<I: Iterator<Item = u8>>(mut it: I) -> Option<u8> {\n    it.next_back()\n}\nfn main() { let _ = h(vec![1u8].into_iter()); }\n", (2, 8), "next_back"),
+        ("fn h<I: Iterator<Item = u8>>(mut it: I) -> Option<u8> {\n    it.rfind(|_| true)\n}\nfn main() { let _ = h(vec![1u8].into_iter()); }\n", (2, 8), "rfind"),
+        ("trait T { fn a(&self) -> usize; }\nimpl T for Vec<u8> { fn a(&self) -> usize { 1 } }\nfn h<I: Clone>(it: I) -> usize {\n    it.a()\n}\nfn main() { println!(\"{}\", h(vec![1u8])); }\n", (4, 8), "a"),
+        ("use std::fmt::Display;\nfn h<T: Display>(x: &T) -> usize {\n    x.len()\n}\nfn main() { println!(\"{}\", h(&String::from(\"a\"))); }\n", (3, 7), "len"),
+        ("struct S;\nimpl S {\n    fn f<T: Clone>(&self, x: T) -> usize {\n        x.len()\n    }\n}\nfn main() { println!(\"{}\", S.f(vec![1])); }\n", (4, 11), "len"),
+        ("fn h<T: PartialOrd>(a: T, b: T) -> T {\n    a.max(b)\n}\nfn main() { println!(\"{}\", h(1, 2)); }\n", (2, 7), "max"),
+        ("fn h<T: std::fmt::Debug>(mut x: T) {\n    x.push(1);\n}\nfn main() { h(vec![1u8]); }\n", (2, 7), "push"),
+        ("trait A { fn a(&self) -> u8; }\ntrait B: A {}\nfn h<T: B>(x: T) -> u8 {\n    x.b()\n}\nfn main() {}\n", (4, 7), "b"),
+        ("fn h<T: Ord>(x: T) -> T {\n    x.abs()\n}\nfn main() { println!(\"{}\", h(-1i32)); }\n", (2, 7), "abs"),
+        ("fn h<T: std::fmt::Debug>(x: T) -> String {\n    x.to_string()\n}\nfn main() { println!(\"{}\", h(1)); }\n", (2, 7), "to_string"),
+        ("fn h(it: impl Clone) -> usize {\n    it.len()\n}\nfn main() { println!(\"{}\", h(vec![1u8])); }\n", (2, 8), "len"),
+        // (and not also the error of an instance whose type lacks the method too, `u8`'s `add_assign` with no `use`
+        // of AddAssign, an IntoIter's `sorted`)
+        ("fn h<T: Copy>(mut x: T, y: T) {\n    x.add_assign(y);\n}\nfn main() { h(1u8, 2u8); }\n", (2, 7), "add_assign"),
+        ("fn h<T: Iterator<Item = u32>>(it: T) -> Vec<u32> {\n    it.sorted()\n}\nfn main() { let _ = h(vec![1u32].into_iter()); }\n", (2, 8), "sorted"),
+    ] {
+        let diagnostics = check(source);
+        assert!(
+            diagnostics.len() == 1 && diagnostics.iter().any(|d| (d.line, d.col) == at && d.msg.contains(&format!("no method named `{method}` found for type parameter")) && d.msg.ends_with("(E0599)")),
+            "{source}\n{diagnostics:?}"
+        );
+    }
+    // (what the bounds give, through supertraits, std's blanket impls and the program's, or a Deref bound; a method of
+    // a local that shadows the parameter; and std's traits whose methods are not all known)
+    let accepted = r#"
+use std::fmt::{Debug, Display};
+use std::io::Write;
+trait Area { fn area(&self) -> f64; }
+struct Sq(f64);
+impl Area for Sq { fn area(&self) -> f64 { self.0 * self.0 } }
+trait Ext { fn twice(&self) -> u32; }
+impl<T: Clone> Ext for T { fn twice(&self) -> u32 { 2 } }
+trait A { fn a(&self) -> u8; }
+trait B: A {}
+impl A for u8 { fn a(&self) -> u8 { *self } }
+impl B for u8 {}
+trait Cast where Self: AsRef<str> {}
+impl Cast for String {}
+trait Dup where Self: Clone {}
+impl Dup for u8 {}
+trait Num: Copy {}
+impl Num for u8 {}
+fn a1<T: AsRef<str>>(x: T) -> usize { x.as_ref().len() }
+fn a2<T: Into<String>>(x: T) -> String { x.into() }
+fn a3<T: std::ops::Deref<Target = str>>(x: T) -> usize { x.len() }
+fn a4<T: Iterator<Item = u8>>(it: T) -> Vec<u8> { it.collect() }
+fn a5<W: Write>(w: &mut W) { w.write_all(b"x").unwrap(); w.flush().unwrap(); }
+fn a6<T: Ord + Copy>(a: T, b: T) -> T { a.max(b) }
+fn a7<E: std::error::Error>(e: E) -> String { e.to_string() }
+fn a8<T: Area>(x: &T) -> f64 { x.area() }
+fn a9<T: Clone>(x: T) -> u32 { x.twice() }
+fn a10<T: B>(x: T) -> u8 { x.a() }
+fn a11<T>(x: T) -> usize where T: AsRef<[u8]> { x.as_ref().len() }
+fn a12<T: Clone>(x: T) -> usize { let x = vec![1]; let _ = x.clone(); x.len() }
+fn a13<T: Display>(x: &T) -> String { x.to_string() }
+fn a14<T: Clone + Debug>(x: &T) -> String { format!("{:?}", x.clone()) }
+fn a15<I: DoubleEndedIterator<Item = u32>>(mut it: I) -> Option<u32> { it.next_back() }
+fn a16<T: std::hash::Hash + Clone>(x: T) -> u64 { use std::hash::Hasher; let mut h = std::collections::hash_map::DefaultHasher::new(); x.clone().hash(&mut h); h.finish() }
+fn a17<T: Copy + Into<u64>>(x: T) -> u64 { x.into() }
+fn a18<T: std::ops::Add<Output = T> + Copy>(x: T) -> T { x.add(x) }
+fn a19<T: Cast>(x: &T) -> usize { x.as_ref().len() }
+fn a20<T: Dup>(x: &T) -> T { x.clone() }
+fn a21<T: Num>(x: T) -> T { x.clone() }
+fn main() {
+    println!("{} {} {} {:?}", a1("abc"), a2("abc"), a3(String::from("abcd")), a4(vec![1u8, 2].into_iter()));
+    let mut v: Vec<u8> = vec![];
+    a5(&mut v);
+    println!("{:?} {} {} {} {} {}", v, a6(3, 4), a7(std::fmt::Error), a8(&Sq(2.0)), a9(1u8), a10(9u8));
+    println!("{} {} {} {} {:?} {} {} {}", a11(vec![1u8, 2]), a12(1u8), a13(&"hi"), a14(&vec![2]), a15(vec![1u32, 2].into_iter()), a16(3u8) > 0, a17(5u8), a18(2u8));
+    println!("{} {} {}", a19(&String::from("ab")), a20(&1u8), a21(2u8));
+}
+"#;
+    let diagnostics = check(accepted);
+    assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+}
+
+#[test]
+fn std_modules_through_a_programs_module() {
+    // (bigdecimal's `stdlib`: std's str, char and f64 re-exported by a module of the program and reached through it,
+    // `stdlib::str::from_utf8`, and a const the crate root imports from it read as `super::LOG2_10` through `use
+    // crate::*`; an error where the module has no such item, rustc's E0433 (E0425 for the const, and for the const
+    // with no `use`), or imports it privately, E0603. The places are rustc 1.101's, but for E0433's and E0425's: rustc's is the path's item, zustc's
+    // is its start)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let accepted = "mod stdlib {\n    pub use std::{char, f64, str};\n}\nmod deep {\n    pub mod inner {\n        pub use core::str;\n    }\n}\nuse stdlib::f64::consts::LOG2_10;\nuse stdlib::str::FromStr;\nmod arith {\n    #[allow(unused_imports)]\n    use crate::*;\n    pub mod decimal {\n        pub fn digits(bits: u64) -> u64 {\n            (bits as f64 / super::LOG2_10) as u64\n        }\n    }\n}\nfn main() {\n    let c = stdlib::char::from_digit(7, 10).unwrap();\n    let s = deep::inner::str::from_utf8(b\"xy\").unwrap();\n    println!(\"{} {} {} {:.3} {}\", c, s, i32::from_str(\"4\").unwrap(), LOG2_10, arith::decimal::digits(64));\n}\n";
+    let diagnostics = check(accepted);
+    assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+    let missing = "mod m {\n    pub fn g() {}\n}\nfn main() {\n    m::g();\n    let s = m::str::from_utf8(b\"ab\").unwrap();\n    println!(\"{}\", s);\n}\n";
+    let diagnostics = check(missing);
+    assert!(diagnostics.len() == 1 && (diagnostics[0].line, diagnostics[0].col) == (6, 13), "{missing}\n{diagnostics:?}");
+    let unimported = "mod a {\n    pub fn f() -> f64 {\n        super::LOG2_10\n    }\n}\nfn main() {\n    println!(\"{}\", a::f());\n}\n";
+    let diagnostics = check(unimported);
+    assert!(diagnostics.len() == 1 && (diagnostics[0].line, diagnostics[0].col) == (3, 9), "{unimported}\n{diagnostics:?}");
+    let bare = "fn main() {\n    println!(\"{}\", LOG2_10);\n}\n";
+    let diagnostics = check(bare);
+    assert!(diagnostics.len() == 1 && (diagnostics[0].line, diagnostics[0].col) == (2, 20), "{bare}\n{diagnostics:?}");
+    let private = "mod m {\n    use std::str;\n    pub fn g() -> &'static str {\n        str::from_utf8(b\"a\").unwrap()\n    }\n}\nfn main() {\n    let s = m::str::from_utf8(b\"ab\").unwrap();\n    println!(\"{} {}\", s, m::g());\n}\n";
+    let diagnostics = check(private);
+    assert!(
+        diagnostics.len() == 1 && (diagnostics[0].line, diagnostics[0].col) == (8, 16) && diagnostics[0].msg == "module import `str` is private (E0603)",
+        "{private}\n{diagnostics:?}"
+    );
+}
+
+#[test]
+fn bound_methods_in_option_callbacks_and_a_blocks_std_glob() {
+    // (bigdecimal's impl_cmp.rs: a method of a type parameter's bound, `checked_mul(&self, &Self)`, called on a callback's
+    // input of std's Option or Result, `T::try_from(b).ok().and_then(|b| ..)`, and on an enclosing callback's input it
+    // captures, is the bound's, not the instance's inherent `u64::checked_mul(self, u64)`; parsing.rs: a block's glob of
+    // std's FpCategory beside std's Component, both with a variant `Normal`, gives the pattern `Normal` FpCategory's. A
+    // name no alternative's variant is stays a binding: rustc's E0408, at the alternative without it)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let accepted = "use std::convert::TryFrom;\nuse std::path::{Component, Path};\ntrait CheckedMul: Sized {\n    fn checked_mul(&self, v: &Self) -> Option<Self>;\n}\nimpl CheckedMul for u64 {\n    fn checked_mul(&self, v: &u64) -> Option<u64> {\n        u64::checked_mul(*self, *v)\n    }\n}\ntrait Prim: CheckedMul + Copy + TryFrom<u32> {}\nimpl Prim for u64 {}\nfn of_option<T: Prim>(x: Option<T>, p: T) -> Option<T> {\n    x.and_then(|b| b.checked_mul(&p))\n}\nfn of_try_from<T: Prim>(p: Option<T>) -> Option<T> {\n    T::try_from(3).ok().and_then(|b| p.and_then(|q| b.checked_mul(&q)))\n}\nfn class(n: f32) -> u8 {\n    use std::num::FpCategory::*;\n    match n.classify() {\n        Nan => 1,\n        Infinite => 2,\n        Subnormal => 3,\n        Normal | Zero => 4,\n    }\n}\nfn main() {\n    let normal = Path::new(\"/a\").components().filter(|c| matches!(c, Component::Normal(_))).count();\n    println!(\"{:?} {:?} {} {}\", of_option(Some(3u64), 4), of_try_from(Some(5u64)), class(1.0), normal);\n}\n";
+    let diagnostics = check(accepted);
+    assert!(diagnostics.is_empty(), "{accepted}\n{diagnostics:?}");
+    let unbound = "use std::path::{Component, Path};\nfn f(n: f32, k: u8) -> u8 {\n    use std::num::FpCategory::*;\n    match n.classify() {\n        Nan => 1,\n        Normal | k => k,\n        _ => 0,\n    }\n}\nfn main() {\n    let normal = Path::new(\"/a\").components().filter(|c| matches!(c, Component::Normal(_))).count();\n    println!(\"{} {}\", f(1.0, 4), normal);\n}\n";
+    let diagnostics = check(unbound);
+    assert!(
+        diagnostics.len() == 1 && (diagnostics[0].line, diagnostics[0].col) == (6, 9) && diagnostics[0].msg == "variable `k` is not bound in all patterns (E0408)",
+        "{unbound}\n{diagnostics:?}"
+    );
+}
+
+#[test]
+fn jni_item_checks_hold_where_rustc_does_and_fail_where_it_does_not() {
+    // (jni's items: a GAT's where clause its declared item bound gives (E0276), a blanket `From<T>` of `T: Into<JObject<'local>>`
+    // beside `From<i32>` and `From<()>` (E0119), std's From for a raw pointer of the program's type (E0117) and an impl for `&T`'s
+    // `kind_from_raw` beside a method `raw` (E0195) are accepted (tests/probe/jni_items_and_trait_argument_impls.rs); these
+    // variants are rustc's errors still)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    // (the GAT's where clause `<E as Reference>::Kind<'env>: 'env` that a declaration without `+ 'local` does not give)
+    let n1 = "use std::marker::PhantomData;\nunsafe trait Reference: Sized {\n    type Kind<'local>: Reference + Default;\n    type GlobalKind: Reference + 'static;\n    fn raw(&self) -> usize;\n}\n#[derive(Default)]\nstruct Obj<'a>(PhantomData<&'a ()>);\nunsafe impl<'a> Reference for Obj<'a> {\n    type Kind<'env> = Obj<'env>;\n    type GlobalKind = Obj<'static>;\n    fn raw(&self) -> usize {\n        1\n    }\n}\nstruct Arr<'a, E: Reference + 'a>(PhantomData<&'a E>);\nimpl<'a, E: Reference + 'a> Default for Arr<'a, E> {\n    fn default() -> Self {\n        Arr(PhantomData)\n    }\n}\nunsafe impl<'local, E: Reference + 'local> Reference for Arr<'local, E> {\n    type Kind<'env>\n        = Arr<'env, E::Kind<'env>>\n    where\n        <E as Reference>::Kind<'env>: 'env;\n    type GlobalKind = Arr<'static, E::GlobalKind>;\n    fn raw(&self) -> usize {\n        2\n    }\n}\nfn kind<R: Reference>(_: &R) -> usize {\n    R::Kind::<'static>::default().raw()\n}\nfn main() {\n    let a: Arr<Obj> = Arr::default();\n    println!(\"{} {} {}\", a.raw(), kind(&a), kind(&Obj::default()));\n}\n";
+    let diagnostics = check(n1);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.ends_with("(E0276)"), "{n1}\n{diagnostics:?}");
+    // (`From<()>` beside `impl<T: Into<JObject<'local>>> From<T>` where the program writes `From<()> for JObject`)
+    let c7 = "use std::marker::PhantomData;\n#[derive(Default)]\nstruct JObject<'a>(PhantomData<&'a ()>);\nstruct JString<'a>(JObject<'a>);\nimpl<'a> From<JString<'a>> for JObject<'a> {\n    fn from(s: JString<'a>) -> Self {\n        s.0\n    }\n}\nimpl<'a> From<()> for JObject<'a> {\n    fn from(_: ()) -> Self {\n        JObject::default()\n    }\n}\nenum JValueOwned<'local> {\n    Object(JObject<'local>),\n    Int(i32),\n    Void,\n}\nimpl<'local, T: Into<JObject<'local>>> From<T> for JValueOwned<'local> {\n    fn from(other: T) -> Self {\n        Self::Object(other.into())\n    }\n}\nimpl From<i32> for JValueOwned<'_> {\n    fn from(other: i32) -> Self {\n        Self::Int(other)\n    }\n}\nimpl From<()> for JValueOwned<'_> {\n    fn from(_: ()) -> Self {\n        Self::Void\n    }\n}\nfn tag(v: JValueOwned) -> u8 {\n    match v {\n        JValueOwned::Object(_) => 0,\n        JValueOwned::Int(_) => 1,\n        JValueOwned::Void => 2,\n    }\n}\nfn main() {\n    println!(\"{} {} {}\", tag(JString(JObject::default()).into()), tag(3.into()), tag(().into()));\n}\n";
+    let diagnostics = check(c7);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.ends_with("(E0119)"), "{c7}\n{diagnostics:?}");
+    // (a std trait for a raw pointer whose trait argument is std's `Vec` of the program's type)
+    let q2 = "struct Elements<T> {\n    ptr: *mut T,\n}\nimpl<T> From<Vec<Elements<T>>> for *mut T {\n    fn from(_: Vec<Elements<T>>) -> *mut T {\n        std::ptr::null_mut()\n    }\n}\nstruct Holder<'a, T>(&'a [T]);\nimpl<'a, T: Copy> From<&Holder<'a, T>> for *const T {\n    fn from(other: &Holder<'a, T>) -> *const T {\n        other.0.as_ptr()\n    }\n}\nfn main() {\n    let mut x = 7u8;\n    let e = Elements { ptr: &mut x as *mut u8 };\n    let p: *mut u8 = e.ptr;\n    let v = [1u16, 2];\n    let h = Holder(&v);\n    let q: *const u16 = h.0.as_ptr();\n    println!(\"{} {}\", unsafe { *p }, unsafe { *q.add(1) });\n}\n";
+    let diagnostics = check(q2);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.ends_with("(E0117)"), "{q2}\n{diagnostics:?}");
+    // (an impl's `kind_from_raw<'env, 'x>` against the declaration's `kind_from_raw<'env>`)
+    let e2 = "use std::marker::PhantomData;\nunsafe trait Reference: Sized {\n    type Kind<'local>: Reference + Default + 'local;\n    fn raw(&self) -> usize;\n    unsafe fn kind_from_raw<'env>(r: usize) -> Self::Kind<'env> {\n        let _ = r;\n        Self::Kind::default()\n    }\n}\n#[derive(Default)]\nstruct Obj<'a>(PhantomData<&'a ()>);\nunsafe impl<'a> Reference for Obj<'a> {\n    type Kind<'env> = Obj<'env>;\n    fn raw(&self) -> usize {\n        1\n    }\n}\nunsafe impl<T> Reference for &T\nwhere\n    T: Reference,\n{\n    type Kind<'local> = T::Kind<'local>;\n    fn raw(&self) -> usize {\n        (*self).raw() + 10\n    }\n    unsafe fn kind_from_raw<'env, 'x>(r: usize) -> Self::Kind<'env> where 'x: 'env {\n        unsafe { T::kind_from_raw(r) }\n    }\n}\nfn main() {\n    let o = Obj::default();\n    let k = unsafe { <&Obj as Reference>::kind_from_raw(3) };\n    println!(\"{} {}\", (&o).raw(), k.raw());\n}\n";
+    let diagnostics = check(e2);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.ends_with("(E0195)"), "{e2}\n{diagnostics:?}");
 }

@@ -6117,6 +6117,14 @@ impl Cx<'_> {
                 return Err(self.at(msp.at, m));
             }
             if let Some(Ty::Struct(sid)) = self.peek(recv) {
+                // (a type parameter's whose bounds surely do not give it, `a.max(b)` with `T: PartialOrd`, in a
+                // placeholder instance whose environment is its bounds: rustc's E0599, as of the other methods)
+                if self.user_code && self.env_rigid && self.rg.inst_args.iter().any(|&ty| self.prog.is_placeholder_ty(ty))
+                    && self.prog.is_placeholder(sid) && self.bounds_surely_lack(Ty::Struct(sid), method)
+                {
+                    let tn = self.prog.tn(Ty::Struct(sid));
+                    return Err(self.at(msp.at, format!("no method named `{method}` found for type parameter `{tn}` in the current scope {}", super::RIGID_METHOD_BOUND)));
+                }
                 if self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none()
                     && !self.deref_lacks_cmp(Ty::Struct(sid), method, "Ord")
                 {
@@ -6313,7 +6321,8 @@ impl Cx<'_> {
             && self.prog.method(sid, "nth_back").is_none()
             && self.prog.method(sid, "next_back").is_some()
             && self.prog.fns_named("__exr_nth_back").is_some()
-            && !self.prog.fns_named("nth_back").is_some_and(|fs| fs.iter().any(|&c| self.prog.item_of.get(c as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)))
+            // (a trait of the program's that declares one: not the program's own impl of std's DoubleEndedIterator)
+            && self.prog.user_trait_methods("nth_back").is_empty()
         {
             let it = match t {
                 Ty::Ref(true, _) => (*recv).clone(),
@@ -7915,6 +7924,12 @@ impl Cx<'_> {
             {
                 return err(SP, format!("the method `{name}` exists for struct `{}`, but its trait bounds were not satisfied (E0599)", crate::traits::display_ty(prog, boxed)));
             }
+            // (a type parameter's, in a placeholder instance whose environment is its bounds: rustc's E0599 when no
+            // bound, supertrait or blanket impl surely gives the method, `it.len()` with `I: Clone`)
+            if rigid && self.user_code && prog.is_placeholder(sid) && self.bounds_surely_lack(Ty::Struct(sid), &name) {
+                let tn = prog.tn(Ty::Struct(sid));
+                return err(SP, format!("no method named `{name}` found for type parameter `{tn}` in the current scope {}", super::RIGID_METHOD_BOUND));
+            }
             return err(SP, format!("no method named `{name}` found for `{sname}`"));
         };
         let text_as_ref = if method == "as_ref" && self.prog.sigs[id as usize].impl_trait.as_deref() == Some("AsRef")
@@ -9109,6 +9124,11 @@ impl Cx<'_> {
             return None;
         }
         let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
+        // (std's DoubleEndedIterator methods that the prelude declares on Iterator, as its iterators do not implement
+        // that trait: not of a type parameter whose bounds surely do not give them, `it.rfind(f)` of `I: Iterator`)
+        if self.user_code && matches!(name, "rfind" | "rfold") && self.bounds_surely_lack(Ty::Struct(sid), name) {
+            return None;
+        }
         if self.user_code && self.prog.multi_trait_methods.contains(name) && self.prog.assoc_placeholder_of(sid).is_some()
             && let Some(id) = self.projection_scoped_method(bounds, name)
         {
@@ -9229,6 +9249,14 @@ impl Cx<'_> {
             stack.extend(std_supers.iter().map(|s| s.to_string()));
         }
         false
+    }
+
+    /// Whether a type parameter's placeholder surely has no method of the name (bounds_surely_lack). Not of an
+    /// associated type's placeholder, whose bounds may be the where clauses'
+    fn bounds_surely_lack(&self, receiver: Ty, name: &str) -> bool {
+        let Ty::Struct(sid) = receiver else { return false };
+        let Some(bounds) = self.prog.structs[sid as usize].placeholder.as_ref() else { return false };
+        self.prog.assoc_placeholder_of(sid).is_none() && bounds_surely_lack(self.prog, bounds, name)
     }
 
     fn rigid_trait_receiver_error(&self, receiver: Ty, tr: &str) -> Option<String> {
@@ -23877,3 +23905,130 @@ fn plain_item(prog: &crate::program::Program, t: Ty, depth: u32) -> bool {
             _ => false,
         }
 }
+
+/// Whether a type parameter so bounded surely has no method of the name: each of its bounds, and their
+/// supertraits, is a trait of the program's, whose methods it declares, or a std trait whose stable methods are
+/// known (STD_TRAIT_METHODS), and none gives it, nor a blanket impl of the program's, nor std's for every type
+/// (`into`, `borrow`, `type_id`) or for the bounds (ToString's of Display, ToOwned's of Clone, IntoIterator's of
+/// Iterator). Not through a Deref bound, whose target's methods are the parameter's too
+pub fn bounds_surely_lack(prog: &crate::program::Program, bounds: &[String], name: &str) -> bool {
+    if prog.blanket.contains_key(name)
+        || matches!(name, "into" | "try_into" | "borrow" | "borrow_mut" | "type_id")
+    {
+        return false;
+    }
+    let mut seen: Vec<String> = vec![];
+    let mut std_named: Vec<String> = vec![];
+    let mut stack: Vec<String> = bounds.to_vec();
+    while let Some(b) = stack.pop() {
+        let b = b.trim();
+        if b.starts_with('\'') || b.starts_with('?') {
+            continue;
+        }
+        let tr = b.split('<').next().unwrap_or(b).split('(').next().unwrap_or(b).trim();
+        let short = tr.rsplit("::").next().unwrap_or(tr).to_string();
+        if seen.contains(&short) {
+            continue;
+        }
+        seen.push(short.clone());
+        if prog.user_traits.contains(tr) || prog.user_traits.contains(short.as_str()) {
+            if prog.blanket_traits.contains(tr) || prog.blanket_traits.contains(short.as_str()) {
+                return false;
+            }
+            let Some(ds) = prog.traits.get(tr).or_else(|| prog.traits.get(short.as_str())) else { return false };
+            if ds.iter().any(|&d| prog.names[d as usize].path_tail() == Some(name)) {
+                return false;
+            }
+            // (and those of its `where Self:` clauses, `trait Cast where Self: AsRef<Value>`, and its Copy / Clone ones)
+            let of = |m: &'_ crate::fxhash::FxMap<String, Vec<String>>| m.get(tr).or_else(|| m.get(short.as_str())).cloned().unwrap_or_default();
+            stack.extend(of(&prog.trait_supers));
+            stack.extend(of(&prog.trait_marker_supers));
+            let written = prog.tdb.written_supers(tr);
+            stack.extend(if written.is_empty() { prog.tdb.written_supers(&short) } else { written }.iter().cloned());
+            continue;
+        }
+        let Some(&(_, methods, supers)) = STD_TRAIT_METHODS.iter().find(|(t, ..)| *t == short) else { return false };
+        if methods.contains(&name) {
+            return false;
+        }
+        stack.extend(supers.iter().map(|s| s.to_string()));
+        std_named.push(short);
+    }
+    // (not where the program or a dependency declares a trait of one of those std names, which the bound may be
+    // (`core2::io::Read`'s methods are not std's))
+    std_named.is_empty() || !prog.user_traits.iter().any(|t| std_named.iter().any(|s| t.rsplit("::").next() == Some(s.as_str())))
+}
+
+/// std's traits whose stable methods (those called on a value) are known, with the methods std's blanket impls give
+/// a type of them (Display's `to_string`, Clone's `to_owned`, Iterator's `into_iter`), and their supertraits: a type
+/// parameter of these bounds alone has these methods and no others (bounds_surely_lack). Not Deref, whose
+/// target's methods it has too
+const STD_TRAIT_METHODS: &[(&str, &[&str], &[&str])] = &[
+    ("Sized", &[], &[]),
+    ("Send", &[], &[]),
+    ("Sync", &[], &[]),
+    ("Unpin", &[], &[]),
+    ("UnwindSafe", &[], &[]),
+    ("RefUnwindSafe", &[], &[]),
+    ("Copy", &[], &["Clone"]),
+    ("Clone", &["clone", "clone_from", "to_owned", "clone_into"], &[]),
+    ("PartialEq", &["eq", "ne"], &[]),
+    ("Eq", &["assert_receiver_is_total_eq"], &["PartialEq"]),
+    ("PartialOrd", &["partial_cmp", "lt", "le", "gt", "ge"], &["PartialEq"]),
+    ("Ord", &["cmp", "max", "min", "clamp"], &["Eq", "PartialOrd"]),
+    ("Hash", &["hash"], &[]),
+    ("Default", &[], &[]),
+    ("Debug", &["fmt"], &[]),
+    ("Display", &["fmt", "to_string"], &[]),
+    ("LowerHex", &["fmt"], &[]),
+    ("UpperHex", &["fmt"], &[]),
+    ("Octal", &["fmt"], &[]),
+    ("Binary", &["fmt"], &[]),
+    ("LowerExp", &["fmt"], &[]),
+    ("UpperExp", &["fmt"], &[]),
+    ("Pointer", &["fmt"], &[]),
+    ("ToString", &["to_string"], &[]),
+    ("ToOwned", &["to_owned", "clone_into"], &[]),
+    ("AsRef", &["as_ref"], &[]),
+    ("AsMut", &["as_mut"], &[]),
+    ("Into", &["into"], &[]),
+    ("TryInto", &["try_into"], &[]),
+    ("From", &[], &[]),
+    ("TryFrom", &[], &[]),
+    ("Any", &["type_id"], &[]),
+    ("Iterator", &[
+        "next", "next_chunk", "size_hint", "count", "last", "advance_by", "nth", "step_by", "chain", "zip", "intersperse",
+        "intersperse_with", "map", "for_each", "filter", "filter_map", "enumerate", "peekable", "skip_while", "take_while",
+        "map_while", "skip", "take", "scan", "flat_map", "flatten", "map_windows", "fuse", "inspect", "by_ref", "collect",
+        "try_collect", "collect_into", "partition", "partition_in_place", "is_partitioned", "try_fold", "try_for_each",
+        "fold", "reduce", "try_reduce", "all", "any", "find", "find_map", "try_find", "position", "rposition", "max", "min",
+        "max_by_key", "max_by", "min_by_key", "min_by", "rev", "unzip", "copied", "cloned", "cycle", "array_chunks", "sum",
+        "product", "cmp", "cmp_by", "partial_cmp", "partial_cmp_by", "eq", "eq_by", "ne", "lt", "le", "gt", "ge",
+        "is_sorted", "is_sorted_by", "is_sorted_by_key", "into_iter",
+    ], &[]),
+    ("DoubleEndedIterator", &["next_back", "advance_back_by", "nth_back", "try_rfold", "rfold", "rfind"], &["Iterator"]),
+    ("ExactSizeIterator", &["len", "is_empty"], &["Iterator"]),
+    ("FusedIterator", &[], &["Iterator"]),
+    ("IntoIterator", &["into_iter"], &[]),
+    ("Extend", &["extend", "extend_one", "extend_reserve"], &[]),
+    ("FromIterator", &[], &[]),
+    ("Sum", &[], &[]),
+    ("Product", &[], &[]),
+    ("Error", &["source", "description", "cause", "provide"], &["Debug", "Display"]),
+    ("Future", &["poll"], &[]),
+    ("IntoFuture", &["into_future"], &[]),
+    ("Fn", &["call"], &["FnMut"]),
+    ("FnMut", &["call_mut"], &["FnOnce"]),
+    ("FnOnce", &["call_once"], &[]),
+    ("Hasher", &[
+        "finish", "write", "write_u8", "write_u16", "write_u32", "write_u64", "write_u128", "write_usize", "write_i8",
+        "write_i16", "write_i32", "write_i64", "write_i128", "write_isize", "write_length_prefix", "write_str",
+    ], &[]),
+    ("Read", &[
+        "read", "read_vectored", "is_read_vectored", "read_to_end", "read_to_string", "read_exact", "read_buf",
+        "read_buf_exact", "by_ref", "bytes", "chain", "take",
+    ], &[]),
+    ("Write", &["write", "write_vectored", "is_write_vectored", "flush", "write_all", "write_all_vectored", "write_fmt", "by_ref"], &[]),
+    ("BufRead", &["fill_buf", "consume", "has_data_left", "read_until", "skip_until", "read_line", "split", "lines"], &["Read"]),
+    ("Seek", &["seek", "rewind", "stream_len", "stream_position", "seek_relative"], &[]),
+];
