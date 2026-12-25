@@ -1418,6 +1418,28 @@ fn main() {}"#;
 }
 
 #[test]
+fn copying_items_out_of_a_captured_vector_preserves_only_their_underlying_loans() {
+    let src = include_str!("acg/guarded_candidate_lookup.rs");
+    errors_at(src, &[], "copied candidate references survive the vector");
+    for items in [
+        "v.iter().map(|s| s.as_str()).next()",
+        "v.iter().map(|s| &s[..]).next()",
+        "v.iter().map(|s| s.len()).map(|_| v[0].as_str()).next()",
+        "v.iter().map(|_| v[0].as_str()).next()",
+    ] {
+        let src = format!(r#"fn pick(s: &str) -> Option<&str> {{
+    let v = vec![s.to_owned()];
+    let find = || {items};
+    let selected = find()?;
+    Some(selected)
+}}
+fn main() {{}}"#);
+        let errors = check(&src);
+        assert!(errors.iter().any(|(_, m)| m.contains("E0373")), "{items}: {errors:?}");
+    }
+}
+
+#[test]
 fn named_lookup_results_borrow_the_receiver_but_not_an_elided_key() {
     let src = r#"struct Table(String);
 impl Table {

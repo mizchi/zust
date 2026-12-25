@@ -6575,6 +6575,39 @@ impl Cx<'_> {
             && matches!(strip_paren(slot), Expr::Path(None, p) if super::ident_of(p) == Some(name))
     }
 
+    /// A named closure can pick from a captured collection without
+    /// returning a borrow of its storage. After the first map copies out
+    /// of each item, later adapters only see those copies. Check that no
+    /// callback captures the collection a second time.
+    pub(crate) fn bk_copies_capture_items(&self, callback: &Expr, name: &str, item: Ty) -> bool {
+        let Expr::Closure(_, _, _, body, _) = callback else { return false };
+        let mut call = match strip_paren(body) {
+            Expr::Block(None, false, block) => {
+                let [crate::parse::Stmt::Expr(value, false)] = block.stmts.as_slice() else { return false };
+                strip_paren(value)
+            }
+            call => call,
+        };
+        for _ in 0..16 {
+            let Expr::MethodCall(recv, method, _, args, _) = call else { return false };
+            if args.iter().any(|arg| has_macro(arg) || crate::ast_closure::free_vars(arg).iter().any(|var| var == name)) {
+                return false;
+            }
+            call = strip_paren(recv);
+            if let Expr::MethodCall(source, iter, _, inputs, _) = call
+                && iter == "iter" && inputs.is_empty()
+                && matches!(strip_paren(source), Expr::Path(None, p) if ident_of(p) == Some(name))
+            {
+                return match (method.as_str(), args.as_slice()) {
+                    ("copied", []) => is_copy(self.prog, item, 0),
+                    ("map", [f @ Expr::Closure(..)]) => self.bk_callback_copies_referent(Ty::Ref(false, super::intern(item)), f),
+                    _ => false,
+                };
+            }
+        }
+        false
+    }
+
     pub(crate) fn bk_maps_capture_by_value(&self, callback: &Expr, name: &str) -> bool {
         let Expr::Closure(_, _, _, body, _) = callback else { return false };
         let call = match strip_paren(body) {
