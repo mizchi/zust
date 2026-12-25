@@ -11828,6 +11828,17 @@ impl<B: ?Sized, O: Borrow<B>> Deref for __CowOwned<B, O> {
     }
 }
 
+// (std's `impl<T: ?Sized + ToOwned> AsRef<T> for Cow<'_, T>` of a Cow whose owned type is another: jni's
+// `load_class(env, &internal_name, ..)` of a `Cow<'_, JNIStr>` for an `impl AsRef<JNIStr>`)
+impl<B: ?Sized, O: Borrow<B>> AsRef<B> for __CowOwned<B, O> {
+    fn as_ref(&self) -> &B {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => Borrow::borrow(value),
+        }
+    }
+}
+
 impl<B: ?Sized + ToOwned<Owned = O>, O: Borrow<B>> __CowOwned<B, O> {
     pub fn to_mut(&mut self) -> &mut O {
         if let Self::Borrowed(value) = self {

@@ -7816,7 +7816,12 @@ impl Program {
             if matches!(sn.as_str(), "__fnptr" | "__ptr" | "__never") {
                 // (a std trait for a fn pointer / raw pointer / `!`: none of them is local (E0117))
                 const STD: &[&str] = &["Display", "Debug", "Clone", "Copy", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Default", "Drop", "Iterator", "From", "Into", "Add", "Sub", "Mul", "Div", "Deref", "Send", "Sync", "Fn", "FnMut", "FnOnce"];
-                if STD.contains(&tr.as_str()) {
+                // (but one whose trait argument is the crate's type, with no bare parameter before it, is rustc's orphan
+                // rule's: jni's `impl<T, R> From<&AutoElements<T, R>> for *mut T`, whose T the pointer covers)
+                let local_arg = sm.impl_trait_args.iter().position(|a| syn_local_type(a, sums, user, dependency_items));
+                let gs: Vec<&str> = sm.impl_generics.iter().map(|g| g.0.as_str()).collect();
+                let local_trait_arg = local_arg.is_some_and(|k| !sm.impl_trait_args[..k].iter().any(|a| syn_uncovered_param(a, &gs)));
+                if STD.contains(&tr.as_str()) && !local_trait_arg {
                     return Err(format!("{}:1: only traits defined in the current crate can be implemented for arbitrary types (E0117)", it.line));
                 }
                 let t = sm.impl_self_ty.as_ref().and_then(|t| p.resolve_g(t, &[]).ok());
@@ -8224,7 +8229,11 @@ impl Program {
                 // (the declaration of the same name first: a method may be named `__ref_m` itself)
                 let decl_name = |d: u32| p.names[d as usize].path_tail().unwrap_or("");
                 let ds = p.traits.get(tr).map(|v| v.as_slice()).unwrap_or(&[]);
-                let found = ds.iter().find(|&&d| decl_name(d) == m).or_else(|| ds.iter().find(|&&d| m.strip_suffix(decl_name(d)).is_some_and(|pre| pre.starts_with("__") && pre.ends_with('_'))));
+                // (`__ref_` once a level of the reference, and nothing else: jni's `kind_from_raw` of `impl<T> Reference
+                // for &T` is not the trait's `raw`)
+                let found = ds.iter().find(|&&d| decl_name(d) == m).or_else(|| ds.iter().find(|&&d| {
+                    m.strip_suffix(decl_name(d)).is_some_and(|pre| !pre.is_empty() && pre.split("__ref_").all(str::is_empty))
+                }));
                 let Some(&d) = found else { continue };
                 let m = p.names[d as usize].path_tail().unwrap_or(m);
                 let ds = &p.sigs[d as usize];
@@ -25547,6 +25556,33 @@ impl Program {
         }
     }
 
+    /// subst, with Self's associated types (`Self::Output`, Param(0)'s) those of the impl of trait tr with these trait
+    /// arguments, where one impl's are: of `<JString as Desc<JClass>>::lookup`, `impl<T: AsRef<JNIStr>> Desc<JClass>
+    /// for T`'s `Auto<JClass>`, not `impl<T: AsRef<T>> Desc<T> for T`'s `Self` (jni), which assoc_of, with no trait
+    /// arguments, takes
+    pub fn subst_self_projections(&self, t: Ty, args: &[Ty], tr: &str, targs: &[Ty]) -> Ty {
+        let go = |x: Ty| self.subst_self_projections(x, args, tr, targs);
+        match t {
+            Ty::Assoc(a) if a.base == Ty::Param(0) => args.first().copied()
+                .filter(|&owner| !self.has_param(owner))
+                .and_then(|owner| self.unique_assoc_of_targs(owner, tr, targs, &a.name))
+                .unwrap_or_else(|| self.subst(t, args)),
+            Ty::Ref(m, i) => Ty::Ref(m, intern(go(*i))),
+            Ty::Ptr(m, i) => Ty::Ptr(m, intern(go(*i))),
+            Ty::Slice(i) => Ty::Slice(intern(go(*i))),
+            Ty::Box(i) => Ty::Box(intern(go(*i))),
+            Ty::Struct(sid) if self.has_param(t) => {
+                let sd = &self.structs[sid as usize];
+                let na: Vec<Ty> = sd.args.iter().map(|&a| go(a)).collect();
+                match self.instantiate(sd.base.unwrap(), na) {
+                    Ok(id) => Ty::Struct(id),
+                    Err(_) => self.subst(t, args),
+                }
+            }
+            t => self.subst(t, args),
+        }
+    }
+
     /// Replaces only the known type parameters (unknown ones stay Param)
     pub fn partial_subst(&self, t: Ty, sol: &[Option<Ty>]) -> Ty {
         let args: Vec<Ty> = (0..sol.len())
@@ -29166,6 +29202,34 @@ fn bound_args(b: &str) -> Option<(&str, Vec<&str>)> {
 /// bindings (`sub`; `side` is the impl whose bound it is, `c_side` c's). Only when no downstream crate could write
 /// such an impl: none of the arguments, nor c, is a parameter, or a reference to or a Box or Pin of one (a downstream
 /// crate's type there would be its own, `impl Foo<Mine> for Q<X>`); otherwise the bound may hold
+/// A type local to the crate for rustc's orphan rule: a struct or enum the crate declares (not a dependency's), or a
+/// reference to, a Box or a Pin of one (the fundamental wrappers)
+fn syn_local_type(t: &TySyn, sums: &[Summary], user: usize, dependency_items: &[bool]) -> bool {
+    match t {
+        TySyn::Named(n) | TySyn::App(n, _) => {
+            if let TySyn::App(_, a) = t && a.len() == 1 && matches!(n.path_tail().unwrap_or(n), "Box" | "Pin") {
+                return syn_local_type(&a[0], sums, user, dependency_items);
+            }
+            sums[..user.min(sums.len())].iter().enumerate().any(|(i, s)| {
+                dependency_items.get(i) != Some(&true) && (s.structs.iter().any(|d| d.0 == *n) || s.enums.iter().any(|d| d.0 == *n))
+            })
+        }
+        TySyn::Ref(_, i) => syn_local_type(i, sums, user, dependency_items),
+        _ => false,
+    }
+}
+
+/// A type parameter of an impl (gs: their names) that no type covers, for rustc's orphan rule: the parameter, or a
+/// reference to, a Box or a Pin of it
+fn syn_uncovered_param(t: &TySyn, gs: &[&str]) -> bool {
+    match t {
+        TySyn::Named(n) => gs.contains(&n.as_str()),
+        TySyn::Ref(_, i) => syn_uncovered_param(i, gs),
+        TySyn::App(n, a) if a.len() == 1 && matches!(n.path_tail().unwrap_or(n), "Box" | "Pin") => syn_uncovered_param(&a[0], gs),
+        _ => false,
+    }
+}
+
 /// Whether a downstream crate's type may stand at t, a type of the overlap of two impls with their parameters vars: a
 /// parameter, or a reference to, a Box or a Pin of one (where the downstream crate's impls are its own), or a type
 /// not read here
@@ -29388,6 +29452,11 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
         return !sums.iter().any(|s| s.impl_trait.as_deref() == Some(b) && s.impl_self_ty.as_ref().is_none_or(|st| erased_may_be(s, st) || applies(s, st)));
     }
     if let Some(x) = b.strip_prefix("Into<").and_then(|r| r.strip_suffix('>')).map(str::trim) {
+        // (of a type with lifetimes only, `Into<JObject<'local>>` (jni): the type's, whatever the lifetimes are)
+        let x = match bound_args(x) {
+            Some((name, args)) if !args.is_empty() && args.iter().all(|a| a.starts_with('\'')) => name,
+            _ => x,
+        };
         // (through the program's alias with no parameters, `type SharedString = Cow<'static, str>;` (metrics): the
         // type it names, whose impls of From decide)
         let mut x = x.to_string();

@@ -11911,7 +11911,11 @@ fn rename_module_collisions_pass(
             };
             let nn = nn.filter(|_| {
                 leading || is_def || prim || j != k || w != NS_ANY || k == 0 || k + 1 >= toks.len()
-                    || is_sym(k + 1, b':') || is_sym(k + 1, b'<') || !(value_place() || call_arg() || arm_pattern())
+                    || is_sym(k + 1, b':') || is_sym(k + 1, b'<')
+                    // (an arm's pattern only for an import: the scope's own type, icu_locale_core's `CalendarAlgorithm::Hijri(
+                    //  HijriCalendarAlgorithm) => { if let Some(v2) = HijriCalendarAlgorithm { .. } }` of its enum_keyword!, is
+                    //  a binding whose uses in the arm take the renaming as the pattern does)
+                    || !(value_place() || call_arg() || arm_pattern() && renamed_in(sc, n).is_none())
                     || !matches!(names.item_at(sc, sc, n, NS_VALUE), GlobHit::None) || in_block().is_some()
                     || alias_rhs() || type_paren() || generic_default()
             });

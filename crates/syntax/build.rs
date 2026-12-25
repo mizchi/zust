@@ -511,6 +511,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (std's AsRef of a Cow of a sized type: only with the trait's name, a bound `T: AsRef<U>` given a `Cow<U>`;
         // `cow.as_ref()` takes the inherent one)
         ["impl", "T", "AsRef", "T", "for", "__CowSized", "T"] => Some("__cow_sized_asref"),
+        ["impl", "B", "Sized", "O", "Borrow", "B", "AsRef", "B", "for", "__CowOwned", "B", "O"] => Some("__cow_owned_asref"),
         ["impl", "T", "Sized", "Option", rc, "T"] if matches!(*rc, "Rc" | "Arc") => Some("__rc_as_deref"),
         // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
         ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),

@@ -6326,6 +6326,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         op_impls.push("AsRef");
         need.insert("__cow_sized_asref");
     }
+    // (and of a Cow whose owned type is another, `Cow<'_, JNIStr>` given for an `impl AsRef<JNIStr>` (jni))
+    if need.contains("__CowOwned") && (need.contains("AsRef") || need.contains("as_ref")) {
+        op_impls.push("AsRef");
+        need.insert("__cow_owned_asref");
+    }
     // (a Cow's comparisons, by an operator, a comparing macro or a bound naming the trait (`X: PartialOrd<&Path>`))
     let cow_cmp = |sc: &mut PreludeScan| {
         sc.has("==") || sc.has("!=") || sc.has("assert_eq!") || sc.has("assert_ne!") || sc.has("PartialEq") || sc.has("PartialOrd")

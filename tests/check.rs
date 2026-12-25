@@ -22242,3 +22242,28 @@ fn bound_methods_in_option_callbacks_and_a_blocks_std_glob() {
         "{unbound}\n{diagnostics:?}"
     );
 }
+
+#[test]
+fn jni_item_checks_hold_where_rustc_does_and_fail_where_it_does_not() {
+    // (jni's items: a GAT's where clause its declared item bound gives (E0276), a blanket `From<T>` of `T: Into<JObject<'local>>`
+    // beside `From<i32>` and `From<()>` (E0119), std's From for a raw pointer of the program's type (E0117) and an impl for `&T`'s
+    // `kind_from_raw` beside a method `raw` (E0195) are accepted (tests/probe/jni_items_and_trait_argument_impls.rs); these
+    // variants are rustc's errors still)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    // (the GAT's where clause `<E as Reference>::Kind<'env>: 'env` that a declaration without `+ 'local` does not give)
+    let n1 = "use std::marker::PhantomData;\nunsafe trait Reference: Sized {\n    type Kind<'local>: Reference + Default;\n    type GlobalKind: Reference + 'static;\n    fn raw(&self) -> usize;\n}\n#[derive(Default)]\nstruct Obj<'a>(PhantomData<&'a ()>);\nunsafe impl<'a> Reference for Obj<'a> {\n    type Kind<'env> = Obj<'env>;\n    type GlobalKind = Obj<'static>;\n    fn raw(&self) -> usize {\n        1\n    }\n}\nstruct Arr<'a, E: Reference + 'a>(PhantomData<&'a E>);\nimpl<'a, E: Reference + 'a> Default for Arr<'a, E> {\n    fn default() -> Self {\n        Arr(PhantomData)\n    }\n}\nunsafe impl<'local, E: Reference + 'local> Reference for Arr<'local, E> {\n    type Kind<'env>\n        = Arr<'env, E::Kind<'env>>\n    where\n        <E as Reference>::Kind<'env>: 'env;\n    type GlobalKind = Arr<'static, E::GlobalKind>;\n    fn raw(&self) -> usize {\n        2\n    }\n}\nfn kind<R: Reference>(_: &R) -> usize {\n    R::Kind::<'static>::default().raw()\n}\nfn main() {\n    let a: Arr<Obj> = Arr::default();\n    println!(\"{} {} {}\", a.raw(), kind(&a), kind(&Obj::default()));\n}\n";
+    let diagnostics = check(n1);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.ends_with("(E0276)"), "{n1}\n{diagnostics:?}");
+    // (`From<()>` beside `impl<T: Into<JObject<'local>>> From<T>` where the program writes `From<()> for JObject`)
+    let c7 = "use std::marker::PhantomData;\n#[derive(Default)]\nstruct JObject<'a>(PhantomData<&'a ()>);\nstruct JString<'a>(JObject<'a>);\nimpl<'a> From<JString<'a>> for JObject<'a> {\n    fn from(s: JString<'a>) -> Self {\n        s.0\n    }\n}\nimpl<'a> From<()> for JObject<'a> {\n    fn from(_: ()) -> Self {\n        JObject::default()\n    }\n}\nenum JValueOwned<'local> {\n    Object(JObject<'local>),\n    Int(i32),\n    Void,\n}\nimpl<'local, T: Into<JObject<'local>>> From<T> for JValueOwned<'local> {\n    fn from(other: T) -> Self {\n        Self::Object(other.into())\n    }\n}\nimpl From<i32> for JValueOwned<'_> {\n    fn from(other: i32) -> Self {\n        Self::Int(other)\n    }\n}\nimpl From<()> for JValueOwned<'_> {\n    fn from(_: ()) -> Self {\n        Self::Void\n    }\n}\nfn tag(v: JValueOwned) -> u8 {\n    match v {\n        JValueOwned::Object(_) => 0,\n        JValueOwned::Int(_) => 1,\n        JValueOwned::Void => 2,\n    }\n}\nfn main() {\n    println!(\"{} {} {}\", tag(JString(JObject::default()).into()), tag(3.into()), tag(().into()));\n}\n";
+    let diagnostics = check(c7);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.ends_with("(E0119)"), "{c7}\n{diagnostics:?}");
+    // (a std trait for a raw pointer whose trait argument is std's `Vec` of the program's type)
+    let q2 = "struct Elements<T> {\n    ptr: *mut T,\n}\nimpl<T> From<Vec<Elements<T>>> for *mut T {\n    fn from(_: Vec<Elements<T>>) -> *mut T {\n        std::ptr::null_mut()\n    }\n}\nstruct Holder<'a, T>(&'a [T]);\nimpl<'a, T: Copy> From<&Holder<'a, T>> for *const T {\n    fn from(other: &Holder<'a, T>) -> *const T {\n        other.0.as_ptr()\n    }\n}\nfn main() {\n    let mut x = 7u8;\n    let e = Elements { ptr: &mut x as *mut u8 };\n    let p: *mut u8 = e.ptr;\n    let v = [1u16, 2];\n    let h = Holder(&v);\n    let q: *const u16 = h.0.as_ptr();\n    println!(\"{} {}\", unsafe { *p }, unsafe { *q.add(1) });\n}\n";
+    let diagnostics = check(q2);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.ends_with("(E0117)"), "{q2}\n{diagnostics:?}");
+    // (an impl's `kind_from_raw<'env, 'x>` against the declaration's `kind_from_raw<'env>`)
+    let e2 = "use std::marker::PhantomData;\nunsafe trait Reference: Sized {\n    type Kind<'local>: Reference + Default + 'local;\n    fn raw(&self) -> usize;\n    unsafe fn kind_from_raw<'env>(r: usize) -> Self::Kind<'env> {\n        let _ = r;\n        Self::Kind::default()\n    }\n}\n#[derive(Default)]\nstruct Obj<'a>(PhantomData<&'a ()>);\nunsafe impl<'a> Reference for Obj<'a> {\n    type Kind<'env> = Obj<'env>;\n    fn raw(&self) -> usize {\n        1\n    }\n}\nunsafe impl<T> Reference for &T\nwhere\n    T: Reference,\n{\n    type Kind<'local> = T::Kind<'local>;\n    fn raw(&self) -> usize {\n        (*self).raw() + 10\n    }\n    unsafe fn kind_from_raw<'env, 'x>(r: usize) -> Self::Kind<'env> where 'x: 'env {\n        unsafe { T::kind_from_raw(r) }\n    }\n}\nfn main() {\n    let o = Obj::default();\n    let k = unsafe { <&Obj as Reference>::kind_from_raw(3) };\n    println!(\"{} {}\", (&o).raw(), k.raw());\n}\n";
+    let diagnostics = check(e2);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.ends_with("(E0195)"), "{e2}\n{diagnostics:?}");
+}

@@ -3948,6 +3948,23 @@ impl Session {
                 if self_outlives_trivially(t, src.get(items[h as usize].start..items[h as usize].end).unwrap_or("")) {
                     continue;
                 }
+                // (a where clause that the trait's declarations give: jni's `where <E as Reference>::Kind<'env>: 'env`,
+                // whose `type Kind<'local>: .. + 'local;` bounds every Kind by its own lifetime)
+                let assoc_decls = |tr: Option<&str>, a: &str| {
+                    let of = |d: &&crate::lexer::SrcItem| {
+                        let crate::lexer::ItemKind::TraitMember(th) = d.kind else { return None };
+                        let decl_tr = sums.get(th as usize).and_then(|s| s.trait_decl.as_deref())?;
+                        let dt = src.get(d.start..d.end).unwrap_or("");
+                        let r = dt.trim_start().strip_prefix("type ")?.trim_start();
+                        (r.starts_with(a) && !r[a.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')).then_some((decl_tr, dt))
+                    };
+                    let all: Vec<(&str, &str)> = items[..user_src].iter().filter_map(|d| of(&d)).collect();
+                    let named: Vec<&str> = all.iter().filter(|(t, _)| Some(*t) == tr).map(|&(_, d)| d).collect();
+                    if named.is_empty() { all.into_iter().map(|(_, d)| d).collect() } else { named }
+                };
+                if gat_where_from_declared_bounds(t, assoc_decls) {
+                    continue;
+                }
                 let decl = items[..user_src].iter().find(|d| {
                     matches!(d.kind, crate::lexer::ItemKind::TraitMember(th) if sums.get(th as usize).and_then(|s| s.trait_decl.as_deref()) == Some(tr))
                         && src.get(d.start..d.end).unwrap_or("").trim_start().strip_prefix("type ").is_some_and(|r| {
@@ -33957,6 +33974,114 @@ fn gat_static_lifetime_error(sums: &[Summary], src: &str, items: &[SrcItem], use
         }
     }
     None
+}
+
+/// Whether an impl's generic associated type's where clause (member: its text from `type`) asks only outlives bounds
+/// of projections that the associated types' declarations give: `<E as Reference>::Kind<'env>: 'env` (jni's) where the
+/// trait declares `type Kind<'local>: .. + 'local;`, or a `'static` it declares. rustc proves such a bound from the
+/// declaration, so the impl asks no more than the trait. decls: the declarations' texts of an associated type of the
+/// program's traits, of the trait the projection names if one declares it
+fn gat_where_from_declared_bounds<'s>(member: &str, decls: impl Fn(Option<&str>, &str) -> Vec<&'s str>) -> bool {
+    // (the top level pieces of a text, split at a separator outside `<>` and `()`)
+    fn split_top(t: &str, sep: char) -> Vec<&str> {
+        let (mut out, mut depth, mut from) = (Vec::new(), 0i32, 0);
+        let b = t.as_bytes();
+        for (i, c) in t.char_indices() {
+            match c {
+                '<' | '(' => depth += 1,
+                '>' if i > 0 && b[i - 1] == b'-' => {}
+                '>' | ')' => depth -= 1,
+                c if c == sep && depth == 0 => {
+                    out.push(&t[from..i]);
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(&t[from..]);
+        out
+    }
+    // (the lifetimes of a generic list, `'a, 'b: 'a`: their names)
+    let lifetimes = |g: &str| -> Option<Vec<String>> {
+        split_top(g, ',').iter().map(|p| {
+            let p = p.trim();
+            let n = p.split(':').next().unwrap_or("").trim();
+            (n.starts_with('\'') && n.len() > 1).then(|| n.to_string())
+        }).collect()
+    };
+    let Some((_, v)) = member.split_once('=') else { return false };
+    let Some(w) = v.match_indices("where").map(|(i, _)| i).find(|&i| {
+        let b = v.as_bytes();
+        let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        (i == 0 || !id(b[i - 1])) && b.get(i + 5).is_none_or(|&c| !id(c))
+    }) else { return false };
+    let preds = v[w + 5..].trim().trim_end_matches(';').trim().trim_end_matches(',');
+    if preds.is_empty() {
+        return false;
+    }
+    split_top(preds, ',').iter().all(|pred| {
+        let pred = pred.trim();
+        // (the `:` of the bound, outside `<>` and not of a path's `::`)
+        let colon = {
+            let (b, mut depth, mut at) = (pred.as_bytes(), 0i32, None);
+            for (i, &c) in b.iter().enumerate() {
+                match c {
+                    b'<' => depth += 1,
+                    b'>' => depth -= 1,
+                    b':' if depth == 0 && b.get(i + 1) != Some(&b':') && (i == 0 || b[i - 1] != b':') => {
+                        at = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            at
+        };
+        let Some(colon) = colon else { return false };
+        let (lhs, rhs) = (pred[..colon].trim(), pred[colon + 1..].trim());
+        let bounds: Vec<&str> = rhs.split('+').map(str::trim).collect();
+        if bounds.iter().any(|l| !l.starts_with('\'') || l.len() < 2) {
+            return false;
+        }
+        // (a projection, `<X as Tr>::A<'l, ..>` or `P::A<'l, ..>`: the trait, the associated type and its arguments)
+        let Some(args_at) = lhs.strip_suffix('>').and_then(|l| {
+            let mut depth = 0;
+            l.char_indices().rev().find(|&(_, c)| {
+                match c {
+                    '>' => depth += 1,
+                    '<' if depth == 0 => return true,
+                    '<' => depth -= 1,
+                    _ => {}
+                }
+                false
+            }).map(|(i, _)| i)
+        }) else { return false };
+        let Some(args) = lifetimes(&lhs[args_at + 1..lhs.len() - 1]) else { return false };
+        let Some((path, assoc)) = lhs[..args_at].trim_end().rsplit_once("::") else { return false };
+        let assoc = assoc.trim();
+        let tr = path.trim().strip_prefix('<').and_then(|q| q.strip_suffix('>')).and_then(|q| q.split_once(" as ")).map(|(_, t)| {
+            let t = t.trim();
+            t.rsplit("::").next().unwrap_or(t).split('<').next().unwrap_or(t).trim()
+        });
+        let found = decls(tr, assoc);
+        !found.is_empty() && found.iter().all(|dt| {
+            // (the declaration's lifetimes, `type Kind<'local>`, and its bounds' lifetimes, `: .. + 'local`)
+            let Some(r) = dt.trim_start().strip_prefix("type ") else { return false };
+            let r = r.trim_start()[assoc.len()..].trim_start();
+            let Some(g) = r.strip_prefix('<') else { return false };
+            let Some(close) = g.find('>') else { return false };
+            let Some(params) = lifetimes(&g[..close]) else { return false };
+            let after = g[close + 1..].trim_start();
+            let Some(b) = after.strip_prefix(':') else { return false };
+            let b = b.split(['=', ';']).next().unwrap_or("");
+            let b = b.split(" where ").next().unwrap_or(b);
+            let declared: Vec<&str> = split_top(b, '+').into_iter().map(str::trim).filter(|l| l.starts_with('\'')).collect();
+            params.len() == args.len()
+                && bounds.iter().all(|&l| {
+                    declared.contains(&"'static") || params.iter().zip(&args).any(|(p, a)| a == l && declared.contains(&p.as_str()))
+                })
+        })
+    })
 }
 
 /// Whether an impl's generic associated type's where clause (member: its text from `type`) asks only `Self: 'x`

@@ -6046,8 +6046,12 @@ impl Cx<'_> {
         }
         // A partly known return type (`Result<?, u8>`) becomes a hint for type inference
         let partial_ret = sol[ri].filter(|&t| prog.has_param(t));
-        if partial_ret.is_some() {
-            sol[ri] = None;
+        if let Some(p) = partial_ret {
+            // (`|env| -> Result<_> { .. Ok(Api { class, _marker: PhantomData }) }` whose `_` the enclosing fn's
+            // inference fills from where the call's value goes (`let created: Api<E> = ..?`, jni): that one, when it
+            // fills each `_` of the annotation)
+            sol[ri] = self.lets.get(&(c as *const Expr as usize)).copied()
+                .filter(|&r| r != p && !has_hole(prog, r) && hole_fits(prog, p, r));
         }
         // Argument and return types left open come from the body's type inference (`let f = |x| x + k;`)
         if sol.iter().any(|s| s.is_none()) {
@@ -12819,7 +12823,14 @@ impl Cx<'_> {
                         }
                         if let Some(selected) = explicit_impl {
                             id = selected;
-                        } else if self.prog.impl_fn_targs.get(&id).is_some_and(|ia| ia.len() == wa.len() && *ia != wa) {
+                        } else if self.prog.impl_fn_targs.get(&id).is_some_and(|ia| ia.len() == wa.len() && *ia != wa)
+                            // (a generic impl's, whose header does not give the arguments: `impl<T: AsRef<T>> Desc<T> for
+                            // &T`'s `lookup` of `Desc::<JClass>::lookup(&s, env)` with `s: JNIStr` (jni), the trait's, so
+                            // that the impl is chosen among the trait's by Self and these arguments)
+                            || self.seg_self.is_some_and(|st| self.prog.generic_impl_fn_targs.get(&id).is_some_and(|patterns| {
+                                !self.generic_impl_targs_match(id, st, patterns, &wa)
+                            }))
+                        {
                             let m = p.segs[1].name.as_str();
                             if let Some(d) = self.prog.traits.get(&p.segs[0].name).and_then(|ds| ds.iter().copied().find(|&d| self.prog.names[d as usize].path_tail() == Some(m))) {
                                 id = d;
