@@ -21395,6 +21395,14 @@ fn consumed_fallback_only_lends_from_its_result() {
             let r: Result<&'a str, ()> = Err(());
             r.unwrap_or_else(|_| (f.take().unwrap())(None))
         }"#,
+        r#"fn attempt<T>(x: impl FnOnce() -> T) -> Result<T, ()> { Ok(x()) }
+        fn f<'a>(f: impl FnOnce(Option<u8>) -> &'a str) -> &'a str {
+            let mut f = Some(f);
+            attempt(|| {
+                let f = f.take().unwrap();
+                f(None)
+            }).unwrap_or_else(|_| (f.take().unwrap())(None))
+        }"#,
     ] {
         let ds = check(src);
         assert!(ds.is_empty(), "{src}: {ds:?}");

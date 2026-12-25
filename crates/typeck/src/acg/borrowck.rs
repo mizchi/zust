@@ -6431,12 +6431,21 @@ impl Cx<'_> {
         let Ty::Struct(sid) = ty else { return false };
         if self.std_struct_name(sid) != "Option" { return false; }
         let Expr::Closure(_, _, _, body, _) = c else { return false };
-        let Expr::Call(f, args) = strip_paren(body) else { return false };
-        let Expr::MethodCall(taken, unwrap, _, xs, _) = strip_paren(f) else { return false };
+        let taken_value = match strip_paren(body) {
+            Expr::Call(f, args) if args.iter().all(|arg| !has_macro(arg) && !mentions(arg, name)) => strip_paren(f),
+            // A first binding of the same name shadows the slot for
+            // the rest of the callback, including all return paths.
+            Expr::Block(None, false, block) => {
+                let Some(crate::parse::Stmt::Let(crate::parse::Pat::Ident(false, _, binding, None), _, Some(init), None, _)) = block.stmts.first() else { return false };
+                if binding != name { return false; }
+                strip_paren(init)
+            }
+            _ => return false,
+        };
+        let Expr::MethodCall(taken, unwrap, _, xs, _) = taken_value else { return false };
         let Expr::MethodCall(slot, take, _, ys, _) = strip_paren(taken) else { return false };
         unwrap == "unwrap" && take == "take" && xs.is_empty() && ys.is_empty()
             && matches!(strip_paren(slot), Expr::Path(None, p) if super::ident_of(p) == Some(name))
-            && args.iter().all(|arg| !has_macro(arg) && !mentions(arg, name))
     }
 
     pub(crate) fn bk_maps_capture_by_value(&self, callback: &Expr, name: &str) -> bool {
