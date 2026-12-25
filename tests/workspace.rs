@@ -2157,6 +2157,91 @@ fn main() {
     assert_eq!(got, want);
 }
 
+/// A dependency's generic body, instantiated in the root crate's program, whose module imports bytes' Buf alone:
+/// `(&mut self.buf).chain(frame)` of a `Cursor<Vec<u8>>`, which is a std Read too, is Buf::chain (`impl<T: Buf +
+/// ?Sized> Buf for &mut T`), not std's Read::chain beside it, which the root crate's imports give the prelude, nor
+/// the blanket AsyncReadExt's (h2's framed_write.rs in tonic's and reqwest's programs)
+#[test]
+fn buf_chain_of_a_cursor_in_a_dependency_beside_std_read() {
+    let (got, want) = zustc_and_rustc(
+        "buf_chain_cursor",
+        &[
+            ("bytes.rs", r#"pub trait Buf {
+    fn remaining(&self) -> usize;
+    fn chain<U: Buf>(self, next: U) -> Chain<Self, U> where Self: Sized { Chain { a: self, b: next } }
+}
+pub struct Chain<T, U> { pub a: T, pub b: U }
+impl<T: Buf, U: Buf> Buf for Chain<T, U> {
+    fn remaining(&self) -> usize { self.a.remaining() + self.b.remaining() }
+}
+impl<T: Buf + ?Sized> Buf for &mut T {
+    fn remaining(&self) -> usize { (**self).remaining() }
+}
+impl<T: AsRef<[u8]>> Buf for std::io::Cursor<T> {
+    fn remaining(&self) -> usize { self.get_ref().as_ref().len() - self.position() as usize }
+}
+"#),
+            ("tokio.rs", r#"pub mod io {
+    pub trait AsyncRead { fn poll(&mut self) -> usize; }
+    pub struct Chain<T, U> { pub a: T, pub b: U }
+    pub trait AsyncReadExt: AsyncRead {
+        fn chain<R: AsyncRead>(self, next: R) -> Chain<Self, R> where Self: Sized { Chain { a: self, b: next } }
+    }
+    impl<R: AsyncRead + ?Sized> AsyncReadExt for R {}
+    impl<T: AsRef<[u8]> + Unpin> AsyncRead for std::io::Cursor<T> {
+        fn poll(&mut self) -> usize { 0 }
+    }
+    impl<T: AsyncRead + ?Sized + Unpin> AsyncRead for &mut T {
+        fn poll(&mut self) -> usize { (**self).poll() }
+    }
+}
+"#),
+            ("h2.rs", r#"use bytes::Buf;
+use std::io::Cursor;
+use tokio::io::AsyncRead;
+pub struct Prioritized<B> { inner: B }
+impl<B: Buf> Buf for Prioritized<B> {
+    fn remaining(&self) -> usize { self.inner.remaining() }
+}
+pub struct Payload(pub Vec<u8>);
+impl Buf for Payload {
+    fn remaining(&self) -> usize { self.0.len() }
+}
+pub struct FramedWrite<B> { buf: Cursor<Vec<u8>>, next: Option<Prioritized<B>> }
+impl<B: Buf> FramedWrite<B> {
+    pub fn new(b: B) -> Self {
+        FramedWrite { buf: Cursor::new(vec![1u8, 2, 3]), next: Some(Prioritized { inner: b }) }
+    }
+    pub fn flush(&mut self) -> usize {
+        match self.next {
+            Some(ref mut frame) => (&mut self.buf).chain(frame).remaining(),
+            None => self.buf.remaining(),
+        }
+    }
+}
+pub fn poll<R: AsyncRead>(r: &mut R) -> usize { r.poll() }
+"#),
+            ("app.rs", r#"use std::io::Read;
+use tokio::io::AsyncReadExt;
+struct Zeros;
+impl tokio::io::AsyncRead for Zeros {
+    fn poll(&mut self) -> usize { 7 }
+}
+fn main() {
+    let c = Zeros.chain(std::io::Cursor::new(vec![1u8]));
+    let mut s = String::new();
+    (&b"ab"[..]).chain(&b"c"[..]).read_to_string(&mut s).unwrap();
+    let mut w = h2::FramedWrite::new(h2::Payload(vec![4, 5]));
+    println!("{} {} {} {}", w.flush(), c.b.into_inner().len(), s, h2::poll(&mut Zeros));
+}
+"#),
+            ("ws.txt", "lib bytes bytes.rs edition=2021\nlib tokio tokio.rs edition=2021\nlib h2 h2.rs bytes tokio edition=2021\nbin app app.rs h2 tokio edition=2021\n"),
+        ],
+    );
+    assert_eq!(want, "5 1 abc 7\n");
+    assert_eq!(got, want);
+}
+
 /// A fn of the renamed dependency's name does not hide it: the fn is a value, `common::..` a path from a type or module
 #[test]
 fn renamed_dependency_beside_a_fn_of_its_name() {

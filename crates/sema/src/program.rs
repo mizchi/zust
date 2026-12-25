@@ -12162,7 +12162,16 @@ impl Program {
                     base = *inner;
                 }
                 let met: Vec<&RefImplFn> = cs.iter().copied().filter(|c| c.blanket || self.ref_bounds_hold(base, &c.bounds, 0)).collect();
-                if met.is_empty() { cs } else { met }
+                let met = if met.is_empty() { cs } else { met };
+                // (and of those that both hold, the program's trait's, not std's I/O trait's where the item's module
+                // does not surely import it, as rustc's probe takes only the traits in scope: of a `&mut Cursor<BytesMut>`,
+                // which is a Read and a Buf, bytes' `impl<T: Buf + ?Sized> Buf for &mut T`, in h2's
+                // `(&mut self.encoder.buf).chain(frame.payload_mut())` under `use bytes::Buf` alone)
+                if met.iter().any(|c| self.tdb.user.contains(c.tr.as_str())) && met.iter().any(|c| self.unimported_std_io_trait(&c.tr)) {
+                    met.into_iter().filter(|c| !self.unimported_std_io_trait(&c.tr)).collect()
+                } else {
+                    met
+                }
             }
             _ => cs,
         };
@@ -21753,7 +21762,7 @@ impl Program {
         }
         let exact = self.ref_impls.iter().filter(|(rt, _)| *rt == t).map(|(_, tr)| tr);
         let by_pat = self.ref_impl_pats.iter().filter(|p| matches!(p.0, Ty::Ref(..))).map(|p| &p.1);
-        let candidates = exact
+        let candidates: Vec<(u32, &str)> = exact
             .chain(by_pat)
             .filter(|tr| named.map_or_else(|| visible(tr), |n| n == tr.as_str()))
             .filter_map(|tr| {
@@ -21761,10 +21770,17 @@ impl Program {
                     let sg = &self.sigs[d as usize];
                     sg.has_body && sg.has_self && self.names[d as usize].path_tail() == Some(m)
                 })?;
-                (self.ref_impls.contains(&(t, tr.clone())) || self.ref_impl_pat_holds(t, tr)).then_some(d)
-            });
+                (self.ref_impls.contains(&(t, tr.clone())) || self.ref_impl_pat_holds(t, tr)).then_some((d, tr.as_str()))
+            })
+            .collect();
+        // (not std's I/O trait's the module does not import beside a trait of the program's: hyper's
+        // `b"0\r\n".chain(Bytes::from(buf))` is bytes' `impl Buf for &[u8]`'s, not `impl Read for &[u8]`'s)
+        let program_trait = candidates.iter().any(|&(_, tr)| self.tdb.user.contains(tr));
         let (mut selected, mut ambiguous) = (None, false);
-        for d in candidates {
+        for (d, tr) in candidates {
+            if program_trait && self.unimported_std_io_trait(tr) {
+                continue;
+            }
             let rank = match self.sigs[d as usize].params.first() {
                 Some(Ty::Ref(false, _)) => 1,
                 Some(Ty::Ref(true, _)) => 2,
@@ -27571,6 +27587,26 @@ impl Program {
             }
             h.add(&u32::MAX);
         }
+    }
+
+    /// Whether tr is std's I/O trait (Read, BufRead, Write, Seek) that the module of the item being compiled
+    /// (set_scope_item) does not surely import, by the import scopes of the own source that scoped_io_blanket_method
+    /// reads: those not read (no scoped I/O methods), or an item out of the own source (a dependency's body compiled in
+    /// the root crate's program), do not say it does. Where a trait of the program's gives a reference the method
+    /// too, rustc's probe takes that one: std's are not in scope without an import
+    fn unimported_std_io_trait(&self, tr: &str) -> bool {
+        !self.tdb.user.contains(tr) && crate::lexer::IO_TRAIT_NAMES.contains(&tr) && !self.std_io_trait_imported_at_item(tr)
+    }
+
+    fn std_io_trait_imported_at_item(&self, tr: &str) -> bool {
+        let Some(index) = crate::lexer::IO_TRAIT_NAMES.iter().position(|&io| io == tr) else { return false };
+        let Some(scopes) = self.io_trait_scopes.as_ref() else { return false };
+        let Some(line) = SCOPE_ITEM.with(|c| c.get()).and_then(|ii| self.item_lines.get(ii as usize).copied()) else { return false };
+        if line == 0 || line > self.own_last_line {
+            return false;
+        }
+        let scopes = scopes.get_or_init(|| crate::lexer::io_trait_import_scopes(&self.own_src));
+        scopes.iter().rev().find(|&&(lo, hi, _)| lo <= (line, 0) && (line, 0) <= hi).is_some_and(|&(_, _, bits)| bits & 1 << index != 0)
     }
 
     /// A visible blanket method can take the receiver when a concrete I/O impl
