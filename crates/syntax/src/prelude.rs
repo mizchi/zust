@@ -6453,11 +6453,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             || sc.has("String as TryFrom")
             || sc.has("String as std::convert::TryFrom")
             || sc.any_pre("try_into_string", &["try_into"], &has_try_into_string);
-        let bound = |sc: &mut PreludeScan, src: &str| ["TryFrom<", "TryFrom<std::", "TryFrom<alloc::"].iter().any(|p| sc.has(&format!("{p}{src}>")));
-        if named || bound(&mut sc, "Vec<u8>") || bound(&mut sc, "vec::Vec<u8>") {
+        // (a TryFrom bound of the source type, by any of its paths: none without a `TryFrom<` at all)
+        let bound = |sc: &mut PreludeScan, paths: &[&str]| sc.has("TryFrom<") && paths.iter().any(|p| sc.has(p));
+        const BYTES: &[&str] = &["TryFrom<Vec<u8>>", "TryFrom<vec::Vec<u8>>", "TryFrom<std::vec::Vec<u8>>", "TryFrom<alloc::vec::Vec<u8>>"];
+        const CSTRING: &[&str] = &["TryFrom<CString>", "TryFrom<ffi::CString>", "TryFrom<std::ffi::CString>", "TryFrom<alloc::ffi::CString>"];
+        if named || bound(&mut sc, BYTES) {
             need.extend(["__string_try_from_bytes", "FromUtf8Error", "from_utf8"]);
         }
-        if need.contains("CString") && (named || bound(&mut sc, "CString") || bound(&mut sc, "ffi::CString")) {
+        if need.contains("CString") && (named || bound(&mut sc, CSTRING)) {
             need.extend(["__string_try_from_cstring", "IntoStringError", "into_string"]);
         }
     }
@@ -8244,8 +8247,12 @@ fn has_try_into_string(src: &str) -> bool {
         if src.as_bytes()[..at].last().is_some_and(word) || src.as_bytes().get(at + n.len()).is_some_and(word) {
             return false;
         }
-        let stmt: String = src[src[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1)..at].split_whitespace().collect();
-        stmt.contains(":String") || stmt.contains("Result<String")
+        // (the statement before it, spaces aside, only when it names a String at all)
+        let stmt = &src[src[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1)..at];
+        stmt.contains("String") && {
+            let stmt: String = stmt.split_whitespace().collect();
+            stmt.contains(":String") || stmt.contains("Result<String")
+        }
     })
 }
 
