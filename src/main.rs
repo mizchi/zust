@@ -206,7 +206,9 @@ fn main() {
     }
     if mode == "check" {
         // (Files of `mod x;` are read too. Diagnostic lines are those of the combined source: as is for a single file)
-        let (src, mut map) = zustc::srcmap::load_crate_keeping_externs(&input, "src/main.rs", &o.cfg_with(&o.features)).unwrap_or_else(|e| die(e));
+        // Keep the CLI spelling in loader diagnostics, including module cycles.
+        let root = input.to_string_lossy();
+        let (src, mut map) = zustc::srcmap::load_crate_keeping_externs(&input, &root, &o.cfg_with(&o.features)).unwrap_or_else(|e| die(e));
         // (`--test`: checked with the harness, as it is built: a crate of tests needs no `main` of its own)
         let src = if o.test {
             let cfg = o.cfg_with(&o.features);
@@ -248,7 +250,7 @@ fn main() {
             // (a line of the root file: its line there (a `#[macro_use] mod` is inlined where it is declared); one of
             // another file stays the combined source's line)
             let msg = d.msg.replace("__u_", "");
-            if let (f, l) = map.locate(d.line as u32) && f == "src/main.rs" {
+            if let (f, l) = map.locate(d.line as u32) && f == root.as_ref() {
                 eprintln!("error: {}:{}:{}: {}", input.display(), l, d.col, msg);
             } else if let Some((call, file, l)) = map.include_call(d.line as u32) {
                 // (in code the root's `include!` put in: at the call, where rustc's test harness puts a span of another
@@ -294,7 +296,7 @@ fn main() {
         }
         Err(e) => {
             // Multiple positioned errors can come from the same declaration.
-            let mut lines = e.lines();
+            let mut lines = e.strip_prefix("src/main.rs:").unwrap_or(&e).lines();
             let mut message = format!("{}: {}", input.display(), lines.next().unwrap_or(""));
             for line in lines {
                 message.push('\n');

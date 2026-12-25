@@ -1504,7 +1504,8 @@ fn restricted_path(rule: &Rule, binds: &HashMap<String, Bind>, src: &str, in_pat
                     // These positions require a token, not an opaque parsed
                     // fragment whose printed text happens to look like one.
                     let field = i > 0 && punct(i - 1, '.') && (i == 1 || !punct(i - 2, '.'));
-                    let block = i > 0 && word(i - 1, "unsafe");
+                    let block = i > 0 && word(i - 1, "unsafe")
+                        || i >= 3 && punct(i - 3, '\'') && matches!(body[i - 2], Pt::Tok(TokenTree::Ident(_))) && punct(i - 1, ':');
                     let variant = variants && (i == 0 || punct(i - 1, ','));
                     if field || block || variant {
                         let issue = match fragment(pat, n) {
@@ -1979,7 +1980,7 @@ fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>, spa
     if arguments.contains(OPAQUE_FRAGMENT) && opaque_read() {
         args = opaque_fragments(&args, false);
     }
-    let best = rules?.iter().map(|r| literal_reach(&r.pat, &args, r.edition)).max()?;
+    let (best, rule) = rules?.iter().map(|r| (literal_reach(&r.pat, &args, r.edition), r)).max_by_key(|&(n, _)| n)?;
     let t = args.get(best).filter(|_| best > 0)?;
     let what = match t {
         TokenTree::Group(g) => match g.delimiter() {
@@ -1990,15 +1991,25 @@ fn no_rules_expected(text: &str, a: usize, b: usize, rules: Option<&[Rule]>, spa
         },
         x => x.to_string(),
     };
+    // A path keyword followed by parentheses looks like an item with
+    // a missing introducer. The item parser rejects the name itself.
+    let msg = if matches!(rule.pat.get(best), Some(Pt::Var(_, k, _)) if k == "item")
+        && matches!(what.as_str(), "Self" | "self" | "super" | "crate")
+        && matches!(args.get(best + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)
+    {
+        format!("expected identifier, found keyword `{what}`")
+    } else {
+        format!("no rules expected `{what}`")
+    };
     if let Some((line, col)) = spans.and_then(|spans| spans.proc_location(a + span_start(t.span())?)) {
-        return Some(format!("{line}:{}: no rules expected `{what}`", col + 1));
+        return Some(format!("{line}:{}: {msg}", col + 1));
     }
     let lc = t.span().start();
     let base_line = text[..a].matches('\n').count() + 1;
     let base_col = a - text[..a].rfind('\n').map_or(0, |k| k + 1);
     let line = base_line + lc.line - 1;
     let col = if lc.line == 1 { base_col + lc.column } else { lc.column };
-    Some(format!("{line}:{}: no rules expected `{what}`", col + 1))
+    Some(format!("{line}:{}: {msg}", col + 1))
 }
 
 /// The rule expansion selects, used to locate a parse error in the selected transcriber.

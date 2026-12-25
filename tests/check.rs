@@ -4750,7 +4750,7 @@ fn include_positions_like_rustc() {
         assert_eq!(build, want, "build {name}");
         let check = run(zustc().args(["check", "--edition=2021"]).arg(&f));
         let want = match included {
-            Some((file, call)) => format!("error: {}:{call}: {message} (in src/{file}:{at})\n", f.display()),
+            Some((file, call)) => format!("error: {}:{call}: {message} (in {}:{at})\n", f.display(), dir.join(file).display()),
             None => format!("error: {}:{at}: {message}\n", f.display()),
         };
         assert_eq!(check, want, "check {name}");
@@ -4769,7 +4769,7 @@ fn include_parse_error_is_at_the_call() {
     let f = dir.join("main.rs");
     std::fs::write(&f, "fn main() {\n    let _ = include!(\"auxiliary/shebang-expr.rs\");\n}\n").unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).args(["check", "--edition=2021"]).arg(&f).output().unwrap();
-    let want = format!("error: {}:2:13: expected an expression (found `#`) (in src/auxiliary/shebang-expr.rs:1:1)\n", f.display());
+    let want = format!("error: {}:2:13: expected an expression (found `#`) (in {}:1:1)\n", f.display(), dir.join("auxiliary/shebang-expr.rs").display());
     assert_eq!(String::from_utf8_lossy(&out.stderr), want);
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -7621,7 +7621,11 @@ fn diff_markers_and_mismatched_delimiters() {
     assert_eq!(first("use std::{\n<<<<<<< HEAD\n    fmt,\n=======\n    io,\n>>>>>>> branch\n};\nfn main() {}\n"), marker(2), "in a use tree");
     // (not in a string or a comment)
     assert_eq!(first("fn main() {\n    let _s = \"\n<<<<<<< HEAD\n\";\n    /*\n<<<<<<< HEAD\n    */\n}\n"), None, "in a string");
-    let mismatch = |src: &str| first(src).map(|d| (d.0, d.2));
+    let mismatch = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).last().map(|d| (d.line, d.msg.clone()))
+    };
+    assert_eq!(first("impl A {\n    fn b(self>\n}\n\nfn main() {}\n"), Some((2, 9, "unclosed delimiter".to_string())));
     assert_eq!(mismatch("impl A {\n    fn b(self>\n}\n\nfn main() {}\n"), Some((3, "mismatched closing delimiter: `}`".to_string())), "brace for a paren");
     assert_eq!(
         mismatch("trait Foo {\n    fn bar() {\n        let x = foo();\n    )\n}\nfn main() {}\n"),
@@ -8265,6 +8269,42 @@ fn names_defined_twice_in_one_item_or_by_macro_export() {
     assert_eq!(first("extern \"C\" {\n    fn foo();\n    pub\n    fn foo();\n}\nfn main() {}\n"), e(3, "foo"), "two foreign fns, at the `pub`");
     assert_eq!(first("#[macro_export]\nmacro_rules! foo { () => {} }\n#[macro_export]\nmacro_rules! foo { () => {} }\nfn main() {}\n"), e(4, "foo"), "two exported macros");
     assert_eq!(first("macro_rules! foo { () => {} }\nmacro_rules! foo { () => {} }\nfn main() { foo!(); }\n"), None, "a macro shadowing one, neither exported");
+}
+
+#[test]
+fn parser_reports_the_offending_token_and_recovers_labels() {
+    let errors = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).into_iter().map(|d| (d.line, d.col, d.msg)).collect::<Vec<_>>()
+    };
+    for (src, line, col, message) in [
+        ("fn main() {\n    let fn = 1;\n}", 2, 9, "expected identifier, found keyword `fn`"),
+        ("fn main() {\n    let x = (1, 2];\n}", 2, 13, "mismatched closing delimiter: `]`"),
+        ("fn main() {\n#[allow(dead_code foo)]\n    fn f() {}\n}", 2, 19, "expected one of `(`, `,`, `::`, or `=`, found `foo`"),
+        ("#![warn(clippy::style\n  unused)]\nfn main() {}", 2, 3, "expected one of `(`, `,`, `::`, or `=`, found `unused`"),
+        ("macro_rules! label { ($b:block) => { 'label: $b } }\nfn main() { label!({}); }", 1, 46, "cannot use a `block` macro fragment here"),
+        ("macro_rules! m { (const $id:item()) => {} }\nm!(const Self());\nfn main() {}", 2, 10, "expected identifier, found keyword `Self`"),
+        ("extern \"C\" pub const unsafe fn f() {}\nfn main() {}", 1, 12, "expected `fn`, found keyword `pub`"),
+        ("struct S;\nimpl S {\n    default do\n}\nfn main() {}", 3, 5, "`default` is not followed by an item"),
+    ] {
+        assert_eq!(errors(src), vec![(line, col, message.to_string())], "{src}");
+    }
+    let label = |line, col| (line, col, "labels cannot use keyword names".to_string());
+    assert_eq!(errors("fn main() {\n    'break: loop { break 'break; }\n}"), vec![label(2, 5), label(2, 26)]);
+    assert_eq!(errors("fn other() {}\n\nfn main() {\n    'break: loop {\n        continue 'break;\n        break 'break;\n    }\n}"),
+        vec![label(4, 5), label(5, 18), label(6, 15)]);
+    assert!(errors("#![allow(dead_code /* comment */, clippy :: style, reason = \"two words\")]\nfn main() {}").is_empty());
+    assert!(errors("macro_rules! label { ($b:block) => { 'label: { $b } } }\nfn main() { label!({}); }").is_empty());
+}
+
+#[test]
+fn unknown_prefix_names_the_cli_input() {
+    let f = std::env::temp_dir().join(format!("zust_prefix_{}.rs", std::process::id()));
+    std::fs::write(&f, "fn main() {\n    let _ = foo\"bar\";\n}").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).args(["check", "--no-cache", "--edition=2021"]).arg(&f).output().unwrap();
+    std::fs::remove_file(&f).unwrap();
+    assert!(!out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stderr), format!("error: {}:2:13: prefix `foo` is unknown\n", f.display()));
 }
 
 #[test]
@@ -9007,7 +9047,7 @@ fn literals_and_comments_a_file_ends_in() {
     assert_eq!(first("fn main() { let _ = (1; }\nconst S: &str = \"abc\n"), e(2, 17, "unterminated double quote string (E0765)"), "a mismatch before a string");
     assert_eq!(first("fn main() { let _ = (1; }\nconst S: &str = r#\"abc\n"), e(2, 17, "unterminated raw string (E0748)"), "a mismatch before a raw string");
     assert_eq!(first("fn main() { let _ = ([)]; }\n/*"), e(1, 27, "unexpected closing delimiter: `}`"), "an unexpected closing delimiter before a comment");
-    assert_eq!(first("fn main() { let _ = (1; }\n"), e(1, 25, "mismatched closing delimiter: `}`"), "a mismatch alone");
+    assert_eq!(first("fn main() { let _ = (1; }\n"), e(1, 21, "mismatched closing delimiter: `}`"), "a mismatch alone");
     assert_eq!(first("fn main() {\n    let c = '\"'; let l: &'static str = \"}\"; let r = r#\"\"\"#;\n").map(|d| d.2), Some("this file contains an unclosed delimiter".to_string()), "closed literals: the delimiter's error");
 }
 
@@ -9664,6 +9704,35 @@ fn a_macro_export_beside_a_reexport_of_std_s_macro() {
     };
     assert_eq!(first("pub use std::panic;\n\n#[macro_export]\nmacro_rules! panic { () => {} }\n\nfn main() {}\n"), Some((4, 1, "the name `panic` is defined multiple times (E0255)".to_string())));
     assert_eq!(first("pub use std::mem::swap;\n#[macro_export]\nmacro_rules! swap { () => {} }\nfn main() {}\n"), None);
+}
+
+#[test]
+fn restricted_reexports_keep_the_original_visibility_at_calls() {
+    let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let valid = "use allow;\n#[allow(unused)] fn main() {}";
+    assert!(s.check(valid).is_empty());
+    let ds = s.check(&format!("#![deny(redundant_imports)]\n{valid}"));
+    assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((2, 5, "the item `allow` is imported redundantly")));
+    for module in ["env", "fs"] {
+        let call = if module == "env" { "temp_dir()" } else { "metadata(\"/\")" };
+        let src = format!("fn main() {{\n    let _ = {module}::{call};\n}}");
+        let ds = s.check(&src);
+        assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.as_str())),
+            Some((2, 13, format!("cannot find module or crate `{module}` in this scope (E0433)").as_str())));
+        for valid in [format!("use std::{module}; {src}"), src.replace("= ", "= std::"), src.replace("let _", &format!("use std::{module}; let _"))] {
+            assert!(s.check(&valid).is_empty(), "{valid}");
+        }
+    }
+    let src = "mod outer { mod inner { pub(super) fn f() -> u8 {7} } pub mod facade { pub use super::inner::*; } }\nuse outer::facade::*;\nfn main() { let _ = f(); }";
+    for vis in ["pub(super)", "pub(in crate::outer)"] {
+        let ds = s.check(&src.replace("pub(super)", vis));
+        assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((3, 21, "cannot find function `f` in this scope (E0425)")));
+    }
+    for valid in [src.replace("pub(super)", "pub(crate)"), src.replace("let _", "let f = || 42; if false {} let _"),
+        src.replace("let _", "fn f() {} let _"), "mod a { mod b { pub(super) fn f() {} } pub use self::b::*; pub fn g(){f();} } fn main(){ a::g(); }".to_string()] {
+        let ds = s.check(&valid);
+        assert!(ds.is_empty(), "{valid}: {ds:?}");
+    }
 }
 
 #[test]

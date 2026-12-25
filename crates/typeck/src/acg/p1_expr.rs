@@ -703,6 +703,110 @@ impl Cx<'_> {
         r
     }
 
+    /// Build the field's implicit Deref chain before lowering the
+    /// resulting receiver. Keeping a place frame for every rewrite
+    /// on top of the method calls can exhaust a worker's stack.
+    fn autoderef_field_place(&mut self, mut base: &Expr, fname: &str, fsp: &crate::parse::Span) -> R<Place> {
+        loop {
+            if crate::acg::infer_fallback() {
+                self.fallback_never_use(base)?;
+            }
+            // An inaccessible field can be shadowed by a visible field reached through Deref.
+            if let Some(Ty::Struct(sid)) = self.peek(base).map(|t| self.strip_refs(t)) {
+                let field = self.prog.field(sid, fname);
+                let hidden = field.is_some() && fsp.start != fsp.at && self.inaccessible_field_at(sid, fname, fsp.at).is_some();
+                if hidden || field.is_none() {
+                    // (a Deref chain that does not reach a field of that name within rustc's default recursion
+                    // limit (128): a cycle (`impl Deref for Foo { type Target = Foo }`), or a chain that long,
+                    // through generic targets too (`W<W<..>>` with `Target = T`). The borrow check follows a
+                    // place's derefs as far, the same way (bk_place, bk_overloaded_shr))
+                    let mut t = sid;
+                    let mut over = true;
+                    let mut found = false;
+                    for _ in 0..128 {
+                        let Some(d) = self.prog.method(t, "deref") else {
+                            over = false;
+                            break;
+                        };
+                        let Ty::Ref(_, i) = self.prog.sigs[d as usize].ret else {
+                            over = false;
+                            break;
+                        };
+                        let args: Vec<Option<Ty>> = self.prog.structs[t as usize].args.iter().map(|&a| Some(a)).collect();
+                        // (a target that is a reference (`Target = &'static S`) is followed through it)
+                        let mut target = self.prog.partial_subst(*i, &args);
+                        while let Ty::Ref(_, x) = target {
+                            target = *x;
+                        }
+                        let Ty::Struct(n) = target else {
+                            over = false;
+                            break;
+                        };
+                        t = n;
+                        if self.prog.field(t, fname).is_some()
+                            && (fsp.start == fsp.at || self.inaccessible_field_at(t, fname, fsp.at).is_none())
+                        {
+                            found = true;
+                            over = false;
+                            break;
+                        }
+                    }
+                    // (the rewrites below lower the access again from the target: counted across them)
+                    if over || self.deref_depth >= 128 {
+                        let sname = self.prog.structs[sid as usize].name.clone();
+                        return err(SP, format!("reached the recursion limit while auto-dereferencing `{sname}` (E0055)"));
+                    }
+                    if self.bk.place_mut && self.is_union_manually_drop(base, sid) {
+                        return err(fsp.start, "not automatically applying `DerefMut` on `ManuallyDrop` union field");
+                    }
+                    if (!hidden || found) && let Some(d) = self.user_deref_sid(base, sid) {
+                        base = self.keep_expr(Expr::Paren(Box::new(d)));
+                        if let Expr::Paren(u) = base {
+                            self.deref_shared(u);
+                        }
+                        self.deref_depth += 1;
+                        continue;
+                    }
+                }
+            }
+            let (a, o, sid) = self.struct_base(base)?;
+            return match self.prog.field(sid, fname) {
+                Some((ft, foff)) => {
+                    // (not a read `..base` makes of the fields a literal leaves out, whose span starts at its
+                    // field: rustc's privacy pass reports that one, E0451)
+                    if fsp.start != fsp.at {
+                        self.field_privacy(sid, fname, fsp.at)?;
+                    }
+                    // (a struct with an unsized tail is a place of its (data, length) pair: a field is at the data
+                    // address, the tail is a pair of its own (its address, the same length))
+                    if Ty::Struct(sid).is_dst_struct() {
+                        Ok(self.dst_field(a, o, sid, ft, foff))
+                    } else {
+                        Ok(Place::Mem(a, o + foff as i32, ft))
+                    }
+                }
+                // (a type the inference did not give the base, so the Deref above was not tried: an instance's
+                // `impl Trait` (hashbrown's `let mut new_table = self.prepare_resize(..)?;`, a ScopeGuard, then
+                // `new_table.growth_left`): its Deref's target's field, the base read again (a place without effects)
+                None if self.deref_depth < 128 && self.pure_place(base) && self.user_deref_sid(base, sid).is_some() => {
+                    let d = self.user_deref_sid(base, sid).unwrap();
+                    base = self.keep_expr(Expr::Paren(Box::new(d)));
+                    if let Expr::Paren(u) = base {
+                        self.deref_shared(u);
+                    }
+                    self.deref_depth += 1;
+                    continue;
+                }
+                None if self.user_code && self.env_rigid && self.prog.is_placeholder(sid)
+                    && self.prog.tdb.placeholder_lacks_op(self.prog, Ty::Struct(sid), "Deref") =>
+                {
+                    return Err(self.at(fsp.at, format!("no field `{fname}` on type `{}` (E0609){}", self.prog.structs[sid as usize].name, super::RIGID_NO_BOUND)));
+                }
+                None => err(SP, format!("no field `{fname}` on type `{}`", self.prog.structs[sid as usize].name)),
+            };
+        }
+    }
+
     pub(crate) fn place_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<Place> {
         match e {
             Expr::Paren(p) => self.place_as(p, expected),
@@ -815,110 +919,10 @@ impl Cx<'_> {
                 }
             }
             Expr::Field(base, fname, fsp) => {
-                if crate::acg::infer_fallback() {
-                    self.fallback_never_use(base)?;
-                }
-                // An inaccessible field can be shadowed by a visible field reached through Deref.
-                if let Some(Ty::Struct(sid)) = self.peek(base).map(|t| self.strip_refs(t)) {
-                    let field = self.prog.field(sid, fname);
-                    let hidden = field.is_some() && fsp.start != fsp.at && self.inaccessible_field_at(sid, fname, fsp.at).is_some();
-                    if hidden || field.is_none() {
-                        // (a Deref chain that does not reach a field of that name within rustc's default recursion
-                        // limit (128): a cycle (`impl Deref for Foo { type Target = Foo }`), or a chain that long,
-                        // through generic targets too (`W<W<..>>` with `Target = T`). The borrow check follows a
-                        // place's derefs as far, the same way (bk_place, bk_overloaded_shr))
-                        let mut t = sid;
-                        let mut over = true;
-                        let mut found = false;
-                        for _ in 0..128 {
-                            let Some(d) = self.prog.method(t, "deref") else {
-                                over = false;
-                                break;
-                            };
-                            let Ty::Ref(_, i) = self.prog.sigs[d as usize].ret else {
-                                over = false;
-                                break;
-                            };
-                            let args: Vec<Option<Ty>> = self.prog.structs[t as usize].args.iter().map(|&a| Some(a)).collect();
-                            // (a target that is a reference (`Target = &'static S`) is followed through it)
-                            let mut target = self.prog.partial_subst(*i, &args);
-                            while let Ty::Ref(_, x) = target {
-                                target = *x;
-                            }
-                            let Ty::Struct(n) = target else {
-                                over = false;
-                                break;
-                            };
-                            t = n;
-                            if self.prog.field(t, fname).is_some()
-                                && (fsp.start == fsp.at || self.inaccessible_field_at(t, fname, fsp.at).is_none())
-                            {
-                                found = true;
-                                over = false;
-                                break;
-                            }
-                        }
-                        // (the rewrites below lower the access again from the target: counted across them)
-                        if over || self.deref_depth >= 128 {
-                            let sname = self.prog.structs[sid as usize].name.clone();
-                            return err(SP, format!("reached the recursion limit while auto-dereferencing `{sname}` (E0055)"));
-                        }
-                        if self.bk.place_mut && self.is_union_manually_drop(base, sid) {
-                            return err(fsp.start, "not automatically applying `DerefMut` on `ManuallyDrop` union field");
-                        }
-                        if (!hidden || found) && let Some(d) = self.user_deref_sid(base, sid) {
-                            let f2 = self.keep_expr(Expr::Field(Box::new(Expr::Paren(Box::new(d))), fname.clone(), *fsp));
-                            if let Expr::Field(p, _, _) = f2 {
-                                if let Expr::Paren(u) = &**p {
-                                    self.deref_shared(u);
-                                }
-                            }
-                            self.deref_depth += 1;
-                            let r = self.place(f2);
-                            self.deref_depth -= 1;
-                            return r;
-                        }
-                    }
-                }
-                let (a, o, sid) = self.struct_base(base)?;
-                match self.prog.field(sid, fname) {
-                    Some((ft, foff)) => {
-                        // (not a read `..base` makes of the fields a literal leaves out, whose span starts at its
-                        // field: rustc's privacy pass reports that one, E0451)
-                        if fsp.start != fsp.at {
-                            self.field_privacy(sid, fname, fsp.at)?;
-                        }
-                        // (a struct with an unsized tail is a place of its (data, length) pair: a field is at the data
-                        // address, the tail is a pair of its own (its address, the same length))
-                        if Ty::Struct(sid).is_dst_struct() {
-                            Ok(self.dst_field(a, o, sid, ft, foff))
-                        } else {
-                            Ok(Place::Mem(a, o + foff as i32, ft))
-                        }
-                    }
-                    // (a type the inference did not give the base, so the Deref above was not tried: an instance's
-                    // `impl Trait` (hashbrown's `let mut new_table = self.prepare_resize(..)?;`, a ScopeGuard, then
-                    // `new_table.growth_left`): its Deref's target's field, the base read again (a place without effects)
-                    None if self.deref_depth < 128 && self.pure_place(base) && self.user_deref_sid(base, sid).is_some() => {
-                        let d = self.user_deref_sid(base, sid).unwrap();
-                        let f2 = self.keep_expr(Expr::Field(Box::new(Expr::Paren(Box::new(d))), fname.clone(), *fsp));
-                        if let Expr::Field(p, _, _) = f2 {
-                            if let Expr::Paren(u) = &**p {
-                                self.deref_shared(u);
-                            }
-                        }
-                        self.deref_depth += 1;
-                        let r = self.place(f2);
-                        self.deref_depth -= 1;
-                        r
-                    }
-                    None if self.user_code && self.env_rigid && self.prog.is_placeholder(sid)
-                        && self.prog.tdb.placeholder_lacks_op(self.prog, Ty::Struct(sid), "Deref") =>
-                    {
-                        return Err(self.at(fsp.at, format!("no field `{fname}` on type `{}` (E0609){}", self.prog.structs[sid as usize].name, super::RIGID_NO_BOUND)));
-                    }
-                    None => err(SP, format!("no field `{fname}` on type `{}`", self.prog.structs[sid as usize].name)),
-                }
+                let depth = self.deref_depth;
+                let result = self.autoderef_field_place(base, fname, fsp);
+                self.deref_depth = depth;
+                result
             }
             Expr::Unary(op, x, sp) if op == "*" => {
                 // `*g` (g: a type that implements Deref, such as MutexGuard): `*g.deref_mut()` / `*g.deref()`
