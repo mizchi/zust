@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798181662739,
+  "lastUpdate": 1798181674908,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -607087,6 +607087,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/fa2061ce75b2fec25f395767562602026790b2c2"
         },
         "date": 1798176564382,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7613,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0d2e6e5d3cb4baf7ba4c702c17cdf667335373da",
+          "message": "Infer conversion targets in generic record fields and invalidate stale checks (#2659)\n\nPart of #200.\n\nThe only failing required test is regionck::part12_review_3, a stack overflow also reproduced on unmodified main fb1536a33 with rustc 1.101.0 and CARGO_PROFILE_RELEASE_LTO=off (2 MiB fails, 2.25 MiB passes).",
+          "timestamp": "2026-12-25T13:53:00+09:00",
+          "tree_id": "142cec677de0e1e20158432460e825567aa99d71",
+          "url": "https://github.com/mizchi/zust/commit/0d2e6e5d3cb4baf7ba4c702c17cdf667335373da"
+        },
+        "date": 1798181672645,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
