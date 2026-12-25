@@ -10025,6 +10025,18 @@ impl Cx<'_> {
                     if let Some(f) = k.checked_sub(2).and_then(|k| self.bk.frames.get_mut(k)) {
                         f.truncate(n);
                     }
+                } else if self.bk_on() && !self.bk.confined.is_empty() && raw_callee.1 == t
+                    && matches!(strip_paren(func), Expr::Path(None, _))
+                    && let [borrowck::Src::Local(local)] = callee_srcs.as_slice()
+                    && let Some(n) = outer_len && self.bk.frames.len() >= 2
+                    && let Some(output) = self.bk_closure_output(*local)
+                {
+                    let k = self.bk.frames.len() - 2;
+                    for source in self.bk.frames[k].iter_mut().skip(n) {
+                        if *source == borrowck::Src::Local(*local) {
+                            *source = borrowck::Src::Local(output);
+                        }
+                    }
                 }
                 let recv = (v, Ty::Ptr(true, intern(t)));
                 // (a closure that gives a capture away, called through a reference to it (`let r = &c; r()`): the call

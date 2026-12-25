@@ -8125,6 +8125,14 @@ impl Cx<'_> {
                 v
             }
         };
+        // Slice methods reached through Vec's Deref still return views of
+        // the same elements. The vector has no additional lifetime slots.
+        if let Ty::Struct(sid) = lt && self.std_struct_name(sid) == "Vec"
+            && let [elem] = prog.structs[sid as usize].args.as_slice()
+            && lts_of(prog, prog.base_of(sid)) == 0
+        {
+            lt = Ty::Slice(crate::types::intern(*elem));
+        }
         // A reference to Pin<Box<[T; N]>> borrows the pin for iteration,
         // while references inside T keep their own lifetimes. For Pin<&[T]>
         // the inner pointer also contributes one region before T's.
