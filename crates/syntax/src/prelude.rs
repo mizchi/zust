@@ -3902,6 +3902,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let range_default = ["Default", "default", "unwrap_or_default", "take"].iter().any(|name| need.contains(name));
     let enumerate_back = (need.contains("enumerate") || need.contains("Enumerate"))
         && (need.contains("next_back") || need.contains("rev"));
+    // Reuse the sum/product scan for a named output. An Option alias or
+    // a separate annotation can also select the collection at a distance.
+    if need.contains("collect") && (sc.any_at_by_part("optional collection", "collect", &|src, at| sum_into_option_at(src, at, 7))
+        || sc.any_at_by_part("possible optional collection type", "Option", &|src, at| {
+            src[at + 6..].trim_start().strip_prefix('<').is_some_and(|s| !s.trim_start().starts_with('&'))
+        }))
+    {
+        need.insert("__option_from_iter");
+    }
     // Other prelude helpers can introduce Result even when user collects are infallible.
     if need.contains("collect") && (need.contains("Result") || need.contains("Ok") || need.contains("Err")
         || sc.has_text("?") && sc.any("result_collect_try_token", &|src| {
@@ -7492,6 +7501,15 @@ fn full_ranges_select_the_unit_struct_without_a_type_name() {
     let src = "fn accept(_: impl std::fmt::Debug) {} fn f() { accept(..); }";
     let items = crate::lexer::split(src).unwrap();
     assert!(select(src, &items).contains("impl Debug for RangeFull"));
+}
+
+#[cfg(test)]
+#[test]
+fn optional_collection_helper_follows_the_collection_target() {
+    let picked = |src: &str| select(src, &crate::lexer::split(src).unwrap()).contains("struct __ExrOptionValues");
+    assert!(!picked("fn f() { let _: Option<&str> = Some(\"s\"); let _: Vec<_> = (0..3).collect(); }"));
+    assert!(picked("fn f() { let s = [Some('c')].into_iter().collect::<Option<String>>(); }"));
+    assert!(picked("type Maybe<T> = Option<T>; fn f() -> Maybe<String> { [Some('c')].into_iter().collect() }"));
 }
 
 #[cfg(test)]

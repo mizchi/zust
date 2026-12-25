@@ -17656,6 +17656,23 @@ fn methods_of_impls_for_both_references_and_std_f64_constants_in_constants() {
 }
 
 #[test]
+fn collecting_options_checks_the_wrapped_collection_and_its_items() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let ds = check(include_str!("acg/option_collect.rs"));
+    assert!(ds.is_empty(), "{ds:?}");
+    for (items, target) in [
+        ("Some(1u8)", "String"),
+        ("Some(1u8)", "Vec<u32>"),
+        ("Some(1u8)", "i32"),
+        ("String::new()", "String"),
+    ] {
+        let source = format!("fn main() {{ let _: Option<{target}> = vec![{items}].into_iter().collect(); }}");
+        let ds = check(&source);
+        assert!(ds.iter().any(|d| d.msg.contains("cannot be built from an iterator")), "{source}: {ds:?}");
+    }
+}
+
+#[test]
 fn std_conversions_as_values_and_collects_into_vecs_as_rustc_does() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     // (accepted: std's constructors and conversions as values, Cow::from in a closure, String::from of a char)

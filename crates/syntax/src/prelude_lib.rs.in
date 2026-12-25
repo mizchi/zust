@@ -5157,18 +5157,28 @@ impl<T> __FromIter for Vec<T> {
     }
 }
 
-// `Option<Vec<T>>` stops at the first None.
-impl<T> __FromIter for Option<Vec<T>> {
-    fn __from_iter<I: Iterator>(it: I) -> Option<Vec<T>> {
-        let mut it = it;
-        let mut v = Vec::new();
-        while let Some(x) = it.next() {
-            match x {
-                Some(y) => v.push(y),
-                None => return None,
+struct __ExrOptionValues<'a, I>(I, &'a mut bool);
+
+impl<I: Iterator<Item = Option<T>>, T> Iterator for __ExrOptionValues<'_, I> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<T> {
+        if *self.1 { return None; }
+        match self.0.next()? {
+            Some(value) => Some(value),
+            None => {
+                *self.1 = true;
+                None
             }
         }
-        Some(v)
+    }
+}
+
+impl<C> __FromIter for Option<C> {
+    fn __from_iter<I: Iterator>(input: I) -> Option<C> {
+        let mut missing = false;
+        let value: C = __ExrOptionValues(input, &mut missing).collect();
+        if missing { None } else { Some(value) }
     }
 }
 
