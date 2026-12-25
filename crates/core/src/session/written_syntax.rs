@@ -41,6 +41,7 @@ pub(super) fn needed(src: &str, edition: u16, attrs: bool, has_await: bool, has_
     if has_use && edition >= 2018 && (has(b"as cfg") || attrs && (has(b"use inline") || has(b"use ignore") || has(b"use rustfmt") || has(b"use clippy"))) {
         return true;
     }
+    if has_bang && has(b"macro_export") && has(b"crate") { return true; }
     if has_bang && has_use && has(b"use ") && (has(b"macro_export") || has(b"::*") && (has(b"macro_rules") || has(b"prelude"))) {
         return true;
     }
@@ -203,6 +204,8 @@ fn macro_glob_error(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize]) ->
             "!" if k > 0 && tokens[k - 1].0 == 0 && matches!(word(i), "(" | "[" | "{") => {
                 if k < 2 || word(k - 2) != ":" {
                     calls.push((k - 1, scope.clone()));
+                } else if k >= 4 && word(k - 4) == "crate" && word(k - 3) == ":" {
+                    explicit.push((current, vec!["crate", word(k - 1)], k - 4));
                 }
                 i = ends[i].checked_add(1)?;
             }
@@ -216,8 +219,8 @@ fn macro_glob_error(src: &str, tokens: &[(u8, usize, usize)], ends: &[usize]) ->
         if prefix == ["crate"] && generated_exports.iter().any(|&(outer, inner)| {
             inner == *name && calls.iter().any(|(idx, _)| word(*idx) == outer)
         }) && level(src, tokens[at].1, "macro_expanded_macro_exports_accessed_by_absolute_paths", "future_incompatible", 2) {
-            let line = src[..tokens[at].1].matches('\n').count() + 1;
-            return Some(format!("{line}:1: macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths"));
+            let pos = crate::parse::pos_at(src, tokens[at].1, crate::parse::Pos { line: 1, col: 0 });
+            return Some(format!("{}:{}: macro-expanded `macro_export` macros from the current crate cannot be referred to by absolute paths", pos.line, pos.col + 1));
         }
         if !exports.iter().any(|(_, n)| n == name) { continue; }
         let target = match prefix {
@@ -323,8 +326,8 @@ pub(super) fn check(src: &str, edition: u16, externs: &[(usize, String)]) -> Opt
     let redundant = src.contains("redundant_imports");
     let shorthand = src.contains("non_shorthand_field_patterns");
     let mut close = None;
-    if src.contains('!') && src.contains("use ")
-        && (src.contains("macro_export") || src.contains("::*") && (src.contains("prelude") || src.contains("macro_rules")))
+    if src.contains('!') && (src.contains("macro_export") && (src.contains("use ") || src.contains("crate"))
+        || src.contains("use ") && src.contains("::*") && (src.contains("prelude") || src.contains("macro_rules")))
         && let Some(msg) = macro_glob_error(src, &tokens, close.get_or_insert_with(|| super::delimiter_ends(src.as_bytes(), &tokens)))
     {
         return Some(msg);
