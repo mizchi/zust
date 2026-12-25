@@ -2038,6 +2038,16 @@ pub enum TextTarget {
     OsStr,
 }
 
+/// Whether t, or a type within it, is one `at` holds of
+fn mentions_syn(t: &TySyn, at: &dyn Fn(&TySyn) -> bool) -> bool {
+    at(t) || match t {
+        TySyn::Assoc(base, _) => mentions_syn(base, at),
+        TySyn::App(_, xs) | TySyn::Tuple(xs) | TySyn::FnPtr(xs, _) => xs.iter().any(|x| mentions_syn(x, at)),
+        TySyn::Ref(_, i) | TySyn::Ptr(_, i) | TySyn::Slice(i) | TySyn::Array(i, _) => mentions_syn(i, at),
+        _ => false,
+    }
+}
+
 /// A projection somewhere in t, at any depth (`Option<T::N>`, `&[T::N]`), on a parameter `n` with `on(n, member)`
 fn projects_param(t: &TySyn, on: &dyn Fn(&str, &str) -> bool) -> bool {
     match t {
@@ -6283,8 +6293,9 @@ impl Program {
                 let hole_ok = n.contains("::") && header.is_some() && !format!("{t:?}").contains("Assoc(");
                 // Self and Self::Assoc expand to the impl type, which can itself
                 // contain projections. An unrelated C::Assoc is still abstract.
+                // (also within the type: ecdsa's `AlgorithmIdentifier<Self::Params>` of `impl<C> .. for SigningKey<C>`)
                 let on_self = header.and_then(|h| h.impl_self_ty.as_ref()).is_some_and(|owner| {
-                    t == owner || matches!(t, TySyn::Assoc(base, _) if base.as_ref() == owner)
+                    mentions_syn(t, &|x| x == owner || matches!(x, TySyn::Assoc(base, _) if base.as_ref() == owner))
                 });
                 // A projection on an impl parameter is resolved in its own
                 // environment when its bounds declare the associated type, also
