@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798162421312,
+  "lastUpdate": 1798162432977,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -605232,6 +605232,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/baecfa1cf37ac3ae863c5ef22f12239def56d25b"
         },
         "date": 1798158137927,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 99.96,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2621,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.87,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7613,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "68cd059e9af1d0ed85ade160e26b79afdc6f9125",
+          "message": "Infer callback signatures from tuple arguments and later assignments, and slice AsRef through Deref (#2620)\n\nPart of #2296 and #2305.",
+          "timestamp": "2026-12-25T09:14:41+09:00",
+          "tree_id": "a9d2faec35adc5c4125f1d787690ce15e572a838",
+          "url": "https://github.com/mizchi/zust/commit/68cd059e9af1d0ed85ade160e26b79afdc6f9125"
+        },
+        "date": 1798162431412,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
