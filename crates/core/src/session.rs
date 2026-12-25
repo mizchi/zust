@@ -3852,7 +3852,7 @@ impl Session {
         }
         // (E0276: an impl's method whose where clause bounds the impl's lifetimes or types by a lifetime the trait's,
         // read through the impl header's trait arguments, does not imply)
-        if let Some(e) = stricter_impl_where(&src, &items[..user_src], &ext_items) {
+        if let Some(e) = stricter_impl_where(&src, &items[..user_src], &sums[..user_src], &ext_items) {
             return Err(e);
         }
         // (E0119: two blanket impls of one trait for a bare parameter, `impl<T: A> Tr for T` and `impl<T: B> Tr for T`,
@@ -26149,6 +26149,31 @@ fn subst_names(t: &str, map: &[(String, String)]) -> String {
     out
 }
 
+/// A local definition can tell us whether the mere use of Pair<'a, T>
+/// requires T: 'a. An unknown definition may impose that bound.
+fn signature_adt_facts(text: &str) -> Option<(Vec<String>, crate::wf::Known)> {
+    use crate::parse::{Fields, GParam, ItemKind, parse_file};
+    let file = parse_file(text).ok()?;
+    let (g, fields) = match &file.items.first()?.kind {
+        ItemKind::Struct(_, g, fs) => (g, vec![fs]),
+        ItemKind::Enum(_, g, vs) => (g, vs.iter().map(|v| &v.1).collect()),
+        _ => return None,
+    };
+    let mut k = crate::wf::Known::default();
+    k.add_generics(g);
+    for fs in fields {
+        match fs {
+            Fields::Unit => {}
+            Fields::Tuple(ts) => ts.iter().for_each(|t| k.implied(t, 0)),
+            Fields::Named(fs) => fs.iter().for_each(|(_, t)| k.implied(t, 0)),
+        }
+    }
+    let params = g.params.iter().map(|p| match p {
+        GParam::Lifetime(l) | GParam::Ty(l, ..) | GParam::Const(l, ..) => l.clone(),
+    }).collect();
+    Some((params, k))
+}
+
 /// E0276 "impl has stricter requirements than trait" for an impl's method whose where clause bounds by a lifetime
 /// what the trait's method does not: a lifetime of the impl outliving another (`where 'a: 'b`), or a type outliving a
 /// lifetime (`where V: 'a`), read through the impl header's trait arguments (`impl<'a, U, V> Master<'a, U, V>` for
@@ -26156,7 +26181,7 @@ fn subst_names(t: &str, map: &[(String, String)]) -> String {
 /// header bounds. Not compared where a type of the signatures implies it (`x: &'a V` implies `V: 'a`), nor for the
 /// method's own parameters (stricter_impl_bound, early_mismatch). At the bound
 /// ext: the dependencies' items (ext_items): their traits are read, their impls not checked (their own builds did)
-fn stricter_impl_where(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<String> {
+fn stricter_impl_where(src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bool]) -> Option<String> {
     use crate::lexer::ItemKind as K;
     let text = |it: &SrcItem| src.get(it.start..it.end).unwrap_or("");
     // (a member's text to its body or its `;`, not one in its types: `fn f(_: [u8; 1]);`)
@@ -26232,6 +26257,32 @@ fn stricter_impl_where(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<Str
     if traits.is_empty() {
         return None;
     }
+    // Parse only declarations whose type and lifetime arguments would
+    // otherwise suppress an E0276. Keep unknown or ambiguous paths conservative.
+    let mut adts = crate::fxhash::FxMap::default();
+    for (it, sm) in items.iter().zip(sums) {
+        for name in sm.structs.iter().map(|a| &a.0).chain(sm.enums.iter().map(|a| &a.0)) {
+            adts.entry(name.as_str()).and_modify(|v| *v = None)
+                .or_insert_with(|| Some((it, std::cell::OnceCell::new())));
+        }
+    }
+    let may_imply = |s: &crate::parse::Seg, n: &str, l: &str| {
+        use crate::parse::GArg;
+        let Some(Some((it, cell))) = adts.get(s.name.as_str()) else { return true };
+        let Some((params, k)) = cell.get_or_init(|| signature_adt_facts(text(it))) else { return true };
+        if params.len() != s.args.len() { return true; }
+        let args = || params.iter().zip(&s.args);
+        args().any(|(param, arg)| {
+            let uses = match arg {
+                GArg::Ty(t) => comp_names(t, n),
+                GArg::Lifetime(x) => x == n,
+                _ => false,
+            };
+            uses && (k.vague.contains(param) || args().any(|(lt, arg)| {
+                matches!(arg, GArg::Lifetime(x) if x == l) && k.outlives(param, lt)
+            }))
+        })
+    };
     for (mi, m) in items.iter().enumerate() {
         let K::ImplMember(h) = m.kind else { continue };
         if ext.get(mi).copied().unwrap_or(false) {
@@ -26250,7 +26301,8 @@ fn stricter_impl_where(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<Str
         // (the impl's header: its generics, the trait and its arguments, the self type)
         let Some(hi) = items.get(h as usize) else { continue };
         let ht = text(hi);
-        let head = &ht[..ht.find('{').unwrap_or(ht.len())];
+        // The last brace opens the impl body. Const arguments may have blocks.
+        let head = ht.trim_end().strip_suffix('{').unwrap_or(ht);
         let Some(ik) = head.find("impl") else { continue };
         let (impl_names, impl_bounds, after) = match angle_items(head, ik + 4 + head[ik + 4..].len() - head[ik + 4..].trim_start().len()) {
             Some((its, e)) => {
@@ -26364,7 +26416,7 @@ fn stricter_impl_where(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<Str
         let lts: Vec<String> = impl_names.iter().filter(|n| n.starts_with('\'')).cloned().chain(["'static".to_string()]).collect();
         for n in &impl_names {
             for l in &lts {
-                if n != l && tys.iter().any(|t| wf_implies(t, n, l)) {
+                if n != l && tys.iter().any(|t| wf_implies(t, n, l, &may_imply)) {
                     facts.push((n.clone(), l.clone()));
                 }
             }
@@ -26393,7 +26445,7 @@ fn stricter_impl_where(src: &str, items: &[SrcItem], ext: &[bool]) -> Option<Str
             // (a parameter or a lifetime by the types' structure; another type (`Vec<T>: 'a`) by their text)
             let simple = subj.starts_with('\'') || subj.chars().all(|c| c.is_alphanumeric() || c == '_');
             let implied = if simple {
-                tys.iter().any(|t| wf_implies(t, &subj, &bound)) || loose.iter().any(|p| word_in(p, &subj) && word_in(p, &bound))
+                tys.iter().any(|t| wf_implies(t, &subj, &bound, &may_imply)) || loose.iter().any(|p| word_in(p, &subj) && word_in(p, &bound))
             } else {
                 pieces.iter().any(|p| word_in(p, &subj) && word_in(p, &bound))
             };
@@ -26467,7 +26519,7 @@ fn ty_names(t: &crate::parse::Ty, n: &str) -> bool {
 
 /// Whether a type of a signature may imply `n: 'static` (wf_implies)
 fn static_implies(t: &crate::parse::Ty, n: &str) -> bool {
-    wf_implies(t, n, "'static")
+    wf_implies(t, n, "'static", &|_, _, _| true)
 }
 
 /// Whether n (a type parameter or a lifetime) is a component of a type, what its outliving a lifetime makes outlive
@@ -26508,16 +26560,16 @@ fn comp_names(t: &crate::parse::Ty, n: &str) -> bool {
 /// gives `'a: 'b`), or beside l among one path's arguments (`W<'static, T>`, whose definition may bound T by it), or
 /// in a trait object or `impl Trait` bounded by l. Not two parts of a tuple, a fn pointer's parameters or an array's
 /// element beside an l elsewhere (`(T, &'static str)`, `(&'a u8, &'b u8)`)
-fn wf_implies(t: &crate::parse::Ty, n: &str, l: &str) -> bool {
+fn wf_implies(t: &crate::parse::Ty, n: &str, l: &str, may_imply: &dyn Fn(&crate::parse::Seg, &str, &str) -> bool) -> bool {
     use crate::parse::{Bound, GArg, Ty as PTy};
     let names = |t: &crate::parse::Ty| comp_names(t, n);
     match t {
         PTy::Ref(Some(r), _, i) if r == l && names(i) => true,
-        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => wf_implies(i, n, l),
-        PTy::Tuple(ts) => ts.iter().any(|t| wf_implies(t, n, l)),
-        PTy::Fn(ps, r, _) => ps.iter().any(|t| wf_implies(t, n, l)) || wf_implies(r, n, l),
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => wf_implies(i, n, l, may_imply),
+        PTy::Tuple(ts) => ts.iter().any(|t| wf_implies(t, n, l, may_imply)),
+        PTy::Fn(ps, r, _) => ps.iter().any(|t| wf_implies(t, n, l, may_imply)) || wf_implies(r, n, l, may_imply),
         PTy::Path(q, p) => {
-            q.as_deref().is_some_and(|q| wf_implies(q, n, l))
+            q.as_deref().is_some_and(|q| wf_implies(q, n, l, may_imply))
                 || p.segs.iter().any(|s| {
                     let has_l = s.args.iter().any(|a| matches!(a, GArg::Lifetime(x) if x == l));
                     let has_n = s.args.iter().any(|a| match a {
@@ -26525,7 +26577,7 @@ fn wf_implies(t: &crate::parse::Ty, n: &str, l: &str) -> bool {
                         GArg::Ty(t) | GArg::Bind(_, t) => names(t),
                         _ => false,
                     });
-                    (has_l && has_n) || s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if wf_implies(t, n, l)))
+                    (has_l && has_n && may_imply(s, n, l)) || s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if wf_implies(t, n, l, may_imply)))
                 })
         }
         PTy::Impl(bs) | PTy::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Lifetime(x) if x == l)) && names(t),

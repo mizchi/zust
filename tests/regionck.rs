@@ -12870,6 +12870,61 @@ fn part134_self_in_an_invariant_place_uses_the_parameters() {
 }
 
 #[test]
+fn stricter_method_bounds_follow_field_types_and_const_arguments() {
+    let method = "trait A<'a,T> { fn foo(x: Pair<'a,T>); }
+        impl<'a,T> A<'a,T> for () {
+            fn foo(_x: Pair<'a,T>) where T: 'a {}
+        }";
+    for decl in [
+        "struct Pair<'a,T>(&'a (), T);",
+        "struct Pair<'a,T>{ x: &'a (), y: T }",
+        "enum Pair<'a,T>{ A(&'a ()), B(T) }",
+    ] {
+        let src = format!("{decl}\n{method}\nfn main() {{}}");
+        let ds = check(&src);
+        assert!(ds.iter().any(|(l, e)| *l == 4 && e.contains("E0276")), "{src}: {ds:?}");
+    }
+    for decl in [
+        "struct Pair<'a,T>(&'a T);",
+        "struct Pair<'a,T:'a>(&'a (), T);",
+        "struct Pair<'a,T>(&'a (), T) where T: 'a;",
+    ] {
+        let src = format!("{decl}\n{method}\nfn main() {{}}");
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+
+    let src = "trait Tr<'a, const C:usize, U> { fn f(); }
+        struct S;
+        impl<'a,U> Tr<'a, { b'>' as usize }, U> for S {
+            fn f() where U: 'static {}
+        }
+        fn main() {}";
+    let ds = check(src);
+    assert!(ds.iter().any(|(l, e)| *l == 4 && e.contains("E0276")), "{ds:?}");
+    assert!(check(&src.replace("fn f();", "fn f() where U: 'static;")).is_empty());
+}
+
+#[test]
+fn associated_value_where_self_outlives_only_constrains_components_of_self() {
+    let src = "trait Foo<'a, 'x> { type Value: 'a where Self: 'a; }
+        impl<'b, 'x> Foo<'b, 'x> for () {
+            type Value = &'x i32 where Self: 'b;
+        }
+        fn main() {}";
+    let ds = check(src);
+    assert!(ds.iter().any(|(l, e)| *l == 3 && e.contains("E0477") && e.contains("'b")), "{ds:?}");
+    for good in [
+        src.replace("for ()", "for &'x ()"),
+        src.replace("impl<'b, 'x>", "impl<'b, 'x: 'b>"),
+        src.replace("&'x i32", "&'b i32"),
+    ] {
+        let ds = check(&good);
+        assert!(ds.is_empty(), "{good}: {ds:?}");
+    }
+}
+
+#[test]
 fn part134_stricter_method_bounds_of_tuple_impls() {
     // (an impl for `()` whose method adds `'a: 'static` has stricter requirements than its trait (E0276), at the
     // bound's lifetime; with an opaque result in the trait the result differs first (E0053 is not tried here); the
