@@ -22679,3 +22679,23 @@ fn io_default_methods_and_buffers_fail_where_rustc_does() {
     let diagnostics = check(c);
     assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0499"), "{c}\n{diagnostics:?}");
 }
+
+#[test]
+fn capture_getters_of_impl_lifetimes_fail_where_rustc_does() {
+    // (a closure's `comps.as_bytes()` of a captured `comps: Cursor<'a>` with `fn as_bytes(&self) -> &'a [u8]`, its
+    // result returned (tests/probe/capture_getter_of_impl_lifetime.rs): what the local holds is returned, so a
+    // borrow of a local it holds is still an error, and so is a getter whose result borrows the local itself)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    // (the local holds a borrow of the fn's own Vec: E0515)
+    let a = "struct Comps<'a> { b: &'a [u8], i: usize }\nimpl<'a> Comps<'a> {\n    fn next_back(&mut self) -> Option<u8> { if self.i == 0 { None } else { self.i -= 1; Some(self.b[self.i]) } }\n    fn as_bytes(&self) -> &'a [u8] { &self.b[..self.i] }\n}\nfn bad() -> Option<&'static [u8]> {\n    let v = vec![1u8, 2];\n    let mut comps = Comps { b: &v, i: 2 };\n    let c = comps.next_back();\n    c.and_then(|_| Some(comps.as_bytes()))\n}\nfn main() { println!(\"{:?}\", bad()); }\n";
+    let diagnostics = check(a);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0515") && diagnostics[0].msg.contains("`v`"), "{a}\n{diagnostics:?}");
+    // (a getter whose result has self's elided lifetime: E0373)
+    let b = "struct Comps<'a> { b: &'a [u8], i: usize }\nimpl<'a> Comps<'a> {\n    fn next_back(&mut self) -> Option<u8> { if self.i == 0 { None } else { self.i -= 1; Some(self.b[self.i]) } }\n    fn view(&self) -> &[u8] { &self.b[..self.i] }\n}\nfn bad<'a>(b: &'a [u8]) -> Option<&'a [u8]> {\n    let mut comps = Comps { b, i: b.len() };\n    let c = comps.next_back();\n    c.and_then(|_| Some(comps.view()))\n}\nfn main() { println!(\"{:?}\", bad(b\"ab\")); }\n";
+    let diagnostics = check(b);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0373"), "{b}\n{diagnostics:?}");
+    // (a program trait's getter, implemented for the local's type, the local holding a borrow of the fn's Vec: E0515)
+    let c = "pub trait Comps<'a> { fn as_bytes(&self) -> &'a [u8]; fn next_back(&mut self) -> Option<u8>; }\npub trait Encoding { type Components<'a>: Comps<'a>; fn components(b: &[u8]) -> Self::Components<'_>; }\npub struct UnixComps<'a> { b: &'a [u8], i: usize }\nimpl<'a> Comps<'a> for UnixComps<'a> {\n    fn as_bytes(&self) -> &'a [u8] { &self.b[..self.i] }\n    fn next_back(&mut self) -> Option<u8> { if self.i == 0 { None } else { self.i -= 1; Some(self.b[self.i]) } }\n}\npub struct Unix;\nimpl Encoding for Unix { type Components<'a> = UnixComps<'a>; fn components(b: &[u8]) -> UnixComps<'_> { UnixComps { b, i: b.len() } } }\nfn bad() -> Option<&'static [u8]> {\n    let v = vec![1u8, 2];\n    let mut comps = Unix::components(&v);\n    let c = comps.next_back();\n    c.and_then(|_| Some(comps.as_bytes()))\n}\nfn main() { println!(\"{:?}\", bad()); }\n";
+    let diagnostics = check(c);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0515") && diagnostics[0].msg.contains("`v`"), "{c}\n{diagnostics:?}");
+}
