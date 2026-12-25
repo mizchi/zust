@@ -12593,6 +12593,10 @@ impl Cx<'_> {
         };
         let args: Vec<&Expr> = cargs.iter().collect();
         let tf: Option<&[GArg]> = match &**func {
+            // The prelude constructor is a free function. Forward the
+            // element type written on Box even when the result is unused.
+            Expr::Path(None, p) if self.prog.names[id as usize] == "__exr_box_new_uninit"
+                && matches!(p.segs.as_slice(), [owner, _] if !owner.args.is_empty()) => Some(&p.segs[0].args),
             Expr::Path(_, p) => match p.segs.last() {
                 Some(s) if !s.args.is_empty() => Some(&s.args[..]),
                 _ => None,
@@ -12787,6 +12791,11 @@ impl Cx<'_> {
                 let seg = p.segs[n - 2].clone();
                 let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
                 let st = self.parse_ty(&ty)?;
+                if self.prog.names[id as usize] == "__exr_box_write"
+                    && !matches!(st, Ty::Box(Ty::Struct(sid)) if self.std_struct_name(*sid) == "MaybeUninit")
+                {
+                    return err(p.pos, format!("no associated function named `write` found for type `{}` (E0599)", self.prog.tn(st)));
+                }
                 self.seg_self = Some(st);
                 // (`<Box<[u8]>>::from_abi(js)` / `Box::<[u8]>::from_abi`: among impls for instances of the type, the one
                 // for this one)

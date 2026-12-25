@@ -22841,6 +22841,14 @@ impl Program {
                 {
                     return None;
                 }
+                // The prelude stores NonNull as a raw pointer. Only the
+                // standard wrapper guarantees a non-null data address.
+                if std_name == "NonNull" && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
+                    && let [(_, Ty::Ptr(..), offset)] = sd.fields.as_slice()
+                {
+                    let bits = self.pointer_size() * 8;
+                    return Some((*offset, unsigned_of_bits(bits)?, 1, bits_mask(bits)));
+                }
                 // As in RawVec, a non-ZST allocation is at most isize::MAX
                 // bytes. Empty Vec uses a null pointer here, so use capacity.
                 if std_name == "Vec" && self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
@@ -31802,9 +31810,14 @@ impl Program {
     pub fn fn_by_p(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
         let resolved = self.fn_by_p_inner(p, self_sid);
         if resolved.is_none() && let [owner, method] = p.segs.as_slice()
-            && owner.name == "Box" && method.name == "new_in" && !self.struct_index.contains_key("Box")
+            && owner.name == "Box" && !self.struct_index.contains_key("Box")
         {
-            return self.index.get("__exr_box_new_in").copied();
+            match method.name.as_str() {
+                "new_in" => return self.index.get("__exr_box_new_in").copied(),
+                "new_uninit" => return self.index.get("__exr_box_new_uninit").copied(),
+                "write" => return self.index.get("__exr_box_write").copied(),
+                _ => {}
+            }
         }
         if resolved.is_none() && self.std_os_string_alias
             && let [prefix @ .., owner, method] = p.segs.as_slice()
