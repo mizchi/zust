@@ -7751,6 +7751,35 @@ fn duplicate_items_in_an_impl() {
 }
 
 #[test]
+fn infer_into_for_a_nested_field_only_with_a_unique_target() {
+    let session = || Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let header = "struct Input; struct Wrap<T>(T); struct Outer<T> { field: Wrap<T> }
+        impl From<Input> for Wrap<u8> { fn from(_: Input) -> Self { Wrap(7) } }";
+    let second = "impl From<Input> for Wrap<u16> { fn from(_: Input) -> Self { Wrap(9) } }";
+    for (extra, body, pass) in [
+        ("", "let _ = Outer { field: Input.into() };", true),
+        ("", "let _ = Outer { field: Wrap(1u8).into() };", true),
+        ("", "let _: Outer<u16> = Outer { field: Input.into() };", false),
+        ("", "let _ = Outer { field: 3u32.into() };", false),
+        (second, "let _ = Outer { field: Input.into() };", false),
+        (second, "let _: Outer<u16> = Outer { field: Input.into() };", true),
+        ("impl Input { fn into(self) -> Wrap<u16> { Wrap(9) } }", "let o = Outer { field: Input.into() }; let _: u16 = o.field.0;", true),
+    ] {
+        let src = format!("{header}\n{extra}\nfn main() {{ {body} }}");
+        let ds = session().check(&src);
+        assert_eq!(ds.is_empty(), pass, "{src}: {ds:?}");
+    }
+
+    // Recheck an unchanged caller when a conversion becomes ambiguous.
+    let mut warm = session();
+    for extra in ["", second, "", second] {
+        let src = format!("{header}\n{extra}\nfn main() {{ let _ = Outer {{ field: Input.into() }}; }}");
+        let ds = warm.check(&src);
+        assert_eq!(ds.is_empty(), extra.is_empty(), "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn into_alias_preserves_nested_reference_mutability() {
     let src = r#"
 struct W<T>(T);

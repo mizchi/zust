@@ -2877,7 +2877,7 @@ impl Cx<'_> {
     }
 
     /// An inherent `into` whose receiver matches the method probe before conversions.
-    fn inherent_into_on(&self, r: Ty) -> bool {
+    pub(super) fn inherent_into_on(&self, r: Ty) -> bool {
         match r {
             // (a placeholder bounded by a trait of the program's that declares `into`: a bound's method is a candidate
             // of the parameter's own, ahead of std's blanket Into (`t.into()` of a `T: MyInto`))
