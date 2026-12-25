@@ -48,7 +48,6 @@ compile-fail	cross-crate/private-by-default.rs
 compile-fail	diagnostic-width/tab-column-numbers.rs
 compile-fail	error-emitter/no-method-empty-span.rs
 compile-fail	extern/issue-80074.rs
-compile-fail	macros/cross-crate-nested-macro-rules-span.rs
 compile-fail	methods/method-on-ambiguous-numeric-type.rs
 compile-fail	modules/issue-1920-1.rs
 compile-fail	modules/issue-1920-3.rs

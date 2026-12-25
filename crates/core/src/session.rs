@@ -2565,8 +2565,8 @@ impl Session {
                 }
             }
             // (a fragment followed by a token rustc does not allow after it, `$e:expr +`)
-            if let Some((frag, msg)) = crate::macros::BAD_FOLLOW.with(|c| c.borrow_mut().take()) {
-                if let Some(e) = crate::macros::follow_err(src0, &frag, &msg) {
+            if let Some((frag, msg, shown)) = crate::macros::BAD_FOLLOW.with(|c| c.borrow_mut().take()) {
+                if let Some(e) = crate::macros::follow_err(src0, &frag, &msg, &shown) {
                     return Err(e);
                 }
             }
