@@ -9482,7 +9482,7 @@ fn integer_ranges_in_exhaustiveness_and_usefulness() {
 
     let guarded = "fn main() { match 0u8 { 0..128 => {}, 128..=255 if true => {} } }";
     let errors = check(guarded);
-    assert!(errors.iter().any(|d| d.msg.contains("non-exhaustive patterns: `128`")), "{errors:?}");
+    assert!(errors.iter().any(|d| d.msg.contains("non-exhaustive patterns: `128_u8..=u8::MAX`")), "{errors:?}");
 
     let unreachable = "#![deny(unreachable_patterns)]\nfn main() { match -1i8 { -4..=4 => {}, -2..=2 => {}, _ => {} } }";
     let errors = check(unreachable);
@@ -9538,6 +9538,30 @@ fn range_patterns_need_ordered_constant_endpoints() {
 }
 
 #[test]
+fn missing_patterns_describe_whole_gaps_and_all_alternatives() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let mut check = |src: &str| s.check(&format!("{src}\nfn main() {{}}"));
+    for (src, line, col, message) in [
+        ("fn f(x: u8) {\n    match x { 0..=100 => {} 102..=255 => {} }\n}", 2, 11, "non-exhaustive patterns: `101_u8` not covered (E0004)"),
+        ("fn f(x: u8) { match x { 1 => (), 4..=30 => (), 100..=200 => () } }", 1, 21, "non-exhaustive patterns: `0_u8`, `2_u8..=3_u8`, `31_u8..=99_u8` and 1 more not covered (E0004)"),
+        ("fn f(v: &[u8]) {\n    let [a, b] = v;\n}", 2, 9, "refutable pattern in local binding: `&[]`, `&[_]` and `&[_, _, _, ..]` not covered (E0005)"),
+        ("const A: u8 = 1;\nfn f() {\n    let A = 2u8;\n}", 3, 9, "refutable pattern in local binding: `0_u8` and `2_u8..=u8::MAX` not covered (E0005)"),
+        ("fn f(x:u8) {\n    match x {\n        u8::<u8>::MAX => (), _ => () } }", 3, 14, "type arguments are not allowed on builtin type `u8` (E0109)"),
+        ("fn f(x: i32) {\n    match x { 1 + 1 => (), _ => () }\n}", 2, 15, "expected a pattern, found an expression"),
+        ("fn f(x: &[u8]) {\n    match x.len() { x.len() => (), _ => () }\n}", 2, 21, "expected a pattern, found an expression"),
+    ] {
+        let ds = check(src);
+        assert_eq!(ds.first().map(|d| (d.line, d.col, d.msg.as_str())), Some((line, col, message)), "{src}");
+    }
+    let ds = check("enum E { A(u8), B(u8) }\nfn f(e: E) {\n    match e {\n        E::A(x) | E::B(y) => ()\n    }\n}");
+    assert_eq!(ds.len(), 2, "{ds:?}");
+    for (d, (col, name)) in ds.iter().zip([(9, "y"), (19, "x")]) {
+        assert_eq!((d.line, d.col), (4, col));
+        assert_eq!(d.msg, format!("variable `{name}` is not bound in all patterns (E0408)"));
+    }
+}
+
+#[test]
 fn unreachable_slice_patterns() {
     // (rustc 1.100 under deny(unreachable_patterns): a slice pattern of `[T]` covered by the arms before it, by length
     // and elements; `[x, ..]` covers every length from 1 on)
@@ -9554,7 +9578,7 @@ fn unreachable_slice_patterns() {
     assert_eq!(first("#![deny(unreachable_patterns)]\nfn f(s: &[u8]) {\n    match s {\n        b\"X\" => {}\n        b\"A\" | b\"B\" => {}\n        b\"B\" => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(6));
     assert_eq!(first("#![deny(unreachable_patterns)]\nconst AB: &[u16] = &[65, 66];\nfn f(s: &[u16]) {\n    match s {\n        AB => {}\n        [65, 66] => {}\n        _ => {}\n    }\n}\nfn main() { f(&[]); }\n"), un(6));
     assert_eq!(first("#![deny(unreachable_patterns)]\nconst BYTES: [u8; 2] = [65, 66];\nfn f(s: [u8; 2]) {\n    match s {\n        [65, 66] => {}\n        BYTES => {}\n        _ => {}\n    }\n}\nfn main() { f([0, 0]); }\n"), un(6));
-    assert_eq!(first("fn f(s: &[u8]) {\n    match s {\n        b\"\" => {}\n    }\n}\nfn main() { f(&[]); }\n"), Some((2, "non-exhaustive patterns: `&[_]` not covered (E0004)".to_string())));
+    assert_eq!(first("fn f(s: &[u8]) {\n    match s {\n        b\"\" => {}\n    }\n}\nfn main() { f(&[]); }\n"), Some((2, "non-exhaustive patterns: `&[_, ..]` not covered (E0004)".to_string())));
 }
 
 #[test]

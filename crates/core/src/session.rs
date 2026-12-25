@@ -230,7 +230,7 @@ fn untag_lines(e: &str, shift: u32) -> String {
     let mut i = 0;
     while i < b.len() {
         // (a number followed by `:` and a digit, at the start or after `at ` / ` (at `)
-        let at_start = i == 0 || e[..i].ends_with("at ");
+        let at_start = i == 0 || b[i - 1] == b'\n' || e[..i].ends_with("at ");
         if at_start && b[i].is_ascii_digit() {
             let mut j = i;
             while j < b.len() && b[j].is_ascii_digit() {
@@ -30424,6 +30424,14 @@ impl Session {
             if x.msg.ends_with("(E0408)") {
                 x.col = self.ctx.map.fix_col(x.line as u32, x.col.saturating_sub(1) as u32) as usize + 1;
             }
+            if x.msg.ends_with("(E0005)") && let Some(row) = src.lines().nth(x.line.saturating_sub(1))
+                && let Some((offset, _)) = row.char_indices().nth(x.col.saturating_sub(1))
+                && let Some(rest) = row[offset..].strip_prefix("let")
+            {
+                let start = rest.as_ptr().addr() - src.as_ptr().addr();
+                let pos = crate::parse::pos_at(src, skip_space(src.as_bytes(), start), crate::parse::Pos { line: 1, col: 0 });
+                (x.line, x.col) = (pos.line as usize, pos.col as usize + 1);
+            }
             if let Some(n) = x.msg.strip_prefix("cannot find value `").and_then(|r| r.split('`').next()) {
                 if let Some((l, c)) = macro_arg_at(src, x.line, x.col, n) {
                     x.line = l;
@@ -30702,6 +30710,7 @@ impl Session {
                                         }
                                     }
                                 }
+                                None if e.ends_with("(E0408)") => errs.extend(e.lines().map(str::to_owned)),
                                 None => errs.push(const_err_line(e, src, &a)),
                             }
                             ok = false;
