@@ -7239,6 +7239,24 @@ impl Cx<'_> {
                 return Err(self.at(*at, format!("expected a closure that implements the `{want}` trait, but this closure only implements `{actual}` (E0525)")));
             }
         }
+        // The callable vtable below points directly at the closure or
+        // function-pointer shim. Its concrete signature must agree with the
+        // object, even when the source was typed before the coercion.
+        if self.user_code && callable.is_some()
+            && let Some((inputs, result)) = self.closure_sig(t)
+            && let Ok((params, output)) = self.dyn_fn_sig(tr)
+        {
+            let concrete = |ty| !has_hole(self.prog, ty) && !self.prog.has_param(ty)
+                && !self.prog.holds_placeholder(ty, 0) && !self.prog.mentions_assoc(ty);
+            if inputs.len() != params.len() || inputs.iter().zip(&params).any(|(&got, &want)|
+                got != want && concrete(got) && concrete(want) && self.same(span, got, want).is_err())
+            {
+                return err(span, "type mismatch in callable arguments (E0631)");
+            }
+            if result != output && concrete(result) && concrete(output) && self.same(span, result, output).is_err() {
+                return err(span, format!("expected callable to return `{}`, but it returns `{}` (E0271)", self.prog.tn(output), self.prog.tn(result)));
+            }
+        }
         let owns_closure = callable.as_ref().is_some_and(|(kind, _, _)| *kind == "FnOnce");
         let forward = callable.as_ref().and_then(|(kind, _, _)| {
             let mutable = kind == "FnMut";
