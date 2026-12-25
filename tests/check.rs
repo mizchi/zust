@@ -21495,3 +21495,19 @@ fn main() {
     let diagnostics = check(&source.replace("0.0f64", "0.0f32"));
     assert!(diagnostics.iter().any(|d| d.msg.contains("E0277")), "{diagnostics:?}");
 }
+
+#[test]
+fn boxed_slice_default_methods_require_mutable_access() {
+    let source = include_str!("acg/boxed_slice_default_method.rs");
+    let source = source.split("    let r =").next().unwrap().to_owned() + "}";
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(&source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for invalid in [
+        source.replace("let mut data", "let data"),
+        source.replace("data.write(3)", "let shared = &data; shared.write(3)"),
+    ] {
+        let diagnostics = check(&invalid);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("mut")), "{diagnostics:?}");
+    }
+}

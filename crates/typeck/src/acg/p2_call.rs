@@ -4083,7 +4083,10 @@ impl Cx<'_> {
         }
         let borrows_slice_mutably = |element| {
             Program::slice_mut_self(method) || self.prog.prim_method(Ty::Slice(element), method).is_some_and(|id| {
-                matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, Ty::Slice(_))))
+                // A default method on a trait implemented for [T] still
+                // has a generic Self in its signature at this point.
+                let sig = &self.prog.sigs[id as usize];
+                sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(true, Ty::Slice(_) | Ty::Param(_))))
             })
         };
         // (`b.m()` with b: `&Box<[T]>` (a `ref` binding of a boxed slice, regex-syntax's `Literal(ref bytes)`): the
