@@ -831,3 +831,40 @@ fn types_from_the_crate_check() {
     assert!(!ask(&mut srv, "src/b.rs", b, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bulk_ranges_preserve_utf16_and_json_strings() {
+    let mut server = zust_analyzer::Server::new();
+    let id = "request \"α\"\\1";
+    let uri = "file:///a%20b.rs";
+    let source = "fn main() { let _ = \"𝄞\"; let name = 42; let _ = name; }\n";
+    server.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": uri, "languageId": "rust", "version": 1, "text": source}}}).to_string());
+    let mut ask = |method: &str| {
+        let ch = source[..source.rfind("name").unwrap()].encode_utf16().count();
+        let input = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {
+            "textDocument": {"uri": uri}, "position": {"line": 0, "character": ch},
+            "context": {"includeDeclaration": true}, "newName": "renamed"
+        }});
+        let raw = server.handle(&input.to_string());
+        let mut result: Value = serde_json::from_str(&raw[0]).unwrap();
+        assert_eq!(result["id"], id);
+        assert_eq!(result["jsonrpc"], "2.0");
+        result["result"].take()
+    };
+    let spans: Vec<_> = source.match_indices("name").map(|(i, _)| {
+        let start = source[..i].encode_utf16().count();
+        json!({"start": {"line": 0, "character": start}, "end": {"line": 0, "character": start+4}})
+    }).collect();
+    assert_eq!(ask("textDocument/definition"), json!({"uri": uri, "range": spans[0]}));
+    let refs = ask("textDocument/references");
+    let hl = ask("textDocument/documentHighlight");
+    let edits = ask("textDocument/rename");
+    for (result, key, value) in [(&refs, "uri", json!(uri)), (&hl, "kind", json!(1)), (&edits["changes"][uri], "newText", json!("renamed"))] {
+        let items = result.as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for span in &spans {
+            assert!(items.iter().any(|item| item[key] == value && &item["range"] == span), "{result}");
+        }
+    }
+}

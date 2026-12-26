@@ -21,12 +21,62 @@ use std::rc::Rc;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use serde_core::ser::{Serialize, SerializeStruct, Serializer};
 use serde_json::{Value, json};
 
 use zust_core::session::{Options, Session};
 pub mod ws;
 use zust_ide::navigate::{self, FileIndex, Loc};
 use zust_ide::symbols::{self, LineIndex, Symbol};
+
+// A single references or rename response can contain thousands of ranges.
+// Serialize the coordinates directly, borrowing the URI from the workspace.
+// Keep the same JSON encoder for request IDs, strings and nested values.
+struct Position(u32, u32);
+struct TextRange(Position, Position);
+struct Ranged<T>(TextRange, &'static str, T);
+struct Response<'a, T>(&'a Option<Value>, T);
+
+impl Serialize for Position {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut obj = s.serialize_struct("Position", 2)?;
+        obj.serialize_field("character", &self.1)?;
+        obj.serialize_field("line", &self.0)?;
+        obj.end()
+    }
+}
+
+impl Serialize for TextRange {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut obj = s.serialize_struct("Range", 2)?;
+        obj.serialize_field("end", &self.1)?;
+        obj.serialize_field("start", &self.0)?;
+        obj.end()
+    }
+}
+
+impl<T: Serialize> Serialize for Ranged<T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut obj = s.serialize_struct("Ranged", 2)?;
+        obj.serialize_field("range", &self.0)?;
+        obj.serialize_field(self.1, &self.2)?;
+        obj.end()
+    }
+}
+
+impl<T: Serialize> Serialize for Response<'_, T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut obj = s.serialize_struct("Response", 3)?;
+        obj.serialize_field("id", self.0)?;
+        obj.serialize_field("jsonrpc", "2.0")?;
+        obj.serialize_field("result", &self.1)?;
+        obj.end()
+    }
+}
+
+fn reply(id: &Option<Value>, result: impl Serialize) -> String {
+    serde_json::to_string(&Response(id, result)).unwrap()
+}
 
 /// An open document
 struct Doc {
@@ -365,12 +415,6 @@ impl Server {
         let method = v["method"].as_str().unwrap_or("");
         let id = v.get("id").cloned();
         let p = &v["params"];
-        let reply =
-            |result: Value| {
-                let mut response = json!({"jsonrpc": "2.0", "id": id});
-                response["result"] = result;
-                serde_json::to_string(&response).unwrap()
-            };
         match method {
             "initialize" => {
                 let root = p["rootUri"]
@@ -397,7 +441,7 @@ impl Server {
                         v
                     }));
                 }
-                vec![reply(json!({
+                vec![reply(&id, json!({
                     "capabilities": { "textDocumentSync": 2, "documentSymbolProvider": true, "workspaceSymbolProvider": true, "definitionProvider": true, "referencesProvider": true,
                         "hoverProvider": true, "completionProvider": { "triggerCharacters": [".", ":"] },
                         "renameProvider": { "prepareProvider": true }, "signatureHelpProvider": { "triggerCharacters": ["(", ","] }, "documentHighlightProvider": true },
@@ -406,24 +450,24 @@ impl Server {
             }
             "textDocument/documentSymbol" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
-                vec![reply(self.document_symbols(&uri))]
+                vec![reply(&id, self.document_symbols(&uri))]
             }
             "workspace/symbol" => {
                 let q = p["query"].as_str().unwrap_or("").to_string();
-                vec![reply(self.workspace_symbols(&q))]
+                vec![reply(&id, self.workspace_symbols(&q))]
             }
             "textDocument/definition" | "textDocument/references" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let (line, ch) = (p["position"]["line"].as_u64().unwrap_or(0) as u32, p["position"]["character"].as_u64().unwrap_or(0) as u32);
                 let refs = method == "textDocument/references";
                 let decl = p["context"]["includeDeclaration"].as_bool().unwrap_or(true);
-                vec![reply(self.navigate(&uri, line, ch, refs, decl))]
+                vec![self.navigate(&uri, line, ch, refs, decl, &id)]
             }
             "textDocument/hover" | "textDocument/completion" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let (line, ch) = (p["position"]["line"].as_u64().unwrap_or(0) as u32, p["position"]["character"].as_u64().unwrap_or(0) as u32);
                 let r = if method == "textDocument/hover" { self.hover(&uri, line, ch) } else { self.complete(&uri, line, ch) };
-                vec![reply(r)]
+                vec![reply(&id, r)]
             }
             // (an extension for investigation: the type of the expression that ends at the token at that position)
             "zustc/typeAt" => {
@@ -433,26 +477,26 @@ impl Server {
                     let typed = |o: usize| srv_typed(srv, ws[fi].0, idx[fi], o);
                     navigate::type_at_with(idx, fi, off, &typed)
                 }).flatten();
-                vec![reply(json!(r))]
+                vec![reply(&id, json!(r))]
             }
             "textDocument/documentHighlight" | "textDocument/signatureHelp" | "textDocument/prepareRename" | "textDocument/rename" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let (line, ch) = (p["position"]["line"].as_u64().unwrap_or(0) as u32, p["position"]["character"].as_u64().unwrap_or(0) as u32);
                 let r = match method {
-                    "textDocument/documentHighlight" => Ok(self.highlight(&uri, line, ch)),
-                    "textDocument/signatureHelp" => Ok(self.signature_help(&uri, line, ch)),
-                    "textDocument/prepareRename" => self.prepare_rename(&uri, line, ch),
-                    _ => self.rename(&uri, line, ch, p["newName"].as_str().unwrap_or("")),
+                    "textDocument/documentHighlight" => Ok(self.highlight(&uri, line, ch, &id)),
+                    "textDocument/signatureHelp" => Ok(reply(&id, self.signature_help(&uri, line, ch))),
+                    "textDocument/prepareRename" => self.prepare_rename(&uri, line, ch).map(|v| reply(&id, v)),
+                    _ => self.rename(&uri, line, ch, p["newName"].as_str().unwrap_or(""), &id),
                 };
                 vec![match r {
-                    Ok(v) => reply(v),
+                    Ok(v) => v,
                     // (RequestFailed: show the reason in the editor)
                     Err(m) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32803, "message": m}}).to_string(),
                 }]
             }
             "shutdown" => {
                 self.shutdown = true;
-                vec![reply(Value::Null)]
+                vec![reply(&id, Value::Null)]
             }
             "exit" => {
                 self.exit = true;
@@ -881,18 +925,23 @@ impl Server {
     }
 
     /// textDocument/definition (refs = false) and textDocument/references (refs = true)
-    fn navigate(&mut self, uri: &str, line: u32, ch: u32, refs: bool, decl: bool) -> Value {
+    fn navigate(&mut self, uri: &str, line: u32, ch: u32, refs: bool, decl: bool, id: &Option<Value>) -> String {
         self.at(uri, line, ch, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let locs: Vec<Loc> = if refs { navigate::references(idx, fi, off, decl, &load) } else { navigate::definition(idx, fi, off) };
-            let out: Vec<Value> = srv.ranges(ws, idx, &locs).into_iter().map(|(u, r)| json!({ "uri": u, "range": r })).collect();
-            if refs || out.len() != 1 { Value::Array(out) } else { out.into_iter().next().unwrap() }
+            let mut out = srv.ranges(ws, idx, &locs).into_iter().map(|(u, r)| Ranged(r, "uri", u));
+            if !refs && out.len() == 1 {
+                reply(id, out.next().unwrap())
+            } else {
+                reply(id, out.collect::<Vec<_>>())
+            }
         })
-        .unwrap_or(Value::Null)
+        .unwrap_or_else(|| reply(id, Value::Null))
     }
 
-    /// List of locations → (uri, LSP range). Positions inside a slim file are turned into line and column with the re-read text (the positions of definition names are remembered by the index)
-    fn ranges(&self, ws: &[(&str, &FileIndex)], idx: &[&FileIndex], locs: &[Loc]) -> Vec<(String, Value)> {
+    /// The URI comes from the workspace even when a slim file has to be
+    /// loaded to calculate the UTF-16 positions.
+    fn ranges<'a>(&self, ws: &[(&'a str, &FileIndex)], idx: &[&FileIndex], locs: &[Loc]) -> Vec<(&'a str, TextRange)> {
         let mut held: HashMap<usize, Rc<FileIndex>> = HashMap::default();
         locs.iter()
             .map(|l| {
@@ -908,19 +957,19 @@ impl Server {
                     }
                 }
                 let ((l0, c0), (l1, c1)) = ends(f, l.start, l.end);
-                (ws[l.file].0.to_owned(), json!({ "start": {"line": l0, "character": c0}, "end": {"line": l1, "character": c1} }))
+                (ws[l.file].0, TextRange(Position(l0, c0), Position(l1, c1)))
             })
             .collect()
     }
 
     /// textDocument/documentHighlight: the references within the same file
-    fn highlight(&mut self, uri: &str, line: u32, ch: u32) -> Value {
+    fn highlight(&mut self, uri: &str, line: u32, ch: u32, id: &Option<Value>) -> String {
         self.at(uri, line, ch, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let locs: Vec<Loc> = navigate::highlights(idx, fi, off, &load);
-            Value::Array(srv.ranges(ws, idx, &locs).into_iter().map(|(_, r)| json!({ "range": r, "kind": 1 })).collect::<Vec<_>>())
+            reply(id, srv.ranges(ws, idx, &locs).into_iter().map(|(_, r)| Ranged(r, "kind", 1)).collect::<Vec<_>>())
         })
-        .unwrap_or(Value::Null)
+        .unwrap_or_else(|| reply(id, Value::Null))
     }
 
     /// textDocument/prepareRename (Err is the reason)
@@ -934,18 +983,16 @@ impl Server {
     }
 
     /// textDocument/rename → WorkspaceEdit (Err is the reason)
-    fn rename(&mut self, uri: &str, line: u32, ch: u32, new: &str) -> Result<Value, String> {
+    fn rename(&mut self, uri: &str, line: u32, ch: u32, new: &str, id: &Option<Value>) -> Result<String, String> {
         self.at(uri, line, ch, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let edits = navigate::rename(idx, fi, off, new, &load)?;
             let locs: Vec<Loc> = edits.iter().map(|e| e.0).collect();
-            let mut changes = serde_json::Map::new();
+            let mut changes = std::collections::BTreeMap::new();
             for ((u, r), (_, txt)) in srv.ranges(ws, idx, &locs).into_iter().zip(edits) {
-                changes.entry(u).or_insert_with(|| json!([])).as_array_mut().unwrap().push(json!({ "range": r, "newText": txt }));
+                changes.entry(u).or_insert_with(Vec::new).push(Ranged(r, "newText", txt));
             }
-            let mut result = json!({});
-            result["changes"] = Value::Object(changes);
-            Ok(result)
+            Ok(reply(id, std::collections::BTreeMap::from([("changes", changes)])))
         })
         .unwrap_or(Err("ファイルが分からない".into()))
     }
