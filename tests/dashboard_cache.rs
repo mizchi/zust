@@ -937,3 +937,49 @@ fn workspace_insertions_reject_stale_images_and_invalid_statements() {
     build("dep", "    let _ = 2;\n", Some("E0061"));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_literal_edits_keep_previous_inodes_and_match_clean_links() {
+    let dir = scratch("integer-links");
+    let src = |value: &str| format!(
+        "fn main() {{\n    let n: u64 = {value};\n    println!(\"{{}}\", n);\n}}\n// {}\n",
+        "padding ".repeat(8350)
+    );
+    let build = |out: &str, cached: bool| {
+        let arg = if cached { "--time" } else { "--no-cache" };
+        let result = cli(&dir, &[arg, "sample.rs", "-o", out]);
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{trace}");
+        trace
+    };
+    fs::write(dir.join("sample.rs"), src("8")).unwrap();
+    let initial = build("sample", true);
+    assert!(!initial.contains("cached link"), "{initial}");
+    fs::hard_link(dir.join("sample"), dir.join("first")).unwrap();
+    for value in ["24", "9", "8"] {
+        fs::write(dir.join("sample.rs"), src(value)).unwrap();
+        let trace = build("sample", true);
+        assert!(trace.contains("reused object with integer literals"), "{trace}");
+        if trace.contains("cached link") {
+            let before = fs::read(dir.join("first")).unwrap();
+            let after = fs::read(dir.join("sample")).unwrap();
+            assert_eq!(before.len(), after.len());
+            let changed = before.iter().zip(&after).filter(|(a, b)| a != b).count();
+            assert_eq!(changed, usize::from(value != "8"));
+        }
+        build("fresh", false);
+        for (name, expected) in [("sample", value), ("fresh", value), ("first", "8")] {
+            let o = Command::new(dir.join(name)).output().unwrap();
+            assert!(o.status.success());
+            assert_eq!(o.stdout, format!("{expected}\n").as_bytes(), "{trace}");
+        }
+        assert!(!dir.join("sample.o").exists());
+    }
+    fs::write(dir.join("sample.rs"), src("17")).unwrap();
+    let with_object = cli(&dir, &["--time", "--keep-obj", "sample.rs", "-o", "sample"]);
+    assert!(with_object.status.success());
+    assert!(!String::from_utf8_lossy(&with_object.stderr).contains("cached link"));
+    assert!(dir.join("sample.o").is_file());
+    fs::remove_dir_all(&dir).unwrap();
+}

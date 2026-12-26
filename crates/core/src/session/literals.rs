@@ -1,4 +1,4 @@
-//! Re-link an unchanged native object after editing an integer operand.
+//! Reuse a native object or a verified linked image after editing an integer operand.
 //! Both the source location (from type checking) and each materialization
 //! (from the emitter) are required. No inference from machine-code bytes.
 use super::{BuildReport, FxMap, Options, R};
@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use crate::cache_codec;
 
-const MAGIC: &[u8] = b"zust-literals-4\n";
+mod linked;
+
+const MAGIC: &[u8] = b"zust-literals-5\n";
 
 const MAX_OBJECT: usize = 32 * 1024 * 1024;
 const MAX_FILE: usize = 48 * 1024 * 1024;
@@ -213,7 +215,7 @@ impl Cache {
                 std::fs::File::open(&path)
                     .and_then(|mut f| f.read_exact(&mut bytes))
                     .ok()?;
-                if bytes != MAGIC && &bytes != b"zust-literals-2\n" && &bytes != b"zust-literals-1\n" {
+                if bytes != MAGIC && &bytes != b"zust-literals-4\n" && &bytes != b"zust-literals-2\n" && &bytes != b"zust-literals-1\n" {
                     return None;
                 }
             }
@@ -243,11 +245,12 @@ impl Cache {
         obj: &[u8],
         sites: &FxMap<(u32, u32), u32>,
         spots: &[(u32, u32, usize)],
+        output: Option<&Path>,
     ) {
         if spots.is_empty()
             || src.len() > u32::MAX as usize
             || obj.len() > MAX_OBJECT
-            || spots.len() > (MAX_FILE - obj.len() - 80) / 10
+            || spots.len() > (MAX_FILE - obj.len() - 84) / 10
         {
             return;
         }
@@ -296,7 +299,9 @@ impl Cache {
             return;
         }
         records.sort_unstable();
-        let mut b = Vec::with_capacity(obj.len() + records.len() * 10 + 80);
+        let image = output.and_then(|file| linked::linked(file, obj, &mut records));
+        let payload = image.as_deref().unwrap_or(obj);
+        let mut b = Vec::with_capacity(payload.len() + records.len() * 10 + 84);
         b.extend_from_slice(MAGIC);
         b.extend_from_slice(&[0; 16]);
         b.extend_from_slice(&self.key.to_le_bytes());
@@ -304,12 +309,17 @@ impl Cache {
         b.extend_from_slice(&(records.len() as u32).to_le_bytes());
         b.extend_from_slice(&(src.len() as u32).to_le_bytes());
         b.extend_from_slice(&((lines.len() - 1) as u32).to_le_bytes());
+        // A nonzero size identifies a validated linked image. Retain
+        // the original object size for the build report.
+        let size = if image.is_some() { obj.len() as u32 } else { 0 };
+        b.extend_from_slice(&size.to_le_bytes());
         for (at, code, n, v) in records {
             b.extend_from_slice(&at.to_le_bytes());
             b.extend_from_slice(&code.to_le_bytes());
             b.extend([n, v]);
         }
-        cache_codec::pack_object(&mut b, obj);
+        cache_codec::pack_object(&mut b, payload);
+        if b.len() > MAX_FILE { return; }
         let sum = text_key(&b[MAGIC.len() + 16..]);
         b[MAGIC.len()..MAGIC.len() + 16].copy_from_slice(&sum.to_le_bytes());
         let _ = crate::fsw::write(&self.path, b);
@@ -319,12 +329,13 @@ impl Cache {
     /// requiring the complete key of the previous input. Only a final
     /// operand on a line is eligible, so changing its digit count cannot
     /// move any following expression on that line.
-    fn read(&self, src: &str, data: &[u8]) -> Option<Vec<u8>> {
+    fn read(&self, src: &str, data: &[u8]) -> Option<(Vec<u8>, usize)> {
         let (header, bytes) = data.split_at_checked(MAGIC.len() + 16)?;
         if header.strip_prefix(MAGIC)? != text_key(bytes).to_le_bytes() {
             return None;
         }
-        let (head, rest) = bytes.split_at_checked(44)?;
+        let (head, rest) = bytes.split_at_checked(48)?;
+        let size = u32::from_le_bytes(head[44..48].try_into().ok()?) as usize;
         if head[..16] != self.key.to_le_bytes() {
             return None;
         }
@@ -346,10 +357,10 @@ impl Cache {
         if src.len() == len
             && let Some(obj) = Self::restore::<false>(src, key, records, packed)
         {
-            return Some(obj);
+            return Some((obj, size));
         }
         // Edits at different sites can cancel out in the total length.
-        Self::restore::<true>(src, key, records, packed)
+        Self::restore::<true>(src, key, records, packed).map(|obj| (obj, size))
     }
 
     fn restore<const RESIZE: bool>(
@@ -455,7 +466,18 @@ impl Cache {
             .take(16 * 1024 * 1024 + 1)
             .read_to_string(&mut src)
             .ok()?;
-        let obj = self.read(&src, &data)?;
+        let (obj, size) = self.read(&src, &data)?;
+        if size != 0 {
+            #[cfg(unix)]
+            if !opts.keep_obj && opts.linker.is_none() && size <= MAX_OBJECT {
+                linked::publish(output, &obj).ok()?;
+                if opts.time {
+                    eprintln!("  edit: reused object with integer literals (cached link)");
+                }
+                return Some(Ok(BuildReport { linked: true, object_bytes: size, ..BuildReport::default() }));
+            }
+            return None;
+        }
         Some(self.link_object(&obj, opts, output, "reused object with integer literals"))
     }
 
@@ -547,16 +569,17 @@ macro_rules! m { () => {
             bytes,
             &sites,
             &[(2, 13, 4), (2, 13, 8), (3, 13, 12), (3, 13, usize::MAX)],
+            None,
         );
         let data = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         let edited = source.replace("10", "05");
         assert_eq!(
-            cache.read(&edited, &data).unwrap(),
+            cache.read(&edited, &data).unwrap().0,
             b"\x7fELF\x05\0\0\0\x05\0\0\0\x03\0\0\0"
         );
         assert_eq!(
-            cache.read(&source.replace("10", "1"), &data).unwrap(),
+            cache.read(&source.replace("10", "1"), &data).unwrap().0,
             b"\x7fELF\x01\0\0\0\x01\0\0\0\x03\0\0\0"
         );
         for invalid in [
