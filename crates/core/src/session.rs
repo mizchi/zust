@@ -26,6 +26,50 @@ fn expansion_contexts(map: &crate::srcmap::SrcMap) -> Option<&crate::macro_spans
     map.macro_spans.as_ref().filter(|spans| !spans.has_proc_locations() || spans.has_macro_context())
 }
 
+/// Generated from the full prelude. Item hashes include the original
+/// impl or trait header even after selection renumbers the members.
+#[cfg(zust_prelude_summaries)]
+fn builtin_summary(key: Key) -> Option<&'static [u8]> {
+    let table = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.bin"));
+    let word = |i: usize| u32::from_le_bytes(table[i..i + 4].try_into().unwrap()) as usize;
+    let mask = word(0);
+    let mut slot = key as usize & mask;
+    loop {
+        let at = word(4 + 4 * slot);
+        if at == 0 { return None; }
+        if table[at..at + 16] == key.to_le_bytes() {
+            return Some(&table[at + 20..at + 20 + word(at + 16)]);
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+#[cfg(all(test, zust_prelude_summaries))]
+#[test]
+fn builtin_table_matches_fresh_summaries() {
+    let text = crate::prelude::PRELUDE;
+    let items = crate::lexer::split(text).unwrap();
+    let mut summaries = Vec::new();
+    let mut found = 0;
+    crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(true));
+    for it in &items {
+        let owner = crate::ast_summary::owner_of(it, &summaries);
+        let fresh = crate::ast_summary::parse_and_summarize(text, it, owner.as_ref());
+        if let Some(bytes) = builtin_summary(it.hash) {
+            let mut expected = Vec::new();
+            fresh.as_ref().unwrap().encode(&mut expected);
+            assert_eq!(bytes, expected, "prelude line {}", it.line);
+            let mut encoded = Vec::new();
+            Summary::decode(bytes).unwrap().encode(&mut encoded);
+            assert_eq!(encoded, expected);
+            found += 1;
+        }
+        summaries.push(fresh.unwrap_or_default());
+    }
+    assert!(found > items.len() / 2);
+    assert!(builtin_summary(0).is_none());
+}
+
 mod associated_names;
 mod check_fields;
 mod entry;
@@ -2926,7 +2970,12 @@ impl Session {
             // (キャッシュにないもの: (番号, キー))
             let mut miss: Vec<(usize, Key)> = vec![];
             // (the kept summaries' bytes: (number, key, bytes))
-            let mut fetched: Vec<(usize, Key, Vec<u8>)> = vec![];
+            enum Encoded {
+                Cached(Vec<u8>),
+                #[cfg(zust_prelude_summaries)]
+                Builtin(&'static [u8]),
+            }
+            let mut fetched: Vec<(usize, Key, Encoded)> = vec![];
             for (i, it) in items.iter().enumerate() {
                 let header = matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader);
                 if header != (pass == 0) {
@@ -2955,14 +3004,29 @@ impl Session {
                     }
                     continue;
                 }
+                // Only builtins are eligible. Their hashes include the
+                // original impl/trait header. User and projected items,
+                // including ones with identical text, use the normal cache.
+                #[cfg(zust_prelude_summaries)]
+                if i >= user && item_edition(i) >= 2021 && projections.is_empty()
+                    && let Some(bytes) = builtin_summary(it.hash)
+                {
+                    fetched.push((i, k, Encoded::Builtin(bytes)));
+                    continue;
+                }
                 if let Some(d) = self.get(k) {
-                    fetched.push((i, k, d));
+                    fetched.push((i, k, Encoded::Cached(d)));
                     continue;
                 }
                 miss.push((i, k));
             }
             // (the kept summaries decoded, on a few threads for many: each is its own bytes')
-            let decoded = in_parallel(&fetched, 512, |&(i, _, ref d)| {
+            let decoded = in_parallel(&fetched, 512, |&(i, _, ref record)| {
+                let d: &[u8] = match record {
+                    Encoded::Cached(v) => v,
+                    #[cfg(zust_prelude_summaries)]
+                    Encoded::Builtin(bytes) => bytes,
+                };
                 let sm = Summary::decode(d)?;
                 // (the hash of its bytes, what the fingerprint below hashes: a summary encodes to the bytes it
                 // decodes from)

@@ -10,6 +10,9 @@ description = "zustc のドライバ (session: 解析・check・キャッシュ�
 default = ["build"]
 build = ["dep:zust-codegen", "dep:object"]
 
+[build-dependencies]
+zust-syntax = { path = "../syntax" }
+
 [dependencies]
 memchr = "2"
 object = { version = "0.41", default-features = false, features = ["read_core", "elf"], optional = true }
