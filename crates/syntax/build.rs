@@ -51,6 +51,10 @@ const CHAR_PARSE: &str = "#char::parse";
 /// A String parsed, as a char (CHAR_PARSE): `impl FromStr for String`, and with it Infallible, comes with it
 const STRING_PARSE: &str = "#String::parse";
 
+/// A CString parsed, as a String (STRING_PARSE), or bounded by FromStr in the crate's own text: `impl FromStr for
+/// CString` comes with it, not with every program that has a CString (serde's impls) and parses something
+const CSTRING_PARSE: &str = "#CString::parse";
+
 fn main() {
     println!("cargo:rerun-if-changed=src/prelude_lib.rs.in");
     println!("cargo:rerun-if-changed=src/prelude_int.rs.in");
@@ -87,7 +91,9 @@ const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
 /// ParseCharError, comes with it, not with every program that parses a number
 const CHAR_PARSE: &str = {CHAR_PARSE:?};
 /// A String parsed, as a char (CHAR_PARSE): `impl FromStr for String`, and with it Infallible, comes with it
-const STRING_PARSE: &str = {STRING_PARSE:?};").unwrap();
+const STRING_PARSE: &str = {STRING_PARSE:?};
+/// A CString parsed, or bounded by FromStr in the crate's own text: `impl FromStr for CString` comes with it
+const CSTRING_PARSE: &str = {CSTRING_PARSE:?};").unwrap();
     out.push_str("static PRELUDE_ITEMS: &[(PItem, Option<&str>, bool)] = &[\n");
     let mut words = Vec::new();
     let mut lookup_names = Vec::new();
@@ -244,6 +250,9 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
             "FileTypeExt", "FileExt", "OsStrExt", "OsStringExt", "DirEntryExt", "ExitStatusExt",
             // (core's `<[u8]>::utf8_chunks` and `u8::escape_ascii`, which only prelude helpers implement)
             "utf8_chunks", "escape_ascii", "r#utf8_chunks", "r#escape_ascii",
+            // (std types the prelude has under other names, `io::Lines` its IoLines, `iter::RepeatWith` its
+            // __IterRepeatWith: a selection rule asks for the path's text only where an item names the type)
+            "Lines", "RepeatWith", "OnceWith",
         ]);
     let mut buckets = vec![Vec::new(); 256 * NAME_BUCKETS_PER_FIRST_BYTE];
     for name in names {
@@ -525,6 +534,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "FromStr", "for", "bool", ..] => Some(BOOL_PARSE),
         ["impl", "FromStr", "for", "char", ..] => Some(CHAR_PARSE),
         ["impl", "FromStr", "for", "String", ..] => Some(STRING_PARSE),
+        ["impl", "FromStr", "for", "CString", ..] => Some(CSTRING_PARSE),
         [.., "FromStr", "for", "NonZero", "T"] => Some("__nonzero_from_str"),
         ["impl", "__PathComponents", "for", "str"] => Some("__PathComponents"),
         ["impl", "__CowPath"] | ["impl", "Deref" | "__AsPathStr", "for", "__CowPath"] => Some("__CowPath"),
@@ -544,8 +554,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "Debug", "for", "__CowPath"] => Some("__cow_path_debug"),
         ["impl", "B", "Sized", "Debug", "O", "Debug", "Debug", "for", "__CowOwned", "B", "O"] => Some("__cow_owned_debug"),
         // (the len of a Take of iter::repeat / repeat_with: only for a program that has the source; the impl's owner,
-        // Take, is every adapter program's)
-        ["impl", "T", "Clone", "Take", "__IterRepeat", "T"] => Some("__IterRepeat"),
+        // Take, is every adapter program's. iter::repeat's only for one that takes from it and asks a len
+        // (prelude::select): the Repeat is every program's that repeats a str)
+        ["impl", "T", "Clone", "Take", "__IterRepeat", "T"] => Some("__take_repeat_len"),
         ["impl", "T", "F", "FnMut", "T", "Take", "__IterRepeatWith", "T", "F"] => Some("__IterRepeatWith"),
         // (String's TryFrom of bytes and of a CString: only for a program that converts so (prelude::select), and has a
         // CString for the second)

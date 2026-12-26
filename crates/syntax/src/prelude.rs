@@ -3812,6 +3812,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if matches!(*n, "String" | "OsString") && !names.contains(&STRING_PARSE) && parsed(&mut parse_text) {
                 names.push(STRING_PARSE);
             }
+            if *n == "CString" && !names.contains(&CSTRING_PARSE) && parsed(&mut parse_text) {
+                names.push(CSTRING_PARSE);
+            }
             if *n == "bool" {
                 continue;
             }
@@ -3953,6 +3956,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if !need.contains(&BOOL_PARSE) && sc.any_at_by_part("the word bool", "bool", &whole_word("bool")) {
             need.insert(BOOL_PARSE);
         }
+    }
+    // (CString's FromStr, CSTRING_PARSE, by an item's own text above; and for a FromStr bound the crate's own text
+    // writes beside a CString of its own, `__N::<CString>()` of a `fn __N<X: FromStr>()`)
+    if need.contains("CString") && !need.contains(&CSTRING_PARSE) && sc.has_own("FromStr") && sc.crate_may_have("CString") {
+        need.insert(CSTRING_PARSE);
     }
     // (a parse into an alias of char or String, `type Letter = char;`: the alias's item names the type, and the item
     // that parses names the alias)
@@ -4746,8 +4754,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if sc.has("starts_with") { need.insert("__exr_path_starts_with"); }
             if sc.has("ends_with") { need.insert("__exr_path_ends_with"); }
         }
-        // (a PathBuf's IntoIterator by reference, `for part in &path_buf`)
-        let pathbuf_iter = sc.has("PathBuf") && (sc.has("in &") || sc.has("IntoIterator") || sc.has("into_iter"));
+        // (a PathBuf's IntoIterator by reference, `for part in &path_buf`: an item that names a PathBuf and iterates
+        // by reference, or `&PathBuf` written where the program bounds by IntoIterator. Not for a program with a
+        // PathBuf (thiserror's AsDisplay of one, serde's impls) and some loop elsewhere; the crate's own PathBuf)
+        let pathbuf_iter = sc.has("PathBuf") && sc.crate_may_have("PathBuf") && {
+            let bound = sc.has("IntoIterator");
+            let key = if bound { "a PathBuf iterated or referred to" } else { "a PathBuf iterated" };
+            sc.any_at_by_part(key, "PathBuf", &|t, at| path_buf_iterated_at(t, at, bound))
+        };
         if pathbuf_iter {
             need.insert("__pathbuf_into_iter");
         }
@@ -5608,9 +5622,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (`io::repeat(byte)`: its reader, IoRepeat, not Iterator's `repeat`. Asked of the items' names first: a search of
     // the text for a word it does not have looks at every place of the word's rarest letter)
-    // (and `io::Repeat` written as a type, ast_types' IoRepeat)
+    // (and `io::Repeat` written as a type, ast_types' IoRepeat: looked for only where an item names `Repeat`, as
+    // written: the selection takes `Repeat` out of `need` without an `iter::`)
     if (need.contains("repeat") && sc.has("io") && sc.any("io_repeat", &|src| crate::lexer::may_have_module_function(src, "io", "repeat") && has_module_function(src, b"io", b"repeat")))
-        || sc.has("io::Repeat")
+        || written.contains("Repeat") && sc.has("io::Repeat")
     {
         need.extend(["__exr_io_repeat", "IoRepeat", "Read", "read", "IoError", "Result"]);
     }
@@ -5654,18 +5669,20 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if sc.has("__I1") { need.insert("__I1"); }
         need.extend(["__IterOnce", "Iterator", "next"]);
     }
-    // (`ascii::EscapeDefault` written as a type: the prelude's AsciiEscape (ast_types))
-    if sc.has("ascii::EscapeDefault") || sc.has("__AsciiEscDef") {
+    // (`ascii::EscapeDefault` written as a type: the prelude's AsciiEscape (ast_types). The text looked for only
+    // where an item names one: each pattern a source lacks is a search of all of it, and this runs for every program)
+    if written.contains("__AsciiEscDef") || written.contains("EscapeDefault") && sc.has("ascii::EscapeDefault") {
         need.extend(["AsciiEscape", "Iterator", "next"]);
-        if sc.has("__AsciiEscDef") {
-            need.insert("__AsciiEscDef");
-        }
+    }
+    // (the len of a Take of iter::repeat, std's ExactSizeIterator: for a program that takes from one and asks a len)
+    if written.contains("repeat") && written.contains("take") && written.contains("len") {
+        need.insert("__take_repeat_len");
     }
     // (`iter::RepeatWith<F>` / `OnceWith<F>` / `FromFn<F>` written as types: the prelude's (ast_types), with no
-    // constructor call written)
-    if sc.has("iter::") {
+    // constructor call written. Only where an item names one)
+    if ["RepeatWith", "OnceWith", "FromFn"].iter().any(|w| written.contains(w)) && sc.has("iter::") {
         for (w, owner) in [("RepeatWith", "__IterRepeatWith"), ("OnceWith", "__IterOnceWith"), ("FromFn", "__IterFromFn")] {
-            if sc.has(w) && sc.any(w, &|src| names_word(src, w)) {
+            if written.contains(w) && sc.any(w, &|src| names_word(src, w)) {
                 need.extend([owner, "Iterator", "next"]);
             }
         }
@@ -5817,9 +5834,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
     }
-    // (io's Lines / Bytes / Chain named by their paths, `io::Lines<&[u8]>`: the prelude's types and their traits)
-    for (path, owner, tr) in [("io::Lines", "IoLines", "BufRead"), ("io::Bytes", "IoBytes", "Read"), ("io::Chain", "__IoChain", "Read")] {
-        if sc.has(path) {
+    // (io's Lines / Bytes / Chain named by their paths, `io::Lines<&[u8]>`: the prelude's types and their traits.
+    // Looked for only where an item names the type)
+    for (name, path, owner, tr) in [("Lines", "io::Lines", "IoLines", "BufRead"), ("Bytes", "io::Bytes", "IoBytes", "Read"), ("Chain", "io::Chain", "__IoChain", "Read")] {
+        if written.contains(name) && sc.has(path) {
             need.extend([owner, tr, "Iterator", "next"]);
         }
     }
@@ -8220,6 +8238,36 @@ fn selects_as_str_for_str_methods_of_strings_the_source_never_names() {
     let source = "fn main() { let a = std::env::args().nth(0).unwrap(); std::process::exit(a.trim().len() as i32); }";
     let items = crate::lexer::split(source).unwrap();
     assert!(select(source, &items).contains("fn as_str"), "{source}");
+}
+
+/// Whether the `PathBuf` at `at` of t is iterated by reference close after it, `let p = PathBuf::from(..); for part in
+/// &p` (or `(&p).into_iter()`), or (with `bound`, an IntoIterator in the program) is a reference's type: `&PathBuf`,
+/// `&'a PathBuf`, `&'static std::path::PathBuf`
+fn path_buf_iterated_at(t: &str, at: usize, bound: bool) -> bool {
+    let b = t.as_bytes();
+    let near = &b[at..(at + 160).min(b.len())];
+    if memchr::memmem::find(near, b"in &").is_some() || memchr::memmem::find(near, b"into_iter").is_some() {
+        return true;
+    }
+    if !bound {
+        return false;
+    }
+    // (the path before the name, `std::path::`, and then a lifetime, `'static `)
+    let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
+    let mut i = at;
+    while i > 0 && (word(&b[i - 1]) || b[i - 1] == b':') {
+        i -= 1;
+    }
+    let before = b[..i].trim_ascii_end();
+    let mut j = before.len();
+    while j > 0 && word(&before[j - 1]) {
+        j -= 1;
+    }
+    let before = match before[..j].strip_suffix(b"'") {
+        Some(rest) => rest.trim_ascii_end(),
+        None => before,
+    };
+    before.ends_with(b"&")
 }
 
 /// Whether std's io::Read is in scope or named: `io::Read` (`use std::io::Read`, `R: std::io::Read`), a `use`

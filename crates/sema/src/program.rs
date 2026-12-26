@@ -9554,8 +9554,9 @@ impl Program {
                 name == "Error" && error.is_some_and(|e| self.resolve(&ty) == Ok(e))
             }));
         }
-        // (std's `impl From<!> for TryFromIntError`)
-        if let Ty::Struct(sid) = t
+        // (std's `impl From<!> for TryFromIntError`: the trait's name asked first, as this runs for every bound)
+        if tr.starts_with("From")
+            && let Ty::Struct(sid) = t
             && self.structs[self.base_of(sid) as usize].name == "TryFromIntError"
             && self.is_prelude_struct(self.base_of(sid))
             && !self.user_traits.contains("From")
@@ -9566,7 +9567,8 @@ impl Program {
         // Slice-to-array conversions are lowered by acg. A generic caller can also require their std trait bound.
         // (and std's others that acg lowers: `[T; N]: TryFrom<Vec<T>>`, a reference to an array from one to a slice,
         // `Box<[T; N]>` from a boxed slice or a Vec)
-        if matches!(t, Ty::Array(..) | Ty::Ref(_, Ty::Array(..)) | Ty::Box(Ty::Array(..)))
+        if tr.starts_with("TryFrom")
+            && matches!(t, Ty::Array(..) | Ty::Ref(_, Ty::Array(..)) | Ty::Box(Ty::Array(..)))
             && let Some(source) = tr.strip_prefix("TryFrom").and_then(|r| r.trim().strip_prefix('<')).and_then(|r| r.strip_suffix('>'))
             && !self.user_traits.contains("TryFrom")
             && let Ok(file) = crate::parse::parse_file(&format!("type __TryFromSource = {source};"))
@@ -10860,7 +10862,7 @@ impl Program {
         }
         // The built-in AsRef<str> / AsRef<[T]> (strings, Vec, arrays, slices and references to them)
         // (core's `impl<T: ?Sized> AsRef<T> for !` and AsMut's: `!` has no value to call them on)
-        if t == Ty::Never && (tr.starts_with("AsRef") || tr.starts_with("AsMut")) && tr.contains('<') && !self.user_traits.contains(&tr[..5]) {
+        if matches!(t, Ty::Never) && (tr.starts_with("AsRef") || tr.starts_with("AsMut")) && tr.contains('<') && !self.user_traits.contains(&tr[..5]) {
             return true;
         }
         if tr.starts_with("AsRef") && tr.contains('<') {
