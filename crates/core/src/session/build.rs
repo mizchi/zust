@@ -6435,6 +6435,12 @@ impl Session {
                         }
                         return None;
                     }
+                    if !crates[i].lib && !crates[i].test && pms.is_empty() && own_spans.is_none() && exports_len == 0
+                        && std::env::var_os("ZUSTC_NO_SPLICE").is_none()
+                        && let Some(own) = messages::splice_print(before, &text, &body[..own_len], &dd)
+                    {
+                        return Some((own, String::new(), None));
+                    }
                     let edit = crate::macros::splice_expansion(before, &text, &body[..own_len], &dd, keep_lines, !pms.is_empty())?;
                     // (a proc macro's output, as when it expanded here: the hoisting looks for its marked lines)
                     if !pms.is_empty() && edit.text.contains(crate::lexer::PM_MARK) {

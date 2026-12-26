@@ -174,3 +174,138 @@ mod tests {
         assert!(!direct_calls(r#"wrapper! { println!("ok"); }"#));
     }
 }
+
+/// Reuse an expansion across one plain builtin message edit in a
+/// function that was copied verbatim. Other module items can invoke
+/// unrelated macros. Only used when there are no proc macros, spans
+/// or generated exports and the expansion context is unchanged.
+pub(super) fn splice_print(old: &str, new: &str, expanded: &str, deps: &str) -> Option<String> {
+    if old.len() > 256 * 1024 || new.len() > 256 * 1024 || expanded.len() > 512 * 1024 {
+        return None;
+    }
+    let (line, was, now) = edit(old, new)?;
+    if !was
+        .bytes()
+        .chain(now.bytes())
+        .all(|c| c.is_ascii_alphanumeric() || b" .,:_-".contains(&c))
+    {
+        return None;
+    }
+    let row = line.checked_sub(1)? as usize;
+    let statement = old.lines().nth(row)?;
+    let name = statement.trim_start().split_once('!')?.0;
+    if deps.contains(name) || !direct_calls(expanded) {
+        return None;
+    }
+    // The call must be a direct statement of an unannotated free
+    // function. Reject imports, macro definitions and any intervening
+    // token tree even if the expansion also happens to print a string.
+    let function = |s: &str, pos: usize| -> Option<usize> {
+        let mut open = vec![];
+        let toks = crate::lexer::tokenize(s.as_bytes());
+        let token = |i: usize| &s[toks[i].1..toks[i].2];
+        let mut start = None;
+        for (i, &(_, a, _)) in toks.iter().enumerate() {
+            let word = token(i);
+            let prev = if i == 0 { "" } else { token(i - 1) };
+            if a == pos {
+                let j = *open.first()?;
+                if open.len() != 1
+                    || token(j) != "{"
+                    || word != name
+                    || !matches!(prev, ";" | "{" | "}")
+                {
+                    return None;
+                }
+                let mut f = j;
+                while f != 0 && !matches!(token(f - 1), ";" | "{" | "}") {
+                    f -= 1;
+                }
+                if f + 3 >= j
+                    || token(f) != "fn"
+                    || toks[f + 1].0 != 0
+                    || token(f + 2) != "("
+                    || token(j - 1) != ")"
+                {
+                    return None;
+                }
+                start = Some(toks[f].1);
+            }
+            match word.strip_prefix("r#").unwrap_or(word) {
+                "macro" | "macro_rules" | "extern" | "use" | "macro_use" | "include" => {
+                    return None;
+                }
+                "{" | "[" | "(" => open.push(i),
+                "}" | "]" | ")" => {
+                    open.pop()?;
+                }
+                _ => {}
+            }
+        }
+        if !open.is_empty() {
+            return None;
+        }
+        start
+    };
+    let offset = old
+        .as_bytes()
+        .split(|c| *c == b'\n')
+        .take(row)
+        .map(|s| s.len() + 1)
+        .sum::<usize>();
+    let pos = offset + statement.len() - statement.trim_start().len();
+    let a = function(old, pos)?;
+    let shifted = expanded.len().checked_sub(old.len() - pos)?;
+    let b = function(expanded, shifted)?;
+    if old[a..] != expanded[b..] {
+        return None;
+    }
+    let at = shifted + statement.trim_start().find('"')? + 1;
+    let mut out = expanded.to_owned();
+    out.replace_range(at..at + was.len(), now);
+    Some(out)
+}
+
+#[cfg(test)]
+mod splice_tests {
+    use super::splice_print;
+    #[test]
+    fn a_message_in_an_unchanged_final_function_can_follow_unrelated_macros() {
+        let tail = "fn run() {\n    println!(\"before\");\n}\n";
+        let raw = format!("choose! {{ fn f() {{}} }}\n{tail}");
+        let expanded = format!("fn f() {{}}\n{tail}");
+        let edit = |s: &str| s.replace("before", "longer output");
+        assert_eq!(
+            splice_print(&raw, &edit(&raw), &expanded, "").unwrap(),
+            edit(&expanded)
+        );
+        assert!(splice_print(&raw, &edit(&raw), &expanded, "macro_rules! println {}").is_none());
+        for (old, exp) in [
+            (
+                format!("fn earlier() {{}}\n#[attr]\n{tail}"),
+                expanded.clone(),
+            ),
+            (
+                format!("fn earlier() {{}}\nwrapper! {{\n{tail}}}"),
+                expanded.clone(),
+            ),
+            (
+                format!("fn earlier() {{}}\nconst S: &str = r#\"\n{tail}\"#;"),
+                expanded.clone(),
+            ),
+            (format!("invoke! {{\n{tail}}}"), expanded.clone()),
+            (format!("use other::println;\n{tail}"), expanded.clone()),
+            (
+                format!("macro_rules! println {{}}\n{raw}"),
+                expanded.clone(),
+            ),
+            (
+                raw.clone(),
+                format!("macro_rules! println {{}}\n{expanded}"),
+            ),
+            (raw.clone(), expanded.replace("run", "run2")),
+        ] {
+            assert!(splice_print(&old, &edit(&old), &exp, "").is_none(), "{old}");
+        }
+    }
+}
