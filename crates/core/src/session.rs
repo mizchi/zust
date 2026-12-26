@@ -4937,7 +4937,9 @@ impl Session {
             let b = encode_program(0, &prog);
             let p = read_program(&b, 0).expect("internal: a program's encoding does not decode");
             let again = encode_program(0, &p);
-            let histogram = |b: &[u8]| b.iter().fold([0usize; 256], |mut h, &x| {
+            // The trailing checksum is order-sensitive. read_program has
+            // checked it, so compare just the header and encoded fields.
+            let histogram = |b: &[u8]| b[..b.len() - std::mem::size_of::<Key>()].iter().fold([0usize; 256], |mut h, &x| {
                 h[x as usize] += 1;
                 h
             });
