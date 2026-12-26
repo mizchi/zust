@@ -56,8 +56,10 @@ struct RuleBody {
 }
 
 impl RuleBody {
-    fn new(tokens: TokenStream) -> Self {
-        Self { tokens: std::cell::Cell::new(Some(tokens)), parsed: Default::default() }
+    fn new(tokens: TokenStream, eager: bool) -> Self {
+        let body = Self { tokens: std::cell::Cell::new(Some(tokens)), parsed: Default::default() };
+        if eager { let _ = body.as_slice(); }
+        body
     }
 }
 
@@ -4071,6 +4073,13 @@ fn bad_matcher<'a>(pat: &'a [Pt], seen: &mut Vec<&'a str>) -> bool {
 fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option<&mut Vec<Option<usize>>>) -> Result<Vec<Rule>, String> {
     let ts = TokenStream::from_str(inner).map_err(|e| format!("1:1: {e}"))?;
     let ts = edition_tokens(ts, inner, edition);
+    // parse_pt reports misplaced dollar groups and gated transcriber
+    // expressions even in unused arms. Defer only when every dollar
+    // starts an ordinary variable or repetition. Let the token parser
+    // distinguish comments, strings, and actual diagnostics otherwise.
+    let eager = memchr::memchr_iter(b'$', inner.as_bytes()).any(|i| {
+        !inner[i + 1..].trim_start().as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'('))
+    });
     let body: Vec<TokenTree> = ts.into_iter().collect();
     // (no rule, or one rustc rejects: noted, for the driver to read where it is)
     if body.is_empty() {
@@ -4105,7 +4114,7 @@ fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option
         if let Some(sites) = &mut lint_sites {
             sites.push((!unused::has_compile_error(t.stream())).then(|| m.span().byte_range().start));
         }
-        rules.push(Rule { pat, body: RuleBody::new(t.stream()), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition, external, site: None });
+        rules.push(Rule { pat, body: RuleBody::new(t.stream(), eager), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition, external, site: None });
         j += 4;
         if matches!(body.get(j), Some(TokenTree::Punct(p)) if p.as_char() == ';') {
             j += 1;
@@ -8377,7 +8386,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                     // (matcher) => {transcriber} ;
                     let TokenTree::Group(m) = &body[j] else { j += 1; continue };
                     let Some(TokenTree::Group(t)) = body.get(j + 3) else { break };
-                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: RuleBody::new(t.stream()), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition: 2021, external: false, site: None });
+                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: RuleBody::new(t.stream(), true), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition: 2021, external: false, site: None });
                     j += 4;
                     if let Some(TokenTree::Punct(p)) = body.get(j) {
                         if p.as_char() == ';' {
@@ -9565,6 +9574,20 @@ b"#"##, r#"b"a\nb""#),
             };
             assert_eq!(rendered(token_text.trim_end()), rendered(expected));
         }
+    }
+
+    #[test]
+    fn unused_transcribers_still_report_definition_errors() {
+        use super::*;
+        BAD_DEF.with(|bad| {
+            let save = bad.replace(false);
+            for body in ["$[count($i)]", "($ /*gap*/ [x])", "$  {count($i)}", "[$ $]"] {
+                let _ = parse_rules(&format!("() => {{}}; (unused) => {{ {body} }}"), 2021, false, None).unwrap();
+                assert!(bad.replace(false), "{body}");
+            }
+            let _ = parse_rules(r#"() => { "$[x]" }"#, 2021, false, None).unwrap();
+            assert!(!bad.replace(save));
+        });
     }
 
     #[test]
