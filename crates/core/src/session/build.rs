@@ -4996,6 +4996,39 @@ fn externs_of(
     externs
 }
 
+/// Undo one line inserted strictly inside a source segment. All following
+/// segments move in the joined text. Only continuations of the edited file
+/// move in the physical source. The caller compares the result to the old key.
+fn before_inserted_line(segs: &[(u32, u32, u32)], line: u32) -> Option<Vec<(u32, u32, u32)>> {
+    let next = segs.partition_point(|&(start, _, _)| start <= line);
+    let (start, file, _) = segs[next.checked_sub(1)?];
+    if start == line || segs.get(next).is_none_or(|s| s.0 <= line.saturating_add(1)) {
+        return None;
+    }
+    let mut old = segs.to_vec();
+    for (start, id, physical) in &mut old[next..] {
+        *start = start.checked_sub(1)?;
+        if *id == file {
+            *physical = physical.checked_sub(1).filter(|&n| n > 0)?;
+        }
+    }
+    Some(old)
+}
+
+#[test]
+fn undo_line_shifts_only_for_the_edited_source_file() {
+    let current = [(1, 0, 1), (10, 1, 1), (15, 0, 9), (20, 2, 1), (30, 0, 13)];
+    let old = before_inserted_line(&current, 4).unwrap();
+    assert_eq!(old, [(1, 0, 1), (9, 1, 1), (14, 0, 8), (19, 2, 1), (29, 0, 12)]);
+    let old = before_inserted_line(&current, 12).unwrap();
+    assert_eq!(old, [(1, 0, 1), (10, 1, 1), (14, 0, 9), (19, 2, 1), (29, 0, 13)]);
+    for line in [0, 1, 9, 10, 14, 30, u32::MAX] {
+        assert!(before_inserted_line(&current, line).is_none());
+    }
+    assert!(before_inserted_line(&[], 1).is_none());
+    assert!(before_inserted_line(&[(1, 0, 1), (7, 0, 1)], 3).is_none());
+}
+
 fn n_lines(s: &str) -> u32 {
     crate::newlines::count(s.as_bytes()) as u32
 }
@@ -6592,9 +6625,10 @@ impl Session {
                 }
                 if !builtin_reexports.is_empty() || expand_lines {
                     kh.add(&map.segs);
-                    // An include's call can move the physical lines without changing the text after loading.
                     if expand_lines {
-                        rk.add(&map.segs);
+                        // Includes can move physical lines independently of edits to the
+                        // loaded text. Require an exact segment key for either such input.
+                        rk.add(&map.included.is_empty());
                     } else {
                         rk.add(&map.segs.iter().map(|&(_, file, _)| file).collect::<Vec<_>>());
                     }
@@ -6654,7 +6688,12 @@ impl Session {
                 let pkey = key_hex(kh.finish());
                 // (the key of all but the text: a local crate's last text and expansion are for its next edit's (splice_expansion))
                 rk.add("splice");
-                let rkey = key_hex(rk.finish());
+                let splice_key = |segs: &[(u32, u32, u32)]| {
+                    let mut key = rk.clone();
+                    if expand_lines { key.add(segs); }
+                    key_hex(key.finish())
+                };
+                let rkey = splice_key(&map.segs);
                 let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
                 let cache_expansion = !self.opts.no_cache;
                 // (`--no-cache`: expanded again, also a proc macro's output, which may read files of its own)
@@ -6788,19 +6827,29 @@ impl Session {
                     let (exports_len, body) = rest.split_once('\n')?;
                     let (own_len, exports_len) = (own_len.parse::<usize>().ok()?, exports_len.parse::<usize>().ok()?);
                     let exports_start = body.len().checked_sub(exports_len)?;
-                    if rk != rkey || pk != k || own_len > exports_start || !body.is_char_boundary(own_len) || !body.is_char_boundary(exports_start) {
+                    let check_shift = rk != rkey && expand_lines && map.included.is_empty() && before.len() < text.len();
+                    if (rk != rkey && !check_shift) || pk != k || own_len > exports_start || !body.is_char_boundary(own_len) || !body.is_char_boundary(exports_start) {
                         if std::env::var_os("ZUSTC_SPLICE_LOG").is_some() {
                             eprintln!("splice {}: keys (rest {}, last {})", crates[i].name, rk == rkey, pk == k);
                         }
                         return None;
                     }
-                    if !crates[i].lib && !crates[i].test && pms.is_empty() && own_spans.is_none() && exports_len == 0
+                    if !check_shift && !crates[i].lib && !crates[i].test && pms.is_empty() && own_spans.is_none() && exports_len == 0
                         && std::env::var_os("ZUSTC_NO_SPLICE").is_none()
                         && let Some(own) = messages::splice_print(before, &text, &body[..own_len], &dd)
                     {
                         return Some((own, String::new(), None));
                     }
                     let edit = crate::macros::splice_expansion(before, &text, &body[..own_len], &dd, keep_lines, !pms.is_empty())?;
+                    if check_shift {
+                        // splice_expansion checked that no macro after the insertion
+                        // in this file can observe a moved line. Verify the previous
+                        // map and the entire remaining key with just this shift undone.
+                        let [e] = &edit.edits[..] else { return None };
+                        if e.old_len != 0 || e.lines != 1 || rk != splice_key(&before_inserted_line(&map.segs, e.line)?) {
+                            return None;
+                        }
+                    }
                     // (a proc macro's output, as when it expanded here: the hoisting looks for its marked lines)
                     if !pms.is_empty() && edit.text.contains(crate::lexer::PM_MARK) {
                         crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
