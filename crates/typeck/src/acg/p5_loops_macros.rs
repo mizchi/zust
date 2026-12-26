@@ -911,6 +911,16 @@ impl Cx<'_> {
 
     pub(crate) fn for_(&mut self, f: &Expr) -> R<V> {
         if let Expr::For(label, fpat, fexpr, fbody) = f {
+            // Evaluate a computed range once, then let the usual subslice
+            // path track the borrow for the duration of the loop.
+            if let Expr::Ref(mutable, inner) = strip_paren(fexpr)
+                && let Some((mut stmts, ix)) = self.call_range_index(strip_paren(inner))
+            {
+                let seq = Expr::Ref(*mutable, Box::new(ix));
+                stmts.push(Stmt::Expr(Expr::For(label.clone(), fpat.clone(), Box::new(seq), fbody.clone()), false));
+                let blk = self.keep_expr(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }));
+                return self.expr(blk, None);
+            }
             if let Some((base, rebuilt)) = self.for_temp_base(fexpr) {
                 let at = expr_start(fexpr);
                 let blk = Expr::Block(

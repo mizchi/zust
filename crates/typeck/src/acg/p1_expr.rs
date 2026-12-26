@@ -1457,7 +1457,7 @@ impl Cx<'_> {
     /// `tracks[item.range()].iter()`): the statement binding the range once, and the index of its written range
     pub(crate) fn call_range_index(&self, x: &Expr) -> Option<(Vec<Stmt>, Expr)> {
         // (a range a call gives, `&s[span.range()]` (aho-corasick's `impl Index<Span> for str`): evaluated once,
-        // `{ let __exr_rv = span.range(); &s[__exr_rv.start..__exr_rv.end] }`)
+        // `{ let range#value = span.range(); &s[range#value.start..range#value.end] }`)
         let Expr::Index(b, k, sp) = x else { return None };
         let (stmts, base, range) = self.call_range_parts(b, k)?;
         Some((stmts, Expr::Index(base, Box::new(range), *sp)))
@@ -1517,13 +1517,13 @@ impl Cx<'_> {
         let b = if self.pure_place(b) {
             Box::new(b.clone())
         } else if matches!(self.peek(b), Some(Ty::Ref(..))) {
-            stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rb".into(), None), None, Some(b.clone()), None, Default::default()));
-            Box::new(path_expr("__exr_rb"))
+            stmts.push(Stmt::Let(Pat::Ident(false, false, "range#base".into(), None), None, Some(b.clone()), None, Default::default()));
+            Box::new(path_expr("range#base"))
         } else {
             return None;
         };
-        let r = Self::range_fields(&self.prog.structs[base].name, &path_expr("__exr_rv"))?;
-        stmts.push(Stmt::Let(Pat::Ident(false, false, "__exr_rv".into(), None), None, Some(k.clone()), None, Default::default()));
+        let r = Self::range_fields(&self.prog.structs[base].name, &path_expr("range#value"))?;
+        stmts.push(Stmt::Let(Pat::Ident(false, false, "range#value".into(), None), None, Some(k.clone()), None, Default::default()));
         Some((stmts, b, r))
     }
 

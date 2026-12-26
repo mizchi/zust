@@ -1413,6 +1413,20 @@ fn keep_through_calls() {
     assert_eq!(check("fn first<'a>(_x: &u32, y: &'a u32) -> &'a u32 { y }\nfn main() {\n    let k = 1;\n    let x = first({ let v = &k; v }, &k);\n    println!(\"{}\", x);\n}\n"), vec![]);
 }
 
+#[test]
+fn computed_ranges_hold_the_borrow_through_comparisons_and_loops() {
+    let head = "fn r() -> std::ops::Range<usize> { 0..1 }\nfn main() {\n    let mut v = vec![1, 2];\n";
+    for body in [
+        "let _same = v[r()] == v[{ v.clear(); r() }];",
+        "let _same = v[..] == v[{ v.clear(); r() }];",
+        "for x in &v[r()] { v.clear(); println!(\"{}\", x); }",
+    ] {
+        errors_at(&format!("{head}    {body}\n}}"), &[(4, "E0502")], body);
+    }
+    let bad = "let _same = v[r()] == &v[..];";
+    errors_at(&format!("{head}    {bad}\n}}"), &[(4, "E0277")], bad);
+}
+
 /// A cast's type, with the regions written in it: `&x as &'static u32` borrows x for 'static
 #[test]
 fn casts() {
