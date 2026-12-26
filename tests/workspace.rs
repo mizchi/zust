@@ -61,6 +61,48 @@ fn adding_a_line_before_another_file_preserves_the_files_line_numbers() {
 }
 
 #[test]
+fn generic_formatter_uses_its_defining_crates_imports() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_fmt_scopes_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("fmtdep.rs"), r#"
+use std::fmt;
+pub struct Flag<T>(pub bool, pub T);
+impl<T> Flag<T> {
+    fn value(&self) -> bool { self.0 }
+}
+impl<T> fmt::Display for Flag<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.value().fmt(f)
+    }
+}
+"#).unwrap();
+    std::fs::write(dir.join("ext.rs"), r#"
+pub trait Fragment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result;
+}
+impl Fragment for bool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("extension")
+    }
+}
+"#).unwrap();
+    // Neither import extends into the formatter instantiated by this crate.
+    std::fs::write(dir.join("app.rs"), r#"
+use std::fmt::Debug;
+use ext::Fragment;
+fn main() { println!("{}", fmtdep::Flag(true, 0)); }
+"#).unwrap();
+    let spec = dir.join("workspace.txt");
+    std::fs::write(&spec, "lib fmtdep fmtdep.rs\nlib ext ext.rs\nbin app app.rs fmtdep ext\n").unwrap();
+    let crates = read_workspace(&spec).unwrap();
+    let mut session = Session::new(Options { no_cache: true, ..Options::default() });
+    session.build_workspace(&crates, &dir.join("target")).unwrap();
+    assert_eq!(run(&dir.join("target/app"), &dir, 0), ("true\n".into(), String::new(), Some(0)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn field_check_records_require_complete_renames_and_prior_success() {
     use zustc::session::{Options, Session, read_workspace};
     let dir = std::env::temp_dir().join(format!("zustc_field_changes_{}", std::process::id()));

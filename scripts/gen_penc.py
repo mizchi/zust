@@ -228,7 +228,20 @@ def impl_of(d):
         out.append('    }\n    fn pdec(r: &mut PRd) -> Option<Self> {\n')
         if not fs:
             out.append('        let _ = r;\n')
-        out.append(f'        Some({build(name, d["shape"], fs)})\n    }}\n}}\n')
+        if name == "Program":
+            # A '?' per field makes the error paths drop hundreds of
+            # partially initialized fields independently. Tuple decoders
+            # consume exactly the same sequence of fields as the writer.
+            out.append("        #[inline(never)]\n        fn group<T: PEnc>(r: &mut PRd) -> Option<T> { T::pdec(r) }\n")
+            for start in range(0, len(fs), 8):
+                slots = "_," * len(fs[start:start + 8])
+                out.append(f"        let g{start // 8}: ({slots}) = group(r)?;\n")
+            out.append(f"        Some({name} {{\n")
+            for i, (field, _) in enumerate(fs):
+                out.append(f"            {ident(field)}: g{i // 8}.{i % 8},\n")
+            out.append("        })\n    }\n}\n")
+        else:
+            out.append(f'        Some({build(name, d["shape"], fs)})\n    }}\n}}\n')
         return ''.join(out)
     vs = d['variants']
     assert len(vs) < 256, name

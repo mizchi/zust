@@ -1,6 +1,6 @@
 # Performance
 
-The KPIs were measured <!-- measured -->2026-12-26, ca466ee<!-- /measured --> by CI on each push to main (bench.yml runs
+The KPIs were measured <!-- measured -->2026-12-26, 2067440<!-- /measured --> by CI on each push to main (bench.yml runs
 `bench/ci_bench.py`, then `scripts/update_readme.py` writes them here and their summary in the
 [README](README.md#speed)). Times come from shared GitHub Actions runners and vary by about ±20%; the instruction
 counts (valgrind) do not. How to measure a change yourself: [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -13,19 +13,19 @@ In parentheses: the instruction count (valgrind), which does not vary with the r
 <!-- auto:kpi -->
 | KPI | gen1000 | gen5000 |
 |---|---:|---:|
-| cold build | 107 ms | 420 ms |
-| no-op build | 0.8 ms (0.4 M) | 0.8 ms (0.4 M) |
-| build after editing one function | 5.8 ms (176.3 M) | 9.3 ms (3.7 M) |
-| `check` | 1 ms (790.5 M) | 1 ms (3954.2 M) |
+| cold build | 129 ms | 532 ms |
+| no-op build | 0.7 ms (0.4 M) | 0.8 ms (0.4 M) |
+| build after editing one function | 1.9 ms (1.4 M) | 4.4 ms (3.4 M) |
+| `check` | 1 ms (3.0 M) | 1 ms (13.1 M) |
 | build cache on disk | 64.5 KiB | 282.1 KiB |
 | binary | 325.5 KiB | 1559.8 KiB |
-| cold build peak RSS | 49.6 MiB | 98.8 MiB |
+| cold build peak RSS | 51.3 MiB | 101.1 MiB |
 
 | zust-analyzer (zustc's own sources) | |
 |---|---:|
-| p50: definition, hover, completion, references, rename | 0.56 ms / 0.70 ms / 3.65 ms / 0.83 ms / 0.39 ms |
-| startup until indexed | 283 ms |
-| peak RSS | 408.2 MiB |
+| p50: definition, hover, completion, references, rename | 0.47 ms / 0.34 ms / 0.71 ms / 6.50 ms / 0.45 ms |
+| startup until indexed | 295 ms |
+| peak RSS | 360.9 MiB |
 <!-- /auto:kpi -->
 
 Every change is also measured on its own with `python3 bench/kpi_track.py`, so that small increases that add up stay
@@ -67,6 +67,67 @@ valgrind --tool=cachegrind --cachegrind-out-file="$work/counts" "$compiler" "$wo
 ```
 
 The dashboard uses the standard release build in `target/release`. Its measurements include that build's startup costs.
+
+### Building with profile-guided optimization
+
+On an x86-64 GNU/Linux host, build all three tools from one checkout with the same
+Rust toolchain and a locked training application.
+
+```sh
+rustup component add llvm-tools-preview
+rustup target add x86_64-unknown-linux-musl
+python3 scripts/build_profiled.py --static-cli
+export PATH="$PWD/target/profiled/bin:$PATH"
+```
+
+The script instruments the compiler, package manager and language server. It builds
+a small catalog application with native proc macros, rebuilds it after an edit,
+checks the output and exercises standalone Rust programs and editor queries. LLVM
+merges the resulting counters for a second release build. The script keeps the
+training project and its caches separate from existing projects. It can also run
+with `--offline` once Cargo has downloaded the locked dependencies.
+
+`--static-cli` selects a non-PIE, statically linked musl `zustc` for short-lived invocations.
+The profiled GNU builds of `zago` and `zust-analyzer` include their compiler libraries.
+Omit the flag to build all three executables with the GNU profile. The published
+tools go in `target/profiled/bin` by default. `--output DIR` puts them in `DIR/bin`.
+
+To compare these executables using the dashboard's standard paths, use a clean
+worktree of the same commit. The benchmark commands below need the usual
+dependencies, including Cachegrind, and may fetch the real-world fixtures.
+
+```bash
+work=$(mktemp -d)
+git worktree add --detach "$work/tree" HEAD
+mkdir -p "$work/tree/target/release"
+cp target/profiled/bin/{zustc,zago,zust-analyzer} "$work/tree/target/release/"
+(
+    cd "$work/tree"
+    unset CARGO_TARGET_DIR ZAGO
+    mkdir -p out
+    python3 bench/rustc_ratio.py measure --reps 3 --out "$work/ratios.json"
+    python3 bench/kpi_track.py profiled --dry-run \
+        --only gen5000,traits,crates,patterns,lsp,line-edits,rw-errors,rw-derive,rw-async,rw-service
+)
+git worktree remove "$work/tree"
+```
+
+Keep the build variant, CPU allocation and baseline commit with each result.
+Compare instruction counts and disk usage separately from elapsed times.
+
+A local run on 2026-12-26 used Rust 1.101.0 on a Ryzen 7 7700 with the compiler
+sources of `2067440aa` and `--static-cli`. Each of the 147 timed paths beat its
+rustc or Cargo counterpart with three repetitions on four logical CPUs. The
+smallest lead was the service cold build (5.70 s vs 6.60 s, 1.16×), followed by
+the workspace cold build (5.53 s vs 6.66 s, 1.20×). The workspace check took
+18.3 ms vs 73.4 ms. The native crate survey built 300 of 300 with these tools.
+
+On the same host, compared with a standard release of `39b8953a0`, the 28
+instruction counts in `kpi_track.py` fell by factors of 5.38× or more. The
+gen5000 cache file shrank from 2015.0 to 282.1 KiB. The counts include the
+loader, so the CLI comparison also reflects the change in linkage. These
+figures describe this profiled build. The default release and CI dashboard
+continue to use the normal Cargo profile.
 
 ## Against rustc, every week (real crates and apps included)
 

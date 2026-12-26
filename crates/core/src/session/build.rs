@@ -682,7 +682,8 @@ impl Session {
             pending.write(cache, root);
         }
         if let Some(cache) = edits && rep.fns_hit == 0 && let Some(sites) = a.inl.editable.get() {
-            cache.save(src, &obj, sites, &a.inl.literal_offsets.lock().unwrap());
+            let image = (cfg!(unix) && rep.linked && !self.opts.keep_obj && self.opts.linker.is_none()).then_some(output);
+            cache.save(src, &obj, sites, &a.inl.literal_offsets.lock().unwrap(), image);
         }
         // (a skipped link: `--keep-obj` still finds the object, and one left by an earlier `--keep-obj` or by an
         // older zustc goes)

@@ -23999,3 +23999,48 @@ fn main() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), "(1, 2) (300, 400) Some(600) Some(1400) Some(2) Some(60001) 600\n(300, 400) (7, 7)\n");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn scalar_formatting_and_unsized_keys_use_only_applicable_candidates() {
+    let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    let flag = include_str!("acg/scalar_fmt_scope.rs");
+    let lookup = include_str!("acg/unsized_key_deref.rs");
+    for source in [flag, lookup, include_str!("acg/emit_owned_callback.rs")] {
+        let ds = check(source);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+
+    let visible = flag.replace("use std::fmt::Display;", "use std::fmt::Display; use extension::Fragment;");
+    let ds = check(&visible);
+    assert!(ds.iter().any(|d| d.msg.contains("E0034")), "{ds:?}");
+    let explicit = visible.replace("self.value().fmt(f)", "Display::fmt(&self.value(), f)");
+    let ds = check(&explicit);
+    assert!(ds.is_empty(), "{ds:?}");
+
+    let explicit = lookup.replace("contains(&key)", "contains::<String>(&key)");
+    let ds = check(&explicit);
+    assert!(ds.iter().any(|d| d.msg.contains("E0277")), "{ds:?}");
+}
+
+#[test]
+fn a_callback_can_still_store_a_capture_borrow_in_a_reference_sink() {
+    let source = r#"
+trait Remember: Sized {
+    fn save<'a>(&'a self, dst: &mut Option<&'a Self>) {
+        *dst = Some(self);
+    }
+}
+impl Remember for String {}
+fn bad<'x>() -> Option<&'x String> {
+    let local = String::new();
+    Some(0).map(|_| {
+        let mut saved = None;
+        Remember::save(&local, &mut saved);
+        saved
+    }).unwrap()
+}
+fn main() {}
+"#;
+    let ds = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
+    assert!(ds.iter().any(|d| d.msg.contains("E0373")), "{ds:?}");
+}

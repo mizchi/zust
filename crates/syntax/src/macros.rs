@@ -1819,6 +1819,9 @@ fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>, edition: u16) 
                     return None;
                 }
             }
+            // Once the leading token passes its edition gate, expr_2021
+            // has the same boundaries and grouping rules as expr.
+            let kind = if kind == "expr_2021" { "expr" } else { kind };
             // expr / pat / stmt / meta: 次の区切りまで (グループの中は見ない)
             let mut n = 0;
             // (式: オペランドの後にオペランドが続いたら式は終わっている: `$($len:expr)+` の `1 2 3`)
@@ -2548,6 +2551,7 @@ type OriginMarks = Vec<(usize, OriginMark)>;
 struct SpanTranscription<'a> {
     template: Context,
     input: &'a dyn Fn(usize) -> TokenOrigin,
+    uniform: Option<TokenOrigin>,
     proc_input: Option<&'a dyn Fn(usize) -> Option<usize>>,
 }
 
@@ -2610,16 +2614,18 @@ impl DefinitionEditions<'_> {
         }
     }
 
-    fn input_token(&mut self, offset: usize, range: std::ops::Range<usize>, metavariable: Option<FragmentOrigin>) {
-        let at = range.start;
-        if self.locations.is_some() {
-            self.located(offset, range);
+    fn input_token(&mut self, offset: usize, range: Option<std::ops::Range<usize>>, metavariable: Option<FragmentOrigin>) {
+        if let Some(range) = &range && self.locations.is_some() {
+            self.located(offset, range.clone());
             if let Some((line, col)) = self.occurrence.take() {
                 self.marks.push((offset, OriginMark::Occurrence(line, col)));
             }
         }
         if let Some(spans) = &self.spans {
-            let mut origin = (spans.input)(at);
+            let mut origin = match range.as_ref() {
+                Some(r) => (spans.input)(r.start),
+                None => spans.uniform.expect("input offset or uniform context"),
+            };
             match metavariable {
                 // A substituted path or identifier is parsed at its template occurrence.
                 Some(FragmentOrigin::PathOrIdent) => {
@@ -2630,7 +2636,7 @@ impl DefinitionEditions<'_> {
                 None => {}
             }
             self.marks.push((offset, OriginMark::Token(origin)));
-            if let Some(input) = spans.proc_input.and_then(|locate| locate(at)) {
+            if let Some(input) = spans.proc_input.and_then(|locate| locate(range?.start)) {
                 self.marks.push((offset, OriginMark::ProcInput(input)));
             }
         }
@@ -2675,9 +2681,16 @@ fn tt_text_with_editions(
     // Both delimiters of a group come from the same span.
     let input = editions.as_deref_mut()
         .filter(|ed| ed.spans.is_some() || ed.locations.is_some())
-        .map(|ed| {
-            let range = t.span().byte_range();
-            let bounds = (range.start, range.end);
+        .and_then(|ed| {
+            // A uniform input with no source locations needs only its
+            // context. Preserve separate marks for every token and both
+            // delimiters, including changes made by metavariable hygiene.
+            let range = if ed.spans.as_ref().is_some_and(|s| s.uniform.is_some()) {
+                None
+            } else {
+                Some(t.span().byte_range())
+            };
+            let bounds = range.as_ref().map(|r| (r.start, r.end));
             ed.input_token(out.len(), range, metavariable);
             bounds
         });
@@ -2718,9 +2731,10 @@ fn tt_text_with_editions(
                     out.push_str(") ");
                 }
             }
-            if !c.is_empty() && let (Some((_, end)), Some(editions)) = (input, editions) {
+            if !c.is_empty() && let Some(editions) = editions {
                 // The delimiter is one ASCII byte at the end of the group's span.
-                editions.input_token(out.len(), end.saturating_sub(1)..end, metavariable);
+                let close = input.map(|(_, end)| end.saturating_sub(1)..end);
+                editions.input_token(out.len(), close, metavariable);
             }
             out.push_str(c);
             out.push(' ');
@@ -4157,20 +4171,21 @@ fn brackets(s: &[u8], toks: &[(u8, usize, usize)]) -> (Vec<usize>, Vec<u32>) {
 // Checks of individual macro arguments and definitions only need the
 // delimiter pairs. Avoid allocating and filling a depth table for them.
 fn bracket_tables<const DEPTH: bool>(s: &[u8], toks: &[(u8, usize, usize)]) -> (Vec<usize>, Vec<u32>) {
-    let (close, depth, _) = indexed_brackets::<DEPTH, false>(s, toks);
+    let (close, depth, _, _) = indexed_brackets::<DEPTH, false, false>(s, toks);
     (close, depth)
 }
 
 // Expansion consults the same scopes for exported macros, standard macros and
 // module_path! on each round. Collect their entry points as the brackets are
 // paired, including the openers of the groups enclosing each import or module.
-fn indexed_brackets<const DEPTH: bool, const IMPORTS: bool>(
+fn indexed_brackets<const DEPTH: bool, const IMPORTS: bool, const CALLS: bool>(
     s: &[u8], toks: &[(u8, usize, usize)],
-) -> (Vec<usize>, Vec<u32>, Vec<usize>) {
+) -> (Vec<usize>, Vec<u32>, Vec<usize>, Vec<usize>) {
     let mut close = vec![usize::MAX; toks.len()];
     let mut depth = if DEPTH { vec![0u32; toks.len()] } else { vec![] };
     let mut st: Vec<usize> = vec![];
     let mut sites = vec![];
+    let mut calls = vec![];
     // Only this prefix of the current stack has already been emitted.
     let mut emitted = 0;
     for (k, t) in toks.iter().enumerate() {
@@ -4200,10 +4215,13 @@ fn indexed_brackets<const DEPTH: bool, const IMPORTS: bool>(
                 if IMPORTS { emitted = emitted.min(st.len()); }
                 if DEPTH { depth[k] = st.len() as u32; }
             }
+            // Keep candidates in source order, including nested invocations.
+            // The token after the bang has no known matching close yet.
+            b'!' if CALLS && k > 0 && k + 1 < toks.len() && toks[k - 1].0 == 0 => calls.push(k - 1),
             _ => {}
         }
     }
-    (close, depth, sites)
+    (close, depth, sites, calls)
 }
 
 /// The second argument of matches! is a pattern up to its guard.
@@ -6871,10 +6889,10 @@ fn expand_joined(
             || may_have_std_aliases && (may_import_as_stringify(&text) || origins.track_file || !source_lines.is_empty());
         // Rounds without imports need only the brackets. When tracking module_path!
         // we always build the standard aliases and the module sites together.
-        let (close, depth, sites) = if need_aliases || need_std {
-            indexed_brackets::<true, true>(b, toks)
+        let (close, depth, sites, calls) = if need_aliases || need_std {
+            indexed_brackets::<true, true, true>(b, toks)
         } else {
-            indexed_brackets::<true, false>(b, toks)
+            indexed_brackets::<true, false, true>(b, toks)
         };
         let aliases = if need_aliases {
             MacroAliases::from_sites(&text, toks, &close, crate_module, MacroSources::Exported {
@@ -6907,12 +6925,10 @@ fn expand_joined(
         let mut generated_definitions: Vec<(String, usize, usize)> = vec![];
         let mut i = 0;
         let n = toks.len();
-        while i + 2 < n {
-            // (most tokens are no call: on to the next `name!(..)` in one tight loop)
-            match (i..n - 2).find(|&j| toks[j].0 == 0 && toks[j + 1].0 == 1 && b[toks[j + 1].1] == b'!' && close[j + 2] != usize::MAX) {
-                Some(j) => i = j,
-                None => break,
-            }
+        // Skip calls inside ranges already consumed by a preceding expansion.
+        for candidate in calls {
+            if candidate < i || close[candidate + 2] == usize::MAX { continue; }
+            i = candidate;
             while eager_args.last().is_some_and(|&(end, _)| i >= end) {
                 eager_args.pop();
             }
@@ -7293,6 +7309,9 @@ fn expand_joined(
                                 spans: template_context.map(|template| SpanTranscription {
                                     template,
                                     input: &input_span,
+                                    uniform: origins.spans.as_ref()
+                                        .filter(|_| !track_locations && origins.proc_inputs.is_empty())
+                                        .and_then(|s| s.uniform_origin(args_start, toks[ge].1)),
                                     proc_input: (!origins.proc_inputs.is_empty()).then_some(&proc_input as &dyn Fn(usize) -> Option<usize>),
                                 }),
                                 marks: Vec::new(),
@@ -9881,6 +9900,27 @@ const VALUE: V = include!("value.rs");
     }
 
     #[test]
+    fn input_contexts_match_transcription_with_locations() {
+        let src = r#"
+            macro_rules! pass { ($($x:tt)*) => { $($x)* } }
+            macro_rules! apply { ($f:path, $e:expr) => { pass!($f($e, [3])) } }
+            fn f() { pass!(let _ = ("あ", [1, 2]);); apply!(g, (1, 2)); }
+        "#;
+        let cfg = crate::cfg::CfgSet { edition: 2021, ..Default::default() };
+        let (text, spans) = expand_with_spans(src, &cfg, &[], None).unwrap();
+        let mut full = MacroSpans::new(2021).with_locations();
+        let (expected, _) = expand_with_alias_hint(src, Some(&cfg), &[], None, false, true,
+            Some(&mut full), None, None).unwrap();
+        let text = text.unwrap();
+        assert_eq!(text, expected.unwrap());
+        assert!(text.contains("あ"));
+        assert!(full.has_proc_locations());
+        for i in 0..text.len() {
+            assert_eq!(spans.at(i), full.at(i), "offset {i}");
+        }
+    }
+
+    #[test]
     fn mixed_edition_call_spans_keep_their_template_and_input_origins() {
         let definitions = r#"
             #[macro_export] macro_rules! literal { () => { std::env::set_var("k", "v") }; }
@@ -9970,10 +10010,20 @@ const VALUE: V = include!("value.rs");
     }
 
     #[test]
+    fn bracket_index_finds_nested_invocations_in_order() {
+        let text = r##"outer!(inner![]); n != 0; let s = "ignored!()"; next!{} open!( last!"##;
+        let tokens = crate::lexer::tokenize(text.as_bytes());
+        let (close, _, _, calls) = indexed_brackets::<true, false, true>(text.as_bytes(), &tokens);
+        let names = calls.into_iter().filter(|&i| close[i + 2] != usize::MAX)
+            .map(|i| &text[tokens[i].1..tokens[i].2]).collect::<Vec<_>>();
+        assert_eq!(names, ["outer", "inner", "next"]);
+    }
+
+    #[test]
     fn bracket_index_keeps_modules_and_ancestors_of_imports() {
         let text = "mod a { fn f() { f(x); { use std::stringify as s; } } mod b {} extern crate self as app; }";
         let tokens = crate::lexer::tokenize(text.as_bytes());
-        let (close, depth, sites) = indexed_brackets::<true, true>(text.as_bytes(), &tokens);
+        let (close, depth, sites, _) = indexed_brackets::<true, true, true>(text.as_bytes(), &tokens);
         assert_eq!((close, depth), brackets(text.as_bytes(), &tokens));
         let names = sites.iter().map(|&i| &text[tokens[i].1..tokens[i].2]).collect::<Vec<_>>();
         assert_eq!(names, ["{", "{", "{", "use", "{", "extern"]);
@@ -10584,6 +10634,19 @@ fn g() { include_str!(path!()); env!(path!()); stringify!(include!(path!())); }
         assert!(norm.contains("concat!(\"{n}\")"), "{norm}");
         assert!(norm.contains("k__mh=>format!(\"{k__mh:.w__mh$}\")+&format!(\"{n}\")"), "{norm}");
         assert!(crate::parse::parse_file(&out).is_ok(), "{norm}");
+    }
+
+    #[test]
+    fn legacy_expression_repetitions_preserve_array_lengths() {
+        let src = r#"
+            macro_rules! array { ($t:ty) => { size_of::<$t>() }; }
+            macro_rules! sizes { ($($n:expr_2021)+) => { [$(array!([u8; $n])),+] }; }
+            fn main() { let _ = sizes!(1 2 3); }
+        "#;
+        for result in [expand(src), expand_reference(src)] {
+            let text = result.unwrap().unwrap();
+            assert_eq!(text.matches("size_of").count(), 3, "{text}");
+        }
     }
 
     #[test]

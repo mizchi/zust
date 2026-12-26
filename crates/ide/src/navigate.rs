@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use zust_syntax::fxhash::{FxMap, FxSet};
 use zust_syntax::lexer::tokenize_compact;
+use zust_syntax::key::{Key, text_key};
 use crate::symbols::{SymKind, Symbol, LineIndex};
 
 mod library_cache;
@@ -130,6 +131,26 @@ pub struct FileIndex {
     features: Option<Vec<String>>,
     /// When slim: the hashes of the names of the identifiers that occur (sorted; for choosing the files to reload when searching references)
     names: Vec<u64>,
+    /// Only workspace files retain metadata to restore the same source.
+    retained: Option<Box<Retained>>,
+}
+
+// Positions used with a token stream. Keep them separate so that a slim
+// file never exposes token positions without their corresponding tokens.
+struct Retained {
+    key: Key,
+    use_at: Vec<usize>,
+    cfg_sites: Vec<u32>,
+    macros: Vec<(usize, usize)>,
+}
+
+#[inline(always)]
+fn record_ident(map: &mut FxMap<String, Vec<u32>>, name: &str, i: usize) {
+    if let Some(ids) = map.get_mut(name) {
+        ids.push(i as u32);
+    } else {
+        map.insert(name.to_string(), vec![i as u32]);
+    }
 }
 
 /// A position in a file (ws index, byte range of the name)
@@ -425,11 +446,7 @@ impl FileIndex {
                 _ => {}
             }
             if !LIBRARY {
-                if let Some(ids) = idents.get_mut(name) {
-                    ids.push(i as u32);
-                } else {
-                    idents.insert(name.to_string(), vec![i as u32]);
-                }
+                record_ident(&mut idents, name, i);
             }
         });
         let mut defs = Vec::with_capacity(syms.len());
@@ -525,7 +542,7 @@ impl FileIndex {
             }
         }
         walk(&text, syms, "", &Arc::from(""), &Arc::from(module.clone()), &[], &mut defs);
-        let mut f = FileIndex { lines: Default::default(), positions: Default::default(), locals: Default::default(), text, lib: false, in_src: true, krate: 0, module, defs, toks, idents, cfg_sites, uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], impls: vec![], derives: vec![], inactive: vec![], features: None };
+        let mut f = FileIndex { lines: Default::default(), positions: Default::default(), locals: Default::default(), text, lib: false, in_src: true, krate: 0, module, defs, toks, idents, cfg_sites, uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], retained: None, impls: vec![], derives: vec![], inactive: vec![], features: None };
         (f.uses, f.use_at) = f.collect_uses(&imports, false).into_iter().map(|(a, b, c)| ((a, b), c)).unzip();
         let public = f.collect_uses(&imports, true);
         f.use_syms = f.collect_use_syms(&public);
@@ -542,6 +559,15 @@ impl FileIndex {
     /// Rebuilds name_ix (when defs changed)
     fn index_names(&mut self) {
         self.positions.take();
+        // The list is complete at this point or after dropping cfg items.
+        if !self.lib {
+            self.defs.shrink_to_fit();
+            for def in &mut self.defs {
+                def.params.shrink_to_fit();
+                def.ty.shrink_to_fit();
+                def.name.shrink_to_fit();
+            }
+        }
         let mut v: Vec<(u64, u32)> = self.defs.iter().enumerate().map(|(i, d)| (name_hash(&d.name), i as u32)).collect();
         v.sort_unstable();
         v.shrink_to_fit();
@@ -682,25 +708,63 @@ impl FileIndex {
         }
         *self.locals.get_mut().unwrap() = LocalLookups::default();
         self.positions.take();
+        if self.lib {
+            self.cfg_sites = vec![];
+            self.macros = vec![];
+            self.use_at = vec![];
+        } else {
+            self.retained = Some(Box::new(Retained {
+                key: text_key(self.text.as_bytes()),
+                use_at: std::mem::take(&mut self.use_at),
+                cfg_sites: std::mem::take(&mut self.cfg_sites),
+                macros: std::mem::take(&mut self.macros),
+            }));
+        }
         self.text = String::new();
         self.toks = vec![];
         self.idents = FxMap::default();
-        self.cfg_sites = vec![];
-        self.macros = vec![];
-        self.use_at = vec![];
         self.uses.shrink_to_fit();
         self.defs.shrink_to_fit();
         self.slim = true;
     }
 
-    /// One holding only the text of a library file (used by hover / signatureHelp to read signatures and doc comments; the definitions
-    /// of the original index are used, so neither a token list nor definitions are made)
+    /// Only the text, used with the original index to read signatures,
+    /// doc comments and positions without producing a new token stream.
     pub fn text_only(&self, text: String) -> FileIndex {
-        FileIndex { lines: Default::default(), positions: Default::default(), locals: Default::default(), text, lib: self.lib, in_src: self.in_src, krate: self.krate, module: self.module.clone(), defs: vec![], toks: vec![], idents: FxMap::default(), cfg_sites: vec![], uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], impls: vec![], derives: vec![], inactive: vec![], features: None }
+        FileIndex { lines: Default::default(), positions: Default::default(), locals: Default::default(), text, lib: self.lib, in_src: self.in_src, krate: self.krate, module: self.module.clone(), defs: vec![], toks: vec![], idents: FxMap::default(), cfg_sites: vec![], uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], retained: None, impls: vec![], derives: vec![], inactive: vec![], features: None }
     }
 
     /// A slim file rebuilt from its text (same module and crate)
     pub fn reload(&self, text: String) -> FileIndex {
+        if let Some(saved) = &self.retained && saved.key == text_key(text.as_bytes()) {
+            // The token positions, imports, definitions and cfg decisions
+            // belong to exactly this text. Rebuild only the dropped tables.
+            let mut f = self.text_only(text);
+            f.toks = tokenize_compact(f.text.as_bytes());
+            f.idents.reserve(f.toks.len() / 20);
+            for (i, &(kind, at, end)) in f.toks.iter().enumerate() {
+                if kind == 0 {
+                    let name = &f.text[at as usize..end as usize];
+                    record_ident(&mut f.idents, name, i);
+                }
+            }
+            f.defs = self.defs.clone();
+            for d in &mut f.defs {
+                d.pos = [0; 4];
+            }
+            f.name_ix = self.name_ix.clone();
+            f.owner_ix = self.owner_ix.clone();
+            f.uses = self.uses.clone();
+            f.use_at = saved.use_at.clone();
+            f.use_syms = self.use_syms.clone();
+            f.macros = saved.macros.clone();
+            f.cfg_sites = saved.cfg_sites.clone();
+            f.impls = self.impls.clone();
+            f.derives = self.derives.clone();
+            f.inactive = self.inactive.clone();
+            f.features = self.features.clone();
+            return f;
+        }
         let mut f = FileIndex::new(text, self.module.clone());
         f.lib = self.lib;
         f.in_src = self.in_src;
@@ -1128,6 +1192,10 @@ impl FileIndex {
             + self.derives.iter().map(|(a, b, _)| a.capacity() + b.capacity() + 56).sum::<usize>()
             + self.positions.get().map_or(0, |p| (p.names.capacity() * 2 + p.items.capacity() * 3) * std::mem::size_of::<usize>())
             + self.names.capacity() * 8
+            + self.retained.as_ref().map_or(0, |s| {
+                std::mem::size_of::<Retained>() + s.cfg_sites.capacity() * 4
+                    + (s.macros.capacity() * 2 + s.use_at.capacity()) * std::mem::size_of::<usize>()
+            })
             + self.module.capacity() * 24;
         (defs, body, other)
     }
@@ -1345,9 +1413,16 @@ impl FileIndex {
         }
         let binding = self.idents.get(name).and_then(|indices| {
             let before = indices.partition_point(|&i| (i as usize) < k);
-            let prev = indices[..before].iter().rev().copied().find(|&i| self.is_bind(i as usize))? as usize;
+            let prior = &indices[..before];
+            if prior.is_empty() {
+                return None;
+            }
+            // A popular method can have thousands of uses in earlier
+            // functions. None of those can bind this token.
             let f = self.enclosing_fn(self.toks[k].1 as usize)?;
-            if (self.toks[prev].1 as usize) < f.start { return None; }
+            prior.iter().rev()
+                .take_while(|&&i| self.toks[i as usize].1 as usize >= f.start)
+                .find(|&&i| self.is_bind(i as usize))?;
             self.live(k).into_iter().rev().find(|&j| self.tok(j) == name && j != k)
         });
         self.locals.lock().unwrap().bindings.insert(k, binding);
@@ -2530,17 +2605,29 @@ fn reexport(ws: &[&FileIndex], file: usize, m: &[String], name: &str, cands: &[(
 
 /// The references of the identifier at off (the identifiers of the same name that resolve to the same definition). If include_decl, the definition's name is included too
 pub fn references(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool, load: Load) -> Vec<Loc> {
-    if !IN_SNAPSHOT.get() {
+    if !IN_SNAPSHOT.get() && !SLIM_REFERENCES.get() {
         return references_in(ws, file, off, include_decl, load, None);
     }
     // The client often follows a find-references request with a rename.
-    // A snapshot contains the exact same ordered workspace, and excludes
-    // workspace files whose text would need to be loaded on demand.
+    // Positions refer to the same ordered workspace, including any slim
+    // files whose stamps the analyzer revalidated before the request.
     let key = (file, off, include_decl);
     if let Some(v) = REFERENCES.with(|r| r.borrow().by_position.get(&key).cloned()) {
         return v;
     }
-    let v = references_in(ws, file, off, include_decl, load, None);
+    // A transient read error must not cache an incomplete list.
+    let complete = std::cell::Cell::new(true);
+    let read = |i| {
+        let file = load(i);
+        if file.is_none() {
+            complete.set(false);
+        }
+        file
+    };
+    let v = references_in(ws, file, off, include_decl, &read, None);
+    if !complete.get() {
+        return v;
+    }
     REFERENCES.with(|r| {
         let mut r = r.borrow_mut();
         // Bound both the number and the total size of the posting lists.
@@ -2560,7 +2647,7 @@ pub fn highlights(ws: &[&FileIndex], file: usize, off: usize, load: Load) -> Vec
     // Highlights are the current file's slice of a reference list that
     // includes declarations. Only reuse a list from this exact snapshot.
     // A shorthand can still add a second set of locations below.
-    let cached = if IN_SNAPSHOT.get() && !ws[file].lib {
+    let cached = if (IN_SNAPSHOT.get() || SLIM_REFERENCES.get()) && !ws[file].lib {
         REFERENCES.with(|r| r.borrow().by_position.get(&(file, off, true)).map(|all| {
             all.iter().copied().filter(|l| l.file == file).collect()
         }))
@@ -3783,9 +3870,29 @@ thread_local! {
     static DEFINITIONS: RefCell<Definitions> = RefCell::new(FxMap::default());
     static REFERENCES: RefCell<ReferenceLists> = RefCell::new(ReferenceLists::default());
     static IN_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SLIM_REFERENCES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Lookups {
+    /// Reuse only completed reference lists for a verified workspace with
+    /// slim files. The set of files reloaded for name resolution varies
+    /// with the query, so intermediate results must stay local to it.
+    pub fn query_slim<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        struct Scope;
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                SLIM_REFERENCES.set(false);
+                REFERENCES.with(|r| r.take());
+            }
+        }
+        REFERENCES.with(|m| *m.borrow_mut() = std::mem::take(&mut self.references));
+        SLIM_REFERENCES.set(true);
+        let _scope = Scope;
+        let result = f();
+        self.references = REFERENCES.with(|m| m.take());
+        result
+    }
+
     pub fn query<T>(&mut self, f: impl FnOnce() -> T) -> T {
         struct Scope;
         impl Drop for Scope {
@@ -5299,6 +5406,21 @@ mod tests {
     }
 
     #[test]
+    fn local_candidates_do_not_cross_function_boundaries() {
+        let src = r#"
+            fn first(code: i32) { emit(code); }
+            fn second() { get().code(); emit(code); }
+            fn third() { get().code(); let code = 42; emit(code); }
+        "#;
+        let f = FileIndex::new(src.into(), vec![]);
+        let ids = &f.idents["code"];
+        let local = |n: usize| f.local(ids[n] as usize, "code");
+        assert_eq!(local(1), Some(ids[0] as usize));
+        assert_eq!(local(3), None);
+        assert_eq!(local(6), Some(ids[5] as usize));
+    }
+
+    #[test]
     fn local_scan_resumes_only_after_complete_patterns() {
         let src = r#"
             fn first((x, y): (u8, u8), rest: &[Option<u8>]) {
@@ -5328,6 +5450,62 @@ mod tests {
         for k in (0..n).chain((0..n).rev()).chain((0..n * 3).map(|i| i * 43 % n)) {
             assert_eq!(file.live(k), expected[k], "token {k}: {}", file.tok(k));
         }
+    }
+
+    #[test]
+    fn slim_reload_restores_token_positions_only_for_matching_source() {
+        let src = r#"
+            use crate::inner::Widget as Alias;
+            macro_rules! example { () => { Widget } }
+            #[cfg(feature = "on")] #[derive(Debug)] struct Node { field: Alias }
+            #[cfg(feature = "off")] struct Hidden;
+            impl Node { fn get(self) -> Alias { self.field } }
+        "#;
+        let make = |text: &str| {
+            let mut f = FileIndex::new(text.into(), vec!["inner".into()]);
+            f.apply_cfg(vec!["on".into()]);
+            f
+        };
+        let mut f = make(src);
+        f.make_slim();
+        for s in [src.to_string(), src.replace("Node", "Leaf"), src.replace("on", "no")] {
+            let expected = make(&s);
+            let got = f.reload(s);
+            assert_eq!(got.toks, expected.toks);
+            assert_eq!(got.idents, expected.idents);
+            assert_eq!(got.cfg_sites, expected.cfg_sites);
+            assert_eq!(got.inactive, expected.inactive);
+            assert_eq!(got.macros, expected.macros);
+            assert_eq!(got.use_at, expected.use_at);
+            assert_eq!(got.uses, expected.uses);
+            assert_eq!(got.impls, expected.impls);
+            assert_eq!(got.derives, expected.derives);
+            assert_eq!(got.name_ix, expected.name_ix);
+            assert_eq!(got.owner_ix, expected.owner_ix);
+            assert!(got.defs.iter().all(|d| d.pos == [0; 4]));
+        }
+    }
+
+    #[test]
+    fn slim_reference_lists_require_successful_reloads() {
+        let root = FileIndex::new("pub struct Node;".into(), vec![]);
+        let text = "fn f(_: Node) {}";
+        let mut other = FileIndex::new(text.into(), vec![]);
+        other.make_slim();
+        let ws = [&root, &other];
+        let mut snapshot = Lookups::default();
+        let at = root.text.find("Node").unwrap();
+        let find = |load: Load| references(&ws, 0, at, true, load);
+        let fresh = |_: usize| Some(Rc::new(other.reload(text.into())));
+        let expected = find(&fresh);
+        assert!(expected.iter().any(|r| r.file == 1));
+        assert_ne!(snapshot.query_slim(|| find(&|_| None)), expected);
+        assert!(snapshot.references.by_position.is_empty());
+        assert_eq!(snapshot.query_slim(|| find(&fresh)), expected);
+        assert_eq!(snapshot.query_slim(|| find(&|_| panic!("already loaded"))), expected);
+        assert_ne!(find(&|_| None), expected);
+        assert!(snapshot.definitions.is_empty());
+        assert!(snapshot.workspace_names.is_none());
     }
 
     #[test]
