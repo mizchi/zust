@@ -66,12 +66,21 @@ fn sysv_va_entry(params: &[crate::ir::Type], aggregate: u8, sret: bool) -> R<Vec
 }
 
 /// Turns the record into machine code and makes a Blob
-pub(super) fn lower_blob(a: &Analysis, c: acg::Compiled, req: Vec<u32>) -> R<(Blob, Vec<u32>)> {
+pub(super) fn lower_blob(a: &Analysis, id: u32, c: acg::Compiled, req: Vec<u32>) -> R<(Blob, Vec<u32>)> {
     if let Some(body) = &c.naked {
         let (code, relocs) = assemble_naked(&body.text, &body.symbols)?;
         return Ok((c.into_blob(code, relocs, vec![])?, req));
     }
-    let (code, relocs, traps) = crate::lower::lower_with_preference(&c.rec, &c.late, a.prog.opt, a.cl, a.backend_id == super::MIXED_X86)?;
+    let mut literals = Vec::new();
+    let (code, relocs, traps) = crate::lower::lower_tracking(&c.rec, &c.late, a.prog.opt, a.cl, a.backend_id == super::MIXED_X86, &mut literals)?;
+    if !c.rec.literals.is_empty() {
+        if literals.is_empty() || c.va_start.is_some() {
+            // One instance can use a different backend or a variadic shim.
+            // Its source locations must not be used by other instances.
+            literals = c.rec.literals.iter().map(|&(_, l, c)| (l, c, usize::MAX)).collect();
+        }
+        a.inl.emitted_literals.lock().unwrap().insert(id, literals);
+    }
     let mut code = code;
     let mut relocs = relocs;
     let mut traps = traps;
@@ -164,7 +173,10 @@ impl Session {
         }
         // A worker sends one record per compiled function. Tag 0 carries a
         // blob, 1 an error, 2 a blob with the editable message slots
-        // recorded during lowering. Child writes to the mutex are private.
+        // recorded during lowering, 3 a blob with literal positions.
+        // The two uses are disjoint (workspace and standalone).
+        // Child writes to the mutex are private.
+        let track_literals = !a.inl.editable.is_empty();
         let track_messages = !a.inl.messages.is_empty();
         let mut kids = vec![];
         for k in 0..jobs {
@@ -205,8 +217,9 @@ impl Session {
                                 crate::build_cache::encode_blob(&b, &a.prog, &*g, &mut e);
                             }
                             let slots = track_messages.then(|| a.inl.emitted_messages.lock().unwrap());
-                            let slots = slots.as_deref().filter(|v| !v.is_empty());
-                            buf.push(if slots.is_some() { 2 } else { 0 });
+                            let emitted = track_literals.then(|| a.inl.emitted_literals.lock().unwrap().remove(&ids[i])).flatten();
+                            let slots = emitted.as_ref().or_else(|| slots.as_deref().filter(|v| !v.is_empty()));
+                            buf.push(if emitted.is_some() { 3 } else if slots.is_some() { 2 } else { 0 });
                             crate::build_cache::put_uv(&mut buf, e.len() as u64);
                             if let Some(slots) = slots {
                                 crate::build_cache::put_uv(&mut buf, slots.len() as u64);
@@ -243,7 +256,7 @@ impl Session {
             'records: while r.pos < d.len() {
                 let (Some(i), Some(tag), Some(n)) = (r.uv(), r.u8(), r.uv()) else { break };
                 let mut slots = Vec::new();
-                if tag == 2 {
+                if matches!(tag, 2 | 3) {
                     let Some(count) = r.uv() else { break };
                     for _ in 0..count {
                         let (Some(line), Some(root), Some(index)) = (r.uv(), r.uv(), r.uv()) else { break 'records };
@@ -251,7 +264,10 @@ impl Session {
                     }
                 }
                 let Some(body) = r.take(n as usize) else { break };
-                if !slots.is_empty() {
+                if tag == 3 {
+                    let Some(&id) = ids.get(i as usize) else { break };
+                    a.inl.emitted_literals.lock().unwrap().insert(id, slots);
+                } else if !slots.is_empty() {
                     a.inl.emitted_messages.lock().unwrap().extend(slots);
                 }
                 let v = if tag == 1 { Err(String::from_utf8_lossy(body).into_owned()) } else { Ok(body.to_vec()) };
@@ -516,9 +532,12 @@ impl Session {
         Ok(object)
     }
 
-    fn build_output(&mut self, src: &str, tm: &mut Timer) -> R<(Analysis, Vec<u8>, BuildReport)> {
+    fn build_output(&mut self, src: &str, tm: &mut Timer, editable: bool) -> R<(Analysis, Vec<u8>, BuildReport)> {
         let mut rep = BuildReport::default();
-        let a = self.analyze(src).map_err(|e| self.analysis_error_location(src, e))?;
+        let mut a = self.analyze(src).map_err(|e| self.analysis_error_location(src, e))?;
+        if editable && !a.archive && native_libs(&a.src, &a.items, &self.opts.lib_dirs).is_empty() {
+            a.inl.editable = literals::candidates(src, &a.src);
+        }
         rep.items_parsed = a.n_parsed;
         tm.lap("front", format!("{} items, {} parsed", a.items.len(), a.n_parsed));
         // (a name a constant's or a static's value writes that resolves to nothing, E0425 / E0433, before the code that
@@ -549,7 +568,7 @@ impl Session {
         }
         let t0 = now_ns();
         let mut tm = Timer { on: self.opts.time, last: t0, start: t0 };
-        let (_, bytes, _) = self.build_output(src, &mut tm)?;
+        let (_, bytes, _) = self.build_output(src, &mut tm, false)?;
         Ok(bytes)
     }
 
@@ -557,7 +576,11 @@ impl Session {
     pub fn build(&mut self, src: &str, output: &std::path::Path) -> R<BuildReport> {
         let t0 = now_ns();
         let mut tm = Timer { on: self.opts.time, last: t0, start: t0 };
-        let (a, obj, mut rep) = self.build_output(src, &mut tm)?;
+        self.build_with_edits(src, output, None, &mut tm)
+    }
+
+    fn build_with_edits(&mut self, src: &str, output: &std::path::Path, edits: Option<&literals::Cache>, tm: &mut Timer) -> R<BuildReport> {
+        let (a, obj, mut rep) = self.build_output(src, tm, edits.is_some())?;
         // (wasm32: the module is the output, nothing to link)
         if self.opts.module_writer.is_some() {
             if !std::fs::read(output).is_ok_and(|old| old == obj) {
@@ -624,6 +647,9 @@ impl Session {
             }
             rep.linked = true;
             tm.lap("link", used);
+        }
+        if let Some(cache) = edits && rep.fns_hit == 0 && !a.inl.editable.is_empty() {
+            cache.save(src, &obj, &a.inl.editable, &a.inl.literal_offsets.lock().unwrap());
         }
         // (a skipped link: `--keep-obj` still finds the object, and one left by an earlier `--keep-obj` or by an
         // older zustc goes)
@@ -1340,6 +1366,8 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     let mut used_x86_helpers = FxSet::default();
     let messages = a.inl.emitted_messages.lock().unwrap();
     let mut slots = Vec::new();
+    let mut literal_slots = Vec::new();
+    let mut emitted = (!a.inl.editable.is_empty()).then(|| a.inl.emitted_literals.lock().unwrap());
     for &uid in &placed {
         let blob = &blobs[&uid];
         let mut data_names: Vec<String> = Vec::with_capacity(blob.datas.len());
@@ -1436,6 +1464,9 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             } else {
                 wasm_exports.push(sym_of(uid).to_owned());
             }
+        }
+        if let Some(spots) = emitted.as_mut().and_then(|map| map.remove(&uid)) {
+            literal_slots.push((funcs.len(), spots));
         }
         funcs.push((sym_of(uid).to_string(), blob.code.clone(), relocs, global));
     }
@@ -1673,6 +1704,14 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             } else if split_library {
                 trap_functions.resize(funcs.len(), false);
                 crate::minclif::write_library_object_for(machine, &funcs, &datas, &shared_thread_statics, &trap_functions)
+            } else if !literal_slots.is_empty() {
+                let mut positions = Vec::new();
+                let obj = crate::minclif::write_elf_offsets(machine, &funcs, &datas, &shared_thread_statics, None, None, &[], Some(&mut positions));
+                let mut offsets = a.inl.literal_offsets.lock().unwrap();
+                for (index, spots) in literal_slots {
+                    offsets.extend(spots.into_iter().map(|(l, c, offset)| (l, c, positions[index].saturating_add(offset))));
+                }
+                obj
             } else if !slots.is_empty() {
                 let mut offsets = Vec::new();
                 let obj = crate::minclif::write_object_with_offsets(machine, &funcs, &datas, &shared_thread_statics, &mut offsets);
@@ -4730,6 +4769,15 @@ fn n_lines(s: &str) -> u32 {
 impl Session {
     /// Builds one crate (multiple files): follows `mod x;` from the root file
     pub fn build_path(&mut self, root: &std::path::Path, display: &str, output: &std::path::Path) -> R<BuildReport> {
+        self.build_path_cached(root, display, output, None).map(|(report, _)| report)
+    }
+
+    /// A CLI build supplies the complete option and environment key. Do
+    /// not open the function cache when the whole object can be reused.
+    /// Returns the report and whether the object was reused directly.
+    pub fn build_path_cached(
+        &mut self, root: &std::path::Path, display: &str, output: &std::path::Path, cache: Option<(&std::path::Path, &str)>,
+    ) -> R<(BuildReport, bool)> {
         let (src, map) = crate::srcmap::load_crate(root, display, &self.opts.cfg_with(&self.opts.features))?;
         let src = if self.opts.test { with_harness(&src, display, &self.opts.cfg_with(&self.opts.features)) } else { src };
         self.ctx = CrateCtx { map: map.clone(), standalone_path: true, ..Default::default() };
@@ -4753,7 +4801,19 @@ impl Session {
                 }
             }
         }
-        let r = self.build(&src, output).map_err(|e| {
+        let edits = cache.and_then(|(_, context)| literals::Cache::new(&self.opts, &map, output, &src, context));
+        let hit = edits.as_ref().and_then(|c| c.update(&src, &self.opts, output));
+        let reused = hit.is_some();
+        let r = if let Some(hit) = hit {
+            hit
+        } else {
+            if let Some((path, _)) = cache {
+                self.load_cache(path);
+            }
+            let start = now_ns();
+            let mut timer = Timer { on: self.opts.time, last: start, start };
+            self.build_with_edits(&src, output, edits.as_ref(), &mut timer)
+        }.map_err(|e| {
             if map.files.len() == 1 {
                 return e;
             }
@@ -4771,7 +4831,7 @@ impl Session {
         self.drop_ctx();
         self.finish_writes();
         self.last_map = Some(map);
-        r
+        r.map(|report| (report, reused))
     }
 
     /// The cache at `path`: as read beside the preparation (ws_cache_reads), or read here

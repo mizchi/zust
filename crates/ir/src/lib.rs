@@ -447,6 +447,10 @@ pub struct Reloc {
     pub addend: i64,
 }
 
+/// A development backend's byte offset of an editable integer. The
+/// addend indexes Recorder::literals. Removed before writing the object.
+pub const LITERAL_OFFSET: u32 = u32::MAX;
+
 /// A FunctionBuilder instruction (recorded in call order, and called again on the real Emitter once the allocation is decided)
 #[derive(Clone, Debug)]
 pub enum Op {
@@ -591,6 +595,11 @@ impl Op {
 /// The types of values are determined the same way as in minclif's FunctionBuilder (checked on replay with codegen's ZUSTC_IR_VERIFY=1)
 
 pub struct Recorder {
+    /// Decimal literal materializations, as (operation, line, column).
+    /// usize::MAX denotes a use which could not be lowered to a single
+    /// immediate. Such a use prevents reuse across function instances.
+    /// Kept only on request and discarded with the corresponding operations.
+    pub literals: Vec<(usize, u32, u32)>,
     pub params: Vec<Type>,
     pub rets: Vec<Type>,
     /// The recorded instructions, and the results of each instruction (the numbers of values / blocks / variables / slots / fn references)
@@ -609,6 +618,7 @@ pub struct Recorder {
 /// What a Recorder had recorded at a point (Recorder::mark), to come back to (Recorder::rollback)
 #[derive(Clone, Copy, Debug)]
 pub struct Mark {
+    literals: usize,
     ops: usize,
     vt: usize,
     blocks: usize,
@@ -628,7 +638,7 @@ impl Mark {
 impl Recorder {
     /// The point recorded up to now
     pub fn mark(&self) -> Mark {
-        Mark { ops: self.ops.len(), vt: self.vt.len(), blocks: self.blocks.len(), vars: self.vars.len(), nslots: self.nslots, nfuncs: self.nfuncs, cur: self.cur }
+        Mark { literals: self.literals.len(), ops: self.ops.len(), vt: self.vt.len(), blocks: self.blocks.len(), vars: self.vars.len(), nslots: self.nslots, nfuncs: self.nfuncs, cur: self.cur }
     }
 
     /// Forgets what was recorded since the mark: its instructions, values, blocks, variables, slots and fn references
@@ -642,6 +652,7 @@ impl Recorder {
                 }
             }
         }
+        self.literals.truncate(m.literals);
         self.ops.truncate(m.ops);
         self.res.truncate(m.ops);
         self.vt.truncate(m.vt);
@@ -654,7 +665,7 @@ impl Recorder {
 
     pub fn new(params: Vec<Type>, rets: Vec<Type>) -> Recorder {
         let vt = params.clone();
-        Recorder { params, rets, ops: vec![], res: vec![], zero: vec![], vt, blocks: vec![], vars: vec![], nslots: 0, nfuncs: 0, cur: None }
+        Recorder { literals: vec![], params, rets, ops: vec![], res: vec![], zero: vec![], vt, blocks: vec![], vars: vec![], nslots: 0, nfuncs: 0, cur: None }
     }
     fn val(&mut self, t: Type) -> Value {
         self.vt.push(t);
@@ -1358,6 +1369,19 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_preserves_only_the_previous_literal_sites() {
+        let mut rec = Recorder::new(vec![], vec![]);
+        rec.iconst(Type::I64, 12);
+        rec.literals.push((0, 2, 4));
+        let mark = rec.mark();
+        rec.iconst(Type::I64, 7);
+        rec.literals.extend([(1, 3, 4), (usize::MAX, 3, 5)]);
+        rec.rollback(mark);
+        assert_eq!(rec.literals, [(0, 2, 4)]);
+        assert_eq!(rec.ops.len(), 1);
+    }
 
     #[test]
     fn shapes() {

@@ -39,7 +39,7 @@ pub type FMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefa
 pub type FSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
 
 /// Value types
-pub use zust_ir::{AtomicOp, Block, FloatCC, FuncRef, IntCC, Lane, Op, Reloc, Shape, StackSlot, Type, VBits, VOp, Value, Variable};
+pub use zust_ir::{LITERAL_OFFSET, AtomicOp, Block, FloatCC, FuncRef, IntCC, Lane, Op, Reloc, Shape, StackSlot, Type, VBits, VOp, Value, Variable};
 pub use zust_ir::{WASM_MEMORY_SIZE, WASM_STD_ABORT, WASM_STD_EXIT, WASM_STD_FLUSH, WASM_STD_PUTCHAR, WASM_STD_WRITE,
     wasm_export_name, wasm_import_name, wasm_import_symbol, wasm_runtime_host_name};
 
@@ -2456,6 +2456,16 @@ pub fn write_elf(
     offsets: Option<&mut Vec<usize>>,
     init_array: &[usize],
 ) -> Vec<u8> {
+    write_elf_offsets(machine, funcs, datas, weak_data, trap_functions, offsets, init_array, None)
+}
+
+/// Write an ELF object, optionally reporting the absolute offsets of
+/// each function in addition to the positions of data definitions.
+pub fn write_elf_offsets(
+    machine: Machine, funcs: &[(String, Vec<u8>, Vec<Reloc>, bool)], datas: &[DataDef],
+    weak_data: &[String], trap_functions: Option<&[bool]>, offsets: Option<&mut Vec<usize>>,
+    init_array: &[usize], function_offsets: Option<&mut Vec<usize>>,
+) -> Vec<u8> {
     const SYMTAB: u32 = 1;
     const STRTAB: u32 = 2;
     const SHSTRTAB: u32 = 3;
@@ -2489,6 +2499,9 @@ pub fn write_elf(
             (positions, grouped_text)
         }
     };
+    if let Some(at) = function_offsets {
+        at.extend(func_positions.iter().map(|&(section, offset)| sections[section as usize].offset + offset as usize));
+    }
     let split_data = split || !init_array.is_empty();
     let data_positions = elf_definition_sections(&mut out, &mut sections, data_name, 3, datas.iter().map(|d| d.1.as_slice()), split_data, 0);
     let (init_name, rela_init) = if init_array.is_empty() {
@@ -3026,6 +3039,9 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
 /// Assembling one fn. Instructions are assembled with an Emitter for analysis while being recorded (fixing value numbers and types),
 /// and finish allocates values / variables to registers, then assembles the recorded instructions once more in the same order with the real Emitter
 pub struct FunctionBuilder {
+    /// Source literals kept distinct by a development backend. One
+    /// tuple per integer operand (operation, source line, column).
+    pub literal_ops: Vec<(usize, u32, u32)>,
     pub params: Vec<Type>,
     pub rets: Vec<Type>,
     dry: Emitter,
@@ -3040,7 +3056,7 @@ pub struct FunctionBuilder {
 impl FunctionBuilder {
     pub fn new(params: Vec<Type>, rets: Vec<Type>) -> FunctionBuilder {
         let dry = Emitter::new(params.clone(), rets.clone(), None);
-        FunctionBuilder { params, rets, dry, ops: vec![], real: None, zero: vec![], res: vec![] }
+        FunctionBuilder { literal_ops: vec![], params, rets, dry, ops: vec![], real: None, zero: vec![], res: vec![] }
     }
     pub fn func_params(&self) -> Vec<Value> {
         self.dry.func_params()
@@ -3945,6 +3961,7 @@ pub fn from_recording(rec: &zust_ir::Recorder) -> (FunctionBuilder, Vec<u32>) {
     for (i, p) in ps.iter().enumerate() {
         put(&mut vm, i as u32, p.0);
     }
+    let mut literals = rec.literals.iter().copied().peekable();
     for (i, op) in rec.ops.iter().enumerate() {
         let out = &rec.res[i];
         match op {
@@ -3980,6 +3997,10 @@ pub fn from_recording(rec: &zust_ir::Recorder) -> (FunctionBuilder, Vec<u32>) {
             }
             Op::Iconst(f0, f1) => {
                 let r = fb.iconst(*f0, *f1);
+                if let Some(&(op, line, col)) = literals.peek() && op == i {
+                    fb.literal_ops.push((fb.ops.len() - 1, line, col));
+                    literals.next();
+                }
                 put(&mut vm, out[0], r.0);
             }
             Op::Iadd(f0, f1) => {
