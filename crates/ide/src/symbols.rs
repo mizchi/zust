@@ -198,7 +198,18 @@ impl Scan<'_> {
             return String::new();
         }
         let b = b.min(self.t.len() - 1);
-        let mut out = String::with_capacity((self.end(b) - self.start(a)).min(1000));
+        // Most short signatures are already on one line with exactly
+        // the spacing join would produce. Copy the range once. A skipped
+        // lifetime quote, comment or other whitespace uses the full path.
+        let range = self.start(a)..self.end(b);
+        if range.len() <= 1000 && self.t[a..=b].windows(2).all(|pair| {
+            let end = pair[0].2 as usize;
+            let next = pair[1].1 as usize;
+            next == end || next == end + 1 && self.s[end] == b' '
+        }) && let Some(text) = self.src.get(range.clone()) {
+            return text.to_owned();
+        }
+        let mut out = String::with_capacity(range.len().min(1000));
         let mut j = a;
         while j <= b {
             if j > a && self.start(j) > self.end(j - 1) {
