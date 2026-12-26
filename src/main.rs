@@ -77,7 +77,7 @@ fn die(msg: String) -> ! {
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut args = argv.iter().cloned().peekable();
+    let mut args = argv.iter().map(String::as_str).peekable();
     let mut o = Options::default();
     let mut input = PathBuf::new();
     let mut output = PathBuf::new();
@@ -87,7 +87,7 @@ fn main() {
     // (Backend: Cranelift by default. minclif with ZUSTC_BACKEND=minclif / --backend=minclif)
     let mut backend = std::env::var("ZUSTC_BACKEND").unwrap_or_else(|_| "cranelift".to_string());
     let mut target = String::from(zustc::target::Target::X86_64Linux.triple());
-    match args.peek().map(String::as_str) {
+    match args.peek().copied() {
         Some("check") => {
             mode = "check";
             args.next();
@@ -103,7 +103,7 @@ fn main() {
         _ => {}
     }
     while let Some(a) = args.next() {
-        match a.as_str() {
+        match a {
             "-o" => output = args.next().unwrap_or_else(|| usage()).into(),
             "-O" => o.opt = true,
             "--time" => o.time = true,
@@ -112,17 +112,17 @@ fn main() {
             // `-L dir` / `-L native=dir`: where `#[link(name = "x")]` looks for libx.a
             "-L" => {
                 let d = args.next().unwrap_or_else(|| usage());
-                o.lib_dirs.push(d.strip_prefix("native=").or_else(|| d.strip_prefix("all=")).unwrap_or(&d).into());
+                o.lib_dirs.push(d.strip_prefix("native=").or_else(|| d.strip_prefix("all=")).unwrap_or(d).into());
             }
             "-j" => o.jobs = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
             s if s.starts_with("--edition=") => o.edition = edition(&s["--edition=".len()..]),
-            "--edition" => o.edition = edition(&args.next().unwrap_or_else(|| usage())),
+            "--edition" => o.edition = edition(args.next().unwrap_or_else(|| usage())),
             s if s.starts_with("--backend=") => backend = s["--backend=".len()..].to_string(),
-            "--target" => target = args.next().unwrap_or_else(|| usage()),
+            "--target" => target = args.next().unwrap_or_else(|| usage()).to_owned(),
             s if s.starts_with("--target=") => target = s["--target=".len()..].to_string(),
             s if s.starts_with("--linker=") => o.linker = Some(s["--linker=".len()..].into()),
             // `--cfg name` / `--cfg name="value"` (rustc's form)
-            "--cfg" => o.cfgs.push(cfg_arg(&args.next().unwrap_or_else(|| usage()))),
+            "--cfg" => o.cfgs.push(cfg_arg(args.next().unwrap_or_else(|| usage()))),
             s if s.starts_with("--cfg=") => o.cfgs.push(cfg_arg(&s["--cfg=".len()..])),
             // `--test`: the crate's `#[test]` functions, with a harness for `main` (zust_syntax::test_harness)
             "--test" => o.test = true,

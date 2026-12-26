@@ -562,6 +562,10 @@ pub(crate) fn reusable_member(
     rec: &PrepRecord, key: u64, src: &str, spans: Option<&MacroSpans>, scope_lines: Option<usize>,
     prediction: &Predicted, crates: &[String],
 ) -> bool {
+    if rec.input.len() != src.len() {
+        return rec.pure_lines == Some(scope_lines.unwrap_or(usize::MAX)) && rec.key == key
+            && predict_method(rec, src, spans).is_some_and(|guess| guess == *prediction);
+    }
     if rec.pure_lines != Some(scope_lines.unwrap_or(usize::MAX)) || rec.key != key
         || rec.input.len() != src.len() || rec.text.len() != prediction.text.len()
         || rec.spans_in.as_ref() != spans || rec.fix != prediction.fix || rec.spans_out != prediction.spans
@@ -624,7 +628,10 @@ pub(crate) fn reusable_member(
 /// macro context is on them, and the new lines are plain (plain_lines)
 pub(crate) fn predict(rec: &PrepRecord, key: u64, src: &str, spans_in: Option<&MacroSpans>) -> Option<Predicted> {
     let made = Made { text: &rec.text, fix: &rec.fix, spans: rec.spans_out.as_ref(), scope: rec.scope.as_deref() };
-    let r = predict_why(rec, made, key, src, spans_in, false);
+    let r = predict_why(rec, made, key, src, spans_in, false).or_else(|why| {
+        if key != rec.key || rec.pure_lines.is_none() { return Err(why); }
+        predict_method(rec, src, spans_in).ok_or(why)
+    });
     if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
         eprintln!("prep: prediction: {}", r.as_ref().map_or_else(|why| *why, |_| "made"));
     }
@@ -789,6 +796,115 @@ fn renamed_word<'a>(input: &'a str, src: &'a str) -> Option<(&'a str, &'a str)> 
     }
     Some((was, now))
 }
+
+/// Changing the length of an ordinary method's name moves every following
+/// byte. Find only method definitions and dot calls. A field or a local
+/// with the same spelling can remain unchanged. Never rewrite by substring.
+fn method_sites(src: &str, name: &str) -> Option<Vec<(usize, bool)>> {
+    let mut sites = Vec::new();
+    for at in memchr::memmem::find_iter(src.as_bytes(), name.as_bytes()) {
+        let (before, after) = (&src[..at], &src[at + name.len()..]);
+        if !after.starts_with('(') { continue; }
+        let def = before.ends_with(" fn ") || before.ends_with("\nfn ") || before == "fn ";
+        if !def && !before.ends_with('.') { continue; }
+        let left = before.rsplit_once('\n').map_or(before, |(_, l)| l);
+        let right = after.split_once('\n').map_or(after, |(r, _)| r);
+        if sites.len() >= 32 || left.len() + right.len() > 1024 || !left.is_ascii() || !right.is_ascii()
+            || left.contains(['"', '\'', '#', '/', '!']) || right.contains(['"', '\'', '#', '/', '!'])
+        {
+            return None;
+        }
+        if def && !["(&self)", "(&mut self)", "(self)", "(&self,", "(&mut self,", "(self,"].iter().any(|prefix| after.starts_with(prefix)) {
+            return None;
+        }
+        sites.push((at, def));
+    }
+    Some(sites)
+}
+
+fn method_spans(old: Option<&MacroSpans>, sites: &[(usize, bool)], was: usize, now: usize) -> Option<Option<MacroSpans>> {
+    let Some(old) = old else { return Some(None) };
+    if !spans_recordable(Some(old)) { return None; }
+    let mut spans = old.clone();
+    for &(at, _) in sites.iter().rev() {
+        let origin = old.at(at);
+        if (1..was).any(|i| old.at(at + i) != origin) { return None; }
+        spans.replace(at, was, now, [(0, origin)]);
+    }
+    Some(Some(spans))
+}
+
+fn predict_method(rec: &PrepRecord, src: &str, spans: Option<&MacroSpans>) -> Option<Predicted> {
+    if rec.input.len() == src.len() || !spans_recordable(spans) { return None; }
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let p = common_prefix(rec.input.as_bytes(), src.as_bytes());
+    let start = src.as_bytes()[..p].iter().rposition(|&b| !word(b))? + 1;
+    let name = |s: &str| s.bytes().take_while(|&b| word(b)).count();
+    let was = rec.input.get(start..start + name(rec.input.get(start..)?))?;
+    let now = src.get(start..start + name(src.get(start..)?))?;
+    let (short, long) = if was.len() < now.len() { (was, now) } else { (now, was) };
+    if short.len() < 3 || long.len() > 64 || !long.starts_with(short) || !long.as_bytes()[0].is_ascii_lowercase()
+        || !long.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_') || long.contains("__")
+        || !long[short.len()..].starts_with(|c: char| c == '_' || c.is_ascii_digit())
+        || crate::lexer::is_keyword(short.as_bytes()) || crate::lexer::is_keyword(long.as_bytes())
+        || crate::lexer::STD_RENAMES.iter().any(|&(_, n, _)| n == short || n == long)
+    {
+        return None;
+    }
+    let input = method_sites(&rec.input, was)?;
+    if input.first()?.0 != start || !input.iter().any(|&(_, def)| def)
+        || !method_sites(&rec.input, now)?.is_empty() || !method_sites(&rec.text, now)?.is_empty()
+    {
+        return None;
+    }
+    let mut i = 0;
+    let mut j = 0;
+    for &(at, _) in &input {
+        if src.get(j..)?.as_bytes().get(..at - i)? != &rec.input.as_bytes()[i..at] { return None; }
+        j += at - i;
+        if !src.get(j..)?.starts_with(now) { return None; }
+        j += now.len();
+        i = at + was.len();
+    }
+    if rec.input[i..] != src[j..] || method_spans(rec.spans_in.as_ref(), &input, was.len(), now.len())?.as_ref() != spans {
+        return None;
+    }
+    let output = method_sites(&rec.text, was)?;
+    if output.len() != input.len() { return None; }
+    // The same occurrences, on their original lines, clear of any
+    // column fix at or after the name, hoisted tail or rewritten token.
+    let mut prev = (0, 0);
+    let mut line = 1;
+    for (&(a, def), &(b, is_def)) in input.iter().zip(&output) {
+        let in_lines = crate::lexer::count_newlines(&rec.input.as_bytes()[prev.0..a]);
+        let out_lines = crate::lexer::count_newlines(&rec.text.as_bytes()[prev.1..b]);
+        if def != is_def || in_lines != out_lines { return None; }
+        line += in_lines;
+        let col = b - rec.text[..b].rfind('\n').map_or(0, |n| n + 1) + 1;
+        if rec.fix.iter().any(|&(l, c, _)| l as usize == line && c as usize >= col) { return None; }
+        prev = (a, b);
+    }
+    let scope = if let Some(old) = rec.scope.as_deref() {
+        if old.source != rec.input { return None; }
+        let mut offsets = old.offsets.clone();
+        for (&(a, _), &(b, _)) in input.iter().zip(&output).rev() {
+            if old.original_offset(b) != a || old.original_offset(b + was.len()) != a + was.len() { return None; }
+            offsets = offsets.moved_past(a + was.len(), now.len() as isize - was.len() as isize);
+        }
+        Some(Box::new(ModuleScopeSource { source: src.to_string(), offsets }))
+    } else { None };
+    let mut text = String::with_capacity(rec.text.len() + src.len().saturating_sub(rec.input.len()));
+    let mut prev = 0;
+    for &(at, _) in &output {
+        text.push_str(&rec.text[prev..at]);
+        text.push_str(now);
+        prev = at + was.len();
+    }
+    text.push_str(&rec.text[prev..]);
+    let spans = method_spans(rec.spans_out.as_ref(), &output, was.len(), now.len())?;
+    Some(Predicted { text, spans, scope, fix: rec.fix.clone() })
+}
+
 
 /// A renamed field can occur many times in a derive expansion, on
 /// lines that preparation rewrote. Equal byte widths preserve offsets.
@@ -2068,6 +2184,50 @@ mod tests {
             assert_eq!(decimal_statement(source, at, at + 2), None, "{source}");
         }
     }
+
+    #[test]
+    fn method_edits_move_offsets_and_keep_similarly_named_fields() {
+        let crates = vec!["dep".to_string()];
+        let prepare = |src: &str| {
+            let mut memo = crate::prep::PrepMemo::default();
+            memo.expanded = true;
+            memo.spec_keep = true;
+            crate::prep::prep(src, &crates, &mut vec![], None, &mut memo).unwrap();
+            memo.spec_new.unwrap()
+        };
+        let src = "pub mod dep {\nstruct S { count: u32 }\nimpl S {\n    fn count(&self) -> u32 { self.count }\n}\nfn use_it(s: S) -> u32 { s.count() + s.count() }\n}\n";
+        let longer = src.replace("count(", "count_total(");
+        for (old, new) in [(src, longer.as_str()), (longer.as_str(), src)] {
+            let before = prepare(old);
+            let full = prepare(new);
+            let predicted = predict(&before, before.key, new, None).unwrap();
+            assert!(reusable_member(&before, before.key, new, None, None, &predicted, &crates));
+            assert_eq!(predicted.text, full.text);
+            assert_eq!(predicted.fix, full.fix);
+            assert_eq!(predicted.scope, full.scope);
+            assert!(predicted.text.contains("self.count }"));
+            assert!(!reusable_member(&before, before.key, new, None, Some(1), &predicted, &crates));
+        }
+        let rec = prepare(src);
+        for changed in [
+            src.replacen("count(", "count_total(", 1),
+            longer.replace("self.count", "self.count_total"),
+            longer.replace("count_total", "count__total"),
+            longer.replace("count_total", "count_total_2 "),
+            longer.replace("self.count", "0"),
+        ] {
+            assert!(predict_method(&rec, &changed, None).is_none(), "{changed}");
+        }
+        for old in [
+            "fn read(x: i32) -> i32 { x }\n",
+            "impl A {\nfn read(&self) {}\nfn read_all(&self) {}\n}\n",
+            "impl A {\nfn read(&self) {}\n}\nconst X: &str = \"a.read()\";\n",
+        ] {
+            let old = format!("pub mod dep {{\n{old}}}\n");
+            assert!(predict_method(&prepare(&old), &old.replace("read(", "read_all("), None).is_none());
+        }
+    }
+
 
     #[test]
     fn member_reuse_requires_a_complete_isolated_rename() {
