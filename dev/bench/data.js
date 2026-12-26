@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798317653299,
+  "lastUpdate": 1798317665192,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -629718,6 +629718,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9aee6f207f538964cac80e99ff43c1772a6c3b39"
         },
         "date": 1798316237637,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "985ad5ca7b12fe182720f725867946e1d70669b5",
+          "message": "Try Linux linker paths before Windows mounts in WSL auto-detection (#2887)\n\n* Try Linux linker paths before Windows mounts in WSL auto-detection\n\n* Keep automatic linker selection usable in the self-host harness",
+          "timestamp": "2026-12-27T05:04:50+09:00",
+          "tree_id": "988dcc7f27490750577cbc03142772b04316d377",
+          "url": "https://github.com/mizchi/zust/commit/985ad5ca7b12fe182720f725867946e1d70669b5"
+        },
+        "date": 1798317663521,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
