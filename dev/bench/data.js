@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798271496187,
+  "lastUpdate": 1798271506542,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -618217,6 +618217,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/be8a175ef66e9e68c71dc215b1c0c63f26488681"
         },
         "date": 1798270160439,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "dd48f28d9441af96c2ab049c7765f37eb68f1047",
+          "message": "Reuse a verified type mismatch across same-width changes to a binding literal (#2819)",
+          "timestamp": "2026-12-26T16:19:55+09:00",
+          "tree_id": "110f29807ed45b4a5f6973785cd82fcbb0042666",
+          "url": "https://github.com/mizchi/zust/commit/dd48f28d9441af96c2ab049c7765f37eb68f1047"
+        },
+        "date": 1798271504868,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
