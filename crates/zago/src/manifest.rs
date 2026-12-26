@@ -203,7 +203,7 @@ fn flag(t: &Table, k: &str) -> bool {
 }
 
 pub fn read(path: &Path) -> R<Table> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = std::fs::read_to_string(crate::fresh::observe(path)).map_err(|e| format!("{}: {e}", path.display()))?;
     toml::parse(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -260,12 +260,12 @@ fn package(t: &Table, p: &Table, dir: &Path, path: &Path, ws: Option<&Workspace>
     let build = match p.get("build") {
         Some(Value::Bool(false)) => None,
         Some(Value::String(b)) => Some(dir.join(b)),
-        _ => Some(dir.join("build.rs")).filter(|b| b.is_file()),
+        _ => Some(dir.join("build.rs")).filter(|b| crate::fresh::is_file(b)),
     };
     let auto = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(true);
     // (the library: `[lib]`, or src/lib.rs unless `autolib = false`)
     let lib_t = t.get("lib").and_then(Value::as_table);
-    let default_lib = || Some(dir.join("src/lib.rs")).filter(|x| x.is_file());
+    let default_lib = || Some(dir.join("src/lib.rs")).filter(|x| crate::fresh::is_file(x));
     let lib_path = match lib_t {
         Some(l) => toml::get_str(l, &["path"]).map(|x| dir.join(x)).or_else(default_lib),
         None if auto("autolib") => default_lib(),
@@ -305,7 +305,7 @@ fn package(t: &Table, p: &Table, dir: &Path, path: &Path, ws: Option<&Workspace>
             None => [format!("src/bin/{bname}.rs"), format!("src/bin/{bname}/main.rs")]
                 .iter()
                 .map(|x| dir.join(x))
-                .find(|x| x.is_file())
+                .find(|x| crate::fresh::is_file(x))
                 .unwrap_or_else(|| dir.join("src/main.rs")),
         };
         bins.push(Target {
@@ -321,16 +321,16 @@ fn package(t: &Table, p: &Table, dir: &Path, path: &Path, ws: Option<&Workspace>
     }
     if auto("autobins") {
         let mut found: Vec<(String, PathBuf)> = vec![];
-        if dir.join("src/main.rs").is_file() {
+        if crate::fresh::is_file(&dir.join("src/main.rs")) {
             found.push((name.clone(), dir.join("src/main.rs")));
         }
-        if let Ok(rd) = std::fs::read_dir(dir.join("src/bin")) {
+        if let Ok(rd) = std::fs::read_dir(crate::fresh::observe(dir.join("src/bin"))) {
             let mut es: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
             es.sort();
             for e in es {
                 if e.extension().is_some_and(|x| x == "rs") {
                     found.push((e.file_stem().unwrap().to_string_lossy().into_owned(), e));
-                } else if e.join("main.rs").is_file() {
+                } else if crate::fresh::is_file(&e.join("main.rs")) {
                     found.push((e.file_name().unwrap().to_string_lossy().into_owned(), e.join("main.rs")));
                 }
             }
@@ -358,19 +358,19 @@ fn package(t: &Table, p: &Table, dir: &Path, path: &Path, ws: Option<&Workspace>
         let tname = toml::get_str(b, &["name"]).ok_or("a `[[test]]` without a name")?.to_string();
         let tpath = match toml::get_str(b, &["path"]) {
             Some(x) => dir.join(x),
-            None => [format!("tests/{tname}.rs"), format!("tests/{tname}/main.rs")].iter().map(|x| dir.join(x)).find(|x| x.is_file()).unwrap_or_else(|| dir.join(format!("tests/{tname}.rs"))),
+            None => [format!("tests/{tname}.rs"), format!("tests/{tname}/main.rs")].iter().map(|x| dir.join(x)).find(|x| crate::fresh::is_file(x)).unwrap_or_else(|| dir.join(format!("tests/{tname}.rs"))),
         };
         let rf = b.get("required-features").or_else(|| b.get("required_features")).map(Value::str_list).unwrap_or_default();
         tests.push(test_target(tname, tpath, toml::get_str(b, &["edition"]).unwrap_or(&edition), rf, flag(b, "test"), flag(b, "harness")));
     }
     if auto("autotests") {
-        if let Ok(rd) = std::fs::read_dir(dir.join("tests")) {
+        if let Ok(rd) = std::fs::read_dir(crate::fresh::observe(dir.join("tests"))) {
             let mut es: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
             es.sort();
             for e in es {
-                let found = if e.extension().is_some_and(|x| x == "rs") && e.is_file() {
+                let found = if e.extension().is_some_and(|x| x == "rs") && crate::fresh::is_file(&e) {
                     Some((e.file_stem().unwrap().to_string_lossy().into_owned(), e))
-                } else if e.join("main.rs").is_file() {
+                } else if crate::fresh::is_file(&e.join("main.rs")) {
                     Some((e.file_name().unwrap().to_string_lossy().into_owned(), e.join("main.rs")))
                 } else {
                     None

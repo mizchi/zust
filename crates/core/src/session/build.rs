@@ -4055,6 +4055,20 @@ impl WorkspaceInputs {
         Self::read_stamp(&out_dir.join(WS_STAMP)).map(|(_, inputs)| inputs)
     }
 
+    /// Inputs the workspace stamp checks by metadata. Shared registry files
+    /// are identified by path, except for generated files in OUT_DIR.
+    pub fn changing_files(crates: &[CrateSpec]) -> impl Fn(&std::path::Path) -> bool + '_ {
+        fn var<'a>(c: &'a CrateSpec, k: &str) -> Option<&'a str> {
+            c.env.iter().find(|(n, _)| n == k).map(|(_, d)| d.as_str())
+        }
+        let pkgs: Vec<&str> = crates.iter().filter(|c| c.shared).filter_map(|c| var(c, "CARGO_MANIFEST_DIR")).collect();
+        let outs: Vec<&str> = crates.iter().filter_map(|c| var(c, "OUT_DIR")).collect();
+        move |f| {
+            let f = f.as_os_str().as_encoded_bytes();
+            !pkgs.iter().any(|d| path_under(f, d)) || outs.iter().any(|d| path_under(f, d))
+        }
+    }
+
     fn hash_into(&self, h: &mut KeyHasher) {
         self.hash_into_with(h, |_| true);
     }
@@ -4144,17 +4158,7 @@ impl Session {
                 h.add(&std::fs::read_to_string(out_dir.join(format!("{exe_name}.linked").as_str())).ok()?);
             }
         }
-        // (the files of a registry package (CrateSpec::shared) by their paths, as load_key takes them: hundreds of
-        // files (tokio's, syn's) are not looked at one by one at each build)
-        fn var<'a>(c: &'a CrateSpec, k: &str) -> Option<&'a str> {
-            c.env.iter().find(|(n, _)| n == k).map(|(_, d)| d.as_str())
-        }
-        let pkgs: Vec<&str> = crates.iter().filter(|c| c.shared).filter_map(|c| var(c, "CARGO_MANIFEST_DIR")).collect();
-        let outs: Vec<&str> = crates.iter().filter_map(|c| var(c, "OUT_DIR")).collect();
-        inputs.hash_into_with(&mut h, |f| {
-            let f = f.as_os_str().as_encoded_bytes();
-            !pkgs.iter().any(|d| path_under(f, d)) || outs.iter().any(|d| path_under(f, d))
-        });
+        inputs.hash_into_with(&mut h, WorkspaceInputs::changing_files(crates));
         Some(h.finish())
     }
 
