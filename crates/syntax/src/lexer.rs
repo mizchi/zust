@@ -2775,6 +2775,17 @@ mod aliased {
     }
 
     #[test]
+    fn qualified_trait_calls_follow_string_reexports() {
+        for root in ["std", "alloc"] {
+            let src = format!("mod d {{ pub mod exports {{ pub use {root}::string::ToString; }} }}
+fn run(n: u8) -> String {{ ::d::exports::ToString::to_string(&n) }}
+");
+            let out = ren(&src);
+            assert!(out.contains(&format!("{root}::string::ToString::to_string")), "{out}");
+        }
+    }
+
+    #[test]
     fn pattern_paths_follow_prelude_reexports_in_a_wrapped_dependency() {
         let src = "mod d {
     pub mod exports {
@@ -9295,7 +9306,8 @@ fn renames_std(src: &str) -> bool {
             }
             if root_tail.is_some() && (stmt.contains("Option") && words().any(|w| matches!(w, "Some" | "None"))
                 || stmt.contains("Result") && words().any(|w| matches!(w, "Ok" | "Err"))
-                || stmt.contains("ops") && words().any(|w| w == "Range"))
+                || stmt.contains("ops") && words().any(|w| w == "Range")
+                || stmt.contains("string") && words().any(|w| w == "ToString"))
             {
                 return true;
             }
@@ -11193,6 +11205,13 @@ fn rename_module_collisions_pass(
                     || resolve_path(sc, &mpath[..1], k, &use_names, false).is_none());
             // Exported macros refer back to these patterns through the
             // defining crate, even if the re-export keeps the original name.
+            if std_item && reexport && in_block.is_none()
+                && matches!(mpath, [root, module] if matches!(root.as_slice(), b"std" | b"alloc") && module == b"string")
+                && name[0] == b"ToString"
+            {
+                add(local, path.join(b"::".as_slice()), NS_TYPE);
+                continue;
+            }
             if std_item && reexport && in_block.is_none() && matches!(mpath[0].as_slice(), b"std" | b"core") {
                 let ns = match (&mpath[1..], name[0].as_slice()) {
                     ([m, ty], b"Some" | b"None") if m == b"option" && ty == b"Option" => NS_VALUE,

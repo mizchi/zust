@@ -1,0 +1,3 @@
+42
+Ok(42)
+Err("invalid")

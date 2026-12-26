@@ -1867,7 +1867,7 @@ impl<T> Vec<T> {
     // `v.splice(a..b, it)`: the range's elements as an iterator; `it` is put in their place when that is dropped, as
     // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
     // (any range of usize, `v.splice(..0, it)` too, as std's `R: RangeBounds<usize>`)
-    pub fn splice<R: RangeBounds<usize>, I: IntoIterator<Item = T>>(&mut self, r: R, replace_with: I) -> __VecSplice<T, I> {
+    pub fn splice<R: RangeBounds<usize>, I: IntoIterator<Item = T>>(&mut self, r: R, replace_with: I) -> __VecSplice<'_, T, <I as IntoIterator>::IntoIter> {
         let n = self.len;
         let lo = match r.start_bound() {
             Bound::Included(s) => *s,
@@ -1889,7 +1889,7 @@ impl<T> Vec<T> {
         }
         let mut removed = self.split_off(lo);
         let tail = removed.split_off(hi - lo);
-        __VecSplice { vec: self as *mut Vec<T>, removed: removed.into_iter(), replace: Some(replace_with), tail: Some(tail) }
+        __VecSplice { vec: self, removed: removed.into_iter(), replace: Some(replace_with.into_iter()), tail: Some(tail) }
     }
     pub fn __flat_prep(&mut self) {
         self.reverse();
@@ -7648,24 +7648,24 @@ impl<'a, T, F> Drop for __VecExtractIf<'a, T, F> {
 
 // `Vec::splice`'s iterator: the removed elements. On its drop the ones not taken are dropped, then the replacement
 // and the tail go back into the Vec
-pub struct __VecSplice<T, I> {
-    vec: *mut Vec<T>,
+pub struct __VecSplice<'a, T, I> {
+    vec: &'a mut Vec<T>,
     removed: IntoIter<T>,
     replace: Option<I>,
     tail: Option<Vec<T>>,
 }
 
-impl<T, I> Iterator for __VecSplice<T, I> {
+impl<'a, T, I> Iterator for __VecSplice<'a, T, I> {
     type Item = T;
     fn next(&mut self) -> Option<T> {
         self.removed.next()
     }
 }
 
-impl<T, I> Drop for __VecSplice<T, I> {
+impl<'a, T, I> Drop for __VecSplice<'a, T, I> {
     fn drop(&mut self) {
         while let Some(_x) = self.removed.next() {}
-        let v = unsafe { &mut *self.vec };
+        let v = &mut *self.vec;
         if let Some(it) = self.replace.take() {
             for x in it {
                 v.push(x);

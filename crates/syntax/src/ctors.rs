@@ -498,7 +498,11 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             while j + 3 < toks.len() && is_sym(j + 1, b':') && is_sym(j + 2, b':') && toks[j + 3].0 == 0 && tok(j).first().is_some_and(|c| c.is_ascii_lowercase()) {
                 j += 3;
             }
-            if j > k && (matches!(tok(j), b"From" | b"Into" | b"ToString" | b"ToOwned" | b"Clone" | b"AsRef" | b"AsMut" | b"TryFrom" | b"TryInto" | b"Borrow")
+            // A re-exported constructor can be fully qualified after module
+            // resolution, e.g. and_then(core::result::Result::Ok).
+            let variant = j == k + 6 && matches!(tok(k), b"std" | b"core")
+                && matches!((tok(k + 3), tok(j)), (b"result", b"Result") | (b"option", b"Option"));
+            if j > k && (variant || matches!(tok(j), b"From" | b"Into" | b"ToString" | b"ToOwned" | b"Clone" | b"AsRef" | b"AsMut" | b"TryFrom" | b"TryInto" | b"Borrow")
                 || op_trait_method(tok(j), toks.get(j + 3).map(|t| &s[t.1..t.2])).is_some())
             {
                 k = j;
@@ -1098,6 +1102,16 @@ mod tests {
             fn take<Ok, Err>(_: Result<Ok, Err>) {}\n";
         let expected = source.replace("map(Ok)", "map(|__c0| Ok(__c0))");
         assert_eq!(rewrite_ctor_values(source, false), Some(expected));
+    }
+
+    #[test]
+    fn qualified_standard_variant_callbacks_keep_their_paths() {
+        for path in ["core::result::Result::Ok", "std::result::Result::Err", "::core::option::Option::Some"] {
+            let src = format!("fn f() {{ x.and_then({path}); }}");
+            let expected = src.replace(path, &format!("|__c0| {path}(__c0)"));
+            assert_eq!(rewrite_ctor_values(&src, true), Some(expected));
+        }
+        assert_eq!(rewrite_ctor_values("fn f() { x.and_then(other::result::Result::Ok); }", true), None);
     }
 
     #[test]

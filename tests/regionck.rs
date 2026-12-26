@@ -3,6 +3,24 @@
 use zustc::{Options, Session};
 
 #[test]
+fn a_named_splice_keeps_the_mutable_vector_loan() {
+    let src = include_str!("acg/named_vec_splice.rs");
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let conflicting = src.replace("drop(more);", "xs.push(6); drop(more);");
+    let errors = check(&conflicting);
+    assert!(errors.iter().any(|(_, m)| m.contains("mutably borrowed")), "{errors:?}");
+
+    let escaping = r#"fn bad<'a>() -> std::vec::Splice<'a, std::vec::IntoIter<u8>> {
+        let mut xs = vec![1u8, 2];
+        xs.splice(0..1, vec![7u8, 8])
+    }
+    fn main() {}"#;
+    let errors = check(escaping);
+    assert!(errors.iter().any(|(_, m)| m.contains("E0515")), "{errors:?}");
+}
+
+#[test]
 fn owned_cow_results_release_only_finished_borrows() {
     for (src, msg) in [
         (r#"fn main(){ let mut text=String::from("x"); let a=format!("{} {}",text,{text.clear(); 4}); println!("{}",a); }"#, "E0502"),

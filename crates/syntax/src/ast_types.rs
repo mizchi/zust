@@ -766,6 +766,13 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         };
         return Ok(TySyn::App("__VecDrain".into(), vec![tysyn(a, self_ty)?]));
     }
+    if (n == 1 && last.name == crate::prelude::STD_VEC_SPLICE) || (n >= 3 && std_root(n - 3) && p.segs[n - 2].name == "vec" && last.name == "Splice") {
+        let Some(a) = last.args.iter().find_map(|a| if let GArg::Ty(t) = a { Some(t) } else { None }) else {
+            return Err("`vec::Splice` needs an iterator argument".to_string());
+        };
+        let it = tysyn(a, self_ty)?;
+        return Ok(TySyn::App("__VecSplice".into(), vec![TySyn::Assoc(Box::new(it.clone()), "Item".into()), it]));
+    }
     // `std::string::Drain<'a>` / `alloc::string::Drain<'a>`: what `String::drain` gives, the prelude's StrDrain. Not a
     // `Drain` of the program's own `mod string`
     if n >= 3 && std_root(n - 3) && p.segs[n - 2].name == "string" && last.name == "Drain" {
