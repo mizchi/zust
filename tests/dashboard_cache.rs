@@ -85,6 +85,40 @@ fn large_file_decimal_edits_match_full_preparation() {
 }
 
 #[test]
+fn standalone_layouts_recheck_bodies_and_validate_saved_bytes() {
+    let dir = scratch("layout-edits");
+    let prefix = "// padding\n".repeat(6500);
+    let build = |field: &str, value: &str, output: &str| {
+        let src = format!("{prefix}struct S {{ x: {field} }}\nfn main() {{ let _ = S {{ x: {value} }}; }}\n");
+        fs::write(dir.join("app.rs"), src).unwrap();
+        let cached = cli(&dir, &["app.rs", "-o", output]);
+        let fresh = cli(&dir, &["app.rs", "-o", "fresh", "--no-cache"]);
+        assert_eq!(fresh.status, cached.status, "{value}");
+        assert_eq!(fresh.stderr, cached.stderr, "{value}");
+        assert!(!dir.join("fresh.prog").exists());
+        cached.status.success()
+    };
+    let path = dir.join("app.prog");
+    assert!(build("u32", "1", "app"));
+    let first = fs::read(&path).unwrap();
+    assert!(build("u32", "2", "app"));
+    assert_eq!(fs::read(&path).unwrap(), first);
+    assert!(!build("u32", "false", "app"));
+    let mut damaged = first.clone();
+    let mid = damaged.len() / 2;
+    damaged[mid] ^= 1;
+    fs::write(&path, &damaged).unwrap();
+    assert!(build("u32", "3", "app"));
+    assert_ne!(fs::read(&path).unwrap(), damaged);
+    assert!(build("bool", "true", "app"));
+    assert_ne!(fs::read(&path).unwrap(), first);
+    fs::write(dir.join("other.prog"), b"unrelated file").unwrap();
+    assert!(build("bool", "false", "other"));
+    assert_eq!(fs::read(dir.join("other.prog")).unwrap(), b"unrelated file");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn prepared_file_keeps_associated_type_diagnostics() {
     let dir = scratch("assoc-binding");
     let src = format!(

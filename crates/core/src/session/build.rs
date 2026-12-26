@@ -4638,10 +4638,23 @@ impl Session {
         self.ctx = CrateCtx { map: map.clone(), standalone_path: true, ..Default::default() };
         // (with one file, locations stay as `line:col:` (the caller adds the file name); so do the root file's in a
         // crate of one module whose other files are what `include!` put in)
-        if !self.opts.no_cache && !map.volatile && map.inputs.len() == 1 && src.len() >= 128 * 1024 {
-            let mut path = output.as_os_str().to_owned();
-            path.push(".front");
-            self.sel.flat_path = Some((path.into(), self.cid));
+        if !self.opts.no_cache && !map.volatile && map.inputs.len() == 1 {
+            if src.len() >= 128 * 1024 {
+                let mut path = output.as_os_str().to_owned();
+                path.push(".front");
+                self.sel.flat_path = Some((path.into(), self.cid));
+            }
+            // A body edit in a large standalone crate can reuse the same
+            // signatures and layouts as a workspace build. Keep one slot
+            // alongside the output, and still check the edited bodies.
+            if src.len() >= 64 * 1024 && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() {
+                let mut path = output.as_os_str().to_owned();
+                path.push(".prog");
+                let path = std::path::PathBuf::from(path);
+                if path != root && (!path.exists() || program_key(&path).is_some()) {
+                    self.prog_path = Some(path);
+                }
+            }
         }
         let r = self.build(&src, output).map_err(|e| {
             if map.files.len() == 1 {
@@ -4653,6 +4666,11 @@ impl Session {
                 _ => e,
             }
         });
+        self.prog_path = None;
+        self.prog_used = None;
+        if let Some((path, key, prog)) = self.prog_write.take() {
+            let _ = crate::fsw::write(&path, encode_program(key, &prog));
+        }
         self.drop_ctx();
         self.finish_writes();
         self.last_map = Some(map);
