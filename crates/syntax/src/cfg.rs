@@ -687,7 +687,9 @@ fn strip_noting_inner(src: &str, c: &CfgSet, env: &mut Option<bool>, externs: &m
     let has_cfg = memchr::memmem::find(src.as_bytes(), b"cfg").is_some();
     if !may_strip_items(src, c, has_cfg) {
         if !has_cfg { return None; }
-        if memchr::memmem::find(src.as_bytes(), b"env").is_none() {
+        // Variables called cfg and env are common together. If neither
+        // starts a macro call, there is no reason to walk all the tokens.
+        if !crate::macros::may_use_env(src) {
             *env = Some(false);
             return None;
         }
@@ -1587,6 +1589,10 @@ mod tests {
         assert_eq!(env("#[cfg(x)] fn f() {} include!(concat!(env!(\"OUT_DIR\"), \"/a.rs\"));"), Some(true));
         assert_eq!(env("#[cfg(x)] fn f() {} const S: &str = \"env!(A)\"; use std::env;"), Some(false));
         assert_eq!(env("fn f() {}"), None);
+        assert_eq!(env("fn f(cfg: usize, env: usize) { let _ = (cfg, env); }"), Some(false));
+        assert_eq!(env("fn f(cfg: usize) { env /* a /* b */ c */ !(\"A\"); }"), Some(true));
+        assert_eq!(env("fn f(cfg: usize) { option_env // a\n ! (\"A\"); }"), Some(true));
+        assert_eq!(env("fn f(cfg: usize) { wrap!(env /* a /* b */ c */ !(\"A\")); }"), Some(true));
         // (the attributes before a false `#[cfg]` go with its item, not on to the next one)
         assert_eq!(run("#[derive(Debug)] #[cfg(test)] struct A; struct B;", &[]), "struct B;");
         assert_eq!(run("#[inline] fn a() {} #[pm::traced]\n#[cfg(any())] fn h() {} fn b() {}", &[]), "#[inline] fn a() {} fn b() {}");
@@ -2095,7 +2101,7 @@ pub fn cfg_check(p: &str) -> Result<(), String> {
 }
 
 /// Past the whitespace and comments at `k` (comments are whitespace: `cfg /* note */ !(unix)`)
-fn skip_trivia(b: &[u8], mut k: usize) -> usize {
+pub(crate) fn skip_trivia(b: &[u8], mut k: usize) -> usize {
     while k < b.len() {
         if b[k].is_ascii_whitespace() {
             k += 1;

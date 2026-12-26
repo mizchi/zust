@@ -1537,7 +1537,9 @@ fn parse_file_recording(
     while p.is_punct("#") && p.peek_is(1, "!") {
         attrs.push(p.attr()?);
     }
-    let mut items = Vec::new();
+    // The compiler usually passes one item at a time. Item is large,
+    // so the default first allocation for four items wastes several KiB.
+    let mut items = Vec::with_capacity(usize::from(p.i < p.toks.len()));
     while p.i < p.toks.len() {
         items.push(p.item()?);
     }
@@ -2218,7 +2220,9 @@ impl<'src> Parser<'src> {
         // root's), is the item `f`, which is where the flattened program has it)
         let leading_colon = self.eat_punct("::");
         let global = leading_colon && self.tok(0).is_some_and(|t| matches!(t.text.as_ref(), "crate" | "self" | "super" | "Self"));
-        let mut segs = Vec::new();
+        // Most paths are a single identifier. Keep the usual growth
+        // for qualified paths without reserving four Segs for each local.
+        let mut segs = Vec::with_capacity(if self.punct_at(1, "::") { 4 } else { 1 });
         loop {
             let st = self.i;
             let name = self.ident()?;
