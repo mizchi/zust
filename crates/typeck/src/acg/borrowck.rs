@@ -3472,11 +3472,9 @@ pub(crate) fn closure_value_uses(e: &Expr, names: &[String], depth: u32) -> bool
 
 /// p is `format!`'s path, whose String holds nothing its arguments borrow
 fn is_format_macro(p: &crate::parse::Path) -> bool {
-    match p.segs.as_slice() {
-        [m] => m.name == "format",
-        [root, m] => matches!(root.name.as_str(), "std" | "alloc") && m.name == "format",
-        _ => false,
-    }
+    // After macro expansion, Cx::macro_ dispatches builtins by the
+    // final path segment. Re-exports of format! also return owned text.
+    p.segs.last().is_some_and(|m| m.name == "format")
 }
 
 /// e has a macro call whose value may hold what its arguments borrow: any but `format!`
