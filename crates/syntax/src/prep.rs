@@ -1029,16 +1029,30 @@ fn spec_prep(
     }
     let key = crate::prep_spec::key(memo.spec_compiler, crates, cfg, memo.expanded, scope_lines.is_some(), spans.is_some());
     let spans_in = spans.as_deref().cloned();
-    let can_reuse = |r: &crate::prep_spec::PrepRecord, predicted: &crate::prep_spec::Predicted| {
-        if !crate::prep_spec::reusable(r, key, src, spans_in.as_ref(), scope_lines, predicted)
-            || ["ZUSTC_PREP_VERIFY", "ZUSTC_PREP_EXPAND_VERIFY", "ZUSTC_PREP_SPLIT_VERIFY", "ZUSTC_PREP_SPEC_MISS",
-                "ZUSTC_PREP_SPLIT0_MISS", "ZUSTC_PREP_SPLIT_FIRST_MISS", "ZUSTC_DUMP_PRE"]
-                .iter().any(|name| std::env::var_os(name).is_some())
+    let can_reuse = |r: &crate::prep_spec::PrepRecord, predicted: &crate::prep_spec::Predicted, raw: Option<&str>| {
+        let docs = !crate::prep_spec::reusable(r, key, src, spans_in.as_ref(), scope_lines, predicted);
+        if docs && (!memo.expanded || !crate::prep_spec::reusable_docs(r, key, src, spans_in.as_ref(), scope_lines, predicted)) {
+            return false;
+        }
+        if ["ZUSTC_PREP_VERIFY", "ZUSTC_PREP_EXPAND_VERIFY", "ZUSTC_PREP_SPLIT_VERIFY", "ZUSTC_PREP_SPEC_MISS",
+            "ZUSTC_PREP_SPLIT0_MISS", "ZUSTC_PREP_SPLIT_FIRST_MISS", "ZUSTC_DUMP_PRE"]
+            .iter().any(|name| std::env::var_os(name).is_some())
         {
             return false;
         }
+        if docs {
+            // A documentation string can contain the words looked up by std_renames.
+            // Confirm that pass independently when the input itself was a prediction.
+            if let Some(raw) = raw && std_renames(raw).as_deref().unwrap_or(raw) != src {
+                return false;
+            }
+            if std::env::var_os("ZUSTC_PREP_DOC_VERIFY").is_some() {
+                crate::prep_spec::verify_docs(src, crates, cfg, spans_in.clone(), scope_lines, predicted);
+            }
+        }
         if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
-            eprintln!("prep: reused verified preparation");
+            if docs { eprintln!("prep: reused doc preparation"); }
+            else { eprintln!("prep: reused verified preparation"); }
         }
         true
     };
@@ -1052,7 +1066,7 @@ fn spec_prep(
         }
         memo.module_scope_source = predicted.scope.clone();
         let text = predicted.text.clone();
-        if rec.as_ref().is_some_and(|r| can_reuse(r, &predicted)) {
+        if rec.as_ref().is_some_and(|r| can_reuse(r, &predicted, Some(&guess.raw))) {
             return Ok(text);
         }
         let (tokens, rx) = std::sync::mpsc::channel();
@@ -1081,7 +1095,7 @@ fn spec_prep(
         }
         memo.module_scope_source = predicted.scope.clone();
         let text = predicted.text.clone();
-        if can_reuse(&rec, &predicted) {
+        if can_reuse(&rec, &predicted, None) {
             return Ok(text);
         }
         let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());
