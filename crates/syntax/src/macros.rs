@@ -1819,6 +1819,9 @@ fn take_frag(toks: &[TokenTree], kind: &str, stop: Option<&Stop>, edition: u16) 
                     return None;
                 }
             }
+            // Once the leading token passes its edition gate, expr_2021
+            // has the same boundaries and grouping rules as expr.
+            let kind = if kind == "expr_2021" { "expr" } else { kind };
             // expr / pat / stmt / meta: 次の区切りまで (グループの中は見ない)
             let mut n = 0;
             // (式: オペランドの後にオペランドが続いたら式は終わっている: `$($len:expr)+` の `1 2 3`)
@@ -4168,20 +4171,21 @@ fn brackets(s: &[u8], toks: &[(u8, usize, usize)]) -> (Vec<usize>, Vec<u32>) {
 // Checks of individual macro arguments and definitions only need the
 // delimiter pairs. Avoid allocating and filling a depth table for them.
 fn bracket_tables<const DEPTH: bool>(s: &[u8], toks: &[(u8, usize, usize)]) -> (Vec<usize>, Vec<u32>) {
-    let (close, depth, _) = indexed_brackets::<DEPTH, false>(s, toks);
+    let (close, depth, _, _) = indexed_brackets::<DEPTH, false, false>(s, toks);
     (close, depth)
 }
 
 // Expansion consults the same scopes for exported macros, standard macros and
 // module_path! on each round. Collect their entry points as the brackets are
 // paired, including the openers of the groups enclosing each import or module.
-fn indexed_brackets<const DEPTH: bool, const IMPORTS: bool>(
+fn indexed_brackets<const DEPTH: bool, const IMPORTS: bool, const CALLS: bool>(
     s: &[u8], toks: &[(u8, usize, usize)],
-) -> (Vec<usize>, Vec<u32>, Vec<usize>) {
+) -> (Vec<usize>, Vec<u32>, Vec<usize>, Vec<usize>) {
     let mut close = vec![usize::MAX; toks.len()];
     let mut depth = if DEPTH { vec![0u32; toks.len()] } else { vec![] };
     let mut st: Vec<usize> = vec![];
     let mut sites = vec![];
+    let mut calls = vec![];
     // Only this prefix of the current stack has already been emitted.
     let mut emitted = 0;
     for (k, t) in toks.iter().enumerate() {
@@ -4211,10 +4215,13 @@ fn indexed_brackets<const DEPTH: bool, const IMPORTS: bool>(
                 if IMPORTS { emitted = emitted.min(st.len()); }
                 if DEPTH { depth[k] = st.len() as u32; }
             }
+            // Keep candidates in source order, including nested invocations.
+            // The token after the bang has no known matching close yet.
+            b'!' if CALLS && k > 0 && k + 1 < toks.len() && toks[k - 1].0 == 0 => calls.push(k - 1),
             _ => {}
         }
     }
-    (close, depth, sites)
+    (close, depth, sites, calls)
 }
 
 /// The second argument of matches! is a pattern up to its guard.
@@ -6882,10 +6889,10 @@ fn expand_joined(
             || may_have_std_aliases && (may_import_as_stringify(&text) || origins.track_file || !source_lines.is_empty());
         // Rounds without imports need only the brackets. When tracking module_path!
         // we always build the standard aliases and the module sites together.
-        let (close, depth, sites) = if need_aliases || need_std {
-            indexed_brackets::<true, true>(b, toks)
+        let (close, depth, sites, calls) = if need_aliases || need_std {
+            indexed_brackets::<true, true, true>(b, toks)
         } else {
-            indexed_brackets::<true, false>(b, toks)
+            indexed_brackets::<true, false, true>(b, toks)
         };
         let aliases = if need_aliases {
             MacroAliases::from_sites(&text, toks, &close, crate_module, MacroSources::Exported {
@@ -6918,12 +6925,10 @@ fn expand_joined(
         let mut generated_definitions: Vec<(String, usize, usize)> = vec![];
         let mut i = 0;
         let n = toks.len();
-        while i + 2 < n {
-            // (most tokens are no call: on to the next `name!(..)` in one tight loop)
-            match (i..n - 2).find(|&j| toks[j].0 == 0 && toks[j + 1].0 == 1 && b[toks[j + 1].1] == b'!' && close[j + 2] != usize::MAX) {
-                Some(j) => i = j,
-                None => break,
-            }
+        // Skip calls inside ranges already consumed by a preceding expansion.
+        for candidate in calls {
+            if candidate < i || close[candidate + 2] == usize::MAX { continue; }
+            i = candidate;
             while eager_args.last().is_some_and(|&(end, _)| i >= end) {
                 eager_args.pop();
             }
@@ -10005,10 +10010,20 @@ const VALUE: V = include!("value.rs");
     }
 
     #[test]
+    fn bracket_index_finds_nested_invocations_in_order() {
+        let text = r##"outer!(inner![]); n != 0; let s = "ignored!()"; next!{} open!( last!"##;
+        let tokens = crate::lexer::tokenize(text.as_bytes());
+        let (close, _, _, calls) = indexed_brackets::<true, false, true>(text.as_bytes(), &tokens);
+        let names = calls.into_iter().filter(|&i| close[i + 2] != usize::MAX)
+            .map(|i| &text[tokens[i].1..tokens[i].2]).collect::<Vec<_>>();
+        assert_eq!(names, ["outer", "inner", "next"]);
+    }
+
+    #[test]
     fn bracket_index_keeps_modules_and_ancestors_of_imports() {
         let text = "mod a { fn f() { f(x); { use std::stringify as s; } } mod b {} extern crate self as app; }";
         let tokens = crate::lexer::tokenize(text.as_bytes());
-        let (close, depth, sites) = indexed_brackets::<true, true>(text.as_bytes(), &tokens);
+        let (close, depth, sites, _) = indexed_brackets::<true, true, true>(text.as_bytes(), &tokens);
         assert_eq!((close, depth), brackets(text.as_bytes(), &tokens));
         let names = sites.iter().map(|&i| &text[tokens[i].1..tokens[i].2]).collect::<Vec<_>>();
         assert_eq!(names, ["{", "{", "{", "use", "{", "extern"]);
@@ -10619,6 +10634,19 @@ fn g() { include_str!(path!()); env!(path!()); stringify!(include!(path!())); }
         assert!(norm.contains("concat!(\"{n}\")"), "{norm}");
         assert!(norm.contains("k__mh=>format!(\"{k__mh:.w__mh$}\")+&format!(\"{n}\")"), "{norm}");
         assert!(crate::parse::parse_file(&out).is_ok(), "{norm}");
+    }
+
+    #[test]
+    fn legacy_expression_repetitions_preserve_array_lengths() {
+        let src = r#"
+            macro_rules! array { ($t:ty) => { size_of::<$t>() }; }
+            macro_rules! sizes { ($($n:expr_2021)+) => { [$(array!([u8; $n])),+] }; }
+            fn main() { let _ = sizes!(1 2 3); }
+        "#;
+        for result in [expand(src), expand_reference(src)] {
+            let text = result.unwrap().unwrap();
+            assert_eq!(text.matches("size_of").count(), 3, "{text}");
+        }
     }
 
     #[test]
