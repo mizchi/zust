@@ -5068,6 +5068,45 @@ fn main() {
     assert!(d.iter().any(|d| d.line == 9 && d.msg.contains("cannot use `holder.reader.0` because it was mutably borrowed")), "{d:?}");
 }
 
+/// In a library, a type parameter's method that only a std supertrait of its bound gives (`len` of `R: ChunksReader`
+/// with exr's `trait ChunksReader: Iterator + ExactSizeIterator`) is found, beside a trait of the program's that
+/// declares a method of that name (`ResizableVec::len`) and that R does not implement. A method that none of them
+/// gives (`resize`, ResizableVec's alone) is still E0599
+#[test]
+fn std_supertrait_method_of_a_type_parameter_beside_a_program_trait_method_of_that_name() {
+    let src = |call: &str| {
+        format!(
+            r#"#![crate_type = "lib"]
+pub trait ChunksReader: Sized + Iterator<Item = Result<u32, String>> + ExactSizeIterator {{
+    fn expected_chunk_count(&self) -> usize;
+}}
+pub trait ResizableVec<T>: AsMut<[T]> {{
+    fn resize(&mut self, new_len: usize, value: T);
+    fn len(&self) -> usize;
+}}
+impl<T: Clone> ResizableVec<T> for Vec<T> {{
+    fn resize(&mut self, new_len: usize, value: T) {{ Self::resize(self, new_len, value); }}
+    fn len(&self) -> usize {{ Self::len(self) }}
+}}
+pub struct Decompressor<R: ChunksReader> {{ remaining_chunks: R, pending: usize }}
+impl<R: ChunksReader> Iterator for Decompressor<R> {{
+    type Item = Result<u32, String>;
+    fn next(&mut self) -> Option<Self::Item> {{ self.remaining_chunks.next() }}
+    fn size_hint(&self) -> (usize, Option<usize>) {{
+        let remaining = {call} + self.pending;
+        (remaining, Some(remaining))
+    }}
+}}
+"#
+        )
+    };
+    let check = |call: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(&src(call));
+    let d = check("self.remaining_chunks.len()");
+    assert!(d.is_empty(), "{d:?}");
+    let d = check("{ self.remaining_chunks.resize(1, 0); 0 }");
+    assert!(d.iter().any(|d| d.line == 18 && d.msg.contains("no method named `resize` found for type parameter `R`")), "{d:?}");
+}
+
 /// A constant whose value needs its own is E0391 at the constant, not an endless evaluation
 #[test]
 fn constant_cycles() {

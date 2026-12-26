@@ -2248,9 +2248,19 @@ impl<'p> Solver<'p> {
                     {
                         self.literals_as(v, if self.shape[r as usize].is_none() { *inner } else { target }, 0);
                     } else if let Some(Shape::Adt(bs, _, _)) = self.shape[r as usize]
-                        && self.is_vec(bs)
                         && let Some(Ok(want @ Ty::Struct(ws))) = want
                         && bs == self.prog.base_of(ws)
+                        // (or a type of the program's own that it converts no instance of to another: exr's
+                        // `IntegerBounds::from_dimensions(Vec2(0, 0))` with `size: impl Into<Vec2<usize>>`, whose only
+                        // impl is the same `From<T> for T`, so the literals are usize. Not std's Option, whose
+                        // `From<T> for Option<T>` makes `None` an `Option<Option<Id>>` or an `Option<Id>`, nor a type with
+                        // a `From` of a type parameter's)
+                        && (self.is_vec(bs) || !self.prog.is_prelude_struct(bs)
+                            && !self.prog.user_traits.contains("Into") && !self.prog.user_traits.contains("From")
+                            && !["From", "Into"].iter().any(|tr| self.prog.impl_targs.get(*tr).into_iter().flatten().any(|(self_ty, args, _)| {
+                                let same = |t: &Ty| matches!(t, Ty::Struct(s) if self.prog.base_of(*s) == bs);
+                                same(self_ty) && args.first().is_some_and(|a| same(a) || matches!(a, Ty::Param(_)))
+                            })))
                     {
                         let w = self.known_g(want, pv);
                         self.unify(v, w);

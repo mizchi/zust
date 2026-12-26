@@ -9456,6 +9456,41 @@ impl Inf<'_> {
         matching.next().is_none().then_some(candidate)
     }
 
+    /// The result of a method of a trait's impls for one Self that differ in the trait's arguments only, where more than one
+    /// of them takes the arguments known so far (lebe's `impl<W: Write> WriteEndian<u8> for W` beside `WriteEndian<u16>`
+    /// and the others, each `fn write_as_little_endian(&mut self, value: &T) -> Result<()>`): the result they all have
+    fn open_trait_arg_overloads(&mut self, id: u32, avs: &[u32]) -> Option<Ty> {
+        let prog = self.prog;
+        let s0 = &prog.sigs[id as usize];
+        let base = |c: u32| prog.sigs[c as usize].impl_trait.as_deref().map(|t| t.split('<').next().unwrap_or(t).trim());
+        let tr = base(id)?;
+        if !s0.has_self || prog.has_param(s0.ret) || s0.params.len() != avs.len() + 1 {
+            return None;
+        }
+        let group = prog.overloads.get(prog.names[id as usize].split('#').next().unwrap_or("")).filter(|g| g.len() > 1)?;
+        if !group.iter().all(|&c| {
+            let s = &prog.sigs[c as usize];
+            s.has_self && s.ret == s0.ret && s.params.len() == s0.params.len() && s.self_ty == s0.self_ty && base(c) == Some(tr)
+        }) {
+            return None;
+        }
+        // (an argument not known yet where the candidates' parameters differ)
+        let open: Vec<usize> = (0..avs.len()).filter(|&i| {
+            self.resolve(avs[i]).is_none() && group.iter().any(|&c| prog.sigs[c as usize].params[i + 1] != s0.params[i + 1])
+        }).collect();
+        if open.is_empty() {
+            return None;
+        }
+        let mut taking = 0;
+        for &c in group {
+            let params = &prog.sigs[c as usize].params;
+            if open.iter().all(|&i| self.fits(avs[i], params[i + 1], 0)) {
+                taking += 1;
+            }
+        }
+        (taking > 1).then_some(s0.ret)
+    }
+
     fn pick_by_trait_args(&mut self, id: u32, avs: &[u32], skip: usize) -> u32 {
         let prog = self.prog;
         // (the overloads' name, which each candidate has)
@@ -13742,8 +13777,18 @@ impl Inf<'_> {
                 // literal a u8. rustc's probe leaves `{integer}` open: a later `let _c: u16 = a[0];` takes the
                 // `[u16]` impl, else no impl is for the `[i32]` (E0277))
                 let receiver = if self.seq_literal_impls_open(id, el, receiver) { self.var() } else { receiver };
+                // (of a trait's blanket impls for other arguments, `impl<W: Write> WriteEndian<u16> for W` beside
+                // `WriteEndian<[u16]>`, the one the arguments take, as of a struct's: lebe's `out.write_as_little_endian(&x)`
+                // of an `out: &mut [u8]`)
+                let picked = self.pick_by_trait_args(id, &avs, 1);
+                // (one the arguments do not tell yet, `out.write_as_little_endian(&bits)` of a `bits` that a later use
+                // types: not the first impl's, which would make it a u8, but the result they share, the arguments
+                // left to their own expressions)
+                if picked == id && tf.is_empty() && let Some(ret) = self.open_trait_arg_overloads(id, &avs) {
+                    return self.known(ret);
+                }
                 self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
-                self.apply_recv(Some(id), avs, receiver)
+                self.apply_recv(Some(picked), avs, receiver)
             }
         }
     }

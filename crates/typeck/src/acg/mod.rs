@@ -2048,7 +2048,12 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
             declared = true;
             !prog.targ_traits.contains(tr) && prog.tdb.excludes_rigid(prog, receiver, tr)
         });
-        (!blanket && (unbounded || ruled_out && declared || !declared && nowhere())).then(|| format!("{}no method named `{m}` found for {kind} `{n}` in the current scope (E0599)", &e[..i]))
+        // (the program's traits that declare it ruled out, but not where a bound or a supertrait of one may give it
+        // all the same (bounds_surely_lack): exr's `self.remaining_chunks.len()` of `R: ChunksReader` with `trait
+        // ChunksReader: Iterator + ExactSizeIterator`, beside its own `ResizableVec::len` that R does not implement)
+        let lacks = || prog.structs[sid as usize].placeholder.as_ref().is_some_and(|bs| p2_call::bounds_surely_lack(prog, bs, m));
+        let ruled_out = ruled_out && declared && lacks();
+        (!blanket && (unbounded || ruled_out || !declared && nowhere())).then(|| format!("{}no method named `{m}` found for {kind} `{n}` in the current scope (E0599)", &e[..i]))
     };
     // (and `T::m`, which zustc's reading of paths leaves as "cannot find value (unsupported path)": an item no bound
     // gives, param_lacks_item. `T::try_from()` of a `T: Copy` in edition 2015, methods/missing-method-on-type-parameter)

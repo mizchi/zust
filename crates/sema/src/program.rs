@@ -10193,7 +10193,9 @@ impl Program {
         let mut add = vec![];
         for (m, &bid) in &self.blanket {
             // (not an impl for references' own `T::__ref_m`, which the blanket table also has)
-            if m.starts_with("__ref_") {
+            // (nor one of a trait's impls for other trait arguments, lebe's `impl<R: Read> ReadEndian<u8> for R` beside
+            // `ReadEndian<[u16]>`: the table's one fn is the first of them, and the call's arguments choose among them)
+            if m.starts_with("__ref_") || self.trait_arg_overloads(bid) {
                 continue;
             }
             let sg = &self.sigs[bid as usize];
@@ -14430,6 +14432,26 @@ impl Program {
         });
         let (first, trait_name) = imported.next()?;
         imported.all(|(_, tr)| tr == trait_name).then_some(first)
+    }
+
+    /// Whether id's overload group has another impl of id's trait, for other trait arguments, whose method takes the
+    /// receiver as id's does (lebe's `impl<R: Read> ReadEndian<u8> for R` beside `ReadEndian<u16>`): the call's
+    /// arguments, not the receiver, tell them apart
+    pub fn trait_arg_overloads(&self, id: u32) -> bool {
+        let sig = &self.sigs[id as usize];
+        fn base(t: Option<&str>) -> Option<&str> {
+            t.map(|t| t.split('<').next().unwrap_or(t).trim())
+        }
+        let Some(tr) = base(sig.impl_trait.as_deref()) else { return false };
+        let name = &self.names[id as usize];
+        self.overloads.get(name.split('#').next().unwrap_or(name)).is_some_and(|group| {
+            group.iter().any(|&c| {
+                let other = &self.sigs[c as usize];
+                c != id && base(other.impl_trait.as_deref()) == Some(tr)
+                    && other.params.first() == sig.params.first() && other.params.len() == sig.params.len()
+                    && other.params[1..] != sig.params[1..]
+            })
+        })
     }
 
     pub fn blanket_trait_head(&self, id: u32) -> Option<&str> {
@@ -25453,6 +25475,20 @@ impl Program {
             // (an operator trait's, kept with its arguments beside the program's impls that give the type by them
             // (targ_traits): std's impls, `<i32 as Add<i32>>::Output`, are not written out, and are by the self type)
             let std_tr = matches!(tr, "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not" | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr" | "Deref" | "DerefMut");
+            // (std's for a number and its own kind, or a reference to either, `<i32 as Add<i32>>::Output`: the number.
+            // The program's impls for it are for other arguments (zerocopy's `impl<O> Add<I32<O>> for i32`), and
+            // the operator lookup below by the self type alone would take theirs)
+            let deref = |t: Ty| if let Ty::Ref(false, i) = t { *i } else { t };
+            let number = |b: Ty, a: Ty| match tr {
+                "Add" | "Sub" | "Mul" | "Div" | "Rem" => (b.is_int() || b.is_float()) && a == b,
+                "BitAnd" | "BitOr" | "BitXor" => (b.is_int() || b == Ty::Bool) && a == b,
+                "Shl" | "Shr" => b.is_int() && a.is_int(),
+                _ => false,
+            };
+            let by_args = by_args.or_else(|| match args {
+                &[a] if number(deref(base), deref(a)) => Some(deref(base)),
+                _ => None,
+            });
             return by_args.or_else(|| if std_tr { self.assoc_of_with(base, &format!("{}{tr}:{nm}", crate::ast_types::TRAIT_ASSOC), std_impls) } else { None })
                 .or_else(|| self.placeholder_targs_projection(base, tr, args, nm.strip_prefix(crate::ast_types::NO_STD_ASSOC).unwrap_or(nm)));
         }

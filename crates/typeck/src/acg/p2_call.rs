@@ -5574,9 +5574,12 @@ impl Cx<'_> {
                 return self.call_fn(bid, None, &args, tf, expected, msp.at);
             }
             // A reader implemented for &[u8] advances the reference, not the bytes.
-            if matches!(pt, Some(Ty::Ref(false, Ty::Slice(Ty::U8))))
+            // (and a writer for &mut [u8], or any blanket impl whose bounds hold of the reference and not of the bytes:
+            // lebe's `dst.write_as_native_endian(src)` with `impl<W: Write> WriteEndian<[u16]> for W`, Self = &mut [u8])
+            if let Some(Ty::Ref(mutable, Ty::Slice(Ty::U8))) = pt
                 && matches!(bsig.params.first(), Some(Ty::Ref(true, Ty::Param(_))))
-                && bsig.generics.first().is_some_and(|(_, bs)| bs.iter().any(|b| b == "Read"))
+                && (!mutable && bsig.generics.first().is_some_and(|(_, bs)| bs.iter().any(|b| b == "Read"))
+                    || bounds.is_some() && !holds(Ty::Slice(&Ty::U8)))
                 && pt.is_some_and(holds)
             {
                 let by_mut = Expr::Ref(true, Box::new(recv.clone()));
@@ -17501,6 +17504,17 @@ impl Cx<'_> {
                             self.lets.insert(key, t);
                             self.temp_lets.push(key);
                         }
+                        // (an array before edition 2021, exr's `group.iter().zip(decoded)` of a `[Vec<f16>; 3]`: still
+                        // its `IntoIterator::into_iter`, by value, not the `.into_iter()` method call that edition
+                        // resolves to the slice's iter)
+                        if matches!(t, Ty::Array(..)) && self.edition() < 2021
+                            && !self.prog.user_traits.contains("IntoIterator")
+                            && !self.prog.struct_index.contains_key("IntoIterator")
+                        {
+                            let seg = |n: &str| crate::parse::Seg { name: n.to_string(), args: vec![], fn_args: None, text: n.to_string() };
+                            let path = Path { call_origin: None, global: false, segs: vec![seg("IntoIterator"), seg("into_iter")], pos: Default::default() };
+                            return Some(Expr::Call(Box::new(Expr::Path(None, path)), vec![receiver]));
+                        }
                         mcall(receiver, "into_iter", vec![])
                     }
                 })
@@ -24573,7 +24587,8 @@ pub fn bounds_surely_lack(prog: &crate::program::Program, bounds: &[String], nam
     let mut stack: Vec<String> = bounds.to_vec();
     while let Some(b) = stack.pop() {
         let b = b.trim();
-        if b.starts_with('\'') || b.starts_with('?') {
+        // (nor a supertraits list's markers, `#Eq` of `trait ChunksReader: Iterator<Item = X>`: not traits)
+        if b.starts_with('\'') || b.starts_with('?') || b.starts_with('#') {
             continue;
         }
         let tr = b.split('<').next().unwrap_or(b).split('(').next().unwrap_or(b).trim();
