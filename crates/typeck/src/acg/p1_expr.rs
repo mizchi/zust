@@ -3556,6 +3556,24 @@ impl Cx<'_> {
                         }
                         return Err(self.at(expr_start(tail), "expected closure to return `()`, but it returns `!` (E0271)".into()));
                     }
+                    // (a call whose own result is the sized pointer, `Arc::downgrade(&self.stream) as Weak<dyn
+                    // ShutdownHandle>`: that result, then the coercion, as rustc's cast takes it; the target is no
+                    // expected type of the call's, which would make its T the trait object (ureq's tcp.rs))
+                    if let Ty::Struct(ts) = to
+                        && matches!(strip_paren(x), Expr::Call(..) | Expr::MethodCall(..))
+                        && let Some(Ty::Struct(xs)) = self.peek(x)
+                        && xs != ts && self.prog.base_of(xs) == self.prog.base_of(ts)
+                        && self.prog.structs[xs as usize].args.first().is_some_and(|&a| {
+                            !a.is_unsized() && !self.prog.has_param(a) && !matches!(a, Ty::Struct(c) if self.prog.is_closure(self.prog.base_of(c)))
+                        })
+                    {
+                        let bind = Stmt::Let(Pat::Ident(false, false, "__cast".into(), None), None, Some(Expr::clone(x)), None, Default::default());
+                        let block = Expr::Block(None, false, crate::parse::Block { stmts: vec![bind, Stmt::Expr(path_expr("__cast"), false)], spos: Default::default() });
+                        let block: &Expr = self.keep_expr(block);
+                        let (v, t) = self.expr(block, Some(to))?;
+                        self.same(SP, t, to)?;
+                        return Ok((v, to));
+                    }
                     let (v, t) = self.expr(x, Some(to))?;
                     self.same(SP, t, to)?;
                     return Ok((v, t));
@@ -11296,6 +11314,11 @@ impl Cx<'_> {
             self.prog.names[id as usize].path_tail() == Some(method.name.as_str())
                 && self.prog.sigs[id as usize].params.first().is_some_and(|&ty| {
                     matches!(ty, Ty::Ref(m, Ty::Param(0)) if reborrow.is_some_and(|(written, _)| m == written))
+                        // (a receiver that is already the object's reference, `S::area(s)` of an `s: &S` or the
+                        // prelude's `R::read(&mut **self, out)` in `impl Read for &mut R`, with S / R a `dyn Tr`: a
+                        // `&mut dyn Read` that a `dyn Read`'s table holds (`fill(&mut r)` of an `r: &mut dyn Read`))
+                        || matches!(ty, Ty::Ref(m, Ty::Param(0)) if reborrow.is_none()
+                            && matches!(self.peek(receiver), Some(Ty::Ref(held, target)) if *target == object && (held || !m)))
                         || matches!(ty, Ty::Box(Ty::Param(0))) && self.peek(receiver) == Some(Ty::Box(intern(object)))
                         || self.prog.pinned_reference(ty).is_some_and(|(_, target)| target == Ty::Param(0))
                 })

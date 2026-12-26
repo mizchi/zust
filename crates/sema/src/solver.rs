@@ -2073,6 +2073,11 @@ impl<'p> Solver<'p> {
                 let Shape::Arr(el, n) = sh else { return None };
                 let prog = self.prog;
                 let (name, tr) = crate::ast_types::split_trait_assoc(name);
+                // (the item a flat_map / flatten takes from an array, `flat_map(|i| [i, i, i])` of literals: its
+                // element, as of a Vec (is_flat_collection), std's `IntoIterator for [T; N]` being by value)
+                if name == "__FlatItem" && tr.is_none_or(|tr| tr == "__Flat") {
+                    return Some(el);
+                }
                 let mut defs = prog.assocs.iter().filter(|a| {
                     a.name == name
                         && a.ngat == 0
@@ -4707,6 +4712,33 @@ impl<'p> Solver<'p> {
     }
 
     /// Whether it picked an impl (and unified v with its self type)
+    /// The one impl of tr whose self type the reference r fits, as it is known in part, that impl's self type:
+    /// `send(&[])` of a `data: impl AsSendBody` with `impl<const N: usize> AsSendBody for &[u8; N]` beside impls for
+    /// `&[u8]` and `&str`, a `&[u8; 0]` (ureq). None picked where two impls' self types fit it, or none does
+    #[cold]
+    #[inline(never)]
+    fn hint_ref_impl(&mut self, r: u32, tr: &str) -> bool {
+        let prog = self.prog;
+        let mut fit: Option<(usize, Ty)> = None;
+        for (i, sig) in prog.sigs.iter().enumerate() {
+            let (Some(it), Some(st)) = (sig.impl_trait.as_deref(), sig.self_ty) else { continue };
+            if it.split('<').next().unwrap_or(it).trim() != tr || fit.is_some_and(|(_, t)| t == st) || !self.fits(r, st, 0) {
+                continue;
+            }
+            if fit.is_some() {
+                return false;
+            }
+            fit = Some((i, st));
+        }
+        let Some((id, st)) = fit else { return false };
+        if !matches!(st, Ty::Ref(..)) {
+            return false;
+        }
+        let mut variables = vec![None; prog.sigs[id].generics.len()];
+        self.unify_pat(r, st, &mut variables, 0);
+        true
+    }
+
     fn hint_impl(&mut self, v: u32, tr: &str, depth: u32) -> bool {
         if depth > 4 || self.resolve(v).is_some() {
             return false;
@@ -4737,7 +4769,10 @@ impl<'p> Solver<'p> {
                     && matches!(sig.self_ty, Some(Ty::Ref(mm, Ty::Param(_))) if mm == m)
                     && matches!(&sig.generics[..], [(_, bounds)] if bounds.iter().any(|b| b.split('<').next().unwrap_or(b).trim() == tr))
             });
-            return passes_on && self.hint_impl(inner, tr, depth + 1);
+            if passes_on {
+                return self.hint_impl(inner, tr, depth + 1);
+            }
+            return self.hint_ref_impl(r, tr);
         }
         let Some(Shape::Adt(base, ..)) = self.shape[r as usize] else { return false };
         let callable_impl = prog.tdb.nominal_callable_impl(tr, |ty| match ty {

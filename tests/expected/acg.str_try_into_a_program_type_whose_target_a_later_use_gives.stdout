@@ -1,0 +1,5 @@
+Ok(Dns("example.com"))
+invalid dns name: empty name
+Err(Tls("invalid dns name"))
+Some(Ip(7))
+Ok(Dns("x"))

@@ -26797,7 +26797,15 @@ impl Program {
         // lifetime. An alias that hides a reference does not establish that.
         let inputs = a.segs.last().and_then(|s| s.fn_args.as_ref())
             .zip(b.segs.last().and_then(|s| s.fn_args.as_ref()));
-        let (Some(a), Some(b)) = (self.dyn_trait_parts(&a), self.dyn_trait_parts(&b)) else { return false };
+        let defaulted = inputs.is_none().then(|| a.segs.last().map(|s| s.name.clone())).flatten();
+        let (Some(mut a), Some(mut b)) = (self.dyn_trait_parts(&a), self.dyn_trait_parts(&b)) else { return false };
+        // (a type parameter of the trait left to its default, `dyn Connector<Out = T>` of `trait Connector<In = ()>`:
+        // the default, as `dyn Connector<(), Out = T>` writes it (ureq))
+        if a.len() != b.len() && let Some(name) = defaulted {
+            if !self.dyn_default_args(&name, &mut a) || !self.dyn_default_args(&name, &mut b) {
+                return false;
+            }
+        }
         a.len() == b.len() && a.into_iter().zip(b).enumerate().all(|(i, ((ak, at), (bk, bt)))| {
             if ak != bk { return false; }
             if let Some(((left, _), (right, _))) = inputs
@@ -26809,6 +26817,25 @@ impl Program {
             }
             self.same_dyn_alias_type_at(at, bt, true, depth + 1)
         })
+    }
+
+    /// A trait object's arguments parts (dyn_trait_parts) with the trait's type parameters it leaves out given their
+    /// defaults, each a type of no name of the program's that resolves without the object's scope (`()`, `u8`): false
+    /// where one has none or another
+    #[cold]
+    #[inline(never)]
+    fn dyn_default_args(&self, tr: &str, parts: &mut Vec<(Option<String>, Ty)>) -> bool {
+        let given = parts.iter().take_while(|(key, _)| key.is_none()).count();
+        let Some((_, defaults)) = self.trait_type_defaults.get(tr) else { return true };
+        for (i, default) in defaults.iter().enumerate().skip(given) {
+            let Some(default) = default else { return false };
+            let Ok(t) = self.resolve_with(default, &|_| None) else { return false };
+            if self.has_param(t) || matches!(t, Ty::Struct(_) | Ty::Dyn(_) | Ty::Assoc(_)) {
+                return false;
+            }
+            parts.insert(i, (None, t));
+        }
+        true
     }
 
     /// A trait's name written as a type behind a pointer before the 2021 edition (`Box<X>`, `&A<T>`): its trait object,

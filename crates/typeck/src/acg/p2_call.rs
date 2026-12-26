@@ -5230,6 +5230,56 @@ impl Cx<'_> {
         }
         // `x.hash(state)` (x: タプル / Option で Hash の impl がない): std と同じく要素を順に (Option は判別子 (isize) と中身)
         if method == "hash" && margs.len() == 1 {
+            // (a Box's, an Rc's or an Arc's, which std hashes by what it points to (`impl<T: ?Sized + Hash> Hash for
+            // Arc<T>`): of a target that is hashed here, by its impl of Hash, a primitive's, or by the cases below, a
+            // tuple, an Option or a derived struct (ureq's `#[derive(Hash)] struct ClientCert(Arc<(Vec<Certificate>,
+            // PrivateKey)>)`), also in a generic body's instance (`t.hash(state)` of a `t: &T` with T an `Arc<i32>`))
+            let pointee = match self.peek(recv).map(|t| self.strip_refs(t)) {
+                Some(Ty::Box(inner)) => Some(*inner),
+                Some(Ty::Struct(sid)) if self.prog.is_prelude_rc(self.prog.base_of(sid)) && self.prog.method(sid, "hash").is_none() => {
+                    self.prog.structs[sid as usize].args.first().copied()
+                }
+                _ => None,
+            };
+            if let Some(target) = pointee
+                && !self.prog.has_param(target) && !matches!(target, Ty::Dyn(_))
+                && self.explicit_trait.as_ref().filter(|(m, _)| m == "hash").is_none_or(|(_, t)| t.rsplit("::").next() == Some("Hash"))
+            {
+                let hashed = match target {
+                    Ty::Struct(target) => {
+                        let base = self.prog.base_of(target);
+                        match self.prog.method(target, "hash") {
+                            Some(id) => self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|tr| tr.rsplit("::").next() == Some("Hash")),
+                            None => self.prog.is_tuple(target) || self.prog.hashes_by_fields(target) || self.prog.structs[base as usize].name == "Option"
+                                || self.prog.derived.get(&base).is_some_and(|ds| ds.iter().any(|d| d == "Hash")),
+                        }
+                    }
+                    // (not where a trait of the program's has a method of the name, which autoderef may reach first)
+                    _ => !user_trait_method(self, "hash"),
+                };
+                if hashed {
+                    // (`{ let (__hv, __hs) = (&*rc, &mut *state); Hash::hash(__hv, &mut *__hs) }`, the pointer through
+                    // the receiver's references, as the derived case's value)
+                    let deref = |e: Expr| Expr::Unary("*".into(), Box::new(paren(e)), crate::parse::Span::default());
+                    let mut value = recv.clone();
+                    let mut ty = self.peek(recv);
+                    while let Some(Ty::Ref(_, inner)) = ty {
+                        value = deref(value);
+                        ty = Some(*inner);
+                    }
+                    let target_ref = Expr::Ref(false, Box::new(deref(value)));
+                    let both = Expr::Tuple(vec![target_ref, Expr::Ref(true, Box::new(deref(margs[0].clone())))]);
+                    let bind = |n: &str| Pat::Ident(false, false, n.to_string(), None);
+                    let hash = crate::parse::parse_expr("std::hash::Hash::hash")?;
+                    let hs = Expr::Ref(true, Box::new(deref(path_expr("__hs"))));
+                    let stmts = vec![
+                        Stmt::Let(Pat::Tuple(vec![bind("__hv"), bind("__hs")]), None, Some(both), None, Default::default()),
+                        Stmt::Expr(Expr::Call(Box::new(hash), vec![path_expr("__hv"), hs]), true),
+                    ];
+                    let e = self.keep_expr(Expr::Block(None, false, PBlock { stmts, spos: Default::default() }));
+                    return self.expr(e, expected);
+                }
+            }
             if let Some(Ty::Struct(sid)) = self.peek(recv).map(|t| self.strip_refs(t)) {
                 // (the state reborrowed, `&mut *state`: a `&mut H` passed on is not moved, `self.a.hash(state);
                 //  self.b.hash(state);` (syn's gen/hash.rs))

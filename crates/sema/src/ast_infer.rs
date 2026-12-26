@@ -572,6 +572,9 @@ struct Inf<'p> {
     /// selects the error type: Infallible where the program's From or Into impl converts the receiver into it (std's
     /// blanket TryFrom of an Into), X's impl's `Error`, or TryFromIntError
     int_try_into: Vec<(u32, u32, u32, u32)>,
+    /// An integer literal's `try_into()` whose type nothing else gives: the success variable and the literal's, for
+    /// the end of the fn (std's one impl of TryFrom from an integer for a `NonZero<P>` is from P)
+    lit_try_into: Vec<(u32, u32)>,
     /// `x as *const _` / `x as *mut _`: the pointee's variable and the operand's, for the end of the fn (rustc checks
     /// a cast last: the hole is the operand's pointee only where nothing else has said what it is)
     ptr_casts: Vec<(u32, u32)>,
@@ -928,6 +931,7 @@ fn infer_block(
         try_ret_defaults: vec![],
         char_try_into: vec![],
         int_try_into: vec![],
+        lit_try_into: vec![],
         ptr_casts: vec![],
         gen_root,
         gen_vars: vec![],
@@ -1180,6 +1184,23 @@ fn infer_block(
                 let known = s.known(Ty::Struct(id));
                 s.unify(error, known);
             }
+        }
+    }
+    // (`MemoryLimit::Bytes(50_000_000.try_into().unwrap())` of a `NonZeroU64` field (gif): the literal is a u64)
+    for (dst, source) in std::mem::take(&mut s.lit_try_into) {
+        let literal = s.find(source);
+        if s.shape[literal as usize].is_some() || !s.int_lit[literal as usize] {
+            continue;
+        }
+        if let Some(Ty::Struct(sid)) = s.resolve(dst)
+            && let base = s.prog.base_of(sid)
+            && crate::prelude::unrenamed(&s.prog.structs[base as usize].name) == "NonZero"
+            && s.prog.struct_item.get(base as usize).is_some_and(|&item| item >= s.prog.std_items_from)
+            && let &[inner] = s.prog.structs[sid as usize].args.as_slice()
+            && inner.is_int()
+        {
+            let known = s.known(inner);
+            s.unify(source, known);
         }
     }
     for (dst, error, int_error, source) in std::mem::take(&mut s.int_try_into) {
@@ -13382,6 +13403,15 @@ impl Inf<'_> {
         }.and_then(|len| self.prog.resolve_env_edition(&len, self.env, self.edition).ok());
         match n {
             "len" => self.known(Ty::Usize),
+            // (`[T]::contains(&T)`: the elements are the argument's referent, `[8, 10, 12].contains(&depth)` of a
+            // `depth: u8` (avif-serialize), whose literals are u8s)
+            "contains" if avs.len() == 1 => {
+                let root = self.find(avs[0]);
+                if let Some(Shape::Ref(false, inner)) = self.shape[root as usize] {
+                    self.unify(inner, el);
+                }
+                self.known(Ty::Bool)
+            }
             "is_empty" | "contains" => self.known(Ty::Bool),
             "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut" if avs.is_empty() => {
                 let array = if tf.is_empty() {
@@ -13781,6 +13811,15 @@ impl Inf<'_> {
     }
 
     /// 整数 / &str / 生ポインタの組み込みメソッドの型
+    /// Whether the program (not the prelude) has an impl of TryFrom
+    fn program_try_from(&self) -> bool {
+        let prog = self.prog;
+        prog.sigs.iter().enumerate().any(|(id, sig)| {
+            sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next() == Some("TryFrom"))
+                && prog.item_of.get(id).copied().flatten().is_some_and(|i| i < prog.prelude_from)
+        })
+    }
+
     fn scalar_method(&mut self, name: &str, tf: &[GArg], args: &[Expr], r: u32, rv: u32, avs: Vec<u32>) -> u32 {
         if matches!(name, "min" | "max") && let [other] = avs.as_slice()
             && let Some(Ty::Ref(false, inner)) = self.resolve(r)
@@ -13956,6 +13995,20 @@ impl Inf<'_> {
                 "find" => {
                     let u = self.known(Ty::Usize);
                     self.option_of(u)
+                }
+                // (into a type of the program's by its `impl TryFrom<&str> for ServerName<'_>`: a Result whose target
+                // a later use gives, `.ok()` or `.map_err(..)?`, and that impl's error (ureq's rustls.rs
+                // `host_bare().try_into().map_err(..)?`), as a number's below)
+                "try_into" if avs.is_empty() && tf.is_empty() && self.program_try_from() => {
+                    match (self.prog.struct_index.get("Result").copied(), self.prog.struct_index.get("TryFromIntError").copied()) {
+                        (Some(rb), Some(eb)) => {
+                            let t = self.var();
+                            let e = self.var();
+                            self.int_try_into.push((t, e, eb, rv));
+                            self.adt(rb, vec![t, e])
+                        }
+                        _ => self.var(),
+                    }
                 }
                 _ => self.var(),
             };
@@ -14194,11 +14247,7 @@ impl Inf<'_> {
                     };
                     // (into a type of the program's with its own `impl TryFrom<u32> for Even`: that impl's error, once
                     // the target is known, `let e: Result<Even, _> = 8u32.try_into()`)
-                    let prog = self.prog;
-                    let own_impl = prog.sigs.iter().enumerate().any(|(id, sig)| {
-                        sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next() == Some("TryFrom"))
-                            && prog.item_of.get(id).copied().flatten().is_some_and(|i| i < prog.prelude_from)
-                    });
+                    let own_impl = self.program_try_from();
                     // (or of a value of a type of the program's, `n.try_into()` with `impl From<N> for u32`: Infallible,
                     // std's blanket TryFrom of an Into)
                     let root = self.find(rv);
@@ -14207,6 +14256,9 @@ impl Inf<'_> {
                         let e = self.var();
                         self.int_try_into.push((t, e, eb, rv));
                         return self.adt(rb, vec![t, e]);
+                    }
+                    if self.shape[root as usize].is_none() && self.int_lit[root as usize] {
+                        self.lit_try_into.push((t, rv));
                     }
                     let e = self.known(Ty::Struct(eb));
                     self.adt(rb, vec![t, e])

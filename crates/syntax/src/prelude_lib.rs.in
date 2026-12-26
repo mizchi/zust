@@ -11676,6 +11676,10 @@ impl Args {
     }
 }
 
+// (std::env::ArgsOs, by its name where a glob import gives it (`use std::env::*;` beside `ArgsOs`, proptest): an
+// OsString is a String here, so `env::args_os()`'s iterator is Args)
+pub type ArgsOs = Args;
+
 pub fn __exr_env_args() -> Args {
     let mut v: Vec<String> = Vec::new();
     if let Ok(b) = __exr_fs_read("/proc/self/cmdline") {
