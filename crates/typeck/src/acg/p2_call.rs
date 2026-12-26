@@ -5988,6 +5988,10 @@ impl Cx<'_> {
                             let v = self.keep_expr(crate::acg::vec_from(recv.clone()));
                             return self.call_fn(id, None, &[v], None, Some(Ty::Struct(sid)), SP);
                         }
+                        // (into a `Cow<str>` by the program's impl for every Cow, at T = str: user_from_for_cow)
+                        if let Some(source) = rt && let Some(id) = self.user_from_for_cow(converted, source) {
+                            return self.call_fn(id, None, &[recv], None, Some(converted), SP);
+                        }
                         let is_vec = self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec";
                         // (a receiver inference has no type of: `T::from(x)` is a T, `std::ffi::OsString::from(name)`)
                         let rt = rt.or_else(|| self.from_call_ty(recv));
@@ -6411,7 +6415,11 @@ impl Cx<'_> {
             let product = self.keep_expr(product);
             return self.expr(product, expected);
         }
-        if !prim_own {
+        // (not the prelude's `impl Div<NonZero<usize>> for usize` of `n.div(8)`: the operator, below)
+        let nonzero_impl_only = margs.len() == 1
+            && Program::nonzero_rhs_name(method)
+            && self.peek(recv).is_some_and(|t| self.strip_refs(t).is_int() && self.nonzero_operand_only(self.strip_refs(t), method, &margs[0]));
+        if !prim_own && !nonzero_impl_only {
             // (the result's tree is the call's, as on the other paths: `x.m()` of an `impl X for u8` with
             // `fn m(&self) -> &u8` borrows x)
             if let Some(r) = self.prim_trait_method(e, expected)? {
@@ -6594,7 +6602,9 @@ impl Cx<'_> {
                         number = *inner;
                         lhs = Expr::Unary("*".into(), Box::new(paren(lhs)), msp);
                     }
-                    if (number.is_int() || number.is_float()) && self.prog.prim_self_method(number, method).is_none() {
+                    if (number.is_int() || number.is_float())
+                        && (self.prog.prim_self_method(number, method).is_none() || self.nonzero_operand_only(number, method, &margs[0]))
+                    {
                         let b = Expr::Binary(op.to_string(), Box::new(paren(lhs)), Box::new(paren(margs[0].clone())), msp);
                         let b: &Expr = self.keep_expr(b);
                         return self.expr(b, expected);
@@ -6629,7 +6639,7 @@ impl Cx<'_> {
                     _ => None,
                 };
                 if let Some((t, place)) = place {
-                    if self.prog.prim_self_method(t, method).is_none() {
+                    if self.prog.prim_self_method(t, method).is_none() || self.nonzero_operand_only(t, method, &margs[0]) {
                         let a = Expr::AssignOp(op.to_string(), Box::new(place), Box::new(paren(margs[0].clone())), msp);
                         let a: &Expr = self.keep_expr(a);
                         let Expr::AssignOp(_, left, _, _) = a else { unreachable!() };
@@ -11124,6 +11134,16 @@ impl Cx<'_> {
         r
     }
 
+    /// Whether the number's every `method` (div, rem, bitor, their `_assign`s) is one of the prelude's impls for a
+    /// NonZero operand, `impl Div<NonZero<usize>> for usize`, and the argument is no NonZero: std's `Div<usize>` beside
+    /// it, which zustc has as the operator, is the one meant (`(count + bit_offset).div(8)` in nom 7's bits::complete,
+    /// whose program names NonZeroUsize, which brings those impls in)
+    pub(crate) fn nonzero_operand_only(&self, number: Ty, method: &str, arg: &Expr) -> bool {
+        let literal = matches!(strip_paren(arg), Expr::Lit(t, _) if matches!(lit::lit(t), Some(Lit::Int(_) | Lit::Float(_))));
+        self.prog.nonzero_rhs_only(number, method)
+            && (literal || self.peek(arg).is_some_and(|t| !matches!(self.strip_refs(t), Ty::Struct(sid) if self.prog.is_prelude_nonzero(sid))))
+    }
+
     pub(crate) fn prim_trait_method(&mut self, e: &Expr, expected: Option<Ty>) -> R<Option<V>> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let recv: &Expr = recv;
@@ -15348,6 +15368,34 @@ impl Cx<'_> {
             (Some(c), None) => c,
             _ => id,
         }
+    }
+
+    /// The program's `From` impl for every Cow, `impl<'a, T: ?Sized> From<MCow<'a, T>> for Cow<'a, T>`, at the T that
+    /// makes it the `Cow<str>` target, a type of its own (`__CowStr`): where none of std's `from`s of that type takes the
+    /// source (metrics' `name.0.into()` of its own Cow into std's `Cow<'static, str>`)
+    pub(crate) fn user_from_for_cow(&self, target: Ty, source: Ty) -> Option<u32> {
+        let Ty::Struct(sid) = target else { return None };
+        if self.std_struct_name(sid) != "__CowStr" || self.prog.has_param(source) {
+            return None;
+        }
+        let group = |key: &str| self.prog.index.get(key).copied().into_iter().chain(self.prog.overloads.get(key).into_iter().flatten().copied());
+        let own = format!("{}::from", self.prog.structs[self.prog.base_of(sid) as usize].name);
+        if group(&own).any(|c| self.from_takes(c, source)) {
+            return None;
+        }
+        group("Cow::from").find(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            let (Some(self_ty), [input]) = (sig.self_ty, sig.params.as_slice()) else { return false };
+            if !self.prog.is_user_fn(id) || !sig.impl_trait.as_deref().is_some_and(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() == Some("From")) {
+                return false;
+            }
+            let mut solved = vec![None; sig.generics.len()];
+            if !self.prog.match_ty_exact(*input, source, &mut solved) || !solved.iter().all(Option::is_some) {
+                return false;
+            }
+            let args: Vec<Ty> = solved.iter().flatten().copied().collect();
+            self.prog.subst(self_ty, &args) == target && self.prog.impl_sized_args_fit(id, &solved)
+        })
     }
 
     /// A From implementation whose self type and argument match this conversion.

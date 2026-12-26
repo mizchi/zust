@@ -13943,6 +13943,34 @@ impl Program {
                 || !trait_method().is_some_and(|id| matches!(self.sigs[id as usize].params.first(), Some(Ty::Ref(false, _)))))
     }
 
+    /// The methods of the prelude's impls for a NonZero operand (nonzero_rhs_only)
+    pub fn nonzero_rhs_name(name: &str) -> bool {
+        matches!(name, "div" | "rem" | "bitor" | "div_assign" | "rem_assign" | "bitor_assign")
+    }
+
+    /// Whether the number t's every `name` (div, rem, bitor, their `_assign`s) is one of the prelude's impls for a
+    /// NonZero operand, `impl Div<NonZero<usize>> for usize`, which a program that names a NonZero type brings in
+    /// beside std's `Div<usize>`, the operator, which zustc has no fn for (nom 7's `(count + bit_offset).div(8)`)
+    pub fn nonzero_rhs_only(&self, t: Ty, name: &str) -> bool {
+        if !t.is_int() || !Self::nonzero_rhs_name(name) {
+            return false;
+        }
+        let Some(id) = self.prim_self_method(t, name) else { return false };
+        let ids = self.overloads.get(&self.names[id as usize]).map(|ids| ids.as_slice()).unwrap_or(std::slice::from_ref(&id));
+        ids.iter().all(|&i| {
+            self.item_of.get(i as usize).copied().flatten().is_some_and(|item| item >= self.prelude_from)
+                && matches!(self.sigs[i as usize].params.get(1), Some(&Ty::Struct(sid)) if self.is_prelude_nonzero(sid))
+        })
+    }
+
+    /// Whether sid is std's NonZero of a number (the prelude's `NonZero<T>`)
+    pub fn is_prelude_nonzero(&self, sid: u32) -> bool {
+        let b = self.base_of(sid);
+        self.struct_item.get(b as usize).is_some_and(|&i| i >= self.prelude_from)
+            && matches!(self.structs[b as usize].name.as_str(), "NonZero" | "__p_NonZero")
+            && matches!(self.structs[sid as usize].args.as_slice(), [inner] if inner.is_int())
+    }
+
     pub fn prim_self_method(&self, t: Ty, name: &str) -> Option<u32> {
         // (`impl<T> Fake for T {}`: the trait's methods are methods of every type, numbers too)
         let Some(id) = self.prim_method(t, name) else {

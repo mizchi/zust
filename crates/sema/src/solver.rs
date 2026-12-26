@@ -194,6 +194,8 @@ pub(crate) struct DeferredOpaque {
     pub factory_args: Vec<Option<u32>>,
     pub trait_name: String,
     pub trait_args: Vec<u32>,
+    /// Of an `impl Fn(A, ..) -> R` result (FnMut, FnOnce): trait_args are its inputs, then its output
+    pub callable: bool,
 }
 
 impl<'p> Solver<'p> {
@@ -1357,6 +1359,11 @@ impl<'p> Solver<'p> {
         let mut f = f;
         loop {
             let r = self.find(f);
+            // (an `impl Fn(A) -> R` result whose hidden type waits for the call's type arguments: its bound's,
+            // `take(2usize)(i)` of nom 7's `fn take<C, Input, Error>(count: C) -> impl Fn(Input) -> IResult<..>`)
+            if self.shape[r as usize].is_none() && self.deferred_opaque.is_some() && let Some(callable) = self.opaque_callable(r, n) {
+                return Some(callable);
+            }
             match self.shape[r as usize] {
                 Some(Shape::Ref(_, i)) | Some(Shape::Bx(i)) => f = i,
                 Some(Shape::Clo(st, k) | Shape::Fnp(st, k, _)) if k as usize == n => {
@@ -4501,9 +4508,12 @@ impl<'p> Solver<'p> {
         // F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`: the impl's signature at the bound's arguments, the
         // only impl a closure can be of. What a call of an adapter gives the parsers it wraps, `preceded(char('\\'),
         // alt((map(one_of(..), ..), ..)))(i)` of cexpr: their I, as rustc infers it)
-        if !literal && matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..)))
+        // (also an `impl Fn(I) -> IResult<I, O, E>` result whose hidden type waits for its call's type arguments, which
+        // this gives: `map_res(take(3usize), f)(i)` of nom 7, whose `take` captures a `let c = count.to_usize()`)
+        let open_opaque = self.shape[root as usize].is_none() && self.deferred_opaque.is_some();
+        if !literal && (matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..))) || open_opaque)
             && let Some((signature, template)) = self.prog.tdb.callable_signature_template(tr, args.len())
-            && !self.known_in_full_m::<true>(root, 0, &mut Default::default())
+            && (open_opaque || !self.known_in_full_m::<true>(root, 0, &mut Default::default()))
             && let Some((params, result)) = self.callable(root, signature.params.len())
         {
             let mut variables = vec![];
@@ -4703,7 +4713,15 @@ impl<'p> Solver<'p> {
 
     fn opaque_trait_args(&mut self, value: u32, name: &str, count: usize) -> Option<Vec<u32>> {
         let witness = self.opaque_witness(value)?;
-        (witness.trait_name == name && witness.trait_args.len() == count).then(|| witness.trait_args.clone())
+        (!witness.callable && witness.trait_name == name && witness.trait_args.len() == count).then(|| witness.trait_args.clone())
+    }
+
+    /// The inputs and the output of the `impl Fn(A, ..) -> R` result that a value is, of a call whose type arguments
+    /// are not all known yet (DeferredOpaque::callable), for a call of it with n arguments
+    pub(crate) fn opaque_callable(&mut self, value: u32, n: usize) -> Option<(Vec<u32>, u32)> {
+        let witness = self.opaque_witness(value).filter(|witness| witness.callable && witness.trait_args.len() == n + 1)?;
+        let (output, inputs) = witness.trait_args.split_last()?;
+        Some((inputs.to_vec(), *output))
     }
 
     /// Whether it picked an impl (and unified v with its self type)
