@@ -2548,6 +2548,7 @@ type OriginMarks = Vec<(usize, OriginMark)>;
 struct SpanTranscription<'a> {
     template: Context,
     input: &'a dyn Fn(usize) -> TokenOrigin,
+    uniform: Option<TokenOrigin>,
     proc_input: Option<&'a dyn Fn(usize) -> Option<usize>>,
 }
 
@@ -2610,16 +2611,18 @@ impl DefinitionEditions<'_> {
         }
     }
 
-    fn input_token(&mut self, offset: usize, range: std::ops::Range<usize>, metavariable: Option<FragmentOrigin>) {
-        let at = range.start;
-        if self.locations.is_some() {
-            self.located(offset, range);
+    fn input_token(&mut self, offset: usize, range: Option<std::ops::Range<usize>>, metavariable: Option<FragmentOrigin>) {
+        if let Some(range) = &range && self.locations.is_some() {
+            self.located(offset, range.clone());
             if let Some((line, col)) = self.occurrence.take() {
                 self.marks.push((offset, OriginMark::Occurrence(line, col)));
             }
         }
         if let Some(spans) = &self.spans {
-            let mut origin = (spans.input)(at);
+            let mut origin = match range.as_ref() {
+                Some(r) => (spans.input)(r.start),
+                None => spans.uniform.expect("input offset or uniform context"),
+            };
             match metavariable {
                 // A substituted path or identifier is parsed at its template occurrence.
                 Some(FragmentOrigin::PathOrIdent) => {
@@ -2630,7 +2633,7 @@ impl DefinitionEditions<'_> {
                 None => {}
             }
             self.marks.push((offset, OriginMark::Token(origin)));
-            if let Some(input) = spans.proc_input.and_then(|locate| locate(at)) {
+            if let Some(input) = spans.proc_input.and_then(|locate| locate(range?.start)) {
                 self.marks.push((offset, OriginMark::ProcInput(input)));
             }
         }
@@ -2675,9 +2678,16 @@ fn tt_text_with_editions(
     // Both delimiters of a group come from the same span.
     let input = editions.as_deref_mut()
         .filter(|ed| ed.spans.is_some() || ed.locations.is_some())
-        .map(|ed| {
-            let range = t.span().byte_range();
-            let bounds = (range.start, range.end);
+        .and_then(|ed| {
+            // A uniform input with no source locations needs only its
+            // context. Preserve separate marks for every token and both
+            // delimiters, including changes made by metavariable hygiene.
+            let range = if ed.spans.as_ref().is_some_and(|s| s.uniform.is_some()) {
+                None
+            } else {
+                Some(t.span().byte_range())
+            };
+            let bounds = range.as_ref().map(|r| (r.start, r.end));
             ed.input_token(out.len(), range, metavariable);
             bounds
         });
@@ -2718,9 +2728,10 @@ fn tt_text_with_editions(
                     out.push_str(") ");
                 }
             }
-            if !c.is_empty() && let (Some((_, end)), Some(editions)) = (input, editions) {
+            if !c.is_empty() && let Some(editions) = editions {
                 // The delimiter is one ASCII byte at the end of the group's span.
-                editions.input_token(out.len(), end.saturating_sub(1)..end, metavariable);
+                let close = input.map(|(_, end)| end.saturating_sub(1)..end);
+                editions.input_token(out.len(), close, metavariable);
             }
             out.push_str(c);
             out.push(' ');
@@ -7293,6 +7304,9 @@ fn expand_joined(
                                 spans: template_context.map(|template| SpanTranscription {
                                     template,
                                     input: &input_span,
+                                    uniform: origins.spans.as_ref()
+                                        .filter(|_| !track_locations && origins.proc_inputs.is_empty())
+                                        .and_then(|s| s.uniform_origin(args_start, toks[ge].1)),
                                     proc_input: (!origins.proc_inputs.is_empty()).then_some(&proc_input as &dyn Fn(usize) -> Option<usize>),
                                 }),
                                 marks: Vec::new(),
@@ -9877,6 +9891,27 @@ const VALUE: V = include!("value.rs");
             let source = format!("fn f() {{ let p = core::pin::pin!({args}); }}");
             let error = expand(&source).unwrap_err();
             assert!(error.contains("pin! expects one expression"), "{error}");
+        }
+    }
+
+    #[test]
+    fn input_contexts_match_transcription_with_locations() {
+        let src = r#"
+            macro_rules! pass { ($($x:tt)*) => { $($x)* } }
+            macro_rules! apply { ($f:path, $e:expr) => { pass!($f($e, [3])) } }
+            fn f() { pass!(let _ = ("あ", [1, 2]);); apply!(g, (1, 2)); }
+        "#;
+        let cfg = crate::cfg::CfgSet { edition: 2021, ..Default::default() };
+        let (text, spans) = expand_with_spans(src, &cfg, &[], None).unwrap();
+        let mut full = MacroSpans::new(2021).with_locations();
+        let (expected, _) = expand_with_alias_hint(src, Some(&cfg), &[], None, false, true,
+            Some(&mut full), None, None).unwrap();
+        let text = text.unwrap();
+        assert_eq!(text, expected.unwrap());
+        assert!(text.contains("あ"));
+        assert!(full.has_proc_locations());
+        for i in 0..text.len() {
+            assert_eq!(spans.at(i), full.at(i), "offset {i}");
         }
     }
 

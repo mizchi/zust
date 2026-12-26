@@ -219,8 +219,14 @@ fn main() {
         for i in job_flags.into_iter().rev() {
             argv.drain(i..i + 2);
         }
-        let cache = if o.no_cache { None } else { check_cache::path(&argv) };
-        let witness = cache.as_ref().and_then(|path| check_cache::Witness::start(&argv, &vars, &input, path));
+        let slot = if o.no_cache { None } else { check_cache::slot(&argv) };
+        let (cache, witness) = match slot {
+            Some((path, key)) => {
+                let witness = check_cache::Witness::start(key, &vars, &input, &path);
+                (Some(path), witness)
+            }
+            None => (None, None),
+        };
         if let (Some(path), Some(w)) = (&cache, &witness) && w.fresh(path) {
             if o.time {
                 eprintln!("  fresh (unchanged check input)");
@@ -320,7 +326,7 @@ fn main() {
     sp.push(".stamp");
     let sp = PathBuf::from(sp);
     let key = stamp::key(&argv, &vars);
-    if !o.no_cache && std::env::var_os("ZUSTC_NO_STAMP").is_none() {
+    if !o.no_cache && !stamp::disabled(&vars) {
         if stamp::fresh(&sp, &key) {
             if o.time {
                 eprintln!("  fresh (no stamp moved)");
@@ -336,7 +342,7 @@ fn main() {
     let cp = PathBuf::from(cp);
     // A forced stamp miss changes freshness only. It must not change
     // the compiler or environment identity of a newly written object.
-    let context = if std::env::var_os("ZUSTC_NO_STAMP").is_some() {
+    let context = if stamp::disabled(&vars) {
         let mut vars = vars.clone();
         vars.retain(|(name, _)| name != "ZUSTC_NO_STAMP");
         stamp::key(&argv, &vars)

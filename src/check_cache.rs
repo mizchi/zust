@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use crate::stamp::{Vars, stable, stamp};
 use zustc::key::KeyHasher;
 
-pub fn path(args: &[String]) -> Option<PathBuf> {
+/// Use the complete command key to start the witness. Only the slot
+/// name is truncated. A collision still requires every input to match.
+pub fn slot(args: &[String]) -> Option<(PathBuf, KeyHasher)> {
     let home = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -17,7 +19,7 @@ pub fn path(args: &[String]) -> Option<PathBuf> {
     let mut h = KeyHasher::new();
     h.add(&std::env::current_dir().ok()?);
     h.add(args);
-    Some(dir.join(format!("{:02x}.cache", h.finish() as u8)))
+    Some((dir.join(format!("{:02x}.cache", h.finish() as u8)), h))
 }
 
 /// The loader has already validated cfg syntax and expanded the source.
@@ -53,8 +55,8 @@ pub struct Witness {
 }
 
 impl Witness {
-    pub fn start(args: &[String], vars: &Vars, input: &Path, cache: &Path) -> Option<Self> {
-        if std::env::var_os("ZUSTC_NO_STAMP").is_some() {
+    pub fn start(mut context: KeyHasher, vars: &Vars, input: &Path, cache: &Path) -> Option<Self> {
+        if crate::stamp::disabled(vars) {
             return None;
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as i128;
@@ -65,8 +67,8 @@ impl Witness {
             return None;
         }
         let path = cache.parent()?.with_file_name("check-stamps").join(cache.file_name()?);
-        let mut context = context(args, vars)?;
-        context.add("check-stamp-1");
+        context.add("check-stamp-2");
+        context.add(vars);
         context.add(&input);
         context.add(&stamp(&std::env::current_exe().ok()?)?);
         Some(Self { path, input, context })
