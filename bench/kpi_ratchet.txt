@@ -17,7 +17,7 @@ crates edit	4.348	0.5	e88ccfc8
 patterns check	0.414	0.5	e88ccfc8
 patterns edit	0.763	0.5	cd6132b0
 rw errors no-op	0.972	2	6fe56e33
-rw errors edit-app	39.06	0.5	87475338
+rw errors edit-app	38.86	0.5	d47f9194
 rw errors edit-type	46.534	0.5	2067440a
 rw derive no-op	0.989	2	6fe56e33
 rw derive edit-app	201.612	0.5	cd6132b0
@@ -32,5 +32,5 @@ gen5000 +line check	20.582	0.5	87475338
 gen5000 +line build	63.378	0.5	cd6132b0
 traits +line check	6.636	0.5	e1085310
 traits +line build	45.799	0.5	cd6132b0
-patterns +line check	13.718	0.5	87475338
-patterns +line build	45.071	0.5	cd6132b0
+patterns +line check	11.765	0.5	d47f9194
+patterns +line build	43.05	0.5	d47f9194
