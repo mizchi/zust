@@ -1,5 +1,5 @@
 //! A successful workspace check can survive a consistent rename of a
-//! public field. Inspect the actual prepared items and require exactly
+//! named field. Inspect the actual prepared items and require exactly
 //! one declaration, only named, explicit initializers for the same
 //! flattened type, and no other uses of either spelling. Retain all the
 //! usual preparation, macro verification and syntax diagnostics.
@@ -40,8 +40,7 @@ fn ordinary(s: &str) -> bool {
 }
 
 fn possible(src: &str, out: &mut Vec<u8>) -> Option<()> {
-    for i in memchr::memmem::find_iter(src.as_bytes(), b"pub ") {
-        let pos = i + 4;
+    let mut record = |pos: usize| -> Option<()> {
         let rest = &src[pos..];
         let n = rest
             .bytes()
@@ -54,6 +53,34 @@ fn possible(src: &str, out: &mut Vec<u8>) -> Option<()> {
             if out.len() > LIMIT {
                 return None;
             }
+        }
+        Some(())
+    };
+    for i in memchr::memmem::find_iter(src.as_bytes(), b"pub ") {
+        record(i + 4)?;
+    }
+    // A struct without generic parameters can have private fields.
+    // These offsets are hints only. Verify the role of every occurrence
+    // in the actual prepared items before using a previous result.
+    for i in memchr::memmem::find_iter(src.as_bytes(), b"struct ") {
+        let rest = src[i + 7..].trim_start();
+        let rest = rest
+            .trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            .trim_start();
+        let Some(body) = rest.strip_prefix('{') else {
+            continue;
+        };
+        // Limit the work even on an unterminated struct or on text in
+        // comments. A skipped candidate only costs a cache miss.
+        let end = body.floor_char_boundary(body.len().min(4096));
+        let mut rest = &body[..end];
+        while let Some(delim) = memchr::memchr2(b',', b'}', rest.as_bytes()) {
+            let field = rest.trim_start();
+            record(src.len() - body.len() + (end - field.len()))?;
+            if rest.as_bytes()[delim] == b'}' {
+                break;
+            }
+            rest = &rest[delim + 1..];
         }
     }
     Some(())
@@ -153,10 +180,17 @@ fn role<'a>(item: &'a str, pos: usize, name: &str) -> Option<Role<'a>> {
         return None;
     }
     let ty = word(open - 1)?;
-    if word(open - 2)? == "struct" && stack.len() == 1 && word(k - 1)? == "pub" {
+    // A comma inside generic arguments or a closure is not a
+    // separator between fields. Accept later labels only after simple
+    // fields, explicit or shorthand.
+    let label = k == open + 1
+        || (word(k - 1)? == ","
+            && (open + 1..k)
+                .all(|i| toks[i].0 == 0 || toks[i].0 == 2 || matches!(word(i), Some("," | ":"))));
+    if word(open - 2)? == "struct" && stack.len() == 1 && (label || word(k - 1)? == "pub") {
         return Some(Role::Definition(ty));
     }
-    if k == open + 1 && matches!(word(open - 2)?, "(" | "=") && stack.len() > 1 {
+    if label && matches!(word(open - 2)?, "(" | "=") && stack.len() > 1 {
         return Some(Role::Initializer(ty));
     }
     None
@@ -319,7 +353,7 @@ impl Record {
         .is_some();
         if hit {
             if std::env::var_os("ZUSTC_PROF").is_some() {
-                eprintln!("  checked: consistent public field rename");
+                eprintln!("  checked: consistent field rename");
             }
             self.verifying = std::env::var_os("ZUSTC_FIELD_CHECK_VERIFY").is_some();
             if !self.verifying {
@@ -348,7 +382,7 @@ mod tests {
         fields(text, &items, name)
     }
     #[test]
-    fn field_change_is_only_a_public_label_and_explicit_initializers() {
+    fn field_change_is_only_a_label_and_explicit_initializers() {
         let a = "pub struct Event { pub sequence: u32, pub tail: i8 }\nfn f() { let x = Event { sequence: 3, tail: 4 }; }";
         assert!(recognized(a, "sequence"));
         assert!(recognized(
@@ -357,8 +391,27 @@ mod tests {
             ),
             "sequence"
         ));
+        assert!(recognized(
+            &a.replace("pub sequence", "sequence"),
+            "sequence"
+        ));
+        let later = "struct Step { worker: u8, value: u64 }\nfn f() { let worker = 2; submit(Step { worker, value: 1 }); }";
+        assert!(recognized(later, "value"));
+        assert!(!recognized(
+            &later.replace("worker, value: 1", "worker, value"),
+            "value"
+        ));
+        assert!(!recognized(
+            &later.replace("worker, value: 1", "worker: call::<A, value: B>()"),
+            "value"
+        ));
+        assert!(!recognized(
+            &later.replace("worker, value: 1", "worker: |a, value: u8| a"),
+            "value"
+        ));
         for changed in [
-            a.replace("pub sequence", "sequence"),
+            a.replace("sequence: 3", "tail: 0, sequence: 3")
+                .replace("Event { tail: 0", "Other { tail: 0"),
             a.replace("sequence: 3", "sequence"),
             a.replace("Event { sequence", "Wrong { sequence"),
             format!("{a}\npub struct Another {{pub sequence: bool}}"),
@@ -376,6 +429,11 @@ mod tests {
 
     #[test]
     fn offsets_are_hints_and_names_are_checked() {
+        let mut private = vec![];
+        let initial = "struct Token { x: u32, column: u32 }";
+        possible(initial, &mut private).unwrap();
+        let next = initial.replace("column", "offset");
+        assert_eq!(rename(&next, &private), Some(("column", "offset")));
         let a = "struct Record { pub balance: u64 }";
         let mut hints = vec![];
         possible(a, &mut hints).unwrap();
