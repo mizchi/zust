@@ -1792,7 +1792,7 @@ impl Session {
         self.prog_path = None;
         self.prog_used = None;
         if let Some((path, key, prog)) = self.prog_write.take() {
-            let _ = crate::fsw::write(&path, encode_program(key, &prog));
+            let _ = crate::fsw::write(&path, encode_program_inner(key, &prog, true));
         }
     }
 
@@ -18195,12 +18195,31 @@ fn prog_disk_key(prog_fp: Key, cid: Key, opts: &Options) -> Key {
 
 const PROGRAM_MAGIC: &[u8] = b"zust-program-2\n";
 
-/// A program as kept on disk: PROGRAM_MAGIC, its key (prog_disk_key), its PEnc encoding and a checksum
+const PACKED_PROGRAM_MAGIC: &[u8] = b"zust-program-3\n";
+const MAX_PACKED_PROGRAM: usize = 64 << 20;
+
+fn program_header(bytes: &[u8]) -> Option<&[u8]> {
+    bytes.strip_prefix(PROGRAM_MAGIC).or_else(|| bytes.strip_prefix(PACKED_PROGRAM_MAGIC))
+}
+
+/// A program on disk keeps its key in the clear, followed by PEnc data and a checksum.
 fn encode_program(key: Key, prog: &Program) -> Vec<u8> {
+    encode_program_inner(key, prog, false)
+}
+
+fn encode_program_inner(key: Key, prog: &Program, standalone: bool) -> Vec<u8> {
     let mut w = Vec::with_capacity(1 << 20);
     w.extend_from_slice(PROGRAM_MAGIC);
     w.extend_from_slice(&key.to_le_bytes());
+    let start = w.len();
     crate::penc::PEnc::penc(prog, &mut w);
+    if standalone && (32768..=MAX_PACKED_PROGRAM).contains(&(w.len() - start)) {
+        let mut packed = Vec::with_capacity(w.len() / 2);
+        packed.extend_from_slice(PACKED_PROGRAM_MAGIC);
+        packed.extend_from_slice(&key.to_le_bytes());
+        crate::cache_codec::pack(&mut packed, &w[start..]);
+        if packed.len() < w.len() { w = packed; }
+    }
     let sum = crate::key::text_key(&w);
     w.extend_from_slice(&sum.to_le_bytes());
     w
@@ -18209,12 +18228,19 @@ fn encode_program(key: Key, prog: &Program) -> Vec<u8> {
 fn read_program(b: &[u8], key: Key) -> Option<Program> {
     let (b, sum) = b.split_at_checked(b.len().checked_sub(16)?)?;
     if sum != crate::key::text_key(b).to_le_bytes() { return None; }
-    let rest = b.strip_prefix(PROGRAM_MAGIC)?;
+    let rest = program_header(b)?;
     let (k, rest) = rest.split_at_checked(16)?;
     if k != key.to_le_bytes() {
         return None;
     }
-    let mut r = crate::penc::PRd::new(rest);
+    let decoded;
+    let payload = if b.starts_with(PACKED_PROGRAM_MAGIC) {
+        decoded = crate::cache_codec::unpack(rest, MAX_PACKED_PROGRAM)?;
+        decoded.as_slice()
+    } else {
+        rest
+    };
+    let mut r = crate::penc::PRd::new(payload);
     let p = <Program as crate::penc::PEnc>::pdec(&mut r)?;
     r.at_end().then_some(p)
 }
@@ -18226,7 +18252,7 @@ fn decode_program(path: &std::path::Path, key: Key) -> Option<Program> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut head = [0u8; PROGRAM_MAGIC.len() + 16];
     f.read_exact(&mut head).ok()?;
-    if head[..PROGRAM_MAGIC.len()] != *PROGRAM_MAGIC || head[PROGRAM_MAGIC.len()..] != key.to_le_bytes() {
+    if program_header(&head)? != key.to_le_bytes() {
         return None;
     }
     let mut b = head.to_vec();
@@ -18239,7 +18265,7 @@ fn program_key(path: &std::path::Path) -> Option<Key> {
     use std::io::Read;
     let mut head = [0u8; PROGRAM_MAGIC.len() + 16];
     std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
-    let k = head.strip_prefix(PROGRAM_MAGIC)?;
+    let k = program_header(&head)?;
     Some(Key::from_le_bytes(k.try_into().ok()?))
 }
 
@@ -18256,7 +18282,7 @@ fn prog_uses_path(path: &std::path::Path) -> std::path::PathBuf {
 /// The program kept at `path`, with its key, whatever the key
 fn decode_any_program(path: &std::path::Path) -> Option<(Key, Program)> {
     let b = std::fs::read(path).ok()?;
-    let k = b.strip_prefix(PROGRAM_MAGIC)?.get(..16)?;
+    let k = program_header(&b)?.get(..16)?;
     let key = Key::from_le_bytes(k.try_into().ok()?);
     read_program(&b, key).map(|p| (key, p))
 }
