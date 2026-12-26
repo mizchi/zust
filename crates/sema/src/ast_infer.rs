@@ -12162,6 +12162,14 @@ impl Inf<'_> {
             return self.adt(vec, vec![item]);
         }
         let mut rv = self.deref_expr(r);
+        if r != rv && args.is_empty() && tf.is_empty() && named_trait.is_none()
+            && let referent = self.find(rv)
+            && matches!(self.shape[referent as usize], Some(Shape::Known(Ty::Str)))
+            && matches!(self.resolve(r), Some(Ty::Ref(false, Ty::Str)))
+            && let Some(id) = self.prog.str_callable_default(n)
+        {
+            return self.apply_recv(Some(id), Vec::new(), r);
+        }
         if tf.is_empty() && self.deferred_opaque.is_some()
             && let Some(result) = self.deferred_opaque_method(rv, n, args, expected)
         {

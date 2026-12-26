@@ -4957,6 +4957,12 @@ impl Cx<'_> {
             }
             let method_form = match strip_paren(recv) {
                 Expr::MethodCall(r2, m2, _, a2, _) if m2 == "try_into" && a2.is_empty() => Some(&**r2),
+                // (through a map_err, `h.try_into().map_err(|e: E| ..).unwrap()`, to a type of the program's: the
+                // unwrap's is the try_into's target too)
+                Expr::MethodCall(r1, m1, _, a1, _) if m1 == "map_err" && a1.len() == 1
+                    && expected.is_some_and(|t| matches!(t, Ty::Struct(_)) && !self.prog.has_param(t))
+                    && let Expr::MethodCall(r2, m2, _, a2, _) = strip_paren(r1)
+                    && m2 == "try_into" && a2.is_empty() => Some(&**r2),
                 // (and the path call `u32::try_into(x)` / `TryInto::try_into(x)`, which is lowered as `x.try_into()`)
                 _ => self.path_try_into_arg(recv),
             };
@@ -17709,8 +17715,21 @@ impl Cx<'_> {
             let mut fills: Vec<(Ty, Ty)> = expected.filter(|&t| !has_hole(self.prog, t) && !self.prog.has_param(t)).map(|et| (sig0.ret, et)).into_iter().collect();
             for (a, &pt) in args.iter().zip(&sig0.params[skip..]) {
                 if empty_arr(a) {
+                    let (lit, by_ref) = match strip_paren(a) {
+                        Expr::Ref(m, i) => (strip_paren(i), Some(*m)),
+                        x => (x, None),
+                    };
                     if let Some(t) = self.lets.get(&(strip_paren(a) as *const Expr as usize)).copied().filter(|&t| !has_hole(self.prog, t) && !self.prog.has_param(t)) {
                         fills.push((pt, t));
+                    } else if let Ty::Param(g) = pt
+                        && matches!(lit, Expr::Array(items) if items.is_empty())
+                        && let Some((_, bounds)) = sig0.generics.get(g as usize)
+                        && let Some(e) = bounds.iter().find_map(|b| self.prog.empty_array_elem(b.trim(), by_ref))
+                    {
+                        // (`self.send(&[])` of a `data: impl AsSendBody`: the element type of the trait's one impl for
+                        // arrays, `&[u8; N]`'s (ureq's `send_empty`), as rustc's selection of `&[?T; 0]: AsSendBody`)
+                        let at = Ty::Array(intern(e), 0);
+                        fills.push((pt, by_ref.map_or(at, |m| Ty::Ref(m, intern(at)))));
                     } else if let Ty::Param(g) = pt
                         && matches!(strip_paren(a), Expr::Array(items) if items.is_empty())
                         && !self.prog.user_traits.contains("IntoIterator")
@@ -21730,7 +21749,10 @@ impl Cx<'_> {
     #[inline(never)]
     fn ref_impl_default_call(&self, recv: &Expr, rt: Ty, method: &str, gargs: &[GArg], margs: &[Expr]) -> Option<Expr> {
         let cands = self.prog.ref_impl_defaults(method);
-        if cands.is_empty() || self.prog.blanket.contains_key(method) {
+        if cands.is_empty() || self.prog.blanket.contains_key(method)
+            && !(matches!(rt, Ty::Ref(false, Ty::Str)) && gargs.is_empty() && margs.is_empty()
+                && self.prog.str_callable_default(method).is_some())
+        {
             return None;
         }
         // The referent under the receiver's references.
@@ -22609,8 +22631,11 @@ impl Cx<'_> {
     /// `{ let __q: &Q = a; (*__q).m(b..) }` (a's form, `&Q` / `&mut Q` / `Q`, as it is passed); a comparison's other
     /// operand as `&Rhs` too, and `==` / `<` .. for `eq` / `lt` ..
     pub(crate) fn ufcs_block(&self, q: &crate::parse::Ty, tr: &crate::parse::Seg, m: &crate::parse::Seg, pos: crate::parse::Pos, first: &Expr, rest: &[Expr]) -> Expr {
+        // (`<[u8]>::len(s)` / `str::trim(s)` of an `s: &mut &[u8]` / `&mut &str`: a shared reference on the way to Q
+        // gives no `&mut Q`, and rustc's call coerces the argument to `&Q`; a `&mut self` method of Q is then E0596 of
+        // the method call, as rustc's is)
         let ann = match self.peek(first) {
-            Some(Ty::Ref(mt, _)) => crate::parse::Ty::Ref(None, mt, Box::new(q.clone())),
+            Some(Ty::Ref(mt, inner)) => crate::parse::Ty::Ref(None, mt && !matches!(inner, Ty::Ref(false, _)), Box::new(q.clone())),
             _ => q.clone(),
         };
         use crate::parse::{Pat, Stmt};

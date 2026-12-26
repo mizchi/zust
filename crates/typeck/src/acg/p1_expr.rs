@@ -1600,6 +1600,56 @@ impl Cx<'_> {
         result
     }
 
+    /// `Rc<T>` / `Arc<T>` / `Weak<T>` / `NonNull<T>` → the pointer to an unsized T (std's CoerceUnsized of its pointers),
+    /// of a value v of type t where want is expected: None where it is no such coercion
+    pub(crate) fn pointer_unsize(&mut self, e: &Expr, want: Ty, v: Value, t: Ty) -> R<Option<V>> {
+        // `Rc<T>` / `Arc<T>` → `Rc<dyn Trait>` / `Arc<dyn Trait>` and `Rc<[T; N]>` → `Rc<[T]>` (std's CoerceUnsized of
+        // its pointers): the pointer to the value made a pair with T's vtable or N, as a Box's; the counts stay
+        // before the value. And `Rc<dyn Tr + Send>` → `Rc<dyn Tr>`, the same pair
+        if let (want @ Ty::Struct(ws), Ty::Struct(gs)) = (want, t)
+            && ws != gs
+            // (only to an unsized argument: most structs expected are not these)
+            && (matches!(self.prog.structs[ws as usize].args.first(), Some(Ty::Dyn(_) | Ty::Slice(_)))
+                || matches!(self.prog.structs[ws as usize].args.first(), Some(&w) if w.is_dst_struct()))
+        {
+            let (wb, gb) = (self.prog.base_of(ws), self.prog.base_of(gs));
+            // (and `NonNull<T>` → `NonNull<dyn Trait>`, one pointer the pair replaces: anyhow's `Ref::from_raw(NonNull::
+            // new_unchecked(addr_of!((*p)._object).cast_mut()))` for a `Ref<dyn StdError>`)
+            let nonnull = self.prog.structs[wb as usize].name == "NonNull" && self.prog.struct_item.get(wb as usize).is_some_and(|&i| i >= self.prog.prelude_from);
+            let weak = matches!(self.std_struct_name(ws), "__RcWeak" | "__ArcWeak");
+            if wb == gb && (self.prog.is_prelude_rc(wb) || weak || nonnull) {
+                let (wa, ga) = (self.prog.structs[ws as usize].args.first().copied(), self.prog.structs[gs as usize].args.first().copied());
+                match (wa, ga) {
+                    (Some(Ty::Dyn(w)), Some(Ty::Dyn(g))) if w != g => {
+                        if let Some(fat) = self.dyn_upcast(v, g, w) {
+                            return Ok(Some((Some(fat), want)));
+                        }
+                    }
+                    (Some(Ty::Dyn(tr)), Some(inner)) if !inner.is_unsized() => {
+                        self.fn_item_into_dyn(e, inner, tr)?;
+                        let p = self.load_pointer_word(v, 0);
+                        let fat = self.to_dyn(p, inner, tr.as_str(), SP)?;
+                        return Ok(Some((Some(fat), want)));
+                    }
+                    (Some(Ty::Slice(we)), Some(Ty::Array(ge, n))) if we == ge => {
+                        let p = self.load_pointer_word(v, 0);
+                        let fat = self.make_fat(p, n as i64);
+                        return Ok(Some((Some(fat), want)));
+                    }
+                    // (`Rc<W<A>>` → `Rc<W<dyn Tr>>` of a struct whose last field is unsized: the pair with the
+                    // tail's vtable or length, as a Box's (`Rc<RefCell<dyn Obs>>`))
+                    (Some(w), Some(g)) if w.is_dst_struct() && let Some(m) = self.unsize_tail(w, g) => {
+                        let p = self.load_pointer_word(v, 0);
+                        let fat = self.make_unsized(p, m, expr_start(e))?;
+                        return Ok(Some((Some(fat), want)));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn expr_at(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         // (the type arguments a path writes are well formed: `None::<Static<T>>` with `struct Static<T: 'static>(T)`)
         if self.rg.on && self.inline_depth == 0 {
@@ -1998,49 +2048,10 @@ impl Cx<'_> {
                 return Ok((r, want));
             }
         }
-        // `Rc<T>` / `Arc<T>` → `Rc<dyn Trait>` / `Arc<dyn Trait>` and `Rc<[T; N]>` → `Rc<[T]>` (std's CoerceUnsized of
-        // its pointers): the pointer to the value made a pair with T's vtable or N, as a Box's; the counts stay
-        // before the value. And `Rc<dyn Tr + Send>` → `Rc<dyn Tr>`, the same pair
-        if let (Some(want @ Ty::Struct(ws)), Some(v), Ty::Struct(gs)) = (expected, v, t)
-            && ws != gs
-            // (only to an unsized argument: most structs expected are not these)
-            && (matches!(self.prog.structs[ws as usize].args.first(), Some(Ty::Dyn(_) | Ty::Slice(_)))
-                || matches!(self.prog.structs[ws as usize].args.first(), Some(&w) if w.is_dst_struct()))
+        if let (Some(want @ Ty::Struct(_)), Some(v), Ty::Struct(_)) = (expected, v, t)
+            && let Some(r) = self.pointer_unsize(e, want, v, t)?
         {
-            let (wb, gb) = (self.prog.base_of(ws), self.prog.base_of(gs));
-            // (and `NonNull<T>` → `NonNull<dyn Trait>`, one pointer the pair replaces: anyhow's `Ref::from_raw(NonNull::
-            // new_unchecked(addr_of!((*p)._object).cast_mut()))` for a `Ref<dyn StdError>`)
-            let nonnull = self.prog.structs[wb as usize].name == "NonNull" && self.prog.struct_item.get(wb as usize).is_some_and(|&i| i >= self.prog.prelude_from);
-            let weak = matches!(self.std_struct_name(ws), "__RcWeak" | "__ArcWeak");
-            if wb == gb && (self.prog.is_prelude_rc(wb) || weak || nonnull) {
-                let (wa, ga) = (self.prog.structs[ws as usize].args.first().copied(), self.prog.structs[gs as usize].args.first().copied());
-                match (wa, ga) {
-                    (Some(Ty::Dyn(w)), Some(Ty::Dyn(g))) if w != g => {
-                        if let Some(fat) = self.dyn_upcast(v, g, w) {
-                            return Ok((Some(fat), want));
-                        }
-                    }
-                    (Some(Ty::Dyn(tr)), Some(inner)) if !inner.is_unsized() => {
-                        self.fn_item_into_dyn(e, inner, tr)?;
-                        let p = self.load_pointer_word(v, 0);
-                        let fat = self.to_dyn(p, inner, tr.as_str(), SP)?;
-                        return Ok((Some(fat), want));
-                    }
-                    (Some(Ty::Slice(we)), Some(Ty::Array(ge, n))) if we == ge => {
-                        let p = self.load_pointer_word(v, 0);
-                        let fat = self.make_fat(p, n as i64);
-                        return Ok((Some(fat), want));
-                    }
-                    // (`Rc<W<A>>` → `Rc<W<dyn Tr>>` of a struct whose last field is unsized: the pair with the
-                    // tail's vtable or length, as a Box's (`Rc<RefCell<dyn Obs>>`))
-                    (Some(w), Some(g)) if w.is_dst_struct() && let Some(m) = self.unsize_tail(w, g) => {
-                        let p = self.load_pointer_word(v, 0);
-                        let fat = self.make_unsized(p, m, expr_start(e))?;
-                        return Ok((Some(fat), want));
-                    }
-                    _ => {}
-                }
-            }
+            return Ok(r);
         }
         // (`*mut T` / `*const T` → `*const dyn Trait`, and `*mut [T; N]` → `*mut [T]`: the same pair as a reference's)
         if let (Some(want @ Ty::Ptr(m2, wi)), Some(v), Ty::Ptr(m1, gi)) = (expected, v, t) {
@@ -3561,6 +3572,27 @@ impl Cx<'_> {
                         }
                         return Err(self.at(expr_start(tail), "expected closure to return `()`, but it returns `!` (E0271)".into()));
                     }
+                    // (`Arc::downgrade(&self.stream) as Weak<dyn ShutdownHandle>`: the cast's target is no expected
+                    // type of a call's result, as rustc's ExpectCastableToType is none: the call is checked by its own
+                    // arguments, and its `Weak<TcpStream>` then coerces as at a `let` (ureq's `shutdown_handle`))
+                    if let Ty::Struct(ws) = to
+                        && matches!(strip_paren(x), Expr::Call(..) | Expr::MethodCall(..))
+                        && let Some(g @ Ty::Struct(gs)) = self.peek(x)
+                        && gs != ws && self.prog.base_of(gs) == self.prog.base_of(ws)
+                        && !has_hole(self.prog, g) && !self.prog.has_param(g)
+                        // (only an Rc / Arc / Weak to an unsized argument, which pointer_unsize makes: a `Box::pin(job)
+                        // as _` of a `Pin<Box<dyn Future>>` still takes the target as its expected type)
+                        && (self.prog.is_prelude_rc(self.prog.base_of(ws)) || matches!(self.std_struct_name(ws), "__RcWeak" | "__ArcWeak"))
+                        && (matches!(self.prog.structs[ws as usize].args.first(), Some(Ty::Dyn(_) | Ty::Slice(_)))
+                            || matches!(self.prog.structs[ws as usize].args.first(), Some(&w) if w.is_dst_struct()))
+                    {
+                        let (v, t) = self.expr(x, Some(g))?;
+                        if let Some(v) = v && t == g && let Some(r) = self.pointer_unsize(x, to, v, t)? {
+                            return Ok(r);
+                        }
+                        self.same(SP, t, to)?;
+                        return Ok((v, t));
+                    }
                     let (v, t) = self.expr(x, Some(to))?;
                     self.same(SP, t, to)?;
                     return Ok((v, t));
@@ -4007,9 +4039,15 @@ impl Cx<'_> {
                 // o.try_into().ok()?)`, #306) is lowered from a copy, which has no inference record of its own)
                 // The same context supplies N for a slice converted into
                 // an array, e.g. u64::from_le_bytes(bytes.try_into().ok()?).
-                if let Some(t) = expected.filter(|t| t.is_int() || matches!(t, Ty::Array(..))) {
+                // (and a type of the program's through a map_err, `let n: ServerName<'_> = host.try_into().map_err(|e|
+                // ..)?` of rustls-pki-types' `impl<'a> TryFrom<&'a str> for ServerName<'a>` (ureq's tls/rustls.rs))
+                let mapped = |x: &Expr| matches!(strip_paren(x), Expr::MethodCall(_, m, _, a, _) if m == "map_err" && a.len() == 1);
+                if let Some(t) = expected.filter(|&t| t.is_int() || matches!(t, Ty::Array(..))
+                    || mapped(x) && matches!(t, Ty::Struct(_)) && !self.prog.has_param(t))
+                {
                     let inner = match strip_paren(x) {
                         Expr::MethodCall(r, m, _, a, _) if m == "ok" && a.is_empty() => strip_paren(r),
+                        Expr::MethodCall(r, m, _, a, _) if m == "map_err" && a.len() == 1 => strip_paren(r),
                         y => y,
                     };
                     if matches!(inner, Expr::MethodCall(_, m, _, a, _) if m == "try_into" && a.is_empty()) {
@@ -12717,6 +12755,25 @@ impl Cx<'_> {
             }
             if let Some(e) = self.dyn_ufcs(q, p, first, &cargs[1..])? {
                 return self.expr(e, expected);
+            }
+        }
+        // (`T::read(t, b)` of a `T: Read + ?Sized` that is `dyn Read` in this instance: the object's method, as `<T as
+        // Read>::read(t, b)` is (std's `impl<R: Read + ?Sized> Read for &mut R`, whose `R::read(&mut **self, out)` an
+        // `R = dyn Read` reaches: ureq's `v.read(buf)` of a `v: &mut &mut dyn Read`))
+        if let (Expr::Path(None, p), Some(first)) = (&**func, cargs.first())
+            && let [ty, m] = p.segs.as_slice()
+            && !p.global && ty.args.is_empty() && ty.fn_args.is_none()
+            && self.prog.sigs.get(self.root as usize).is_some_and(|sg| sg.generics.iter().any(|g| g.0 == ty.name))
+        {
+            let q = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![ty.clone()], pos: p.pos });
+            if let Ok(Ty::Dyn(object)) = self.parse_ty(&q) {
+                let principal = crate::types::dyn_autos(object).0.trim();
+                let principal = principal.split('<').next().unwrap_or(principal).trim().to_string();
+                let tr = crate::parse::Seg { name: principal.clone(), args: vec![], fn_args: None, text: principal };
+                let qp = Path { call_origin: p.call_origin, global: false, segs: vec![tr, m.clone()], pos: p.pos };
+                if let Some(e) = self.dyn_ufcs(&q, &qp, first, &cargs[1..])? {
+                    return self.expr(e, expected);
+                }
             }
         }
         // Route `str::method(s)` and `core::primitive::str::method(s)` through the same primitive receiver lookup.
