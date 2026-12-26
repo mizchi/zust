@@ -23926,6 +23926,119 @@ fn main() {
     assert!(errors.iter().any(|e| e.line == 3), "{errors:?}");
 }
 
+/// Part 318: a qualified path's fn on a self type of any kind (a tuple, an array, a number, a struct) and a trait's
+/// provided fn through it, `<(SectionKind, Vec<u8>)>::pem_slice_iter(pem)` of ureq 3.6.0, whose type the type inference
+/// gives: an `impl Trait` result of it and a closure over its result are typed
+#[test]
+fn a_qualified_paths_fn_on_a_tuple_an_array_or_a_number() {
+    let source = r#"use std::marker::PhantomData;
+pub trait Obj: Sized {
+    fn make(b: u8) -> Self;
+    fn one() -> Option<Self> { Some(Self::make(1)) }
+    fn pair(a: u8, b: u8) -> (Self, Self) { (Self::make(a), Self::make(b)) }
+    fn items(s: &[u8]) -> It<'_, Self> { It { cur: s, _t: PhantomData } }
+}
+pub struct It<'a, T> { cur: &'a [u8], _t: PhantomData<T> }
+impl<'a, T: Obj> Iterator for It<'a, T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        let (a, b) = self.cur.split_first()?;
+        self.cur = b;
+        Some(T::make(*a))
+    }
+}
+#[derive(Debug)]
+pub struct S(u8);
+impl Obj for S { fn make(b: u8) -> Self { S(b) } }
+impl Obj for (u8, u32) { fn make(b: u8) -> Self { (b, b as u32 * 2) } }
+impl Obj for [u8; 2] { fn make(b: u8) -> Self { [b, b + 1] } }
+impl Obj for u16 { fn make(b: u8) -> Self { b as u16 * 3 } }
+impl Obj for char { fn make(b: u8) -> Self { b as char } }
+fn tuples(s: &[u8]) -> impl Iterator<Item = u32> + '_ { <(u8, u32)>::items(s).map(|(a, b)| a as u32 + b) }
+fn arrays(s: &[u8]) -> impl Iterator<Item = u8> + '_ { <[u8; 2] as Obj>::items(s).flat_map(|a| a.into_iter()) }
+fn structs() -> impl std::fmt::Debug { <S>::pair(4, 5) }
+fn numbers() -> impl Iterator<Item = u32> { u16::one().into_iter().chain(<u16 as Obj>::one()).map(|x| x.count_ones()) }
+fn main() {
+    let a = <S as Obj>::one().map(|s| s.0 + 1);
+    let b = <(u8, u32)>::one().map(|(x, y)| x as u32 + y);
+    let c = <[u8; 2]>::make(3).iter().map(|x| x + 1).collect::<Vec<_>>();
+    let d = u16::one().map(|x| x.count_ones());
+    let e = <(u8, u32) as Obj>::one().into_iter().map(|t| t.1).sum::<u32>();
+    let f = <char>::pair(97, 98);
+    println!("{:?} {:?} {:?} {:?} {} {:?}", a, b, c, d, e, f);
+    println!("{:?}", tuples(b"ab").collect::<Vec<_>>());
+    println!("{:?}", arrays(b"ab").collect::<Vec<_>>());
+    println!("{:?}", structs());
+    println!("{:?}", numbers().collect::<Vec<_>>());
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0308: the struct's field is a u8, the tuple's first a u8; E0277: no impl of Obj for (u8, u8))
+    for (from, to, line) in [
+        ("<S as Obj>::one().map(|s| s.0 + 1)", "<S as Obj>::one().map(|s| s.0 + 1u32)", 29),
+        ("<(u8, u32)>::one().map(|(x, y)| x as u32 + y)", "<(u8, u32)>::one().map(|(x, y)| x + y)", 30),
+        ("let f = <char>::pair(97, 98);", "let f = <char>::pair(97, 98); let _ = <(u8, u8) as Obj>::one();", 34),
+    ] {
+        let other = source.replace(from, to);
+        assert!(other != source);
+        let errors = check(&other);
+        assert!(errors.iter().any(|e| e.line == line), "{to}: {errors:?}");
+    }
+}
+
+/// Part 318: of the fns of one name in impls for instances of a type, a qualified path's is the one whose impl is for
+/// the type written (`<(u16, u16)>::make()` beside `impl Make for (u8, u8)`), and the parameters of a generic impl's
+/// self type are the written type's (`<(u16, u8)>::mk(1)` of `impl<T: From<u8>> Mk for (T, u8)` gives T = u16)
+#[test]
+fn a_qualified_paths_fn_is_of_the_impl_for_the_type_written() {
+    let source = r#"trait Make: Sized { fn make() -> Self; fn one() -> Option<Self> { Some(Self::make()) } }
+impl Make for (u8, u8) { fn make() -> Self { (1, 2) } }
+impl Make for (u16, u16) { fn make() -> Self { (300, 400) } }
+trait Mk: Sized { fn mk(v: u8) -> Self; }
+impl<T: From<u8>> Mk for (T, u8) { fn mk(v: u8) -> Self { (T::from(v), v) } }
+fn wide() -> impl std::fmt::Debug { <(u16, u16)>::make() }
+fn generic() -> impl std::fmt::Debug { <(u16, u8)>::mk(7) }
+fn main() {
+    let a = <(u8, u8)>::make();
+    let b = <(u16, u16)>::make();
+    let c = Some(<(u16, u16)>::make()).map(|t| t.0 + 300);
+    let d = <(u16, u16) as Make>::one().map(|t| t.1 + 1000);
+    let e = <(u8, u8)>::one().map(|t| t.0 + 1);
+    let f = Some(<(u16, u8)>::mk(1)).map(|t| t.0 + 60000);
+    let g: u16 = b.0 + 300;
+    println!("{:?} {:?} {:?} {:?} {:?} {:?} {}", a, b, c, d, e, f, g);
+    println!("{:?} {:?}", wide(), generic());
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0308: `b` is a (u16, u16); E0599: no impl of Mk for (u16, u16))
+    for (from, to, line) in [
+        ("let g: u16 = b.0 + 300;", "let g: u8 = b.0;", 15),
+        ("Some(<(u16, u8)>::mk(1))", "Some(<(u16, u16)>::mk(1))", 14),
+        ("<(u16, u8)>::mk(7)", "<(u16, u16)>::mk(7)", 7),
+    ] {
+        let other = source.replace(from, to);
+        assert!(other != source);
+        let errors = check(&other);
+        assert!(errors.iter().any(|e| e.line == line), "{to}: {errors:?}");
+    }
+    // (the impl for the type written is the one called: an `impl Trait` result of it too)
+    let dir = std::env::temp_dir().join(format!("zust-qualified-impl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "(1, 2) (300, 400) Some(600) Some(1400) Some(2) Some(60001) 600\n(300, 400) (7, 7)\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn scalar_formatting_and_unsized_keys_use_only_applicable_candidates() {
     let check = |source: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);

@@ -27500,6 +27500,54 @@ fn variance_after_a_concrete_cycle_and_tuple_fields() {
     one_error(&src.replace(", &'a u32", ", *mut &'a u32"), 4);
 }
 
+/// Part 319: an Option's (a Result's) `map` / `and_then` whose callback uses none of the bindings that hold the
+/// receiver's references: its result holds no loan of the receiver, as rustc's (rustls 0.23.49's client/tls13.rs:303,
+/// `kx.hybrid_component().and_then(|(name, _)| config.find_kx_group(name, ..))`, then kx moved into a key share)
+#[test]
+fn an_option_callback_that_skips_the_borrowed_bindings_holds_no_loan_of_the_receiver() {
+    let src = r#"trait Kx { fn hybrid(&self) -> Option<(u16, &[u8])> { None } }
+struct K(Vec<u8>);
+impl Kx for K { fn hybrid(&self) -> Option<(u16, &[u8])> { Some((1, &self.0)) } }
+trait G { fn name(&self) -> u16; }
+struct G1;
+impl G for G1 { fn name(&self) -> u16 { 1 } }
+static G1S: G1 = G1;
+struct Cfg { gs: Vec<&'static dyn G> }
+impl Cfg { fn find(&self, n: u16) -> Option<&'static dyn G> { self.gs.iter().copied().find(|g| g.name() == n) } }
+struct Share { kx: Box<dyn Kx>, c: Option<&'static dyn G> }
+fn f(cfg: &Cfg) -> Vec<Share> {
+    let mut v = vec![];
+    let kx: Box<dyn Kx> = Box::new(K(vec![1]));
+    let c = match kx.hybrid().and_then(|(n, _)| cfg.find(n)) { Some(c) if c.name() > 0 => Some(c), _ => None };
+    v.push(Share { kx, c });
+    v
+}
+fn main() { let cfg = Cfg { gs: vec![&G1S] }; let v = f(&cfg); println!("{}", v.len()); }
+"#;
+    let line = "    let c = match kx.hybrid().and_then(|(n, _)| cfg.find(n)) { Some(c) if c.name() > 0 => Some(c), _ => None };";
+    assert!(src.contains(line));
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    for ok in [
+        "    let c = kx.hybrid().map(|(n, _)| cfg.find(n)).flatten();",
+        "    let c = kx.hybrid().and_then(|_| cfg.find(1));",
+        "    let r: Result<(u16, &[u8]), u8> = kx.hybrid().ok_or(0); let c = r.and_then(|(n, _)| cfg.find(n).ok_or(1)).ok();",
+    ] {
+        let ds = check(&src.replace(line, ok));
+        assert!(ds.is_empty(), "{ok}\n{ds:?}");
+    }
+    // (rustc's E0505: the result holds the slice, or a capture that borrows kx)
+    let moved = "let c: Option<&'static dyn G> = None; drop(kx); println!(\"{:?}\", s); let kx: Box<dyn Kx> = Box::new(K(vec![1]));";
+    for bad in [
+        "let s = kx.hybrid().and_then(|(_, s)| Some(s));",
+        "let s = kx.hybrid().map(|(_, s)| s);",
+        "let s2 = kx.hybrid().unwrap().1; let s = kx.hybrid().and_then(|(n, _)| Some((n, s2)));",
+    ] {
+        let ds = check(&src.replace(line, &format!("    {bad} {moved}")));
+        assert!(ds.len() == 1 && ds[0].0 == 14 && ds[0].1.contains("cannot move out of `kx`"), "{bad}\n{ds:?}");
+    }
+}
+
 #[test]
 fn recursive_variance_shares_descendants_across_back_edges() {
     // Every definition reads the provisional root and the next one.
