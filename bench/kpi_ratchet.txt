@@ -16,10 +16,10 @@ crates no-op	3.337	2	a123d55a
 crates edit	13.599	0.5	a123d55a
 patterns check	0.467	0.5	0e6dd6c6
 patterns edit	209.015	0.5	cf5550ec
-rw errors no-op	5.016	2	cf5550ec
+rw errors no-op	1.044	2	80d1ac21
 rw errors edit-app	208.672	0.5	cf5550ec
 rw errors edit-type	251.739	0.5	cf5550ec
-rw derive no-op	7.217	2	cf5550ec
+rw derive no-op	1.085	2	80d1ac21
 rw derive edit-app	6819.029	0.5	cf5550ec
 rw derive edit-type	1782.109	0.5	6eeb1184
 rw async no-op	14.298	2	b7758230
