@@ -198,6 +198,20 @@ fn generic_names(text: &str, at: usize) -> Vec<String> {
 /// The parameters that take a closure in a fn signature `fn m<B, F: FnMut(T) -> B>(self, x: u8, f: F) -> R where F: ..`
 /// (parameter index (excluding self), type parameter name, the closure's return shape)
 fn fn_bounds(sig: &str) -> Vec<(u8, String, String, String)> {
+    // Only a typed parameter can contribute an entry. Without type
+    // parameters or Fn bounds the only remaining case is a bare
+    // one-letter type from the enclosing impl, e.g. fn push(x: T).
+    if !sig.contains(':') { return vec![]; }
+    let has_fn = sig.contains("Fn");
+    if !has_fn && !sig.split_once('(').is_some_and(|(head, _)| head.contains('<'))
+        && !sig.split(':').skip(1).any(|tail| {
+            let ty = tail.trim_start().as_bytes();
+            ty.first().is_some_and(u8::is_ascii_uppercase)
+                && ty.get(1).is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_')
+        })
+    {
+        return vec![];
+    }
     // (`X: Fn*(..) -> R` / `X: Fn*(..)` in the type parameters `<..>` and in where: (X, return, parameters))
     let mut bounds: Vec<(String, String, String)> = vec![];
     let fn_ret = |b: &str| -> Option<(String, String)> {
@@ -251,7 +265,7 @@ fn fn_bounds(sig: &str) -> Vec<(u8, String, String, String)> {
             None => "()".to_string(),
         }))
     };
-    let split_top = |s: &str| -> Vec<String> {
+    fn split_top(s: &str) -> Vec<&str> {
         let mut out = vec![];
         let mut d = 0;
         let mut a = 0;
@@ -262,17 +276,17 @@ fn fn_bounds(sig: &str) -> Vec<(u8, String, String, String)> {
                 b'>' if i > 0 && b[i - 1] != b'-' => d -= 1,
                 b')' | b']' => d -= 1,
                 b',' if d == 0 => {
-                    out.push(s[a..i].trim().to_string());
+                    out.push(s[a..i].trim());
                     a = i + 1;
                 }
                 _ => {}
             }
         }
         if a < s.len() && !s[a..].trim().is_empty() {
-            out.push(s[a..].trim().to_string());
+            out.push(s[a..].trim());
         }
         out
-    };
+    }
     let Some(name_end) = sig.find(|c: char| c == '<' || c == '(') else { return vec![] };
     let mut rest = &sig[name_end..];
     let mut gnames: Vec<String> = vec![];
@@ -311,7 +325,7 @@ fn fn_bounds(sig: &str) -> Vec<(u8, String, String, String)> {
         }
         rest = rest[cut..].trim_start();
     }
-    if let Some(w) = sig.rfind(" where ") {
+    if has_fn && let Some(w) = sig.rfind(" where ") {
         for p in split_top(&sig[w + 7..]) {
             if let Some((n, b)) = p.split_once(':') {
                 for part in b.split('+') {
@@ -428,7 +442,7 @@ impl FileIndex {
                             SymKind::Function | SymKind::Method => {
                                 let t = ret_type(&s.detail);
                                 // (Self inside an impl is the impl's self type)
-                                if container.starts_with("impl") { subst(&t, &["Self".to_string()], &[impl_self_full(&container[..]).to_string()]) } else { t }
+                                if container.starts_with("impl") && t.contains("Self") { subst(&t, &["Self".to_string()], &[impl_self_full(&container[..]).to_string()]) } else { t }
                             }
                             SymKind::Variant => owner.to_string(),
                             _ => String::new(),
@@ -3219,13 +3233,19 @@ fn subst(t: &str, params: &[String], args: &[String]) -> String {
     let mut out = String::new();
     let mut i = 0;
     while i < b.len() {
-        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' || !b[i].is_ascii() && t[i..].starts_with(char::is_alphabetic) {
             let s = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
+            while i < b.len() {
+                if b[i].is_ascii_alphanumeric() || b[i] == b'_' {
+                    i += 1;
+                } else if !b[i].is_ascii() && t[i..].starts_with(char::is_alphanumeric) {
+                    i += t[i..].chars().next().unwrap().len_utf8();
+                } else {
+                    break;
+                }
             }
             let w = &t[s..i];
-            let prev_colon = s >= 2 && &t[s - 2..s] == "::";
+            let prev_colon = s >= 2 && &b[s - 2..s] == b"::";
             match params.iter().position(|p| p == w) {
                 Some(k) if !prev_colon && k < args.len() => out.push_str(&args[k]),
                 _ => out.push_str(w),
@@ -4954,6 +4974,16 @@ pub fn module_of(rel: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retains_callback_and_inferred_argument_types() {
+        assert!(fn_bounds("fn push(&mut self, x: String)").is_empty());
+        assert_eq!(fn_bounds("fn push(&mut self, x: T)"), [(0, "T".into(), "=".into(), String::new())]);
+        assert_eq!(fn_bounds("fn take<Value>(x: &mut Value)"), [(0, "Value".into(), "=".into(), "&".into())]);
+        assert_eq!(fn_bounds("fn call(cb: impl Fn(u8) -> i8)"), [(0, String::new(), "i8".into(), "u8".into())]);
+        assert_eq!(fn_bounds("fn call<F>(cb: F) where F: FnOnce(u8) -> i8"), [(0, "F".into(), "i8".into(), "u8".into())]);
+        assert_eq!(subst("(日Self, Self型, Self)", &["Self".into()], &["X".into()]), "(日Self, Self型, X)");
+    }
 
     fn at(src: &str, pat: &str, nth: usize) -> usize {
         src.match_indices(pat).nth(nth).unwrap().0
