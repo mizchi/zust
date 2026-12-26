@@ -15,6 +15,7 @@ fn cli(dir: &std::path::Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .env("XDG_CACHE_HOME", dir.join("cache"))
         .env("ZUSTC_SPLIT_VERIFY", "1")
+        .env("ZUSTC_PROG_ROUNDTRIP", "1")
         .output()
         .unwrap()
 }
