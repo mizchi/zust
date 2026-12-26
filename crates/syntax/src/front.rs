@@ -1073,6 +1073,24 @@ mod tests {
     }
 
     #[test]
+    fn drain_imports_and_path_offsets_survive_other_interface_edits() {
+        let mut deps = super::DepMemo { on: true, own_lines: 1, newlines: 3, dependency_ends: vec![2, 3], ..Default::default() };
+        let crates = vec!["a".to_owned(), "b".to_owned()];
+        let mut check = |own, import, field| {
+            let src = format!("{own}\npub mod a {{ {import} struct A {{ {field}: usize }} }}\npub mod b {{ type D = vec::Drain<'static, u8>; }}\n");
+            let actual = crate::prelude::std_vec_drain_in(&src, &src, &crates, &mut deps);
+            assert_eq!(actual, crate::prelude::std_vec_drain(&src, &src, &crates));
+            actual.is_some()
+        };
+        assert!(check("", "use std::vec;", "x"));
+        assert!(check("", "use std::vec;", "longer_field"));
+        assert!(!check("", "", "x"));
+        assert!(check("use std::vec;", "", "x"));
+        assert!(!check("mod vec {}", "use std::vec;", "x"));
+        assert!(!check("use other::vec;", "use std::vec;", "x"));
+    }
+
+    #[test]
     fn additional_statements_move_following_items_and_prelude() {
         use super::{read_flat, same_items, with_prelude_in, write_flat};
         let full = |src: &str| with_prelude_in(src, &[], &mut Vec::new(), None, &mut Default::default()).unwrap();
