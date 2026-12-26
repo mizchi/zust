@@ -1197,6 +1197,11 @@ fn infer_block(
             // (into one of std's types by the prelude's impl of std's, `CString::new(t)?.try_into()` into a String:
             // that impl's error, where one impl converts the two)
             Some(t @ Ty::Struct(_)) => s.resolve(source).and_then(|src| s.prog.std_try_into_via_try_from(src, t)).map(|(_, _, error)| error),
+            // (into a number or a char by the program's impl for it, `impl TryFrom<Sign> for u8`: that impl's error,
+            // `let r: Result<u8, _> = sign.try_into()`)
+            Some(t) => s.resolve(source)
+                .filter(|src| !(src.is_int() || src.is_float() || matches!(src, Ty::Bool | Ty::Char)))
+                .and_then(|src| s.prog.assoc_of_targs(t, "TryFrom", &[src], "Error")),
             _ => None,
         };
         let known = s.known(own.unwrap_or(Ty::Struct(int_error)));
@@ -13024,6 +13029,10 @@ impl Inf<'_> {
                 // `(*ptr).as_mut_ptr().write(value)` beside tokio's `impl<W: AsyncWrite + ?Sized> AsyncWriteExt for W`)
                 let ptr_own = matches!(t, Ty::Ptr(..)) && raw_ptr_method(n);
                 if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !prim_own && !ptr_own && !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
+                    // (of the impls of one trait for the number that the trait's arguments tell apart, `impl Scale<i32>
+                    // for i32` beside `impl Scale<f32> for i32`: the one the arguments take, as of a struct's. The first
+                    // gave `x.scale(0.5f32)` its `type Out = i64`, and the lowering then that impl, "expected `i32`")
+                    let id = self.pick_by_trait_args(id, &avs, 1);
                     return self.apply_recv_overloaded(id, avs, rv);
                 }
                 // (a method of an impl for the reference the receiver is, `impl Tr for &str`'s `"x".m()`: Self is the
@@ -13032,6 +13041,7 @@ impl Inf<'_> {
                     if let Some(rt @ Ty::Ref(false, inner)) = self.resolve(r) {
                         if *inner == t && self.prog.ref_impls.iter().any(|(x, _)| *x == rt) {
                             if let Some(id) = self.prog.prim_method(t, &format!("__ref_{n}")).filter(|&id| self.prog.sigs[id as usize].impl_trait.is_some()) {
+                                let id = self.pick_by_trait_args(id, &avs, 1);
                                 return self.apply_recv(Some(id), avs, r);
                             }
                         }

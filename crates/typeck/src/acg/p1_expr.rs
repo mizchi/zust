@@ -11361,6 +11361,28 @@ impl Cx<'_> {
         result.map(Some)
     }
 
+    /// The program's impl of the conversion trait tr (From or TryFrom) of source for target, by its fn `m` (`from` /
+    /// `try_from`): `impl From<Sign> for char`'s `from` for (char, Sign)
+    fn user_conversion(&self, target: Ty, source: Ty, m: &str, tr: &str) -> Option<u32> {
+        self.trait_candidate_where(&format!("{}::{m}", self.ty_key(target)), tr, |id| {
+            let sig = &self.prog.sigs[id as usize];
+            let mut solved = vec![None; sig.generics.len()];
+            self.prog.is_user_fn(id)
+                && sig.self_ty.is_some_and(|ty| self.prog.match_ty_exact(ty, target, &mut solved))
+                && sig.params.first().is_some_and(|&ty| self.prog.match_ty_exact(ty, source, &mut solved))
+        })
+    }
+
+    /// `x.try_into()` into target, by std's blanket TryFrom of the program's `impl From<X> for target`: a
+    /// `Result<target, Infallible>`
+    fn try_into_by_user_from(&mut self, x: &Expr, target: Ty) -> Option<R<V>> {
+        let result = self.result_of(target, "Infallible")?;
+        let call = self.keep_expr(mcall(x.clone(), "try_into", vec![]));
+        self.explicit_traits.insert(call as *const Expr as usize, "TryInto".to_string());
+        self.lets.insert(call as *const Expr as usize, result);
+        Some(self.expr(call, Some(result)))
+    }
+
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
         // (`core::primitive::i32::from(u)`, as a module's `pub use core::primitive::{i32 as c_int}` is read through
@@ -12048,9 +12070,21 @@ impl Cx<'_> {
             && let [GArg::Ty(written_target)] = trait_seg.args.as_slice()
             && let Ok(target) = self.parse_ty(written_target)
             && let Some(source) = self.peek(arg)
-            && (target.is_int() && source.is_int() || Self::slice_to_array_ref(source, target))
             && owner.as_deref().is_none_or(|ty| self.parse_ty(ty).is_ok_and(|ty| ty == source))
+            // (or the program's impl, `impl TryFrom<Sign> for u8`: its `try_from`, which std's blanket TryInto of a
+            // TryFrom calls, `TryInto::<u8>::try_into(sign)` / `<Sign as TryInto<u8>>::try_into(sign)`)
+            // (and by its `impl From<Sign> for u8` only, std's blanket TryFrom of it, whose error is Infallible)
+            && let user = (!(target.is_int() && source.is_int()) && !Self::slice_to_array_ref(source, target))
+                .then(|| self.user_conversion(target, source, "try_from", "TryFrom").map(Ok)
+                    .or_else(|| self.user_conversion(target, source, "from", "From").map(Err)))
+                .flatten()
+            && (user.is_some() || target.is_int() && source.is_int() || Self::slice_to_array_ref(source, target))
         {
+            match user {
+                Some(Ok(id)) => return self.call_fn(id, None, &[arg], None, expected, path.pos),
+                Some(Err(_)) => if let Some(r) = self.try_into_by_user_from(arg, target) { return r },
+                None => {}
+            }
             if Self::slice_to_array_ref(source, target) {
                 if let Some(result) = self.result_of(target, "TryFromSliceError") {
                     let call = self.keep_expr(mcall(arg.clone(), "try_into", vec![]));
@@ -12503,6 +12537,25 @@ impl Cx<'_> {
             && self.peek(argument).and_then(|ty| self.prog.to_owned_clone_target(ty)).is_some()
         {
             return self.call_fn(clone, None, &[argument], None, expected, path.pos);
+        }
+        // (`char::from(sign)` of a value of the program's type: its `impl From<Sign> for char` (fraction), as
+        // `.into()` to a char takes it, and so `char::try_from(sign)` its `impl TryFrom<Sign> for char`. std's
+        // `char::from` and `char::try_from`, the path's own reading, are of a u8 and of a u32)
+        if let (Expr::Path(None, path), [argument]) = (&**func, cargs.as_slice())
+            && let [owner, member] = path.segs.as_slice()
+            && owner.name == "char" && owner.args.is_empty() && member.args.is_empty()
+            && let Some(tr) = match member.name.as_str() { "from" => Some("From"), "try_from" => Some("TryFrom"), _ => None }
+            && let Some(source) = self.peek(argument).filter(|t| !t.is_int())
+        {
+            if let Some(id) = self.user_conversion(Ty::Char, source, &member.name, tr) {
+                return self.call_fn(id, None, &[argument], None, expected, path.pos);
+            }
+            // (`char::try_from(sign)` of the program's `impl From<Sign> for char` only: std's blanket TryFrom of it)
+            if tr == "TryFrom" && self.user_conversion(Ty::Char, source, "from", "From").is_some()
+                && let Some(r) = self.try_into_by_user_from(argument, Ty::Char)
+            {
+                return r;
+            }
         }
         if let Some(e) = self.prim_method_call(c) {
             // The written scalar type supplies the argument of a by-value byte conversion.
