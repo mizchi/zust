@@ -109,6 +109,9 @@ impl<'p> Cx<'p> {
         // A closure body: the captures (name, variable type, by-ref?, offset) are fields of `__env` (same as compile)
         let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
         let (root, base_k) = match self.prog.closures.get(&body_id) {
+            // The closure resolves the item lifetime inferred from its
+            // consumer. The caller's region context cannot do that here.
+            Some(_) if matches!(sig.ret, Ty::Box(Ty::Dyn(name)) if name.contains("'_")) => return Ok(None),
             Some(cd) => {
                 if let Some(Ty::Ptr(_, Ty::Struct(sid))) = sig.params.first() {
                     let sd = &self.prog.structs[*sid as usize];

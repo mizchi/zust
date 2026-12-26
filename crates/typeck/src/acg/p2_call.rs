@@ -14544,6 +14544,12 @@ impl Cx<'_> {
                 // where rustc's takes `&Q` with `K: Borrow<Q>`): the parameter as it is, a mismatch the placeholder
                 // check passes over as zustc's gap, not `&String`'s, which it would report)
                 let pt = Some(self.prog.partial_subst(pt, &known)).filter(|&t| !self.prog.holds_placeholder(t, 0) && !self.prog.holds_placeholder(at, 0)).unwrap_or(pt);
+                // In Vec<T>::push the receiver can already fix T to a
+                // boxed object with elided arguments. Allow the same input
+                // as the instantiated call's argument coercion below.
+                if matches!(pt, Ty::Box(Ty::Dyn(_))) && super::elided_dyn_lifetimes_fit(self.prog, pt, at) {
+                    continue;
+                }
                 return err(span, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(pt), self.prog.tn(at)));
             }
         }
@@ -20786,7 +20792,7 @@ impl Cx<'_> {
                 if let Some(t) = self.gen_bound_assoc_ret(e, false, depth) {
                     return Some(t);
                 }
-                if generic_args.is_empty() && self.tracks_associated_receiver()
+                if generic_args.is_empty() && (self.tracks_associated_receiver() || (m == "deref" && arguments.is_empty()))
                     && let Some(result) = self.declared_inherent_result(r, m, arguments.len(), depth)
                 {
                     return Some(result);
@@ -21543,7 +21549,10 @@ impl Cx<'_> {
         let Ty::Struct(sid) = declared else { return None };
         let id = self.prog.self_method(sid, method)?;
         let signature = &self.prog.sigs[id as usize];
-        if !signature.has_self || signature.impl_trait.is_some() || signature.trait_of.is_some() || signature.params.len() != arity + 1 {
+        // An explicit deref() may return &T. Keep the declared T so that
+        // its bounds, not all traits of the concrete value, select .fmt().
+        let deref = method == "deref" && arity == 0 && signature.impl_trait.as_deref() == Some("Deref");
+        if !signature.has_self || (signature.impl_trait.is_some() && !deref) || signature.trait_of.is_some() || signature.params.len() != arity + 1 {
             return None;
         }
         let mut args = vec![None; signature.generics.len()];
