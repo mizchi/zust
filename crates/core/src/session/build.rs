@@ -2,6 +2,7 @@
 //! Analysis and check (LSP) live in the parent session and do not depend on the backend
 
 mod discarded;
+mod failed_literal;
 
 use super::*;
 use crate::acg::{DataSym, Target};
@@ -5309,13 +5310,28 @@ impl Session {
         let mut drop = record.as_ref();
         // (what its analysis reads of the last build's (spec_path below), read beside what comes before it, from the
         // cache opened above)
-        if !self.opts.no_cache {
+        let diag_path = (!self.opts.no_cache && !c.shared && !c.test && !c.lib
+            && std::env::var_os("ZUSTC_NO_LITERAL_DIAGNOSTICS").is_none())
+            .then(|| out_dir.join(format!("{}.build-error", c.name)));
+        let mut diag = diag_path.as_deref().and_then(failed_literal::Previous::read);
+        let mut verify = None;
+        if !self.opts.no_cache && diag.is_none() {
             self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
         }
         let (a, obj) = loop {
             // (the reach without the bodies left out (Reach::part) with them; the whole one with every body)
             let reach = prune.1.map(|(full, part)| if drop.is_some_and(|d| std::ptr::eq(d, &all)) || record.is_none() { full } else { part.unwrap_or(full) });
             let src = self.ws_source(out_dir, crates, loaded, dep_loaded, (prune.0, reach), i, deps, drop);
+            if let Some(prior) = diag.take() {
+                if let Some(error) = prior.error(&c.name, self, &src) {
+                    if self.opts.time { eprintln!("  {:<12} reused literal type mismatch", c.name); }
+                    if std::env::var_os("ZUSTC_LITERAL_DIAGNOSTICS_VERIFY").is_none() {
+                        return Err(error);
+                    }
+                    verify = Some(error);
+                }
+                self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
+            }
             let dropped = self.ctx.bodies_dropped;
             // (an error: at the combined source's line, and as it is shown)
             let res = (|| {
@@ -5343,6 +5359,9 @@ impl Session {
                     }
                 }
             })();
+            if let Some(expected) = verify.take() {
+                assert_eq!(res.as_ref().err().map(|(_, e)| e), Some(&expected), "internal: cached type mismatch differs from a new build");
+            }
             match res {
                 Ok(x) => {
                     r.bodies_dropped = dropped;
@@ -5358,7 +5377,10 @@ impl Session {
                     r = BuildReport { bodies_retried: true, ..BuildReport::default() };
                     drop = Some(&all);
                 }
-                Err((_, e)) => {
+                Err(((line, _), e)) => {
+                    if let (Some(path), Some(line)) = (&diag_path, line) {
+                        failed_literal::write(path, &c.name, self, &src, line, &e);
+                    }
                     // (what it compiled, with what the last build kept: the edit that fixes the error, and the next
                     // build of the same error, read them)
                     if !self.opts.no_cache {

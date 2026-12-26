@@ -474,3 +474,35 @@ fn direct_object_reuse_requires_unmodified_single_file_input() {
     build("#[cfg(any())] fn absent() {}", "cfg");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_repeated_literal_error_preserves_the_fresh_diagnostic() {
+    let dir = scratch("literal-mismatch");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 7;\n").unwrap();
+    let build = |prefix: &str, expr: &str, hit: bool, success: bool| {
+        let src = format!("{prefix}fn main() {{\n    let n: u32 = {expr};\n    println!(\"{{}}\", n + dep::N);\n}}\n");
+        fs::write(dir.join("app.rs"), src).unwrap();
+        let args = ["build", "ws.txt", "-o", "out", "--time", "-j", "1"];
+        let result = cli(&dir, &args);
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.success(), success, "{trace}");
+        assert_eq!(trace.contains("reused literal type mismatch"), hit, "{trace}");
+        let fresh = cli(&dir, &["build", "ws.txt", "-o", "fresh", "--no-cache", "-j", "1"]);
+        assert_eq!(fresh.status, result.status, "{trace}");
+        assert!(trace.ends_with(&String::from_utf8(fresh.stderr).unwrap()), "{trace}");
+    };
+    build("", "\"foo\"", false, false);
+    assert!(!dir.join("out/app.fp").exists());
+    build("", "\"bar\"", true, false);
+    build("", "\"different length\"", false, false);
+    build("", "122i16", false, false);
+    build("", "123i16", true, false);
+    fs::write(dir.join("out/app.build-error"), "bad").unwrap();
+    build("", "124i16", false, false);
+    build("\n", "125i16", false, false);
+    build("fn other() { let bad: i32 = false; }\n", "126i16", false, false);
+    build("", "3u32", false, true);
+    assert_eq!(Command::new(dir.join("out/app")).output().unwrap().stdout, b"10\n");
+    fs::remove_dir_all(dir).unwrap();
+}
