@@ -56,7 +56,7 @@ impl ArmCache {
         }
         let digest = text_key(&bytes);
         bytes.extend_from_slice(&digest.to_le_bytes());
-        let tmp = self.path.with_extension(format!("arms.{}.tmp", std::process::id()));
+        let tmp = self.path.with_extension(format!("arms.{}.tmp", std::process::id()).as_str());
         let _ = crate::fsw::replace(tmp, self.path, &bytes);
     }
 }

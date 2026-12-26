@@ -6928,7 +6928,14 @@ fn expand_joined(
                     return Err(format!("{}:{}: `{display}` is ambiguous (E0659)", at.line, at.col + 1));
                 }
             }
-            let key = if qualified { name } else { origins.scoped_name(name, ident_start) };
+            // An arm can outlive the lookup below. Keep any scope-specific
+            // spelling separate from the spans updated by transcription.
+            let scoped = if qualified || origins.scoped_bindings.is_empty() {
+                None
+            } else {
+                Some(origins.scoped_name(name, ident_start).to_owned())
+            };
+            let key = scoped.as_deref().unwrap_or(name);
             let module_target = aliases.module_macros.as_deref().and_then(|paths| {
                 aliases.exported_module_call(paths, i, tk_str, |segment| toks[segment].0 == 0 && !label(segment))
             });
@@ -6946,12 +6953,11 @@ fn expand_joined(
                 Some((aliases.binding(key, i, qualifier)?.target, qualifier.is_some()))
             };
             let choice = arms::Choice::default();
-            let direct_rules = |key: &str| {
-                let set = macros.0.get(key)?;
-                Some(choice.select(set, arms.filter(|_| usage.is_none()), || {
-                    let start = toks[i + 2].2;
-                    (&text[start..toks[close[i + 2]].1], origin_at(&origins, start).0)
-                }))
+            let arm_cache = arms.filter(|_| usage.is_none());
+            let call_edition = if arm_cache.is_some() { origin_at(&origins, toks[i + 2].2).0 } else { edition };
+            let direct_rules = |target: &str| {
+                let set = macros.0.get(target)?;
+                Some(choice.select(set, arm_cache, || (&text[toks[i + 2].2..toks[close[i + 2]].1], call_edition)))
             };
             let lookup = |key: &str| if key.starts_with('\0') { local_macros.get(key) } else { direct_rules(key) };
             let mut rules = if let Some(target) = module_target {
