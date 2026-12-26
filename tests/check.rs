@@ -22660,3 +22660,22 @@ fn sized_impl_parameters_of_unsized_types_fail_where_rustc_does() {
     let diagnostics = check(c);
     assert!(diagnostics.is_empty(), "{c}\n{diagnostics:?}");
 }
+
+#[test]
+fn io_default_methods_and_buffers_fail_where_rustc_does() {
+    // (a `&mut W`'s default `write_all` and a buffer read into through a `BufReader<&mut File>`
+    // (tests/probe/cow_deref_defaults_std_fn_imports_and_io_buffers.rs); a real conflict or a shared receiver is still an error)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    // (`w.write_all(..)` of a `w: &mut Sink` not declared mut: accepted)
+    let a = "use std::io::Write;\nstruct Sink(Vec<u8>);\nimpl Write for Sink {\n    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.extend_from_slice(b); Ok(b.len()) }\n    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }\n}\nfn put(w: &mut Sink) { w.write_all(b\"hi\").unwrap(); }\nfn main() { put(&mut Sink(vec![])); }\n";
+    let diagnostics = check(a);
+    assert!(diagnostics.is_empty(), "{a}\n{diagnostics:?}");
+    // (of a `w: &Sink`: E0596)
+    let b = "use std::io::Write;\nstruct Sink(Vec<u8>);\nimpl Write for Sink {\n    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.extend_from_slice(b); Ok(b.len()) }\n    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }\n}\nfn put(w: &Sink) { w.write_all(b\"hi\").unwrap(); }\nfn main() { put(&Sink(vec![])); }\n";
+    let diagnostics = check(b);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("behind a `&` reference"), "{b}\n{diagnostics:?}");
+    // (a slice read into, then the whole buffer borrowed while the slice is used: E0499)
+    let c = "use std::io::{BufReader, Read};\nuse std::fs::File;\nfn f(iter: &mut BufReader<&mut File>) -> std::io::Result<u8> {\n    let mut buf = [0u8; 8];\n    let s = &mut buf[..4];\n    iter.read_exact(s)?;\n    let t = &mut buf[..];\n    s[0] = 1;\n    t[0] = 2;\n    Ok(buf[0])\n}\nfn main() { let _ = f; }\n";
+    let diagnostics = check(c);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0499"), "{c}\n{diagnostics:?}");
+}

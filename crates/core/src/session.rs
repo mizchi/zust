@@ -5627,7 +5627,7 @@ impl Session {
                 continue;
             }
             // (the tree after `std::`: `fs::{a, b}`, or a group of modules, `{fs::{remove_file, File}, env::var}` (cc))
-            if !["fs", "env", "future", "iter", "catch_unwind", "assert_unchecked", "io"].iter().any(|m| rest.contains(m)) {
+            if !["fs", "env", "future", "iter", "catch_unwind", "assert_unchecked", "io", "is_separator", "process"].iter().any(|m| rest.contains(m)) {
                 continue;
             }
             let mut leaves = Vec::new();
@@ -5640,6 +5640,9 @@ impl Session {
                 let [module, orig] = path.as_slice() else { continue };
                 if !matches!(module.as_str(), "fs" | "env" | "future" | "iter")
                     && !matches!((module.as_str(), orig.as_str()), ("panic", "catch_unwind") | ("hint", "assert_unchecked"))
+                    // (and std::path's and std::process's free fns the prelude has under its own names: globset's
+                    // `use std::path::{Path, is_separator};` and `c.map_or(true, is_separator)`)
+                    && !matches!((module.as_str(), orig.as_str()), ("path", "is_separator") | ("process", "id"))
                 {
                     continue;
                 }
