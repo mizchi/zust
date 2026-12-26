@@ -4917,8 +4917,14 @@ impl Program {
 
     /// Dependency signatures are checked during compilation of their owning crate.
     pub fn build_for_crate(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool], target: crate::target::Target) -> R<Program> {
+        Self::build_with_editable_deps(items, sums, need_main, user, edition, lints, item_editions, dependency_items, &[], target)
+    }
+
+    /// Track member names individually for local dependencies as well as
+    /// the crate being built, without changing which signatures to check.
+    pub fn build_with_editable_deps(items: &[SrcItem], sums: &mut [Summary], need_main: bool, user: usize, edition: u16, lints: (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool], editable: &[bool], target: crate::target::Target) -> R<Program> {
         let mut saved: Vec<(usize, Summary)> = vec![];
-        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions, dependency_items, target);
+        let r = Program::build_in(items, sums, &mut saved, need_main, user, edition, lints, item_editions, dependency_items, editable, target);
         // (the last saved first: a summary saved twice gets the first copy, the one from before the build)
         for (i, sm) in saved.into_iter().rev() {
             sums[i] = sm;
@@ -4927,7 +4933,7 @@ impl Program {
     }
 
     /// build_with_edition, saving each summary it rewrites in `saved` (its index, the summary before) first
-    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool], target: crate::target::Target) -> R<Program> {
+    fn build_in(items: &[SrcItem], sums_mut: &mut [Summary], saved: &mut Vec<(usize, Summary)>, need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), item_editions: Vec<u16>, dependency_items: &[bool], editable: &[bool], target: crate::target::Target) -> R<Program> {
         let mixed_editions = !item_editions.is_empty();
         let sums: &[Summary] = &*sums_mut;
         let native_main = need_main && !sums.iter().any(|s| s.fns.iter().any(|(n, _)| n == TEST_ENTRY));
@@ -6420,13 +6426,13 @@ impl Program {
             .filter(|sm| sm.impl_trait.as_deref() == Some("Drop"))
             .filter_map(|sm| sm.impl_self.as_deref())
             .collect();
-        // (a definition of the crate's own by its shape, where the names the split left out of it are its members as it
+        // (a local definition by its shape, where the names the split left out of it are its members as it
         // reads them (a definition its item writes with another, or a field the split did not see, is by its text))
         let shaped: Vec<bool> = (0..n_defs)
             .map(|sid| {
                 let ii = sdefs[sid].0;
                 items[ii].shape.as_ref().is_some_and(|sh| {
-                    ii < user && dependency_items.get(ii) != Some(&true) && {
+                    ii < user && (dependency_items.get(ii) != Some(&true) || editable.get(ii) == Some(&true)) && {
                         let mut h = KeyHasher::new();
                         member_names(&p.structs[sid]).for_each(|n| h.add(n));
                         h.finish() == sh.1

@@ -1379,6 +1379,9 @@ pub struct CrateCtx {
     pub dep_ranges: Vec<(u32, u32, Vec<usize>, u32)>,
     /// The effective editions in the same order as `dep_ranges`, or empty when they all match this crate's edition.
     pub dep_editions: Vec<u16>,
+    /// Half-open line ranges of local dependencies whose member names
+    /// should be tracked separately from the rest of their layout.
+    pub editable_deps: Vec<(u32, u32)>,
     /// A workspace build that records the dependency bodies it leaves out (session/bodies.rs): the fingerprints of the
     /// dependencies' interface texts, in `dep_ranges`' order (None: one whose bodies are not left out)
     pub dep_fps: Option<Vec<Option<Key>>>,
@@ -4611,8 +4614,18 @@ impl Session {
         // Hoisted items belong to the crate where they were written.
         let ol = self.ctx.own_lines as usize;
         let dependency_items = if ol == 0 { &[][..] } else { ext_items.as_slice() };
+        // Like the current crate, a path dependency can change during
+        // development. Limit the extra member index to these definitions.
+        // Hoisted items outside an interface retain their full text key.
+        let editable: Vec<bool> = if self.ctx.editable_deps.is_empty() {
+            Vec::new()
+        } else {
+            items[..user].iter().map(|it| it.shape.is_some() &&
+                self.ctx.editable_deps.iter().any(|&(a, b)| a <= it.line as u32 && (it.line as u32) < b)
+            ).collect()
+        };
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
-        let prog_fp = (self.prog_keep.is_some() || self.prog_path.is_some()).then(|| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items, self.opts.target));
+        let prog_fp = (self.prog_keep.is_some() || self.prog_path.is_some()).then(|| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items, &editable, self.opts.target));
         let kept = match (&self.prog_keep, prog_fp) {
             (Some(ProgKeep { prog: Some((fp, p)), .. }), Some(f)) if *fp == f => Some(p.clone()),
             _ => None,
@@ -4657,7 +4670,7 @@ impl Session {
         let built = kept.is_none();
         let mut prog = match kept {
             Some(p) => p,
-            None => Program::build_for_crate(&items, &mut sums, need_main, user, edition, layout_lints, item_editions, dependency_items, self.opts.target)
+            None => Program::build_with_editable_deps(&items, &mut sums, need_main, user, edition, layout_lints, item_editions, dependency_items, &editable, self.opts.target)
                 .map_err(|e| {
                     // An invalid constant can block signature evaluation before the
                     // full escape check runs. A literal is always a temporary.
@@ -18002,7 +18015,7 @@ fn decode_any_program(path: &std::path::Path) -> Option<(Key, Program)> {
 /// without its doc attributes, or its summary's for an fn, whose body the build does not read), the items' kinds, and which items are on the same
 /// line (an item's line is read only for an error's place, and to tell impls of a trait on one line apart:
 /// `unbounded_blankets`); and the build's options
-fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool], target: crate::target::Target) -> Key {
+fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool], editable: &[bool], target: crate::target::Target) -> Key {
     let mut h = KeyHasher::new();
     h.add(&iface_fp);
     h.add(&items.len());
@@ -18012,6 +18025,7 @@ fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, editi
     h.add(&deny_bare);
     h.add(&allow_overflowing_literals);
     h.add(&ext_items);
+    h.add(editable);
     h.add(&target.id());
     let mut first: FxMap<usize, u32> = FxMap::default();
     // (each item's kind, owner and the first item of its line, hashed at once: tens of thousands of items)

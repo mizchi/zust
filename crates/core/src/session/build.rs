@@ -4964,6 +4964,9 @@ impl Session {
             test_harness: c.test,
             // (only on the lines of the expanded text: an expansion keeps a call's lines)
             written: self.ws_written.get(i).cloned().flatten().filter(|w| n_lines(w) == own_lines - 1),
+            editable_deps: deps.iter().enumerate().filter_map(|(k, &j)| {
+                (!crates[j].shared && !crates[j].cap_lints).then_some((ranges[k].0, ranges[k].1))
+            }).collect(),
             dep_ranges: ranges,
             dep_editions,
             standalone_path: false,
