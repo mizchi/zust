@@ -4778,6 +4778,13 @@ impl Session {
     pub fn build_path_cached(
         &mut self, root: &std::path::Path, display: &str, output: &std::path::Path, cache: Option<(&std::path::Path, &str)>,
     ) -> R<(BuildReport, bool)> {
+        let edits = cache.and_then(|(_, context)| literals::Cache::new(&self.opts, root, output, context));
+        if let Some(hit) = edits.as_ref().and_then(|c| c.update(root, &self.opts, output)) {
+            let mut map = crate::srcmap::SrcMap::single(display);
+            map.inputs.push(root.to_owned());
+            self.last_map = Some(map);
+            return hit.map(|report| (report, true));
+        }
         let (src, map) = crate::srcmap::load_crate(root, display, &self.opts.cfg_with(&self.opts.features))?;
         let src = if self.opts.test { with_harness(&src, display, &self.opts.cfg_with(&self.opts.features)) } else { src };
         self.ctx = CrateCtx { map: map.clone(), standalone_path: true, ..Default::default() };
@@ -4801,19 +4808,13 @@ impl Session {
                 }
             }
         }
-        let edits = cache.and_then(|(_, context)| literals::Cache::new(&self.opts, &map, output, &src, context));
-        let hit = edits.as_ref().and_then(|c| c.update(&src, &self.opts, output));
-        let reused = hit.is_some();
-        let r = if let Some(hit) = hit {
-            hit
-        } else {
-            if let Some((path, _)) = cache {
-                self.load_cache(path);
-            }
-            let start = now_ns();
-            let mut timer = Timer { on: self.opts.time, last: start, start };
-            self.build_with_edits(&src, output, edits.as_ref(), &mut timer)
-        }.map_err(|e| {
+        let edits = edits.filter(|_| literals::Cache::direct(&map, root, &src));
+        if let Some((path, _)) = cache {
+            self.load_cache(path);
+        }
+        let start = now_ns();
+        let mut timer = Timer { on: self.opts.time, last: start, start };
+        let r = self.build_with_edits(&src, output, edits.as_ref(), &mut timer).map_err(|e| {
             if map.files.len() == 1 {
                 return e;
             }
@@ -4831,7 +4832,7 @@ impl Session {
         self.drop_ctx();
         self.finish_writes();
         self.last_map = Some(map);
-        r.map(|report| (report, reused))
+        r.map(|report| (report, false))
     }
 
     /// The cache at `path`: as read beside the preparation (ws_cache_reads), or read here

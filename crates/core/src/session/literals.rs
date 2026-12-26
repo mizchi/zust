@@ -6,7 +6,9 @@ use crate::key::text_key;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8] = b"zust-literals-1\n";
+mod codec;
+
+const MAGIC: &[u8] = b"zust-literals-2\n";
 
 const MAX_OBJECT: usize = 32 * 1024 * 1024;
 const MAX_FILE: usize = 48 * 1024 * 1024;
@@ -182,13 +184,7 @@ pub(super) struct Cache {
 }
 
 impl Cache {
-    pub(super) fn new(
-        opts: &Options,
-        map: &crate::srcmap::SrcMap,
-        output: &Path,
-        src: &str,
-        key: &str,
-    ) -> Option<Self> {
+    pub(super) fn new(opts: &Options, root: &Path, output: &Path, key: &str) -> Option<Self> {
         if opts.no_cache
             || opts.prefer_minclif
             || opts.backend.is_none()
@@ -196,12 +192,6 @@ impl Cache {
             || opts.test
             || opts.target != crate::target::Target::X86_64Linux
             || opts.module_writer.is_some()
-            || map.volatile
-            || !map.included.is_empty()
-            || map.inputs.len() != 1
-            || !map.probes.is_empty()
-            || src.len() < 64 * 1024
-            || src.len() > 16 * 1024 * 1024
             || std::env::var_os("ZUSTC_NO_LITERAL_CACHE").is_some()
         {
             return None;
@@ -209,7 +199,11 @@ impl Cache {
         let mut name = output.as_os_str().to_owned();
         name.push(".literals");
         let path = PathBuf::from(name);
-        if map.inputs.contains(&path) {
+        let input = root.metadata().ok()?;
+        if path == root
+            || !input.is_file()
+            || !(64 * 1024..=16 * 1024 * 1024).contains(&input.len())
+        {
             return None;
         }
         // Leave any unrelated file or symlink alongside the output alone.
@@ -219,7 +213,7 @@ impl Cache {
                 std::fs::File::open(&path)
                     .and_then(|mut f| f.read_exact(&mut bytes))
                     .ok()?;
-                if bytes != MAGIC {
+                if bytes != MAGIC && &bytes != b"zust-literals-1\n" {
                     return None;
                 }
             }
@@ -230,6 +224,17 @@ impl Cache {
             path,
             key: u128::from_str_radix(key, 16).ok()?,
         })
+    }
+
+    /// Only an object compiled from the exact root file, with no other
+    /// inputs or negative probes, can be checked before source loading.
+    pub(super) fn direct(map: &crate::srcmap::SrcMap, root: &Path, src: &str) -> bool {
+        !map.volatile
+            && map.included.is_empty()
+            && map.inputs.len() == 1
+            && map.inputs[0] == root
+            && map.probes.is_empty()
+            && std::fs::read(root).is_ok_and(|b| b == src.as_bytes())
     }
 
     pub(super) fn save(
@@ -301,7 +306,7 @@ impl Cache {
             b.extend_from_slice(&code.to_le_bytes());
             b.extend([n, v]);
         }
-        b.extend_from_slice(obj);
+        codec::pack(&mut b, obj);
         let sum = text_key(&b[MAGIC.len() + 16..]);
         b[MAGIC.len()..MAGIC.len() + 16].copy_from_slice(&sum.to_le_bytes());
         let _ = crate::fsw::write(&self.path, b);
@@ -310,18 +315,19 @@ impl Cache {
     /// Restore the small decimal tokens in a copy of the new source,
     /// requiring the complete key of the previous input. Offsets in the
     /// rest of the line and file cannot move.
-    fn read<'a>(&self, src: &str, data: &'a mut [u8]) -> Option<&'a [u8]> {
-        let (header, bytes) = data.split_at_mut_checked(MAGIC.len() + 16)?;
+    fn read(&self, src: &str, data: &[u8]) -> Option<Vec<u8>> {
+        let (header, bytes) = data.split_at_checked(MAGIC.len() + 16)?;
         if header.strip_prefix(MAGIC)? != text_key(bytes).to_le_bytes() {
             return None;
         }
-        let (head, rest) = bytes.split_at_mut_checked(36)?;
+        let (head, rest) = bytes.split_at_checked(36)?;
         if head[..16] != self.key.to_le_bytes() {
             return None;
         }
         let n = u32::from_le_bytes(head[32..].try_into().ok()?) as usize;
-        let (records, obj) = rest.split_at_mut_checked(n.checked_mul(10)?)?;
-        if n == 0 || obj.len() > MAX_OBJECT || !obj.starts_with(b"\x7fELF") {
+        let (records, packed) = rest.split_at_checked(n.checked_mul(10)?)?;
+        let mut obj = codec::unpack(packed, MAX_OBJECT)?;
+        if n == 0 || !obj.starts_with(b"\x7fELF") {
             return None;
         }
         let mut original = src.as_bytes().to_vec();
@@ -355,7 +361,7 @@ impl Cache {
 
     pub(super) fn update(
         &self,
-        src: &str,
+        root: &Path,
         opts: &Options,
         output: &Path,
     ) -> Option<R<BuildReport>> {
@@ -369,12 +375,18 @@ impl Cache {
         if data.len() > MAX_FILE {
             return None;
         }
-        let obj = self.read(src, &mut data)?;
+        let mut src = String::new();
+        std::fs::File::open(root)
+            .ok()?
+            .take(16 * 1024 * 1024 + 1)
+            .read_to_string(&mut src)
+            .ok()?;
+        let obj = self.read(&src, &data)?;
         let mut name = output.as_os_str().to_owned();
         name.push(".o");
         let object = PathBuf::from(name);
         Some((|| {
-            crate::fsw::write(&object, obj).map_err(|e| e.to_string())?;
+            crate::fsw::write(&object, &obj).map_err(|e| e.to_string())?;
             let linked = opts.link(&[&object], output);
             if !opts.keep_obj {
                 let _ = std::fs::remove_file(&object);
@@ -463,9 +475,8 @@ macro_rules! m { () => {
         let data = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         let edited = source.replace("10", "05");
-        let mut copy = data.clone();
         assert_eq!(
-            cache.read(&edited, &mut copy).unwrap(),
+            cache.read(&edited, &data).unwrap(),
             b"\x7fELF\x05\0\0\0\x05\0\0\0\x03\0\0\0"
         );
         for invalid in [
@@ -476,18 +487,18 @@ macro_rules! m { () => {
             source.replace('x', "y"),
             source.replace("10", "3π"),
         ] {
-            assert!(
-                cache.read(&invalid, &mut data.clone()).is_none(),
-                "{invalid:?}"
-            );
+            assert!(cache.read(&invalid, &data).is_none(), "{invalid:?}");
         }
-        let other = Cache { path: cache.path.clone(), key: 18 };
-        assert!(other.read(&edited, &mut data.clone()).is_none());
+        let other = Cache {
+            path: cache.path.clone(),
+            key: 18,
+        };
+        assert!(other.read(&edited, &data).is_none());
         for i in 0..data.len() {
-            assert!(cache.read(&edited, &mut data[..i].to_vec()).is_none());
+            assert!(cache.read(&edited, &data[..i]).is_none());
             let mut broken = data.clone();
             broken[i] ^= 1;
-            assert!(cache.read(&edited, &mut broken).is_none());
+            assert!(cache.read(&edited, &broken).is_none());
         }
     }
 }
