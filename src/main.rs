@@ -261,7 +261,10 @@ fn main() {
         if map.files.len() > 1 {
             s.file_segs = map.segs.clone();
         }
-        let diags = s.check(&src);
+        let diags = match &cache {
+            Some(path) if fingerprint.is_some() => s.check_standalone(&src, path),
+            _ => s.check(&src),
+        };
         if let Some(path) = cache.filter(|_| diags.is_empty()) {
             if let Some(key) = fingerprint {
                 s.remember_standalone_check(key);
