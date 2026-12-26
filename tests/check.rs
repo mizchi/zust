@@ -23886,3 +23886,65 @@ fn main() {
     let errors = check(&other);
     assert!(errors.iter().any(|e| e.line == 3), "{errors:?}");
 }
+
+/// Part 318: a qualified path's fn on a self type of any kind (a tuple, an array, a number, a struct) and a trait's
+/// provided fn through it, `<(SectionKind, Vec<u8>)>::pem_slice_iter(pem)` of ureq 3.6.0, whose type the type inference
+/// gives: an `impl Trait` result of it and a closure over its result are typed
+#[test]
+fn a_qualified_paths_fn_on_a_tuple_an_array_or_a_number() {
+    let source = r#"use std::marker::PhantomData;
+pub trait Obj: Sized {
+    fn make(b: u8) -> Self;
+    fn one() -> Option<Self> { Some(Self::make(1)) }
+    fn pair(a: u8, b: u8) -> (Self, Self) { (Self::make(a), Self::make(b)) }
+    fn items(s: &[u8]) -> It<'_, Self> { It { cur: s, _t: PhantomData } }
+}
+pub struct It<'a, T> { cur: &'a [u8], _t: PhantomData<T> }
+impl<'a, T: Obj> Iterator for It<'a, T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        let (a, b) = self.cur.split_first()?;
+        self.cur = b;
+        Some(T::make(*a))
+    }
+}
+#[derive(Debug)]
+pub struct S(u8);
+impl Obj for S { fn make(b: u8) -> Self { S(b) } }
+impl Obj for (u8, u32) { fn make(b: u8) -> Self { (b, b as u32 * 2) } }
+impl Obj for [u8; 2] { fn make(b: u8) -> Self { [b, b + 1] } }
+impl Obj for u16 { fn make(b: u8) -> Self { b as u16 * 3 } }
+impl Obj for char { fn make(b: u8) -> Self { b as char } }
+fn tuples(s: &[u8]) -> impl Iterator<Item = u32> + '_ { <(u8, u32)>::items(s).map(|(a, b)| a as u32 + b) }
+fn arrays(s: &[u8]) -> impl Iterator<Item = u8> + '_ { <[u8; 2] as Obj>::items(s).flat_map(|a| a.into_iter()) }
+fn structs() -> impl std::fmt::Debug { <S>::pair(4, 5) }
+fn numbers() -> impl Iterator<Item = u32> { u16::one().into_iter().chain(<u16 as Obj>::one()).map(|x| x.count_ones()) }
+fn main() {
+    let a = <S as Obj>::one().map(|s| s.0 + 1);
+    let b = <(u8, u32)>::one().map(|(x, y)| x as u32 + y);
+    let c = <[u8; 2]>::make(3).iter().map(|x| x + 1).collect::<Vec<_>>();
+    let d = u16::one().map(|x| x.count_ones());
+    let e = <(u8, u32) as Obj>::one().into_iter().map(|t| t.1).sum::<u32>();
+    let f = <char>::pair(97, 98);
+    println!("{:?} {:?} {:?} {:?} {} {:?}", a, b, c, d, e, f);
+    println!("{:?}", tuples(b"ab").collect::<Vec<_>>());
+    println!("{:?}", arrays(b"ab").collect::<Vec<_>>());
+    println!("{:?}", structs());
+    println!("{:?}", numbers().collect::<Vec<_>>());
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0308: the struct's field is a u8, the tuple's first a u8; E0277: no impl of Obj for (u8, u8))
+    for (from, to, line) in [
+        ("<S as Obj>::one().map(|s| s.0 + 1)", "<S as Obj>::one().map(|s| s.0 + 1u32)", 29),
+        ("<(u8, u32)>::one().map(|(x, y)| x as u32 + y)", "<(u8, u32)>::one().map(|(x, y)| x + y)", 30),
+        ("let f = <char>::pair(97, 98);", "let f = <char>::pair(97, 98); let _ = <(u8, u8) as Obj>::one();", 34),
+    ] {
+        let other = source.replace(from, to);
+        assert!(other != source);
+        let errors = check(&other);
+        assert!(errors.iter().any(|e| e.line == line), "{to}: {errors:?}");
+    }
+}
