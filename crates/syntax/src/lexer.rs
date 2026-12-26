@@ -3909,15 +3909,28 @@ fn newline_from(s: &[u8], mut i: usize) -> usize {
 }
 
 pub(crate) fn tokenize_text(s: &[u8]) -> Vec<(u8, usize, usize)> {
+    tokenize_as(s, |t| t)
+}
+
+/// Tokenize directly into the compact positions retained by the IDE.
+/// This is a single pass over each new document. Do not retain another
+/// full-width token list in the compiler's thread-local token cache.
+pub fn tokenize_compact(s: &[u8]) -> Vec<(u8, u32, u32)> {
+    assert!(s.len() <= u32::MAX as usize);
+    tokenize_as(s, |(k, a, b)| (k, a as u32, b as u32))
+}
+
+#[inline]
+fn tokenize_as<T>(s: &[u8], convert: impl Fn((u8, usize, usize)) -> T) -> Vec<T> {
     let n = s.len();
     // (種類, 開始, 終了): 0 = 識別子, 1 = 記号 1 文字, 2 = リテラル
     // (about a token for every four bytes of source: growing the vector one doubling at a time copied it again and again)
-    let mut toks: Vec<(u8, usize, usize)> = Vec::with_capacity(n / 4 + 8);
+    let mut toks = Vec::with_capacity(n / 4 + 8);
     let mut i = 0;
     while i < n {
         let (next, tok) = lex_step(s, i);
         if let Some(t) = tok {
-            toks.push(t);
+            toks.push(convert(t));
         }
         i = next;
     }
