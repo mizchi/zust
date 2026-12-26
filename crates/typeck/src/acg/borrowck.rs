@@ -9540,6 +9540,12 @@ impl Cx<'_> {
             Expr::Block(None, false, blk) if blk.stmts.len() == 1 => {
                 block_tail(blk).is_some_and(|x| self.bk_copies_referent_value(x, refs, copies, depth + 1))
             }
+            // (an inherent method whose result is 'static (`config.find(n)` of a `fn find(&self, n: u16) -> Option<&'static
+            // dyn G>`): it holds nothing of the receiver, whatever it is given (rustls's `kx.hybrid_component()
+            // .and_then(|(name, _)| config.find_kx_group(name, ProtocolVersion::TLSv1_3))`, kx moved after it))
+            Expr::MethodCall(x, ..) => self.peek(x)
+                .and_then(|t| self.bk_capture_method_on(e, self.strip_refs(t)))
+                .is_some_and(|id| self.static_result(&self.prog.sigs[id as usize])),
             _ => false,
         }
     }

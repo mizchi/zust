@@ -6174,7 +6174,9 @@ impl Cx<'_> {
         if let (Ty::Ref(false, Ty::Str), Ty::Ref(_, Ty::Struct(sid)), Some(val)) = (want, t, v) {
             let sd = &self.prog.structs[*sid as usize];
             if sd.name == "String" && sd.base.is_none() && self.prog.index.contains_key("String::as_str") {
-                if let Ok((Some(r), rt)) = self.call_named("String::as_str", vec![], &[(val, Ty::Ref(false, intern(Ty::Struct(*sid))))], SP) {
+                // (the prelude's own, not a program's `impl Arg for String { fn as_str(&self) -> Result<&str, _> }` of
+                // the same name (rustix's, out of scope in rusty-fork's `env_var_for_flag(&flag)` with flag: &String))
+                if let Ok((Some(r), rt)) = self.call_prelude_inherent("String::as_str", vec![], &[(val, Ty::Ref(false, intern(Ty::Struct(*sid))))], SP) {
                     return (Some(r), rt);
                 }
             }

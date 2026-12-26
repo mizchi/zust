@@ -674,7 +674,12 @@ impl Cx<'_> {
             return false;
         }
         let same = match recv_ty {
-            Some(rt) => self.peek(recv).map(|t| self.strip_refs(t)) == Some(self.strip_refs(rt)),
+            // (or the slice an array receiver is unsized to, for a method of an impl for `[T]` (prim_trait_method):
+            // twox-hash's `let (pair, _) = bytes.bp_as_chunks();` of a `&[u8; 16]`, whose const N only a later use gives)
+            Some(rt) => match (self.peek(recv).map(|t| self.strip_refs(t)), self.strip_refs(rt)) {
+                (Some(Ty::Array(element, _)), Ty::Slice(item)) => element == item,
+                (have, given) => have == Some(given),
+            },
             None => first.is_some_and(|first| {
                 if by_ref {
                     return true;
@@ -4394,8 +4399,12 @@ impl Cx<'_> {
             let tf = (!gargs.is_empty()).then_some(gargs.as_slice());
             return self.call_fn(id, None, &args, tf, expected, SP);
         }
+        // (a slice's own method is the one called, whatever a trait's of the name takes: `times.contains(&0.0)` of a
+        // `Box<[f64]>` beside itertools' `fn contains<Q>(&mut self, ..)` of its blanket `impl<T: Iterator + ?Sized>
+        // Itertools for T` (criterion's analysis))
         let borrows_slice_mutably = |element| {
-            Program::slice_mut_self(method) || self.prog.prim_method(Ty::Slice(element), method).is_some_and(|id| {
+            Program::slice_mut_self(method) || !Program::std_inherent(Ty::Slice(element), method)
+                && self.prog.prim_method(Ty::Slice(element), method).is_some_and(|id| {
                 // A default method on a trait implemented for [T] still
                 // has a generic Self in its signature at this point.
                 let sig = &self.prog.sigs[id as usize];
@@ -18233,7 +18242,7 @@ impl Cx<'_> {
             // the key was already a reference stored in a local.
             let lookup_key = i + skip == 1 && !ref_self
                 && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
-                && matches!(self.prog.names[id as usize].rsplit_once("::"),
+                && matches!(self.prog.names[id as usize].split('#').next().and_then(|n| n.rsplit_once("::")),
                     Some(("HashMap" | "BTreeMap", "get" | "get_mut" | "get_key_value" | "__get_by_borrow" | "__get_mut_by_borrow")));
             let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
                 && (lookup_key || iterator_predicate || ((if top_ref { matches!(pt, Ty::Ref(..)) && !flows } else { !self.bk_ret_from(id, i + skip) })
@@ -18878,7 +18887,11 @@ impl Cx<'_> {
             // (only for the prelude's collections' lookups, which hash and compare the key alone: no other callee may
             // take the pair for an Rc, whose counts it would read)
             let lookup = || {
+                // (by the name without an overload's number: `HashMap::get#1` where a program's trait impl for the map
+                // has a `get` of its own, registered first (opentelemetry's `impl Extractor for HashMap<String, String,
+                // S>`), beside a lookup of another map by a borrowed key)
                 let n = self.prog.names[id as usize].as_str();
+                let n = n.split_once('#').map_or(n, |(n, _)| n);
                 let (ty, m) = n.split_once("::").unwrap_or(("", n));
                 matches!(ty, "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
                     && matches!(m, "get" | "get_mut" | "get_key_value" | "contains_key" | "contains" | "remove" | "remove_entry" | "take")

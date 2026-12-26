@@ -5740,6 +5740,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if written.contains("__AsciiEscDef") || written.contains("EscapeDefault") && sc.has("ascii::EscapeDefault") {
         need.extend(["AsciiEscape", "Iterator", "next"]);
     }
+    // (char's, `char::EscapeUnicode` written as a type: the prelude's CharEscape, by its STD_RENAMES alias, or the
+    // path as written (ast_types), whose text is looked for only where the program has one of the names)
+    if ["__ChEscDbg_", "__ChEscDefalt", "__ChEscUnicod"].iter().any(|w| written.contains(w))
+        || ["EscapeDebug", "EscapeDefault", "EscapeUnicode"].iter().any(|w| written.contains(w)) && sc.has("char::Escape")
+    {
+        need.extend(["CharEscape", "Iterator", "next"]);
+    }
     // (the len of a Take of iter::repeat, std's ExactSizeIterator: for a program that takes from one and asks a len)
     if written.contains("repeat") && written.contains("take") && written.contains("len") {
         need.insert("__take_repeat_len");
@@ -6128,6 +6135,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // `x.extend(arg)`: codegen makes arg into_iter / iter, and calls __extend_ref when the elements are references
     if need.contains("extend") {
         need.extend(["__extend_ref", "into_iter", "iter", "Iterator"]);
+        // (and a `&mut` collection's iter_mut: `stack.extend(sequence)` of a `sequence: &mut Vec<Value>`, serde_yaml's)
+        if sc.has("&mut") {
+            need.insert("iter_mut");
+        }
         if ["HashMap", "BTreeMap", "HashSet", "BTreeSet", "VecDeque", "LinkedList"].iter().any(|n| need.contains(n)) {
             need.insert("copied");
         }

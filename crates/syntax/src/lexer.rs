@@ -9374,6 +9374,10 @@ pub(crate) const STD_RENAMES: &[(&str, &str, &str)] = &[
     ("btree_map", "RangeMut", "__BtRMut"),
     // (ascii's escape, not str's)
     ("ascii", "EscapeDefault", "__AsciiEscDef"),
+    // (char's escapes, not str's: the prelude's CharEscape, `use core::char::*; impl Tr for EscapeUnicode` (proptest))
+    ("char", "EscapeDebug", "__ChEscDbg_"),
+    ("char", "EscapeDefault", "__ChEscDefalt"),
+    ("char", "EscapeUnicode", "__ChEscUnicod"),
 ];
 
 /// The original name of a standard type whose path was lowered to a prelude name.

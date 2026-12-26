@@ -804,6 +804,8 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         let named = match (p.segs[n - 2].name.as_str(), last.name.as_str()) {
             ("iter", "Once") => Some("__IterOnce"),
             ("ascii", "EscapeDefault") => Some("AsciiEscape"),
+            // (char's escapes, a path that the text's renames (prep's std_renames_edits) left as it is: the prelude's CharEscape)
+            ("char", "EscapeDebug" | "EscapeDefault" | "EscapeUnicode") => Some("CharEscape"),
             ("result", "Iter") => Some("__ResultIter"),
             ("hash_map", "Iter") => Some("HmIter"),
             ("hash_map", "IterMut") => Some("HmIterMut"),

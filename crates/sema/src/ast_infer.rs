@@ -8877,6 +8877,18 @@ impl Inf<'_> {
                 full.segs.push(member.clone());
                 self.fn_by(&full)
             }
+            // (`<(SectionKind, Vec<u8>)>::pem_slice_iter(pem)`, a qualified self type that is a tuple: the fn of the
+            // impl for it, or the trait's provided one, whose Self the tuple is (below) (rustls-pki-types' PemObject in
+            // ureq's `parse_pem`, an `impl Iterator` the call's result makes))
+            Expr::Path(Some(q), p)
+                if let [member] = p.segs.as_slice()
+                    && member.args.is_empty()
+                    && matches!(&**q, crate::parse::Ty::Tuple(_))
+                    && let Some(Ty::Struct(sid)) = self.parse_ty(q).filter(|&ty| !self.prog.has_param(ty)) =>
+            {
+                self.prog.method(sid, &member.name).or_else(|| self.prog.default_method(sid, &member.name)
+                    .filter(|&id| self.prog.sigs[id as usize].trait_of.is_some() && self.prog.sigs[id as usize].has_body))
+            }
             _ => None,
         };
         // (a trait's provided fn through a type's path, `R64::put(&mut c)` of `trait Radix { type Base; fn put(n: &mut
@@ -9074,11 +9086,13 @@ impl Inf<'_> {
             //  `RADIX_10p19_u64::addassign_carry(&mut d0, &mut carry)`): Self is that type, whose impl's `Self::Base` the
             //  arguments' literals take, as rustc's)
             if self.prog.sigs[id as usize].trait_of.is_some()
-                && let Expr::Path(None, p) = f
-                && p.segs.len() >= 2
                 && !self.pre_pv.iter().any(|&(index, _)| index == 0)
-                && let Some(owner) = self.prog.path_self(p, self.env)
-                    .filter(|&ty| matches!(ty, Ty::Struct(_)) && !self.prog.has_param(ty))
+                && let Some(owner) = match f {
+                    Expr::Path(None, p) if p.segs.len() >= 2 => self.prog.path_self(p, self.env),
+                    // (or the tuple a qualified path names, `<(SectionKind, Vec<u8>)>::pem_slice_iter(pem)`)
+                    Expr::Path(Some(q), p) if p.segs.len() == 1 && matches!(&**q, crate::parse::Ty::Tuple(_)) => self.parse_ty(q),
+                    _ => None,
+                }.filter(|&ty| matches!(ty, Ty::Struct(_)) && !self.prog.has_param(ty))
             {
                 let owner = self.known(owner);
                 self.pre_pv.push((0, owner));
@@ -13070,7 +13084,8 @@ impl Inf<'_> {
                     if let (Some(ev), Some(at), false) = (elem, self.resolve(avs[0]), known_elem) {
                         if let Some(it) = self.extend_item(at) {
                             let it = match it {
-                                Ty::Ref(_, i) if !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) => *i,
+                                // (a `&T` item extends a Vec<T> (T: Copy); a `&mut T` one only a Vec<&mut T>)
+                                Ty::Ref(false, i) if !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) => *i,
                                 t => t,
                             };
                             let k = self.known(it);
@@ -13575,7 +13590,18 @@ impl Inf<'_> {
             // simd-adler32's `impl Adler32Hash for [u8; 3]`: its signature)
             _ => {
                 let d = self.deref_expr(r);
-                let Some(ty) = self.resolve(d) else { return self.var() };
+                let Some(ty) = self.resolve(d) else {
+                    // (a method of the program's one impl for the slices of every element type, `impl<T> Tr for [T]`, of
+                    // a receiver whose element is not known yet: its signature, so that a later use decides the element
+                    // (twox-hash's `words.bp_as_chunks_mut()` of the `&mut [[u8; N]]` an earlier call gave, N what the
+                    // uses of the result give))
+                    if let Some(id) = self.generic_slice_method(n) {
+                        let receiver = self.with(Shape::Slc(el));
+                        self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
+                        return self.apply_recv(Some(id), avs, receiver);
+                    }
+                    return self.var();
+                };
                 // Keep the key and receiver together when choosing Index. A
                 // range passed to the built-in impl returns a borrowed slice.
                 if self.named_trait.is_none() && tf.is_empty() && matches!(n, "index" | "index_mut")
@@ -13660,6 +13686,24 @@ impl Inf<'_> {
                 self.apply_recv(Some(id), avs, receiver)
             }
         }
+    }
+
+    /// The method n of the program's impl for `[T]` of a type parameter T, where that impl is the one of the name and
+    /// the slice has no method n of its own: the method of any slice receiver, whatever its element turns out to be
+    #[cold]
+    #[inline(never)]
+    fn generic_slice_method(&self, n: &str) -> Option<u32> {
+        if Program::std_inherent(Ty::Slice(&Ty::Unit), n) {
+            return None;
+        }
+        let key = format!("__slice::{n}");
+        let &id = self.prog.index.get(&key)?;
+        if self.prog.overloads.get(&key).is_some_and(|ids| ids.len() > 1) {
+            return None;
+        }
+        let sig = &self.prog.sigs[id as usize];
+        let own = self.prog.item_of[id as usize].is_some_and(|item| item < self.prog.prelude_from);
+        (own && sig.has_self && matches!(sig.self_ty, Some(Ty::Slice(Ty::Param(_))))).then_some(id)
     }
 
     /// Whether the receiver rv of a sequence method id is a slice or array of number literals not settled yet that two

@@ -669,7 +669,13 @@ impl Cx<'_> {
             && self.texts.path_ops.contains(&(sp.at, crate::ast_infer::expr_hash(e)))
         {
             let callee = Expr::Path(None, crate::acg::path_of("__exr_path_cmp"));
-            let call = Expr::Call(Box::new(callee), vec![left.clone(), right.clone()]);
+            // (a `Path` place, `*dst == *file_dst` of a `&Path` and a PathBuf (tar's unpack_in): its reference, as
+            // the comparison borrows its operands; `__exr_path_cmp` takes a `&Path`)
+            let operand = |x: &Expr| match strip_paren(x) {
+                Expr::Unary(op, ..) if op == "*" => Expr::Ref(false, Box::new(x.clone())),
+                _ => x.clone(),
+            };
+            let call = Expr::Call(Box::new(callee), vec![operand(left), operand(right)]);
             let zero = Expr::Lit("0i32".into(), Default::default());
             let cmp = self.keep_expr(Expr::Binary(op.into(), Box::new(call), Box::new(zero), *sp));
             return self.expr(cmp, expected);

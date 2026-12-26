@@ -1186,7 +1186,7 @@ impl Cx<'_> {
                 return self.call_fn_vals(id, &values, span);
             }
             let str_ref = Ty::Ref(false, intern(Ty::Str));
-            let (sv, _) = self.call_named("String::as_str", vec![], &[(s, Ty::Ref(false, intern(sty)))], span)?;
+            let (sv, _) = self.call_prelude_inherent("String::as_str", vec![], &[(s, Ty::Ref(false, intern(sty)))], span)?;
             let r = self.call_fn_vals(id, &[recv, (sv.unwrap(), str_ref)], span)?;
             self.own_temp_at(s, sty);
             return Ok(r);

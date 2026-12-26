@@ -78,10 +78,15 @@ impl Cx<'_> {
             Some(Ty::Ref(_, Ty::Array(..))) if matches!(strip_paren(arg), Expr::Ref(..)) => {
                 Some(mcall(path_expr("__exr_arr"), "iter", vec![]))
             }
-            Some(Ty::Ref(_, _)) => match strip_paren(arg) {
-                Expr::Ref(_, inner) => Some(mcall(paren(inner), "iter", vec![])),
-                _ => Some(mcall(paren(arg), "iter", vec![])),
-            },
+            // (a `&mut` one's `iter_mut()`, as IntoIterator of a `&mut Vec<T>` yields `&mut T`: serde_yaml's
+            // `stack.extend(sequence)` of a `Vec<&mut Value>`)
+            Some(Ty::Ref(m, _)) => {
+                let it = if m { "iter_mut" } else { "iter" };
+                match strip_paren(arg) {
+                    Expr::Ref(_, inner) => Some(mcall(paren(inner), it, vec![])),
+                    _ => Some(mcall(paren(arg), it, vec![])),
+                }
+            }
             // (values that need drop: moved into a Vec, whose into_iter yields them, as std's array IntoIter)
             // (the array itself evaluated first, below: a copy of it would lose what the type inference gave its
             // elements, `v.extend([OsString::from("-i"), path.join("x").into()])` (cc))
@@ -131,7 +136,11 @@ impl Cx<'_> {
         // lowered, a collection's `into_iter()` (a reference's `iter()`), as for a known one)
         if at.is_none() && iter_e.is_none() && !self.is_iterator_ty(t) && matches!(t, Ty::Struct(_) | Ty::Ref(..)) {
             self.bind("__exr_ext0".into(), t, v);
-            let m = if matches!(t, Ty::Ref(..)) { "iter" } else { "into_iter" };
+            let m = match t {
+                Ty::Ref(true, _) => "iter_mut",
+                Ty::Ref(..) => "iter",
+                _ => "into_iter",
+            };
             let e: &Expr = self.keep_expr(mcall(path_expr("__exr_ext0"), m, vec![]));
             let (v2, t2) = self.expr(e, None)?;
             v = v2;

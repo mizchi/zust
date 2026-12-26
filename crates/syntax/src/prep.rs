@@ -2183,8 +2183,13 @@ pub(crate) fn std_renames_edits(
     // (ascii's EscapeDefault, for a bare name a `use` imports: a path `ascii::EscapeDefault` is ast_types'. Where
     // another rename goes on, asked of the `use`s, which those read anyway, below: not of the whole text, a search of
     // all of it for a word it does not have at every build. Else of the text)
-    let ascii_text = !others && has("EscapeDefault") && has("ascii");
-    if !others && !ascii_text {
+    // (and char's escapes, `use core::char::*;` beside a bare `EscapeUnicode`, or the path: of the text, as ascii's;
+    // both only where it has the word `Escape`, one search of it that most sources end with. Where another rename
+    // goes on, of the `use`s that may import them, as ascii's: a path `char::EscapeUnicode` is ast_types' then)
+    let escape = !others && has("Escape");
+    let ascii_text = escape && has("EscapeDefault") && has("ascii");
+    let char_text = escape && has("char::");
+    if !others && !ascii_text && !char_text {
         return None;
     }
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -2224,7 +2229,8 @@ pub(crate) fn std_renames_edits(
             let escape = memchr::memmem::Finder::new(b"EscapeDefault");
             use_texts().iter().any(|u| escape.find(u.as_bytes()).is_some() && u.contains("ascii"))
         };
-        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, "iter" => has_iter_once, "ascii" => ascii_text || ascii_import(), _ => has_mpsc })
+        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, "iter" => has_iter_once, "ascii" => ascii_text || ascii_import(),
+            "char" => char_text || others && use_texts().iter().any(|u| u.contains("char::")), _ => has_mpsc })
             || !has(name)
         {
             continue;

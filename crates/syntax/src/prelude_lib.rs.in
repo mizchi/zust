@@ -13892,6 +13892,13 @@ pub struct PathBuf {
     s: String,
 }
 
+impl __StrCloneTarget for PathBuf {
+    fn __clone_from_str(&mut self, source: &str) {
+        self.s.clear();
+        self.s.push_str(source);
+    }
+}
+
 // The prelude lowers Path to str. A user's own Path type must not be used here.
 impl PartialEq<&str> for PathBuf {
     fn eq(&self, other: &&str) -> bool {
@@ -33515,6 +33522,11 @@ impl Debug for CharEscape {
     }
 }
 
+// (`use core::char::EscapeUnicode;`'s names, and `char::EscapeDebug`'s, written so by then (STD_RENAMES))
+pub type __ChEscDbg_ = CharEscape;
+pub type __ChEscDefalt = CharEscape;
+pub type __ChEscUnicod = CharEscape;
+
 fn __exr_char_esc_of<G>(s: &str, kind: u8) -> CharEscape {
     let mut e = CharEscape { kind, buf: ['\0'; 10], n: 0, i: 0 };
     for c in s.chars() {
@@ -40313,11 +40325,23 @@ impl String {
     }
 }
 
+pub trait __StrCloneTarget {
+    fn __clone_from_str(&mut self, source: &str);
+}
+
+impl __StrCloneTarget for String {
+    fn __clone_from_str(&mut self, source: &str) {
+        self.clear();
+        self.push_str(source);
+    }
+}
+
 // (str's methods std has that zustc does not build in)
 impl str {
-    pub fn clone_into(&self, target: &mut String) {
-        target.clear();
-        target.push_str(self);
+    // (a `Path`'s too, which the prelude lowers to str: `path.clone_into(&mut self.output_directory)` of a PathBuf,
+    // criterion's)
+    pub fn clone_into<T: __StrCloneTarget>(&self, target: &mut T) {
+        target.__clone_from_str(self);
     }
     pub fn trim_prefix<P: __StrTrimPattern>(&self, prefix: P) -> &str {
         match prefix.__strip_prefix_of(self) {
