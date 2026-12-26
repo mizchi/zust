@@ -5590,6 +5590,40 @@ impl Session {
         key_hex(h.finish())
     }
 
+    /// Build the workspace while warming a separate library cache. The
+    /// caller holds the profile lock and later builds the complete graph
+    /// normally, including validation and diagnostics for those libraries.
+    /// Only the main workspace's result is authoritative.
+    pub fn build_workspace_with_seed(
+        &mut self, crates: &[CrateSpec], out_dir: &std::path::Path,
+        options: Options, libraries: &[CrateSpec], seed_dir: &std::path::Path,
+    ) -> R<WsReport> {
+        if !single_threaded() {
+            return self.build_workspace(crates, out_dir);
+        }
+        struct Reap(i32);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                if self.0 > 0 { wait_child(self.0); }
+            }
+        }
+
+        let pid = fork_counted();
+        if pid == 0 {
+            let _exit = ChildExit;
+            let mut seed = Session::new(options);
+            let result = seed.build_workspace(libraries, seed_dir);
+            seed.finish();
+            // SAFETY: as in build_workspace's own workers, do not run
+            // destructors for the calling process or release its locks.
+            unsafe { c_exit(if result.is_ok() { 0 } else { 1 }) }
+        }
+        // Also join the child on error or unwind, before releasing the
+        // profile lock. If fork failed the ordinary build does all the work.
+        let _reap = Reap(pid);
+        self.build_workspace(crates, out_dir)
+    }
+
     /// Builds a workspace: makes a .o per crate in out_dir (not written if unchanged),
     /// and for each bin links its own .o and its dependency crates' .o. They share this Session's cache
     pub fn build_workspace(&mut self, crates: &[CrateSpec], out_dir: &std::path::Path) -> R<WsReport> {
