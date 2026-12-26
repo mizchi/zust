@@ -4560,11 +4560,25 @@ impl Cx<'_> {
                 {
                     return false;
                 }
+                // (a field whose declared type names no lifetime or type parameter of the definition holds no loan
+                // the value's lifetimes carry, so its drop uses none: `b: Box<dyn Fn() -> i32>` beside `r: &'a mut
+                // Vec<u8>`, whose trait object is 'static (the default of a field's `Box<dyn Tr>`), leaves the loan of
+                // `r` free once the value is last used, as rustc's drop check of the fields' types)
+                let bd = &prog.structs[base as usize];
+                let n_decl = bd.fields.len() + bd.variants.iter().map(|v| v.fields.len()).sum::<usize>();
+                let slots = prog.adt_regions.get(&base).filter(|r| r.fields.len() == n_decl && (bd.fields.is_empty() || bd.variants.is_empty()));
+                let static_only = |k: usize, decl: Option<Ty>| {
+                    // (a path written without lifetimes in a field names a type that has none (E0106 otherwise))
+                    use crate::types::{R_BOUND, R_DYN_DEFAULT, R_ELIDED_ADT, R_STATIC};
+                    decl.is_some_and(|d| !prog.has_param(d))
+                        && slots.and_then(|r| r.fields.get(k)).is_some_and(|c| c.iter().all(|&c| matches!(c, R_STATIC | R_DYN_DEFAULT | R_BOUND | R_ELIDED_ADT)))
+                };
+                let decls: Vec<Ty> = bd.fields.iter().map(|f| f.1).chain(bd.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
                 // (a `Drop` of a type that holds no reference sees no loan: `Token` in `(Cell<Option<&i32>>, Token)`,
                 // whose drop needs nothing the cell borrows alive, as rustc's drop check requires only its parameters)
                 (prog.impls.contains(&(base, "Drop".to_string())) && has_refs(prog, t, 0))
-                    || sd.fields.iter().any(|f| self.dropck(f.1, depth + 1))
-                    || sd.variants.iter().any(|v| v.fields.iter().any(|f| self.dropck(f.1, depth + 1)))
+                    || sd.fields.iter().chain(sd.variants.iter().flat_map(|v| v.fields.iter())).enumerate()
+                        .any(|(k, f)| !static_only(k, decls.get(k).copied()) && self.dropck(f.1, depth + 1))
             }
             Ty::Box(i) | Ty::Array(i, _) => self.dropck(*i, depth + 1),
             // (a trait object's drop is not known: it may use all it borrows (`Box<dyn FnMut()>` of a closure that
