@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798276087926,
+  "lastUpdate": 1798276098504,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -380920,6 +380920,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 371,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "25b07f6cd66ef4fc1a191121a694442c1a197fae",
+          "message": "Share escaped URIs in reference responses and skip redundant module scans (#2828)",
+          "timestamp": "2026-12-26T17:40:26+09:00",
+          "tree_id": "642aeafaeda4135e6f2cb511831df8d4937fb2b9",
+          "url": "https://github.com/mizchi/zust/commit/25b07f6cd66ef4fc1a191121a694442c1a197fae"
+        },
+        "date": 1798276096515,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.071,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.977,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 3.612,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 89.556,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.187,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 0.76,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.164,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 360.727,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 371.918,
             "unit": "MiB"
           }
         ]
