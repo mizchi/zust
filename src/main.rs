@@ -76,8 +76,6 @@ fn die(msg: String) -> ! {
 }
 
 fn main() {
-    // SAFETY: the CLI has not started any threads or changed the environment.
-    let vars = unsafe { stamp::startup_vars() };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut args = argv.iter().cloned().peekable();
     let mut o = Options::default();
@@ -197,6 +195,8 @@ fn main() {
             Err(e) => die(e),
         }
     }
+    // SAFETY: the CLI has not started any threads or changed the environment.
+    let vars = unsafe { stamp::startup_vars() };
     // rustc infers a standalone crate name from the file stem unless
     // the source supplies its own. Only read the file here on error.
     if let Some(stem) = input.file_stem().and_then(|s| s.to_str())
