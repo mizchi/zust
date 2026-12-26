@@ -147,6 +147,14 @@ struct WsFile {
     idx: FileIndex,
 }
 
+/// One LRU entry. A text-only read can later be upgraded without
+/// rereading the file or evicting a second entry for the same URI.
+struct LoadedFile {
+    uri: String,
+    index: Rc<FileIndex>,
+    indexed: bool,
+}
+
 fn file_stamp(md: &std::fs::Metadata) -> (u64, u64) {
     let time = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
     (time.map_or(0, |d| d.as_nanos() as u64), md.len())
@@ -172,8 +180,8 @@ pub struct Server {
     feats: HashMap<u32, Vec<String>>,
     /// The size limit (bytes) of the workspace files that keep their text. Those beyond it are made slim
     budget: usize,
-    /// Slim files that were re-read (uri, index). Newer ones at the back. When the total text exceeds budget, the oldest are dropped first
-    cache: RefCell<Vec<(String, Rc<FileIndex>)>>,
+    /// Slim files that were re-read. Newer ones at the back. When the total text exceeds budget, the oldest are dropped first
+    cache: RefCell<Vec<LoadedFile>>,
     /// Crate names (shown in workspace/symbol): the workspace packages and the std crates (uri is the root file of the main crate)
     crates: Vec<(String, String)>,
     pub exit: bool,
@@ -739,21 +747,38 @@ impl Server {
 
     /// If ws[i] is slim, rebuild it from the text (remembered in the LRU)
     fn load(&self, ws: &[(&str, &FileIndex)], i: usize) -> Option<Rc<FileIndex>> {
-        let uri = ws.get(i)?.0;
+        self.read_file(ws, i, true)
+    }
+
+    /// The slim index already has item offsets for hover, signature help
+    /// and ranges. Those requests only need the text behind the offsets.
+    fn load_text(&self, ws: &[(&str, &FileIndex)], i: usize) -> Option<Rc<FileIndex>> {
+        self.read_file(ws, i, false)
+    }
+
+    fn read_file(&self, ws: &[(&str, &FileIndex)], i: usize, index: bool) -> Option<Rc<FileIndex>> {
+        let &(uri, file) = ws.get(i)?;
+        let indexed = index && !file.lib;
         let mut c = self.cache.borrow_mut();
-        if let Some(j) = c.iter().position(|x| x.0 == uri) {
+        let text = if let Some(j) = c.iter().position(|x| x.uri == uri) {
             let e = c.remove(j);
-            let r = e.1.clone();
-            c.push(e);
-            return Some(r);
-        }
-        let text = std::fs::read_to_string(uri_path(uri)?).ok()?;
-        // (library files get only the text: they are not searched for references, and hover / signatureHelp only read signatures from them)
-        let r = Rc::new(if ws[i].1.lib { ws[i].1.text_only(text) } else { ws[i].1.reload(text) });
-        c.push((uri.to_owned(), r.clone()));
-        let mut total: usize = c.iter().map(|x| x.1.text_len()).sum();
+            if !indexed || e.indexed {
+                let r = e.index.clone();
+                c.push(e);
+                return Some(r);
+            }
+            match Rc::try_unwrap(e.index) {
+                Ok(f) => f.text,
+                Err(f) => f.text.clone(),
+            }
+        } else {
+            std::fs::read_to_string(uri_path(uri)?).ok()?
+        };
+        let r = Rc::new(if indexed { file.reload(text) } else { file.text_only(text) });
+        c.push(LoadedFile { uri: uri.to_owned(), index: r.clone(), indexed });
+        let mut total: usize = c.iter().map(|x| x.index.text_len()).sum();
         while total > self.budget && c.len() > 1 {
-            total -= c[0].1.text_len();
+            total -= c[0].index.text_len();
             c.remove(0);
         }
         Some(r)
@@ -863,7 +888,7 @@ impl Server {
                         }
                         // (what was re-read before is stale)
                         let u = path_uri(&p);
-                        self.cache.get_mut().retain(|x| x.0 != u);
+                        self.cache.get_mut().retain(|x| x.uri != u);
                         Box::new(WsFile { uri: u, stamp, idx: ix })
                     }
                 };
@@ -966,8 +991,10 @@ impl Server {
             start + offset(&text[start..], 0, ch)?
         };
         let query = || f(self, &ws, &idx, fi, off);
-        Some(if held.is_some() || idx.iter().any(|i| i.slim && !i.lib) {
+        Some(if held.is_some() {
             query()
+        } else if idx.iter().any(|i| i.slim && !i.lib) {
+            self.lookups.borrow_mut().query_slim(query)
         } else {
             self.lookups.borrow_mut().query(query)
         })
@@ -998,7 +1025,7 @@ impl Server {
                 let mut f = idx[l.file];
                 if f.slim && !f.lib && f.lib_pos(l.start).is_none() {
                     if !held.contains_key(&l.file) {
-                        if let Some(r) = self.load(ws, l.file) {
+                        if let Some(r) = self.load_text(ws, l.file) {
                             held.insert(l.file, r);
                         }
                     }
@@ -1050,7 +1077,7 @@ impl Server {
     /// textDocument/signatureHelp
     fn signature_help(&mut self, uri: &str, line: u32, ch: u32) -> Value {
         self.at(uri, line, ch, |srv, ws, idx, fi, off| {
-            let load = |i: usize| srv.load(ws, i);
+            let load = |i: usize| srv.load_text(ws, i);
             let Some((sig, params, active, doc)) = navigate::signature_help(idx, fi, off, &load) else { return Value::Null };
             // (the parameter ranges are in UTF-16 columns)
             let u16 = |b: usize| sig[..b].encode_utf16().count();
@@ -1067,7 +1094,7 @@ impl Server {
     /// textDocument/hover: the signature of the definition (markdown)
     fn hover(&mut self, uri: &str, line: u32, ch: u32) -> Value {
         self.at(uri, line, ch, |srv, ws, idx, fi, off| {
-            let load = |i: usize| srv.load(ws, i);
+            let load = |i: usize| srv.load_text(ws, i);
             let typed = |o: usize| srv_typed(srv, ws[fi].0, idx[fi], o);
             match navigate::hover_with(idx, fi, off, &load, &typed) {
                 Some(md) => json!({ "contents": { "kind": "markdown", "value": md } }),
@@ -1769,6 +1796,27 @@ fn mod_decls(text: &str) -> Vec<(Vec<String>, String, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::offset;
+
+    #[test]
+    fn loading_text_and_then_references_upgrades_one_slim_entry() {
+        use super::{FileIndex, Rc, Server, path_uri};
+        let uri = path_uri(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"));
+        let text = include_str!("main.rs");
+        let mut file = FileIndex::new(text.into(), vec![]);
+        file.make_slim();
+        let ws = [(uri.as_str(), &file)];
+        let srv = Server::new();
+        let light = srv.load_text(&ws, 0).unwrap();
+        assert!(light.defs.is_empty());
+        assert_eq!(light.text, text);
+        assert!(Rc::ptr_eq(&light, &srv.load_text(&ws, 0).unwrap()));
+        let full = srv.load(&ws, 0).unwrap();
+        assert_eq!(full.text, light.text);
+        assert!(!full.defs.is_empty());
+        assert!(Rc::ptr_eq(&full, &srv.load_text(&ws, 0).unwrap()));
+        assert!(Rc::ptr_eq(&full, &srv.load(&ws, 0).unwrap()));
+        assert_eq!(srv.cache.borrow().len(), 1);
+    }
 
     #[test]
     fn reference_response_matches_serde_json() {

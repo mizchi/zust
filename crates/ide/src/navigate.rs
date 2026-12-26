@@ -1345,9 +1345,16 @@ impl FileIndex {
         }
         let binding = self.idents.get(name).and_then(|indices| {
             let before = indices.partition_point(|&i| (i as usize) < k);
-            let prev = indices[..before].iter().rev().copied().find(|&i| self.is_bind(i as usize))? as usize;
+            let prior = &indices[..before];
+            if prior.is_empty() {
+                return None;
+            }
+            // A popular method can have thousands of uses in earlier
+            // functions. None of those can bind this token.
             let f = self.enclosing_fn(self.toks[k].1 as usize)?;
-            if (self.toks[prev].1 as usize) < f.start { return None; }
+            prior.iter().rev()
+                .take_while(|&&i| self.toks[i as usize].1 as usize >= f.start)
+                .find(|&&i| self.is_bind(i as usize))?;
             self.live(k).into_iter().rev().find(|&j| self.tok(j) == name && j != k)
         });
         self.locals.lock().unwrap().bindings.insert(k, binding);
@@ -2530,17 +2537,29 @@ fn reexport(ws: &[&FileIndex], file: usize, m: &[String], name: &str, cands: &[(
 
 /// The references of the identifier at off (the identifiers of the same name that resolve to the same definition). If include_decl, the definition's name is included too
 pub fn references(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool, load: Load) -> Vec<Loc> {
-    if !IN_SNAPSHOT.get() {
+    if !IN_SNAPSHOT.get() && !SLIM_REFERENCES.get() {
         return references_in(ws, file, off, include_decl, load, None);
     }
     // The client often follows a find-references request with a rename.
-    // A snapshot contains the exact same ordered workspace, and excludes
-    // workspace files whose text would need to be loaded on demand.
+    // Positions refer to the same ordered workspace, including any slim
+    // files whose stamps the analyzer revalidated before the request.
     let key = (file, off, include_decl);
     if let Some(v) = REFERENCES.with(|r| r.borrow().by_position.get(&key).cloned()) {
         return v;
     }
-    let v = references_in(ws, file, off, include_decl, load, None);
+    // A transient read error must not cache an incomplete list.
+    let complete = std::cell::Cell::new(true);
+    let read = |i| {
+        let file = load(i);
+        if file.is_none() {
+            complete.set(false);
+        }
+        file
+    };
+    let v = references_in(ws, file, off, include_decl, &read, None);
+    if !complete.get() {
+        return v;
+    }
     REFERENCES.with(|r| {
         let mut r = r.borrow_mut();
         // Bound both the number and the total size of the posting lists.
@@ -2560,7 +2579,7 @@ pub fn highlights(ws: &[&FileIndex], file: usize, off: usize, load: Load) -> Vec
     // Highlights are the current file's slice of a reference list that
     // includes declarations. Only reuse a list from this exact snapshot.
     // A shorthand can still add a second set of locations below.
-    let cached = if IN_SNAPSHOT.get() && !ws[file].lib {
+    let cached = if (IN_SNAPSHOT.get() || SLIM_REFERENCES.get()) && !ws[file].lib {
         REFERENCES.with(|r| r.borrow().by_position.get(&(file, off, true)).map(|all| {
             all.iter().copied().filter(|l| l.file == file).collect()
         }))
@@ -3783,9 +3802,29 @@ thread_local! {
     static DEFINITIONS: RefCell<Definitions> = RefCell::new(FxMap::default());
     static REFERENCES: RefCell<ReferenceLists> = RefCell::new(ReferenceLists::default());
     static IN_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SLIM_REFERENCES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Lookups {
+    /// Reuse only completed reference lists for a verified workspace with
+    /// slim files. The set of files reloaded for name resolution varies
+    /// with the query, so intermediate results must stay local to it.
+    pub fn query_slim<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        struct Scope;
+        impl Drop for Scope {
+            fn drop(&mut self) {
+                SLIM_REFERENCES.set(false);
+                REFERENCES.with(|r| r.take());
+            }
+        }
+        REFERENCES.with(|m| *m.borrow_mut() = std::mem::take(&mut self.references));
+        SLIM_REFERENCES.set(true);
+        let _scope = Scope;
+        let result = f();
+        self.references = REFERENCES.with(|m| m.take());
+        result
+    }
+
     pub fn query<T>(&mut self, f: impl FnOnce() -> T) -> T {
         struct Scope;
         impl Drop for Scope {
@@ -5299,6 +5338,21 @@ mod tests {
     }
 
     #[test]
+    fn local_candidates_do_not_cross_function_boundaries() {
+        let src = r#"
+            fn first(code: i32) { emit(code); }
+            fn second() { get().code(); emit(code); }
+            fn third() { get().code(); let code = 42; emit(code); }
+        "#;
+        let f = FileIndex::new(src.into(), vec![]);
+        let ids = &f.idents["code"];
+        let local = |n: usize| f.local(ids[n] as usize, "code");
+        assert_eq!(local(1), Some(ids[0] as usize));
+        assert_eq!(local(3), None);
+        assert_eq!(local(6), Some(ids[5] as usize));
+    }
+
+    #[test]
     fn local_scan_resumes_only_after_complete_patterns() {
         let src = r#"
             fn first((x, y): (u8, u8), rest: &[Option<u8>]) {
@@ -5328,6 +5382,28 @@ mod tests {
         for k in (0..n).chain((0..n).rev()).chain((0..n * 3).map(|i| i * 43 % n)) {
             assert_eq!(file.live(k), expected[k], "token {k}: {}", file.tok(k));
         }
+    }
+
+    #[test]
+    fn slim_reference_lists_require_successful_reloads() {
+        let root = FileIndex::new("pub struct Node;".into(), vec![]);
+        let text = "fn f(_: Node) {}";
+        let mut other = FileIndex::new(text.into(), vec![]);
+        other.make_slim();
+        let ws = [&root, &other];
+        let mut snapshot = Lookups::default();
+        let at = root.text.find("Node").unwrap();
+        let find = |load: Load| references(&ws, 0, at, true, load);
+        let fresh = |_: usize| Some(Rc::new(other.reload(text.into())));
+        let expected = find(&fresh);
+        assert!(expected.iter().any(|r| r.file == 1));
+        assert_ne!(snapshot.query_slim(|| find(&|_| None)), expected);
+        assert!(snapshot.references.by_position.is_empty());
+        assert_eq!(snapshot.query_slim(|| find(&fresh)), expected);
+        assert_eq!(snapshot.query_slim(|| find(&|_| panic!("already loaded"))), expected);
+        assert_ne!(find(&|_| None), expected);
+        assert!(snapshot.definitions.is_empty());
+        assert!(snapshot.workspace_names.is_none());
     }
 
     #[test]
