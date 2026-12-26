@@ -247,8 +247,13 @@ fn nav(budget: usize, dir: &str) {
         let method = line.map(|n| format!("{}pub fn norm(&self) {{}}", "\n".repeat(n))).unwrap_or_default();
         std::fs::write(&geom, format!("pub struct Point; impl Point {{ pub fn new() -> Point {{ Point }} {method} }}")).unwrap();
         let expected = line.map(|l| at("geom.rs", l as u64, 7)).into_iter().collect::<Vec<_>>();
+        let mut locations = expected.clone();
+        if line.is_some() {
+            locations.push(at("main.rs", 4, 14));
+        }
         for _ in 0..2 {
             assert_eq!(ask("textDocument/definition", 4, 14), expected);
+            assert_eq!(ask("textDocument/references", 4, 14), locations);
         }
     }
 }

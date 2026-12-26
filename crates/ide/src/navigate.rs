@@ -2308,7 +2308,28 @@ fn reexport(ws: &[&FileIndex], file: usize, m: &[String], name: &str, cands: &[(
 
 /// The references of the identifier at off (the identifiers of the same name that resolve to the same definition). If include_decl, the definition's name is included too
 pub fn references(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool, load: Load) -> Vec<Loc> {
-    references_in(ws, file, off, include_decl, load, None)
+    if !IN_SNAPSHOT.get() {
+        return references_in(ws, file, off, include_decl, load, None);
+    }
+    // The client often follows a find-references request with a rename.
+    // A snapshot contains the exact same ordered workspace, and excludes
+    // workspace files whose text would need to be loaded on demand.
+    let key = (file, off, include_decl);
+    if let Some(v) = REFERENCES.with(|r| r.borrow().get(&key).cloned()) {
+        return v;
+    }
+    let v = references_in(ws, file, off, include_decl, load, None);
+    REFERENCES.with(|r| {
+        let mut r = r.borrow_mut();
+        // Bound both the number and the total size of the posting lists.
+        if r.len() >= 128 || r.values().map(Vec::len).sum::<usize>() + v.len() > 65536 {
+            r.clear();
+        }
+        if v.len() <= 65536 {
+            r.insert(key, v.clone());
+        }
+    });
+    v
 }
 
 /// textDocument/documentHighlight: only the references in file file (other files are not searched)
@@ -3276,11 +3297,15 @@ fn crate_root(ws: &[&FileIndex], name: &str) -> Option<usize> {
 /// workspace snapshot. Ordinary callers get per-query caches as before.
 #[derive(Default)]
 pub struct Lookups {
+    references: ReferenceLists,
     named: FxMap<(usize, String), Vec<(u32, u32)>>,
     owners: FxMap<(String, u32), (Vec<String>, usize)>,
 }
 
+type ReferenceLists = FxMap<(usize, usize, bool), Vec<Loc>>;
+
 thread_local! {
+    static REFERENCES: RefCell<ReferenceLists> = RefCell::new(FxMap::default());
     static IN_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -3292,11 +3317,13 @@ impl Lookups {
                 IN_SNAPSHOT.set(false);
             }
         }
+        REFERENCES.with(|m| *m.borrow_mut() = std::mem::take(&mut self.references));
         NAMED.with(|m| *m.borrow_mut() = std::mem::take(&mut self.named));
         OWNERS.with(|m| *m.borrow_mut() = std::mem::take(&mut self.owners));
         IN_SNAPSHOT.set(true);
         let _scope = Scope;
         let result = f();
+        self.references = REFERENCES.with(|m| m.take());
         self.named = NAMED.with(|m| m.take());
         self.owners = OWNERS.with(|m| m.take());
         result
