@@ -24,12 +24,13 @@ MARKER = "<!-- zust-kpi-pr -->"
 # (the names kpi_track.py prints, in its order)
 KPIS = ["no-op build", "edit one fn", "check", "cache", "LSP session", "traits check", "traits edit", "crates no-op", "crates edit",
         "patterns check", "patterns edit"] + [f"rw {app} {s}" for app in ("errors", "derive", "async", "service")
-                                              for s in ("no-op", "edit-app", "edit-type")]
+                                              for s in ("no-op", "edit-app", "edit-type")] + [
+    f"{p} +line {s}" for p in ("gen5000", "traits", "patterns") for s in ("check", "build")]
 # (the kpi_track.py section that measures each KPI: a run measures some sections, and has the KPIs of those)
 SECTION = {"no-op build": "gen5000", "edit one fn": "gen5000", "check": "gen5000", "cache": "gen5000", "LSP session": "lsp",
            "traits check": "traits", "traits edit": "traits", "crates no-op": "crates", "crates edit": "crates",
            "patterns check": "patterns", "patterns edit": "patterns",
-           **{k: "rw-" + k.split()[1] for k in KPIS if k.startswith("rw ")}}
+           **{k: "rw-" + k.split()[1] for k in KPIS if k.startswith("rw ")}, **{k: "line-edits" for k in KPIS if " +line " in k}}
 # (what the part `all` measures: a base from before kpi_track.py's --only, which had these sections only)
 ALL_SECTIONS = ("gen5000", "traits", "crates", "patterns", "lsp")
 

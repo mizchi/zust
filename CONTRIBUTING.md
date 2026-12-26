@@ -245,6 +245,9 @@ Every change that touches the compiler or the analyzer is measured before it is 
   - the shapes of application code (`bench/gen_patterns.py mix`): an interpreter, record processing, error handling
     with `?`, state machines, trait-object plugins, zero-copy parsing with lifetimes, `macro_rules!`, nested modules
     and generic containers;
+  - the three generated programs again (`line-edits`): `check` and a build after a line is added to one function. The
+    edits above change one number and `check` runs on an unchanged file, which zustc answers with shortcuts: a cost in
+    what an ordinary edit takes shows only here;
   - with `--lsp`, a zust-analyzer session;
   - zago on `bench/realworld.py`'s apps (`cratebench/realworld/apps/`): a no-op build, an edit in `fn main` and a doc
     comment on a type with derives, on thiserror/anyhow (`rw-errors`) and serde (`rw-derive`). The two heavy apps,
@@ -357,7 +360,7 @@ Mutants the tests miss are written to `mutants.out/missed.txt`; add tests to kil
   most often.
 - `.github/workflows/kpi.yml` runs on every push to a pull request. It measures the head and the merge base with
   `bench/kpi_track.py --dry-run --only <sections>` (a zust-analyzer session included), in three parts on runners side
-  by side, the base's beside the head's: gen5000; traits, crates and patterns; the LSP session; `rw-errors`;
+  by side, the base's beside the head's: gen5000; traits, crates, patterns and line-edits; the LSP session; `rw-errors`;
   `rw-derive`. The base's KPIs are
   kept by the environment they are measured in (toolchain, valgrind, OS, C library), which every part checks it has.
   Only the job that comments may write to the pull request. An instruction count is the same on any runner of the
