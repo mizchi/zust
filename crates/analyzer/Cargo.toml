@@ -9,6 +9,9 @@ description = "zustc の LSP サーバ (バイナリ zust-analyzer)。診断は 
 name = "zust-analyzer"
 path = "src/main.rs"
 
+[build-dependencies]
+zust-ide = { path = "../ide" }
+
 [dependencies]
 zust-core = { path = "../core" }
 # (the plan of a Cargo workspace for crate-level diagnostics; without Cranelift: build scripts build with minclif)
