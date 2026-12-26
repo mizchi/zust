@@ -4498,7 +4498,9 @@ impl Cx<'_> {
         let def = &self.prog.consts[ci as usize];
         if def.stat.is_some() || self.promote_blocked(ty) { return None; }
         let init = crate::parse::parse_expr(&def.expr).ok()?;
-        if !matches!(init, Expr::Array(_) | Expr::Struct(..) | Expr::Tuple(_)) { return None; }
+        let array = matches!(ty, Ty::Array(element, _) if element.is_int() || *element == Ty::Bool);
+        if !matches!(init, Expr::Array(_) | Expr::Struct(..) | Expr::Tuple(_))
+            && !(array && matches!(init, Expr::Call(..) | Expr::Repeat(..))) { return None; }
         let saved = (self.self_sid, self.env.self_ty);
         let mut params = None;
         if self.prog.const_generics.contains_key(&ci) {
@@ -4543,10 +4545,14 @@ impl Cx<'_> {
                 if matches!(strip_paren(source), Expr::Ref(false, _)) => strip_paren(source),
             _ => rexpr,
         };
-        // Substitute const parameters only for scalar expressions. The
-        // instance tables for aggregates use the original nodes' addresses.
-        let instantiated = if t.is_some_and(Ty::is_int) && !self.env.params.is_empty()
-            && matches!(strip_paren(rexpr), Expr::Binary(..) | Expr::Unary(..) | Expr::Path(..) | Expr::Cast(..))
+        // The instance tables use the original nodes' addresses. A
+        // primitive array can be evaluated after substitution when it
+        // carries no such paths, including an impl's associated array.
+        let plain_array = matches!(t, Some(Ty::Array(element, _)) if element.is_int() || *element == Ty::Bool)
+            && self.promote_consts.is_empty() && self.promote_fns.is_empty()
+            && matches!(strip_paren(rexpr), Expr::Array(_) | Expr::Repeat(..) | Expr::Call(..));
+        let instantiated = if !self.env.params.is_empty() && (plain_array || t.is_some_and(Ty::is_int)
+            && matches!(strip_paren(rexpr), Expr::Binary(..) | Expr::Unary(..) | Expr::Path(..) | Expr::Cast(..)))
         {
             self.prog.instantiate_const_operands(self.root, rexpr, &self.env)
         } else { None };

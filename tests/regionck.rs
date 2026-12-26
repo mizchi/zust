@@ -129,6 +129,16 @@ fn main() {{
 }
 
 #[test]
+fn promoted_const_arrays_keep_their_bytes_and_require_static_inputs() {
+    let labels = include_str!("acg/const_table_labels.rs");
+    let ds = check_ed(labels, 2024);
+    assert!(ds.is_empty(), "{ds:?}");
+    let local = format!("{labels}\nfn bad(c: u8) -> &'static str {{ text(&[c, b'!']) }}");
+    let ds = check_ed(&local, 2024);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("temporary value dropped while borrowed")), "{ds:?}");
+}
+
+#[test]
 fn returned_collections_keep_loans_of_their_elements() {
     let program = |value: &str| format!(r#"
 fn f<'a>() -> Vec<&'a str> {{
