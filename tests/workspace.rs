@@ -5065,3 +5065,39 @@ fn main() { println!("{}", value(data::get())); }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn discarded_integer_checks_require_success_and_matching_dependencies() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_discarded_args_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("workspace.txt");
+    let out = dir.join("target");
+    let record = out.join("app.check-discarded");
+    std::fs::write(&ws, "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), "pub fn use_it(x: u8) -> u8 { x }").unwrap();
+    let crates = read_workspace(&ws).unwrap();
+    let check = |arg: &str, extra: &str, fresh: bool| {
+        let mut s = Session::new(Options { edition: 2021, no_cache: fresh, ..Options::default() });
+        std::fs::write(dir.join("app.rs"), format!("fn main() {{\n    let _ = dep::use_it({arg});\n    {extra}\n}}\n")).unwrap();
+        let checks = s.check_workspace(&crates, &out, vec![]).unwrap();
+        checks.into_iter().flat_map(|x| x.errors).collect::<Vec<_>>()
+    };
+    let bad = |arg: &str, extra: &str| {
+        let errors = check(arg, extra, false);
+        assert!(!errors.is_empty(), "{arg} {extra}");
+        assert_eq!(errors, check(arg, extra, true));
+    };
+    bad("14u32", "");
+    assert!(!record.exists());
+    assert!(check("14u8", "", false).is_empty());
+    let key = std::fs::read(&record).unwrap();
+    assert!(check("15u8", "", false).is_empty());
+    assert_eq!(std::fs::read(&record).unwrap(), key);
+    bad("16u32", "");
+    bad("16u8", "let x: bool = 1u8;");
+    bad("256u8", "");
+    std::fs::write(dir.join("dep.rs"), "pub fn use_it(x: bool) -> bool { x }").unwrap();
+    bad("16u8", "");
+    std::fs::remove_dir_all(dir).unwrap();
+}

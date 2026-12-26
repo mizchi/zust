@@ -1,6 +1,8 @@
 //! The build part of session (feature `build`): turning fns into machine code (lower), fork parallelism, objects, linking, workspaces.
 //! Analysis and check (LSP) live in the parent session and do not depend on the backend
 
+mod discarded;
+
 use super::*;
 use crate::acg::{DataSym, Target};
 use crate::minclif::{DataDef, Reloc};
@@ -5795,6 +5797,8 @@ impl Session {
         let mut stale: Vec<(usize, String)> = vec![];
         let mut replayed = FxMap::default();
         let checked_before = checking && !self.opts.no_cache && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty();
+        let mut check_context = vec![None; if checked_before { crates.len() } else { 0 }];
+        let mut discarded_keys = vec![None; check_context.len()];
         for &i in &order {
             let c = &crates[i];
             let deps = all_deps(i);
@@ -5869,6 +5873,19 @@ impl Session {
                 }
                 fp
             };
+            if checked_before && !c.shared && !c.test && c.proc_macro.is_none()
+                && std::env::var_os("ZUSTC_NO_DISCARDED_CACHE").is_none()
+            {
+                let mut ctx = h.clone();
+                ctx.add(&self.opts.target.id());
+                ctx.add(&self.opts.test);
+                ctx.add(&c.edition);
+                ctx.add(&c.env);
+                ctx.add(&c.cap_lints);
+                ctx.add(&c.aliases);
+                for &j in &deps { ctx.add(&text_keys[j]); }
+                check_context[i] = Some(ctx.finish());
+            }
             let fp = fingerprint(text_keys[i]);
             let fp_path = out_dir.join(format!("{}.fp", c.name).as_str());
             let op = out_dir.join(format!("{}.o", c.name).as_str());
@@ -6637,6 +6654,37 @@ impl Session {
             if checking {
                 stale.retain(|&(i, _)| prep_err[i].is_none() && all_deps(i).iter().all(|&j| prep_err[j].is_none()));
             }
+            // An explicitly typed integer in a discarded runtime call cannot
+            // affect checking. Match the complete loaded and expanded source
+            // around the changed digits, including the dependency context.
+            if checked_before {
+                stale.retain(|(i, fp)| {
+                    let i = *i;
+                    let (Some(context), Some((src, raw)), Some((expanded, map))) =
+                        (check_context[i], &loaded[i], &own_v[i]) else { return true };
+                    if raw.volatile || raw.cfg_err.is_some() || map.cfg_err.is_some()
+                        || !raw.included_code.is_empty() || !map.pending_includes.is_empty()
+                    {
+                        return true;
+                    }
+                    let mut h = KeyHasher::new();
+                    h.add(&context);
+                    for m in [raw, map] {
+                        h.add(&m.macro_spans);
+                        h.add(&m.segs);
+                        h.add(&m.colfix);
+                    }
+                    let Some(key) = discarded::key(h.finish(), src, expanded) else { return true };
+                    discarded_keys[i] = Some(key);
+                    let name = &crates[i].name;
+                    if std::fs::read(out_dir.join(format!("{name}.check-discarded"))).is_ok_and(|b| b == key.to_le_bytes()) {
+                        let _ = crate::fsw::write(out_dir.join(format!("{name}.chk")), fp);
+                        if self.opts.time { eprintln!("  {name:<12} fresh (checked, discarded integer)"); }
+                        return false;
+                    }
+                    true
+                });
+            }
             // The precise fingerprint: own (expanded) source, and the items of the dependency crates' interfaces reachable by name from it.
             // If it is the same as last time, do not rebuild (only unused parts of the dependency crates changed: since the bodies are removed, the signatures of the fns of
             // dependencies' dependencies have no effect unless their names are reached from, e.g., the bodies of the generic fns calling them)
@@ -6973,6 +7021,9 @@ impl Session {
                     }
                     if let Some(fp) = fp_of[i].filter(|_| d.is_empty() && checked_before) {
                         let _ = crate::fsw::write(out_dir.join(format!("{}.chk", crates[i].name).as_str()).as_path(), fp);
+                        if let Some(key) = discarded_keys[i] {
+                            let _ = crate::fsw::write(out_dir.join(format!("{name}.check-discarded")), key.to_le_bytes());
+                        }
                         if let Some((_, fp2)) = fp2s.iter().find(|(j, _)| *j == i) {
                             let _ = crate::fsw::write(out_dir.join(format!("{}.chk2", crates[i].name).as_str()).as_path(), fp2);
                         }
