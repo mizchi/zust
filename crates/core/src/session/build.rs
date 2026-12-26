@@ -6,6 +6,7 @@ mod docs;
 mod expansion;
 mod image;
 mod failed_literal;
+pub(super) mod recordings;
 
 use super::*;
 use crate::acg::{DataSym, Target};
@@ -72,13 +73,13 @@ fn sysv_va_entry(params: &[crate::ir::Type], aggregate: u8, sret: bool) -> R<Vec
 }
 
 /// Turns the record into machine code and makes a Blob
-pub(super) fn lower_blob(a: &Analysis, id: u32, c: acg::Compiled, req: Vec<u32>) -> R<(Blob, Vec<u32>)> {
+pub(super) fn lower_blob(a: &Analysis, id: u32, mut c: acg::Compiled, req: Vec<u32>) -> R<(Blob, Vec<u32>)> {
     if let Some(body) = &c.naked {
         let (code, relocs) = assemble_naked(&body.text, &body.symbols)?;
         return Ok((c.into_blob(code, relocs, vec![])?, req));
     }
     let mut literals = Vec::new();
-    let (code, relocs, traps) = crate::lower::lower_tracking(&c.rec, &c.late, a.prog.opt, a.cl, a.backend_id == super::MIXED_X86, &mut literals)?;
+    let (code, relocs, traps) = recordings::lower(a, &mut c, &mut literals)?;
     if !c.rec.literals.is_empty() {
         if literals.is_empty() || c.va_start.is_some() {
             // One instance can use a different backend or a variadic shim.

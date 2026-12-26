@@ -452,7 +452,7 @@ pub struct Reloc {
 pub const LITERAL_OFFSET: u32 = u32::MAX;
 
 /// A FunctionBuilder instruction (recorded in call order, and called again on the real Emitter once the allocation is decided)
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     CreateBlock,
     AppendBlockParam(Block, Type),

@@ -528,6 +528,44 @@ fn check_stamp_tracks_source_flags_environment_and_cache() {
 // integer edits. Run the same cases with serial and forked lowering.
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn repeated_recordings_bind_their_own_callees_and_edits() {
+    use std::fmt::Write;
+
+    let dir = scratch("repeated-recordings");
+    let mut src = String::new();
+    for i in 0..64 {
+        writeln!(src, "fn leaf{i}(n: u32) -> u32 {{ n + {i} }}").unwrap();
+        writeln!(src, "fn wrap{i}(n: u32) -> u32 {{").unwrap();
+        writeln!(src, "    let mut k: u32 = 5;").unwrap();
+        writeln!(src, "    for j in 0..n {{ k += j * j; }}").unwrap();
+        writeln!(src, "    leaf{i}(k) + 2\n}}").unwrap();
+    }
+    src.push_str("fn main() {\n");
+    for i in 0..64 {
+        writeln!(src, "    println!(\"{{}}\", wrap{i}(3));").unwrap();
+    }
+    writeln!(src, "}}\n// {}", "padding ".repeat(8300)).unwrap();
+    for jobs in ["1", "3"] {
+        let run = |src: &str, increment: u32| {
+            fs::write(dir.join("rep.rs"), src).unwrap();
+            let build = cli(&dir, &["rep.rs", "-j", jobs, "-o", jobs]);
+            assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+            let out = Command::new(dir.join(jobs)).output().unwrap();
+            assert!(out.status.success());
+            let values = String::from_utf8(out.stdout).unwrap();
+            let expected: String = (0..64).map(|i| format!("{}\n", 12 + i + if i == 47 { increment } else { 0 })).collect();
+            assert_eq!(values, expected);
+        };
+        run(&src, 0);
+        let (before, after) = src.split_once("fn wrap47").unwrap();
+        let edited = format!("{before}fn wrap47{}", after.replacen(" = 5;", " = 9;", 1));
+        run(&edited, 4);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn standalone_literal_edits_match_clean_objects() {
     let dir = scratch("integer-edits");
     let main = r#"
