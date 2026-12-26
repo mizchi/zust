@@ -3223,6 +3223,25 @@ struct ReachWords {
     glob: bool,
 }
 
+#[cfg(test)]
+#[test]
+fn reach_word_additions_require_absence_and_unchanged_glob() {
+    let mut known = ReachWords::default();
+    known.words.insert("run".to_string(), 1);
+    let mut now = known.clone();
+    now.words.insert("label".to_string(), 2);
+    let absent = |word: &str| !"pub fn run() {}".contains(word);
+    assert!(known.additions_are_local(&now, absent));
+    now.glob = true;
+    assert!(!known.additions_are_local(&now, absent));
+    now.glob = false;
+    now.words.insert("run".to_string(), 3);
+    assert!(!known.additions_are_local(&now, absent));
+    now.words.remove("run");
+    now.words.insert("new_method".to_string(), 4);
+    assert!(!known.additions_are_local(&now, |w| !"fn new_method() {}".contains(w)));
+}
+
 impl ReachWords {
     /// own's words (c's own text, its dependencies deps)
     fn of(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec]) -> ReachWords {
@@ -3261,6 +3280,21 @@ impl ReachWords {
     /// from more words)
     fn covers(&self, other: &ReachWords) -> bool {
         (self.glob || !other.glob) && other.words.iter().all(|(w, &m)| self.words.get(w).is_some_and(|&x| x & m == m))
+    }
+
+    /// The extra words of a small edit cannot activate an item or trait
+    /// if none occurs in the dependency interfaces. All identifier keys
+    /// in stub::items come from those texts (a synthetic glob key starts
+    /// with '*'). A substring hit is inconclusive, so recompute as usual.
+    fn additions_are_local(&self, other: &ReachWords, mut absent: impl FnMut(&str) -> bool) -> bool {
+        if other.glob && !self.glob { return false; }
+        let mut probes = 0;
+        for (word, &mask) in &other.words {
+            if self.words.get(word).is_some_and(|&old| old & mask == mask) { continue; }
+            probes += 1;
+            if probes > 8 || word == "impl" || !absent(word) { return false; }
+        }
+        true
     }
 
     fn extend(&mut self, other: &ReachWords) {
@@ -6639,13 +6673,19 @@ impl Session {
                     Some(kept) => kept.filter(|(k, _, _)| k == key).map(|(_, words, reach)| (words, reach)),
                     None => read_reach(reach_file.as_path(), key, &deps),
                 });
-                let (words, mut kept) = match stored {
-                    Some((words, kept)) if words.covers(&cur) => (words, Some(kept)),
-                    Some((mut words, _)) if words.beyond(&cur) <= 256 => {
+                let (words, mut kept, extended) = match stored {
+                    Some((words, kept)) if words.covers(&cur) => (words, Some(kept), false),
+                    Some((mut words, previous)) if words.beyond(&cur) <= 256 => {
+                        let local = words.additions_are_local(&cur, |word| {
+                            let find = memchr::memmem::Finder::new(word.as_bytes());
+                            deps.iter().all(|&j| dep_v[j].as_ref().is_some_and(|(t, _)| find.find(t.as_bytes()).is_none()))
+                        });
+                        // Keep the same accumulated words and eviction policy
+                        // as a full recomputation, including for verification.
                         words.extend(&cur);
-                        (words, None)
+                        (words, local.then_some(previous), local)
                     }
-                    _ => (cur, None),
+                    _ => (cur, None, false),
                 };
                 for full in [false, true] {
                     let full = full || kept.is_none() || verify_reach;
@@ -6700,7 +6740,7 @@ impl Session {
                 if verify_reach && kept.as_ref().is_some_and(|k| *k != reach) {
                     panic!("internal: the kept reach of crate `{}` differs from its own", crates[i].name);
                 }
-                if kept.is_none() && let Some(key) = &reach_key {
+                if (kept.is_none() || extended) && let Some(key) = &reach_key {
                     write_reach(reach_file.as_path(), key, &words, &deps, &reach);
                 }
                 let reached: Vec<(usize, usize)> = reach.full.iter().map(|&(j, k, _)| (j, k)).collect();
