@@ -4530,7 +4530,11 @@ impl Cx<'_> {
             let value = if method.name == "size_of" { size } else { u64::from(align) };
             crate::ast_consteval::eval_src(self.prog, &value.to_string(), t).ok()?
         } else if self.promote_fns.is_empty() && self.promote_consts.is_empty() {
-            crate::ast_consteval::eval(self.prog, rexpr, t).ok()?
+            crate::ast_consteval::eval(self.prog, rexpr, t).ok().or_else(|| {
+                if !self.const_initializer || !matches!(t, Ty::Array(..)) { return None; }
+                let Ty::Struct(owner) = self.env.self_ty? else { return None };
+                crate::ast_consteval::eval_impl_array(self.prog, rexpr, t, owner).ok()
+            })?
         } else {
             crate::ast_consteval::eval_with_instances(self.prog, rexpr, t, self.promote_fns.clone(), self.promote_consts.clone()).ok()?
         };
