@@ -485,6 +485,13 @@ fn check_stamp_tracks_source_flags_environment_and_cache() {
     fs::write(&witness, b"bad").unwrap();
     assert!(check().status.success());
     assert_eq!(fs::metadata(&witness).unwrap().len(), 16);
+    let mut bytes = fs::read(&witness).unwrap();
+    bytes.push(0);
+    fs::write(&witness, bytes).unwrap();
+    let extra = check();
+    // The content hit must replace the invalid witness, even when its prefix matched.
+    assert!(extra.status.success(), "{extra:?}");
+    assert_eq!(fs::metadata(&witness).unwrap().len(), 16);
     assert!(!cli(&dir, &["check", "--time", "--cfg", "bad", "a.rs"]).status.success());
     for name in ["ZUSTC_NO_STAMP", "ACG_TEST_CACHE_VAR"] {
         let out = Command::new(env!("CARGO_BIN_EXE_zustc"))
@@ -496,6 +503,18 @@ fn check_stamp_tracks_source_flags_environment_and_cache() {
             .output()
             .unwrap();
         assert!(out.status.success() && !hit(&out), "{out:?}");
+    }
+    // Keep the length constant and change only the last byte.
+    for (suffix, fresh) in [('x', false), ('x', true), ('y', false), ('y', true)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["check", "--time", "a.rs"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_SPLIT_VERIFY", "1")
+            .env("ACG_TEST_CACHE_VAR", format!("{}{suffix}", "a".repeat(1024)))
+            .output()
+            .unwrap();
+        assert!(out.status.success() && hit(&out) == fresh, "{out:?}");
     }
     assert!(check().status.success());
     fs::write(&source, "fn main(){let _: u8 = false;}").unwrap();
