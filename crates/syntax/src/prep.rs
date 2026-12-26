@@ -694,19 +694,30 @@ struct InterfaceChunk {
 enum InterfaceSkeleton {
     Original,
     Reduced(String),
-    // An invocation can expand differently with a different set of
-    // macro definitions and item-free macros in the consuming crate.
+    // This reduction assumed there were no macro_rules definitions.
+    // A consumer that defines macros can change which invocations
+    // produce items, so it must compute its own reduction.
+    WithoutMacros(String),
     Recompute,
 }
 
 impl InterfaceSkeleton {
-    fn new(src: &str) -> Self {
-        if src.contains('!') {
-            return Self::Recompute;
+    fn cached<'a>(&'a self, src: &'a str, names: &[String]) -> Option<&'a str> {
+        match self {
+            Self::Original => Some(src),
+            Self::Reduced(sk) => Some(sk),
+            Self::WithoutMacros(sk) if names.is_empty() => Some(sk),
+            Self::WithoutMacros(_) | Self::Recompute => None,
         }
+    }
+
+    fn new(src: &str) -> Self {
         let (sk, _, keeps) = skeleton(src, &[], &[]);
         if keeps {
             Self::Recompute
+        } else if src.contains('!') {
+            // Avoid storing another copy of an unchanged chunk.
+            if sk.len() < src.len() { Self::WithoutMacros(sk) } else { Self::Recompute }
         } else if sk == src {
             Self::Original
         } else {
@@ -758,6 +769,10 @@ impl Rmeta {
                     text(&mut b, sk);
                 }
                 InterfaceSkeleton::Recompute => b.push(2),
+                InterfaceSkeleton::WithoutMacros(sk) => {
+                    b.push(3);
+                    text(&mut b, sk);
+                }
             }
             text(&mut b, &o.text);
             num(&mut b, o.pieces.len() as u64);
@@ -835,6 +850,7 @@ impl Rmeta {
                 0 => InterfaceSkeleton::Original,
                 1 => InterfaceSkeleton::Reduced(text(&mut at)?),
                 2 => InterfaceSkeleton::Recompute,
+                3 => InterfaceSkeleton::WithoutMacros(text(&mut at)?),
                 _ => return None,
             };
             let t = text(&mut at)?;
@@ -2056,7 +2072,18 @@ fn blank_signatures(s: &[u8], toks: &[(u8, usize, usize)], kind: &[u8], blank: &
         }
         if sym(k) == Some(b'#') && (sym(k + 1) == Some(b'[') || (sym(k + 1) == Some(b'!') && sym(k + 2) == Some(b'['))) {
             let o = if sym(k + 1) == Some(b'[') { k + 1 } else { k + 2 };
-            k = close_of(o).map_or(n, |c| c + 1);
+            let next = close_of(o).map_or(n, |c| c + 1);
+            // Codegen hints supply no names, paths, variants or macro
+            // definitions to other chunks. Keep the original hash and
+            // line breaks, and leave macro input and inner attributes alone.
+            if o == k + 1 && matches!(word(k + 2), b"inline" | b"cold")
+                && (next == k + 4 && sym(k + 3) == Some(b']')
+                    || next == k + 7 && sym(k + 3) == Some(b'(') && matches!(word(k + 4), b"always" | b"never")
+                        && sym(k + 5) == Some(b')') && sym(k + 6) == Some(b']'))
+            {
+                sig[k..next].fill(true);
+            }
+            k = next;
             continue;
         }
         if word(k) != b"fn" || toks[k + 1].0 != 0 || !matches!(sym(k + 2), Some(b'<' | b'(')) {
@@ -3428,10 +3455,9 @@ fn prep_reusing(
             (hit, _) => hit,
         };
         reused.push(hit.and_then(|chunk| {
-            let sk = match &chunk.skeleton {
-                InterfaceSkeleton::Original => Cow::Borrowed(text_of(j)),
-                InterfaceSkeleton::Reduced(sk) => Cow::Borrowed(sk.as_str()),
-                InterfaceSkeleton::Recompute => {
+            let sk = match chunk.skeleton.cached(text_of(j), &names) {
+                Some(sk) => Cow::Borrowed(sk),
+                None => {
                     let (sk, _, keeps) = skeleton(text_of(j), &names, &free);
                     if keeps { return None; }
                     Cow::Owned(sk)
@@ -3579,6 +3605,17 @@ mod tests {
     }
 
     #[test]
+    fn skeleton_skips_codegen_hints_outside_macro_input() {
+        let src = "#[inline(always)]\n#[cold] pub fn f() { let _ = 1; }\n#[inline] fn g() {}\n";
+        let (sk, hash, _) = super::skeleton(src, &[], &[]);
+        assert_eq!(sk.lines().count(), src.lines().count());
+        assert!(sk.contains("pub fn f") && sk.contains("fn g") && !sk.contains('#'), "{sk}");
+        assert_ne!(hash, super::skeleton(&src.replace("always", "never"), &[], &[]).1);
+        let input = "wrap! { #[inline] fn f() {} }";
+        assert_eq!(super::skeleton(input, &[], &[]).0, input);
+    }
+
+    #[test]
     fn prepared_interface_index_handles_pruning_and_nested_modules() {
         use super::{InterfaceSkeleton, Rmeta, chunk_starts, interface_starts, rmeta};
         use std::sync::Arc;
@@ -3595,7 +3632,10 @@ mod tests {
         assert!(Rmeta::from_bytes(&bytes[4..]).is_none());
         assert!(mb.out.values().any(|c| matches!(c.skeleton, InterfaceSkeleton::Reduced(_))));
         assert!(mb.out.values().any(|c| matches!(c.skeleton, InterfaceSkeleton::Original)));
-        assert!(mb.out.values().any(|c| matches!(c.skeleton, InterfaceSkeleton::Recompute)));
+        let mac = &mb.out.values().find(|c| matches!(c.skeleton, InterfaceSkeleton::WithoutMacros(_))).unwrap().skeleton;
+        assert!(mac.cached("", &[]).is_some());
+        assert!(mac.cached("", &["helper".into()]).is_none());
+        assert!(matches!(InterfaceSkeleton::new("helper!();"), InterfaceSkeleton::Recompute));
         let deps = [ma, mb];
         for source in [format!("{own}{a}{b}"), format!("{own}pub mod a {{\n\n}}\n{b}"),
             format!("{own}{a}{}", b.replace("v + 1", "v + 2"))] {
