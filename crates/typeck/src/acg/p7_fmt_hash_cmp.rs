@@ -510,15 +510,25 @@ impl Cx<'_> {
             return Err(self.at(p.pos, message));
         }
         let span = SP;
-        if let Some(args) = self.macro_args_of(g) {
-            return self.fmt_macro_args(args, name);
-        }
-        let Some(parsed) = crate::ast_closure::macro_args_in(g, self.mbase) else {
-            return err(span, format!("`{name}!`: expected comma-separated expressions"));
+        let args = if let Some(args) = self.macro_args_of(g) {
+            args
+        } else {
+            let Some(parsed) = crate::ast_closure::macro_args_in(g, self.mbase) else {
+                return err(span, format!("`{name}!`: expected comma-separated expressions"));
+            };
+            // Keep the parsed expressions alive for tables keyed by their address.
+            let Expr::Tuple(kept) = self.keep_expr(Expr::Tuple(parsed)) else { unreachable!() };
+            kept.iter().collect()
         };
-        // (the re-read arguments are kept for the duration of the fn: to pass them to code that uses tables looked up by address)
-        let Expr::Tuple(kept) = self.keep_expr(Expr::Tuple(parsed)) else { unreachable!() };
-        let args: Vec<&Expr> = kept.iter().collect();
+        // Formatting reads its arguments through the last placeholder, but
+        // the resulting String owns the text. A break value can escape from
+        // inside the macro without going through that String.
+        if name == "format" && self.bk_on() && !args.iter().any(|e| super::breaks_value(e, 0)) {
+            self.bk_frame();
+            let r = self.fmt_macro_args(args, name);
+            self.bk_frame_end_quiet();
+            return r;
+        }
         self.fmt_macro_args(args, name)
     }
 

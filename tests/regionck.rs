@@ -3,6 +3,21 @@
 use zustc::{Options, Session};
 
 #[test]
+fn owned_cow_results_release_only_finished_borrows() {
+    for (src, msg) in [
+        (r#"fn main(){ let mut text=String::from("x"); let a=format!("{} {}",text,{text.clear(); 4}); println!("{}",a); }"#, "E0502"),
+        (r#"fn bad<'a>() -> &'a str { let s=String::from("x"); let r = loop { let _ = format!("{}", { if true {break s.as_str();} 0}); break "ok"; }; r } fn main(){}"#, "E0515"),
+        (r#"use std::borrow::Cow; fn bad<'a>()->Cow<'a,str>{ let s=String::from("x"); let result=Cow::Borrowed(s.as_str()); result } fn main(){}"#, "E0515"),
+        (r#"use std::borrow::Cow; fn pair(s:&str)->(Cow<'static,str>,&str) { (Cow::Owned(s.to_string()),s) } fn main() { let mut s=String::from("abcd"); let (a,b)=pair(s.as_str()); s.clear(); println!("{} {}",a,b); }"#, "E0502"),
+        (r#"use std::borrow::Cow; fn pair(s:&str)->(Cow<'_,str>,bool) { (Cow::Borrowed(s),true) } fn main() { let mut s=String::from("abcd"); let (a,b)=pair(s.as_str()); s.clear(); println!("{} {}",a,b); }"#, "E0502"),
+        (r#"use std::{borrow::Cow,iter::Peekable}; fn pair<'a>(x:Option<&'a String>)->(Cow<'a,str>,bool) { (Cow::Borrowed(x.unwrap().as_str()),true) } fn next(it:&mut Peekable<std::vec::IntoIter<String>>){ let (result,eat)=pair(it.peek()); if eat {it.next();} println!("{}",result); } fn main() {let mut it=vec![String::from("x")].into_iter().peekable();next(&mut it);}"#, "mutably borrowed"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|(_, m)| m.contains(msg)), "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn copied_slice_keeps_the_element_lifetimes_and_loans() {
     for src in [
         r#"fn f<'a>(s: &[&'a str]) -> Vec<&'a str> { s.to_vec() }"#,

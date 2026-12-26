@@ -2337,6 +2337,18 @@ impl Compiled {
     }
 }
 
+fn breaks_value(e: &Expr, depth: u32) -> bool {
+    if depth > 64 || matches!(e, Expr::Closure(..)) {
+        return false;
+    }
+    if matches!(e, Expr::Break(_, Some(_), _)) {
+        return true;
+    }
+    let mut found = false;
+    crate::ast_closure::each_child_pub(e, &mut |c| found = found || breaks_value(c, depth + 1));
+    found
+}
+
 /// `&x` / `&mut x.f` などでアドレスを取られるローカル変数名 (shadowing は無視した過大近似)
 pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::FxSet<String>) -> HashSet<String> {
     fn root(e: &Expr) -> Option<String> {
@@ -5925,6 +5937,11 @@ impl Cx<'_> {
         };
         // (`fn f(x: &&T) -> &T { x }`: the deref coercion; not of a value that is the result type already but in its
         // trait objects' lifetimes (`&'c &'b dyn Fn(&i32)` for `&'c &'b dyn Fn(&'static i32)`, a subtype))
+        // An iterator adapter can infer a closure result from the collection type.
+        // Its placeholder lifetime is filled by the boxed object the closure produced.
+        let t = if t != self.ret && matches!(self.ret, Ty::Box(Ty::Dyn(_)))
+            && self.prog.closures.contains_key(&self.rg.base) && elided_dyn_lifetimes_fit(self.prog, self.ret, t)
+        { self.ret } else { t };
         let (v, t) = if t != self.ret && self.same(SP, t, self.ret).is_err() { self.deref_coerce(v, t, self.ret) } else { (v, t) };
         if let Err(m) = self.same(SP, t, self.ret) {
             return Err(self.at(tail(), m));
@@ -6543,17 +6560,6 @@ impl Cx<'_> {
     }
 
     fn block_stmts(&mut self, blk: &crate::parse::Block, expected: Option<Ty>, propagate_divergence: bool) -> R<V> {
-        fn breaks_value(e: &Expr, depth: u32) -> bool {
-            if depth > 64 || matches!(e, Expr::Closure(..)) {
-                return false;
-            }
-            if matches!(e, Expr::Break(_, Some(_), _)) {
-                return true;
-            }
-            let mut found = false;
-            crate::ast_closure::each_child_pub(e, &mut |c| found = found || breaks_value(c, depth + 1));
-            found
-        }
         // (`let V(s) = cap else { .. };` with cap held by value by the closure: `let t = cap;` first, as for match)
         let macro_edition = blk.spos.edition();
         if !self.caps.is_empty()

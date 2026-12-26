@@ -6452,6 +6452,24 @@ impl Cx<'_> {
         // (a path written without its lifetimes, R_ELIDED_ADT: in the result only of a type that has none, so that each
         // region of the result is one it names; in the parameter, fresh ones)
         let rc_named = rc.iter().filter(|&&c| c <= R_STATIC).count();
+        // The prelude erases Cow<'static, str>'s region. In a tuple of
+        // these and owned values, account for every explicit static
+        // lifetime before concluding that the arguments can be released.
+        if rc_named > 0 && rc.iter().all(|&c| c == R_STATIC)
+            && let Ty::Struct(id) = sig.ret
+        {
+            let cow = |ty| matches!(ty, Ty::Struct(s) if self.std_struct_name(s) == "__CowStr");
+            if self.prog.is_tuple(id) {
+                let fields = &self.prog.structs[id as usize].fields;
+                if fields.iter().filter(|f| cow(f.1)).count() == rc_named
+                    && fields.iter().all(|f| cow(f.1) || !has_refs(self.prog, f.1, 0))
+                {
+                    return true;
+                }
+            } else if cow(sig.ret) && rc_named == 1 {
+                return true;
+            }
+        }
         if !rc.iter().all(|&c| c <= R_STATIC || c == R_ELIDED_ADT) || super::regionck::count(self.prog, sig.ret, 0) != Some(rc_named) {
             return false;
         }

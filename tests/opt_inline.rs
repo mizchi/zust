@@ -8,6 +8,24 @@ use std::path::PathBuf;
 mod par;
 
 #[test]
+fn collecting_boxed_objects_keeps_explicit_item_lifetimes() {
+    let src = include_str!("acg/collect_boxed_lifetimes.rs");
+    let dir = std::env::temp_dir().join(format!("drv2inl_items_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let binary = dir.join("probe");
+    for opt in [false, true] {
+        for invalid in [
+            src.replace("Part<'_>", "Part<'static>"),
+            src.replace("Part<'_>", "Part<'_> + Send"),
+        ] {
+            let err = zustc::session::build(&invalid, &binary, opt, None).unwrap_err();
+            assert!(err.contains("mismatched types") || err.contains("lifetime may not live long enough"), "{err}");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn optimized_trait_object_results_keep_inferred_lifetimes() {
     let src = r#"
 trait T<'a> {}
