@@ -408,14 +408,32 @@ impl FileIndex {
 
     fn index(text: String, module: Vec<String>, library: bool) -> FileIndex {
         let toks = tokenize_compact(text.as_bytes());
-        let syms = crate::symbols::scan(&text, &toks);
-        let mut defs = vec![];
+        let mut idents: FxMap<String, Vec<u32>> = FxMap::default();
+        let mut imports = Vec::new();
+        let mut derives = Vec::new();
+        let syms = crate::symbols::scan_with(&text, &toks, |i, a, b| {
+            if library && !matches!(b - a, 3 | 6) { return; }
+            let name = &text[a..b];
+            match name {
+                "use" => imports.push(i),
+                "derive" => derives.push(i as u32),
+                _ => {}
+            }
+            if !library {
+                if let Some(ids) = idents.get_mut(name) {
+                    ids.push(i as u32);
+                } else {
+                    idents.insert(name.to_string(), vec![i as u32]);
+                }
+            }
+        });
+        let mut defs = Vec::with_capacity(syms.len());
         // (the containers and module paths are shared: since one is held for each definition of libraries and large workspaces)
-        fn walk(text: &str, v: &[Symbol], owner: &str, container: &Arc<str>, module: &Arc<[String]>, outer: &[String], out: &mut Vec<Def>) {
+        fn walk(text: &str, v: Vec<Symbol>, owner: &str, container: &Arc<str>, module: &Arc<[String]>, outer: &[String], out: &mut Vec<Def>) {
             for s in v {
                 // (an `extern "C" { .. }` block: the declarations inside are items of this level as they are)
                 if s.kind == SymKind::Extern {
-                    walk(text, &s.children, owner, container, module, outer, out);
+                    walk(text, s.children, owner, container, module, outer, out);
                     continue;
                 }
                 // (type parameter names: a type alias's own, a struct / enum / union's own, and for a field / variant those of the owner type)
@@ -427,7 +445,7 @@ impl FileIndex {
                 };
                 {
                     out.push(Def {
-                        name: s.name.clone(),
+                        name: s.name,
                         kind: s.kind,
                         owner: if s.kind == SymKind::Impl { String::new() } else { owner.to_string() },
                         container: container.clone(),
@@ -447,7 +465,7 @@ impl FileIndex {
                             SymKind::Variant => owner.to_string(),
                             _ => String::new(),
                         },
-                        params: params.clone(),
+                        params,
                         fnret: if matches!(s.kind, SymKind::Function | SymKind::Method) {
                             fn_bounds(&s.detail)
                         } else if s.kind == SymKind::Struct {
@@ -483,40 +501,25 @@ impl FileIndex {
                 if s.children.is_empty() {
                     continue;
                 }
-                let c: Arc<str> = Arc::from(s.name.as_str());
+                let parent = out.last().unwrap();
+                let c: Arc<str> = Arc::from(parent.name.as_str());
                 match s.kind {
-                    SymKind::Impl => walk(text, &s.children, &impl_self(&s.name), &c, module, &[], out),
+                    SymKind::Impl => walk(text, s.children, &impl_self(&c), &c, module, &[], out),
                     SymKind::Module => {
                         let mut m = module.to_vec();
-                        m.push(s.name.clone());
-                        walk(text, &s.children, "", &c, &Arc::from(m), &[], out);
+                        m.push(parent.name.clone());
+                        walk(text, s.children, "", &c, &Arc::from(m), &[], out);
                     }
                     // (items in a fn body: items without an owner)
-                    SymKind::Function | SymKind::Method => walk(text, &s.children, "", &c, module, &[], out),
-                    _ => walk(text, &s.children, &s.name, &c, module, &params, out),
+                    SymKind::Function | SymKind::Method => walk(text, s.children, "", &c, module, &[], out),
+                    _ => {
+                        let params = parent.params.clone();
+                        walk(text, s.children, &c, &c, module, &params, out);
+                    }
                 }
             }
         }
-        walk(&text, &syms, "", &Arc::from(""), &Arc::from(module.clone()), &[], &mut defs);
-        let mut idents: FxMap<String, Vec<u32>> = FxMap::default();
-        let mut imports = Vec::new();
-        let mut derives = Vec::new();
-        for (i, t) in toks.iter().enumerate() {
-            if t.0 != 0 { continue; }
-            let name = &text[t.1 as usize..t.2 as usize];
-            match name {
-                "use" => imports.push(i),
-                "derive" => derives.push(i as u32),
-                _ => {}
-            }
-            if !library {
-                if let Some(ids) = idents.get_mut(name) {
-                    ids.push(i as u32);
-                } else {
-                    idents.insert(name.to_string(), vec![i as u32]);
-                }
-            }
-        }
+        walk(&text, syms, "", &Arc::from(""), &Arc::from(module.clone()), &[], &mut defs);
         let mut f = FileIndex { lines: Default::default(), positions: Default::default(), locals: Default::default(), text, lib: false, in_src: true, krate: 0, module, defs, toks, idents, uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], impls: vec![], derives: vec![], inactive: vec![], features: None };
         (f.uses, f.use_at) = f.collect_uses(&imports, false).into_iter().map(|(a, b, c)| ((a, b), c)).unzip();
         let public = f.collect_uses(&imports, true);
@@ -661,7 +664,15 @@ impl FileIndex {
         self.names = names;
         let li = self.lines.take().unwrap_or_else(|| LineIndex::new(&self.text));
         for d in self.defs.iter_mut() {
-            let (a, b) = (li.pos(&self.text, d.start), li.pos(&self.text, d.end));
+            let a = li.pos(&self.text, d.start);
+            // Most definition names are ASCII identifiers on a single
+            // line. Reuse their starting position to get the end.
+            let b = if li.start(a.0 + 1).is_none_or(|next| d.end < next)
+                && self.text.get(d.start..d.end).is_some_and(str::is_ascii) {
+                (a.0, a.1 + (d.end - d.start) as u32)
+            } else {
+                li.pos(&self.text, d.end)
+            };
             d.pos = [a.0, a.1, b.0, b.1];
         }
         self.locals.get_mut().unwrap().clear();
@@ -5053,6 +5064,26 @@ mod tests {
         }
         assert!(lookups.workspace_names.is_some());
         assert!(WORKSPACE_NAMES.with(|n| n.borrow().is_none()));
+    }
+
+    #[test]
+    fn library_definition_positions_match_source_in_utf16() {
+        let src = "mod α {\n/* 🌏 */ pub struct Point<T> { pub x: T, pub 名前: T }\n\
+                   impl<T> Point<T> { pub fn get(&self) { fn nested() {} } }\n\
+                   pub use some::Point as Alias;\n}\n";
+        let full = FileIndex::new(src.into(), vec![]);
+        let lib = FileIndex::library(src.into(), vec![]);
+        assert_eq!(lib.defs.len(), full.defs.len());
+        for name in ["α", "Point", "x", "名前", "get", "nested"] {
+            assert!(lib.defs.iter().any(|d| d.name == name), "{name}");
+        }
+        for (a, b) in lib.defs.iter().zip(&full.defs) {
+            assert_eq!(a.name, b.name);
+            let start = full.lines().pos(src, b.start);
+            let end = full.lines().pos(src, b.end);
+            assert_eq!(a.pos, [start.0, start.1, end.0, end.1], "{}", a.name);
+        }
+        assert_eq!(lib.use_syms, full.use_syms);
     }
 
     #[test]
