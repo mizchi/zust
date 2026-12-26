@@ -3937,6 +3937,39 @@ fn main() {
     assert_eq!(got, want);
 }
 
+/// A binary can keep its full item layout while the caller gains local
+/// names. It must still see newly referenced dependency methods and
+/// rebuild when a reached method changes.
+#[test]
+fn binary_edits_reach_new_methods_with_multiple_dependencies() {
+    use zustc::session::{Options, Session, read_workspace};
+
+    let dir = std::env::temp_dir().join(format!("zustc_more_methods_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("target");
+    let workspace = dir.join("workspace.txt");
+    std::fs::write(&workspace, "lib dep dep.rs\nlib more more.rs\nbin app app.rs dep more\n").unwrap();
+    std::fs::write(dir.join("more.rs"), "pub fn value() -> u32 { 4 }\n").unwrap();
+    let dep = "pub struct A;\nimpl A { pub fn first(self) -> u32 { 1 } pub fn second(self) -> u32 { 2 } }\n";
+    std::fs::write(dir.join("dep.rs"), dep).unwrap();
+    let crates = read_workspace(&workspace).unwrap();
+    let build = |code: &str, expected: &str| {
+        let src = format!("fn main() {{ let result = {{ {code} }}; println!(\"{{}}\", result + more::value()); }}\n");
+        std::fs::write(dir.join("app.rs"), src).unwrap();
+        let mut session = Session::new(Options::default());
+        session.build_workspace(&crates, &target).unwrap();
+        assert_eq!(run(&target.join("app"), &dir, 0).0, expected);
+    };
+    build("dep::A.first()", "5\n");
+    build("let tmp = dep::A.first(); tmp + 3", "8\n");
+    let changed = "let tmp = dep::A.first(); tmp + dep::A.second()";
+    build(changed, "7\n");
+    std::fs::write(dir.join("dep.rs"), dep.replace("{ 2 }", "{ 7 }")).unwrap();
+    build(changed, "12\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The dependency bodies a crate's build reached none of are left out of its next build (session/bodies.rs): the
 /// output is the same; a body it then needs makes it build again with every body, and an error of its own is
 /// still the one shown
