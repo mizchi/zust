@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798326841797,
+  "lastUpdate": 1798326853055,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -632315,6 +632315,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/15d2a38a7e898bd99f642c8343d269df03301eac"
         },
         "date": 1798325334477,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ec4bba565d87b24db031cebda4246a3a85ecaf9e",
+          "message": "Keep inferred stream types for tuple callbacks and select non-callable impls (#2908)",
+          "timestamp": "2026-12-27T07:47:36+09:00",
+          "tree_id": "87ed5bf699812f37ed0ebc07ffab8262adfd2bfb",
+          "url": "https://github.com/mizchi/zust/commit/ec4bba565d87b24db031cebda4246a3a85ecaf9e"
+        },
+        "date": 1798326851285,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
