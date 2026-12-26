@@ -29,28 +29,52 @@ pub(super) fn candidates(src: &str) -> FxMap<u32, String> {
         .collect()
 }
 
-fn checksum(record: &[u8], object: &[u8]) -> [u8; 16] {
-    let mut h = KeyHasher::new();
-    h.add("message-record-2");
-    h.add(&crate::key::text_key(record));
-    h.add(&crate::key::text_key(object));
-    h.finish().to_le_bytes()
+/// Cover the entire object, but hash immutable code and data only once
+/// per edit. The second checksum changes the record and the interval
+/// containing the message slots. Never trust a saved hash of the object.
+struct Image {
+    fixed: KeyHasher,
+    range: std::ops::Range<usize>,
+}
+
+impl Image {
+    fn new(slots: &[(u32, usize)], object: &[u8]) -> Option<Self> {
+        let start = slots.iter().map(|&(_, at)| at).min()?;
+        let last = slots.iter().map(|&(_, at)| at).max()?;
+        let end = last.checked_add(acg::message_data(0, "").len())?;
+        let mut fixed = KeyHasher::new();
+        fixed.add("message-record-3");
+        fixed.add(&crate::key::text_key(object.get(..start)?));
+        fixed.add(&crate::key::text_key(object.get(end..)?));
+        Some(Self { fixed, range: start..end })
+    }
+
+    fn checksum(&self, record: &[u8], object: &[u8]) -> [u8; 16] {
+        let mut h = self.fixed.clone();
+        h.add(&crate::key::text_key(record));
+        h.add(&crate::key::text_key(&object[self.range.clone()]));
+        h.finish().to_le_bytes()
+    }
 }
 
 pub(super) fn save(op: &Path, fp: &str, src: &str, slots: &[(u32, usize)], obj: &[u8]) {
-    if slots.is_empty() {
-        return;
+    if let Some(image) = Image::new(slots, obj) {
+        save_record(op, fp, src, slots, obj, &image);
     }
-    let mut b = vec![0; 16];
+}
+
+fn save_record(op: &Path, fp: &str, src: &str, slots: &[(u32, usize)], obj: &[u8], image: &Image) {
+    use std::io::Write;
+    let mut b = Vec::with_capacity(18 + fp.len() + src.len() + slots.len() * 32);
+    b.resize(16, 0);
     b.extend_from_slice(fp.as_bytes());
     b.push(b'\n');
     for (line, offset) in slots {
-        b.extend_from_slice(format!("{line},{offset}").as_bytes());
-        b.push(b' ');
+        write!(&mut b, "{line},{offset} ").unwrap();
     }
     b.push(b'\n');
     b.extend_from_slice(src.as_bytes());
-    let sum = checksum(&b[16..], obj);
+    let sum = image.checksum(&b[16..], obj);
     b[..16].copy_from_slice(&sum);
     let _ = crate::fsw::write(op.with_extension("messages"), b);
 }
@@ -134,13 +158,14 @@ pub(super) fn update(
         return None;
     }
     let mut object = std::fs::read(op).ok()?;
-    if sum != checksum(record, &object) {
+    let image = Image::new(&slots, &object)?;
+    if sum != image.checksum(record, &object) {
         return None;
     }
     let from = acg::message_data(line, a);
     let to = acg::message_data(line, b);
     let data = object.get_mut(at..)?.get_mut(..from.len())?;
-    if data != from {
+    if data != from || data.len() != to.len() || at + data.len() > image.range.end {
         return None;
     }
     data.copy_from_slice(&to);
@@ -152,7 +177,7 @@ pub(super) fn update(
     }
     std::fs::remove_file(op.with_extension("fp")).ok()?;
     crate::fsw::replace(op.with_extension("obj-tmp"), op, &object).ok()?;
-    save(op, fp, src, &slots, &object);
+    save_record(op, fp, src, &slots, &object, &image);
     if let Some(precise) = fp2 {
         crate::fsw::write(op.with_extension("fp2"), precise).ok()?;
     }
@@ -162,6 +187,27 @@ pub(super) fn update(
 #[cfg(test)]
 mod tests {
     use super::direct_calls;
+
+    #[test]
+    fn message_checksum_covers_the_entire_object() {
+        let obj = vec![0; 1024];
+        let record = b"an input";
+        let slots = [(3, 40), (7, 480)];
+        let image = super::Image::new(&slots, &obj).unwrap();
+        let before = image.checksum(record, &obj);
+        for offset in [0, 39, 40, 132, 480, 562, 1023] {
+            let mut other = obj.clone();
+            other[offset] = 1;
+            let recomputed = super::Image::new(&slots, &other).unwrap().checksum(record, &other);
+            assert_ne!(recomputed, before, "{offset}");
+            if image.range.contains(&offset) {
+                assert_eq!(image.checksum(record, &other), recomputed);
+            }
+        }
+        assert_ne!(image.checksum(b"another input", &obj), before);
+        assert!(super::Image::new(&[(1, 1000)], &obj).is_none());
+        assert!(super::Image::new(&[(1, usize::MAX)], &obj).is_none());
+    }
 
     #[test]
     fn only_unambiguous_builtin_calls_can_skip_expansion() {
