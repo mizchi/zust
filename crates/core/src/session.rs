@@ -24376,7 +24376,12 @@ impl Session {
             if ii < pf && !a.prog.capture_migration_lints.is_empty() {
                 h.add(&a.prog.capture_migration_lints);
             }
-            if ii < pf && !a.prog.deny_unused_alloc.is_empty() {
+            // unused_allocation only diagnoses a method on a Box::new
+            // expression. Moving a lint scope below an unrelated edit
+            // must not invalidate every instantiated dependency body.
+            if ii < pf && !a.prog.deny_unused_alloc.is_empty()
+                && (inlines || item_names("new") || consts_name("new"))
+            {
                 h.add(&a.prog.deny_unused_alloc);
             }
             if ii < pf && !a.prog.unsafe_op_lints.is_empty() {
