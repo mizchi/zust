@@ -1188,6 +1188,19 @@ mod tests {
     }
 
     #[test]
+    fn module_aliases_ignore_collisions_in_other_crates() {
+        let library = "mod a { use std::thread; fn f() { thread::yield_now(); } }";
+        let other = "mod b { mod thread {} }";
+        let crates = ["a".to_string(), "b".to_string()];
+        for text in [format!("{library} {other}"), format!("{other} {library}")] {
+            assert_eq!(super::expand_module_aliases_with_spans(&text, &crates, None), None);
+        }
+        let same = "mod a { mod thread {} mod worker { use std::thread; fn f() { thread::yield_now(); } } }";
+        let expected = same.replace("thread::yield_now", "std::thread::yield_now");
+        assert_eq!(super::expand_module_aliases_with_spans(same, &crates, None), Some(expected));
+    }
+
+    #[test]
     fn crate_root_standard_aliases_do_not_leak_between_dependencies() {
         let src = "mod a { mod inside { type E = crate::sys::Error; } use std::io as sys; }\n                   mod b { use std::fs as sys; type F = crate::sys::File; }\n                   fn f() { use std::io as sys; let _ = crate::sys::Result; }";
         let out = qualify_crate_std_aliases(src, &["a".into(), "b".into()], &mut vec![]).unwrap();
@@ -1390,6 +1403,18 @@ mod tests {
     }
 
     #[test]
+    fn crate_level_globs_qualify_unit_arms_independently_of_sibling_enums() {
+        let dep = "pub mod dep {\nuse self::Rule::*;\npub enum Rule { None, Lower, Upper }\n\
+                   fn f(r: Rule) { match r { None | Lower => (), Upper => () } }\n}\n";
+        let sibling = "pub mod other { pub enum Kind { None, Different } }\n";
+        let names = ["dep", "other"].map(String::from);
+        let qualify = |src: &str| qualify_glob_variants_with_spans(src, &names, &mut vec![], None).unwrap();
+        let own = qualify(dep);
+        assert!(own.contains("None | self::Rule::Lower =>"), "{own}");
+        assert_eq!(qualify(&format!("{dep}{sibling}")), format!("{own}{sibling}"));
+    }
+
+    #[test]
     fn module_enum_glob_uses_its_own_declaration_and_scope() {
         let src = r#"
             mod other {
@@ -1546,6 +1571,20 @@ fn main() { dep::ready.run(); }
 
     /// `crate::io::Error` of a crate whose root has `use std::{error, io};` (flate2's gz module), beside another crate
     /// that declares a `mod io` of its own (zopfli's, in zip's graph): std's io for the first crate still
+    #[test]
+    fn prelude_variant_aliases_ignore_other_crates_type_names() {
+        let dep = "pub mod dep {\n\
+                   use Result::{Err as Stop, Ok as Next};\n\
+                   use Option::{None as Empty, Some as Have};\n\
+                   fn f() { Next(0); Stop(1); Have(2); let _ = Empty; }\n}";
+        let local = "pub mod app { pub enum Result { Ok(u8) } use Result::Ok as Make; fn g() { Make(0); } pub type Option = u8; }";
+        let got = super::flatten_modules_in(&format!("{local}\n{dep}"), &["app".into(), "dep".into()]).unwrap();
+        let own = super::flatten_modules_in(dep, &["dep".into()]).unwrap();
+        assert!(own.contains("std::result::Result::Ok(0)") && own.contains("std::option::Option::Some(2)"), "{own}");
+        assert!(got.ends_with(&own), "{got}");
+        assert!(!got.contains("app__g() { std::result"), "{got}");
+    }
+
     #[test]
     fn crate_std_alias_beside_another_crates_module_of_the_name() {
         let src = "mod flate2 {\n    use std::{error, io};\n    mod gz {\n        use crate::io::{ErrorKind, Error};\n        pub fn bad() -> Error { Error::new(ErrorKind::InvalidInput, \"x\") }\n    }\n}\nmod zopfli {\n    mod io {\n        pub struct Error;\n    }\n    use crate::io::Error;\n}\nfn main() {}\n";
@@ -1798,6 +1837,18 @@ mod caller {
                    mod user { use dep::dep; fn item() -> dep::Item { dep::Item } }";
         let out = flatten_modules_in(src, &["dep".into(), "user".into()]).unwrap();
         assert!(out.contains("fn user__item() -> dep__inner__dep__Item { dep__inner__dep__Item }"), "{out}");
+    }
+
+    #[test]
+    fn a_dependency_cannot_resolve_a_consumers_root_module() {
+        let src = "mod fmt { pub struct Result; }\n\
+                   pub mod dep { mod inner { use core::fmt; pub fn f() -> fmt::Result { loop {} } } }\n\
+                   pub mod other { pub struct Item; }\n\
+                   pub mod user { pub fn take(_: other::Item) {} }";
+        let names = ["dep", "other", "user"].map(String::from);
+        let got = super::flatten_modules_in(src, &names).unwrap();
+        assert!(got.contains("dep__inner__f() -> core::fmt::Result"), "{got}");
+        assert!(got.contains("user__take(_: other__Item)"), "{got}");
     }
 
     #[test]
@@ -2325,6 +2376,17 @@ fn dep__two<T>() -> u32 { fn imp<U>() -> u32 { fn imp() -> u32 { 5 } imp() } imp
         for v in 1..=5 {
             assert_eq!(own_names.iter().filter(|n| own.contains(&format!("fn {n}() -> u32 {{ {v} }}"))).count(), 1, "{v}\n{own}");
         }
+    }
+
+    #[test]
+    fn nested_derive_consts_keep_their_local_enum_names() {
+        let dep = "struct dep__S; const _: () = { const _: () = { impl dep__S { fn check() {} } \
+                   const _: () = { enum Field {} const _: () = { impl dep__Trait<Field> for dep__S {} }; }; } };";
+        let own = hoisted_in(dep, &["dep"]);
+        let all = hoisted_in(&format!("fn app__f() {{ fn helper() {{}} }}\n{dep}"), &["app", "dep"]);
+        let names = hoisted_names_of(&own, "Field");
+        assert_eq!(names.len(), 1, "{own}");
+        assert_eq!(names, hoisted_names_of(&all, "Field"), "{all}");
     }
 
     #[test]
@@ -3335,7 +3397,9 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
     });
     // (the cheap tests first: most sources have neither)
     let glob = memchr::memmem::find(src.as_bytes(), b"::*").is_some();
-    if !(glob || memchr::memmem::find(src.as_bytes(), b"::{").is_some()) || src.matches("enum").nth(1).is_none() || !glob && !type_list() {
+    // A module's self::Enum::* can qualify a unit match arm even
+    // when there is no second enum anywhere in the input.
+    if !src.contains("enum") || !glob && !type_list() {
         return None;
     }
     let s = src.as_bytes();
@@ -3415,7 +3479,8 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
     // (the dependency crate, `pub mod serde_core { .. }` at the top of a workspace source, around each token: a
     // dependency's text comes out the same whatever its dependent and that dependent's other dependencies declare)
     let crate_of = |k: usize| -> usize {
-        let mut o = brace_of[k];
+        // A module-level import passes its own opening brace here.
+        let mut o = if is_sym(k, b'{') { k } else { brace_of[k] };
         while o != usize::MAX && brace_of[o] != usize::MAX {
             o = brace_of[o];
         }
@@ -4543,7 +4608,7 @@ impl<'a> StableHoist<'a> {
                 h = (h ^ c as u64).wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
-        let (mut top_head, mut anon_const) = (0, false);
+        let mut anonymous = 0;
         for (depth, &o) in around.iter().rev().enumerate() {
             // (the head: back to the `;` / `{` / `}` before it, outside the parentheses and brackets of its own)
             let (mut j, mut d) = (o, 0i32);
@@ -4580,19 +4645,22 @@ impl<'a> StableHoist<'a> {
                 let t = &self.s[self.toks[k].1..self.toks[k].2];
                 feed(t);
                 of_crate |= self.toks[k].0 == 0 && (self.prefixes.iter().any(|p| t.starts_with(p)) || stable_hoisted(t));
-                if depth == 0 && k + 1 < o && t == b"const" && &self.s[self.toks[k + 1].1..self.toks[k + 1].2] == b"_" {
-                    anon_const = true;
+                if depth == anonymous && k + 1 < o && t == b"const" && &self.s[self.toks[k + 1].1..self.toks[k + 1].2] == b"_" {
+                    anonymous += 1;
                 }
                 k += 1;
             }
             feed(&[0xFF]);
-            if depth == 0 {
-                top_head = o;
-            }
         }
         // (an anonymous const's head names nothing, `const _: () = { fn check() { .. } };`: what its block holds
         // outside the blocks in it does, the heads of its items)
-        if !of_crate && anon_const {
+        // Derives can wrap an item in several anonymous consts. The
+        // outer one may contain nothing but the next const, so keep
+        // looking for the owning impl among their direct item heads.
+        for &top_head in around.iter().rev().take(anonymous) {
+            if of_crate {
+                break;
+            }
             let mut d = 0i32;
             for k in top_head..self.toks.len() {
                 match self.sym(k) {
@@ -5852,7 +5920,7 @@ pub fn opener_of(c: u8) -> u8 {
 }
 
 /// The tokens that name a member an `impl` / `trait` block declares, `impl S { fn len(&self) .. }` (hoist_parts_at)
-fn hoist_member_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<bool> {
+pub(crate) fn hoist_member_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<bool> {
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let mut m = vec![false; toks.len()];
     // (0: another block, 1: an impl's or trait's body, 2: a block within a header, a const argument's
@@ -9834,10 +9902,11 @@ fn rename_module_collisions_pass(
             if rest.len() > 1 && rest.last().is_some_and(|name| name == b"atomic") && trie.get(base, &rest[..1]).is_some() {
                 return None;
             }
-            if let Some(croot) = croot
-                && let Some(i) = trie.get(croot, rest)
-            {
-                return Some(i);
+            if let Some(croot) = croot {
+                // A wrapper can see sibling crates at the joined root,
+                // never a module of the consuming binary. In particular
+                // its own fmt import must not bind to the binary's mod fmt.
+                return trie.get(croot, rest).or_else(|| trie.get(ModTrie::ROOT, rest).filter(|&m| in_crate(m)));
             }
             base = ModTrie::ROOT;
         }
@@ -10789,9 +10858,9 @@ fn rename_module_collisions_pass(
                 continue;
             }
             // (a path from std's prelude enum under its bare name, `use Option::{self as State, None as Ended};`
-            //  (itertools'): `std::option::Option::..`, where the program defines no item of the name)
+            //  (itertools'): `std::option::Option::..`, where this crate defines no item of the name)
             let path = match path.first().map(|p| p.as_slice()) {
-                Some(r @ (b"Option" | b"Result")) if !def_set.iter().any(|(_, n)| *n == r) => {
+                Some(r @ (b"Option" | b"Result")) if !def_set.iter().any(|&(owner, n)| n == r && crate_root(owner) == crate_root(sc)) => {
                     let m: &[u8] = if r == b"Option" { b"option" } else { b"result" };
                     [vec![b"std".to_vec(), m.to_vec()], path].concat()
                 }
@@ -12213,7 +12282,7 @@ pub(crate) fn flatten_modules_paths_with_spans(
     }
     let std_alias = qualify_crate_std_aliases_with_spans(src, crates, fix, spans.as_deref_mut());
     let src = std_alias.as_deref().unwrap_or(src);
-    expand_module_aliases_with_spans(src, spans).or(std_alias)
+    expand_module_aliases_with_spans(src, crates, spans).or(std_alias)
 }
 
 /// The later passes of flatten_modules_fix_with_spans: the modules' names renamed where they collide, and the
@@ -12229,10 +12298,10 @@ pub(crate) fn flatten_modules_core_with_spans(
 /// module's path instead (`crate::arch::generic::memchr::Iter`), which the flattening of modules renames. None if
 /// there is none.
 pub fn expand_module_aliases(src: &str) -> Option<String> {
-    expand_module_aliases_with_spans(src, None)
+    expand_module_aliases_with_spans(src, &[], None)
 }
 
-fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> Option<String> {
+fn expand_module_aliases_with_spans(src: &str, crates: &[String], spans: Option<&mut MacroSpans>) -> Option<String> {
     if memchr::memmem::find(src.as_bytes(), b"mod").is_none() || memchr::memmem::find(src.as_bytes(), b"use").is_none() {
         return None;
     }
@@ -12249,9 +12318,19 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
     let mut blocks: Vec<(usize, usize)> = vec![];
     let mut stack: Vec<(usize, i32)> = vec![];
     let mut open: Vec<usize> = vec![];
+    // A module in another dependency cannot shadow a standard module
+    // in this one. Track the outer crate wrappers as disjoint intervals.
+    let mut wrapper = None;
+    let mut wrappers = Vec::new();
+    let mut local_modules = LSet::default();
     let mut depth = 0i32;
     for k in 0..toks.len() {
         if is_id(k) && tk(k) == b"mod" && is_id(k + 1) && is_sym(k + 2, b'{') {
+            if depth == 0 && crates.iter().any(|c| c.as_bytes() == tk(k + 1)) {
+                wrapper = Some(k + 2);
+            } else if !crates.is_empty() {
+                local_modules.insert((wrapper, tk(k + 1)));
+            }
             declared_in.push((tk(k + 1), open.last().copied()));
             stack.push((k + 2, depth + 1));
         } else if is_sym(k, b'{') {
@@ -12264,6 +12343,10 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             if stack.last().is_some_and(|&(_, d)| d == depth) {
                 let (o, _) = stack.pop().unwrap();
                 ranges.push((o, k));
+                if wrapper == Some(o) {
+                    wrappers.push((o, k));
+                    wrapper = None;
+                }
             }
             depth -= 1;
         }
@@ -12350,6 +12433,13 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         let (lo, hi) = sc.map_or((0, toks.len()), |(o, c)| (o + 1, c));
         // (the modules inside it do not see the name)
         let inner: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(o, c)| lo <= o && c < hi && Some((o, c)) != sc).collect();
+        let root = wrappers.get(wrappers.partition_point(|&(_, close)| close < k))
+            .filter(|&&(open, _)| open < k).map(|&(open, _)| open);
+        let local = |name: &[u8]| if crates.is_empty() {
+            declared_names.contains(name)
+        } else {
+            local_modules.contains(&(root, name))
+        };
         for (path, alias) in binds {
             let Some(last) = path.last() else { continue };
             if path.len() < 2 || matches!(alias.as_slice(), b"*" | b"_") {
@@ -12358,7 +12448,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             // The standard macro can share its name with the external `thread_local` crate.
             // Its import has no effect on paths in the type namespace.
             if matches!(path.as_slice(), [root, name] if root == b"std" && name == b"thread_local")
-                && !declared_in.iter().any(|&(name, _)| name == b"std")
+                && !local(b"std")
             {
                 continue;
             }
@@ -12367,7 +12457,10 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             // (and a name given to a module of std's that the program has none of, `use std::io as imp;`: only where the
             //  scope's own `use`s go on from it, a facade's `pub use self::imp::{Error, Write};` (serde_json's `io`),
             //  which the modules' resolution then follows to std's paths; elsewhere the name is resolved as before)
-            let declared = declared_names.contains(last.as_slice());
+            let declared = match path[0].as_slice() {
+                b"std" | b"core" | b"alloc" | b"super" | b"self" | b"crate" => local(last),
+                _ => declared_names.contains(last.as_slice()),
+            };
             let facade = !declared && alias != last && matches!(path[0].as_slice(), b"std" | b"core" | b"alloc");
             if path.first() == Some(last) || !(declared || facade) {
                 continue;

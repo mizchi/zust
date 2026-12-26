@@ -38,13 +38,22 @@ fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>
         let mut n = 0usize;
         let mut any = false;
         let mut j = k;
+        // Inside the enum body and const blocks, < and > may be
+        // comparisons or shifts in discriminants. Only a type list
+        // needs angle nesting to count its comma-separated fields.
+        let mut braces = 0usize;
         while j < toks.len() {
-            if is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{') || is_sym(j, b'<') {
+            if is_sym(j, b'{') {
+                braces += 1;
+            } else if is_sym(j, b'}') {
+                braces = braces.saturating_sub(1);
+            }
+            if is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{') || (braces == 0 && is_sym(j, b'<')) {
                 d += 1;
                 if d > 1 {
                     any = true;
                 }
-            } else if is_sym(j, b')') || is_sym(j, b']') || is_sym(j, b'}') || (is_sym(j, b'>') && !(j >= 1 && is_sym(j - 1, b'-'))) {
+            } else if is_sym(j, b')') || is_sym(j, b']') || is_sym(j, b'}') || (braces == 0 && is_sym(j, b'>') && !(j >= 1 && is_sym(j - 1, b'-'))) {
                 d -= 1;
                 if d == 0 {
                     return (if any { n + 1 } else { n }, j);
@@ -376,6 +385,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
     let has_const_edits = !repl.is_empty();
     let mut impls: Option<Vec<(usize, usize, String)>> = None;
     let mut tuple_variants = None;
+    let mut members = None;
     let mut alias_prim: crate::fxhash::FxMap<String, bool> = Default::default();
     let mut type_param: crate::fxhash::FxMap<String, bool> = Default::default();
     let mut k = 1;
@@ -732,7 +742,18 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                     (matches!(name, "Wrapping" | "Saturating" | "Reverse")
                         // (std's by its module in the source, `use core::num::Wrapping` / `std::cmp::Reverse`: not a
                         // program's own variant of the name, `use Mode::Reverse`)
-                        && src.contains(if name == "Reverse" { "cmp::" } else { "num::" })
+                        && call_argument
+                        && {
+                            // Macro output can separate the module and the
+                            // path separator. A dependent's unrelated num::
+                            // path must not decide how that import is read.
+                            let module = if name == "Reverse" { "cmp" } else { "num" };
+                            src.contains(if name == "Reverse" { "cmp::" } else { "num::" })
+                                || (0..toks.len().saturating_sub(3)).any(|i| {
+                                    tok(i) == module.as_bytes() && is_sym(i + 1, b':') && is_sym(i + 2, b':')
+                                        && tok(i + 3) == name.as_bytes()
+                                })
+                        }
                         && !ar.iter().any(|a| a.1 == *name)
                         // (nor any item of the program's of the name: a unit `struct Wrapping;`, a `fn Wrapping`)
                         && !toks.windows(2).any(|w| {
@@ -744,8 +765,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                             let head = src[..i].rsplit(|c: char| c == ';' || c == '{' || c == '}').next().unwrap_or("");
                             let path = head.trim_start().strip_prefix("use ").unwrap_or("");
                             !path.is_empty() && !path.contains("num") && !path.contains("cmp")
-                        })
-                        && call_argument)
+                        }))
                     .then_some(1)
                 }),
             (t, _) => first_of(t, name).or_else(|| {
@@ -755,9 +775,12 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                     .then_some(1)
                     .filter(|_| {
                         !ar.iter().any(|a| a.0 == t)
-                            && !toks.windows(2).any(|w| {
-                                w[0].0 == 0 && w[1].0 == 0 && &s[w[1].1..w[1].2] == t.as_bytes()
-                                    && matches!(&s[w[0].1..w[0].2], b"enum" | b"struct" | b"union" | b"type")
+                            // An associated type such as regex-syntax's
+                            // Interval::Bound does not shadow std::ops::Bound.
+                            && !toks.windows(2).enumerate().any(|(i, w)| {
+                                w[0].0 == 0 && w[1].0 == 0 && tok(i + 1) == t.as_bytes()
+                                    && (matches!(tok(i), b"enum" | b"struct" | b"union")
+                                        || tok(i) == b"type" && !members.get_or_insert_with(|| crate::lexer::hoist_member_decls(s, &toks))[i + 1])
                             })
                     })
             }),
@@ -1010,6 +1033,27 @@ mod tests {
     use super::rewrite_ctor_values;
 
     #[test]
+    fn associated_types_do_not_hide_standard_variant_constructors() {
+        let call = "fn f() { items.map(Bound::Included); }";
+        for prefix in ["trait Interval { type Bound; }", "impl Interval for A { type Bound = char; }"] {
+            let src = format!("{prefix} {call}");
+            assert_eq!(rewrite_ctor_values(&src, true), Some(src.replace("map(Bound::Included)", "map(|__c0| Bound::Included(__c0))")));
+        }
+        assert_eq!(rewrite_ctor_values(&format!("type Bound = Other; {call}"), true), None);
+    }
+
+    #[test]
+    fn spaced_wrapper_paths_in_macro_output() {
+        for (module, name) in [("num", "Wrapping"), ("num", "Saturating"), ("cmp", "Reverse")] {
+            let source = format!("pub use self :: core :: {module} :: {name} ; fn f() {{ items.map({name}); }}");
+            let expected = source.replace(&format!("map({name})"), &format!("map(|__c0| {name}(__c0))"));
+            assert_eq!(rewrite_ctor_values(&source, true), Some(expected));
+            let other = source.replace(module, "Mode");
+            assert_eq!(rewrite_ctor_values(&other, true), None);
+        }
+    }
+
+    #[test]
     fn const_constructor_rewrites_preserve_shared_inference_and_scope() {
         let call = "const fn build() -> Option<u8> { let x = { Some }(1); x }";
         assert_eq!(rewrite_ctor_values(call, false), Some(call.replace("{ Some }", "Some")));
@@ -1017,6 +1061,17 @@ mod tests {
             let text = format!("const fn build() {{ let f = Some; let a = f(1); {other} }}");
             let lowered = rewrite_ctor_values(&text, false).unwrap_or(text);
             assert!(lowered.contains("let a = f(1)"), "{lowered}");
+        }
+    }
+
+    #[test]
+    fn discriminant_shifts_do_not_hide_later_constructor_values() {
+        for value in ["1 << 2", "16 >> 2", "{ (1 < 2) as u8 }"] {
+            let src = format!("enum Flags {{ A = {value} }} enum Packet {{ Data(Result<u8, u8>) }} \
+                               fn f() {{ xs.fold(0, Add::add); ys.map(Packet::Data); }}");
+            let out = rewrite_ctor_values(&src, true).unwrap();
+            assert!(out.contains("xs.fold(0, (|__fv, __fw| __fv + __fw))"), "{out}");
+            assert!(out.contains("ys.map(|__c0| Packet::Data(__c0))"), "{out}");
         }
     }
 

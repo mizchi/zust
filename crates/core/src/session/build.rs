@@ -4699,14 +4699,12 @@ impl Session {
         let mut at = own_lines + 1;
         src.push('\n');
         let no_prune = std::env::var_os("ZUSTC_NO_DEP_PRUNE").is_some();
-        // (a dependency with a prepared interface (ZUSTC_RMETA) is pruned and its bodies left out as any other: its
-        // kept chunks' results are those of its whole interface, which may say more than the pruned text would
-        // (qualify_glob_variants: `Override::Inherit` where an enum pruning blanks shares the variant), the same
-        // items written out. Not with ZUSTC_RMETA_VERIFY, which compares those results with the full preparation of
-        // the same text: of the whole interface)
-        let rmeta_verify = std::env::var_os("ZUSTC_RMETA_VERIFY").is_some();
-        let with_rmeta: Vec<bool> = self.ws_rmeta.iter().map(Option::is_some).collect();
-        let whole = |j: usize| with_rmeta.get(j).copied().unwrap_or(false) && rmeta_verify;
+        // Compare the two preparations on the same whole interfaces. Keep
+        // that source separate: private members removed by pruning must
+        // stay hidden, and the build must still exercise body omission.
+        let mut verify = (std::env::var_os("ZUSTC_RMETA_VERIFY").is_some()
+            && deps.iter().any(|&j| self.ws_rmeta.get(j).is_some_and(Option::is_some)))
+            .then(|| (src.clone(), map.macro_spans.clone()));
         let mut ranges: Vec<(u32, u32, Vec<usize>, u32)> = vec![];
         let mut dep_fps: Vec<Option<Key>> = vec![];
         let mut dep_fns: Vec<bodies::DepFns> = vec![];
@@ -4719,7 +4717,7 @@ impl Session {
             let mut spans: Option<crate::macro_spans::MacroSpans> = None;
             let mut cuts = vec![];
             let t: &str = match (prune.1, prune.0.get(j).and_then(|x| x.as_ref())) {
-                (Some(reach), Some(its)) if !no_prune && !whole(j) => {
+                (Some(reach), Some(its)) if !no_prune => {
                     let mut keep = vec![false; its.len()];
                     for &(jj, k) in reach {
                         if jj == j {
@@ -4737,7 +4735,7 @@ impl Session {
             // (the bodies the record leaves out (session/bodies.rs), each fn placed as in the whole text: its place
             // stands for the same fn whatever the reach prunes out)
             let dropped;
-            let fp = (drop.is_some() && !whole(j)).then(|| bodies::text_fp(t0));
+            let fp = drop.is_some().then(|| bodies::text_fp(t0));
             let mut its_fns = bodies::DepFns::default();
             let t: &str = match (fp, drop) {
                 (Some(fp), Some(rec)) => {
@@ -4785,20 +4783,27 @@ impl Session {
                 map.segs.push((s + at - 1, f + f0, first));
             }
             map.files.extend(m.files.iter().cloned());
-            if let Some(joined) = &mut map.macro_spans {
-                // (a dependency whose spans are no contexts (expansion_contexts: proc-macro locations alone, for the
-                // places of diagnostics, as its own build read them) is joined as one without spans, its text in the
-                // root context of its edition: as when no crate of the build has contexts. Tens of thousands of
-                // expansions that change nothing, else carried through the preparation and its record)
-                if track_contexts {
-                    joined.append(src.len(), t.len(), effective_edition(&crates[j]), expansion_contexts(m).and(spans.as_ref().or(m.macro_spans.as_ref())));
+            let append = |src: &mut String, joined: &mut Option<crate::macro_spans::MacroSpans>,
+                          t: &str, spans: Option<&crate::macro_spans::MacroSpans>| {
+                if let Some(joined) = joined {
+                    // (a dependency whose spans are no contexts (expansion_contexts: proc-macro locations alone, for the
+                    // places of diagnostics, as its own build read them) is joined as one without spans, its text in the
+                    // root context of its edition: as when no crate of the build has contexts. Tens of thousands of
+                    // expansions that change nothing, else carried through the preparation and its record)
+                    if track_contexts {
+                        joined.append(src.len(), t.len(), effective_edition(&crates[j]), expansion_contexts(m).and(spans));
+                    }
+                    if let Some(spans) = spans {
+                        joined.append_proc_locations(src.len(), t.len(), at - 1, spans);
+                    }
                 }
-                if let Some(spans) = spans.as_ref().or(m.macro_spans.as_ref()) {
-                    joined.append_proc_locations(src.len(), t.len(), at - 1, spans);
-                }
+                src.push_str(t);
+                src.push('\n');
+            };
+            if let Some((text, joined)) = &mut verify {
+                append(text, joined, t0, m.macro_spans.as_ref());
             }
-            src.push_str(t);
-            src.push('\n');
+            append(&mut src, &mut map.macro_spans, t, spans.as_ref().or(m.macro_spans.as_ref()));
             let end = at + n_lines(t) + 1;
             ranges.push((at, end, vec![], crate_tag(&crates[j].name)));
             at = end;
@@ -4858,6 +4863,12 @@ impl Session {
         };
         self.sel.prep.rmeta = deps.iter().filter_map(|&j| self.ws_rmeta.get(j).cloned().flatten()).collect();
         self.sel.prep.rmeta_from = own_lines as usize;
+        if let Some((_, spans)) = &mut verify {
+            if !track_contexts && spans.as_ref().is_some_and(|s| !s.has_proc_locations()) {
+                *spans = None;
+            }
+        }
+        self.sel.prep.verify_source = verify;
         let expanded = |j: usize| self.ws_expanded.get(j).copied().unwrap_or(false);
         self.sel.prep.expanded = expanded(i) && deps.iter().all(|&j| expanded(j));
         src
@@ -6653,8 +6664,13 @@ impl Session {
         let mut interfaces = Vec::new();
         let mut pending = vec![];
         let mut par = self.opts.jobs.min(stale.len()).max(1);
-        if std::env::var_os("ZUSTC_RMETA").is_some() {
+        if std::env::var_os("ZUSTC_RMETA").is_some_and(|v| v != "0") {
             let t = now_ns();
+            // Workspace editor checks can keep the consumer's chunks
+            // between overlays as well as reading prepared dependencies.
+            if checking && self.record_types && self.ws_only.is_some() {
+                self.sel.prep.keep_from_first();
+            }
             self.ws_rmeta = vec![None; crates.len()];
             pending = vec![false; crates.len()];
             for &(i, _) in &stale {
