@@ -1,6 +1,6 @@
 # Performance
 
-The KPIs were measured <!-- measured -->2026-12-26, d9c1599<!-- /measured --> by CI on each push to main (bench.yml runs
+The KPIs were measured <!-- measured -->2026-12-26, ef00dce<!-- /measured --> by CI on each push to main (bench.yml runs
 `bench/ci_bench.py`, then `scripts/update_readme.py` writes them here and their summary in the
 [README](README.md#speed)). Times come from shared GitHub Actions runners and vary by about ±20%; the instruction
 counts (valgrind) do not. How to measure a change yourself: [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -13,19 +13,19 @@ In parentheses: the instruction count (valgrind), which does not vary with the r
 <!-- auto:kpi -->
 | KPI | gen1000 | gen5000 |
 |---|---:|---:|
-| cold build | 102 ms | 417 ms |
-| no-op build | 0.8 ms (0.5 M) | 0.8 ms (0.5 M) |
-| build after editing one function | 5.8 ms (160.8 M) | 9.5 ms (4.2 M) |
-| `check` | 1 ms (781.7 M) | 1 ms (3896.3 M) |
+| cold build | 132 ms | 543 ms |
+| no-op build | 0.9 ms (0.5 M) | 0.8 ms (0.5 M) |
+| build after editing one function | 7.2 ms (161.3 M) | 10.7 ms (3.8 M) |
+| `check` | 1 ms (784.7 M) | 1 ms (3912.6 M) |
 | build cache on disk | 66.6 KiB | 284.2 KiB |
 | binary | 325.5 KiB | 1559.8 KiB |
-| cold build peak RSS | 49.2 MiB | 101.4 MiB |
+| cold build peak RSS | 47.7 MiB | 97.7 MiB |
 
 | zust-analyzer (zustc's own sources) | |
 |---|---:|
-| p50: definition, hover, completion, references, rename | 1.00 ms / 0.98 ms / 3.51 ms / 75.76 ms / 3.74 ms |
-| startup until indexed | 382 ms |
-| peak RSS | 378.3 MiB |
+| p50: definition, hover, completion, references, rename | 0.99 ms / 1.14 ms / 2.63 ms / 91.78 ms / 2.43 ms |
+| startup until indexed | 415 ms |
+| peak RSS | 411.9 MiB |
 <!-- /auto:kpi -->
 
 Every change is also measured on its own with `python3 bench/kpi_track.py`, so that small increases that add up stay
@@ -39,6 +39,34 @@ item boundaries in `<output>.front` (about 3 MiB for gen5000). A decimal initial
 structure can reuse that split. The crates edit changes a plain print literal. Native development builds can update
 its private object data using `.messages` metadata and relink. Changes to formatting, other code or dependencies
 still go through the compiler.
+
+### Measuring startup on x86-64 Linux
+
+On a warm cache, processing a no-op build can take fewer instructions than starting the dynamic loader.
+To measure the cost of starting a statically linked compiler, build this optional variant from the repository root.
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo rustc --release --locked --target x86_64-unknown-linux-musl --bin zustc -- -C relocation-model=static
+compiler=target/x86_64-unknown-linux-musl/release/zustc
+file "$compiler"
+```
+
+This produces a non-PIE compiler, so its executable code has a fixed load address. Keep the default build when
+you need a position-independent executable. The flag applies only to the compiler binary. Compiling and linking
+programs with it still requires the usual [host tools](README.md#requirements).
+
+To compare instructions, run the following commands with each compiler, using a separate temporary directory
+for each run. The first invocation populates the cache. The second measures the same command with a warm cache.
+
+```sh
+work=$(mktemp -d)
+python3 bench/gen.py 5000 > "$work/main.rs"
+"$compiler" "$work/main.rs" -o "$work/app"
+valgrind --tool=cachegrind --cachegrind-out-file="$work/counts" "$compiler" "$work/main.rs" -o "$work/app"
+```
+
+The dashboard uses the standard release build in `target/release`. Its measurements include that build's startup costs.
 
 ## Against rustc, every week (real crates and apps included)
 

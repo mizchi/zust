@@ -408,14 +408,33 @@ impl FileIndex {
 
     fn index(text: String, module: Vec<String>, library: bool) -> FileIndex {
         let toks = tokenize_compact(text.as_bytes());
-        let syms = crate::symbols::scan(&text, &toks);
-        let mut defs = vec![];
+        let mut idents: FxMap<String, Vec<u32>> = FxMap::default();
+        if !library { idents.reserve(toks.len() / 20); }
+        let mut imports = Vec::new();
+        let mut derives = Vec::new();
+        let syms = crate::symbols::scan_with(&text, &toks, |i, a, b| {
+            if library && !matches!(b - a, 3 | 6) { return; }
+            let name = &text[a..b];
+            match name {
+                "use" => imports.push(i),
+                "derive" => derives.push(i as u32),
+                _ => {}
+            }
+            if !library {
+                if let Some(ids) = idents.get_mut(name) {
+                    ids.push(i as u32);
+                } else {
+                    idents.insert(name.to_string(), vec![i as u32]);
+                }
+            }
+        });
+        let mut defs = Vec::with_capacity(syms.len());
         // (the containers and module paths are shared: since one is held for each definition of libraries and large workspaces)
-        fn walk(text: &str, v: &[Symbol], owner: &str, container: &Arc<str>, module: &Arc<[String]>, outer: &[String], out: &mut Vec<Def>) {
+        fn walk(text: &str, v: Vec<Symbol>, owner: &str, container: &Arc<str>, module: &Arc<[String]>, outer: &[String], out: &mut Vec<Def>) {
             for s in v {
                 // (an `extern "C" { .. }` block: the declarations inside are items of this level as they are)
                 if s.kind == SymKind::Extern {
-                    walk(text, &s.children, owner, container, module, outer, out);
+                    walk(text, s.children, owner, container, module, outer, out);
                     continue;
                 }
                 // (type parameter names: a type alias's own, a struct / enum / union's own, and for a field / variant those of the owner type)
@@ -427,7 +446,7 @@ impl FileIndex {
                 };
                 {
                     out.push(Def {
-                        name: s.name.clone(),
+                        name: s.name,
                         kind: s.kind,
                         owner: if s.kind == SymKind::Impl { String::new() } else { owner.to_string() },
                         container: container.clone(),
@@ -447,7 +466,7 @@ impl FileIndex {
                             SymKind::Variant => owner.to_string(),
                             _ => String::new(),
                         },
-                        params: params.clone(),
+                        params,
                         fnret: if matches!(s.kind, SymKind::Function | SymKind::Method) {
                             fn_bounds(&s.detail)
                         } else if s.kind == SymKind::Struct {
@@ -483,40 +502,25 @@ impl FileIndex {
                 if s.children.is_empty() {
                     continue;
                 }
-                let c: Arc<str> = Arc::from(s.name.as_str());
+                let parent = out.last().unwrap();
+                let c: Arc<str> = Arc::from(parent.name.as_str());
                 match s.kind {
-                    SymKind::Impl => walk(text, &s.children, &impl_self(&s.name), &c, module, &[], out),
+                    SymKind::Impl => walk(text, s.children, &impl_self(&c), &c, module, &[], out),
                     SymKind::Module => {
                         let mut m = module.to_vec();
-                        m.push(s.name.clone());
-                        walk(text, &s.children, "", &c, &Arc::from(m), &[], out);
+                        m.push(parent.name.clone());
+                        walk(text, s.children, "", &c, &Arc::from(m), &[], out);
                     }
                     // (items in a fn body: items without an owner)
-                    SymKind::Function | SymKind::Method => walk(text, &s.children, "", &c, module, &[], out),
-                    _ => walk(text, &s.children, &s.name, &c, module, &params, out),
+                    SymKind::Function | SymKind::Method => walk(text, s.children, "", &c, module, &[], out),
+                    _ => {
+                        let params = parent.params.clone();
+                        walk(text, s.children, &c, &c, module, &params, out);
+                    }
                 }
             }
         }
-        walk(&text, &syms, "", &Arc::from(""), &Arc::from(module.clone()), &[], &mut defs);
-        let mut idents: FxMap<String, Vec<u32>> = FxMap::default();
-        let mut imports = Vec::new();
-        let mut derives = Vec::new();
-        for (i, t) in toks.iter().enumerate() {
-            if t.0 != 0 { continue; }
-            let name = &text[t.1 as usize..t.2 as usize];
-            match name {
-                "use" => imports.push(i),
-                "derive" => derives.push(i as u32),
-                _ => {}
-            }
-            if !library {
-                if let Some(ids) = idents.get_mut(name) {
-                    ids.push(i as u32);
-                } else {
-                    idents.insert(name.to_string(), vec![i as u32]);
-                }
-            }
-        }
+        walk(&text, syms, "", &Arc::from(""), &Arc::from(module.clone()), &[], &mut defs);
         let mut f = FileIndex { lines: Default::default(), positions: Default::default(), locals: Default::default(), text, lib: false, in_src: true, krate: 0, module, defs, toks, idents, uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], impls: vec![], derives: vec![], inactive: vec![], features: None };
         (f.uses, f.use_at) = f.collect_uses(&imports, false).into_iter().map(|(a, b, c)| ((a, b), c)).unzip();
         let public = f.collect_uses(&imports, true);
@@ -661,7 +665,15 @@ impl FileIndex {
         self.names = names;
         let li = self.lines.take().unwrap_or_else(|| LineIndex::new(&self.text));
         for d in self.defs.iter_mut() {
-            let (a, b) = (li.pos(&self.text, d.start), li.pos(&self.text, d.end));
+            let a = li.pos(&self.text, d.start);
+            // Most definition names are ASCII identifiers on a single
+            // line. Reuse their starting position to get the end.
+            let b = if li.start(a.0 + 1).is_none_or(|next| d.end < next)
+                && self.text.get(d.start..d.end).is_some_and(str::is_ascii) {
+                (a.0, a.1 + (d.end - d.start) as u32)
+            } else {
+                li.pos(&self.text, d.end)
+            };
             d.pos = [a.0, a.1, b.0, b.1];
         }
         self.locals.get_mut().unwrap().clear();
@@ -1996,7 +2008,8 @@ struct LastItem {
     // With no item boundary in this range, the enclosing generics and
     // module are the same. Locals and import sites still need checking.
     scope: std::ops::Range<usize>,
-    paths: FxMap<(String, String), Option<Vec<Loc>>>,
+    path_name: String,
+    paths: FxMap<String, Option<Vec<Loc>>>,
     name: String,
     module: Vec<String>,
     targets: Vec<Loc>,
@@ -2107,10 +2120,10 @@ fn in_cfg_pred(f: &FileIndex, k: usize) -> bool {
 
 fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Option<&mut LastItem>) -> Vec<Loc> {
     let f = ws[file];
-    let name = f.tok(k).to_string();
+    let name = f.tok(k);
     let start = f.toks[k].1 as usize;
     // (built-in types have no definition)
-    if PRIMS.contains(&name.as_str()) {
+    if PRIMS.contains(&name) {
         return vec![];
     }
     // (names in a cfg predicate (the test of `#[cfg(test)]`, `cfg!(unix)`) refer to nothing (as in rust-analyzer))
@@ -2124,8 +2137,8 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
     }
     // (a crate name `std::..` / `extern crate x;`: the start of that crate's root file (as in rust-analyzer))
     if (f.before_path(k) && !f.after_path(k)) || (k >= 2 && f.tok(k - 1) == "crate" && f.tok(k - 2) == "extern") {
-        if !f.defs.iter().any(|d| d.name == name && d.kind == SymKind::Module) {
-            if let Some(r) = crate_root(ws, &name) {
+        if !f.defs_named(name).any(|i| f.defs[i].kind == SymKind::Module) {
+            if let Some(r) = crate_root(ws, name) {
                 return vec![Loc { file: r, start: 0, end: 0 }];
             }
         }
@@ -2133,7 +2146,7 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
     // (visible definitions: libraries, the files under src, and this file)
     // A macro call `name!(..)` / `a::name!(..)`: macros only (`vec!` is not `mod vec`, `format!` is not `fn format`)
     if f.sym(k + 1, b'!') && !f.sym(k + 2, b'=') && !(k >= 1 && f.sym(k - 1, b'.')) {
-        let c: Vec<(usize, &Def)> = named(ws, file, &*name).into_iter().filter(|(_, d)| d.kind == SymKind::Macro && d.owner.is_empty()).collect();
+        let c: Vec<(usize, &Def)> = named(ws, file, name).into_iter().filter(|(_, d)| d.kind == SymKind::Macro && d.owner.is_empty()).collect();
         if !c.is_empty() {
             // (this file's macro_rules! first)
             let here: Vec<(usize, &Def)> = c.iter().copied().filter(|x| x.0 == file).collect();
@@ -2144,25 +2157,26 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
     if k >= 1 && f.sym(k - 1, b'.') && !(k >= 2 && f.sym(k - 2, b'.')) {
         let call = f.sym(k + 1, b'(') || (f.before_path(k) && f.sym(k + 3, b'<'));
         let kinds: &[SymKind] = if call { &[SymKind::Method] } else { &[SymKind::Field] };
-        let owner = k.checked_sub(2).and_then(|r| expr_type(ws, file, r, 0)).filter(|t| !type_head(t).is_empty() && type_head(t) != "_");
+        let owner = k.checked_sub(2).and_then(|r| expr_type(ws, file, r, 0)).filter(|t| !matches!(head_name(t), "" | "_"));
         let (mut owners, concrete) = owner.as_ref().map(|o| owners_of2(ws, file, o)).unwrap_or_default();
         // (if the receiver type is a type parameter `T`, the methods of the traits of its bounds (`impl<T: Clone>` / `where T: Clone`))
         if let Some(o) = owner.as_deref() {
             owners.extend(f.param_bounds(start, strip_ref(o)));
         }
-        let c: Vec<(usize, &Def)> = named(ws, file, &*name).into_iter().filter(|(_, d)| kinds.contains(&d.kind) && (owner.is_none() || owners.contains(&d.owner))).collect();
+        let c: Vec<(usize, &Def)> = named(ws, file, name).into_iter().filter(|(_, d)| kinds.contains(&d.kind) && (owner.is_none() || owners.contains(&d.owner))).collect();
         let mut c = prefer_concrete(c, &concrete);
         // (impls of another type with the same name (an impl of slice's `Split<'a, T, P>` for str's `Split<'a, P>`): if some have a matching number of type parameters,
         // the impls that do not match are dropped)
         if let Some(o) = owner.as_deref() {
+            let head = head_name(o);
             let n = targs(strip_ref(o)).len();
-            let fits = |d: &Def| !d.container.starts_with("impl") || d.owner != type_head(o) || targs(impl_self_full(&d.container)).len() == n;
-            if n > 0 && c.iter().any(|x| x.1.owner == type_head(o) && fits(x.1)) || c.iter().any(|x| x.1.owner == "__str_pat_iter") {
+            let fits = |d: &Def| !d.container.starts_with("impl") || d.owner != head || targs(impl_self_full(&d.container)).len() == n;
+            if n > 0 && c.iter().any(|x| x.1.owner == head && fits(x.1)) || c.iter().any(|x| x.1.owner == "__str_pat_iter") {
                 c.retain(|x| fits(x.1));
             }
             // (the methods of str's `Split<'a, P>` (1 type parameter) are the ones inside a core macro (not `io::Split<B>`))
             if n == 1 && c.iter().any(|x| x.1.owner == "__str_pat_iter") {
-                c.retain(|x| x.1.owner == "__str_pat_iter" || x.1.owner != type_head(o));
+                c.retain(|x| x.1.owner == "__str_pat_iter" || x.1.owner != head);
             }
         }
         // (the ones on both the receiver type and its Deref target (`String::len` and `str::len`): the one closer to the receiver)
@@ -2178,14 +2192,14 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
         }
         // (methods made by derive: if there is no candidate whose owner is a concrete type, the derive name rather than the library trait's declaration)
         if owner.is_some() && !c.iter().any(|x| concrete.contains(&x.1.owner)) {
-            if let Some(l) = derive_method(ws, file, &concrete, &name) {
+            if let Some(l) = derive_method(ws, file, &concrete, name) {
                 return vec![l];
             }
         }
         if c.is_empty() && owner.is_some() {
             // (methods of the traits of blanket impls: `"x".to_string()`)
             let bl = blanket_traits(ws, file, false);
-            c = named(ws, file, &*name).into_iter().filter(|(_, d)| kinds.contains(&d.kind) && bl.contains(&d.owner)).collect();
+            c = named(ws, file, name).into_iter().filter(|(_, d)| kinds.contains(&d.kind) && bl.contains(&d.owner)).collect();
         }
         if owner.is_none() {
             // (when the receiver type is unknown, only when it is the only one, libraries included)
@@ -2195,12 +2209,14 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
     }
     // A path `Q::name`
     if f.after_path(k) && k >= 3 && f.ident(k - 3) {
-        let q = f.tok(k - 3).to_string();
-        let mut q = if q == "Self" { f.enclosing_owner(off).unwrap_or(q) } else { q };
+        use std::borrow::Cow;
+        let qualifier = f.tok(k - 3);
+        let mut q = if qualifier == "Self" { f.enclosing_owner(off) } else { None }
+            .map_or(Cow::Borrowed(qualifier), Cow::Owned);
         // (the default of `T { .., ..Default::default() }` is T's)
         if (q == "Default" && name == "default") && k >= 5 && f.sym(k - 4, b'.') && f.sym(k - 5, b'.') {
             if let Some(t) = f.struct_lit_at(k - 5) {
-                q = if t == "Self" { f.enclosing_owner(off).unwrap_or(t) } else { t };
+                q = Cow::Owned(if t == "Self" { f.enclosing_owner(off).unwrap_or(t) } else { t });
             }
         }
         // (the default of `T { field: Default::default() }` is the field type's)
@@ -2208,22 +2224,32 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
             if let Some(t) = f.struct_lit_at(k - 5) {
                 let field = f.tok(k - 5);
                 if let Some(ty) = named(ws, file, field).into_iter().map(|x| x.1).find(|d| d.kind == SymKind::Field && d.owner == t).map(|d| type_head(&d.ty)).filter(|h| !h.is_empty()) {
-                    q = ty;
+                    q = Cow::Owned(ty);
                 }
             }
         }
-        if !matches!(q.as_str(), "crate" | "super" | "self") {
+        if !matches!(&*q, "crate" | "super" | "self") {
             let result = if let Some(cache) = last.as_deref_mut() {
-                cache.paths.entry((q, name.clone())).or_insert_with_key(|(q, name)| path_def(ws, file, q, name)).clone()
+                if cache.path_name != name {
+                    name.clone_into(&mut cache.path_name);
+                    cache.paths.clear();
+                }
+                if let Some(found) = cache.paths.get(&*q) {
+                    found.clone()
+                } else {
+                    let result = path_def(ws, file, &q, name);
+                    cache.paths.insert(q.into_owned(), result.clone());
+                    result
+                }
             } else {
-                path_def(ws, file, &q, &name)
+                path_def(ws, file, &q, name)
             };
             if let Some(locs) = result { return locs; }
         }
     }
     // `self::` / `super::` (at the start of a path): that module
     if (name == "self" || name == "super") && f.before_path(k) {
-        let mut segs = vec![name.as_str()];
+        let mut segs = vec![name];
         let mut j = k;
         while j >= 3 && f.after_path(j) && matches!(f.tok(j - 3), "self" | "super") {
             j -= 3;
@@ -2251,7 +2277,7 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
     }
     // The Name of `#[derive(Name)]` is the derive macro
     if f.in_derive(k) {
-        let c: Vec<(usize, &Def)> = named(ws, file, &*name).into_iter().filter(|(_, d)| d.kind == SymKind::Macro).collect();
+        let c: Vec<(usize, &Def)> = named(ws, file, name).into_iter().filter(|(_, d)| d.kind == SymKind::Macro).collect();
         return prefer_ws(ws, c, file);
     }
     // (the x of `let x` / `let mut x` is itself)
@@ -2269,7 +2295,7 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
         if let Some(t) = f.struct_lit_at(k) {
             let t = if t == "Self" { f.enclosing_owner(off).unwrap_or(t) } else { t };
             let (os, _) = owner_split(ws, file, &t);
-            let c: Vec<(usize, &Def)> = named(ws, file, &*name).into_iter().filter(|(_, d)| d.kind == SymKind::Field && os.contains(&d.owner)).collect();
+            let c: Vec<(usize, &Def)> = named(ws, file, name).into_iter().filter(|(_, d)| d.kind == SymKind::Field && os.contains(&d.owner)).collect();
             return prefer_ws(ws, c, file);
         }
     }
@@ -2279,7 +2305,7 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
     }
     // A local
     if !f.after_path(k) {
-        if let Some(b) = f.local(k, &name) {
+        if let Some(b) = f.local(k, name) {
             return vec![Loc { file, start: (f.toks[b].1 as usize), end: (f.toks[b].2 as usize) }];
         }
     }
@@ -2292,7 +2318,7 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
     }
     // A type parameter (the T of `fn f<T>(x: T)` / `impl<T> S<T>`)
     if name.starts_with(|c: char| c.is_ascii_uppercase()) && !f.after_path(k) {
-        if let Some(g) = f.generic_param(start, &name) {
+        if let Some(g) = f.generic_param(start, name) {
             return vec![Loc { file, start: f.toks[g].1 as usize, end: f.toks[g].2 as usize }];
         }
     }
@@ -2307,13 +2333,13 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
         if cache.name == name && cache.module == here {
             return cache.targets.clone();
         }
-        let targets = item_defs(ws, file, &here, &name, None);
-        cache.name = name;
+        let targets = item_defs(ws, file, &here, name, None);
+        name.clone_into(&mut cache.name);
         cache.module = here;
         cache.targets = targets.clone();
         return targets;
     }
-    item_defs(ws, file, &here, &name, import)
+    item_defs(ws, file, &here, name, import)
 }
 
 // None leaves the caller to try re-exports and imports at the use site.
@@ -2777,7 +2803,7 @@ fn with_prefix(f: &FileIndex, s: usize, e: usize, t: String) -> String {
                 let x = t.trim();
                 if let Some(r) = x.strip_prefix("&mut ").or_else(|| x.strip_prefix('&')).or_else(|| x.strip_prefix("*const ")).or_else(|| x.strip_prefix("*mut ")) {
                     r.trim().to_string()
-                } else if matches!(type_head(x).as_str(), "Box" | "Rc" | "Arc") && !x.starts_with('&') {
+                } else if matches!(head_name(x), "Box" | "Rc" | "Arc") && !x.starts_with('&') {
                     targs(x).into_iter().next().unwrap_or_else(|| x.to_string())
                 } else {
                     x.to_string()
@@ -3157,13 +3183,17 @@ fn strip_ref(t: &str) -> &str {
 
 /// The head name of a type as written (`&'a mut a::Vec<T>` → Vec, `impl Iterator<..>` → Iterator, `[T]` / `[T; N]` → `[T]`, a tuple → empty)
 pub fn type_head(t: &str) -> String {
+    head_name(t).to_owned()
+}
+
+fn head_name(t: &str) -> &str {
     let t = strip_ref(t);
     if t.starts_with('[') {
-        return "[T]".to_string();
+        return "[T]";
     }
     let end = t.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(t.len());
     let p = &t[..end];
-    p.rsplit("::").next().unwrap_or("").to_string()
+    p.rsplit("::").next().unwrap_or("")
 }
 
 /// The type arguments (`HashMap<K, V>` → [K, V], `[T]` / `[T; N]` → [T], lifetimes removed)
@@ -3301,7 +3331,7 @@ fn expand(ws: &[&FileIndex], file: usize, t: &str) -> Vec<String> {
         let qual = strip_ref(&cur).split('<').next().unwrap_or("").rsplit("::").nth(1).map(|s| s.to_string());
         let nargs = targs(&cur).len();
         // (even if the right-hand side is a type of the same name, an alias with a different number of type parameters (`io::Result<T>` = `Result<T, Error>`) is expanded)
-        let aliases: Vec<(usize, &Def)> = named(ws, file, &h).into_iter().filter(|(_, d)| d.kind == SymKind::TypeAlias && d.owner.is_empty() && !d.ty.is_empty() && (type_head(&d.ty) != h || targs(&d.ty).len() != d.params.len())).collect();
+        let aliases: Vec<(usize, &Def)> = named(ws, file, &h).into_iter().filter(|(_, d)| d.kind == SymKind::TypeAlias && d.owner.is_empty() && !d.ty.is_empty() && (head_name(&d.ty) != h || targs(&d.ty).len() != d.params.len())).collect();
         // (without a qualifier, only the ones whose number of type parameters matches: `Result<X, Y>` is the enum Result, not the alias `io::Result<T>`)
         // (without a qualifier, the ones visible from the use site: in the order same file, same crate, workspace)
         let kr = ws[file].krate;
@@ -3313,7 +3343,7 @@ fn expand(ws: &[&FileIndex], file: usize, t: &str) -> Vec<String> {
                 Some(a) => a,
                 None => break,
             }
-        } else if let Some(tg) = assoc_type(ws, file, strip_ref(&cur), "Deref", "Target").filter(|tg| type_head(tg) != h && !tg.is_empty()) {
+        } else if let Some(tg) = assoc_type(ws, file, strip_ref(&cur), "Deref", "Target").filter(|tg| head_name(tg) != h && !tg.is_empty()) {
             // (the Deref target, e.g. of `impl Deref for PathBuf { type Target = Path; }`)
             tg
         } else {
@@ -3691,7 +3721,7 @@ fn owners_of2(ws: &[&FileIndex], file: usize, t: &str) -> (Vec<String>, Vec<Stri
     let mut v: Vec<String> = vec![];
     let mut c: Vec<String> = vec![];
     for x in expand(ws, file, t) {
-        let (all, nc) = owner_split(ws, file, &type_head(&x));
+        let (all, nc) = owner_split(ws, file, head_name(&x));
         for (i, o) in all.into_iter().enumerate() {
             if i < nc && !c.contains(&o) {
                 c.push(o.clone());
@@ -3741,7 +3771,7 @@ fn qualify_local_type(ws: &[&FileIndex], file: usize, d: &Def, t: String) -> Str
 }
 
 fn member_def0<'a>(ws: &[&'a FileIndex], file: usize, o: &str, name: &str, kinds: &[SymKind]) -> Option<(String, &'a Def)> {
-    let os = owner_names(ws, file, &type_head(o));
+    let os = owner_names(ws, file, head_name(o));
     let kr = ws[file].krate;
     // (workspace ones first. Libraries in lib_rank order)
     let _ = kr;
@@ -3757,7 +3787,7 @@ fn member_def0<'a>(ws: &[&'a FileIndex], file: usize, o: &str, name: &str, kinds
                 let mismatch = d.container.starts_with("impl") && targs(impl_self_full(&d.container)).len() != targs(o).len();
                 // (for a receiver without type parameters (serde_json's `map::Iter`), impls of a type with the same name that needs type parameters (slice's `Iter<'a, T>`) are
                 // not used: trait methods (`Iterator::find`) first)
-                (*lib, targs(o).is_empty() && mismatch, d.owner != type_head(o), mismatch, if *lib { lib_rank(d) } else { 0 })
+                (*lib, targs(o).is_empty() && mismatch, d.owner != head_name(o), mismatch, if *lib { lib_rank(d) } else { 0 })
             })
             .map(|x| x.1)
     };
@@ -3766,7 +3796,7 @@ fn member_def0<'a>(ws: &[&'a FileIndex], file: usize, o: &str, name: &str, kinds
         Some(d) => d,
         None if kinds.contains(&SymKind::Method) => {
             for x in expand(ws, file, o).into_iter().skip(1) {
-                if let Some(d) = find(&owner_names(ws, file, &type_head(&x))) {
+                if let Some(d) = find(&owner_names(ws, file, head_name(&x))) {
                     return Some((def_subst(d, &x, &d.ty), d));
                 }
             }
@@ -3777,15 +3807,15 @@ fn member_def0<'a>(ws: &[&'a FileIndex], file: usize, o: &str, name: &str, kinds
     // (a receiver of an alias `type Cur = Option<..>` is expanded up to the owner type before replacing. An alias with the same name as the owner
     // `io::Result<T>` (= `Result<T, Error>`) is also expanded until it matches the number of the impl's type parameters)
     let arity_differs = || d.container.starts_with("impl") && targs(impl_self_full(&d.container)).len() != targs(o).len();
-    if d.owner == type_head(o) && arity_differs() {
+    if d.owner == head_name(o) && arity_differs() {
         let n = targs(impl_self_full(&d.container)).len();
-        if let Some(x) = expand(ws, file, o).into_iter().skip(1).find(|x| type_head(x) == d.owner && targs(x).len() == n) {
+        if let Some(x) = expand(ws, file, o).into_iter().skip(1).find(|x| head_name(x) == d.owner && targs(x).len() == n) {
             let x = if o.starts_with('&') && !x.starts_with('&') { format!("&{x}") } else { x };
             return Some((def_subst(d, &x, &d.ty), d));
         }
     }
-    if d.owner != type_head(o) && d.container.starts_with("impl") {
-        if let Some(x) = expand(ws, file, o).into_iter().skip(1).find(|x| type_head(x) == d.owner) {
+    if d.owner != head_name(o) && d.container.starts_with("impl") {
+        if let Some(x) = expand(ws, file, o).into_iter().skip(1).find(|x| head_name(x) == d.owner) {
             let x = if o.starts_with('&') && !x.starts_with('&') { format!("&{x}") } else { x };
             return Some((def_subst(d, &x, &d.ty), d));
         }
@@ -3816,7 +3846,7 @@ fn def_subst(d: &Def, o: &str, s: &str) -> String {
     // (the impl's type parameters not determined by the self type (the B of `impl<B, I, F> Iterator for Map<I, F>`): if the receiver is an iterator,
     // its element type (usually Item in an Iterator impl))
     // (an impl's name does not have the type parameters of `impl<..>`, so they are recognized as names of 1 uppercase letter)
-    if d.container.starts_with("impl") && d.container.contains("Iterator for ") && is_iter_head(&type_head(o)) {
+    if d.container.starts_with("impl") && d.container.contains("Iterator for ") && is_iter_head(head_name(o)) {
         // (from the declared type before substitution: so as not to mix them up with the user's types like `D`)
         let mut unbound: Vec<String> = d.ty.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| w.len() == 1 && w.starts_with(|c: char| c.is_ascii_uppercase()) && !params.iter().any(|p| p == w)).map(|w| w.to_string()).collect();
         unbound.dedup();
@@ -3848,7 +3878,7 @@ fn expr_type(ws: &[&FileIndex], file: usize, k: usize, depth: u32) -> Option<Str
     }
     if f.sym(k, b'?') && k >= 1 {
         let t = expr_type(ws, file, k - 1, depth + 1)?;
-        return expand(ws, file, &t).iter().find_map(|t| match type_head(t).as_str() {
+        return expand(ws, file, &t).iter().find_map(|t| match head_name(t) {
             "Option" | "Result" => targs(t).into_iter().next(),
             _ => None,
         });
@@ -4399,7 +4429,7 @@ fn binding_type(ws: &[&FileIndex], file: usize, b: usize, depth: u32) -> Option<
         let e = expr_end(f, eq + 1, true)?;
         let t = expr_type(ws, file, e, depth + 1)?;
         let t = expand(ws, file, &t).into_iter().last().unwrap_or(t);
-        let mut ty = match (type_head(&t).as_str(), wrap) {
+        let mut ty = match (head_name(&t), wrap) {
             ("Option", "Some") | ("Result", "Ok") => targs(&t).into_iter().next(),
             ("Result", "Err") => targs(&t).into_iter().nth(1),
             _ => None,
@@ -4457,7 +4487,7 @@ fn binding_type(ws: &[&FileIndex], file: usize, b: usize, depth: u32) -> Option<
         if let Some(e) = expr_end(f, b + 2, false) {
             if let Some(t) = expr_type(ws, file, e, depth + 1) {
                 // (ones whose element is unknown like `let mut v = vec![];` / `Vec::new()`: from a later `v.push(x)` / `v = EXPR`)
-                let bare = targs(&t).is_empty() && matches!(type_head(&t).as_str(), "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "Option");
+                let bare = targs(&t).is_empty() && matches!(head_name(&t), "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "Option");
                 // (the lifetime `'_` is not a hole)
                 if t.replace("'_", "").contains('_') || bare {
                     if let Some(r) = refine_by_use(ws, file, b, &t, depth) {
@@ -5053,6 +5083,26 @@ mod tests {
         }
         assert!(lookups.workspace_names.is_some());
         assert!(WORKSPACE_NAMES.with(|n| n.borrow().is_none()));
+    }
+
+    #[test]
+    fn library_definition_positions_match_source_in_utf16() {
+        let src = "mod α {\n/* 🌏 */ pub struct Point<T> { pub x: T, pub 名前: T }\n\
+                   impl<T> Point<T> { pub fn get(&self) { fn nested() {} } }\n\
+                   pub use some::Point as Alias;\n}\n";
+        let full = FileIndex::new(src.into(), vec![]);
+        let lib = FileIndex::library(src.into(), vec![]);
+        assert_eq!(lib.defs.len(), full.defs.len());
+        for name in ["α", "Point", "x", "名前", "get", "nested"] {
+            assert!(lib.defs.iter().any(|d| d.name == name), "{name}");
+        }
+        for (a, b) in lib.defs.iter().zip(&full.defs) {
+            assert_eq!(a.name, b.name);
+            let start = full.lines().pos(src, b.start);
+            let end = full.lines().pos(src, b.end);
+            assert_eq!(a.pos, [start.0, start.1, end.0, end.1], "{}", a.name);
+        }
+        assert_eq!(lib.use_syms, full.use_syms);
     }
 
     #[test]
@@ -5992,7 +6042,7 @@ fn method_call_type_at(ws: &[&FileIndex], file: usize, o: &str, name: &str, op: 
     // (iterators whose element type is known (`Split` / `RSplit` / slice's `Iter` ..): the Iterator trait's declaration (`Option<Self::Item>`) first.
     // Their impls are inside core macros and not visible, or an impl of another type with the same name (slice's `RSplit`) would be picked up)
     let from_trait = || -> Option<(String, Vec<(u8, String, String, String)>)> {
-        if !is_iter_head(&type_head(o)) || iter_item(o).is_none() {
+        if !is_iter_head(head_name(o)) || iter_item(o).is_none() {
             return None;
         }
         let (_, d) = named(ws, file, name).into_iter().find(|(_, d)| d.kind == SymKind::Method && matches!(d.owner.as_str(), "Iterator" | "DoubleEndedIterator" | "ExactSizeIterator") && !d.container.starts_with("impl"))?;

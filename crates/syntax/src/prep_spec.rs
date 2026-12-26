@@ -1175,13 +1175,117 @@ pub(crate) fn reusable_docs(
     predict_doc_attrs(rec, made, src, spans).is_ok_and(|doc| doc == *predicted)
 }
 
+/// In an expanded workspace the added line is passed on unchanged to
+/// parsing, type checking and code generation. Restrict the new tokens to
+/// a discarded decimal literal or a call through an unshadowed std path.
+/// No binding, item, macro, constructor or user type can be introduced.
+fn isolated_statement(src: &str, start: usize, end: usize, own: usize, crates: &[String]) -> Option<()> {
+    let line = src.get(start..end)?.strip_suffix('\n')?;
+    if line.len() > 512 || line.contains(['\n', '\r']) || !plain_lines(line) {
+        return None;
+    }
+    let expr = line.trim().strip_prefix("let _")?.trim_start().strip_prefix('=')?
+        .trim().strip_suffix(';')?.trim_end();
+    let mut root = None;
+    let decimal = if let Some((path, args)) = expr.split_once('(') {
+        let mut words = path.trim_end().split("::");
+        let krate = words.next()?;
+        if !matches!(krate, "std" | "core") || crates.iter().any(|k| k == krate) {
+            return None;
+        }
+        let name = |x: &str| x.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && !crate::lexer::is_keyword(x.as_bytes()) && !x.contains("__")
+            && x.bytes().all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit());
+        let (module, function) = (words.next()?, words.next()?);
+        if !name(module) || !name(function) || words.next().is_some() {
+            return None;
+        }
+        // A new final segment cannot refer to an item renamed by
+        // flattening, hoisting, or constructor disambiguation.
+        let b = src.as_bytes();
+        let matches = memchr::memmem::Finder::new(function.as_bytes());
+        if matches.find(&b[..start]).is_some() || matches.find(&b[end..]).is_some() {
+            return None;
+        }
+        root = Some(krate.as_bytes());
+        args.strip_suffix(')')?.trim()
+    } else {
+        expr
+    };
+    let digits = decimal.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 || !matches!(&decimal[digits..], "" | "i8" | "u8" | "i16" | "u16" | "i32" | "u32" | "i64" | "u64" | "i128" | "u128" | "isize" | "usize") {
+        return None;
+    }
+
+    // Prove this is the first statement of an actual file-level fn.
+    // Check the whole enclosing crate for aliases and glob imports,
+    // including imports that occur later in the same block.
+    let bytes = src.as_bytes();
+    let b = bytes.get(..line_offset(bytes, own)?)?;
+    let tokens = crate::lexer::tokenize_text(b);
+    let word = |i: usize| tokens.get(i).map_or(&[][..], |&(_, a, z)| &b[a..z]);
+    let at = start + line.len() - line.trim_start().len();
+    let k = tokens.partition_point(|&(_, p, _)| p < at);
+    if k < 5 || tokens.get(k)? != &(0, at, at + 3) || word(k - 1) != b"{" || word(k - 2) != b")"
+        || word(k - 3) != b"(" || tokens[k - 4].0 != 0 || word(k - 5) != b"fn" {
+        return None;
+    }
+    let mut stack = Vec::new();
+    let mut importing = false;
+    for (i, &(kind, _, _)) in tokens.iter().enumerate() {
+        if i == k - 5 && !stack.is_empty() {
+            return None;
+        }
+        let token = word(i);
+        if token == b"use" {
+            importing = stack.is_empty() || stack.as_slice() == [k - 1];
+        }
+        if token == b";" { importing = false; }
+        if let Some(root) = root {
+            if importing && token == b"*" { return None; }
+            if kind == 0 && token.strip_prefix(b"r#").unwrap_or(token) == root
+                && (word(i + 1) != b":" || word(i + 2) != b":" || importing && i > 0 && word(i - 1) != b"use")
+            {
+                return None;
+            }
+        }
+        match token {
+            b"{" | b"(" | b"[" => stack.push(i),
+            b"}" | b")" | b"]" => { stack.pop()?; }
+            _ => {}
+        }
+    }
+    stack.is_empty().then_some(())
+}
+
+pub(crate) fn reusable_statement(
+    rec: &PrepRecord, key: u64, src: &str, spans: Option<&MacroSpans>, scope_lines: Option<usize>,
+    predicted: &Predicted, crates: &[String], own: usize,
+) -> bool {
+    let previous = match scope_lines {
+        Some(n) if n == own && n > 1 => n - 1,
+        None => usize::MAX,
+        _ => return false,
+    };
+    if own < 2 || key != rec.key || rec.pure_lines != Some(previous)
+        || rec.input.len() >= src.len() || src.len() - rec.input.len() > 513 { return false; }
+    let (a, b) = (rec.input.as_bytes(), src.as_bytes());
+    let p = common_prefix(a, b);
+    let Some(start) = memchr::memrchr(b'\n', &b[..p]).map(|i| i + 1) else { return false };
+    let end = start + (b.len() - a.len());
+    if a[start..] != b[end..] || crate::newlines::count(&a[..start]) >= own - 1
+        || isolated_statement(src, start, end, own, crates).is_none() { return false; }
+    let made = Made { text: &rec.text, fix: &rec.fix, spans: rec.spans_out.as_ref(), scope: rec.scope.as_deref() };
+    predict_lines(rec, made, src, spans, false).is_ok_and(|r| r == *predicted)
+}
+
 pub(crate) fn verify_docs(
     src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<MacroSpans>, scope_lines: Option<usize>, prediction: &Predicted,
 ) {
     let mut fix = vec![];
     let (p, clear) = recorded(|| crate::prep::prep_full_staged(src, crates, &mut fix, cfg, spans.as_mut(), scope_lines, true, None));
     let real = real_of(p, fix, spans);
-    assert!(clear && same_as(&real, prediction), "internal: doc attribute replay differs from full preparation");
+    assert!(clear && same_as(&real, prediction), "internal: reused preparation differs from full preparation");
 }
 
 fn chars(b: &[u8]) -> usize {
@@ -1750,6 +1854,50 @@ mod tests {
             assert!(!at_item(before, head), "{before:?}");
         }
         assert!(!at_item("", "# [derive (Clone ) ] # [attr ( [x] "));
+    }
+
+    #[test]
+    fn prepare_a_new_statement_without_changing_the_rest_of_the_crate() {
+        let crates = vec!["dep".to_string()];
+        let src = "fn run() {\n    let x = 1;\n}\npub mod dep {\n    pub fn noop() { fn nested() {} nested(); }\n}\n";
+        let mut memo = crate::prep::PrepMemo::default();
+        memo.expanded = true;
+        memo.spec_keep = true;
+        memo.rmeta_from = 3;
+        memo.spec_compiler = 7;
+        crate::prep::prep(src, &crates, &mut vec![], None, &mut memo).unwrap();
+        let rec = memo.spec_new.unwrap();
+        for line in ["let _ = 10u64;", "let _ = core::convert::identity(19);", "let _ = std::hint::black_box(32usize);"] {
+            let changed = src.replace("    let x", &format!("    {line}\n    let x"));
+            let prediction = predict(&rec, rec.key, &changed, None).unwrap();
+            assert!(reusable_statement(&rec, rec.key, &changed, None, None, &prediction, &crates, 4), "{line}");
+            verify_docs(&changed, &crates, None, None, None, &prediction);
+            assert!(!reusable_statement(&rec, rec.key + 1, &changed, None, None, &prediction, &crates, 4));
+        }
+    }
+
+    #[test]
+    fn isolated_statements_require_an_unambiguous_path_and_function() {
+        let stmt = "let _ = std::hint::test_call(7u8);\n";
+        let check = |before: &str, line: &str, after: &str, deps: &[String]| {
+            let src = format!("{before}fn run() {{\n{line}{after}}}\n");
+            let start = src.find(line).unwrap();
+            isolated_statement(&src, start, start + line.len(), src.lines().count(), deps).is_some()
+        };
+        assert!(check("", stmt, "", &[]));
+        assert!(check("use std::io;\n", stmt, "", &[]));
+        for before in ["mod std {}\n", "use x as std;\n", "use x::std::{self};\n", "use x::{std::{self}};\n", "use x::*;\n",
+                       "fn test_call(_: u8) {}\n", "mod m {\n", "invoke! {\n", "/*\n", "const S: &str = r#\"\n"] {
+            assert!(!check(before, stmt, "", &[]), "{before}");
+        }
+        assert!(!check("", stmt, "use stuff::*;\n", &[]));
+        assert!(!check("", stmt, "use x::std;\n", &[]));
+        assert!(!check("", stmt, "let _ = test_call();\n", &[]));
+        assert!(!check("", stmt, "", &["std".to_owned()]));
+        for line in ["let value = 1;\n", "let _ = x::y::z(7);\n", "let _ = std::fmt::format!(3);\n",
+                     "let _ = std::mem::f(x);\n", "let _ = 1; use z;\n", "let _ = 0x1;\n", "let _ = 1.5;\n"] {
+            assert!(!check("", line, "", &[]), "{line}");
+        }
     }
 
     #[test]

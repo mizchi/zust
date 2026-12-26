@@ -1030,8 +1030,9 @@ fn spec_prep(
     let key = crate::prep_spec::key(memo.spec_compiler, crates, cfg, memo.expanded, scope_lines.is_some(), spans.is_some());
     let spans_in = spans.as_deref().cloned();
     let can_reuse = |r: &crate::prep_spec::PrepRecord, predicted: &crate::prep_spec::Predicted, raw: Option<&str>| {
-        let docs = !crate::prep_spec::reusable(r, key, src, spans_in.as_ref(), scope_lines, predicted);
-        if docs && (!memo.expanded || !crate::prep_spec::reusable_docs(r, key, src, spans_in.as_ref(), scope_lines, predicted)) {
+        let needs_check = !crate::prep_spec::reusable(r, key, src, spans_in.as_ref(), scope_lines, predicted);
+        let statement = needs_check && memo.expanded && crate::prep_spec::reusable_statement(r, key, src, spans_in.as_ref(), scope_lines, predicted, crates, memo.rmeta_from);
+        if needs_check && !statement && (!memo.expanded || !crate::prep_spec::reusable_docs(r, key, src, spans_in.as_ref(), scope_lines, predicted)) {
             return false;
         }
         if ["ZUSTC_PREP_VERIFY", "ZUSTC_PREP_EXPAND_VERIFY", "ZUSTC_PREP_SPLIT_VERIFY", "ZUSTC_PREP_SPEC_MISS",
@@ -1040,8 +1041,8 @@ fn spec_prep(
         {
             return false;
         }
-        if docs {
-            // A documentation string can contain the words looked up by std_renames.
+        if needs_check {
+            // Documentation and inserted paths can contain names std_renames looks up.
             // Confirm that pass independently when the input itself was a prediction.
             if let Some(raw) = raw && std_renames(raw).as_deref().unwrap_or(raw) != src {
                 return false;
@@ -1051,10 +1052,23 @@ fn spec_prep(
             }
         }
         if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
-            if docs { eprintln!("prep: reused doc preparation"); }
+            if statement { eprintln!("prep: reused statement preparation"); }
+            else if needs_check { eprintln!("prep: reused doc preparation"); }
             else { eprintln!("prep: reused verified preparation"); }
         }
         true
+    };
+    // If the insertion moves the line boundary, save the new verified
+    // input so that subsequent edits do not inherit an earlier delta.
+    // Intermediate forms are valid only for their original input.
+    let updated = |rec: &crate::prep_spec::PrepRecord, predicted: &crate::prep_spec::Predicted, renames| {
+        (memo.spec_keep && rec.input.len() != src.len() && crate::prep_spec::spans_recordable(predicted.spans.as_ref())).then(|| {
+            crate::prep_spec::PrepRecord {
+                key, pure_lines: Some(scope_lines.unwrap_or(usize::MAX)), input: src.to_owned(), spans_in: spans_in.clone(),
+                text: predicted.text.clone(), fix: predicted.fix.clone(), spans_out: predicted.spans.clone(), scope: predicted.scope.clone(),
+                mid: None, renames, mid0: None,
+            }
+        })
     };
     // (std_renames' result predicted (guess_renamed), and the preparation of that prediction: src is it)
     if let Some(guess) = memo.spec_guess.take() {
@@ -1066,7 +1080,8 @@ fn spec_prep(
         }
         memo.module_scope_source = predicted.scope.clone();
         let text = predicted.text.clone();
-        if rec.as_ref().is_some_and(|r| can_reuse(r, &predicted, Some(&guess.raw))) {
+        if let Some(r) = rec.as_ref() && can_reuse(r, &predicted, Some(&guess.raw)) {
+            memo.spec_new = updated(r, &predicted, None);
             return Ok(text);
         }
         let (tokens, rx) = std::sync::mpsc::channel();
@@ -1096,6 +1111,7 @@ fn spec_prep(
         memo.module_scope_source = predicted.scope.clone();
         let text = predicted.text.clone();
         if can_reuse(&rec, &predicted, None) {
+            memo.spec_new = updated(&rec, &predicted, renames);
             return Ok(text);
         }
         let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());

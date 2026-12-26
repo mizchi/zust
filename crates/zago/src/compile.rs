@@ -179,14 +179,14 @@ pub fn plan(g: &Graph, o: &BuildOpts) -> R<Vec<CrateSpec>> {
 /// plan, and each test crate: its index in the crates, its label (`pkg (lib)`, `pkg (bin x)`, `pkg (test x)`), and
 /// whether it has the harness (`harness = false`: no)
 pub fn plan_labeled(g: &Graph, o: &BuildOpts) -> R<(Vec<CrateSpec>, Vec<(usize, String, bool, String)>)> {
-    plan_keeping(g, o, None)
+    plan_keeping(g, o, None, false)
 }
 
 /// The plan of a check from an editor (zust-analyzer): plan_labeled, with the crates' own errors kept as `zago check`
 /// keeps them, (crate, error)
 pub fn plan_for_check(g: &Graph, o: &BuildOpts) -> R<(Vec<CrateSpec>, Vec<(usize, String, bool, String)>, Vec<(String, String)>)> {
     let mut errs = vec![];
-    let (crates, labels) = plan_keeping(g, o, Some(&mut errs))?;
+    let (crates, labels) = plan_keeping(g, o, Some(&mut errs), false)?;
     Ok((crates, labels, errs))
 }
 
@@ -480,12 +480,29 @@ fn library_names<'a>(g: &Graph, nodes: impl Iterator<Item = &'a Node>) -> (BTree
     (lib_names, used_names)
 }
 
+/// Walk the topologically ordered target libraries. A proc macro's
+/// stub is absent here, so we also exclude anything depending on it,
+/// directly or transitively. Do not speculate on local code or archives.
+fn independent_libraries(libraries: &[CrateSpec]) -> Vec<CrateSpec> {
+    let mut ready = BTreeSet::new();
+    let mut early = Vec::new();
+    for c in libraries {
+        if c.shared && c.lib && c.exe.is_none() && c.native_archives.is_empty()
+            && c.deps.iter().all(|d| ready.contains(d.as_str()))
+        {
+            ready.insert(c.name.as_str());
+            early.push(c.clone());
+        }
+    }
+    early
+}
+
 /// A single cold target can have many proc macros behind the same
 /// host libraries. Build their executables in the same session so the
 /// compiler only needs each resolved host node (and the bridge) once.
 /// Existing targets use their independent worker stamps and caches.
 fn prebuild_workers(
-    bs: &mut Runner<'_>, o: &BuildOpts, pms: &[Node], deps: &Store, built: &mut BTreeMap<Node, Artifact>,
+    bs: &mut Runner<'_>, o: &BuildOpts, pms: &[Node], deps: &Store, built: &mut BTreeMap<Node, Artifact>, libraries: &[CrateSpec],
 ) -> R<()> {
     let parent = bs.out.join("proc-macro-workers");
     if bs.store.is_some() || parent.exists() || o.release {
@@ -592,7 +609,25 @@ fn prebuild_workers(
     }
     let out = parent.join("shared");
     std::fs::create_dir(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    Session::new(opts).build_workspace(&all, &out)?;
+    if opts.jobs >= 4 && !o.no_cache && !libraries.is_empty() && !bs.out.join(".zago-units").exists()
+        && let Ok(mut target) = session_opts(o, &bs.out)
+        && target.module_writer.is_none()
+        && let early = independent_libraries(libraries)
+        && early.len() >= 3
+    {
+        // Both builds still need enough jobs for their own dependencies.
+        // Leave at least half to the workers, and bound speculative work.
+        let mut host = opts;
+        target.jobs = (host.jobs / 2).min(4);
+        host.jobs -= target.jobs;
+        let dest = workspace_dir(&bs.out, &early);
+        if o.time {
+            eprintln!("  prebuilding {} independent libraries with {} jobs alongside {} host jobs", early.len(), target.jobs, host.jobs);
+        }
+        Session::new(host).build_workspace_with_seed(&all, &out, target, &early, &dest)?;
+    } else {
+        Session::new(opts).build_workspace(&all, &out)?;
+    }
     let generated: Vec<_> = all.iter().filter(|c| !c.lib || c.name == "proc_macro").map(|c| c.root.as_path()).collect();
     if o.time {
         eprintln!("  built {} proc-macro workers together: {:.2} ms", workers.len(), started.elapsed().as_secs_f64() * 1000.0);
@@ -812,7 +847,7 @@ pub fn active_packages(g: &Graph, o: &BuildOpts) -> R<(Target, Target, Vec<usize
     Ok((host, target, selected, r))
 }
 
-fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, String)>>) -> R<(Vec<CrateSpec>, Vec<(usize, String, bool, String)>)> {
+fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, String)>>, build: bool) -> R<(Vec<CrateSpec>, Vec<(usize, String, bool, String)>)> {
     let (host, target, selected, r) = active_packages(g, o)?;
     r.check_sources(g)?;
     // (the target side, dependencies first)
@@ -970,6 +1005,44 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             test: false,
         });
     }
+    // Make library specs available to the host build before adding
+    // the worker stubs. Their final order in the plan stays the same.
+    let mut libraries = Vec::new();
+    let mut node_of: Vec<Node> = vec![];
+    for &n in &order {
+        let pk = &g.pkgs[n.0];
+        let Some(lib) = &pk.m.lib else { continue };
+        let (cfgs, env) = build_script::zustc_library_env(pk, &lib.name, bs_out.get(&n), &target);
+        let (mut deps, aliases) = deps_of(g, &r, &lib_names, n, false);
+        if pm_api && uses_proc_macro(&lib.path) {
+            deps.push("proc_macro".into());
+        }
+        node_of.push(n);
+        libraries.push(CrateSpec {
+            name: lib_names[&n.0].clone(),
+            root: lib.path.clone(),
+            display: display(&lib.path),
+            lib: true,
+            edition: Some(parse_edition(&lib.edition)?),
+            deps,
+            aliases,
+            features: r.nodes[&n].features.iter().cloned().collect(),
+            exe: (target.triple == "wasm32-unknown-unknown" && o.bins.is_empty()
+                && selected.contains(&n.0) && lib.crate_types.iter().any(|kind| kind == "cdylib"))
+                .then(|| lib.name.clone()),
+            cfgs,
+            env,
+            native_archives: bs_out.get(&n).map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
+            proc_macro: None,
+            proc_macro_key: None,
+            derive_helpers: vec![],
+            // (a registry package's sources do not change: its crate may come from the store shared by projects)
+            shared: pk.source.is_some(),
+            // (and its lints fail nothing, as cargo's `--cap-lints allow` for a package that is not a path one)
+            cap_lints: pk.source.is_some(),
+            test: false,
+        });
+    }
     if !pms.is_empty() {
         if !native_pms {
             crate::fresh::stop();
@@ -990,7 +1063,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
         });
         let mut built_workers = BTreeMap::new();
         if let Some(deps) = &worker_deps
-            && let Err(e) = prebuild_workers(&mut bs, o, &pms, deps, &mut built_workers)
+            && let Err(e) = prebuild_workers(&mut bs, o, &pms, deps, &mut built_workers, if build { &libraries } else { &[] })
             && (o.time || o.verbose)
         {
             eprintln!("  retrying proc-macro workers individually: {e}");
@@ -1116,42 +1189,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
         }
     }
     let n_stubs = crates.len();
-    // (the node of each crate after the stubs)
-    let mut node_of: Vec<Node> = vec![];
-    for &n in &order {
-        let pk = &g.pkgs[n.0];
-        let Some(lib) = &pk.m.lib else { continue };
-        let (cfgs, env) = build_script::zustc_library_env(pk, &lib.name, bs_out.get(&n), &target);
-        let (mut deps, aliases) = deps_of(g, &r, &lib_names, n, false);
-        if pm_api && uses_proc_macro(&lib.path) {
-            deps.push("proc_macro".into());
-        }
-        node_of.push(n);
-        crates.push(CrateSpec {
-            name: lib_names[&n.0].clone(),
-            root: lib.path.clone(),
-            display: display(&lib.path),
-            lib: true,
-            edition: Some(parse_edition(&lib.edition)?),
-            deps,
-            aliases,
-            features: r.nodes[&n].features.iter().cloned().collect(),
-            exe: (target.triple == "wasm32-unknown-unknown" && o.bins.is_empty()
-                && selected.contains(&n.0) && lib.crate_types.iter().any(|kind| kind == "cdylib"))
-                .then(|| lib.name.clone()),
-            cfgs,
-            env,
-            native_archives: bs_out.get(&n).map_or_else(Vec::new, |output| output.native_archives(&pk.m.dir)),
-            proc_macro: None,
-            proc_macro_key: None,
-            derive_helpers: vec![],
-            // (a registry package's sources do not change: its crate may come from the store shared by projects)
-            shared: pk.source.is_some(),
-            // (and its lints fail nothing, as cargo's `--cap-lints allow` for a package that is not a path one)
-            cap_lints: pk.source.is_some(),
-            test: false,
-        });
-    }
+    crates.extend(libraries);
     // (the requested binaries, over all the selected packages)
     let mut found: Vec<&String> = vec![];
     for &m in &selected {
@@ -1571,7 +1609,7 @@ pub fn check(g: &Graph, o: &BuildOpts) -> R<Vec<CrateCheck>> {
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let _lock = build_script::lock_file(&out.join(".zago-lock"))?;
     let mut errs = vec![];
-    let (crates, _) = plan_keeping(g, o, Some(&mut errs))?;
+    let (crates, _) = plan_keeping(g, o, Some(&mut errs), false)?;
     let mut s = Session::new(session_opts(o, &out)?);
     let units = workspace_dir(&out, &crates);
     prepare_workspace(&units, &[]);
@@ -1586,7 +1624,7 @@ pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
     // (one zago build at a time in a target directory, as cargo locks its build directory: the OUT_DIR a build script
     //  filled stays the one this build's crates read)
     let _lock = build_script::lock_file(&out.join(".zago-lock"))?;
-    let (crates, labels) = plan_labeled(g, o)?;
+    let (crates, labels) = plan_keeping(g, o, None, true)?;
     if o.verbose {
         let ws = ws_text(&crates);
         let p = out.join("zago-ws.txt");

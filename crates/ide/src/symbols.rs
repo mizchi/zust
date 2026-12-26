@@ -91,7 +91,7 @@ struct Scan<'a> {
     src: &'a str,
     s: &'a [u8],
     t: &'a [Tok],
-    braces: Vec<usize>,
+    braces: Vec<u32>,
     statements: Vec<usize>,
 }
 
@@ -119,8 +119,11 @@ impl Scan<'_> {
     /// If unclosed, up to before the next item that starts at a line start (no indentation) (end - 1 if none)
     fn close(&self, k: usize, end: usize) -> usize {
         let brace = self.sym(k, b'{');
-        if brace && self.braces[k] < end {
-            return self.braces[k];
+        if brace {
+            let close = self.braces[k] as usize;
+            if close != 0 && close < end {
+                return close;
+            }
         }
         let mut d = 0i32;
         let mut j = k;
@@ -262,11 +265,12 @@ impl Scan<'_> {
             if j >= end {
                 break;
             }
-            let kw = self.text(j).to_vec();
+            let kw = self.text(j);
             let named = |kind: SymKind, nk: usize, e: usize, detail: String, children: Vec<Symbol>| -> Symbol {
                 let (na, nb) = if nk < self.t.len() { (self.start(nk), self.end(nk)) } else { (self.start(j), self.end(j)) };
                 Symbol {
-                    name: String::from_utf8_lossy(&self.s[na..nb]).into_owned(),
+                    name: self.src.get(na..nb).map(str::to_owned)
+                        .unwrap_or_else(|| String::from_utf8_lossy(&self.s[na..nb]).into_owned()),
                     kind,
                     detail,
                     start: self.start(start),
@@ -277,7 +281,7 @@ impl Scan<'_> {
                     in_macro: false,
                 }
             };
-            let next = match kw.as_slice() {
+            let next = match kw {
                 b"fn" if self.ident(j + 1) => {
                     let e = self.item_end(j, end, true);
                     // (Signature: up to before the body's `{` or `;`)
@@ -654,7 +658,8 @@ impl Scan<'_> {
             if self.ident(j) && self.sym(j + 1, b':') && j + 2 < e {
                 let (na, nb) = (self.start(j), self.end(j));
                 out.push(Symbol {
-                    name: String::from_utf8_lossy(&self.s[na..nb]).into_owned(),
+                    name: self.src.get(na..nb).map(str::to_owned)
+                        .unwrap_or_else(|| String::from_utf8_lossy(&self.s[na..nb]).into_owned()),
                     kind: SymKind::Field,
                     detail: self.join(j + 2, e - 1),
                     start: self.start(start),
@@ -683,7 +688,8 @@ impl Scan<'_> {
                     self.fields(j + 2, self.close(j + 1, end), &mut ch);
                 }
                 out.push(Symbol {
-                    name: String::from_utf8_lossy(&self.s[na..nb]).into_owned(),
+                    name: self.src.get(na..nb).map(str::to_owned)
+                        .unwrap_or_else(|| String::from_utf8_lossy(&self.s[na..nb]).into_owned()),
                     kind: SymKind::Variant,
                     detail: String::new(),
                     start: self.start(start),
@@ -705,19 +711,31 @@ pub fn document_symbols(src: &str) -> Vec<Symbol> {
 }
 
 pub(crate) fn scan(src: &str, t: &[Tok]) -> Vec<Symbol> {
+    scan_with(src, t, |_, _, _| {})
+}
+
+/// Visit identifiers while indexing matching braces. FileIndex also
+/// needs these offsets for imports, derives and workspace references.
+pub(crate) fn scan_with(src: &str, t: &[Tok], mut ident: impl FnMut(usize, usize, usize)) -> Vec<Symbol> {
     // The outer module, an impl, its methods and their nested items
     // otherwise walk the same function bodies repeatedly. Match braces
     // independently of parentheses, just as close() does on incomplete code.
     let s = src.as_bytes();
-    let mut braces = vec![usize::MAX; t.len()];
+    // A closing brace always follows its opener. Zero can represent a
+    // missing match without filling every slot with a sentinel.
+    let mut braces = vec![0u32; t.len()];
     let mut stack = vec![];
     let mut statements = vec![];
-    for (i, &(kind, at, _)) in t.iter().enumerate() {
+    for (i, &(kind, at, end)) in t.iter().enumerate() {
+        if kind == 0 {
+            ident(i, at as usize, end as usize);
+            continue;
+        }
         if kind != 1 { continue; }
         let c = s[at as usize];
         match c {
             b'{' => stack.push(i),
-            b'}' => if let Some(open) = stack.pop() { braces[open] = i; },
+            b'}' => if let Some(open) = stack.pop() { braces[open] = u32::try_from(i).unwrap_or(0); },
             b';' | b']' => {}
             _ => continue,
         }
@@ -749,6 +767,7 @@ pub fn flatten(syms: &[Symbol]) -> Vec<(Symbol, String)> {
 
 /// byte position → (line, column). Columns are in UTF-16 units (same as LSP)
 pub struct LineIndex {
+    cr: bool,
     starts: Vec<usize>,
 }
 
@@ -756,7 +775,13 @@ impl LineIndex {
     pub fn new(src: &str) -> LineIndex {
         let mut starts = vec![0];
         zust_syntax::newlines::each(src.as_bytes(), |i| starts.push(i + 1));
-        LineIndex { starts }
+        LineIndex { starts, cr: src.contains('\r') }
+    }
+
+    /// LSP also treats lone CR as a line terminator. Only use the
+    /// LF index to find LSP request positions in files without CR.
+    pub fn has_cr(&self) -> bool {
+        self.cr
     }
     pub fn start(&self, line: u32) -> Option<usize> {
         self.starts.get(line as usize).copied()

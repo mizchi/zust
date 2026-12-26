@@ -1333,6 +1333,86 @@ pub fn answer(_: TokenStream) -> TokenStream {
 }
 
 #[test]
+fn cold_workers_can_overlap_a_closed_set_of_target_libraries() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) { return; }
+    let project = Scratch::new("worker-target-libraries");
+    let mut lock = String::from("version = 4\n");
+    let mut package = |name: &str, deps: &str, registry: bool| {
+        lock.push_str(&format!("\n[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\n"));
+        if registry { lock.push_str("source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"); }
+        if !deps.is_empty() { lock.push_str(&format!("dependencies = [{deps}]\n")); }
+    };
+    package("app", "\"left\", \"right\", \"total\"", false);
+    for name in ["left", "right"] {
+        package(name, "\"shared\"", false);
+        project.write(&[
+            (&format!("{name}/Cargo.toml"), &format!(r#"[package]
+name = "{name}"
+version = "1.0.0"
+edition = "2024"
+[lib]
+proc-macro = true
+[dependencies]
+shared = "1"
+"#)),
+            (&format!("{name}/src/lib.rs"), r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn value(_: TokenStream) -> TokenStream {
+    format!("{}u32", shared::val()).parse().unwrap()
+}
+"#),
+        ]);
+    }
+    for (name, value) in [("shared", "5"), ("extra", "7"), ("total", "shared::val() + extra::val()")] {
+        let dir = format!("home/registry/src/index.crates.io-1949cf8c6b5b557f/{name}-1.0.0");
+        let mut toml = format!("[package]\nname = \"{name}\"\nversion = \"1.0.0\"\nedition = \"2024\"\n");
+        if name == "total" {
+            package(name, "\"extra\", \"shared\"", true);
+            toml.push_str("[dependencies]\nshared = \"1\"\nextra = \"1\"\n");
+        } else {
+            package(name, "", true);
+        }
+        project.write(&[
+            (&format!("{dir}/Cargo.toml"), &toml),
+            (&format!("{dir}/src/lib.rs"), &format!("pub fn val() -> u32 {{ {value} }}")),
+        ]);
+    }
+    project.write(&[
+        ("Cargo.toml", r#"[workspace]
+[package]
+name = "app"
+version = "1.0.0"
+edition = "2024"
+[dependencies]
+left = { path = "left" }
+right = { path = "right" }
+total = "1"
+"#),
+        ("Cargo.lock", &lock),
+        ("src/main.rs", r#"fn main() { println!("{}", left::value!() + right::value!() + total::val()); }"#),
+    ]);
+    let build = |jobs: &str| {
+        let (ok, out, log) = run(Command::new(ZAGO)
+            .args(["run", "--frozen", "--time", "-j", jobs, "--proc-macro-compiler", "zustc"])
+            .current_dir(&project.0).env("CARGO_HOME", project.0.join("home")).env("CARGO_TARGET_DIR", project.0.join(jobs))
+            .env("ZUSTC_PROC_MACRO_SRV", "").env_remove("ZUST_STORE").env_remove("ZUSTC_NO_STAMP"));
+        assert!(ok, "{log}");
+        assert_eq!(out, "22\n", "{log}");
+        log
+    };
+    let log = build("4");
+    assert!(log.contains("3 independent libraries with 2 jobs alongside 2 host jobs"), "{log}");
+    let units = project.0.join("4/zust/debug/.zago-units");
+    let seeds = std::fs::read_dir(units).unwrap().map(|e| e.unwrap().path())
+        .filter(|p| !p.join("app").exists() && p.join("zust-ws.stamp").is_file()).collect::<Vec<_>>();
+    assert_eq!(seeds.len(), 1, "{log}");
+    assert!(seeds[0].join("total.o").exists(), "{log}");
+    assert!(!build("4").contains("independent libraries"));
+    assert!(!build("1").contains("independent libraries"));
+}
+
+#[test]
 fn proc_macro_worker_expands_macros_in_host_dependencies() {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return;
