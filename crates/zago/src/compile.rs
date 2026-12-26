@@ -497,6 +497,33 @@ fn independent_libraries(libraries: &[CrateSpec]) -> Vec<CrateSpec> {
     early
 }
 
+/// Overlap independent target libraries with either a shared host
+/// graph or the only worker in a fresh build.
+fn compile_workers(
+    o: &BuildOpts, opts: Options, all: &[CrateSpec], out: &Path,
+    failed: Option<&mut Option<WorkspaceInputs>>, libraries: &[CrateSpec], profile: &Path,
+) -> R<zust_core::session::WsReport> {
+    if opts.jobs >= 4 && !o.no_cache && !o.release && !libraries.is_empty() && !profile.join(".zago-units").exists()
+        && let Ok(mut target) = session_opts(o, profile)
+        && target.module_writer.is_none()
+        && let early = independent_libraries(libraries)
+        && early.len() >= 3
+    {
+        // Both builds still need enough jobs for their own dependencies.
+        // Leave at least half to the workers, and bound speculative work.
+        let mut host = opts;
+        target.jobs = (host.jobs / 2).min(4);
+        host.jobs -= target.jobs;
+        let dest = workspace_dir(profile, &early);
+        if o.time {
+            eprintln!("  prebuilding {} independent libraries with {} jobs alongside {} host jobs", early.len(), target.jobs, host.jobs);
+        }
+        Session::new(host).build_workspace_with_seed(all, out, failed, target, &early, &dest)
+    } else {
+        Session::new(opts).build_workspace_tracking_errors(all, out, failed)
+    }
+}
+
 /// A single cold target can have many proc macros behind the same
 /// host libraries. Build their executables in the same session so the
 /// compiler only needs each resolved host node (and the bridge) once.
@@ -609,25 +636,7 @@ fn prebuild_workers(
     }
     let out = parent.join("shared");
     std::fs::create_dir(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    if opts.jobs >= 4 && !o.no_cache && !libraries.is_empty() && !bs.out.join(".zago-units").exists()
-        && let Ok(mut target) = session_opts(o, &bs.out)
-        && target.module_writer.is_none()
-        && let early = independent_libraries(libraries)
-        && early.len() >= 3
-    {
-        // Both builds still need enough jobs for their own dependencies.
-        // Leave at least half to the workers, and bound speculative work.
-        let mut host = opts;
-        target.jobs = (host.jobs / 2).min(4);
-        host.jobs -= target.jobs;
-        let dest = workspace_dir(&bs.out, &early);
-        if o.time {
-            eprintln!("  prebuilding {} independent libraries with {} jobs alongside {} host jobs", early.len(), target.jobs, host.jobs);
-        }
-        Session::new(host).build_workspace_with_seed(&all, &out, target, &early, &dest)?;
-    } else {
-        Session::new(opts).build_workspace(&all, &out)?;
-    }
+    compile_workers(o, opts, &all, &out, None, libraries, &bs.out)?;
     let generated: Vec<_> = all.iter().filter(|c| !c.lib || c.name == "proc_macro").map(|c| c.root.as_path()).collect();
     if o.time {
         eprintln!("  built {} proc-macro workers together: {:.2} ms", workers.len(), started.elapsed().as_secs_f64() * 1000.0);
@@ -661,7 +670,7 @@ fn prebuild_workers(
 
 
 fn build_proc_macro_worker(
-    bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: &mut BTreeMap<Node, Artifact>, deps: Option<&Store>,
+    bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: &mut BTreeMap<Node, Artifact>, deps: Option<&Store>, libraries: &[CrateSpec],
 ) -> R<Artifact> {
     if let Some(artifact) = built.get(&pm) {
         return Ok(artifact.clone());
@@ -676,7 +685,7 @@ fn build_proc_macro_worker(
             wrapped.push(crates.len());
         }
         if package.is_proc_macro() {
-            let artifact = build_proc_macro_worker(bs, o, node, built, deps)
+            let artifact = build_proc_macro_worker(bs, o, node, built, deps, &[])
                 .map_err(|e| format!("host proc macro `{}`: {e}", package.name))?;
             input.root = artifact.path().with_file_name("stub.rs");
             input.display = input.root.display().to_string();
@@ -744,7 +753,7 @@ fn build_proc_macro_worker(
     let root = dir.join("main.rs");
     let shim_root = dir.join("proc_macro.rs");
     let mut failure = None;
-    let compile = || match Session::new(opts.clone()).build_workspace_tracking_errors(&crates, &dir, remember.then_some(&mut failure)) {
+    let compile = || match compile_workers(o, opts.clone(), &crates, &dir, remember.then_some(&mut failure), libraries, &bs.out) {
         Err(wrapper_error) if !wrapped.is_empty() => {
             if o.time {
                 eprintln!("  proc-macro worker {name}: retrying with proc-macro2's text bridge: {wrapper_error}");
@@ -1069,6 +1078,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             eprintln!("  retrying proc-macro workers individually: {e}");
         }
         let mut fallback_workers = Vec::new();
+        let single = build && pms.len() == 1 && bs.store.is_none() && !bs.out.join("proc-macro-workers").exists();
         for &pn in &pms {
             let p = pn.0;
             let pk = &g.pkgs[p].m;
@@ -1095,7 +1105,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             let built = if failed {
                 None
             } else if native_pms {
-                Some(match build_proc_macro_worker(&mut bs, o, pn, &mut built_workers, worker_deps.as_ref()) {
+                Some(match build_proc_macro_worker(&mut bs, o, pn, &mut built_workers, worker_deps.as_ref(), if single { &libraries } else { &[] }) {
                     Err(error) if can_run_dylib() => {
                         if o.time || o.verbose {
                             eprintln!("  proc-macro {} falling back to rustc: {error}", pk.name);
