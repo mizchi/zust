@@ -16,6 +16,8 @@ use zustc::session::{Options, Session};
 
 mod stamp;
 mod check_cache;
+#[cfg(all(target_os = "linux", target_arch = "x86_64", any(test, target_env = "musl")))]
+mod small_alloc;
 
 fn usage() -> ! {
     eprintln!(
