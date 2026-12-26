@@ -9405,6 +9405,19 @@ impl Cx<'_> {
         if may_exit(body, 0, true) || has_macro(body) {
             return false;
         }
+        // In `fields.iter().map(|f| &f.ty)` over Vec<&Field>, the
+        // projection borrows the original Field, not its slot in fields.
+        // Only follow a shared inner reference to a direct field. A Vec<Field>
+        // or an overloaded dereference can still borrow the iterator storage.
+        if let Ty::Ref(_, Ty::Ref(false, Ty::Struct(id))) = input
+            && let Pat::Ident(false, _, param, None) = p
+            && let Expr::Ref(false, value) = strip_paren(body)
+            && let Expr::Field(base, name, _) = strip_paren(value)
+            && matches!(strip_paren(base), Expr::Path(None, path) if ident_of(path) == Some(param.as_str()))
+            && self.prog.structs[*id as usize].fields.iter().any(|f| f.0 == *name)
+        {
+            return true;
+        }
         // Both outcomes are views of the inner str. Neither needs the outer
         // reference to the iterator's slot after the callback returns.
         if matches!(input, Ty::Ref(_, Ty::Ref(false, Ty::Str)))

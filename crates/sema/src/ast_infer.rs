@@ -8920,8 +8920,12 @@ impl Inf<'_> {
             && let Some((base, id)) = self.prog.inferred_default_constructor(path)
         {
             let arguments = self.argument_vars(args, Some(id), None, &[], None, expected);
-            let parameters = (0..self.prog.structs[base as usize].generics.len()).map(|_| self.var()).collect();
-            let owner = self.adt(base, parameters);
+            let owner = if let Some(concrete) = self.prog.default_impl_owner(base, id) {
+                self.known(concrete)
+            } else {
+                let parameters = (0..self.prog.structs[base as usize].generics.len()).map(|_| self.var()).collect();
+                self.adt(base, parameters)
+            };
             return self.apply_with(Some(id), arguments, 0, None, vec![Some(owner)]);
         }
         if callee.is_none()

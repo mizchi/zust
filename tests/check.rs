@@ -2119,6 +2119,30 @@ fn main() {}
 }
 
 #[test]
+fn default_associated_function_can_use_a_unique_concrete_owner() {
+    let src = r#"
+trait ByteVec {
+    fn length(x: &[u8]) -> usize { x.len() }
+}
+impl ByteVec for Vec<u8> {}
+fn main() { assert_eq!(Vec::length(b"abc"), 3); }
+"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    for ok in [src.to_string(), src.replace("Vec::", "Vec::<u8>::"), src.replace("Vec::", "<Vec<u8> as ByteVec>::")] {
+        let ds = check(&ok);
+        assert!(ds.is_empty(), "{ok}\n{ds:?}");
+    }
+    for bad in [
+        src.replace("Vec::", "Vec::<i32>::"),
+        src.replace("fn main", "impl ByteVec for Vec<u16> {}\nfn main"),
+        src.replace("impl ByteVec for Vec<u8>", "impl<T> ByteVec for Vec<T>"),
+    ] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.msg.contains("length") || d.msg.contains("infer")), "{bad}\n{ds:?}");
+    }
+}
+
+#[test]
 fn default_method_requires_an_impl_for_its_inferred_trait_arguments() {
     let source = r#"trait Choose<T> { fn choose<M>(&self, value: T, _marker: M) -> T { value } }
 struct Choice;
