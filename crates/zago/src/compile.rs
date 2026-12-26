@@ -449,7 +449,7 @@ fn write_worker_sources(
     Ok(WorkerSource { entries, map, env, source_out_dir, nested_workers })
 }
 
-fn library_names<'a>(g: &Graph, nodes: impl Iterator<Item = &'a Node>) -> (BTreeMap<usize, String>, BTreeSet<String>) {
+pub(crate) fn library_names<'a>(g: &Graph, nodes: impl Iterator<Item = &'a Node>) -> (BTreeMap<usize, String>, BTreeSet<String>) {
     // The compiler namespace is unique per package. Preserve the Cargo
     // library name at each dependency edge, even when its target is renamed.
     let mut groups = BTreeMap::<&str, BTreeSet<usize>>::new();
