@@ -323,6 +323,44 @@ fn main() { println!("{}", selected::result()); }
 }
 
 #[test]
+fn hoisted_impl_reuses_moved_scopes_but_not_a_changed_import() {
+    let dir = std::env::temp_dir().join(format!("zust_hoisted_trait_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("app");
+    let cache = out.with_extension("cache");
+    let src = r#"
+mod choices {
+    pub trait Generic { fn flavor(self) -> u8; }
+    impl<T> Generic for T { fn flavor(self) -> u8 { 1 } }
+    pub trait Concrete { fn flavor(self) -> u8; }
+    impl Concrete for u16 { fn flavor(self) -> u8 { 2 } }
+}
+fn main() {
+    use choices::TRAIT as _;
+    struct X;
+    impl X {
+        fn result() -> u8 { 5u16.flavor() }
+    }
+    println!("{}", X::result());
+}
+"#;
+    for (name, lines, expected) in [("Generic", 0, "1\n"), ("Generic", 3, "1\n"), ("Concrete", 3, "2\n"), ("Generic", 1, "1\n")] {
+        let mut s = Session::new(Options { jobs: 1, ..Default::default() });
+        s.load_cache(&cache);
+        let source = "\n".repeat(lines) + &src.replace("TRAIT", name);
+        let report = s.build(&source, &out).unwrap();
+        if lines == 3 && name == "Generic" {
+            assert_eq!(report.fns_compiled, 0, "{report:?}");
+        }
+        s.save_cache(&cache).unwrap();
+        let output = std::process::Command::new(&out).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn variant_import_invalidates_only_referencing_functions() {
     let dir = std::env::temp_dir().join(format!("d2cache_variant_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -684,19 +722,21 @@ fn generic_body_cache_keeps_distinct_instantiations() {
 
 #[test]
 fn write_cache_observes_lexical_trait_imports() {
-    let src = |import: &str| format!(r#"
+    let src = |import: &str, name: &str| format!(r#"
         {import}
-        fn render() {{ let mut s = String::new(); let _ = write!(s, "hi"); }}
+        fn render() {{ let mut s = String::new(); let _ = {name}!(s, "hi"); }}
         fn main() {{ render(); }}
     "#);
     let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Default::default() });
-    let valid = src("use std::fmt::Write;");
-    assert!(s.check(&valid).is_empty());
-    assert!(s.check(&valid).is_empty());
-    for wrong in ["use std::io::Write;", "mod other { use std::fmt::Write; }", ""] {
-        let ds = s.check(&src(wrong));
-        assert!(ds.iter().any(|d| d.msg.contains("write_fmt") || d.msg.contains("cannot write")), "{wrong}: {ds:?}");
+    for name in ["write", "write /* gap */ ", "writeln // gap\n"] {
+        let valid = src("use std::fmt::Write;", name);
         assert!(s.check(&valid).is_empty());
+        assert!(s.check(&valid).is_empty());
+        for wrong in ["use std::io::Write;", "mod other { use std::fmt::Write; }", ""] {
+            let ds = s.check(&src(wrong, name));
+            assert!(ds.iter().any(|d| d.msg.contains("write_fmt") || d.msg.contains("cannot write")), "{name} {wrong}: {ds:?}");
+            assert!(s.check(&valid).is_empty());
+        }
     }
 }
 

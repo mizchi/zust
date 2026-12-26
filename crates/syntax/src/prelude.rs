@@ -3821,9 +3821,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if *n != "Iterator" && ITER_NAMES.contains(n) && !iterator_call() {
                 continue;
             }
-            // A formatting macro only as `name!(` (the method `p.write(..)` is something else)
+            // A formatting macro needs a bang, possibly separated by whitespace and comments.
             if matches!(*n, "format" | "print" | "println" | "eprint" | "eprintln" | "write" | "writeln")
-                && bytes[b as usize..].iter().find(|c| !c.is_ascii_whitespace()) != Some(&b'!')
+                && !skip_trivia(&user_src[b as usize..]).starts_with('!')
             {
                 // (but `fmt::format(args)`, a path's last segment, is the fn: a mark, FMT_FORMAT)
                 if *n == "format" && after_path && !names.contains(&FMT_FORMAT) {
@@ -7935,6 +7935,18 @@ mod io_import_tests {
         ] {
             let items = crate::lexer::split(src).unwrap();
             assert!(super::select(src, &items).contains("pub struct IoError"), "{src}");
+        }
+    }
+
+    #[test]
+    fn formatter_selection_skips_comments_before_the_bang() {
+        for (src, expected) in [
+            ("fn f() { write /* a /* b */ c */ !(s, \"hi\"); }", true),
+            ("fn f() { writeln // line\n !(s); }", true),
+            ("fn f() { s.write /* method */ (b\"hi\"); }", false),
+        ] {
+            let items = crate::lexer::split(src).unwrap();
+            assert_eq!(super::select(src, &items).contains("fn __exr_formatter"), expected, "{src}");
         }
     }
 
