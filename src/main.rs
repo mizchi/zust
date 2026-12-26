@@ -241,6 +241,17 @@ fn main() {
                 }
                 return;
             }
+            if fingerprint.is_some() && s.standalone_prefix_hit(&src, |old| {
+                check_cache::fingerprint(&argv, &vars, old, &map).is_some_and(|key| s.standalone_check_hit(key))
+            }) {
+                if let Some(w) = &witness {
+                    w.save(&input, path);
+                }
+                if s.opts.time {
+                    eprintln!("  checked independent function prefix");
+                }
+                return;
+            }
         }
         // (a crate of one file: the `extern crate` items the configuring blanked, in their places in it (the loader
         // drops them when an expansion moved them))
