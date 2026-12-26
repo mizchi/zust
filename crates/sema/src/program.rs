@@ -33518,6 +33518,11 @@ impl Program {
         }
         // `core::cmp::max` / `core::mem::swap` and the like go to the prelude's `__core_*`
         if n >= 2 && matches!(name(0), "core" | "std") {
+            // The char module re-exports these primitive constructors.
+            // Resolve the same prelude function for inference and calls.
+            if n == 3 && name(1) == "char" && matches!(name(2), "from_digit" | "from_u32" | "from_u32_unchecked") {
+                return self.fn_by_p_inner(&p.tail(1), self_sid);
+            }
             if n == 3 && name(1) == "ptr" && name(2) == "replace" {
                 return self.index.get("__core_ptr_replace").copied();
             }
