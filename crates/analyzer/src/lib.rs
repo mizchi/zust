@@ -155,6 +155,13 @@ struct LoadedFile {
     indexed: bool,
 }
 
+/// A reference search can substitute rebuilt indexes for slim files.
+/// Reading just the text for an existing definition leaves the view fixed.
+enum IndexUse {
+    Fixed,
+    MayReload,
+}
+
 fn file_stamp(md: &std::fs::Metadata) -> (u64, u64) {
     let time = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
     (time.map_or(0, |d| d.as_nanos() as u64), md.len())
@@ -524,7 +531,7 @@ impl Server {
             "zustc/typeAt" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let (line, ch) = (p["position"]["line"].as_u64().unwrap_or(0) as u32, p["position"]["character"].as_u64().unwrap_or(0) as u32);
-                let r = self.at(&uri, line, ch, |srv, ws, idx, fi, off| {
+                let r = self.at(&uri, line, ch, IndexUse::Fixed, |srv, ws, idx, fi, off| {
                     let typed = |o: usize| srv_typed(srv, ws[fi].0, idx[fi], o);
                     navigate::type_at_with(idx, fi, off, &typed)
                 }).flatten();
@@ -972,7 +979,7 @@ impl Server {
     }
 
     /// Calls f at (line, ch) of uri: (server, ws, list of indexes, file number, byte position)
-    fn at<R>(&mut self, uri: &str, line: u32, ch: u32, f: impl FnOnce(&Self, &[(&str, &FileIndex)], &[&FileIndex], usize, usize) -> R) -> Option<R> {
+    fn at<R>(&mut self, uri: &str, line: u32, ch: u32, indexes: IndexUse, f: impl FnOnce(&Self, &[(&str, &FileIndex)], &[&FileIndex], usize, usize) -> R) -> Option<R> {
         self.refresh(true);
         let ws = self.view(true);
         // (an open document or a workspace file; differences in how the uri is written are compared by path)
@@ -993,7 +1000,7 @@ impl Server {
         let query = || f(self, &ws, &idx, fi, off);
         Some(if held.is_some() {
             query()
-        } else if idx.iter().any(|i| i.slim && !i.lib) {
+        } else if matches!(indexes, IndexUse::MayReload) && idx.iter().any(|i| i.slim && !i.lib) {
             self.lookups.borrow_mut().query_slim(query)
         } else {
             self.lookups.borrow_mut().query(query)
@@ -1002,7 +1009,8 @@ impl Server {
 
     /// textDocument/definition (refs = false) and textDocument/references (refs = true)
     fn navigate(&mut self, uri: &str, line: u32, ch: u32, refs: bool, decl: bool, id: &Option<Value>) -> String {
-        self.at(uri, line, ch, |srv, ws, idx, fi, off| {
+        let indexes = if refs { IndexUse::MayReload } else { IndexUse::Fixed };
+        self.at(uri, line, ch, indexes, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let locs: Vec<Loc> = if refs { navigate::references(idx, fi, off, decl, &load) } else { navigate::definition(idx, fi, off) };
             let mut out = srv.ranges(ws, idx, &locs);
@@ -1041,7 +1049,7 @@ impl Server {
 
     /// textDocument/documentHighlight: the references within the same file
     fn highlight(&mut self, uri: &str, line: u32, ch: u32, id: &Option<Value>) -> String {
-        self.at(uri, line, ch, |srv, ws, idx, fi, off| {
+        self.at(uri, line, ch, IndexUse::MayReload, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let locs: Vec<Loc> = navigate::highlights(idx, fi, off, &load);
             reply(id, srv.ranges(ws, idx, &locs).into_iter().map(|(_, r)| Ranged(r, "kind", 1)).collect::<Vec<_>>())
@@ -1051,7 +1059,7 @@ impl Server {
 
     /// textDocument/prepareRename (Err is the reason)
     fn prepare_rename(&mut self, uri: &str, line: u32, ch: u32) -> Result<Value, String> {
-        self.at(uri, line, ch, |srv, ws, idx, fi, off| {
+        self.at(uri, line, ch, IndexUse::Fixed, |srv, ws, idx, fi, off| {
             let l = navigate::prepare_rename(idx, fi, off)?;
             let (_, r) = srv.ranges(ws, idx, &[l]).pop().unwrap();
             Ok(json!({ "range": r, "placeholder": idx[fi].text[l.start..l.end] }))
@@ -1061,7 +1069,7 @@ impl Server {
 
     /// textDocument/rename → WorkspaceEdit (Err is the reason)
     fn rename(&mut self, uri: &str, line: u32, ch: u32, new: &str, id: &Option<Value>) -> Result<String, String> {
-        self.at(uri, line, ch, |srv, ws, idx, fi, off| {
+        self.at(uri, line, ch, IndexUse::MayReload, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let edits = navigate::rename(idx, fi, off, new, &load)?;
             let locs: Vec<Loc> = edits.iter().map(|e| e.0).collect();
@@ -1076,7 +1084,7 @@ impl Server {
 
     /// textDocument/signatureHelp
     fn signature_help(&mut self, uri: &str, line: u32, ch: u32) -> Value {
-        self.at(uri, line, ch, |srv, ws, idx, fi, off| {
+        self.at(uri, line, ch, IndexUse::Fixed, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load_text(ws, i);
             let Some((sig, params, active, doc)) = navigate::signature_help(idx, fi, off, &load) else { return Value::Null };
             // (the parameter ranges are in UTF-16 columns)
@@ -1093,7 +1101,7 @@ impl Server {
 
     /// textDocument/hover: the signature of the definition (markdown)
     fn hover(&mut self, uri: &str, line: u32, ch: u32) -> Value {
-        self.at(uri, line, ch, |srv, ws, idx, fi, off| {
+        self.at(uri, line, ch, IndexUse::Fixed, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load_text(ws, i);
             let typed = |o: usize| srv_typed(srv, ws[fi].0, idx[fi], o);
             match navigate::hover_with(idx, fi, off, &load, &typed) {
@@ -1106,7 +1114,7 @@ impl Server {
 
     /// textDocument/completion
     fn complete(&mut self, uri: &str, line: u32, ch: u32) -> Value {
-        self.at(uri, line, ch, |_, _, idx, fi, off| {
+        self.at(uri, line, ch, IndexUse::Fixed, |_, _, idx, fi, off| {
             let (items, cut) = navigate::complete(idx, fi, off);
             let items: Vec<Value> = items
                 .into_iter()
@@ -1863,7 +1871,7 @@ mod tests {
         let uri = "file:///main.rs";
         for src in ["fn a() {}\nfn b() {}\n", "fn a() {}\rfn b() {}\n", "fn a() {}\r\nfn b() {}\n"] {
             srv.diagnose(uri.to_string(), src, Value::Null);
-            assert_eq!(srv.at(uri, 1, 3, |_, _, _, _, off| off), src.find("b()"));
+            assert_eq!(srv.at(uri, 1, 3, super::IndexUse::Fixed, |_, _, _, _, off| off), src.find("b()"));
             assert_eq!(srv.full_roots.get().unwrap(), &[("core".to_string(), 1)]);
         }
         srv.handle(&json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}}).to_string());
