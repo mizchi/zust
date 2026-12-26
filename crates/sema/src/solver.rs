@@ -4563,12 +4563,16 @@ impl<'p> Solver<'p> {
         }
         // (a closure's type, its body inferred by now, is known with its captures: nom's `many0(|i| self.string(i))`
         // of `F: Parser<I, O, E>`)
-        // The tuple itself cannot satisfy a blanket Fn impl. Nor can
-        // a borrowed string, slice or array, whether passed directly
-        // or in a tuple. A known subject can still have open trait
-        // arguments determined by its impl predicates.
+        // Tuples and borrowed strings, slices and arrays have no call
+        // impl. When visiting their components, propagate arguments
+        // through ordinary adapter types too. Their impl bounds link
+        // the inner and outer inputs even if their outputs differ.
         let components = match self.shape[root as usize] {
-            Some(Shape::Adt(base, ..)) => self.prog.is_tuple(base),
+            Some(Shape::Adt(base, ..)) => self.prog.is_tuple(base)
+                || depth > 0 && !self.prog.is_closure(base)
+                    && self.prog.structs[base as usize].placeholder.is_none()
+                    && self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from),
+            Some(Shape::Known(Ty::Char)) => depth > 0,
             Some(Shape::Ref(..)) => matches!(self.resolve(root), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_) | Ty::Array(..)))),
             _ => false,
         } && self.prog.tdb.callable_signature_template(tr, args.len()).is_some();
@@ -4670,7 +4674,7 @@ impl<'p> Solver<'p> {
         let open_callable = prog.tdb.has_nominal_callable_bounds() && self.has_open_callable(root, 0);
         // (an impl whose where clause puts a part of its type under a trait with a callable blanket impl: nom's `impl<I,
         // O, E, A: Parser<I, O, E>, B: Parser<I, O, E>> Alt<I, O, E> for (A, B)`, whose parts are parsers still open)
-        let callable_parts = prog.tdb.has_callable_signatures() && matches!(*st, Ty::Struct(sid) if prog.is_tuple(sid));
+        let callable_parts = prog.tdb.has_callable_signatures() && matches!(*st, Ty::Struct(sid) if components || prog.is_tuple(sid));
         if (self.deferred_opaque.is_some() || open_callable || callable_parts || open_pointer)
             && let Some((predicates, callables)) = prog.tdb.impl_head_bounds(tr, *st, params, *n)
         {
@@ -4720,7 +4724,7 @@ impl<'p> Solver<'p> {
                     && prog.tdb.callable_signature_template(&predicate.tr, args.len()).is_some()
                     && let root = self.find(subject)
                     && (matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..)))
-                        || components && matches!(self.shape[root as usize], Some(Shape::Ref(..))))
+                        || components && matches!(self.shape[root as usize], Some(Shape::Ref(..) | Shape::Known(Ty::Char))))
                 {
                     let arguments: Vec<_> = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
                     self.hint_impl_args(subject, &predicate.tr, &arguments, caller, depth + 1);
