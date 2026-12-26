@@ -4183,6 +4183,33 @@ impl Cx<'_> {
         Some((loc, Ty::Ref(*mutable, intern(ty)), offset))
     }
 
+    /// Instantiate an elided lifetime inside a returned object binding.
+    /// With a single borrowed input, a call returning Box<dyn Iterator<
+    /// Item = Word<'_>> + '_> carries that input's lifetime. Verify the
+    /// actual argument's region before changing the object's spelling.
+    pub(super) fn elided_dyn_call_result(&mut self, e: &Expr, actual: Ty, want: Ty) -> bool {
+        if !self.rg_on() { return false; }
+        let Expr::Call(callee, args) = strip_paren(e) else { return false };
+        let [arg] = args.as_slice() else { return false };
+        let Some((formal, given)) = dyn_lifetime_texts(self.prog, want, actual) else { return false };
+        let Some(pairs) = dyn_reference_lifetime_pairs(formal, given) else { return false };
+        if pairs.is_empty() || !pairs.iter().all(|&(_, s)| s == "'_") { return false; }
+        let Some((mut ty, _)) = self.rt_expr(callee) else { return false };
+        while let Ty::Ref(_, inner) = ty { ty = *inner; }
+        let Ty::Fn(sig) = ty else { return false };
+        let [Ty::Ref(_, input)] = sig.params.as_slice() else { return false };
+        if sig.ret != actual || regionck::count(self.prog, **input, 0) != Some(0) { return false; }
+        let Some((Ty::Ref(..), regions)) = self.rt_expr(arg) else { return false };
+        let [region] = regions.as_slice() else { return false };
+        if !pairs.iter().all(|&(target, _)| {
+            target == "'_" || self.rg_named_dyn_region(target) == Some(*region)
+        }) {
+            return false;
+        }
+        self.rg.calls.insert(e as *const Expr as usize, (want, vec![*region]));
+        true
+    }
+
     fn fixed_dyn_lifetimes_match(&self, actual: Ty, want: Ty) -> bool {
         if !self.rg_on() { return false; }
         let Some((want, actual)) = dyn_lifetime_texts(self.prog, want, actual) else { return false };

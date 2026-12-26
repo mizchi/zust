@@ -1920,6 +1920,11 @@ impl Cx<'_> {
         // (`Box<dyn Tr + Send>` → `Box<dyn Tr>`, also behind `&` / `*const`: an object that drops auto traits is the
         // same value)
         if let (Some(want), Some(v)) = (expected, v) {
+            if let (Ty::Box(Ty::Dyn(src)), Ty::Box(Ty::Dyn(_))) = (t, want)
+                && src.contains("'_") && self.elided_dyn_call_result(e, t, want)
+            {
+                return Ok((Some(v), want));
+            }
             // A nullary factory has no input whose lifetime the result
             // could carry. Its impl's generic lifetime can instantiate the
             // elided argument of the expected boxed object.
