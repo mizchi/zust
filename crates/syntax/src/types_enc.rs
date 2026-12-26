@@ -278,6 +278,34 @@ pub fn read_ty(d: &[u8], pos: &mut usize) -> Option<TySyn> {
     t
 }
 
+/// Where the TySyn at d[pos..] ends (read_ty's *pos after it), without making it. None where it is cut short
+pub fn ty_end(d: &[u8], pos: usize) -> Option<usize> {
+    fn text(r: &mut Rd) -> Option<()> {
+        let n = r.varint()? as usize;
+        r.take(n).map(|_| ())
+    }
+    fn list(r: &mut Rd) -> Option<()> {
+        let n = r.varint()?;
+        (0..n).try_for_each(|_| skip(r))
+    }
+    fn skip(r: &mut Rd) -> Option<()> {
+        match r.u8()? {
+            0..18 | 28 | 34 => Some(()),
+            20 | 21 | 27 | 29 | 30 => skip(r),
+            22 | 31 | 37 => text(r),
+            23 => text(r).and_then(|_| list(r)),
+            25 => skip(r).and_then(|_| r.varint()).map(|_| ()),
+            26 | 33 => skip(r).and_then(|_| text(r)),
+            35 | 36 => r.varint().map(|_| ()),
+            38 => r.varint().and_then(|_| r.varint()).map(|_| ()),
+            // (24, a tuple, and the fn pointers' tags)
+            _ => list(r),
+        }
+    }
+    let mut r = Rd { d, pos };
+    skip(&mut r).map(|_| r.pos)
+}
+
 impl Summary {
     pub fn encode(&self, out: &mut Vec<u8>) {
         self.enc(out)
@@ -288,3 +316,50 @@ impl Summary {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// ty_end stops where read_ty does, whatever follows, and finds a type cut short
+    #[test]
+    fn ty_end_is_read_tys() {
+        let named = |n: &str| Box::new(TySyn::Named(n.to_string()));
+        let qualifiers = |variadic, foreign_abi, is_unsafe, static_adt_output| FnQualifiers { variadic, foreign_abi, is_unsafe, static_adt_output };
+        let mut all: Vec<TySyn> = TYS.iter().map(|&t| TySyn::Prim(t)).collect();
+        all.extend([
+            TySyn::Prim(Ty::Vec(256)),
+            TySyn::Prim(Ty::const_argument(u128::from(u64::MAX))),
+            TySyn::Prim(Ty::const_argument(u128::MAX - 1)),
+            TySyn::Ref(false, named("Foo")),
+            TySyn::Ref(true, Box::new(TySyn::Str)),
+            TySyn::App("HashMap".into(), vec![*named("K"), TySyn::App("Vec".into(), vec![TySyn::Infer])]),
+            TySyn::Tuple(vec![]),
+            TySyn::Tuple(vec![*named("A"), TySyn::Str, *named("a name of more than 127 bytes ".repeat(9).as_str())]),
+            TySyn::Array(named("T"), ArrLen::Lit(1 << 40)),
+            TySyn::Array(named("T"), ArrLen::Const("N".into())),
+            TySyn::ConstExpr("N + 1".into()),
+            TySyn::Slice(named("u8")),
+            TySyn::Ptr(false, named("P")),
+            TySyn::Ptr(true, Box::new(TySyn::Slice(named("P")))),
+            TySyn::Dyn("Iterator < Item = u8 >".into()),
+            TySyn::Assoc(named("I"), "Item".into()),
+            TySyn::Infer,
+        ]);
+        for bits in 0..16u8 {
+            let q = qualifiers(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            all.push(TySyn::FnPtr(vec![*named("X"), TySyn::Str], q));
+        }
+        for t in &all {
+            let mut d = vec![7, 7];
+            put_ty(&mut d, t);
+            let end = d.len();
+            for cut in 2..end {
+                assert_eq!(ty_end(&d[..cut], 2), None, "{t:?} cut at {cut}");
+            }
+            d.extend([200, 3, 23, 0]);
+            let mut pos = 2;
+            assert_eq!(read_ty(&d, &mut pos).as_ref(), Some(t));
+            assert_eq!((pos, ty_end(&d, 2)), (end, Some(end)), "{t:?}");
+        }
+    }
+}

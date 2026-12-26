@@ -529,9 +529,11 @@ impl Session {
             tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.list.len(), self.opts.jobs));
         }
         let object = emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, (self.opts.module_writer, &used_statics))?;
+        let insts = Mutex::new(insts);
         if self.ctx.deps.is_empty() && self.ctx.lib.is_none() {
-            check_unlinked(a, insts, &blobs)?;
+            check_unlinked(a, &insts, &blobs)?;
         }
+        self.drop_done((insts, blobs));
         Ok(object)
     }
 
@@ -593,6 +595,7 @@ impl Session {
             if self.opts.time {
                 eprintln!("  {:<10} {:>8.2} ms", "total", (now_ns() - tm.start) as f64 / 1e6);
             }
+            self.drop_done(a);
             return Ok(rep);
         }
         // (`x` -> `x.o`, `x.cold` -> `x.cold.o`: not `x.o`, which another output `x` would share, and whose object
@@ -666,6 +669,7 @@ impl Session {
         if self.opts.time {
             eprintln!("  {:<10} {:>8.2} ms", "total", (now_ns() - tm.start) as f64 / 1e6);
         }
+        self.drop_done(a);
         Ok(rep)
     }
 }
@@ -942,24 +946,23 @@ fn definitive_body_error(error: &str) -> bool {
 /// needs type and borrow checks. Reuse the build's instances so bodies
 /// which contributed code aren't checked twice, and use the same
 /// placeholders as check for generics that were never instantiated.
-fn check_unlinked(a: &Analysis, insts: Insts, emitted: &FxMap<u32, Blob>) -> R<()> {
+fn check_unlinked(a: &Analysis, insts: &Mutex<Insts>, emitted: &FxMap<u32, Blob>) -> R<()> {
     let mut wave: Vec<_> = (0..a.prog.names.len() as u32)
         .filter(|&id| a.prog.item_of[id as usize].is_some_and(|i| i < a.prog.prelude_from)
             && !a.is_ext(id) && concrete(&a.prog, id as usize) && !emitted.contains_key(&id))
         .collect();
-    let insts = Mutex::new(insts);
     let mut checked = FxSet::default();
     let mut mode = acg::Inline::default();
     mode.check_only = true;
     for generic in [false, true] {
         if generic {
-            wave = placeholder_wave(a, &insts, false, None);
+            wave = placeholder_wave(a, insts, false, None);
         }
         let mut depth = 0;
         while !wave.is_empty() {
             for id in wave.drain(..) {
                 if checked.insert(id) && !emitted.contains_key(&id) {
-                    if let Err(error) = compile_body(a, &insts, id, &mode)
+                    if let Err(error) = compile_body(a, insts, id, &mode)
                         && definitive_body_error(&error)
                     {
                         return Err(error);
@@ -1100,20 +1103,26 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     order.sort_by(|a, b| sym_of(*a).cmp(sym_of(*b)));
     // Instances that become the same machine code are emitted only once (ICF)
     let mut fold: FxMap<u32, u32> = FxMap::default();
+    // (each one's signature as its key has it, the same in every round: one after another, and where each ends)
+    let mut sigs = vec![];
+    let sig_ends: Vec<usize> = order.iter().map(|&iid| {
+        sig_key(&acg::clif_sig(prog, &insts.get(iid).unwrap().sig), &mut sigs);
+        sigs.len()
+    }).collect();
     for _ in 0..4 {
         let canon = |f: u32, fold: &FxMap<u32, u32>| *fold.get(&f).unwrap_or(&f);
         let mut seen: HashMap<Vec<u8>, u32> = HashMap::default();
         let mut changed = false;
-        for &iid in &order {
+        for (n, &iid) in order.iter().enumerate() {
             if fold.contains_key(&iid) {
                 continue;
             }
             let b = &blobs[&iid];
-            let sig = &insts.get(iid).unwrap().sig;
-            let mut key = Vec::with_capacity(b.code.len() + 64);
+            let sig = &sigs[n.checked_sub(1).map_or(0, |before| sig_ends[before])..sig_ends[n]];
+            let mut key = Vec::with_capacity(b.code.len() + 64 + sig.len() + 24 * b.relocs.len());
             key.extend_from_slice(&(b.code.len() as u32).to_le_bytes());
             key.extend_from_slice(&b.code);
-            sig_key(&acg::clif_sig(prog, sig), &mut key);
+            key.extend_from_slice(sig);
             for r in &b.relocs {
                 key.extend_from_slice(&r.offset.to_le_bytes());
                 key.push(r.kind);

@@ -2233,6 +2233,15 @@ impl Session {
         }
     }
 
+    /// Drops v where it is, or, in a process that exits after the session (Options::exits_after), when the next analysis
+    /// starts, as drop_later: a crate's build ends holding its analysis, its instances and their code, a twentieth of a
+    /// small program's build to free one by one just before the exit
+    pub(crate) fn drop_done<T: Send + 'static>(&mut self, v: T) {
+        if self.opts.exits_after {
+            self.deferred.push(Box::new(v));
+        }
+    }
+
     /// Drops the crate's context: later (drop_later), or where it is when it holds little (CrateCtx::holds_little)
     pub(crate) fn drop_ctx(&mut self) {
         let ctx = std::mem::take(&mut self.ctx);
@@ -31230,7 +31239,10 @@ impl Session {
         self.checking = true;
         // (the bodies checked beside the full preparation that verifies a predicted one (analyze_then), as a build's
         // codegen is: of the analysis done again too, then without the last check's record, which the first took)
-        let (r, bodies) = self.analyze_maybe(src, fields, |s, a| s.check_bodies(a, src));
+        // (a record of it for the next check: of a session that goes on, or kept in a file. The one check of a process
+        // that exits after it (Options::exits_after) leaves none, a tenth of a warm `zustc check`)
+        let recorded = !self.opts.exits_after || chk_path.is_some();
+        let (r, bodies) = self.analyze_maybe(src, fields, |s, a| s.check_bodies(a, src, recorded));
         self.checking = false;
         let mut a = match r {
             Ok(None) => return vec![],
@@ -31395,7 +31407,7 @@ impl Session {
 
     /// check's part beside the full preparation (analyze_then): the fns' bodies checked, from the last check's record
     /// where their items are as they were, else from the cache, else here or in forked children (check_many)
-    fn check_bodies(&mut self, a: &Analysis, src: &str) -> CheckedBodies {
+    fn check_bodies(&mut self, a: &Analysis, src: &str, recorded: bool) -> CheckedBodies {
         // 検査だけ: コード生成 (acg) で型を検査し、機械語は作らない (ZUSTC_CHECK_CODEGEN=1 で機械語まで作る)。
         // 検査済みの印は、要求したインスタンスへの再配置だけを持つ空の Blob を、ビルドとは別のキーで覚える
         // (ビルドの Blob があればそれも検査済みとして使う)
@@ -31443,15 +31455,22 @@ impl Session {
             Some(m) if m.fp == memo_fp && m.lint == lint_bits(&a.prog) && check_only && std::env::var_os("ZUSTC_NO_CHECK_MEMO").is_none() => Some(m),
             _ => None,
         };
-        // (記録を作るのは、続けて検査する (キャッシュを使う) セッションだけ: 1 度だけの `zustc check` では作らない)
-        let keep = check_only && !self.opts.no_cache;
+        // (記録を作るのは、続けて検査する (キャッシュを使う) セッションだけ: 1 度だけの `zustc check` では作らない (recorded))
+        let keep = check_only && recorded && !self.opts.no_cache;
         let mut memo = ChkMemo { fp: memo_fp, lint: lint_bits(&a.prog), ents: FxMap::default() };
         // (an instance the record cannot name was checked: the record is not kept)
         let mut unnamed = false;
         let mut seen: FxSet<String> = FxSet::default();
         let name_of = |g: &Insts, id: u32| -> String {
             match g.get(id) {
-                Some(i) => format!("{}\u{1}{}", a.prog.names[i.base as usize], i.sig.symbol),
+                Some(i) => {
+                    let (base, symbol) = (&a.prog.names[i.base as usize], &i.sig.symbol);
+                    let mut s = String::with_capacity(base.len() + 1 + symbol.len());
+                    s.push_str(base);
+                    s.push('\u{1}');
+                    s.push_str(symbol);
+                    s
+                }
                 None => a.prog.names[id as usize].clone(),
             }
         };
@@ -31478,8 +31497,8 @@ impl Session {
         let mut ph_round = false;
         let mut ph_depth = 0;
         // (a wave's functions to check, and what each gives the record: id, name, body, requested, ok)
-        let mut todo: Vec<(u32, String, String, Key, Key)> = vec![];
-        let mut recs: Vec<(u32, String, String, Option<Vec<u32>>, bool)> = vec![];
+        let mut todo: Vec<(u32, String, &str, Key, Key)> = vec![];
+        let mut recs: Vec<(u32, String, &str, Option<Vec<u32>>, bool)> = vec![];
         // (recording types: the bodies checked for want of a record)
         let mut rec_missed: Vec<String> = vec![];
         loop {
@@ -31490,18 +31509,27 @@ impl Session {
                     }
                     let (name, body) = {
                         let g = insts.lock().unwrap();
-                        (name_of(&*g, id), a.prog.names[g.body_of(id) as usize].clone())
+                        (name_of(&*g, id), a.prog.names[g.body_of(id) as usize].as_str())
                     };
-                    if !seen.insert(name.clone()) {
-                        continue;
-                    }
+                    // (the name itself is kept for the record alone)
+                    let name = if keep || old.is_some() {
+                        if !seen.insert(name.clone()) {
+                            continue;
+                        }
+                        name
+                    } else {
+                        if !seen.insert(name) {
+                            continue;
+                        }
+                        String::new()
+                    };
                     // (記録から: 本体が同じなら、要求していたインスタンスを名前で辿る)
                     // (an entry taken is moved to the new record, not copied: each is taken once, as `seen` keeps a
                     // name from being looked up again)
                     // (recording types: a fn with none recorded yet is checked, not taken from the record or the cache)
-                    let rec_miss = self.record_types && !self.rec.types.get(&body).is_some_and(|e| e.1.is_some() && e.1 == rec_token(&a, &body));
+                    let rec_miss = self.record_types && !self.rec.types.get(body).is_some_and(|e| e.1.is_some() && e.1 == rec_token(&a, body));
                     if rec_miss {
-                        rec_missed.push(body.clone());
+                        rec_missed.push(body.to_string());
                     }
                     if let Some(o) = old.as_mut().filter(|_| !rec_miss) {
                         if o.ents.get(&name).is_some_and(|e| e.ok && Some(e.body_hash) == body_hash(&e.body)) {
@@ -31542,6 +31570,9 @@ impl Session {
                     match hit {
                         Some(b) => {
                             n_hit += 1;
+                            if !keep {
+                                continue;
+                            }
                             let req = b.relocs.iter().filter_map(|r| match r.target { acg::Target::Func(i) => Some(i), _ => None }).collect();
                             recs.push((id, name, body, Some(req), true));
                         }
@@ -31573,7 +31604,7 @@ impl Session {
                             // zustc cannot evaluate in a constant is not an error of the program)
                             // A closure inside the probe has its own call body, but its
                             // locations still refer to the same initializer.
-                            let probe = body.split_once("::{closure#").map_or(body.as_str(), |(parent, _)| parent);
+                            let probe = body.split_once("::{closure#").map_or(body, |(parent, _)| parent);
                             match probe.strip_prefix(self.const_fn.as_str()).and_then(|k| k.parse::<usize>().ok()).filter(|_| !self.const_lines.is_empty()) {
                                 Some(k) => {
                                     // (nor a mismatch zustc's coercions may make: of a raw pointer, or of a type
@@ -31643,7 +31674,7 @@ impl Session {
                     if !keep {
                         continue;
                     }
-                    if let (Some(req), Some(bh)) = (req, body_hash(&body)) {
+                    if let (Some(req), Some(bh)) = (req, body_hash(body)) {
                         let g = insts.lock().unwrap();
                         // (an instance the record cannot name (nameable): no record is kept, and the next check checks
                         // everything again, as a check without one does)
@@ -31667,7 +31698,7 @@ impl Session {
                             let b = Blob { align: 1, code: vec![], relocs: vec![acg::BlobReloc { offset: 0, kind: 4, addend: 0, target: acg::Target::Func(id) }], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], traps: vec![], line_base: None, trap_base: None, code_ref: None, clo_facts };
                             crate::build_cache::encode_blob(&b, &a.prog, &*g, &mut me);
                         }
-                        memo.ents.insert(name, ChkEnt { body, body_hash: bh, children, me, ok });
+                        memo.ents.insert(name, ChkEnt { body: body.to_string(), body_hash: bh, children, me, ok });
                     }
                 }
                 wave = std::mem::take(&mut insts.lock().unwrap().pending);
@@ -31703,6 +31734,7 @@ impl Session {
             }
         }
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));
+        self.drop_done((insts, seen, checked_keys));
         CheckedBodies { errs, memo: (keep && !unnamed).then_some(memo), n_memo, rec_missed }
     }
 }

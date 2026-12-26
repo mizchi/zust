@@ -522,19 +522,22 @@ fn get_func(r: &mut Rd, tag: u8, prog: &Program, insts: &Mutex<Insts>) -> Option
     let mut args = Vec::with_capacity(na);
     let mut insts = insts.lock().unwrap();
     for _ in 0..na {
-        let start = r.pos;
-        let ts = crate::types_enc::read_ty(r.d, &mut r.pos)?;
         // Repeated calls and vtable entries often share the same concrete
         // argument. Keep the decoder's validation and reuse name resolution.
-        let ty = match ts {
-            crate::types::TySyn::Prim(t) => t,
-            _ => {
-                let key = &r.d[start..r.pos];
-                if let Some(&t) = insts.decoded_args.get(key) {
-                    t
-                } else {
+        // (one read before is known by its bytes alone: the ones kept were read whole, and none is another's start)
+        let start = r.pos;
+        // (a primitive's one byte, below 18, is read as it is)
+        let known = r.d.get(start).filter(|&&tag| tag >= 18).and_then(|_| crate::types_enc::ty_end(r.d, start))
+            .and_then(|end| Some((end, *insts.decoded_args.get(&r.d[start..end])?)));
+        let ty = if let Some((end, t)) = known {
+            r.pos = end;
+            t
+        } else {
+            match crate::types_enc::read_ty(r.d, &mut r.pos)? {
+                crate::types::TySyn::Prim(t) => t,
+                ts => {
                     let t = prog.resolve_with(&ts, &|n| prog.placeholder_named(n)).ok()?;
-                    insts.decoded_args.insert(key.to_vec(), t);
+                    insts.decoded_args.insert(r.d[start..r.pos].to_vec(), t);
                     t
                 }
             }
