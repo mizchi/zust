@@ -6255,6 +6255,13 @@ impl Program {
         for sm in &sums[..user.min(sums.len())] {
             if let Some(tr) = &sm.trait_decl {
                 p.user_traits.insert(tr.clone());
+                // (a trait's defaults, known before the fields: a field's `dyn Connector<Out = T>` of a `trait
+                // Connector<In = ()>` is one type with a parameter's `dyn Connector<(), Out = T>`, see
+                // dyn_defaults_elided)
+                if !sm.adt_defaults.is_empty() {
+                    p.trait_type_defaults.insert(tr.clone(), (p.edition, sm.adt_defaults.clone()));
+                    p.trait_params.insert(tr.clone(), sm.trait_generics.iter().filter(|(name, _)| !name.starts_with('#')).map(|(name, _)| name.clone()).collect());
+                }
                 if sm.hdr_regions.as_ref().is_some_and(|regions| !regions.lts.is_empty()) {
                     traits_with_lifetimes.insert(tr.as_str());
                 }
@@ -15003,7 +15010,9 @@ impl Program {
                 let s = explicit.as_deref().unwrap_or(s);
                 let display = self.std_to_string_object(s);
                 let s = display.as_deref().unwrap_or(s);
-                Ty::Dyn(intern_str(self.dyn_canon(s, names).as_deref().unwrap_or(s)))
+                let canon = self.dyn_canon(s, names);
+                let s = canon.as_deref().unwrap_or(s);
+                Ty::Dyn(intern_str(self.dyn_defaults_elided(s).as_deref().unwrap_or(s)))
             }
             TySyn::Infer => Ty::Param(HOLE),
             // Only the trait that declares the member supplies the impl's trait arguments.
@@ -26449,7 +26458,9 @@ impl Program {
                         a => self.dyn_src(a, n).unwrap_or_else(|| n.to_string()),
                     })
                 });
-                r.or(projected).map_or(t, |r| Ty::Dyn(intern_str(&r)))
+                // (and without the trailing arguments that are now the trait's defaults: `dyn Connector<In, Out = T>` of
+                // ureq's `boxed_connector::<(), _>` is `dyn Connector<Out = T>`)
+                r.or(projected).map_or(t, |r| Ty::Dyn(intern_str(self.dyn_defaults_elided(&r).as_deref().unwrap_or(&r))))
             }
             Ty::Struct(sid) if self.has_param(t) => {
                 let sd = &self.structs[sid as usize];
@@ -26651,7 +26662,13 @@ impl Program {
             (Ty::Dyn(p), Ty::Dyn(a)) if p != a && p.contains(PMARK) && self.dyn_named_as(p, a, sol) => true,
             (Ty::Dyn(p), Ty::Dyn(a)) if p != a && p.contains(PMARK) => match (self.dyn_parts(p), self.dyn_parts(a)) {
                 // (a trait object's arguments are no coercion site: their references' mutabilities agree)
-                (Some((n1, x)), Some((n2, y))) => {
+                (Some((n1, mut x)), Some((n2, mut y))) => {
+                    // (one that leaves out its trait's defaults, `dyn Connector<Out = T>` for a `dyn Connector<In, Out =
+                    // T>`: with them)
+                    if x.len() != y.len() && n1 == n2 && self.has_trait_type_defaults(&n1) {
+                        self.dyn_parts_with_defaults(&n1, p, &mut x);
+                        self.dyn_parts_with_defaults(&n2, a, &mut y);
+                    }
                     let (_, send, sync) = crate::types::dyn_autos(p);
                     let (_, actual_send, actual_sync) = crate::types::dyn_autos(a);
                     (!exact || (send, sync) == (actual_send, actual_sync)) && n1 == n2 && x.len() == y.len()
@@ -26661,6 +26678,17 @@ impl Program {
             },
             (a, b) => a == b,
         }
+    }
+
+    /// A `dyn` type's parts (dyn_parts) with the trait's defaults for the arguments it leaves out
+    #[cold]
+    fn dyn_parts_with_defaults(&self, tr: &str, text: &str, parts: &mut Vec<(Option<String>, Ty)>) {
+        let (positional, bindings): (Vec<_>, Vec<_>) = std::mem::take(parts).into_iter().partition(|(name, _)| name.is_none());
+        let mut args: Vec<Ty> = positional.iter().map(|(_, t)| *t).collect();
+        if self.fill_trait_type_defaults(tr, Ty::Dyn(intern_str(text)), &mut args).is_err() {
+            args = positional.iter().map(|(_, t)| *t).collect();
+        }
+        *parts = args.into_iter().map(|t| (None, t)).chain(bindings).collect();
     }
 
     /// Whether a is the `dyn` type's text p with its parameters by their names, those of them known then given (sol):
@@ -26792,6 +26820,59 @@ impl Program {
     /// Object<MustBeCopy<T>>`, `u8` of `dyn Iterator<Item = u8>`); none where the text does not read
     pub fn dyn_arg_types(&self, s: &str) -> Vec<Ty> {
         self.dyn_parts(crate::types::dyn_autos(s).0).map(|(_, parts)| parts.into_iter().map(|(_, t)| t).collect()).unwrap_or_default()
+    }
+
+    /// A `dyn` type's text without the trailing type arguments that are its trait's defaults, as rustc names the type:
+    /// `dyn Connector<(), Out = T>` of a `trait Connector<In: Transport = ()>` is `dyn Connector<Out = T>` (ureq's
+    /// `Box<dyn Connector<(), Out = Box<dyn Transport>>>` passed for a `Box<dyn Connector<Out = Box<dyn Transport>>>`).
+    /// None where nothing is left out: a trait with no defaults, an argument that names a parameter
+    fn dyn_defaults_elided(&self, s: &str) -> Option<String> {
+        let open = s.find('<')?;
+        let head = s[..open].trim_end();
+        if head.contains(['(', '+', ' ']) || !self.has_trait_type_defaults(head.rsplit("::").next()?.trim()) {
+            return None;
+        }
+        // (the trait's argument list, and its entries at the top level)
+        let (mut depth, mut close, mut cuts) = (0i32, None, vec![open + 1]);
+        for (i, c) in s.char_indices().skip_while(|&(i, _)| i <= open) {
+            match c {
+                '<' | '(' | '[' => depth += 1,
+                '>' if depth == 0 && !s[..i].ends_with('-') => {
+                    close = Some(i);
+                    break;
+                }
+                '>' | ')' | ']' if !(c == '>' && s[..i].ends_with('-')) => depth -= 1,
+                ',' if depth == 0 => cuts.push(i + 1),
+                _ => {}
+            }
+        }
+        let close = close?;
+        cuts.push(close + 1);
+        let entries: Vec<&str> = cuts.windows(2).map(|w| s[w[0]..w[1] - 1].trim()).collect();
+        let binds = |e: &str| e.split_once('=').is_some_and(|(n, _)| n.trim().bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !n.trim().is_empty());
+        let positional: Vec<usize> = (0..entries.len()).filter(|&i| !entries[i].starts_with('\'') && !binds(entries[i])).collect();
+        if positional.is_empty() {
+            return None;
+        }
+        let (tr, parts) = self.dyn_parts(s)?;
+        let args: Vec<Ty> = parts.into_iter().filter(|(n, _)| n.is_none()).map(|(_, t)| t).collect();
+        if args.len() != positional.len() || args.iter().any(|&a| self.has_param(a)) {
+            return None;
+        }
+        // (the fewest leading arguments whose defaults give the rest)
+        let filled = |k: usize| {
+            let mut filled = args[..k].to_vec();
+            self.fill_trait_type_defaults(&tr, Ty::Dyn(intern_str(s)), &mut filled).is_ok().then_some(filled)
+        };
+        let full = filled(args.len())?;
+        let keep = (0..args.len()).find(|&k| filled(k).as_ref() == Some(&full))?;
+        let dropped = &positional[keep..];
+        let kept: Vec<&str> = entries.iter().enumerate().filter(|(i, _)| !dropped.contains(i)).map(|(_, e)| *e).collect();
+        let tail = &s[close + 1..];
+        crate::parse::norm_tokens(&match kept.is_empty() {
+            true => format!("{head}{tail}"),
+            false => format!("{head}<{}>{tail}", kept.join(", ")),
+        })
     }
 
     fn dyn_parts(&self, s: &str) -> Option<(String, Vec<(Option<String>, Ty)>)> {
