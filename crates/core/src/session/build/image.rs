@@ -70,7 +70,7 @@ impl Pending {
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&cache.key.to_le_bytes());
         bytes.extend_from_slice(&body[..4]);
-        literals::codec::pack(&mut bytes, &body[4..]);
+        crate::cache_codec::pack_bodies(&mut bytes, &body[4..]);
         let sum = text_key(&bytes);
         bytes.extend_from_slice(&sum.to_le_bytes());
         let _ = crate::fsw::write(&path, bytes);
@@ -207,7 +207,7 @@ fn object(s: &mut Session, src: &str, cache: &literals::Cache) -> Option<Vec<u8>
     file.take((MAX - HEADER) as u64).read_to_end(&mut bytes).ok()?;
     let (data, sum) = bytes.split_at_checked(bytes.len().checked_sub(16)?)?;
     if sum != text_key(data).to_le_bytes() { return None; }
-    let body = literals::codec::unpack(data.get(HEADER..)?, MAX)?;
+    let body = crate::cache_codec::unpack(data.get(HEADER..)?, MAX)?;
     let mut r = PRd::new(&body);
     let edit = entry::insertion(get(&mut r)?, src, |_| true)?;
     // A build will typecheck the full edited function for all its

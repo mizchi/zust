@@ -7,4 +7,5 @@
 pub mod fsw;
 pub mod fxhash;
 pub mod key;
+pub mod cache_codec;
 pub mod prof;

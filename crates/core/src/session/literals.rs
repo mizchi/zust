@@ -6,9 +6,9 @@ use crate::key::text_key;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub(super) mod codec;
+use crate::cache_codec;
 
-const MAGIC: &[u8] = b"zust-literals-2\n";
+const MAGIC: &[u8] = b"zust-literals-3\n";
 
 const MAX_OBJECT: usize = 32 * 1024 * 1024;
 const MAX_FILE: usize = 48 * 1024 * 1024;
@@ -213,7 +213,7 @@ impl Cache {
                 std::fs::File::open(&path)
                     .and_then(|mut f| f.read_exact(&mut bytes))
                     .ok()?;
-                if bytes != MAGIC && &bytes != b"zust-literals-1\n" {
+                if bytes != MAGIC && &bytes != b"zust-literals-2\n" && &bytes != b"zust-literals-1\n" {
                     return None;
                 }
             }
@@ -306,7 +306,7 @@ impl Cache {
             b.extend_from_slice(&code.to_le_bytes());
             b.extend([n, v]);
         }
-        codec::pack(&mut b, obj);
+        cache_codec::pack_object(&mut b, obj);
         let sum = text_key(&b[MAGIC.len() + 16..]);
         b[MAGIC.len()..MAGIC.len() + 16].copy_from_slice(&sum.to_le_bytes());
         let _ = crate::fsw::write(&self.path, b);
@@ -326,7 +326,7 @@ impl Cache {
         }
         let n = u32::from_le_bytes(head[32..].try_into().ok()?) as usize;
         let (records, packed) = rest.split_at_checked(n.checked_mul(10)?)?;
-        let mut obj = codec::unpack(packed, MAX_OBJECT)?;
+        let mut obj = cache_codec::unpack(packed, MAX_OBJECT)?;
         if n == 0 || !obj.starts_with(b"\x7fELF") {
             return None;
         }
