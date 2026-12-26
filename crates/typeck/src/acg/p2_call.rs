@@ -10269,6 +10269,16 @@ impl Cx<'_> {
             Some(g) => g.iter().copied().find(|&c| fits(c))?,
             None => Some(first).filter(|&c| fits(c))?,
         };
+        // A dependency may implement FromIterator<Local> for String.
+        // Leave ordinary characters and string pieces to the prelude.
+        if tr == "FromIterator" && self.std_struct_name(sid) == "String"
+            && !prog.user_traits.contains(tr)
+            && let Some(item) = self.peek(recv).and_then(|t| prog.assoc_of(t, "Item"))
+            && !prog.has_param(item)
+            && self.collection_type_from_item(target, prog.base_of(sid), item, tr).is_none()
+        {
+            return None;
+        }
         (!self.own_collect(recv, m)).then_some((id, target))
     }
 
@@ -15646,6 +15656,27 @@ impl Cx<'_> {
         let gname = &self.prog.names[id as usize];
         let Some(cands) = self.prog.overloads.get(gname).or_else(|| self.prog.overloads.get(gname.split('#').next().unwrap_or(gname))) else {
             return id;
+        };
+        // String::from_iter also accepts a local element through a
+        // library impl. Its prelude helper only handles standard pieces.
+        let collection_impls;
+        let cands = if recv.is_none() && matches!(args, [_])
+            && gname.split('#').next() == Some("String::from_iter")
+            && !self.prog.user_traits.contains("FromIterator")
+            && let Some(target @ Ty::Struct(sid)) = self.prog.sigs[id as usize].self_ty
+            && self.std_struct_name(sid) == "String"
+            && let Some(item) = self.peek(args[0]).and_then(|ty| self.prog.std_into_iter_assoc(ty, "Item")
+                .or_else(|| self.prog.assoc_of(ty, "Item")))
+            && !self.prog.has_param(item)
+            && self.collection_type_from_item(target, self.prog.base_of(sid), item, "FromIterator").is_some()
+        {
+            collection_impls = cands.iter().copied().filter(|&c| {
+                self.prog.sigs[c as usize].impl_trait.as_deref() == Some("FromIterator")
+            }).collect::<Vec<_>>();
+            if let [only] = collection_impls[..] { return only; }
+            if collection_impls.is_empty() { cands } else { &collection_impls }
+        } else {
+            cands
         };
         let scoped;
         let cands = if recv.is_some()
