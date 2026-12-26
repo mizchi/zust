@@ -7,7 +7,7 @@ use zustc::key::KeyHasher;
 
 /// Use the complete command key to start the witness. Only the slot
 /// name is truncated. A collision still requires every input to match.
-pub fn slot(args: &[String]) -> Option<(PathBuf, KeyHasher)> {
+pub fn slot(args: &[String]) -> Option<(PathBuf, PathBuf, KeyHasher)> {
     let home = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
@@ -15,11 +15,15 @@ pub fn slot(args: &[String]) -> Option<(PathBuf, KeyHasher)> {
     if !home.is_absolute() || home.to_str().is_none() {
         return None;
     }
-    let dir = home.join("zust/check");
     let mut h = KeyHasher::new();
-    h.add(&std::env::current_dir().ok()?);
+    // The OS gives an absolute directory. Hash its exact bytes without
+    // breaking it into components or normalizing the command's paths.
+    h.add(std::env::current_dir().ok()?.as_os_str());
     h.add(args);
-    Some((dir.join(format!("{:02x}.cache", h.finish() as u8)), h))
+    let slot = h.finish() as u8;
+    let cache = home.join(format!("zust/check/{slot:02x}.cache"));
+    let witness = home.join(format!("zust/check-stamps/{slot:02x}.cache"));
+    Some((cache, witness, h))
 }
 
 /// The loader has already validated cfg syntax and expanded the source.
@@ -55,7 +59,7 @@ pub struct Witness {
 }
 
 impl Witness {
-    pub fn start(mut context: KeyHasher, vars: &Vars, input: &Path, cache: &Path) -> Option<Self> {
+    pub fn start(mut context: KeyHasher, vars: &Vars, input: &Path, path: PathBuf) -> Option<Self> {
         if crate::stamp::disabled(vars) {
             return None;
         }
@@ -66,9 +70,8 @@ impl Witness {
         if input[2] == 0 || input[5] & 0o170000 != 0o100000 || !stable(&input, now) {
             return None;
         }
-        let path = cache.parent()?.with_file_name("check-stamps").join(cache.file_name()?);
-        context.add("check-stamp-2");
-        context.add(vars);
+        context.add("check-stamp-3");
+        crate::stamp::hash_vars(&mut context, vars);
         context.add(&input);
         context.add(&stamp(&std::env::current_exe().ok()?)?);
         Some(Self { path, input, context })
@@ -81,7 +84,13 @@ impl Witness {
     }
 
     pub fn fresh(&self, cache: &Path) -> bool {
-        self.digest(cache).is_some_and(|key| std::fs::read(&self.path).is_ok_and(|v| v == key))
+        use std::io::Read;
+        let Some(key) = self.digest(cache) else { return false };
+        let Ok(mut file) = std::fs::File::open(&self.path) else { return false };
+        // Reject both a truncated stamp and extra data. A corrupt file
+        // must not require an allocation proportional to its size.
+        let mut bytes = [0; 16];
+        file.read_exact(&mut bytes).is_ok() && bytes == key && matches!(file.read(&mut [0]), Ok(0))
     }
 
     pub fn save(&self, input: &Path, cache: &Path) {

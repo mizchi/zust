@@ -115,6 +115,20 @@ git worktree remove "$work/tree"
 Keep the build variant, CPU allocation and baseline commit with each result.
 Compare instruction counts and disk usage separately from elapsed times.
 
+A local run on 2026-12-26 used Rust 1.101.0 on a Ryzen 7 7700 with the compiler
+sources of `2067440aa` and `--static-cli`. Each of the 147 timed paths beat its
+rustc or Cargo counterpart with three repetitions on four logical CPUs. The
+smallest lead was the service cold build (5.70 s vs 6.60 s, 1.16×), followed by
+the workspace cold build (5.53 s vs 6.66 s, 1.20×). The workspace check took
+18.3 ms vs 73.4 ms. The native crate survey built 300 of 300 with these tools.
+
+On the same host, compared with a standard release of `39b8953a0`, the 28
+instruction counts in `kpi_track.py` fell by factors of 5.38× or more. The
+gen5000 cache file shrank from 2015.0 to 282.1 KiB. The counts include the
+loader, so the CLI comparison also reflects the change in linkage. These
+figures describe this profiled build. The default release and CI dashboard
+continue to use the normal Cargo profile.
+
 ## Against rustc, every week (real crates and apps included)
 
 The KPIs hold zustc to its own past. The `rustc ratio` workflow (`.github/workflows/rustc-ratio.yml`, weekly) holds it

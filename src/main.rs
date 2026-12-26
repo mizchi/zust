@@ -221,8 +221,8 @@ fn main() {
         }
         let slot = if o.no_cache { None } else { check_cache::slot(&argv) };
         let (cache, witness) = match slot {
-            Some((path, key)) => {
-                let witness = check_cache::Witness::start(key, &vars, &input, &path);
+            Some((path, stamp, key)) => {
+                let witness = check_cache::Witness::start(key, &vars, &input, stamp);
                 (Some(path), witness)
             }
             None => (None, None),

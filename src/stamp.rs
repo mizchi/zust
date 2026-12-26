@@ -101,17 +101,33 @@ pub(super) fn disabled(vars: &Vars) -> bool {
     }
 }
 
+/// Preserve the name and the length of each value. PATH can be several
+/// KiB on a developer machine. Use the bulk byte hasher for long values.
+pub(super) fn hash_vars(key: &mut zustc::key::KeyHasher, vars: &Vars) {
+    key.add(&vars.len());
+    for (name, value) in vars {
+        key.add(name);
+        let bytes = value.as_encoded_bytes();
+        key.add(&bytes.len());
+        if bytes.len() >= 128 {
+            key.add(&zustc::key::text_key(bytes));
+        } else {
+            key.add(value);
+        }
+    }
+}
+
 /// what else decides the output: the command line, the working directory, the environment zustc reads, the binary
 pub fn key(args: &[String], vars: &Vars) -> String {
     // Hash the exact bytes with field boundaries, even for non-UTF-8
     // paths or values. --time only reports.
     let mut key = zustc::key::KeyHasher::new();
-    key.add("standalone-build-2");
+    key.add("standalone-build-3");
     for arg in args.iter().filter(|a| *a != "--time") {
         key.add(arg);
     }
-    key.add(&std::env::current_dir().ok());
-    key.add(vars);
+    key.add(&std::env::current_dir().ok().map(PathBuf::into_os_string));
+    hash_vars(&mut key, vars);
     key.add(&std::env::current_exe().ok().as_deref().and_then(stamp));
     format!("{:032x}", key.finish())
 }
