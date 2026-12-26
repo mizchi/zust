@@ -8926,11 +8926,14 @@ impl Cx<'_> {
             && recv_mark.0 == self.bk.frames.len()
             && self.bk.frames.last().is_some_and(|frame| frame.len() > recv_mark.1)
             && margs.len() == 1
-            && if method == "and_then" {
+            && (if method == "and_then" {
                 self.bk_selects_capture(recv_ty, &margs[0])
             } else {
                 self.bk_enum_map_detached(recv_ty, &margs[0])
-            };
+            }
+                // (or whose callback uses none of the bindings that hold the receiver's references: rustls'
+                // `kx.hybrid_component().and_then(|(name, _)| config.find_kx_group(name, ..))`, then kx moved)
+                || self.bk_clo_skips_borrowed_input(recv_ty, &margs[0]));
         let apart = if ref_rvalue {
             self.ref_recv_apart_begin(recv_mark)
         } else {
