@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798304998221,
+  "lastUpdate": 1798305010550,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -626379,6 +626379,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/ca466ee0d6ccea17d276f514e507e8e46272ec4f"
         },
         "date": 1798303144212,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "c5d48182f8c1c5159bbfcc932302d6e93772afdc",
+          "message": "Index qualified completions and scan editor line breaks with memchr (#2870)",
+          "timestamp": "2026-12-27T01:33:02+09:00",
+          "tree_id": "0bec896086f58cb0ba95732ecf5bee705d975738",
+          "url": "https://github.com/mizchi/zust/commit/c5d48182f8c1c5159bbfcc932302d6e93772afdc"
+        },
+        "date": 1798305008538,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
