@@ -1109,7 +1109,13 @@ fn spec_prep(
     }
     let mut f = vec![];
     let mut mids = crate::prep_spec::Mids::default();
-    let mut p = prep_full_staged(src, crates, &mut f, cfg, spans.as_deref_mut(), scope_lines, memo.expanded, Some(&mut mids))?;
+    // This preparation runs in full on the analysis thread. Capture external
+    // reads just as the verification thread does, including in an outer
+    // workspace recording. Only a clean preparation can be reused directly.
+    let (prepared, clear) = crate::prep_spec::recorded(|| {
+        prep_full_staged(src, crates, &mut f, cfg, spans.as_deref_mut(), scope_lines, memo.expanded, Some(&mut mids))
+    });
+    let mut p = prepared?;
     memo.expanded_lint_source = p.expanded_lint_source.take();
     memo.module_scope_source = p.module_scope_source.take();
     let text = marked_with_spans(p, spans.as_deref_mut());
@@ -1118,7 +1124,7 @@ fn spec_prep(
         && crate::prep_spec::spans_recordable(spans.as_deref())
     {
         memo.spec_new = Some(crate::prep_spec::PrepRecord {
-            key, pure_lines: None, input: src.to_string(), spans_in, text: text.clone(), fix: f.clone(), spans_out: spans.as_deref().cloned(),
+            key, pure_lines: clear.then_some(scope_lines.unwrap_or(usize::MAX)), input: src.to_string(), spans_in, text: text.clone(), fix: f.clone(), spans_out: spans.as_deref().cloned(),
             scope: memo.module_scope_source.clone(),
             mid: mids.flattened.filter(|m| crate::prep_spec::spans_recordable(m.spans.as_ref())), renames,
             mid0: mids.before.filter(|m| crate::prep_spec::spans_recordable(m.spans.as_ref())),
