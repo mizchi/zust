@@ -4999,6 +4999,29 @@ fn main() { println!("{}", dep::decode(4, 1u32)); }
 }
 
 #[test]
+fn dependency_blanket_imports_follow_moved_lines_and_changed_imports() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_dep_blankets_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let put = |name: &str, source: &str| std::fs::write(dir.join(name), source).unwrap();
+    for (file, value) in [("left.rs", 11), ("right.rs", 22)] {
+        put(file, &format!("pub trait Code {{ fn code(self) -> u32; }}\nimpl<T> Code for T {{ fn code(self) -> u32 {{ {value} }} }}\n"));
+    }
+    put("ws.txt", "lib left left.rs edition=2021\nlib right right.rs edition=2021\nlib bridge bridge.rs left right edition=2021\nbin app app.rs bridge edition=2021\n");
+    let crates = zustc::session::read_workspace(&dir.join("ws.txt")).unwrap();
+    let out = dir.join("target");
+    for (lines, import, n, expected) in [(0, "left", 1, 11), (8, "left", 2, 11), (2, "right", 3, 22), (1, "right", 4, 22)] {
+        put("bridge.rs", &format!("use {import}::Code;\npub fn call<T>(x: T) -> u32 {{\n    x.code()\n}}\n"));
+        put("app.rs", &format!("{}fn main() {{ println!(\"{{}}\", bridge::call({n}u8)); }}\n", "\n".repeat(lines)));
+        // Reopen the cache on every build, including after the app has shrunk.
+        let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, ..Default::default() });
+        session.build_workspace(&crates, &out).unwrap();
+        assert_eq!(run(&out.join("app"), &dir, 0), (format!("{expected}\n"), String::new(), Some(0)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn same_named_extensions_on_result_follow_the_callers_import() {
     let (got, want) = zustc_and_rustc(
         "result_extension_imports",

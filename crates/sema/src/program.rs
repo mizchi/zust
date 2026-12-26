@@ -3213,7 +3213,9 @@ impl Insts {
                 }
                 // (the bound needs a goal that needs itself: inductive, so it does not hold. Overflow stays
                 // accepted: the limit is not rustc's)
-                if !prog.has_param(t) && prog.evaluate(t, tr) == Certainty::Maybe(MaybeCause::Cycle) {
+                // (the answer is kept for the check of std's traits below, which asks the same goal)
+                let evaluated = (!prog.has_param(t)).then(|| prog.evaluate(t, tr));
+                if evaluated == Some(Certainty::Maybe(MaybeCause::Cycle)) {
                     return Err(format!("overflow evaluating the requirement `{}: {tr}` (E0275)", prog.tn(t)));
                 }
                 // (Unpin, std's auto trait for being moved out of a Pin: of a type parameter by its bounds, else by what
@@ -3436,6 +3438,7 @@ impl Insts {
                     }
                     out + rest
                 }));
+                let evaluated = if self_tr.is_none() { evaluated } else { None };
                 let tr: &String = self_tr.as_ref().unwrap_or(tr);
                 // (std's Copy or Clone of the program's type whose impls' where clauses bind an associated type to
                 // another than this instance's: E0271, `<S<u8> as Tr>::Out == u8` of `impl<T: Copy> Copy for S<T> where
@@ -3445,7 +3448,7 @@ impl Insts {
                 {
                     return Err(format!("type mismatch resolving `{proj} == {}`: it is `{}` (E0271)", prog.tn(want), prog.tn(got)));
                 }
-                let std_no = !own && !prog.has_param(t) && !prog.implements(t, tr) && {
+                let std_no = !own && !prog.has_param(t) && evaluated.map_or_else(|| !prog.implements(t, tr), |c| c == Certainty::No) && {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
                     let n = n.path_tail().unwrap_or(n);
                     let inst_tr = || {
@@ -3627,16 +3630,12 @@ impl Insts {
             prog.push_type_name(&mut symbol, t);
         }
         symbol.push('>');
-        let impl_of = if b.trait_of.is_some() {
-            match args[0] {
-                Ty::Struct(sid) => Some(sid),
-                _ => None,
-            }
-        } else {
-            match b.self_ty.map(|t| prog.subst(t, &args)) {
-                Some(Ty::Struct(sid)) => Some(sid),
-                _ => b.impl_of,
-            }
+        // Self: a trait default method's first type argument, or an impl method's self type with the type arguments
+        let self_ty = if b.trait_of.is_some() { Some(args[0]) } else { b.self_ty.map(|t| prog.subst(t, &args)) };
+        let impl_of = match self_ty {
+            Some(Ty::Struct(sid)) => Some(sid),
+            _ if b.trait_of.is_some() => None,
+            _ => b.impl_of,
         };
         let sig = FnSig {
             params: b.params.iter().map(|&t| prog.subst(t, &args)).collect(),
@@ -3656,12 +3655,7 @@ impl Insts {
             trait_of: None,
             has_body: true,
             impl_trait: None,
-            // Self: a trait default method's first type argument, or an impl method's self type with the type arguments
-            self_ty: if b.trait_of.is_some() {
-                Some(args[0])
-            } else {
-                b.self_ty.map(|t| prog.subst(t, &args))
-            },
+            self_ty,
             export: false,
             panic_handler: false,
             ret_from: b.ret_from,
@@ -14360,6 +14354,28 @@ impl Program {
         }
     }
 
+    /// Only dependency lookups materialized by this build. The owner indexes
+    /// the same visibility graph as the one supplied to defer_blanket_imports.
+    pub fn blanket_dependency_scopes(&self) -> impl Iterator<Item = (u32, &[crate::lexer::TraitScope])> {
+        self.deferred_blanket_imports.iter().flat_map(|input| {
+            input.ranges.iter().enumerate().filter_map(|(index, r)| {
+                r.scopes.get().map(|scopes| (index as u32, scopes.as_slice()))
+            })
+        })
+    }
+
+    pub fn preset_blanket_dependency_scopes(&self, owner: u32, scopes: Vec<crate::lexer::TraitScope>, verify: bool) {
+        if let Some(input) = &self.deferred_blanket_imports
+            && let Some(range) = input.ranges.get(owner as usize)
+        {
+            if verify {
+                assert_eq!(input.scopes(owner as usize), Some(scopes.as_slice()), "cached dependency blanket scopes");
+            } else {
+                let _ = range.scopes.set(scopes);
+            }
+        }
+    }
+
     pub fn blanket_import_source(&self) -> Option<&str> {
         self.deferred_blanket_imports.as_ref().map(|input| input.source.as_str())
     }
@@ -20908,7 +20924,7 @@ impl Program {
                     match sd.base {
                         // (only a name inst_name gave, not a closure's or a long one's cut)
                         Some(b) if !sd.args.is_empty() && self.inst_name(&self.structs[b as usize].name, &sd.args) == sd.name => {
-                            self.inst_name_with(&self.structs[b as usize].name, &sd.args, &|x| self.tn_gat(x, root))
+                            self.inst_name_with(&self.structs[b as usize].name, &sd.args, &|out, x| out.push_str(&self.tn_gat(x, root)))
                         }
                         _ => self.tn(t),
                     }
@@ -22939,22 +22955,33 @@ impl Program {
     /// Instance name `Name<A, B>` (`(A, B)` for tuples). Nested closure types (`dup(dup(..))`) double the name
     /// per level: one over 512 bytes becomes its head plus a hash of the whole (the hash keeps symbol names distinct)
     fn inst_name(&self, base_name: &str, args: &[Ty]) -> String {
-        self.inst_name_with(base_name, args, &|t| self.tn(t))
+        self.inst_name_with(base_name, args, &|out, t| self.push_type_name(out, t))
     }
 
-    /// inst_name with the arguments' names given by shown
-    fn inst_name_with(&self, base_name: &str, args: &[Ty], shown: &dyn Fn(Ty) -> String) -> String {
-        let names: Vec<String> = args.iter().map(|&t| shown(t)).collect();
-        let full = if is_tuple_name(base_name) {
-            if names.len() == 1 { format!("({},)", names[0]) } else { format!("({})", names.join(", ")) }
-        } else if base_name == "Cow"
-            && let [element] = names.as_slice()
+    /// inst_name with the arguments' names written by shown
+    fn inst_name_with(&self, base_name: &str, args: &[Ty], shown: &dyn Fn(&mut String, Ty)) -> String {
+        // (written into one string: a name is made for each instance of a type)
+        let (open, close) = if is_tuple_name(base_name) {
+            ("(", if args.len() == 1 { ",)" } else { ")" })
+        } else if base_name == "Cow" && args.len() == 1
             && self.struct_index.get(base_name).is_some_and(|&base| self.is_prelude_cow_slice(base))
         {
-            format!("Cow<[{element}]>")
+            ("Cow<[", "]>")
         } else {
-            format!("{}<{}>", base_name, names.join(", "))
+            ("<", ">")
         };
+        let mut full = String::with_capacity(base_name.len() + 4 + 12 * args.len());
+        if open == "<" {
+            full.push_str(base_name);
+        }
+        full.push_str(open);
+        for (k, &t) in args.iter().enumerate() {
+            if k > 0 {
+                full.push_str(", ");
+            }
+            shown(&mut full, t);
+        }
+        full.push_str(close);
         if full.len() <= 512 {
             return full;
         }
@@ -28321,11 +28348,14 @@ impl Program {
     }
 
     pub fn method(&self, sid: u32, name: &str) -> Option<u32> {
+        // (the key written straight: asked for each struct's every method a build looks for)
+        let owner = &self.structs[self.base_of(sid) as usize].name;
+        let mut key = String::with_capacity(owner.len() + 2 + name.len());
+        key.push_str(owner);
+        key.push_str("::");
+        key.push_str(name);
         self.index
-            .get(&format!(
-                "{}::{name}",
-                self.structs[self.base_of(sid) as usize].name
-            ))
+            .get(&key)
             .copied()
             .or_else(|| if name == "__as_path_str" { self.path_str_as_ref(sid) } else { None })
     }

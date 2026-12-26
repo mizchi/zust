@@ -5,7 +5,7 @@
 //! Output: mod / struct / enum / union / trait / impl / fn / const / static / type / macro_rules!,
 //! struct fields, enum variants, items inside impl / trait / mod / extern. The inside of fn bodies is not read.
 
-use zust_syntax::lexer::tokenize;
+use zust_syntax::lexer::tokenize_compact;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymKind {
@@ -85,7 +85,7 @@ pub struct Symbol {
     pub in_macro: bool,
 }
 
-type Tok = (u8, usize, usize);
+type Tok = (u8, u32, u32);
 
 struct Scan<'a> {
     s: &'a [u8],
@@ -95,15 +95,21 @@ struct Scan<'a> {
 }
 
 impl Scan<'_> {
+    fn start(&self, i: usize) -> usize {
+        self.t[i].1 as usize
+    }
+    fn end(&self, i: usize) -> usize {
+        self.t[i].2 as usize
+    }
     fn text(&self, k: usize) -> &[u8] {
         let (_, a, b) = self.t[k];
-        &self.s[a..b]
+        &self.s[a as usize..b as usize]
     }
     fn is(&self, k: usize, w: &[u8]) -> bool {
         k < self.t.len() && self.text(k) == w
     }
     fn sym(&self, k: usize, c: u8) -> bool {
-        k < self.t.len() && self.t[k].0 == 1 && self.s[self.t[k].1] == c
+        k < self.t.len() && self.t[k].0 == 1 && self.s[self.start(k)] == c
     }
     fn ident(&self, k: usize) -> bool {
         k < self.t.len() && self.t[k].0 == 0
@@ -119,7 +125,7 @@ impl Scan<'_> {
         let mut j = k;
         while j < end {
             if self.t[j].0 == 1 {
-                match self.s[self.t[j].1] {
+                match self.s[self.start(j)] {
                     b'{' => d += 1,
                     b'(' | b'[' if !brace => d += 1,
                     b'}' => {
@@ -141,7 +147,7 @@ impl Scan<'_> {
         }
         let mut j = k + 1;
         while j < end {
-            let a = self.t[j].1;
+            let a = self.start(j);
             let at_col0 = a == 0 || self.s[a - 1] == b'\n';
             let w = self.text(j);
             if at_col0 && matches!(w, b"fn" | b"pub" | b"struct" | b"enum" | b"union" | b"impl" | b"trait" | b"mod" | b"const" | b"static" | b"type" | b"use" | b"#" | b"macro_rules") {
@@ -157,7 +163,7 @@ impl Scan<'_> {
         let mut j = k;
         while j < end {
             if self.t[j].0 == 1 {
-                match self.s[self.t[j].1] {
+                match self.s[self.start(j)] {
                     b';' => return j,
                     b'{' if want_brace => return self.close(j, end),
                     b'(' | b'[' | b'{' => {
@@ -181,20 +187,20 @@ impl Scan<'_> {
         let mut out = String::new();
         let mut j = a;
         while j <= b {
-            if j > a && self.t[j].1 > self.t[j - 1].2 {
+            if j > a && self.start(j) > self.end(j - 1) {
                 out.push(' ');
             }
-            out.push_str(&String::from_utf8_lossy(&self.s[self.t[j].1..self.t[j].2]));
+            out.push_str(&String::from_utf8_lossy(&self.s[self.start(j)..self.end(j)]));
             // (A `'` (lifetime) between tokens is not in the token sequence, so add it from the original text)
-            if j < b && self.t[j + 1].1 > self.t[j].2 {
-                let gap = &self.s[self.t[j].2..self.t[j + 1].1];
+            if j < b && self.start(j + 1) > self.end(j) {
+                let gap = &self.s[self.end(j)..self.start(j + 1)];
                 if gap.ends_with(b"'") {
                     if gap.len() > 1 {
                         out.push(' ');
                     }
                     out.push('\'');
                     j += 1;
-                    out.push_str(&String::from_utf8_lossy(&self.s[self.t[j].1..self.t[j].2]));
+                    out.push_str(&String::from_utf8_lossy(&self.s[self.start(j)..self.end(j)]));
                 }
             }
             if out.len() > 1000 {
@@ -225,7 +231,7 @@ impl Scan<'_> {
                 _ => false,
             }
             // (A lifetime like `'static` is, lexically, an identifier after `'`)
-            && !(self.t[j].1 >= 1 && self.s[self.t[j].1 - 1] == b'\'');
+            && !(self.start(j) >= 1 && self.s[self.start(j) - 1] == b'\'');
             if !item { continue; }
             let n = out.len();
             let e = self.item_end(j, end, !matches!(self.text(j), b"const" | b"static" | b"type"));
@@ -247,13 +253,13 @@ impl Scan<'_> {
             }
             let kw = self.text(j).to_vec();
             let named = |kind: SymKind, nk: usize, e: usize, detail: String, children: Vec<Symbol>| -> Symbol {
-                let (na, nb) = if nk < self.t.len() { (self.t[nk].1, self.t[nk].2) } else { (self.t[j].1, self.t[j].2) };
+                let (na, nb) = if nk < self.t.len() { (self.start(nk), self.end(nk)) } else { (self.start(j), self.end(j)) };
                 Symbol {
                     name: String::from_utf8_lossy(&self.s[na..nb]).into_owned(),
                     kind,
                     detail,
-                    start: self.t[start].1,
-                    end: self.t[e.min(self.t.len() - 1)].2,
+                    start: self.start(start),
+                    end: self.end(e.min(self.t.len() - 1)),
                     name_start: na,
                     name_end: nb,
                     children,
@@ -334,7 +340,7 @@ impl Scan<'_> {
                     let mut ch = vec![];
                     self.items(o + 1, c, false, &mut ch);
                     let name = if o == j + 2 { format!("extern {}", String::from_utf8_lossy(self.text(j + 1))) } else { "extern".to_string() };
-                    out.push(Symbol { name, kind: SymKind::Extern, detail: String::new(), start: self.t[start].1, end: self.t[c.min(self.t.len() - 1)].2, name_start: self.t[j].1, name_end: self.t[o - 1].2, children: ch, in_macro: false });
+                    out.push(Symbol { name, kind: SymKind::Extern, detail: String::new(), start: self.start(start), end: self.end(c.min(self.t.len() - 1)), name_start: self.start(j), name_end: self.end(o - 1), children: ch, in_macro: false });
                     c + 1
                 }
                 b"const" | b"static" if self.ident(j + 1) => {
@@ -456,13 +462,13 @@ impl Scan<'_> {
             w += 1;
         }
         let name = if h <= he { self.join(h, he) } else { String::from("impl") };
-        let (na, nb) = if h <= he && he < self.t.len() { (self.t[h].1, self.t[he].2) } else { (self.t[j].1, self.t[j].2) };
+        let (na, nb) = if h <= he && he < self.t.len() { (self.start(h), self.end(he)) } else { (self.start(j), self.end(j)) };
         out.push(Symbol {
             name: format!("impl {name}"),
             kind: SymKind::Impl,
             detail: String::new(),
-            start: self.t[start].1,
-            end: self.t[e.min(self.t.len() - 1)].2,
+            start: self.start(start),
+            end: self.end(e.min(self.t.len() - 1)),
             name_start: na,
             name_end: nb,
             children: ch,
@@ -558,8 +564,8 @@ impl Scan<'_> {
             b"generate_pattern_iterators" => "__str_pat_iter",
             _ => "__num",
         };
-        let (na, nb) = (self.t[j + 2].1, self.t[j + 2].2);
-        Symbol { name: format!("impl {owner}"), kind: SymKind::Impl, detail: String::new(), start: self.t[start].1, end: self.t[e.min(self.t.len() - 1)].2, name_start: na, name_end: nb, children: ch, in_macro: true }
+        let (na, nb) = (self.start(j + 2), self.end(j + 2));
+        Symbol { name: format!("impl {owner}"), kind: SymKind::Impl, detail: String::new(), start: self.start(start), end: self.end(e.min(self.t.len() - 1)), name_start: na, name_end: nb, children: ch, in_macro: true }
     }
 
     /// Past token j, which starts no item: a macro call `m! { .. }` / `m!(..);` (the statics of `thread_local! { .. }` are read into out), a
@@ -635,13 +641,13 @@ impl Scan<'_> {
             }
             let e = self.next_comma(j, end, true);
             if self.ident(j) && self.sym(j + 1, b':') && j + 2 < e {
-                let (na, nb) = (self.t[j].1, self.t[j].2);
+                let (na, nb) = (self.start(j), self.end(j));
                 out.push(Symbol {
                     name: String::from_utf8_lossy(&self.s[na..nb]).into_owned(),
                     kind: SymKind::Field,
                     detail: self.join(j + 2, e - 1),
-                    start: self.t[start].1,
-                    end: self.t[(e - 1).min(self.t.len() - 1)].2,
+                    start: self.start(start),
+                    end: self.end((e - 1).min(self.t.len() - 1)),
                     name_start: na,
                     name_end: nb,
                     children: vec![],
@@ -660,7 +666,7 @@ impl Scan<'_> {
             let j = self.skip_attrs(k, end);
             let e = self.next_comma(j, end, false);
             if self.ident(j) {
-                let (na, nb) = (self.t[j].1, self.t[j].2);
+                let (na, nb) = (self.start(j), self.end(j));
                 let mut ch = vec![];
                 if self.sym(j + 1, b'{') {
                     self.fields(j + 2, self.close(j + 1, end), &mut ch);
@@ -669,8 +675,8 @@ impl Scan<'_> {
                     name: String::from_utf8_lossy(&self.s[na..nb]).into_owned(),
                     kind: SymKind::Variant,
                     detail: String::new(),
-                    start: self.t[start].1,
-                    end: self.t[(e.max(j + 1) - 1).min(self.t.len() - 1)].2,
+                    start: self.start(start),
+                    end: self.end((e.max(j + 1) - 1).min(self.t.len() - 1)),
                     name_start: na,
                     name_end: nb,
                     children: ch,
@@ -684,7 +690,7 @@ impl Scan<'_> {
 
 /// The tree of a source's symbols
 pub fn document_symbols(src: &str) -> Vec<Symbol> {
-    scan(src, &tokenize(src.as_bytes()))
+    scan(src, &tokenize_compact(src.as_bytes()))
 }
 
 pub(crate) fn scan(src: &str, t: &[Tok]) -> Vec<Symbol> {
@@ -697,7 +703,7 @@ pub(crate) fn scan(src: &str, t: &[Tok]) -> Vec<Symbol> {
     let mut statements = vec![];
     for (i, &(kind, at, _)) in t.iter().enumerate() {
         if kind != 1 { continue; }
-        let c = s[at];
+        let c = s[at as usize];
         match c {
             b'{' => stack.push(i),
             b'}' => if let Some(open) = stack.pop() { braces[open] = i; },

@@ -78,6 +78,44 @@ fn reply(id: &Option<Value>, result: impl Serialize) -> String {
     serde_json::to_string(&Response(id, result)).unwrap()
 }
 
+// Reference lists commonly contain thousands of locations in the same
+// file. Escape each consecutive URI once. All strings and the ID still
+// use serde_json, only the fixed field names and unsigned coordinates
+// are appended directly.
+fn locations_reply(id: &Option<Value>, locations: &[(&str, TextRange)]) -> String {
+    fn pos(out: &mut String, p: &Position) {
+        let mut digits = itoa::Buffer::new();
+        out.push_str(r#"{"character":"#);
+        out.push_str(digits.format(p.1));
+        out.push_str(r#","line":"#);
+        out.push_str(digits.format(p.0));
+        out.push('}');
+    }
+
+    let mut out = String::with_capacity(64 + locations.len() * 160);
+    out.push_str(r#"{"id":"#);
+    out.push_str(&serde_json::to_string(id).unwrap());
+    out.push_str(r#","jsonrpc":"2.0","result":["#);
+    let mut last = None;
+    let mut encoded = String::new();
+    for &(uri, ref range) in locations {
+        if last.is_some() { out.push(','); }
+        if last != Some(uri) {
+            encoded = serde_json::to_string(uri).unwrap();
+            last = Some(uri);
+        }
+        out.push_str(r#"{"range":{"end":"#);
+        pos(&mut out, &range.1);
+        out.push_str(r#","start":"#);
+        pos(&mut out, &range.0);
+        out.push_str(r#"},"uri":"#);
+        out.push_str(&encoded);
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
 /// An open document
 struct Doc {
     s: Session,
@@ -929,11 +967,12 @@ impl Server {
         self.at(uri, line, ch, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let locs: Vec<Loc> = if refs { navigate::references(idx, fi, off, decl, &load) } else { navigate::definition(idx, fi, off) };
-            let mut out = srv.ranges(ws, idx, &locs).into_iter().map(|(u, r)| Ranged(r, "uri", u));
+            let mut out = srv.ranges(ws, idx, &locs);
             if !refs && out.len() == 1 {
-                reply(id, out.next().unwrap())
+                let (uri, r) = out.pop().unwrap();
+                reply(id, Ranged(r, "uri", uri))
             } else {
-                reply(id, out.collect::<Vec<_>>())
+                locations_reply(id, &out)
             }
         })
         .unwrap_or_else(|| reply(id, Value::Null))
@@ -1082,6 +1121,15 @@ fn in_src(root: Option<&Path>, p: &Path) -> bool {
     rel.components().any(|c| c.as_os_str() == "src")
 }
 
+/// Only index libraries on disk. Workspace documents and unsaved
+/// text never enter this cache.
+fn library_cache() -> navigate::LibraryCache {
+    let dir = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")));
+    navigate::LibraryCache::new(dir.filter(|_| std::env::var_os("ZUST_ANALYZER_NO_LIBRARY_CACHE").is_none())
+        .map(|d| d.join("zust/library-index")))
+}
+
 /// The index of the definitions of std / core / alloc (the rust-src of rustc --print sysroot; empty if there is none)
 fn index_std() -> Vec<(String, FileIndex)> {
     let sysroot = std::env::var("ZUST_ANALYZER_SYSROOT").ok().or_else(|| {
@@ -1091,6 +1139,7 @@ fn index_std() -> Vec<(String, FileIndex)> {
     let Some(sysroot) = sysroot else { return vec![] };
     let lib = Path::new(&sysroot).join("lib/rustlib/src/rust/library");
     let mut out = vec![];
+    let cache = library_cache();
     for (ki, krate) in ["core", "alloc", "std"].into_iter().enumerate() {
         let dir = lib.join(krate).join("src");
         let mut paths = vec![];
@@ -1104,7 +1153,7 @@ fn index_std() -> Vec<(String, FileIndex)> {
             let Ok(text) = std::fs::read_to_string(&p) else { continue };
             // (even if one file crashes due to a bug in how the index is built, the whole std index is not lost: only that file is skipped)
             let m = navigate::module_of(&rel);
-            match std::panic::catch_unwind(move || FileIndex::library(text, m)) {
+            match std::panic::catch_unwind(|| cache.index(&p, text, m)) {
                 Ok(mut ix) => {
                     // (a number per library crate: to look for the file of `mod x;` within the same crate)
                     ix.krate = navigate::LIB_KRATE_BASE + ki as u32;
@@ -1185,6 +1234,7 @@ fn index_deps(root: &Path) -> Vec<(String, FileIndex)> {
     let Some(home) = home else { return vec![] };
     let regs: Vec<PathBuf> = std::fs::read_dir(home.join("registry/src")).into_iter().flatten().flatten().map(|e| e.path()).collect();
     let mut out = vec![];
+    let cache = library_cache();
     for (ni, n) in names.into_iter().enumerate() {
         let Some(v) = vers.get(&n) else { continue };
         let Some(dir) = regs.iter().map(|r| r.join(format!("{n}-{v}"))).find(|d| d.join("src").exists()) else { continue };
@@ -1197,7 +1247,7 @@ fn index_deps(root: &Path) -> Vec<(String, FileIndex)> {
             }
             let Ok(text) = std::fs::read_to_string(&p) else { continue };
             let m = navigate::module_of(&rel);
-            if let Ok(mut ix) = std::panic::catch_unwind(move || FileIndex::library(text, m)) {
+            if let Ok(mut ix) = std::panic::catch_unwind(|| cache.index(&p, text, m)) {
                 ix.krate = navigate::LIB_KRATE_BASE + 100 + ni as u32;
                 out.push((path_uri(&p), ix));
             }
@@ -1667,8 +1717,21 @@ fn out_dir_file(root: &Path, pkg: &str, rel: &str) -> Option<PathBuf> {
     best.map(|b| b.1)
 }
 
+// Only an out-of-line module can add a file. Avoid tokenizing the
+// entire source here and again while indexing it. Leave comments,
+// Unicode identifiers and unusual whitespace to the full lexer.
+fn may_declare_module(text: &str) -> bool {
+    text.match_indices("mod").any(|(at, _)| {
+        let rest = text[at + 3..].trim_ascii_start();
+        let tail = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '#');
+        let after = tail.trim_ascii_start();
+        after.starts_with([';', '/']) || after.as_bytes().first().is_some_and(|c| !c.is_ascii())
+    })
+}
+
 /// The `mod x;` in a file (the names of the enclosing `mod a { .. }`, name, `#[path = ".."]`)
 fn mod_decls(text: &str) -> Vec<(Vec<String>, String, Option<String>)> {
+    if !may_declare_module(text) { return vec![]; }
     let s = text.as_bytes();
     let t = zust_core::lexer::tokenize(s);
     let tk = |k: usize| -> &str { &text[t[k].1..t[k].2] };
@@ -1711,6 +1774,33 @@ fn mod_decls(text: &str) -> Vec<(Vec<String>, String, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::offset;
+
+    #[test]
+    fn reference_response_matches_serde_json() {
+        use super::{Position, Ranged, TextRange, locations_reply, reply};
+        let range = || TextRange(Position(0, 23), Position(u32::MAX, 456));
+        let uris = ["file:///a\"\\\n\t", "file:///a\"\\\n\t", "file:///🦀/本", "", "file:///a\"\\\n\t"];
+        for id in [None, Some(serde_json::json!(37)), Some(serde_json::json!("a\n\"🦀"))] {
+            for end in 0..=uris.len() {
+                let locations: Vec<_> = uris[..end].iter().map(|&u| (u, range())).collect();
+                let expected: Vec<_> = uris[..end].iter().map(|&u| Ranged(range(), "uri", u)).collect();
+                assert_eq!(locations_reply(&id, &locations), reply(&id, expected));
+            }
+        }
+    }
+
+    #[test]
+    fn module_prefilter_preserves_declarations() {
+        use super::{may_declare_module, mod_decls};
+        assert!(!may_declare_module("mod tests { fn model() {} }"));
+        for source in ["pub mod foo;", "mod/* skip */bar;", "mod a// next\n;", "mod 語;", "mod r#type;"] {
+            assert!(may_declare_module(source), "{source}");
+        }
+        assert_eq!(
+            mod_decls("mod outer { #[path = \"source.rs\"] pub mod /* gap */inner/* gap */; }"),
+            vec![(vec!["outer".to_string()], "inner".to_string(), Some("source.rs".to_string()))]
+        );
+    }
 
     /// Lines end at `\n`, `\r\n` and a lone `\r`; a column past a line's end stops before its terminator (all of
     /// `\r\n`); columns are UTF-16 units

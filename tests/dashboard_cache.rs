@@ -142,6 +142,62 @@ fn prepared_file_keeps_associated_type_diagnostics() {
 }
 
 #[test]
+fn message_stamp_validates_all_readers_and_linked_output() {
+    let dir = scratch("message-stamp");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    let build = |msg: &str, included: bool, stamped: bool| {
+        let app = format!("fn main() {{\n    println!(\"{msg}\");\n    println!(\"{{}}\", dep::text());\n}}\n");
+        fs::write(dir.join("app.rs"), &app).unwrap();
+        let result = cli(&dir, &["build", "ws.txt", "-o", "out", "--time", "-j", "1"]);
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{trace}");
+        assert_eq!(trace.contains("updated message data before expansion (workspace stamp)"), stamped, "{trace}");
+        let output = Command::new(dir.join("out/app")).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{msg}\n{}\n", if included { &app } else { "dep" }));
+    };
+    fs::write(dir.join("dep.rs"), "pub fn text() -> &'static str { \"dep\" }\n").unwrap();
+    build("first", false, false);
+    build("second", false, true);
+    fs::remove_file(dir.join("out/app")).unwrap();
+    build("third", false, false);
+    build("fourth", false, true);
+    // One write changes both the app and the data embedded in the dependency.
+    fs::write(dir.join("dep.rs"), "pub fn text() -> &'static str { include_str!(\"app.rs\") }\n").unwrap();
+    build("fifth", true, false);
+    build("sixth", true, false);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn message_after_an_unrelated_expansion_keeps_the_raw_fingerprint() {
+    let dir = scratch("expanded-message");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    let library = "#[macro_export] macro_rules! make { () => { fn n() -> u32 { 42 } } }\n";
+    fs::write(dir.join("dep.rs"), library).unwrap();
+    let build = |msg: &str, hit: bool| {
+        let src = format!("dep::make!();\nfn main() {{\n    println!(\"{{}}\", n());\n    println!(\"{msg}\");\n}}\n");
+        fs::write(dir.join("app.rs"), src).unwrap();
+        let output = cli(&dir, &["build", "ws.txt", "-o", "out", "--time", "-j", "1"]);
+        let trace = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{trace}");
+        assert_eq!(trace.contains("updated message data before expansion (workspace stamp)"), hit, "{trace}");
+        let output = Command::new(dir.join("out/app")).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("42\n{msg}\n"));
+    };
+    build("first", false);
+    build("second", true);
+    build("a longer third", true);
+    // Non-literal syntax or macro definitions invalidate the shortcut.
+    build("fourth!", false);
+    fs::write(dir.join("dep.rs"), format!("{library}#[macro_export] macro_rules! logger {{ () => {{ println!(\"hi\"); }} }}\n")).unwrap();
+    build("fifth", false);
+    build("sixth", false);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn message_edits_preserve_distinct_records_and_validate_dependencies() {
     let dir = scratch("message-edit");
     fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
@@ -472,5 +528,37 @@ fn direct_object_reuse_requires_unmodified_single_file_input() {
     build("include!(\"dep.rs\");", "inc");
     build("const NAME: Option<&str> = option_env!(\"TEST_NAME\");", "env");
     build("#[cfg(any())] fn absent() {}", "cfg");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_repeated_literal_error_preserves_the_fresh_diagnostic() {
+    let dir = scratch("literal-mismatch");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 7;\n").unwrap();
+    let build = |prefix: &str, expr: &str, hit: bool, success: bool| {
+        let src = format!("{prefix}fn main() {{\n    let n: u32 = {expr};\n    println!(\"{{}}\", n + dep::N);\n}}\n");
+        fs::write(dir.join("app.rs"), src).unwrap();
+        let args = ["build", "ws.txt", "-o", "out", "--time", "-j", "1"];
+        let result = cli(&dir, &args);
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.success(), success, "{trace}");
+        assert_eq!(trace.contains("reused literal type mismatch"), hit, "{trace}");
+        let fresh = cli(&dir, &["build", "ws.txt", "-o", "fresh", "--no-cache", "-j", "1"]);
+        assert_eq!(fresh.status, result.status, "{trace}");
+        assert!(trace.ends_with(&String::from_utf8(fresh.stderr).unwrap()), "{trace}");
+    };
+    build("", "\"foo\"", false, false);
+    assert!(!dir.join("out/app.fp").exists());
+    build("", "\"bar\"", true, false);
+    build("", "\"different length\"", false, false);
+    build("", "122i16", false, false);
+    build("", "123i16", true, false);
+    fs::write(dir.join("out/app.build-error"), "bad").unwrap();
+    build("", "124i16", false, false);
+    build("\n", "125i16", false, false);
+    build("fn other() { let bad: i32 = false; }\n", "126i16", false, false);
+    build("", "3u32", false, true);
+    assert_eq!(Command::new(dir.join("out/app")).output().unwrap().stdout, b"10\n");
     fs::remove_dir_all(dir).unwrap();
 }

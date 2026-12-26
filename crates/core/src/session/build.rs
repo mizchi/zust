@@ -2,6 +2,8 @@
 //! Analysis and check (LSP) live in the parent session and do not depend on the backend
 
 mod discarded;
+mod expansion;
+mod failed_literal;
 
 use super::*;
 use crate::acg::{DataSym, Target};
@@ -528,9 +530,11 @@ impl Session {
             tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.list.len(), self.opts.jobs));
         }
         let object = emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, (self.opts.module_writer, &used_statics))?;
+        let insts = Mutex::new(insts);
         if self.ctx.deps.is_empty() && self.ctx.lib.is_none() {
-            check_unlinked(a, insts, &blobs)?;
+            check_unlinked(a, &insts, &blobs)?;
         }
+        self.drop_done((insts, blobs));
         Ok(object)
     }
 
@@ -592,6 +596,7 @@ impl Session {
             if self.opts.time {
                 eprintln!("  {:<10} {:>8.2} ms", "total", (now_ns() - tm.start) as f64 / 1e6);
             }
+            self.drop_done(a);
             return Ok(rep);
         }
         // (`x` -> `x.o`, `x.cold` -> `x.cold.o`: not `x.o`, which another output `x` would share, and whose object
@@ -665,6 +670,7 @@ impl Session {
         if self.opts.time {
             eprintln!("  {:<10} {:>8.2} ms", "total", (now_ns() - tm.start) as f64 / 1e6);
         }
+        self.drop_done(a);
         Ok(rep)
     }
 }
@@ -941,24 +947,23 @@ fn definitive_body_error(error: &str) -> bool {
 /// needs type and borrow checks. Reuse the build's instances so bodies
 /// which contributed code aren't checked twice, and use the same
 /// placeholders as check for generics that were never instantiated.
-fn check_unlinked(a: &Analysis, insts: Insts, emitted: &FxMap<u32, Blob>) -> R<()> {
+fn check_unlinked(a: &Analysis, insts: &Mutex<Insts>, emitted: &FxMap<u32, Blob>) -> R<()> {
     let mut wave: Vec<_> = (0..a.prog.names.len() as u32)
         .filter(|&id| a.prog.item_of[id as usize].is_some_and(|i| i < a.prog.prelude_from)
             && !a.is_ext(id) && concrete(&a.prog, id as usize) && !emitted.contains_key(&id))
         .collect();
-    let insts = Mutex::new(insts);
     let mut checked = FxSet::default();
     let mut mode = acg::Inline::default();
     mode.check_only = true;
     for generic in [false, true] {
         if generic {
-            wave = placeholder_wave(a, &insts, false, None);
+            wave = placeholder_wave(a, insts, false, None);
         }
         let mut depth = 0;
         while !wave.is_empty() {
             for id in wave.drain(..) {
                 if checked.insert(id) && !emitted.contains_key(&id) {
-                    if let Err(error) = compile_body(a, &insts, id, &mode)
+                    if let Err(error) = compile_body(a, insts, id, &mode)
                         && definitive_body_error(&error)
                     {
                         return Err(error);
@@ -1099,20 +1104,26 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     order.sort_by(|a, b| sym_of(*a).cmp(sym_of(*b)));
     // Instances that become the same machine code are emitted only once (ICF)
     let mut fold: FxMap<u32, u32> = FxMap::default();
+    // (each one's signature as its key has it, the same in every round: one after another, and where each ends)
+    let mut sigs = vec![];
+    let sig_ends: Vec<usize> = order.iter().map(|&iid| {
+        sig_key(&acg::clif_sig(prog, &insts.get(iid).unwrap().sig), &mut sigs);
+        sigs.len()
+    }).collect();
     for _ in 0..4 {
         let canon = |f: u32, fold: &FxMap<u32, u32>| *fold.get(&f).unwrap_or(&f);
         let mut seen: HashMap<Vec<u8>, u32> = HashMap::default();
         let mut changed = false;
-        for &iid in &order {
+        for (n, &iid) in order.iter().enumerate() {
             if fold.contains_key(&iid) {
                 continue;
             }
             let b = &blobs[&iid];
-            let sig = &insts.get(iid).unwrap().sig;
-            let mut key = Vec::with_capacity(b.code.len() + 64);
+            let sig = &sigs[n.checked_sub(1).map_or(0, |before| sig_ends[before])..sig_ends[n]];
+            let mut key = Vec::with_capacity(b.code.len() + 64 + sig.len() + 24 * b.relocs.len());
             key.extend_from_slice(&(b.code.len() as u32).to_le_bytes());
             key.extend_from_slice(&b.code);
-            sig_key(&acg::clif_sig(prog, sig), &mut key);
+            key.extend_from_slice(sig);
             for r in &b.relocs {
                 key.extend_from_slice(&r.offset.to_le_bytes());
                 key.push(r.kind);
@@ -3250,7 +3261,13 @@ fn write_failed_check(path: &std::path::Path, key: Key, errors: &[String]) {
 }
 
 fn key_hex(k: Key) -> String {
-    format!("{:016x}{:016x}", (k >> 64) as u64, k as u64)
+    let mut buf = Vec::with_capacity(32);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for b in k.to_be_bytes() {
+        buf.push(HEX[(b >> 4) as usize]);
+        buf.push(HEX[(b & 15) as usize]);
+    }
+    String::from_utf8(buf).unwrap()
 }
 
 /// The words a crate's reach (reach_by_name) is found from: each of own's identifiers with how it is read (bits: 1 as a
@@ -3986,6 +4003,9 @@ fn write_reach(path: &std::path::Path, key: &str, words: &ReachWords, deps: &[us
 
 /// Creates a directory (and its parents) (in place of std::fs::create_dir_all: zustc's std does not have it)
 fn mkdir_all(dir: &std::path::Path) -> R<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
     let s = format!("{}", dir.display());
     let b = s.as_bytes();
     for i in 1..=b.len() {
@@ -4264,9 +4284,18 @@ impl Session {
     /// fingerprint or an executable is missing
     fn ws_stamp_key(
         &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool, inputs: &WorkspaceInputs,
-    ) -> Option<Key> {
+        separate: Option<usize>,
+    ) -> Option<String> {
         let mut h = KeyHasher::new();
-        h.add("workspace stamp 2");
+        h.add("workspace stamp 3");
+        // Every per-crate option is part of CrateSpec. Include the
+        // shared inputs to workspace_cfg once, without cloning each
+        // crate's environment or feature list on the no-op path.
+        h.add(&self.opts.cfgs);
+        h.add(&self.opts.edition);
+        h.add(&self.opts.test);
+        h.add(&self.opts.linker);
+        h.add(&self.opts.target.id());
         h.add(&self.cid);
         h.add(&(self.opts.opt as u8));
         h.add(&self.opts.backend_id());
@@ -4275,29 +4304,71 @@ impl Session {
             h.add(&self.opts.module_archive_linker.is_some());
             h.add(&self.opts.component_module_writer.is_some());
         }
+        let mut path = std::path::PathBuf::with_capacity(out_dir.as_os_str().len() + 64);
+        let artifact = |path: &mut std::path::PathBuf, name: &str, ext: &str| {
+            path.clear();
+            path.push(out_dir);
+            path.push(name);
+            path.as_mut_os_string().push(ext);
+        };
         for &i in order {
             let c = &crates[i];
             h.add(c);
-            h.add(&workspace_cfg(&self.opts, c));
-            add_crate_cfg(&mut h, c, &self.opts, true);
-            h.add(&std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())).ok()?);
-            h.add(&file_stat(out_dir.join(format!("{}.o", c.name).as_str()).as_path())?);
+            if c.proc_macro.is_some() {
+                // A macro artifact can change at the same path.
+                add_crate_cfg(&mut h, c, &self.opts, true);
+            }
+            artifact(&mut path, &c.name, ".fp");
+            h.add(&std::fs::read_to_string(&path).ok()?);
+            artifact(&mut path, &c.name, ".o");
+            h.add(&file_stat(&path)?);
             if c.produces_linked_output(wasm) {
                 let exe_name = c.exe.as_deref().unwrap_or(c.name.as_str());
-                let exe = if wasm { out_dir.join(format!("{exe_name}.wasm").as_str()) } else { out_dir.join(exe_name) };
-                h.add(&file_stat(exe.as_path())?);
-                h.add(&std::fs::read_to_string(out_dir.join(format!("{exe_name}.linked").as_str())).ok()?);
+                artifact(&mut path, exe_name, if wasm { ".wasm" } else { "" });
+                h.add(&file_stat(&path)?);
+                artifact(&mut path, exe_name, ".linked");
+                h.add(&std::fs::read_to_string(&path).ok()?);
             }
         }
-        inputs.hash_into_with(&mut h, WorkspaceInputs::changing_files(crates));
-        Some(h.finish())
+        let changing = WorkspaceInputs::changing_files(crates);
+        let Some(i) = separate else {
+            inputs.hash_into_with(&mut h, changing);
+            return Some(key_hex(h.finish()));
+        };
+        // Bind the root separately, after all the other inputs, outputs,
+        // and fingerprints. Comparing the first half alone never proves
+        // freshness. It permits a validated data edit in that root.
+        let root = &crates[i].root;
+        h.add("direct input");
+        h.add(&i);
+        inputs.hash_into_with(&mut h, |path| path != root && changing(path));
+        let mut key = key_hex(h.finish());
+        h.add(&file_stat(root)?);
+        key.push_str(&key_hex(h.finish()));
+        Some(key)
     }
 
-    /// Whether the stamp an earlier build of this workspace left still holds: then nothing it read changed and every
-    /// crate is fresh, without loading a crate's text
-    fn ws_stamp_fresh(&self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool) -> bool {
-        let Some((key, inputs)) = WorkspaceInputs::read_stamp(&out_dir.join(WS_STAMP)) else { return false };
-        self.ws_stamp_key(crates, order, out_dir, wasm, &inputs).is_some_and(|k| key_hex(k) == key)
+    /// Only a terminal native binary, not a dependency, can be edited
+    /// independently of the other crates in this build.
+    fn message_root(&self, crates: &[CrateSpec], order: &[usize], wasm: bool) -> Option<usize> {
+        let i = *order.last()?;
+        let c = &crates[i];
+        (!wasm && !self.opts.opt && !self.opts.test && self.opts.store.is_none()
+            && !c.lib && !c.shared && !c.test && !c.deps.is_empty()
+            && crates.iter().all(|k| k.proc_macro.is_none() && k.native_archives.is_empty())).then_some(i)
+    }
+
+    fn message_edit(&self, c: &CrateSpec, out_dir: &std::path::Path) -> Option<()> {
+        use std::io::Read;
+        let mut text = String::new();
+        std::fs::File::open(&c.root).ok()?.take(256 * 1024 + 1).read_to_string(&mut text).ok()?;
+        if text.len() > 256 * 1024 || !text.contains("print") { return None; }
+        let op = out_dir.join(format!("{}.o", c.name));
+        let fp = std::fs::read_to_string(op.with_extension("fp")).ok()?;
+        if fp.len() != 64 { return None; }
+        let context = fp.get(..32)?;
+        let fingerprint = |src: &str| format!("{context}{}", key_hex(crate::key::text_key(src.as_bytes())));
+        messages::update(&op, &text, &fingerprint(&text), None, fingerprint)
     }
 
     /// The key of a crate's cached loading (out_dir/<name>.load): the compiler, the crate as specified and as configured
@@ -4361,8 +4432,21 @@ impl Session {
         if !inputs.normalize() || !inputs.unchanged_since(loaded_at, &[]) {
             return;
         }
-        let Some(key) = self.ws_stamp_key(crates, order, out_dir, wasm, &inputs) else { return };
-        inputs.write_stamp(&out_dir.join(WS_STAMP), key_hex(key));
+        let separate = self.message_root(crates, order, wasm).filter(|&i| {
+            let Some((src, map)) = &maps[i] else { return false };
+            let c = &crates[i];
+            // A dependency may itself include the root. Test this before
+            // the deduplication of paths can hide the second reader.
+            src.len() <= 256 * 1024 && src.contains("print") && !map.volatile
+                && map.inputs.len() == 1 && map.inputs[0] == c.root && map.probes.is_empty()
+                && map.included.is_empty() && map.included_code.is_empty() && map.externs.is_empty()
+                && !maps.iter().enumerate().any(|(j, m)| j != i && m.as_ref().is_some_and(|(_, m)|
+                    m.inputs.iter().chain(&m.included).chain(&m.probes).any(|p| *p == c.root)))
+                && out_dir.join(format!("{}.messages", c.name)).is_file()
+                && std::fs::read(&c.root).is_ok_and(|b| b == src.as_bytes())
+        });
+        let Some(key) = self.ws_stamp_key(crates, order, out_dir, wasm, &inputs, separate) else { return };
+        inputs.write_stamp(&out_dir.join(WS_STAMP), key);
     }
 }
 
@@ -5287,6 +5371,7 @@ impl Session {
         prune: (&[Option<Vec<crate::stub::StubItem>>], Option<(&[(usize, usize)], Option<&[(usize, usize)]>)>),
         i: usize,
         deps: &[usize],
+        message_input: Option<&str>,
         fp: &str,
         out_dir: &std::path::Path,
     ) -> R<(BuildReport, bool, u64)> {
@@ -5309,13 +5394,28 @@ impl Session {
         let mut drop = record.as_ref();
         // (what its analysis reads of the last build's (spec_path below), read beside what comes before it, from the
         // cache opened above)
-        if !self.opts.no_cache {
+        let diag_path = (!self.opts.no_cache && !c.shared && !c.test && !c.lib
+            && std::env::var_os("ZUSTC_NO_LITERAL_DIAGNOSTICS").is_none())
+            .then(|| out_dir.join(format!("{}.build-error", c.name)));
+        let mut diag = diag_path.as_deref().and_then(failed_literal::Previous::read);
+        let mut verify = None;
+        if !self.opts.no_cache && diag.is_none() {
             self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
         }
         let (a, obj) = loop {
             // (the reach without the bodies left out (Reach::part) with them; the whole one with every body)
             let reach = prune.1.map(|(full, part)| if drop.is_some_and(|d| std::ptr::eq(d, &all)) || record.is_none() { full } else { part.unwrap_or(full) });
             let src = self.ws_source(out_dir, crates, loaded, dep_loaded, (prune.0, reach), i, deps, drop);
+            if let Some(prior) = diag.take() {
+                if let Some(error) = prior.error(&c.name, self, &src) {
+                    if self.opts.time { eprintln!("  {:<12} reused literal type mismatch", c.name); }
+                    if std::env::var_os("ZUSTC_LITERAL_DIAGNOSTICS_VERIFY").is_none() {
+                        return Err(error);
+                    }
+                    verify = Some(error);
+                }
+                self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
+            }
             let dropped = self.ctx.bodies_dropped;
             // (an error: at the combined source's line, and as it is shown)
             let res = (|| {
@@ -5343,6 +5443,9 @@ impl Session {
                     }
                 }
             })();
+            if let Some(expected) = verify.take() {
+                assert_eq!(res.as_ref().err().map(|(_, e)| e), Some(&expected), "internal: cached type mismatch differs from a new build");
+            }
             match res {
                 Ok(x) => {
                     r.bodies_dropped = dropped;
@@ -5358,7 +5461,10 @@ impl Session {
                     r = BuildReport { bodies_retried: true, ..BuildReport::default() };
                     drop = Some(&all);
                 }
-                Err((_, e)) => {
+                Err(((line, _), e)) => {
+                    if let (Some(path), Some(line)) = (&diag_path, line) {
+                        failed_literal::write(path, &c.name, self, &src, line, &e);
+                    }
                     // (what it compiled, with what the last build kept: the edit that fixes the error, and the next
                     // build of the same error, read them)
                     if !self.opts.no_cache {
@@ -5368,10 +5474,11 @@ impl Session {
                 }
             }
         };
+        self.save_blanket_scopes(&a);
         r.items_parsed = a.n_parsed;
         if !self.opts.no_cache && !a.inl.messages.is_empty() {
             let slots = a.inl.message_offsets.lock().unwrap();
-            messages::save(&op, fp, &loaded[i].as_ref().unwrap().0, &slots, &obj);
+            messages::save(&op, fp, &loaded[i].as_ref().unwrap().0, message_input, &slots, &obj);
         }
         self.drop_later(a);
         r.object_bytes = obj.len();
@@ -5563,8 +5670,31 @@ impl Session {
         // after a build that ended well, and not for a check or an editor's unsaved texts)
         let wasm = module_writer.is_some();
         let stamped = !self.opts.no_cache && !checking && self.ws_only.is_none() && self.ws_overlay.is_empty();
+        // (transitive dependencies: in dependency order)
+        let all_deps = |i: usize| -> Vec<usize> {
+            let mut seen = vec![false; crates.len()];
+            let mut st: Vec<usize> = vec![i];
+            while let Some(k) = st.pop() {
+                for d in &crates[k].deps {
+                    if let Some(j) = crates.iter().position(|c| &c.name == d) {
+                        if !seen[j] {
+                            seen[j] = true;
+                            st.push(j);
+                        }
+                    }
+                }
+            }
+            order.iter().copied().filter(|&j| seen[j]).collect()
+        };
         if stamped {
-            if self.ws_stamp_fresh(crates, &order, out_dir, wasm) {
+            let loaded_at = std::time::SystemTime::now();
+            let stamp = out_dir.join(WS_STAMP);
+            let kept = WorkspaceInputs::read_stamp(&stamp).and_then(|(prior, inputs)| {
+                let separate = if prior.len() == 64 { Some(self.message_root(crates, &order, wasm)?) } else { None };
+                let now = self.ws_stamp_key(crates, &order, out_dir, wasm, &inputs, separate)?;
+                Some((prior, now, separate, inputs))
+            });
+            if kept.as_ref().is_some_and(|(prior, now, ..)| prior == now) {
                 let mut rep = WsReport { from_stamp: true, ..WsReport::default() };
                 for &i in &order {
                     if self.opts.time {
@@ -5578,7 +5708,26 @@ impl Session {
                 return Ok(rep);
             }
             // (not kept while this build runs: a build that stops leaves none)
-            let _ = std::fs::remove_file(out_dir.join(WS_STAMP).as_path());
+            let _ = std::fs::remove_file(&stamp);
+            if let Some((prior, now, Some(i), inputs)) = kept
+                && prior.starts_with(&now[..32])
+                && self.message_edit(&crates[i], out_dir).is_some()
+            {
+                let mut changed = vec![false; crates.len()];
+                changed[i] = true;
+                let mut rep = WsReport { objects_written: 1, ..WsReport::default() };
+                for &j in &order {
+                    rep.crates.push((crates[j].name.clone(), BuildReport::default()));
+                }
+                if self.opts.time { eprintln!("  {:<12} updated message data before expansion (workspace stamp)", crates[i].name); }
+                self.link_workspace(crates, &order, out_dir, module_writer, &changed, &all_deps, &mut rep)?;
+                if inputs.unchanged_since(loaded_at, &[])
+                    && let Some(key) = self.ws_stamp_key(crates, &order, out_dir, wasm, &inputs, Some(i))
+                {
+                    inputs.write_stamp(&stamp, key);
+                }
+                return Ok(rep);
+            }
         }
         let mut prep_err: Vec<Option<String>> = vec![None; crates.len()];
         // (the crates check_workspace was given as failed)
@@ -5714,22 +5863,6 @@ impl Session {
         env_reads.extend(cached_env);
         let mut rep = WsReport::default();
         let mut changed = vec![false; crates.len()];
-        // (transitive dependencies: in dependency order)
-        let all_deps = |i: usize| -> Vec<usize> {
-            let mut seen = vec![false; crates.len()];
-            let mut st: Vec<usize> = vec![i];
-            while let Some(k) = st.pop() {
-                for d in &crates[k].deps {
-                    if let Some(j) = crates.iter().position(|c| &c.name == d) {
-                        if !seen[j] {
-                            seen[j] = true;
-                            st.push(j);
-                        }
-                    }
-                }
-            }
-            order.iter().copied().filter(|&j| seen[j]).collect()
-        };
         // (the hash of the parts of a library that affect its users)
         // (if the source is the same as last time, read last time's from out_dir/<name>.iface: `source-hash interface-hash`)
         let mut ifaces: Vec<Key> = vec![0; crates.len()];
@@ -5865,14 +5998,12 @@ impl Session {
             }
             let alternate = !c.lib && !c.shared && !deps.is_empty() && !wasm && !checking && !self.opts.no_cache;
             let fingerprint = |text_key: Key| {
+                // Keep the complete context and text fingerprints in
+                // separate halves for independently editable binaries.
+                if alternate { return format!("{}{}", key_hex(h.finish()), key_hex(text_key)); }
                 let mut h = h.clone();
                 h.add(&text_key);
-                let mut fp = key_hex(h.finish());
-                if alternate {
-                    // Only rotate the alternate object on dependency edits.
-                    fp.push_str(&key_hex(text_key));
-                }
-                fp
+                key_hex(h.finish())
             };
             if checked_before && !c.shared && !c.test && c.proc_macro.is_none()
                 && std::env::var_os("ZUSTC_NO_DISCARDED_CACHE").is_none()
@@ -5993,6 +6124,7 @@ impl Session {
         let mut dep_items_all: Vec<Option<Vec<crate::stub::StubItem>>> = (0..crates.len()).map(|_| None).collect();
         // (prepared below for the crates a stale one needs (need): their texts are megabytes, copied only for the others)
         let prepare = reuse && !stale.is_empty();
+        let mut message_input = None;
         let mut own_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = if prepare { vec![None; crates.len()] } else { loaded.clone() };
         let mut dep_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = if prepare { vec![None; crates.len()] } else { loaded.clone() };
         self.ws_expanded = vec![false; crates.len()];
@@ -6035,7 +6167,14 @@ impl Session {
                     Some(qualified)
                 }).unwrap_or_default()
             }).collect();
-            for &i in &order {
+            let jobs = if self.opts.jobs > 1 && !checking && !self.opts.no_cache
+                && compiled.iter().filter(|v| **v).take(3).count() >= 3
+                && std::env::var_os("ZUSTC_NO_PAR_EXPAND").is_none()
+            { self.opts.jobs } else { 1 };
+            let mut queue = expansion::Queue::new(&order, crates, jobs, |i| {
+                if need[i] && compiled[i] { loaded[i].as_ref().map_or(0, |(t, _)| t.len()) } else { 0 }
+            });
+            while let Some((i, ahead)) = queue.next() {
                 if !need[i] || (checking && (prep_err[i].is_some() || all_deps(i).iter().any(|&j| prep_err[j].is_some()))) {
                     continue;
                 }
@@ -6107,14 +6246,16 @@ impl Session {
                 if let Some(error) = extern_macro_error(text, &map, &crates[i], &dependencies, crates, &macro_aliases) {
                     let error = map.relocate_err(&error);
                     if !checking {
-                        return Err(error);
+                        queue.failed(i, error);
+                        continue;
                     }
                     prep_err[i] = Some(error);
                     continue;
                 }
                 if let Some(e) = pm_err {
                     if !checking {
-                        return Err(format!("crate `{}`: {e}", crates[i].name));
+                        queue.failed(i, format!("crate `{}`: {e}", crates[i].name));
+                        continue;
                     }
                     prep_err[i] = Some(e);
                     continue;
@@ -6414,7 +6555,8 @@ impl Session {
                 {
                     let error = map.relocate_err(&error);
                     if checking { prep_err[i] = Some(error); continue; }
-                    return Err(format!("crate `{}`: {error}", crates[i].name));
+                    queue.failed(i, format!("crate `{}`: {error}", crates[i].name));
+                    continue;
                 }
                 // (a local crate's text changed in one place its expansion copies as it is: the last expansion with the edit
                 // made in it (macros::splice_expansion), from the last text, kept beside it under the key of all but the
@@ -6531,7 +6673,18 @@ impl Session {
                         }
                         (crate::pm::ItemCache::load(&mut pms, &path, &key_hex(context.finish())), path)
                     });
-                    let expanded = crate::macros::expand_workspace(&full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports).and_then(|expanded| {
+                    if ahead.is_none() && pms.is_empty()
+                        && queue.start(i, &pkey, &full, &cfg, &crates[i].name, &spans)
+                    {
+                        continue;
+                    }
+                    let (expanded, has_exports) = if let Some(done) = ahead.filter(|x| pms.is_empty() && x.reusable(&pkey)) {
+                        done.finish(&full, &cfg, &crates[i].name, &mut spans, &mut generated_exports)
+                    } else {
+                        let result = crate::macros::expand_workspace(&full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports);
+                        (result, crate::macros::EXPORTED.with(|c| !c.borrow().is_empty()))
+                    };
+                    let expanded = expanded.and_then(|expanded| {
                         let own = match expanded {
                             Some(mut result) => {
                                 if let Some(k) = result.find(marker) {
@@ -6541,7 +6694,7 @@ impl Session {
                             }
                             None => text.to_string(),
                         };
-                        if crate::macros::EXPORTED.with(|c| !c.borrow().is_empty()) && own.contains("use") {
+                        if has_exports && own.contains("use") {
                             // Libraries were wrapped in a module for the backend. Resolve their paths from
                             // the actual crate root, just like the binary's, before flattening that wrapper.
                             let interfaces: Vec<_> = dependencies.iter().filter_map(|&j| {
@@ -6569,7 +6722,10 @@ impl Session {
                             prep_err[i] = Some(map.relocate_err(&e));
                             continue;
                         }
-                        Err(e) => return Err(format!("crate `{}`: {}", crates[i].name, map.relocate_err(&e))),
+                        Err(e) => {
+                            queue.failed(i, format!("crate `{}`: {}", crates[i].name, map.relocate_err(&e)));
+                            continue;
+                        }
                     }
                 };
                 let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
@@ -6628,6 +6784,11 @@ impl Session {
                         let _ = crate::fsw::write(splice_input.as_path(), format!("{rkey}\n{pkey}\n{text}"));
                     }
                 }
+                if Some(&i) == order.last() && !crates[i].lib && !crates[i].test && pms.is_empty()
+                    && map.macro_spans.is_none() && generated_exports.is_empty() && !dd.contains("print")
+                {
+                    message_input = Some(text);
+                }
                 crate::macros::append_dependency_macros(&mut defs[i], &generated_exports, &crates[i].name);
                 dep_v[i] = stub;
                 own_v[i] = Some((exp, map));
@@ -6636,6 +6797,7 @@ impl Session {
                 }
                 self.ws_expanded[i] = true;
             }
+            queue.finish()?;
             // (of the crates compiled or checked here: a capped crate's own text with its lint levels capped, as its
             // analysis reads it, those its dependencies' macros wrote in it too; not the text its exported macros came
             // from, which its dependents expand as written. Another's own text as written, where an expansion changed
@@ -7058,6 +7220,7 @@ impl Session {
             }
             return Ok(rep);
         }
+        let input_for = |i| message_input.filter(|_| Some(&i) == order.last());
         let mut results: Vec<Option<R<(BuildReport, bool, u64)>>> = vec![None; stale.len()];
         // (forked only from a process of one thread (single_threaded))
         if par > 1 && single_threaded() {
@@ -7115,7 +7278,7 @@ impl Session {
                         self.opts.jobs = inner;
                         let (i, fp) = (stale[k].0, stale[k].1.clone());
                         self.fresh.clear();
-                        let r = self.build_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), &fp, out_dir);
+                        let r = self.build_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), input_for(i), &fp, out_dir);
                         let mut buf = vec![];
                         match r {
                             Ok((rp, ch, ns)) => {
@@ -7213,7 +7376,7 @@ impl Session {
             let (i, fp) = (stale[k].0, stale[k].1.clone());
             let r = match results[k].take() {
                 Some(r) => r,
-                None => self.build_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), &fp, out_dir),
+                None => self.build_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), input_for(i), &fp, out_dir),
             };
             let (r, ch, ns) = match r {
                 Ok(r) => r,
@@ -7255,7 +7418,37 @@ impl Session {
             }
             rep.crates.push((crates[i].name.clone(), r));
         }
-        for &i in &order {
+        self.link_workspace(crates, &order, out_dir, module_writer, &changed, &all_deps, &mut rep)?;
+        // (the crates of registry packages built here, for other projects: put in the store under their
+        //  fingerprints, then the store kept within its budget)
+        if let Some(st) = self.opts.store.as_ref().filter(|_| !self.opts.no_cache && self.ws_diags.is_none()) {
+            for c in crates.iter().filter(|c| c.shared && c.proc_macro.is_none()) {
+                if let Ok(fp) = std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())) {
+                    if st.put(&store_key(&fp), out_dir, &c.name) {
+                        rep.stored += 1;
+                    }
+                }
+            }
+            if rep.stored > 0 {
+                st.gc(st.max);
+            }
+        }
+        if stamped {
+            self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at);
+        }
+        self.drop_ctx();
+        self.finish_writes();
+        if self.opts.time {
+            eprintln!("  {:<12} {:>8.2} ms", "total", (now_ns() - t0) as f64 / 1e6);
+        }
+        Ok(rep)
+    }
+
+    fn link_workspace(&self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path,
+        module_writer: Option<ModuleWriter>, changed: &[bool], all_deps: &impl Fn(usize) -> Vec<usize>, rep: &mut WsReport,
+    ) -> R<()> {
+        let wasm = module_writer.is_some();
+        for &i in order {
             let c = &crates[i];
             if !c.produces_linked_output(wasm) {
                 continue;
@@ -7337,29 +7530,7 @@ impl Session {
                 eprintln!("  {:<12} {:>8.2} ms  link {} objects", format!("link {}", c.name), (now_ns() - t1) as f64 / 1e6, objs.len());
             }
         }
-        // (the crates of registry packages built here, for other projects: put in the store under their
-        //  fingerprints, then the store kept within its budget)
-        if let Some(st) = self.opts.store.as_ref().filter(|_| !self.opts.no_cache && self.ws_diags.is_none()) {
-            for c in crates.iter().filter(|c| c.shared && c.proc_macro.is_none()) {
-                if let Ok(fp) = std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())) {
-                    if st.put(&store_key(&fp), out_dir, &c.name) {
-                        rep.stored += 1;
-                    }
-                }
-            }
-            if rep.stored > 0 {
-                st.gc(st.max);
-            }
-        }
-        if stamped {
-            self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at);
-        }
-        self.drop_ctx();
-        self.finish_writes();
-        if self.opts.time {
-            eprintln!("  {:<12} {:>8.2} ms", "total", (now_ns() - t0) as f64 / 1e6);
-        }
-        Ok(rep)
+        Ok(())
     }
 }
 

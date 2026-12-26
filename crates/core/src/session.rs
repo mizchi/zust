@@ -174,6 +174,8 @@ pub struct Analysis {
     trait_scope_item_base: Option<Key>,
     /// The key of each trait import scope's names, in the order of Program::trait_import_scope_list (item_trait_scope_key)
     trait_scope_names: std::sync::OnceLock<Vec<Key>>,
+    /// Key, leading line count and number of restored dependency scope groups.
+    blanket_scope_cache: Option<(Key, u32, usize)>,
     cache_numeric_from_scopes: bool,
     os_string_ext_scope_key: Option<Key>,
     must_use_key: Option<Key>,
@@ -945,20 +947,47 @@ impl ConstPlace {
 /// 検査だけの印のキャッシュのキー (ビルドの Blob のキーと混ざらないように)
 const CHECK_SALT: Key = 0x5eed_c4ec_0000_0000_0000_0000_0000_0001;
 
+/// Only write! and writeln! consult fmt_write_scopes. Accept qualified
+/// calls, comments before the bang and raw identifiers conservatively.
+fn may_write_macro(text: &str) -> bool {
+    memchr::memmem::find_iter(text.as_bytes(), b"write").any(|at| {
+        let tail = &text[at + 5..];
+        tail.strip_prefix("ln").unwrap_or(tail).trim_start().starts_with(['!', '/'])
+    })
+}
+
 impl Analysis {
     /// The trait import scopes over item `item` (Program::trait_import_scope_list), and the I/O methods' scopes
     /// (Program::io_scope_key), cut to its lines and counted from its first: what the lookups at its calls read of them
     /// (a call's place is the item's line base plus its place in the item). None where that is not all they read
-    /// (trait_scope_item_base), or for an item hoisted out of a body, whose places are mapped back
-    /// (trait_import_position)
+    /// (trait_scope_item_base).
     fn item_trait_scope_key(&self, item: usize) -> Option<Key> {
         let base = self.trait_scope_item_base?;
         let it = &self.items[item];
         let first = it.line as u32;
-        if crate::prep::hoisted_at(&self.prog.trait_import_hoists, first as usize).is_some() {
-            return None;
-        }
-        let last = first + memchr::memchr_iter(b'\n', self.src.get(it.start..it.end)?.as_bytes()).count() as u32;
+        let extra = memchr::memchr_iter(b'\n', self.src.get(it.start..it.end)?.as_bytes()).count() as u32;
+        let last = first.checked_add(extra)?;
+        let marks = &self.prog.trait_import_hoists;
+        let Some(original) = crate::prep::hoisted_at(marks, first as usize) else {
+            return Some(self.trait_scope_range_key(base, first, last));
+        };
+        // A hoisted body uses both its diagnostic position and the
+        // original position mapped by Program::trait_import_position.
+        // Only compress a linear run. The implicit position on the
+        // preceding line can map to an entirely different scope.
+        let original = u32::try_from(original).ok()?;
+        let next = marks.partition_point(|&(at, _)| at <= first as usize);
+        if marks.get(next).is_some_and(|&(at, _)| at <= last as usize) { return None; }
+        let prev = self.prog.trait_import_position(first.saturating_sub(1), 0).0;
+        let mut hash = KeyHasher::new();
+        hash.add("hoisted trait scopes");
+        hash.add(&self.trait_scope_range_key(base, first, last));
+        hash.add(&self.trait_scope_range_key(base, original, original.checked_add(extra)?));
+        hash.add(&self.trait_scope_range_key(base, prev, prev));
+        Some(hash.finish())
+    }
+
+    fn trait_scope_range_key(&self, base: Key, first: u32, last: u32) -> Key {
         // (from the line before it: a place with no span is at the line base, the item's line less one)
         let line_base = first.saturating_sub(1);
         let mut h = KeyHasher::new();
@@ -1002,8 +1031,13 @@ impl Analysis {
                 h.add(mask);
             }
         }
+        for (lo, hi, mask) in &self.prog.borrow_mut_scopes {
+            if let Some(bounds) = relative(*lo, *hi) {
+                h.add(&("BorrowMut", bounds, mask));
+            }
+        }
         self.prog.io_scope_key(Some((line_base, first, last)), &mut h);
-        Some(h.finish())
+        h.finish()
     }
 
     // The Type::function visibility check looks up the owner in
@@ -2230,6 +2264,15 @@ impl Session {
             self.deferred.push(Box::new(v));
         } else {
             drop_aside(v);
+        }
+    }
+
+    /// Drops v where it is, or, in a process that exits after the session (Options::exits_after), when the next analysis
+    /// starts, as drop_later: a crate's build ends holding its analysis, its instances and their code, a twentieth of a
+    /// small program's build to free one by one just before the exit
+    pub(crate) fn drop_done<T: Send + 'static>(&mut self, v: T) {
+        if self.opts.exits_after {
+            self.deferred.push(Box::new(v));
         }
     }
 
@@ -5117,7 +5160,10 @@ impl Session {
             // all dependency sources again.
             let reuse_scopes = dep_part_of().is_some() && prog.scalar_extension_traits().next().is_some()
                 && prog.may_call_scoped_scalar_method(&src[..items[..user_src].last().map_or(0, |it| it.end)]);
-            if disambiguate_numeric_from || reuse_scopes {
+            // A binary also queries these while constructing cache keys for
+            // instantiated dependency bodies, even without a scalar call.
+            let binary = self.ctx.lib.is_none() && !self.checking && !self.opts.no_cache && dep_part_of().is_some();
+            if disambiguate_numeric_from || reuse_scopes || binary {
                 prog.trait_import_scopes = self.trait_scopes_by_skeleton(src0, Some(src0_all_toks()), dep_part_of(), &crates, &imported_traits);
             } else {
                 // A program may import competing extension methods without calling one
@@ -5143,8 +5189,15 @@ impl Session {
                 }
             }
         }
+        let mut blanket_scope_cache = None;
         if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || !prog.overloads.is_empty()) {
             prog.defer_blanket_imports(src0, self.ctx.lib.as_deref(), &crates, &self.ctx.dep_ranges);
+            if !self.opts.no_cache && !self.checking && self.ctx.lib.is_none() && let Some(dep) = dep_part_of() {
+                blanket_scope_cache = self.blanket_scopes_key(&prog, dep).map(|key| {
+                    let restored = self.restore_blanket_scopes(&prog, key, dep.lines).unwrap_or(0);
+                    (key, dep.lines, restored)
+                });
+            }
         }
         let scoped_blankets = prog.has_scoped_blanket_methods();
         if scoped_blankets {
@@ -5577,6 +5630,10 @@ impl Session {
         } else {
             vec![]
         };
+        // An allow-only list can never make Program::denied_at true.
+        if !prog.deny_unused_alloc.iter().any(|scope| scope.2 != 0) {
+            prog.deny_unused_alloc.clear();
+        }
         // (not where an item or a statement may allow it: any `allow` / `warn` / `expect` of unused_mut, unused or
         // warnings in the source turns it off, as the borrow check does not follow lint levels below the crate)
         // (an attribute's: after `#[` / `#![` (not the word in a comment, `// allow (unused_mut)`), also with spaces
@@ -5954,10 +6011,7 @@ impl Session {
         let decls = if any_use { std::cell::OnceCell::from(all_decls) } else { std::cell::OnceCell::new() };
         let decls = || -> &[(usize, usize)] { decls.get_or_init(|| use_decls(&src, &items[..user])) };
         prog.fmt_write_scopes.clear();
-        if has_bang && memchr::memmem::find_iter(src0.as_bytes(), b"write").any(|at| {
-            let tail = &src0[at+5..];
-            tail.strip_prefix("ln").unwrap_or(tail).trim_start().starts_with('!')
-        }) {
+        if has_bang && may_write_macro(src0) {
             // A name such as Write outside a use tree (for example an
             // enum variant) cannot import a trait. If a comment could
             // contain the terminator, leave the decision to the lexer.
@@ -7376,7 +7430,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, trait_scope_names: std::sync::OnceLock::new(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, blanket_scope_cache, trait_scope_names: std::sync::OnceLock::new(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys(&sums);
         #[cfg(feature = "build")]
         if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
@@ -24358,7 +24412,7 @@ impl Session {
         let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty() || !a.prog.borrow_scopes.is_empty();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
             if !a.prog.fmt_write_scopes.is_empty() && item < pf
-                && a.src[a.items[item].start..a.items[item].end].contains("write")
+                && may_write_macro(&a.src[a.items[item].start..a.items[item].end])
             {
                 // Like item_trait_scope_key, retain only the visibility
                 // within the body, relative to it. Edits above a dependency
@@ -24497,11 +24551,10 @@ impl Session {
             if ii < pf && !a.prog.capture_migration_lints.is_empty() {
                 h.add(&a.prog.capture_migration_lints);
             }
-            // unused_allocation only diagnoses a method on a Box::new
-            // expression. Moving a lint scope below an unrelated edit
-            // must not invalidate every instantiated dependency body.
+            // is_box_new needs both segments of Box::new. Keep the
+            // conservative dependencies for inlined bodies and consts.
             if ii < pf && !a.prog.deny_unused_alloc.is_empty()
-                && (inlines || item_names("new") || consts_name("new"))
+                && (inlines || item_names("new") && item_names("Box") || consts_name("new"))
             {
                 h.add(&a.prog.deny_unused_alloc);
             }
@@ -25637,6 +25690,66 @@ impl Session {
         let r = has(text);
         self.put(k, vec![r as u8]);
         r
+    }
+
+    // Each dependency sees its own set of modules. Their sources are
+    // independent of the app except for leading newline padding. Bind
+    // the lookup to all the module text, boundaries, trait and crate
+    // names and visibility, omitting only the number of app lines.
+    fn blanket_scopes_key(&self, prog: &Program, dep: &DepPart) -> Option<Key> {
+        let mut h = KeyHasher::new();
+        h.add(&self.cid);
+        h.add("blanket scopes by visible dependencies 1");
+        h.add(&prog.blanket_import_traits()?);
+        h.add(&dep.whole.key);
+        h.add(&self.ctx.lib);
+        h.add(&self.ctx.deps);
+        h.add(&self.ctx.externs);
+        for (start, end, visible, _) in &self.ctx.dep_ranges {
+            if *start <= dep.lines || end < start { return None; }
+            h.add(&(*start - dep.lines, *end - dep.lines, visible));
+        }
+        Some(h.finish())
+    }
+
+    fn restore_blanket_scopes(&mut self, prog: &Program, key: Key, lines: u32) -> Option<usize> {
+        use crate::penc::PEnc;
+        type Groups = Vec<(u32, Vec<crate::lexer::TraitScope>)>;
+        let mut r = crate::penc::PRd::new(self.get_bytes(key)?);
+        let (old, mut scopes) = <(u32, Groups)>::pdec(&mut r).filter(|_| r.at_end())?;
+        let shift = |n: u32| n.checked_sub(old)?.checked_add(lines);
+        for (_, group) in &mut scopes {
+            for (lo, hi, _) in group {
+                // The crate-wide sentinel is independent of the padding.
+                if *lo == (1, 0) && *hi == (u32::MAX, u32::MAX) { continue; }
+                lo.0 = shift(lo.0)?;
+                hi.0 = shift(hi.0)?;
+            }
+        }
+        let verify = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
+        let n = scopes.len();
+        for (owner, group) in scopes {
+            prog.preset_blanket_dependency_scopes(owner, group, verify);
+        }
+        Some(n)
+    }
+
+    fn save_blanket_scopes(&mut self, a: &Analysis) {
+        use crate::penc::{PEnc, put_var};
+        let Some((key, lines, restored)) = a.blanket_scope_cache else { return };
+        // A range's OnceLock is populated at most once. Re-encode only
+        // when this build queried at least one previously unseen range.
+        let count = a.prog.blanket_dependency_scopes().count();
+        if count <= restored { return; }
+        let mut b = vec![];
+        lines.penc(&mut b);
+        put_var(&mut b, count as u64);
+        for (i, group) in a.prog.blanket_dependency_scopes() {
+            i.penc(&mut b);
+            put_var(&mut b, group.len() as u64);
+            for scope in group { scope.penc(&mut b); }
+        }
+        self.put(key, b);
     }
 
     /// lexer::trait_scopes_for_deps of the dependencies' part of src0 (in its own lines), kept by the part's key: the
@@ -31279,7 +31392,10 @@ impl Session {
         self.checking = true;
         // (the bodies checked beside the full preparation that verifies a predicted one (analyze_then), as a build's
         // codegen is: of the analysis done again too, then without the last check's record, which the first took)
-        let (r, bodies) = self.analyze_maybe(src, fields, |s, a| s.check_bodies(a, src));
+        // (a record of it for the next check: of a session that goes on, or kept in a file. The one check of a process
+        // that exits after it (Options::exits_after) leaves none, a tenth of a warm `zustc check`)
+        let recorded = !self.opts.exits_after || chk_path.is_some();
+        let (r, bodies) = self.analyze_maybe(src, fields, |s, a| s.check_bodies(a, src, recorded));
         self.checking = false;
         let mut a = match r {
             Ok(None) => return vec![],
@@ -31444,7 +31560,7 @@ impl Session {
 
     /// check's part beside the full preparation (analyze_then): the fns' bodies checked, from the last check's record
     /// where their items are as they were, else from the cache, else here or in forked children (check_many)
-    fn check_bodies(&mut self, a: &Analysis, src: &str) -> CheckedBodies {
+    fn check_bodies(&mut self, a: &Analysis, src: &str, recorded: bool) -> CheckedBodies {
         // 検査だけ: コード生成 (acg) で型を検査し、機械語は作らない (ZUSTC_CHECK_CODEGEN=1 で機械語まで作る)。
         // 検査済みの印は、要求したインスタンスへの再配置だけを持つ空の Blob を、ビルドとは別のキーで覚える
         // (ビルドの Blob があればそれも検査済みとして使う)
@@ -31492,15 +31608,22 @@ impl Session {
             Some(m) if m.fp == memo_fp && m.lint == lint_bits(&a.prog) && check_only && std::env::var_os("ZUSTC_NO_CHECK_MEMO").is_none() => Some(m),
             _ => None,
         };
-        // (記録を作るのは、続けて検査する (キャッシュを使う) セッションだけ: 1 度だけの `zustc check` では作らない)
-        let keep = check_only && !self.opts.no_cache;
+        // (記録を作るのは、続けて検査する (キャッシュを使う) セッションだけ: 1 度だけの `zustc check` では作らない (recorded))
+        let keep = check_only && recorded && !self.opts.no_cache;
         let mut memo = ChkMemo { fp: memo_fp, lint: lint_bits(&a.prog), ents: FxMap::default() };
         // (an instance the record cannot name was checked: the record is not kept)
         let mut unnamed = false;
         let mut seen: FxSet<String> = FxSet::default();
         let name_of = |g: &Insts, id: u32| -> String {
             match g.get(id) {
-                Some(i) => format!("{}\u{1}{}", a.prog.names[i.base as usize], i.sig.symbol),
+                Some(i) => {
+                    let (base, symbol) = (&a.prog.names[i.base as usize], &i.sig.symbol);
+                    let mut s = String::with_capacity(base.len() + 1 + symbol.len());
+                    s.push_str(base);
+                    s.push('\u{1}');
+                    s.push_str(symbol);
+                    s
+                }
                 None => a.prog.names[id as usize].clone(),
             }
         };
@@ -31527,8 +31650,8 @@ impl Session {
         let mut ph_round = false;
         let mut ph_depth = 0;
         // (a wave's functions to check, and what each gives the record: id, name, body, requested, ok)
-        let mut todo: Vec<(u32, String, String, Key, Key)> = vec![];
-        let mut recs: Vec<(u32, String, String, Option<Vec<u32>>, bool)> = vec![];
+        let mut todo: Vec<(u32, String, &str, Key, Key)> = vec![];
+        let mut recs: Vec<(u32, String, &str, Option<Vec<u32>>, bool)> = vec![];
         // (recording types: the bodies checked for want of a record)
         let mut rec_missed: Vec<String> = vec![];
         loop {
@@ -31539,18 +31662,27 @@ impl Session {
                     }
                     let (name, body) = {
                         let g = insts.lock().unwrap();
-                        (name_of(&*g, id), a.prog.names[g.body_of(id) as usize].clone())
+                        (name_of(&*g, id), a.prog.names[g.body_of(id) as usize].as_str())
                     };
-                    if !seen.insert(name.clone()) {
-                        continue;
-                    }
+                    // (the name itself is kept for the record alone)
+                    let name = if keep || old.is_some() {
+                        if !seen.insert(name.clone()) {
+                            continue;
+                        }
+                        name
+                    } else {
+                        if !seen.insert(name) {
+                            continue;
+                        }
+                        String::new()
+                    };
                     // (記録から: 本体が同じなら、要求していたインスタンスを名前で辿る)
                     // (an entry taken is moved to the new record, not copied: each is taken once, as `seen` keeps a
                     // name from being looked up again)
                     // (recording types: a fn with none recorded yet is checked, not taken from the record or the cache)
-                    let rec_miss = self.record_types && !self.rec.types.get(&body).is_some_and(|e| e.1.is_some() && e.1 == rec_token(&a, &body));
+                    let rec_miss = self.record_types && !self.rec.types.get(body).is_some_and(|e| e.1.is_some() && e.1 == rec_token(&a, body));
                     if rec_miss {
-                        rec_missed.push(body.clone());
+                        rec_missed.push(body.to_string());
                     }
                     if let Some(o) = old.as_mut().filter(|_| !rec_miss) {
                         if o.ents.get(&name).is_some_and(|e| e.ok && Some(e.body_hash) == body_hash(&e.body)) {
@@ -31591,6 +31723,9 @@ impl Session {
                     match hit {
                         Some(b) => {
                             n_hit += 1;
+                            if !keep {
+                                continue;
+                            }
                             let req = b.relocs.iter().filter_map(|r| match r.target { acg::Target::Func(i) => Some(i), _ => None }).collect();
                             recs.push((id, name, body, Some(req), true));
                         }
@@ -31622,7 +31757,7 @@ impl Session {
                             // zustc cannot evaluate in a constant is not an error of the program)
                             // A closure inside the probe has its own call body, but its
                             // locations still refer to the same initializer.
-                            let probe = body.split_once("::{closure#").map_or(body.as_str(), |(parent, _)| parent);
+                            let probe = body.split_once("::{closure#").map_or(body, |(parent, _)| parent);
                             match probe.strip_prefix(self.const_fn.as_str()).and_then(|k| k.parse::<usize>().ok()).filter(|_| !self.const_lines.is_empty()) {
                                 Some(k) => {
                                     // (nor a mismatch zustc's coercions may make: of a raw pointer, or of a type
@@ -31692,7 +31827,7 @@ impl Session {
                     if !keep {
                         continue;
                     }
-                    if let (Some(req), Some(bh)) = (req, body_hash(&body)) {
+                    if let (Some(req), Some(bh)) = (req, body_hash(body)) {
                         let g = insts.lock().unwrap();
                         // (an instance the record cannot name (nameable): no record is kept, and the next check checks
                         // everything again, as a check without one does)
@@ -31716,7 +31851,7 @@ impl Session {
                             let b = Blob { align: 1, code: vec![], relocs: vec![acg::BlobReloc { offset: 0, kind: 4, addend: 0, target: acg::Target::Func(id) }], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], traps: vec![], line_base: None, trap_base: None, code_ref: None, clo_facts };
                             crate::build_cache::encode_blob(&b, &a.prog, &*g, &mut me);
                         }
-                        memo.ents.insert(name, ChkEnt { body, body_hash: bh, children, me, ok });
+                        memo.ents.insert(name, ChkEnt { body: body.to_string(), body_hash: bh, children, me, ok });
                     }
                 }
                 wave = std::mem::take(&mut insts.lock().unwrap().pending);
@@ -31752,6 +31887,7 @@ impl Session {
             }
         }
         tm.lap("check", format!("{n_memo} from the last check, {n_keys} keys, {n_hit} cached, {n_checked} checked"));
+        self.drop_done((insts, seen, checked_keys));
         CheckedBodies { errs, memo: (keep && !unnamed).then_some(memo), n_memo, rec_missed }
     }
 }
