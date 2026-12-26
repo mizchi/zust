@@ -14746,7 +14746,18 @@ impl Program {
         Some((base, decl, candidates))
     }
 
-    /// A trait's default constructor through an owner whose generic arguments are inferred.
+    /// A single concrete impl can determine the omitted owner arguments
+    /// even if the default associated function never mentions Self.
+    pub fn default_impl_owner(&self, base: u32, declaration: u32) -> Option<Ty> {
+        let tr = self.sigs[declaration as usize].trait_of.as_ref()?;
+        if self.trait_ngen.get(tr) != Some(&1) || self.blanket_bounds.contains_key(tr) {
+            return None;
+        }
+        let [(owner @ Ty::Struct(sid), _, _)] = self.impl_selfs.get(&(base, tr.clone()))?.as_slice() else { return None };
+        (self.base_of(*sid) == base && !self.has_param(*owner) && !self.holds_placeholder(*owner, 0)).then_some(*owner)
+    }
+
+    /// A trait's default associated function through an owner whose generic arguments are inferred.
     pub fn inferred_default_constructor(&self, path: &crate::parse::Path) -> Option<(u32, u32)> {
         let [owner, method] = path.segs.as_slice() else { return None };
         if path.global || !owner.args.is_empty() || !method.args.is_empty() {
@@ -14767,7 +14778,7 @@ impl Program {
                 let sig = &self.sigs[id as usize];
                 sig.has_body && !sig.has_self
                     && self.names[id as usize].path_tail() == Some(method.name.as_str())
-                    && self.names_param(sig.ret, 0)
+                    && (self.names_param(sig.ret, 0) || self.default_impl_owner(base, id).is_some())
             });
         let id = candidates.next()?;
         candidates.all(|other| other == id).then_some((base, id))
@@ -14810,9 +14821,11 @@ impl Program {
                 if self.sigs[d as usize].has_body
                     && (!self_only || self.sigs[d as usize].has_self)
                     && self.names[d as usize].path_tail() == Some(name)
-                    // Excluding a conditional Cow override also excludes
-                    // the default method from the same inapplicable impl.
-                    && (self.cow_sized_base != Some(sid) || self.impl_applies(Ty::Struct(instance), tr))
+                    // A default associated function must belong to an impl
+                    // of the written owner. Cow also checks its conditional
+                    // overrides for methods with a receiver.
+                    && (self.sigs[d as usize].has_self && self.cow_sized_base != Some(sid)
+                        || self.impl_applies(Ty::Struct(instance), tr))
                     && allowed(d)
                 {
                     others.push((d, tr.as_str()));

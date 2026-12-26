@@ -82,6 +82,53 @@ fn main() { println!("{:?}", word(b"abcd")); }
 }
 
 #[test]
+fn borrowed_slice_parameters_and_returned_references_keep_their_owners() {
+    for example in [
+        include_str!("acg/borrowed_slice_parameter.rs"),
+        include_str!("acg/iterator_borrowed_field.rs"),
+    ] {
+        let ds = check_ed(example, 2024);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    let source = r#"
+fn view(text: &str) -> &str { text }
+fn ret(x: &str) -> Option<&str> {
+    if x.len() > 2 { Some(&view(x)) } else { None }
+}
+fn main() { assert_eq!(ret("abc"), Some("abc")); }
+"#;
+    let ds = check_ed(source, 2024);
+    assert!(ds.is_empty(), "{ds:?}");
+    for invalid in [
+        source.replace("view(x)", "view(&String::from(x))"),
+        source.replace("view(x)", "String::from(x).as_str()"),
+        "fn view(s: &str) -> &str { s } fn ret(s: &str) -> Option<&&str> { Some(&view(s)) } fn main() {}".into(),
+    ] {
+        let ds = check_ed(&invalid, 2024);
+        assert!(ds.iter().any(|(_, msg)| msg.contains("E0515")), "{invalid}\n{ds:?}");
+    }
+    let ds = check_ed(r#"
+struct Field { ty: String }
+fn bad<'a>() -> Vec<&'a String> {
+    let fields = vec![Field { ty: "A".into() }];
+    fields.iter().map(|f| &f.ty).collect()
+}
+fn main() {}
+"#, 2024);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("E0515")), "{ds:?}");
+    for (parameter, call) in [("&[T], _: T", "&items, false"), ("&mut [T]", "&mut items")] {
+        let ds = check_ed(&format!(r#"
+fn slice<T>(_: {parameter}) {{}}
+fn main() {{
+    let mut items = std::sync::Arc::new(vec![1u32, 2]);
+    slice({call});
+}}
+"#), 2024);
+        assert!(ds.iter().any(|(_, msg)| msg.contains("mismatched types")), "{ds:?}");
+    }
+}
+
+#[test]
 fn returned_collections_keep_loans_of_their_elements() {
     let program = |value: &str| format!(r#"
 fn f<'a>() -> Vec<&'a str> {{
