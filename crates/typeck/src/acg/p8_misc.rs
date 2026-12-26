@@ -146,6 +146,20 @@ impl Cx<'_> {
         // (the argument was evaluated before: the receiver's `&mut` is taken while it is held (as an operator's, not
         // two-phase after it), so an iterator of the receiver (`v.extend(v.iter())`) conflicts with it (E0502))
         self.bk.op_call = e as *const Expr as usize;
+        // (elements copied out through references: the collection holds what is under them, not the iterator's loans)
+        if self.bk_on() {
+            let args = &self.prog.structs[sid as usize].args;
+            let copied = if by_ref {
+                args.first().map_or(vec![], |&u| self.bk_copied_types(vec![u]))
+            } else if pair_refs {
+                self.bk_copied_types(args.iter().take(2).copied().collect())
+            } else {
+                self.bk_copied_items_of(iter_e.unwrap_or(arg))
+            };
+            if !copied.is_empty() {
+                self.bk.extend_copies = Some((e as *const Expr as usize, copied));
+            }
+        }
         let res = self.expr(e, expected)?;
         self.pop_scope();
         Ok(Some(res))

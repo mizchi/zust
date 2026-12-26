@@ -257,6 +257,8 @@ pub struct Bk {
     /// The copies of what a place receiver's references point to (bk_referent_copies) that a call's result holds in
     /// place of the receiver, by call address: bk_direct's sources for it (`{ let f = v.first(); f.map(|s| *s) }`)
     pub(crate) referent_copies: HashMap<usize, Vec<u32>>,
+    /// The types of the elements an `extend` copies out through references (bk_copied_items_of), by call address
+    pub(crate) extend_copies: Option<(usize, Vec<Ty>)>,
     /// What the items an iterator reached through a `&mut` gives hold in place of the receiver's sources
     /// (bk_item_source), by call address: bk_direct's sources for it (`it.by_ref().next()` returned)
     pub(crate) item_sources: HashMap<usize, Vec<(Src, Src)>>,
@@ -4646,6 +4648,99 @@ impl Cx<'_> {
         self.bk_copy_out_of(h, u)
     }
 
+    /// bk_copy_out_srcs of a value made of values of the types us, each copied out through a reference
+    pub(crate) fn bk_copy_out_each(&mut self, srcs: Vec<Src>, us: &[Ty]) -> u32 {
+        let mut c = self.bk_copy_out_srcs(srcs, us[0]);
+        for &u in &us[1..] {
+            c = self.bk_copy_out_of(c, u);
+        }
+        c
+    }
+
+    /// The types of the values an iterator e copies out through references, when all its items are made of them:
+    /// `x.cloned()`, `v.iter().copied().enumerate()`, `x.map(|s| *s)`. Empty when some item may hold a reference itself,
+    /// or when such a value may refer to a place that holds one (`Node<'a> { next: Option<&'a Node<'a>> }`), whose
+    /// loan the copy does hold
+    pub(crate) fn bk_copied_items_of(&self, e: &Expr) -> Vec<Ty> {
+        let mut us = vec![];
+        let found = self.peek(e).is_some_and(|t| self.bk_copied_items(self.strip_refs(t), &mut us, 0)) || {
+            us.clear();
+            self.bk_iter_copied_input(e).is_some_and(|input| match input {
+                Ty::Ref(_, &u) => {
+                    us.push(u);
+                    true
+                }
+                Ty::Struct(s) if self.prog.is_tuple(s) => {
+                    us.extend(self.prog.structs[s as usize].args.iter().filter_map(|&a| if let Ty::Ref(_, &u) = a { Some(u) } else { None }));
+                    true
+                }
+                _ => false,
+            })
+        };
+        if found { self.bk_copied_types(us) } else { vec![] }
+    }
+
+    /// The types us of values copied out through references, empty when one may refer to a place that holds one
+    pub(crate) fn bk_copied_types(&self, us: Vec<Ty>) -> Vec<Ty> {
+        if us.iter().any(|&u| self.refers_to_holder(u, &us, &mut vec![])) { vec![] } else { us }
+    }
+
+    /// bk_copied_items_of of an iterator of type t: the prelude's `Copied` / `Cloned`, or its adapters that pass such
+    /// items on
+    fn bk_copied_items(&self, t: Ty, us: &mut Vec<Ty>, depth: u32) -> bool {
+        let Ty::Struct(sid) = t else { return false };
+        if depth > 16 || !self.prog.is_prelude_ty(Ty::Struct(self.prog.base_of(sid))) {
+            return false;
+        }
+        let args = &self.prog.structs[sid as usize].args;
+        let n = match (self.std_struct_name(sid), args.as_slice()) {
+            ("Copied" | "Cloned", [_, u]) => {
+                us.push(*u);
+                return true;
+            }
+            // (and what `drain` moves out: `self.cache.extend(self.popped.drain(n..).rev())`)
+            ("__VecDrain", [u]) => {
+                us.push(*u);
+                return true;
+            }
+            ("Filter" | "Take" | "Skip" | "Rev" | "Fuse" | "StepBy" | "TakeWhile" | "SkipWhile" | "Inspect" | "Enumerate" | "Cycle" | "Peekable", _) => 1,
+            ("Chain" | "Zip", _) => 2,
+            _ => return false,
+        };
+        args.len() >= n && args[..n].iter().all(|&a| self.bk_copied_items(a, us, depth + 1))
+    }
+
+    /// Whether a value of type t may hold a reference to a place that holds a value of one of the types us
+    fn refers_to_holder(&self, t: Ty, us: &[Ty], seen: &mut Vec<Ty>) -> bool {
+        if seen.contains(&t) {
+            return false;
+        }
+        if seen.len() > 256 {
+            return true;
+        }
+        seen.push(t);
+        match t {
+            Ty::Ref(_, &p) | Ty::Ptr(_, &p) => us.iter().any(|&u| self.ty_holds(p, u, 0)) || self.refers_to_holder(p, us, seen),
+            Ty::Array(&i, _) | Ty::Slice(&i) | Ty::Box(&i) => self.refers_to_holder(i, us, seen),
+            Ty::Struct(sid) => {
+                // (what a container owns through its pointers is no loan: `children: Vec<Node<'a>>`)
+                let owns = self.prog.is_prelude_ty(Ty::Struct(self.prog.base_of(sid))) && matches!(self.std_struct_name(sid),
+                    "Vec" | "VecDeque" | "BinaryHeap" | "LinkedList" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "Rc" | "Arc" | "String"
+                    | "Option" | "Result" | "Cell" | "RefCell" | "Mutex" | "RwLock" | "OnceCell" | "PhantomData");
+                self.prog.structs[sid as usize].args.iter().any(|&a| self.refers_to_holder(a, us, seen))
+                    || !owns && self.refers_to_holder_in(sid, us, seen)
+            }
+            Ty::Dyn(_) => true,
+            _ => false,
+        }
+    }
+
+    fn refers_to_holder_in(&self, sid: u32, us: &[Ty], seen: &mut Vec<Ty>) -> bool {
+        let st = &self.prog.structs[sid as usize];
+        st.fields.iter().any(|f| self.refers_to_holder(f.1, us, seen))
+            || st.variants.iter().any(|v| v.fields.iter().any(|f| self.refers_to_holder(f.1, us, seen)))
+    }
+
     /// `*x` of a value x: `&U` with U a `Copy` type holding references, copied out (srcs: what x holds). A loan of a
     /// place whose type holds U values (a container of the U x points to, or the U itself) is what x is, not what U
     /// holds: what that place holds stands for it. A loan of anything else (`&s` in `*id(&&s)`) is what U holds
@@ -7228,7 +7323,15 @@ impl Cx<'_> {
                         None => self.bk_direct(bp, &mut srcs),
                     }
                 } else {
-                    self.bk_direct(b, &mut srcs);
+                    // (a reference in a local or made by a call, `for n in &nodes { push(&mut q, n) }`: what is under it)
+                    let mut through = vec![];
+                    self.bk_direct(b, &mut through);
+                    match self.peek(b) {
+                        Some(Ty::Ref(_, &u)) if !before && !through.is_empty() && self.bk_ty(u).1 && !self.bk_copied_types(vec![u]).is_empty() => {
+                            srcs.push(Src::Local(self.bk_copy_out_srcs(through, u)));
+                        }
+                        _ => srcs.extend(through),
+                    }
                 }
             }
             if before {
@@ -7894,26 +7997,31 @@ impl Cx<'_> {
     /// (bk_callback_copies_referent), through adapters that pass the items on: `v.iter().map(|p| p.1)`,
     /// `v.iter().map(|s| *s).filter(..)`. What is made of its items holds what the items point to, not their loans
     pub(crate) fn bk_iter_copies_referent(&self, e: &Expr) -> bool {
+        self.bk_iter_copied_input(e).is_some()
+    }
+
+    /// The type of the input of the callback of such a `map` (bk_iter_copies_referent)
+    fn bk_iter_copied_input(&self, e: &Expr) -> Option<Ty> {
         let mut e = strip_paren(e);
         for _ in 0..16 {
-            let Expr::MethodCall(r, name, _, args, _) = e else { return false };
-            let Some(Ty::Struct(sid)) = self.peek(e) else { return false };
+            let Expr::MethodCall(r, name, _, args, _) = e else { return None };
+            let Some(Ty::Struct(sid)) = self.peek(e) else { return None };
             if !self.prog.is_prelude_ty(Ty::Struct(self.prog.base_of(sid))) {
-                return false;
+                return None;
             }
             match (name.as_str(), self.std_struct_name(sid)) {
                 ("map", "Map") => {
-                    let ([f], [_, callback, _]) = (args.as_slice(), self.prog.structs[sid as usize].args.as_slice()) else { return false };
-                    let Some((params, _)) = self.closure_sig(*callback) else { return false };
-                    let [input] = params.as_slice() else { return false };
-                    return !self.prog.has_param(*input) && self.bk_callback_copies_referent(*input, f);
+                    let ([f], [_, callback, _]) = (args.as_slice(), self.prog.structs[sid as usize].args.as_slice()) else { return None };
+                    let Some((params, _)) = self.closure_sig(*callback) else { return None };
+                    let [input] = params.as_slice() else { return None };
+                    return (!self.prog.has_param(*input) && self.bk_callback_copies_referent(*input, f)).then_some(*input);
                 }
                 ("filter", "Filter") | ("take", "Take") | ("skip", "Skip") | ("rev", "Rev") | ("fuse", "Fuse") | ("step_by", "StepBy")
                 | ("take_while", "TakeWhile") | ("skip_while", "SkipWhile") | ("inspect", "Inspect") => e = strip_paren(r),
-                _ => return false,
+                _ => return None,
             }
         }
-        false
+        None
     }
 
     /// A callback whose input is of type input that makes its result of what the references in its input point to

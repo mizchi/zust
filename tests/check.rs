@@ -5822,6 +5822,46 @@ fn a_fn_pointer_over_another_object_is_another_type() {
 }
 
 #[test]
+fn a_copy_out_of_a_held_iterator_keeps_only_what_it_holds() {
+    let check = |src: &str| {
+        let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+        s.check(src).first().map(|d| d.msg.clone())
+    };
+    let head = "use std::collections::*;
+#[derive(Clone, Copy)] struct Nd<'a> { t: &'a str, p: Option<&'a Nd<'a>> }
+fn put<'a>(q: &mut Vec<Nd<'a>>, n: &Nd<'a>) { q.push(*n); }
+fn keep<'a>(q: &mut Vec<&'a Nd<'a>>, n: &'a Nd<'a>) { q.push(n); }
+fn main() {}
+";
+    for (src, msg) in [
+        // (the items themselves, or what they refer to, borrow a local)
+        ("fn f<'a>(s: &'a str) -> Vec<&'a &'a str> { let c = vec![s]; let x = c.iter(); x.collect() }", "`c` is dropped"),
+        ("fn f<'a>() -> Vec<&'a str> { let s = String::from(\"a\"); let c: Vec<&str> = vec![&s]; let x = c.iter(); x.cloned().collect() }", "`s` is dropped"),
+        ("fn f<'a>() -> BTreeSet<&'a str> { let s = String::from(\"a\"); let c: Vec<&str> = vec![&s]; c.iter().cloned().collect() }", "`s` is dropped"),
+        ("fn f<'a>() -> Vec<&'a str> { let s = String::from(\"a\"); let c: Vec<&str> = vec![&s]; let mut r = vec![]; r.extend(c.iter().cloned()); r }", "`s` is dropped"),
+        ("fn f<'a>(s: &'a str) -> Vec<(&'a str, &'a &'a str)> { let c = vec![s]; let d = c.clone(); let x = c.iter(); let y = d.iter(); x.cloned().zip(y).collect() }", "is dropped"),
+        ("fn f<'a>(s: &'a str) -> Vec<Nd<'a>> { let a = Nd { t: s, p: None }; let c = vec![Nd { t: s, p: Some(&a) }]; let x = c.iter(); x.cloned().collect() }", "is dropped"),
+        ("fn f<'a>(s: &'a str) -> Vec<Nd<'a>> { let a = Nd { t: s, p: None }; let c = vec![Nd { t: s, p: Some(&a) }]; let mut q = vec![]; for n in &c { put(&mut q, n); } q }", "is dropped"),
+        ("fn f<'a>(s: &'a str) -> Vec<&'a Nd<'a>> { let c = vec![Nd { t: s, p: None }]; let mut q = vec![]; for n in &c { keep(&mut q, n); } q }", "`c` is dropped"),
+        ("fn f() { let mut s = String::from(\"a\"); let c: Vec<&str> = vec![&s]; let x = c.iter(); let v: Vec<&str> = x.cloned().collect(); s.push('b'); println!(\"{}\", v.len()); }", "cannot borrow `s` as mutable"),
+        // (the iterator itself still borrows the collection)
+        ("fn f<'a>(s: &'a str) -> Vec<&'a str> { let mut c = vec![s]; let mut x = c.iter().cloned(); let a = x.next(); c.push(s); let b = x.next(); vec![a.unwrap(), b.unwrap()] }", "cannot borrow `c` as mutable"),
+        ("fn f() { let mut c: Vec<&str> = vec![\"a\"]; let i = c.iter().cloned(); c.extend(i); }", "cannot borrow `c` as mutable"),
+        ("fn f() { let mut c = vec![\"a\"]; let mut d = c.drain(..); let a = d.next(); c.push(\"b\"); let b = d.next(); println!(\"{:?}{:?}\", a, b); }", "cannot use `c` because it was mutably borrowed"),
+    ] {
+        let got = check(&format!("{head}{src}"));
+        assert!(got.as_deref().is_some_and(|m| m.contains(msg)), "{src}: {got:?}");
+    }
+    for src in [
+        "fn f<'a>(s: &'a str) -> Vec<&'a str> { let mut c = vec![s]; let x = c.iter(); let v: Vec<&'a str> = x.cloned().collect(); c.clear(); drop(c); v }",
+        "fn f<'a>(s: &'a str) -> Option<(&'a str, &'a str)> { let c = vec![s]; let d = c.clone(); let x = c.iter(); let y = d.iter(); x.cloned().zip(y.copied()).last() }",
+        "fn f<'a, R: Clone>(s: &'a [R]) -> Option<&'a R> { let c: Vec<&'a R> = s.iter().collect(); let x = c.iter(); let r = x.copied().next(); r }",
+    ] {
+        assert_eq!(check(&format!("{head}{src}")), None, "{src}");
+    }
+}
+
+#[test]
 fn a_borrow_that_ends_in_a_closure_is_not_in_its_result() {
     // (rustc accepts the first of each and rejects the second)
     let check = |src: &str| {

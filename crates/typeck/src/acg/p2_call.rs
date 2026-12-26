@@ -807,6 +807,14 @@ impl Cx<'_> {
             },
             _ => None,
         };
+        // (what a method takes out of an iterator by value, all of whose items are such copies, `x.cloned().collect()`
+        // of a local `x = set.difference(&other)`: what is under the references, wherever they are held)
+        let taken = match e {
+            Expr::MethodCall(r, m, _, _, _) if self.bk_on() && borrowck::takes_items_out(m) && self.prog.user_trait_methods(m).is_empty() => {
+                self.bk_copied_items_of(r)
+            }
+            _ => vec![],
+        };
         // Collecting or partitioning a drain releases its borrow of the source vector.
         // The resulting items can still hold their own borrows.
         let drained_from = if self.bk_on()
@@ -832,7 +840,7 @@ impl Cx<'_> {
             vec![]
         };
         let map_first_loan = self.bk.loans.len();
-        if copy_out.is_some() || drained_from.is_some() || !map_slots.is_empty() {
+        if copy_out.is_some() || !taken.is_empty() || drained_from.is_some() || !map_slots.is_empty() {
             self.bk_frame();
         }
         // (a method call is a value: a `&mut` place around it (`&mut *s.0.borrow_mut()`) does not make its receiver a
@@ -873,7 +881,7 @@ impl Cx<'_> {
                 }
                 self.bk.src(source);
             }
-        } else if copy_out.is_some() || !map_slots.is_empty() {
+        } else if copy_out.is_some() || !taken.is_empty() || !map_slots.is_empty() {
             let mut srcs = self.bk.frames.pop().unwrap_or_default();
             let collected_vec = |ty| {
                 let Ty::Struct(sid) = ty else { return false };
@@ -910,6 +918,14 @@ impl Cx<'_> {
                 t => t,
             }));
             match u.filter(|&u| self.bk_ty(u).1) {
+                _ if !taken.is_empty() && !srcs.is_empty() => {
+                    let c = self.bk_copy_out_each(srcs, &taken);
+                    // (what is made of owned items only, `x.cloned().count()`, holds nothing)
+                    if r.as_ref().is_ok_and(|x| self.bk_ty(x.1).1) {
+                        self.bk.referent_copies.insert(e as *const Expr as usize, vec![c]);
+                    }
+                    self.bk.src(borrowck::Src::Local(c));
+                }
                 Some(u) => {
                     // (of a place (`let f = v.first(); f.copied()`, `r.clone()` of a `r: &&str`): what its references
                     // point to, read through them (bk_copy_out_of), not the loans the place holds; bk_direct's sources
@@ -7602,6 +7618,9 @@ impl Cx<'_> {
             // made, as rustc's reborrow of it is (a `&mut self` one's two-phase borrow is activated there))
             if matches!(recv_ty, Ty::Ref(false, _)) && recv_is_place {
                 self.bk_acc(recv, borrowck::Acc::Read);
+            }
+            if let Some((_, us)) = self.bk.extend_copies.take_if(|x| x.0 == e as *const Expr as usize).filter(|_| !srcs.is_empty()) {
+                srcs = vec![borrowck::Src::Local(self.bk_copy_out_each(srcs, &us))];
             }
             self.bk_flow_into(recv, &srcs);
         }
