@@ -1403,6 +1403,18 @@ mod tests {
     }
 
     #[test]
+    fn crate_level_globs_qualify_unit_arms_independently_of_sibling_enums() {
+        let dep = "pub mod dep {\nuse self::Rule::*;\npub enum Rule { None, Lower, Upper }\n\
+                   fn f(r: Rule) { match r { None | Lower => (), Upper => () } }\n}\n";
+        let sibling = "pub mod other { pub enum Kind { None, Different } }\n";
+        let names = ["dep", "other"].map(String::from);
+        let qualify = |src: &str| qualify_glob_variants_with_spans(src, &names, &mut vec![], None).unwrap();
+        let own = qualify(dep);
+        assert!(own.contains("None | self::Rule::Lower =>"), "{own}");
+        assert_eq!(qualify(&format!("{dep}{sibling}")), format!("{own}{sibling}"));
+    }
+
+    #[test]
     fn module_enum_glob_uses_its_own_declaration_and_scope() {
         let src = r#"
             mod other {
@@ -3394,7 +3406,9 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
     });
     // (the cheap tests first: most sources have neither)
     let glob = memchr::memmem::find(src.as_bytes(), b"::*").is_some();
-    if !(glob || memchr::memmem::find(src.as_bytes(), b"::{").is_some()) || src.matches("enum").nth(1).is_none() || !glob && !type_list() {
+    // A module's self::Enum::* can qualify a unit match arm even
+    // when there is no second enum anywhere in the input.
+    if !src.contains("enum") || !glob && !type_list() {
         return None;
     }
     let s = src.as_bytes();
@@ -3474,7 +3488,8 @@ pub(crate) fn qualify_glob_variants_with_spans(src: &str, crates: &[String], fix
     // (the dependency crate, `pub mod serde_core { .. }` at the top of a workspace source, around each token: a
     // dependency's text comes out the same whatever its dependent and that dependent's other dependencies declare)
     let crate_of = |k: usize| -> usize {
-        let mut o = brace_of[k];
+        // A module-level import passes its own opening brace here.
+        let mut o = if is_sym(k, b'{') { k } else { brace_of[k] };
         while o != usize::MAX && brace_of[o] != usize::MAX {
             o = brace_of[o];
         }
