@@ -5237,14 +5237,7 @@ impl Cx<'_> {
         };
         // (coerced to a raw pointer: not a loan, as for a place)
         if !matches!(expected, Some(Ty::Ptr(..))) {
-            // If the outer reference survives (an expected &&T), the
-            // return value also borrows the pointer slot itself.
-            let direct = self.bk.direct.len();
-            if shared_call && matches!(t, Ty::Ref(..)) && inner_exp == Some(t) && self.bk_on() {
-                self.bk.direct.push(&**rexpr as *const Expr as usize);
-            }
             self.bk_temp_borrow(rexpr, m, t);
-            self.bk.direct.truncate(direct);
         }
         Ok((Some(a), Ty::Ref(m, intern(t))))
     }

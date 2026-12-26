@@ -3720,6 +3720,15 @@ impl Cx<'_> {
             Expr::While(..) | Expr::For(..) | Expr::Return(..) | Expr::Break(..) | Expr::Continue(..) => {}
             _ => {
                 self.bk.ret_leaves.insert(e as *const Expr as usize);
+                // A returned constructor like Some(&view(s)) can hold
+                // the borrowed pointer slot itself. Track that temporary
+                // here, leaving implicit borrows inside calls and macros
+                // to the enclosing expression's usual drop scope.
+                if self.bk.level >= 2 && let Expr::Call(callee, _) = e
+                    && is_ctor_path(self.prog, callee)
+                {
+                    direct_temps(self.prog, e, &mut self.bk.direct);
+                }
             }
         }
     }
