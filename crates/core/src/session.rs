@@ -1711,7 +1711,7 @@ impl Session {
         }
     }
 
-    /// Standalone checks can also reuse a split and the selected prelude.
+    /// Standalone checks can reuse the split, selected prelude and program layout.
     /// The fixed set of CLI cache slots bounds the number of entries.
     pub fn check_standalone(&mut self, src: &str, path: &std::path::Path) -> Vec<Diagnostic> {
         if !self.opts.no_cache && (128 * 1024..=2 * 1024 * 1024).contains(&src.len()) {
@@ -1720,9 +1720,29 @@ impl Session {
                 self.sel.flat_path = Some((path, self.cid));
             }
         }
+        if !self.opts.no_cache && (64 * 1024..=2 * 1024 * 1024).contains(&src.len()) {
+            let saved = path.with_extension("prog");
+            if std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() && self.root_file.as_ref() != Some(&saved)
+                && (!saved.exists() || program_key(&saved).is_some())
+            {
+                self.prog_path = Some(saved);
+            }
+        }
         let diagnostics = self.check(src);
         self.sel.flat_path = None;
+        self.finish_standalone_program();
         diagnostics
+    }
+
+    /// Single-file checks and builds keep one program per cache slot.
+    /// An interface change invalidates it, and checked bodies still use
+    /// their usual per-function keys.
+    fn finish_standalone_program(&mut self) {
+        self.prog_path = None;
+        self.prog_used = None;
+        if let Some((path, key, prog)) = self.prog_write.take() {
+            let _ = crate::fsw::write(&path, encode_program(key, &prog));
+        }
     }
 
     /// A successful standalone check covers the whole input. Check all
