@@ -907,7 +907,8 @@ pub(crate) fn extern_crate_names(src: &[u8], toks: &[(u8, usize, usize)], start:
 /// where it names the crate otherwise or exports it (out of strip_toks's loop: its code is not the loop's)
 #[cold]
 #[inline(never)]
-fn extern_crate_as_use(s: &[u8], toks: &[(u8, usize, usize)], out: &mut [u8], i: usize, name: usize, alias: Option<usize>, e: usize) {
+fn extern_crate_as_use(s: &[u8], toks: &[(u8, usize, usize)], out: &mut [u8], i: usize, name: usize, alias: Option<usize>, e: usize,
+    blank: &mut impl FnMut(&mut [u8], usize, usize)) {
     let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, b)| &s[a..b]);
     blank(out, toks[i].1, toks[e].2);
     // A public crate remains available through its exporting module: a standard one, or a dependency
@@ -940,8 +941,19 @@ fn extern_crate_as_use(s: &[u8], toks: &[(u8, usize, usize)], out: &mut [u8], i:
 
 fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, mut disabled: Option<&mut dyn FnMut(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
     let s = src.as_bytes();
-    let toks = crate::lexer::tokenize(s);
+    let shared = crate::lexer::tokenize_shared(s);
+    let toks = shared.as_slice();
     let mut out = s.to_vec();
+    let track = crate::lexer::tracks_tokens(s.len());
+    let mut edits = Vec::new();
+    // Replacements (including cfg! and extern crate) only write inside
+    // the ranges first blanked by this pass.
+    let mut blank = |out: &mut [u8], a: usize, b: usize| {
+        blank(out, a, b);
+        if track && a < b {
+            edits.push((a, b, b - a));
+        }
+    };
     let mut tuple_tails = Vec::new();
     let mut changed = false;
     let t = |k: usize| -> &[u8] {
@@ -965,13 +977,13 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         }
         // `cfg!(p)` → `true` / `false`
         if ti == b"cfg" && t(i + 1) == b"!" && is_open(t(i + 2)) {
-            let close = matching(s, &toks, i + 2);
+            let close = matching(s, toks, i + 2);
             // (`cfg!(version(..))` is unstable: left for acg, which says so (E0658))
             if (i + 3..close).any(|k| t(k) == b"version" && t(k + 1) == b"(") {
                 i = close + 1;
                 continue;
             }
-            let (v, _) = eval(s, &toks, i + 3, c);
+            let (v, _) = eval(s, toks, i + 3, c);
             let (a, b) = (toks[i].1, toks[close].2);
             blank(&mut out, a, b);
             let w: &[u8] = if v { b"true" } else { b"false" };
@@ -1006,7 +1018,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 None
             };
             if let Some(g) = g {
-                let end = matching(s, &toks, g);
+                let end = matching(s, toks, g);
                 // (`include!(concat!(env!("OUT_DIR"), ..))`, `env!($k)` in a macro_rules! body)
                 *env = *env || (end < toks.len() && crate::macros::may_use_env(&src[toks[g].1..toks[end].2]));
                 // (also in the arguments of a std macro that takes expressions: `println!(cfg_select! { .. })`)
@@ -1018,10 +1030,10 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         }
         // `extern crate x [as y];`
         if ti == b"extern" && t(i + 1) == b"crate"
-            && let Some((name, alias, e)) = extern_crate_names(s, &toks, i)
+            && let Some((name, alias, e)) = extern_crate_names(s, toks, i)
         {
             externs.push((toks[i].1, toks[e].2));
-            extern_crate_as_use(s, &toks, &mut out, i, name, alias, e);
+            extern_crate_as_use(s, toks, &mut out, i, name, alias, e, &mut blank);
             changed = true;
             i = e + 1;
             continue;
@@ -1033,7 +1045,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 toks[k].0 == 0 || matches!(t(k), b":" | b"{" | b"}" | b"," | b"*" | b"#")
             }).find(|&k| t(k) == b"#" && (t(k + 1) == b"[" || t(k + 1) == b"!" && t(k + 2) == b"["));
             if attr.is_some() {
-                let end = thing_end(s, &toks, i, i);
+                let end = thing_end(s, toks, i, i);
                 if let Some(record) = disabled.as_deref_mut() {
                     record(toks[i].1, toks[end].2);
                 }
@@ -1051,7 +1063,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             i += 1;
             continue;
         }
-        let rb = matching(s, &toks, lb);
+        let rb = matching(s, toks, lb);
         let name = t(lb + 1);
         let inactive_test = TRACK_TEST_ITEMS && !inner
             && (name == b"test" && rb == lb + 2
@@ -1074,13 +1086,13 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 }
             }
             scopes_at = i;
-            let head = item_head(s, &toks, rb + 1);
+            let head = item_head(s, toks, rb + 1);
             if module_scopes.last().copied().unwrap_or(true) && t(head) == b"fn" && toks.get(head + 1).is_some_and(|tok| tok.0 == 0) {
-                let e = thing_end(s, &toks, rb + 1, head);
+                let e = thing_end(s, toks, rb + 1, head);
                 if let Some(record) = disabled.as_deref_mut() {
                     record(toks[rb + 1].1, toks[e].2);
                 }
-                blank(&mut out, attrs_start(s, &toks, i), toks[e].2);
+                blank(&mut out, attrs_start(s, toks, i), toks[e].2);
                 changed = true;
                 i = e + 1;
                 continue;
@@ -1090,7 +1102,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             if !inner {
                 let mut target = rb + 1;
                 while t(target) == b"#" && t(target + 1) == b"[" {
-                    target = matching(s, &toks, target + 1) + 1;
+                    target = matching(s, toks, target + 1) + 1;
                 }
                 // Leave unattached attributes for the parser to diagnose.
                 if target == toks.len() || is_close(t(target)) {
@@ -1104,14 +1116,14 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                     continue;
                 }
             }
-            let pclose = matching(s, &toks, lb + 2);
-            let (mut v, after) = eval(s, &toks, lb + 3, c);
+            let pclose = matching(s, toks, lb + 2);
+            let (mut v, after) = eval(s, toks, lb + 3, c);
             changed = true;
             let attrs_end = if pclose > after && t(pclose - 1) == b"," { pclose - 1 } else { pclose };
             // (`#[cfg_attr(p, cfg(q))]` with p true is `#[cfg(q)]`)
             let mut name = name;
-            if name == b"cfg_attr" && v && t(after) == b"," && t(after + 1) == b"cfg" && t(after + 2) == b"(" && matching(s, &toks, after + 2) + 1 == attrs_end {
-                v = eval(s, &toks, after + 3, c).0;
+            if name == b"cfg_attr" && v && t(after) == b"," && t(after + 1) == b"cfg" && t(after + 2) == b"(" && matching(s, toks, after + 2) + 1 == attrs_end {
+                v = eval(s, toks, after + 3, c).0;
                 name = b"cfg";
             }
             if name == b"cfg_attr" {
@@ -1141,8 +1153,8 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                         let opening = i - 1;
                         let mut start = opening;
                         while start > 0 && !matches!(t(start - 1), b";" | b"{" | b"}") { start -= 1; }
-                        let head = item_head(s, &toks, start);
-                        if t(head) == b"impl" && let end = matching(s, &toks, opening) && end < toks.len() {
+                        let head = item_head(s, toks, start);
+                        if t(head) == b"impl" && let end = matching(s, toks, opening) && end < toks.len() {
                             blank(&mut out, toks[start].1, toks[end].2);
                             changed = true;
                             i = end + 1;
@@ -1161,8 +1173,8 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             } else {
                 // (with the attributes before it: `#[derive(Debug)] #[cfg(x)] struct A;` would leave the derive on the
                 // next item)
-                let head = item_head(s, &toks, rb + 1);
-                let e = thing_end(s, &toks, rb + 1, head);
+                let head = item_head(s, toks, rb + 1);
+                let e = thing_end(s, toks, rb + 1, head);
                 if let Some(record) = disabled.as_deref_mut() {
                     let item = match t(head) {
                         b"fn" | b"struct" | b"enum" | b"impl" | b"trait" | b"mod" | b"use" | b"static" | b"type" | b"macro" | b"macro_rules" => true,
@@ -1182,10 +1194,10 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 if i > 0 && t(i - 1) == b"(" && t(e) == b","
                     && (i < 2 || matches!(t(i - 2), b"=" | b"(" | b"[" | b"{" | b"," | b";" | b"return" | b"break" | b"=>"))
                 {
-                    let close = matching(s, &toks, i - 1);
+                    let close = matching(s, toks, i - 1);
                     if close < toks.len() && close > e { tuple_tails.push((e + 1, close)); }
                 }
-                blank(&mut out, attrs_start(s, &toks, i), toks[e.max(rb)].2);
+                blank(&mut out, attrs_start(s, toks, i), toks[e.max(rb)].2);
                 i = e.max(rb) + 1;
             }
             continue;
@@ -1205,7 +1217,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             }
             if t(k) == b"," { one = false; break; }
             one = true;
-            if matches!(t(k), b"(" | b"[" | b"{") { k = matching(s, &toks, k); }
+            if matches!(t(k), b"(" | b"[" | b"{") { k = matching(s, toks, k); }
             k = k.saturating_add(1);
         }
         if one { commas.push(toks[close].1); }
@@ -1215,7 +1227,20 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         out.insert(at, b',');
         inserted(at, 1);
     }
-    if changed { String::from_utf8(out).ok() } else { None }
+    if !changed { return None; }
+    // Inserting tuple commas shifts offsets. Leave that uncommon case
+    // to a fresh tokenization. Adjacent attributes can overlap.
+    if !edits.is_empty() && out.len() == s.len() {
+        edits.sort_unstable();
+        edits.dedup_by(|next, prev| {
+            if next.0 > prev.1 { return false; }
+            prev.1 = prev.1.max(next.1);
+            prev.2 = prev.1 - prev.0;
+            true
+        });
+        crate::lexer::note_rewrite(s, &out, &edits);
+    }
+    String::from_utf8(out).ok()
 }
 
 fn record_disabled_error(src: &str, start: usize, end: usize, error: &mut Option<String>) {

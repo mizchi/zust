@@ -1256,6 +1256,23 @@ mod tests {
     /// The tokens retokenize works out from a text's and a rewrite's edits are the rewritten text's: edits at random
     /// places of texts of every kind of token, comments and raw strings, with replacements that join, split or open them
     #[test]
+    fn cfg_rewrites_keep_the_tokens_of_the_configured_text() {
+        let mut src = "fn kept() { let _ = 42; }\n".repeat(512);
+        src.push_str(r##"
+            pub(crate) extern crate core;
+            extern crate helper as other;
+            #[cfg(all())] #[cfg(any())] fn disabled() { let _ = r#"raw"#; }
+            #[cfg_attr(all(), inline)] fn f() { let _ = cfg!(any()); }
+            #[test] fn example() {}
+        "##);
+        let out = crate::cfg::strip(&src, &crate::cfg::CfgSet::default()).unwrap();
+        assert_eq!(out.len(), src.len());
+        assert!(!out.contains("disabled"));
+        assert!(out.contains("false"));
+        assert_eq!(*tokenize_shared(out.as_bytes()), tokenize_text(out.as_bytes()));
+    }
+
+    #[test]
     fn retokenize_matches_tokenize() {
         let base: &[u8] = b"fn main() { let r#x = r##\"a\"# b\"##; /* c /* d */ e */ let y = 'a'; let z: &'static str = \"s\\\"t\"; // end\n\
             br#\"q\"# c\"w\" b'\\n' '\\u{1F600}' x/y /z//k\n*/ r #x r#\"u\"#y '\xc3\xa9' 'ab \t\n}\n";
