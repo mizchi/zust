@@ -930,10 +930,10 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
     let mut calls: Vec<(String, Vec<String>)> = vec![];
     let mut k = 0;
     while k + 3 < toks.len() {
-        // (a token that is no identifier of `macro_rules`'s length: one test passes it)
-        if toks[k].0 != 0 || toks[k].2 - toks[k].1 != 11 {
-            k += 1;
-            continue;
+        // (to the next identifier of `macro_rules`'s length: one test passes each token)
+        match toks[k..toks.len() - 3].iter().position(|&(kind, a, e)| kind == 0 && e - a == 11) {
+            Some(p) => k += p,
+            None => break,
         }
         if toks[k].0 == 0 && tk(k) == b"macro_rules" && is_sym(k + 1, b'!') && toks[k + 2].0 == 0 && opens(k + 3) {
             let name = String::from_utf8_lossy(tk(k + 2)).into_owned();

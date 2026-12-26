@@ -424,6 +424,48 @@ impl<'p> Solver<'p> {
                 return;
             }
         }
+        // (two values of one generic type with a reference to a slice against a reference to an array for an argument,
+        // `Option<&[u8]> == Some(&lang)` of a `lang: [u8; 2]` (whoami's lang_str_eq): the right operand coerces to the
+        // left's type there, so that argument is compared as the references are, not one type)
+        if let (Some(Shape::Adt(ba, sa, la)), Some(Shape::Adt(bb, sb, lb))) = (self.shape[fa as usize], self.shape[fb as usize])
+            && ba == bb && la == lb
+        {
+            let (xs, ys) = (self.adt_vars_of(sa, la), self.adt_vars_of(sb, lb));
+            let seq_ref = |s: &mut Self, v: u32| -> Option<(bool, u32)> {
+                let v = s.find(v);
+                match s.shape[v as usize] {
+                    Some(Shape::Ref(_, i)) => {
+                        let i = s.find(i);
+                        match s.shape[i as usize] {
+                            Some(Shape::Slc(e)) => Some((false, e)),
+                            Some(Shape::Arr(e, _)) => Some((true, e)),
+                            Some(Shape::Known(Ty::Slice(e))) => Some((false, s.known(*e))),
+                            Some(Shape::Known(Ty::Array(e, _))) => Some((true, s.known(*e))),
+                            _ => None,
+                        }
+                    }
+                    Some(Shape::Known(Ty::Ref(_, Ty::Slice(e)))) => Some((false, s.known(**e))),
+                    Some(Shape::Known(Ty::Ref(_, Ty::Array(e, _)))) => Some((true, s.known(**e))),
+                    _ => None,
+                }
+            };
+            let mut pairs = Vec::with_capacity(xs.len());
+            for (&x, &y) in xs.iter().zip(&ys) {
+                pairs.push(match (seq_ref(self, x), seq_ref(self, y)) {
+                    (Some((ax, ex)), Some((ay, ey))) if ax != ay => Some((ex, ey)),
+                    _ => None,
+                });
+            }
+            if pairs.iter().any(Option::is_some) {
+                for ((&x, &y), pair) in xs.iter().zip(&ys).zip(pairs) {
+                    match pair {
+                        Some((ex, ey)) => self.elem_hint(ex, ey),
+                        None => self.unify(x, y),
+                    }
+                }
+                return;
+            }
+        }
         let same_kind = shape_tag(&self.shape[fa as usize]) == shape_tag(&self.shape[fb as usize]);
         match (elem(self, fa), elem(self, fb)) {
             (Some(x), Some(y)) if !same_kind || matches!(self.shape[fa as usize], Some(Shape::Adt(..) | Shape::Known(Ty::Struct(_)))) => {
@@ -1103,7 +1145,26 @@ impl<'p> Solver<'p> {
                 if !Ty::Struct(i).is_dst_struct() && let Some(may) = self.prog.unsized_params.get(&x) {
                     let prog = self.prog;
                     let mut coerced = None;
+                    // (std's Rc and Arc, pointers to the value: not a program's struct holding it, which does not coerce
+                    // to one of an object, wasm-bindgen's `OwnedClosure::<T, U>(data.unsize())` of a
+                    // `struct OwnedClosure<T: ?Sized, const U: bool>(Box<T>)`)
+                    let pointer = prog.struct_item.get(x as usize).is_some_and(|&item| item >= prog.prelude_from)
+                        && matches!(crate::prelude::unrenamed(&prog.structs[x as usize].name), "Rc" | "Arc");
                     for (j, &t) in prog.structs[i as usize].args.iter().enumerate().take(l as usize) {
+                        // (and to an object, `Arc<A>` where an `Arc<dyn Tr>` is expected, as a Box's (box_object_target):
+                        // the value keeps its type, opentelemetry_sdk's `Self { measure: inst.clone(), collect: inst }`
+                        // of an `Arc<A>` that two objects take. Not an argument nothing has typed yet, a signature's
+                        // `&Arc<T>` given an `Arc<dyn Tr>`, whose T is the object)
+                        if pointer && matches!(t, Ty::Dyn(_)) && may.contains(&j) {
+                            let k = self.known(t);
+                            let arg = self.adt_args[st as usize + j];
+                            let r = self.find(arg) as usize;
+                            if (self.shape[r].is_some() || self.int_lit[r] || self.float_lit[r]) && self.box_object_target(arg, k).is_some() {
+                                coerced = Some(j);
+                                break;
+                            }
+                            continue;
+                        }
                         if t.is_dst_struct() && may.contains(&j) {
                             let k = self.known(t);
                             let arg = self.adt_args[st as usize + j];
@@ -4424,7 +4485,7 @@ impl<'p> Solver<'p> {
     }
 
     /// Infer the subject or trait arguments from the only impl that can satisfy the bound.
-    fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32], caller: Option<u32>, depth: u32) -> bool {
+    pub(crate) fn hint_impl_args(&mut self, v: u32, tr: &str, args: &[u32], caller: Option<u32>, depth: u32) -> bool {
         if depth >= 4 {
             return false;
         }

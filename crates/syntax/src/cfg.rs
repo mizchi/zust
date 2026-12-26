@@ -903,6 +903,41 @@ pub(crate) fn extern_crate_names(src: &[u8], toks: &[(u8, usize, usize)], start:
     (t(end) == b";").then_some((name, alias, end))
 }
 
+/// strip_toks's `extern crate x [as y];` at toks[i..=e], of the names at name and alias: blanked, or a `use` in its place
+/// where it names the crate otherwise or exports it (out of strip_toks's loop: its code is not the loop's)
+#[cold]
+#[inline(never)]
+fn extern_crate_as_use(s: &[u8], toks: &[(u8, usize, usize)], out: &mut [u8], i: usize, name: usize, alias: Option<usize>, e: usize) {
+    let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, b)| &s[a..b]);
+    blank(out, toks[i].1, toks[e].2);
+    // A public crate remains available through its exporting module: a standard one, or a dependency
+    // (addr2line's `pub extern crate gimli;`, which backtrace names as `addr2line::gimli`).
+    // Imports used only within the crate can use the prelude path.
+    let standard = matches!(t(name), b"std" | b"core" | b"alloc");
+    let renamed = alias.is_some_and(|alias| t(alias) != b"_" && (!standard || t(alias) != t(name)));
+    let public_export = !renamed && i >= 1 && t(i - 1) == b"pub" && alias.is_none_or(|alias| t(alias) != b"_");
+    if !renamed && !public_export && i >= 1 {
+        let vs = if t(i - 1) == b"pub" {
+            Some(i - 1)
+        } else if i >= 4 && t(i - 1) == b")" && matches!(t(i - 2), b"crate" | b"self" | b"super") && t(i - 3) == b"(" && t(i - 4) == b"pub" {
+            Some(i - 4)
+        } else {
+            None
+        };
+        if let Some(vs) = vs {
+            blank(out, toks[vs].1, toks[i].1);
+        }
+    }
+    // (`extern crate util as u;` names the crate `u` too: `use util as u;` in its place. `use` where `extern`
+    // was, and `util as u;` where it was, so a line break in the item stays where it is)
+    if renamed || public_export {
+        let keyword: &[u8] = if standard || public_export { b"use ::" } else { b"use" };
+        out[toks[i].1..toks[i].1 + keyword.len()].copy_from_slice(keyword);
+        let (a, b) = (toks[name].1, toks[e].2);
+        out[a..b].copy_from_slice(&s[a..b]);
+    }
+}
+
 fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, mut disabled: Option<&mut dyn FnMut(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
@@ -922,6 +957,12 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
     while i < toks.len() {
         // (the token's text, read once: the checks below compare it many times, before i moves)
         let ti = t(i);
+        // (most tokens start none of what is looked at below: a `cfg!` or another macro call, before a `!`;
+        // `extern crate`, `use`, or an attribute's `#`)
+        if t(i + 1) != b"!" && ti != b"#" && ti != b"use" && ti != b"extern" {
+            i += 1;
+            continue;
+        }
         // `cfg!(p)` → `true` / `false`
         if ti == b"cfg" && t(i + 1) == b"!" && is_open(t(i + 2)) {
             let close = matching(s, &toks, i + 2);
@@ -980,32 +1021,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             && let Some((name, alias, e)) = extern_crate_names(s, &toks, i)
         {
             externs.push((toks[i].1, toks[e].2));
-            blank(&mut out, toks[i].1, toks[e].2);
-            // A public standard crate remains available through its exporting module.
-            // Imports used only within the crate can use the prelude path.
-            let standard = matches!(t(name), b"std" | b"core" | b"alloc");
-            let renamed = alias.is_some_and(|alias| t(alias) != b"_" && (!standard || t(alias) != t(name)));
-            let standard_export = standard && i >= 1 && t(i - 1) == b"pub" && alias.is_none_or(|alias| t(alias) != b"_");
-            if !renamed && !standard_export && i >= 1 {
-                let vs = if t(i - 1) == b"pub" {
-                    Some(i - 1)
-                } else if i >= 4 && t(i - 1) == b")" && matches!(t(i - 2), b"crate" | b"self" | b"super") && t(i - 3) == b"(" && t(i - 4) == b"pub" {
-                    Some(i - 4)
-                } else {
-                    None
-                };
-                if let Some(vs) = vs {
-                    blank(&mut out, toks[vs].1, toks[i].1);
-                }
-            }
-            // (`extern crate util as u;` names the crate `u` too: `use util as u;` in its place. `use` where `extern`
-            // was, and `util as u;` where it was, so a line break in the item stays where it is)
-            if renamed || standard_export {
-                let keyword: &[u8] = if standard { b"use ::" } else { b"use" };
-                out[toks[i].1..toks[i].1 + keyword.len()].copy_from_slice(keyword);
-                let (a, b) = (toks[name].1, toks[e].2);
-                out[a..b].copy_from_slice(&s[a..b]);
-            }
+            extern_crate_as_use(s, &toks, &mut out, i, name, alias, e);
             changed = true;
             i = e + 1;
             continue;
@@ -1538,6 +1554,8 @@ mod tests {
         assert_eq!(run("extern /* dependency */ crate util as alias; fn f() {}", &[]), "use util as alias; fn f() {}");
         assert_eq!(run("extern crate util as u; extern crate geom as _; fn f() {}", &[]), "use util as u; fn f() {}");
         assert_eq!(run("pub extern crate alloc; pub(crate) extern crate core; pub extern crate util as u; fn f() {}", &[]), "pub use :: alloc; pub use util as u; fn f() {}");
+        // (a dependency exported as it is, `pub extern crate gimli;`: reached through the crate, `addr2line::gimli`)
+        assert_eq!(run("pub extern crate util; pub(crate) extern crate geom; fn f() {}", &[]), "pub use :: util; fn f() {}");
         // (a line break in the item stays on its line)
         let o = strip("extern\ncrate util as u;\n#[cfg(any())] fn f() {}", &CfgSet::default()).unwrap();
         assert_eq!(o.lines().map(str::trim).take(2).collect::<Vec<_>>(), ["use", "util as u;"]);

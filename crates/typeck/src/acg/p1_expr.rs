@@ -2373,6 +2373,16 @@ impl Cx<'_> {
                 self.bk.move_mut_hint = self.bk.exp_none;
                 self.expr(p, expected)
             }
+            // (a block of a `format_args!(..)` tail alone: before the 2024 edition the tail's temporaries live to the
+            // end of the enclosing statement, so the macro is read in place and its buffer lives as long (mime_guess's
+            // `({ format_args!("{}({:?})", .., $s) })` as a `write!` argument; the text freed at the block's end
+            // before). The 2024 edition drops them at the block's end (E0716)
+            Expr::Block(None, false, b) if self.edition() < 2024 && matches!(&b.stmts[..], [Stmt::Expr(x, false)]
+                if matches!(strip_paren(x), Expr::Macro(p, ..) if p.segs.last().is_some_and(|s| s.name == "format_args"))) =>
+            {
+                let [Stmt::Expr(x, false)] = &b.stmts[..] else { unreachable!() };
+                self.expr(x, expected)
+            }
             Expr::Block(label, uns, b) => {
                 self.unsafe_ok += *uns as u32;
                 // (an unannotated `let`'s initializer: so is the block's tail, `let o = { Some(v) };` moves v)
@@ -2828,6 +2838,10 @@ impl Cx<'_> {
                     return err(expr_start(ptr), "expected raw pointer");
                 }
                 let r = self.keep_expr(Expr::Ref(*m, x.clone()));
+                // (the place's records on the copy: `(*p.wrapping_offset(i)).references`'s method call)
+                if let Expr::Ref(_, copy) = r {
+                    self.copy_lets(x, copy);
+                }
                 self.raw_ref += 1;
                 let v = self.reference(r, None);
                 self.raw_ref -= 1;
@@ -11745,12 +11759,14 @@ impl Cx<'_> {
         {
             return Ok(r);
         }
-        // (and the qualified form of it, `<libc::c_int>::try_from(x)`: as `<c_int>::try_from(x)`)
+        // (and the qualified form of it, `<libc::c_int>::try_from(x)`: as `<c_int>::try_from(x)`. Also of one of
+        // core::ffi's C types by its imported name, `<c_int>::max_value()` after `use libc::c_int` (wait-timeout))
         if let Expr::Path(Some(q), p) = strip_paren(func) {
             if let (crate::parse::Ty::Path(None, tp), [m]) = (&**q, p.segs.as_slice()) {
                 let n = tp.segs.len();
                 if n != 0 && !tp.global && tp.segs.iter().all(|s| s.args.is_empty() && s.fn_args.is_none())
-                    && (n >= 2 || self.prog.aliases.contains_key(&tp.segs[0].name))
+                    && (n >= 2 || self.prog.aliases.contains_key(&tp.segs[0].name)
+                        || crate::ast_types::ffi_alias(&tp.segs[0].name).is_some() && !self.prog.struct_index.contains_key(tp.segs[0].name.as_str()))
                     && tp.segs[..n - 1].iter().all(|s| matches!(s.name.as_str(), "crate" | "self" | "super") || s.name.starts_with(|c: char| c.is_ascii_lowercase()) && !self.prog.struct_index.contains_key(s.name.as_str()))
                     && Ty::prim(&tp.segs[n - 1].name).is_none()
                 {
@@ -12163,6 +12179,17 @@ impl Cx<'_> {
                     let self_num = ts.name == "Self" && !self.prog.sigs.get(self.root as usize).is_some_and(|s| s.trait_of.is_some());
                     let t = if self_num { self.env.self_ty } else { Ty::prim(&ts.name) };
                     if let Some(t) = t.filter(|t| t.is_int() || t.is_float()) {
+                        // (a placeholder by the fn's where clause, `i32::from(a[i])` under `i32: From<T>` (zune-jpeg's
+                        // un_zig_zag): that bound's `from`, not one of the number's impls (`From<NonZero<i32>>`), as
+                        // `.into()` of one is (method_call))
+                        if !self_num
+                            && let Some(source) = self.peek(x).filter(|&a| self.prog.holds_placeholder(a, 0))
+                            && self.has_structured_bound("From", t, &[source])
+                            && self.insts.lock().unwrap().lenient
+                        {
+                            let (_, ty) = self.expr(x, Some(source))?;
+                            return Ok(self.zero_of(if ty == Ty::Never { ty } else { t }));
+                        }
                         if self_num
                             && self.peek_syn(strip_paren(x)).or_else(|| self.peek(x))
                                 .is_some_and(|a| a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char))
@@ -12972,12 +12999,19 @@ impl Cx<'_> {
                         } else if let Some(st) = self.seg_self
                             && !(self.is_prelude_sub_declaration(id) && matches!(wa.as_slice(), [rhs] if self.has_structured_sub_bound(st, *rhs)))
                         {
-                            let owner = match st {
+                            // (an impl for a reference type, `impl<T> Buf<T> for &mut [MaybeUninit<T>]`, is the
+                            // referent's `__ref_m`, as a method call's)
+                            let (mut referent, mut refs) = (st, 0);
+                            while let Ty::Ref(_, inner) = referent {
+                                referent = *inner;
+                                refs += 1;
+                            }
+                            let owner = match referent {
                                 Ty::Array(..) => "__array".into(),
                                 Ty::Slice(_) => "__slice".into(),
-                                _ => self.ty_key(st),
+                                ty => self.ty_key(ty),
                             };
-                            let name = format!("{owner}::{}", p.segs[1].name);
+                            let name = format!("{owner}::{}{}", "__ref_".repeat(refs), p.segs[1].name);
                             let text_target = if tr == "AsRef" && !self.prog.as_ref_text_targets.is_empty()
                                 && wa.as_slice() == [Ty::Str]
                                 && let [GArg::Ty(written)] = p.segs[0].args.as_slice()

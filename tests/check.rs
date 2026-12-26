@@ -1878,6 +1878,24 @@ fn const_drop_checks_live_values() {
     let enum_drop = check("enum E { A } impl Drop for E { fn drop(&mut self) {} } const VALUE: u32 = (E::A, 2).1;");
     assert_eq!(enum_drop.len(), 1, "{enum_drop:?}");
     assert!(enum_drop[0].msg.contains("destructor of `E`"), "{enum_drop:?}");
+    // (an associated type of an impl's parameter moved into the result: tower's `const fn called(fut: S::Future) ->
+    // Self { Self::Called { fut } }` of `impl<S: Service<Req>, Req> State<S, Req>`, a struct's literal, the value
+    // itself)
+    let moved = "trait Tr<R> { type A; }
+enum State<T: Tr<R>, R> { Called { fut: T::A }, Done(Option<R>) }
+impl<T: Tr<R>, R> State<T, R> {
+    const fn called(fut: T::A) -> Self { Self::Called { fut } }
+    const fn id(fut: T::A) -> T::A { fut }
+}
+struct W<T: Tr<u8>> { x: T::A }
+impl<T: Tr<u8>> W<T> {
+    const fn new(x: T::A) -> Self { Self { x } }
+}";
+    let diagnostics = check(moved);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (one a free fn drops is E0493 still)
+    let dropped = check("trait Tr<R> { type A; }\nconst fn dropped<T: Tr<u8>>(x: T::A) {}");
+    assert_eq!(dropped.iter().map(|d| (d.line, d.msg.contains("E0493"))).collect::<Vec<_>>(), [(3, true)], "{dropped:?}");
 }
 
 #[test]
@@ -5099,6 +5117,20 @@ fn uncalled_generic_fns_with_supertraits_and_equations() {
     assert_eq!(d.iter().map(|d| d.line).collect::<Vec<_>>(), vec![5, 11], "{d:?}");
 }
 
+/// litrs's `B: Buffer` with `trait Buffer: Sealed + Deref<Target = str>`: the supertrait's equation is the bound's, as
+/// one written in the bound is, so a `&B` may be a `&str` in a generic fn nothing calls (a method of an impl for a
+/// struct of B, a formatter's `pad`), through a chain of supertraits too; a bound whose supertraits have no equation
+/// leaves it mismatched types
+#[test]
+fn deref_coercion_by_the_equation_of_a_supertrait() {
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let ok = "use std::fmt;\nuse std::ops::Deref;\nmod sealed {\n    pub trait Sealed {}\n}\npub trait Buffer: sealed::Sealed + Deref<Target = str> {}\npub trait Owned: Buffer {}\npub struct Lit<B: Buffer> {\n    raw: B,\n}\nimpl<B: Buffer> Lit<B> {\n    pub fn raw_input(&self) -> &str {\n        &self.raw\n    }\n}\nimpl<B: Buffer> fmt::Display for Lit<B> {\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n        f.pad(&self.raw)\n    }\n}\nfn deep<O: Owned>(o: &O) -> &str {\n    o\n}\nfn main() {}\n";
+    assert!(s.check(ok).is_empty(), "{:?}", s.check(ok));
+    let bad = "pub trait Sealed {}\npub trait Plain: Sealed + Clone {}\nfn f<B: Plain>(b: &B) -> &str {\n    b\n}\nfn main() {}\n";
+    let d = s.check(bad);
+    assert_eq!(d.iter().map(|d| (d.line, d.msg.as_str())).collect::<Vec<_>>(), vec![(4, "mismatched types: expected `&str`, found `&B`")]);
+}
+
 /// Review of #66: a constant's overflowing literal is reported at the constant, used or not; taking an
 /// `#![allow(overflowing_literals)]` out leaves the declarations as they were, and the check memo is not reused then
 #[test]
@@ -5309,6 +5341,88 @@ fn no_main_at_the_end_of_the_file_as_written() {
         }
     }
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The `mod x;` items a macro expands to beside attributes, `pub use` and a `const` (xattr's `platforms!`: each
+/// item under its `#[cfg]`, then `pub const SUPPORTED_PLATFORM: bool = cfg!(..)`): their files are loaded, the ones
+/// the `cfg` keeps are in the program. "unsupported item" at the call before
+#[test]
+fn macro_file_modules_beside_attributes_and_a_const() {
+    let dir = std::env::temp_dir().join(format!("zust-macro-file-modules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sys")).unwrap();
+    let sys = r#"macro_rules! platforms {
+    ($($($platform:expr);* => $module:ident),*) => {
+        $(
+            #[cfg(any($(target_os = $platform),*))]
+            #[cfg_attr(not(any($(target_os = $platform),*)), allow(dead_code))]
+            mod $module;
+
+            #[cfg(any($(target_os = $platform),*))]
+            pub use self::$module::*;
+        )*
+
+        #[cfg(not(any($($(target_os = $platform),*),*)))]
+        pub fn name() -> &'static str { "unsupported" }
+
+        pub const SUPPORTED_PLATFORM: bool = cfg!(any($($(target_os = $platform),*),*));
+    }
+}
+
+platforms! {
+    "android"; "linux"; "macos"; "hurd" => linux_macos,
+    "freebsd"; "netbsd" => bsd
+}
+"#;
+    for (name, text) in [
+        ("main.rs", "mod sys;\nfn main() {\n    println!(\"{} {}\", sys::SUPPORTED_PLATFORM, sys::name());\n}\n"),
+        ("sys/mod.rs", sys),
+        ("sys/linux_macos.rs", "pub fn name() -> &'static str { \"linux_macos\" }\n"),
+        ("sys/bsd.rs", "pub fn name() -> &'static str { \"bsd\" }\n"),
+    ] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    let want = if cfg!(any(target_os = "linux", target_os = "macos")) { "true linux_macos\n" } else { "false unsupported\n" };
+    assert_eq!(String::from_utf8_lossy(&run.stdout), want);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An inherent impl for a struct of a trait object whose lifetime is `'_` (tar's `impl Archive<dyn Read + '_>`): the
+/// object's lifetime is the impl's own, any the caller has, not `'static`. A generic method that unsizes `&mut W<T>`
+/// to `&mut W<dyn Display>` calls it: E0310 (`T` must outlive `'static`) before
+#[test]
+fn impl_for_a_trait_object_with_an_anonymous_lifetime() {
+    let source = r#"
+use std::cell::RefCell;
+use std::fmt::Display;
+pub struct W<T: ?Sized> {
+    c: RefCell<T>,
+}
+impl<T: Display> W<T> {
+    pub fn show(&mut self) -> String {
+        let me: &mut W<dyn Display> = self;
+        me.text() + &me.text_mut()
+    }
+}
+impl W<dyn Display + '_> {
+    fn text(&self) -> String {
+        format!("{}", self.c.borrow())
+    }
+    fn text_mut(&mut self) -> String {
+        format!("[{}]", self.c.get_mut())
+    }
+}
+fn main() {
+    let w: &mut W<dyn Display> = &mut W { c: RefCell::new(5) };
+    assert_eq!(w.text() + &w.text_mut(), "5[5]");
+}
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
 /// Positions after and inside the code `include!` puts in (#2167), as rustc gives them: after it, the including
@@ -9611,14 +9725,14 @@ fn items_of_one_name_in_two_blocks_of_a_fn() {
 #[test]
 fn std_trait_path_beside_a_program_trait_of_its_name() {
     // (from #153's review: `std::string::ToString::to_string(&42u8)` names std's trait, and rustc prints 42. Read as
-    // its last two segments it was the program's own `trait ToString`, which printed "local". zustc leaves such a std
-    // path unread, an error, rather than calling the other trait; the unqualified `ToString::to_string` is the
-    // program's, as in rustc)
+    // its last two segments it was the program's own `trait ToString`, which printed "local". The prelude declares
+    // std's ToString (for elliptic-curve's `impl ToString for PublicKey<C>`), so the program's own is renamed apart
+    // and the std path is std's trait: no error, and acg's std_to_string_path_beside_a_program_trait prints 42 as
+    // rustc does; the unqualified `ToString::to_string` is the program's, as in rustc)
     let mut s = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
     let src = "trait ToString {\n    fn to_string(&self) -> String;\n}\nimpl ToString for u8 {\n    fn to_string(&self) -> String {\n        \"local\".into()\n    }\n}\nfn main() {\n    println!(\"{}\", std::string::ToString::to_string(&42u8));\n    println!(\"{}\", ToString::to_string(&42u8));\n}\n";
     let d = s.check(src);
-    assert_eq!(d.first().map(|d| (d.line, d.col, d.msg.clone())), Some((10, 20, "cannot find value `std::string::ToString::to_string` (unsupported path)".to_string())));
-    assert_eq!(d.len(), 1, "{:?}", d.iter().map(|d| &d.msg).collect::<Vec<_>>());
+    assert!(d.is_empty(), "{:?}", d.iter().map(|d| &d.msg).collect::<Vec<_>>());
 }
 
 #[test]
@@ -21091,6 +21205,178 @@ fn method_self_bound_can_compete_with_the_enclosing_trait() {
     }
 }
 
+/// `i32::from(a[i])` in a generic fn under `where i32: From<T>`, never instantiated, in a program that also uses
+/// `NonZeroI32` (zune-jpeg's `un_zig_zag`): the where clause's From is the one, T's source. `zustc check` took the
+/// prelude's `From<NonZero<i32>> for i32` before ("mismatched types: expected `NonZero<i32>`, found `T`")
+#[test]
+fn from_of_a_where_clause_in_an_uninstantiated_generic() {
+    let source = r#"use core::num::NonZeroI32;
+pub fn un_zig_zag<T>(a: &[T]) -> [i32; 4]
+where
+    T: Default + Copy,
+    i32: core::convert::From<T>,
+{
+    let mut output = [i32::default(); 4];
+    for i in 0..4 {
+        output[3 - i] = i32::from(a[i]);
+    }
+    output
+}
+fn main() {
+    let n = NonZeroI32::new(5).unwrap();
+    let v: i32 = n.into();
+    println!("{}", v);
+}
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+/// A macro call whose input has `mod binary;` for its matcher's `mod $module:ident;`, and whose expansion declares
+/// that module beside a `pub fn` per name and a `pub static` (pest's `char_property_functions!` in unicode/mod.rs):
+/// binary.rs is the module, the functions read it. "no rules of `char_property_functions!` matched this call" before
+/// (the input's `mod binary;` was read as the module, which the matcher then did not match)
+#[test]
+fn macro_file_module_named_in_the_call_beside_other_items() {
+    let dir = std::env::temp_dir().join(format!("zust-macro-module-in-call-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = r#"pub struct Set(pub &'static [char]);
+impl Set {
+    pub fn contains_char(&self, c: char) -> bool { self.0.contains(&c) }
+}
+macro_rules! property_functions {
+    ($module:ident, $property_names:ident, [$($prop:ident,)*]) => {
+        #[allow(unused)]
+        mod $module;
+        $(pub fn $prop(c: char) -> bool {
+            self::$module::$prop.contains_char(c)
+        })*
+        pub static $property_names: &[&str] = &[$(stringify!($prop),)*];
+    };
+}
+macro_rules! char_property_functions {
+    {$(
+        mod $module:ident;
+        static $property_names:ident = [$($prop:ident,)*];
+    )*} => {$(
+        property_functions!($module, $property_names, [$($prop,)*]);
+    )*};
+}
+char_property_functions! {
+    mod binary;
+    static BINARY_PROPERTY_NAMES = [
+        ALPHABETIC, DASH,
+    ];
+}
+fn main() {
+    println!("{:?} {} {}", BINARY_PROPERTY_NAMES, ALPHABETIC('a'), DASH('a'));
+}
+"#;
+    let binary = "pub static ALPHABETIC: crate::Set = crate::Set(&['a']);\npub static DASH: crate::Set = crate::Set(&['-']);\n";
+    std::fs::write(dir.join("main.rs"), main).unwrap();
+    std::fs::write(dir.join("binary.rs"), binary).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "[\"ALPHABETIC\", \"DASH\"] true false\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn closure_captures_a_projection_of_one_of_several_bounds_of_a_generic_trait() {
+    // (brotli's `alloc_default::<u32, Alloc>()` captured by an immediately called closure in a generic fn no caller
+    // instantiates, with `impl<T> Allocator<T> for Std` written: each `<Alloc as Allocator<X>>::Mem` is its own
+    // placeholder, and the closure holds what it captures)
+    let source = r#"
+trait Wrap<T> { fn slice_mut(&mut self) -> &mut [T]; fn slice(&self) -> &[T]; }
+trait Allocator<T> {
+    type Mem: Wrap<T> + Default;
+    fn alloc_cell(&mut self, len: usize) -> Self::Mem;
+}
+#[derive(Default)]
+struct Cells<T>(Vec<T>);
+impl<T> Wrap<T> for Cells<T> {
+    fn slice_mut(&mut self) -> &mut [T] { &mut self.0 }
+    fn slice(&self) -> &[T] { &self.0 }
+}
+struct Std;
+impl<T: Default + Clone> Allocator<T> for Std {
+    type Mem = Cells<T>;
+    fn alloc_cell(&mut self, len: usize) -> Cells<T> { Cells(vec![T::default(); len]) }
+}
+#[derive(Default, Clone, Copy)]
+struct Pair { a: u32, b: u32 }
+fn alloc_default<T, A: Allocator<T>>() -> A::Mem { A::Mem::default() }
+fn try_alloc<T, A: Allocator<T>>(a: &mut A, n: usize) -> Result<A::Mem, ()> {
+    if n > 100 { Err(()) } else { Ok(a.alloc_cell(n)) }
+}
+fn cluster<H: Clone, Alloc: Allocator<u32> + Allocator<Pair> + Allocator<H>>(alloc: &mut Alloc, inp: &[H]) -> Result<usize, ()> {
+    let n = inp.len();
+    let mut sizes = alloc_default::<u32, Alloc>();
+    let mut pairs = alloc_default::<Pair, Alloc>();
+    let mut hs = alloc_default::<H, Alloc>();
+    let num = (|| -> Result<usize, ()> {
+        sizes = try_alloc::<u32, _>(alloc, n)?;
+        pairs = try_alloc::<Pair, _>(alloc, n)?;
+        hs = try_alloc::<H, _>(alloc, n)?;
+        for i in 0..n {
+            hs.slice_mut()[i] = inp[i].clone();
+            sizes.slice_mut()[i] = i as u32;
+            pairs.slice_mut()[i] = Pair { a: i as u32, b: sizes.slice()[i] };
+        }
+        Ok(pairs.slice().iter().filter(|p| p.b > 0).count())
+    })();
+    let total: u32 = sizes.slice().iter().sum();
+    num.map(|k| k + total as usize + pairs.slice().len() + hs.slice().len())
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (and with the bounds a supertrait writes, brotli's `Alloc: BrotliAlloc`)
+    let through_super = source
+        .replace("Alloc: Allocator<u32> + Allocator<Pair> + Allocator<H>>", "Alloc: Both + Allocator<H>>")
+        .replace("fn main() {}", "trait Both: Allocator<u32> + Allocator<Pair> {}\nfn main() {}");
+    let diagnostics = check(&through_super);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (futures-util's `impl<S, Item> Sink<Item> for TryFlatten<S> where S: TryStream + Sink<Item>`, of another trait
+    // that declares `Error` too, before it: `<S as Sink<Item>>::Error` agrees with what the Sink methods of S give)
+    let other_trait_first = r#"
+use std::pin::Pin;
+use std::task::{Context, Poll};
+pub trait TryStream {
+    type Ok;
+    type Error;
+    fn try_poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Self::Ok, Self::Error>>>;
+}
+pub trait Sink<Item> {
+    type Error;
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>>;
+    fn start_send(self: Pin<&mut Self>, item: Item) -> Result<(), Self::Error>;
+}
+pub struct TryFlatten<S> {
+    stream: S,
+}
+impl<S, Item> Sink<Item> for TryFlatten<S>
+where
+    S: TryStream + Sink<Item> + Unpin,
+{
+    type Error = <S as Sink<Item>>::Error;
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Pin::new(&mut self.get_mut().stream).poll_ready(cx)
+    }
+    fn start_send(self: Pin<&mut Self>, item: Item) -> Result<(), Self::Error> {
+        Pin::new(&mut self.get_mut().stream).start_send(item)
+    }
+}
+fn main() {}
+"#;
+    let diagnostics = check(other_trait_first);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
 
 #[test]
 fn a_fn_of_an_associated_type_through_a_qualified_path_gives_its_result_type() {
@@ -22612,6 +22898,133 @@ fn jni_item_checks_hold_where_rustc_does_and_fail_where_it_does_not() {
     let e2 = "use std::marker::PhantomData;\nunsafe trait Reference: Sized {\n    type Kind<'local>: Reference + Default + 'local;\n    fn raw(&self) -> usize;\n    unsafe fn kind_from_raw<'env>(r: usize) -> Self::Kind<'env> {\n        let _ = r;\n        Self::Kind::default()\n    }\n}\n#[derive(Default)]\nstruct Obj<'a>(PhantomData<&'a ()>);\nunsafe impl<'a> Reference for Obj<'a> {\n    type Kind<'env> = Obj<'env>;\n    fn raw(&self) -> usize {\n        1\n    }\n}\nunsafe impl<T> Reference for &T\nwhere\n    T: Reference,\n{\n    type Kind<'local> = T::Kind<'local>;\n    fn raw(&self) -> usize {\n        (*self).raw() + 10\n    }\n    unsafe fn kind_from_raw<'env, 'x>(r: usize) -> Self::Kind<'env> where 'x: 'env {\n        unsafe { T::kind_from_raw(r) }\n    }\n}\nfn main() {\n    let o = Obj::default();\n    let k = unsafe { <&Obj as Reference>::kind_from_raw(3) };\n    println!(\"{} {}\", (&o).raw(), k.raw());\n}\n";
     let diagnostics = check(e2);
     assert!(diagnostics.len() == 1 && diagnostics[0].msg.ends_with("(E0195)"), "{e2}\n{diagnostics:?}");
+}
+
+#[test]
+fn qualified_call_of_a_supertrait_bound_takes_the_projection_of_its_trait_arguments() {
+    // (brotli's LogMetaBlock, a generic fn no caller instantiates: `<Alloc as Allocator<u8>>::free_cell(alloc, best)`
+    // of `Alloc: BrotliAlloc` takes `Allocator<u8>`'s `AllocatedMemory`, the type of `alloc_default::<u8, Alloc>()`,
+    // not that of the first `Allocator<_>` BrotliAlloc's supertraits write)
+    let source = r#"
+pub trait SliceWrapper<T> { fn slice(&self) -> &[T]; }
+pub trait SliceWrapperMut<T>: SliceWrapper<T> { fn slice_mut(&mut self) -> &mut [T]; }
+pub trait Allocator<T> {
+    type AllocatedMemory: Default + SliceWrapperMut<T> + SliceWrapper<T>;
+    fn alloc_cell(&mut self, n: usize) -> Self::AllocatedMemory;
+    fn free_cell(&mut self, m: Self::AllocatedMemory);
+}
+pub struct V<T>(Vec<T>);
+impl<T> Default for V<T> { fn default() -> Self { V(Vec::new()) } }
+impl<T> SliceWrapper<T> for V<T> { fn slice(&self) -> &[T] { &self.0 } }
+impl<T> SliceWrapperMut<T> for V<T> { fn slice_mut(&mut self) -> &mut [T] { &mut self.0 } }
+pub trait BrotliAlloc: Allocator<u8> + Allocator<u16> + Allocator<u32> {}
+#[derive(Debug)]
+pub struct AllocError;
+fn alloc_default<T, A: Allocator<T>>() -> A::AllocatedMemory {
+    A::AllocatedMemory::default()
+}
+fn try_alloc_cell<T, A: Allocator<T>>(alloc: &mut A, len: usize) -> Result<A::AllocatedMemory, AllocError> {
+    if len == 0 {
+        return Ok(alloc_default::<T, A>());
+    }
+    let m = alloc.alloc_cell(len);
+    if m.slice().len() < len { alloc.free_cell(m); return Err(AllocError); }
+    Ok(m)
+}
+struct Sel<'a, Alloc: Allocator<u16> + Allocator<u32> + 'a> {
+    alloc: &'a mut Alloc,
+    n: usize,
+}
+impl<'a, Alloc: Allocator<u16> + Allocator<u32> + 'a> Sel<'a, Alloc> {
+    fn alloc(&mut self) -> &mut Alloc { self.alloc }
+    fn num_types(&self) -> usize { self.n }
+    fn choose_stride(&self, s: &mut [u8]) { for (i, x) in s.iter_mut().enumerate() { *x = i as u8; } }
+}
+pub fn write<Alloc: BrotliAlloc>(alloc: &mut Alloc, n: usize) -> usize {
+    let mut best = alloc_default::<u8, Alloc>();
+    if n > 2 {
+        let chosen = (|| -> Result<_, AllocError> {
+            let mut sel = Sel { alloc: &mut *alloc, n };
+            let ntypes = sel.num_types();
+            let mut strides = try_alloc_cell::<u8, _>(sel.alloc(), ntypes)?;
+            sel.choose_stride(strides.slice_mut());
+            Ok(strides)
+        })();
+        match chosen {
+            Ok(s) => best = s,
+            Err(AllocError) => {}
+        }
+    }
+    let other: Result<u32, AllocError> = if n == 7 { Err(AllocError) } else { Ok(1) };
+    let _o = match other {
+        Ok(o) => o,
+        Err(AllocError) => {
+            <Alloc as Allocator<u8>>::free_cell(alloc, best);
+            return 0;
+        }
+    };
+    let r = best.slice().iter().map(|&x| x as usize).sum();
+    <Alloc as Allocator<u8>>::free_cell(alloc, best);
+    r
+}
+struct Heap;
+impl Allocator<u8> for Heap {
+    type AllocatedMemory = V<u8>;
+    fn alloc_cell(&mut self, n: usize) -> V<u8> { V(vec![0; n]) }
+    fn free_cell(&mut self, _m: V<u8>) {}
+}
+impl Allocator<u16> for Heap {
+    type AllocatedMemory = V<u16>;
+    fn alloc_cell(&mut self, n: usize) -> V<u16> { V(vec![0; n]) }
+    fn free_cell(&mut self, _m: V<u16>) {}
+}
+impl Allocator<u32> for Heap {
+    type AllocatedMemory = V<u32>;
+    fn alloc_cell(&mut self, n: usize) -> V<u32> { V(vec![0; n]) }
+    fn free_cell(&mut self, _m: V<u32>) {}
+}
+impl BrotliAlloc for Heap {}
+fn main() {
+    let mut h = Heap;
+    let _ = &mut h;
+    println!("ok");
+}
+"#;
+    let diagnostics = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
+fn where_clause_on_a_qualified_projection_bounds_the_projection_of_those_trait_arguments() {
+    // (brotli's CompressMultiSlice: `where <Alloc as Allocator<u8>>::AllocatedMemory: Send + Sync` of `Alloc:
+    // Allocator<u8> + Allocator<u16>` makes `Allocator<u8>`'s projection Send, and `Allocator<u16>`'s its own clause)
+    let source = r#"
+pub trait Allocator<T> {
+    type AllocatedMemory: Default;
+}
+fn alloc_default<T, A: Allocator<T>>() -> A::AllocatedMemory {
+    A::AllocatedMemory::default()
+}
+fn needs<S: Send + Sync>(s: S) -> S { s }
+pub fn two<Alloc: Allocator<u8> + Allocator<u16>>() -> usize
+where
+    <Alloc as Allocator<u8>>::AllocatedMemory: Send + Sync,
+    <Alloc as Allocator<u16>>::AllocatedMemory: Send + Sync,
+{
+    let bytes = needs(alloc_default::<u8, Alloc>());
+    let words = needs(alloc_default::<u16, Alloc>());
+    std::mem::size_of_val(&bytes) + std::mem::size_of_val(&words)
+}
+fn main() {}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // (without the clause on `Allocator<u8>`'s, rustc's E0277: the other bound's clause does not give it)
+    let without = source.replace("    <Alloc as Allocator<u8>>::AllocatedMemory: Send + Sync,\n", "");
+    assert_ne!(without, source);
+    let diagnostics = check(&without);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.ends_with("(E0277)"), "{diagnostics:?}");
 }
 
 #[test]

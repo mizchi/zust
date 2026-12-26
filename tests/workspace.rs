@@ -2243,6 +2243,147 @@ bin app app.rs consumer
     assert_eq!(got, want);
 }
 
+/// A dependency a library exports as it is, `pub extern crate ga;` (addr2line's `pub extern crate gimli;`): a dependent
+/// reaches its items through the library, in a path and through an alias of it (backtrace's `use addr2line::gimli;`
+/// and `use self::gimli::read::EndianSlice;`), and the library itself through `crate::ga`
+#[test]
+fn dependency_exported_by_pub_extern_crate() {
+    let (got, want) = zustc_and_rustc(
+        "pub_extern_crate",
+        &[
+            ("ga.rs", r#"pub mod read {
+    mod slice {
+        pub struct Slice<'a, E> { pub data: &'a [u8], pub endian: E }
+        impl<'a, E> Slice<'a, E> {
+            pub fn new(data: &'a [u8], endian: E) -> Self { Slice { data, endian } }
+        }
+        impl<'a, E: Copy> super::Reader for Slice<'a, E> {
+            fn len(&self) -> usize { self.data.len() }
+        }
+    }
+    pub use self::slice::*;
+    pub trait Reader { fn len(&self) -> usize; }
+}
+pub use read::*;
+#[derive(Clone, Copy)]
+pub struct Native;
+"#),
+            ("ad.rs", r#"pub extern crate ga;
+use ga::Reader;
+pub struct Context<R: Reader> { r: R }
+impl<R: Reader> Context<R> {
+    pub fn new(r: R) -> Self { Context { r } }
+    pub fn size(&self) -> usize { self.r.len() }
+}
+pub fn own() -> usize { crate::ga::Slice::new(&[1], crate::ga::Native).len() }
+"#),
+            ("app.rs", r#"mod sym {
+    use self::gimli::Native as Endian;
+    use self::gimli::read::Slice;
+    use ad::ga as gimli;
+    use ad::ga::Reader;
+    struct Context<'a> { dwarf: ad::Context<Slice<'a, Endian>> }
+    pub fn go(data: &[u8]) -> usize {
+        let cx = Context { dwarf: ad::Context::new(Slice::new(data, Endian)) };
+        cx.dwarf.size() * 10 + ad::ga::read::Slice::new(&data[1..], ad::ga::Native).len()
+    }
+}
+fn main() {
+    println!("{} {}", sym::go(&[1, 2, 3]), ad::own());
+}
+"#),
+            ("ws.txt", "lib ga ga.rs edition=2021\nlib ad ad.rs ga edition=2021\nbin app app.rs ad edition=2021\n"),
+        ],
+    );
+    assert_eq!(want, "32 1\n");
+    assert_eq!(got, want);
+}
+
+/// A dependency's generic body, instantiated in the root crate's program, whose module imports bytes' Buf alone:
+/// `(&mut self.buf).chain(frame)` of a `Cursor<Vec<u8>>`, which is a std Read too, is Buf::chain (`impl<T: Buf +
+/// ?Sized> Buf for &mut T`), not std's Read::chain beside it, which the root crate's imports give the prelude, nor
+/// the blanket AsyncReadExt's (h2's framed_write.rs in tonic's and reqwest's programs)
+#[test]
+fn buf_chain_of_a_cursor_in_a_dependency_beside_std_read() {
+    let (got, want) = zustc_and_rustc(
+        "buf_chain_cursor",
+        &[
+            ("bytes.rs", r#"pub trait Buf {
+    fn remaining(&self) -> usize;
+    fn chain<U: Buf>(self, next: U) -> Chain<Self, U> where Self: Sized { Chain { a: self, b: next } }
+}
+pub struct Chain<T, U> { pub a: T, pub b: U }
+impl<T: Buf, U: Buf> Buf for Chain<T, U> {
+    fn remaining(&self) -> usize { self.a.remaining() + self.b.remaining() }
+}
+impl<T: Buf + ?Sized> Buf for &mut T {
+    fn remaining(&self) -> usize { (**self).remaining() }
+}
+impl<T: AsRef<[u8]>> Buf for std::io::Cursor<T> {
+    fn remaining(&self) -> usize { self.get_ref().as_ref().len() - self.position() as usize }
+}
+"#),
+            ("tokio.rs", r#"pub mod io {
+    pub trait AsyncRead { fn poll(&mut self) -> usize; }
+    pub struct Chain<T, U> { pub a: T, pub b: U }
+    pub trait AsyncReadExt: AsyncRead {
+        fn chain<R: AsyncRead>(self, next: R) -> Chain<Self, R> where Self: Sized { Chain { a: self, b: next } }
+    }
+    impl<R: AsyncRead + ?Sized> AsyncReadExt for R {}
+    impl<T: AsRef<[u8]> + Unpin> AsyncRead for std::io::Cursor<T> {
+        fn poll(&mut self) -> usize { 0 }
+    }
+    impl<T: AsyncRead + ?Sized + Unpin> AsyncRead for &mut T {
+        fn poll(&mut self) -> usize { (**self).poll() }
+    }
+}
+"#),
+            ("h2.rs", r#"use bytes::Buf;
+use std::io::Cursor;
+use tokio::io::AsyncRead;
+pub struct Prioritized<B> { inner: B }
+impl<B: Buf> Buf for Prioritized<B> {
+    fn remaining(&self) -> usize { self.inner.remaining() }
+}
+pub struct Payload(pub Vec<u8>);
+impl Buf for Payload {
+    fn remaining(&self) -> usize { self.0.len() }
+}
+pub struct FramedWrite<B> { buf: Cursor<Vec<u8>>, next: Option<Prioritized<B>> }
+impl<B: Buf> FramedWrite<B> {
+    pub fn new(b: B) -> Self {
+        FramedWrite { buf: Cursor::new(vec![1u8, 2, 3]), next: Some(Prioritized { inner: b }) }
+    }
+    pub fn flush(&mut self) -> usize {
+        match self.next {
+            Some(ref mut frame) => (&mut self.buf).chain(frame).remaining(),
+            None => self.buf.remaining(),
+        }
+    }
+}
+pub fn poll<R: AsyncRead>(r: &mut R) -> usize { r.poll() }
+"#),
+            ("app.rs", r#"use std::io::Read;
+use tokio::io::AsyncReadExt;
+struct Zeros;
+impl tokio::io::AsyncRead for Zeros {
+    fn poll(&mut self) -> usize { 7 }
+}
+fn main() {
+    let c = Zeros.chain(std::io::Cursor::new(vec![1u8]));
+    let mut s = String::new();
+    (&b"ab"[..]).chain(&b"c"[..]).read_to_string(&mut s).unwrap();
+    let mut w = h2::FramedWrite::new(h2::Payload(vec![4, 5]));
+    println!("{} {} {} {}", w.flush(), c.b.into_inner().len(), s, h2::poll(&mut Zeros));
+}
+"#),
+            ("ws.txt", "lib bytes bytes.rs edition=2021\nlib tokio tokio.rs edition=2021\nlib h2 h2.rs bytes tokio edition=2021\nbin app app.rs h2 tokio edition=2021\n"),
+        ],
+    );
+    assert_eq!(want, "5 1 abc 7\n");
+    assert_eq!(got, want);
+}
+
 /// A fn of the renamed dependency's name does not hide it: the fn is a value, `common::..` a path from a type or module
 #[test]
 fn renamed_dependency_beside_a_fn_of_its_name() {
@@ -4967,6 +5108,60 @@ fn main() {
     session.build_workspace(&crates, &target).unwrap();
     let (_, err, code) = run(&target.join("app"), &dir, 0);
     assert_eq!(code, Some(0), "{err}");
+}
+
+// A dependency's generic body instantiated by another crate is compiled with its lines tagged from that crate's start
+// (Analysis::line_base_for): `x.borrow()` there is std's Borrow's by the program's import, as in its own crate, not by
+// a scope of the combined source's lines (plotters' `RefCell::borrow(backend.borrow())` of an `Rc<RefCell<DB>>`, with
+// criterion's SVGBackend)
+#[test]
+fn dependency_generic_body_borrow_uses_its_own_borrow_import() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("dependency_borrow_import");
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib plot plot.rs\nlib svg svg.rs plot\nbin app app.rs plot svg\n").unwrap();
+    std::fs::write(dir.join("plot.rs"), r#"
+pub mod area {
+    use crate::Backend;
+    use std::borrow::Borrow;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    pub struct Area<B> {
+        pub backend: Rc<RefCell<B>>,
+        pub width: u32,
+    }
+    impl<B: Backend> Area<B> {
+        fn with_rc_cell(backend: Rc<RefCell<B>>) -> Self {
+            let (x, y) = RefCell::borrow(backend.borrow()).size();
+            Area { backend, width: x + y }
+        }
+    }
+    impl<B: Backend> From<B> for Area<B> {
+        fn from(backend: B) -> Self {
+            Self::with_rc_cell(Rc::new(RefCell::new(backend)))
+        }
+    }
+}
+pub trait Backend {
+    fn size(&self) -> (u32, u32);
+}
+pub trait IntoArea: Backend + Sized {
+    fn into_area(self) -> area::Area<Self> {
+        self.into()
+    }
+}
+impl<T: Backend> IntoArea for T {}
+"#).unwrap();
+    std::fs::write(dir.join("svg.rs"), "pub struct Svg;\nimpl plot::Backend for Svg {\n    fn size(&self) -> (u32, u32) {\n        (1, 2)\n    }\n}\n").unwrap();
+    std::fs::write(dir.join("app.rs"), "use plot::{Backend, IntoArea};\nfn main() {\n    let area = svg::Svg.into_area();\n    println!(\"{} {}\", area.width, area.backend.borrow().size().0);\n}\n").unwrap();
+    let crates = zustc::session::read_workspace(&ws).unwrap();
+    let mut session = zustc::session::Session::new(zustc::session::Options { jobs: 1, no_cache: true, ..Default::default() });
+    let target = dir.join("target");
+    let check = session.check_workspace(&crates, &target, vec![]).unwrap();
+    assert!(check.iter().all(|c| c.errors.is_empty() && c.blocked_by.is_none()), "{check:?}");
+    session.build_workspace(&crates, &target).unwrap();
+    let (stdout, stderr, code) = run(&target.join("app"), &dir, 0);
+    assert_eq!((stdout.as_str(), code), ("3 1\n", Some(0)), "{stderr}");
 }
 
 #[test]

@@ -2269,6 +2269,16 @@ impl Parser<'_> {
             if !global && segs.len() >= 3 && segs[0].name == "crate" && segs[0].args.is_empty() && matches!(segs[1].name.as_str(), "std" | "core" | "alloc") {
                 segs.remove(0);
             }
+            // (a value path through std's primitive module, `core::primitive::i32::MAX`, which module flattening also
+            // writes for an alias of it, unsafe-libyaml's `ptrdiff_t::from(..)` with `pub use core::primitive::i64 as
+            // ptrdiff_t`: the primitive's own path, `i32::MAX`, as a type alias of it reads)
+            if !in_ty && segs.len() >= 4 && matches!(segs[0].name.as_str(), "std" | "core") && segs[1].name == "primitive"
+                && segs[..3].iter().all(|s| s.args.is_empty() && s.fn_args.is_none())
+                && crate::lexer::is_primitive_name(segs[2].name.as_bytes())
+                && !(leading_colon && matches!(segs[3].name.as_str(), "min_value" | "max_value"))
+            {
+                segs.drain(..2);
+            }
             // An absolute primitive bound path can bypass a local module named `core` or `std`.
             let global = global || leading_colon && !in_ty
                 && matches!(segs.as_slice(), [root, module, owner, method]

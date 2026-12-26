@@ -4196,7 +4196,10 @@ fn item_scope(b: &[u8], toks: &[(u8, usize, usize)], close: &[usize], depth: &[u
         if toks[k].0 == 0 && (t == b"mod" || (t == b"impl" && impl_head()) || t == b"trait" || t == b"extern") {
             return angle >= 0;
         }
-        if toks[k].0 == 0 && (t == b"fn" || t == b"struct" || t == b"enum" || t == b"union" || t == b"let") {
+        // (not a fn pointer type's `fn(`, the self type of `impl<T: Debug> ValueTree for fn() -> T { noshrink!(); }`
+        // (proptest): an impl whose `m!();` is an impl item)
+        let fn_pointer = t == b"fn" && toks.get(k + 1).is_some_and(|n| n.0 == 1 && &b[n.1..n.2] == b"(");
+        if toks[k].0 == 0 && ((t == b"fn" && !fn_pointer) || t == b"struct" || t == b"enum" || t == b"union" || t == b"let") {
             return false;
         }
         // (the `>` of `->` / `=>` is none)
@@ -6193,7 +6196,7 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
         // Replay the preceding items so invocations that define or shadow macros
         // establish the same textual scope. Only the selected invocation is replaced.
         let Some(replacement) = probe_expansion(&src[..start], &src[start..end], cfg) else { continue };
-        if !file_module_items(&replacement) {
+        if !file_module_items(&replacement) && !modules_beside_items(&replacement) {
             continue;
         }
         let invocation = &src[start..end];
@@ -6217,6 +6220,28 @@ pub(crate) fn expand_file_module_calls(src: &str, cfg: &crate::cfg::CfgSet) -> O
     output
 }
 
+/// An expansion that declares a file module beside other items, with no macro definition or metavariable left in it
+/// (pest's `char_property_functions! { mod binary; static BINARY_PROPERTY_NAMES = [..]; }`, whose expansion is
+/// `mod binary;`, a `pub fn` per property and a `pub static`): it takes the call's place before the modules are
+/// loaded, so the module is read, and the `mod binary;` the call's input has stays tokens for its matcher
+fn modules_beside_items(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let tokens = crate::lexer::tokenize(bytes);
+    let text = |i: usize| tokens.get(i).map_or(&[][..], |&(_, start, end)| &bytes[start..end]);
+    let mut depth = 0i32;
+    let mut module = false;
+    for i in 0..tokens.len() {
+        match text(i) {
+            b"{" | b"(" | b"[" => depth += 1,
+            b"}" | b")" | b"]" => depth -= 1,
+            b"$" | b"macro_rules" => return false,
+            b"mod" if depth == 0 && tokens[i + 1..].first().is_some_and(|t| t.0 == 0) && text(i + 2) == b";" => module = true,
+            _ => {}
+        }
+    }
+    module && depth == 0
+}
+
 /// The discovery result can be loaded before normal expansion when it only
 /// introduces modules and imports. Other generated items still need their
 /// ordinary macro bindings and origins.
@@ -6226,7 +6251,31 @@ fn file_module_items(source: &str) -> bool {
     let text = |&(_, start, end): &(u8, usize, usize)| &bytes[start..end];
     let mut found = false;
     for item in tokens.split_inclusive(|token| text(token) == b";") {
-        let item = if item.first().is_some_and(|token| text(token) == b"pub") { &item[1..] } else { item };
+        // (each under its attributes, and a constant beside them: xattr's `platforms!`, whose `#[cfg(any(target_os =
+        // ..))] mod $module;` come with `#[cfg_attr(..)]` and a doc-commented `pub const SUPPORTED_PLATFORM: bool =
+        // cfg!(..);`)
+        let mut item = item;
+        while item.first().is_some_and(|token| text(token) == b"#") && item.get(1).is_some_and(|token| text(token) == b"[") {
+            let mut depth = 0usize;
+            let Some(close) = item.iter().position(|token| {
+                match text(token) {
+                    b"[" => depth += 1,
+                    b"]" => depth -= 1,
+                    _ => {}
+                }
+                depth == 0 && text(token) == b"]"
+            }) else {
+                return false;
+            };
+            item = &item[close + 1..];
+        }
+        if item.first().is_some_and(|token| text(token) == b"pub") {
+            item = &item[1..];
+            if item.first().is_some_and(|token| text(token) == b"(") {
+                let Some(close) = item.iter().position(|token| text(token) == b")") else { return false };
+                item = &item[close + 1..];
+            }
+        }
         let Some((kind, rest)) = item.split_first() else { return false };
         if rest.last().is_none_or(|token| text(token) != b";") {
             return false;
@@ -6234,6 +6283,7 @@ fn file_module_items(source: &str) -> bool {
         match text(kind) {
             b"mod" if rest.len() == 2 && rest[0].0 == 0 => found = true,
             b"use" if rest.len() > 1 && !rest.iter().any(|token| text(token) == b"!") => {}
+            b"const" | b"static" if rest.len() > 3 && !rest.iter().any(|token| matches!(text(token), b"{" | b"}" | b"$")) => {}
             _ => return false,
         }
     }
@@ -6301,8 +6351,57 @@ fn macro_expansion_error(src: &str, error: String) -> String {
 }
 
 /// `macro_rules !` with whitespace before the `!`, which rustc accepts, written `macro_rules!` with that whitespace
-/// after the `!`: the text keeps its length and lines, and every position past the `!`. None when there is none
+/// after the `!`: the text keeps its length and lines, and every position past the `!`. And a macro's raw name as the
+/// plain one (unraw_macro_names). None when there is none
 pub fn join_macro_rules_bang(src: &str) -> Option<String> {
+    let joined = join_bang(src);
+    unraw_macro_names(joined.as_deref().unwrap_or(src)).or(joined)
+}
+
+/// A macro's raw name written as the plain one, `macro_rules! r#try_recurse` and `r#try_recurse!(..)` as
+/// `try_recurse` (cpp_demangle), which is the same macro to rustc: two spaces in place of the `r#`, so the text keeps
+/// its length and lines. Not a keyword's (`r#try!` is no `try!`). None when there is none
+fn unraw_macro_names(src: &str) -> Option<String> {
+    let b = src.as_bytes();
+    // (the text's candidates first, a raw name with a `!` after it or `macro_rules!` before it; the tokens only then)
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let candidate = memchr::memmem::find_iter(b, b"r#").any(|at| {
+        let start = at + 2;
+        if at > 0 && ident(b[at - 1]) || !b.get(start).is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_') {
+            return false;
+        }
+        let end = start + b[start..].iter().take_while(|&&c| ident(c)).count();
+        let after = b[end..].iter().position(|c| !c.is_ascii_whitespace()).map(|i| end + i);
+        let before = b[..at].iter().rposition(|c| !c.is_ascii_whitespace());
+        after.is_some_and(|i| b[i] == b'!') || before.is_some_and(|i| b[i] == b'!' && b[..i].ends_with(b"macro_rules"))
+    });
+    if !candidate {
+        return None;
+    }
+    let toks = crate::lexer::tokenize(b);
+    let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
+    let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && b[toks[k].1] == c;
+    let mut out: Option<Vec<u8>> = None;
+    // (`r#name` is three tokens: `r`, `#` and the name, each right after the other)
+    for k in 0..toks.len().saturating_sub(2) {
+        if !(toks[k].0 == 0 && tk(k) == b"r" && sym(k + 1, b'#') && toks[k + 1].1 == toks[k].2
+            && toks[k + 2].0 == 0 && toks[k + 2].1 == toks[k + 1].2 && !crate::lexer::is_keyword(tk(k + 2)))
+        {
+            continue;
+        }
+        let defined = k >= 2 && toks[k - 2].0 == 0 && tk(k - 2) == b"macro_rules" && sym(k - 1, b'!');
+        let called = sym(k + 3, b'!') && (sym(k + 4, b'(') || sym(k + 4, b'[') || sym(k + 4, b'{'));
+        if defined || called {
+            let o = out.get_or_insert_with(|| b.to_vec());
+            o[toks[k].1] = b' ';
+            o[toks[k].1 + 1] = b' ';
+        }
+    }
+    out.map(|o| String::from_utf8(o).unwrap_or_else(|_| src.to_string()))
+}
+
+/// join_macro_rules_bang's `macro_rules !` alone
+fn join_bang(src: &str) -> Option<String> {
     let b = src.as_bytes();
     // (the text's candidates first; the tokens, only when there is one, keep a string's or a comment's text as is)
     let mut cands: Vec<(usize, usize)> = vec![];
@@ -8620,6 +8719,8 @@ fn find_calls(
                             // (a braced const argument inside the head's `<..>`: stepped over)
                             TokenTree::Group(pg) if pg.delimiter() == proc_macro2::Delimiter::Brace && angle > 0 => {}
                             TokenTree::Group(pg) if pg.delimiter() == proc_macro2::Delimiter::Brace => break,
+                            // (not a fn pointer type's `fn(`, as item_scope: `impl<T> ValueTree for fn() -> T { .. }`)
+                            TokenTree::Ident(w) if w == "fn" && matches!(toks.get(k + 1), Some(TokenTree::Group(pg)) if pg.delimiter() == proc_macro2::Delimiter::Parenthesis) => {}
                             TokenTree::Ident(w) if matches!(w.to_string().as_str(), "fn" | "struct" | "enum" | "union" | "let") => break,
                             // (an `impl` that starts an item, as item_scope: not `-> impl Display`)
                             TokenTree::Ident(w) if w == "impl" && !(k == 0
