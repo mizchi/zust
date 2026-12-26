@@ -1329,34 +1329,20 @@ fn infer_block(
         }
     }
     let higher_ranked_origin = if s.user && open { higher_ranked_origin(&mut s) } else { None };
-    // (同じ式を何度か推論し直すことがある: lets と同じく後の記録を使う)
-    let mut recs: Vec<(*const Expr, u32)> = std::mem::take(&mut s.exprs);
-    // (アドレスで並べ、同じアドレスは最後の記録だけ残す: 安定ソートなので記録順は保たれる)
-    recs.sort_by_key(|r| r.0 as usize);
-    let mut dedup: Vec<(*const Expr, u32)> = Vec::with_capacity(recs.len());
-    for r in recs {
-        match dedup.last_mut() {
-            Some(l) if l.0 == r.0 => *l = r,
-            _ => dedup.push(r),
-        }
-    }
-    let recs = dedup;
+    // Each expression may have been inferred several times. Visit the
+    // last occurrence first, even when it did not resolve. Parents are
+    // normally recorded last, so their hashes populate the child memo.
+    let recs = std::mem::take(&mut s.exprs);
+    let mut seen = crate::fxhash::FxSet::with_capacity_and_hasher(recs.len(), Default::default());
     let mut texts = crate::fxhash::FxMap::with_capacity_and_hasher(recs.len(), Default::default());
-    let mut memo = crate::fxhash::FxMap::default();
-    for (e, v) in recs {
+    let mut memo = crate::fxhash::FxMap::with_capacity_and_hasher(recs.len(), Default::default());
+    for (e, v) in recs.into_iter().rev() {
+        if !seen.insert(e as usize) { continue; }
         let Some(t) = s.resolve(v) else { continue };
-        let t = Some(t);
-        // SAFETY: 記録した式は本体か keep の中にあり、まだ生きている
-        let h = expr_hash_memo(unsafe { &*e }, &mut memo);
-        match texts.get(&h) {
-            Some(&old) if old != t => {
-                texts.insert(h, None);
-            }
-            Some(_) => {}
-            None => {
-                texts.insert(h, t);
-            }
-        }
+        // SAFETY: recorded expressions are in the live body or keep.
+        let h = memo.get(&(e as usize)).copied().unwrap_or_else(|| expr_hash_memo(unsafe { &*e }, &mut memo));
+        let previous = texts.entry(h).or_insert(Some(t));
+        if *previous != Some(t) { *previous = None; }
     }
     let mut margs = MacroArgs::default();
     let keep = std::mem::take(&mut s.keep);
