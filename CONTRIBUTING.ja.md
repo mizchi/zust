@@ -238,6 +238,9 @@ python3 bench/ide_golden_ra.py --detail
   - アプリケーションのコードの形 (`bench/gen_patterns.py mix`): インタプリタ、レコードの処理、`?` によるエラー処理、
     状態機械、trait object のプラグイン、ライフタイムを使うコピーなしの構文解析、`macro_rules!`、入れ子のモジュール、
     総称のコンテナ
+  - 同じ 3 つの生成プログラムで、1 つの関数に 1 行足したあとの `check` とビルド (`line-edits`)。上の編集は数値を 1 つ
+    変えるだけ、`check` は変更のないファイルが相手で、zustc はどちらも近道で答える。普通の編集にかかるコストの増加は
+    ここにしか出ない
   - `--lsp` を付けると、zust-analyzer のセッション
   - `bench/realworld.py` のアプリ (`cratebench/realworld/apps/`) での zago: no-op ビルド、`fn main` の編集、derive の
     付いた型への doc コメント。thiserror/anyhow (`rw-errors`) と serde (`rw-derive`)。重い 2 つ、tokio/futures
@@ -347,7 +350,7 @@ origin/main からの差分の行だけを変異させ、テストで見つか�
   チェックだから。
 - `.github/workflows/kpi.yml`: pull request への push ごとに走る。head と分岐点 (merge base) を
   `bench/kpi_track.py --dry-run --only <セクション>` で測る (zust-analyzer のセッションも含む)。測定は 3 つに分けて、並んだ
-  ランナーで同時に走らせる (ベースの分も head の分と同時に): gen5000、traits・crates・patterns、LSP セッション、
+  ランナーで同時に走らせる (ベースの分も head の分と同時に): gen5000、traits・crates・patterns・line-edits、LSP セッション、
   `rw-errors`、`rw-derive`。
   ベースの値は、測った環境 (ツールチェーン・valgrind・OS・C ライブラリ) をキーにして保存する。どの部分も、自分の環境が
   そのキーの環境と同じかを確かめる。pull request に書き込めるのは、コメントするジョブだけ。命令数は、同じイメージならどのランナーでも

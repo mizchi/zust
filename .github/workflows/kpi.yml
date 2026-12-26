@@ -27,6 +27,9 @@ name: KPI
 # bench/realworld.py's apps are parts of their own (rw-errors, rw-derive: zago on thiserror/anyhow and on serde's
 # derives, each on a runner beside the others; a base from before them is measured without them). rw-async and
 # rw-service take 6 and 11 minutes, so they are not measured here but on every push to main by kpi-realworld.yml.
+#
+# line-edits (the generated programs after a line is added to one function) goes with traits, crates and patterns; a
+# base from before it is measured without it.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -110,7 +113,7 @@ jobs:
         with:
           path: ~/kpi/base.txt
           key: ${{ steps.keys.outputs.base }}
-      # (each part on a runner of its own: gen5000; traits, crates and patterns side by side; the LSP session alone,
+      # (each part on a runner of its own: gen5000; traits, crates, patterns and line-edits side by side; the LSP session alone,
       # as its count moves with how often the client polls; and each of bench/realworld.py's apps measured here (its
       # cold build under valgrind comes first: about 1 minute for errors, 3.5 for derive). With two parts, the second
       # (the three, then the LSP session) took 1:54 on a runner where gen5000 took 0:44. A part's runner builds the
@@ -124,11 +127,14 @@ jobs:
         run: |
           parts=""
           add() { parts="$parts${parts:+,}{\"side\":\"$1\",\"sha\":\"$2\",\"part\":\"$3\"}"; }
-          for p in gen5000 traits,crates,patterns lsp rw-errors rw-derive; do add head "$HEAD_SHA" "$p"; done
+          for p in gen5000 traits,crates,patterns,line-edits lsp rw-errors rw-derive; do add head "$HEAD_SHA" "$p"; done
           if [ "$MEASURE_BASE" = true ]; then
             # (grep without -q reads all of it: git show is not cut off, which pipefail would take for a failure)
             if git show "$BASE_SHA:bench/kpi_track.py" | grep -- '"--only"' >/dev/null; then
-              for p in gen5000 traits,crates,patterns lsp; do add base "$BASE_SHA" "$p"; done
+              # (a base from before the line-edits section has none of its KPIs: the comment shows them as new)
+              programs=traits,crates,patterns
+              if git show "$BASE_SHA:bench/kpi_track.py" | grep -- 'def line_edit_kpis' >/dev/null; then programs="$programs,line-edits"; fi
+              for p in gen5000 "$programs" lsp; do add base "$BASE_SHA" "$p"; done
               # (a base from before bench/realworld.py's sections has no rw KPIs: the comment shows them as new)
               if git show "$BASE_SHA:bench/kpi_track.py" | grep -- 'def realworld_kpis' >/dev/null; then
                 for p in rw-errors rw-derive; do add base "$BASE_SHA" "$p"; done
