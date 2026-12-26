@@ -2742,6 +2742,30 @@ fn proc_macro_in_test_crates_like_cargo() {
     }
 }
 
+/// The x86-64 dev backend can call and return from a SIMD function
+/// through ordinary scalar code, on a fresh build and an incremental one.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_dev_scalar_calls_simd() {
+    let project = Scratch::new("scalar-calls-simd");
+    let src = r#"
+use std::arch::wasm32::*;
+fn scalar(x: i32) -> i32 { x + 1 }
+fn lane(x: i32) -> i32 {
+    let v = i32x4_add(i32x4(1, 2, 3, 4), i32x4_splat(scalar(x)));
+    i32x4_extract_lane::<2>(v)
+}
+fn main() { println!("{}", lane(38)); }
+"#;
+    project.write(&[("Cargo.toml", "[workspace]\n[package]\nname = \"mixed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")]);
+    for (source, want) in [(src.to_owned(), "42"), (src.replace("x + 1", "x + 2"), "43")] {
+        project.write(&[("src/main.rs", &source)]);
+        let (ok, out, err) = zago(&["run", "--offline"], &project.0.join("Cargo.toml"), &project.0.join("target"));
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), want);
+    }
+}
+
 #[test]
 fn wasm32_runs_like_native() {
     if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
@@ -4941,29 +4965,4 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     assert!(profile.join(".zago-build-inputs").is_file());
     project.write(&[(&input, "second")]);
     build("second");
-||||||| parent of 95de3f815 (Use minclif for scalar x86-64 zago dev functions and retain Cranelift for SIMD)
-}
-
-/// The x86-64 dev backend can call and return from a SIMD function
-/// through ordinary scalar code, on a fresh build and an incremental one.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[test]
-fn native_dev_scalar_calls_simd() {
-    let project = Scratch::new("scalar-calls-simd");
-    let src = r#"
-use std::arch::wasm32::*;
-fn scalar(x: i32) -> i32 { x + 1 }
-fn lane(x: i32) -> i32 {
-    let v = i32x4_add(i32x4(1, 2, 3, 4), i32x4_splat(scalar(x)));
-    i32x4_extract_lane::<2>(v)
-}
-fn main() { println!("{}", lane(38)); }
-"#;
-    project.write(&[("Cargo.toml", "[workspace]\n[package]\nname = \"mixed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")]);
-    for (source, want) in [(src.to_owned(), "42"), (src.replace("x + 1", "x + 2"), "43")] {
-        project.write(&[("src/main.rs", &source)]);
-        let (ok, out, err) = zago(&["run", "--offline"], &project.0.join("Cargo.toml"), &project.0.join("target"));
-        assert!(ok, "{err}");
-        assert_eq!(out.trim(), want);
-    }
 }
