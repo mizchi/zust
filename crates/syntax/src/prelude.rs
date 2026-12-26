@@ -3763,6 +3763,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let bytes = user_src.as_bytes();
     let mut chain = false;
     let shadow_paths = cache.shadow_paths;
+    // In large workspace compilations a new prelude item also changes
+    // the cached Program and the numbering of later items. Keep the tiny
+    // dependency-free identity and empty functions stable across edits.
+    let stable_core = user_items.len() >= 256 && deps.as_ref().is_some_and(|d| d.own_lines != 0);
     let mut sc = PreludeScan::new(user_src, user_items, &mut cache.scan).by_part(deps);
     let old = std::mem::take(&mut cache.map);
     // With an empty cache every item will be read. Rule out ranges once for the
@@ -7209,6 +7213,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 need.insert("div_assign");
             }
         }
+        if stable_core && (need.contains("std") || need.contains("core")) {
+            need.extend(["spin_loop", "identity", "black_box"]);
+        }
         // Most prelude items will never be requested. Test their precomputed
         // bucket first and keep the exact name check for all potential matches.
         // Dependencies selected below can make more names live in this pass.
@@ -8737,6 +8744,28 @@ fn shadowed_paths_keep_global_aliases_across_dependency_edits() {
 }
 
 #[cfg(test)]
+#[test]
+fn tiny_core_calls_keep_the_workspace_prelude_layout() {
+    let select = |body: &str| {
+        let mut src = format!("fn f() {{ let _ = std::mem::size_of::<u32>(); {body} }}\n");
+        for i in 0..260 {
+            src.push_str(&format!("fn g{i}(x: u32) -> u32 {{ x }}\n"));
+        }
+        let items = crate::lexer::split(&src).unwrap();
+        let mut deps = crate::front::DepMemo { own_lines: 1, newlines: 261, on: true, ..Default::default() };
+        select_with_in(&src, &items, &mut SelectCache::default(), Some(&mut deps))
+    };
+    let before = select("");
+    for (name, call) in [
+        ("identity", "let _ = std::convert::identity(7u32);"),
+        ("spin_loop", "std::hint::spin_loop();"),
+        ("black_box", "let _ = core::hint::black_box(2u32);"),
+    ] {
+        assert!(before.contains(&format!("fn __core_{name}")), "{name}");
+        assert_eq!(before, select(call), "{name}");
+    }
+}
+
 #[test]
 fn prelude_scans_reuse_complete_interfaces_and_check_boundaries() {
     let padding = " ".repeat(132 * 1024);

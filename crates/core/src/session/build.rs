@@ -5404,7 +5404,15 @@ impl Session {
         let record = (!self.opts.no_cache && bodies::enabled()).then(|| bodies::BodyRecord::read(bp.as_path()));
         let all = bodies::BodyRecord::default();
         let mut needed = bodies::BodyRecord::default();
-        let mut drop = record.as_ref();
+        // When omitting bodies also removes whole dependency items,
+        // switching to the smaller reach after a full build renumbers the
+        // remaining items and invalidates cached callers throughout the
+        // binary. Keep the full layout if the smaller reach would still
+        // include at least half the items. Omit unused bodies as usual
+        // when it preserves the item set or most items can be discarded.
+        let keep_layout = !c.lib && record.is_some() && matches!(prune.1, Some((full, Some(part)))
+            if part.len() < full.len() && full.len() - part.len() <= part.len());
+        let mut drop = if keep_layout { Some(&all) } else { record.as_ref() };
         // (what its analysis reads of the last build's (spec_path below), read beside what comes before it, from the
         // cache opened above)
         let diag_path = (!self.opts.no_cache && !c.shared && !c.test && !c.lib
