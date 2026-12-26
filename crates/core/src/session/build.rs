@@ -4958,7 +4958,7 @@ impl Session {
         // (what its analysis reads of the last build's (spec_path below), read beside what comes before it, from the
         // caches opened above)
         // A check reaches a different set of dependency bodies. Keep its
-        // prediction across builds while sharing the .prog and .sum-keys files.
+        // prediction and associated analysis records across builds.
         let spec = marks.as_ref().map(|p| p.with_extension("check-pspec"));
         if let Some(path) = &spec {
             self.prefetch_for_analysis(path.clone());

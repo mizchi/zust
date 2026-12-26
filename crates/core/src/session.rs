@@ -1595,6 +1595,18 @@ pub struct Session {
     deferred: Vec<Box<dyn Send>>,
 }
 
+/// Checking and building can select different dependency bodies. Keep
+/// the front's dependency record and ordered summary keys with their
+/// preparation, even when prefetching before the session enters check mode.
+/// The keyed program cache and the summaries themselves are still shared.
+fn analysis_record(spec: &std::path::Path, extension: &str) -> std::path::PathBuf {
+    if spec.extension().is_some_and(|ext| ext == "check-pspec") {
+        spec.with_extension(format!("check-{extension}"))
+    } else {
+        spec.with_extension(extension)
+    }
+}
+
 /// What a workspace crate's analysis reads of its last build's, read on threads before it starts (Session::
 /// prefetch_for_analysis): the record of its preparation (spec_path), its program (prog_prefetch), its summaries
 /// (sum_prefetch)
@@ -1970,7 +1982,7 @@ impl Session {
         let record = std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none().then(|| spawn_record_read(path.clone()));
         let prog = (!self.opts.no_cache && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() && std::env::var_os("ZUSTC_NO_PROG_PREFETCH").is_none())
             .then(|| spawn_program_read(path.with_extension("prog"))).flatten();
-        let sums = self.sums_prefetched().then(|| self.prefetch_summaries(path.with_extension("sum-keys")));
+        let sums = self.sums_prefetched().then(|| self.prefetch_summaries(analysis_record(&path, "sum-keys")));
         self.spec_prefetch = Some(Prefetch { path, record, prog, sums });
     }
 
@@ -2018,7 +2030,7 @@ impl Session {
             self.prog_path = Some(p);
         }
         // (the summaries of the keys the last analysis read, decoded beside the front)
-        let keys_path = path.with_extension("sum-keys");
+        let keys_path = analysis_record(&path, "sum-keys");
         if self.sums_prefetched() {
             self.sum_prefetch = Some(pre_sums.take().unwrap_or_else(|| self.prefetch_summaries(keys_path.clone())));
             self.sum_keys_path = Some(keys_path);
@@ -2026,7 +2038,7 @@ impl Session {
         // (what was read and is not taken)
         (Prefetch { path: path.clone(), record: None, prog: pre_prog, sums: pre_sums }).join(self);
         // (what the front keeps of the dependencies' part: `<name>.front-deps`, read once)
-        let deps_path = path.with_extension("front-deps");
+        let deps_path = analysis_record(&path, "front-deps");
         self.sel.deps.on = true;
         self.sel.deps.compiler = self.cid;
         self.sel.deps.kept.clear();
