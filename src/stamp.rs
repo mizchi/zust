@@ -91,6 +91,16 @@ pub(super) unsafe fn startup_vars() -> Vars {
     vars
 }
 
+/// This variable is already part of the startup snapshot on Unix.
+/// On Windows the environment lookup can also match other casings.
+pub(super) fn disabled(vars: &Vars) -> bool {
+    if cfg!(unix) {
+        vars.iter().any(|(key, _)| key == "ZUSTC_NO_STAMP")
+    } else {
+        std::env::var_os("ZUSTC_NO_STAMP").is_some()
+    }
+}
+
 /// what else decides the output: the command line, the working directory, the environment zustc reads, the binary
 pub fn key(args: &[String], vars: &Vars) -> String {
     // Hash the exact bytes with field boundaries, even for non-UTF-8
