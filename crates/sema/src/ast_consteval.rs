@@ -571,14 +571,20 @@ pub(crate) fn const_string_bytes(prog: &Program, e: &Expr, depth: u32) -> Option
         }
         Expr::MethodCall(receiver, name, types, args, _) if types.is_empty() && args.is_empty() => {
             let Expr::Path(None, path) = strip_parens(receiver) else { return None };
-            let constant = &prog.consts[*prog.const_index.get(ident(path)?)? as usize];
-            if constant.stat.is_some() || !matches!(constant.ty, Ty::Struct(_)) {
-                return None;
+            if prog.const_unit_variant(path).is_none() {
+                let constant = &prog.consts[*prog.const_index.get(ident(path)?)? as usize];
+                if constant.stat.is_some() || !matches!(constant.ty, Ty::Struct(_)) {
+                    return None;
+                }
             }
             let (tail, result) = expand_const_view(prog, receiver, name, depth + 1)?.ok()?;
             if !matches!(result, Ty::Ref(false, Ty::Str)) {
                 return None;
             }
+            let tail = match strip_parens(&tail) {
+                Expr::Match(subject, arms) => const_enum_match(prog, subject, arms, None, depth + 1)?.ok()?,
+                _ => tail,
+            };
             let (kind, contents) = const_string_bytes(prog, &tail, depth + 1)?;
             (kind == Str).then_some((kind, contents))
         }
@@ -2664,6 +2670,10 @@ fn const_enum_bindings(prog: &Program, pattern: &crate::parse::Pat, value: &Expr
         return Err("incorrect constant enum payload arity".into());
     }
     let (path, patterns) = match pattern {
+        Pat::Or(..) if fields.is_empty() => {
+            return prog.const_enum_pattern(pattern, (sid, selected)).map(|hit| hit.then(Vec::new))
+                .ok_or_else(|| "unsupported constant enum pattern".into());
+        }
         Pat::Wild => return Ok(Some(Vec::new())),
         Pat::Ident(false, false, name, None) if let Some(index) = prog.structs[sid as usize].variants.iter()
             .position(|variant| variant.name == *name && variant.fields.is_empty()) =>
@@ -2885,7 +2895,10 @@ pub(crate) fn expand_const_view(prog: &Program, receiver: &Expr, method: &str, d
     if depth > 64 {
         return None;
     }
-    let owner @ Ty::Struct(id) = prog.const_ty_of(receiver)? else { return None };
+    let owner @ Ty::Struct(id) = prog.const_ty_of(receiver).or_else(|| {
+        let Expr::Path(None, path) = strip_parens(receiver) else { return None };
+        prog.const_unit_variant(path).map(|(id, _)| Ty::Struct(id))
+    })? else { return None };
     let method = prog.self_method_of(id, method)?;
     let signature = &prog.sigs[method as usize];
     let [parameter] = signature.params.as_slice() else { return None };
@@ -4527,6 +4540,22 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                         && prog.structs[sid as usize].variants[variant].fields.is_empty()
                     {
                         env.push((name.clone(), CVal::Record(strip_parens(init).clone())));
+                        continue;
+                    }
+                    // Keep the variant, not just the discriminant. Later statements
+                    // may call its inherent const methods before casting it to an index.
+                    if let Expr::Index(base, index, span) = strip_parens(init)
+                        && let Expr::Path(None, path) = strip_parens(base)
+                        && let Some((id, _)) = assoc_const(prog, path)
+                        && let Ty::Array(Ty::Struct(owner), _) = prog.consts[id as usize].ty
+                        && prog.structs[*owner as usize].is_enum
+                    {
+                        let (value, _, _) = prog.const_index_part(base, &put(prog, index, env)?, *span, 0)?;
+                        let Expr::Path(None, variant) = strip_parens(&value) else { return Err(bad()) };
+                        if !matches!(prog.const_unit_variant(variant), Some((sid, _)) if sid == *owner) {
+                            return Err(bad());
+                        }
+                        env.push((name.clone(), CVal::Record(value)));
                         continue;
                     }
                     if let Expr::Index(base, index, span) = strip_parens(init)

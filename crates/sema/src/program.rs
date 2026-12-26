@@ -17795,7 +17795,7 @@ impl Program {
         Some(error(format!("evaluation panicked: {message} (E0080)")))
     }
 
-    fn const_unit_variant(&self, path: &crate::parse::Path) -> Option<(u32, usize)> {
+    pub(crate) fn const_unit_variant(&self, path: &crate::parse::Path) -> Option<(u32, usize)> {
         let (id, variant) = self.variant_by_p(&PPath::of(path), None)?;
         matches!(self.structs[id as usize].variants[variant].kind, VariantKind::Unit).then_some((id, variant))
     }
@@ -17835,7 +17835,7 @@ impl Program {
         matches.then_some((owner, variant))
     }
 
-    fn const_enum_pattern(&self, pattern: &crate::parse::Pat, value: (u32, usize)) -> Option<bool> {
+    pub(crate) fn const_enum_pattern(&self, pattern: &crate::parse::Pat, value: (u32, usize)) -> Option<bool> {
         use crate::parse::Pat;
         match pattern {
             Pat::Wild => Some(true),
