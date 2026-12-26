@@ -21,7 +21,7 @@ const COARSE_NS: i128 = 2_000_000_000;
 const FINE_NS: i128 = 20_000_000;
 
 /// (dev, ino, size, mtime ns, ctime ns, mode), or None when the path does not exist
-fn stamp(p: &Path) -> Option<[i128; 6]> {
+pub(super) fn stamp(p: &Path) -> Option<[i128; 6]> {
     let m = std::fs::metadata(p).ok()?;
     Some([
         m.dev() as i128,
@@ -33,6 +33,12 @@ fn stamp(p: &Path) -> Option<[i128; 6]> {
     ])
 }
 
+/// Do not reuse an input that could still change in the same clock tick.
+pub(super) fn stable(st: &[i128; 6], now: i128) -> bool {
+    let window = if st[3] % 1_000_000_000 == 0 && st[4] % 1_000_000_000 == 0 { COARSE_NS } else { FINE_NS };
+    now - st[3].max(st[4]) >= window
+}
+
 fn write_stamp(out: &mut String, stamp: Option<[i128; 6]>) {
     match stamp {
         Some([dev, ino, size, mtime, ctime, mode]) => write!(out, "{dev} {ino} {size} {mtime} {ctime} {mode}").unwrap(),
@@ -40,35 +46,58 @@ fn write_stamp(out: &mut String, stamp: Option<[i128; 6]>) {
     }
 }
 
+/// Only copy variables the compiler reads. In particular, do not allocate
+/// a name and a value for each unrelated variable just to filter them out.
+pub(super) type Vars = Vec<(std::ffi::OsString, std::ffi::OsString)>;
+
+/// # Safety
+/// Called once at CLI startup, before any other threads or environment
+/// mutations. Never retain pointers into the process environment.
+pub(super) unsafe fn startup_vars() -> Vars {
+    let relevant = |n: &[u8]| {
+        n == b"PATH" || n == b"RUSTC" || n.starts_with(b"ZUSTC_") || n.starts_with(b"ACG_") || n.starts_with(b"MINCLIF_")
+    };
+    #[cfg(target_os = "linux")]
+    let mut vars = {
+        use std::ffi::{CStr, OsStr, c_char};
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            static environ: *const *const c_char;
+        }
+        let mut vars = Vec::new();
+        // SAFETY: environ is a null-terminated list of C strings. By
+        // the caller's contract it cannot change during this traversal.
+        unsafe {
+            let mut entries = environ;
+            while !entries.is_null() && !(*entries).is_null() {
+                let bytes = CStr::from_ptr(*entries).to_bytes();
+                if let Some(i) = bytes.iter().position(|b| *b == b'=') && relevant(&bytes[..i]) {
+                    vars.push((OsStr::from_bytes(&bytes[..i]).to_owned(), OsStr::from_bytes(&bytes[i + 1..]).to_owned()));
+                }
+                entries = entries.add(1);
+            }
+        }
+        vars
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut vars: Vars = std::env::vars_os().filter(|(name, _)| relevant(name.as_encoded_bytes())).collect();
+    vars.sort();
+    vars
+}
+
 /// what else decides the output: the command line, the working directory, the environment zustc reads, the binary
-pub fn key(args: &[String]) -> String {
-    let mut k = String::new();
-    // (--time only reports)
-    for a in args.iter().filter(|a| *a != "--time") {
-        k.push_str(a);
-        k.push('\u{1f}');
+pub fn key(args: &[String], vars: &Vars) -> String {
+    // Hash the exact bytes with field boundaries, even for non-UTF-8
+    // paths or values. --time only reports.
+    let mut key = zustc::key::KeyHasher::new();
+    key.add("standalone-build-2");
+    for arg in args.iter().filter(|a| *a != "--time") {
+        key.add(arg);
     }
-    if let Ok(dir) = std::env::current_dir() {
-        k.push_str(&dir.to_string_lossy());
-    }
-    let mut env: Vec<_> = std::env::vars_os()
-        .filter(|(name, _)| {
-            let name = name.as_encoded_bytes();
-            name == b"PATH" || name.starts_with(b"ZUSTC_") || name.starts_with(b"ACG_") || name.starts_with(b"MINCLIF_")
-        })
-        .map(|(name, value)| (name.into_string().unwrap(), value.into_string().unwrap()))
-        .collect();
-    env.sort();
-    for (n, v) in env {
-        k.push('\u{1f}');
-        k.push_str(&n);
-        k.push('=');
-        k.push_str(&v);
-    }
-    let exe = std::env::current_exe().ok();
-    k.push('\u{1f}');
-    write_stamp(&mut k, exe.as_deref().and_then(stamp));
-    if k.contains('\n') { k.replace('\n', "\u{1e}") } else { k }
+    key.add(&std::env::current_dir().ok());
+    key.add(vars);
+    key.add(&std::env::current_exe().ok().as_deref().and_then(stamp));
+    format!("{:032x}", key.finish())
 }
 
 /// is the output as the stamp file says (nothing it names moved)?
@@ -108,8 +137,7 @@ pub fn save(file: &Path, key: &str, inputs: &[PathBuf], probes: &[PathBuf], outp
         }
         let st = stamp(p);
         if let Some(a) = st.filter(|_| i < n_in) {
-            let window = if a[3] % 1_000_000_000 == 0 && a[4] % 1_000_000_000 == 0 { COARSE_NS } else { FINE_NS };
-            if now - a[3].max(a[4]) < window {
+            if !stable(&a, now) {
                 return;
             }
         }

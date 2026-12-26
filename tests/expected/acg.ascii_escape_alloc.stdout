@@ -1,0 +1,6 @@
+EscapeDefault { .. } \n 2 fused
+4 (4, Some(4))
+Some(100) Some(92)
+x9 2
+"\"\\"
+[97]

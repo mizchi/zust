@@ -325,7 +325,7 @@ fn raw_pointer_cast_source(e: &Expr) -> Option<&Expr> {
 
 /// Follow copies of references between statics, retaining the allocation
 /// that owns the value. Each dereference selects one nested allocation.
-pub fn copied_static_ref(prog: &Program, expr: &Expr, ty: Ty) -> Option<(u32, usize, DataVal)> {
+pub fn copied_static_ref(prog: &Program, expr: &Expr, ty: Ty) -> Option<(u32, usize, i64, DataVal)> {
     if !matches!(ty, Ty::Ref(..)) {
         return None;
     }
@@ -346,7 +346,18 @@ pub fn copied_static_ref(prog: &Program, expr: &Expr, ty: Ty) -> Option<(u32, us
             }
         }
     }
-    let (mut ci, mut steps) = source(prog, expr)?;
+    // Projecting either half of an immutable static slice reuses the
+    // original allocation. Only the data offset and slice length change.
+    let split = match strip_parens(expr) {
+        Expr::Field(call, field, _) if matches!(ty, Ty::Ref(false, Ty::Slice(_)))
+            && matches!(field.as_str(), "0" | "1")
+            && let Expr::MethodCall(base, method, types, args, _) = strip_parens(call)
+            && method == "split_at" && types.is_empty() && let [index] = args.as_slice() =>
+            Some((base.as_ref(), index, field == "1")),
+        _ => None,
+    };
+    let (mut ci, mut steps) = source(prog, split.map_or(expr, |s| s.0))?;
+    let original = ci;
     for _ in 0..64 {
         let c = &prog.consts[ci as usize];
         let mut referent = c.ty;
@@ -367,7 +378,28 @@ pub fn copied_static_ref(prog: &Program, expr: &Expr, ty: Ty) -> Option<(u32, us
             let (0, DRef::Anon(inner)) = value.relocs.pop()? else { return None };
             value = inner;
         }
-        return matches!(value.relocs.as_slice(), [(0, DRef::Anon(_))]).then_some((ci, steps, value));
+        if !matches!(value.relocs.as_slice(), [(0, DRef::Anon(_))]) { return None; }
+        let mut offset = 0;
+        if let Some((_, index, suffix)) = split {
+            let Ty::Ref(false, Ty::Slice(element)) = ty else { return None };
+            let word = prog.pointer_size();
+            let mut bytes = [0; 8];
+            bytes.get_mut(..word as usize)?.copy_from_slice(value.bytes.get(word as usize..2 * word as usize)?);
+            let len = u64::from_le_bytes(bytes);
+            let length = |e: &Expr| matches!(strip_parens(e), Expr::MethodCall(base, name, types, args, _)
+                if name == "len" && types.is_empty() && args.is_empty() && source(prog, base) == Some((original, 0)));
+            let mut index = index.clone();
+            if let Expr::Binary(_, lhs, _, _) = &mut index && length(lhs) {
+                **lhs = crate::program::typed_lit(len.into(), It::of_ty(Ty::Usize), Default::default());
+            }
+            let mid = if length(&index) { len } else { u64::try_from(prog.eval_const_as(&index, Ty::Usize).ok()?).ok()? };
+            let rest = len.checked_sub(mid)?;
+            if suffix {
+                offset = i64::try_from(mid.checked_mul(prog.size_align(**element).0.into())?).ok()?;
+            }
+            put_int(&mut value, word, word, if suffix { rest } else { mid }.into());
+        }
+        return Some((ci, steps, offset, value));
     }
     None
 }
@@ -2420,6 +2452,13 @@ fn const_record_of(prog: &Program, e: &Expr, depth: u32) -> R<Expr> {
     }
 }
 
+/// Evaluate a promoted array in its enclosing impl. Bind the caller's
+/// `Self` before inlining a constructor whose own `Self` can be different.
+pub fn eval_impl_array(prog: &Program, e: &Expr, ty: Ty, owner: u32) -> R<DataVal> {
+    let name = &prog.structs[prog.base_of(owner) as usize].name;
+    eval(prog, &self_named(e, name), ty)
+}
+
 /// e with the `Self` a path of it begins with (`Self::PLAIN`, `Self(1)`, `Self { .. }`) named `name`
 fn self_named(e: &Expr, name: &str) -> Expr {
     let path = |p: &Path| {
@@ -2441,6 +2480,8 @@ fn self_named(e: &Expr, name: &str) -> Expr {
             Expr::MethodCall(r(x), m.clone(), types.clone(), args.iter().map(|a| self_named(a, name)).collect(), *span)
         }
         Expr::Struct(p, fields, None) => Expr::Struct(path(p), fields.iter().map(|(n, x)| (n.clone(), self_named(x, name))).collect(), None),
+        Expr::Array(xs) => Expr::Array(xs.iter().map(|x| self_named(x, name)).collect()),
+        Expr::Block(None, false, b) if let [crate::parse::Stmt::Expr(tail, false)] = b.stmts.as_slice() => self_named(tail, name),
         Expr::Tuple(xs) => Expr::Tuple(xs.iter().map(|x| self_named(x, name)).collect()),
         _ => e.clone(),
     }

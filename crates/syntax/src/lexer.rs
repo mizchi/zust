@@ -2208,6 +2208,13 @@ const _: () = { struct Inner(u32); impl PublicType for Flag { type Internal = In
     }
 
     #[test]
+    fn hoisting_preserves_qualified_associated_constants() {
+        let src = "fn f() { const BITS: u32 = 3; (<u32>::BITS, <T as Width>::BITS, BITS) }\nfn g() { const BITS: u32 = 4; BITS }";
+        let out = hoist_nested_items(src).unwrap();
+        assert!(out.contains("(<u32>::BITS, <T as Width>::BITS, BITS__h0)"), "{out}");
+    }
+
+    #[test]
     fn foreign_declarations_bind_in_the_enclosing_block() {
         let src = r#"
 mod dependency {
@@ -3917,6 +3924,18 @@ pub(crate) fn tokenize_text(s: &[u8]) -> Vec<(u8, usize, usize)> {
     toks
 }
 
+/// Is the byte at this offset the start of a token, with no
+/// unterminated string or comment crossing into it? Use the actual
+/// source for lookahead, including the bytes past the boundary.
+pub(crate) fn starts_token(s: &[u8], at: usize) -> bool {
+    if at >= s.len() { return false; }
+    let mut i = 0;
+    while i < at {
+        i = lex_step(s, i).0;
+    }
+    i == at && lex_step(s, i).1.is_some()
+}
+
 /// One step of tokenize_text at i (i < s.len(), where a token, a run of whitespace or a comment may start): where the
 /// next step starts, and the token read, which starts at i. What it reads is s[i..], never a byte before i, and no
 /// further than the token's end and RELEX_LOOK bytes after it (see token_reach), or the whitespace's or comment's end
@@ -5342,6 +5361,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             let body = b < toks.len() && is_sym(b, b'{') && close[b] != usize::MAX;
             let be = if body { close[b] } else { b.min(toks.len() - 1) };
             let mut loop_bindings = vec![];
+            let mut closure_parameters = vec![];
             for q in pattern_names(p + 1, pe, &parameter_binding) {
                 bound.push((tok(q), q, q));
                 if body { bound.push((tok(q), b + 1, be)); }
@@ -5424,6 +5444,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                         }
                         c += 1;
                     }
+                    closure_parameters.push(q + 1..c);
                     // (most closures' parameters have no such name: nothing more to read of them)
                     if !(q + 1..c.min(be)).any(|j| toks[j].0 == 0 && is_renamed(tok(j))) {
                         continue;
@@ -5463,6 +5484,14 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 // (only a type comes after `*mut` / `*const` and `->`: `fn mktime(tm: *mut tm)` names the struct tm there,
                 //  not the parameter)
                 let type_only = |q: usize| {
+                    // In a function body, `field: &name` may borrow a local.
+                    // A let annotation is marked separately in type_ctx.
+                    let amp = if q > 0 && is_id(q - 1, b"mut") { q.checked_sub(2) } else { q.checked_sub(1) };
+                    if amp.is_some_and(|i| i > b + 1 && is_sym(i, b'&') && annotation_colon(i - 1)
+                        && toks[i - 2].0 == 0 && hoist_field_label(toks, s, i - 2)
+                        && !closure_parameters.iter().any(|r| r.contains(&q))) {
+                        return false;
+                    }
                     q >= 2 && (is_id(q - 1, b"mut") || is_id(q - 1, b"const")) && is_sym(q - 2, b'*')
                         || q >= 2 && is_sym(q - 1, b'>') && is_sym(q - 2, b'-')
                         // (`fn f(t: &t)` / `&'a t` / `&mut t`: a reference type after a `:`)
@@ -6604,6 +6633,13 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
         // (num-traits' cast.rs) is i32's; `v.len()` beside a nested `fn len` is the method. A module's `inner::Foo`
         // is the nested item, and a range's `..MIN` too)
         let after_path = |k: usize| {
+            // A qualified associated item such as <u32>::BITS or
+            // <T as Trait>::LIMIT cannot refer to a block-local constant.
+            if k >= 3 && is_sym(k - 3, b">") && is_sym(k - 2, b":") && is_sym(k - 1, b":")
+                && toks[k - 2].2 == toks[k - 1].1
+            {
+                return true;
+            }
             let mut root = k;
             while root >= 3 && is_sym(root - 1, b":") && is_sym(root - 2, b":")
                 && toks[root - 2].2 == toks[root - 1].1 && toks[root - 3].0 == 0
@@ -6664,9 +6700,11 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             k >= 3
                 && tok(k - 1) == b":"
                 && tok(k - 2) == b":"
-                && toks[k - 3].0 == 0
                 && (members.contains(tok(k)) || prefix.is_some_and(|p| p.members().contains(tok(k))))
-                && (tok(k - 3) == b"Self" || type_name(tok(k - 3)))
+                && (toks[k - 3].0 == 0 && (tok(k - 3) == b"Self" || type_name(tok(k - 3)))
+                    // (and a qualified path's, `<RADIX_10p19_u64 as RadixType>::BaseDouble` of a crate's fn-local `type
+                    //  BaseDouble = ..` (bigdecimal's radix.rs): the trait's associated type, not the alias)
+                    || is_sym(k - 3, b">"))
         };
         let mut variant_ref = |k: usize| {
             if k < 3 || tok(k - 1) != b":" || tok(k - 2) != b":" {
@@ -8362,6 +8400,29 @@ pub fn os_string_ext_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) ->
     })
 }
 
+/// The scopes that std's Borrow is imported in (`use std::borrow::Borrow;`, `.. as _`, a glob of `std::borrow`), as
+/// borrow_mut_scopes (Program::borrow_scopes). A path is read by its last segments, as borrow_imports reads it:
+/// `crate::std::borrow::Borrow` through the root's `extern crate std;` (uuid), `alloc::borrow::Borrow`
+pub fn borrow_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
+    trait_import_scopes(src, tokens, |path, binding| {
+        u8::from(if binding == b"*" {
+            path.last().is_some_and(|module| module == b"borrow")
+        } else {
+            matches!(path, [.., module, name] if module == b"borrow" && name == b"Borrow")
+        })
+    })
+}
+
+pub fn any_import_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
+    trait_import_scopes(src, tokens, |path, binding| {
+        u8::from(match path {
+            [root, module, name] => matches!(root.as_slice(), b"std" | b"core") && module == b"any" && name == b"Any",
+            [root, module] => matches!(root.as_slice(), b"std" | b"core") && module == b"any" && binding == b"*",
+            _ => false,
+        })
+    })
+}
+
 pub fn borrow_mut_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> Vec<UseScope> {
     trait_import_scopes(src, tokens, |path, binding| {
         u8::from(match path {
@@ -9139,6 +9200,8 @@ pub(crate) const STD_RENAMES: &[(&str, &str, &str)] = &[
     ("iter", "Once", "__I1"),
     ("btree_map", "IterMut", "__BtIMu"),
     ("btree_map", "RangeMut", "__BtRMut"),
+    // (ascii's escape, not str's)
+    ("ascii", "EscapeDefault", "__AsciiEscDef"),
 ];
 
 /// The original name of a standard type whose path was lowered to a prelude name.
@@ -11936,9 +11999,33 @@ fn rename_module_collisions_pass(
                 }
                 false
             };
+            // (nor a match arm's pattern, `Normal | Zero =>`: a value's place or a binding's, bigdecimal's `use
+            //  num_traits::Zero;` beside a fn's `use std::num::FpCategory::*;`, whose variant the name is. The tokens to
+            //  the arm's `=>` or guard are names, paths, `|` and closing parentheses)
+            let arm_pattern = || {
+                let mut q = k + 1;
+                while q < toks.len() && q < k + 64 {
+                    if is_sym(q, b'=') && q + 1 < toks.len() && is_sym(q + 1, b'>') && toks[q].2 == toks[q + 1].1 {
+                        return true;
+                    }
+                    if is_id(q, b"if") {
+                        return true;
+                    }
+                    let bar = is_sym(q, b'|') && !(q + 1 < toks.len() && is_sym(q + 1, b'|') && toks[q].2 == toks[q + 1].1);
+                    if !(bar || is_sym(q, b':') || is_sym(q, b')') || toks[q].0 == 0 && !is_id(q, b"as")) {
+                        return false;
+                    }
+                    q += 1;
+                }
+                false
+            };
             let nn = nn.filter(|_| {
                 leading || is_def || prim || j != k || w != NS_ANY || k == 0 || k + 1 >= toks.len()
-                    || is_sym(k + 1, b':') || is_sym(k + 1, b'<') || !(value_place() || call_arg())
+                    || is_sym(k + 1, b':') || is_sym(k + 1, b'<')
+                    // (an arm's pattern only for an import: the scope's own type, icu_locale_core's `CalendarAlgorithm::Hijri(
+                    //  HijriCalendarAlgorithm) => { if let Some(v2) = HijriCalendarAlgorithm { .. } }` of its enum_keyword!, is
+                    //  a binding whose uses in the arm take the renaming as the pattern does)
+                    || !(value_place() || call_arg() || arm_pattern() && renamed_in(sc, n).is_none())
                     || !matches!(names.item_at(sc, sc, n, NS_VALUE), GlobHit::None) || in_block().is_some()
                     || alias_rhs() || type_paren() || generic_default()
             });
@@ -11966,6 +12053,16 @@ fn rename_module_collisions_pass(
             });
             // (not a macro's name: `use core::panic as p;` then `p!()` stays as it is written)
             let std_path = |nn: &[u8]| [&b"std::"[..], b"core::", b"alloc::"].iter().any(|p| nn.starts_with(p));
+            // (nor a std module's name by itself, not a path's head: a module is named only at one, so the name is a
+            //  binding's or a value's, env_logger's `if let Some(fmt) = built.custom_format { fmt }` with `use std::{fmt,
+            //  io, mem};` in its module `fmt` beside a renamed item)
+            let std_module = |nn: &[u8]| {
+                let nn = nn.strip_prefix(b"::").unwrap_or(nn);
+                [&b"std::"[..], b"core::", b"alloc::"].iter().find_map(|p| nn.strip_prefix(*p)).is_some_and(|m| {
+                    m.first().is_some_and(u8::is_ascii_lowercase) && m.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
+                })
+            };
+            let nn = nn.filter(|nn| !(j == k && !is_def && !leading && (k + 1 >= toks.len() || !is_sym(k + 1, b':') && !is_sym(k + 1, b'!')) && std_module(nn)));
             // (a name before a `:` only when it is no field: the walk back to a `where` is for a name that is renamed)
             if let Some(nn) = nn.filter(|nn| !(std_path(nn) && k + 1 < toks.len() && is_sym(k + 1, b'!'))) {
                 if !next_colon || is_def || in_where() {

@@ -237,6 +237,19 @@ impl Cx<'_> {
             _ => None,
         });
         let Expr::MethodCall(iter, method, _, args, _) = strip_paren(recv) else { return vec![] };
+        // keys().copied() takes an &str key out of its &&str slot. The
+        // iterator still holds the map, but the copies only borrow the text.
+        if method == "copied" && args.is_empty() && prelude(recv) == Some("Copied")
+            && let Expr::MethodCall(map, keys, _, inputs, _) = strip_paren(iter)
+            && keys == "keys" && inputs.is_empty()
+            && let Some(Ty::Struct(owner)) = self.peek(map).map(|ty| self.strip_refs(ty))
+            && let Some(&key @ Ty::Ref(false, _)) = self.prog.structs[owner as usize].args.first()
+            && let Some(Ty::Struct(adapter)) = self.peek(recv)
+            && self.prog.structs[adapter as usize].args.last() == Some(&key)
+            && let Some((place, _)) = self.bk_place(map)
+        {
+            return vec![(place, err_pos(map))];
+        }
         if !matches!((method.as_str(), prelude(recv)), ("map", Some("Map")) | ("filter_map", Some("FilterMap")))
             || self.own_collect(iter, method)
         {
@@ -735,8 +748,11 @@ impl Cx<'_> {
             // A slice returned by e.g. strip_prefix(prefix)? may only have
             // a concrete type after lowering the call. Bind the receiver once
             // so get sees the slice before selecting its range overload.
+            // (and where the slice's type is known, a Vec's `v.strip_prefix(p)?` or a slice's: the binding keeps
+            // the slice's borrow of the receiver's storage for the result)
             if m == "get" && g.is_empty() && matches!(a.as_slice(), [Expr::Range(..)])
-                && matches!(strip_paren(r), Expr::Try(_)) && self.peek(r).is_none()
+                && matches!(strip_paren(r), Expr::Try(_))
+                && self.peek(r).is_none_or(|t| matches!(t, Ty::Ref(false, Ty::Slice(_))))
             {
                 let tmp = "get#receiver";
                 let call = Expr::MethodCall(Box::new(path_expr(tmp)), m.clone(), vec![], a.clone(), *sp);
@@ -1272,6 +1288,13 @@ impl Cx<'_> {
             return false;
         }
         let t = Ty::Struct(sid);
+        // A conditional trait impl on Cow<T> must also hold for its
+        // particular T before it can displace a method reached by Deref.
+        if self.prog.is_prelude_cow_sized(sid)
+            && sg.impl_trait.as_deref().is_some_and(|tr| !self.prog.impl_applies(t, tr))
+        {
+            return true;
+        }
         // (an impl that fits by its self type but whose bounds do not hold of this instance, `impl<P: PrefilterI +
         // ?Sized> PrefilterI for Arc<P>` on an `Arc<dyn Strategy>` (regex-automata's `self.imp.strat.memory_usage()`):
         // not this receiver's either; reuse the self match when testing the bounds)
@@ -3010,8 +3033,20 @@ impl Cx<'_> {
         // Rust probes &T before &mut T and before dereferencing T.
         // Borrow's shared receiver therefore wins over a mutable method
         // and over a RefCell method reached through an Rc.
+        // A generic key can deref to a different type. Resolve its
+        // declared Borrow<Q> before autoderef rewrites the receiver and
+        // loses the parameter whose bound selects the borrowed view.
+        if method == "borrow" && margs.is_empty() && gargs.is_empty()
+            && !self.prog.user_traits.contains("Borrow")
+            && self.parameter_bounds(recv).is_some_and(|bounds| bounds.iter().any(|b|
+                b.split_once('<').is_some_and(|(tr, _)| tr.trim().rsplit("::").next() == Some("Borrow"))))
+            && let Some((ne, _)) = self.borrow_rewrite(recv, expected, false, Some(msp.at))
+        {
+            let ne = self.keep_expr(ne);
+            return self.lower_borrow(ne, e, expected);
+        }
         if self.user_code && self.prog.borrow_imported && method == "borrow" && !self.prog.user_traits.contains("Borrow")
-            && let Some(Ty::Struct(sid)) = self.peek(recv)
+            && self.borrow_here(Some(msp.at)) && let Some(Ty::Struct(sid)) = self.peek(recv)
         {
             if !margs.is_empty() && let Some(id) = self.prog.method(sid, method)
                 && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)))
@@ -3117,7 +3152,10 @@ impl Cx<'_> {
         if self.user_code && self.explicit_trait.is_none()
             && self.prog.has_receiver_competition(method)
             && let Some(rt) = self.peek(recv)
-            && let Some((id, derefs, borrow)) = self.prog.competing_receiver(rt, method)
+            && let Some((id, derefs, borrow)) = self.prog.competing_receiver(rt, method, || {
+                let (line, col) = self.origin.scope_pos(msp.at);
+                Some(self.prog.trait_import_position(line, col.saturating_sub(1)))
+            })
         {
             self.check_unsafe_call(id, msp.at)?;
             let mut t = rt;
@@ -4105,7 +4143,11 @@ impl Cx<'_> {
                     let target = match self.prog.sigs[did as usize].ret {
                         // Since 2021 an array's own IntoIterator takes precedence over the slice borrow.
                         Ty::Ref(_, Ty::Array(..)) if method == "into_iter" && self.edition() >= 2021 => None,
-                        Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str | Ty::Box(Ty::Slice(_) | Ty::Str))) => Some(*target),
+                        // (the instance's, `[u8]` of a `Cow<[u8]>` by std's `impl<T> Deref for Cow<[T]>`: a program's trait
+                        // implemented for `[u8]` has its default methods there, globset's `path.rfind_byte(b'/')`)
+                        Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str | Ty::Box(Ty::Slice(_) | Ty::Str))) => {
+                            Some(if self.prog.has_param(*target) { self.deref_target(sid).unwrap_or(*target) } else { *target })
+                        }
                         Ty::Ref(_, Ty::Param(_)) if self.explicit_trait.is_none() => referenced_sequence(self).or_else(|| owned_sequence(self)),
                         _ if self.explicit_trait.is_none() => referenced_sequence(self),
                         _ => None,
@@ -4384,7 +4426,7 @@ impl Cx<'_> {
         //  str's methods through the deref, which would take the Box's own `Borrow<Box<str>>` for the str's)
         if method == "borrow" && margs.is_empty()
             && box_receiver.is_some_and(|t| self.strip_refs(t) == Ty::Box(intern(Ty::Str)))
-            && let Some((ne, _)) = self.borrow_rewrite(recv, expected, false)
+            && let Some((ne, _)) = self.borrow_rewrite(recv, expected, false, Some(msp.at))
         {
             let ne = self.keep_expr(ne);
             return self.lower_borrow(ne, e, expected);
@@ -4857,7 +4899,7 @@ impl Cx<'_> {
         }
         // `x.borrow()` (std's Borrow impls): the target by the function's bound `K: Borrow<Q>` or the expected type
         if method == "borrow" && margs.is_empty() {
-            if let Some((ne, _)) = self.borrow_rewrite(recv, expected, false) {
+            if let Some((ne, _)) = self.borrow_rewrite(recv, expected, false, Some(msp.at)) {
                 let ne = self.keep_expr(ne);
                 return self.lower_borrow(ne, e, expected);
             }
@@ -6117,6 +6159,14 @@ impl Cx<'_> {
                 return Err(self.at(msp.at, m));
             }
             if let Some(Ty::Struct(sid)) = self.peek(recv) {
+                // (a type parameter's whose bounds surely do not give it, `a.max(b)` with `T: PartialOrd`, in a
+                // placeholder instance whose environment is its bounds: rustc's E0599, as of the other methods)
+                if self.user_code && self.env_rigid && self.rg.inst_args.iter().any(|&ty| self.prog.is_placeholder_ty(ty))
+                    && self.prog.is_placeholder(sid) && self.bounds_surely_lack(Ty::Struct(sid), method)
+                {
+                    let tn = self.prog.tn(Ty::Struct(sid));
+                    return Err(self.at(msp.at, format!("no method named `{method}` found for type parameter `{tn}` in the current scope {}", super::RIGID_METHOD_BOUND)));
+                }
                 if self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none()
                     && !self.deref_lacks_cmp(Ty::Struct(sid), method, "Ord")
                 {
@@ -6313,7 +6363,12 @@ impl Cx<'_> {
             && self.prog.method(sid, "nth_back").is_none()
             && self.prog.method(sid, "next_back").is_some()
             && self.prog.fns_named("__exr_nth_back").is_some()
-            && !self.prog.fns_named("nth_back").is_some_and(|fs| fs.iter().any(|&c| self.prog.item_of.get(c as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)))
+            // Only an applicable, visible extension method can displace the default.
+            // An unrelated iterator's DoubleEndedIterator impl does not.
+            && (self.prog.user_trait_methods(method).is_empty()
+                || !self.prog.applicable_self_default_method(sid, method).is_some_and(|id|
+                    self.prog.item_of[id as usize].is_some_and(|i| i < self.prog.prelude_from)
+                        && !self.struct_trait_out_of_scope(id, sid, method)))
         {
             let it = match t {
                 Ty::Ref(true, _) => (*recv).clone(),
@@ -7561,6 +7616,13 @@ impl Cx<'_> {
             // both give S a `foo` and only B is imported is B's, whichever impl the lookup took first. Kept for the
             // call, whose pick_overload would take the first of the impls' group again)
             let found = match found {
+                Some(id) if !explicit && self.user_code && !check_bound && prog.blanket.contains_key(&name)
+                    && !self.struct_trait_named_at(id, sid)
+                    && let Some(other) = prog.named_blanket_over_glob(sid, &name, id)
+                    && fits_pin(other, sid) && self.self_fits(other, receiver) => {
+                        self.keep_overload.set(Some(other));
+                        Some(other)
+                    }
                 Some(id) if !explicit && self.user_code && (!prog.own_src.is_empty() || prog.expanded_struct_trait_source.is_some())
                     && self.struct_trait_out_of_scope(id, sid, &name) => {
                     let visible = |c: u32| {
@@ -7914,6 +7976,12 @@ impl Cx<'_> {
                     .any(|&c| prog.sigs[c as usize].has_self && prog.sigs[c as usize].impl_trait.is_some() && prog.impl_bounds_surely_fail(c, boxed))
             {
                 return err(SP, format!("the method `{name}` exists for struct `{}`, but its trait bounds were not satisfied (E0599)", crate::traits::display_ty(prog, boxed)));
+            }
+            // (a type parameter's, in a placeholder instance whose environment is its bounds: rustc's E0599 when no
+            // bound, supertrait or blanket impl surely gives the method, `it.len()` with `I: Clone`)
+            if rigid && self.user_code && prog.is_placeholder(sid) && self.bounds_surely_lack(Ty::Struct(sid), &name) {
+                let tn = prog.tn(Ty::Struct(sid));
+                return err(SP, format!("no method named `{name}` found for type parameter `{tn}` in the current scope {}", super::RIGID_METHOD_BOUND));
             }
             return err(SP, format!("no method named `{name}` found for `{sname}`"));
         };
@@ -8674,7 +8742,13 @@ impl Cx<'_> {
         let ref_rvalue = !recv_is_place
             && matches!(recv_ty, Ty::Ref(..))
             && self.bk_on()
-            && (matches!(strip_paren(recv), Expr::Ref(_, x) if is_place_expr(x)) || self.returns_own_receiver(recv))
+            && (matches!(strip_paren(recv), Expr::Ref(_, x) if is_place_expr(x)) || self.returns_own_receiver(recv)
+                // A getter can reborrow a field of self. Keep that access
+                // through the next call, but not in a result that only
+                // names an argument lifetime (e.g. sizes().offsets(types)).
+                || matches!(strip_paren(recv), Expr::MethodCall(..))
+                    && matches!(recv_ty, Ty::Ref(false, target) if !borrowck::has_refs(self.prog, *target, 0))
+                    && self.bk_ret_skips_self_region(id))
             && !self.bk_ret_from(id, 0);
         // (`opt.map(|x| x.m())` of an Option / Result whose closure's call returns what x points to holds only
         // (bk_clo_referent_call): the result holds what the receiver's references point to, not their loans; object's
@@ -8691,6 +8765,7 @@ impl Cx<'_> {
         let referent = referent || self.bk_on() && self.items_of_iterated(id) && !recv_is_place && self.bk_iter_copies_referent(recv);
         let collect = self.bk_on() && self.prog.names[id as usize] == "Iterator::collect"
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from);
+        let referent = referent || collect && self.collect_reborrows_reader(recv, recv_ty);
         let captured_slice = collect.then(|| self.bk_slice_capture(recv)).flatten();
         let detached_collect = if collect && let Some(copies_referent) = captured_slice.as_ref().map(|_| false).or_else(|| self.bk_mapped_items(recv)) {
             self.bk.mapped_collections.insert(e as *const Expr as usize, copies_referent);
@@ -8811,7 +8886,7 @@ impl Cx<'_> {
             // The iterator is live during extend, but only the
             // yielded items can carry loans into the destination collection.
             if matches!(method, "extend" | "__extend_ref")
-                && matches!(self.std_struct_name(sid), "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque" | "LinkedList")
+                && matches!(self.std_struct_name(sid), "HashMap" | "BTreeMap" | "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque" | "LinkedList")
                 && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
                 && let [arg] = margs.as_slice()
                 && let Some((place, Some(Ty::Struct(iter)))) = self.bk_place(arg)
@@ -8821,7 +8896,8 @@ impl Cx<'_> {
                 for src in &mut srcs {
                     if *src == borrowck::Src::Local(place.local) {
                         let stored = self.bk.iter_items.get(&place.local).copied().unwrap_or(place.local);
-                        let copied = method == "__extend_ref" || matches!(self.std_struct_name(iter), "Copied" | "Cloned");
+                        let copied = !matches!(self.std_struct_name(sid), "HashMap" | "BTreeMap")
+                            && (method == "__extend_ref" || matches!(self.std_struct_name(iter), "Copied" | "Cloned"));
                         *src = borrowck::Src::Local(if copied { self.bk_copy_out_of(stored, item) } else { stored });
                     }
                 }
@@ -9109,6 +9185,11 @@ impl Cx<'_> {
             return None;
         }
         let bounds = self.prog.structs[sid as usize].placeholder.as_ref()?;
+        // (std's DoubleEndedIterator methods that the prelude declares on Iterator, as its iterators do not implement
+        // that trait: not of a type parameter whose bounds surely do not give them, `it.rfind(f)` of `I: Iterator`)
+        if self.user_code && matches!(name, "rfind" | "rfold") && self.bounds_surely_lack(Ty::Struct(sid), name) {
+            return None;
+        }
         if self.user_code && self.prog.multi_trait_methods.contains(name) && self.prog.assoc_placeholder_of(sid).is_some()
             && let Some(id) = self.projection_scoped_method(bounds, name)
         {
@@ -9229,6 +9310,14 @@ impl Cx<'_> {
             stack.extend(std_supers.iter().map(|s| s.to_string()));
         }
         false
+    }
+
+    /// Whether a type parameter's placeholder surely has no method of the name (bounds_surely_lack). Not of an
+    /// associated type's placeholder, whose bounds may be the where clauses'
+    fn bounds_surely_lack(&self, receiver: Ty, name: &str) -> bool {
+        let Ty::Struct(sid) = receiver else { return false };
+        let Some(bounds) = self.prog.structs[sid as usize].placeholder.as_ref() else { return false };
+        self.prog.assoc_placeholder_of(sid).is_none() && bounds_surely_lack(self.prog, bounds, name)
     }
 
     fn rigid_trait_receiver_error(&self, receiver: Ty, tr: &str) -> Option<String> {
@@ -9664,7 +9753,8 @@ impl Cx<'_> {
     /// (Program::borrow_imported), named by the call (`named`: `Borrow::borrow(&s)`), or by a bound of the type
     /// parameter the receiver is declared with (`K: std::borrow::Borrow<str>`, which rustc's lookup takes whatever is
     /// imported)
-    pub(crate) fn borrow_rewrite(&self, recv: &Expr, expected: Option<Ty>, named: bool) -> Option<(Expr, Ty)> {
+    pub(crate) fn borrow_rewrite(&self, recv: &Expr, expected: Option<Ty>, named: bool, at: Option<Sp>) -> Option<(Expr, Ty)> {
+        let imported = self.borrow_here(at);
         // (a local's type as it is bound, `key: &K`: a copy of the path made by a rewrite (`PartialEq::eq(self,
         // key.borrow())` as `==`) is not one peek knows in an inlined body)
         let name = match strip_paren(recv) {
@@ -9696,7 +9786,7 @@ impl Cx<'_> {
                 sg.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.split('<').next().is_some_and(|tr| matches!(tr.trim().rsplit("::").next(), Some("Borrow" | "BorrowMut")))))
             })
         };
-        if self.user_code && !named && !self.prog.borrow_imported && borrow_bound.is_none() && !any_bound() {
+        if self.user_code && !named && !imported && borrow_bound.is_none() && !any_bound() {
             return None;
         }
         // (and of a local dereferenced, `(*k).borrow()` with `k: &K`: the local's type as it is bound, one reference
@@ -9758,6 +9848,10 @@ impl Cx<'_> {
         // parameter's that has the same type in this instance)
         let inst = |pn: &str| self.env.params.iter().find(|(n, _)| n == pn).map(|p| p.1);
         let resolve_target = |text: &str| {
+            // In a method bound Borrow<Self>, use the instantiated impl owner.
+            if text == "Self" && let Some(sid) = self.self_sid {
+                return Some(Ty::Struct(sid));
+            }
             inst(text).or_else(|| self.resolve_body_ty(&crate::ast_summary::ty_of_text(text, None)?).ok())
         };
         let bound = borrow_bound.as_deref().and_then(resolve_target);
@@ -9809,7 +9903,7 @@ impl Cx<'_> {
         // A local record without Deref or another Borrow impl has a
         // unique target even if the next method supplies no expected type.
         if let Ty::Struct(sid) = t && wanted.is_none() && bound.is_none()
-            && self.prog.borrow_imported
+            && imported
             && self.prog.struct_item.get(self.prog.base_of(sid) as usize).is_some_and(|&i| i < self.prog.prelude_from)
             && !self.prog.has_deref(sid) && !self.prog.user_traits.contains("Borrow")
         {
@@ -9821,7 +9915,20 @@ impl Cx<'_> {
             // itself, autoref'd) has std's reflexive impl alone, a scalar, `str`, `()`, a tuple or a closure: `x.borrow()`
             // of `x: u8` is a `&u8` with no type expected, rustc's lookup finding one candidate. Not a String, a Vec or
             // an array, which borrow as more (E0283 without a type))
-            .or_else(|| self.prog.reflexive_borrow_target(t).and_then(|own| self.borrow_as(recv, t, base, own)))
+            .or_else(|| self.prog.reflexive_borrow_target(t).filter(|_| imported).and_then(|own| self.borrow_as(recv, t, base, own)))
+    }
+
+    /// Whether std's Borrow is in scope at a place of the body (Program::borrow_imported_at), or anywhere, where the
+    /// place is not given
+    pub(crate) fn borrow_here(&self, at: Option<Sp>) -> bool {
+        let prog = self.prog;
+        match at {
+            Some(pos) if prog.borrow_imported && !prog.borrow_scopes.is_empty() => {
+                let (line, column) = self.origin.scope_pos(pos);
+                prog.borrow_imported_at(prog.trait_import_position(line, column.saturating_sub(1)))
+            }
+            _ => prog.borrow_imported,
+        }
     }
 
     /// Lower a visible standard BorrowMut call to a mutable borrow or a standard view.
@@ -10693,6 +10800,16 @@ impl Cx<'_> {
             && (self.prog.sigs[c as usize].impl_trait.is_some()
                 || !matches!(x, Ty::Struct(sid) if self.prog.inherent_method_hidden(sid, m)));
         if own.is_some_and(takes_at) {
+            return true;
+        }
+        // (or a default method of a trait an impl for X has, whose `&self` / `&mut self` the reference is: `w.write_all(b)`
+        // of a `w: &mut W` with `impl Write for W` is the default's, before std's `impl<W: Write + ?Sized> Write for
+        // &mut W` takes `&mut w` by the autoref (E0596 of a w not declared mut))
+        if let (Ty::Struct(sid), Ty::Ref(mt, inner)) = (x, at)
+            && *inner == x
+            && let Some(d) = self.prog.impl_default_method(sid, m)
+            && matches!(self.prog.sigs[d as usize].params.first(), Some(Ty::Ref(dm, _)) if *dm == mt)
+        {
             return true;
         }
         // (or another fn of the group, an inherent one: `Big::pow(&self, u32)` beside `impl Pow<u8> for Big`'s `pow`,
@@ -11921,6 +12038,54 @@ impl Cx<'_> {
         })
     }
 
+    /// A lending iterator can keep a reader borrowed for the duration of
+    /// collect while yielding references to the reader's backing data.
+    /// Only separate a fresh receiver loan from an independent Item.
+    fn collect_reborrows_reader(&self, recv: &Expr, recv_ty: Ty) -> bool {
+        use crate::types::R_ELIDED_ADT;
+        let Expr::Try(call) = strip_paren(recv) else { return false };
+        let Expr::MethodCall(reader, method, _, _, _) = strip_paren(call) else { return false };
+        let Ty::Struct(iter) = recv_ty else { return false };
+        let Some(Ty::Ref(true, &Ty::Struct(owner))) = self.peek(reader) else { return false };
+        let Some(id) = self.prog.self_method(owner, method) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        let Some(r) = sig.regions.as_deref() else { return false };
+        let Some(&[loan, data]) = r.slots.first().map(Vec::as_slice) else { return false };
+        if !matches!(sig.params.first(), Some(Ty::Ref(true, _))) || sig.impl_trait.is_some()
+            || !r.outlives.is_empty() || !r.ty_outlives.is_empty() || data >= r.outer || loan < r.outer
+            || loan as usize >= r.lts.len() || r.slots.last().is_none_or(|v| v.as_slice() != [R_ELIDED_ADT, data, loan])
+            || !r.derived.is_empty() || !r.derived_ty.is_empty() || !r.ret_proj.is_empty()
+            || self.prog.fn_where_hr.contains_key(&id) || self.prog.fn_preds.contains_key(&id)
+            || sig.generics.iter().flat_map(|(_, bounds)| bounds).any(|bound| bound.contains(&r.lts[loan as usize]))
+            || r.slots[1..r.slots.len() - 1].iter().any(|slot| slot.contains(&loan))
+        {
+            return false;
+        }
+        let Ty::Struct(result) = sig.ret else { return false };
+        let Some(Ty::Struct(output)) = self.prog.structs[result as usize].args.first() else { return false };
+        if self.std_struct_name(result) != "Result" || self.prog.base_of(*output) != self.prog.base_of(iter) {
+            return false;
+        }
+        let mut defs = self.prog.assocs.iter().enumerate().filter(|(_, a)| {
+            a.trait_name == "Iterator" && a.name == "Item" && matches!(a.self_ty, Ty::Struct(s) if self.prog.base_of(s) == self.prog.base_of(iter))
+        });
+        let Some((i, def)) = defs.next() else { return false };
+        if defs.next().is_some() { return false; }
+        if let Some((codes, slots, constraints, _)) = self.prog.assoc_regions.get(&(i as u32)) {
+            return slots.len() == 2 && slots[0] != slots[1] && constraints.is_empty()
+                && codes.iter().all(|&c| c == R_ELIDED_ADT || c == slots[0]) && codes.contains(&slots[0]);
+        }
+        let Ty::Struct(item) = def.value else { return false };
+        let args = &self.prog.structs[item as usize].args;
+        // An unbound type parameter is chosen by the caller. Verify it is
+        // passed unchanged from the method to the iterator and its item.
+        let Ty::Struct(head) = def.self_ty else { return false };
+        let [Ty::Param(_)] = self.prog.structs[*output as usize].args.as_slice() else { return false };
+        let [param @ Ty::Param(_)] = self.prog.structs[head as usize].args.as_slice() else { return false };
+        self.std_struct_name(item) == "Result"
+            && matches!(args.as_slice(), [value, err] if value == param && !borrowck::has_refs(self.prog, *err, 0))
+    }
+
     /// The receiver's sources (from recv_mark) of an iterator's items (items_of_iterated) when it iterates `&mut X` of
     /// bases (iterated_mut_refs): the loans the `&mut` is of a local of type X are held until the call, not in the
     /// items, as the regions of X outlive its local. Returns where the call's temporaries start (bk_call_temps_end)
@@ -12546,7 +12711,7 @@ impl Cx<'_> {
                     return clif_ty(sig.ret);
                 }
                 if sig.foreign_abi && !self.prog.target.is_wasm() && !sig.params.iter().any(|t| t.is_agg()) {
-                    return native_c_enum_scalar(self.prog, sig.ret);
+                    return native_c_result_scalar(self.prog, sig.ret);
                 }
                 None
             };
@@ -13963,18 +14128,15 @@ impl Cx<'_> {
             && !bounds.iter().any(|b| self.prog.bound_implies_sized(b))
     }
 
-    /// Complete the expected Vec type from Extend's item when only one standard impl can apply.
+    /// Complete a collection type from a unique FromIterator or Extend item bound.
     #[cold]
-    fn vec_type_from_extend_bound(&self, hint: Ty, sig: &FnSig, index: usize, sol: &[Option<Ty>]) -> Option<Ty> {
+    fn collection_from_bound(&self, hint: Ty, sig: &FnSig, index: usize, sol: &[Option<Ty>]) -> Option<Ty> {
         let Ty::Struct(collection) = hint else { return None };
-        if self.std_struct_name(collection) != "Vec" || self.prog.user_traits.contains("Extend") {
-            return None;
-        }
         let mut inputs = sig.generics[index].1.iter().filter_map(|bound| {
             let (name, inputs) = crate::ast_summary::bound_args(bound)?;
-            (name == "Extend").then_some(inputs)
+            (name == "FromIterator" || name == "Extend").then_some((name, inputs))
         });
-        let (Some(inputs), None) = (inputs.next(), inputs.next()) else { return None };
+        let (Some((bound, inputs)), None) = (inputs.next(), inputs.next()) else { return None };
         let [input] = inputs.as_slice() else { return None };
         let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
         let inst: Vec<_> = sol.iter().enumerate()
@@ -13984,6 +14146,28 @@ impl Cx<'_> {
             return None;
         }
         let base = self.prog.base_of(collection);
+        if bound == "FromIterator" {
+            // The prelude models these collections with __FromIter, which
+            // does not write an item argument. Keep the annotated hasher.
+            let mut args = self.prog.structs[collection as usize].args.clone();
+            match self.std_struct_name(collection) {
+                "HashMap" | "BTreeMap" => {
+                    let Ty::Struct(pair) = item else { return None };
+                    if !self.prog.is_tuple(pair) {
+                        return None;
+                    }
+                    let [key, value] = self.prog.structs[pair as usize].args.as_slice() else { return None };
+                    args.get_mut(..2)?.copy_from_slice(&[*key, *value]);
+                }
+                "Vec" | "HashSet" | "BTreeSet" | "VecDeque" | "BinaryHeap" | "LinkedList" => *args.first_mut()? = item,
+                _ => return self.collection_type_from_item(hint, base, item, "FromIterator"),
+            }
+            let inferred = Ty::Struct(self.prog.instantiate(base, args).ok()?);
+            return (!has_hole(self.prog, inferred) && hole_fits(self.prog, hint, inferred)).then_some(inferred);
+        }
+        if self.std_struct_name(collection) != "Vec" || self.prog.user_traits.contains("Extend") {
+            return None;
+        }
         let matching_vec = |element| {
             let vec = Ty::Struct(self.prog.instantiate(base, vec![element]).ok()?);
             hole_fits(self.prog, hint, vec).then_some(vec)
@@ -14293,7 +14477,7 @@ impl Cx<'_> {
                     for (index, hinted) in s2.into_iter().enumerate() {
                         if sol[index].is_none() && let Some(ty) = hinted {
                             sol[index] = if has_hole(self.prog, ty) {
-                                self.vec_type_from_extend_bound(ty, &sig, index, &sol)
+                                self.collection_from_bound(ty, &sig, index, &sol)
                             } else {
                                 Some(ty)
                             };
@@ -14379,22 +14563,43 @@ impl Cx<'_> {
                     sol[i] = Some(Ty::Unit);
                 }
             }
+            // Vec implements FromIterator<T> for its exact element type. Once
+            // the receiver is known, collect::<Vec<_>>() needs no other hint.
+            if sig.impl_trait.as_deref() == Some("Iterator")
+                && self.prog.names[id as usize].split('#').next().is_some_and(|name| name.ends_with("::collect"))
+                && let Ty::Param(slot) = sig.ret
+                && let Some(Ty::Struct(vec)) = sol[slot as usize]
+                && self.std_struct_name(vec) == "Vec"
+                && self.prog.structs[vec as usize].args.as_slice() == [Ty::Param(crate::program::HOLE)]
+                && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.normalize(iter, "Iterator", "Item"))
+                && !self.prog.has_param(item) && !has_hole(self.prog, item)
+            {
+                sol[slot as usize] = Some(Ty::Struct(self.prog.instantiate(self.prog.base_of(vec), vec![item])?));
+            }
             // Iterator::partition can infer Vec<Item> from a non-reference item.
-            // A reference item can extend either Vec<&T> or Vec<T>, so leave it to the context.
+            // A reference item can extend either Vec<&T> or Vec<T>, so leave it to the context,
+            // but for a reference to a type that is not Copy (`&String`): Vec<T> extends from &T for a T: Copy only.
             if self.prog.names[id as usize] == "Iterator::partition"
                 && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
                 && let Some(slot) = sig.generics.iter().position(|param| param.0 == "__VecElem")
                 && sol[slot].is_none_or(|ty| has_hole(self.prog, ty))
                 && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.normalize(iter, "Iterator", "Item"))
-                && !matches!(item, Ty::Ref(..))
+                    .or_else(|| {
+                        // A zip adapter can have a known pair in the predicate's
+                        // &Item input even when the projection is unresolved.
+                        let (inputs, _) = self.closure_sig(*arg_tys.get(1)?)?;
+                        let [Ty::Ref(false, item)] = inputs.as_slice() else { return None };
+                        Some(**item)
+                    })
                 && !has_hole(self.prog, item)
+                && !matches!(item, Ty::Ref(_, inner) if self.prog.has_param(*inner) || crate::acg::borrowck::is_copy(self.prog, *inner, 0))
                 && sol[slot].is_none_or(|hint| crate::acg::hole_fits(self.prog, hint, item))
             {
                 sol[slot] = Some(item);
             }
             for index in 0..sol.len() {
                 let Some(hint) = sol[index].filter(|&ty| has_hole(self.prog, ty)) else { continue };
-                let Some(collection) = self.vec_type_from_extend_bound(hint, &sig, index, &sol)
+                let Some(collection) = self.collection_from_bound(hint, &sig, index, &sol)
                     .or_else(|| self.prog.tuple_from_projection(hint, &sig, index, &sol)) else {
                     return err(span, format!("cannot infer type parameter `{}`; annotate the type", sig.generics[index].0));
                 };
@@ -14458,6 +14663,9 @@ impl Cx<'_> {
                 return err(span, format!("cannot infer type parameter `{}`", sig.generics[i].0));
             }
         };
+        if self.prog.names[id as usize] == "Iterator::partition" {
+            self.check_partition_element(id, &sig, &args, arg_tys, span)?;
+        }
         if self.user_code && !self.hr_lost.is_empty() {
             self.check_wrapped_closures(&sig, &args, span)?;
         }
@@ -14893,6 +15101,17 @@ impl Cx<'_> {
         {
             return true;
         }
+        // (and std::io's Read / BufRead / Write methods, whose buffers std's signatures keep out of self (lifetimes
+        // elided, no type parameter): `iter.read_exact(slice)` of an `iter: &mut BufReader<&mut File>` leaves slice's
+        // borrow free once it returns, for `slice = &mut buf[96..]` after it (rapidhash's file hashing))
+        if s.has_self
+            && matches!(s.params.first(), Some(Ty::Ref(true, _)))
+            && s.trait_of.as_deref().or(s.impl_trait.as_deref()).is_some_and(|t| matches!(t, "Read" | "BufRead" | "Write"))
+            && s.params[1..].iter().all(|&t| !self.prog.has_param(t))
+            && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prog.prelude_from)
+        {
+            return true;
+        }
         if !s.has_self || !matches!(s.params.first(), Some(Ty::Ref(true, _))) || !self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from) {
             return false;
         }
@@ -15143,7 +15362,14 @@ impl Cx<'_> {
         let scoped;
         let cands = if recv.is_some()
             && self.explicit_trait.is_none()
-            && let Some(trait_name) = self.prog.scoped_blanket_trait(id)
+            && let Some(trait_name) = self.prog.scoped_blanket_trait(id).or_else(|| {
+                if !self.prog.has_scoped_blanket_methods() || self.prog.blanket_trait_head(id).is_none() {
+                    return None;
+                }
+                let (_, method) = gname.split('#').next()?.rsplit_once("::")?;
+                if !self.prog.has_scoped_blanket_method(method) { return None; }
+                self.prog.scoped_extension_trait(cands)
+            })
         {
             scoped = cands.iter().copied()
                 .filter(|&candidate| self.prog.blanket_trait_head(candidate) == Some(trait_name))
@@ -16120,6 +16346,38 @@ impl Cx<'_> {
         }
     }
 
+    /// `it.partition(f)` into Vecs of an element that the item does not extend, rustc's E0277: std's Vec<T> extends
+    /// from T, and from `&T` for a T: Copy. The prelude's `__push_auto` copied the value out of the reference
+    /// (`Vec<String>` of `&String` items freed each String twice), and `Vec<u16>` of u8 items stopped in its body
+    #[cold]
+    fn check_partition_element(&self, id: u32, sig: &FnSig, args: &[Ty], arg_tys: &[Ty], span: Sp) -> R<()> {
+        if !self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from) {
+            return Ok(());
+        }
+        let Some(slot) = sig.generics.iter().position(|param| param.0 == "__VecElem") else { return Ok(()) };
+        let (Some(&element), Some(item)) = (args.get(slot), arg_tys.first().and_then(|&iter| self.prog.normalize(iter, "Iterator", "Item"))) else {
+            return Ok(());
+        };
+        if element == item || [element, item].iter().any(|&t| self.prog.has_param(t) || has_hole(self.prog, t) || t == Ty::Never) {
+            return Ok(());
+        }
+        let tn = |t: Ty| self.prog.tn(t);
+        let extend = || err(span, format!("the trait bound `Vec<{}>: Extend<{}>` is not satisfied (E0277)", tn(element), tn(item)));
+        match (element, item) {
+            (_, Ty::Ref(false, inner)) if *inner == element => {
+                if !crate::acg::borrowck::is_copy(self.prog, element, 0) {
+                    return err(span, format!("the trait bound `{}: Copy` is not satisfied (E0277)", tn(element)));
+                }
+                Ok(())
+            }
+            // (`Vec<u8>` / `Vec<&u8>` of `&mut u8` items: no impl takes a `&mut T`)
+            (_, Ty::Ref(true, inner)) if *inner == element => extend(),
+            (Ty::Ref(false, x), Ty::Ref(true, y)) if x == y => extend(),
+            _ if self.surely_other_head(element, item) => extend(),
+            _ => Ok(()),
+        }
+    }
+
     fn check_collect_item(&self, result: Ty, item: Ty, span: Sp) -> R<()> {
         if self.prog.has_param(item) || has_hole(self.prog, item) {
             return Ok(());
@@ -17003,6 +17261,39 @@ impl Cx<'_> {
             .collect();
         let conv_refs: Vec<&Expr> = args.iter().zip(&conv).map(|(a, c)| c.as_ref().unwrap_or(*a)).collect();
         let args: &[&Expr] = &conv_refs;
+        // For map[&None] the borrowed lookup parameter Q is still open.
+        // Q: Equivalent<K> supplies the option key type from the receiver.
+        if let [arg] = args && let Expr::Ref(false, key) = strip_paren(arg)
+            && let Expr::Path(None, path) = strip_paren(key)
+            && ident_of(path) == Some("None") && path.segs[0].args.is_empty()
+            && self.lookup("None").is_none()
+            && let Some(Ty::Ref(false, Ty::Param(q))) = sig0.params.get(skip)
+            && sol[*q as usize].is_none()
+        {
+            // BTreeMap's lookup methods use K: Borrow<Q> for the same purpose.
+            if self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                && self.prog.names[id as usize].starts_with("BTreeMap::")
+                && sig0.generics[*q as usize].0 == "Q"
+                && let Some(ty @ Ty::Struct(key)) = sol[0]
+                && self.std_struct_name(key) == "Option" && !self.prog.has_param(ty)
+            {
+                sol[*q as usize] = Some(ty);
+            } else if matches!(sig0.impl_trait.as_deref(), Some("Index" | "IndexMut")) {
+                for bound in &sig0.generics[*q as usize].1 {
+                    let Some((tr, key)) = bound.split_once('<') else { continue };
+                    if crate::program::trait_short_name(tr) == "Equivalent"
+                        && self.prog.has_user_blanket_impl(tr.trim())
+                        && let Some(key) = key.strip_suffix('>')
+                        && let Some(k) = sig0.generics.iter().position(|(name, _)| name == key.trim())
+                        && let Some(ty @ Ty::Struct(id)) = sol[k]
+                        && self.std_struct_name(id) == "Option" && !self.prog.has_param(ty)
+                    {
+                        sol[*q as usize] = Some(ty);
+                        break;
+                    }
+                }
+            }
+        }
         // (`f(&[], &[1, 2])` with `fn f<T>(a: &[T], b: &[T])`: an empty array (or `None`) tells nothing of T, so the other
         // arguments' recorded types solve it first)
         let empty_arr = |e: &Expr| match strip_paren(e) {
@@ -17022,6 +17313,24 @@ impl Cx<'_> {
                 if empty_arr(a) {
                     if let Some(t) = self.lets.get(&(strip_paren(a) as *const Expr as usize)).copied().filter(|&t| !has_hole(self.prog, t) && !self.prog.has_param(t)) {
                         fills.push((pt, t));
+                    } else if let Ty::Param(g) = pt
+                        && matches!(strip_paren(a), Expr::Array(items) if items.is_empty())
+                        && !self.prog.user_traits.contains("IntoIterator")
+                        && let Some((_, bounds)) = sig0.generics.get(g as usize)
+                    {
+                        // An empty literal has length zero. Its parameter's
+                        // IntoIterator binding can still fix the element type.
+                        for bound in bounds {
+                            if bound.split('<').next().is_none_or(|name| name.trim() != "IntoIterator") { continue; }
+                            let names: Vec<_> = sig0.generics.iter().map(|g| g.0.as_str()).collect();
+                            for (member, ty) in crate::ast_summary::assoc_bindings(bound) {
+                                if member == "Item" && let Ok(item) = self.prog.resolve_g(&ty, &names)
+                                    && !self.prog.has_param(item) && !has_hole(self.prog, item)
+                                {
+                                    fills.push((pt, Ty::Array(intern(item), 0)));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -17261,8 +17570,8 @@ impl Cx<'_> {
             // The outer parameter can still contain unsolved type variables.
             if exp.is_none() && self.prog.borrow_imported && !self.prog.user_traits.contains("Borrow")
                 && let Ty::Ref(false, Ty::Struct(want)) = um
-                && let Expr::MethodCall(receiver, method, generics, args, _) = strip_paren(a)
-                && method == "borrow" && args.is_empty() && generics.is_empty()
+                && let Expr::MethodCall(receiver, method, generics, args, call_span) = strip_paren(a)
+                && method == "borrow" && args.is_empty() && generics.is_empty() && self.borrow_here(Some(call_span.at))
                 && let Some(Ty::Struct(owner)) = self.peek(receiver)
                 && matches!(self.std_struct_name(owner), "Rc" | "Arc")
                 && let Some(&target @ Ty::Struct(actual)) = self.prog.structs[owner as usize].args.first()
@@ -17731,8 +18040,15 @@ impl Cx<'_> {
             let iterator_predicate = i + skip == 1
                 && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
                 && matches!(self.prog.names[id as usize].rsplit_once("::"), Some(("Iterator", "partition" | "find")));
+            // A standard map lookup borrows the search key for the call.
+            // Its returned references come from the collection, even if
+            // the key was already a reference stored in a local.
+            let lookup_key = i + skip == 1 && !ref_self
+                && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+                && matches!(self.prog.names[id as usize].rsplit_once("::"),
+                    Some(("HashMap" | "BTreeMap", "get" | "get_mut" | "get_key_value" | "__get_by_borrow" | "__get_mut_by_borrow")));
             let apart = self.bk_on() && !ref_result && !store_args.contains(&(i + skip))
-                && (iterator_predicate || ((if top_ref { matches!(pt, Ty::Ref(..)) && !flows } else { !self.bk_ret_from(id, i + skip) })
+                && (lookup_key || iterator_predicate || ((if top_ref { matches!(pt, Ty::Ref(..)) && !flows } else { !self.bk_ret_from(id, i + skip) })
                     && ((!top_ref && (self.arg_apart(&sig0, pt, &fb) || self.static_result(&sig0)
                         || self.elided_argument_apart(id, &sig0, i + skip, pt)))
                         // A fully described argument's regions can be independent of the result even with an
@@ -17772,13 +18088,26 @@ impl Cx<'_> {
             } else {
                 None
             };
+            // A shared reference coerced through another shared reference
+            // copies the inner pointer. Keep the outer loan for the call,
+            // but only the copied reference escapes into a collection.
             let referent = if self.bk_on() && !top_ref && !ref_self && !apart
-                && matches!(pt, Ty::Ref(false, pointee) if sig0.regions.is_some() || matches!(pointee, Ty::Param(_)))
                 && matches!(strip_paren(a), Expr::Path(None, _))
-                && !store_args.contains(&(i + skip))
-                && self.bk_ret_skips_argument_region(id, i + skip)
                 && let Some((place, Some(Ty::Ref(false, inner)))) = self.bk_place(a)
                 && place.proj.is_empty()
+                && (matches!(pt, Ty::Ref(false, pointee) if sig0.regions.is_some() || matches!(pointee, Ty::Param(_)))
+                    && !store_args.contains(&(i + skip))
+                    && self.bk_ret_skips_argument_region(id, i + skip)
+                    || exp.is_some_and(|expected| {
+                        let mut current = *inner;
+                        while let Ty::Ref(false, next) = current {
+                            if current == expected {
+                                return true;
+                            }
+                            current = *next;
+                        }
+                        false
+                    }))
             {
                 Some((place.local, *inner))
             } else {
@@ -18355,8 +18684,25 @@ impl Cx<'_> {
             }
             // 自動 deref 強制: `&&T` を `&T` の引数に渡す
             let want = self.prog.partial_subst(pt, &sol);
+            // (`m.get(name)` with `name: &str` of a map keyed by `Arc<str>` / `Rc<[T]>` (regex-automata's
+            // `name_to_index`): std's `Arc<T>: Borrow<T>`. The `&str` pair is laid out as the Arc's pointer field, and an
+            // Rc's eq and hash read only the value: the pair's address is the key's, nothing to drop)
+            // (only for the prelude's collections' lookups, which hash and compare the key alone: no other callee may
+            // take the pair for an Rc, whose counts it would read)
+            let lookup = || {
+                let n = self.prog.names[id as usize].as_str();
+                let (ty, m) = n.split_once("::").unwrap_or(("", n));
+                matches!(ty, "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
+                    && matches!(m, "get" | "get_mut" | "get_key_value" | "contains_key" | "contains" | "remove" | "remove_entry" | "take")
+                    && self.prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i >= self.prog.prelude_from)
+            };
             // `m.get("k")` (キーが &str / String の map: std の Borrow 相当): &str を &&str / &String にする
-            if let (Ty::Ref(_, wi), Ty::Ref(_, Ty::Str), Some(val)) = (want, t, v) {
+            // (only for those lookups: a `&str` given for a parameter of `&String` or `&&str` elsewhere is rustc's
+            // E0308, `v.push("x")` with `v: Vec<&String>` or `w.has("a")` of a `fn has(&self, x: &String)`, and the
+            // String made here is dropped after the call: a Vec that kept the reference read freed memory)
+            if let (Ty::Ref(_, wi), Ty::Ref(_, Ty::Str), Some(val)) = (want, t, v)
+                && lookup()
+            {
                 if matches!(wi, Ty::Ref(_, Ty::Str)) {
                     let tmp = self.temp(*wi);
                     self.copy(tmp, val, *wi);
@@ -18406,18 +18752,7 @@ impl Cx<'_> {
                     }
                 }
             }
-            // (`m.get(name)` with `name: &str` of a map keyed by `Arc<str>` / `Rc<[T]>` (regex-automata's
-            // `name_to_index`): std's `Arc<T>: Borrow<T>`. The `&str` pair is laid out as the Arc's pointer field, and an
-            // Rc's eq and hash read only the value: the pair's address is the key's, nothing to drop)
-            // (only for the prelude's collections' lookups, which hash and compare the key alone: no other callee may
-            // take the pair for an Rc, whose counts it would read)
-            let lookup = || {
-                let n = self.prog.names[id as usize].as_str();
-                let (ty, m) = n.split_once("::").unwrap_or(("", n));
-                matches!(ty, "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
-                    && matches!(m, "get" | "get_mut" | "get_key_value" | "contains_key" | "contains" | "remove" | "remove_entry" | "take")
-                    && self.prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i >= self.prog.prelude_from)
-            };
+            // (a map keyed by `Arc<str>` / `Rc<[T]>`, looked up by a `&str` / `&[T]`: lookup, above)
             if let (Ty::Ref(_, Ty::Struct(ws)), Ty::Ref(_, gi @ (Ty::Str | Ty::Slice(_))), Some(_)) = (want, t, v) {
                 if self.prog.is_prelude_rc(self.prog.base_of(*ws)) && self.prog.structs[*ws as usize].args.first() == Some(gi) && lookup() {
                     t = want;
@@ -18767,7 +19102,8 @@ impl Cx<'_> {
         let name = self.prog.names[id as usize].as_str();
         if self.user_code && matches!(name, "Iterator::collect" | "Iterator::sum" | "Iterator::product")
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
-            && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.assoc_of(iter, "Item"))
+            // (Iterator's Item: not another trait's of the name the iterator's type implements too)
+            && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.normalize(iter, "Iterator", "Item"))
         {
             let at = if span.line == 0 { rg_sp } else { span };
             if name == "Iterator::collect" {
@@ -19218,7 +19554,7 @@ impl Cx<'_> {
                 let p = it.next().unwrap();
                 let classes = if let Some(scalar) = c_scalar_result(self.prog, sig) {
                     Some(vec![scalar])
-                } else if !sig.extern_rust && !self.prog.target.is_wasm() && let Some(tag) = native_c_enum_scalar(self.prog, sig.ret) {
+                } else if !sig.extern_rust && !self.prog.target.is_wasm() && let Some(tag) = native_c_result_scalar(self.prog, sig.ret) {
                     Some(vec![tag])
                 } else if sig.extern_rust && sig.ret.is_fat() {
                     Some(vec![PTR, PTR])
@@ -20462,7 +20798,18 @@ impl Cx<'_> {
                 // (the impl's parameter is implicitly Sized unless declared `?Sized`: `impl<T> Ext for T` is not
                 //  `dyn Base`'s, only the pointer's, by autoref)
                 let applies = |ty: Ty| {
-                    prog.tdb.select_by_self(prog, ty, tr).is_some_and(|(clause, _)| match clause.self_ty {
+                    let selected = prog.tdb.select_by_self(prog, ty, tr).map(|(clause, _)| clause);
+                    // A bound on the receiver can name a trait whose other
+                    // parameter is inferred from a method argument. Selecting
+                    // by Self alone cannot solve its obligations. Probe the
+                    // unique blanket impl and check those bounds at the call.
+                    let clause = selected.or_else(|| {
+                        if !matches!(ty, Ty::Dyn(_)) || !by_bound.contains(&id) { return None; }
+                        let [clause] = prog.tdb.clauses.get(tr)?.as_slice() else { return None };
+                        let Ty::Param(k) = clause.self_ty? else { return None };
+                        clause.args.as_deref()?.iter().any(|a| matches!(a, Ty::Param(i) if *i != k)).then_some(clause)
+                    });
+                    clause.is_some_and(|clause| match clause.self_ty {
                         Some(Ty::Param(k)) => !ty.is_unsized() || (k < 64 && clause.maybe_unsized & 1 << k != 0),
                         _ => false,
                     }) && prog.impl_bounds_hold(id, ty)
@@ -23877,3 +24224,130 @@ fn plain_item(prog: &crate::program::Program, t: Ty, depth: u32) -> bool {
             _ => false,
         }
 }
+
+/// Whether a type parameter so bounded surely has no method of the name: each of its bounds, and their
+/// supertraits, is a trait of the program's, whose methods it declares, or a std trait whose stable methods are
+/// known (STD_TRAIT_METHODS), and none gives it, nor a blanket impl of the program's, nor std's for every type
+/// (`into`, `borrow`, `type_id`) or for the bounds (ToString's of Display, ToOwned's of Clone, IntoIterator's of
+/// Iterator). Not through a Deref bound, whose target's methods are the parameter's too
+pub fn bounds_surely_lack(prog: &crate::program::Program, bounds: &[String], name: &str) -> bool {
+    if prog.blanket.contains_key(name)
+        || matches!(name, "into" | "try_into" | "borrow" | "borrow_mut" | "type_id")
+    {
+        return false;
+    }
+    let mut seen: Vec<String> = vec![];
+    let mut std_named: Vec<String> = vec![];
+    let mut stack: Vec<String> = bounds.to_vec();
+    while let Some(b) = stack.pop() {
+        let b = b.trim();
+        if b.starts_with('\'') || b.starts_with('?') {
+            continue;
+        }
+        let tr = b.split('<').next().unwrap_or(b).split('(').next().unwrap_or(b).trim();
+        let short = tr.rsplit("::").next().unwrap_or(tr).to_string();
+        if seen.contains(&short) {
+            continue;
+        }
+        seen.push(short.clone());
+        if prog.user_traits.contains(tr) || prog.user_traits.contains(short.as_str()) {
+            if prog.blanket_traits.contains(tr) || prog.blanket_traits.contains(short.as_str()) {
+                return false;
+            }
+            let Some(ds) = prog.traits.get(tr).or_else(|| prog.traits.get(short.as_str())) else { return false };
+            if ds.iter().any(|&d| prog.names[d as usize].path_tail() == Some(name)) {
+                return false;
+            }
+            // (and those of its `where Self:` clauses, `trait Cast where Self: AsRef<Value>`, and its Copy / Clone ones)
+            let of = |m: &'_ crate::fxhash::FxMap<String, Vec<String>>| m.get(tr).or_else(|| m.get(short.as_str())).cloned().unwrap_or_default();
+            stack.extend(of(&prog.trait_supers));
+            stack.extend(of(&prog.trait_marker_supers));
+            let written = prog.tdb.written_supers(tr);
+            stack.extend(if written.is_empty() { prog.tdb.written_supers(&short) } else { written }.iter().cloned());
+            continue;
+        }
+        let Some(&(_, methods, supers)) = STD_TRAIT_METHODS.iter().find(|(t, ..)| *t == short) else { return false };
+        if methods.contains(&name) {
+            return false;
+        }
+        stack.extend(supers.iter().map(|s| s.to_string()));
+        std_named.push(short);
+    }
+    // (not where the program or a dependency declares a trait of one of those std names, which the bound may be
+    // (`core2::io::Read`'s methods are not std's))
+    std_named.is_empty() || !prog.user_traits.iter().any(|t| std_named.iter().any(|s| t.rsplit("::").next() == Some(s.as_str())))
+}
+
+/// std's traits whose stable methods (those called on a value) are known, with the methods std's blanket impls give
+/// a type of them (Display's `to_string`, Clone's `to_owned`, Iterator's `into_iter`), and their supertraits: a type
+/// parameter of these bounds alone has these methods and no others (bounds_surely_lack). Not Deref, whose
+/// target's methods it has too
+const STD_TRAIT_METHODS: &[(&str, &[&str], &[&str])] = &[
+    ("Sized", &[], &[]),
+    ("Send", &[], &[]),
+    ("Sync", &[], &[]),
+    ("Unpin", &[], &[]),
+    ("UnwindSafe", &[], &[]),
+    ("RefUnwindSafe", &[], &[]),
+    ("Copy", &[], &["Clone"]),
+    ("Clone", &["clone", "clone_from", "to_owned", "clone_into"], &[]),
+    ("PartialEq", &["eq", "ne"], &[]),
+    ("Eq", &["assert_receiver_is_total_eq"], &["PartialEq"]),
+    ("PartialOrd", &["partial_cmp", "lt", "le", "gt", "ge"], &["PartialEq"]),
+    ("Ord", &["cmp", "max", "min", "clamp"], &["Eq", "PartialOrd"]),
+    ("Hash", &["hash"], &[]),
+    ("Default", &[], &[]),
+    ("Debug", &["fmt"], &[]),
+    ("Display", &["fmt", "to_string"], &[]),
+    ("LowerHex", &["fmt"], &[]),
+    ("UpperHex", &["fmt"], &[]),
+    ("Octal", &["fmt"], &[]),
+    ("Binary", &["fmt"], &[]),
+    ("LowerExp", &["fmt"], &[]),
+    ("UpperExp", &["fmt"], &[]),
+    ("Pointer", &["fmt"], &[]),
+    ("ToString", &["to_string"], &[]),
+    ("ToOwned", &["to_owned", "clone_into"], &[]),
+    ("AsRef", &["as_ref"], &[]),
+    ("AsMut", &["as_mut"], &[]),
+    ("Into", &["into"], &[]),
+    ("TryInto", &["try_into"], &[]),
+    ("From", &[], &[]),
+    ("TryFrom", &[], &[]),
+    ("Any", &["type_id"], &[]),
+    ("Iterator", &[
+        "next", "next_chunk", "size_hint", "count", "last", "advance_by", "nth", "step_by", "chain", "zip", "intersperse",
+        "intersperse_with", "map", "for_each", "filter", "filter_map", "enumerate", "peekable", "skip_while", "take_while",
+        "map_while", "skip", "take", "scan", "flat_map", "flatten", "map_windows", "fuse", "inspect", "by_ref", "collect",
+        "try_collect", "collect_into", "partition", "partition_in_place", "is_partitioned", "try_fold", "try_for_each",
+        "fold", "reduce", "try_reduce", "all", "any", "find", "find_map", "try_find", "position", "rposition", "max", "min",
+        "max_by_key", "max_by", "min_by_key", "min_by", "rev", "unzip", "copied", "cloned", "cycle", "array_chunks", "sum",
+        "product", "cmp", "cmp_by", "partial_cmp", "partial_cmp_by", "eq", "eq_by", "ne", "lt", "le", "gt", "ge",
+        "is_sorted", "is_sorted_by", "is_sorted_by_key", "into_iter",
+    ], &[]),
+    ("DoubleEndedIterator", &["next_back", "advance_back_by", "nth_back", "try_rfold", "rfold", "rfind"], &["Iterator"]),
+    ("ExactSizeIterator", &["len", "is_empty"], &["Iterator"]),
+    ("FusedIterator", &[], &["Iterator"]),
+    ("IntoIterator", &["into_iter"], &[]),
+    ("Extend", &["extend", "extend_one", "extend_reserve"], &[]),
+    ("FromIterator", &[], &[]),
+    ("Sum", &[], &[]),
+    ("Product", &[], &[]),
+    ("Error", &["source", "description", "cause", "provide"], &["Debug", "Display"]),
+    ("Future", &["poll"], &[]),
+    ("IntoFuture", &["into_future"], &[]),
+    ("Fn", &["call"], &["FnMut"]),
+    ("FnMut", &["call_mut"], &["FnOnce"]),
+    ("FnOnce", &["call_once"], &[]),
+    ("Hasher", &[
+        "finish", "write", "write_u8", "write_u16", "write_u32", "write_u64", "write_u128", "write_usize", "write_i8",
+        "write_i16", "write_i32", "write_i64", "write_i128", "write_isize", "write_length_prefix", "write_str",
+    ], &[]),
+    ("Read", &[
+        "read", "read_vectored", "is_read_vectored", "read_to_end", "read_to_string", "read_exact", "read_buf",
+        "read_buf_exact", "by_ref", "bytes", "chain", "take",
+    ], &[]),
+    ("Write", &["write", "write_vectored", "is_write_vectored", "flush", "write_all", "write_all_vectored", "write_fmt", "by_ref"], &[]),
+    ("BufRead", &["fill_buf", "consume", "has_data_left", "read_until", "skip_until", "read_line", "split", "lines"], &["Read"]),
+    ("Seek", &["seek", "rewind", "stream_len", "stream_position", "seek_relative"], &[]),
+];

@@ -42,6 +42,8 @@ pub struct DepMemo {
     /// lines between (0 lines: no such part, the scans read the whole text)
     pub own_lines: usize,
     pub newlines: usize,
+    /// Cumulative newline counts at the end of each complete dependency.
+    pub dependency_ends: Vec<usize>,
     /// Whether the session keeps the record (a workspace crate's build or check)
     pub on: bool,
     /// The results kept from the last build, by key (of the part's text and what was asked)
@@ -63,6 +65,30 @@ impl DepMemo {
         self.on && self.own_lines > 0 && self.newlines > self.own_lines
     }
 
+    /// Unicode in documentation and string literals doesn't require
+    /// identifier normalization. Reuse that fact for the same interface
+    /// text only if lexing the current prefix reaches its first token.
+    pub fn ascii_identifiers(&mut self, src: &str, own_lines: usize) -> bool {
+        if !self.on || own_lines == 0 { return false; }
+        let Some(at) = crate::newlines::after_nth(src.as_bytes(), own_lines) else { return false };
+        let rest = src[at..].trim_start();
+        let at = src.len() - rest.len();
+        if !rest.starts_with("pub mod ") || !src[..at].is_ascii() || !lexer::starts_token(src.as_bytes(), at) {
+            return false;
+        }
+        let mut h = crate::key::KeyHasher::new();
+        h.add("front: ASCII identifiers in dependency interfaces");
+        h.add(&crate::key::text_key(rest.as_bytes()));
+        let ascii = || lexer::tokenize_shared(src.as_bytes()).iter()
+            .all(|&(kind, a, b)| kind != 0 || src[a..b].is_ascii());
+        let result = self.get_or(h.finish(), || Some(vec![ascii() as u8]));
+        let hit = result.as_deref() == Some(&[1][..]);
+        if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() {
+            assert_eq!(hit, ascii(), "internal: Unicode identifier scan differs from the whole source");
+        }
+        hit
+    }
+
     /// The byte range of the dependencies' part in a text whose lines are the source's: from the start of the line
     /// after the crate's own to the end of the source's last newline
     pub(crate) fn range(&self, t: &str) -> Option<(usize, usize)> {
@@ -76,6 +102,27 @@ impl DepMemo {
         Some((a, z))
     }
 
+    /// Preprocessing keeps each dependency's source lines. Split independent
+    /// interfaces separately so an edit in one doesn't force re-lexing the rest.
+    /// If a caller supplied no layout, keep a single dependency part.
+    pub(crate) fn interfaces(&self, src: &str, a: usize, z: usize) -> Option<Vec<(usize, usize, usize)>> {
+        if self.dependency_ends.len() < 2 || self.dependency_ends.last() != Some(&self.newlines) {
+            return Some(vec![(a, z, self.own_lines)]);
+        }
+        let mut ranges = Vec::with_capacity(self.dependency_ends.len());
+        let (mut from, mut lines) = (a, self.own_lines);
+        for &end in &self.dependency_ends {
+            let n = end.checked_sub(lines)?;
+            let to = if end == self.newlines { z } else {
+                from + crate::newlines::after_nth(&src.as_bytes()[from..z], n)?
+            };
+            if from >= to { return None; }
+            ranges.push((from, to, lines));
+            (from, lines) = (to, end);
+        }
+        Some(ranges)
+    }
+
     /// The key of the text after the dependencies' part in t (z, range's end, to t's end), when it is long enough to
     /// be kept by its text as the part is: the items preprocessing hoists out of fn bodies, the dependencies' (whose
     /// interfaces have many) after the crate's own. The same at the next build unless an edit changes a hoisted item
@@ -85,16 +132,28 @@ impl DepMemo {
         (tail.len() >= 1 << 14).then(|| crate::key::text_key(tail))
     }
 
-    /// The kept bytes for key, or make's (kept for the next build)
-    pub(crate) fn get_or(&mut self, key: crate::key::Key, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    /// Read large item records in place. A hit doesn't need a second copy
+    /// of every identifier offset before read_items relocates the items.
+    fn get_bytes(&mut self, key: crate::key::Key, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<&[u8]> {
+        use std::collections::hash_map::Entry;
         self.used.insert(key);
-        if let Some(v) = self.kept.get(&key) {
-            return Some(v.clone());
-        }
-        let v = make()?;
-        self.kept.insert(key, v.clone());
-        self.fresh = true;
-        Some(v)
+        let bytes = match self.kept.entry(key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let bytes = make()?;
+                self.fresh = true;
+                e.insert(bytes)
+            }
+        };
+        Some(bytes.as_slice())
+    }
+
+    pub(crate) fn get_or(&mut self, key: crate::key::Key, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+        self.get_bytes(key, make).map(|v| v.to_vec())
+    }
+
+    pub(crate) fn get_bool(&mut self, key: crate::key::Key, make: impl FnOnce() -> bool) -> bool {
+        self.get_bytes(key, || Some(vec![make() as u8])).is_some_and(|b| b == [1])
     }
 
     /// The record of what was asked for in this build
@@ -255,36 +314,27 @@ fn moved(items: Vec<SrcItem>, at: usize, lines: usize, n: u32) -> impl Iterator<
 fn split_by_part(src: &str, deps: &mut DepMemo) -> Option<Vec<SrcItem>> {
     let (a, z) = deps.range(src)?;
     let own = lexer::split(&src[..a]).ok()?;
-    // (the text after the part: its items kept by its text too, when it is long (DepMemo::tail_key))
-    let rest = match deps.tail_key(src, z) {
-        Some(t) => {
-            let mut h = crate::key::KeyHasher::new();
-            h.add("front: the items after the dependency items 3");
-            h.add(&t);
-            let tail = &src[z..];
-            Some(deps.get_or(h.finish(), || put_items(&lexer::split(tail).ok()?))?)
-        }
-        None => None,
-    };
-    let rest = match rest {
-        Some(b) => Err(b),
-        None => Ok(lexer::split(&src[z..]).ok()?),
-    };
-    let key = {
+    let mut out = own;
+    for (from, to, lines) in deps.interfaces(src, a, z)? {
+        let part = &src[from..to];
         let mut h = crate::key::KeyHasher::new();
         h.add("front: dependency items 4");
-        h.add(&crate::key::text_key(src[a..z].as_bytes()));
-        h.finish()
-    };
-    let part = &src[a..z];
-    let bytes = deps.get_or(key, || put_items(&lexer::split(part).ok()?))?;
-    let n0 = own.len() as u32;
-    let mut out = own;
-    out.extend(read_items(&bytes, a, deps.own_lines, n0)?);
+        h.add(&crate::key::text_key(part.as_bytes()));
+        let bytes = deps.get_bytes(h.finish(), || put_items(&lexer::split(part).ok()?))?;
+        out.extend(read_items(bytes, from, lines, out.len() as u32)?);
+    }
+    // Hoisted items follow the dependencies. Cache a long tail separately.
     let n1 = out.len() as u32;
-    match rest {
-        Ok(rest) => out.extend(moved(rest, z, deps.newlines, n1)),
-        Err(b) => out.extend(read_items(&b, z, deps.newlines, n1)?),
+    let lines = deps.newlines;
+    let tail = &src[z..];
+    if let Some(t) = deps.tail_key(src, z) {
+        let mut h = crate::key::KeyHasher::new();
+        h.add("front: the items after the dependency items 3");
+        h.add(&t);
+        let bytes = deps.get_bytes(h.finish(), || put_items(&lexer::split(tail).ok()?))?;
+        out.extend(read_items(bytes, z, lines, n1)?);
+    } else {
+        out.extend(moved(lexer::split(tail).ok()?, z, lines, n1));
     }
     if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && !lexer::split(src).is_ok_and(|w| same_items(&w, &out)) {
         panic!("internal: the split by part differs from the whole text's");
@@ -565,7 +615,7 @@ pub fn with_prelude_with_spans(
     let mut h = crate::key::KeyHasher::new();
     h.add("flat-2");
     h.add(&compiler);
-    h.add(&crate::prep_spec::key(crates, cfg, false, false, false));
+    h.add(&crate::prep_spec::key(0, crates, cfg, false, false, false));
     let key = h.finish();
     if let Ok(bytes) = std::fs::read(&path)
         && let Some((result, associated_trait)) = read_flat(&bytes, key, src)
@@ -793,7 +843,7 @@ impl TokenStream {
             let mut h = crate::key::KeyHasher::new();
             h.add("front: the prelude selection's items");
             h.add(&crate::key::text_key(extra.as_bytes()));
-            match cache.deps.get_or(h.finish(), || put_items(&lexer::split(&extra).ok()?)).and_then(|b| read_items(&b, 0, 0, 0)) {
+            match cache.deps.get_bytes(h.finish(), || put_items(&lexer::split(&extra).ok()?)).and_then(|b| read_items(b, 0, 0, 0)) {
                 Some(v) => {
                     if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && !same_items(&v, &lexer::split(&extra)?) {
                         panic!("internal: the prelude selection's kept items differ from splitting its text");
@@ -853,6 +903,36 @@ mod tests {
             }
         }
         assert!(checked > 20, "only {checked} programs selected prelude items");
+    }
+
+    #[test]
+    fn unicode_in_dependencies_is_classified_in_context() {
+        let mut deps = super::DepMemo { on: true, ..Default::default() };
+        let tail = "pub mod x { /* 猫 */ const S: &str = \"猫\"; }\n";
+        for own in ["fn f() {}", "fn g() { let n = 1; }"] {
+            assert!(deps.ascii_identifiers(&format!("{own}\n{tail}"), 1));
+        }
+        assert_eq!(deps.kept.len(), 1);
+        // A comment beginning in the edited prefix changes tokenization.
+        assert!(!deps.ascii_identifiers(&format!("/*\n{tail}"), 1));
+        assert!(!deps.ascii_identifiers(&format!("fn 猫() {{}}\n{tail}"), 1));
+        assert!(!deps.ascii_identifiers("fn f() {}\npub mod x { pub fn 猫() {} }", 1));
+    }
+
+    #[test]
+    fn dependency_items_move_with_their_interface() {
+        let mut deps = super::DepMemo { on: true, own_lines: 1, ..Default::default() };
+        for first in ["struct X;\n", "struct X(u32);\nfn f() {}\n"] {
+            let src = format!("fn main() {{}}\n{first}trait T {{ fn a(); }}\nimpl T for X {{ fn a() {{}} }}\n");
+            deps.newlines = src.lines().count();
+            deps.dependency_ends = vec![deps.newlines - 2, deps.newlines];
+            deps.used.clear();
+            let items = super::split_by_part(&src, &mut deps).unwrap();
+            assert!(super::same_items(&crate::lexer::split(&src).unwrap(), &items));
+            assert_eq!(deps.used.len(), 2);
+        }
+        // Of two interfaces only the first needed another entry.
+        assert_eq!(deps.kept.len(), 3);
     }
 
     /// An edit that leaves a doc comment before `;` (the item it documented replaced by `;`) is E0585 there too

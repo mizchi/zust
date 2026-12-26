@@ -51,6 +51,10 @@ const CHAR_PARSE: &str = "#char::parse";
 /// A String parsed, as a char (CHAR_PARSE): `impl FromStr for String`, and with it Infallible, comes with it
 const STRING_PARSE: &str = "#String::parse";
 
+/// A CString parsed, as a String (STRING_PARSE), or bounded by FromStr in the crate's own text: `impl FromStr for
+/// CString` comes with it, not with every program that has a CString (serde's impls) and parses something
+const CSTRING_PARSE: &str = "#CString::parse";
+
 fn main() {
     println!("cargo:rerun-if-changed=src/prelude_lib.rs.in");
     println!("cargo:rerun-if-changed=src/prelude_int.rs.in");
@@ -87,7 +91,9 @@ const BOOL_PARSE: &str = {BOOL_PARSE:?};").unwrap();
 /// ParseCharError, comes with it, not with every program that parses a number
 const CHAR_PARSE: &str = {CHAR_PARSE:?};
 /// A String parsed, as a char (CHAR_PARSE): `impl FromStr for String`, and with it Infallible, comes with it
-const STRING_PARSE: &str = {STRING_PARSE:?};").unwrap();
+const STRING_PARSE: &str = {STRING_PARSE:?};
+/// A CString parsed, or bounded by FromStr in the crate's own text: `impl FromStr for CString` comes with it
+const CSTRING_PARSE: &str = {CSTRING_PARSE:?};").unwrap();
     out.push_str("static PRELUDE_ITEMS: &[(PItem, Option<&str>, bool)] = &[\n");
     let mut words = Vec::new();
     let mut lookup_names = Vec::new();
@@ -244,6 +250,9 @@ fn write_lookup_names(out: &mut String, mut names: Vec<&str>) {
             "FileTypeExt", "FileExt", "OsStrExt", "OsStringExt", "DirEntryExt", "ExitStatusExt",
             // (core's `<[u8]>::utf8_chunks` and `u8::escape_ascii`, which only prelude helpers implement)
             "utf8_chunks", "escape_ascii", "r#utf8_chunks", "r#escape_ascii",
+            // (std types the prelude has under other names, `io::Lines` its IoLines, `iter::RepeatWith` its
+            // __IterRepeatWith: a selection rule asks for the path's text only where an item names the type)
+            "Lines", "RepeatWith", "OnceWith",
         ]);
     let mut buckets = vec![Vec::new(); 256 * NAME_BUCKETS_PER_FIRST_BYTE];
     for name in names {
@@ -315,6 +324,11 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "GetDisjointMutError" | "IntoInnerError" | "IntoStringError" | "JoinPathsError" | "LineWriter" | "NumBuffer"
             | "TrySendError" | "Vars" | "WriterPanicked" | "__FromBytesWithNulErrorKind" | "__FsTryLockError" | "__IoEmpty" | "ErrorKind"
             | "__IterOnceWith" | "__ProcOutput" | "c_void" | "Context" => Some(w),
+            // (and their Debug / Display / Error / io impls: not with every program that formats or reads)
+            "AllocError" | "__IoChain" | "__DbgPathList" | "__IterRepeatWith" => Some(w),
+            // (`iter::once`'s: its `next_back` and its ExactSizeIterator only with it, not with a program's own `next_back`,
+            // which would bring the impl without the trait's declaration)
+            "__IterOnce" => Some(w),
             // (an async body's stack and its thread's coroutine state: only with async)
             "__CoroOwner" | "__CoroTls" => Some(w),
             // (std::num's NonZero types: their impls only with them)
@@ -512,6 +526,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (std's AsRef of a Cow of a sized type: only with the trait's name, a bound `T: AsRef<U>` given a `Cow<U>`;
         // `cow.as_ref()` takes the inherent one)
         ["impl", "T", "AsRef", "T", "for", "__CowSized", "T"] => Some("__cow_sized_asref"),
+        ["impl", "B", "Sized", "O", "Borrow", "B", "AsRef", "B", "for", "__CowOwned", "B", "O"] => Some("__cow_owned_asref"),
         ["impl", "T", "Sized", "Option", rc, "T"] if matches!(*rc, "Rc" | "Arc") => Some("__rc_as_deref"),
         // (the numbers' impls of the radix and exponent fmt traits, only with the trait)
         ["impl", t, "for", ..] if matches!(*t, "Binary" | "Octal" | "LowerHex" | "UpperHex" | "LowerExp" | "UpperExp") => Some(*t),
@@ -519,6 +534,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "FromStr", "for", "bool", ..] => Some(BOOL_PARSE),
         ["impl", "FromStr", "for", "char", ..] => Some(CHAR_PARSE),
         ["impl", "FromStr", "for", "String", ..] => Some(STRING_PARSE),
+        ["impl", "FromStr", "for", "CString", ..] => Some(CSTRING_PARSE),
         [.., "FromStr", "for", "NonZero", "T"] => Some("__nonzero_from_str"),
         ["impl", "__PathComponents", "for", "str"] => Some("__PathComponents"),
         ["impl", "__CowPath"] | ["impl", "Deref" | "__AsPathStr", "for", "__CowPath"] => Some("__CowPath"),
@@ -537,6 +553,24 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // wherever its trait is, and keeps its type, a `Cow<Path>`'s PathBuf with it)
         ["impl", "Debug", "for", "__CowPath"] => Some("__cow_path_debug"),
         ["impl", "B", "Sized", "Debug", "O", "Debug", "Debug", "for", "__CowOwned", "B", "O"] => Some("__cow_owned_debug"),
+        // (the len of a Take of iter::repeat / repeat_with: only for a program that has the source; the impl's owner,
+        // Take, is every adapter program's. iter::repeat's only for one that takes from it and asks a len
+        // (prelude::select): the Repeat is every program's that repeats a str)
+        ["impl", "T", "Clone", "Take", "__IterRepeat", "T"] => Some("__take_repeat_len"),
+        ["impl", "T", "F", "FnMut", "T", "Take", "__IterRepeatWith", "T", "F"] => Some("__IterRepeatWith"),
+        // (String's TryFrom of bytes and of a CString: only for a program that converts so (prelude::select), and has a
+        // CString for the second)
+        ["impl", "TryFrom", "Vec", "u8", "for", "String"] => Some("__string_try_from_bytes"),
+        // (io::Bytes' Debug: for a crate that reads bytes itself (prelude::select), not for one whose dependency keeps
+        // an io::Bytes, serde_json's IoRead)
+        ["impl", "R", "Debug", "Debug", "for", "IoBytes", "R"] => Some("__io_bytes_debug"),
+        // (a PathBuf's IntoIterator by reference, and the Debug of a path's Components and Iter: only for a program that
+        // iterates a PathBuf so, or names components / an Iter (prelude::select), not for every one that has a Path)
+        [.., "IntoIterator", "for", "PathBuf"] => Some("__pathbuf_into_iter"),
+        ["impl", "Debug", "for", "Components" | "__PathIter"] => Some("__path_iter_debug"),
+        ["impl", "TryFrom", "CString", "for", "String"] => Some("__string_try_from_cstring"),
+        // (a path's Components' comparisons: only for a program that has them and compares (prelude::select))
+        [.., "for", "Components"] if words.iter().any(|w| matches!(*w, "PartialEq" | "Eq" | "PartialOrd" | "Ord")) => Some("__components_cmp"),
         // (std's `impl From<u8> for ExitCode`: only for a program that converts or bounds by From / Into)
         ["impl", "From", "u8", "for", "ExitCode"] => Some("__exit_code_from"),
         ["impl", "T", "PartialEq", "U", "U", "PartialEq", .., "for", "Cow", "T"] | ["impl", "T", "PartialEq", "PartialEq", "for", "Cow", "T"] => Some("__cow_slice_eq"),
@@ -570,6 +604,7 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "T", "Default", "Default", "for", "RefCell", "T"] => Some("__refcell_default"),
         ["impl", "T", "Default", "Default", "for", "Range", "T"] => Some("__range_default"),
         ["impl", "T", "Default", "for", "RepeatN", "T"] => Some("__repeat_n_default"),
+        ["impl", "T", "Default", "Default", "for", "LazyCell" | "LazyLock", "T"] => Some("__lazy_default"),
         // (Chain's and Fuse's own `default`, std's Default of them, which their zero is not: only for a program that
         // names one with Default)
         ["impl", "A", "Default", "B", "Default", "Chain", "A", "B"] | ["impl", "I", "Default", "Fuse", "I"] => Some("__iter_default"),
@@ -586,6 +621,12 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "Idx", "RangeInclusive", "Idx"] => Some("RangeInclusive"),
         // (Enumerate's next_back: only for a program that calls it, not for every `rev()`)
         ["impl", "J", "ExactSizeIterator", "DoubleEndedIterator", "Enumerate", "J"] => Some("__enumerate_back"),
+        // (Skip's, StepBy's, Fuse's, Inspect's and Peekable's: for a program that goes from the back through one, not
+        // for every `rev()` (select_with_in's back_through_adapter))
+        ["impl", "J", "ExactSizeIterator", "DoubleEndedIterator", "Skip" | "StepBy", "J"]
+        | ["impl", "J", "DoubleEndedIterator", "Fuse", "J"]
+        | ["impl", "J", "DoubleEndedIterator", "F", "FnMut", "J", "Item", "Inspect", "J", "F"]
+        | ["impl", "J", "DoubleEndedIterator", "T", "Peekable", "J", "T"] => Some("__adapter_back"),
         ["impl", "__FromIter", "for", "Box", ..] | ["impl", "T", "__FromIter", "for", "Box", ..] => Some("__boxed_from_iter"),
         // (a range's `len`, `bounds.len()`: with the trait, or for a program that seems to hold a range in a
         // variable (`__range_len`), without the other iterators' impls)

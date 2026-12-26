@@ -195,6 +195,8 @@ fn main() {
             Err(e) => die(e),
         }
     }
+    // SAFETY: the CLI has not started any threads or changed the environment.
+    let vars = unsafe { stamp::startup_vars() };
     // rustc infers a standalone crate name from the file stem unless
     // the source supplies its own. Only read the file here on error.
     if let Some(stem) = input.file_stem().and_then(|s| s.to_str())
@@ -205,6 +207,14 @@ fn main() {
         die(format!("invalid character '{c}' in crate name: `{}`", stem.replace('-', "_")));
     }
     if mode == "check" {
+        let cache = if o.no_cache { None } else { check_cache::path(&argv) };
+        let witness = cache.as_ref().and_then(|path| check_cache::Witness::start(&argv, &vars, &input, path));
+        if let (Some(path), Some(w)) = (&cache, &witness) && w.fresh(path) {
+            if o.time {
+                eprintln!("  fresh (unchanged check input)");
+            }
+            return;
+        }
         // (Files of `mod x;` are read too. Diagnostic lines are those of the combined source: as is for a single file)
         // Keep the CLI spelling in loader diagnostics, including module cycles.
         let root = input.to_string_lossy();
@@ -217,12 +227,15 @@ fn main() {
         } else {
             src
         };
-        let cache = if o.no_cache || map.volatile { None } else { check_cache::path(&argv) };
-        let fingerprint = cache.as_ref().and_then(|_| check_cache::fingerprint(&argv, &src, &map));
+        let cache = cache.filter(|path| !map.volatile && path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok()));
+        let fingerprint = cache.as_ref().and_then(|_| check_cache::fingerprint(&argv, &vars, &src, &map));
         let mut s = Session::new(Options { no_cache: cache.is_none(), ..o });
         if let Some(path) = &cache {
             s.load_cache(path);
             if fingerprint.is_some_and(|key| s.standalone_check_hit(key)) {
+                if let Some(w) = &witness {
+                    w.save(&input, path);
+                }
                 if s.opts.time {
                     eprintln!("  fresh (unchanged check input)");
                 }
@@ -253,7 +266,9 @@ fn main() {
             if let Some(key) = fingerprint {
                 s.remember_standalone_check(key);
             }
-            let _ = s.finish_standalone_check(&path);
+            if s.finish_standalone_check(&path).is_ok() && fingerprint.is_some() && let Some(w) = &witness {
+                w.save(&input, &path);
+            }
         }
         let root_text = std::cell::OnceCell::new();
         for d in &diags {
@@ -278,7 +293,7 @@ fn main() {
     let mut sp = output.as_os_str().to_owned();
     sp.push(".stamp");
     let sp = PathBuf::from(sp);
-    let key = stamp::key(&argv);
+    let key = stamp::key(&argv, &vars);
     if !o.no_cache && std::env::var_os("ZUSTC_NO_STAMP").is_none() {
         if stamp::fresh(&sp, &key) {
             if o.time {
@@ -293,10 +308,16 @@ fn main() {
     let mut cp = output.as_os_str().to_owned();
     cp.push(".cache");
     let cp = PathBuf::from(cp);
-    s.load_cache(&cp);
-    match s.build_path(&input, "src/main.rs", &output) {
-        Ok(_) => {
-            if let Err(e) = s.save_cache(&cp) {
+    // A forced stamp miss changes freshness only. It must not change
+    // the compiler or environment identity of a newly written object.
+    let context = if std::env::var_os("ZUSTC_NO_STAMP").is_some() {
+        let mut vars = vars.clone();
+        vars.retain(|(name, _)| name != "ZUSTC_NO_STAMP");
+        stamp::key(&argv, &vars)
+    } else { key.clone() };
+    match s.build_path_cached(&input, "src/main.rs", &output, Some((&cp, &context))) {
+        Ok((_, reused)) => {
+            if !reused && let Err(e) = s.finish_standalone_build(&cp) {
                 eprintln!("warning: failed to write cache: {e}");
             }
             if let Some(m) = s.last_map.as_ref().filter(|m| !m.volatile && !no_cache) {

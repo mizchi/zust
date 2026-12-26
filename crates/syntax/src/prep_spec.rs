@@ -19,6 +19,9 @@ use crate::prep::{HOIST_MARK, ModuleScopeSource, R};
 #[derive(Clone, Debug)]
 pub struct PrepRecord {
     pub(crate) key: u64,
+    /// The source line limit for a verified preparation with no external
+    /// reads or reports. A preparation of the whole input has no limit.
+    pub(crate) pure_lines: Option<usize>,
     pub(crate) input: String,
     pub(crate) spans_in: Option<MacroSpans>,
     pub(crate) text: String,
@@ -53,7 +56,7 @@ pub(crate) struct Mids {
     pub(crate) flattened: Option<Mid>,
 }
 
-const MAGIC: &[u8] = b"zust-pspec-5\n";
+const MAGIC: &[u8] = b"zust-pspec-6\n";
 
 impl PrepRecord {
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -122,10 +125,15 @@ impl PrepRecord {
             None => b.push(0),
         }
         mid_into(&mut b, &self.mid0);
+        b.extend_from_slice(&(self.pure_lines.unwrap_or(0) as u64).to_le_bytes());
+        let checksum = crate::key::text_key(&b);
+        b.extend_from_slice(&checksum.to_le_bytes());
         b
     }
 
     pub fn from_bytes(b: &[u8]) -> Option<Self> {
+        let (b, stored) = b.split_at_checked(b.len().checked_sub(16)?)?;
+        if stored != crate::key::text_key(b).to_le_bytes() { return None; }
         let mut b = b.strip_prefix(MAGIC)?;
         let take = |b: &mut &[u8], n: usize| -> Option<Vec<u8>> {
             let (x, rest) = (b.get(..n)?, b.get(n..)?);
@@ -206,13 +214,15 @@ impl PrepRecord {
             _ => return None,
         };
         let mid0 = mid_of(&mut b)?;
+        let lines = usize::try_from(u64_of(&mut b)?).ok()?;
+        let pure_lines = (lines > 0).then_some(lines);
         // (in order, apart, each in the input)
         let len = |k: u8| crate::lexer::STD_RENAMES[usize::from(k)].2.len();
         let ok = renames.as_deref().is_none_or(|r| {
             r.windows(2).all(|w| w[0].0 as usize + len(w[0].1) <= w[1].0 as usize)
                 && r.iter().all(|&(at, k)| input.len().checked_sub(at as usize).is_some_and(|left| left >= len(k)))
         });
-        (b.is_empty() && ok).then_some(PrepRecord { key, input, spans_in, text: text_out, fix, spans_out, scope, mid, renames, mid0 })
+        (b.is_empty() && ok).then_some(PrepRecord { key, pure_lines, input, spans_in, text: text_out, fix, spans_out, scope, mid, renames, mid0 })
     }
 }
 
@@ -343,7 +353,10 @@ struct Verdict {
 /// v, its record written to write_to (the session's place for it, PrepMemo::spec_record_path) on a thread of its own
 /// as soon as it is made: whole, to a temporary file then renamed, as the session's own writes are. A check that waits
 /// for nothing else then does not wait for it after its analysis. (ZUSTC_SYNC_WRITES: here)
-fn written_early(mut v: Verdict, write_to: Option<std::path::PathBuf>) -> Verdict {
+fn written_early(mut v: Verdict, write_to: Option<std::path::PathBuf>, lines: Option<usize>) -> Verdict {
+    if v.same && let Some(rec) = &mut v.record {
+        rec.pure_lines = Some(lines.unwrap_or(usize::MAX));
+    }
     let Some(path) = write_to else { return v };
     let Some(rec) = v.record.take() else { return v };
     let write = move || {
@@ -427,6 +440,117 @@ fn plain_lines(text: &str) -> bool {
         }
     }
     true
+}
+
+/// Digits inside one literal in a plain let statement. Its digits do
+/// not participate in name resolution or path rewriting. Keep the
+/// line, byte column and spelling to require a verbatim passage
+/// through flattening and hoisting, without moving any source offsets.
+fn decimal_statement(src: &str, at: usize, end: usize) -> Option<(&str, usize, usize)> {
+    let s = src.as_bytes();
+    if at >= end || !s[at..end].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let from = memchr::memrchr(b'\n', &s[..at]).map_or(0, |i| i + 1);
+    let to = end + memchr::memchr(b'\n', &s[end..]).unwrap_or(s.len() - end);
+    let line = &src[from..to];
+    let stmt = line.trim();
+    if !stmt.starts_with("let ") || !stmt.ends_with(';') || !plain_lines(line)
+        || stmt.contains(['!', '/', '{', '}', '\'', '[', ']'])
+        || stmt[..stmt.len() - 1].contains(';')
+    {
+        return None;
+    }
+    if line.contains('"') {
+        // A single plain string as the entire initializer, with its
+        // delimiters, size and non-digit contents unchanged.
+        let (left, literal) = stmt.strip_suffix("\";")?.split_once('"')?;
+        let start = from + line.len() - line.trim_start().len() + left.len() + 1;
+        if !left.trim_end().ends_with('=') || literal.contains(['"', '\\'])
+            || at < start || end > start + literal.len()
+        {
+            return None;
+        }
+    } else {
+        let start = at - s[from..at].iter().rev().take_while(|b| b.is_ascii_digit()).count();
+        let limit = end + s[end..to].iter().take_while(|b| b.is_ascii_digit()).count();
+        let lhs = src[from..start].trim_end();
+        if !lhs.contains('=') || !lhs.ends_with(['=', '(', ',', '+', '-', '*', '%', '|', '&', '^']) {
+            return None;
+        }
+        let suffix = &s[limit..to];
+        let n = suffix.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+        if !matches!(&suffix[..n], b"" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize"
+            | b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize")
+            || !matches!(suffix.get(n), Some(b';' | b',' | b')' | b' ' | b'\t'))
+        {
+            return None;
+        }
+    }
+    // Exclude multiline comments and literals, attributes, and unexpanded
+    // macro token trees that happen to contain statement-shaped text.
+    let let_at = from + line.len() - line.trim_start().len();
+    let toks = crate::lexer::tokenize_text(&s[..to]);
+    let mut stack = vec![];
+    let mut prev = &b""[..];
+    let mut before = prev;
+    for &(kind, lo, hi) in &toks {
+        if lo == let_at {
+            return (kind == 0 && hi == let_at + 3 && matches!(prev, b"{" | b";" | b"}")
+                && !stack.is_empty() && stack.iter().all(|&block| block))
+                .then(|| (line, crate::lexer::count_newlines(&s[..from]), at - from));
+        }
+        let word = &s[lo..hi];
+        match word {
+            b"{" | b"(" | b"[" => stack.push(word == b"{" && prev != b"!" && before != b"!"),
+            b"}" | b")" | b"]" => { stack.pop()?; }
+            _ => {}
+        }
+        before = prev;
+        prev = word;
+    }
+    None
+}
+
+/// The previous preparation ran to completion with no thread-local
+/// reports or external reads. Reuse only an identical input or a digit
+/// change within the crate's own lines, in the same compiler and with
+/// the same dependency boundary, spans and column shifts.
+pub(crate) fn reusable(
+    rec: &PrepRecord, key: u64, src: &str, spans: Option<&MacroSpans>, scope_lines: Option<usize>, prediction: &Predicted,
+) -> bool {
+    let Some(lines) = rec.pure_lines else { return false };
+    if lines != scope_lines.unwrap_or(usize::MAX) || rec.key != key || rec.spans_in.as_ref() != spans
+        || rec.input.len() != src.len()
+        || rec.text.len() != prediction.text.len() || rec.fix != prediction.fix || rec.spans_out != prediction.spans
+    {
+        return false;
+    }
+    // A compact module may have a separate source for resolving
+    // scopes. Only accept a verbatim copy with the original offsets.
+    match (&rec.scope, &prediction.scope) {
+        (None, None) => {}
+        (Some(old), Some(new)) if old.offsets == new.offsets && old.source == rec.input && new.source == src => {}
+        _ => return false,
+    }
+    let (a, b) = (rec.input.as_bytes(), src.as_bytes());
+    let p = common_prefix(a, b);
+    if p == a.len() {
+        return rec.text == prediction.text;
+    }
+    let q = a.len() - common_suffix(a, b);
+    if !b[p..q].iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let Some(input) = decimal_statement(&rec.input, p, q) else { return false };
+    if input.1 >= lines {
+        return false;
+    }
+    let (x, y) = (rec.text.as_bytes(), prediction.text.as_bytes());
+    let i = common_prefix(x, y);
+    let j = x.len() - common_suffix(x, y);
+    i < j && x[i..j] == a[p..q] && y[i..j] == b[p..q]
+        && decimal_statement(&rec.text, i, j) == Some(input)
 }
 
 /// The prediction for input `src` (and the spans it is given) from the last build's record, when the edit is one it can
@@ -953,6 +1077,113 @@ fn doc_attrs_len(text: &[u8], at: usize) -> usize {
     i - at
 }
 
+/// The start of this derive must be at an item boundary in a module.
+/// In particular, a macro argument or string containing the printed text of
+/// a declaration is not a declaration. Check the outer attributes as well:
+/// an insertion inside some other attribute is not a new outer attribute.
+fn derive_item(input: &[u8], first: usize, at: usize) -> bool {
+    let Some(head) = input.get(first..at) else { return false };
+    if !head.starts_with(b"# [derive (") || !head.ends_with(b"] ")
+        || !crate::lexer::starts_token(input, first) || !crate::lexer::starts_token(input, at)
+    {
+        return false;
+    }
+    let mut stack = Vec::new();
+    let mut prev = &b""[..];
+    let mut before = prev;
+    let mut depth = None;
+    for (_, lo, hi) in crate::lexer::tokenize_text(&input[..at]) {
+        let w = &input[lo..hi];
+        if lo == first {
+            if !matches!(prev, b"" | b";" | b"{" | b"}" | b"]") || stack.iter().any(|&(_, module)| !module) {
+                return false;
+            }
+            depth = Some(stack.len());
+        }
+        if let Some(n) = depth {
+            if stack.len() < n || stack.len() == n && !matches!((prev, w), (_, b"#") | (b"#", b"[")) {
+                return false;
+            }
+            if matches!(w, b"!" | b"{" | b"}") { return false; }
+        }
+        match w {
+            b"(" => stack.push((b')', false)),
+            b"[" => stack.push((b']', false)),
+            b"{" => stack.push((b'}', before == b"mod" && prev != b"!")),
+            b")" | b"]" | b"}" if stack.pop().is_none_or(|(close, _)| close != w[0]) => return false,
+            _ => {}
+        }
+        before = prev;
+        prev = w;
+    }
+    prev == b"]" && depth == Some(stack.len())
+}
+
+/// In an expanded crate, outer documentation on a derive's output no
+/// longer participates in macro expansion. Only replay an insertion when
+/// the declaration and all generated code are identical and the only
+/// other change is the matching padding at the end of that expansion.
+pub(crate) fn reusable_docs(
+    rec: &PrepRecord, key: u64, src: &str, spans: Option<&MacroSpans>, scope_lines: Option<usize>, predicted: &Predicted,
+) -> bool {
+    let Some(lines) = rec.pure_lines else { return false };
+    if key != rec.key || rec.input.len() >= src.len() { return false; }
+    let (a, b) = (rec.input.as_bytes(), src.as_bytes());
+    let q = common_prefix(a, b);
+    if !b[q..].starts_with(DOC_OPEN) { return false; }
+    let size = doc_attrs_len(b, q);
+    if size == 0 { return false; }
+    let first = memchr::memrchr(b'\n', &a[..q]).map_or(0, |at| at + 1);
+    let rest = a[q..].strip_prefix(b"pub ").unwrap_or(&a[q..]);
+    if !rest.starts_with(b"struct ") && !rest.starts_with(b"enum ") || !derive_item(a, first, q) {
+        return false;
+    }
+    let Some(end) = memchr::memchr(b'\n', &a[q..]) else { return false };
+    if memchr::memmem::find(&a[q..q + end], b"} /*zust:pm*/").is_none() { return false; }
+    // Keep this to prose that cannot introduce path syntax, comment
+    // delimiters, module declarations or expansion markers in a text scan.
+    let mut at = q;
+    let mut count = 0;
+    while at < q + size {
+        let start = at + DOC_OPEN.len();
+        let Some(n) = memchr::memchr(b'"', &b[start..q + size]) else { return false };
+        let prose = &b[start..start + n];
+        if !prose.iter().all(|c| c.is_ascii_alphanumeric() || b" _.-,()/?:".contains(c))
+            || prose.windows(2).any(|s| s == b"::" || s == b"//")
+            || prose.split(|c| !c.is_ascii_alphanumeric() && *c != b'_').any(|s| matches!(s, b"mod" | b"use" | b"as" | b"pub"))
+        {
+            return false;
+        }
+        count += 1;
+        at = start + n + 4;
+    }
+    if a.len().checked_add(count + size) != Some(b.len())
+        || crate::newlines::count(&a[..first]) >= lines
+        || lines.saturating_add(count) != scope_lines.unwrap_or(usize::MAX)
+    {
+        return false;
+    }
+    let start = q + end + 1;
+    let next = start + size;
+    if a[q..start] != b[q + size..next] || !b[next..next + count].iter().all(|&c| c == b'\n')
+        || a[start..] != b[next + count..] {
+        return false;
+    }
+    // Check all macro origins, hoisted lines, column shifts and module
+    // offsets, including when another predictor also matched the edit.
+    let made = Made { text: &rec.text, fix: &rec.fix, spans: rec.spans_out.as_ref(), scope: rec.scope.as_deref() };
+    predict_doc_attrs(rec, made, src, spans).is_ok_and(|doc| doc == *predicted)
+}
+
+pub(crate) fn verify_docs(
+    src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<MacroSpans>, scope_lines: Option<usize>, prediction: &Predicted,
+) {
+    let mut fix = vec![];
+    let (p, clear) = recorded(|| crate::prep::prep_full_staged(src, crates, &mut fix, cfg, spans.as_mut(), scope_lines, true, None));
+    let real = real_of(p, fix, spans);
+    assert!(clear && same_as(&real, prediction), "internal: doc attribute replay differs from full preparation");
+}
+
 fn chars(b: &[u8]) -> usize {
     b.iter().filter(|&&c| (c & 0xC0) != 0x80).count()
 }
@@ -1128,7 +1359,7 @@ fn reports_clear() -> bool {
 
 /// f's result on this thread, and whether it read nothing the session reads after it there: the macros' and cfg's
 /// reports as they start (reports_clear), no OUT_DIR, no variable of the process's environment
-fn recorded<T>(f: impl FnOnce() -> T) -> (T, bool) {
+pub(crate) fn recorded<T>(f: impl FnOnce() -> T) -> (T, bool) {
     let ((v, out_dir_read), env_reads) = crate::cfg::recording_env_reads(|| crate::cfg::recording_out_dir_read(true, f));
     (v, reports_clear() && !out_dir_read && env_reads.is_empty())
 }
@@ -1159,7 +1390,7 @@ fn same_as(real: &Real, predicted: &Predicted) -> bool {
 fn record_of(key: u64, src: String, spans_in: Option<MacroSpans>, real: &Real, mids: Mids, clear: bool, renames: Option<Vec<(u32, u8)>>) -> Option<PrepRecord> {
     match real {
         Ok((text, fix, spans, None, scope)) if clear && spans_recordable(spans.as_ref()) => Some(PrepRecord {
-            key, input: src, spans_in, text: text.clone(), fix: fix.clone(), spans_out: spans.clone(), scope: scope.clone(),
+            key, pure_lines: None, input: src, spans_in, text: text.clone(), fix: fix.clone(), spans_out: spans.clone(), scope: scope.clone(),
             mid: mids.flattened.filter(|m| spans_recordable(m.spans.as_ref())), renames,
             mid0: mids.before.filter(|m| spans_recordable(m.spans.as_ref())),
         }),
@@ -1214,7 +1445,7 @@ pub(crate) fn start(
         flag.store(if v.same { 1 } else { 2 }, Ordering::Release);
         v
     };
-    let handle = std::thread::spawn(move || written_early(body(), write_to));
+    let handle = std::thread::spawn(move || written_early(body(), write_to, scope_lines));
     Speculation { handle, status }
 }
 
@@ -1425,7 +1656,7 @@ pub(crate) fn start_split(
         flag.store(if v.same { 1 } else { 2 }, Ordering::Release);
         v
     };
-    let handle = std::thread::spawn(move || written_early(body(), write_to));
+    let handle = std::thread::spawn(move || written_early(body(), write_to, scope_lines));
     Speculation { handle, status }
 }
 
@@ -1445,8 +1676,9 @@ impl Speculation {
 }
 
 /// The key a record is kept under: what else the preparation reads than the source
-pub(crate) fn key(crates: &[String], cfg: Option<&crate::cfg::CfgSet>, expanded: bool, scope_lines: bool, spans: bool) -> u64 {
+pub(crate) fn key(compiler: u128, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, expanded: bool, scope_lines: bool, spans: bool) -> u64 {
     let mut h = crate::key::KeyHasher::new();
+    h.add(&compiler);
     h.add(&crates);
     h.add(&cfg.map(|c| format!("{c:?}")));
     h.add(&(expanded, scope_lines, spans));
@@ -1456,6 +1688,162 @@ pub(crate) fn key(crates: &[String], cfg: Option<&crate::cfg::CfgSet>, expanded:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doc_on_expanded_item_preserves_columns_and_hoists() {
+        let prepare = |src: &str, lines: usize| {
+            let mut memo = crate::prep::PrepMemo::default();
+            memo.expanded = true;
+            memo.spec_keep = true;
+            memo.rmeta_from = lines;
+            memo.spec_compiler = 9;
+            let mut fix = vec![];
+            let mut spans = MacroSpans::new(2021);
+            crate::prep::prep_with_spans(src, &["dep".to_string()], &mut fix, None, &mut memo, Some(&mut spans)).unwrap();
+            memo.spec_new.unwrap()
+        };
+        let src = "mod inner {\n# [derive (Debug ) ] # [repr (C ) ] pub struct Item {pub x : u32 , } /*zust:pm*/ impl Item { fn get(&self) -> u32 { self.x } }\n\nfn extra() { fn later() {} later(); }\n}\npub mod dep {\n    pub fn foo() {}\n}\n";
+        let rec = prepare(src, 5);
+        let spans = rec.spans_in.as_ref();
+        assert!(spans.is_some());
+        let change = |docs: &str, pad: &str| src.replace("pub struct", &format!("{docs}pub struct")).replace("\n\nfn extra", &format!("\n{pad}\nfn extra"));
+        for (docs, pad, n) in [
+            ("# [doc = \" A type.\" ] ", "\n", 6),
+            ("# [doc = \" First\" ] # [doc = \" Second\" ] ", "\n\n", 7),
+        ] {
+            let changed = change(docs, pad);
+            let other = prepare(&changed, n);
+            let prediction = predict(&rec, rec.key, &changed, spans).unwrap();
+            let reuse = |key, lines, spans| reusable_docs(&rec, key, &changed, spans, Some(lines), &prediction);
+            assert!(reuse(rec.key, n, spans));
+            assert_eq!(prediction.text, other.text);
+            assert_eq!(prediction.fix, other.fix);
+            assert!(prediction.scope == other.scope);
+            assert!(prediction.spans == other.spans_out);
+            assert!(!reuse(rec.key ^ 1, n, spans));
+            assert!(!reuse(rec.key, n - 1, spans));
+            assert!(!reuse(rec.key, n, None));
+        }
+        for changed in [
+            change("# [doc = \" unsafe::path\" ] ", "\n"),
+            change("# [doc = \" mod hidden\" ] ", "\n"),
+            change("# [doc = \" prose\" ] ", ""),
+            change("# [doc = \" prose\" ] ", "\n").replace("self.x", "self.y"),
+            change("# [doc = \" prose\" ] ", "\n").replace("pub fn foo", "pub fn bar"),
+        ] {
+            if let Some(p) = predict(&rec, rec.key, &changed, spans) {
+                assert!(!reusable_docs(&rec, rec.key, &changed, spans, Some(6), &p));
+            }
+        }
+    }
+
+    #[test]
+    fn derive_must_be_at_a_module_item_boundary() {
+        let at_item = |before: &str, attrs: &str| {
+            let text = format!("{before}{attrs}pub struct Example {{}} /*zust:pm*/");
+            derive_item(text.as_bytes(), before.len(), before.len() + attrs.len())
+        };
+        let head = "# [derive (Clone ) ] ";
+        assert!(at_item("", head));
+        assert!(at_item("mod m {\n", head));
+        for before in ["f! {\n", "macro_rules! f {\n", "fn f() {\n", "#[attr(\n", "/*\n", "let s = r#\"\n"] {
+            assert!(!at_item(before, head), "{before:?}");
+        }
+        assert!(!at_item("", "# [derive (Clone ) ] # [attr ( [x] "));
+    }
+
+    #[test]
+    fn verified_decimal_edits_keep_preparation_and_positions() {
+        let src = "fn f() {\n    let value = add(17u32, 5);\n}\npub mod dep {\n    pub fn a() {}\n}\n";
+        let crates = vec!["dep".to_string()];
+        let changed = src.replace("17", "28");
+        let prep = |src: &str| {
+            let mut memo = crate::prep::PrepMemo::default();
+            memo.expanded = true;
+            memo.spec_keep = true;
+            memo.rmeta_from = 3;
+            memo.spec_compiler = 7;
+            let mut fix = vec![];
+            let text = crate::prep::prep(src, &crates, &mut fix, None, &mut memo).unwrap();
+            (text, fix, memo.spec_new.unwrap())
+        };
+        let (_, _, mut rec) = prep(src);
+        let (expected, fix, other) = prep(&changed);
+        let mut prediction = predict(&rec, rec.key, &changed, None).unwrap();
+        assert_eq!(prediction.text, expected);
+        assert_eq!(prediction.fix, fix);
+        assert_eq!(prediction.spans, other.spans_out);
+        assert_eq!(rec.pure_lines, Some(usize::MAX));
+        assert!(reusable(&rec, rec.key, &changed, None, None, &prediction));
+        rec.pure_lines = None;
+        assert!(!reusable(&rec, rec.key, &changed, None, Some(3), &prediction));
+        rec.pure_lines = Some(3);
+        let mut bytes = rec.to_bytes();
+        let rec = PrepRecord::from_bytes(&bytes).unwrap();
+        bytes[MAGIC.len() + 2] ^= 1;
+        assert!(PrepRecord::from_bytes(&bytes).is_none());
+        assert!(reusable(&rec, rec.key, &changed, None, Some(3), &prediction));
+        assert!(!reusable(&rec, rec.key, &changed, None, Some(2), &prediction));
+        assert!(!reusable(&rec, rec.key, &changed, Some(&MacroSpans::new(2021)), Some(3), &prediction));
+        assert!(!reusable(&rec, rec.key ^ 1, &changed, None, Some(3), &prediction));
+        assert_ne!(key(7, &crates, None, true, true, true), key(8, &crates, None, true, true, true));
+        let mut compact = rec.clone();
+        compact.scope = Some(Box::new(ModuleScopeSource { source: src.to_string(), offsets: Default::default() }));
+        assert!(!reusable(&compact, rec.key, &changed, None, Some(3), &prediction));
+        prediction.scope = Some(Box::new(ModuleScopeSource { source: changed.clone(), offsets: Default::default() }));
+        assert!(reusable(&compact, rec.key, &changed, None, Some(3), &prediction));
+        prediction.scope.as_mut().unwrap().source.push(' ');
+        assert!(!reusable(&compact, rec.key, &changed, None, Some(3), &prediction));
+        prediction.scope = None;
+        prediction.fix.push((2, 2, 1));
+        assert!(!reusable(&rec, rec.key, &changed, None, Some(3), &prediction));
+    }
+
+    #[test]
+    fn nested_recording_preserves_reads_and_disables_reuse() {
+        let mut cfg = crate::cfg::CfgSet::default();
+        cfg.env.push(("OUT_DIR".into(), "target/out".into()));
+        let ((_, clear), out) = crate::cfg::recording_out_dir_read(true, || recorded(|| cfg.env_var("OUT_DIR")));
+        assert!(out && !clear);
+        let ((_, clear), reads) = crate::cfg::recording_env_reads(|| recorded(|| cfg.env_var("ZUST_PREP_TEST_VALUE")));
+        assert!(!clear);
+        assert_eq!(reads, vec![("ZUST_PREP_TEST_VALUE".to_string(), std::env::var("ZUST_PREP_TEST_VALUE").ok())]);
+    }
+
+    #[test]
+    fn digits_in_plain_strings_are_part_of_the_initializer() {
+        let src = "fn f() {\nlet x = \"trial 17\";\n}";
+        let at = src.find("17").unwrap();
+        assert!(decimal_statement(src, at, at + 2).is_some());
+        for src in [
+            "fn f() {\nlet x17 = \"example\";\n}",
+            "fn f() {\nlet x = \"\\x17\";\n}",
+            "fn f() {\nlet x = r\"trial 17\";\n}",
+            "fn f() {\nlet x = \"trial 17\" + \"x\";\n}",
+        ] {
+            let at = src.find("17").unwrap();
+            assert!(decimal_statement(src, at, at + 2).is_none(), "{src}");
+        }
+    }
+
+    #[test]
+    fn decimal_edits_need_a_plain_statement() {
+        for source in [
+            "fn f() { /*\nlet x = 17;\n*/ }",
+            "fn f() { let s = r#\"\nlet x = 17;\n\"#; }",
+            "fn f() { call! {\nlet x = 17;\n} }",
+            "fn f() {\nlet x = call!(17);\n}",
+            "fn f() {\nlet x = 0x17;\n}",
+            "fn f() {\nlet x = y.17;\n}",
+            "fn f() {\nlet x = foo17;\n}",
+            "fn f() {\nlet x = 17.2;\n}",
+            "fn f() {\nlet x = 17; let y = 2;\n}",
+            "fn f() {\n#[cfg(unix)]\nlet x = 17;\n}",
+        ] {
+            let at = source.find("17").unwrap();
+            assert_eq!(decimal_statement(source, at, at + 2), None, "{source}");
+        }
+    }
 
     #[test]
     fn predict_repeated_field_renames_in_expanded_lines() {

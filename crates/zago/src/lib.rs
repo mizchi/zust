@@ -15,6 +15,21 @@
 
 pub mod build_script;
 pub mod compile;
+#[doc(hidden)]
+#[cfg(target_os = "linux")]
+pub mod fresh;
+#[doc(hidden)]
+#[cfg(not(target_os = "linux"))]
+pub mod fresh {
+    use std::path::Path;
+    pub unsafe fn try_build(_: &Path, _: &crate::compile::BuildOpts) -> bool { false }
+    pub(crate) fn stop() {}
+    pub(crate) fn observe<P: AsRef<Path>>(p: P) -> P { p }
+    pub(crate) fn is_file(p: &Path) -> bool { p.is_file() }
+    pub(crate) fn sources(_: &zust_core::session::WorkspaceInputs) {}
+    pub(crate) fn workspace(_: &Path, _: &[zust_core::session::CrateSpec]) {}
+    pub(crate) fn finish(_: &Path) {}
+}
 pub mod json;
 pub mod lock;
 pub mod manifest;

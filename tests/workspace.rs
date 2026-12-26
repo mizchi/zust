@@ -33,6 +33,41 @@ fn run(exe: &Path, dir: &Path, n: usize) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn field_check_records_require_complete_renames_and_prior_success() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_field_changes_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("workspace.txt");
+    let out = dir.join("target");
+    let file = dir.join("app.rs");
+    std::fs::write(&ws, "bin app app.rs\n").unwrap();
+    let crates = read_workspace(&ws).unwrap();
+    let check = |declaration: &str, init: &str, value: &str, tail: &str, fresh: bool| {
+        let mut session = Session::new(Options { no_cache: fresh, edition: 2021, ..Options::default() });
+        std::fs::write(&file, format!("pub struct Event {{ pub {declaration}: u32, pub tail: bool }}\nfn main() {{ let x = Event {{ {init}: {value}, tail: false }}; {tail} }}\n")).unwrap();
+        session.check_workspace(&crates, &out, vec![]).unwrap().into_iter().flat_map(|x| x.errors).collect::<Vec<_>>()
+    };
+    let record = out.join("app.check-fields");
+    let bad = |decl, init, value, tail| {
+        let expected = check(decl, init, value, tail, true);
+        assert!(!expected.is_empty(), "{decl} {init} {value} {tail}");
+        assert_eq!(check(decl, init, value, tail, false), expected);
+    };
+    bad("balance","balance","false","");
+    assert!(!record.exists());
+    assert!(check("balance","balance","3","",false).is_empty());
+    let data = std::fs::read(&record).unwrap();
+    assert!(check("credits","credits","3","",false).is_empty());
+    bad("credits","balance","3","");
+    bad("balance","credits","3","");
+    bad("credits","credits","false","");
+    bad("credits","credits","3","let _: bool = x.credits;");
+    std::fs::write(&record, &data[..data.len()-1]).unwrap();
+    assert!(check("amounts","amounts","3","",false).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn reexported_attributes_and_tools_cannot_be_invoked_through_an_import() {
     use zustc::session::{Options, Session, read_workspace};
     let dir = std::env::temp_dir().join(format!("zustc_attr_reexports_{}", std::process::id()));
@@ -1430,6 +1465,45 @@ fn crate_cfgs_and_env() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Workers can finish out of order and refill slots between batches.
+/// The output and the first reported error must match a serial build.
+#[test]
+fn parallel_workspace_refills_preserve_diagnostic_order() {
+    let dir = std::env::temp_dir().join(format!("zustc_ws_refill_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let put = |file: &str, source: &str| std::fs::write(dir.join(file), source).unwrap();
+    let mut ws = String::new();
+    let mut calls = vec![];
+    for i in 0..7 {
+        ws.push_str(&format!("lib part{i} part{i}.rs edition=2021\n"));
+        put(&format!("part{i}.rs"), &format!("pub fn value{i}() -> u32 {{ {i} }}"));
+        calls.push(format!("part{i}::value{i}()"));
+    }
+    ws.push_str("bin app app.rs part0 part1 part2 part3 part4 part5 part6 edition=2021\n");
+    put("ws.txt", &ws);
+    put("app.rs", &format!("fn main() {{ println!(\"{{}}\", {}); }}", calls.join(" + ")));
+    let build = |out: &str, jobs: &str| Command::new(env!("CARGO_BIN_EXE_zustc"))
+        .current_dir(&dir).env_remove("ZUSTC_RMETA")
+        .args(["build", "ws.txt", "-o", out, "-j", jobs]).output().unwrap();
+    for (out, jobs) in [("serial", "1"), ("parallel", "2")] {
+        let result = build(out, jobs);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let (got, _, code) = run(&dir.join(out).join("app"), &dir, 0);
+        assert_eq!((got.as_str(), code), ("21\n", Some(0)));
+    }
+    put("part0.rs", "pub fn value0() -> u32 { false }");
+    put("part6.rs", "pub fn value6() -> u32 { let a = 100; let b = a + 1; true }");
+    let first = build("error1", "1");
+    let next = build("error2", "2");
+    assert!(!first.status.success() && !next.status.success());
+    let message = String::from_utf8(first.stderr).unwrap();
+    assert!(message.contains("part0"), "{message}");
+    assert_eq!(String::from_utf8(next.stderr).unwrap(), message);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 /// Use a standalone process so the parallel scheduler can fork. The test
 /// runner itself has other threads and deliberately takes the serial path.
@@ -4922,4 +4996,143 @@ fn main() { println!("{}", dep::decode(4, 1u32)); }
     );
     assert_eq!(actual, expected);
     assert_eq!(actual, "14\n");
+}
+
+#[test]
+fn same_named_extensions_on_result_follow_the_callers_import() {
+    let (got, want) = zustc_and_rustc(
+        "result_extension_imports",
+        &[
+            ("reader.rs", r#"pub struct Error;
+pub type Result<T> = core::result::Result<T, Error>;
+pub(crate) trait Context { fn code(self) -> u16; }
+impl<T> Context for Result<T> {
+    fn code(self) -> u16 { 11 }
+}
+pub fn own() -> u16 { let r: Result<u8> = Ok(1); r.code() }
+"#),
+            ("report.rs", r#"pub trait Context { fn code(self) -> u16; }
+impl<T, E> Context for Result<T, E> {
+    fn code(self) -> u16 { 22 }
+}
+"#),
+            ("app.rs", r#"use report::Context;
+fn main() {
+    let value: reader::Result<u8> = Ok(2);
+    println!("{} {}", reader::own(), value.code());
+}"#),
+            ("ws.txt", "lib reader reader.rs edition=2021\nlib report report.rs edition=2021\nbin app app.rs reader report edition=2021\n"),
+        ],
+    );
+    assert_eq!(want, "11 22\n");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn callback_tokens_keep_their_defining_crate_in_generated_exports() {
+    let (got, want) = zustc_and_rustc(
+        "callback_generated_export",
+        &[
+            ("provider.rs", r#"pub struct Tag(pub u32);
+macro_rules! describe {
+    ($callback:ident) => { $callback! { $crate::Tag } };
+}
+macro_rules! make {
+    ($($tokens:tt)*) => {
+        #[macro_export]
+        macro_rules! visit {
+            ($cb:ident) => { $cb!($($tokens)*); };
+        }
+    };
+}
+describe!(make);
+"#),
+            ("app.rs", r#"struct Tag;
+mod nested {
+    macro_rules! handler {
+        ($ty:ty) => { pub fn run(value: $ty) -> u32 { value.0 } };
+    }
+    provider::visit!(handler);
+}
+fn main() { println!("{}", nested::run(provider::Tag(42))); }"#),
+            ("ws.txt", "lib provider provider.rs edition=2021\nbin app app.rs provider edition=2021\n"),
+        ],
+    );
+    assert_eq!(want, "42\n");
+    assert_eq!(got, want);
+}
+
+#[test]
+fn local_dependency_field_positions_and_names_invalidate_callers() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_dependent_fields_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib data data.rs\nbin app app.rs data\n").unwrap();
+    std::fs::write(dir.join("app.rs"), r#"
+fn value(p: data::Pair) -> i32 { p.x }
+fn main() { println!("{}", value(data::get())); }
+"#).unwrap();
+    let out = dir.join("target");
+    let crates = read_workspace(&ws).unwrap();
+    let session = || Session::new(Options { edition: 2021, ..Options::default() });
+    for (fields, init, valid) in [
+        ("pub x: i32, pub y: i32", "x: 1, y: 2", true),
+        ("pub y: i32, pub x: i32", "x: 1, y: 2", true),
+        ("pub y: i32, pub z: i32", "z: 1, y: 2", false),
+        ("pub y: i32, pub x: i32", "x: 1, y: 2", true),
+    ] {
+        std::fs::write(dir.join("data.rs"), format!(
+            "pub struct Pair {{ {fields} }}\npub fn get() -> Pair {{ Pair {{ {init} }} }}\n"
+        )).unwrap();
+        let checks = session().check_workspace(&crates, &out, vec![]).unwrap();
+        let build = session().build_workspace(&crates, &out);
+        if valid {
+            assert!(checks.iter().all(|c| c.errors.is_empty()), "{checks:?}");
+            build.unwrap();
+            let (stdout, stderr, status) = run(&out.join("app"), &dir, 0);
+            assert_eq!(status, Some(0), "{stderr}");
+            assert_eq!(stdout, "1\n");
+        } else {
+            assert!(checks[1].errors.iter().any(|e| e.contains("field") && e.contains('x')), "{checks:?}");
+            assert!(build.is_err(), "field removal reused stale code");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn discarded_integer_checks_require_success_and_matching_dependencies() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_discarded_args_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("workspace.txt");
+    let out = dir.join("target");
+    let record = out.join("app.check-discarded");
+    std::fs::write(&ws, "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    std::fs::write(dir.join("dep.rs"), "pub fn use_it(x: u8) -> u8 { x }").unwrap();
+    let crates = read_workspace(&ws).unwrap();
+    let check = |arg: &str, extra: &str, fresh: bool| {
+        let mut s = Session::new(Options { edition: 2021, no_cache: fresh, ..Options::default() });
+        std::fs::write(dir.join("app.rs"), format!("fn main() {{\n    let _ = dep::use_it({arg});\n    {extra}\n}}\n")).unwrap();
+        let checks = s.check_workspace(&crates, &out, vec![]).unwrap();
+        checks.into_iter().flat_map(|x| x.errors).collect::<Vec<_>>()
+    };
+    let bad = |arg: &str, extra: &str| {
+        let errors = check(arg, extra, false);
+        assert!(!errors.is_empty(), "{arg} {extra}");
+        assert_eq!(errors, check(arg, extra, true));
+    };
+    bad("14u32", "");
+    assert!(!record.exists());
+    assert!(check("14u8", "", false).is_empty());
+    let key = std::fs::read(&record).unwrap();
+    assert!(check("15u8", "", false).is_empty());
+    assert_eq!(std::fs::read(&record).unwrap(), key);
+    bad("16u32", "");
+    bad("16u8", "let x: bool = 1u8;");
+    bad("256u8", "");
+    std::fs::write(dir.join("dep.rs"), "pub fn use_it(x: bool) -> bool { x }").unwrap();
+    bad("16u8", "");
+    std::fs::remove_dir_all(dir).unwrap();
 }

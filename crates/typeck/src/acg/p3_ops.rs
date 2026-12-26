@@ -1299,7 +1299,17 @@ impl Cx<'_> {
         let rhint = if matches!(op, "==" | "!=")
             && matches!(strip_paren(right), Expr::Array(items) if items.is_empty())
             && let Ty::Slice(element) = self.strip_refs(lt)
-            && self.prog.unique_scalar_eq_rhs(*element)
+            && (self.prog.unique_scalar_eq_rhs(*element)
+                // A derived equality on a concrete ADT also fixes the
+                // element type, unless another RHS could be selected.
+                || matches!(*element, Ty::Struct(sid)
+                    if self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|d| d.iter().any(|tr| tr == "PartialEq"))
+                    && !self.prog.has_param(*element)
+                    && !self.prog.peq.iter().any(|&id| {
+                        let sig = &self.prog.sigs[id as usize];
+                        let [Ty::Ref(_, lhs), Ty::Ref(_, rhs)] = sig.params.as_slice() else { return false };
+                        lhs != rhs && self.prog.match_ty_exact(**lhs, *element, &mut vec![None; sig.generics.len()])
+                    })))
         {
             Some(Ty::Array(element, 0))
         } else {
@@ -3836,6 +3846,21 @@ impl Cx<'_> {
             return Some(("deref_mut", "DerefMut", ret));
         }
         find("deref", "Deref").map(|ret| ("deref", "Deref", ret))
+    }
+
+    /// The slice a range of a struct's own `Deref` to a sized sequence is: `[u8]` of an `impl Deref for Aligned64 {
+    /// type Target = [u8; 64]; }` (blake3), `[Token]` of a `Target = Vec<Token>` (globset)
+    pub(crate) fn sized_seq_deref_of(&self, sid: u32) -> Option<Ty> {
+        let id = self.prog.method(sid, "deref")?;
+        let sig = &self.prog.sigs[id as usize];
+        if sig.impl_trait.as_deref() != Some("Deref") || self.prog.has_param(sig.ret) {
+            return None;
+        }
+        match sig.ret {
+            Ty::Ref(_, Ty::Array(element, _)) => Some(Ty::Slice(element)),
+            Ty::Ref(_, Ty::Struct(v)) => self.vec_fields(*v).map(|(_, _, element)| Ty::Slice(intern(element))),
+            _ => None,
+        }
     }
 
     /// (start address, length, element type) of an indexed target (array / slice / a reference to one)

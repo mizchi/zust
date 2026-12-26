@@ -85,6 +85,40 @@ fn large_file_decimal_edits_match_full_preparation() {
 }
 
 #[test]
+fn standalone_layouts_recheck_bodies_and_validate_saved_bytes() {
+    let dir = scratch("layout-edits");
+    let prefix = "// padding\n".repeat(6500);
+    let build = |field: &str, value: &str, output: &str| {
+        let src = format!("{prefix}struct S {{ x: {field} }}\nfn main() {{ let _ = S {{ x: {value} }}; }}\n");
+        fs::write(dir.join("app.rs"), src).unwrap();
+        let cached = cli(&dir, &["app.rs", "-o", output]);
+        let fresh = cli(&dir, &["app.rs", "-o", "fresh", "--no-cache"]);
+        assert_eq!(fresh.status, cached.status, "{value}");
+        assert_eq!(fresh.stderr, cached.stderr, "{value}");
+        assert!(!dir.join("fresh.prog").exists());
+        cached.status.success()
+    };
+    let path = dir.join("app.prog");
+    assert!(build("u32", "1", "app"));
+    let first = fs::read(&path).unwrap();
+    assert!(build("u32", "2", "app"));
+    assert_eq!(fs::read(&path).unwrap(), first);
+    assert!(!build("u32", "false", "app"));
+    let mut damaged = first.clone();
+    let mid = damaged.len() / 2;
+    damaged[mid] ^= 1;
+    fs::write(&path, &damaged).unwrap();
+    assert!(build("u32", "3", "app"));
+    assert_ne!(fs::read(&path).unwrap(), damaged);
+    assert!(build("bool", "true", "app"));
+    assert_ne!(fs::read(&path).unwrap(), first);
+    fs::write(dir.join("other.prog"), b"unrelated file").unwrap();
+    assert!(build("bool", "false", "other"));
+    assert_eq!(fs::read(dir.join("other.prog")).unwrap(), b"unrelated file");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn prepared_file_keeps_associated_type_diagnostics() {
     let dir = scratch("assoc-binding");
     let src = format!(
@@ -117,6 +151,10 @@ fn message_edits_preserve_distinct_records_and_validate_dependencies() {
         let trace = String::from_utf8(result.stderr).unwrap();
         assert!(result.status.success(), "{trace}");
         assert_eq!(trace.contains("updated message data"), hit, "{trace}");
+        assert_eq!(trace.contains("updated message data before expansion"), hit, "{trace}");
+        if hit {
+            assert!(!dir.join("out/app.fp2").exists());
+        }
         let output = Command::new(dir.join("out/app")).output().unwrap();
         assert!(output.status.success());
         assert_eq!(
@@ -186,6 +224,9 @@ fn parallel_codegen_keeps_editable_message_slots() {
         let trace = String::from_utf8(result.stderr).unwrap();
         assert!(result.status.success(), "{trace}");
         assert_eq!(trace.contains("updated message data"), hit, "{trace}");
+        // The other macro calls require the precise, post-expansion check.
+        assert!(!trace.contains("updated message data before expansion"), "{trace}");
+        assert!(dir.join("out/app.fp2").exists());
         let output = Command::new(dir.join("out/app")).output().unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{message}\n"));
@@ -250,5 +291,186 @@ fn successful_check_reuses_only_identical_self_contained_inputs() {
         fs::write(dir.join(file), "pub fn f() { let _: u8 = false; }").unwrap();
         assert!(!check().status.success(), "{root}");
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Exercise the metadata shortcut, including timestamps outside the
+/// racy-write window and a damaged slot with its witness still in place.
+#[test]
+fn check_stamp_tracks_source_flags_environment_and_cache() {
+    let dir = scratch("check-stamp");
+    let source = dir.join("a.rs");
+    let check = || cli(&dir, &["check", "--time", "a.rs"]);
+    let stamp = dir.join("cache/zust/check-stamps");
+    let entry = |p| fs::read_dir(p).unwrap().next().unwrap().unwrap().path();
+    let hit = |out: &Output| String::from_utf8_lossy(&out.stderr).contains("fresh (unchanged check input)");
+    fs::write(&source, "#[cfg(bad)] fn bad() { let _: u8 = false; } fn main() {}").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert!(check().status.success());
+    assert!(hit(&check()));
+    let witness = entry(stamp);
+    assert_eq!(fs::metadata(&witness).unwrap().len(), 16);
+    let slot = entry(dir.join("cache/zust/check"));
+    fs::write(&slot, b"bad header").unwrap();
+    let rebuilt = check();
+    assert!(rebuilt.status.success() && !hit(&rebuilt));
+    assert!(fs::metadata(&slot).unwrap().len() > 10);
+    fs::write(&witness, b"bad").unwrap();
+    assert!(check().status.success());
+    assert_eq!(fs::metadata(&witness).unwrap().len(), 16);
+    assert!(!cli(&dir, &["check", "--time", "--cfg", "bad", "a.rs"]).status.success());
+    for name in ["ZUSTC_NO_STAMP", "ACG_TEST_CACHE_VAR"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["check", "--time", "a.rs"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_SPLIT_VERIFY", "1")
+            .env(name, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success() && !hit(&out), "{out:?}");
+    }
+    assert!(check().status.success());
+    fs::write(&source, "fn main(){let _: u8 = false;}").unwrap();
+    assert!(!check().status.success());
+    fs::remove_file(&source).unwrap();
+    assert!(!check().status.success());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+// A dev build can retain immediate offsets in the object for simple
+// integer edits. Run the same cases with serial and forked lowering.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_literal_edits_match_clean_objects() {
+    let dir = scratch("integer-edits");
+    let main = r#"
+trait Scale {
+    fn scaled(&self, x: u64) -> u64 {
+        x + 6
+    }
+}
+struct A;
+struct B;
+impl Scale for A {}
+impl Scale for B {}
+fn pick(n: Option<u64>) -> u64 {
+    n.unwrap_or(6)
+}
+fn main() {
+    let mut acc: u64 = 6;
+    let next: u8 = 11;
+    acc += A.scaled(1) + B.scaled(2);
+    println!("{} {} {} {}", acc, pick(None), next, 6);
+}
+"#;
+    let original = format!("{main}// {}\n", "padding ".repeat(8250));
+    for jobs in ["1", "3"] {
+        let invoke = |out: &str, uncached: bool| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_zustc"));
+            if uncached {
+                cmd.arg("--no-cache");
+            }
+            let result = cmd
+                .current_dir(&dir)
+                .env("ZUSTC_BUILD_PAR_MIN", "1")
+                .args(["--time", "--keep-obj", "-j", jobs, "a.rs", "-o", out])
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "{log}");
+            let run = Command::new(dir.join(out)).output().unwrap();
+            assert!(run.status.success());
+            (log.contains("edit: reused object"), run.stdout)
+        };
+        let file = format!("test-{jobs}");
+        for (i, (old, new)) in [
+            ("", ""),
+            ("+ 6", "+ 0"),
+            ("(6)", "(3)"),
+            ("= 6;", "= 7;"),
+            ("11;", "09;"),
+            ("= 6;", "= 8;"),
+            ("6", "6"),
+            ("= 6;", "= 15;"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut source = original.replace(old, new);
+            if i == 5 {
+                source = source.replace("+ 6", "+ 4").replace("(6)", "(2)");
+            }
+            fs::write(dir.join("a.rs"), source).unwrap();
+            let (hit, stdout) = invoke(&file, false);
+            assert_eq!(hit, (1..7).contains(&i), "{jobs} jobs: {i}");
+            let fresh = format!("fresh-{jobs}-{i}");
+            assert_eq!(invoke(&fresh, false), (false, stdout.clone()), "{i}");
+            assert_eq!(invoke("uncached", true), (false, stdout), "{i}");
+            if hit {
+                let obj = |name: &str| fs::read(dir.join(format!("{name}.o"))).unwrap();
+                assert!(obj(&file) == obj(&fresh), "{jobs} jobs: {i}");
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_literal_cache_rejects_invalid_context_and_unrelated_files() {
+    let dir = scratch("integer-edits-invalid");
+    let extra = format!("// {}\n", "padding ".repeat(8300));
+    let write = |value: &str| {
+        fs::write(
+            dir.join("a.rs"),
+            format!(
+                "fn main() {{\n    let n: u8 = {value};\n    println!(\"{{}}\", n);\n}}\n{extra}"
+            ),
+        )
+        .unwrap();
+    };
+    let build = |name: &str, flag: &str| {
+        let result = cli(&dir, &["--time", flag, "a.rs", "-o", name]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!stderr.contains("edit: reused object"), "{stderr}");
+        result.status.success()
+    };
+    write("9");
+    let unrelated = dir.join("a.literals");
+    fs::write(&unrelated, b"unrelated").unwrap();
+    assert!(build("a", "--features="));
+    assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
+    assert!(build("b", "--features="));
+    let path = dir.join("b.literals");
+    let data = fs::read(&path).unwrap();
+    write("4");
+    assert!(build("b", "--features=other"));
+    fs::write(&path, &data[..data.len() - 1]).unwrap();
+    assert!(build("b", "--features="));
+    fs::write(&path, &data).unwrap();
+    for invalid in ["false", "300", "-", "missing"] {
+        write(invalid);
+        assert!(!build("b", "--features="));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn direct_object_reuse_requires_unmodified_single_file_input() {
+    let dir = scratch("literal-map");
+    let base = format!("fn main() {{\n    let mut x = 3;\n    x += 1;\n    println!(\"{{}}\", x);\n}}\n// {}\n", "p".repeat(66000));
+    let build = |extra: &str, out: &str| {
+        fs::write(dir.join("a.rs"), format!("{extra}\n{base}")).unwrap();
+        let r = cli(&dir, &["a.rs", "-o", out, "--time"]);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        assert!(!dir.join(format!("{out}.literals")).exists());
+    };
+    fs::write(dir.join("dep.rs"), "pub fn value() -> u8 { 1 }").unwrap();
+    build("mod dep;", "module");
+    build("include!(\"dep.rs\");", "inc");
+    build("const NAME: Option<&str> = option_env!(\"TEST_NAME\");", "env");
+    build("#[cfg(any())] fn absent() {}", "cfg");
     fs::remove_dir_all(dir).unwrap();
 }

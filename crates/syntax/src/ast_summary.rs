@@ -8025,9 +8025,13 @@ fn summarize_item(src: &str, it: &SrcItem, owner: Option<&Owner>) -> R<Summary> 
                     // (a method of no lifetime or type parameters of its own, of a trait of none either, `fn create() ->
                     // impl Form;`: its result through a type parameter is a hidden associated type of the trait,
                     // `<T as Tr>::__rpitit_create`, with the bounds the `impl` writes (issue-102571). A call on a type
-                    // gives its impl's method's type, as before)
+                    // gives its impl's method's type, as before. So too of one with type parameters of its own, one
+                    // type of every instance of them (bigdecimal's `fn iter_slice<D>(digits: &[D]) -> impl
+                    // LeBigDigitIterator<'_, &D>;`, called `E::iter_slice(..)` with `E: Endianness`): through a type
+                    // parameter it names that parameter, so a generic fn's hidden type of it is left to the instances,
+                    // where the call is on a type)
                     if let Some(PTy::Impl(bs)) = &fs.ret
-                        && fs.generics.params.is_empty()
+                        && fs.generics.params.iter().all(|g| matches!(g, crate::parse::GParam::Ty(..)))
                         && ow.generics.iter().all(|g| g.0 == "Self")
                         && let Ok(mut names) = bound_names(bs)
                     {

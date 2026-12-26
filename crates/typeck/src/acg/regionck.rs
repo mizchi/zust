@@ -2668,7 +2668,10 @@ impl RgSt {
     fn imp_rel(&mut self, x: u32, y: u32) {
         // (within a fn pointer type's parameters and result (imp): a region it binds is none of the function's,
         // nothing is implied of it)
-        if self.imp_in_fn > 0 && (self.late_bound.contains(&x) || self.late_bound.contains(&y)) {
+        // A fn item argument gives these binders universal placeholders.
+        // They are still local to the pointer signature during the WF walk.
+        if self.imp_in_fn > 0 && (self.late_bound.contains(&x) || self.late_bound.contains(&y)
+            || self.bound_univs.contains(&x) || self.bound_univs.contains(&y)) {
             return;
         }
         for r in self.imp_rec.iter_mut() {

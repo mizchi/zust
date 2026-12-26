@@ -29,6 +29,7 @@ unsafe extern "C" {
 pub struct BuildCache {
     data: std::sync::Arc<Vec<u8>>,
     index: std::sync::Arc<FxMap<u64, (usize, usize)>>,
+    append_budget: usize,
 }
 
 pub struct Rd<'a> {
@@ -38,7 +39,7 @@ pub struct Rd<'a> {
 
 impl Rd<'_> {
     pub fn take(&mut self, n: usize) -> Option<&[u8]> {
-        let s = self.d.get(self.pos..self.pos + n)?;
+        let s = self.d.get(self.pos..self.pos.checked_add(n)?)?;
         self.pos += n;
         Some(s)
     }
@@ -97,15 +98,158 @@ fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(b);
 }
 
+// Large object caches contain many similar records, e.g. instances of
+// one function with different symbol names. Within each group of equal
+// lengths, store the bytes that differ from the preceding value. Keys
+// stay independent and a cache miss never has to materialize a chain.
+const PACKED: &[u8; 8] = b"CRCP0001";
+const MAX_PACKED: usize = 64 * 1024 * 1024;
+
+fn write_delta(out: &mut Vec<u8>, old: &[u8], new: &[u8]) {
+    let mark = out.len();
+    out.push(0);
+    let mut runs = 0u8;
+    let mut start = 0;
+    let mut i = 0;
+    while i < new.len() {
+        while i + 8 <= new.len() && old[i..i + 8] == new[i..i + 8] {
+            i += 8;
+        }
+        while i < new.len() && old[i] == new[i] {
+            i += 1;
+        }
+        if i == new.len() {
+            break;
+        }
+        if runs == 254 || out.len() - mark >= new.len() {
+            out.truncate(mark + 1);
+            out.extend_from_slice(new);
+            return;
+        }
+        let gap = i - start;
+        let at = i;
+        i += 1;
+        while i < new.len() && i - at < 4 && old[i] != new[i] {
+            i += 1;
+        }
+        // The upper two bits encode 1..4 literal bytes. Larger skips
+        // have a variable-length extension.
+        out.push((((i - at - 1) << 6) | gap.min(63)) as u8);
+        if gap >= 63 {
+            put_uv(out, (gap - 63) as u64);
+        }
+        out.extend_from_slice(&new[at..i]);
+        runs += 1;
+        start = i;
+    }
+    out[mark] = runs + 1;
+}
+
+fn pack(entries: &mut [(Key, &[u8])], size: usize) -> Vec<u8> {
+    // A delta is relative to the preceding entry. Group equal-sized
+    // blobs by common prefix too, so interleaved instantiations of the
+    // same length do not pay for an unrelated body at every step.
+    entries.sort_unstable_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| a.1.cmp(b.1)));
+    let mut out = Vec::with_capacity(size / 4);
+    out.extend_from_slice(PACKED);
+    out.extend_from_slice(&(size as u64).to_le_bytes());
+    put_uv(&mut out, entries.len() as u64);
+    let mut left = &entries[..];
+    while !left.is_empty() {
+        let len = left[0].1.len();
+        let n = left.iter().take_while(|e| e.1.len() == len).count();
+        put_uv(&mut out, len as u64);
+        put_uv(&mut out, n as u64);
+        for i in 0..n {
+            let (k, v) = left[i];
+            out.extend_from_slice(&(k as u64).to_le_bytes());
+            if i == 0 {
+                out.extend_from_slice(v);
+            } else {
+                write_delta(&mut out, left[i - 1].1, v);
+            }
+        }
+        left = &left[n..];
+    }
+    let key = crate::key::text_key(&out);
+    out.extend_from_slice(&key.to_le_bytes());
+    out
+}
+
+fn unpack(r: &mut Rd<'_>, idx: &mut FxMap<u64, (usize, usize)>) -> Option<Vec<u8>> {
+    let size = usize::try_from(r.u64()?).ok()?;
+    let mut remaining = usize::try_from(r.uv()?).ok()?;
+    if size > MAX_PACKED || remaining > r.d.len() / 8 {
+        return None;
+    }
+    let mut data = Vec::with_capacity(size.min(r.d.len().saturating_mul(8)));
+    idx.reserve(remaining.min(1 << 20));
+    while remaining != 0 {
+        let len = usize::try_from(r.uv()?).ok()?;
+        let n = usize::try_from(r.uv()?).ok()?;
+        if n == 0 || n > remaining || len > (size - data.len()) / n {
+            return None;
+        }
+        for i in 0..n {
+            let key = r.u64()?;
+            let from = data.len();
+            let runs = if i == 0 { 0 } else { r.u8()? };
+            if runs == 0 {
+                data.extend_from_slice(r.take(len)?);
+            } else {
+                data.extend_from_within(from - len..from);
+                let mut at = from;
+                for _ in 1..runs {
+                    let code = r.u8()? as usize;
+                    let skip = code & 63;
+                    at += skip;
+                    if skip == 63 {
+                        at = at.checked_add(usize::try_from(r.uv()?).ok()?)?;
+                    }
+                    let bytes = (code >> 6) + 1;
+                    data.get_mut(at..)?.get_mut(..bytes)?.copy_from_slice(r.take(bytes)?);
+                    at += bytes;
+                }
+            }
+            idx.insert(key, (from, data.len()));
+        }
+        remaining -= n;
+    }
+    let key = crate::key::text_key(&r.d[..r.pos]);
+    if data.len() != size || r.take(16)? != key.to_le_bytes() {
+        return None;
+    }
+    Some(data)
+}
+
 impl BuildCache {
     pub fn empty() -> BuildCache {
-        BuildCache { data: Default::default(), index: Default::default() }
+        BuildCache { data: Default::default(), index: Default::default(), append_budget: 0 }
     }
 
     /// Reads the file (empty if it cannot be read or has a different format)
     pub fn open(path: &std::path::Path) -> BuildCache {
         let data = std::fs::read(path).unwrap_or_default();
         let mut c = BuildCache::empty();
+        if data.starts_with(PACKED) {
+            let mut r = Rd { d: &data, pos: 8 };
+            let mut idx = FxMap::default();
+            let Some(mut decoded) = unpack(&mut r, &mut idx) else { return c };
+            // Appended segments have the usual uncompressed representation.
+            let pos = decoded.len();
+            decoded.extend_from_slice(&data[r.pos..]);
+            let mut tail = Rd { d: &decoded, pos };
+            c.append_budget = (r.pos / 10).saturating_sub(data.len() - r.pos);
+            while tail.pos < decoded.len() {
+                if !read_segment(&mut tail, &mut idx) {
+                    c.append_budget = 0;
+                    break;
+                }
+            }
+            c.index = std::sync::Arc::new(idx);
+            c.data = std::sync::Arc::new(decoded);
+            return c;
+        }
         if data.len() < 8 || &data[..8] != MAGIC {
             return c;
         }
@@ -120,6 +264,12 @@ impl BuildCache {
         c.index = std::sync::Arc::new(idx);
         c.data = std::sync::Arc::new(data);
         c
+    }
+
+    /// Limit accumulated edits to a tenth of the compact snapshot.
+    /// Repack on a large change, truncated append or disk format change.
+    pub fn append_budget(&self) -> usize {
+        self.append_budget
     }
 
     pub fn len(&self) -> usize {
@@ -162,6 +312,25 @@ impl BuildCache {
             out.extend_from_slice(&(*k as u64).to_le_bytes());
             put_bytes(&mut out, b);
         }
+        Self::write(path, out)
+    }
+
+    /// The command-line compiler's final save. It has no more lookups
+    /// to do and can group the entries in place.
+    pub fn save_compact(path: &std::path::Path, entries: &mut [(Key, &[u8])]) -> Result<usize, String> {
+        if entries.len() >= 256 {
+            let size: usize = entries.iter().map(|e| e.1.len()).sum();
+            if (128 * 1024..=MAX_PACKED).contains(&size) {
+                let packed = pack(entries, size);
+                if packed.len() < size {
+                    return Self::write(path, packed);
+                }
+            }
+        }
+        Self::save(path, entries)
+    }
+
+    fn write(path: &std::path::Path, out: Vec<u8>) -> Result<usize, String> {
         // SAFETY: getpid takes no arguments and does not fail
         let tmp = format!("{}.{}.tmp", path.display(), unsafe { c_getpid() });
         if let Err(e) = crate::fsw::write(&tmp, &out) {
@@ -676,7 +845,7 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
 
 #[cfg(test)]
 mod save_tests {
-    use super::BuildCache;
+    use super::{BuildCache, FxMap, Key, PACKED, Rd, put_uv, unpack};
 
     #[test]
     fn runtime_names_and_literal_names_round_trip() {
@@ -701,6 +870,91 @@ mod save_tests {
 
     /// save writes through a tmp file of this process's own and leaves none behind; open reads back what was saved.
     /// (Two processes saving at once each rename their own complete file: formal/tla/CacheSave.tla)
+    #[test]
+    fn compact_entries_survive_edits_and_partial_writes() {
+        let dir = std::env::temp_dir().join(format!("build_cache_compact_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("p.cache");
+        // Equal entries, a single trailing difference after a long gap,
+        // some multi-byte changes and a pair without any equal bytes.
+        let mut values: Vec<_> = (0..300u16).map(|i| {
+            let mut b = vec![0; 1024];
+            b[10..12].copy_from_slice(&i.to_le_bytes());
+            b[900..904].copy_from_slice(&(i as u32 * 1234567).to_le_bytes());
+            b[1023] = i as u8;
+            b
+        }).collect();
+        values.extend([vec![], vec![], vec![42], vec![42], vec![2; 4096], vec![3; 4096]]);
+        let mut entries: Vec<_> = values.iter().enumerate().map(|(k, v)| (k as Key, v.as_slice())).collect();
+        BuildCache::save_compact(&path, &mut entries).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        assert!(raw.starts_with(PACKED));
+        let disk = BuildCache::open(&path);
+        assert!(disk.append_budget() > 0);
+        for (k, v) in &entries {
+            assert_eq!(disk.get(*k), Some(*v));
+        }
+        BuildCache::append(&path, &[(0, b"edited"), (400, b"new")]).unwrap();
+        let disk = BuildCache::open(&path);
+        assert_eq!(disk.get(0), Some(b"edited".as_slice()));
+        assert_eq!(disk.get(400), Some(b"new".as_slice()));
+        let mut cut = std::fs::read(&path).unwrap();
+        cut.pop();
+        std::fs::write(&path, &cut).unwrap();
+        let disk = BuildCache::open(&path);
+        assert_eq!(disk.get(0), Some(values[0].as_slice()));
+        assert_eq!(disk.get(400), None);
+        assert_eq!(disk.append_budget(), 0);
+        for end in [8, 17, raw.len() / 2, raw.len() - 1] {
+            std::fs::write(&path, &raw[..end]).unwrap();
+            assert_eq!(BuildCache::open(&path).len(), 0);
+        }
+        for i in [8, 15, 20, raw.len() - 18, raw.len() - 1] {
+            let mut bad = raw.clone();
+            bad[i] ^= 0x80;
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(BuildCache::open(&path).len(), 0);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compact_interleaved_code_families() {
+        let values: Vec<_> = (0..64u8).map(|i| {
+            let mut code = vec![i % 4; 512];
+            code[510] = i;
+            code
+        }).collect();
+        let mut entries: Vec<_> = values.iter().enumerate().map(|(i, v)| (i as Key, v.as_slice())).collect();
+        let size = values.len() * 512;
+        let bytes = super::pack(&mut entries, size);
+        assert!(bytes.len() < size / 8);
+        let mut index = FxMap::default();
+        let data = unpack(&mut Rd { d: &bytes, pos: PACKED.len() }, &mut index).unwrap();
+        for (i, value) in values.iter().enumerate() {
+            let (a, b) = index[&(i as u64)];
+            assert_eq!(&data[a..b], value);
+        }
+    }
+
+    #[test]
+    fn compact_bad_lengths_are_cache_misses() {
+        let mut rd = Rd { d: &[5], pos: 1 };
+        assert!(rd.take(usize::MAX).is_none());
+        let mut data = PACKED.to_vec();
+        data.extend_from_slice(&16u64.to_le_bytes());
+        put_uv(&mut data, 2);
+        put_uv(&mut data, 8);
+        put_uv(&mut data, 2);
+        data.extend_from_slice(&[0; 24]); // first key and value, second key
+        data.extend_from_slice(&[2, 63]);
+        put_uv(&mut data, u64::MAX);
+        let key = crate::key::text_key(&data);
+        data.extend_from_slice(&key.to_le_bytes());
+        assert!(unpack(&mut Rd { d: &data, pos: 8 }, &mut FxMap::default()).is_none());
+    }
+
     #[test]
     fn save_then_open() {
         let dir = std::env::temp_dir().join(format!("build_cache_save_{}", std::process::id()));

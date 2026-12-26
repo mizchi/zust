@@ -195,6 +195,10 @@ fn nav(budget: usize, dir: &str) {
     let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(dir);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("src")).unwrap();
+    // Exercise the shared name index as well as the reload path.
+    for i in 0..18 {
+        std::fs::write(root.join(format!("src/other{i}.rs")), "pub struct Unrelated;\n").unwrap();
+    }
     std::fs::write(root.join("src/geom.rs"), "pub struct Point { pub x: f64 }\nimpl Point {\n    pub fn new() -> Point { Point { x: 0.0 } }\n    pub fn norm(&self) -> f64 { self.x }\n}\npub fn norm() {}\n").unwrap();
     let uri_root = format!("file://{}", root.display());
     let mut srv = Server::new();
@@ -247,8 +251,13 @@ fn nav(budget: usize, dir: &str) {
         let method = line.map(|n| format!("{}pub fn norm(&self) {{}}", "\n".repeat(n))).unwrap_or_default();
         std::fs::write(&geom, format!("pub struct Point; impl Point {{ pub fn new() -> Point {{ Point }} {method} }}")).unwrap();
         let expected = line.map(|l| at("geom.rs", l as u64, 7)).into_iter().collect::<Vec<_>>();
+        let mut locations = expected.clone();
+        if line.is_some() {
+            locations.push(at("main.rs", 4, 14));
+        }
         for _ in 0..2 {
             assert_eq!(ask("textDocument/definition", 4, 14), expected);
+            assert_eq!(ask("textDocument/references", 4, 14), locations);
         }
     }
 }
@@ -821,4 +830,41 @@ fn types_from_the_crate_check() {
     srv.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": uri("src/main.rs"), "version": 2}, "contentChanges": [{"text": main2}]}}).to_string());
     assert!(!ask(&mut srv, "src/b.rs", b, "textDocument/hover", "let n: u64 = v", "v").contains("v: u64"));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bulk_ranges_preserve_utf16_and_json_strings() {
+    let mut server = zust_analyzer::Server::new();
+    let id = "request \"α\"\\1";
+    let uri = "file:///a%20b.rs";
+    let source = "fn main() { let _ = \"𝄞\"; let name = 42; let _ = name; }\n";
+    server.handle(&json!({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+        "params": {"textDocument": {"uri": uri, "languageId": "rust", "version": 1, "text": source}}}).to_string());
+    let mut ask = |method: &str| {
+        let ch = source[..source.rfind("name").unwrap()].encode_utf16().count();
+        let input = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": {
+            "textDocument": {"uri": uri}, "position": {"line": 0, "character": ch},
+            "context": {"includeDeclaration": true}, "newName": "renamed"
+        }});
+        let raw = server.handle(&input.to_string());
+        let mut result: Value = serde_json::from_str(&raw[0]).unwrap();
+        assert_eq!(result["id"], id);
+        assert_eq!(result["jsonrpc"], "2.0");
+        result["result"].take()
+    };
+    let spans: Vec<_> = source.match_indices("name").map(|(i, _)| {
+        let start = source[..i].encode_utf16().count();
+        json!({"start": {"line": 0, "character": start}, "end": {"line": 0, "character": start+4}})
+    }).collect();
+    assert_eq!(ask("textDocument/definition"), json!({"uri": uri, "range": spans[0]}));
+    let refs = ask("textDocument/references");
+    let hl = ask("textDocument/documentHighlight");
+    let edits = ask("textDocument/rename");
+    for (result, key, value) in [(&refs, "uri", json!(uri)), (&hl, "kind", json!(1)), (&edits["changes"][uri], "newText", json!("renamed"))] {
+        let items = result.as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        for span in &spans {
+            assert!(items.iter().any(|item| item[key] == value && &item["range"] == span), "{result}");
+        }
+    }
 }

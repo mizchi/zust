@@ -768,6 +768,20 @@ fn check(src: &str) -> Vec<(usize, String)> {
 }
 
 #[test]
+fn const_constructor_moves_associated_value_into_its_result() {
+    let defs = "trait Inner { type Outer; } struct Wrap<T: Inner> { outer: T::Outer }";
+    let ds = check(&format!("{defs} impl<T: Inner> Wrap<T> {{
+        pub const fn new(outer: T::Outer) -> Self {{ Self {{ outer }} }}
+    }} fn main() {{}}"));
+    assert!(ds.is_empty(), "{ds:?}");
+
+    let ds = check(&format!("{defs} impl<T: Inner> Wrap<T> {{
+        pub const fn discard(outer: T::Outer) {{}}
+    }} fn main() {{}}"));
+    assert!(ds.iter().any(|(_, msg)| msg.contains("E0493")), "{ds:?}");
+}
+
+#[test]
 fn disjoint_capture_stops_at_an_overloaded_index() {
     let src = r#"
 struct Node { n: u8 }
@@ -5143,6 +5157,13 @@ fn polonius_alpha() {
     assert!(d.len() == 1 && d[0].0 == 2 && d[0].1.contains("E0499"), "{d:?}");
     // (accepted by Alpha: the returned reborrow made in a loop, which goes on with a new borrow when it does not return)
     ok("fn f<'a>(x: &'a mut i32, n: i32) -> &'a mut i32 {\n    let mut i = 0;\n    loop {\n        let b = &mut *x;\n        if i == n {\n            return b;\n        }\n        i += 1;\n    }\n}\nfn main() {}\n");
+    // (accepted by both: two reborrows made in exclusive arms of a `match` or an `if`, which the value after it holds
+    // either of (tendril's try_to_complete_codepoint, tests/probe/exclusive_arm_borrows_returned.rs): neither is made
+    // while the other is live)
+    ok("fn f<'a>(x: &'a mut i32, k: u8) -> Result<&'a mut i32, &'a mut i32> {\n    let r = match k {\n        0 => Err(&mut *x),\n        _ => Ok(&mut *x),\n    };\n    r\n}\nfn main() {}\n");
+    ok("fn f<'a>(x: &'a mut i32, k: bool) -> Result<&'a mut i32, &'a mut i32> {\n    let r = if k { Err(&mut *x) } else { Ok(&mut *x) };\n    r\n}\nfn main() {}\n");
+    // (rejected by both: the same in a loop, whose back edge reaches the other arm)
+    err("fn f<'a>(x: &'a mut i32, k: u8) -> Option<Result<&'a mut i32, &'a mut i32>> {\n    let mut r = None;\n    for i in 0..2 {\n        r = Some(match k + i { 0 => Err(&mut *x), _ => Ok(&mut *x) });\n    }\n    r\n}\nfn main() {}\n");
 }
 
 #[test]
@@ -24261,7 +24282,8 @@ fn part218_std_methods_and_impls_in_instances() {
         ("#![allow(dead_code, unused)]\nfn g() {\n    let _ = 1i8.neg();\n}\n", Some((3, "no method")), Some((3, "no method"))),
         ("#![allow(dead_code, unused)]\nfn g() {\n    let v = vec![1u8];\n    let _ = v.index(0);\n}\n", Some((4, "no method")), Some((4, "no method"))),
         ("#![allow(dead_code, unused)]\nuse std::ops::Neg;\nfn g() {\n    let _ = 1u8.neg();\n}\n", Some((4, "no method")), Some((4, "no method"))),
-        ("#![allow(dead_code, unused)]\nfn f<T: std::iter::FusedIterator>(_: T) {}\nfn call() {\n    f((0..3u8).step_by(2));\n}\n", Some((4, "FusedIterator")), Some((4, "FusedIterator"))),
+        // (std's StepBy is FusedIterator where its source is, as rustc 1.100's)
+        ("#![allow(dead_code, unused)]\nfn f<T: std::iter::FusedIterator>(_: T) {}\nfn call() {\n    f((0..3u8).step_by(2));\n}\n", None, None),
         ("#![allow(dead_code, unused)]\nfn g() {\n    let mut it = std::iter::from_fn(|| Some(1u8));\n    let _ = it.nth_back(0);\n}\n", Some((4, "no method")), Some((4, "no method"))),
         ("#![allow(dead_code, unused)]\nfn g() {\n    let mut x = 1u8;\n    x.add_assign(2);\n}\n", Some((4, "no method")), Some((4, "no method"))),
         ("#![allow(dead_code, unused)]\nfn f<T: Copy>(mut x: T, y: T) {\n    x.add_assign(y);\n}\nfn call() {\n    f(1u8, 2u8);\n}\n", Some((3, "no method")), Some((3, "no method"))),
@@ -27091,4 +27113,332 @@ fn wrapped() -> Option<&'static [u8]> { let v = vec![97u8, 98]; Some(v.strip_pre
 fn changed(mut v: Vec<u8>) { let row = |n: usize| n..n+2; let x = &v[row(0)]; v.clear(); println!("{:?}", x); }
 fn main() {}
 "#, &[(2, "E0515"), (3, "E0515"), (4, "E0502")], "the receiver survives range and try lowering");
+}
+
+#[test]
+fn checked_subslices_of_typed_slices_borrow_the_original_storage() {
+    // (the receiver of `x?.get(..n)` whose type is known, a slice's or a Vec's, keeps its borrow as an unknown one's)
+    errors_at(r#"fn slice() -> Option<&'static [u8]> { let v = vec![97u8, 98]; let s: &[u8] = &v; s.strip_prefix(b"a")?.get(..2) }
+fn suffix() -> Option<&'static [u8]> { let v = vec![97u8, 98]; v.as_slice().strip_suffix(b"b")?.get(..1) }
+fn ok(s: &[u8]) -> Option<&[u8]> { s.strip_prefix(b"a")?.get(..1) }
+fn main() {}
+"#, &[(1, "E0515"), (2, "E0515")], "a known slice's receiver");
+}
+
+#[test]
+fn let_ref_field_through_call_borrows_the_referent() {
+    let source = r#"
+struct Record { value: String }
+enum Node { A(Record), B }
+fn get(x: &Node) -> &Node { x }
+fn field(x: &Node) -> Option<&String> {
+    let Node::A(Record { ref value }) = get(x) else { return None };
+    Some(value)
+}
+fn main() {}
+"#;
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+
+    let ds = check(r#"
+fn view(s: &String) -> &String { s }
+fn bad<'a>(s: &'a String) -> &'a &'a String {
+    let ref whole = view(s);
+    whole
+}
+fn main() {}
+"#);
+    assert!(ds.iter().any(|(_, m)| m.contains("E0515")), "{ds:?}");
+}
+
+#[test]
+fn owned_if_let_capture_and_unsatisfied_cow_bound() {
+    let moved = "enum E { A(String), B }
+fn f(e: E) {
+    let take = || { if let E::A(s) = e { drop(s); } };
+    take();
+    let _ = matches!(e, E::B);
+}";
+    let missing = "use std::borrow::Cow;
+trait Print {}
+#[derive(Clone)] struct Item;
+impl<T: ?Sized + ToOwned + Print> Print for Cow<'_, T> {}
+impl<T: ?Sized + Print> Print for &T {}
+fn pass<T: Print>(_: T) {}
+fn f(v: &Cow<'_, Item>) { pass(v) }";
+    let moved_error = Some((5, "use of moved value"));
+    let missing_error = Some((7, "Print` is not satisfied"));
+    part118_cases(&[(moved, moved_error, moved_error), (missing, missing_error, missing_error)]);
+}
+
+#[test]
+fn reader_iter_retaining_mutable_borrow_and_restricted_callback() {
+    let loan = "struct Reader<'a>(&'a str);
+struct Items<'a,'me>(&'me mut Reader<'a>);
+impl<'a,'me> Iterator for Items<'a,'me> {
+    type Item = Result<&'me str,()>;
+    fn next(&mut self) -> Option<Self::Item> { None }
+}
+impl<'a> Reader<'a> {
+    fn iter<'me>(&'me mut self) -> Result<Items<'a,'me>,()> { Ok(Items(self)) }
+    fn read(&mut self) -> &'a str { self.0 }
+}
+fn collect<'a>(r: &'a mut Reader<'a>) -> Result<(Vec<&'a str>, &'a str),()> {
+    let xs = r.iter()?.collect::<Result<_,_>>()?;
+    let y = r.read();
+    Ok((xs,y))
+}";
+    let callback = "struct Reader<'a>(&'a str);
+fn run<'a>(r: &mut Reader<'a>, f: fn(&mut Reader<'a>)) { f(r); }
+fn only_static(r: &'static mut Reader<'static>) {}
+fn call(r: &mut Reader<'static>) { run(r, only_static); }";
+    let borrowed = Some((13, "mutably borrowed"));
+    let restricted = Some((4, "lifetime may not live long enough"));
+    part118_cases(&[(loan, borrowed, borrowed), (callback, restricted, restricted)]);
+}
+
+#[test]
+fn slice_comparison_requires_a_unique_rhs_for_empty_arrays() {
+    let ambiguous = "#[derive(PartialEq)]
+enum Val { A }
+impl PartialEq<u8> for Val { fn eq(&self, _: &u8) -> bool { false } }
+fn f(x: &[Val]) -> bool { x == [] }";
+    let err = Some((4, "type annotations needed"));
+    part118_cases(&[(ambiguous, err, err)]);
+}
+
+#[test]
+fn collecting_stripped_lines_releases_only_the_consumed_pattern_borrow() {
+    let source = r#"fn main() {
+    let mut docs = vec!["text"];
+    {
+        let pattern = " ".repeat(2);
+        docs = docs.iter().map(|doc| doc.strip_prefix(&pattern).unwrap_or(doc)).collect();
+    }
+    println!("{}", docs.join(" "));
+}"#;
+    errors_at(source, &[], "the collected views borrow the strings");
+    errors_at(&source.replace("strip_prefix", "strip_suffix"), &[], "the suffix is temporary too");
+    errors_at(&source.replace("unwrap_or(doc)", "unwrap_or(&pattern)"), &[(5, "E0597")], "the fallback can escape");
+    errors_at(r#"fn main() {
+    let docs = vec!["text"];
+    let mut pattern = " ".repeat(2);
+    let iter = docs.iter().map(|doc| doc.strip_suffix(&pattern).unwrap_or(doc));
+    pattern.clear();
+    println!("{}", iter.count());
+}"#, &[(5, "E0502")], "an unconsumed adapter still borrows the pattern");
+}
+
+#[test]
+fn mutable_map_field_iterators_borrow_the_map_once() {
+    let src = r#"use std::collections::HashMap;
+struct State { map: HashMap<usize, u32>, count: usize }
+impl State {
+    fn update(&mut self) {
+        for (_, value) in &mut self.map {
+            self.count += 1;
+            *value += 1;
+        }
+    }
+}
+fn main() {}"#;
+    for code in [src.to_string(), src.replace("HashMap", "BTreeMap")] {
+        errors_at(&code, &[], "a disjoint field can change");
+        errors_at(&code.replace("self.count += 1", "self.map.clear()"), &[(6, "borrow")], "the iterator holds the map");
+    }
+}
+
+#[test]
+fn for_iterator_borrows_only_escape_through_saved_items() {
+    let src = r#"use std::collections::HashMap;
+fn values(text: &str, flag: bool) -> Vec<&str> {
+    let mut output = Vec::new();
+    let mut map = HashMap::new();
+    map.insert(1, "key".to_string());
+    let item = if flag {
+        text
+    } else {
+        for (_, value) in map.iter() {
+            assert_eq!(value.len(), 3);
+        }
+        "other"
+    };
+    output.push(item);
+    output
+}
+fn main() { println!("{:?}", values("hello", false)); }"#;
+    errors_at(src, &[], "the block returns a string independent of the iterator");
+    errors_at(&src.replace("assert_eq!(value.len(), 3)", "output.push(value.as_str())"),
+        &[(15, "E0515")], "references stored in the loop still borrow the map");
+}
+
+#[test]
+fn copied_keys_borrow_the_key_text_and_the_iterator_borrows_the_map() {
+    let src = r#"use std::collections::HashMap;
+fn names<'a>(text: &'a str) -> Vec<&'a str> {
+    let mut map = HashMap::new();
+    map.insert(text, 1);
+    let mut result = vec![];
+    for name in map.keys().copied() {
+        result.push(name);
+    }
+    map.clear();
+    result
+}
+fn main() { println!("{:?}", names("key")); }"#;
+    errors_at(src, &[], "the iterator is consumed before clear");
+    errors_at(&src.replace("result.push(name)", "map.clear()"), &[(7, "E0502")], "the iterator is still live");
+    errors_at(&src.replace("map.insert(text, 1)", "let s = text.to_string(); map.insert(s.as_str(), 1)"),
+        &[(10, "E0515")], "the text must still outlive the result");
+}
+
+#[test]
+fn tuple_map_early_returns_can_still_borrow_captures() {
+    let src = r#"struct Entry<'a> { name: &'a str }
+fn main() {
+    let mut text = String::from("captured");
+    let entries = [Entry { name: "item" }];
+    let rows = entries.iter().map(|entry| {
+        if entry.name.is_empty() { return (text.as_str(), 0usize); }
+        (entry.name, 1usize)
+    }).collect::<Vec<_>>();
+    text.clear();
+    println!("{:?}", rows);
+}"#;
+    errors_at(src, &[(9, "E0502")], "a reference returned before the tuple tail still escapes");
+}
+
+#[test]
+fn coercing_a_shared_reference_into_a_collection_keeps_the_inner_loan() {
+    let src = r#"fn main() {
+    let mut text = String::from("name");
+    let item = &text;
+    let key = &item;
+    let mut saved: Vec<&String> = Vec::new();
+    saved.push(key);
+    text.clear();
+    println!("{:?}", saved);
+}"#;
+    errors_at(src, &[(7, "E0502")], "the collection still borrows the original string");
+}
+
+#[test]
+fn strip_patterns_do_not_escape_but_the_input_does() {
+    let ok = r#"fn trim<'a>(name: &'a str, key: Option<&str>) -> Option<&'a str> {
+    let remaining = match key {
+        Some(s) => name.strip_prefix(s),
+        None => {
+            let prefix = String::from("name");
+            name.strip_prefix(&prefix)
+        }
+    };
+    remaining.and_then(|s| s.strip_prefix("|"))
+}
+fn main() { println!("{:?}", trim("name|abc", None)); }"#;
+    errors_at(ok, &[], "the argument is only needed for the call");
+    let bad = r#"fn main() {
+    let mut text = String::from("item");
+    let pattern = String::from("m");
+    let rest = text.strip_suffix(&pattern);
+    text.clear();
+    println!("{:?}", rest);
+}"#;
+    errors_at(bad, &[(5, "E0502")], "the result keeps the original input alive");
+}
+
+#[test]
+fn elided_lookup_inputs_do_not_escape_but_named_references_can() {
+    let ok = r#"use std::collections::{HashMap, HashSet};
+struct Linker {
+    encoder: HashMap<String, i32>,
+    modules: Vec<(String, Vec<u8>)>,
+}
+struct Meta<'a> { name: &'a str, bytes: &'a [u8] }
+impl<'a> Meta<'a> {
+    fn new(name: &'a str, bytes: &'a [u8], adapters: &HashSet<&str>) -> Result<Self, String> {
+        if adapters.contains(name) { return Err(name.to_owned()); }
+        Ok(Self { name, bytes })
+    }
+}
+impl Linker {
+    fn encode(mut self) -> Result<usize, String> {
+        let adapters = self.encoder.keys().map(|name| name.as_str()).collect::<HashSet<_>>();
+        let metadata = self.modules.iter().map(|(name, bytes)| {
+            Meta::new(name, bytes, &adapters)
+        }).collect::<Result<Vec<_>, _>>()?;
+        self.encoder.clear();
+        Ok(metadata[0].name.len() + metadata[0].bytes.len())
+    }
+}
+fn main() {
+    let linker = Linker { encoder: HashMap::new(), modules: vec![(String::from("ab"), vec![1])] };
+    println!("{:?}", linker.encode());
+}"#;
+    errors_at(ok, &[], "the argument is only needed for the call");
+    let bad = r#"fn first<'a>(names: &Vec<&'a str>) -> &'a str {
+    names[0]
+}
+fn main() {
+    let mut label = String::from("text");
+    let names = vec![label.as_str()];
+    let result = [1].iter().map(|_| first(&names)).collect::<Vec<_>>();
+    label.clear();
+    println!("{:?}", result);
+}"#;
+    errors_at(bad, &[(8, "E0502")], "the result keeps the original input alive");
+}
+
+#[test]
+fn extending_with_views_into_owned_fields_keeps_the_container_borrowed() {
+    let src = r#"use std::collections::HashMap;
+struct Item { name: String, flags: u32 }
+fn main() {
+    let mut exports = HashMap::new();
+    {
+        let entries = vec![Item { name: String::from("x"), flags: 7 }];
+        exports.extend(entries.iter().map(|item| (item.name.as_str(), item.flags)));
+    }
+    println!("{:?}", exports);
+}"#;
+    errors_at(src, &[(7, "E0597")], "a reference into an owned field still borrows the vector");
+}
+
+#[test]
+fn a_reference_to_a_shared_reference_field_still_borrows_the_slot() {
+    let src = r#"struct Gen<'a> { name: &'a str, n: usize }
+impl Gen<'_> {
+    fn emit(&mut self, name: &&str) { self.n += name.len(); }
+    fn run(&mut self) { self.emit(&self.name); }
+}
+fn main() {}"#;
+    errors_at(src, &[(4, "E0502")], "a parameter that takes &&str needs the field itself");
+}
+
+#[test]
+fn offsets_borrowed_from_a_getter_still_hold_the_receiver() {
+    let src = r#"struct Size(usize);
+impl Size {
+    fn offsets<'a>(&'a self, types: &[u32]) -> Vec<&'a usize> {
+        vec![&self.0]
+    }
+}
+struct Worker { sizes: Size }
+impl Worker {
+    fn sizes(&self) -> &Size { &self.sizes }
+    fn write(&mut self, value: usize) { self.sizes.0 = value; }
+    fn run(&mut self, types: &[u32]) {
+        for item in self.sizes().offsets(types) {
+            self.write(*item);
+        }
+    }
+}
+fn main() { Worker { sizes: Size(1) }.run(&[1]); }"#;
+    errors_at(src, &[(13, "E0502")], "an explicit receiver lifetime keeps the getter borrowed");
+}
+
+#[test]
+fn variance_after_a_concrete_cycle_and_tuple_fields() {
+    let src = "struct Link(*const Link);\nstruct Pair<'a>((Link, u32), &'a u32);\nfn narrow<'a, 'b: 'a>(p: Pair<'b>) -> Pair<'a> {\n    p\n}\nfn main() {}\n";
+    assert_eq!(check(src), vec![]);
+    one_error(&src.replace(", &'a u32", ", *mut &'a u32"), 4);
 }

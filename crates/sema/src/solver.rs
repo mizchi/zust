@@ -141,6 +141,8 @@ pub struct Solver<'p> {
     pub pos_record: u32,
     /// `it.collect()` の (受け手, 結果): 最後に結果が Vec<T> / HashMap<K, V> なら Item と単一化する
     pub collects: Vec<(u32, u32)>,
+    /// `it.partition(f)`: (the receiver, the element of the two Vecs), for partition_into
+    pub partitions: Vec<(u32, u32)>,
     /// クロージャの型を解くための文脈: (根の関数, closure_key → 前順の番号)
     pub clo_ctx: Option<(u32, crate::fxhash::FxMap<(usize, usize), u32>)>,
     /// Shape::Clo の st → (クロージャの関数 id, キャプチャの型変数, 注釈のない引数の位置)
@@ -231,6 +233,7 @@ impl<'p> Solver<'p> {
             no_record: 0,
             pos_record: 0,
             collects: vec![],
+            partitions: vec![],
             clo_ctx: None,
             clo_info: Default::default(),
             late: vec![],
@@ -442,8 +445,31 @@ impl<'p> Solver<'p> {
                 if (unknown(self, fa) && seq_or_ref(self, fb)) || (unknown(self, fb) && seq_or_ref(self, fa)) {
                     return;
                 }
+                // (an Option of a slice's reference against one of an array's, `l == Some(&lang)` of an `l:
+                //  Option<&[u8]>` and a `lang: [u8; 2]`: the constructor's argument is a coercion site, which rustc's
+                //  expected type `Option<&[u8]>` unsizes. The elements are one type; the two options are not unified)
+                if let (Some(Shape::Adt(x, xs, 1)), Some(Shape::Adt(y, ys, 1))) = (self.shape[fa as usize], self.shape[fb as usize])
+                    && x == y && self.is_std_option(x)
+                    && let (Some(l), Some(r)) = (self.ref_seq_elem(self.adt_args[xs as usize]), self.ref_seq_elem(self.adt_args[ys as usize]))
+                    && l.1 != r.1
+                {
+                    self.unify(l.0, r.0);
+                    return;
+                }
                 self.unify(a, b)
             }
+        }
+    }
+
+    /// A shared reference to a slice or an array: its element, and whether it is the array's
+    fn ref_seq_elem(&mut self, v: u32) -> Option<(u32, bool)> {
+        let v = self.find(v);
+        let Some(Shape::Ref(false, inner)) = self.shape[v as usize] else { return None };
+        let inner = self.find(inner);
+        match self.shape[inner as usize] {
+            Some(Shape::Slc(e)) => Some((e, false)),
+            Some(Shape::Arr(e, _)) => Some((e, true)),
+            _ => None,
         }
     }
 
@@ -3385,6 +3411,12 @@ impl<'p> Solver<'p> {
         self.prog.struct_index.get("Vec") == Some(&base)
     }
 
+    /// Whether base is std's Option (the prelude's, not a program's type of the name)
+    fn is_std_option(&self, base: u32) -> bool {
+        self.prog.struct_index.get("Option") == Some(&base)
+            && self.prog.struct_item.get(base as usize).is_some_and(|&item| item >= self.prog.prelude_from)
+    }
+
     /// Whether base is std's VecDeque (the prelude's, not a program's type of the name)
     fn is_std_deque(&self, base: u32) -> bool {
         self.prog.struct_index.get("VecDeque") == Some(&base)
@@ -3677,6 +3709,28 @@ impl<'p> Solver<'p> {
             self.projected_fn_bounds(id, predicates, &mut pv);
         }
         let gs = &self.prog.sigs[id as usize].generics;
+        // Extension methods can collect an iterator through a bound on
+        // their result. Link the item while inferring enclosing closures,
+        // before codegen needs a concrete return type.
+        if let Ty::Param(slot) = self.prog.sigs[id as usize].ret
+            && let Some(result) = pv.get(slot as usize).copied().flatten()
+            && let Some((_, bounds)) = gs.get(slot as usize)
+            && let Some(bound) = bounds.iter().find(|b| b.contains("FromIterator"))
+            && !bounds.iter().any(|other| other != bound && other.contains("FromIterator"))
+            && !self.prog.user_traits.contains("FromIterator")
+            && let Some((name, args)) = crate::ast_summary::bound_args(bound)
+            && name == "FromIterator"
+            && let [crate::types::TySyn::Assoc(root, member)] = args.as_slice()
+            && member == "Item"
+            && let crate::types::TySyn::Named(param) = &**root
+            && let Some(index) = gs.iter().position(|g| &g.0 == param)
+            && let Some(iter) = pv.get(index).copied().flatten()
+            && (gs[index].1.iter().any(|b| self.prog.bound_implies(b, &["Iterator"], false, 0))
+                || param == "Self" && self.prog.sigs[id as usize].trait_of.as_ref()
+                    .is_some_and(|tr| self.prog.bound_implies(tr, &["Iterator"], false, 0)))
+        {
+            self.queue_collect(iter, result, true);
+        }
         let general = gs.iter().any(|g| g.1.iter().any(|b| (b.contains("Item") || is_future_bound(b)) && b.contains('=')));
         if general || self.prog.has_future_output_equalities()
             && gs.iter().any(|g| g.1.iter().any(|b| self.is_future_projection_bound(b)))
@@ -5083,6 +5137,77 @@ impl<'p> Solver<'p> {
         for (recv, r) in cs {
             self.collect_into(recv, r);
         }
+        self.ready_partitions();
+        self.partitions.clear();
+    }
+
+    /// The `partition`s whose iterator's item is known now: their Vecs' element from it (partition_into). The others
+    /// wait for the next `let` of a partition, or finish_collects
+    pub fn ready_partitions(&mut self) {
+        let ps = std::mem::take(&mut self.partitions);
+        for (recv, element) in ps {
+            if !self.partition_into(recv, element) {
+                self.partitions.push((recv, element));
+            }
+        }
+    }
+
+    /// A `partition`'s element from its iterator's item (false: not known yet). std's Vec<T> extends from T, and
+    /// from &T for a T: Copy. So an item that is not a reference is the element, and so is a reference to a type that
+    /// is never Copy (`&str`, `&String`): rustc selects the impl at the call, and a later push that coerces
+    /// (`s.push(&dummy)` of a String, string_cache_codegen) or a literal (`s.push(9)` of u8 items) does not decide the
+    /// element. A reference to a type that may be Copy waits for the element: a reference element is the item when the
+    /// item's referent is not a reference (`s.push(&9)` of `&u8` items), and an element that is not a reference is
+    /// the referent
+    fn partition_into(&mut self, recv: u32, element: u32) -> bool {
+        // (Iterator's Item: not another trait's of the name that the receiver's type implements too, `impl Other for
+        // Numbers { type Item = u8; }` beside its `Iterator<Item = u64>`)
+        let Some(item) = self.assoc_var(recv, crate::program::ITERATOR_ITEM) else { return false };
+        let ir = self.find(item);
+        let referent = match self.shape[ir as usize] {
+            // (a numeric literal is not a reference: `(0..10).partition(..)`)
+            None if self.int_lit[ir as usize] || self.float_lit[ir as usize] => {
+                self.unify(element, item);
+                return true;
+            }
+            None => return false,
+            Some(Shape::Ref(_, inner)) => inner,
+            Some(Shape::Known(Ty::Ref(_, inner))) => self.known(*inner),
+            Some(_) => {
+                self.unify(element, item);
+                return true;
+            }
+        };
+        let rr = self.find(referent);
+        let er = self.find(element);
+        match self.shape[er as usize] {
+            None => {
+                let never_copy = match self.shape[rr as usize] {
+                    Some(Shape::Known(Ty::Str | Ty::Slice(_) | Ty::Dyn(_) | Ty::Box(_)) | Shape::Slc(_) | Shape::Bx(_)) => true,
+                    Some(Shape::Known(Ty::Struct(sid))) => self.never_copy_std(self.prog.base_of(sid)),
+                    Some(Shape::Adt(b, _, _)) => self.never_copy_std(b),
+                    _ => false,
+                };
+                if !never_copy {
+                    return false;
+                }
+                self.unify(element, item);
+            }
+            Some(Shape::Ref(..) | Shape::Known(Ty::Ref(..))) => {
+                if matches!(self.shape[rr as usize], Some(sh) if !matches!(sh, Shape::Ref(..) | Shape::Known(Ty::Ref(..)))) {
+                    self.unify(element, item);
+                }
+            }
+            Some(_) => self.unify(element, referent),
+        }
+        true
+    }
+
+    /// std's owning types, which are never Copy (not a program's type of the name)
+    fn never_copy_std(&self, base: u32) -> bool {
+        !self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
+            && matches!(crate::prelude::unrenamed(&self.prog.structs[base as usize].name),
+                "String" | "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "Rc" | "Arc" | "PathBuf" | "OsString")
     }
 
     /// The `collect`s whose iterator's item and result's type are known now (a `let` with `Vec<_>` written): their
@@ -5111,7 +5236,8 @@ impl<'p> Solver<'p> {
 
     /// A `collect`'s elements from its iterator's item (false: not known yet)
     fn collect_into(&mut self, recv: u32, r: u32) -> bool {
-        let Some(item) = self.assoc_var(recv, "Item") else { return false };
+        // (Iterator's Item, as for a partition: partition_into)
+        let Some(item) = self.assoc_var(recv, crate::program::ITERATOR_ITEM) else { return false };
         self.collect_item_into(item, r)
     }
 
@@ -5238,8 +5364,20 @@ impl<'p> Solver<'p> {
             let [element] = arguments.as_slice() else { return false };
             if slots.len() != vars.len() || slots.iter().enumerate().any(|(i, a)|
                 !matches!(a, Ty::Param(_)) || slots[..i].contains(a)) { return false; }
-            let Some(index) = slots.iter().position(|a| a == element) else { return false };
-            self.unify(item, vars[index]);
+            // A map-like collection can implement FromIterator<(K, V)>.
+            // Use the impl's slot order and leave unrelated parameters alone.
+            let variable = |part: &Ty| slots.iter().position(|a| a == part).map(|i| vars[i]);
+            let element_var = if let Some(var) = variable(element) {
+                var
+            } else if let Ty::Struct(tuple) = *element && self.prog.is_tuple(tuple) {
+                let Some(parts) = self.prog.structs[tuple as usize].args.iter().map(variable).collect::<Option<Vec<_>>>() else {
+                    return false;
+                };
+                self.adt(self.prog.base_of(tuple), parts)
+            } else {
+                return false;
+            };
+            self.unify(item, element_var);
             self.finish_fn_bound_waits();
         } else if let Some(collection) = self.resolve(r) {
             let Some(element) = self.from_iter_element(collection, item) else { return false };

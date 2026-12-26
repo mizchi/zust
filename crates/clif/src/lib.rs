@@ -462,6 +462,7 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
             }
         }
     };
+    let mut literals = fb.literal_ops.iter().enumerate().peekable();
     for (i, op) in fb.ops.iter().enumerate() {
         let res = &fb.res[i];
         // (Instructions that make values: values made Variables are def_var'd here)
@@ -551,7 +552,21 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                 fnames.insert(res[0], n.clone());
             }
             Op::Iconst(t, x) => {
-                let x = if *t == Type::I128 {
+                let x = if let Some(&(index, &(at, _, _))) = literals.peek() && at == i
+                    && arch == Arch::X86_64 && isa.flags().opt_level() == settings::OptLevel::None && matches!(*t, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+                    && (0..=99).contains(x)
+                {
+                    // Keep the value opaque to folding and register allocation.
+                    // User namespace 1 has no external symbols. Its relocations
+                    // are resolved into register immediates immediately below.
+                    literals.next();
+                    let nm = b.func.declare_imported_user_function(UserExternalName::new(1, index as u32));
+                    let g = b.create_global_value(ir::GlobalValueData::Symbol {
+                        name: ExternalName::user(nm), offset: ir::immediates::Imm64::new(0), colocated: false, tls: false,
+                    });
+                    let value = b.ins().symbol_value(types::I64, g);
+                    if *t == Type::I64 { value } else { b.ins().ireduce(ty(*t), value) }
+                } else if *t == Type::I128 {
                     let lo = b.ins().iconst(types::I64, *x);
                     let hi = b.ins().iconst(types::I64, if *x < 0 { -1 } else { 0 });
                     b.ins().iconcat(lo, hi)
@@ -1256,6 +1271,26 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
         let name = match r.target {
             RelocTarget::ExternalName(ExternalName::User(reff)) => {
                 let n = &ctx.func.params.user_named_funcs()[reff];
+                if n.namespace == 1 {
+                    let offset = r.offset as usize;
+                    // Relax exactly MOV r64,[RIP+disp32] to MOV r64,imm32.
+                    // Both are seven bytes; flags, instruction boundaries and
+                    // the destination register are unchanged. Refuse anything
+                    // else and recompile the function with ordinary constants.
+                    if r.kind != CReloc::X86GOTPCRel4 || r.addend != -4 || offset < 3 || offset + 4 > data.len()
+                        || data[offset-3] & !4 != 0x48 || data[offset-2] != 0x8b || data[offset-1] & 0xc7 != 0x05
+                    {
+                        return Err("cranelift: unsupported literal relocation".into());
+                    }
+                    let (op, _, _) = fb.literal_ops[n.index as usize];
+                    let Op::Iconst(_, value) = fb.ops[op] else { unreachable!() };
+                    data[offset-3] = 0x48 | ((data[offset-3] >> 2) & 1);
+                    data[offset-2] = 0xc7;
+                    data[offset-1] = 0xc0 | ((data[offset-1] >> 3) & 7);
+                    data[offset..offset+4].copy_from_slice(&(value as u32).to_le_bytes());
+                    relocs.push(Reloc { offset: r.offset, name: String::new(), kind: minclif::LITERAL_OFFSET, addend: n.index as i64 });
+                    continue;
+                }
                 names.get(n.index as usize).cloned().unwrap_or_default()
             }
             ref t => return Err(format!("cranelift: unsupported reloc target {t:?}")),
@@ -1349,6 +1384,29 @@ fn x86_f16c_thunk(name: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editable_immediates_leave_no_symbol_and_do_not_leak_between_stencils() {
+        for ty in [Type::I8, Type::I16, Type::I32, Type::I64] {
+            for value in [0, 99, 7] {
+                let mut fb = FunctionBuilder::new(vec![], vec![ty]);
+                let block = fb.create_block();
+                fb.switch_to_block(block);
+                let index = fb.ops.len();
+                let arg = fb.iconst(ty, value);
+                fb.literal_ops.push((index, 2, 8));
+                fb.return_(&[arg]);
+                let (code, relocs, _) = compile(&fb, &[], false).unwrap();
+                assert_eq!(relocs.len(), 1);
+                let r = &relocs[0];
+                assert_eq!(r.kind, minclif::LITERAL_OFFSET);
+                assert_eq!(r.addend, 0);
+                let at = r.offset as usize;
+                assert_eq!(&code[at..at + 4], &(value as u32).to_le_bytes());
+                assert!(compile(&fb, &[], true).unwrap().1.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn shared_stencil_resolves_each_callers_own_symbols() {

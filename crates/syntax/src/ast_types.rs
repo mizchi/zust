@@ -560,10 +560,18 @@ pub const IMPL_OBJECT_ASSOC: &str = "__exr_impl_object_assoc_";
 
 /// Rewrite an unqualified `Self::Item` projection in a trait object's bounds.
 pub fn rewrite_object_self_projections(
-    bounds: &str, mut resolve: impl FnMut(&str) -> Option<String>,
+    bounds: &str, resolve: impl FnMut(&str) -> Option<String>,
+) -> Option<String> {
+    rewrite_object_projections(bounds, "Self", resolve)
+}
+
+/// Like rewrite_object_self_projections after bind_object_self has
+/// substituted the impl receiver's name.
+pub fn rewrite_object_projections(
+    bounds: &str, receiver: &str, mut resolve: impl FnMut(&str) -> Option<String>,
 ) -> Option<String> {
     use crate::parse::{TokKind, tokenize};
-    if !bounds.contains("Self") || !bounds.contains("::") {
+    if !bounds.contains(receiver) || !bounds.contains("::") {
         return None;
     }
     let tokens = tokenize(bounds).ok()?;
@@ -577,7 +585,7 @@ pub fn rewrite_object_self_projections(
             "}" => const_depth -= 1,
             _ => {}
         }
-        if const_depth != 0 || base.text != "Self" || first.text != ":" || !first.joint || second.text != ":"
+        if const_depth != 0 || base.text != receiver || i > 0 && tokens[i - 1].text == ":" || first.text != ":" || !first.joint || second.text != ":"
             || member.kind != TokKind::Ident || member.is_raw()
             || tokens.get(i + 4).is_some_and(|next| matches!(next.text.as_str(), "<" | ":"))
         {
@@ -795,6 +803,7 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
         let tys = || -> R<Vec<TySyn>> { last.args.iter().filter_map(|a| if let GArg::Ty(t) = a { Some(tysyn(t, self_ty)) } else { None }).collect() };
         let named = match (p.segs[n - 2].name.as_str(), last.name.as_str()) {
             ("iter", "Once") => Some("__IterOnce"),
+            ("ascii", "EscapeDefault") => Some("AsciiEscape"),
             ("result", "Iter") => Some("__ResultIter"),
             ("hash_map", "Iter") => Some("HmIter"),
             ("hash_map", "IterMut") => Some("HmIterMut"),
@@ -823,6 +832,9 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("slice", "SplitN") => Some("SliceSplitN"),
             ("slice", "SplitInclusive") => Some("__SliceSplitInclusive"),
             ("io", "Take") => Some("__IoTake"),
+            ("io", "Chain") => Some("__IoChain"),
+            ("io", "Lines") => Some("IoLines"),
+            ("io", "Bytes") => Some("IoBytes"),
             ("iter", "Successors") => Some("__IterSuccessors"),
             ("fs", "TryLockError") => Some("__FsTryLockError"),
             ("env", "ArgsOs") => Some("Args"),
@@ -885,7 +897,7 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("env", "SplitPaths") => return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Named("PathBuf".into())])),
             // (str's iterators that `split_whitespace()` / `lines()` / `matches(p)` and the like give: the prelude's,
             // which do not take the pattern's type; the ones collected first, an IntoIter of the pieces)
-            ("str", "SplitWhitespace" | "SplitAsciiWhitespace" | "Lines") => return Ok(TySyn::Named("Split".into())),
+            ("str", "SplitWhitespace" | "SplitAsciiWhitespace" | "Lines" | "LinesAny") => return Ok(TySyn::Named("Split".into())),
             ("str", "Matches") => return Ok(TySyn::Named("Matches".into())),
             ("str", "MatchIndices") => return Ok(TySyn::Named("MatchIndices".into())),
             // (split_terminator's by its pattern, as the call makes it: a `&str`'s, or a char's (the others' too))
@@ -912,6 +924,29 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
                 };
                 let m = last.name.ends_with("Mut");
                 return Ok(TySyn::App("IntoIter".into(), vec![TySyn::Ref(m, Box::new(TySyn::Slice(Box::new(t))))]));
+            }
+            // (`iter::RepeatWith<F>` / `OnceWith<F>` / `FromFn<F>`: the prelude's, whose first argument is the item
+            // type, the closure's result: a `fn() -> T`'s written out (FromFn's the Option's T), none of a type that is
+            // no callable (`RepeatWith<i32>`, which std's struct allows), else left to the inference)
+            ("iter", "RepeatWith" | "OnceWith" | "FromFn") => {
+                let [f]: [TySyn; 1] = tys()?.try_into().map_err(|_| format!("`iter::{}` needs one type argument", last.name))?;
+                let ret = match &f {
+                    TySyn::FnPtr(v, _) => v.last().cloned(),
+                    TySyn::Prim(_) | TySyn::Str | TySyn::Tuple(_) | TySyn::Array(..) | TySyn::Slice(_) => Some(TySyn::Prim(Ty::Unit)),
+                    _ => None,
+                };
+                let item = match (last.name.as_str(), ret) {
+                    ("FromFn", Some(TySyn::App(o, mut a))) if o == "Option" && a.len() == 1 => a.pop().unwrap_or(TySyn::Infer),
+                    ("FromFn", Some(TySyn::Prim(Ty::Unit))) => TySyn::Prim(Ty::Unit),
+                    ("FromFn", _) | (_, None) => TySyn::Infer,
+                    (_, Some(r)) => r,
+                };
+                let nm = match last.name.as_str() {
+                    "RepeatWith" => "__IterRepeatWith",
+                    "OnceWith" => "__IterOnceWith",
+                    _ => "__IterFromFn",
+                };
+                return Ok(TySyn::App(nm.into(), vec![item, f]));
             }
             // (a HashMap's drain: its pairs moved out)
             ("hash_map", "Drain") => {

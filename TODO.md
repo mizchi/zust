@@ -18,22 +18,22 @@ issue is closed (`none yet (closed #N)`) needs it reopened or a new one filed.
 
 <!-- crate-priorities -->
 
-Survey of 2026-12-24 14:27 UTC on `f0e63a7`: 631 of 887 crates build (87.0% of their downloads); 7984 errors in 251 packages.
+Survey of 2026-12-25 23:39 UTC on `394c0d9`: 653 of 887 crates build (88.3% of their downloads); 7414 errors in 221 packages.
 
 | # | fix | issue | holds back | crates it alone unblocks |
 |---:|---|---|---:|---:|
-| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 1.9% | 12 |
-| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 1.2% | 9 |
-| 3 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 0.9% | 7 |
-| 4 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | none yet (closed [#659](https://github.com/mizchi/zust/issues/659)) | 0.6% | 4 |
-| 5 | unsupported expression in constant | none yet | 0.5% | 3 |
-| 6 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | none yet (closed [#254](https://github.com/mizchi/zust/issues/254)) | 0.4% | 5 |
-| 7 | false E0277: a bound zustc does not see | none yet (closed [#261](https://github.com/mizchi/zust/issues/261)) | 0.3% | 4 |
+| 1 | mismatched types (to sort by cause) | none yet (closed [#259](https://github.com/mizchi/zust/issues/259)) | 1.7% | 13 |
+| 2 | methods zustc does not find (std methods the prelude lacks; lookup) | none yet (closed [#256](https://github.com/mizchi/zust/issues/256)) | 0.8% | 5 |
+| 3 | value paths zustc cannot resolve | none yet (closed [#265](https://github.com/mizchi/zust/issues/265)) | 0.6% | 5 |
+| 4 | unsupported expression in constant | none yet | 0.6% | 4 |
+| 5 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.4% | 3 |
+| 6 | type parameters left unsolved (const generics, `_` in turbofish, later uses) | none yet (closed [#659](https://github.com/mizchi/zust/issues/659)) | 0.4% | 3 |
+| 7 | macro_rules: calls zustc's matcher rejects | none yet (closed [#258](https://github.com/mizchi/zust/issues/258)) | 0.3% | 5 |
 | 8 | type annotations needed for an empty array | none yet | 0.3% | 0 |
-| 9 | closure may outlive the current function, but it borrows `…`, which is owned by … | none yet | 0.2% | 1 |
-| 10 | parser: syntax zustc does not parse | none yet (closed [#257](https://github.com/mizchi/zust/issues/257)) | 0.2% | 3 |
-| 11 | a macro call in item position | none yet (closed [#667](https://github.com/mizchi/zust/issues/667)) | 0.2% | 3 |
-| 12 | `…` needs a turbofish: `…` | none yet | 0.2% | 0 |
+| 9 | a crate's own item zustc cannot find (resolution, cfg, a macro's output) | none yet (closed [#254](https://github.com/mizchi/zust/issues/254)) | 0.3% | 3 |
+| 10 | false E0277: a bound zustc does not see | none yet (closed [#261](https://github.com/mizchi/zust/issues/261)) | 0.3% | 4 |
+| 11 | a macro call in item position | none yet (closed [#667](https://github.com/mizchi/zust/issues/667)) | 0.3% | 4 |
+| 12 | no method named `…` found for type parameter `…` in the current scope (E0599) | none yet | 0.2% | 2 |
 
 By issue, with its tier (the issue's label: **T0** holds back 2% or more of the surveyed downloads with all its fixes, **T1** 1% or more, **T2** less; relabel an issue when its tier here changes):
 
@@ -41,9 +41,9 @@ By issue, with its tier (the issue's label: **T0** holds back 2% or more of the 
 |---|---|---:|---:|---|
 | T2 | [#144](https://github.com/mizchi/zust/issues/144) | 0.0% | 1 | `impl<T: Tr> Tr for &T` |
 
-The next tier of the ratchet, the top 400: 1 crates to make build, 1 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): filetime.
+The next tier of the ratchet, the top 400: 2 crates to make build, 2 packages to fix. In order (the crates with the fewest packages left first; [CRATES_SUPPORT.md](CRATES_SUPPORT.md#by-rank) has the steps): zip, bindgen.
 
-No issue yet, the next to file: mismatched types (to sort by cause) (1.9%, closed #259); methods zustc does not find (std methods the prelude lacks; … (1.2%, closed #256); value paths zustc cannot resolve (0.9%, closed #265); type parameters left unsolved (const generics, `_` in turbof… (0.6%, closed #659); unsupported expression in constant (0.5%).
+No issue yet, the next to file: mismatched types (to sort by cause) (1.7%, closed #259); methods zustc does not find (std methods the prelude lacks; … (0.8%, closed #256); value paths zustc cannot resolve (0.6%, closed #265); unsupported expression in constant (0.6%); closure may outlive the current function, but it borrows `…`… (0.4%).
 
 <!-- /crate-priorities -->
 

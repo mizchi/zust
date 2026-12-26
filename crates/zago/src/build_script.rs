@@ -169,6 +169,11 @@ impl<'a> Runner<'a> {
         // (one zago process at a time builds, runs and keeps a script's result: another one sharing the target
         //  directory waits, so a run's OUT_DIR and its stamp stay together)
         let _lock = lock_dir(&dir)?;
+        // A local build script also scans its package tree.
+        if g.pkgs[n.0].source.is_none() {
+            crate::fresh::stop();
+        }
+        crate::fresh::observe(dir.join("compiler"));
         let exe = self.compile(n, &script, &dir)?;
         // (the environment: cargo's variables)
         let mut env = pkg_env(pk);
@@ -205,18 +210,22 @@ impl<'a> Runner<'a> {
         env.push(("CARGO_ENCODED_RUSTFLAGS".into(), String::new()));
         env.extend(dep_env);
         // (the last run, if nothing it depends on changed: what it depends on and its stdout, in one file)
-        let run_path = dir.join("run");
+        let run_path = crate::fresh::observe(dir.join("run"));
         let exe_fp = file_fp(&exe);
         let env_fp = hash(&env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().iter().map(String::as_str).collect::<Vec<_>>());
         if let Some((stamp, text)) = std::fs::read_to_string(&run_path).ok().as_deref().and_then(|t| t.split_once(RUN_SEP)) {
             if stamp_fresh(stamp, &exe_fp, &env_fp, &pk.dir, &self.skip) {
                 let o = parse(text, pk, &out_dir, false)?;
+                if !o.link.is_empty() {
+                    crate::fresh::stop();
+                }
                 self.done.insert(n, Some(o.clone()));
                 return Ok(Some(o));
             }
         }
         // (not that run any more: a run that fails, or changes OUT_DIR and then fails, leaves nothing to reuse. If the
         //  old result cannot be removed, the script does not run)
+        crate::fresh::stop();
         match std::fs::remove_file(&run_path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", run_path.display())),
             _ => {}
@@ -324,6 +333,7 @@ impl<'a> Runner<'a> {
                 eprintln!("note: the build script of `{} v{}` is compiled with rustc (zustc: {})", pk.name, pk.version, e.lines().next().unwrap_or(""));
             }
         }
+        crate::fresh::stop();
         let exe = self.compile_rustc(n, script, dir, &closure, &outs).map_err(|e| match zustc_err {
             Some(z) => format!("{e}\n(zustc could not compile it either: {})", z.lines().next().unwrap_or("")),
             None => e,
@@ -437,12 +447,15 @@ impl<'a> Runner<'a> {
             test: false,
         });
         let zd = dir.join("zust");
-        // (Cranelift with the `backends` feature, as the zustc binary; without it minclif, the backend zust-core has)
-        let mut opts = Options { backend: crate::compile::native_backend(), ..Options::default() };
+        // As for the main build, keep Cranelift available for SIMD.
+        let mut opts = Options { backend: crate::compile::native_backend(), prefer_minclif: !self.release, ..Options::default() };
         if let Some(j) = self.jobs {
             opts.jobs = j;
         }
-        Session::new(opts).build_workspace(&crates, &zd)?;
+        crate::fresh::workspace(&zd, &crates);
+        if !Session::new(opts).build_workspace(&crates, &zd)?.from_stamp {
+            crate::fresh::stop();
+        }
         Ok(zd.join("build-script-build"))
     }
 
@@ -946,10 +959,14 @@ fn stamp_fresh(stamp: &str, exe_fp: &str, env_fp: &str, pkg_dir: &Path, skip: &P
     }
     lines.all(|l| {
         if let Some(fp) = l.strip_prefix("all ") {
+            crate::fresh::stop();
             return fp == scan(pkg_dir, Some(skip), false).fp();
         }
         if let Some((p, fp)) = l.strip_prefix("file ").and_then(|r| r.split_once('\t')) {
-            let p = Path::new(p);
+            let p = crate::fresh::observe(Path::new(p));
+            if p.is_dir() {
+                crate::fresh::stop();
+            }
             return if p.is_dir() { scan(p, None, true).fp() } else { file_fp(p) } == fp;
         }
         if let Some((v, val)) = l.strip_prefix("var ").and_then(|r| r.split_once('\t')) {

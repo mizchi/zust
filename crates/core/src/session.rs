@@ -27,6 +27,7 @@ fn expansion_contexts(map: &crate::srcmap::SrcMap) -> Option<&crate::macro_spans
 }
 
 mod associated_names;
+mod check_fields;
 mod drop_projections;
 mod bodies;
 mod const_argument_types;
@@ -35,6 +36,8 @@ mod const_argument_types;
 mod build;
 #[cfg(feature = "build")]
 mod messages;
+#[cfg(feature = "build")]
+mod literals;
 mod dead;
 mod docattrs;
 mod dyncompat;
@@ -968,6 +971,11 @@ impl Analysis {
             let hi = if hi.0 > last { (last - line_base + 2, 0) } else { (hi.0 - line_base + 1, hi.1) };
             Some((lo, hi))
         };
+        for &(lo, hi, bits) in &self.prog.any_import_scopes {
+            if let Some(range) = relative(lo, hi) {
+                h.add(&(range, bits));
+            }
+        }
         // (each scope's names by one key of them, made once: every fn's key takes the scopes over it, and the root's names
         // every trait the crate has in scope there)
         let scopes = self.prog.trait_import_scope_list();
@@ -986,6 +994,12 @@ impl Analysis {
             if let Some(bounds) = relative(*lo, *hi) {
                 h.add(&bounds);
                 h.add(named);
+            }
+        }
+        for (lo, hi, mask) in &self.prog.borrow_scopes {
+            if let Some(bounds) = relative(*lo, *hi) {
+                h.add(&bounds);
+                h.add(mask);
             }
         }
         self.prog.io_scope_key(Some((line_base, first, last)), &mut h);
@@ -1231,6 +1245,9 @@ pub struct Options {
     pub time: bool,
     /// minclif の代わりのバックエンド (Cranelift: crate::clif_backend::compile)
     pub backend: Option<Backend>,
+    /// Prefer minclif on x86-64 development builds, with the supplied
+    /// backend for functions that require SIMD.
+    pub prefer_minclif: bool,
     /// `#[cfg(feature = "..")]` で真になる feature (1 つのクレートのビルド。ワークスペースはクレートごとに CrateSpec が持つ)
     pub features: Vec<String>,
     /// The target (`--target`, x86-64 Linux by default): what `#[cfg(..)]` sees, and part of every cache key
@@ -1262,9 +1279,13 @@ pub type ModuleArchiveLinker = fn(&mut Vec<ModuleFunction>, &[ModuleData], &[Str
 
 impl Default for Options {
     fn default() -> Self {
-        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, workspace_output_root: None, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, module_archive_linker: None, component_module_writer: None, edition: 2021, cfgs: vec![], test: false, exits_after: false }
+        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, workspace_output_root: None, time: false, backend: None, prefer_minclif: false, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, module_archive_linker: None, component_module_writer: None, edition: 2021, cfgs: vec![], test: false, exits_after: false }
     }
 }
+
+// Separate cache identity for mixed x86-64 code. Both pure backends
+// keep their existing IDs, as do wasm targets.
+const MIXED_X86: u8 = 0x80;
 
 impl Options {
     /// Links objs into the executable out: the host's linker, or for another architecture its C compiler driver
@@ -1277,13 +1298,16 @@ impl Options {
         }
     }
 
-    /// The backend and target in a cache key: bit 0 the backend (Cranelift 1, minclif 0), the target above it
-    /// (x86-64 Linux 0, so its keys are as they were). wasm keeps 2 / 3
+    /// Cache identities for the pure native backends (bit 0, target above it),
+    /// mixed x86-64 development code (MIXED_X86), and wasm (2 / 3).
     pub fn backend_id(&self) -> u8 {
         // (wasm: the address checks are part of the code, so a build without them (ZUSTC_WASM_NO_ADDR_CHECK, for
         // measuring) has its own cache entries)
         if self.module_writer.is_some() {
             return if std::env::var_os("ZUSTC_WASM_NO_ADDR_CHECK").is_some() { 3 } else { 2 };
+        }
+        if self.prefer_minclif && !self.opt && self.backend.is_some() && self.target == crate::target::Target::X86_64Linux {
+            return MIXED_X86;
         }
         self.backend.is_some() as u8 | self.target.id() << 2
     }
@@ -1358,6 +1382,9 @@ pub struct CrateCtx {
     pub dep_ranges: Vec<(u32, u32, Vec<usize>, u32)>,
     /// The effective editions in the same order as `dep_ranges`, or empty when they all match this crate's edition.
     pub dep_editions: Vec<u16>,
+    /// Half-open line ranges of local dependencies whose member names
+    /// should be tracked separately from the rest of their layout.
+    pub editable_deps: Vec<(u32, u32)>,
     /// A workspace build that records the dependency bodies it leaves out (session/bodies.rs): the fingerprints of the
     /// dependencies' interface texts, in `dep_ranges`' order (None: one whose bodies are not left out)
     pub dep_fps: Option<Vec<Option<Key>>>,
@@ -1584,6 +1611,18 @@ pub struct Session {
     deferred: Vec<Box<dyn Send>>,
 }
 
+/// Checking and building can select different dependency bodies. Keep
+/// the front's dependency record and ordered summary keys with their
+/// preparation, even when prefetching before the session enters check mode.
+/// The keyed program cache and the summaries themselves are still shared.
+fn analysis_record(spec: &std::path::Path, extension: &str) -> std::path::PathBuf {
+    if spec.extension().is_some_and(|ext| ext == "check-pspec") {
+        spec.with_extension(format!("check-{extension}"))
+    } else {
+        spec.with_extension(extension)
+    }
+}
+
 /// What a workspace crate's analysis reads of its last build's, read on threads before it starts (Session::
 /// prefetch_for_analysis): the record of its preparation (spec_path), its program (prog_prefetch), its summaries
 /// (sum_prefetch)
@@ -1665,6 +1704,42 @@ impl Session {
             return Ok(0);
         }
         self.save_cache_keep(path)
+    }
+
+    /// A standalone build exits after writing the cache, so entries
+    /// read directly from disk need not be copied into the session.
+    pub fn finish_standalone_build(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        if self.opts.no_cache {
+            return Ok(0);
+        }
+        let budget = self.disk.append_budget();
+        if budget > 0 && self.used.len() >= self.disk.len() / 2 && self.fresh.len() <= budget / 9 {
+            // The CLI exits after this build. It only has to save entries
+            // changed in this invocation, without copying old blobs.
+            let mut refs = vec![];
+            let mut bytes = 10usize;
+            for &k in &self.fresh {
+                if let Some(v) = self.mem.get(&k) {
+                    bytes += 18 + v.len();
+                    if bytes > budget {
+                        break;
+                    }
+                    refs.push((k, v.as_slice()));
+                }
+            }
+            if bytes <= budget {
+                if refs.is_empty() {
+                    return Ok(0);
+                }
+                return crate::build_cache::BuildCache::append(path, &refs);
+            }
+        }
+        let mut keys: Vec<Key> = self.used.iter().copied().collect();
+        keys.sort_unstable();
+        let mut refs: Vec<(Key, &[u8])> = keys.into_iter()
+            .filter_map(|k| Some((k, self.mem.get(&k).map(|v| &v[..]).or_else(|| self.disk.get(k))?)))
+            .collect();
+        crate::build_cache::BuildCache::save_compact(path, &mut refs)
     }
 
     /// 今回使ったエントリだけを書く
@@ -1760,14 +1835,15 @@ impl Session {
     }
 
     fn get(&mut self, k: Key) -> Option<Vec<u8>> {
+        self.get_bytes(k).map(|v| v.to_vec())
+    }
+
+    fn get_bytes(&mut self, k: Key) -> Option<&[u8]> {
         if self.opts.no_cache {
             return None;
         }
         self.used.insert(k);
-        match self.mem.get(&k) {
-            Some(v) => Some(v.clone()),
-            None => self.disk.get(k).or_else(|| self.disk_check.get(k)).map(|v| v.to_vec()),
-        }
+        self.mem.get(&k).map(|v| v.as_slice()).or_else(|| self.disk.get(k)).or_else(|| self.disk_check.get(k))
     }
 
     fn put(&mut self, k: Key, v: Vec<u8>) {
@@ -1922,7 +1998,7 @@ impl Session {
         let record = std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none().then(|| spawn_record_read(path.clone()));
         let prog = (!self.opts.no_cache && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() && std::env::var_os("ZUSTC_NO_PROG_PREFETCH").is_none())
             .then(|| spawn_program_read(path.with_extension("prog"))).flatten();
-        let sums = self.sums_prefetched().then(|| self.prefetch_summaries(path.with_extension("sum-keys")));
+        let sums = self.sums_prefetched().then(|| self.prefetch_summaries(analysis_record(&path, "sum-keys")));
         self.spec_prefetch = Some(Prefetch { path, record, prog, sums });
     }
 
@@ -1942,15 +2018,22 @@ impl Session {
     /// analyze, and `then` of its analysis (when it has one), which runs beside the full preparation that verifies a
     /// predicted one, before it is waited for: with the analysis done again, it is run again of that one
     /// (settle_speculation waits for it inside `then`)
-    pub fn analyze_then<T>(&mut self, src0: &str, mut then: impl FnMut(&mut Self, &Analysis) -> T) -> (R<Analysis>, Option<T>) {
+    pub fn analyze_then<T>(&mut self, src0: &str, then: impl FnMut(&mut Self, &Analysis) -> T) -> (R<Analysis>, Option<T>) {
+        let (r, t) = self.analyze_maybe(src0, None, then);
+        (r.map(|a| a.expect("analysis required")), t)
+    }
+
+    /// Only a check with a field record can finish without a full analysis.
+    /// The usual verification and retry of speculative preparations applies.
+    fn analyze_maybe<T>(&mut self, src0: &str, mut fields: Option<&mut check_fields::Record>, mut then: impl FnMut(&mut Self, &Analysis) -> T) -> (R<Option<Analysis>>, Option<T>) {
         // (what an earlier analysis writes aside is read below)
         self.finish_writes();
         if !self.deferred.is_empty() {
             drop_aside(std::mem::take(&mut self.deferred));
         }
         let Some(path) = self.spec_path.take() else {
-            let r = self.analyze_once(src0);
-            let t = r.as_ref().ok().map(|a| then(self, a));
+            let r = self.analyze_once(src0, fields.as_deref_mut());
+            let t = r.as_ref().ok().and_then(Option::as_ref).map(|a| then(self, a));
             return (r, t);
         };
         // (what was read beside what came before, if it is this one's)
@@ -1970,7 +2053,7 @@ impl Session {
             self.prog_path = Some(p);
         }
         // (the summaries of the keys the last analysis read, decoded beside the front)
-        let keys_path = path.with_extension("sum-keys");
+        let keys_path = analysis_record(&path, "sum-keys");
         if self.sums_prefetched() {
             self.sum_prefetch = Some(pre_sums.take().unwrap_or_else(|| self.prefetch_summaries(keys_path.clone())));
             self.sum_keys_path = Some(keys_path);
@@ -1978,7 +2061,7 @@ impl Session {
         // (what was read and is not taken)
         (Prefetch { path: path.clone(), record: None, prog: pre_prog, sums: pre_sums }).join(self);
         // (what the front keeps of the dependencies' part: `<name>.front-deps`, read once)
-        let deps_path = path.with_extension("front-deps");
+        let deps_path = analysis_record(&path, "front-deps");
         self.sel.deps.on = true;
         self.sel.deps.compiler = self.cid;
         self.sel.deps.kept.clear();
@@ -1993,11 +2076,12 @@ impl Session {
             memo.spec_record_load = Some(pre_record.unwrap_or_else(|| spawn_record_read(path.clone())));
         }
         memo.spec_keep = true;
+        memo.spec_compiler = self.cid;
         memo.spec_record_path = Some(path.clone());
         let before = (self.externs.clone(), self.cfg_err.clone(), self.cfg_checked, memo.calls(), memo.expanded);
-        let mut r = self.analyze_once(src0);
+        let mut r = self.analyze_once(src0, fields.as_deref_mut());
         self.spec_open = true;
-        let mut t = r.as_ref().ok().map(|a| then(self, a));
+        let mut t = r.as_ref().ok().and_then(Option::as_ref).map(|a| then(self, a));
         self.spec_open = false;
         let waited = now_ns();
         let finished = match self.spec_settled.take() {
@@ -2020,8 +2104,8 @@ impl Session {
             (self.externs, self.cfg_err, self.cfg_checked) = (externs, cfg_err, cfg_checked);
             self.sel.prep.set_calls(calls);
             self.sel.prep.expanded = expanded;
-            r = self.analyze_once(src0);
-            t = r.as_ref().ok().map(|a| then(self, a));
+            r = self.analyze_once(src0, fields.as_deref_mut());
+            t = r.as_ref().ok().and_then(Option::as_ref).map(|a| then(self, a));
         } else if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
             let recorded = self.sel.prep.spec_new.is_some() || self.sel.prep.spec_write.is_some();
             eprintln!("prep: {}", if recorded { "recorded" } else { "not recorded" });
@@ -2204,7 +2288,7 @@ impl Session {
         if self.sel.prep.speculation_missed() { Err("internal: the predicted preparation missed".into()) } else { Ok(()) }
     }
 
-    fn analyze_once(&mut self, src0: &str) -> R<Analysis> {
+    fn analyze_once(&mut self, src0: &str, fields: Option<&mut check_fields::Record>) -> R<Option<Analysis>> {
         self.front_key = None;
         // (closures' captures by edition: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
         crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(self.edition() >= 2021));
@@ -2280,7 +2364,7 @@ impl Session {
                 }
             }
         }
-        let normalized = unicode::prepare(src0, &mut externs)?;
+        let normalized = unicode::prepare(src0, &mut externs, &mut self.sel.deps, self.ctx.own_lines as usize)?;
         let src0 = normalized.as_deref().unwrap_or(src0);
         // Without either marker, neither attribute nor macro scans can match.
         let marked = memchr::memchr2(b'#', b'!', src0.as_bytes()).is_some();
@@ -2331,6 +2415,18 @@ impl Session {
         // (a workspace crate's source: its own lines, then its dependencies' (FrontMemo::deps))
         self.sel.deps.own_lines = self.ctx.own_lines as usize;
         self.sel.deps.newlines = if self.sel.deps.on { crate::newlines::count(src0.as_bytes()) } else { 0 };
+        self.sel.deps.dependency_ends.clear();
+        if self.sel.deps.active() {
+            let mut next = self.sel.deps.own_lines + 1;
+            for &(start, end, ..) in &self.ctx.dep_ranges {
+                if start as usize != next || end <= start {
+                    self.sel.deps.dependency_ends.clear();
+                    break;
+                }
+                self.sel.deps.dependency_ends.push(end as usize - 1);
+                next = end as usize;
+            }
+        }
         let prepared = with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut());
         // (ws_source's word for this source only)
         self.sel.prep.expanded = false;
@@ -2425,7 +2521,9 @@ impl Session {
         // (the first `::` once: a source with none is not searched for `::*` or `crate::`, nor its paths for std's modules)
         let first_path = std::cell::OnceCell::new();
         let first_path = || *first_path.get_or_init(|| memchr::memmem::find(src0.as_bytes(), b"::"));
-        let modules = has_mod && src0.contains("mod ") || first_path().is_some_and(|p| memchr::memmem::find(&src0.as_bytes()[p..], b"::*").is_some())
+        let glob_path = std::cell::OnceCell::new();
+        let has_glob_path = || *glob_path.get_or_init(|| first_path().is_some_and(|p| memchr::memmem::find(&src0.as_bytes()[p..], b"::*").is_some()));
+        let modules = has_mod && src0.contains("mod ") || has_glob_path()
             || has_use && (self.edition() < 2018 && src0.contains("use ") || memchr::memmem::find(src0.as_bytes(), b"use crate::").is_some());
         let standalone = self.ctx.deps.is_empty() && self.ctx.externs.is_empty();
         let aliased_modules = standalone && !modules && has_use && src0.match_indices("self").any(|(at, name)| {
@@ -2438,7 +2536,7 @@ impl Session {
         // Search the expanded user source so that ordinary uses of Self as a type keep the fast path.
         let standalone_privacy = self.ctx.standalone_path && self.ctx.map.inputs.len() == 1 && modules && {
             let end = items[..user_src].last().map_or(0, |item| item.end);
-            (has_use && src0.contains("::*")) || src[..end].match_indices("Self").any(|(at, name)| {
+            (has_use && has_glob_path()) || src[..end].match_indices("Self").any(|(at, name)| {
                 crate::cfg::trim_trivia(&src[at + name.len()..end]).starts_with("::")
             })
         };
@@ -2466,7 +2564,7 @@ impl Session {
         let first_pub = std::cell::OnceCell::new();
         let first_pub = || *first_pub.get_or_init(|| memchr::memmem::find(src0.as_bytes(), b"pub"));
         let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy || workspace_privacy || std_paths)
-            && (std_paths || (modules || aliased_modules) && (src0.contains("::") || has_use && src0.contains("use self")) || first_pub().is_some_and(|p| has_restricted_visibility(&src0[p..]))
+            && (std_paths || (modules || aliased_modules) && (first_path().is_some() || has_use && src0.contains("use self")) || first_pub().is_some_and(|p| has_restricted_visibility(&src0[p..]))
                 || workspace_privacy && src0.contains("type ")
                 || standalone && !modules && has_use && memchr::memmem::find(src0.as_bytes(), b"trait ").is_some()
                     && memchr::memmem::find_iter(src0.as_bytes(), b"use ").any(|at| src0.as_bytes().get(at + 4).is_some_and(u8::is_ascii_uppercase))
@@ -2498,7 +2596,7 @@ impl Session {
         // at the first)
         let dep_part_cell = std::cell::OnceCell::new();
         let dep_own_lines = self.ctx.own_lines as usize;
-        let dep_part_of = || *dep_part_cell.get_or_init(|| dep_part(src0, dep_own_lines));
+        let dep_part_of = || dep_part_cell.get_or_init(|| dep_part(src0, dep_own_lines)).as_ref();
         // (E0432: a top-level `use` of a path whose first segment names nothing; the `use` items come from the item
         // split, the names they could mean from the original text)
         let mut dyn_err: Option<String> = None;
@@ -2508,7 +2606,7 @@ impl Session {
             return Err(e);
         }
         // (E0116, E0118, E0091: an inherent impl's self type, a type alias's parameters)
-        if let Some(e) = item_decl_err(&src, src0, &marks, &items[..user_src], self.ctx.deps.is_empty()) {
+        if let Some(e) = item_decl_err(&src, src0, &marks, &items[..user_src], self.ctx.deps.is_empty(), &mut self.sel.deps) {
             return Err(e);
         }
         // (the dependencies' items in a workspace crate's source: past its own lines, and not hoisted out of them. The
@@ -2563,7 +2661,7 @@ impl Session {
             if let Some(e) = duplicate_import(src0, &src, &items[..user_src]) {
                 // A glob can make an unresolved import look like a duplicate
                 // in the wrong namespace. Resolve the import first.
-                if src0_toks.is_none() || !src0.contains("::*") {
+                if src0_toks.is_none() || !has_glob_path() {
                     return Err(e);
                 }
                 import_conflict = Some(e);
@@ -2674,6 +2772,11 @@ impl Session {
         let mut tm = Timer { on: std::env::var_os("ZUSTC_PROF").is_some(), last: now_ns(), start: now_ns() };
         if let Some(p) = std::env::var_os("ZUSTC_DUMP_SRC") {
             let _ = std::fs::write(p, &src);
+        }
+        if let Some(record) = fields
+            && record.observe(self, as_written, &src, &items, macro_spans_key)
+        {
+            return Ok(None);
         }
         let cid = self.cid;
         let mut n_parsed = 0;
@@ -3996,6 +4099,23 @@ impl Session {
                 if self_outlives_trivially(t, src.get(items[h as usize].start..items[h as usize].end).unwrap_or("")) {
                     continue;
                 }
+                // (a where clause that the trait's declarations give: jni's `where <E as Reference>::Kind<'env>: 'env`,
+                // whose `type Kind<'local>: .. + 'local;` bounds every Kind by its own lifetime)
+                let assoc_decls = |tr: Option<&str>, a: &str| {
+                    let of = |d: &&crate::lexer::SrcItem| {
+                        let crate::lexer::ItemKind::TraitMember(th) = d.kind else { return None };
+                        let decl_tr = sums.get(th as usize).and_then(|s| s.trait_decl.as_deref())?;
+                        let dt = src.get(d.start..d.end).unwrap_or("");
+                        let r = dt.trim_start().strip_prefix("type ")?.trim_start();
+                        (r.starts_with(a) && !r[a.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')).then_some((decl_tr, dt))
+                    };
+                    let all: Vec<(&str, &str)> = items[..user_src].iter().filter_map(|d| of(&d)).collect();
+                    let named: Vec<&str> = all.iter().filter(|(t, _)| Some(*t) == tr).map(|&(_, d)| d).collect();
+                    if named.is_empty() { all.into_iter().map(|(_, d)| d).collect() } else { named }
+                };
+                if gat_where_from_declared_bounds(t, assoc_decls) {
+                    continue;
+                }
                 let decl = items[..user_src].iter().find(|d| {
                     matches!(d.kind, crate::lexer::ItemKind::TraitMember(th) if sums.get(th as usize).and_then(|s| s.trait_decl.as_deref()) == Some(tr))
                         && src.get(d.start..d.end).unwrap_or("").trim_start().strip_prefix("type ").is_some_and(|r| {
@@ -4518,8 +4638,18 @@ impl Session {
         // Hoisted items belong to the crate where they were written.
         let ol = self.ctx.own_lines as usize;
         let dependency_items = if ol == 0 { &[][..] } else { ext_items.as_slice() };
+        // Like the current crate, a path dependency can change during
+        // development. Limit the extra member index to these definitions.
+        // Hoisted items outside an interface retain their full text key.
+        let editable: Vec<bool> = if self.ctx.editable_deps.is_empty() {
+            Vec::new()
+        } else {
+            items[..user].iter().map(|it| it.shape.is_some() &&
+                self.ctx.editable_deps.iter().any(|&(a, b)| a <= it.line as u32 && (it.line as u32) < b)
+            ).collect()
+        };
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
-        let prog_fp = (self.prog_keep.is_some() || self.prog_path.is_some()).then(|| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items, self.opts.target));
+        let prog_fp = (self.prog_keep.is_some() || self.prog_path.is_some()).then(|| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items, &editable, self.opts.target));
         let kept = match (&self.prog_keep, prog_fp) {
             (Some(ProgKeep { prog: Some((fp, p)), .. }), Some(f)) if *fp == f => Some(p.clone()),
             _ => None,
@@ -4551,7 +4681,9 @@ impl Session {
             (None, Some(p), Some(k)) => {
                 let read = decode_program(p, k).map(|p| (p, "read here"));
                 // (the other slot)
-                let read = read.or_else(|| decode_program(&prog2_path(p), k).map(|p| (p, "read here (the previous)")));
+                let read = if self.ctx.standalone_path { read } else {
+                    read.or_else(|| decode_program(&prog2_path(p), k).map(|p| (p, "read here (the previous)")))
+                };
                 if std::env::var_os("ZUSTC_PROG_CACHE_LOG").is_some() {
                     eprintln!("program: {}", read.as_ref().map_or("built", |r| r.1));
                 }
@@ -4562,7 +4694,7 @@ impl Session {
         let built = kept.is_none();
         let mut prog = match kept {
             Some(p) => p,
-            None => Program::build_for_crate(&items, &mut sums, need_main, user, edition, layout_lints, item_editions, dependency_items, self.opts.target)
+            None => Program::build_with_editable_deps(&items, &mut sums, need_main, user, edition, layout_lints, item_editions, dependency_items, &editable, self.opts.target)
                 .map_err(|e| {
                     // An invalid constant can block signature evaluation before the
                     // full escape check runs. A literal is always a temporary.
@@ -5005,7 +5137,7 @@ impl Session {
                 let part = dep_part_of();
                 let end = part.map_or(src0.len(), |p| p.at);
                 hash.add(&crate::key::text_key(&src0.as_bytes()[..end]));
-                hash.add(&part.map(|p| p.key));
+                hash.add(&part.map(|p| p.whole.key));
                 hash.add(&self.ctx.lib);
                 hash.add(&crates);
                 hash.add(&imported_traits);
@@ -5020,7 +5152,7 @@ impl Session {
                 }
             }
         }
-        if !self.ctx.dep_ranges.is_empty() && !prog.blanket_all.is_empty() {
+        if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || !prog.overloads.is_empty()) {
             prog.defer_blanket_imports(src0, self.ctx.lib.as_deref(), &crates, &self.ctx.dep_ranges);
         }
         let scoped_blankets = prog.has_scoped_blanket_methods();
@@ -5042,7 +5174,7 @@ impl Session {
         // ppmd-rust's `self.mem.stamp(n)` of its ppmd7's and ppmd8's private `trait Records` in zip's program)
         if let Some(dep) = dep_part_of() {
             let toks = src0_toks.or_else(|| src0_tok_cell.get().map(|tokens| tokens.as_slice()));
-            let mut deps = self.dep_trait_scopes(src0, &dep, toks);
+            let mut deps = self.dep_trait_scopes(src0, dep, toks);
             if !deps.is_empty() {
                 for (lo, hi, _) in &mut deps {
                     *lo += dep.lines;
@@ -5053,7 +5185,7 @@ impl Session {
         }
         prog.set_hoisted_trait_scopes(if marks.is_empty() { "" } else { &src }, &items);
         if prog.os_string_into_vec.is_some() {
-            let scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "os_string_ext scopes", lexer::os_string_ext_scopes);
+            let scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("os_string_ext scopes", lexer::os_string_ext_scopes));
             if scopes.iter().any(|&(_, _, mask)| mask != 0) {
                 prog.os_string_ext_scopes = scopes;
                 prog.os_string_ext_hoists.clone_from(&marks);
@@ -5476,7 +5608,7 @@ impl Session {
             prog.future_collision_lints = future_collision_lints(scopes, warn_denied);
             prog.deny_future_prelude_collision = prog.future_collision_lints.iter().any(|scope| scope.2 != 0);
             if prog.deny_future_prelude_collision && src0.contains("use") && (src0.contains("future") || src0.contains("rust_2024")) {
-                prog.future_imports = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "future import scopes", lexer::future_import_scopes);
+                prog.future_imports = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("future import scopes", lexer::future_import_scopes));
             }
         }
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
@@ -5507,14 +5639,23 @@ impl Session {
             let start = it.end - rest.len();
             // A block import was qualified before hoisting. It cannot make an
             // unqualified variant visible to a sibling block or another function.
+            // (but the lexer qualifies only the variants of the program's own enums: a block's glob of a std enum's,
+            //  bigdecimal's `fn f() { use stdlib::num::FpCategory::*; match n.classify() { Normal | Zero => .. } }`,
+            //  stays a leaf, for which of std's enums sharing the variant's name, `Component::Normal`, it names)
             let line_start = src[..it.start].rfind('\n').map_or(0, |i| i + 1);
-            if src[line_start..it.start].starts_with(crate::prep::HOIST_MARK) { continue; }
+            let hoisted = src[line_start..it.start].starts_with(crate::prep::HOIST_MARK);
+            if hoisted && !src[start..it.end].contains("::*") { continue; }
             let tree = src[start..it.end].as_bytes();
             let toks = lexer::tokenize(tree);
             let close = delimiter_ends(tree, &toks);
             let mut leaves = Vec::new();
             use_tree_names(tree, &toks, &close, 0, &mut Vec::new(), &mut leaves);
             for (alias, path, _, module_only) in leaves {
+                // (a `use` through std's str or char module, which a path through a module of the program's may then
+                // name, `m::str::from_utf8` of `mod m { pub use core::{str, char}; }` (bigdecimal's `stdlib`): fn_by_p)
+                for seg in path.iter().chain([&alias]) {
+                    prog.float_mod_uses |= match *seg { b"str" => 4, b"char" => 8, _ => 0 };
+                }
                 if module_only { continue; }
                 let (owner, name) = if alias == b"*" {
                     (path.last(), alias)
@@ -5524,6 +5665,15 @@ impl Session {
                 let Some(owner) = owner.and_then(|o| std::str::from_utf8(o).ok()) else { continue };
                 let upper = owner.starts_with(|c: char| c.is_ascii_uppercase());
                 let is_enum = || prog.struct_index.get(owner).is_some_and(|&id| prog.structs[id as usize].is_enum);
+                if hoisted {
+                    let std_enum = prog.struct_index.get(owner).is_some_and(|&id| {
+                        prog.structs[id as usize].is_enum && prog.struct_item.get(id as usize).is_some_and(|&item| item >= prog.prelude_from)
+                    });
+                    if alias == b"*" && std_enum {
+                        prog.use_leaves.push((owner.to_owned(), "*".to_owned()));
+                    }
+                    continue;
+                }
                 if !upper && !is_enum() { continue; }
                 prog.use_prefixes.push(owner.to_owned());
                 if alias == name {
@@ -5590,7 +5740,7 @@ impl Session {
                 continue;
             }
             // (the tree after `std::`: `fs::{a, b}`, or a group of modules, `{fs::{remove_file, File}, env::var}` (cc))
-            if !["fs", "env", "future", "iter", "catch_unwind", "assert_unchecked", "io"].iter().any(|m| rest.contains(m)) {
+            if !["fs", "env", "future", "iter", "catch_unwind", "assert_unchecked", "io", "is_separator", "process"].iter().any(|m| rest.contains(m)) {
                 continue;
             }
             let mut leaves = Vec::new();
@@ -5603,6 +5753,9 @@ impl Session {
                 let [module, orig] = path.as_slice() else { continue };
                 if !matches!(module.as_str(), "fs" | "env" | "future" | "iter")
                     && !matches!((module.as_str(), orig.as_str()), ("panic", "catch_unwind") | ("hint", "assert_unchecked"))
+                    // (and std::path's and std::process's free fns the prelude has under its own names: globset's
+                    // `use std::path::{Path, is_separator};` and `c.map_or(true, is_separator)`)
+                    && !matches!((module.as_str(), orig.as_str()), ("path", "is_separator") | ("process", "id"))
                 {
                     continue;
                 }
@@ -5632,7 +5785,7 @@ impl Session {
                 })
                 .collect::<Vec<u32>>()
         };
-        if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || has_unit_impl || !prog.non_exhaustive.is_empty()) {
+        if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || scoped_blankets || has_unit_impl || !prog.non_exhaustive.is_empty()) {
             prog.item_crate = item_crates();
         }
         // (and, for any blanket method, the crates that see the trait it is of: a dependency's body does not call the
@@ -5737,6 +5890,11 @@ impl Session {
                 if float_paths {
                     for w in words {
                         prog.float_mod_uses |= match w { "f32" => 1, "f64" => 2, _ => 0 };
+                        // (and the float consts it names, and a `consts` of a glob, which a module's `super::LOG2_10`
+                        // reads (acg's value paths), and the consts acg's float_const_name gives by their names)
+                        if float_paths && !self.checking && (w == "consts" || crate::ast_infer::std_float_const(w)) {
+                            prog.use_names.insert(w.to_string());
+                        }
                     }
                 }
             }
@@ -5771,7 +5929,7 @@ impl Session {
                 memchr::memchr2(b'*', b'/', tree.as_bytes()).is_some() || tree.contains("Write") || tree.contains("__FWr")
             });
             if may_import {
-                prog.fmt_write_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt write scopes", lexer::fmt_write_scopes);
+                prog.fmt_write_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("fmt write scopes", lexer::fmt_write_scopes));
             }
             if prog.fmt_write_scopes.iter().all(|s| s.2 == 0) {
                 prog.fmt_write_scopes.clear();
@@ -5784,7 +5942,7 @@ impl Session {
         if may_use(b".fmt") {
             prog.fmt_imports = fmt_imports(&src, decls());
             if prog.fmt_imports != 0 {
-                prog.fmt_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt trait scopes", lexer::fmt_trait_scopes);
+                prog.fmt_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Formatting);
                 // Local impls are hoisted past the original source. Keep the
                 // imports at their definition, including scopes inside the
                 // impl, instead of falling back to every module's imports.
@@ -5817,13 +5975,30 @@ impl Session {
             prog.op_imports = bits & 0x0fff;
             prog.index_imports = bits >> 12 & 3;
         }
+        if may_use(b"type_id") && may_use(b"any") && prog.has_receiver_competition("type_id") {
+            prog.any_import_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("any import scopes", lexer::any_import_scopes));
+            prog.trait_import_item_cols.clone_from(&item_cols);
+            if prog.item_lines.is_empty() {
+                prog.item_lines = items.iter().map(|it| it.line as u32).collect();
+            }
+            prog.trait_import_hoists.clone_from(&marks);
+        }
         // (and whether they bring std's Borrow into scope, for `x.borrow()` by std's impls: only when the program
         // calls a `borrow`)
         if may_use(b"borrow") {
             let imports = borrow_imports(&src, decls());
             prog.borrow_imported = imports & 1 != 0;
+            // (the scopes are asked only of a `.borrow()` call: none for serde_json's `use core::borrow::Borrow;`, which
+            // is for its bounds)
+            if prog.borrow_imported && match dep_part_of() {
+                Some(dep) => has_borrow_call(&src0.as_bytes()[..dep.at]) || self.dep_part_has(src0, dep, "borrow calls", has_borrow_call),
+                None => has_borrow_call(&sb[..user_end]),
+            } {
+                prog.borrow_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("borrow scopes", lexer::borrow_scopes));
+                prog.trait_import_hoists.clone_from(&marks);
+            }
             if imports & 2 != 0 && may_use(b"borrow_mut") {
-                prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow_mut scopes", lexer::borrow_mut_scopes);
+                prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("borrow_mut scopes", lexer::borrow_mut_scopes));
                 prog.trait_import_hoists.clone_from(&marks);
             }
             // Only an explicit `Borrow::<T>::borrow` needs the lexical name scopes.
@@ -7051,9 +7226,12 @@ impl Session {
             eprintln!("refs memo of {}: disk {}, kept {}, missed {missed}, items {}", self.ctx.lib.as_deref().unwrap_or("-"), disk_key.is_some(), memo.as_ref().map_or(0, |m| m.1.len()), prog.item_of.len());
         }
         match (memo, disk_key) {
-            // (written again when an item's refs were made or one kept is no item's now)
+            // On small edits the packed base still provides almost all
+            // lookups. Leave that table in place, recomputing a miss by
+            // item hash, instead of serializing the entire table each time.
             (Some((_, rest)), Some(k)) => {
-                if missed > 0 || rest.len() > 0 {
+                let changed = missed + rest.len();
+                if changed > 0 && (self.disk.append_budget() == 0 || changed > first_of.len() / 16) {
                     self.put(k, encode_refs_memo(&first_of, [&refs, &srefs, &crefs]));
                 }
             }
@@ -7099,13 +7277,20 @@ impl Session {
         });
         let imported_try_into = legacy_try_into && prog.use_names.contains("TryInto");
         let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty() || !prog.borrow_mut_scopes.is_empty()
-            || !prog.borrow_name_scopes.is_empty() || deferred_trait_import_key.is_some() || scoped_io_methods
+            || !prog.borrow_scopes.is_empty()
+            || !prog.any_import_scopes.is_empty() || !prog.borrow_name_scopes.is_empty() || deferred_trait_import_key.is_some() || scoped_io_methods
             || blanket_check_key.is_some() || imported_try_into).then(|| {
             let mut hash = KeyHasher::new();
             hash.add(&has_no_implicit_prelude);
             hash.add(&prog.trait_import_scopes);
+            if !prog.any_import_scopes.is_empty() {
+                hash.add(&prog.any_import_scopes);
+            }
             if !prog.borrow_mut_scopes.is_empty() {
                 hash.add(&prog.borrow_mut_scopes);
+            }
+            if !prog.borrow_scopes.is_empty() {
+                hash.add(&prog.borrow_scopes);
             }
             if !prog.borrow_name_scopes.is_empty() {
                 hash.add(&prog.borrow_name_scopes);
@@ -7184,7 +7369,7 @@ impl Session {
             // (freed beside what follows: thousands of them, each of many parts)
             self.drop_later(sums);
         }
-        Ok(a)
+        Ok(Some(a))
     }
 }
 
@@ -8053,6 +8238,7 @@ fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::
         prog.opaque_return_bounds.entry(id).or_insert(bounds);
     }
     let Some(r @ crate::parse::Ty::Impl(bs)) = ret else { return };
+    prog.record_path_iterator(id, bs);
     prog.opaque_shown.entry(id).or_insert_with(|| crate::parse::ty_text(r));
     // (a result that captures no lifetime of the caller's: Program::opaque_static, as the fn's summary has it)
     let st = crate::regions::opaque_static_code(bs);
@@ -12060,6 +12246,117 @@ fn param_binding_error(prog: &Program, id: u32, env: &[(Ty, Vec<String>)], t: Ty
     None
 }
 
+/// rustc's error at the signature of a generic fn whose value is a call of a trait's method declared `-> impl Tr`
+/// through one of its type parameters, `E::name(1u8)` with `E: E2` and `fn name<D: Display>(d: D) -> impl Display;`:
+/// the hidden type is the method's hidden associated type (ast_summary's RPITIT_PREFIX) whatever the instance, and its
+/// traits are the bounds the declaration writes. A std trait of the fn's `impl` that they do not give (by their
+/// supertraits; one zustc does not know gives it) is E0277, "`impl Display` is not an iterator"; an `Item` of the fn's
+/// `Iterator<Item = X>` that the declaration's `Iterator<Item = Y>` gives another value, X and Y each of primitive types
+/// and references (not of the method's or the fn's parameters, lifetimes aside), E0271. The traits asked are std's that
+/// no blanket impl gives another trait's type (not `ToString` of `impl Display`), not the program's
+fn rpitit_param_error(prog: &Program, f: &ItemFn, sig: &crate::program::FnSig, at: &str) -> Option<String> {
+    const ASKED: [&str; 13] = ["Iterator", "DoubleEndedIterator", "ExactSizeIterator", "Display", "Debug", "Clone", "Copy", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Default"];
+    let Some(crate::parse::Ty::Impl(bs)) = &f.sig.ret else { return None };
+    let Some(Stmt::Expr(Expr::Call(callee, _), false)) = f.block.stmts.last() else { return None };
+    let Expr::Path(None, p) = callee.as_ref() else { return None };
+    if p.global || p.segs.len() != 2 || !p.segs[0].args.is_empty() || p.segs[0].fn_args.is_some() {
+        return None;
+    }
+    let (param, m) = (p.segs[0].name.as_str(), p.segs[1].name.as_str());
+    let (_, bounds) = sig.generics.iter().find(|g| g.0 == param)?;
+    let base = |b: &str| -> String {
+        let n = b.split('<').next().unwrap_or(b).trim();
+        n.rsplit("::").next().unwrap_or(n).to_string()
+    };
+    // (the one trait among the parameter's bounds with a method m)
+    let mut found = None;
+    for b in bounds {
+        let tr = base(b);
+        if prog.traits.get(tr.as_str()).into_iter().flatten().any(|&d| prog.names[d as usize].rsplit("::").next().and_then(|n| n.split('#').next()) == Some(m)) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(tr);
+        }
+    }
+    let decl = prog.assoc_bounds.get(&(found?, format!("{}{m}", crate::types::RPITIT_PREFIX)))?;
+    let names = crate::ast_summary::bound_names(bs).ok()?;
+    // (as rustc shows it: `impl Display`, without the Sized that ast_summary puts last, a reference's type after its
+    // `&` and without its lifetime, `&u32` of `& 'a u32`)
+    let tidy = |x: &str| -> String {
+        let t = crate::traits::bound_text(x).replace("? ", "?").replace(" (", "(").replace("( ", "(").replace(" )", ")");
+        let mut out = String::with_capacity(t.len());
+        let mut rest = t.as_str();
+        while let Some(k) = rest.find("& ") {
+            out.push_str(&rest[..=k]);
+            rest = &rest[k + 2..];
+            if let Some(l) = rest.strip_prefix('\'') {
+                let end = l.find(|c: char| !(c.is_alphanumeric() || c == '_')).unwrap_or(l.len());
+                rest = l[end..].trim_start();
+            }
+        }
+        out.push_str(rest);
+        out
+    };
+    let written: Vec<String> = decl.iter().filter(|d| !d.starts_with('\'') && d.as_str() != "Sized").map(|x| tidy(x)).collect();
+    let shown = format!("impl {}", if written.is_empty() { "Sized".to_string() } else { written.join(" + ") });
+    for b in &names {
+        let tr = base(b);
+        if !ASKED.contains(&tr.as_str()) || prog.tdb.user.contains(tr.as_str()) {
+            continue;
+        }
+        if !decl.iter().any(|d| prog.bound_implies(d, &[tr.as_str()], true, 0)) {
+            return Some(format!("{at}{} (E0277)", crate::traits::not_held(&shown, &tr)));
+        }
+    }
+    // (a bound's tokens, lifetimes left out: `Iterator < Item = & 'a u8 >` is `Iterator < Item = & u8 >`)
+    let tokens = |b: &str| -> Vec<String> {
+        let mut v: Vec<String> = vec![];
+        let cs: Vec<char> = b.chars().collect();
+        let mut k = 0;
+        while k < cs.len() {
+            let c = cs[k];
+            if c.is_whitespace() {
+                k += 1;
+            } else if c == '\'' || c.is_alphanumeric() || c == '_' {
+                let start = k;
+                k += 1;
+                while k < cs.len() && (cs[k].is_alphanumeric() || cs[k] == '_') {
+                    k += 1;
+                }
+                if c != '\'' {
+                    v.push(cs[start..k].iter().collect());
+                }
+            } else {
+                v.push(c.to_string());
+                k += 1;
+            }
+        }
+        v
+    };
+    // (the value of `Item` a bound of an iterator trait binds alone: its tokens, of primitive types and references)
+    let item = |b: &str| -> Option<Vec<String>> {
+        let t = tokens(b);
+        if t.len() < 6 || !matches!(t[0].as_str(), "Iterator" | "DoubleEndedIterator" | "ExactSizeIterator") || t[1] != "<" || t[2] != "Item" || t[3] != "=" || t.last()? != ">" {
+            return None;
+        }
+        let v = &t[4..t.len() - 1];
+        let plain = |x: &String| matches!(x.as_str(), "&" | "mut" | "str" | "bool" | "char" | "String" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "f32" | "f64");
+        (v.iter().all(plain) && v.last().is_some_and(|x| x != "&" && x != "mut")).then(|| v.to_vec())
+    };
+    let show = |v: &[String]| v.iter().map(|x| if x == "mut" { "mut ".to_string() } else { x.clone() }).collect::<String>();
+    let declared: Vec<Vec<String>> = decl.iter().filter_map(|d| item(d)).collect();
+    let [given] = declared.as_slice() else { return None };
+    for b in &names {
+        if let Some(want) = item(b)
+            && &want != given
+        {
+            return Some(format!("{at}expected `{shown}` to be an iterator that yields `{}`, but it yields `{}` (E0271)", show(&want), show(given)));
+        }
+    }
+    None
+}
+
 /// A type's text with each projection's trait written without its bindings: `<T as Pair<Left = u8>>::Right` is
 /// `<T as Pair>::Right` (a trait's arguments other than bindings kept: `<T as Tr<u8, A = u16>>::B` is `<T as Tr<u8>>::B`)
 fn projection_traits_unbound(s: &str) -> String {
@@ -12685,9 +12982,18 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
             .filter(|&t| !prog.has_param(t) && !has_hole_ty(t))?;
         Some((t, env))
     };
+    // (whether a trait of the program declares a method `-> impl Tr` of a hidden associated type, rpitit_param_error)
+    let rpitit = prog.assoc_bounds.keys().any(|(_, n)| n.starts_with(crate::types::RPITIT_PREFIX));
     for &id in &prog.opaque {
         let sig = &prog.sigs[id as usize];
         let Some(ii) = prog.item_of[id as usize].map(|i| i as usize).filter(|&i| i < items.len() && !ext.get(i).is_some_and(|&e| e)) else { continue };
+        if rpitit && sig.is_generic()
+            && whole_word(&blank_comments(src.get(items[ii].start..items[ii].end).unwrap_or("")), "return").is_none()
+            && let Some(f) = parse_fn(src, &items[ii])?
+            && let Some(e) = rpitit_param_error(prog, &f, sig, &format!("{}:1: ", items[ii].line))
+        {
+            return Ok(Some(e));
+        }
         // (the fn's syntax, once parsed for placeholder_hidden)
         let mut parsed = None;
         let mut env = vec![];
@@ -17661,18 +17967,22 @@ fn prog_disk_key(prog_fp: Key, cid: Key, opts: &Options) -> Key {
     h.finish()
 }
 
-const PROGRAM_MAGIC: &[u8] = b"zust-program\n";
+const PROGRAM_MAGIC: &[u8] = b"zust-program-2\n";
 
-/// A program as kept on disk: PROGRAM_MAGIC, its key (prog_disk_key), and its PEnc encoding
+/// A program as kept on disk: PROGRAM_MAGIC, its key (prog_disk_key), its PEnc encoding and a checksum
 fn encode_program(key: Key, prog: &Program) -> Vec<u8> {
     let mut w = Vec::with_capacity(1 << 20);
     w.extend_from_slice(PROGRAM_MAGIC);
     w.extend_from_slice(&key.to_le_bytes());
     crate::penc::PEnc::penc(prog, &mut w);
+    let sum = crate::key::text_key(&w);
+    w.extend_from_slice(&sum.to_le_bytes());
     w
 }
 
 fn read_program(b: &[u8], key: Key) -> Option<Program> {
+    let (b, sum) = b.split_at_checked(b.len().checked_sub(16)?)?;
+    if sum != crate::key::text_key(b).to_le_bytes() { return None; }
     let rest = b.strip_prefix(PROGRAM_MAGIC)?;
     let (k, rest) = rest.split_at_checked(16)?;
     if k != key.to_le_bytes() {
@@ -17729,7 +18039,7 @@ fn decode_any_program(path: &std::path::Path) -> Option<(Key, Program)> {
 /// without its doc attributes, or its summary's for an fn, whose body the build does not read), the items' kinds, and which items are on the same
 /// line (an item's line is read only for an error's place, and to tell impls of a trait on one line apart:
 /// `unbounded_blankets`); and the build's options
-fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool], target: crate::target::Target) -> Key {
+fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool], editable: &[bool], target: crate::target::Target) -> Key {
     let mut h = KeyHasher::new();
     h.add(&iface_fp);
     h.add(&items.len());
@@ -17739,6 +18049,7 @@ fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, editi
     h.add(&deny_bare);
     h.add(&allow_overflowing_literals);
     h.add(&ext_items);
+    h.add(editable);
     h.add(&target.id());
     let mut first: FxMap<usize, u32> = FxMap::default();
     // (each item's kind, owner and the first item of its line, hashed at once: tens of thousands of items)
@@ -24004,7 +24315,7 @@ impl Session {
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
-        let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty();
+        let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty() || !a.prog.borrow_scopes.is_empty();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
             if !a.prog.fmt_write_scopes.is_empty() && item < pf
                 && a.src[a.items[item].start..a.items[item].end].contains("write")
@@ -24040,6 +24351,7 @@ impl Session {
                     || scalar_scopes && a.prog.may_call_scoped_scalar_method(source)
                     || io_scopes && a.prog.may_call_scoped_io_method(source)
                     || borrow_scopes && source.contains("borrow")
+                    || !a.prog.any_import_scopes.is_empty() && source.contains("type_id")
                 {
                     match a.item_trait_scope_key(item) {
                         Some(k) => h.add(&k),
@@ -24145,7 +24457,12 @@ impl Session {
             if ii < pf && !a.prog.capture_migration_lints.is_empty() {
                 h.add(&a.prog.capture_migration_lints);
             }
-            if ii < pf && !a.prog.deny_unused_alloc.is_empty() {
+            // unused_allocation only diagnoses a method on a Box::new
+            // expression. Moving a lint scope below an unrelated edit
+            // must not invalidate every instantiated dependency body.
+            if ii < pf && !a.prog.deny_unused_alloc.is_empty()
+                && (inlines || item_names("new") || consts_name("new"))
+            {
                 h.add(&a.prog.deny_unused_alloc);
             }
             if ii < pf && !a.prog.unsafe_op_lints.is_empty() {
@@ -24757,11 +25074,35 @@ fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
 }
 
 fn lint_attrs_in_group(text: &str, n: &str, group: &str) -> Vec<(usize, usize, u8, u8)> {
+    let mut out = vec![];
+    visit_lint_attrs(text, |a| {
+        if let Some(scope) = a.scope(text, n, group) {
+            out.push(scope);
+        }
+    });
+    out
+}
+
+struct LintAttribute {
+    at: usize,
+    after: usize,
+    outer: bool,
+    attr: String,
+}
+
+impl LintAttribute {
+    fn scope(&self, text: &str, name: &str, group: &str) -> Option<(usize, usize, u8, u8)> {
+        let (level, names) = lint_attr_in_group(&self.attr, name, group)?;
+        let end = if self.outer { text.len() } else { scope_end(text.as_bytes(), self.after) };
+        Some((self.at, end, level, names))
+    }
+}
+
+fn visit_lint_attrs(text: &str, mut visit: impl FnMut(LintAttribute)) {
     let b = text.as_bytes();
     // Attributes commonly precede a long function body. A literal
     // or comment may hide the last hash, but cannot add a later one.
-    let Some(last) = memchr::memrchr(b'#', b) else { return Vec::new() };
-    let mut out = vec![];
+    let Some(last) = memchr::memrchr(b'#', b) else { return };
     let (mut i, mut outer) = (0, true);
     while i <= last {
         // (a literal ends the item's own attributes; a comment does not)
@@ -24779,11 +25120,10 @@ fn lint_attrs_in_group(text: &str, n: &str, group: &str) -> Vec<(usize, usize, u
         let Some(close) = attr_close(b, at + 1) else { break };
         i = close + 1;
         let attr: String = text[at + 2..close].chars().filter(|c| !c.is_whitespace()).collect();
-        if let Some((level, names)) = lint_attr_in_group(&attr, n, group) {
-            out.push((at, if outer { b.len() } else { scope_end(b, i) }, level, names));
+        if lint_arguments(&attr).is_some() {
+            visit(LintAttribute { at, after: i, outer, attr });
         }
     }
-    out
 }
 
 /// The opening bracket of an attribute at `#` and whether the attribute is inner.
@@ -24872,14 +25212,19 @@ fn names_lint_raising(text: &str, n: &str) -> bool {
     })
 }
 
-fn lint_attr_in_group(attr: &str, n: &str, group: &str) -> Option<(u8, u8)> {
+fn lint_arguments(attr: &str) -> Option<(&str, &str)> {
     let (name, rest) = attr.split_once('(')?;
     let name = name.strip_prefix("r#").unwrap_or(name);
     if !matches!(name, "allow" | "expect" | "warn" | "deny" | "forbid") {
         return None;
     }
+    Some((name, rest.strip_suffix(')')?))
+}
+
+fn lint_attr_in_group(attr: &str, n: &str, group: &str) -> Option<(u8, u8)> {
+    let (name, rest) = lint_arguments(attr)?;
     // A reason is a separate meta item and its string can contain arbitrary commas.
-    let lints: Vec<&str> = attr_entries(rest.strip_suffix(')')?).into_iter()
+    let lints: Vec<&str> = attr_entries(rest).into_iter()
         .map(|lint| lint.strip_prefix("r#").unwrap_or(lint))
         .filter(|lint| *lint == n || *lint == group || *lint == "warnings")
         .collect();
@@ -24913,14 +25258,23 @@ fn lint_source_scopes_in(src: &str, name: &str, group: &str) -> Option<Vec<crate
     lint_scopes_with_items(src, name, group, &LintItems::new())
 }
 
-type LintItems = std::cell::OnceCell<Option<(Vec<SrcItem>, Vec<usize>)>>;
+// A dependency interface can be one large module. Many lint groups
+// inspect the same module, so scan its attributes at most once. Leave
+// the lint-specific matching and scope calculation lazy.
+struct LintItem {
+    start: usize,
+    end: usize,
+    inner: bool,
+    attrs: std::cell::OnceCell<Vec<LintAttribute>>,
+}
+
+type LintItems = std::cell::OnceCell<Option<(Vec<LintItem>, Vec<usize>)>>;
 
 // Each input has different offsets. Keep its index local to the
 // analysis, also for groups that need the whole source as a fallback.
 #[derive(Default)]
 struct LintIndexes {
     own: LintItems,
-    dependencies: LintItems,
     whole: LintItems,
 }
 
@@ -24932,7 +25286,13 @@ fn lint_scopes_with_items(src: &str, name: &str, group: &str, index: &LintItems)
         return Some(vec![]);
     }
     let (items, lines) = index.get_or_init(|| {
-        Some((crate::lexer::split(src).ok()?, crate::session::line_starts(src)))
+        let items = crate::lexer::split(src).ok()?.into_iter().map(|item| LintItem {
+            start: item.start,
+            end: item.end,
+            inner: item.kind == crate::lexer::ItemKind::InnerAttr,
+            attrs: std::cell::OnceCell::new(),
+        }).collect();
+        Some((items, crate::session::line_starts(src)))
     }).as_ref()?;
     let position = |offset| {
         let line = lines.partition_point(|&start| start <= offset);
@@ -24944,7 +25304,7 @@ fn lint_scopes_with_items(src: &str, name: &str, group: &str, index: &LintItems)
         if !text.contains(name) && !text.contains("warnings") && (group.is_empty() || !text.contains(group)) {
             continue;
         }
-        if item.kind == crate::lexer::ItemKind::InnerAttr {
+        if item.inner {
             if let Some((open, true)) = attribute_open(text.as_bytes(), 0)
                 && let Some(close) = attr_close(text.as_bytes(), open)
             {
@@ -24954,7 +25314,12 @@ fn lint_scopes_with_items(src: &str, name: &str, group: &str, index: &LintItems)
                 }
             }
         } else {
-            scopes.extend(lint_attrs_in_group(text, name, group).into_iter().map(|(start, end, level, names)| {
+            let attrs = item.attrs.get_or_init(|| {
+                let mut attrs = vec![];
+                visit_lint_attrs(text, |a| attrs.push(a));
+                attrs
+            });
+            scopes.extend(attrs.iter().filter_map(|a| a.scope(text, name, group)).map(|(start, end, level, names)| {
                 (position(item.start + start), position(item.start + end), level, names)
             }));
         }
@@ -24962,31 +25327,162 @@ fn lint_scopes_with_items(src: &str, name: &str, group: &str, index: &LintItems)
     Some(scopes)
 }
 
-/// A workspace crate's source as ws_source makes it: the crate's own lines, then its dependencies' interfaces, each a
-/// `pub mod` (where they start, the lines before them and their text's key). A whole-text scan whose result is the own
-/// part's and the dependencies' put together (Session::lint_scopes_by_part, Session::use_scopes_by_part) reads the
-/// dependencies' part once: its result is kept by its key, as the part is the same at each build of the crate.
-/// `ZUSTC_DEP_PART_VERIFY=1`: each such result is compared with the scan of the whole source
-#[derive(Clone, Copy)]
-struct DepPart {
-    at: usize,
-    lines: u32,
-    key: Key,
+#[test]
+fn indexed_lint_attributes_keep_scopes_across_groups() {
+    let src = r##"pub mod dep {
+    // #[deny(warnings)]
+    #[doc = "#[forbid(unused_variables)]"]
+    #[r#allow(unused, reason = "x, ]")]
+    pub fn f() {
+        let s = "#[warn(warnings)]";
+        /* 🐈 */ #[deny(non_snake_case)] let Name = 0;
+        #[forbid(r#unused_variables)] let x = 0;
+    }
+    #[warn(warnings)]
+    pub fn g() {}
+}"##;
+    let index = LintItems::new();
+    for (name, group, expected) in [
+        ("unused_variables", "unused", vec![(0, 1), (2, 1), (0, 6)]),
+        ("non_snake_case", "nonstandard_style", vec![(1, 1), (0, 6)]),
+        ("unused_imports", "unused", vec![(0, 1), (0, 6)]),
+    ] {
+        let scopes = lint_scopes_with_items(src, name, group, &index).unwrap();
+        assert_eq!(scopes.iter().map(|s| (s.2, s.3)).collect::<Vec<_>>(), expected);
+        let pos = |i| {
+            let prefix = &src[..i];
+            (prefix.lines().count() as u32, prefix.rsplit('\n').next().unwrap().chars().count() as u32)
+        };
+        let direct = lint_attrs_in_group(src, name, group).into_iter()
+            .map(|(start, end, level, names)| (pos(start), pos(end), level, names)).collect::<Vec<_>>();
+        assert_eq!(scopes, direct);
+    }
 }
 
-fn dep_part(src0: &str, own_lines: usize) -> Option<DepPart> {
+// ws_source joins a crate's own lines and its dependencies, each a
+// separate pub mod. Lexical scopes of an unchanged module survive a
+// change to any of its neighbours. Positions are relative to each
+// input so only the resulting rows need shifting. ZUSTC_DEP_PART_VERIFY
+// checks both cache hits and combined results against a fresh scan.
+struct ScopeInput<'s> {
+    text: &'s str,
+    lines: u32,
+    key: Key,
+    lint: LintItems,
+    tokens: std::cell::OnceCell<Vec<(u8, usize, usize)>>,
+}
+
+impl<'s> ScopeInput<'s> {
+    fn new(text: &'s str, lines: u32) -> Self {
+        let mut h = KeyHasher::new();
+        h.add("dependency part 2");
+        h.add(&crate::key::text_key(text.as_bytes()));
+        Self { text, lines, key: h.finish(), lint: LintItems::new(), tokens: std::cell::OnceCell::new() }
+    }
+
+    fn modules(&self, ctx: &CrateCtx) -> Option<Vec<Self>> {
+        if ctx.dep_ranges.len() < 2 {
+            return None;
+        }
+        let mut rest = self.text;
+        let mut lines = self.lines;
+        let mut parts = Vec::with_capacity(ctx.dep_ranges.len());
+        for &(first, end, _, _) in &ctx.dep_ranges {
+            if first != lines + 1 || end <= first {
+                return None;
+            }
+            let at = crate::newlines::after_nth(rest.as_bytes(), (end - first) as usize)?;
+            let (module, tail) = rest.split_at(at);
+            if !module.trim_start().starts_with("pub mod ") || !module.trim_end().ends_with('}') {
+                return None;
+            }
+            parts.push(Self::new(module, lines));
+            lines = end - 1;
+            rest = tail;
+        }
+        rest.is_empty().then_some(parts)
+    }
+}
+
+struct DepPart<'s> {
+    at: usize,
+    lines: u32,
+    whole: ScopeInput<'s>,
+    parts: std::cell::OnceCell<Option<Vec<ScopeInput<'s>>>>,
+}
+
+impl<'s> DepPart<'s> {
+    fn scope_inputs(&self, ctx: &CrateCtx) -> &[ScopeInput<'s>] {
+        self.parts.get_or_init(|| self.whole.modules(ctx)).as_deref().unwrap_or_else(|| std::slice::from_ref(&self.whole))
+    }
+}
+
+fn dep_part(src0: &str, own_lines: usize) -> Option<DepPart<'_>> {
     if own_lines == 0 || std::env::var_os("ZUSTC_NO_DEP_PART").is_some() {
         return None;
     }
-    let (nl, _) = src0.match_indices('\n').nth(own_lines - 1)?;
-    let rest = &src0[nl + 1..];
+    let at = crate::newlines::after_nth(src0.as_bytes(), own_lines)?;
+    let rest = &src0[at..];
     if !rest.trim_start().starts_with("pub mod ") {
         return None;
     }
-    let mut h = KeyHasher::new();
-    h.add("dependency part 2");
-    h.add(&crate::key::text_key(rest.as_bytes()));
-    Some(DepPart { at: nl + 1, lines: own_lines as u32, key: h.finish() })
+    let lines = own_lines as u32;
+    Some(DepPart { at, lines, whole: ScopeInput::new(rest, lines), parts: std::cell::OnceCell::new() })
+}
+
+type UseScan = fn(&str, Option<&[(u8, usize, usize)]>) -> Vec<crate::lexer::UseScope>;
+
+enum ImportScan {
+    Lexical(&'static str, UseScan),
+    Formatting,
+}
+
+#[test]
+fn dependency_scope_inputs_rebase_unedited_imports_and_lints() {
+    let mut session = Session::new(Options::default());
+    let last = "pub mod b {\nuse std::borrow::Borrow;\n/*猫*/ #[deny(unused)] pub fn f() {}\n}\n";
+    for (n, first) in ["pub mod a {}\n", "pub mod a {\npub use std::fmt::*;\n}\n"].iter().enumerate() {
+        let src = format!("fn main() {{}}\n{first}{last}");
+        let next = 2 + first.matches('\n').count() as u32;
+        session.ctx.dep_ranges = vec![(2, next, vec![], 0), (next, next + 4, vec![], 0)];
+        if std::env::var_os("ZUSTC_NO_DEP_PART").is_some() { return; }
+        let dep = dep_part(&src, 1).unwrap();
+        let parts = dep.scope_inputs(&session.ctx);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].text, last);
+        let uses = session.use_scopes_by_part(&src, None, Some(&dep), ImportScan::Lexical("borrow scopes", crate::lexer::borrow_scopes));
+        assert_eq!(uses, crate::lexer::borrow_scopes(&src, None));
+        let lints = session.lint_scopes_by_part(&src, Some(&dep), &LintIndexes::default(), "unused_variables", "unused");
+        assert_eq!(lints, lint_source_scopes(&src, "unused_variables", "unused"));
+        assert_eq!(lints[0].0, (next + 2, 6));
+        if n == 1 && std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_none() {
+            assert!(parts[1].tokens.get().is_none());
+            assert!(parts[1].lint.get().is_none());
+        }
+    }
+}
+
+#[test]
+fn trait_scopes_follow_new_positions_and_changed_imports() {
+    let mut session = Session::new(Options::default());
+    let crates = ["dep".to_string()];
+    let names = ["dep__First", "dep__Second"];
+    let mut previous = Vec::new();
+    for (i, (fields, name)) in [
+        ("a: u8", "First"),
+        ("a: u8,\n b: bool", "First"),
+        ("a: u8,\n b: bool", "Second"),
+        ("a: u8", "Second"),
+    ].iter().enumerate() {
+        let source = format!("fn main() {{}}\npub mod dep {{\npub trait First {{}} pub trait Second {{}}\npub struct S {{ {fields} }}\nmod nested {{ use super::{name}; fn run() {{}} }}\n}}\n");
+        let tokens = crate::lexer::tokenize(source.as_bytes());
+        let dep = dep_part(&source, 1);
+        let scopes = session.trait_scopes_by_skeleton(&source, Some(&tokens), dep.as_ref(), &crates, &names);
+        assert_eq!(scopes, crate::lexer::selected_trait_scopes(&source, Some(&tokens), None, &crates, &names));
+        assert!(!scopes.is_empty());
+        if i != 0 { assert_ne!(scopes, previous); }
+        previous = scopes;
+    }
 }
 
 /// A scope's row as a scan of the source gives it (lines first), as bytes, and moved down by lines
@@ -25053,7 +25549,7 @@ impl ScopeRow for crate::program::LintScope {
 
 impl Session {
     /// make's rows for the dependencies' part of src0 (in its own lines), kept by the part's key; None as make gives it
-    fn dep_rows<T: ScopeRow>(&mut self, src0: &str, dep: &DepPart, what: &str, params: &[&str], make: impl Fn(&str) -> Option<Vec<T>>) -> Option<Vec<T>> {
+    fn dep_rows<T: ScopeRow>(&mut self, dep: &ScopeInput, what: &str, params: &[&str], make: impl Fn(&str) -> Option<Vec<T>>) -> Option<Vec<T>> {
         let mut h = KeyHasher::new();
         h.add(&self.cid);
         h.add("dependency rows");
@@ -25061,8 +25557,8 @@ impl Session {
         h.add(params);
         h.add(&dep.key);
         let k = h.finish();
-        let text = &src0[dep.at..];
-        if let Some(b) = self.get(k)
+        let text = dep.text;
+        if let Some(b) = self.get_bytes(k)
             && let Some((&some, rows)) = b.split_first()
             && rows.len() % T::N == 0
         {
@@ -25081,6 +25577,28 @@ impl Session {
         rows
     }
 
+    /// Whether the dependencies' part of src0 has what `has` looks for, kept by the part's key (as dep_rows' rows)
+    fn dep_part_has(&mut self, src0: &str, dep: &DepPart, what: &str, has: fn(&[u8]) -> bool) -> bool {
+        let mut h = KeyHasher::new();
+        h.add(&self.cid);
+        h.add("dependency text has");
+        h.add(what);
+        h.add(&dep.whole.key);
+        let k = h.finish();
+        let text = &src0.as_bytes()[dep.at..];
+        if let Some(b) = self.get(k)
+            && b.len() == 1
+        {
+            if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && (b[0] == 1) != has(text) {
+                panic!("internal: the kept {what} of the dependencies differ from their own");
+            }
+            return b[0] == 1;
+        }
+        let r = has(text);
+        self.put(k, vec![r as u8]);
+        r
+    }
+
     /// lexer::trait_scopes_for_deps of the dependencies' part of src0 (in its own lines), kept by the part's key: the
     /// part is the same at each build of the crate, and the scan tokenizes all of it (rw-derive's serde and serde_json)
     /// (`toks`: src0's tokens, where a scan before made them)
@@ -25088,7 +25606,7 @@ impl Session {
         let mut h = KeyHasher::new();
         h.add(&self.cid);
         h.add("dependency trait scopes");
-        h.add(&dep.key);
+        h.add(&dep.whole.key);
         let k = h.finish();
         let text = &src0[dep.at..];
         let kept = self.get(k).and_then(|b| {
@@ -25117,17 +25635,18 @@ impl Session {
     }
 
     /// lint_source_scopes of src0, the own part's and the dependencies' (DepPart) put together
-    fn lint_scopes_by_part(&mut self, src0: &str, dep: Option<DepPart>, index: &LintIndexes, name: &str, group: &str) -> Vec<crate::program::LintScope> {
+    fn lint_scopes_by_part(&mut self, src0: &str, dep: Option<&DepPart>, index: &LintIndexes, name: &str, group: &str) -> Vec<crate::program::LintScope> {
         let Some(dep) = dep else { return lint_scopes_with_items(src0, name, group, &index.whole).unwrap_or_default() };
         let mut joined = || -> Option<Vec<crate::program::LintScope>> {
-            let own = lint_scopes_with_items(&src0[..dep.at], name, group, &index.own)?;
-            let deps = self.dep_rows(src0, &dep, "lint scopes", &[name, group], |t| lint_scopes_with_items(t, name, group, &index.dependencies))?;
-            // (an inner attribute's scope, the whole source, is the crate's root's: not one inside a `pub mod`)
-            if deps.iter().any(|r| r.1 == (u32::MAX, u32::MAX)) {
-                return Some(lint_scopes_with_items(src0, name, group, &index.whole).unwrap_or_default());
+            let mut out = lint_scopes_with_items(&src0[..dep.at], name, group, &index.own)?;
+            for input in dep.scope_inputs(&self.ctx) {
+                let rows = self.dep_rows(input, "lint scopes", &[name, group], |t| lint_scopes_with_items(t, name, group, &input.lint))?;
+                // An inner attribute of the root affects the whole source.
+                if rows.iter().any(|r| r.1 == (u32::MAX, u32::MAX)) {
+                    return Some(lint_scopes_with_items(src0, name, group, &index.whole).unwrap_or_default());
+                }
+                out.extend(rows.into_iter().map(|r| r.shifted(input.lines)));
             }
-            let mut out = own;
-            out.extend(deps.into_iter().map(|r| r.shifted(dep.lines)));
             Some(out)
         };
         let out = joined().unwrap_or_default();
@@ -25142,7 +25661,7 @@ impl Session {
     /// dependencies' part (DepPart), by the own part's skeleton and the part's key: the scopes in the part kept at
     /// their positions there, the skeleton and the positions read of the own part alone
     fn trait_scopes_by_skeleton(
-        &mut self, src0: &str, toks: Option<&[(u8, usize, usize)]>, dep: Option<DepPart>, crates: &[String], selected: &[&str],
+        &mut self, src0: &str, toks: Option<&[(u8, usize, usize)]>, dep: Option<&DepPart>, crates: &[String], selected: &[&str],
     ) -> Vec<crate::lexer::TraitScope> {
         if selected.is_empty() {
             return vec![];
@@ -25161,19 +25680,26 @@ impl Session {
             toks.get(p).is_some_and(|x| x.1 >= d.at).then_some((d, p))
         });
         let (skeleton, at) = crate::lexer::trait_scope_skeleton(src0, split.map_or(toks, |(_, p)| &toks[..p]));
-        let key = {
+        let (key, fallback) = {
             let mut h = KeyHasher::new();
-            h.add("trait scopes by skeleton");
+            h.add("trait scopes by skeleton 2");
             h.add(&crate::key::text_key(&skeleton));
-            h.add(&split.map(|(d, _)| d.key));
             h.add(&self.ctx.lib);
             h.add(crates);
             h.add(selected);
-            h.finish()
+            let fallback = h.finish();
+            h.add(&split.map(|(d, _)| d.whole.key));
+            (h.finish(), fallback)
         };
         let verify = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
         let lib = self.ctx.lib.clone();
         let whole = |toks| crate::lexer::selected_trait_scopes(src0, Some(toks), lib.as_deref(), crates, selected);
+        // Keep the skeleton of the dependencies too. A field or body edit
+        // can change their text while leaving every import in scope.
+        let alternate = split.is_some() && !self.opts.no_cache;
+        if alternate {
+            self.used.insert(fallback);
+        }
         let kept = self.get(key).and_then(|b| match split {
             None => crate::lexer::trait_places_of(&b, &at).map(|places| crate::lexer::trait_place_positions(src0, toks, places)),
             Some((d, p)) => crate::lexer::trait_part_scopes_of(&b, src0, &toks[..p], &at, d.lines),
@@ -25184,7 +25710,28 @@ impl Session {
             }
             return scopes;
         }
-        let places = crate::lexer::selected_trait_places(src0, Some(toks), self.ctx.lib.as_deref(), crates, selected);
+        // Only scan all tokens on a miss. Resolve the stored scope endpoints
+        // against the new token positions, including those inside dependencies.
+        let full = alternate.then(|| {
+            let (all, at) = crate::lexer::trait_scope_skeleton(src0, toks);
+            (crate::key::text_key(&all), at)
+        });
+        let saved = full.as_ref().and_then(|(hash, at)| {
+            let bytes = self.get_bytes(fallback)?.strip_prefix(hash.to_le_bytes().as_slice())?;
+            crate::lexer::trait_places_of(bytes, at)
+        });
+        let places = match saved {
+            Some(places) => places,
+            None => {
+                let places = crate::lexer::selected_trait_places(src0, Some(toks), self.ctx.lib.as_deref(), crates, selected);
+                if let Some((hash, at)) = full && let Some(bytes) = crate::lexer::trait_places_bytes(&places, &at) {
+                    let mut b = hash.to_le_bytes().to_vec();
+                    b.extend_from_slice(&bytes);
+                    self.put(fallback, b);
+                }
+                places
+            }
+        };
         let Some((d, p)) = split else {
             if let Some(b) = crate::lexer::trait_places_bytes(&places, &at) {
                 self.put(key, b);
@@ -25192,6 +25739,9 @@ impl Session {
             return crate::lexer::trait_place_positions(src0, toks, places);
         };
         let scopes = crate::lexer::trait_place_positions(src0, toks, places.clone());
+        if verify && scopes != whole(toks) {
+            panic!("internal: the trait scopes from the full skeleton differ from the source's");
+        }
         if let Some(b) = crate::lexer::trait_part_places_bytes(&places, &scopes, &at, p, d.lines) {
             if verify && crate::lexer::trait_part_scopes_of(&b, src0, &toks[..p], &at, d.lines).as_ref() != Some(&scopes) {
                 panic!("internal: the trait scopes by part read back differ from the source's");
@@ -25203,7 +25753,7 @@ impl Session {
 
     /// lexer::root_traits_in of src0: the own part's, then the dependencies' part's (DepPart), kept by the part's key
     /// (read where the own part ends at the root, no token running on into the other)
-    fn root_traits_by_part(&mut self, src0: &str, toks: &[(u8, usize, usize)], dep: Option<DepPart>) -> Vec<String> {
+    fn root_traits_by_part(&mut self, src0: &str, toks: &[(u8, usize, usize)], dep: Option<&DepPart>) -> Vec<String> {
         let whole = || crate::lexer::root_traits_in(src0, toks);
         let Some(d) = dep else { return whole() };
         let p = toks.partition_point(|x| x.2 <= d.at);
@@ -25217,7 +25767,7 @@ impl Session {
         let mut h = KeyHasher::new();
         h.add(&self.cid);
         h.add("dependency root traits");
-        h.add(&d.key);
+        h.add(&d.whole.key);
         let k = h.finish();
         let deps = match self.get(k).and_then(|b| String::from_utf8(b).ok()) {
             Some(kept) => {
@@ -25244,21 +25794,32 @@ impl Session {
     /// dependencies' (DepPart) put together: the root's scope, the own part's, to the end; the dependencies' part's
     /// scopes, past its own root's (a `use` of the part's root would be the crate's root's: then the whole is read)
     fn use_scopes_by_part(
-        &mut self, src0: &str, toks: Option<&[(u8, usize, usize)]>, dep: Option<DepPart>, what: &str,
-        scan: fn(&str, Option<&[(u8, usize, usize)]>) -> Vec<crate::lexer::UseScope>,
+        &mut self, src0: &str, toks: Option<&[(u8, usize, usize)]>, dep: Option<&DepPart>, kind: ImportScan,
     ) -> Vec<crate::lexer::UseScope> {
+        let (what, scan): (_, UseScan) = match kind {
+            ImportScan::Lexical(what, scan) => (what, scan),
+            ImportScan::Formatting => ("fmt trait scopes", lexer::fmt_trait_scopes),
+        };
         let Some(dep) = dep else { return scan(src0, toks) };
         let own_toks = toks.map(|t| &t[..t.partition_point(|x| x.2 <= dep.at)]);
         let mut out = scan(&src0[..dep.at], own_toks);
-        let deps = self.dep_rows(src0, &dep, what, &[], |t| Some(scan(t, None))).unwrap_or_default();
-        out = match (out.first(), deps.first()) {
-            (Some(_), Some(&root)) if root.2 == 0 && root.0 == (1, 0) => {
-                out[0].1 = root.shifted(dep.lines).1;
-                out.extend(deps[1..].iter().map(|r| r.shifted(dep.lines)));
-                out
-            }
-            _ => scan(src0, toks),
+        let inputs = match kind {
+            ImportScan::Lexical(..) => dep.scope_inputs(&self.ctx),
+            // Formatting trait globs can resolve re-exports across modules.
+            ImportScan::Formatting => std::slice::from_ref(&dep.whole),
         };
+        for input in inputs {
+            let rows = self.dep_rows(input, what, &[], |t| {
+                let tokens = input.tokens.get_or_init(|| crate::lexer::tokenize(t.as_bytes()));
+                Some(scan(t, Some(tokens)))
+            }).unwrap_or_default();
+            let Some(&root) = rows.first() else { return scan(src0, toks) };
+            if out.is_empty() || root.2 != 0 || root.0 != (1, 0) || rows[1..].iter().any(|r| r.1 == root.1) {
+                return scan(src0, toks);
+            }
+            out[0].1 = root.shifted(input.lines).1;
+            out.extend(rows[1..].iter().map(|r| r.shifted(input.lines)));
+        }
         if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && out != scan(src0, toks) {
             panic!("internal: the {what} by part differ from the whole source's");
         }
@@ -25268,7 +25829,7 @@ impl Session {
     /// private_path's tuple fields scan (PrivacyScan::TupleFields) of src0, the own part's and the dependencies'
     /// (DepPart) put together, the dependencies' kept by their key; the whole source's scan where the two could
     /// read otherwise put together (join_tuple_parts). None as the scan gives it: no field hidden anywhere
-    fn tuple_field_priv_by_part(&mut self, src0: &str, toks: &[(u8, usize, usize)], externs: &[(usize, String)], injected: bool, dep: Option<DepPart>) -> Option<Box<crate::program::FieldPriv>> {
+    fn tuple_field_priv_by_part(&mut self, src0: &str, toks: &[(u8, usize, usize)], externs: &[(usize, String)], injected: bool, dep: Option<&DepPart>) -> Option<Box<crate::program::FieldPriv>> {
         let whole = || {
             let mut fp = None;
             let _ = private_path(src0, toks, externs, injected, false, &mut fp, &mut None, None, None, PrivacyScan::TupleFields, None, None);
@@ -25282,7 +25843,7 @@ impl Session {
         h.add(&self.cid);
         h.add("dependency tuple fields");
         h.add(&injected);
-        h.add(&dep.key);
+        h.add(&dep.whole.key);
         let k = h.finish();
         let kept: Option<KeptTupleParts> = self.get(k).and_then(|b| {
             let mut r = crate::penc::PRd::new(&b);
@@ -25708,7 +26269,7 @@ fn compile_body(a: &Analysis, insts: &Mutex<Insts>, id: u32, mode: &acg::Inline)
     if mode.check_only {
         return Ok((Blob { clo_facts, ..acg::Compiled::empty_blob() }, req));
     }
-    lower_blob(a, c, req).map(|(b, req)| (Blob { clo_facts, ..b }, req))
+    lower_blob(a, id, c, req).map(|(b, req)| (Blob { clo_facts, ..b }, req))
 }
 
 /// What `check` keeps of a checked fn: no machine code, only the relocations to the instances it requested
@@ -25990,7 +26551,7 @@ impl Session {
 
 /// 記録を機械語にして Blob を作る (バックエンドなしでは作れない)
 #[cfg(not(feature = "build"))]
-fn lower_blob(_: &Analysis, _: acg::Compiled, _: Vec<u32>) -> R<(Blob, Vec<u32>)> { Err("internal: zust-core was built without the backend (feature `build`)".into()) }
+fn lower_blob(_: &Analysis, _: u32, _: acg::Compiled, _: Vec<u32>) -> R<(Blob, Vec<u32>)> { Err("internal: zust-core was built without the backend (feature `build`)".into()) }
 
 impl Session {
     /// Map an analysis error to the original source for both builds and diagnostics.
@@ -27808,8 +28369,9 @@ fn impl_projection_cycle(src: &str, items: &[SrcItem], index: usize, text: &str)
 /// dependencies) or of a type parameter (E0118), a type parameter of a type alias that the alias's type does not
 /// name (E0091: `type Foo<T> = u32;`; a lifetime or a const parameter may go unused, and so may the parameters of an
 /// `impl Trait` alias)
-fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcItem], foreign: bool) -> Option<String> {
+fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcItem], foreign: bool, deps: &mut crate::front::DepMemo) -> Option<String> {
     use crate::lexer::ItemKind as K;
+    let mut impl_check = None;
     let mut aliases = None;
     // (the program's types and traits with lifetime parameters, read once when an impl is met)
     let mut lts: Option<crate::fxhash::FxSet<&str>> = None;
@@ -27840,7 +28402,27 @@ fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcIt
         let is_async = t.starts_with("async");
         if is_async || it.kind == K::ImplHeader {
             let l = lts.get_or_insert_with(|| lt_names(src, items));
-            if !l.is_empty() && (is_async || it.idents.iter().any(|&(a, e)| src.get(a as usize..e as usize).is_some_and(|w| l.contains(w))))
+            // E0726 reads an impl header and the set of names of types
+            // with lifetimes. Keep only success, never an error location.
+            // Async functions also read their parent and are always checked.
+            if it.kind == K::ImplHeader && deps.active() && !l.is_empty() {
+                impl_check.get_or_insert_with(|| {
+                    let mut h = KeyHasher::new();
+                    h.add("declarations: impl lifetime elision");
+                    let mut names: Vec<_> = l.iter().copied().collect();
+                    names.sort_unstable();
+                    h.add(&names);
+                    for header in items.iter().filter(|it| it.kind == K::ImplHeader) {
+                        h.add(&src[header.start..header.end]);
+                    }
+                    let k = h.finish();
+                    deps.used.insert(k);
+                    let hit = deps.kept.get(&k).is_some_and(|v| v.as_slice() == [1]);
+                    (k, hit && std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_none())
+                });
+            }
+            let checked = it.kind == K::ImplHeader && impl_check.is_some_and(|(_, hit)| hit);
+            if !checked && !l.is_empty() && (is_async || it.idents.iter().any(|&(a, e)| src.get(a as usize..e as usize).is_some_and(|w| l.contains(w))))
                 && let Some(e) = elided_lt(src, orig, marks, items, it, l)
             {
                 return Some(e);
@@ -27888,6 +28470,10 @@ fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcIt
                 return Some(e);
             }
         }
+    }
+    if let Some((key, false)) = impl_check {
+        deps.kept.insert(key, vec![1]);
+        deps.fresh = true;
     }
     None
 }
@@ -30629,6 +31215,17 @@ impl Session {
     }
 
     pub fn check(&mut self, src: &str) -> Vec<Diagnostic> {
+        let mut fields = self.chk_path.as_ref()
+            .filter(|_| !self.opts.no_cache && !self.record_types && !self.opts.test
+                && !self.ctx.test_harness && !self.ctx.map.volatile
+                && std::env::var_os("ZUSTC_NO_FIELD_CHECK_CACHE").is_none())
+            .map(|path| check_fields::Record::new(path.with_extension("check-fields")));
+        let diags = self.check_inner(src, fields.as_mut());
+        if let Some(record) = fields { record.finish(diags.is_empty()); }
+        diags
+    }
+
+    fn check_inner(&mut self, src: &str, fields: Option<&mut check_fields::Record>) -> Vec<Diagnostic> {
         let user_lines = crate::newlines::count(src.as_bytes()) + 1;
         self.chk_took = false;
         // (the last build's record of this crate's check, read before the analysis: its key is the options')
@@ -30645,10 +31242,11 @@ impl Session {
         // (a record of it for the next check: of a session that goes on, or kept in a file. The one check of a process
         // that exits after it (Options::exits_after) leaves none, a tenth of a warm `zustc check`)
         let recorded = !self.opts.exits_after || chk_path.is_some();
-        let (r, bodies) = self.analyze_then(src, |s, a| s.check_bodies(a, src, recorded));
+        let (r, bodies) = self.analyze_maybe(src, fields, |s, a| s.check_bodies(a, src, recorded));
         self.checking = false;
         let mut a = match r {
-            Ok(a) => a,
+            Ok(None) => return vec![],
+            Ok(Some(a)) => a,
             Err(e) => {
                 if let Some(errors) = Diagnostic::delimiter_errors(src) { return errors; }
                 let e = diff_marker_first(src, e);
@@ -30787,6 +31385,19 @@ impl Session {
             if let Some(u) = undeclared_std_collection(src) {
                 d.push(Diagnostic::parse(&u));
             }
+        }
+        // (a type parameter's E0599 at a call, which rustc reports of the generic fn alone: not also an instance's
+        // error of the method at that place, `x.add_assign(y)` of a `T: Copy` and its `u8` instance, `it.sorted()`
+        // of a `T: Iterator` and its `IntoIter<u32>` one)
+        let held: Vec<(usize, usize, &str)> = d.iter().filter(|x| x.msg.ends_with("in the current scope (E0599)") && x.msg.contains("` found for type parameter `"))
+            .filter_map(|x| Some((x.line, x.col, x.msg.strip_prefix("no method named `")?.split('`').next()?)))
+            .collect();
+        if !held.is_empty() {
+            let of_instance = |msg: &str, m: &str| msg.strip_prefix("no method `").and_then(|r| r.strip_prefix(m)).is_some_and(|r| r.starts_with("` on type `"))
+                || msg.strip_prefix("no method named `").and_then(|r| r.strip_prefix(m)).is_some_and(|r| r.starts_with("` found for `"));
+            let drop: Vec<bool> = d.iter().map(|x| held.iter().any(|&(l, c, m)| x.line == l && x.col == c && of_instance(&x.msg, m))).collect();
+            let mut drop = drop.into_iter();
+            d.retain(|_| !drop.next().unwrap_or(false));
         }
         d.sort_by(|x, y| (x.line, x.col).cmp(&(y.line, y.col)));
         d.dedup();
@@ -32829,7 +33440,137 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
             matches!(sig.ret, Ty::Param(_))
                 && p.item_of[id].and_then(|ii| a.items.get(ii as usize)).and_then(|it| a.src.get(it.start..it.end)).is_some_and(literal_tail)
         };
-        let (recheck, mut recheck_static, recheck_env, recheck_ret) = match made.get(&(id as u32)) {
+        // (or whose body calls a method on a parameter of a type parameter's type, by value or by reference, that the
+        // parameter's bounds surely do not give (acg::bounds_surely_lack): rustc's E0599 for `x.len()` of an `x: T`
+        // with `T: Clone`, whatever the instances' types have. The calls `.m(` after a name first, then the fn's
+        // parameters)
+        let checks_method = || {
+            // (no parameter of a type parameter's type, the receiver aside: nothing to look for)
+            if !sig.params.iter().skip(usize::from(sig.has_self)).any(|&t| {
+                let mut t = t;
+                while let Ty::Ref(_, i) = t {
+                    t = *i;
+                }
+                matches!(t, Ty::Param(_))
+            }) {
+                return false;
+            }
+            let Some(it) = p.item_of[id].filter(|&ii| ii < p.prelude_from && !a.ext_items.get(ii as usize).copied().unwrap_or(false)).and_then(|ii| a.items.get(ii as usize)) else {
+                return false;
+            };
+            // (the names the signature declares and the types they write, `x: T` / `x: &T` / `mut x: &'a mut T`: in the
+            // text before the body's `{`, each `:`'s name and what follows it to its `,` or `)`, its references peeled)
+            let head = a.src[it.start..it.end].split('{').next().unwrap_or("");
+            let mut decls: Vec<(&str, &str)> = vec![];
+            let mut from = 0;
+            while let Some(off) = head[from..].find(':') {
+                let at = from + off;
+                from = at + 1;
+                if head[at + 1..].starts_with(':') {
+                    from = at + 2;
+                    continue;
+                }
+                let name_end = head[..at].trim_end().len();
+                let name_start = head[..name_end].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_').len();
+                if name_start == name_end || head[..name_start].ends_with('\'') {
+                    continue;
+                }
+                let rest = &head[at + 1..];
+                let (mut depth, mut prev) = (0i32, ' ');
+                let end = rest
+                    .char_indices()
+                    .find(|&(_, c)| {
+                        let stop = depth == 0 && matches!(c, ',' | ')');
+                        match c {
+                            '(' | '[' | '<' => depth += 1,
+                            ')' | ']' => depth -= 1,
+                            '>' if prev != '-' => depth -= 1,
+                            _ => {}
+                        }
+                        prev = c;
+                        stop
+                    })
+                    .map_or(rest.len(), |(i, _)| i);
+                let mut t = rest[..end].trim();
+                let t = loop {
+                    if let Some(r) = t.strip_prefix('&') {
+                        t = r.trim_start();
+                    } else if let Some(r) = t.strip_prefix('\'') {
+                        t = r.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_start();
+                    } else if let Some(r) = t.strip_prefix("mut ") {
+                        t = r.trim_start();
+                    } else {
+                        break t;
+                    }
+                };
+                decls.push((&head[name_start..name_end], t));
+            }
+            // (none of a type parameter's type nor an `impl Trait`: nothing to look for)
+            if !decls.iter().any(|&(_, t)| t.starts_with("impl ") || sig.generics.iter().any(|(g, _)| g == t)) {
+                return false;
+            }
+            // (one of a type parameter's type is told here; one of an `impl Trait` argument's, `__implN`, by the fn's
+            // parameters below)
+            let mut called: Vec<(&str, &str)> = vec![];
+            for &(start, end) in &it.idents {
+                let (start, end) = (start as usize, end as usize);
+                let before = a.src[it.start..start].trim_end();
+                let Some(head) = before.strip_suffix('.') else { continue };
+                if head.ends_with('.') || !a.src[end..it.end].trim_start().starts_with('(') {
+                    continue;
+                }
+                let receiver = &head[head.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').len()..];
+                let method = &a.src[start..end];
+                if receiver.is_empty() || receiver == "self" || receiver.starts_with(|c: char| c.is_ascii_digit()) {
+                    continue;
+                }
+                let Some(&(_, t)) = decls.iter().find(|&&(n, _)| n == receiver) else { continue };
+                if t.starts_with("impl ") {
+                    if sig.generics.iter().any(|(g, bs)| g.starts_with("__impl") && acg::bounds_surely_lack(p, bs, method)) {
+                        called.push((receiver, method));
+                    }
+                } else if sig.generics.iter().find(|(g, _)| g == t).is_some_and(|(_, bs)| acg::bounds_surely_lack(p, bs, method)) {
+                    return true;
+                }
+            }
+            if called.is_empty() {
+                return false;
+            }
+            let Ok(function) = fn_ast(a, id as u32) else { return false };
+            fn peeled(mut t: &crate::parse::Ty) -> &crate::parse::Ty {
+                while let crate::parse::Ty::Ref(_, _, inner) = t {
+                    t = inner;
+                }
+                t
+            }
+            // (an `impl Trait` argument's parameter, `__implN`: the k-th of them for the k-th argument, where the arguments
+            // write each at their top)
+            let impls = sig.generics.iter().filter(|(g, _)| g.starts_with("__impl")).count();
+            let by_order = function.sig.params.iter().filter(|(_, ty)| matches!(peeled(ty), crate::parse::Ty::Impl(_))).count() == impls
+                && function.sig.params.iter().map(|(_, ty)| crate::parse::ty_text(ty).matches("impl ").count()).sum::<usize>() == impls;
+            let mut k = 0;
+            function.sig.params.iter().any(|(pat, ty)| {
+                let t = peeled(ty);
+                let generic = match t {
+                    crate::parse::Ty::Impl(_) => {
+                        k += 1;
+                        if !by_order {
+                            return false;
+                        }
+                        sig.generics.iter().filter(|(g, _)| g.starts_with("__impl")).nth(k - 1)
+                    }
+                    crate::parse::Ty::Path(None, path) => match path.segs.as_slice() {
+                        [seg] => sig.generics.iter().find(|(g, _)| *g == seg.name),
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                let crate::parse::Pat::Ident(_, _, name, None) = pat else { return false };
+                let Some((_, bounds)) = generic else { return false };
+                called.iter().any(|&(receiver, method)| receiver == name && acg::bounds_surely_lack(p, bounds, method))
+            })
+        };
+        let (mut recheck, mut recheck_static, mut recheck_env, mut recheck_ret, recheck_method) = match made.get(&(id as u32)) {
             Some(insts) => {
                 let hides = |args: &Vec<Ty>| args.iter().zip(&sig.generics).any(|(&a, (_, bs))| !bs.iter().any(|b| b == "Copy") && acg::borrowck::is_copy(p, a, 0));
                 let moves = insts.iter().all(hides);
@@ -32842,15 +33583,16 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
                     b.contains('<') && !b.trim_start().starts_with("for") && crate::ast_summary::parse_fn_bound(b).is_none() && bound_names_lt(b)
                 });
                 let literal = literal_ret();
-                if !moves && !statics && !env && !checks_unsized_result && !checks_field && !literal {
+                let method = checks_method();
+                if !moves && !statics && !env && !checks_unsized_result && !checks_field && !literal && !method {
                     if !wanted() {
                         continue;
                     }
                     skipped = true;
                 }
-                (moves, statics, env, literal)
+                (moves, statics, env, literal, method)
             }
-            None => (false, false, false, false),
+            None => (false, false, false, false, false),
         };
         // (not a dependency's: `is_ext` knows only concrete fns, the item's flag tells)
         if !p.item_of[id].is_some_and(|ii| ii < p.prelude_from && !a.ext_items.get(ii as usize).copied().unwrap_or(false)) {
@@ -33104,18 +33846,25 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
             }))
         });
         let check_moves = calls_bound && (consumes_receiver() || derived_parameter());
+        // (one left out for the calls of its bounds' methods is still checked for its calls of what they do not give
+        // (recheck_method), and only those are reported)
+        let mut method_alone = false;
         if calls_bound && (skipped || !statics() && !calls_local_trait() && !checks_unsized_result && !checks_field
             && !checks_projection_return() && !checks_bound_ambiguity() && !check_moves)
         {
-            if !skipped && !wanted() {
-                continue;
+            if recheck_method && !skipped {
+                (recheck, recheck_static, recheck_env, recheck_ret, method_alone) = (false, false, false, false, true);
+            } else {
+                if !skipped && !wanted() {
+                    continue;
+                }
+                skipped = true;
             }
-            skipped = true;
         }
         // (one checked for that alone, of which no instance is made: only what a type parameter must outlive is reported
         // too. A placeholder's bound methods' results are not its instances' types (`(*b).into()` of `T: Into<u32>`,
         // "expected PotentialCodePoint, found T" in icu_collections))
-        if (calls_bound || checks_unsized_result || checks_field && made.contains_key(&(id as u32))) && !skipped {
+        if (calls_bound || checks_unsized_result || checks_field && made.contains_key(&(id as u32))) && !skipped && !method_alone {
             recheck_static = true;
         }
         // (a where clause of the fn's on a reference to a parameter, `for<'a> &'a V: Trait`: the trait's methods are
@@ -33161,6 +33910,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
             }
             if recheck_ret {
                 g.recheck_ret.insert(iid);
+            }
+            if recheck_method {
+                g.recheck_method.insert(iid);
             }
             if wheres {
                 g.where_bound.insert(iid);
@@ -33760,6 +34512,114 @@ fn gat_static_lifetime_error(sums: &[Summary], src: &str, items: &[SrcItem], use
         }
     }
     None
+}
+
+/// Whether an impl's generic associated type's where clause (member: its text from `type`) asks only outlives bounds
+/// of projections that the associated types' declarations give: `<E as Reference>::Kind<'env>: 'env` (jni's) where the
+/// trait declares `type Kind<'local>: .. + 'local;`, or a `'static` it declares. rustc proves such a bound from the
+/// declaration, so the impl asks no more than the trait. decls: the declarations' texts of an associated type of the
+/// program's traits, of the trait the projection names if one declares it
+fn gat_where_from_declared_bounds<'s>(member: &str, decls: impl Fn(Option<&str>, &str) -> Vec<&'s str>) -> bool {
+    // (the top level pieces of a text, split at a separator outside `<>` and `()`)
+    fn split_top(t: &str, sep: char) -> Vec<&str> {
+        let (mut out, mut depth, mut from) = (Vec::new(), 0i32, 0);
+        let b = t.as_bytes();
+        for (i, c) in t.char_indices() {
+            match c {
+                '<' | '(' => depth += 1,
+                '>' if i > 0 && b[i - 1] == b'-' => {}
+                '>' | ')' => depth -= 1,
+                c if c == sep && depth == 0 => {
+                    out.push(&t[from..i]);
+                    from = i + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(&t[from..]);
+        out
+    }
+    // (the lifetimes of a generic list, `'a, 'b: 'a`: their names)
+    let lifetimes = |g: &str| -> Option<Vec<String>> {
+        split_top(g, ',').iter().map(|p| {
+            let p = p.trim();
+            let n = p.split(':').next().unwrap_or("").trim();
+            (n.starts_with('\'') && n.len() > 1).then(|| n.to_string())
+        }).collect()
+    };
+    let Some((_, v)) = member.split_once('=') else { return false };
+    let Some(w) = v.match_indices("where").map(|(i, _)| i).find(|&i| {
+        let b = v.as_bytes();
+        let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+        (i == 0 || !id(b[i - 1])) && b.get(i + 5).is_none_or(|&c| !id(c))
+    }) else { return false };
+    let preds = v[w + 5..].trim().trim_end_matches(';').trim().trim_end_matches(',');
+    if preds.is_empty() {
+        return false;
+    }
+    split_top(preds, ',').iter().all(|pred| {
+        let pred = pred.trim();
+        // (the `:` of the bound, outside `<>` and not of a path's `::`)
+        let colon = {
+            let (b, mut depth, mut at) = (pred.as_bytes(), 0i32, None);
+            for (i, &c) in b.iter().enumerate() {
+                match c {
+                    b'<' => depth += 1,
+                    b'>' => depth -= 1,
+                    b':' if depth == 0 && b.get(i + 1) != Some(&b':') && (i == 0 || b[i - 1] != b':') => {
+                        at = Some(i);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            at
+        };
+        let Some(colon) = colon else { return false };
+        let (lhs, rhs) = (pred[..colon].trim(), pred[colon + 1..].trim());
+        let bounds: Vec<&str> = rhs.split('+').map(str::trim).collect();
+        if bounds.iter().any(|l| !l.starts_with('\'') || l.len() < 2) {
+            return false;
+        }
+        // (a projection, `<X as Tr>::A<'l, ..>` or `P::A<'l, ..>`: the trait, the associated type and its arguments)
+        let Some(args_at) = lhs.strip_suffix('>').and_then(|l| {
+            let mut depth = 0;
+            l.char_indices().rev().find(|&(_, c)| {
+                match c {
+                    '>' => depth += 1,
+                    '<' if depth == 0 => return true,
+                    '<' => depth -= 1,
+                    _ => {}
+                }
+                false
+            }).map(|(i, _)| i)
+        }) else { return false };
+        let Some(args) = lifetimes(&lhs[args_at + 1..lhs.len() - 1]) else { return false };
+        let Some((path, assoc)) = lhs[..args_at].trim_end().rsplit_once("::") else { return false };
+        let assoc = assoc.trim();
+        let tr = path.trim().strip_prefix('<').and_then(|q| q.strip_suffix('>')).and_then(|q| q.split_once(" as ")).map(|(_, t)| {
+            let t = t.trim();
+            t.rsplit("::").next().unwrap_or(t).split('<').next().unwrap_or(t).trim()
+        });
+        let found = decls(tr, assoc);
+        !found.is_empty() && found.iter().all(|dt| {
+            // (the declaration's lifetimes, `type Kind<'local>`, and its bounds' lifetimes, `: .. + 'local`)
+            let Some(r) = dt.trim_start().strip_prefix("type ") else { return false };
+            let r = r.trim_start()[assoc.len()..].trim_start();
+            let Some(g) = r.strip_prefix('<') else { return false };
+            let Some(close) = g.find('>') else { return false };
+            let Some(params) = lifetimes(&g[..close]) else { return false };
+            let after = g[close + 1..].trim_start();
+            let Some(b) = after.strip_prefix(':') else { return false };
+            let b = b.split(['=', ';']).next().unwrap_or("");
+            let b = b.split(" where ").next().unwrap_or(b);
+            let declared: Vec<&str> = split_top(b, '+').into_iter().map(str::trim).filter(|l| l.starts_with('\'')).collect();
+            params.len() == args.len()
+                && bounds.iter().all(|&l| {
+                    declared.contains(&"'static") || params.iter().zip(&args).any(|(p, a)| a == l && declared.contains(&p.as_str()))
+                })
+        })
+    })
 }
 
 /// Whether an impl's generic associated type's where clause (member: its text from `type`) asks only `Self: 'x`
@@ -41594,7 +42454,8 @@ fn const_expr_type_parameter(e: &Expr, types: &[&str]) -> Option<crate::parse::P
 /// Check attributes on declarations that preprocessing removes.
 #[cold]
 fn stripped_item_attr_gate(src: &str, own_lines: usize, elf: bool) -> Option<String> {
-    if !(src.contains("export_stable") || src.contains("allow_internal_")) {
+    if memchr::memmem::find(src.as_bytes(), b"export_stable").is_none()
+        && memchr::memmem::find(src.as_bytes(), b"allow_internal_").is_none() {
         return None;
     }
     let mut feats = None;
@@ -42355,6 +43216,14 @@ impl<'a> ExternBlockLints<'a> {
     }
 }
 
+/// Whether b has a method call `.borrow()` (spaces allowed around the name)
+fn has_borrow_call(b: &[u8]) -> bool {
+    memchr::memmem::find_iter(b, b"borrow").any(|at| {
+        b[..at].iter().rev().find(|c| !c.is_ascii_whitespace()) == Some(&b'.')
+            && b[at + 6..].iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'(')
+    })
+}
+
 /// The index of the first byte at or after i that is not whitespace or a comment (`//..`, nested `/* .. */`)
 fn skip_space(b: &[u8], mut i: usize) -> usize {
     loop {
@@ -42758,5 +43627,24 @@ fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Su
         for name in sm.structs.iter().map(|s| &s.0).chain(sm.enums.iter().map(|s| &s.0)).chain(sm.fns.iter().map(|s| &s.0)) {
             prog.type_name_owners.push((name.clone(), owner));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn impl_elision_success_requires_matching_headers_and_type_lifetimes() {
+    let mut deps = crate::front::DepMemo { on: true, own_lines: 1, newlines: 3, ..Default::default() };
+    for (decl, header, error) in [
+        ("struct S;", "impl S", false),
+        ("struct S;", "impl S", false),
+        ("struct S<'a>(&'a u8);", "impl S", true),
+        ("struct S<'a>(&'a u8);", "impl S<'_>", false),
+        ("struct S<'a>(&'a u8);", "impl S<'_>", false),
+        ("struct S<'a>(&'a u8);", "impl S", true),
+    ] {
+        let src = format!("struct Other<'a>(&'a u8);\n{decl}\n{header} {{}}\n");
+        let items = crate::lexer::split(&src).unwrap();
+        let got = item_decl_err(&src, &src, &[], &items, false, &mut deps);
+        assert_eq!(got.as_ref().is_some_and(|e| e.contains("E0726")), error, "{src} gave {got:?}");
     }
 }

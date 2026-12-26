@@ -1297,6 +1297,12 @@ pub struct Global;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllocError;
 
+impl Display for AllocError {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str("memory allocation failed")
+    }
+}
+
 pub unsafe trait Allocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError>;
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout);
@@ -1810,6 +1816,12 @@ impl<T> Vec<T> {
         }
         self.len = at;
         r
+    }
+    // A range stored in a variable or passed through a generic wrapper
+    // does not go through the range-literal lowering below.
+    pub fn __drain_range<R: RangeBounds<usize>>(&mut self, range: R) -> __VecDrain<'_, T> {
+        let (lo, hi) = __std_slice_range(&range, self.len);
+        self.__drain(lo, hi)
     }
     // Codegen lowers `v.drain(a..b)` to the two range bounds.
     // (`v.drain(a..=e)` as written: e + 1 past usize::MAX is out of range, as std's slice::range reports it)
@@ -4609,6 +4621,18 @@ pub trait ExactSizeIterator: Iterator {
 // each type, which `rev()` calls by name)
 pub trait DoubleEndedIterator: Iterator {
     fn next_back(&mut self) -> Option<Self::Item>;
+    // (std's default, for a program's impl: n items off the back and then the next one. The prelude's own iterators
+    // take `__exr_nth_back`)
+    fn nth_back(&mut self, n: usize) -> Option<Self::Item> {
+        let mut n = n;
+        while let Some(x) = self.next_back() {
+            if n == 0 {
+                return Some(x);
+            }
+            n -= 1;
+        }
+        None
+    }
 }
 
 // (a marker: the default method only lets the selection find the trait)
@@ -5017,6 +5041,17 @@ pub trait Iterator {
             i += 1;
         }
         r
+    }
+    // (std's DoubleEndedIterator::rfold, the items from the back, here Iterator's, as rfind and rposition: the prelude's
+    // iterators give next_back as their own method, and one with none fails where it is folded)
+    fn rfold<B, F: FnMut(B, Self::Item) -> B>(self, init: B, f: F) -> B {
+        let mut it = self;
+        let mut f = f;
+        let mut acc = init;
+        while let Some(x) = it.next_back() {
+            acc = f(acc, x);
+        }
+        acc
     }
     // (the last one the predicate takes, as rposition: from the front, the predicate seeing every item; roxmltree)
     fn rfind<P: FnMut(&Self::Item) -> bool>(&mut self, p: P) -> Option<Self::Item> {
@@ -6017,6 +6052,12 @@ impl<T> ExactSizeIterator for __IterOnce<T> {
         self.v.is_some() as usize
     }
 }
+// (std's DoubleEndedIterator of Once and OnceWith: the one item from either end)
+impl<T> __IterOnce<T> {
+    pub fn next_back(&mut self) -> Option<T> {
+        self.v.take()
+    }
+}
 pub type __I1<T> = __IterOnce<T>;
 pub fn __core_once<T>(v: T) -> __IterOnce<T> {
     __IterOnce { v: Some(v) }
@@ -6060,6 +6101,10 @@ pub struct __IterRepeatWith<T, F> {
 }
 impl<T, F: FnMut() -> T> Iterator for __IterRepeatWith<T, F> {
     type Item = T;
+    // (std's: endless, so `repeat_with(f).take(n)` knows its length)
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (usize::MAX, None)
+    }
     fn next(&mut self) -> Option<T> {
         Some((self.f)())
     }
@@ -6675,6 +6720,66 @@ impl<J: ExactSizeIterator + DoubleEndedIterator> Enumerate<J> {
     pub fn next_back(&mut self) -> Option<(usize, J::Item)> {
         let x = self.iter.next_back()?;
         Some((self.n + self.iter.len(), x))
+    }
+}
+
+// (std's DoubleEndedIterator of Skip, while more than the n skipped are left: bigdecimal's
+// `self.iter().enumerate().skip(n).rev()`)
+impl<J: ExactSizeIterator + DoubleEndedIterator> Skip<J> {
+    pub fn next_back(&mut self) -> Option<J::Item> {
+        if self.iter.len() > self.n { self.iter.next_back() } else { None }
+    }
+}
+
+// (std's of StepBy: the last of the items it would give, `len % step` from the back, less one while the first is
+// still to come)
+impl<J: ExactSizeIterator + DoubleEndedIterator> StepBy<J> {
+    pub fn next_back(&mut self) -> Option<J::Item> {
+        let rem = self.iter.len() % self.step;
+        let n = if self.first { if rem == 0 { self.step - 1 } else { rem - 1 } } else { rem };
+        for _ in 0..n {
+            self.iter.next_back()?;
+        }
+        self.iter.next_back()
+    }
+}
+
+// (std's of Fuse, Inspect and Peekable. A peeked item is the front one: it goes last, and a peeked None ends both
+// ends)
+impl<J: DoubleEndedIterator> Fuse<J> {
+    pub fn next_back(&mut self) -> Option<J::Item> {
+        let r = match &mut self.iter {
+            Some(it) => it.next_back(),
+            None => return None,
+        };
+        if r.is_none() {
+            self.iter = None;
+        }
+        r
+    }
+}
+
+impl<J: DoubleEndedIterator, F: FnMut(&J::Item)> Inspect<J, F> {
+    pub fn next_back(&mut self) -> Option<J::Item> {
+        let x = self.iter.next_back()?;
+        (self.f)(&x);
+        Some(x)
+    }
+}
+
+impl<J: DoubleEndedIterator, T> Peekable<J, T> {
+    pub fn next_back(&mut self) -> Option<T> {
+        if self.has {
+            if self.peeked.is_none() {
+                return None;
+            }
+            match self.iter.next_back() {
+                Some(x) => Some(x),
+                None => self.peeked.take(),
+            }
+        } else {
+            self.iter.next_back()
+        }
     }
 }
 
@@ -7813,8 +7918,10 @@ pub struct DebugStruct {
     kind: u8,
 }
 
+// (std's builders take `&dyn Debug`, as these do: each arm of a `match` given to one is coerced to it, serde_yaml's
+// `debug.entry(match k { Value::Bool(b) => b, Value::Number(n) => { tmp = ..; &tmp } .. }, v)`)
 impl DebugStruct {
-    pub fn field<T>(&mut self, name: &str, v: &T) -> &mut DebugStruct {
+    pub fn field(&mut self, name: &str, v: &dyn Debug) -> &mut DebugStruct {
         let f = unsafe { &mut *self.f };
         __exr_dbg_item::<()>(f, self.n, name);
         __exr_debug(v, f);
@@ -7879,7 +7986,7 @@ pub struct DebugTuple {
 }
 
 impl DebugTuple {
-    pub fn field<T>(&mut self, v: &T) -> &mut DebugTuple {
+    pub fn field(&mut self, v: &dyn Debug) -> &mut DebugTuple {
         self.entry(v)
     }
     pub fn entry<T>(&mut self, v: &T) -> &mut DebugTuple {
@@ -7938,7 +8045,10 @@ pub struct DebugMap {
 }
 
 impl DebugMap {
-    pub fn entry<K, V>(&mut self, k: &K, v: &V) -> &mut DebugMap {
+    pub fn entry(&mut self, k: &dyn Debug, v: &dyn Debug) -> &mut DebugMap {
+        self.__entry(k, v)
+    }
+    fn __entry<K, V>(&mut self, k: &K, v: &V) -> &mut DebugMap {
         let f = unsafe { &mut *self.f };
         __exr_dbg_item::<()>(f, self.n, "");
         __exr_debug(k, f);
@@ -7951,7 +8061,7 @@ impl DebugMap {
     pub fn entries<K, V, I: Iterator<Item = (K, V)>>(&mut self, it: I) -> &mut DebugMap {
         let mut it = it;
         while let Some((k, v)) = it.next() {
-            self.entry(&k, &v);
+            self.__entry(&k, &v);
         }
         self
     }
@@ -10282,6 +10392,7 @@ pub trait Read {
     fn by_ref(&mut self) -> &mut Self where Self: Sized { self }
     fn bytes(self) -> IoBytes<Self> where Self: Sized { IoBytes { inner: self } }
     fn take(self, limit: u64) -> __IoTake<Self> where Self: Sized { __IoTake { inner: self, remaining: limit } }
+    fn chain<R: Read>(self, next: R) -> __IoChain<Self, R> where Self: Sized { __IoChain { first: self, second: next, done_first: false } }
 }
 
 // std::io::Write (bytes; Stdout and the others have methods of their own)
@@ -11803,6 +11914,17 @@ impl<B: ?Sized, O: Borrow<B>> Deref for __CowOwned<B, O> {
     type Target = B;
 
     fn deref(&self) -> &B {
+        match self {
+            Self::Borrowed(value) => *value,
+            Self::Owned(value) => Borrow::borrow(value),
+        }
+    }
+}
+
+// (std's `impl<T: ?Sized + ToOwned> AsRef<T> for Cow<'_, T>` of a Cow whose owned type is another: jni's
+// `load_class(env, &internal_name, ..)` of a `Cow<'_, JNIStr>` for an `impl AsRef<JNIStr>`)
+impl<B: ?Sized, O: Borrow<B>> AsRef<B> for __CowOwned<B, O> {
+    fn as_ref(&self) -> &B {
         match self {
             Self::Borrowed(value) => *value,
             Self::Owned(value) => Borrow::borrow(value),
@@ -13653,6 +13775,14 @@ impl From<&CStr> for CString {
     }
 }
 
+// (std's `"..".parse::<CString>()`: CString::new, a NulError at a 0 in the text)
+impl FromStr for CString {
+    type Err = NulError;
+    fn from_str(s: &str) -> Result<CString, NulError> {
+        CString::new(s)
+    }
+}
+
 impl CStr {
     /// (`<&CStr>::default()`: the empty C string)
     pub fn default() -> &'static CStr {
@@ -13870,10 +14000,59 @@ impl<'a> Component<'a> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Components<'a> {
     leading: Option<Component<'a>>,
     remaining: &'a str,
+}
+
+// (std's Debug of a path's components and of its Iter: the list of what they give)
+struct __DbgPathList<'a>(Components<'a>, bool);
+impl<'a> Debug for __DbgPathList<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        if self.1 {
+            f.debug_list().entries(self.0.clone().map(|c| c.as_os_str())).finish()
+        } else {
+            f.debug_list().entries(self.0.clone()).finish()
+        }
+    }
+}
+impl<'a> Debug for Components<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x43omponents").field(&__DbgPathList(self.clone(), false)).finish()
+    }
+}
+
+// (std's comparisons of Components: of the components they give, in order)
+impl<'a> PartialEq for Components<'a> {
+    fn eq(&self, other: &Components<'a>) -> bool {
+        Ord::cmp(self, other) == Ordering::Equal
+    }
+}
+impl<'a> Eq for Components<'a> {}
+impl<'a> PartialOrd for Components<'a> {
+    fn partial_cmp(&self, other: &Components<'a>) -> Option<Ordering> {
+        Some(Ord::cmp(self, other))
+    }
+}
+impl<'a> Ord for Components<'a> {
+    fn cmp(&self, other: &Components<'a>) -> Ordering {
+        let mut a = self.clone();
+        let mut b = other.clone();
+        loop {
+            match (a.next(), b.next()) {
+                (None, None) => return Ordering::Equal,
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+                (Some(x), Some(y)) => {
+                    let o = Ord::cmp(&x, &y);
+                    if o != Ordering::Equal {
+                        return o;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl<'a> Components<'a> {
@@ -13979,8 +14158,14 @@ impl<'a> AsRef<str> for Components<'a> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct __PathIter<'a>(Components<'a>);
+
+impl<'a> Debug for __PathIter<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x49ter").field(&__DbgPathList(self.0.clone(), true)).finish()
+    }
+}
 
 impl<'a> __PathIter<'a> {
     pub fn as_path(&self) -> &'a str {
@@ -13991,6 +14176,16 @@ impl<'a> __PathIter<'a> {
 impl<'a> AsRef<str> for __PathIter<'a> {
     fn as_ref(&self) -> &str {
         self.as_path()
+    }
+}
+
+// (std's `for part in &path_buf`: its components' text, as `path_buf.iter()`. A Path is a str here, which is no
+// IntoIterator)
+impl<'a> IntoIterator for &'a PathBuf {
+    type Item = &'a str;
+    type IntoIter = __PathIter<'a>;
+    fn into_iter(self) -> __PathIter<'a> {
+        __PathIter(Components::new(self.s.as_str()))
     }
 }
 
@@ -14025,9 +14220,16 @@ impl __PathComponents for str {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Ancestors<'a> {
     path: Option<&'a str>,
+}
+
+// (std's derived Debug, of its field `next`)
+impl<'a> Debug for Ancestors<'a> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x41ncestors").field("next", &self.path).finish()
+    }
 }
 
 impl<'a> Iterator for Ancestors<'a> {
@@ -14489,6 +14691,16 @@ impl Debug for PathBuf {
 // パスとして受け取れる型 (&str / String / PathBuf)
 pub trait __AsPathStr {
     fn __as_path_str(&self) -> &str;
+}
+impl<'a> __AsPathStr for Component<'a> {
+    fn __as_path_str(&self) -> &str {
+        (*self).as_os_str()
+    }
+}
+impl<'a> __AsPathStr for Components<'a> {
+    fn __as_path_str(&self) -> &str {
+        self.as_path()
+    }
 }
 impl __AsPathStr for str {
     fn __as_path_str(&self) -> &str {
@@ -23701,6 +23913,9 @@ impl Error for TryFromIntError {
 impl Error for LayoutError {
     fn __err_mark(&self) {}
 }
+impl Error for AllocError {
+    fn __err_mark(&self) {}
+}
 impl Error for Infallible {
     fn __err_mark(&self) {}
 }
@@ -27426,8 +27641,8 @@ impl<K: Clone, V: Clone, S: Clone> HashMap<K, V, S> {
             unsafe {
                 let s = *self.st.add(i);
                 if s == 1 {
-                    m.__ks().add(i).write((*self.__ks().add(i)).clone());
-                    m.__vs().add(i).write((*self.__vs().add(i)).clone());
+                    m.__ks().add(i).write(__exr_to_owned_clone::<K>(&*self.__ks().add(i)));
+                    m.__vs().add(i).write(__exr_to_owned_clone::<V>(&*self.__vs().add(i)));
                 }
                 m.st.add(i).write(s);
             }
@@ -33231,6 +33446,8 @@ fn __exr_char_to_lowercase<G>(c: char) -> ToCase {
 // `c.escape_unicode()` / `c.escape_default()`: the escape's characters (`.next()` / `collect` / `{}`)
 #[derive(Clone)]
 pub struct CharEscape {
+    // The same iterator backs three differently named std wrappers.
+    kind: u8, // 0 = Debug, 1 = Unicode, 2 = Default
     buf: [char; 10],
     n: usize,
     i: usize,
@@ -33269,8 +33486,28 @@ impl Display for CharEscape {
     }
 }
 
-fn __exr_char_esc_of<G>(s: &str) -> CharEscape {
-    let mut e = CharEscape { buf: ['\0'; 10], n: 0, i: 0 };
+impl Debug for CharEscape {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let name = match self.kind {
+            1 => "EscapeUnicode",
+            2 => "EscapeDefault",
+            _ => "EscapeDebug",
+        };
+        f.write_str(name)?;
+        let pretty = f.alternate();
+        f.write_str(if pretty { "(\n    EscapeIterInner(\n        '" } else { "(EscapeIterInner('" })?;
+        // Unescaped single characters retain their value after exhaustion.
+        let mut k = if self.kind == 0 && self.n == 1 { 0 } else { self.i };
+        while k < self.n {
+            f.write_char(self.buf[k])?;
+            k += 1;
+        }
+        f.write_str(if pretty { "',\n    ),\n)" } else { "'))" })
+    }
+}
+
+fn __exr_char_esc_of<G>(s: &str, kind: u8) -> CharEscape {
+    let mut e = CharEscape { kind, buf: ['\0'; 10], n: 0, i: 0 };
     for c in s.chars() {
         e.buf[e.n] = c;
         e.n += 1;
@@ -33281,7 +33518,7 @@ fn __exr_char_esc_of<G>(s: &str) -> CharEscape {
 fn __exr_char_escape_unicode<G>(c: char) -> CharEscape {
     let mut s = String::new();
     __exr_push_unicode_escape::<()>(&mut s, c as u32);
-    __exr_char_esc_of::<()>(s.as_str())
+    __exr_char_esc_of::<()>(s.as_str(), 1)
 }
 
 fn __exr_char_escape_default<G>(c: char) -> CharEscape {
@@ -33301,7 +33538,7 @@ fn __exr_char_escape_default<G>(c: char) -> CharEscape {
     } else {
         __exr_push_unicode_escape::<()>(&mut s, v);
     }
-    __exr_char_esc_of::<()>(s.as_str())
+    __exr_char_esc_of::<()>(s.as_str(), 2)
 }
 
 // `core::ascii::escape_default(b)`: the bytes of a byte's escape (`\t`, `\r`, `\n`, `\'`, `\"`, `\\`, `\xNN` past
@@ -33323,6 +33560,35 @@ impl Iterator for AsciiEscape {
         } else {
             None
         }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.n - self.i;
+        (n, Some(n))
+    }
+}
+
+// (`use std::ascii::EscapeDefault;`'s name, written so by then (STD_RENAMES))
+pub type __AsciiEscDef = AsciiEscape;
+
+// (std's other impls of ascii::EscapeDefault: from the back, its length, a Debug of none of its bytes)
+impl DoubleEndedIterator for AsciiEscape {
+    fn next_back(&mut self) -> Option<u8> {
+        if self.i < self.n {
+            self.n -= 1;
+            Some(self.buf[self.n])
+        } else {
+            None
+        }
+    }
+}
+impl ExactSizeIterator for AsciiEscape {
+    fn len(&self) -> usize {
+        self.n - self.i
+    }
+}
+impl Debug for AsciiEscape {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x45scapeDefault").finish_non_exhaustive()
     }
 }
 
@@ -33379,14 +33645,16 @@ fn __exr_escape_debug_at<G>(c: char, bit: u32) -> CharEscape {
         _ => {
             let v = c as u32;
             if __exr_needs_debug_escape(v, bit) {
-                return __exr_char_escape_unicode::<()>(c);
+                let mut escape = __exr_char_escape_unicode::<()>(c);
+                escape.kind = 0;
+                return escape;
             }
-            let mut escape = CharEscape { buf: ['\0'; 10], n: 1, i: 0 };
+            let mut escape = CharEscape { kind: 0, buf: ['\0'; 10], n: 1, i: 0 };
             escape.buf[0] = c;
             return escape;
         }
     };
-    let mut escape = CharEscape { buf: ['\0'; 10], n: 2, i: 0 };
+    let mut escape = CharEscape { kind: 0, buf: ['\0'; 10], n: 2, i: 0 };
     escape.buf[0] = '\\';
     escape.buf[1] = escaped;
     escape
@@ -33433,7 +33701,7 @@ impl<'a> Display for EscapeDebug<'a> {
 }
 
 fn __exr_str_escape_debug<'a, G>(s: &'a str) -> EscapeDebug<'a> {
-    EscapeDebug { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 }, first: true }
+    EscapeDebug { rest: s, escaped: CharEscape { kind: 0, buf: ['\0'; 10], n: 0, i: 0 }, first: true }
 }
 
 #[derive(Clone)]
@@ -33474,7 +33742,7 @@ impl<'a> Display for EscapeDefault<'a> {
 }
 
 fn __exr_str_escape_default<'a, G>(s: &'a str) -> EscapeDefault<'a> {
-    EscapeDefault { rest: s, escaped: CharEscape { buf: ['\0'; 10], n: 0, i: 0 } }
+    EscapeDefault { rest: s, escaped: CharEscape { kind: 0, buf: ['\0'; 10], n: 0, i: 0 } }
 }
 
 // `char::from_digit(d, 10)` / `char::from_u32(x)` / `char::from(b)`
@@ -39051,6 +39319,34 @@ impl<T, F: FnOnce() -> T> LazyLock<T, F> {
         LazyLock::force(this);
         this.__ll_once.get_mut().unwrap()
     }
+    // (std's `impl DerefMut for LazyLock`)
+    pub fn deref_mut(&mut self) -> &mut T {
+        LazyLock::force_mut(self)
+    }
+}
+
+// (std's `From<T>` of the lazy cells: one whose value is made already, and `Default` (`T::default` its function))
+impl<T, F> From<T> for LazyCell<T, F> {
+    fn from(value: T) -> LazyCell<T, F> {
+        LazyCell { __lz_val: Some(value), __lz_init: None }
+    }
+}
+impl<T, F> From<T> for LazyLock<T, F> {
+    fn from(value: T) -> LazyLock<T, F> {
+        let once = OnceLock::new();
+        let _ = once.set(value);
+        LazyLock { __ll_once: once, __ll_init: None }
+    }
+}
+impl<T: Default> Default for LazyCell<T> {
+    fn default() -> LazyCell<T> {
+        LazyCell::new(T::default)
+    }
+}
+impl<T: Default> Default for LazyLock<T> {
+    fn default() -> LazyLock<T> {
+        LazyLock::new(T::default)
+    }
 }
 
 impl<T> Option<T> {
@@ -41304,7 +41600,7 @@ pub struct DebugList {
 }
 
 impl DebugList {
-    pub fn entry<T>(&mut self, v: &T) -> &mut DebugList {
+    pub fn entry(&mut self, v: &dyn Debug) -> &mut DebugList {
         self.__dl.entry(v);
         self
     }
@@ -41325,7 +41621,7 @@ pub struct DebugSet {
 }
 
 impl DebugSet {
-    pub fn entry<T>(&mut self, v: &T) -> &mut DebugSet {
+    pub fn entry(&mut self, v: &dyn Debug) -> &mut DebugSet {
         self.__ds.entry(v);
         self
     }
@@ -41342,14 +41638,14 @@ impl DebugSet {
 }
 
 impl DebugMap {
-    pub fn key<K>(&mut self, k: &K) -> &mut DebugMap {
+    pub fn key(&mut self, k: &dyn Debug) -> &mut DebugMap {
         let f = unsafe { &mut *self.f };
         __exr_dbg_item::<()>(f, self.n, "");
         __exr_debug(k, f);
         f.buf.push_str(": ");
         self
     }
-    pub fn value<V>(&mut self, v: &V) -> &mut DebugMap {
+    pub fn value(&mut self, v: &dyn Debug) -> &mut DebugMap {
         let f = unsafe { &mut *self.f };
         __exr_debug(v, f);
         __exr_dbg_item_end::<()>(f);
@@ -43154,6 +43450,15 @@ impl<T, F: FnOnce() -> T> Iterator for __IterOnceWith<T, F> {
     }
 }
 
+impl<T, F: FnOnce() -> T> __IterOnceWith<T, F> {
+    pub fn next_back(&mut self) -> Option<T> {
+        match self.f.take() {
+            Some(f) => Some(f()),
+            None => None,
+        }
+    }
+}
+
 pub fn __core_once_with<T, F: FnOnce() -> T>(f: F) -> __IterOnceWith<T, F> {
     __IterOnceWith { f: Some(f), _p: PhantomData }
 }
@@ -43464,5 +43769,125 @@ impl<T: Termination, E: Debug> Termination for Result<T, E> {
 impl From<u8> for ExitCode {
     fn from(code: u8) -> ExitCode {
         ExitCode { code }
+    }
+}
+
+// (std's impls of iter::OnceWith / RepeatWith / FromFn: their Clone and Copy are the closure's (Program's
+// fieldwise_clone), their Debug prints no closure)
+impl<T, F> Debug for __IterOnceWith<T, F> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.write_str(if self.f.is_some() { "\x4fnceWith(\x53ome(_))" } else { "\x4fnceWith(\x4eone)" })
+    }
+}
+impl<T, F: FnOnce() -> T> DoubleEndedIterator for __IterOnceWith<T, F> {
+    fn next_back(&mut self) -> Option<T> {
+        self.next()
+    }
+}
+impl<T, F: FnOnce() -> T> ExactSizeIterator for __IterOnceWith<T, F> {
+    fn len(&self) -> usize {
+        if self.f.is_some() { 1 } else { 0 }
+    }
+}
+impl<T, F> Debug for __IterRepeatWith<T, F> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x52epeatWith").finish_non_exhaustive()
+    }
+}
+// (`repeat(x).take(n).len()`, and a generic `I: ExactSizeIterator`'s `len()` of one: the trait's len, which std's
+// impls for these Takes give and the prelude's `impl<I: ExactSizeIterator>` cannot be picked for by its bound)
+impl<T: Clone> Take<__IterRepeat<T>> {
+    pub fn len(&self) -> usize {
+        self.n
+    }
+}
+impl<T, F: FnMut() -> T> Take<__IterRepeatWith<T, F>> {
+    pub fn len(&self) -> usize {
+        self.n
+    }
+}
+impl<T, F> Debug for __IterFromFn<T, F> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x46romFn").finish()
+    }
+}
+
+// std's io::Chain, what Read's `chain` gives: the first reader until it ends, then the second (its own type, not
+// Iterator's Chain: a Chain of iterators is no reader)
+pub struct __IoChain<A, B> {
+    first: A,
+    second: B,
+    done_first: bool,
+}
+impl<A, B> __IoChain<A, B> {
+    pub fn get_ref(&self) -> (&A, &B) {
+        (&self.first, &self.second)
+    }
+    pub fn get_mut(&mut self) -> (&mut A, &mut B) {
+        (&mut self.first, &mut self.second)
+    }
+    pub fn into_inner(self) -> (A, B) {
+        (self.first, self.second)
+    }
+}
+impl<A: Read, B: Read> Read for __IoChain<A, B> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        if !self.done_first {
+            let n = self.first.read(buf)?;
+            if n != 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            self.done_first = true;
+        }
+        self.second.read(buf)
+    }
+}
+impl<A: BufRead, B: BufRead> BufRead for __IoChain<A, B> {
+    fn fill_buf(&mut self) -> Result<&[u8], IoError> {
+        if !self.done_first {
+            match self.first.fill_buf()? {
+                buf if buf.is_empty() => self.done_first = true,
+                buf => return Ok(buf),
+            }
+        }
+        self.second.fill_buf()
+    }
+    fn consume(&mut self, amt: usize) {
+        if !self.done_first {
+            self.first.consume(amt)
+        } else {
+            self.second.consume(amt)
+        }
+    }
+}
+// (std's derived Debug)
+impl<A: Debug, B: Debug> Debug for __IoChain<A, B> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x43hain").field("first", &self.first).field("second", &self.second).field("done_first", &self.done_first).finish()
+    }
+}
+
+// (std's Debug of io's Lines and Bytes, derived)
+impl<B: Debug> Debug for IoLines<B> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x4cines").field("buf", &self.buf).finish()
+    }
+}
+impl<R: Debug> Debug for IoBytes<R> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x42ytes").field("inner", &self.inner).finish()
+    }
+}
+// (std's `impl TryFrom<Vec<u8>> for String` and `TryFrom<CString>`: from_utf8 and into_string)
+impl TryFrom<Vec<u8>> for String {
+    type Error = FromUtf8Error;
+    fn try_from(bytes: Vec<u8>) -> Result<String, FromUtf8Error> {
+        String::from_utf8(bytes)
+    }
+}
+impl TryFrom<CString> for String {
+    type Error = IntoStringError;
+    fn try_from(value: CString) -> Result<String, IntoStringError> {
+        value.into_string()
     }
 }

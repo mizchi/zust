@@ -15,6 +15,11 @@ use super::*;
 /// The bodies of the fns that may be expanded (fn ID → syntax tree)
 #[derive(Default)]
 pub struct Inline {
+    /// Literal positions in the source that are eligible for a data-only
+    /// edit. The concrete materializations are per function instance.
+    pub editable: crate::fxhash::FxMap<(u32, u32), u32>,
+    pub emitted_literals: Mutex<crate::fxhash::FxMap<u32, Vec<(u32, u32, usize)>>>,
+    pub literal_offsets: Mutex<Vec<(u32, u32, usize)>>,
     /// Standalone output statements in a native workspace executable. A slot
     /// is recorded only when codegen actually lowers that literal.
     pub messages: crate::fxhash::FxMap<u32, String>,
@@ -128,7 +133,7 @@ impl<'p> Cx<'p> {
         let distinguish_bound_receivers = super::needs_bound_receiver(self.prog, root);
         let mut gen_params = gen_params_of(self.prog, f, root, body_id, distinguish_bound_receivers);
         if let (Some(closure), Some(bounds)) = (self.prog.closures.get(&body_id), closure_param_bounds) {
-            add_inferred_closure_params(self.prog, &mut gen_params, f, sig, &env, closure.n_parent, fnptr, &bounds);
+            add_inferred_closure_params(self.prog, &mut gen_params, f, sig, &env, closure.n_parent, fnptr, &bounds, &extra);
         }
         // A specialized body is rebuilt for this expansion. Its expression addresses are valid only for this call.
         let shared_body = flat_adapter.is_none() && projected_body.is_none();

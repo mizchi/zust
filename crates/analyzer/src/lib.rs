@@ -21,12 +21,62 @@ use std::rc::Rc;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 
+use serde_core::ser::{Serialize, SerializeStruct, Serializer};
 use serde_json::{Value, json};
 
 use zust_core::session::{Options, Session};
 pub mod ws;
 use zust_ide::navigate::{self, FileIndex, Loc};
 use zust_ide::symbols::{self, LineIndex, Symbol};
+
+// A single references or rename response can contain thousands of ranges.
+// Serialize the coordinates directly, borrowing the URI from the workspace.
+// Keep the same JSON encoder for request IDs, strings and nested values.
+struct Position(u32, u32);
+struct TextRange(Position, Position);
+struct Ranged<T>(TextRange, &'static str, T);
+struct Response<'a, T>(&'a Option<Value>, T);
+
+impl Serialize for Position {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut obj = s.serialize_struct("Position", 2)?;
+        obj.serialize_field("character", &self.1)?;
+        obj.serialize_field("line", &self.0)?;
+        obj.end()
+    }
+}
+
+impl Serialize for TextRange {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut obj = s.serialize_struct("Range", 2)?;
+        obj.serialize_field("end", &self.1)?;
+        obj.serialize_field("start", &self.0)?;
+        obj.end()
+    }
+}
+
+impl<T: Serialize> Serialize for Ranged<T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut obj = s.serialize_struct("Ranged", 2)?;
+        obj.serialize_field("range", &self.0)?;
+        obj.serialize_field(self.1, &self.2)?;
+        obj.end()
+    }
+}
+
+impl<T: Serialize> Serialize for Response<'_, T> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut obj = s.serialize_struct("Response", 3)?;
+        obj.serialize_field("id", self.0)?;
+        obj.serialize_field("jsonrpc", "2.0")?;
+        obj.serialize_field("result", &self.1)?;
+        obj.end()
+    }
+}
+
+fn reply(id: &Option<Value>, result: impl Serialize) -> String {
+    serde_json::to_string(&Response(id, result)).unwrap()
+}
 
 /// An open document
 struct Doc {
@@ -52,6 +102,7 @@ struct Doc {
 
 /// The index of a workspace file (one that is not open), and (modification time, size) when it was built
 struct WsFile {
+    uri: String,
     stamp: (u64, u64),
     idx: FileIndex,
 }
@@ -69,7 +120,7 @@ pub struct Server {
     /// The workspace root (initialize's rootUri / rootPath / workspaceFolders)
     root: Option<PathBuf>,
     /// The symbols of the workspace files (those that are not open)
-    files: HashMap<PathBuf, WsFile>,
+    files: Vec<(PathBuf, Box<WsFile>)>,
     /// The definitions of std / core / alloc (built on a thread after initialize; used by definition / references)
     lib_job: Option<std::thread::JoinHandle<Vec<(String, FileIndex)>>>,
     lib: Vec<(String, FileIndex)>,
@@ -211,7 +262,7 @@ impl Server {
             docs: HashMap::default(),
             opened: 0,
             root: None,
-            files: HashMap::default(),
+            files: vec![],
             lib_job: None,
             lib: vec![],
             layout: None,
@@ -364,12 +415,6 @@ impl Server {
         let method = v["method"].as_str().unwrap_or("");
         let id = v.get("id").cloned();
         let p = &v["params"];
-        let reply =
-            |result: Value| {
-                let mut response = json!({"jsonrpc": "2.0", "id": id});
-                response["result"] = result;
-                response.to_string()
-            };
         match method {
             "initialize" => {
                 let root = p["rootUri"]
@@ -396,7 +441,7 @@ impl Server {
                         v
                     }));
                 }
-                vec![reply(json!({
+                vec![reply(&id, json!({
                     "capabilities": { "textDocumentSync": 2, "documentSymbolProvider": true, "workspaceSymbolProvider": true, "definitionProvider": true, "referencesProvider": true,
                         "hoverProvider": true, "completionProvider": { "triggerCharacters": [".", ":"] },
                         "renameProvider": { "prepareProvider": true }, "signatureHelpProvider": { "triggerCharacters": ["(", ","] }, "documentHighlightProvider": true },
@@ -405,53 +450,53 @@ impl Server {
             }
             "textDocument/documentSymbol" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
-                vec![reply(self.document_symbols(&uri))]
+                vec![reply(&id, self.document_symbols(&uri))]
             }
             "workspace/symbol" => {
                 let q = p["query"].as_str().unwrap_or("").to_string();
-                vec![reply(self.workspace_symbols(&q))]
+                vec![reply(&id, self.workspace_symbols(&q))]
             }
             "textDocument/definition" | "textDocument/references" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let (line, ch) = (p["position"]["line"].as_u64().unwrap_or(0) as u32, p["position"]["character"].as_u64().unwrap_or(0) as u32);
                 let refs = method == "textDocument/references";
                 let decl = p["context"]["includeDeclaration"].as_bool().unwrap_or(true);
-                vec![reply(self.navigate(&uri, line, ch, refs, decl))]
+                vec![self.navigate(&uri, line, ch, refs, decl, &id)]
             }
             "textDocument/hover" | "textDocument/completion" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let (line, ch) = (p["position"]["line"].as_u64().unwrap_or(0) as u32, p["position"]["character"].as_u64().unwrap_or(0) as u32);
                 let r = if method == "textDocument/hover" { self.hover(&uri, line, ch) } else { self.complete(&uri, line, ch) };
-                vec![reply(r)]
+                vec![reply(&id, r)]
             }
             // (an extension for investigation: the type of the expression that ends at the token at that position)
             "zustc/typeAt" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let (line, ch) = (p["position"]["line"].as_u64().unwrap_or(0) as u32, p["position"]["character"].as_u64().unwrap_or(0) as u32);
                 let r = self.at(&uri, line, ch, |srv, ws, idx, fi, off| {
-                    let typed = |o: usize| srv_typed(srv, &ws[fi].0, idx[fi], o);
+                    let typed = |o: usize| srv_typed(srv, ws[fi].0, idx[fi], o);
                     navigate::type_at_with(idx, fi, off, &typed)
                 }).flatten();
-                vec![reply(json!(r))]
+                vec![reply(&id, json!(r))]
             }
             "textDocument/documentHighlight" | "textDocument/signatureHelp" | "textDocument/prepareRename" | "textDocument/rename" => {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let (line, ch) = (p["position"]["line"].as_u64().unwrap_or(0) as u32, p["position"]["character"].as_u64().unwrap_or(0) as u32);
                 let r = match method {
-                    "textDocument/documentHighlight" => Ok(self.highlight(&uri, line, ch)),
-                    "textDocument/signatureHelp" => Ok(self.signature_help(&uri, line, ch)),
-                    "textDocument/prepareRename" => self.prepare_rename(&uri, line, ch),
-                    _ => self.rename(&uri, line, ch, p["newName"].as_str().unwrap_or("")),
+                    "textDocument/documentHighlight" => Ok(self.highlight(&uri, line, ch, &id)),
+                    "textDocument/signatureHelp" => Ok(reply(&id, self.signature_help(&uri, line, ch))),
+                    "textDocument/prepareRename" => self.prepare_rename(&uri, line, ch).map(|v| reply(&id, v)),
+                    _ => self.rename(&uri, line, ch, p["newName"].as_str().unwrap_or(""), &id),
                 };
                 vec![match r {
-                    Ok(v) => reply(v),
+                    Ok(v) => v,
                     // (RequestFailed: show the reason in the editor)
                     Err(m) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32803, "message": m}}).to_string(),
                 }]
             }
             "shutdown" => {
                 self.shutdown = true;
-                vec![reply(Value::Null)]
+                vec![reply(&id, Value::Null)]
             }
             "exit" => {
                 self.exit = true;
@@ -603,27 +648,27 @@ impl Server {
     }
 
     /// Refreshes the indexes of the documents and workspace files and returns the list of (uri, index) (open ones first)
-    fn workspace(&mut self, with_lib: bool) -> Vec<(String, &FileIndex)> {
+    fn workspace(&mut self, with_lib: bool) -> Vec<(&str, &FileIndex)> {
         self.refresh(with_lib);
         self.view(with_lib)
     }
 
     /// Open documents → workspace files (in path order) → (with with_lib) the std index
-    fn view(&self, with_lib: bool) -> Vec<(String, &FileIndex)> {
-        let mut out: Vec<(String, &FileIndex)> = vec![];
+    fn view(&self, with_lib: bool) -> Vec<(&str, &FileIndex)> {
+        let mut out: Vec<(&str, &FileIndex)> = Vec::with_capacity(
+            self.docs.len() + self.files.len() + if with_lib { self.lib.len() } else { 0 }
+        );
         for (uri, d) in &self.docs {
             if let Some(ix) = d.idx.as_ref() {
-                out.push((uri.clone(), ix));
+                out.push((uri, ix));
             }
         }
-        let mut fs: Vec<(&PathBuf, &WsFile)> = self.files.iter().collect();
-        fs.sort_by(|a, b| a.0.cmp(b.0));
-        for (p, f) in fs {
-            out.push((path_uri(p), &f.idx));
+        for (_, f) in &self.files {
+            out.push((&f.uri, &f.idx));
         }
         if with_lib {
             for (u, f) in &self.lib {
-                out.push((u.clone(), f));
+                out.push((u, f));
             }
         }
         // (crate name → root file: the definition and references of the first name of a `std::..` / `fixture::..` path)
@@ -637,7 +682,7 @@ impl Server {
             if matches!(n.as_str(), "core" | "alloc" | "std" | "test" | "proc_macro") {
                 continue;
             }
-            if let Some(i) = out.iter().position(|x| &x.0 == u) {
+            if let Some(i) = out.iter().position(|x| x.0 == u) {
                 roots.push((n.clone(), i));
             }
         }
@@ -646,10 +691,10 @@ impl Server {
     }
 
     /// If ws[i] is slim, rebuild it from the text (remembered in the LRU)
-    fn load(&self, ws: &[(String, &FileIndex)], i: usize) -> Option<Rc<FileIndex>> {
-        let uri = &ws.get(i)?.0;
+    fn load(&self, ws: &[(&str, &FileIndex)], i: usize) -> Option<Rc<FileIndex>> {
+        let uri = ws.get(i)?.0;
         let mut c = self.cache.borrow_mut();
-        if let Some(j) = c.iter().position(|x| &x.0 == uri) {
+        if let Some(j) = c.iter().position(|x| x.0 == uri) {
             let e = c.remove(j);
             let r = e.1.clone();
             c.push(e);
@@ -658,7 +703,7 @@ impl Server {
         let text = std::fs::read_to_string(uri_path(uri)?).ok()?;
         // (library files get only the text: they are not searched for references, and hover / signatureHelp only read signatures from them)
         let r = Rc::new(if ws[i].1.lib { ws[i].1.text_only(text) } else { ws[i].1.reload(text) });
-        c.push((uri.clone(), r.clone()));
+        c.push((uri.to_owned(), r.clone()));
         let mut total: usize = c.iter().map(|x| x.1.text_len()).sum();
         while total > self.budget && c.len() > 1 {
             total -= c[0].1.text_len();
@@ -684,11 +729,9 @@ impl Server {
         // (for a Cargo workspace, the files of its module tree; otherwise all .rs under the root)
         // No edits or changes on disk: keep the same workspace order, file
         // indexes and resolved names. Still stat every file on every request.
-        if let Some(layout) = &self.layout
-            && self.docs.values().all(|d| d.idx.is_some())
-            && layout.iter().all(|(p, _, _, _)| self.files.get(p).map_or_else(
-                || self.docs.keys().any(|u| uri_path(u).as_ref() == Some(p)),
-                |f| std::fs::metadata(p).is_ok_and(|md| file_stamp(&md) == f.stamp))) {
+        if self.layout.is_some() && self.docs.values().all(|d| d.idx.is_some())
+            && self.files.iter().all(|(p, f)| std::fs::metadata(p).is_ok_and(|md| file_stamp(&md) == f.stamp))
+        {
             return;
         }
         self.lookups.take();
@@ -734,22 +777,27 @@ impl Server {
             open.push(p);
         }
         if root.is_some() {
-            let paths = layout.clone();
+            let paths = layout;
             let mut changed = false;
             // (the total size of the files that keep their text: once it exceeds budget, the files from there on are slim)
-            let mut full: usize = self.files.values().filter(|f| !f.idx.slim).map(|f| f.idx.text_len()).sum();
-            let mut keep: HashMap<PathBuf, WsFile> = HashMap::default();
+            let mut full: usize = self.files.iter().filter(|(_, f)| !f.idx.slim).map(|(_, f)| f.idx.text_len()).sum();
+            let mut prior: HashMap<_, _> = std::mem::take(&mut self.files).into_iter().collect();
+            let mut keep = HashMap::with_capacity_and_hasher(paths.len(), Default::default());
             for (p, pm, kr, main) in paths {
                 if open.contains(&p) {
                     continue;
                 }
-                let Ok(md) = std::fs::metadata(&p) else { continue };
+                let Ok(md) = std::fs::metadata(&p) else {
+                    // Do not cache a view missing a member of this layout.
+                    changed = true;
+                    continue;
+                };
                 let stamp = file_stamp(&md);
-                let f = match self.files.remove(&p) {
+                let f = match prior.remove(&p) {
                     Some(f) if f.stamp == stamp => f,
-                    _ => {
+                    previous => {
                         // (a changed file: its mod declarations may have changed too, so rebuild the list next time)
-                        if self.files.contains_key(&p) || !self.files.is_empty() {
+                        if previous.is_some() {
                             changed = true;
                         }
                         let text = if md.len() <= 8 << 20 { std::fs::read_to_string(&p).unwrap_or_default() } else { String::new() };
@@ -767,12 +815,14 @@ impl Server {
                         // (what was re-read before is stale)
                         let u = path_uri(&p);
                         self.cache.get_mut().retain(|x| x.0 != u);
-                        WsFile { stamp, idx: ix }
+                        Box::new(WsFile { uri: u, stamp, idx: ix })
                     }
                 };
                 keep.insert(p, f);
             }
-            self.files = keep;
+            // All requests in this snapshot use the same file order and URIs.
+            self.files = keep.into_iter().collect();
+            self.files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             if changed {
                 self.layout = None;
             }
@@ -813,11 +863,11 @@ impl Server {
                 }
                 let ((l0, c0), (l1, c1)) = ends(f, d.start, d.end);
                 let c = if d.container.starts_with("impl") { d.owner.clone() } else { d.container.to_string() };
-                hits.push((d.name.clone(), d.kind.lsp(), uri.clone(), [l0, c0, l1, c1], c));
+                hits.push((d.name.clone(), d.kind.lsp(), (*uri).to_owned(), [l0, c0, l1, c1], c));
             }
             for (name, l, c, n) in &f.use_syms {
                 if matches(name) {
-                    hits.push((name.clone(), kind_of.get(name.as_str()).copied().unwrap_or(13), uri.clone(), [*l, *c, *l, c + n], String::new()));
+                    hits.push((name.clone(), kind_of.get(name.as_str()).copied().unwrap_or(13), (*uri).to_owned(), [*l, *c, *l, c + n], String::new()));
                 }
             }
         }
@@ -848,12 +898,12 @@ impl Server {
     }
 
     /// Calls f at (line, ch) of uri: (server, ws, list of indexes, file number, byte position)
-    fn at<R>(&mut self, uri: &str, line: u32, ch: u32, f: impl FnOnce(&Self, &[(String, &FileIndex)], &[&FileIndex], usize, usize) -> R) -> Option<R> {
+    fn at<R>(&mut self, uri: &str, line: u32, ch: u32, f: impl FnOnce(&Self, &[(&str, &FileIndex)], &[&FileIndex], usize, usize) -> R) -> Option<R> {
         self.refresh(true);
         let ws = self.view(true);
         // (an open document or a workspace file; differences in how the uri is written are compared by path)
         let want = uri_path(uri);
-        let fi = ws.iter().position(|(u, _)| u == uri || (want.is_some() && uri_path(u) == want))?;
+        let fi = ws.iter().position(|(u, _)| *u == uri || (want.is_some() && uri_path(u) == want))?;
         let held = if ws[fi].1.slim { Some(self.load(&ws, fi)?) } else { None };
         let mut idx: Vec<&FileIndex> = ws.iter().map(|x| x.1).collect();
         if let Some(h) = held.as_ref() {
@@ -875,18 +925,23 @@ impl Server {
     }
 
     /// textDocument/definition (refs = false) and textDocument/references (refs = true)
-    fn navigate(&mut self, uri: &str, line: u32, ch: u32, refs: bool, decl: bool) -> Value {
+    fn navigate(&mut self, uri: &str, line: u32, ch: u32, refs: bool, decl: bool, id: &Option<Value>) -> String {
         self.at(uri, line, ch, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let locs: Vec<Loc> = if refs { navigate::references(idx, fi, off, decl, &load) } else { navigate::definition(idx, fi, off) };
-            let out: Vec<Value> = srv.ranges(ws, idx, &locs).into_iter().map(|(u, r)| json!({ "uri": u, "range": r })).collect();
-            if refs || out.len() != 1 { Value::Array(out) } else { out.into_iter().next().unwrap() }
+            let mut out = srv.ranges(ws, idx, &locs).into_iter().map(|(u, r)| Ranged(r, "uri", u));
+            if !refs && out.len() == 1 {
+                reply(id, out.next().unwrap())
+            } else {
+                reply(id, out.collect::<Vec<_>>())
+            }
         })
-        .unwrap_or(Value::Null)
+        .unwrap_or_else(|| reply(id, Value::Null))
     }
 
-    /// List of locations → (uri, LSP range). Positions inside a slim file are turned into line and column with the re-read text (the positions of definition names are remembered by the index)
-    fn ranges(&self, ws: &[(String, &FileIndex)], idx: &[&FileIndex], locs: &[Loc]) -> Vec<(String, Value)> {
+    /// The URI comes from the workspace even when a slim file has to be
+    /// loaded to calculate the UTF-16 positions.
+    fn ranges<'a>(&self, ws: &[(&'a str, &FileIndex)], idx: &[&FileIndex], locs: &[Loc]) -> Vec<(&'a str, TextRange)> {
         let mut held: HashMap<usize, Rc<FileIndex>> = HashMap::default();
         locs.iter()
             .map(|l| {
@@ -902,19 +957,19 @@ impl Server {
                     }
                 }
                 let ((l0, c0), (l1, c1)) = ends(f, l.start, l.end);
-                (ws[l.file].0.clone(), json!({ "start": {"line": l0, "character": c0}, "end": {"line": l1, "character": c1} }))
+                (ws[l.file].0, TextRange(Position(l0, c0), Position(l1, c1)))
             })
             .collect()
     }
 
     /// textDocument/documentHighlight: the references within the same file
-    fn highlight(&mut self, uri: &str, line: u32, ch: u32) -> Value {
+    fn highlight(&mut self, uri: &str, line: u32, ch: u32, id: &Option<Value>) -> String {
         self.at(uri, line, ch, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let locs: Vec<Loc> = navigate::highlights(idx, fi, off, &load);
-            Value::Array(srv.ranges(ws, idx, &locs).into_iter().map(|(_, r)| json!({ "range": r, "kind": 1 })).collect::<Vec<_>>())
+            reply(id, srv.ranges(ws, idx, &locs).into_iter().map(|(_, r)| Ranged(r, "kind", 1)).collect::<Vec<_>>())
         })
-        .unwrap_or(Value::Null)
+        .unwrap_or_else(|| reply(id, Value::Null))
     }
 
     /// textDocument/prepareRename (Err is the reason)
@@ -928,18 +983,16 @@ impl Server {
     }
 
     /// textDocument/rename → WorkspaceEdit (Err is the reason)
-    fn rename(&mut self, uri: &str, line: u32, ch: u32, new: &str) -> Result<Value, String> {
+    fn rename(&mut self, uri: &str, line: u32, ch: u32, new: &str, id: &Option<Value>) -> Result<String, String> {
         self.at(uri, line, ch, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
             let edits = navigate::rename(idx, fi, off, new, &load)?;
             let locs: Vec<Loc> = edits.iter().map(|e| e.0).collect();
-            let mut changes = serde_json::Map::new();
+            let mut changes = std::collections::BTreeMap::new();
             for ((u, r), (_, txt)) in srv.ranges(ws, idx, &locs).into_iter().zip(edits) {
-                changes.entry(u).or_insert_with(|| json!([])).as_array_mut().unwrap().push(json!({ "range": r, "newText": txt }));
+                changes.entry(u).or_insert_with(Vec::new).push(Ranged(r, "newText", txt));
             }
-            let mut result = json!({});
-            result["changes"] = Value::Object(changes);
-            Ok(result)
+            Ok(reply(id, std::collections::BTreeMap::from([("changes", changes)])))
         })
         .unwrap_or(Err("ファイルが分からない".into()))
     }
@@ -965,7 +1018,7 @@ impl Server {
     fn hover(&mut self, uri: &str, line: u32, ch: u32) -> Value {
         self.at(uri, line, ch, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
-            let typed = |o: usize| srv_typed(srv, &ws[fi].0, idx[fi], o);
+            let typed = |o: usize| srv_typed(srv, ws[fi].0, idx[fi], o);
             match navigate::hover_with(idx, fi, off, &load, &typed) {
                 Some(md) => json!({ "contents": { "kind": "markdown", "value": md } }),
                 None => Value::Null,

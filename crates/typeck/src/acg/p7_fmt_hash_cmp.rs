@@ -703,6 +703,16 @@ impl Cx<'_> {
                     if matches!(i, Ty::Dyn(_)) {
                         break;
                     }
+                    // (a `&mut [u8]`, whose io::Write impl advances the reference itself: `write!(&mut buf[..], ..)`, and a
+                    // reference to one, `write!(&mut out, ..)`, whose place holds the fat pointer's pair as a struct's
+                    // would its fields)
+                    if matches!(t, Ty::Ref(true, Ty::Slice(Ty::U8))) && self.prog.trait_fn_for("Write", "write_fmt", t).is_some() {
+                        break;
+                    }
+                    if matches!(i, Ty::Ref(true, Ty::Slice(Ty::U8))) && self.prog.trait_fn_for("Write", "write_fmt", *i).is_some() {
+                        t = *i;
+                        break;
+                    }
                     // (a `&mut Box<dyn Write>`: the Box's pair, which the reference points to, is the object's)
                     if matches!(i, Ty::Box(Ty::Dyn(_))) {
                         t = *i;
@@ -765,6 +775,7 @@ impl Cx<'_> {
                     }).map(|id| (id, true))
                         .or_else(|| self.prog.method(sid, "write_str").map(|id| (id, false)))
                         .or_else(|| self.prog.trait_fn_for("Write", "write_fmt", t).map(|id| (id, true))),
+                    Ty::Ref(true, Ty::Slice(Ty::U8)) => self.prog.trait_fn_for("Write", "write_fmt", t).map(|id| (id, true)),
                     _ => None,
                 } {
                     // Format into a String, then call the destination with text or fmt::Arguments.

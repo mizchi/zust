@@ -29,7 +29,7 @@ pub struct Lock {
 }
 
 pub fn read(path: &Path) -> Result<Lock, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = std::fs::read_to_string(crate::fresh::observe(path)).map_err(|e| format!("{}: {e}", path.display()))?;
     parse(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -204,7 +204,7 @@ pub fn registry_dir_in(home: &Path, name: &str, version: &str) -> Option<PathBuf
     CRATES_IO_BUCKETS
         .iter()
         .map(|b| home.join("registry/src").join(b).join(format!("{name}-{version}")))
-        .find(|d| d.join("Cargo.toml").is_file())
+        .find(|d| crate::fresh::is_file(&d.join("Cargo.toml")))
 }
 
 /// The registry index's entry for one version of a package, from cargo's cache of the sparse index
@@ -223,7 +223,7 @@ pub fn index_entry_in(home: &Path, name: &str, version: &str) -> Option<crate::t
         _ => format!("{}/{}", &lower[..2], &lower[2..4]),
     };
     for b in CRATES_IO_BUCKETS {
-        let Ok(bytes) = std::fs::read(home.join("registry/index").join(b).join(".cache").join(&prefix).join(&lower)) else { continue };
+        let Ok(bytes) = std::fs::read(crate::fresh::observe(home.join("registry/index").join(b).join(".cache").join(&prefix).join(&lower))) else { continue };
         let parts: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
         // (the header and the etag line come first; then the pairs)
         let mut i = 2;
