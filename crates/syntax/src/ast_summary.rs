@@ -190,6 +190,33 @@ pub fn const_int(e: &Expr) -> R<i64> {
             Expr::Repeat(_, n) => const_int(n),
             _ => err("only integer literals are supported as discriminants"),
         },
+        // Macros can count repetitions with <[&str]>::len(&[stringify!(...), ...]).
+        // Only fold the inherent slice method and literal elements of the declared type.
+        Expr::Call(f, args) if let Expr::Path(Some(q), p) = &**f
+            && let PTy::Slice(element) = &**q
+            && matches!(p.segs.as_slice(), [m] if m.name == "len" && m.args.is_empty())
+            && let [Expr::Ref(false, array)] = args.as_slice()
+            && let Expr::Array(items) = &**array =>
+        {
+            let ty = tysyn(element, None)?;
+            let hint = match ty { TySyn::Prim(t) if t.is_int() => Some(t), _ => None };
+            for item in items {
+                match item {
+                    Expr::Lit(t, _) if lit_ty(t, hint).as_ref() == Some(&ty) => {
+                        if let Some(int) = hint {
+                            let bits = int.bits() - u32::from(int.signed());
+                            if crate::ast_types::lit_u128(t).is_none_or(|n| bits < 128 && n >= (1u128 << bits)) {
+                                return err("literal out of range for the slice element type");
+                            }
+                        }
+                    }
+                    Expr::Macro(path, _, _) if matches!(path.segs.as_slice(), [s] if s.name == "stringify")
+                        && matches!(&ty, TySyn::Ref(false, inner) if **inner == TySyn::Str) => {}
+                    _ => return err("expected a literal of the slice element type"),
+                }
+            }
+            Ok(items.len() as i64)
+        }
         // Constructing a capture-free closure does not execute its body.
         Expr::Match(value, arms) if let Expr::Closure(_, _, _, body, _) = &**value
             && matches!(**body, Expr::Lit(..))
@@ -4867,6 +4894,22 @@ fn read_assoc_bindings(s: &str) -> Vec<(String, TySyn)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn slice_len_of_literal_elements() {
+    let count = |s| const_int(&crate::parse::parse_expr(s).unwrap());
+    assert_eq!(count("<[u8]>::len(&[1, 255])"), Ok(2));
+    assert_eq!(count("<[&str]>::len(&[])"), Ok(0));
+    assert_eq!(count(r#"<[&str]>::len(&["x", stringify!(Y)])"#), Ok(2));
+    for invalid in [
+        "<[u8]>::len(&[256])", "<[i8]>::len(&[128])", "<[u8]>::len(&[1i32])",
+        "<[&str]>::len(&[true])", "<[u8]>::len(&[f()])", "Count::len(&[1])",
+        "<[u8] as Other>::len(&[1])", "<[u8]>::len([1])",
+    ] {
+        assert!(count(invalid).is_err(), "{invalid}");
+    }
 }
 
 #[cfg(test)]
