@@ -1454,7 +1454,7 @@ pub(crate) fn reusable_docs(
 /// parsing, type checking and code generation. Restrict the new tokens to
 /// a discarded decimal literal or a call through an unshadowed std path.
 /// No binding, item, macro, constructor or user type can be introduced.
-fn isolated_statement(src: &str, start: usize, end: usize, own: usize, crates: &[String]) -> Option<()> {
+pub fn isolated_statement(src: &str, start: usize, end: usize, own: usize, crates: &[String]) -> Option<()> {
     let line = src.get(start..end)?.strip_suffix('\n')?;
     if line.len() > 512 || line.contains(['\n', '\r']) || !plain_lines(line) {
         return None;

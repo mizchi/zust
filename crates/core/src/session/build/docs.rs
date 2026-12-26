@@ -11,7 +11,7 @@ use std::path::Path;
 pub(super) const PAD: usize = 128;
 const MAX_SRC: usize = 512 * 1024;
 const MAX_OBJ: usize = 32 * 1024 * 1024;
-const MAGIC: &[u8] = b"zust-docs-2\n";
+const MAGIC: &[u8] = b"zust-docs-3\n";
 
 fn eligible(src: &str, map: &SrcMap) -> bool {
     src.len() <= MAX_SRC
@@ -28,6 +28,10 @@ fn segments(map: &SrcMap) -> u128 {
 }
 
 pub(super) fn save(op: &Path, src: &str, map: &SrcMap, obj: &[u8], table: (usize, usize)) {
+    save_at(op, src, map, obj, table, None);
+}
+
+pub(super) fn save_at(op: &Path, src: &str, map: &SrcMap, obj: &[u8], table: (usize, usize), gap: Option<(usize, u32)>) {
     if !eligible(src, map) || obj.len() > MAX_OBJ {
         return;
     }
@@ -39,6 +43,9 @@ pub(super) fn save(op: &Path, src: &str, map: &SrcMap, obj: &[u8], table: (usize
     data.extend_from_slice(&segments(map).to_le_bytes());
     data.extend_from_slice(&text_key(src.as_bytes()).to_le_bytes());
     put_uv(&mut data, src.len() as u64);
+    let (segment, line) = gap.unwrap_or_default();
+    put_uv(&mut data, segment as u64);
+    put_uv(&mut data, line as u64);
     data.extend_from_slice(&text_key(&data).to_le_bytes());
     let _ = crate::fsw::write(op.with_extension("docs"), data);
 }
@@ -214,7 +221,19 @@ fn passive(old: &str, at: usize, inline: bool) -> bool {
         && !old.contains("rustdoc")
 }
 
-fn relocate(table: &mut [u8], edit: Edit) -> Option<()> {
+fn relocate(table: &mut [u8], mut edit: Edit, gap: (u64, u64)) -> Option<()> {
+    // The retained code may already have one unmapped source line at
+    // the beginning of a function. Use its internal row coordinates.
+    let mut extend = None;
+    if gap.0 > 0 {
+        if edit.line == gap.1 || edit.line == gap.1 + 1 { return None; }
+        if edit.line > gap.1 {
+            edit.line -= 1;
+            edit.segment += 1;
+        } else if edit.segment + 1 == gap.0 as usize {
+            extend = Some(gap.0);
+        }
+    }
     let mut r = Rd {
         d: table.get(..table.len().checked_sub(PAD)?)?,
         pos: 16,
@@ -235,7 +254,14 @@ fn relocate(table: &mut [u8], edit: Edit) -> Option<()> {
         let len = usize::try_from(r.uv()?).ok()?;
         let file = r.pos;
         r.take(len)?;
-        new.extend_from_slice(&r.d[p..r.pos]);
+        if Some(i) == extend {
+            put_uv(&mut new, line);
+            put_uv(&mut new, first.checked_add(1)?);
+            put_uv(&mut new, len as u64);
+            new.extend_from_slice(&r.d[file..r.pos]);
+        } else {
+            new.extend_from_slice(&r.d[p..r.pos]);
+        }
         if i == edit.segment as u64 {
             if line >= edit.line {
                 return None;
@@ -311,6 +337,7 @@ pub(super) fn update(
     let old_segments = u128::from_le_bytes(r.take(16)?.try_into().ok()?);
     let source_key = u128::from_le_bytes(r.take(16)?.try_into().ok()?);
     let len = usize::try_from(r.uv()?).ok()?;
+    let gap = (r.uv()?, r.uv()?);
     let (old, mut edit) = previous(src, src.len().checked_sub(len)?, source_key)?;
     // Reconstruct the old segment boundaries and provenance before
     // validating the same precise key used by ordinary incremental builds.
@@ -339,7 +366,7 @@ pub(super) fn update(
     if text_key(&obj).to_le_bytes() != obj_key {
         return None;
     }
-    relocate(obj.get_mut(offset..)?.get_mut(..size)?, edit)?;
+    relocate(obj.get_mut(offset..)?.get_mut(..size)?, edit, gap)?;
     fs::remove_file(op.with_extension("fp2")).ok()?;
     fs::remove_file(op.with_extension("fp")).ok()?;
     crate::fsw::write(op, obj).ok()?;

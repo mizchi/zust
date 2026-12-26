@@ -11,7 +11,7 @@ const HEADER: usize = MAGIC.len() + 16 + 4;
 const MAX: usize = 32 << 20;
 
 #[derive(Default)]
-pub(super) struct Pending(Option<Vec<u8>>);
+pub(super) struct Pending(Option<(Vec<u8>, usize)>);
 
 pub(super) enum Layout<'a> {
     Capture(Option<&'a mut Pending>),
@@ -19,21 +19,24 @@ pub(super) enum Layout<'a> {
 }
 
 impl Layout<'_> {
-    /// Only keep a previous coalescing when every member of every
-    /// equivalence class is unchanged, and the reachable set is identical.
-    /// Calls out of a class to an edited singleton keep the same target ID.
+    /// Keep the old equivalence classes only if every member is unchanged
+    /// and all former instances are still reachable. An instance added by
+    /// the edit has a fresh ID and is emitted separately. Calls out of a
+    /// class to an edited singleton still have the same target ID.
     pub(super) fn order(self, ids: Vec<u32>, fold: impl FnOnce(Vec<u32>) -> (Vec<u32>, FxMap<u32, u32>)) -> (Vec<u32>, FxMap<u32, u32>) {
         match self {
             Layout::Restore(known, order, map, changed) => {
-                if ids == known
-                    && map.iter().all(|(a,b)| !changed.contains(a) && !changed.contains(b))
+                if ids.starts_with(&known)
+                    && map.iter().all(|(a, b)| !changed.contains(a) && !changed.contains(b))
                 {
+                    let mut order = order;
+                    order.extend_from_slice(&ids[known.len()..]);
                     return (order, map);
                 }
                 fold(ids)
             }
             Layout::Capture(pending) => {
-                let Some(buf) = pending.and_then(|p| p.0.as_mut()) else { return fold(ids) };
+                let Some((buf, _)) = pending.and_then(|p| p.0.as_mut()) else { return fold(ids) };
                 ids.penc(buf);
                 let result = fold(ids);
                 result.0.penc(buf);
@@ -45,13 +48,16 @@ impl Layout<'_> {
 }
 
 impl Pending {
-    pub(super) fn capture(&mut self, src: &str, a: &Analysis, insts: &Insts, live: &[u32], blobs: &FxMap<u32, Blob>, roots: &[u32], fix: &Vec<(u32, u32, i32)>) {
-        self.0 = snapshot(src, a, insts, live, blobs, roots, fix);
+    pub(super) fn capture(&mut self, src: &str, a: &Analysis, insts: &Insts, live: &[u32], blobs: &FxMap<u32, Blob>, roots: &[u32], ctx: &CrateCtx) {
+        self.0 = snapshot(src, a, insts, live, blobs, roots, ctx);
     }
 
     pub(super) fn write(self, cache: &literals::Cache, root: &Path) {
-        let Some(body) = self.0 else { return };
-        let path = cache.path.with_extension("bodies");
+        self.write_at(cache.path.with_extension("bodies"), cache.key, root, None)
+    }
+
+    pub(super) fn write_at(self, path: std::path::PathBuf, key: Key, root: &Path, session: Option<&mut Session>) {
+        let Some((body, prefix)) = self.0 else { return };
         if root == path || body.len() > MAX - HEADER - 16 { return; }
         match path.symlink_metadata() {
             Ok(m) if m.is_file() && m.len() <= MAX as u64 => {
@@ -66,14 +72,23 @@ impl Pending {
         }
         // Keep the input length outside the compressed payload. Reject
         // replacements and deletions before reading the large tables.
-        let mut bytes = Vec::with_capacity(body.len() / 3);
-        bytes.extend_from_slice(MAGIC);
-        bytes.extend_from_slice(&cache.key.to_le_bytes());
-        bytes.extend_from_slice(&body[..4]);
-        crate::cache_codec::pack_bodies(&mut bytes, &body[4..]);
-        let sum = text_key(&bytes);
-        bytes.extend_from_slice(&sum.to_le_bytes());
-        let _ = crate::fsw::write(&path, bytes);
+        let encode = move || {
+            let mut bytes = Vec::with_capacity(body.len() / 2);
+            bytes.extend_from_slice(MAGIC);
+            bytes.extend_from_slice(&key.to_le_bytes());
+            bytes.extend_from_slice(&body[..prefix]);
+            crate::cache_codec::pack_bodies(&mut bytes, &body[prefix..]);
+            let sum = text_key(&bytes);
+            bytes.extend_from_slice(&sum.to_le_bytes());
+            bytes
+        };
+        // Overlap compression of a workspace program with the normal
+        // cache and object writes. build_one joins these before returning.
+        if let Some(s) = session {
+            s.write_aside(path, encode);
+        } else {
+            let _ = crate::fsw::write(&path, encode());
+        }
     }
 }
 
@@ -87,15 +102,32 @@ fn get<'a>(r: &mut PRd<'a>) -> Option<&'a [u8]> {
     r.take(n)
 }
 
-fn snapshot(src: &str, a: &Analysis, insts: &Insts, live: &[u32], blobs: &FxMap<u32, Blob>, roots: &[u32], fix: &Vec<(u32, u32, i32)>) -> Option<Vec<u8>> {
-    if src.len() > 2 << 20 || a.archive || !a.dep_ranges.is_empty() || a.prog.opt || !a.hoist_marks.is_empty() {
+fn snapshot(src: &str, a: &Analysis, insts: &Insts, live: &[u32], blobs: &FxMap<u32, Blob>, roots: &[u32], ctx: &CrateCtx) -> Option<(Vec<u8>, usize)> {
+    let workspace = !a.dep_ranges.is_empty();
+    if a.archive || a.prog.opt || src.len() > 4 << 20
+        || !workspace && (src.len() > 2 << 20 || !a.hoist_marks.is_empty())
+    {
         return None;
     }
-    let table = entry::record(src, a)?;
+    let table = if workspace { entry_table(src, a, ctx)? } else { entry::record(src, a)? };
     let mut out = Vec::with_capacity(2 * src.len());
     out.extend_from_slice(&(src.len() as u32).to_le_bytes());
-    put(&mut out, &table);
-    fix.penc(&mut out);
+    // For workspaces keep the small site index outside the compressed
+    // program. An unrelated edit can miss without decoding the program.
+    let prefix = if workspace {
+        out.extend_from_slice(&(table.len() as u32).to_le_bytes());
+        out.extend_from_slice(&table);
+        out.len()
+    } else {
+        put(&mut out, &table);
+        4
+    };
+    if workspace {
+        a.dep_ranges.penc(&mut out);
+        a.ext_items.penc(&mut out);
+        a.hoist_marks.penc(&mut out);
+    }
+    ctx.map.colfix.penc(&mut out);
     put(&mut out, a.src.as_bytes());
     a.prelude_line0.penc(&mut out);
     a.macro_spans.penc(&mut out);
@@ -125,10 +157,16 @@ fn snapshot(src: &str, a: &Analysis, insts: &Insts, live: &[u32], blobs: &FxMap<
         put(&mut out, &temp);
         if out.len() > MAX - 16 { return None; }
     }
-    Some(out)
+    Some((out, prefix))
 }
 
-fn analysis(r: &mut PRd<'_>, opts: &Options, edit: &entry::Edit<'_>) -> Option<Analysis> {
+struct Change<'a> {
+    item: usize,
+    text: &'a str,
+    inline: bool,
+}
+
+fn analysis(r: &mut PRd<'_>, opts: &Options, edit: &Change<'_>) -> Option<Analysis> {
     let text = std::str::from_utf8(get(r)?).ok()?;
     let mut prelude_line0 = usize::pdec(r)?;
     let mut macro_spans = Option::<crate::macro_spans::MacroSpans>::pdec(r)?;
@@ -143,12 +181,22 @@ fn analysis(r: &mut PRd<'_>, opts: &Options, edit: &entry::Edit<'_>) -> Option<A
     let prog = Program::pdec(r)?;
     let it = items.get_mut(edit.item)?;
     let (header, _) = text.get(it.start..it.end)?.split_once('\n')?;
-    let at = it.start + header.len() + 1;
+    let at = it.start + header.len() + usize::from(!edit.inline);
     let mut src = String::with_capacity(text.len() + edit.text.len());
     src.push_str(&text[..at]);
-    src.push_str(edit.text);
+    // Keep all original lines and scope coordinates. The new expression
+    // is a single independent statement which cannot observe its location.
+    // Compile it just after the opening brace and start a new source map
+    // segment for the following line in the user's file.
+    if edit.inline {
+        if !header.ends_with("() {") { return None; }
+        src.push(' ');
+        src.push_str(edit.text.strip_suffix('\n')?);
+    } else {
+        src.push_str(edit.text);
+    }
     src.push_str(&text[at..]);
-    let lines = crate::newlines::count(edit.text.as_bytes());
+    let lines = if edit.inline { 0 } else { crate::newlines::count(edit.text.as_bytes()) };
     it.end += edit.text.len();
     if let Some(spans) = &mut macro_spans {
         spans.splice_edit(at, 0, edit.text.len(), at, it.line as u32, lines as i64);
@@ -191,9 +239,20 @@ fn move_lines(blob: &mut Blob, to: Option<u32>, slots: &[(u32, usize)]) -> Optio
 }
 
 fn object(s: &mut Session, src: &str, cache: &literals::Cache) -> Option<Vec<u8>> {
+    if s.prog_path.is_none() { return None; }
+    object_at(s, src, &cache.path.with_extension("bodies"), cache.key, false).map(|v| v.bytes)
+}
+
+pub(super) struct Rebuilt {
+    pub bytes: Vec<u8>,
+    pub docs: Option<((usize, usize), (usize, u32))>,
+    pub compiled: usize,
+    pub hits: usize,
+}
+
+pub(super) fn object_at(s: &mut Session, src: &str, path: &Path, wanted: Key, workspace: bool) -> Option<Rebuilt> {
     use std::io::Read;
-    if std::env::var_os("ZUSTC_NO_STAMP").is_some() || s.prog_path.is_none() { return None; }
-    let path = cache.path.with_extension("bodies");
+    if std::env::var_os("ZUSTC_NO_STAMP").is_some() { return None; }
     if !path.symlink_metadata().ok()?.is_file() { return None; }
     let mut file = std::fs::File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
@@ -203,19 +262,56 @@ fn object(s: &mut Session, src: &str, cache: &literals::Cache) -> Option<Vec<u8>
     file.read_exact(&mut bytes).ok()?;
     let (key, old) = bytes.strip_prefix(MAGIC)?.split_at_checked(16)?;
     let old = u32::from_le_bytes(old.try_into().ok()?) as usize;
-    if key != cache.key.to_le_bytes() || !(1..=2048).contains(&src.len().checked_sub(old)?) { return None; }
+    let limit = if workspace { 513 } else { 2048 };
+    if key != wanted.to_le_bytes() || !(1..=limit).contains(&src.len().checked_sub(old)?) { return None; }
     file.take((MAX - HEADER) as u64).read_to_end(&mut bytes).ok()?;
     let (data, sum) = bytes.split_at_checked(bytes.len().checked_sub(16)?)?;
     if sum != text_key(data).to_le_bytes() { return None; }
-    let body = crate::cache_codec::unpack(data.get(HEADER..)?, MAX)?;
+    let mut payload = data.get(HEADER..)?;
+    let candidate = if workspace {
+        let (len, rest) = payload.split_at_checked(4)?;
+        let (sites, packed) = rest.split_at_checked(u32::from_le_bytes(len.try_into().ok()?) as usize)?;
+        payload = packed;
+        Some(workspace_edit(s, sites, src)?)
+    } else { None };
+    let body = crate::cache_codec::unpack(payload, MAX)?;
     let mut r = PRd::new(&body);
-    let edit = entry::insertion(get(&mut r)?, src, |_| true)?;
+    let (item, text) = if let Some(edit) = candidate {
+        edit
+    } else {
+        let edit = entry::insertion(get(&mut r)?, src, |_| true)?;
+        (edit.item, edit.text)
+    };
+    let edit = Change { item, text, inline: workspace };
+    let extra = if workspace {
+        let ranges = Vec::<(u32, u32, Vec<usize>, u32)>::pdec(&mut r)?;
+        if ranges.len() != s.ctx.dep_ranges.len() || ranges.iter().zip(&s.ctx.dep_ranges)
+            .any(|((a, b, deps, tag), (x, y, now, id))| a.checked_add(1) != Some(*x) || b.checked_add(1) != Some(*y) || deps != now || tag != id)
+        {
+            return None;
+        }
+        Some((ranges, Vec::pdec(&mut r)?, Vec::<(usize, usize)>::pdec(&mut r)?))
+    } else { None };
     // A build will typecheck the full edited function for all its
     // instances below. There is no need for a synthetic check session.
     let mut ctx = s.ctx.clone();
     ctx.map.colfix = Vec::pdec(&mut r)?;
-    let a = analysis(&mut r, &s.opts, &edit)?;
-    let lines = crate::newlines::count(edit.text.as_bytes()) as u32;
+    let mut a = analysis(&mut r, &s.opts, &edit)?;
+    let mut shift = None;
+    if let Some((ranges, ext, marks)) = extra {
+        a.ext_items = ext;
+        a.dep_ranges = ranges;
+        let line = a.items[edit.item].line as u32 + 1;
+        let next = ctx.map.segs.partition_point(|&(start, _, _)| start < line);
+        let (start, file, first) = ctx.map.segs[next.checked_sub(1)?];
+        for (row, _, _) in &mut ctx.map.segs[next..] {
+            *row = row.checked_sub(1).filter(|&n| n > line)?;
+        }
+        ctx.map.segs.insert(next, (line, file, first + (line - start) + 1));
+        shift = Some((next, line));
+        a.hoist_marks = marks;
+    }
+    let lines = if workspace { 0 } else { crate::newlines::count(edit.text.as_bytes()) as u32 };
     for (line, _, _) in &mut ctx.map.colfix {
         if *line > a.items[edit.item].line as u32 { *line += lines; }
     }
@@ -252,6 +348,8 @@ fn object(s: &mut Session, src: &str, cache: &literals::Cache) -> Option<Vec<u8>
     }
     let layout = Layout::Restore(Vec::pdec(&mut r)?, Vec::pdec(&mut r)?, FxMap::pdec(&mut r)?, moved);
     if !r.at_end() || !changed { return None; }
+    let hits = blobs.len();
+    let mut compiled = redo.len();
     redo.sort_unstable();
     for id in redo {
         let (blob, _) = compile_body(&a, &insts, id, &a.inl).ok()?;
@@ -268,20 +366,165 @@ fn object(s: &mut Session, src: &str, cache: &literals::Cache) -> Option<Vec<u8>
         if missing.is_empty() { break graph; }
         rounds += 1;
         if rounds > 8 { return None; }
+        compiled += missing.len();
         for id in missing {
             if insts.lock().unwrap().get(id).is_none() { return None; }
             blobs.insert(id, compile_id(&a, &insts, id).ok()?);
         }
     };
-    check_unlinked(&a, &insts, &blobs).ok()?;
+    if !workspace { check_unlinked(&a, &insts, &blobs).ok()?; }
     let insts = insts.into_inner().ok()?;
     let (bytes, funcs, data) = emit_object(&a, &ctx, &insts, &live, &mut blobs, graph, (None, &roots, layout)).ok()?;
+    let docs = a.doc_table.get().copied().zip(shift);
     s.drop_done((insts, blobs, funcs, data));
     s.drop_done(a);
-    Some(bytes)
+    Some(Rebuilt { bytes, docs, compiled, hits })
 }
 
 pub(super) fn update(s: &mut Session, src: &str, output: &Path, cache: &literals::Cache) -> Option<R<BuildReport>> {
     let obj = object(s, src, cache)?;
     Some(cache.link_object(&obj, &s.opts, output, "recompiled edited function"))
+}
+
+/// A key for the compiler options, dependency graph and paths. The
+/// expanded source and the coordinates it came from are checked separately
+/// when removing a candidate insertion.
+pub(super) fn workspace_key(s: &Session, c: &CrateSpec) -> Key {
+    let mut h = KeyHasher::new();
+    h.add("workspace entries 1");
+    h.add(&s.chk_file_key());
+    h.add(&s.opts.target.id());
+    h.add(&c.name);
+    add_crate_cfg(&mut h, c, &s.opts, true);
+    let ctx = &s.ctx;
+    h.add(&ctx.deps);
+    h.add(&ctx.externs);
+    h.add(&ctx.env);
+    h.add(&ctx.dep_editions);
+    h.add(&ctx.test_harness);
+    h.add(&ctx.map.files);
+    h.add(&ctx.map.inputs);
+    h.add(&ctx.map.externs);
+    h.add(&ctx.map.crate_aliases);
+    h.add(&ctx.map.cfg_err);
+    h.finish()
+}
+
+// A candidate must reproduce the complete old source including selected
+// dependency items. Undo the same line in the original input (used for
+// lints), module segments and expansion contexts.
+fn input_key(src: &str, ctx: &CrateCtx, edit: Option<(usize, &str, u32)>) -> Option<Key> {
+    let map = &ctx.map;
+    if map.volatile || !map.included.is_empty() || !map.included_code.is_empty() || !map.pending_includes.is_empty()
+        || map.cfg_err.is_some() || map.segs.is_empty() || ctx.bodies_dropped > 0
+    {
+        return None;
+    }
+    let mut h = KeyHasher::new();
+    let digest = |text: &str, at: usize, line: &str| {
+        if text.get(at..at + line.len())? != line { return None; }
+        let mut old = Vec::with_capacity(text.len() - line.len());
+        old.extend_from_slice(&text.as_bytes()[..at]);
+        old.extend_from_slice(&text.as_bytes()[at + line.len()..]);
+        Some(text_key(&old))
+    };
+    if let Some((at, line, number)) = edit {
+        h.add(&digest(src, at, line)?);
+        let written = if let Some(raw) = ctx.written.as_deref() {
+            let pos = crate::newlines::after_nth(raw.as_bytes(), number.checked_sub(1)? as usize)?;
+            Some(digest(raw, pos, line)?)
+        } else { None };
+        h.add(&written);
+        let next = map.segs.partition_point(|&(row, _, _)| row < number);
+        if next == map.segs.len() {
+            h.add(&map.segs);
+        } else {
+            h.add(&before_inserted_line(&map.segs, number)?);
+        }
+        h.add(&ctx.own_lines.checked_sub(1)?);
+        let origin = if let Some(spans) = expansion_contexts(map) {
+            if spans.from_template(at) || spans.token_origin(at).external { return None; }
+            Some(spans.rewritten([(at, at + line.len(), 0)]).key())
+        } else { None };
+        h.add(&origin);
+    } else {
+        h.add(&text_key(src.as_bytes()));
+        h.add(&ctx.written.as_deref().map(|t| text_key(t.as_bytes())));
+        h.add(&map.segs);
+        h.add(&ctx.own_lines);
+        // Rewriting drops redundant context transitions. Normalize both
+        // sides, including the snapshot that has no insertion to remove.
+        h.add(&expansion_contexts(map).map(|s| s.rewritten([]).key()));
+    }
+    Some(h.finish())
+}
+
+fn entry_table(src: &str, a: &Analysis, ctx: &CrateCtx) -> Option<Vec<u8>> {
+    let mut sites = Vec::new();
+    let mut at = 0;
+    let mut row = 1;
+    for (i, it) in a.items.iter().enumerate().take(a.prog.prelude_from as usize) {
+        if it.line >= ctx.own_lines as usize || it.line < row { continue; }
+        let body = a.src.get(it.start..it.end)?;
+        let Some((header, _)) = body.split_once('\n') else { continue };
+        if !header.starts_with("fn ") || !header.ends_with("() {") { continue; }
+        at += crate::newlines::after_nth(&src.as_bytes()[at..], it.line + 1 - row)?;
+        row = it.line + 1;
+        if src[..at - 1].ends_with(header) {
+            sites.push((at, i, row as u32));
+        }
+    }
+    if sites.is_empty() { return None; }
+    let mut bytes = Vec::new();
+    src.len().penc(&mut bytes);
+    input_key(src, ctx, None)?.penc(&mut bytes);
+    sites.penc(&mut bytes);
+    Some(bytes)
+}
+
+fn workspace_edit<'a>(s: &Session, table: &[u8], src: &'a str) -> Option<(usize, &'a str)> {
+    let mut r = PRd::new(table);
+    let delta = src.len().checked_sub(usize::pdec(&mut r)?)?;
+    if !(1..=513).contains(&delta) { return None; }
+    let key = Key::pdec(&mut r)?;
+    let sites = Vec::<(usize, usize, u32)>::pdec(&mut r)?;
+    if !r.at_end() { return None; }
+    let mut attempts = 0;
+    for (at, item, number) in sites {
+        let Some(text) = src.get(at..at + delta) else { continue };
+        if !text.ends_with('\n') || !text.trim_start().starts_with("let _") || text.trim_end().contains('\n') {
+            continue;
+        }
+        attempts += 1;
+        if attempts > 8 { return None; }
+        if independent(text) && input_key(src, &s.ctx, Some((at, text, number))) == Some(key) {
+            crate::prep_spec::isolated_statement(src, at, at + delta, s.ctx.own_lines as usize, &s.ctx.deps)?;
+            return Some((item, text));
+        }
+    }
+    None
+}
+
+// No names introduced, control flow, destructors, user calls, panics
+// or source-position effects. Use the same core identity functions that
+// prelude selection keeps across edits. Reject overflowing literals here
+// as integer overflow can be diagnosed before code generation.
+fn independent(line: &str) -> bool {
+    let Some((_, init)) = line.split_once('=') else { return false };
+    let Some(expr) = init.trim().strip_suffix(';') else { return false };
+    let expr = expr.trim();
+    let number = if let Some((path, rest)) = expr.split_once('(') {
+        let path = path.trim_end();
+        if !matches!(path.strip_prefix("std::").or_else(|| path.strip_prefix("core::")),
+            Some("convert::identity" | "hint::black_box")) { return false; }
+        let Some(argument) = rest.strip_suffix(')') else { return false };
+        argument.trim()
+    } else { expr };
+    let n = number.bytes().take_while(u8::is_ascii_digit).count();
+    let Ok(value) = number[..n].parse::<u128>() else { return false };
+    let bits = match &number[n..] {
+        "i8" => 7, "u8" => 8, "i16" => 15, "u16" => 16, "" | "i32" => 31, "u32" => 32,
+        "isize" | "i64" => 63, "usize" | "u64" => 64, "i128" => 127, "u128" => return true, _ => return false,
+    };
+    value < 1u128 << bits
 }
