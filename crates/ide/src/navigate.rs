@@ -3557,6 +3557,7 @@ thread_local! {
 type Names = Arc<WorkspaceNames>;
 struct WorkspaceNames {
     members: std::sync::OnceLock<NameIndex>,
+    modules: std::sync::OnceLock<NameIndex>,
     defs: NameIndex,
     aliases: NameIndex,
     impls: NameIndex,
@@ -3613,6 +3614,7 @@ fn workspace_names(ws: &[&FileIndex]) -> Names {
     }
     Arc::new(WorkspaceNames {
         members: Default::default(),
+        modules: Default::default(),
         defs: NameIndex::new(entries),
         aliases: NameIndex::new(aliases),
         impls: NameIndex::new(impls),
@@ -4869,6 +4871,61 @@ const MACROS: [&str; 22] = [
     "matches", "debug_assert", "debug_assert_eq", "include_str", "concat", "stringify", "dbg",
 ];
 
+// Both receiver and qualified completions need members in file and
+// declaration order. Paths can also name a module, including an inline
+// module whose name differs from the file. Collect only matching groups.
+fn completion_hits(
+    ws: &[&FileIndex], file: usize, owners: &[String], module: Option<&str>,
+) -> Option<Vec<(usize, usize)>> {
+    let kr = ws[file].krate;
+    if module.is_some() && owners.iter().any(String::is_empty) {
+        return None;
+    }
+    with_workspace_names(ws, |names| {
+        let index = names.members.get_or_init(|| {
+            let mut entries = Vec::with_capacity(ws.iter().map(|w| w.owner_ix.len()).sum());
+            for (i, w) in ws.iter().enumerate() {
+                entries.extend(w.owner_ix.iter().map(|&(h, j)| (h, i as u32, j)));
+            }
+            NameIndex::new(entries)
+        });
+        let mut hits = vec![];
+        for owner in owners {
+            let h = name_hash(owner);
+            for &(_, i, j) in index.matching(h) {
+                let (i, j) = (i as usize, j as usize);
+                let w = ws[i];
+                if (i == file || w.in_src || w.lib || w.krate == kr) && w.defs[j].owner == *owner {
+                    hits.push((i, j));
+                }
+            }
+        }
+        if let Some(q) = module {
+            let index = names.modules.get_or_init(|| {
+                let mut entries = vec![];
+                for (i, w) in ws.iter().enumerate() {
+                    for (j, d) in w.defs.iter().enumerate() {
+                        if d.owner.is_empty() && let Some(m) = d.module.last() {
+                            entries.push((name_hash(m), i as u32, j as u32));
+                        }
+                    }
+                }
+                NameIndex::new(entries)
+            });
+            for &(_, i, j) in index.matching(name_hash(q)) {
+                let (i, j) = (i as usize, j as usize);
+                let w = ws[i];
+                if (i == file || w.in_src || w.lib || w.krate == kr)
+                    && w.defs[j].module.last().is_some_and(|m| m == q)
+                {
+                    hits.push((i, j));
+                }
+            }
+        }
+        hits
+    })
+}
+
 /// Completion at off (byte): `x.|` (members of the receiver type), `Q::|` (members of a type / items of a module), anything else (locals, items,
 /// prelude, keywords). Narrowed by the part of the identifier before the cursor. Returns (candidates, whether it was cut off)
 pub fn complete(ws: &[&FileIndex], file: usize, off: usize) -> (Vec<Item>, bool) {
@@ -4913,27 +4970,7 @@ pub fn complete(ws: &[&FileIndex], file: usize, off: usize) -> (Vec<Item>, bool)
                 let mut os = owners_of(ws, file, &o);
                 os.extend(blanket_traits(ws, file, true));
                 // (looked up per owner with the index. The order is the same as before: file → definition)
-                let mut hits = with_workspace_names(ws, |names| {
-                    let index = names.members.get_or_init(|| {
-                        let mut entries = Vec::with_capacity(ws.iter().map(|w| w.owner_ix.len()).sum());
-                        for (i, w) in ws.iter().enumerate() {
-                            entries.extend(w.owner_ix.iter().map(|&(h, j)| (h, i as u32, j)));
-                        }
-                        NameIndex::new(entries)
-                    });
-                    let mut hits = vec![];
-                    for owner in &os {
-                        let h = name_hash(owner);
-                        for &(_, i, j) in index.matching(h) {
-                            let (i, j) = (i as usize, j as usize);
-                            let w = ws[i];
-                            if (i == file || w.in_src || w.lib || w.krate == kr) && w.defs[j].owner == *owner {
-                                hits.push((i, j));
-                            }
-                        }
-                    }
-                    hits
-                }).unwrap_or_else(|| {
+                let mut hits = completion_hits(ws, file, &os, None).unwrap_or_else(|| {
                     let mut hits = vec![];
                     for (i, w) in ws.iter().enumerate().filter(|(i, w)| *i == file || w.in_src || w.lib || w.krate == kr) {
                         for o in &os { hits.extend(w.defs_owned(o).map(|j| (i, j))); }
@@ -4962,11 +4999,21 @@ pub fn complete(ws: &[&FileIndex], file: usize, off: usize) -> (Vec<Item>, bool)
         let q = f.tok(k - 2).to_string();
         let q = if q == "Self" { f.enclosing_owner(off).unwrap_or(q) } else { q };
         let os = owner_names(ws, file, &q);
-        for (i, d) in all() {
-            let mem = os.contains(&d.owner) && d.kind != SymKind::Impl;
-            let in_mod = d.owner.is_empty() && d.kind != SymKind::Impl && d.module.last() == Some(&q);
-            if mem || in_mod {
+        let mut offer = |i: usize, d: &Def| {
+            if d.kind != SymKind::Impl {
                 add(&mut out, if ws[i].lib { 1 } else { 0 }, &d.name, Some(d.kind), false, &d.container, true);
+            }
+        };
+        if let Some(mut hits) = completion_hits(ws, file, &os, Some(&q)) {
+            hits.sort_unstable();
+            for (i, j) in hits {
+                offer(i, &ws[i].defs[j]);
+            }
+        } else {
+            for (i, d) in all() {
+                if os.contains(&d.owner) || d.owner.is_empty() && d.module.last() == Some(&q) {
+                    offer(i, d);
+                }
             }
         }
         // (names that module q brought in (re-exported) by use: `std::sync::Mutex`)
@@ -5430,10 +5477,10 @@ mod tests {
 
     #[test]
     fn completion_indexes_preserve_visibility_order_and_library_imports() {
-        let src = "use a::Choice;\nuse b::Choice;\nstruct Boxed;\nfn f(x: Boxed) { x.run(); let _ = Choice; missing.test; }";
+        let src = "use a::Choice;\nuse b::Choice;\nstruct Boxed;\nfn f(x: Boxed) { x.run(); let _ = Choice; missing.test; Boxed::run3; types::M3; }";
         let mut files = vec![FileIndex::new(src.into(), vec![])];
         for i in 1..24 {
-            let text = format!("pub struct Choice; pub struct Hidden{i}; impl Boxed {{ pub fn run{i}(&self) {{}} }}");
+            let text = format!("pub struct Choice; pub struct Hidden{i}; pub mod types {{ pub struct M{i}; }} impl Boxed {{ pub fn run{i}(&self) {{}} }}");
             let mut f = if i % 3 == 0 {
                 FileIndex::library(text, vec![format!("lib{i}")])
             } else {
@@ -5445,7 +5492,13 @@ mod tests {
         }
         let ws: Vec<_> = files.iter().collect();
         let mut lookups = Lookups::default();
-        for (anchor, wanted, missing) in [("x.", "run3", "run1"), ("_ = Ch", "Choice", "Hidden3"), ("missing.", "run2", "run3")] {
+        for (anchor, wanted, missing) in [
+            ("x.", "run3", "run1"),
+            ("_ = Ch", "Choice", "Hidden3"),
+            ("missing.", "run2", "run3"),
+            ("Boxed::", "run3", "run1"),
+            ("types::", "M3", "M1"),
+        ] {
             let pos = src.find(anchor).unwrap() + anchor.len();
             let expected = complete(&ws, 0, pos);
             assert!(expected.0.iter().any(|x| x.label == wanted), "{anchor} {expected:?}");
