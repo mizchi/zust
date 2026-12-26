@@ -2298,6 +2298,10 @@ impl Blob {
 }
 
 impl Compiled {
+    pub fn relative_lines(&self) -> bool {
+        !self.loc_used && self.loc_trap == Some(self.line_base)
+    }
+
     /// 機械語なしの Blob (check の検査済みの印)
     pub fn empty_blob() -> Blob {
         Blob { align: 16, code: vec![], relocs: vec![], datas: vec![], data_relocs: vec![], data_syms: vec![], vtables: vec![], traps: vec![], line_base: None, trap_base: None, code_ref: None, clo_facts: vec![] }
@@ -2306,6 +2310,8 @@ impl Compiled {
     /// バックエンドが作った (機械語, 再配置, trap) から Blob を作る
     pub fn into_blob(self, code: Vec<u8>, relocs: Vec<crate::ir::Reloc>, traps_raw: Vec<(u32, u8)>) -> Result<Blob, String> {
         let Compiled { datas, data_relocs, data_syms, vtables, infos, loc_used, loc_trap, line_base, .. } = self;
+        // Normal cross-program entries have no immediate relocation map.
+        let loc_used = loc_used || self.rec.literals.iter().any(|&(_, line, _)| line == 0);
         let mut out = Vec::with_capacity(relocs.len());
         for r in relocs {
             // (ELF の種類 → Blob の番号: RELOC_KINDS)

@@ -748,3 +748,99 @@ fn standalone_prefixes_in_macro_inputs_and_position_sensitive_code_are_not_separ
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_build_edits_all_instances_and_preserves_panic_positions() {
+    let dir = scratch("body-insertion");
+    let program = r#"trait Read {
+    fn read(&self, x: u8) -> u8 {
+        x + 1
+    }
+}
+impl Read for u16 {}
+impl Read for u32 {}
+fn trip(x: usize) {
+    let a = [1u8, 2];
+    if x == 0 {
+        let missing: Option<u8> = None;
+        println!("{}", missing.unwrap());
+    }
+    println!("{}", a[x]);
+}
+fn main() {
+    let n = 7;
+    let x = 10u16.read(n);
+    let y = 12u32.read(n);
+    println!("{} {}", x, y);
+    trip(y as usize);
+}
+"#;
+    let base = format!("{program}// {}\n", "a".repeat(66_000));
+    for jobs in ["1", "3"] {
+        let output = format!("warm-{jobs}");
+        let build = |name: &str, fresh: bool| {
+            let mut args = vec!["a.rs", "-o", name, "--time", "--keep-obj", "-j", jobs];
+            if fresh {
+                args.push("--no-cache");
+            }
+            let p = cli(&dir, &args);
+            let stderr = String::from_utf8_lossy(&p.stderr);
+            assert!(p.status.success(), "{stderr}");
+            assert!(dir.join(format!("{name}.o")).exists());
+            let result = Command::new(dir.join(name)).output().unwrap();
+            (stderr.contains("recompiled edited function"), result)
+        };
+        fs::write(dir.join("a.rs"), &base).unwrap();
+        assert!(!build(&output, false).0);
+        for (value, padding) in [(1, ""), (8, "\n"), (0, "\n\n")] {
+            let guard = format!("    if x == 7 {{ return {value}; }}\n{padding}        x + 1");
+            fs::write(dir.join("a.rs"), base.replace("    x + 1", &guard)).unwrap();
+            let (hit, result) = build(&output, false);
+            assert!(hit);
+            let (fresh_hit, clean) = build("clean", true);
+            assert!(!fresh_hit);
+            assert_eq!(result, clean);
+            assert_eq!(result.status.success(), value == 1);
+            if value == 1 {
+                assert!(result.stdout.starts_with(b"1 1\n"));
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_body_reuse_requires_matching_context_and_a_valid_edit() {
+    let dir = scratch("body-insertion-misses");
+    let input = dir.join("a.rs");
+    let sidecar = dir.join("app.bodies");
+    let base = format!("fn inc(x: u8) -> u8 {{\n    x + 1\n}}\nfn main() {{ println!(\"{{}}\", inc(7)); }}\n// {}\n", "a".repeat(66_000));
+    let try_build = |source: &str, option: &str, ok: bool| {
+        fs::write(&input, source).unwrap();
+        let result = cli(&dir, &["a.rs", "--time", "-o", "app", option]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), ok, "{stderr}");
+        assert!(!stderr.contains("recompiled edited function"), "{stderr}");
+    };
+    let option = "--features=";
+    let unrelated = dir.join("other.bodies");
+    fs::write(&input, &base).unwrap();
+    fs::write(&unrelated, b"user file").unwrap();
+    assert!(cli(&dir, &["a.rs", "-o", "other"]).status.success());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"user file");
+    try_build(&base, option, true);
+    let bytes = fs::read(&sidecar).unwrap();
+    let edit = |prefix: &str| base.replace("    x + 1", &format!("    {prefix}\n    x + 1"));
+    let good = edit("if x == 7 { return 3; }");
+    try_build(&good, "--features=other", true);
+    fs::write(&sidecar, &bytes[..bytes.len() - 1]).unwrap();
+    try_build(&good, option, true);
+    fs::write(&sidecar, &bytes).unwrap();
+    try_build(&good.replace("inc(7)", "inc(9)"), option, true);
+    for bad in ["if x == true { return 1; }", "if x == 7 { return false; }", "if x == 7 { return missing; }"] {
+        try_build(&edit(bad), option, false);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

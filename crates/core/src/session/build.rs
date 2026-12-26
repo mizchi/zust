@@ -4,6 +4,7 @@
 mod discarded;
 mod docs;
 mod expansion;
+mod image;
 mod failed_literal;
 
 use super::*;
@@ -84,6 +85,9 @@ pub(super) fn lower_blob(a: &Analysis, id: u32, c: acg::Compiled, req: Vec<u32>)
             // Its source locations must not be used by other instances.
             literals = c.rec.literals.iter().map(|&(_, l, c)| (l, c, usize::MAX)).collect();
         }
+        if !c.relative_lines() {
+            literals.retain(|&(line, _, _)| line != 0);
+        }
         a.inl.emitted_literals.lock().unwrap().insert(id, literals);
     }
     let mut code = code;
@@ -125,7 +129,7 @@ pub(super) fn lower_blob(a: &Analysis, id: u32, c: acg::Compiled, req: Vec<u32>)
 pub fn build_object(src0: &str, opt: bool) -> R<Vec<u8>> {
     let mut s = Session::new(Options { opt, no_cache: true, jobs: 1, ..Default::default() });
     let a = s.analyze(src0)?;
-    s.compile_object(&a, src0, &mut BuildReport::default(), None, false).map_err(|e| build_const_err(e, src0, &a))
+    s.compile_object(&a, src0, &mut BuildReport::default(), None, None).map_err(|e| build_const_err(e, src0, &a))
 }
 
 /// The build path also places evaluation failures diagnosed while lowering a use.
@@ -297,7 +301,8 @@ impl Session {
     }
 
     /// Makes the .o of an analyzed program (looks up the cache; if missing, compiles and puts it in the cache)
-    fn compile_object(&mut self, a: &Analysis, src: &str, rep: &mut BuildReport, tm: Option<&mut Timer>, mut editable: bool) -> R<Vec<u8>> {
+    fn compile_object(&mut self, a: &Analysis, src: &str, rep: &mut BuildReport, tm: Option<&mut Timer>, mut image: Option<&mut image::Pending>) -> R<Vec<u8>> {
+        let mut editable = image.is_some();
         // (minclif's code is x86-64's: another architecture's comes from a backend, Cranelift's (Options::backend))
         if a.target.is_aarch64() && a.cl.is_none() {
             return Err(format!("the minclif backend writes x86-64 only (use the Cranelift backend for {})", a.target.triple()));
@@ -540,19 +545,24 @@ impl Session {
         if !errors.is_empty() { return Err(errors.join("\n")); }
         let insts = insts.into_inner().unwrap();
         self.record_bodies(a, &insts, &blobs);
-        if let Some(tm) = tm {
-            tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.list.len(), self.opts.jobs));
+        if let Some(pending) = image.as_deref_mut() && self.prog_path.is_some() && rep.fns_hit == 0
+            && !a.archive && native_libs(&a.src, &a.items, &self.opts.lib_dirs).is_empty()
+        {
+            pending.capture(src, a, &insts, &user_live, &blobs, &used_statics, &self.ctx.map.colfix);
         }
-        let object = emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, (self.opts.module_writer, &used_statics))?;
+        if let Some(tm) = tm {
+            tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.instance_count(), self.opts.jobs));
+        }
+        let (object, funcs, data) = emit_object(a, &self.ctx, &insts, &user_live, &mut blobs, graph, (self.opts.module_writer, &used_statics, image::Layout::Capture(image)))?;
         let insts = Mutex::new(insts);
         if self.ctx.deps.is_empty() && self.ctx.lib.is_none() {
             check_unlinked(a, &insts, &blobs)?;
         }
-        self.drop_done((insts, blobs));
+        self.drop_done((insts, blobs, funcs, data));
         Ok(object)
     }
 
-    fn build_output(&mut self, src: &str, tm: &mut Timer, editable: bool) -> R<(Analysis, Vec<u8>, BuildReport)> {
+    fn build_output(&mut self, src: &str, tm: &mut Timer, editable: Option<&mut image::Pending>) -> R<(Analysis, Vec<u8>, BuildReport)> {
         let mut rep = BuildReport::default();
         let a = self.analyze(src).map_err(|e| self.analysis_error_location(src, e))?;
         rep.items_parsed = a.n_parsed;
@@ -585,7 +595,7 @@ impl Session {
         }
         let t0 = now_ns();
         let mut tm = Timer { on: self.opts.time, last: t0, start: t0 };
-        let (_, bytes, _) = self.build_output(src, &mut tm, false)?;
+        let (_, bytes, _) = self.build_output(src, &mut tm, None)?;
         Ok(bytes)
     }
 
@@ -597,7 +607,8 @@ impl Session {
     }
 
     fn build_with_edits(&mut self, src: &str, output: &std::path::Path, edits: Option<&literals::Cache>, tm: &mut Timer) -> R<BuildReport> {
-        let (a, obj, mut rep) = self.build_output(src, tm, edits.is_some())?;
+        let mut pending = image::Pending::default();
+        let (a, obj, mut rep) = self.build_output(src, tm, edits.map(|_| &mut pending))?;
         // (wasm32: the module is the output, nothing to link)
         if self.opts.module_writer.is_some() {
             if !std::fs::read(output).is_ok_and(|old| old == obj) {
@@ -665,6 +676,9 @@ impl Session {
             }
             rep.linked = true;
             tm.lap("link", used);
+        }
+        if let Some(cache) = edits && let Some(root) = self.ctx.map.inputs.first() {
+            pending.write(cache, root);
         }
         if let Some(cache) = edits && rep.fns_hit == 0 && let Some(sites) = a.inl.editable.get() {
             cache.save(src, &obj, sites, &a.inl.literal_offsets.lock().unwrap());
@@ -1101,17 +1115,10 @@ impl ObjectGraph {
     }
 }
 
-fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], blobs: &FxMap<u32, Blob>, mut graph: ObjectGraph, (writer, used_statics): (Option<ModuleWriter>, &[u32])) -> R<Vec<u8>> {
-    let prog = &a.prog;
-    let sym_of = |id: u32| -> &str {
-        match insts.get(id) {
-            Some(i) => &i.sig.symbol,
-            None => &prog.sigs[id as usize].symbol,
-        }
-    };
-    let reach = &graph.functions;
-    let mut placed: Vec<u32> = user_live.iter().copied().filter(|u| reach.contains(u) && blobs.contains_key(u)).collect();
-    let mut order: Vec<u32> = (0..insts.list.len() as u32).map(|i| insts.n_fns + i).filter(|i| reach.contains(i) && blobs.contains_key(i)).collect();
+fn fold_instances(
+    prog: &Program, insts: &Insts, blobs: &FxMap<u32, Blob>, mut order: Vec<u32>,
+) -> (Vec<u32>, FxMap<u32, u32>) {
+    let sym_of = |id: u32| insts.get(id).unwrap().sig.symbol.as_str();
     order.sort_by(|a, b| sym_of(*a).cmp(sym_of(*b)));
     // Instances that become the same machine code are emitted only once (ICF)
     let mut fold: FxMap<u32, u32> = FxMap::default();
@@ -1192,6 +1199,18 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
     }
     order.retain(|i| !fold.contains_key(i));
+    (order, fold)
+}
+
+fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], blobs: &mut FxMap<u32, Blob>, mut graph: ObjectGraph, (writer, used_statics, layout): (Option<ModuleWriter>, &[u32], image::Layout)) -> R<(Vec<u8>, Vec<WasmFn>, Vec<DataDef>)> {
+    let prog = &a.prog;
+    let sym_of = |id: u32| -> &str {
+        insts.symbol(id).unwrap_or_else(|| &prog.sigs[id as usize].symbol)
+    };
+    let reach = &graph.functions;
+    let mut placed: Vec<u32> = user_live.iter().copied().filter(|u| reach.contains(u) && blobs.contains_key(u)).collect();
+    let order: Vec<u32> = (0..insts.instance_count() as u32).map(|i| insts.n_fns + i).filter(|i| reach.contains(i) && blobs.contains_key(i)).collect();
+    let (order, fold) = layout.order(order, |ids| fold_instances(prog, insts, blobs, ids));
     let resolve = |mut f: u32| {
         while let Some(&n) = fold.get(&f) {
             f = n;
@@ -1394,7 +1413,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     let mut literal_slots = Vec::new();
     let mut emitted = a.inl.editable.get().is_some().then(|| a.inl.emitted_literals.lock().unwrap());
     for &uid in &placed {
-        let blob = &blobs[&uid];
+        let blob = blobs.get_mut(&uid).unwrap();
         let mut data_names: Vec<String> = Vec::with_capacity(blob.datas.len());
         // (the vtables are named after the data, as they were, but where data points to one)
         let mut vt_names: Vec<String> = match blob.data_syms.iter().any(|r| matches!(r.2, DataSym::Vtable(_))) {
@@ -1467,7 +1486,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             })
             .collect();
         let s = &prog.sigs.get(uid as usize);
-        let global = insts.get(uid).is_none() && (s.is_some_and(|s| s.is_main || s.export)
+        let global = uid < insts.n_fns && (s.is_some_and(|s| s.is_main || s.export)
             || a.archive && prog.item_of[uid as usize].is_some_and(|it| a.archive_export(it)));
         let has_traps = !blob.traps.is_empty();
         if !split_library || has_traps {
@@ -1490,10 +1509,15 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                 wasm_exports.push(sym_of(uid).to_owned());
             }
         }
-        if let Some(spots) = emitted.as_mut().and_then(|map| map.remove(&uid)) {
-            literal_slots.push((funcs.len(), spots));
+        if let Some(mut spots) = emitted.as_mut().and_then(|map| map.remove(&uid)) {
+            spots.retain(|&(line, _, _)| line != 0);
+            if !spots.is_empty() {
+                literal_slots.push((funcs.len(), spots));
+            }
         }
-        funcs.push((sym_of(uid).to_string(), blob.code.clone(), relocs, global));
+        // The cache has been saved. Later phases only use the trap
+        // records, data and function IDs, never the original code buffer.
+        funcs.push((sym_of(uid).to_string(), std::mem::take(&mut blob.code), relocs, global));
     }
     funcs.extend(import_wrappers);
     // The panic trap table (same format as driver.rs)
@@ -1707,7 +1731,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     append_wasm_sections(&mut output, sections);
                 }
             }
-            Ok(output)
+            Ok((output, funcs, datas))
         }
         None => {
             let machine = if a.target.is_aarch64() { crate::minclif::Machine::Aarch64 } else { crate::minclif::Machine::X86_64 };
@@ -1756,7 +1780,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             } else {
                 crate::minclif::write_object_with_weak_data_for(machine, &funcs, &datas, &shared_thread_statics)
             };
-            Ok(object)
+            Ok((object, funcs, datas))
         }
     }
 }
@@ -5019,6 +5043,12 @@ impl Session {
             }
         }
         let edits = edits.filter(|_| literals::Cache::direct(&map, root, &src));
+        if let Some(hit) = edits.as_ref().and_then(|cache| image::update(self, &src, output, cache)) {
+            self.finish_standalone_program();
+            self.drop_ctx();
+            self.last_map = Some(map);
+            return hit.map(|report| (report, true));
+        }
         if let Some((path, _)) = cache {
             self.load_cache(path);
         }
@@ -5556,7 +5586,7 @@ impl Session {
                 let counts = (r.fns_hit, r.fns_compiled);
                 let (a, obj) = self.analyze_then(&src, |s, a| {
                     (r.fns_hit, r.fns_compiled) = counts;
-                    s.compile_object(a, &src, &mut r, None, false)
+                    s.compile_object(a, &src, &mut r, None, None)
                 });
                 let a = a.map_err(|e| {
                     let e = self.unhoist_analysis_err(&src, e);
