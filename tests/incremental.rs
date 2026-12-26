@@ -832,3 +832,25 @@ fn new_marker_impl_makes_the_cached_handler_ambiguous() {
     assert_eq!(warm.build(&changed, &out).unwrap_err(), fresh);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn changed_unused_allocation_scope_rechecks_box_calls() {
+    let dir = std::env::temp_dir().join(format!("allocation_scope_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("app");
+    let cache = dir.join("app.cache");
+    let source = r#"
+struct Data(i32);
+impl Data { fn value(&self) -> i32 { self.0 } }
+#[allow(unused_allocation)]
+fn main() { let _ = Box::new(Data(42)).value(); }
+"#;
+    let mut first = Session::new(Options::default());
+    first.build(source, &output).unwrap();
+    first.save_cache(&cache).unwrap();
+    let mut next = Session::new(Options::default());
+    next.load_cache(&cache);
+    let error = next.build(&source.replace("allow(", "deny("), &output).unwrap_err();
+    assert!(error.contains("unnecessary allocation"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

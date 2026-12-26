@@ -1678,6 +1678,42 @@ impl Session {
         self.save_cache_keep(path)
     }
 
+    /// A standalone build exits after writing the cache, so entries
+    /// read directly from disk need not be copied into the session.
+    pub fn finish_standalone_build(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        if self.opts.no_cache {
+            return Ok(0);
+        }
+        let budget = self.disk.append_budget();
+        if budget > 0 && self.used.len() >= self.disk.len() / 2 && self.fresh.len() <= budget / 9 {
+            // The CLI exits after this build. It only has to save entries
+            // changed in this invocation, without copying old blobs.
+            let mut refs = vec![];
+            let mut bytes = 10usize;
+            for &k in &self.fresh {
+                if let Some(v) = self.mem.get(&k) {
+                    bytes += 18 + v.len();
+                    if bytes > budget {
+                        break;
+                    }
+                    refs.push((k, v.as_slice()));
+                }
+            }
+            if bytes <= budget {
+                if refs.is_empty() {
+                    return Ok(0);
+                }
+                return crate::build_cache::BuildCache::append(path, &refs);
+            }
+        }
+        let mut keys: Vec<Key> = self.used.iter().copied().collect();
+        keys.sort_unstable();
+        let mut refs: Vec<(Key, &[u8])> = keys.into_iter()
+            .filter_map(|k| Some((k, self.mem.get(&k).map(|v| &v[..]).or_else(|| self.disk.get(k))?)))
+            .collect();
+        crate::build_cache::BuildCache::save_compact(path, &mut refs)
+    }
+
     /// 今回使ったエントリだけを書く
     pub fn save_cache(&mut self, path: &std::path::Path) -> Result<usize, String> {
         // (今回使ったものはディスクの上の古い表にしかなくてもメモリに移す: 書いたファイルを開き直さないので)
@@ -1771,14 +1807,15 @@ impl Session {
     }
 
     fn get(&mut self, k: Key) -> Option<Vec<u8>> {
+        self.get_bytes(k).map(|v| v.to_vec())
+    }
+
+    fn get_bytes(&mut self, k: Key) -> Option<&[u8]> {
         if self.opts.no_cache {
             return None;
         }
         self.used.insert(k);
-        match self.mem.get(&k) {
-            Some(v) => Some(v.clone()),
-            None => self.disk.get(k).or_else(|| self.disk_check.get(k)).map(|v| v.to_vec()),
-        }
+        self.mem.get(&k).map(|v| v.as_slice()).or_else(|| self.disk.get(k)).or_else(|| self.disk_check.get(k))
     }
 
     fn put(&mut self, k: Key, v: Vec<u8>) {
@@ -7113,9 +7150,12 @@ impl Session {
             eprintln!("refs memo of {}: disk {}, kept {}, missed {missed}, items {}", self.ctx.lib.as_deref().unwrap_or("-"), disk_key.is_some(), memo.as_ref().map_or(0, |m| m.1.len()), prog.item_of.len());
         }
         match (memo, disk_key) {
-            // (written again when an item's refs were made or one kept is no item's now)
+            // On small edits the packed base still provides almost all
+            // lookups. Leave that table in place, recomputing a miss by
+            // item hash, instead of serializing the entire table each time.
             (Some((_, rest)), Some(k)) => {
-                if missed > 0 || rest.len() > 0 {
+                let changed = missed + rest.len();
+                if changed > 0 && (self.disk.append_budget() == 0 || changed > first_of.len() / 16) {
                     self.put(k, encode_refs_memo(&first_of, [&refs, &srefs, &crefs]));
                 }
             }
@@ -24336,7 +24376,12 @@ impl Session {
             if ii < pf && !a.prog.capture_migration_lints.is_empty() {
                 h.add(&a.prog.capture_migration_lints);
             }
-            if ii < pf && !a.prog.deny_unused_alloc.is_empty() {
+            // unused_allocation only diagnoses a method on a Box::new
+            // expression. Moving a lint scope below an unrelated edit
+            // must not invalidate every instantiated dependency body.
+            if ii < pf && !a.prog.deny_unused_alloc.is_empty()
+                && (inlines || item_names("new") || consts_name("new"))
+            {
                 h.add(&a.prog.deny_unused_alloc);
             }
             if ii < pf && !a.prog.unsafe_op_lints.is_empty() {

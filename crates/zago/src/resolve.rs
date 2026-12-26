@@ -136,7 +136,7 @@ pub fn find_manifest(given: Option<&Path>) -> R<PathBuf> {
     }
     let mut d = std::env::current_dir().map_err(|e| e.to_string())?;
     loop {
-        if d.join("Cargo.toml").is_file() {
+        if crate::fresh::is_file(&d.join("Cargo.toml")) {
             return Ok(d.join("Cargo.toml"));
         }
         if !d.pop() {
@@ -160,13 +160,13 @@ fn expand(ws: &Workspace, patterns: &[String]) -> Vec<PathBuf> {
         };
         if last.contains('*') {
             let (pre, post) = last.split_once('*').unwrap();
-            let mut found: Vec<PathBuf> = std::fs::read_dir(&dir)
+            let mut found: Vec<PathBuf> = std::fs::read_dir(crate::fresh::observe(&dir))
                 .into_iter()
                 .flatten()
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| {
                     let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    n.starts_with(pre) && n.ends_with(post) && p.join("Cargo.toml").is_file()
+                    n.starts_with(pre) && n.ends_with(post) && crate::fresh::is_file(&p.join("Cargo.toml"))
                 })
                 .collect();
             found.sort();
@@ -185,7 +185,7 @@ fn expand(ws: &Workspace, patterns: &[String]) -> Vec<PathBuf> {
 fn ws_members(w: &Workspace) -> R<Vec<PathBuf>> {
     let excluded = |d: &Path| w.exclude.iter().any(|x| d.starts_with(manifest::normalize(&w.dir.join(x))));
     let mut todo: Vec<PathBuf> = vec![];
-    if w.dir.join("Cargo.toml").is_file() && manifest::read(&w.dir.join("Cargo.toml"))?.contains_key("package") {
+    if crate::fresh::is_file(&w.dir.join("Cargo.toml")) && manifest::read(&w.dir.join("Cargo.toml"))?.contains_key("package") {
         todo.push(w.dir.clone());
     }
     todo.extend(members_of(w));
@@ -200,7 +200,7 @@ fn ws_members(w: &Workspace) -> R<Vec<PathBuf>> {
         if let Ok(m) = manifest::load(&d.join("Cargo.toml"), Some(w)) {
             for dep in m.package.iter().flat_map(|p| p.deps.iter()) {
                 if let Some(pd) = &dep.path {
-                    if pd.starts_with(&w.dir) && pd.join("Cargo.toml").is_file() {
+                    if pd.starts_with(&w.dir) && crate::fresh::is_file(&pd.join("Cargo.toml")) {
                         todo.push(pd.clone());
                     }
                 }
@@ -260,7 +260,7 @@ fn load_inner(manifest_path: &Path, locked: bool, action: &mut Option<&'static s
         let mut d = start_dir.clone();
         while d.pop() {
             let c = d.join("Cargo.toml");
-            if c.is_file() {
+            if crate::fresh::is_file(&c) {
                 let parent = manifest::read(&c)?;
                 if let Some(w) = manifest::workspace_of(&parent, &d) {
                     if ws_members(&w)?.contains(&start_dir) {
@@ -430,6 +430,7 @@ fn load_inner(manifest_path: &Path, locked: bool, action: &mut Option<&'static s
     }
     g.edges.resize_with(g.pkgs.len(), Vec::new);
     if !added.is_empty() {
+        crate::fresh::stop();
         if locked {
             return Err(format!(
                 "the lock file {} needs to be updated but --locked was passed to prevent this",
