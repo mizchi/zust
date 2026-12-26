@@ -39,7 +39,7 @@
   (what zustc can write for is under Status, above)
 - A Rust toolchain that supports edition 2024 (rustup stable is fine)
 - The C compiler driver `cc` (used to build the link line)
-- A linker: wild, mold, ld.lld or ld. zustc picks the first one on PATH in the order wild > mold > ld.lld > ld.
+- A linker. zustc tries wild, mold, rustup's rust-lld, ld.lld and ld in that order. On WSL, automatic selection tries wild and mold outside Windows drive mounts and then rust-lld before searching the full PATH. Use `--linker` to select a specific linker anywhere on PATH.
 - For zust-analyzer to resolve std definitions, rust-src: `rustup component add rust-src`
 
 ## Install
