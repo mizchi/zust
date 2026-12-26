@@ -1893,7 +1893,7 @@ impl Cx<'_> {
     /// None: the ordinary lookup (a fmt of the type's own, a trait object, a type parameter)
     #[cold]
     #[inline(never)]
-    fn fmt_method(&mut self, recv: &Expr, f: &Expr, expected: Option<Ty>, pos: Sp) -> R<Option<V>> {
+    fn fmt_method(&mut self, recv: &Expr, f: &Expr, expected: Option<Ty>, pos: Sp, scoped_std: bool) -> R<Option<V>> {
         let Some(t) = self.peek(recv) else { return Ok(None) };
         if let Some(r) = self.radix_fmt_method(recv, t, f, expected)? {
             return Ok(Some(r));
@@ -2009,7 +2009,7 @@ impl Cx<'_> {
         // (prim_method ends at the blanket impls' methods, whatever their bounds: not that answer)
         let is_blanket = |id: &u32| self.prog.blanket.get("fmt") == Some(id) || self.prog.blanket_all.get("fmt").is_some_and(|v| v.contains(id));
         let prim_fmt = !own_unscoped && self.prog.prim_method(base, "fmt").filter(|id| !is_blanket(id)).is_some();
-        if !named_std && bound.is_none() && (prim_fmt || blanket_fmt() || self.prog.user_traits.iter().any(user_fmt)) {
+        if !scoped_std && !named_std && bound.is_none() && (prim_fmt || blanket_fmt() || self.prog.user_traits.iter().any(user_fmt)) {
             return Ok(None);
         }
         let tr = match self.explicit_trait.as_ref().filter(|(m, _)| m == "fmt") {
@@ -2151,7 +2151,9 @@ impl Cx<'_> {
     fn fmt_imports_at(&self, pos: Sp) -> u16 {
         // The program's imports do not extend into the injected standard library.
         if !self.user_code { return 0; }
-        let (line, column) = self.origin.diagnostic_pos(pos);
+        // Import scopes use positions in the combined source. Diagnostic
+        // lines for dependency bodies also contain the crate identifier.
+        let (line, column) = self.origin.scope_pos(pos);
         self.prog.fmt_imports_at((line, column - 1))
     }
 
@@ -3730,10 +3732,23 @@ impl Cx<'_> {
                         .is_some_and(|current| current.split('<').next() == Some(name))
                 }) || self.bound_names_trait(name, ty)
             }) {
+                // A hidden extension method on a scalar must not hide the
+                // standard Display/Debug implementation at this call site.
+                if method == "fmt" && margs.len() == 1 && gargs.is_empty()
+                    && self.fmt_trait_for_type(self.strip_refs(receiver), msp.at, true)?.is_some()
+                    && let Some(r) = self.fmt_method(recv, &margs[0], expected, msp.at, true)?
+                {
+                    return Ok(r);
+                }
                 return err(msp.at, format!("no method named `{method}` found for type `{}` in the current scope (E0599)", self.prog.tn(receiver)));
             }
             match self.prog.scoped_scalar_method(receiver, method, position) {
                 Ok(Some(crate::program::PrimPick::Fn(id, derefs, autoref))) => {
+                    if method == "fmt" && self.prog.sigs[id as usize].params.first().is_some_and(|t| matches!(t, Ty::Ref(false, _)))
+                        && self.fmt_trait_for_type(self.strip_refs(receiver), msp.at, true)?.is_some()
+                    {
+                        return err(msp.at, "multiple applicable items in scope (E0034)");
+                    }
                     // (the receiver's and the result's trees for the region check, as the ordinary primitive call's)
                     let r = self.ref_impl_call_at(recv, id, (derefs, autoref), gargs, margs, expected, msp, true);
                     self.rg_took_call(e);
@@ -3844,7 +3859,7 @@ impl Cx<'_> {
             return self.ref_impl_call(recv, id, derefs, autoref, gargs, margs, expected, msp);
         }
         if method == "fmt" && margs.len() == 1 && gargs.is_empty() {
-            if let Some(r) = self.fmt_method(recv, &margs[0], expected, msp.at)? {
+            if let Some(r) = self.fmt_method(recv, &margs[0], expected, msp.at, false)? {
                 return Ok(r);
             }
         }
@@ -17653,6 +17668,29 @@ impl Cx<'_> {
             && sig0.params[skip..].iter().any(|&t| matches!(t, Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_))) && self.prog.has_param(t))
         {
             self.args_from_fn_objects(&sig0.params[skip..], args, &mut sol);
+        }
+        // A known receiver can already determine an unsized key through
+        // a trait argument (K: KeyRef<Q>). Use that expectation while lowering
+        // &Q so an owned value can deref-coerce at the argument site.
+        if let Some(unsized_params) = self.prog.fn_maybe_unsized.get(&id)
+            && !self.prog.impl_targs.is_empty()
+            && sig0.params[skip..].iter().any(|&pt| matches!(pt, Ty::Ref(false, Ty::Param(g))
+                if unsized_params.contains(&(*g as usize)) && sol.get(*g as usize).is_some_and(Option::is_none)))
+            && sig0.generics.iter().zip(&sol).any(|((_, bounds), ty)| ty.is_some() && bounds.iter().any(|b| b.contains('<')))
+        {
+            let mut inferred = sol.clone();
+            self.args_from_bounds(&sig0, &mut inferred);
+            for (arg, &pt) in args.iter().zip(&sig0.params[skip..]) {
+                if let Ty::Ref(false, Ty::Param(g)) = pt
+                    && let i = *g as usize
+                    && unsized_params.contains(&i) && sol.get(i) == Some(&None)
+                    && let Some(target @ (Ty::Str | Ty::Slice(_))) = inferred[i]
+                    && let Some(Ty::Ref(_, owner)) = self.peek(arg)
+                    && crate::traits::standard_borrow_view(self.prog, *owner) == Some(target)
+                {
+                    sol[i] = Some(target);
+                }
+            }
         }
         // A result type can determine the element type of an array of unsuffixed
         // literals or the target of an `into()` through a result trait argument.

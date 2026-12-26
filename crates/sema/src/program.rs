@@ -9076,6 +9076,11 @@ impl Program {
                     continue;
                 }
                 let Some(n) = p.names.get(d as usize).and_then(|n| n.path_tail()) else { continue };
+                // Standard formatting is lowered directly, so it has no entry
+                // in first_trait. A single extension can already compete with it.
+                if n == "fmt" && p.prim_impls.iter().any(|(ty, name)| name == tr && scalar_extension_receiver(*ty)) {
+                    multi.insert(n.to_string());
+                }
                 match first_trait.get(n) {
                     Some(&t) if t != tr.as_str() => {
                         multi.insert(n.to_string());
@@ -9124,7 +9129,8 @@ impl Program {
                 let competing_blankets = trs.iter().filter(|&&tr| p.user_traits.contains(tr)
                     && unbounded_blankets.iter().any(|(u, _, _)| u == tr)).take(2).count() == 2;
                 let competing_concrete = seen.iter().any(|(&ty, &count)| count > 1 && scalar_extension_receiver(ty));
-                if competing_concrete || !p.builtin_named(n) && (competing_blankets ||
+                let scalar_fmt = *n == "fmt" && trs.iter().any(|tr| scalar_traits.contains(tr));
+                if scalar_fmt || competing_concrete || !p.builtin_named(n) && (competing_blankets ||
                     trs.iter().any(|tr| scalar_traits.contains(tr)) && p.blanket.contains_key(*n)
                         && trs.iter().any(|tr| p.blanket_traits.contains(*tr) && p.user_traits.contains(*tr)))
                 {
@@ -9144,7 +9150,7 @@ impl Program {
                             methods.push((tr.to_owned(), autoref));
                         }
                     }
-                    if methods.len() > 1 {
+                    if methods.len() > 1 || scalar_fmt && !methods.is_empty() {
                         p.scalar_extension_methods.insert(n.to_string(), methods);
                     }
                 }

@@ -6992,6 +6992,38 @@ impl Cx<'_> {
             Expr::Call(callee, _) => strip_paren(callee),
             _ => return false,
         };
+        // Calls such as Tokens::emit(&input, &mut output) can only
+        // borrow input for the call if the sink cannot contain references
+        // and the signature returns (). A trait declaration suffices here:
+        // every implementation must accept the same short receiver borrow.
+        if arg == 0 && let Expr::Call(_, args) = call && args.len() == 2 {
+            let writes_owned = |sig: &crate::program::FnSig| {
+                !sig.is_unsafe && !sig.is_extern && sig.ret == Ty::Unit
+                    && matches!(sig.params.as_slice(), [Ty::Ref(false, _), Ty::Ref(true, sink)]
+                        if !self.prog.has_param(**sink) && !has_refs(self.prog, **sink, 0))
+                    && sig.regions.as_deref().is_none_or(|r| r.slots.first().is_some_and(|s| s.first() == Some(&R_ELIDED)))
+            };
+            if let Expr::Path(None, path) = callee
+                && let [owner, method] = path.segs.as_slice()
+                && owner.args.is_empty() && method.args.is_empty()
+                && !self.prog.struct_index.contains_key(&owner.name)
+                && self.prog.traits.get(&owner.name).is_some_and(|ids| ids.iter().any(|&id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    sig.has_self && sig.trait_of.as_deref() == Some(&owner.name)
+                        && self.prog.names[id as usize].rsplit(':').next() == Some(&method.name)
+                        && writes_owned(sig)
+                }))
+            {
+                return true;
+            }
+            if let Some(id) = self.fn_item(callee)
+                && let sig = &self.prog.sigs[id as usize]
+                && !sig.has_self && sig.has_body && !sig.is_generic()
+                && !self.prog.overloads.contains_key(&self.prog.names[id as usize]) && writes_owned(sig)
+            {
+                return true;
+            }
+        }
         let Some(id) = self.fn_item(callee) else { return false };
         let sig = &self.prog.sigs[id as usize];
         // A resolved associated function on a concrete trait impl has the same
