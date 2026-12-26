@@ -3980,16 +3980,21 @@ impl Cx<'_> {
         }
         // The blanket `Into` on the receiver can use `From<Receiver>` for these targets.
         // Probe it before looking for methods of the receiver's `Deref` target.
+        // (and a char, of the program's `impl From<Sign> for char` (fraction): std's `char::from` is of a u8)
         if method == "into" && margs.is_empty() && gargs.is_empty()
             && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "Into")
-            && let Some(target @ (Ty::Array(..) | Ty::Bool | Ty::Box(_))) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
+            && let Some(target @ (Ty::Array(..) | Ty::Bool | Ty::Char | Ty::Box(_))) = expected.or_else(|| self.lets.get(&(e as *const Expr as usize)).copied())
             && let Some(source) = receiver_type
         {
             if !self.inherent_into_on(source) || matches!(target, Ty::Box(_)) && self.explicit_trait.is_some() {
                 let selected = match target {
                     Ty::Box(_) => self.user_from_for_box(target, source),
                     _ => {
-                        let name = if target == Ty::Bool { "bool::from" } else { "__array::from" };
+                        let name = match target {
+                            Ty::Bool => "bool::from",
+                            Ty::Char => "char::from",
+                            _ => "__array::from",
+                        };
                         self.trait_candidate_where(name, "From", |id| {
                             let sig = &self.prog.sigs[id as usize];
                             let mut solved = vec![None; sig.generics.len()];

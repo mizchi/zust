@@ -23342,3 +23342,124 @@ fn os_string_ext_of_a_module_a_macro_declares() {
     std::fs::remove_dir_all(&dir).ok();
     assert!(err.contains(":10:") && err.contains("no associated function named `from_vec` found for `OsString`"), "{src}\n{err}");
 }
+
+/// An impl for every `O: Into<S<T>>` and one for `&'a S<T>` do not overlap: std has no `From<&S<T>>` for `S<T>`, and
+/// a program's `impl From` for a reference is what would make them (fraction's `RemAssign<O>` beside
+/// `RemAssign<&'a GenericFraction<T>>`, and `O: Into<Self>` of its GenericDecimal). The bound read for an `Into` of
+/// the reference, and `Self` as the impl's own type; with the program's `From<&'a D<T>>` it is E0119, as rustc says
+#[test]
+fn an_into_bound_impl_and_a_reference_impl_do_not_overlap() {
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let fraction = r#"use std::ops::{AddAssign, RemAssign};
+pub enum GF<T> { NaN, R(T) }
+impl<T: Clone> AddAssign<GF<T>> for GF<T> { fn add_assign(&mut self, _o: GF<T>) {} }
+impl<T, O> RemAssign<O> for GF<T> where T: Clone, O: Into<GF<T>> {
+    fn rem_assign(&mut self, other: O) { let _o: GF<T> = other.into(); }
+}
+impl<'a, T> RemAssign<&'a GF<T>> for GF<T> where T: Clone {
+    fn rem_assign(&mut self, _other: &'a Self) {}
+}
+fn main() { let mut a: GF<u8> = GF::NaN; a %= &GF::R(1u8); a %= GF::NaN; }
+"#;
+    let errors = check(fraction);
+    assert!(errors.is_empty(), "{errors:?}");
+    let decimal = r#"use std::ops::RemAssign;
+pub struct D<T>(T);
+impl<T, O> RemAssign<O> for D<T> where O: Into<Self> {
+    fn rem_assign(&mut self, other: O) { let _o: D<T> = other.into(); }
+}
+impl<'a, T> RemAssign<&'a D<T>> for D<T> {
+    fn rem_assign(&mut self, _other: &'a Self) {}
+}
+fn main() { let mut a = D(1u8); a %= &D(2u8); a %= D(3u8); }
+"#;
+    let errors = check(decimal);
+    assert!(errors.is_empty(), "{errors:?}");
+    let from_ref = decimal.replace(
+        "impl<T, O> RemAssign<O>",
+        "impl<'a, T: Clone> From<&'a D<T>> for D<T> { fn from(d: &'a D<T>) -> Self { D(d.0.clone()) } }\nimpl<T, O> RemAssign<O>",
+    );
+    let errors = check(&from_ref);
+    assert!(errors.iter().any(|d| d.line == 7 && d.msg.contains("conflicting implementations of trait `RemAssign`")), "{errors:?}");
+}
+
+/// `.into()` to a char takes the program's `impl From<Sign> for char`, as an argument (`write_char(sign.into())`,
+/// fraction's display), a `push` and a `let` with the type: "no method named `into` found for `Sign`". Without the
+/// impl it is still an error (rustc's E0277)
+#[test]
+fn into_a_char_takes_the_programs_from() {
+    let source = r#"use std::fmt::Write;
+#[derive(Clone, Copy)]
+pub enum Sign { Plus, Minus }
+impl From<Sign> for char {
+    fn from(s: Sign) -> char { match s { Sign::Plus => '+', Sign::Minus => '-' } }
+}
+fn w<W: Write>(b: &mut W, sign: Sign) -> std::fmt::Result { b.write_char(sign.into()) }
+fn main() {
+    let mut s = String::new();
+    w(&mut s, Sign::Minus).unwrap();
+    s.push(Sign::Plus.into());
+    let c: char = Sign::Minus.into();
+    s.push(c);
+    let e: char = 7u8.into();
+    s.push(e);
+    println!("{s}");
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let without = source.replace("impl From<Sign> for char {\n    fn from(s: Sign) -> char { match s { Sign::Plus => '+', Sign::Minus => '-' } }\n}\n", "");
+    assert!(without != source);
+    let errors = check(&without);
+    assert!(!errors.is_empty(), "{errors:?}");
+}
+
+/// What a type parameter's bounds ask of it through their traits, `T: Big + Clone + Uno + CAdd + ...` with `trait Big:
+/// 'static`, is found past the supertraits the other bounds share: each walked once (fraction's `T: GenericInteger +
+/// Clone + One + CheckedAdd + CheckedDiv + CheckedMul + CheckedSub + PartialOrd`, num's `CheckedSub: Sized + Sub<Self,
+/// Output = Self>`). The steps were used up before `Big`: "the parameter type `T` may not live long enough (E0310)"
+/// where a callee's `F: Big` asks 'static. With the 'static only on the callee's bound it is E0310, as rustc says
+#[test]
+fn a_bounds_static_trait_is_found_past_shared_supertraits() {
+    let source = r#"use std::ops::{Add, Div, Mul, Sub};
+pub trait CAdd: Sized + Add<Self, Output = Self> { fn cadd(&self, v: &Self) -> Option<Self>; }
+pub trait CSub: Sized + Sub<Self, Output = Self> { fn csub(&self, v: &Self) -> Option<Self>; }
+pub trait CMul: Sized + Mul<Self, Output = Self> { fn cmul(&self, v: &Self) -> Option<Self>; }
+pub trait CDiv: Sized + Div<Self, Output = Self> { fn cdiv(&self, v: &Self) -> Option<Self>; }
+pub trait Uno: Sized + Mul<Self, Output = Self> { fn uno() -> Self; }
+pub trait Big: 'static + Sized + Copy { fn zero() -> Self; }
+
+pub fn need<X: Big, F: Big>(f: F) -> Option<X> {
+    let _ = f;
+    None
+}
+
+pub trait Conv<F>: Sized {
+    fn conv(src: F) -> Option<Self>;
+}
+
+impl<T> Conv<T> for u8
+where
+    T: Big + Clone + Uno + CAdd + CDiv + CMul + CSub + PartialOrd,
+    u8: Big,
+{
+    fn conv(src: T) -> Option<Self> {
+        need::<Self, T>(src).map_or_else(|| None, |v| Some(v))
+    }
+}
+
+impl Big for u8 { fn zero() -> Self { 0 } }
+
+pub struct Holder<G: 'static>(pub G);
+fn main() {}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let callee_only = source
+        .replace("pub trait Big: 'static + Sized + Copy", "pub trait Big: Sized + Copy")
+        .replace("pub fn need<X: Big, F: Big>", "pub fn need<X: Big, F: Big + 'static>");
+    let errors = check(&callee_only);
+    assert!(errors.iter().any(|d| d.line == 24 && d.msg.contains("E0310")), "{errors:?}");
+}

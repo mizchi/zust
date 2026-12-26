@@ -1809,6 +1809,19 @@ mod caller {
         assert!(out.contains("use {crate::p::q as b, crate::p::{q as c}};"), "{out}");
     }
 
+    /// A 2015 `use Sign;` in a library's module reads from the library's root, where a glob of a module brings what
+    /// the module writes `pub use` (fraction: `pub use fraction::*;` of `mod fraction { pub use self::sign::Sign; }`,
+    /// and `use Sign;` in its generic.rs). Not a name the root lacks, which is left as written
+    #[test]
+    fn a_bare_import_reads_from_the_librarys_root_through_its_globs() {
+        let src = "mod mylib {\n    pub use frac::*;\n    pub mod frac {\n        pub use self::sign::Sign;\n        pub mod sign {\n            pub enum Sign { Plus }\n        }\n    }\n    pub mod generic {\n        use Sign;\n        pub fn f(s: Sign) -> Sign { s }\n    }\n}\nfn main() {}\n";
+        let out = flatten_modules_in(src, &["mylib".to_string()]).unwrap();
+        assert!(out.contains("fn mylib__generic__f(s: mylib__frac__sign__Sign) -> mylib__frac__sign__Sign"), "{out}");
+        let missing = src.replace("use Sign;", "use Other;");
+        let out = flatten_modules_in(&missing, &["mylib".to_string()]).unwrap();
+        assert!(out.contains("use Other;"), "{out}");
+    }
+
     #[test]
     fn an_import_named_like_its_crate_needs_a_nested_module() {
         let src = "mod quote { pub trait ToTokens {} } mod unrelated { pub mod quote {} }\
@@ -10037,6 +10050,9 @@ fn rename_module_collisions_pass(
     // (the names each scope's `use`s bring in, by name: (scope, the name used))
     let mut explicit_module_imports = LSet::default();
     let mut use_names_of: LSet<(usize, Vec<u8>)> = LSet::default();
+    // (those of a library's module written `pub use`: what a glob of the module brings, as a 2015 import from the
+    // library's root reads it)
+    let mut pub_use_names: LSet<(usize, Vec<u8>)> = LSet::default();
     let mut named_atomic_imports = LSet::default();
     // (those written `pub use`: a glob of the module brings them)
     let mut alias_pub: Vec<(usize, Vec<u8>)> = vec![];
@@ -10093,6 +10109,9 @@ fn rename_module_collisions_pass(
             }
             if local.as_slice() != b"_" && !path.is_empty() {
                 use_names_of.insert((sc, local.clone()));
+                if sc != usize::MAX && crate_root(sc) != usize::MAX && pub_before(&toks, s, k) {
+                    pub_use_names.insert((sc, local.clone()));
+                }
                 if block == own || !close_at.contains_key(&block) {
                     explicit_module_imports.insert((sc, local.clone()));
                 }
@@ -10965,6 +10984,26 @@ fn rename_module_collisions_pass(
                     }
                 }
                 _ => path,
+            };
+            // (a bare 2015 import of a name that the library's root imports, `use Sign;` of the root's
+            // `pub use fraction::*;` (fraction): the root's, as `use crate::Sign;` is. No edition is known here: in a
+            // later one the path names a crate (E0432), which the check of the imports reports, as for the root's own
+            // items below. Never a crate's name, which an import of the crate means in any edition)
+            let root = crate_root(sc);
+            let path = if let [name] = path.as_slice() && !use_lead(k) && root != usize::MAX && sc != root
+                && !matches!(name.as_slice(), b"self" | b"super" | b"crate" | b"std" | b"core" | b"alloc")
+                && renamed_in(root, name).is_none()
+                && !ext_alias.contains_key(&(root, name.as_slice()))
+                && !crates.iter().any(|c| c.as_bytes() == name.as_slice())
+                && (use_names_of.contains(&(root, name.clone()))
+                    || matches!(use_names.via_globs(root, root, name, NS_ANY), GlobHit::Own(_) | GlobHit::Item(..))
+                    // (or a module's `pub use` that a glob of the root brings: `pub use fraction::*;` of
+                    // `mod fraction { pub use self::sign::Sign; }`)
+                    || final_globs.iter().any(|&(at, m)| at == root && pub_use_names.contains(&(m, name.clone()))))
+            {
+                vec![b"crate".to_vec(), name.clone()]
+            } else {
+                path
             };
             if path.len() < 2 {
                 if let [name] = path.as_slice() {

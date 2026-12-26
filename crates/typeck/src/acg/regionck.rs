@@ -3307,12 +3307,18 @@ impl Cx<'_> {
                 // through supertraits)
                 if !prog.trait_self_outlives.is_empty() {
                     let mut todo: Vec<(String, Vec<String>)> = gsig.generics.get(k).map(|g| g.1.iter().map(|b| (b.split('<').next().unwrap_or(b).trim().to_string(), bound_lts(b))).collect()).unwrap_or_default();
-                    let mut seen = 0;
+                    // (each trait with its lifetimes once: the supertraits of a bound list's traits meet (num's
+                    // `CheckedSub: Sized + Sub<Self, Output = Self>`), and walked again they used up the steps before
+                    // the one asking 'static (fraction's `T: GenericInteger + Clone + One + CheckedAdd + ...`))
+                    let mut seen: Vec<(String, Vec<String>)> = vec![];
                     while let Some((tr, args)) = todo.pop() {
-                        seen += 1;
-                        if seen > 16 {
+                        if seen.iter().any(|(t, a)| *t == tr && *a == args) {
+                            continue;
+                        }
+                        if seen.len() >= 64 {
                             break;
                         }
+                        seen.push((tr.clone(), args.clone()));
                         let short = tr.rsplit("::").next().unwrap_or(&tr).to_string();
                         let find = |m: &HashMap<String, Vec<String>>| m.get(&tr).or_else(|| m.iter().find(|(n, _)| n.rsplit("::").next() == Some(&short)).map(|(_, x)| x)).cloned();
                         for c in find(&prog.trait_self_outlives).unwrap_or_default() {

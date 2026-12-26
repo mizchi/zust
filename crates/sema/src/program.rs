@@ -29879,6 +29879,14 @@ fn impl_overlaps<'a>(p: &Program, seen: &mut FxMap<(&'a str, &'a str), Vec<usize
                     let concrete = !matches!(c, TySyn::Named(m) if vars.iter().any(|x| x.strip_prefix('?').unwrap_or(x) == m));
                     let sm = if *side { &sums[ii] } else { &sums[k] };
                     concrete && sm.impl_generics.iter().find(|x| x.0 == *n).is_some_and(|x| x.1.iter().any(|b| {
+                        // (`O: Into<Self>` (fraction's GenericDecimal): `Into` the impl's own type)
+                        let into_self;
+                        let b = if b.starts_with("Into") && b.contains("Self") && b.replace(' ', "") == "Into<Self>" {
+                            into_self = format!("Into<{sn}>");
+                            &into_self
+                        } else {
+                            b
+                        };
                         if bound_unmet_at(b, c, sums, user, 0, vars)
                             || args_bound_unmet(b, c, *side, *s2, &sub, [g.as_slice(), gs.as_slice()], sums, user)
                             || std_bound_unmet_for_local(b, c, sums, user, Some(dependency_items))
@@ -30144,8 +30152,12 @@ fn bound_unmet_at(b: &str, c: &TySyn, sums: &[Summary], user: usize, d: u32, var
     }
     // (or an instance, `Box<Pat>`, which impls of the trait for its type with parameters may be for, or a fn pointer
     // type: zerocopy's `impl<T: Immutable> Immutable for Option<T>` beside `.. for Option<fn() -> M>`)
-    // (and a trait object, below)
-    if !matches!(c, TySyn::Prim(_) | TySyn::Tuple(_) | TySyn::Named(_) | TySyn::App(..) | TySyn::FnPtr(_, _) | TySyn::Dyn(_)) {
+    // (and a trait object, below; and a reference for `Into<X>` of a type X of the program's, below: fraction's
+    // `impl<T, O: Into<GenericFraction<T>>> RemAssign<O> for GenericFraction<T>` beside `.. RemAssign<&'a
+    // GenericFraction<T>> ..`, with no `impl From<&..> for GenericFraction<T>`)
+    if !matches!(c, TySyn::Prim(_) | TySyn::Tuple(_) | TySyn::Named(_) | TySyn::App(..) | TySyn::FnPtr(_, _) | TySyn::Dyn(_))
+        && !(matches!(c, TySyn::Ref(..)) && b.split('<').next().map(str::trim) == Some("Into"))
+    {
         return false;
     }
     let user = user.min(sums.len());
