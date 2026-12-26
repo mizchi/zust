@@ -25403,6 +25403,29 @@ fn dependency_scope_inputs_rebase_unedited_imports_and_lints() {
     }
 }
 
+#[test]
+fn trait_scopes_follow_new_positions_and_changed_imports() {
+    let mut session = Session::new(Options::default());
+    let crates = ["dep".to_string()];
+    let names = ["dep__First", "dep__Second"];
+    let mut previous = Vec::new();
+    for (i, (fields, name)) in [
+        ("a: u8", "First"),
+        ("a: u8,\n b: bool", "First"),
+        ("a: u8,\n b: bool", "Second"),
+        ("a: u8", "Second"),
+    ].iter().enumerate() {
+        let source = format!("fn main() {{}}\npub mod dep {{\npub trait First {{}} pub trait Second {{}}\npub struct S {{ {fields} }}\nmod nested {{ use super::{name}; fn run() {{}} }}\n}}\n");
+        let tokens = crate::lexer::tokenize(source.as_bytes());
+        let dep = dep_part(&source, 1);
+        let scopes = session.trait_scopes_by_skeleton(&source, Some(&tokens), dep.as_ref(), &crates, &names);
+        assert_eq!(scopes, crate::lexer::selected_trait_scopes(&source, Some(&tokens), None, &crates, &names));
+        assert!(!scopes.is_empty());
+        if i != 0 { assert_ne!(scopes, previous); }
+        previous = scopes;
+    }
+}
+
 /// A scope's row as a scan of the source gives it (lines first), as bytes, and moved down by lines
 trait ScopeRow: Sized + Copy + PartialEq + std::fmt::Debug {
     const N: usize;
@@ -25598,19 +25621,26 @@ impl Session {
             toks.get(p).is_some_and(|x| x.1 >= d.at).then_some((d, p))
         });
         let (skeleton, at) = crate::lexer::trait_scope_skeleton(src0, split.map_or(toks, |(_, p)| &toks[..p]));
-        let key = {
+        let (key, fallback) = {
             let mut h = KeyHasher::new();
-            h.add("trait scopes by skeleton");
+            h.add("trait scopes by skeleton 2");
             h.add(&crate::key::text_key(&skeleton));
-            h.add(&split.map(|(d, _)| d.whole.key));
             h.add(&self.ctx.lib);
             h.add(crates);
             h.add(selected);
-            h.finish()
+            let fallback = h.finish();
+            h.add(&split.map(|(d, _)| d.whole.key));
+            (h.finish(), fallback)
         };
         let verify = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
         let lib = self.ctx.lib.clone();
         let whole = |toks| crate::lexer::selected_trait_scopes(src0, Some(toks), lib.as_deref(), crates, selected);
+        // Keep the skeleton of the dependencies too. A field or body edit
+        // can change their text while leaving every import in scope.
+        let alternate = split.is_some() && !self.opts.no_cache;
+        if alternate {
+            self.used.insert(fallback);
+        }
         let kept = self.get(key).and_then(|b| match split {
             None => crate::lexer::trait_places_of(&b, &at).map(|places| crate::lexer::trait_place_positions(src0, toks, places)),
             Some((d, p)) => crate::lexer::trait_part_scopes_of(&b, src0, &toks[..p], &at, d.lines),
@@ -25621,7 +25651,28 @@ impl Session {
             }
             return scopes;
         }
-        let places = crate::lexer::selected_trait_places(src0, Some(toks), self.ctx.lib.as_deref(), crates, selected);
+        // Only scan all tokens on a miss. Resolve the stored scope endpoints
+        // against the new token positions, including those inside dependencies.
+        let full = alternate.then(|| {
+            let (all, at) = crate::lexer::trait_scope_skeleton(src0, toks);
+            (crate::key::text_key(&all), at)
+        });
+        let saved = full.as_ref().and_then(|(hash, at)| {
+            let bytes = self.get_bytes(fallback)?.strip_prefix(hash.to_le_bytes().as_slice())?;
+            crate::lexer::trait_places_of(bytes, at)
+        });
+        let places = match saved {
+            Some(places) => places,
+            None => {
+                let places = crate::lexer::selected_trait_places(src0, Some(toks), self.ctx.lib.as_deref(), crates, selected);
+                if let Some((hash, at)) = full && let Some(bytes) = crate::lexer::trait_places_bytes(&places, &at) {
+                    let mut b = hash.to_le_bytes().to_vec();
+                    b.extend_from_slice(&bytes);
+                    self.put(fallback, b);
+                }
+                places
+            }
+        };
         let Some((d, p)) = split else {
             if let Some(b) = crate::lexer::trait_places_bytes(&places, &at) {
                 self.put(key, b);
@@ -25629,6 +25680,9 @@ impl Session {
             return crate::lexer::trait_place_positions(src0, toks, places);
         };
         let scopes = crate::lexer::trait_place_positions(src0, toks, places.clone());
+        if verify && scopes != whole(toks) {
+            panic!("internal: the trait scopes from the full skeleton differ from the source's");
+        }
         if let Some(b) = crate::lexer::trait_part_places_bytes(&places, &scopes, &at, p, d.lines) {
             if verify && crate::lexer::trait_part_scopes_of(&b, src0, &toks[..p], &at, d.lines).as_ref() != Some(&scopes) {
                 panic!("internal: the trait scopes by part read back differ from the source's");
