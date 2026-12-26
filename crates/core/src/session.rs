@@ -4642,7 +4642,9 @@ impl Session {
             (None, Some(p), Some(k)) => {
                 let read = decode_program(p, k).map(|p| (p, "read here"));
                 // (the other slot)
-                let read = read.or_else(|| decode_program(&prog2_path(p), k).map(|p| (p, "read here (the previous)")));
+                let read = if self.ctx.standalone_path { read } else {
+                    read.or_else(|| decode_program(&prog2_path(p), k).map(|p| (p, "read here (the previous)")))
+                };
                 if std::env::var_os("ZUSTC_PROG_CACHE_LOG").is_some() {
                     eprintln!("program: {}", read.as_ref().map_or("built", |r| r.1));
                 }
@@ -17926,18 +17928,22 @@ fn prog_disk_key(prog_fp: Key, cid: Key, opts: &Options) -> Key {
     h.finish()
 }
 
-const PROGRAM_MAGIC: &[u8] = b"zust-program\n";
+const PROGRAM_MAGIC: &[u8] = b"zust-program-2\n";
 
-/// A program as kept on disk: PROGRAM_MAGIC, its key (prog_disk_key), and its PEnc encoding
+/// A program as kept on disk: PROGRAM_MAGIC, its key (prog_disk_key), its PEnc encoding and a checksum
 fn encode_program(key: Key, prog: &Program) -> Vec<u8> {
     let mut w = Vec::with_capacity(1 << 20);
     w.extend_from_slice(PROGRAM_MAGIC);
     w.extend_from_slice(&key.to_le_bytes());
     crate::penc::PEnc::penc(prog, &mut w);
+    let sum = crate::key::text_key(&w);
+    w.extend_from_slice(&sum.to_le_bytes());
     w
 }
 
 fn read_program(b: &[u8], key: Key) -> Option<Program> {
+    let (b, sum) = b.split_at_checked(b.len().checked_sub(16)?)?;
+    if sum != crate::key::text_key(b).to_le_bytes() { return None; }
     let rest = b.strip_prefix(PROGRAM_MAGIC)?;
     let (k, rest) = rest.split_at_checked(16)?;
     if k != key.to_le_bytes() {
