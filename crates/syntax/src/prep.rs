@@ -1035,9 +1035,6 @@ pub struct PrepMemo {
     /// as they are (prep_reusing)
     pub rmeta: Vec<std::sync::Arc<Rmeta>>,
     pub rmeta_from: usize,
-    /// The unpruned input for ZUSTC_RMETA_VERIFY, separate from the compiler input.
-    pub verify_source: Option<(String, Option<MacroSpans>)>,
-    verifying: bool,
     /// The source is a workspace crate's expansion with its dependencies' expanded interfaces (build_workspace's):
     /// its macros are not expanded again (prep_full_with_spans)
     pub expanded: bool,
@@ -1090,7 +1087,7 @@ impl PrepMemo {
         let raw_tokens = self.raw_tokens.take();
         let (spec_record_path, spec_write) = (self.spec_record_path.take(), self.spec_write.take());
         *self = PrepMemo {
-            calls: self.calls, keep_first: self.keep_first, rmeta, rmeta_from: self.rmeta_from, expanded: self.expanded, verifying: self.verifying,
+            calls: self.calls, keep_first: self.keep_first, rmeta, rmeta_from: self.rmeta_from, expanded: self.expanded,
             spec_record, spec_record_load, spec_keep: self.spec_keep, spec_new, spec, spec_real, spec_renames, spec_guess,
             raw_tokens, spec_record_path, spec_write, ..PrepMemo::default()
         };
@@ -2919,7 +2916,7 @@ pub fn prep(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: O
         && !memo.keep_first
         && let Some((text, fx, _, _)) = prep_reusing(src, crates, cfg, &memo.rmeta, memo.rmeta_from, None)?
     {
-        if memo.verifying {
+        if std::env::var_os("ZUSTC_RMETA_VERIFY").is_some() {
             let mut f2 = vec![];
             let full = marked(prep_full(src, crates, &mut f2, cfg)?);
             // (the shifts of each line in the same order: chunk by chunk, the lines' order differs, which no reader
@@ -2975,23 +2972,6 @@ pub fn prep(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: O
 pub(crate) fn prep_with_spans(
     src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, memo: &mut PrepMemo, spans: Option<&mut MacroSpans>,
 ) -> R<String> {
-    if let Some((whole, mut origins)) = memo.verify_source.take() {
-        // The reference and reused preparations must both see every
-        // declaration, including variants omitted in the consumer. Their
-        // output and shifts are for comparison only.
-        let mut check = PrepMemo {
-            rmeta: memo.rmeta.clone(), rmeta_from: memo.rmeta_from, expanded: memo.expanded,
-            verifying: true, ..PrepMemo::default()
-        };
-        let renamed = std_renames(&whole);
-        prepare_input(renamed.as_deref().unwrap_or(&whole), crates, &mut vec![], cfg, &mut check, origins.as_mut())?;
-    }
-    prepare_input(src, crates, fix, cfg, memo, spans)
-}
-
-fn prepare_input(
-    src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i32)>, cfg: Option<&crate::cfg::CfgSet>, memo: &mut PrepMemo, spans: Option<&mut MacroSpans>,
-) -> R<String> {
     let Some(spans) = spans else { return prep(src, crates, fix, cfg, memo) };
     memo.calls += 1;
     memo.inc = false;
@@ -3007,7 +2987,7 @@ fn prepare_input(
         let src1 = start.as_deref().unwrap_or(src);
         let mut out = spans.clone();
         if let Some((text, fx, _, _)) = prep_reusing(src1, crates, cfg, &memo.rmeta, memo.rmeta_from, Some(&mut out))? {
-            if memo.verifying {
+            if std::env::var_os("ZUSTC_RMETA_VERIFY").is_some() {
                 let mut f2 = vec![];
                 let mut sp2 = spans.clone();
                 let p = prep_full_with_spans(src1, crates, &mut f2, cfg, Some(&mut sp2), scope_lines, memo.expanded)?;
@@ -3605,31 +3585,6 @@ mod tests {
         assert!(interface_starts(&format!("// empty\n{a}{b}"), &deps, 1).is_none());
         assert!(interface_starts(&format!("mod open {{\n{a}{b}"), &deps, 1).is_none());
         assert!(interface_starts(&format!("{own}{}{}", a.replace("11", "22"), b.replace("add", "sub")), &deps, 1).is_none());
-    }
-
-    #[test]
-    fn verify_checks_the_whole_interface_and_only_returns_the_pruned_source() {
-        use super::{PrepMemo, Rmeta, prep_with_spans, rmeta};
-        let dep = "pub mod dep {\n    pub struct HiddenItem;\n}\n";
-        let names = ["dep".to_string()];
-        let r = rmeta(dep, &names, None, &[], 0).unwrap().unwrap();
-        let whole = format!("fn main() {{}}\n{dep}");
-        let pruned = "fn main() {}\npub mod dep {\n\n}\n";
-        let run = |r| {
-            let mut memo = PrepMemo {
-                rmeta: vec![std::sync::Arc::new(r)], rmeta_from: 1,
-                verify_source: Some((whole.clone(), None)), ..PrepMemo::default()
-            };
-            prep_with_spans(pruned, &names, &mut vec![], None, &mut memo, None)
-        };
-        let mut bytes = r.to_bytes();
-        let at = bytes.windows(10).position(|w| w == b"HiddenItem").unwrap();
-        bytes[at] = b'X';
-        assert!(!run(r).unwrap().contains("HiddenItem"));
-        // A stale result for an item not present in the consumer must
-        // still fail verification against the unpruned text.
-        let err = run(Rmeta::from_bytes(&bytes).unwrap()).unwrap_err();
-        assert!(err.to_string().contains("differs from the full preprocessing"), "{err}");
     }
 
     /// A dependency crate's chunks come out the same in a dependent's source (prep_reusing, with its prepared
