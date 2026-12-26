@@ -5988,6 +5988,10 @@ impl Cx<'_> {
                             let v = self.keep_expr(crate::acg::vec_from(recv.clone()));
                             return self.call_fn(id, None, &[v], None, Some(Ty::Struct(sid)), SP);
                         }
+                        // (into a `Cow<str>` by the program's impl for every Cow, at T = str: user_from_for_cow)
+                        if let Some(source) = rt && let Some(id) = self.user_from_for_cow(converted, source) {
+                            return self.call_fn(id, None, &[recv], None, Some(converted), SP);
+                        }
                         let is_vec = self.prog.structs[self.prog.base_of(sid) as usize].name == "Vec";
                         // (a receiver inference has no type of: `T::from(x)` is a T, `std::ffi::OsString::from(name)`)
                         let rt = rt.or_else(|| self.from_call_ty(recv));
@@ -15348,6 +15352,34 @@ impl Cx<'_> {
             (Some(c), None) => c,
             _ => id,
         }
+    }
+
+    /// The program's `From` impl for every Cow, `impl<'a, T: ?Sized> From<MCow<'a, T>> for Cow<'a, T>`, at the T that
+    /// makes it the `Cow<str>` target, a type of its own (`__CowStr`): where none of std's `from`s of that type takes the
+    /// source (metrics' `name.0.into()` of its own Cow into std's `Cow<'static, str>`)
+    pub(crate) fn user_from_for_cow(&self, target: Ty, source: Ty) -> Option<u32> {
+        let Ty::Struct(sid) = target else { return None };
+        if self.std_struct_name(sid) != "__CowStr" || self.prog.has_param(source) {
+            return None;
+        }
+        let group = |key: &str| self.prog.index.get(key).copied().into_iter().chain(self.prog.overloads.get(key).into_iter().flatten().copied());
+        let own = format!("{}::from", self.prog.structs[self.prog.base_of(sid) as usize].name);
+        if group(&own).any(|c| self.from_takes(c, source)) {
+            return None;
+        }
+        group("Cow::from").find(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            let (Some(self_ty), [input]) = (sig.self_ty, sig.params.as_slice()) else { return false };
+            if !self.prog.is_user_fn(id) || !sig.impl_trait.as_deref().is_some_and(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() == Some("From")) {
+                return false;
+            }
+            let mut solved = vec![None; sig.generics.len()];
+            if !self.prog.match_ty_exact(*input, source, &mut solved) || !solved.iter().all(Option::is_some) {
+                return false;
+            }
+            let args: Vec<Ty> = solved.iter().flatten().copied().collect();
+            self.prog.subst(self_ty, &args) == target && self.prog.impl_sized_args_fit(id, &solved)
+        })
     }
 
     /// A From implementation whose self type and argument match this conversion.

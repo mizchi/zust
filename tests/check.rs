@@ -23599,3 +23599,166 @@ fn main() {
     let errors = check(&other);
     assert!(errors.iter().any(|e| e.line == 11), "{errors:?}");
 }
+
+/// The program's `From` impl for every Cow, `impl<'a, T: ?Sized + Marker + ToOwned> From<MCow<'a, T>> for Cow<'a, T>`
+/// (metrics' own Cow), into a `Cow<str>`: that impl at T = str, by `.into()` where a `Cow<str>` is expected (a let's
+/// type, a fn's result, `Self` of `impl From<Name> for std::borrow::Cow<'static, str>`). zustc took std's
+/// `From<&str>` of `Cow<str>`, a type of its own: "mismatched types: expected `&str`, found `MCow<str>`". std's
+/// `From<&str>` and `From<String>` stay std's. Where str does not implement the impl's bound, each is rustc's E0277
+#[test]
+fn into_a_cow_of_str_by_the_programs_impl_for_every_cow() {
+    let source = r#"use std::borrow::Cow;
+use std::ops::Deref;
+pub trait Marker {}
+impl Marker for str {}
+pub struct MCow<'a, T: ?Sized> { s: &'a T }
+impl<T: ?Sized> Deref for MCow<'_, T> { type Target = T; fn deref(&self) -> &T { self.s } }
+impl<'a, T: ?Sized + Marker + ToOwned> From<MCow<'a, T>> for Cow<'a, T> {
+    fn from(c: MCow<'a, T>) -> Self { Cow::Borrowed(c.s) }
+}
+pub struct Name(MCow<'static, str>);
+impl<T: Into<MCow<'static, str>>> From<T> for Name { fn from(t: T) -> Self { Name(t.into()) } }
+impl From<Name> for std::borrow::Cow<'static, str> { fn from(n: Name) -> Self { n.0.into() } }
+fn give(m: MCow<'static, str>) -> Cow<'static, str> { m.into() }
+fn main() {
+    let a: Cow<'static, str> = MCow { s: "abc" }.into();
+    let b: Cow<str> = Name(MCow { s: "name" }).into();
+    let c: Cow<str> = "lit".into();
+    let d: Cow<str> = String::from("own").into();
+    println!("{a} {b} {c} {d} {} {}", give(MCow { s: "given" }), Name::from(MCow { s: "n" }).0.len());
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let other = source.replace("impl Marker for str {}", "impl Marker for [u8] {}");
+    assert!(other != source);
+    let errors = check(&other);
+    let lines: Vec<usize> = errors.iter().map(|e| e.line).collect();
+    assert!([12, 13, 15].iter().all(|l| lines.contains(l)), "{errors:?}");
+    assert!(errors.iter().all(|e| e.msg.contains("`str: Marker`")), "{errors:?}");
+}
+
+/// Of a program trait's impls for a slice, a tuple or an array that the trait's arguments tell apart, `impl Scale<i32>
+/// for [u8]` beside `impl Scale<f32> for [u8]`, a method call is the impl its arguments take, as of a number's or a
+/// struct's: `v[..].scale(1.5f32)` is `Scale<f32>`'s, whose `type Out = f32`. The type inference took the first impl
+/// (a tuple's impls are named `#tuple2::scale`, whose overloads' key was cut at its first `#`), "mismatched types:
+/// expected `i32`, found `f32`". A result written as the other impl's is an error, as rustc's E0308
+#[test]
+fn a_sequences_or_tuples_impls_told_apart_by_the_traits_arguments() {
+    let source = r#"pub trait Scale<Rhs = Self> { type Out; fn scale(&self, r: Rhs) -> Self::Out; }
+impl Scale<i32> for [u8] { type Out = i64; fn scale(&self, r: i32) -> i64 { self.len() as i64 * r as i64 } }
+impl Scale<f32> for [u8] { type Out = f32; fn scale(&self, r: f32) -> f32 { self.len() as f32 * r } }
+impl Scale<i32> for (u8, u8) { type Out = i64; fn scale(&self, r: i32) -> i64 { (self.0 + self.1) as i64 * r as i64 } }
+impl Scale<f32> for (u8, u8) { type Out = f32; fn scale(&self, r: f32) -> f32 { (self.0 + self.1) as f32 * r } }
+impl Scale<i32> for [u8; 2] { type Out = i64; fn scale(&self, r: i32) -> i64 { 2 * r as i64 } }
+impl Scale<f32> for [u8; 2] { type Out = f32; fn scale(&self, r: f32) -> f32 { 2.0 * r } }
+impl Scale<i32> for Vec<u8> { type Out = i64; fn scale(&self, r: i32) -> i64 { self.len() as i64 * r as i64 } }
+impl Scale<f32> for Vec<u8> { type Out = f32; fn scale(&self, r: f32) -> f32 { self.len() as f32 * r } }
+fn main() {
+    let v = vec![1u8, 2, 3];
+    let a = v[..].scale(2i32);
+    let b = v[..].scale(1.5f32);
+    let t = (1u8, 2u8);
+    let c = t.scale(2i32);
+    let d = t.scale(0.5f32);
+    let arr = [1u8, 2];
+    let e = arr.scale(3i32);
+    let f = arr.scale(0.25f32);
+    let g = v.scale(2i32);
+    let h = v.scale(0.5f32);
+    let x: f32 = b + d + f + h;
+    let y: i64 = a + c + e + g;
+    println!("{x} {y}");
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    for (from, to, line) in [("let b = v[..].scale(1.5f32);", "let b: i64 = v[..].scale(1.5f32);", 13),
+                             ("let d = t.scale(0.5f32);", "let d: i64 = t.scale(0.5f32);", 16),
+                             ("let f = arr.scale(0.25f32);", "let f: i64 = arr.scale(0.25f32);", 19)] {
+        let other = source.replace(from, to);
+        assert!(other != source);
+        let errors = check(&other);
+        assert!(errors.iter().any(|e| e.line == line), "{errors:?}");
+    }
+}
+
+/// A type parameter named as a trait is (`Error` of nom's `impl<Input, Error: ParseError<Input>, ..> Alt<..> for (A, B)`,
+/// beside std's `Error` trait): `Error::append(input, k, e)` is the parameter's, by its bound, not the trait path call
+/// `input.append(k, e)` (nom 7's alt, of cexpr, bindgen and x509-parser)
+#[test]
+fn a_type_parameters_path_call_named_as_a_trait_is() {
+    let source = r#"mod error {
+    pub trait ParseError<I>: Sized {
+        fn from_error_kind(input: I, kind: ErrorKind) -> Self;
+        fn append(input: I, kind: ErrorKind, other: Self) -> Self;
+        fn or(self, other: Self) -> Self { other }
+    }
+    #[derive(Debug)]
+    pub enum ErrorKind { Alt, Tag }
+    #[derive(Debug)]
+    pub struct Simple<I> { pub input: I, pub code: ErrorKind }
+    impl<I> ParseError<I> for Simple<I> {
+        fn from_error_kind(input: I, code: ErrorKind) -> Self { Simple { input, code } }
+        fn append(_: I, _: ErrorKind, other: Self) -> Self { other }
+    }
+}
+mod branch {
+    use crate::error::ErrorKind;
+    use crate::error::ParseError;
+    use crate::internal::{Err, IResult, Parser};
+    pub trait Alt<I, O, E> { fn choice(&mut self, input: I) -> IResult<I, O, E>; }
+    macro_rules! alt_trait_impl {
+        ($($id:ident)+) => {
+            impl<Input: Clone, Output, Error: ParseError<Input>, $($id: Parser<Input, Output, Error>),+> Alt<Input, Output, Error> for ($($id),+) {
+                fn choice(&mut self, input: Input) -> IResult<Input, Output, Error> {
+                    match self.0.parse(input.clone()) {
+                        Err(Err::Error(e)) => match self.1.parse(input.clone()) {
+                            Err(Err::Error(e2)) => {
+                                let err = e.or(e2);
+                                Err(Err::Error(Error::append(input, ErrorKind::Alt, err)))
+                            }
+                            res => res,
+                        },
+                        res => res,
+                    }
+                }
+            }
+        };
+    }
+    alt_trait_impl!(A B);
+}
+mod internal {
+    pub type IResult<I, O, E> = Result<(I, O), Err<E>>;
+    #[derive(Debug)]
+    pub enum Err<E> { Error(E) }
+    pub trait Parser<I, O, E> {
+        fn parse(&mut self, input: I) -> IResult<I, O, E>;
+        fn or<G>(self, g: G) -> Or<Self, G> where Self: Sized { Or { f: self, g } }
+    }
+    impl<I, O, E, F> Parser<I, O, E> for F where F: FnMut(I) -> IResult<I, O, E> {
+        fn parse(&mut self, i: I) -> IResult<I, O, E> { self(i) }
+    }
+    pub struct Or<F, G> { pub f: F, pub g: G }
+}
+use branch::Alt;
+use error::{ErrorKind, ParseError, Simple};
+use internal::{Err, IResult};
+fn tag(i: &str) -> IResult<&str, &str, Simple<&str>> {
+    if i.starts_with('a') { Ok((&i[1..], &i[..1])) } else { Err(Err::Error(Simple::from_error_kind(i, ErrorKind::Tag))) }
+}
+fn main() {
+    let mut p = (tag, tag);
+    println!("{:?} {:?}", p.choice("ab").is_ok(), p.choice("xb").is_err());
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0599 where the parameter's bound does not give the methods)
+    let other = source.replace("Error: ParseError<Input>, $($id", "Error: Clone, $($id");
+    assert!(other != source);
+    assert!(!check(&other).is_empty());
+}

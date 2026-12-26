@@ -12750,7 +12750,11 @@ impl Cx<'_> {
             // (a user trait only when the path names no function itself: itoa's `Unsigned::fmt(x, buf)` does)
             let direct = self.prog.fn_by_p(&PPath::of(p), self.self_sid);
             // (`Foo::<i32>::get`: with arguments, the first segment is the trait, not a module)
-            let user = self.prog.traits.contains_key(&p.segs[0].name) && (direct.is_none() || !p.segs[0].args.is_empty());
+            // (not a type parameter's path named as a trait is, `Error::append(input, k, e)` of nom's `impl<Input,
+            // Error: ParseError<Input>, ..>` beside std's `Error` trait: the parameter's, by its bounds, as
+            // prim_method_call leaves it)
+            let user = self.prog.traits.contains_key(&p.segs[0].name) && (direct.is_none() || !p.segs[0].args.is_empty())
+                && !(p.segs.len() == 2 && self.names_type_param(&p.segs[0].name));
             // (`Foo::<i32>::get(&x)`: the trait's arguments pick its impl; with one impl of the trait, it is that one)
             let targs_ok = p.segs[0].args.is_empty() || (user && self.prog.impl_targs.get(&p.segs[0].name).map_or(0, |v| v.len()) <= 1);
             // (nor under a `where Self: Tr<T>` of a trait whose impls differ in its arguments: path_call_by_self_bound)

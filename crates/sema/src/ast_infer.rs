@@ -9393,8 +9393,14 @@ impl Inf<'_> {
 
     fn pick_by_trait_args(&mut self, id: u32, avs: &[u32], skip: usize) -> u32 {
         let prog = self.prog;
-        // (the overloads' name, which each candidate has)
-        let key = prog.names[id as usize].split('#').next().unwrap_or("");
+        // (the overloads' name, which each candidate has, without its `#N` suffix: also of a tuple's, whose name starts
+        // with `#tuple`, `impl Scale<f32> for (u8, u8)` beside `impl Scale<i32> for (u8, u8)`)
+        let name = prog.names[id as usize].as_str();
+        let key = match name.rfind('#') {
+            Some(i) if i > 0 && name[i + 1..].bytes().all(|b| b.is_ascii_digit()) => &name[..i],
+            _ if name.starts_with('#') => name,
+            _ => name.split('#').next().unwrap_or(""),
+        };
         // (std has no inherent `from`: the prelude's `String::from(&str)` beside its `From` impls for String stands for
         // `From<&str>`'s, so that `String::from('c')` is From<char>'s)
         let from_group = skip == 0 && key.ends_with("::from");
@@ -13651,6 +13657,9 @@ impl Inf<'_> {
                 } else {
                     id
                 };
+                // (of the impls of one trait for the slice or array that the trait's arguments tell apart, `impl
+                // Scale<i32> for [u8]` beside `impl Scale<f32> for [u8]`: the one the arguments take, as of a number's)
+                let id = self.pick_by_trait_args(id, &avs, 1);
                 // (impls of a trait of the program's for slices of two number types the literal element may yet be,
                 // `[1, 2].m()` with `impl M for [u8]` and `impl M for [u16]`: not the first's, which would make the
                 // literal a u8. rustc's probe leaves `{integer}` open: a later `let _c: u16 = a[0];` takes the
