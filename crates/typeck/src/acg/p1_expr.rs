@@ -10140,6 +10140,7 @@ impl Cx<'_> {
                     && let Some(n) = outer_len && self.bk.frames.len() >= 2
                     && let Some(output) = self.bk_closure_output(*local)
                 {
+                    self.bk.closure_call_outputs.insert(c as *const Expr as usize, output);
                     let k = self.bk.frames.len() - 2;
                     for source in self.bk.frames[k].iter_mut().skip(n) {
                         if *source == borrowck::Src::Local(*local) {

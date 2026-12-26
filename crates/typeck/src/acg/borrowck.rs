@@ -527,6 +527,9 @@ pub struct Bk {
     pub confined_as: HashMap<u32, u32>,
     /// Hidden local for a named closure call's output -> closure instance.
     closure_outputs: HashMap<u32, u32>,
+    /// The hidden local made for a named closure's call's output (bk_closure_output), by call address: what bk_direct
+    /// gives for the call (`let f = || (data, n); f()` returned: not the loan of `n`, which the closure confines)
+    pub(crate) closure_call_outputs: HashMap<usize, u32>,
     /// Immutable closure bindings with a separate set of result sources.
     pub(super) closure_results: HashMap<u32, u32>,
     /// Of a closure that only polls a pinned future it captures (bk_confine_pin): a hidden local that stands for
@@ -6950,6 +6953,14 @@ impl Cx<'_> {
     pub(crate) fn bk_mut_receiver_result_apart(&self, call: &Expr) -> bool {
         let Expr::MethodCall(receiver, name, generics, args, _) = call else { return false };
         let Some(Ty::Struct(sid)) = self.peek(receiver) else { return false };
+        // (or one whose result and arguments, as the call has them, hold no reference at all: it has nowhere to keep
+        // the receiver's borrow, a generic method's too (ttf-parser's `|| match s.read::<Option<Offset16>>()? { .. }`
+        // of a `s: Stream<'a>`, whose `fn read<T: FromData>(&mut self) -> Option<T>`))
+        if self.peek(call).is_some_and(|t| !has_refs(self.prog, t, 0))
+            && args.iter().all(|a| self.peek(a).is_some_and(|t| !has_refs(self.prog, t, 0)))
+        {
+            return true;
+        }
         if !generics.is_empty() || self.prog.is_placeholder(sid) || self.prog.has_deref(sid)
             || self.prog.blanket_method(name).is_some() || self.prog.ref_dispatch.contains_key(name)
             || !self.prog.ref_impl_defaults(name).is_empty() || !self.prog.user_trait_methods(name).is_empty()
@@ -10026,6 +10037,28 @@ impl Cx<'_> {
                     // (a tuple struct's or a variant's constructor (`Some(r)`): it holds what its arguments do)
                     for a in args {
                         self.bk_direct(a, out);
+                    }
+                } else if let Expr::Path(None, p) = strip_paren(f)
+                    && let Some(local) = super::ident_of(p).and_then(|n| self.bk_local_of(n))
+                    && let Ty::Struct(sid) = self.bk.locals[local as usize].ty
+                    && let base = self.prog.base_of(sid)
+                    && self.prog.closure_of_struct.contains_key(&base)
+                {
+                    // (a local closure called by its name (`let f = || &s; f()`): its result holds what the closure
+                    // holds, as the call's frame has it (call_value_inner): not when its body's value is made of none of
+                    // its captures (Cx::clo_ret_no_caps), what its result holds of a capture it confines (the output
+                    // local made at the call), and what the arguments its body makes the result of borrow)
+                    if !self.clo_ret_no_caps.contains(&base) {
+                        let output = self.bk.closure_call_outputs.get(&(e as *const Expr as usize))
+                            .or_else(|| self.bk.closure_results.get(&local));
+                        out.push(Src::Local(output.copied().unwrap_or(local)));
+                    }
+                    if let Some((_, from)) = self.clo_ret_from.iter().find(|x| x.0 == base) {
+                        for &i in from {
+                            if let Some(a) = args.get(i) {
+                                self.bk_direct(a, out);
+                            }
+                        }
                     }
                 }
             }
