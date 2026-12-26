@@ -1315,6 +1315,15 @@ impl Cx<'_> {
         } else {
             rhint
         };
+        // A comparison is not a coercion site. In particular, a string
+        // slice on the left must not coerce &&String on the right to &str.
+        let rhint = if matches!(op, "==" | "!=") && self.strip_refs(lt) == Ty::Str
+            && (matches!(strip_paren(right), Expr::Ref(..)) || is_place_expr(right))
+        {
+            None
+        } else {
+            rhint
+        };
         let (r, rt) = self.operand(right, rhint, cmp).map_err(|m| self.int_float_op(e, right, m))?;
         let Some(r) = r else {
             // (`1 + x` with `x: ()`: not a value that diverges, one that no number adds (E0277), or compares with (E0308))
@@ -1448,15 +1457,25 @@ impl Cx<'_> {
         }
         let str_ref = Ty::Ref(false, intern(Ty::Str));
         if matches!(op, "==" | "!=") && lt != rt {
-            // PartialEq forwards a shared reference on each side of
-            // String == &str. The String's address and the str pair are
-            // already the representations needed by the text comparison.
-            if let (Ty::Ref(false, a), Ty::Ref(false, b)) = (lt, rt)
-                && matches!((*a, *b), (Ty::Struct(id), t) | (t, Ty::Struct(id))
-                    if t == str_ref && self.std_struct_name(id) == "String")
+            // PartialEq forwards pairs of references until String == str
+            // or String == &str. A reference to a String or a fat pointer
+            // already holds the address of the value, a thin pointer does not.
+            if matches!((self.strip_refs(lt), self.strip_refs(rt)),
+                (Ty::Struct(id), Ty::Str) | (Ty::Str, Ty::Struct(id)) if self.std_struct_name(id) == "String")
             {
-                lt = *a;
-                rt = *b;
+                while let (Ty::Ref(false, a), Ty::Ref(false, b)) = (lt, rt) {
+                    if lt == str_ref || rt == str_ref {
+                        break;
+                    }
+                    if matches!(a, Ty::Ref(..)) && !a.is_fat() {
+                        l = self.load_pointer_word(l, 0);
+                    }
+                    if matches!(b, Ty::Ref(..)) && !b.is_fat() {
+                        r = self.load_pointer_word(r, 0);
+                    }
+                    lt = *a;
+                    rt = *b;
+                }
             }
             // (`&String == &str` / `&&str == &str` too: after removing the reference)
             if let (Ty::Ref(_, Ty::Struct(_) | Ty::Ref(..)), true) = (lt, rt == str_ref) {

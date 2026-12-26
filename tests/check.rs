@@ -2743,6 +2743,19 @@ fn main() {
 }
 
 #[test]
+fn shared_text_equality_forwards_matching_layers_of_references() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let source = include_str!("acg/borrowed_text_equality.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    for comparison in ["text == &&word", "&&word != text", "text == nested", "nested == text", "word == &text"] {
+        let invalid = format!(r#"fn main() {{ let word = String::new(); let text = ""; let nested = &&word; let _ = {comparison}; }}"#);
+        let ds = check(&invalid);
+        assert!(!ds.is_empty(), "{comparison}");
+    }
+}
+
+#[test]
 fn conditional_iterator_arguments_and_string_comparisons_remain_typed() {
     let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     let source = include_str!("acg/iterator_branch_arguments.rs");

@@ -5276,14 +5276,18 @@ impl Inf<'_> {
                 let dynish = |s: Option<Shape>| matches!(s, Some(Shape::Known(Ty::Dyn(_))));
                 let known = |this: &Self, f: u32| this.shape[f as usize].is_some() || this.int_lit[f as usize] || this.float_lit[f as usize];
                 let (sl, sr) = (self.shape[fl as usize], self.shape[fr as usize]);
-                // String has heterogeneous PartialEq impls. Leave an open closure
-                // argument for its call sites, e.g. |name| field.name == name.
-                if self.clo_depth != 0 && known(self, fl) != known(self, fr)
-                    && let Some(Shape::Known(Ty::Struct(id))) = sl.or(sr)
-                    && self.prog.structs[id as usize].name == "String"
-                    && self.prog.is_prelude_ty(Ty::Struct(id))
-                {
-                    return self.known(Ty::Bool);
+                // String and &str have heterogeneous PartialEq impls. Leave an
+                // open closure parameter or tuple field for its call sites.
+                if self.clo_depth != 0 && known(self, fl) != known(self, fr) {
+                    let text = match sl.or(sr) {
+                        Some(Shape::Known(Ty::Struct(id))) => self.prog.structs[id as usize].name == "String"
+                            && self.prog.is_prelude_ty(Ty::Struct(id)),
+                        Some(Shape::Ref(false, inner)) => self.resolve(inner) == Some(Ty::Str),
+                        _ => false,
+                    };
+                    if text {
+                        return self.known(Ty::Bool);
+                    }
                 }
                 if known(self, fl) && known(self, fr) && dynish(sl) != dynish(sr) {
                     if dynish(sl) {
