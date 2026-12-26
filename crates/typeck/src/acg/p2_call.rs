@@ -2151,7 +2151,9 @@ impl Cx<'_> {
     fn fmt_imports_at(&self, pos: Sp) -> u16 {
         // The program's imports do not extend into the injected standard library.
         if !self.user_code { return 0; }
-        let (line, column) = self.origin.diagnostic_pos(pos);
+        // Import scopes use positions in the combined source. Diagnostic
+        // lines for dependency bodies also contain the crate identifier.
+        let (line, column) = self.origin.scope_pos(pos);
         self.prog.fmt_imports_at((line, column - 1))
     }
 
