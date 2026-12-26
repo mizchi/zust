@@ -455,3 +455,22 @@ fn standalone_literal_cache_rejects_invalid_context_and_unrelated_files() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn direct_object_reuse_requires_unmodified_single_file_input() {
+    let dir = scratch("literal-map");
+    let base = format!("fn main() {{\n    let mut x = 3;\n    x += 1;\n    println!(\"{{}}\", x);\n}}\n// {}\n", "p".repeat(66000));
+    let build = |extra: &str, out: &str| {
+        fs::write(dir.join("a.rs"), format!("{extra}\n{base}")).unwrap();
+        let r = cli(&dir, &["a.rs", "-o", out, "--time"]);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        assert!(!dir.join(format!("{out}.literals")).exists());
+    };
+    fs::write(dir.join("dep.rs"), "pub fn value() -> u8 { 1 }").unwrap();
+    build("mod dep;", "module");
+    build("include!(\"dep.rs\");", "inc");
+    build("const NAME: Option<&str> = option_env!(\"TEST_NAME\");", "env");
+    build("#[cfg(any())] fn absent() {}", "cfg");
+    fs::remove_dir_all(dir).unwrap();
+}
