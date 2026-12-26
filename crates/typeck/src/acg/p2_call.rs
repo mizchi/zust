@@ -21730,7 +21730,10 @@ impl Cx<'_> {
     #[inline(never)]
     fn ref_impl_default_call(&self, recv: &Expr, rt: Ty, method: &str, gargs: &[GArg], margs: &[Expr]) -> Option<Expr> {
         let cands = self.prog.ref_impl_defaults(method);
-        if cands.is_empty() || self.prog.blanket.contains_key(method) {
+        if cands.is_empty() || self.prog.blanket.contains_key(method)
+            && !(matches!(rt, Ty::Ref(false, Ty::Str)) && gargs.is_empty() && margs.is_empty()
+                && self.prog.str_callable_default(method).is_some())
+        {
             return None;
         }
         // The referent under the receiver's references.
