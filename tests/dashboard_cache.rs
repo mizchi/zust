@@ -142,6 +142,72 @@ fn prepared_file_keeps_associated_type_diagnostics() {
 }
 
 #[test]
+fn documentation_edits_keep_source_locations_in_the_right_file() {
+    let dir = scratch("doc-locations");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "#[track_caller]\npub fn at() -> u32 { std::panic::Location::caller().line() }\n").unwrap();
+    fs::write(dir.join("app.rs"), "mod left;\nmod right;\nfn main() { left::run(); right::run(); }\n").unwrap();
+    fs::write(dir.join("right.rs"), "pub fn run() { panic!(\"other file\"); }\n").unwrap();
+    let code = "pub struct Value;\npub fn run() {\n    println!(\"{} {}\", dep::at(), std::panic::Location::caller().line());\n}\n";
+    let run = |out: &str, expect_reuse: bool| {
+        let p = cli(&dir, &["build", "ws.txt", "-j", "1", "-o", out, "--time"]);
+        let log = String::from_utf8_lossy(&p.stderr);
+        assert!(p.status.success(), "{log}");
+        assert_eq!(log.contains("updated source map for documentation"), expect_reuse, "{log}");
+        let p = Command::new(dir.join(out).join("app")).env_remove("RUST_BACKTRACE").output().unwrap();
+        assert!(!p.status.success());
+        assert!(String::from_utf8_lossy(&p.stderr).contains("right.rs:1:"), "{p:?}");
+        (p.stdout, p.stderr)
+    };
+    fs::write(dir.join("left.rs"), format!("\n{code}")).unwrap();
+    assert_eq!(run("out", false).0, b"4 4\n");
+    fs::write(dir.join("left.rs"), format!("\n/// A value.\n{code}")).unwrap();
+    let edited = run("out", true);
+    assert_eq!(edited.0, b"5 5\n");
+    assert_eq!(edited, run("clean", false));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn documentation_edits_validate_code_dependencies_and_records() {
+    let dir = scratch("doc-record");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    let dep = "pub fn value() -> u32 { 1 }\n";
+    let app = "\npub enum Choice { Yes }\nfn main() {\n    println!(\"{}\", dep::value());\n}\n";
+    let run = |out: &str, text: &str, expect_reuse: bool| {
+        fs::write(dir.join("app.rs"), text).unwrap();
+        let p = cli(&dir, &["build", "ws.txt", "-o", out, "--time"]);
+        let log = String::from_utf8_lossy(&p.stderr);
+        assert_eq!(log.contains("updated source map for documentation"), expect_reuse, "{log}");
+        if !p.status.success() {
+            assert!(log.contains("E0061"), "{log}");
+            return Vec::new();
+        }
+        let p = Command::new(dir.join(out).join("app")).output().unwrap();
+        assert!(p.status.success());
+        p.stdout
+    };
+    let docs = |s: &str| s.replace("pub enum", "/// Public choice.\npub enum");
+    fs::write(dir.join("dep.rs"), dep).unwrap();
+    let tail = app.replace("dep::value()", "line /* current line */ !()");
+    assert_eq!(run("line", &tail, false), b"4\n");
+    assert_eq!(run("line", &docs(&tail), false), b"5\n");
+    for out in ["bad-record", "bad-object", "code", "dependency", "location"] {
+        assert_eq!(run(out, app, false), b"1\n");
+    }
+    fs::write(dir.join("bad-record/app.docs"), b"truncated").unwrap();
+    fs::write(dir.join("bad-object/app.o"), b"corrupt").unwrap();
+    assert_eq!(run("bad-record", &docs(app), false), b"1\n");
+    assert_eq!(run("bad-object", &docs(app), false), b"1\n");
+    let changed = docs(&app.replace("dep::value()", "dep::value() + 4"));
+    assert_eq!(run("code", &changed, false), b"5\n");
+    assert_eq!(run("location", &docs(app), true), b"1\n");
+    fs::write(dir.join("dep.rs"), "pub fn value(n: u32) -> u32 { n }\n").unwrap();
+    assert!(run("dependency", &docs(app), false).is_empty());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn message_stamp_validates_all_readers_and_linked_output() {
     let dir = scratch("message-stamp");
     fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();

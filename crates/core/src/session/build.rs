@@ -2,6 +2,7 @@
 //! Analysis and check (LSP) live in the parent session and do not depend on the backend
 
 mod discarded;
+mod docs;
 mod expansion;
 mod failed_literal;
 
@@ -1385,6 +1386,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     let mut fn_off: Vec<(u32, u64)> = vec![];
     let mut text_end = 0u64;
     let split_library = ctx.lib.is_some() && writer.is_none();
+    let mut doc_table = None;
     let mut trap_functions = Vec::new();
     let mut used_x86_helpers = FxSet::default();
     let messages = a.inl.emitted_messages.lock().unwrap();
@@ -1616,6 +1618,10 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             bytes[8..16].copy_from_slice(&(crate_tag(l) as u64).to_le_bytes());
         }
         // Standalone archives' code reads its own table, including when several archives are linked together.
+        if ctx.lib.is_none() && !ctx.deps.is_empty() && !a.archive && writer.is_none() && !ctx.map.volatile {
+            bytes.resize(bytes.len() + docs::PAD, 0);
+            doc_table = Some((datas.len(), bytes.len()));
+        }
         datas.push((tname, bytes, rs, !a.archive));
     }
     if a.target == crate::target::Target::X86_64Linux {
@@ -1705,6 +1711,11 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
         None => {
             let machine = if a.target.is_aarch64() { crate::minclif::Machine::Aarch64 } else { crate::minclif::Machine::X86_64 };
+            let record = |offsets: &[usize]| {
+                if let Some((index, size)) = doc_table && let Some(&offset) = offsets.get(index) {
+                    let _ = a.doc_table.set((offset, size));
+                }
+            };
             let object = if !used_statics.is_empty() && !a.target.is_wasm() {
                 let mut init = Vec::new();
                 for &id in used_statics {
@@ -1719,7 +1730,8 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                 let mut offsets = Vec::new();
                 trap_functions.resize(funcs.len(), false);
                 let obj = crate::minclif::write_elf(machine, &funcs, &datas, &shared_thread_statics,
-                    split_library.then_some(trap_functions.as_slice()), (!slots.is_empty()).then_some(&mut offsets), &init);
+                    split_library.then_some(trap_functions.as_slice()), (!slots.is_empty() || doc_table.is_some()).then_some(&mut offsets), &init);
+                record(&offsets);
                 if !slots.is_empty() {
                     *a.inl.message_offsets.lock().unwrap() = slots.into_iter().map(|(line, index)| (line, offsets[index])).collect();
                 }
@@ -1735,9 +1747,10 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     offsets.extend(spots.into_iter().map(|(l, c, offset)| (l, c, positions[index].saturating_add(offset))));
                 }
                 obj
-            } else if !slots.is_empty() {
+            } else if !slots.is_empty() || doc_table.is_some() {
                 let mut offsets = Vec::new();
                 let obj = crate::minclif::write_object_with_offsets(machine, &funcs, &datas, &shared_thread_statics, &mut offsets);
+                record(&offsets);
                 *a.inl.message_offsets.lock().unwrap() = slots.into_iter().map(|(line, index)| (line, offsets[index])).collect();
                 obj
             } else {
@@ -5401,7 +5414,15 @@ impl Session {
         let record = (!self.opts.no_cache && bodies::enabled()).then(|| bodies::BodyRecord::read(bp.as_path()));
         let all = bodies::BodyRecord::default();
         let mut needed = bodies::BodyRecord::default();
-        let mut drop = record.as_ref();
+        // When omitting bodies also removes whole dependency items,
+        // switching to the smaller reach after a full build renumbers the
+        // remaining items and invalidates cached callers throughout the
+        // binary. Keep the full layout if the smaller reach would still
+        // include at least half the items. Omit unused bodies as usual
+        // when it preserves the item set or most items can be discarded.
+        let keep_layout = !c.lib && record.is_some() && matches!(prune.1, Some((full, Some(part)))
+            if part.len() < full.len() && full.len() - part.len() <= part.len());
+        let mut drop = if keep_layout { Some(&all) } else { record.as_ref() };
         // (what its analysis reads of the last build's (spec_path below), read beside what comes before it, from the
         // cache opened above)
         let diag_path = (!self.opts.no_cache && !c.shared && !c.test && !c.lib
@@ -5486,6 +5507,10 @@ impl Session {
         };
         self.save_blanket_scopes(&a);
         r.items_parsed = a.n_parsed;
+        if !self.opts.no_cache && !self.opts.opt && !c.lib && !c.shared && !c.test && !self.opts.test && let Some(&table) = a.doc_table.get()
+            && let Some((own, own_map)) = &loaded[i] {
+            docs::save(&op, own, own_map, &obj, table);
+        }
         if !self.opts.no_cache && !a.inl.messages.is_empty() {
             let slots = a.inl.message_offsets.lock().unwrap();
             messages::save(&op, fp, &loaded[i].as_ref().unwrap().0, message_input, &slots, &obj);
@@ -7065,6 +7090,19 @@ impl Session {
                 {
                     if self.opts.time {
                         eprintln!("  {:<12} updated message data", crates[i].name);
+                    }
+                    changed[i] = true;
+                    rep.objects_written += 1;
+                    rep.crates.push((crates[i].name.clone(), BuildReport::default()));
+                    continue;
+                }
+                if !self.opts.no_cache && !checking && !self.opts.opt && !wasm && !crates[i].lib && !crates[i].shared && !crates[i].test && !self.opts.test
+                    && docs::update(&op, own, own_map, &fp, &fp2, |old, prior| {
+                        self.precise_fp(&crates[i], old, prior, &deps, crates, &loaded, &dep_v, &reach.full, paths[i], out_s)
+                    }).is_some()
+                {
+                    if self.opts.time {
+                        eprintln!("  {:<12} updated source map for documentation", crates[i].name);
                     }
                     changed[i] = true;
                     rep.objects_written += 1;
