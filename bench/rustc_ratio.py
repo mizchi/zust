@@ -19,6 +19,9 @@ counts as 10 ms (a no-op build takes 2: there the runner's noise would be most o
   <project> *          real crates (bench/scenarios.py): zago build (check, test) against cargo's
   rw <app> *           real apps on crates.io (bench/realworld.py): zago build (check, test) against cargo's
 
+Each gen1000 cold build starts in an empty output directory. Disk usage is the total size of all files there
+after the last cold build except for the executable. No-op and edit runs keep the preceding build's artifacts.
+
 Every edit of the development loop has a metric: an edit to a function's body, its signature, a struct's fields, a
 comment, a type error and its fix, `check` and `test`. The summary line counts the paths where zustc is ahead.
 
@@ -92,19 +95,25 @@ def gen1000(reps):
     src = os.path.join(d, "p.rs")
 
     def write(v):
-        open(src, "w").write(subprocess.run([sys.executable, os.path.join(ROOT, "bench/gen.py"), "1000", str(v)],
-                                            capture_output=True, text=True, check=True).stdout)
+        with open(src, "w") as f:
+            subprocess.run([sys.executable, os.path.join(ROOT, "bench/gen.py"), "1000", str(v)], stdout=f, check=True)
 
-    def tool(build, store):
+    def tool(build, exe):
+        # Give each cold sample an empty output directory. Deleting just
+        # the primary cache can leave a valid object or program image.
+        store = os.path.dirname(exe)
         colds, rss = [], []
         for _ in range(reps):
-            for p in store:
-                shutil.rmtree(p, ignore_errors=True) if os.path.isdir(p) else (os.path.exists(p) and os.remove(p))
+            if os.path.isdir(store):
+                shutil.rmtree(store)
+            os.makedirs(store)
             write(0)
             t, m = timed(build)
             colds.append(t)
             rss.append(m)
-        disk = sum(du(p) for p in store if os.path.exists(p))
+        # Count every incremental artifact, including sidecars. The
+        # source is outside this directory. Exclude the executable on both sides.
+        disk = du(store) - os.path.getsize(exe)
         noop = statistics.median(timed(build)[0] for _ in range(reps))
         edits = []
         for k in range(1, reps + 1):
@@ -113,10 +122,10 @@ def gen1000(reps):
         return {"cold": statistics.median(colds), "no-op": noop, "edit": statistics.median(edits),
                 "peak RSS": statistics.median(rss), "disk": disk}
 
-    exe = os.path.join(d, "z")
-    z = tool([ZUSTC, src, "-o", exe], [exe + ".cache", exe + ".o", exe + ".stamp"])
-    exe, inc = os.path.join(d, "r"), os.path.join(d, "r-incr")
-    r = tool(["rustc", "--edition", "2021", "-Awarnings", "-Cincremental=" + inc, src, "-o", exe], [inc])
+    exe = os.path.join(d, "zustc", "p")
+    z = tool([ZUSTC, src, "-o", exe], exe)
+    exe, inc = os.path.join(d, "rustc", "p"), os.path.join(d, "rustc", "r-incr")
+    r = tool(["rustc", "--edition", "2021", "-Awarnings", "-Cincremental=" + inc, src, "-o", exe], exe)
     return {"zustc": z, "rustc": r}
 
 
