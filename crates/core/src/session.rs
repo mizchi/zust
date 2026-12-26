@@ -25015,11 +25015,35 @@ fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
 }
 
 fn lint_attrs_in_group(text: &str, n: &str, group: &str) -> Vec<(usize, usize, u8, u8)> {
+    let mut out = vec![];
+    visit_lint_attrs(text, |a| {
+        if let Some(scope) = a.scope(text, n, group) {
+            out.push(scope);
+        }
+    });
+    out
+}
+
+struct LintAttribute {
+    at: usize,
+    after: usize,
+    outer: bool,
+    attr: String,
+}
+
+impl LintAttribute {
+    fn scope(&self, text: &str, name: &str, group: &str) -> Option<(usize, usize, u8, u8)> {
+        let (level, names) = lint_attr_in_group(&self.attr, name, group)?;
+        let end = if self.outer { text.len() } else { scope_end(text.as_bytes(), self.after) };
+        Some((self.at, end, level, names))
+    }
+}
+
+fn visit_lint_attrs(text: &str, mut visit: impl FnMut(LintAttribute)) {
     let b = text.as_bytes();
     // Attributes commonly precede a long function body. A literal
     // or comment may hide the last hash, but cannot add a later one.
-    let Some(last) = memchr::memrchr(b'#', b) else { return Vec::new() };
-    let mut out = vec![];
+    let Some(last) = memchr::memrchr(b'#', b) else { return };
     let (mut i, mut outer) = (0, true);
     while i <= last {
         // (a literal ends the item's own attributes; a comment does not)
@@ -25037,11 +25061,10 @@ fn lint_attrs_in_group(text: &str, n: &str, group: &str) -> Vec<(usize, usize, u
         let Some(close) = attr_close(b, at + 1) else { break };
         i = close + 1;
         let attr: String = text[at + 2..close].chars().filter(|c| !c.is_whitespace()).collect();
-        if let Some((level, names)) = lint_attr_in_group(&attr, n, group) {
-            out.push((at, if outer { b.len() } else { scope_end(b, i) }, level, names));
+        if lint_arguments(&attr).is_some() {
+            visit(LintAttribute { at, after: i, outer, attr });
         }
     }
-    out
 }
 
 /// The opening bracket of an attribute at `#` and whether the attribute is inner.
@@ -25130,14 +25153,19 @@ fn names_lint_raising(text: &str, n: &str) -> bool {
     })
 }
 
-fn lint_attr_in_group(attr: &str, n: &str, group: &str) -> Option<(u8, u8)> {
+fn lint_arguments(attr: &str) -> Option<(&str, &str)> {
     let (name, rest) = attr.split_once('(')?;
     let name = name.strip_prefix("r#").unwrap_or(name);
     if !matches!(name, "allow" | "expect" | "warn" | "deny" | "forbid") {
         return None;
     }
+    Some((name, rest.strip_suffix(')')?))
+}
+
+fn lint_attr_in_group(attr: &str, n: &str, group: &str) -> Option<(u8, u8)> {
+    let (name, rest) = lint_arguments(attr)?;
     // A reason is a separate meta item and its string can contain arbitrary commas.
-    let lints: Vec<&str> = attr_entries(rest.strip_suffix(')')?).into_iter()
+    let lints: Vec<&str> = attr_entries(rest).into_iter()
         .map(|lint| lint.strip_prefix("r#").unwrap_or(lint))
         .filter(|lint| *lint == n || *lint == group || *lint == "warnings")
         .collect();
@@ -25171,7 +25199,17 @@ fn lint_source_scopes_in(src: &str, name: &str, group: &str) -> Option<Vec<crate
     lint_scopes_with_items(src, name, group, &LintItems::new())
 }
 
-type LintItems = std::cell::OnceCell<Option<(Vec<SrcItem>, Vec<usize>)>>;
+// A dependency interface can be one large module. Many lint groups
+// inspect the same module, so scan its attributes at most once. Leave
+// the lint-specific matching and scope calculation lazy.
+struct LintItem {
+    start: usize,
+    end: usize,
+    inner: bool,
+    attrs: std::cell::OnceCell<Vec<LintAttribute>>,
+}
+
+type LintItems = std::cell::OnceCell<Option<(Vec<LintItem>, Vec<usize>)>>;
 
 // Each input has different offsets. Keep its index local to the
 // analysis, also for groups that need the whole source as a fallback.
@@ -25190,7 +25228,13 @@ fn lint_scopes_with_items(src: &str, name: &str, group: &str, index: &LintItems)
         return Some(vec![]);
     }
     let (items, lines) = index.get_or_init(|| {
-        Some((crate::lexer::split(src).ok()?, crate::session::line_starts(src)))
+        let items = crate::lexer::split(src).ok()?.into_iter().map(|item| LintItem {
+            start: item.start,
+            end: item.end,
+            inner: item.kind == crate::lexer::ItemKind::InnerAttr,
+            attrs: std::cell::OnceCell::new(),
+        }).collect();
+        Some((items, crate::session::line_starts(src)))
     }).as_ref()?;
     let position = |offset| {
         let line = lines.partition_point(|&start| start <= offset);
@@ -25202,7 +25246,7 @@ fn lint_scopes_with_items(src: &str, name: &str, group: &str, index: &LintItems)
         if !text.contains(name) && !text.contains("warnings") && (group.is_empty() || !text.contains(group)) {
             continue;
         }
-        if item.kind == crate::lexer::ItemKind::InnerAttr {
+        if item.inner {
             if let Some((open, true)) = attribute_open(text.as_bytes(), 0)
                 && let Some(close) = attr_close(text.as_bytes(), open)
             {
@@ -25212,12 +25256,49 @@ fn lint_scopes_with_items(src: &str, name: &str, group: &str, index: &LintItems)
                 }
             }
         } else {
-            scopes.extend(lint_attrs_in_group(text, name, group).into_iter().map(|(start, end, level, names)| {
+            let attrs = item.attrs.get_or_init(|| {
+                let mut attrs = vec![];
+                visit_lint_attrs(text, |a| attrs.push(a));
+                attrs
+            });
+            scopes.extend(attrs.iter().filter_map(|a| a.scope(text, name, group)).map(|(start, end, level, names)| {
                 (position(item.start + start), position(item.start + end), level, names)
             }));
         }
     }
     Some(scopes)
+}
+
+#[test]
+fn indexed_lint_attributes_keep_scopes_across_groups() {
+    let src = r##"pub mod dep {
+    // #[deny(warnings)]
+    #[doc = "#[forbid(unused_variables)]"]
+    #[r#allow(unused, reason = "x, ]")]
+    pub fn f() {
+        let s = "#[warn(warnings)]";
+        /* 🐈 */ #[deny(non_snake_case)] let Name = 0;
+        #[forbid(r#unused_variables)] let x = 0;
+    }
+    #[warn(warnings)]
+    pub fn g() {}
+}"##;
+    let index = LintItems::new();
+    for (name, group, expected) in [
+        ("unused_variables", "unused", vec![(0, 1), (2, 1), (0, 6)]),
+        ("non_snake_case", "nonstandard_style", vec![(1, 1), (0, 6)]),
+        ("unused_imports", "unused", vec![(0, 1), (0, 6)]),
+    ] {
+        let scopes = lint_scopes_with_items(src, name, group, &index).unwrap();
+        assert_eq!(scopes.iter().map(|s| (s.2, s.3)).collect::<Vec<_>>(), expected);
+        let pos = |i| {
+            let prefix = &src[..i];
+            (prefix.lines().count() as u32, prefix.rsplit('\n').next().unwrap().chars().count() as u32)
+        };
+        let direct = lint_attrs_in_group(src, name, group).into_iter()
+            .map(|(start, end, level, names)| (pos(start), pos(end), level, names)).collect::<Vec<_>>();
+        assert_eq!(scopes, direct);
+    }
 }
 
 /// A workspace crate's source as ws_source makes it: the crate's own lines, then its dependencies' interfaces, each a
