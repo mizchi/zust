@@ -4638,6 +4638,21 @@ impl Inf<'_> {
             }
             self.finish_assocs();
         }
+        // A callback tuple can need the stream type to resolve one
+        // of its function items. Keep arguments already fixed by the
+        // surrounding calls even when the opaque result is still open.
+        // Place these before any existing hints, which take precedence.
+        let mut partial = Vec::new();
+        for call in pending.iter().filter(|call| !call.callable) {
+            let arguments: Vec<_> = call.factory_args.iter().map(|&var| var.and_then(|var| self.resolve(var))).collect();
+            if arguments.iter().any(Option::is_some) {
+                partial.push(OpaqueCallTypes { site: call.site, callee: call.callee, arguments });
+            }
+        }
+        if !partial.is_empty() {
+            let calls = self.opaque_call_types.get_or_insert_with(|| Box::new(Vec::new()));
+            calls.splice(..0, partial);
+        }
         // (an `impl Fn` result's whose type arguments a later step gives: the error of `take(2u8)(i)?`, which
         // finish_try_errs makes the fn's own. Kept for the pass after it)
         pending.retain(|call| call.callable);

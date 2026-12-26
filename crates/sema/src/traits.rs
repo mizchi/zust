@@ -6293,6 +6293,7 @@ impl Cx<'_> {
 
     fn never_callable(&self, t: Ty) -> bool {
         t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Unit | Ty::Str | Ty::Array(..) | Ty::Slice(_))
+            || matches!(t, Ty::Struct(x) if self.p.is_tuple(x))
             || matches!(t, Ty::Struct(x) if {
                 let b = self.p.base_of(x);
                 self.p.structs[x as usize].placeholder.is_none() && !self.p.closure_of_struct.contains_key(&b)
