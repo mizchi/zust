@@ -15,6 +15,7 @@ zust-core = { path = "../core" }
 zago = { path = "../zago", default-features = false }
 zust-ide = { path = "../ide" }
 itoa = "1"
+memchr = "2"
 serde_core = "1"
 serde_json = "1"
 
