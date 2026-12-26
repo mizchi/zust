@@ -1604,7 +1604,7 @@ fn std_module_uses<'a>(src: &'a str, toks: &[(u8, usize, usize)]) -> Vec<&'a str
 /// modules prep has renamed `name__m__X`, so that no path left names one by its name)
 pub fn own_modules(orig: &str, crates: &[String]) -> Vec<String> {
     let b = orig.as_bytes();
-    let t = crate::lexer::tokenize(b);
+    let t = crate::lexer::tokenize_shared(b);
     let w = |i: usize| &b[t[i].1..t[i].2];
     let sym = |i: usize, c: &[u8]| t[i].0 == 1 && w(i) == c;
     let mut out: Vec<String> = vec![];
@@ -1705,34 +1705,47 @@ pub(crate) fn std_vec_drain_in(src: &str, orig: &str, crates: &[String], deps: &
 fn std_vec_drain_by_part(
     src: &str, orig: &str, crates: &[String], deps: &mut crate::front::DepMemo, (a, z): (usize, usize), (oa, oz): (usize, usize),
 ) -> Option<String> {
-    let opart = &orig[oa..oz];
+    // A use can make std's vec visible in a different interface.
+    // Combine the visibility facts from all interfaces before rewriting
+    // any paths, and retain each interface's offsets relative to its start.
     let crates_key = crates.join("\n");
-    let own_b = names_of(&deps.get_or(part_key("front: own modules", &[opart, &crates_key]), || Some(names_bytes(&own_modules(opart, crates))))?)?;
-    if own_modules(&orig[..oa], crates).iter().chain(&own_b).chain(&own_modules(&orig[oz..], crates)).any(|m| m == "vec") {
-        return None;
-    }
-    // (each part's: None where it imports another `vec`, else whether it imports std's)
-    let kept = deps.get_or(part_key("front: vec imports", &[opart, &crates_key]), || Some(vec![match vec_imports(opart, crates) {
-        None => 2,
-        Some(std_vec) => std_vec as u8,
-    }]))?;
     let mut std_vec = false;
-    for v in [vec_imports(&orig[..oa], crates), match kept.first()? { 2 => None, &x => Some(x == 1) }, vec_imports(&orig[oz..], crates)] {
-        std_vec |= v?;
+    for outside in [&orig[..oa], &orig[oz..]] {
+        if !outside.contains("vec") { continue; }
+        if own_modules(outside, crates).iter().any(|m| m == "vec") { return None; }
+        std_vec |= vec_imports(outside, crates)?;
     }
-    if !std_vec {
-        return None;
-    }
-    let part = &src[a..z];
-    let kept = deps.get_or(part_key("front: vec::Drain paths", &[part]), || {
-        let mut b = vec![];
-        for at in drain_paths(part) {
-            b.extend_from_slice(&u32::try_from(at).ok()?.to_le_bytes());
+    let Some(interfaces) = deps.interfaces(orig, oa, oz) else { return std_vec_drain(src, orig, crates) };
+    for (from, to, _) in interfaces {
+        let part = &orig[from..to];
+        if !part.contains("vec") { continue; }
+        let own = deps.get_or(part_key("front: own modules", &[part, &crates_key]), || Some(names_bytes(&own_modules(part, crates))))?;
+        if names_of(&own)?.iter().any(|m| m == "vec") { return None; }
+        let imports = deps.get_or(part_key("front: vec imports", &[part, &crates_key]), || Some(vec![match vec_imports(part, crates) {
+            None => 2,
+            Some(std_vec) => std_vec as u8,
+        }]))?;
+        match imports.first()? {
+            0 => {}
+            1 => std_vec = true,
+            _ => return None,
         }
-        Some(b)
-    })?;
-    let mut at: Vec<usize> = drain_paths(&src[..a]);
-    at.extend(kept.chunks_exact(4).map(|c| a + u32::from_le_bytes(c.try_into().unwrap()) as usize));
+    }
+    if !std_vec { return None; }
+    let mut at = drain_paths(&src[..a]);
+    let Some(interfaces) = deps.interfaces(src, a, z) else { return std_vec_drain(src, orig, crates) };
+    for (from, to, _) in interfaces {
+        let part = &src[from..to];
+        if !part.contains("vec::Drain") { continue; }
+        let kept = deps.get_or(part_key("front: vec::Drain paths", &[part]), || {
+            let mut b = vec![];
+            for at in drain_paths(part) {
+                b.extend_from_slice(&u32::try_from(at).ok()?.to_le_bytes());
+            }
+            Some(b)
+        })?;
+        at.extend(kept.chunks_exact(4).map(|c| from + u32::from_le_bytes(c.try_into().unwrap()) as usize));
+    }
     // (the text after the part: kept by its text too, when it is long (DepMemo::tail_key))
     let tail = &src[z..];
     match deps.tail_key(src, z) {
@@ -1755,7 +1768,7 @@ fn std_vec_drain_by_part(
 /// (None: std_vec_drain leaves the text as it is)
 fn vec_imports(orig: &str, crates: &[String]) -> Option<bool> {
     let ob = orig.as_bytes();
-    let ot = crate::lexer::tokenize(ob);
+    let ot = crate::lexer::tokenize_shared(ob);
     let ow = |i: usize| &ob[ot[i].1..ot[i].2];
     let sym = |i: usize, c: &[u8]| ot[i].0 == 1 && ow(i) == c;
     let is_crate = |n: &[u8]| crates.iter().any(|c| c.as_bytes() == n);
@@ -1798,8 +1811,9 @@ fn vec_imports(orig: &str, crates: &[String]) -> Option<bool> {
 /// Where src writes `vec::Drain` as a path's start (as one: not `std::vec::Drain`, nor a field or method `.vec`, nor
 /// a `use`'s)
 fn drain_paths(src: &str) -> Vec<usize> {
+    if !src.contains("vec::Drain") { return vec![]; }
     let b = src.as_bytes();
-    let toks = crate::lexer::tokenize(b);
+    let toks = crate::lexer::tokenize_shared(b);
     let w = |i: usize| &b[toks[i].1..toks[i].2];
     let mut out = vec![];
     for k in 0..toks.len().saturating_sub(3) {
