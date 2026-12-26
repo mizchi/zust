@@ -25,6 +25,8 @@ use serde_core::ser::{Serialize, SerializeStruct, Serializer};
 use serde_json::{Value, json};
 
 use zust_core::session::{Options, Session};
+#[cfg(target_os = "linux")]
+mod watch;
 pub mod ws;
 mod library_files;
 use library_files::{rs_files, skip_lib};
@@ -140,16 +142,16 @@ struct Doc {
     opening: u64,
 }
 
-/// The index of a workspace file (one that is not open), and (modification time, size) when it was built
+/// An unopened workspace file and its metadata when it was indexed.
 struct WsFile {
     uri: String,
-    stamp: (u64, u64),
+    stamp: FileStamp,
     idx: FileIndex,
 }
 
 enum IndexTarget<'a> {
     Open(&'a mut Option<FileIndex>),
-    Disk(PathBuf, (u64, u64)),
+    Disk(PathBuf, FileStamp),
 }
 
 /// Decide which text to retain in layout order, before distributing
@@ -234,13 +236,28 @@ enum IndexUse {
     MayReload,
 }
 
-fn file_stamp(md: &std::fs::Metadata) -> (u64, u64) {
-    let time = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-    (time.map_or(0, |d| d.as_nanos() as u64), md.len())
+#[derive(Default, Debug, Clone, Copy, Eq, PartialEq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    size: u64,
+    // A file replaced by rename can retain the old length and timestamp.
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn file_stamp(md: &std::fs::Metadata) -> FileStamp {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    FileStamp {
+        modified: md.modified().ok(),
+        size: md.len(),
+        #[cfg(unix)]
+        identity: (md.dev(), md.ino(), md.ctime(), md.ctime_nsec()),
+    }
 }
 
 struct ModuleSource {
-    stamp: (u64, u64),
+    stamp: FileStamp,
     text: IndexSource,
     modules: Vec<(Vec<String>, String, Option<String>)>,
     includes: Vec<(bool, String)>,
@@ -249,6 +266,8 @@ struct ModuleSource {
 type ModuleSources = HashMap<PathBuf, ModuleSource>;
 
 pub struct Server {
+    #[cfg(target_os = "linux")]
+    watch: watch::State,
     lookups: RefCell<navigate::Lookups>,
     /// Root positions in the full view, invalidated along with lookups.
     full_roots: std::cell::OnceCell<Vec<(String, usize)>>,
@@ -398,6 +417,8 @@ impl Default for Server {
 impl Server {
     pub fn new() -> Server {
         Server {
+            #[cfg(target_os = "linux")]
+            watch: watch::State::default(),
             docs: HashMap::default(),
             opened: 0,
             root: None,
@@ -884,6 +905,14 @@ impl Server {
         Some(r)
     }
 
+    fn disk_unchanged(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.watch.unchanged(&self.files) {
+            return true;
+        }
+        self.files.iter().all(|(p, f)| std::fs::metadata(p).is_ok_and(|md| file_stamp(&md) == f.stamp))
+    }
+
     fn refresh(&mut self, with_lib: bool) {
         if with_lib {
             if let Some(j) = self.lib_job.take() {
@@ -901,12 +930,14 @@ impl Server {
         };
         // (for a Cargo workspace, the files of its module tree; otherwise all .rs under the root)
         // No edits or changes on disk: keep the same workspace order, file
-        // indexes and resolved names. Still stat every file on every request.
+        // indexes and resolved names.
         if self.layout.is_some() && self.docs.values().all(|d| d.idx.is_some())
-            && self.files.iter().all(|(p, f)| std::fs::metadata(p).is_ok_and(|md| file_stamp(&md) == f.stamp))
+            && self.disk_unchanged()
         {
             return;
         }
+        #[cfg(target_os = "linux")]
+        { self.watch = watch::State::default(); }
         self.lookups.take();
         self.full_roots.take();
         let mut sources = self.module_job.take().and_then(|job| job.join().ok()).unwrap_or_default();
@@ -1734,7 +1765,7 @@ fn cargo_files(root: &Path, sources: &mut ModuleSources, prefetch: bool) -> Opti
                 }
                 let stamp = (remaining > 0).then(|| std::fs::metadata(&f).ok()).flatten()
                     .filter(|md| md.len() <= 8 << 20).map(|md| file_stamp(&md));
-                if prefetch && stamp.is_none_or(|(_, len)| len > remaining as u64) {
+                if prefetch && stamp.is_none_or(|s| s.size > remaining as u64) {
                     return None;
                 }
                 let cached = sources.remove(&f).filter(|s| Some(s.stamp) == stamp);
@@ -1991,7 +2022,7 @@ mod tests {
         use std::path::PathBuf;
         let path = |i| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("src/batch{i}.rs"));
         let mut jobs: Vec<_> = (0..8u32).map(|i| PendingIndex {
-            target: IndexTarget::Disk(path(i), (42, i.into())),
+            target: IndexTarget::Disk(path(i), super::FileStamp { size: i.into(), ..Default::default() }),
             module: vec![format!("m{i}")],
             krate: i,
             in_src: i < 5,
@@ -2007,7 +2038,7 @@ mod tests {
         for i in 0..8u32 {
             let file = &files[&path(i)];
             assert_eq!(file.uri, path_uri(&path(i)));
-            assert_eq!(file.stamp, (42, i.into()));
+            assert_eq!(file.stamp, super::FileStamp { size: i.into(), ..Default::default() });
             let idx = &file.idx;
             assert_eq!(idx.krate, i);
             assert_eq!(idx.module, [format!("m{i}")]);
