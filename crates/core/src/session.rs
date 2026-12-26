@@ -174,6 +174,8 @@ pub struct Analysis {
     trait_scope_item_base: Option<Key>,
     /// The key of each trait import scope's names, in the order of Program::trait_import_scope_list (item_trait_scope_key)
     trait_scope_names: std::sync::OnceLock<Vec<Key>>,
+    /// Key, leading line count and number of restored dependency scope groups.
+    blanket_scope_cache: Option<(Key, u32, usize)>,
     cache_numeric_from_scopes: bool,
     os_string_ext_scope_key: Option<Key>,
     must_use_key: Option<Key>,
@@ -5126,7 +5128,10 @@ impl Session {
             // all dependency sources again.
             let reuse_scopes = dep_part_of().is_some() && prog.scalar_extension_traits().next().is_some()
                 && prog.may_call_scoped_scalar_method(&src[..items[..user_src].last().map_or(0, |it| it.end)]);
-            if disambiguate_numeric_from || reuse_scopes {
+            // A binary also queries these while constructing cache keys for
+            // instantiated dependency bodies, even without a scalar call.
+            let binary = self.ctx.lib.is_none() && !self.checking && !self.opts.no_cache && dep_part_of().is_some();
+            if disambiguate_numeric_from || reuse_scopes || binary {
                 prog.trait_import_scopes = self.trait_scopes_by_skeleton(src0, Some(src0_all_toks()), dep_part_of(), &crates, &imported_traits);
             } else {
                 // A program may import competing extension methods without calling one
@@ -5152,8 +5157,15 @@ impl Session {
                 }
             }
         }
+        let mut blanket_scope_cache = None;
         if !self.ctx.dep_ranges.is_empty() && (!prog.blanket_all.is_empty() || !prog.overloads.is_empty()) {
             prog.defer_blanket_imports(src0, self.ctx.lib.as_deref(), &crates, &self.ctx.dep_ranges);
+            if !self.opts.no_cache && !self.checking && self.ctx.lib.is_none() && let Some(dep) = dep_part_of() {
+                blanket_scope_cache = self.blanket_scopes_key(&prog, dep).map(|key| {
+                    let restored = self.restore_blanket_scopes(&prog, key, dep.lines).unwrap_or(0);
+                    (key, dep.lines, restored)
+                });
+            }
         }
         let scoped_blankets = prog.has_scoped_blanket_methods();
         if scoped_blankets {
@@ -7340,7 +7352,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, trait_scope_names: std::sync::OnceLock::new(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, blanket_scope_cache, trait_scope_names: std::sync::OnceLock::new(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys(&sums);
         #[cfg(feature = "build")]
         if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
@@ -25600,6 +25612,66 @@ impl Session {
         let r = has(text);
         self.put(k, vec![r as u8]);
         r
+    }
+
+    // Each dependency sees its own set of modules. Their sources are
+    // independent of the app except for leading newline padding. Bind
+    // the lookup to all the module text, boundaries, trait and crate
+    // names and visibility, omitting only the number of app lines.
+    fn blanket_scopes_key(&self, prog: &Program, dep: &DepPart) -> Option<Key> {
+        let mut h = KeyHasher::new();
+        h.add(&self.cid);
+        h.add("blanket scopes by visible dependencies 1");
+        h.add(&prog.blanket_import_traits()?);
+        h.add(&dep.whole.key);
+        h.add(&self.ctx.lib);
+        h.add(&self.ctx.deps);
+        h.add(&self.ctx.externs);
+        for (start, end, visible, _) in &self.ctx.dep_ranges {
+            if *start <= dep.lines || end < start { return None; }
+            h.add(&(*start - dep.lines, *end - dep.lines, visible));
+        }
+        Some(h.finish())
+    }
+
+    fn restore_blanket_scopes(&mut self, prog: &Program, key: Key, lines: u32) -> Option<usize> {
+        use crate::penc::PEnc;
+        type Groups = Vec<(u32, Vec<crate::lexer::TraitScope>)>;
+        let mut r = crate::penc::PRd::new(self.get_bytes(key)?);
+        let (old, mut scopes) = <(u32, Groups)>::pdec(&mut r).filter(|_| r.at_end())?;
+        let shift = |n: u32| n.checked_sub(old)?.checked_add(lines);
+        for (_, group) in &mut scopes {
+            for (lo, hi, _) in group {
+                // The crate-wide sentinel is independent of the padding.
+                if *lo == (1, 0) && *hi == (u32::MAX, u32::MAX) { continue; }
+                lo.0 = shift(lo.0)?;
+                hi.0 = shift(hi.0)?;
+            }
+        }
+        let verify = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
+        let n = scopes.len();
+        for (owner, group) in scopes {
+            prog.preset_blanket_dependency_scopes(owner, group, verify);
+        }
+        Some(n)
+    }
+
+    fn save_blanket_scopes(&mut self, a: &Analysis) {
+        use crate::penc::{PEnc, put_var};
+        let Some((key, lines, restored)) = a.blanket_scope_cache else { return };
+        // A range's OnceLock is populated at most once. Re-encode only
+        // when this build queried at least one previously unseen range.
+        let count = a.prog.blanket_dependency_scopes().count();
+        if count <= restored { return; }
+        let mut b = vec![];
+        lines.penc(&mut b);
+        put_var(&mut b, count as u64);
+        for (i, group) in a.prog.blanket_dependency_scopes() {
+            i.penc(&mut b);
+            put_var(&mut b, group.len() as u64);
+            for scope in group { scope.penc(&mut b); }
+        }
+        self.put(key, b);
     }
 
     /// lexer::trait_scopes_for_deps of the dependencies' part of src0 (in its own lines), kept by the part's key: the

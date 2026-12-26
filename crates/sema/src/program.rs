@@ -14328,6 +14328,28 @@ impl Program {
         }
     }
 
+    /// Only dependency lookups materialized by this build. The owner indexes
+    /// the same visibility graph as the one supplied to defer_blanket_imports.
+    pub fn blanket_dependency_scopes(&self) -> impl Iterator<Item = (u32, &[crate::lexer::TraitScope])> {
+        self.deferred_blanket_imports.iter().flat_map(|input| {
+            input.ranges.iter().enumerate().filter_map(|(index, r)| {
+                r.scopes.get().map(|scopes| (index as u32, scopes.as_slice()))
+            })
+        })
+    }
+
+    pub fn preset_blanket_dependency_scopes(&self, owner: u32, scopes: Vec<crate::lexer::TraitScope>, verify: bool) {
+        if let Some(input) = &self.deferred_blanket_imports
+            && let Some(range) = input.ranges.get(owner as usize)
+        {
+            if verify {
+                assert_eq!(input.scopes(owner as usize), Some(scopes.as_slice()), "cached dependency blanket scopes");
+            } else {
+                let _ = range.scopes.set(scopes);
+            }
+        }
+    }
+
     pub fn blanket_import_source(&self) -> Option<&str> {
         self.deferred_blanket_imports.as_ref().map(|input| input.source.as_str())
     }
