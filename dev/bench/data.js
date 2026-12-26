@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798323873573,
+  "lastUpdate": 1798323883992,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -631573,6 +631573,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/f5000e0d1c17e00df7c20a88616760a6ea2ca332"
         },
         "date": 1798322593271,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1aed372c738e5233e06d27fba99bed8527bf8d35",
+          "message": "Pack repetitive cache records and reuse validated literal input bytes (#2901)\n\n* Pack repetitive cache records and reuse validated literal input bytes\n\n* Inline single-byte blob fields and test varint boundaries",
+          "timestamp": "2026-12-27T07:02:08+09:00",
+          "tree_id": "c4d12ca702530c870631187bd18cfea2bbb95cb2",
+          "url": "https://github.com/mizchi/zust/commit/1aed372c738e5233e06d27fba99bed8527bf8d35"
+        },
+        "date": 1798323882173,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
