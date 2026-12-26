@@ -366,9 +366,9 @@ impl Session {
                     let g = insts.lock().unwrap();
                     a.line_base_for(&*g, id)
                 };
-                let raw = self.get(k);
+                let raw = self.get_bytes(k);
                 if log_compiled && raw.is_some() {
-                    let d = crate::build_cache::decode_blob(raw.as_ref().unwrap(), &a.prog, &insts);
+                    let d = crate::build_cache::decode_blob(raw.unwrap(), &a.prog, &insts);
                     match &d {
                         None => eprintln!("decode-fail {}", a.prog.names[insts.lock().unwrap().body_of(id) as usize]),
                         Some(b) if !(b.line_base.is_none() || b.line_base == lb) => eprintln!("line-mismatch {} {:?} -> {:?} (prelude_line0 {})", a.prog.names[insts.lock().unwrap().body_of(id) as usize], b.line_base, lb, a.prelude_line0),
@@ -377,7 +377,7 @@ impl Session {
                 }
                 // (one whose places are only its trap table's is used where its item has moved, the table's lines
                 // moved with it)
-                let hit = raw.and_then(|d| crate::build_cache::decode_blob(&d, &a.prog, &insts)).filter(|b| b.line_base.is_none() || b.line_base == lb)
+                let hit = raw.and_then(|d| crate::build_cache::decode_blob(d, &a.prog, &insts)).filter(|b| b.line_base.is_none() || b.line_base == lb)
                     .and_then(|mut b| match (b.trap_base, lb) {
                         (Some(from), Some(to)) if from != to => shift_trap_lines(&mut b, from, to).then_some(b),
                         (Some(_), None) => None,
