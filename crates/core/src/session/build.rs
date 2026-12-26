@@ -5474,6 +5474,7 @@ impl Session {
                 }
             }
         };
+        self.save_blanket_scopes(&a);
         r.items_parsed = a.n_parsed;
         if !self.opts.no_cache && !a.inl.messages.is_empty() {
             let slots = a.inl.message_offsets.lock().unwrap();
