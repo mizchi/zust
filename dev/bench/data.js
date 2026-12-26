@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798318975430,
+  "lastUpdate": 1798318984892,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -630089,6 +630089,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/985ad5ca7b12fe182720f725867946e1d70669b5"
         },
         "date": 1798317663521,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "278fbd04676b82ae597cd8e5fefaef5030c27f55",
+          "message": "Separate opaque iterator loans and resolve boxed From implementations (#2890)",
+          "timestamp": "2026-12-27T05:21:27+09:00",
+          "tree_id": "b23c4128ed1b22915a02b0a05328b4e719bfc620",
+          "url": "https://github.com/mizchi/zust/commit/278fbd04676b82ae597cd8e5fefaef5030c27f55"
+        },
+        "date": 1798318983546,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
