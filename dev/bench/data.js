@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798321301319,
+  "lastUpdate": 1798321311279,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -630831,6 +630831,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/48aaac9ecafe5fa61cb489845230fe97a640ff34"
         },
         "date": 1798320162892,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "be3dbade90bcf04c0379d649cf7fa8e99c6e51d7",
+          "message": "Resolve qualified macro callbacks, try expressions and named splice results (#2896)",
+          "timestamp": "2026-12-27T06:17:29+09:00",
+          "tree_id": "a62fc9b2f95a161327393e9213bea20b05cf81bb",
+          "url": "https://github.com/mizchi/zust/commit/be3dbade90bcf04c0379d649cf7fa8e99c6e51d7"
+        },
+        "date": 1798321310160,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
