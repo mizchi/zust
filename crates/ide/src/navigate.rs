@@ -2036,6 +2036,9 @@ struct LastItem {
     // With no item boundary in this range, the enclosing generics and
     // module are the same. Locals and import sites still need checking.
     scope: std::ops::Range<usize>,
+    // Resolved receiver (including its type arguments) and any local
+    // trait bounds. This table lives only for a scan of one file.
+    members: FxMap<(String, bool, Option<String>, Vec<String>), Vec<Loc>>,
     path_name: String,
     paths: FxMap<String, Option<Vec<Loc>>>,
     name: String,
@@ -2197,54 +2200,63 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
         let call = f.sym(k + 1, b'(') || (f.before_path(k) && f.sym(k + 3, b'<'));
         let kinds: &[SymKind] = if call { &[SymKind::Method] } else { &[SymKind::Field] };
         let owner = k.checked_sub(2).and_then(|r| expr_type(ws, file, r, 0)).filter(|t| !matches!(head_name(t), "" | "_"));
-        let (mut owners, concrete) = owner.as_ref().map(|o| owners_of2(ws, file, o)).unwrap_or_default();
-        // (if the receiver type is a type parameter `T`, the methods of the traits of its bounds (`impl<T: Clone>` / `where T: Clone`))
-        if let Some(o) = owner.as_deref() {
-            owners.extend(f.param_bounds(start, strip_ref(o)));
-        }
-        let c: Vec<(usize, &Def)> = named_matching(ws, file, name, |_, d| kinds.contains(&d.kind) && (owner.is_none() || owners.contains(&d.owner)));
-        let mut c = prefer_concrete(c, &concrete);
-        // (impls of another type with the same name (an impl of slice's `Split<'a, T, P>` for str's `Split<'a, P>`): if some have a matching number of type parameters,
-        // the impls that do not match are dropped)
-        if let Some(o) = owner.as_deref() {
-            let head = head_name(o);
-            let n = targs(strip_ref(o)).len();
-            let fits = |d: &Def| !d.container.starts_with("impl") || d.owner != head || targs(impl_self_full(&d.container)).len() == n;
-            if n > 0 && c.iter().any(|x| x.1.owner == head && fits(x.1)) || c.iter().any(|x| x.1.owner == "__str_pat_iter") {
-                c.retain(|x| fits(x.1));
+        let bounds = owner.as_deref().map(|o| f.param_bounds(start, strip_ref(o))).unwrap_or_default();
+        let resolve = || {
+            let (mut owners, concrete) = owner.as_ref().map(|o| owners_of2(ws, file, o)).unwrap_or_default();
+            owners.extend(bounds.iter().cloned());
+            let c: Vec<(usize, &Def)> = named_matching(ws, file, name, |_, d| kinds.contains(&d.kind) && (owner.is_none() || owners.contains(&d.owner)));
+            let mut c = prefer_concrete(c, &concrete);
+            // (impls of another type with the same name (an impl of slice's `Split<'a, T, P>` for str's `Split<'a, P>`): if some have a matching number of type parameters,
+            // the impls that do not match are dropped)
+            if let Some(o) = owner.as_deref() {
+                let head = head_name(o);
+                let n = targs(strip_ref(o)).len();
+                let fits = |d: &Def| !d.container.starts_with("impl") || d.owner != head || targs(impl_self_full(&d.container)).len() == n;
+                if n > 0 && c.iter().any(|x| x.1.owner == head && fits(x.1)) || c.iter().any(|x| x.1.owner == "__str_pat_iter") {
+                    c.retain(|x| fits(x.1));
+                }
+                // (the methods of str's `Split<'a, P>` (1 type parameter) are the ones inside a core macro (not `io::Split<B>`))
+                if n == 1 && c.iter().any(|x| x.1.owner == "__str_pat_iter") {
+                    c.retain(|x| x.1.owner == "__str_pat_iter" || x.1.owner != head);
+                }
             }
-            // (the methods of str's `Split<'a, P>` (1 type parameter) are the ones inside a core macro (not `io::Split<B>`))
-            if n == 1 && c.iter().any(|x| x.1.owner == "__str_pat_iter") {
-                c.retain(|x| x.1.owner == "__str_pat_iter" || x.1.owner != head);
+            // (the ones on both the receiver type and its Deref target (`String::len` and `str::len`): the one closer to the receiver)
+            if let Some(first) = concrete.iter().find(|o| c.iter().any(|x| &x.1.owner == *o)) {
+                let first = first.clone();
+                c.retain(|x| x.1.owner == first || !concrete.contains(&x.1.owner));
             }
-        }
-        // (the ones on both the receiver type and its Deref target (`String::len` and `str::len`): the one closer to the receiver)
-        if let Some(first) = concrete.iter().find(|o| c.iter().any(|x| &x.1.owner == *o)) {
-            let first = first.clone();
-            c.retain(|x| x.1.owner == first || !concrete.contains(&x.1.owner));
-        }
-        // (`let h: Hidden = n.into();`: the from of `impl From<..> for Hidden` of the expected type Hidden (as in rust-analyzer))
-        if call && name == "into" {
-            if let Some(l) = into_from(ws, file, k, owner.as_deref()) {
-                return vec![l];
+            // (`let h: Hidden = n.into();`: the from of `impl From<..> for Hidden` of the expected type Hidden (as in rust-analyzer))
+            if call && name == "into" {
+                if let Some(l) = into_from(ws, file, k, owner.as_deref()) {
+                    return vec![l];
+                }
             }
-        }
-        // (methods made by derive: if there is no candidate whose owner is a concrete type, the derive name rather than the library trait's declaration)
-        if owner.is_some() && !c.iter().any(|x| concrete.contains(&x.1.owner)) {
-            if let Some(l) = derive_method(ws, file, &concrete, name) {
-                return vec![l];
+            // (methods made by derive: if there is no candidate whose owner is a concrete type, the derive name rather than the library trait's declaration)
+            if owner.is_some() && !c.iter().any(|x| concrete.contains(&x.1.owner)) {
+                if let Some(l) = derive_method(ws, file, &concrete, name) {
+                    return vec![l];
+                }
             }
+            if c.is_empty() && owner.is_some() {
+                // (methods of the traits of blanket impls: `"x".to_string()`)
+                let bl = blanket_traits(ws, file, false);
+                c = named_matching(ws, file, name, |_, d| kinds.contains(&d.kind) && bl.contains(&d.owner));
+            }
+            if owner.is_none() {
+                // (when the receiver type is unknown, only when it is the only one, libraries included)
+                return pick(c, file);
+            }
+            prefer_ws(ws, c, file)
+        };
+        // into() can depend on the expected type at the call site.
+        let Some(cache) = last.filter(|_| !(call && name == "into")) else { return resolve() };
+        let key = (name.to_owned(), call, owner.clone(), bounds.clone());
+        if let Some(locs) = cache.members.get(&key) { return locs.clone(); }
+        let result = resolve();
+        if result.len() <= 16 && cache.members.len() < 128 {
+            cache.members.insert(key, result.clone());
         }
-        if c.is_empty() && owner.is_some() {
-            // (methods of the traits of blanket impls: `"x".to_string()`)
-            let bl = blanket_traits(ws, file, false);
-            c = named_matching(ws, file, name, |_, d| kinds.contains(&d.kind) && bl.contains(&d.owner));
-        }
-        if owner.is_none() {
-            // (when the receiver type is unknown, only when it is the only one, libraries included)
-            return pick(c, file);
-        }
-        return prefer_ws(ws, c, file);
+        return result;
     }
     // A path `Q::name`
     if f.after_path(k) && k >= 3 && f.ident(k - 3) {
@@ -5204,6 +5216,42 @@ mod tests {
         // Scan forwards, jump between functions and revisit earlier tokens.
         for k in (0..n).chain((0..n).rev()).chain((0..n * 3).map(|i| i * 43 % n)) {
             assert_eq!(file.live(k), expected[k], "token {k}: {}", file.tok(k));
+        }
+    }
+
+    #[test]
+    fn member_scan_tracks_receiver_types_bounds_and_call_context() {
+        let src = r#"
+            struct One { value: u32 }
+            struct Two { value: u32 }
+            impl One { fn value(&self) -> u32 { self.value } }
+            impl Two { fn value(&self) -> u32 { self.value } }
+            trait First { fn read(&self); }
+            trait Second { fn read(&self); }
+            fn one<T: First>(x: T) { x.read(); x.read(); }
+            fn two<T: Second>(x: T) { x.read(); }
+            impl From<One> for Two { fn from(x: One) -> Self { Self { value: x.value } } }
+            fn use_it(x: One, y: Two) {
+                let _ = (x.value(), y.value(), x.value, y.value, x.value());
+                let a: Two = x.into();
+                let b: One = y.into();
+            }
+        "#;
+        let f = FileIndex::new(src.to_owned(), vec![]);
+        let ws = [&f];
+        let mut scan = LastItem::default();
+        for name in ["value", "read", "into"] {
+            let mut targets = vec![];
+            let positions = &f.idents[name];
+            for &k in positions.iter().chain(positions.iter().rev()) {
+                let k = k as usize;
+                if k == 0 || !f.sym(k - 1, b'.') { continue; }
+                let at = f.toks[k].1 as usize;
+                let expected = def_at(&ws, 0, at);
+                assert_eq!(def_at_in(&ws, 0, at, Some(&mut scan)), expected, "{name} at {at}");
+                if !targets.contains(&expected) { targets.push(expected); }
+            }
+            if name != "into" { assert!(targets.len() > 1, "{name}"); }
         }
     }
 

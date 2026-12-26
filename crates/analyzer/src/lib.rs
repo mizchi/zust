@@ -1637,7 +1637,7 @@ fn cargo_files(root: &Path) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, H
 /// The `include!("x")` and `include!(concat!(env!("OUT_DIR"), "/x"))` in a file: (whether under OUT_DIR, path)
 fn includes(text: &str) -> Vec<(bool, String)> {
     let mut out = vec![];
-    for (i, _) in text.match_indices("include!(") {
+    for i in memchr::memmem::find_iter(text.as_bytes(), b"include!(") {
         let r = text[i + 9..].trim_start();
         let lit = |s: &str| -> Option<String> { s.strip_prefix('"').and_then(|s| s.split('"').next()).map(|x| x.to_string()) };
         if let Some(r) = r.strip_prefix("concat!(") {
@@ -1707,7 +1707,16 @@ fn out_dir_file(root: &Path, pkg: &str, rel: &str) -> Option<PathBuf> {
 // entire source here and again while indexing it. Leave comments,
 // Unicode identifiers and unusual whitespace to the full lexer.
 fn may_declare_module(text: &str) -> bool {
-    text.match_indices("mod").any(|(at, _)| {
+    let bytes = text.as_bytes();
+    memchr::memmem::find_iter(bytes, b"mod").any(|at| {
+        // A substring of a longer identifier (model, submodule, ...) is
+        // never the keyword. Keep possible comments and unusual separators
+        // for the full token pass.
+        if bytes.get(at + 3).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            || at > 0 && (bytes[at - 1].is_ascii_alphabetic() || bytes[at - 1] == b'_')
+        {
+            return false;
+        }
         let rest = text[at + 3..].trim_ascii_start();
         let tail = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '#');
         let after = tail.trim_ascii_start();
@@ -1779,6 +1788,7 @@ mod tests {
     fn module_prefilter_preserves_declarations() {
         use super::{may_declare_module, mod_decls};
         assert!(!may_declare_module("mod tests { fn model() {} }"));
+        assert!(!may_declare_module("let x = model; let y = submod;"));
         for source in ["pub mod foo;", "mod/* skip */bar;", "mod a// next\n;", "mod 語;", "mod r#type;"] {
             assert!(may_declare_module(source), "{source}");
         }
