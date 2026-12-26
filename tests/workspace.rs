@@ -4970,6 +4970,34 @@ fn main() {
 }
 
 #[test]
+fn blanket_imports_resolve_at_each_call_in_the_same_body() {
+    let (actual, expected) = zustc_and_rustc(
+        "local_blankets",
+        &[
+            ("ws.txt", "lib left left.rs edition=2021\nlib right right.rs edition=2021\nlib bridge bridge.rs left right edition=2021\nbin app app.rs bridge left right edition=2021\n"),
+            ("left.rs", "pub trait Code { fn code(self) -> u32; }\nimpl<T> Code for T { fn code(self) -> u32 { 11 } }\n"),
+            ("right.rs", "pub trait Code { fn code(self) -> u32; }\nimpl<T> Code for T { fn code(self) -> u32 { 22 } }\n"),
+            ("bridge.rs", r#"
+pub fn call<T: Copy>(x: T) -> u32 {
+    let a = { use right::Code; x.code() };
+    let b = { use left::Code; x.code() };
+    a * 100 + b
+}
+"#),
+            ("app.rs", r#"
+fn main() {
+    let a = { use left::Code; Some(4u8).code() };
+    let b = { use right::Code; Some(4u8).code() };
+    println!("{} {} {}", a, b, bridge::call(1u8));
+}
+"#),
+        ],
+    );
+    assert_eq!(expected, "11 22 2211\n");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn dependency_instance_uses_its_local_trait_import_with_tagged_lines() {
     // The app's glob would shadow the extension if we looked up the call
     // using the crate-relative line encoded for the dependency's object.
