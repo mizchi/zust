@@ -23,11 +23,11 @@ rw derive no-op	0.989	2	6fe56e33
 rw derive edit-app	1331.56	0.5	9bf84e86
 rw derive edit-type	122.986	0.5	9bf84e86
 rw async no-op	0.971	2	53369f7b
-rw async edit-app	893.307	0.5	9bf84e86
+rw async edit-app	885.728	0.5	5c766d1d
 rw async edit-type	122.385	0.5	92c7b4e4
 rw service no-op	1.055	2	53369f7b
 rw service edit-app	1529.225	0.5	0ce87087
-rw service edit-type	335.137	0.5	cf1aa978
+rw service edit-type	327.906	0.5	5c766d1d
 gen5000 +line check	25.279	0.5	8347d7dc
 gen5000 +line build	67.625	0.5	8347d7dc
 traits +line check	11.449	0.5	8347d7dc
