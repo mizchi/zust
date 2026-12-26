@@ -31147,7 +31147,7 @@ impl VarianceCache {
     pub fn variance(&mut self, prog: &Program, base: u32, placeholders: &[(u32, u32)]) -> std::sync::Arc<[Var]> {
         if let Some(v) = self.variance.get(&base) {
             // (a type whose variance is being computed: what is known of it so far)
-            if self.var_open.contains(&base) {
+            if !self.var_cycle && self.var_open.contains(&base) {
                 self.var_cycle = true;
             }
             return v.clone();
@@ -31185,41 +31185,54 @@ impl VarianceCache {
             self.variance.insert(base, v.clone());
             return v;
         }
-        // (a recursive type: computed again from what the last round found, until it no longer changes. The
-        // variances of the types computed meanwhile from a provisional one are computed again too. Each round can
-        // only move a variance up (bivariant, co/contra, invariant), so this ends)
-        let ar = prog.adt_regions.get(&base).cloned();
-        let fields: Vec<Ty> = sd.fields.iter().map(|f| f.1).chain(sd.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1))).collect();
-        let mut cur = vec![Var::Bi; nl + ng];
+        // Visit each definition once, starting at the bottom of the variance
+        // lattice. Back edges read provisional slots without restarting the
+        // entire subtree. A node finished before the first back edge has no
+        // provisional dependencies and never needs to be visited again.
+        self.variance.insert(base, vec![Var::Bi; nl + ng].into());
         self.var_open.push(base);
-        let outer_cycle = std::mem::take(&mut self.var_cycle);
-        for _ in 0..16 {
-            self.variance.insert(base, cur.clone().into());
-            let log0 = self.var_log.len();
-            self.var_cycle = false;
-            let mut acc = vec![Var::Bi; nl + ng];
-            for (i, &ft) in fields.iter().enumerate() {
-                let codes = ar.as_ref().map(|r| r.fields.get(i).map(|c| c.as_slice()).unwrap_or(&[]));
-                let mut c = RegionCodes { codes, pos: 0, ok: true, parent: None };
-                self.var_walk(prog, ft, &mut c, Var::Co, nl, &mut acc, 0, placeholders);
-            }
-            let again = self.var_cycle && acc != cur;
-            cur = acc;
-            if !again {
-                break;
-            }
-            for b in self.var_log.drain(log0..) {
-                self.variance.remove(&b);
+        let slots = self.field_variances(prog, base, placeholders);
+        self.var_open.pop();
+        self.variance.insert(base, slots.into());
+        if self.var_cycle {
+            self.var_log.push(base);
+            if self.var_open.is_empty() {
+                // Every walk reads the same field graph. In postorder, each
+                // slot can only rise from Bi to Co/Contra and then Inv, so
+                // even mutually recursive definitions reach a fixed point.
+                loop {
+                    let mut changed = false;
+                    for i in 0..self.var_log.len() {
+                        let id = self.var_log[i];
+                        let slots = self.field_variances(prog, id, placeholders);
+                        let prev = self.variance.get_mut(&id).unwrap();
+                        if slots.as_slice() != prev.as_ref() {
+                            debug_assert!(prev.iter().zip(&slots).all(|(&old, &new)| old.join(new) == new));
+                            *prev = slots.into();
+                            changed = true;
+                        }
+                    }
+                    if !changed { break; }
+                }
+                self.var_log.clear();
+                self.var_cycle = false;
             }
         }
-        self.var_open.pop();
-        // (a cycle through a type still open further out: that one is computed again, and this one with it)
-        self.var_cycle |= outer_cycle;
-        // (a parameter not used is an error of its own (E0392); as rustc, bivariant)
-        let cur: std::sync::Arc<[Var]> = cur.into();
-        self.variance.insert(base, cur.clone());
-        self.var_log.push(base);
-        cur
+        self.variance[&base].clone()
+    }
+
+    fn field_variances(&mut self, prog: &Program, base: u32, placeholders: &[(u32, u32)]) -> Vec<Var> {
+        let sd = &prog.structs[base as usize];
+        let nl = adt_region_count(prog, base);
+        let ar = prog.adt_regions.get(&base);
+        let mut acc = vec![Var::Bi; nl + sd.generics.len()];
+        let fields = sd.fields.iter().chain(sd.variants.iter().flat_map(|v| &v.fields));
+        for (i, field) in fields.enumerate() {
+            let codes = ar.map(|r| r.fields.get(i).map(|c| c.as_slice()).unwrap_or(&[]));
+            let mut c = RegionCodes { codes, pos: 0, ok: true, parent: None };
+            self.var_walk(prog, field.1, &mut c, Var::Co, nl, &mut acc, 0, placeholders);
+        }
+        acc
     }
 
     /// The variance of each of a signature's lifetimes (the codes below n) in t, one of its types whose region slots
