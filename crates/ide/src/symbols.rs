@@ -88,6 +88,7 @@ pub struct Symbol {
 type Tok = (u8, u32, u32);
 
 struct Scan<'a> {
+    src: &'a str,
     s: &'a [u8],
     t: &'a [Tok],
     braces: Vec<usize>,
@@ -178,19 +179,29 @@ impl Scan<'_> {
         }
         end.saturating_sub(1)
     }
+    // The lexer normally gives us UTF-8 boundaries in the original
+    // string. Keep the lossy fallback for incomplete editor input.
+    fn push_token(&self, out: &mut String, k: usize) {
+        if let Some(token) = self.src.get(self.start(k)..self.end(k)) {
+            out.push_str(token);
+        } else {
+            out.push_str(&String::from_utf8_lossy(self.text(k)));
+        }
+    }
+
     /// The text of the token range a..=b put on one line with whitespace (newlines, comments too) squeezed out (cut if long)
     fn join(&self, a: usize, b: usize) -> String {
         if a >= self.t.len() || b < a {
             return String::new();
         }
         let b = b.min(self.t.len() - 1);
-        let mut out = String::new();
+        let mut out = String::with_capacity((self.end(b) - self.start(a)).min(1000));
         let mut j = a;
         while j <= b {
             if j > a && self.start(j) > self.end(j - 1) {
                 out.push(' ');
             }
-            out.push_str(&String::from_utf8_lossy(&self.s[self.start(j)..self.end(j)]));
+            self.push_token(&mut out, j);
             // (A `'` (lifetime) between tokens is not in the token sequence, so add it from the original text)
             if j < b && self.start(j + 1) > self.end(j) {
                 let gap = &self.s[self.end(j)..self.start(j + 1)];
@@ -200,7 +211,7 @@ impl Scan<'_> {
                     }
                     out.push('\'');
                     j += 1;
-                    out.push_str(&String::from_utf8_lossy(&self.s[self.start(j)..self.end(j)]));
+                    self.push_token(&mut out, j);
                 }
             }
             if out.len() > 1000 {
@@ -714,7 +725,7 @@ pub(crate) fn scan(src: &str, t: &[Tok]) -> Vec<Symbol> {
             statements.push(i + 1);
         }
     }
-    let sc = Scan { s, t, braces, statements };
+    let sc = Scan { src, s, t, braces, statements };
     let mut out = vec![];
     let n = sc.t.len();
     sc.items(0, n, false, &mut out);
