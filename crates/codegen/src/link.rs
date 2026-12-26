@@ -58,14 +58,14 @@ pub fn pick(requested: Option<&str>) -> Result<PathBuf, String> {
     // Linux paths and rustup's bundled linker first. Keep the complete
     // search below for explicit requests and when rustup is absent.
     #[cfg(target_os = "linux")]
-    if requested.is_none()
-        && std::env::var_os("WSL_DISTRO_NAME").is_some()
-        && let Some(path) = std::env::var_os("PATH")
-        && let Some(found) = ["wild", "mold"].iter()
-            .find_map(|name| find_in_dirs(&path, name, |dir| !wsl_drive(dir)))
-            .or_else(rust_lld)
-    {
-        return Ok(found);
+    if requested.is_none() && std::env::var_os("WSL_DISTRO_NAME").is_some() {
+        if let Some(path) = std::env::var_os("PATH") {
+            let native = ["wild", "mold"].iter()
+                .find_map(|name| find_in_dirs(&path, name, |dir| !wsl_drive(dir)));
+            if let Some(found) = native.or_else(rust_lld) {
+                return Ok(found);
+            }
+        }
     }
     let cands: &[&str] = match &requested {
         Some("lld") => &["rust-lld", "ld.lld"],
