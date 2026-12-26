@@ -12478,6 +12478,27 @@ impl Cx<'_> {
                     None => (None, Ty::Never),
                 });
             }
+            // (`u8::reverse_bits(a)` of a `u16` or a `&u8` a: the written number type is the receiver's, E0308, where the
+            // method call would take any number's method of the name. A by-value method's; an integer literal's value
+            // is of the written type, as the type inference makes it)
+            if let (Expr::Path(None, path), Expr::MethodCall(_, method, ..)) = (&**func, &e)
+                && let [owner, _] = path.segs.as_slice()
+                && owner.args.is_empty()
+                && let Some(ty) = Ty::prim(&owner.name).filter(|t| t.is_int() || t.is_float())
+                && !method.starts_with("is_ascii")
+                && !matches!(method.as_str(), "to_ascii_uppercase" | "to_ascii_lowercase" | "eq_ignore_ascii_case" | "total_cmp" | "try_into")
+                && crate::acg::p8_misc::prim_builtin(ty, method)
+                && let [arg, ..] = cargs.as_slice()
+                && !matches!(strip_paren(arg), Expr::Lit(..))
+                && let Some(actual) = self.peek(arg)
+                && actual != ty
+                && match actual {
+                    Ty::Ref(_, inner) => inner.is_int() || inner.is_float(),
+                    _ => actual.is_int() || actual.is_float(),
+                }
+            {
+                self.same(expr_start(arg), actual, ty)?;
+            }
             let e = self.keep_expr(e);
             // (`crate::a::M::m(&x)`: the trait the path names, which a trait in scope must not replace)
             if let (Expr::Path(None, p), Expr::MethodCall(..)) = (&**func, e) {

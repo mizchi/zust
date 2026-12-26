@@ -22758,6 +22758,30 @@ fn partition_into_vecs_the_item_does_not_extend_fails_where_rustc_does() {
 }
 
 #[test]
+fn prim_path_receiver_of_another_type_fails_where_rustc_does() {
+    // (`u8::reverse_bits(a)` of an `a` of another type: rustc's E0308 at the argument. zustc called the method of a's
+    // own type, which has one of the name. An integer literal's value is of the path's type
+    // (tests/probe/prim_path_literal_receivers.rs), so a second path of another type is the mismatch)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (body, want) in [
+        ("    let a: u16 = 1;\n    let _ = u8::reverse_bits(a);\n", "expected `u8`, found `u16`"),
+        ("    let a = 1u16;\n    let _ = u8::wrapping_add(a, 1);\n", "expected `u8`, found `u16`"),
+        ("    let a = 1;\n    let _ = (u16::swap_bytes(a), u8::reverse_bits(a));\n", "expected `u8`, found `u16`"),
+        ("    let a = 1;\n    let _ = (i8::count_zeros(a), u64::trailing_zeros(a));\n", "expected `u64`, found `i8`"),
+        ("    let a = 2.5;\n    let _ = u8::count_ones(a);\n", "expected `u8`, found `f64`"),
+        ("    let a: u8 = 3;\n    let _ = u8::count_ones(&a);\n", "expected `u8`, found `&u8`"),
+        ("    let w: Vec<u8> = vec![3];\n    let _: u32 = w.iter().map(|x| u8::count_ones(x)).sum();\n", "expected `u8`, found `&u8`"),
+    ] {
+        let source = format!("fn main() {{\n{body}}}\n");
+        let diagnostics = check(&source);
+        assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains(&format!("mismatched types: {want}")), "{source}\n{diagnostics:?}");
+    }
+    let source = "fn f(a: u16) -> u32 {\n    u8::count_ones(a)\n}\nfn main() {\n    let _ = f(3);\n}\n";
+    let diagnostics = check(source);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("mismatched types: expected `u8`, found `u16`"), "{source}\n{diagnostics:?}");
+}
+
+#[test]
 fn conflicting_borrows_in_one_value_fail_where_rustc_does() {
     // (two borrows that conflict, made in the value a `let` binds (a tuple, an array, a struct literal): the first is
     // live where the second is made, E0502 / E0499 at the second, as for the arguments of a call. Not two made in
