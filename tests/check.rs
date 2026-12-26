@@ -23762,3 +23762,110 @@ fn main() {
     assert!(other != source);
     assert!(!check(&other).is_empty());
 }
+
+/// A fn whose `impl Fn(Input) -> IResult<Input, Input, Error>` result is a closure over a local the syntax crate cannot
+/// type (`let c = count.to_usize();`), passed to a combinator or called at once: the result's Fn bound, by the
+/// types the call's use gives it, infers the fn's parameters (nom 7's `take(3usize)` in `map_res(take(3usize), f)(i)`,
+/// rusticata-macros' and x509-parser's; `take(2u8)(i)?`, where the error type is the `?`'s)
+#[test]
+fn an_impl_fn_results_parameters_inferred_by_its_callers_use() {
+    let source = r#"#[derive(Debug)]
+pub struct Error<I> { pub input: I, pub code: u8 }
+pub trait ParseError<I>: Sized { fn from_error_kind(input: I, kind: u8) -> Self; }
+impl<I> ParseError<I> for Error<I> { fn from_error_kind(input: I, code: u8) -> Self { Error { input, code } } }
+pub trait FromExternalError<I, E> { fn from_external_error(input: I, kind: u8, e: E) -> Self; }
+impl<I, E> FromExternalError<I, E> for Error<I> { fn from_external_error(input: I, code: u8, _e: E) -> Self { Error { input, code } } }
+pub type IResult<I, O, E = Error<I>> = Result<(I, O), E>;
+pub trait Parser<I, O, E> {
+    fn parse(&mut self, input: I) -> IResult<I, O, E>;
+}
+impl<I, O, E, F> Parser<I, O, E> for F where F: FnMut(I) -> IResult<I, O, E> {
+    fn parse(&mut self, i: I) -> IResult<I, O, E> { self(i) }
+}
+pub trait ToUsize { fn to_usize(&self) -> usize; }
+impl ToUsize for usize { fn to_usize(&self) -> usize { *self } }
+impl ToUsize for u8 { fn to_usize(&self) -> usize { *self as usize } }
+pub trait Take: Sized { fn len_of(&self) -> usize; fn take_split(self, n: usize) -> (Self, Self); }
+impl<'a> Take for &'a [u8] {
+    fn len_of(&self) -> usize { self.len() }
+    fn take_split(self, n: usize) -> (Self, Self) { let (a, b) = self.split_at(n); (b, a) }
+}
+impl<'a> Take for &'a str {
+    fn len_of(&self) -> usize { self.len() }
+    fn take_split(self, n: usize) -> (Self, Self) { let (a, b) = self.split_at(n); (b, a) }
+}
+pub fn take<C, Input, Error: ParseError<Input>>(count: C) -> impl Fn(Input) -> IResult<Input, Input, Error>
+where Input: Take, C: ToUsize {
+    let c = count.to_usize();
+    move |i: Input| if i.len_of() < c { Err(Error::from_error_kind(i, 1)) } else { Ok(i.take_split(c)) }
+}
+pub fn map_res<I: Clone, O1, O2, E: FromExternalError<I, E2>, E2, F, G>(mut parser: F, mut f: G) -> impl FnMut(I) -> IResult<I, O2, E>
+where F: Parser<I, O1, E>, G: FnMut(O1) -> Result<O2, E2> {
+    move |input: I| {
+        let i = input.clone();
+        let (input, o1) = parser.parse(input)?;
+        match f(o1) { Ok(o2) => Ok((input, o2)), Err(e) => Err(E::from_external_error(i, 2, e)) }
+    }
+}
+fn to_u64(s: &[u8]) -> Result<u64, &'static str> { if s.is_empty() { Err("empty") } else { Ok(s.iter().fold(0u64, |a, &b| a * 256 + b as u64)) } }
+pub fn parse_uint24(i: &[u8]) -> IResult<&[u8], u64> {
+    map_res(take(3usize), to_u64)(i)
+}
+pub fn head(i: &[u8]) -> IResult<&[u8], &[u8]> {
+    take(2usize)(i)
+}
+pub fn head_len(i: &str) -> IResult<&str, usize> {
+    let (i, a) = take(2u8)(i)?;
+    Ok((i, a.len()))
+}
+fn main() {
+    println!("{:?}", parse_uint24(&[0, 1, 2, 3]).map(|(r, v)| (r.len(), v)));
+    println!("{:?}", parse_uint24(&[0, 1]).map(|(r, v)| (r.len(), v)).map_err(|e| e.code));
+    println!("{:?}", head(&[7, 8, 9]));
+    println!("{:?}", head_len("abc"));
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let line_of = |s: &str, text: &str| s.lines().position(|l| l.contains(text)).unwrap() + 1;
+    // (rustc's E0308 and E0277: the result is not the fn's, the input has no Take impl, the `?`'s input is the str)
+    for (from, to, at) in [
+        ("pub fn parse_uint24(i: &[u8]) -> IResult<&[u8], u64> {", "pub fn parse_uint24(i: &[u8]) -> IResult<&[u8], u32> {", "map_res(take(3usize), to_u64)(i)"),
+        ("    take(2usize)(i)\n", "    let _ = take::<usize, u32, Error<u32>>(2usize)(5u32);\n    take(2usize)(i)\n", "5u32"),
+        ("let (i, a) = take(2u8)(i)?;", "let (i, a) = take(2u8)(i.as_bytes())?;", "i.as_bytes()"),
+    ] {
+        let other = source.replace(from, to);
+        assert!(other != source, "{from}");
+        let errors = check(&other);
+        let line = line_of(&other, at);
+        assert!(errors.iter().any(|e| e.line == line), "{from}: {line} {errors:?}");
+    }
+}
+
+/// `n.div(8)` of a number where the program names a NonZero type, which brings the prelude's `impl Div<NonZero<usize>>
+/// for usize` (Rem, DivAssign, RemAssign) in: std's `Div<usize>`, the operator, beside it (nom 7's bits::complete::take,
+/// `(count + bit_offset).div(8)`, with its `Needed::Size(NonZeroUsize)`); a NonZero argument is that impl's
+#[test]
+fn a_numbers_operator_method_beside_the_nonzero_impls() {
+    let source = r#"use std::ops::{Div, DivAssign, Rem, RemAssign};
+use std::num::NonZeroUsize;
+pub fn f(a: usize, b: usize) -> usize { (a + b).div(8) }
+pub fn g(a: usize) -> usize { a.rem(8usize) }
+pub fn h(mut a: u32) -> u32 { a.div_assign(2); a.rem_assign(5); a }
+pub fn k(a: usize, z: NonZeroUsize) -> usize { a.div(z) }
+pub enum Needed { Size(NonZeroUsize), Other(std::num::NonZeroU32) }
+fn main() {
+    let z = NonZeroUsize::new(2).unwrap();
+    println!("{} {} {} {}", f(8, 8), g(9), h(8), k(9, z));
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0277: no `Div<u32>` for usize)
+    let other = source.replace("(a + b).div(8)", "(a + b).div(8u32)");
+    assert!(other != source);
+    let errors = check(&other);
+    assert!(errors.iter().any(|e| e.line == 3), "{errors:?}");
+}

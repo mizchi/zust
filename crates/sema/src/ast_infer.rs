@@ -1208,6 +1208,9 @@ fn infer_block(
         s.unify(error, known);
     }
     s.finish_try_errs();
+    if s.deferred_opaque.is_some() {
+        s.finish_deferred_opaque();
+    }
     s.finish_gen_fns();
     s.finish_open_sums();
     if s.user && let Some((var, ty)) = s.recursive_assignment {
@@ -4504,13 +4507,32 @@ impl Inf<'_> {
         bounds.next().is_none().then_some(bound)
     }
 
+    /// The one `Fn(A, ..) -> R` bound (FnMut, FnOnce) of a fn's `impl` result: its inputs, then its output (nom 7's
+    /// `fn take<C, Input, Error>(count: C) -> impl Fn(Input) -> IResult<Input, Input, Error>`)
+    fn single_opaque_fn_bound(&self, id: u32) -> Option<(String, Vec<crate::types::TySyn>)> {
+        let mut bounds = self.prog.opaque_return_bounds.get(&id)?.iter()
+            .filter(|bound| !matches!(bound.as_str(), "Sized" | "Send" | "Sync" | "Unpin" | "UnwindSafe" | "RefUnwindSafe") && !bound.starts_with('\''));
+        let (name, mut inputs, output) = crate::ast_summary::parse_fn_bound(bounds.next()?)?;
+        if bounds.next().is_some() {
+            return None;
+        }
+        inputs.push(output);
+        Some((name, inputs))
+    }
+
     #[cold]
     fn remember_opaque_bound(&mut self, expr: &Expr, id: u32, result: u32, mut factory_args: Vec<Option<u32>>) {
         let Expr::Call(callee, _) = expr else { return };
         let Expr::Path(None, _) = callee.as_ref() else { return };
-        let Some((trait_name, arguments)) = self.single_opaque_bound(id) else { return };
+        // (a hidden type of a closure whose captures' types the fn's summary does not know (`let c =
+        // count.to_usize(); move |i: Input| ..` of nom 7's `take`): its Fn bound's inputs and output, which a call of
+        // the value or a bound of the trait's one callable blanket impl give the type arguments of (Solver::callable,
+        // hint_impl_args), until the fn's type arguments make its hidden type (finish_deferred_opaque))
+        let fn_bound = self.single_opaque_fn_bound(id);
+        let callable = fn_bound.is_some();
+        let Some((trait_name, arguments)) = fn_bound.or_else(|| self.single_opaque_bound(id)) else { return };
         let prog = self.prog;
-        if arguments.is_empty() || prog.trait_ngen.get(&trait_name) != Some(&(arguments.len() + 1)) {
+        if !callable && (arguments.is_empty() || prog.trait_ngen.get(&trait_name) != Some(&(arguments.len() + 1))) {
             return;
         }
         let names: Vec<_> = prog.sigs[id as usize].generics.iter().map(|(name, _)| name.as_str()).collect();
@@ -4518,7 +4540,7 @@ impl Inf<'_> {
         let trait_args = arguments.into_iter().map(|ty| self.known_g(ty, &mut factory_args)).collect();
         self.deferred_opaque.get_or_insert_with(|| Box::new(Vec::new())).push(DeferredOpaque {
             site: callee.as_ref() as *const Expr as usize,
-            callee: id, result, factory_args, trait_name, trait_args,
+            callee: id, result, factory_args, trait_name, trait_args, callable,
         });
     }
 
@@ -4541,6 +4563,12 @@ impl Inf<'_> {
                 break;
             }
             self.finish_assocs();
+        }
+        // (an `impl Fn` result's whose type arguments a later step gives: the error of `take(2u8)(i)?`, which
+        // finish_try_errs makes the fn's own. Kept for the pass after it)
+        pending.retain(|call| call.callable);
+        if !pending.is_empty() {
+            self.deferred_opaque = Some(pending);
         }
     }
 
@@ -4566,7 +4594,7 @@ impl Inf<'_> {
     #[cold]
     fn deferred_opaque_method(&mut self, receiver: u32, name: &str, args: &[Expr], expected: Option<u32>) -> Option<u32> {
         let prog = self.prog;
-        let witness = self.opaque_witness(receiver)?;
+        let witness = self.opaque_witness(receiver).filter(|witness| !witness.callable)?;
         let trait_name = witness.trait_name.clone();
         let trait_args = witness.trait_args.clone();
         if self.named_trait.as_ref().is_some_and(|(method, owner)| method == name && *owner != trait_name) {
@@ -9395,11 +9423,15 @@ impl Inf<'_> {
         let prog = self.prog;
         // (the overloads' name, which each candidate has, without its `#N` suffix: also of a tuple's, whose name starts
         // with `#tuple`, `impl Scale<f32> for (u8, u8)` beside `impl Scale<i32> for (u8, u8)`)
+        // (a scan from the end only of a tuple's name: the first `#` of any other)
         let name = prog.names[id as usize].as_str();
-        let key = match name.rfind('#') {
-            Some(i) if i > 0 && name[i + 1..].bytes().all(|b| b.is_ascii_digit()) => &name[..i],
-            _ if name.starts_with('#') => name,
-            _ => name.split('#').next().unwrap_or(""),
+        let key = if name.starts_with('#') {
+            match name.rfind('#') {
+                Some(i) if i > 0 && name[i + 1..].bytes().all(|b| b.is_ascii_digit()) => &name[..i],
+                _ => name,
+            }
+        } else {
+            name.split('#').next().unwrap_or("")
         };
         // (std has no inherent `from`: the prelude's `String::from(&str)` beside its `From` impls for String stands for
         // `From<&str>`'s, so that `String::from('c')` is From<char>'s)
@@ -13034,7 +13066,13 @@ impl Inf<'_> {
                 // (a raw pointer's own method before a trait's of the name that a blanket impl gives every type:
                 // `(*ptr).as_mut_ptr().write(value)` beside tokio's `impl<W: AsyncWrite + ?Sized> AsyncWriteExt for W`)
                 let ptr_own = matches!(t, Ty::Ptr(..)) && raw_ptr_method(n);
-                if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !prim_own && !ptr_own && !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
+                // (not the prelude's `impl Div<NonZero<usize>> for usize` of `n.div(8)`, where the program names a NonZero
+                // type: std's `Div<usize>`, the operator, of a literal or a number, below)
+                let nonzero_only = avs.len() == 1 && self.prog.nonzero_rhs_only(t, n) && {
+                    let a = self.find(avs[0]) as usize;
+                    self.int_lit[a] || self.resolve(avs[0]).is_some_and(|a| a.is_int())
+                };
+                if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !prim_own && !ptr_own && !nonzero_only && !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
                     // (of the impls of one trait for the number that the trait's arguments tell apart, `impl Scale<i32>
                     // for i32` beside `impl Scale<f32> for i32`: the one the arguments take, as of a struct's. The first
                     // gave `x.scale(0.5f32)` its `type Out = i64`, and the lowering then that impl, "expected `i32`")
