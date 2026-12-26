@@ -527,6 +527,12 @@ pub struct Bk {
     pub confined_as: HashMap<u32, u32>,
     /// Hidden local for a named closure call's output -> closure instance.
     closure_outputs: HashMap<u32, u32>,
+    /// The hidden local made for a named closure's call's output (bk_closure_output), by call address: what bk_direct
+    /// gives for the call (`let f = || (data, n); f()` returned: not the loan of `n`, which the closure confines)
+    pub(crate) closure_call_outputs: HashMap<usize, u32>,
+    /// The places x of `&x` that a deref coercion makes a reborrow of `*x` through the shared reference x (`Some(&buf)`
+    /// with `buf: &[u8]`, Cx::reference), by address: what bk_direct gives for the borrow holds what x holds
+    pub(crate) coerced_refs: HashMap<usize, ()>,
     /// Immutable closure bindings with a separate set of result sources.
     pub(super) closure_results: HashMap<u32, u32>,
     /// Of a closure that only polls a pinned future it captures (bk_confine_pin): a hidden local that stands for
@@ -4754,6 +4760,17 @@ impl Cx<'_> {
         }
     }
 
+    /// The first n + 1 references of t (`&&[u8]` ..) are all shared ones
+    pub(crate) fn bk_shared_path(&self, mut t: Ty, n: usize) -> bool {
+        for _ in 0..=n {
+            match t {
+                Ty::Ref(false, i) => t = *i,
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(crate) fn bk_owned_field_without_references(&mut self, p: &BPlace, ty: Option<Ty>) -> bool {
         matches!(p.proj.last(), Some(Proj::Field(_))) && p.owned_len() == p.proj.len() && ty.is_some_and(|t| !self.bk_ty(t).1)
     }
@@ -6645,7 +6662,7 @@ impl Cx<'_> {
                     if empty(default) && slice(value) && !may_exit(value, 0, true))
                     && matches!(strip_paren(recv), Expr::MethodCall(table, get, _, _, _)
                         if get == "get" && matches!(strip_paren(table), Expr::Path(None, p) if ident_of(p) == Some(name)))
-                    && matches!(self.lookup(name), Some((_, Ty::Struct(id))) if self.std_struct_name(id) == "Vec")
+                    && self.lookup(name).is_some_and(|(_, t)| self.bk_slice_table(t))
                     && !crate::ast_closure::binds_name(callback, name, 0)
                     && self.prog.user_trait_methods(method).is_empty()
                     && self.prog.user_trait_methods("get").is_empty()
@@ -6653,6 +6670,24 @@ impl Cx<'_> {
             other => slice(other),
         };
         independent && !may_exit(body, 0, true)
+    }
+
+    /// A table whose `get` is a slice's: a Vec or an array, or one (or a slice) in an Rc, an Arc or a Box (selfhost's
+    /// `let tokens = tokenize_shared(..)` of an `Arc<Vec<(u8, usize, usize)>>`)
+    fn bk_slice_table(&self, mut t: Ty) -> bool {
+        for _ in 0..3 {
+            match t {
+                Ty::Array(..) | Ty::Slice(_) => return true,
+                Ty::Struct(id) if self.std_struct_name(id) == "Vec" => return true,
+                Ty::Box(inner) => t = *inner,
+                Ty::Struct(id) if matches!(self.std_struct_name(id), "Rc" | "Arc") => {
+                    let Some(&inner) = self.prog.structs[id as usize].args.first() else { return false };
+                    t = inner;
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// A callable taken out of an Option by value can pass on its
@@ -6950,6 +6985,14 @@ impl Cx<'_> {
     pub(crate) fn bk_mut_receiver_result_apart(&self, call: &Expr) -> bool {
         let Expr::MethodCall(receiver, name, generics, args, _) = call else { return false };
         let Some(Ty::Struct(sid)) = self.peek(receiver) else { return false };
+        // (or one whose result and arguments, as the call has them, hold no reference at all: it has nowhere to keep
+        // the receiver's borrow, a generic method's too (ttf-parser's `|| match s.read::<Option<Offset16>>()? { .. }`
+        // of a `s: Stream<'a>`, whose `fn read<T: FromData>(&mut self) -> Option<T>`))
+        if self.peek(call).is_some_and(|t| !has_refs(self.prog, t, 0))
+            && args.iter().all(|a| self.peek(a).is_some_and(|t| !has_refs(self.prog, t, 0)))
+        {
+            return true;
+        }
         if !generics.is_empty() || self.prog.is_placeholder(sid) || self.prog.has_deref(sid)
             || self.prog.blanket_method(name).is_some() || self.prog.ref_dispatch.contains_key(name)
             || !self.prog.ref_impl_defaults(name).is_empty() || !self.prog.user_trait_methods(name).is_empty()
@@ -10027,6 +10070,28 @@ impl Cx<'_> {
                     for a in args {
                         self.bk_direct(a, out);
                     }
+                } else if let Expr::Path(None, p) = strip_paren(f)
+                    && let Some(local) = super::ident_of(p).and_then(|n| self.bk_local_of(n))
+                    && let Ty::Struct(sid) = self.bk.locals[local as usize].ty
+                    && let base = self.prog.base_of(sid)
+                    && self.prog.closure_of_struct.contains_key(&base)
+                {
+                    // (a local closure called by its name (`let f = || &s; f()`): its result holds what the closure
+                    // holds, as the call's frame has it (call_value_inner): not when its body's value is made of none of
+                    // its captures (Cx::clo_ret_no_caps), what its result holds of a capture it confines (the output
+                    // local made at the call), and what the arguments its body makes the result of borrow)
+                    if !self.clo_ret_no_caps.contains(&base) {
+                        let output = self.bk.closure_call_outputs.get(&(e as *const Expr as usize))
+                            .or_else(|| self.bk.closure_results.get(&local));
+                        out.push(Src::Local(output.copied().unwrap_or(local)));
+                    }
+                    if let Some((_, from)) = self.clo_ret_from.iter().find(|x| x.0 == base) {
+                        for &i in from {
+                            if let Some(a) = args.get(i) {
+                                self.bk_direct(a, out);
+                            }
+                        }
+                    }
                 }
             }
             Expr::Ref(_, x) => {
@@ -10035,6 +10100,16 @@ impl Cx<'_> {
                 }
                 if let Some(&ln) = self.bk.deref_loan.get(&(&**x as *const Expr as usize)) {
                     out.push(Src::Loan(ln));
+                }
+                // (a reborrow through a shared reference y, `&*y` or `&y` deref-coerced (Bk::coerced_refs): what y holds,
+                // which its loan of `*y` does not stand for where it is returned (`let w = &v[..]; &*w` of a local
+                // String v: E0515))
+                if let Expr::Unary(op, y, _) = strip_paren(x) && op == "*" && matches!(self.peek(y), Some(Ty::Ref(false, _)))
+                    && matches!(strip_paren(y), Expr::Path(None, _))
+                {
+                    self.bk_direct(y, out);
+                } else if self.bk.coerced_refs.contains_key(&(&**x as *const Expr as usize)) {
+                    self.bk_direct(x, out);
                 }
             }
             // (`f(..).await` of the program's `async fn`: what its output borrows, by the signature (bk_await_from); the

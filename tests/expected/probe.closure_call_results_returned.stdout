@@ -1,0 +1,5 @@
+Some(Lookup { a: Data([0, 0, 9]), b: Empty })
+Some(Lookup { a: Empty, b: Empty })
+1 1 xy ([1, 2, 3], 3) (1, [1, 2, 3])
+[2, 3] Some(3) Ok(1) 2 Some(2) 2
+Some("ab") x y

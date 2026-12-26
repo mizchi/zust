@@ -22699,3 +22699,71 @@ fn capture_getters_of_impl_lifetimes_fail_where_rustc_does() {
     let diagnostics = check(c);
     assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0515") && diagnostics[0].msg.contains("`v`"), "{c}\n{diagnostics:?}");
 }
+
+#[test]
+fn local_closure_calls_returned_fail_where_rustc_does() {
+    // (a local closure's call returned (`let f = || &s; f()`), as the fn's value or in it: what the closure holds of the
+    // fn's locals is returned, as with `let r = f(); r` (tests/probe/closure_call_results_returned.rs has the calls that
+    // return only what the parameters hold, and the copies of locals the closures make))
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    // (the fn's value: E0373)
+    let a = "fn bad() -> &'static String {\n    let s = String::new();\n    let f = || &s;\n    f()\n}\nfn main() { let _ = bad; }\n";
+    let diagnostics = check(a);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0373") && diagnostics[0].msg.contains("`s`"), "{a}\n{diagnostics:?}");
+    // (an argument of a call returned: E0373)
+    let b = "fn id<T>(x: T) -> T { x }\nfn bad() -> &'static String {\n    let s = String::new();\n    let f = || &s;\n    id(f())\n}\nfn main() { let _ = bad; }\n";
+    let diagnostics = check(b);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0373") && diagnostics[0].msg.contains("`s`"), "{b}\n{diagnostics:?}");
+    // (in a `vec!` returned: E0373)
+    let c = "fn bad() -> Vec<&'static u8> {\n    let v = vec![1u8];\n    let f = || &v[0];\n    vec![f()]\n}\nfn main() { println!(\"{:?}\", bad()); }\n";
+    let diagnostics = check(c);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0373") && diagnostics[0].msg.contains("`v`"), "{c}\n{diagnostics:?}");
+    // (a method's result made of the capture: E0373)
+    let d = "fn bad() -> Option<&'static u8> {\n    let v = vec![1u8];\n    let f = || v.first();\n    f()\n}\nfn main() { println!(\"{:?}\", bad()); }\n";
+    let diagnostics = check(d);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0373") && diagnostics[0].msg.contains("`v`"), "{d}\n{diagnostics:?}");
+    // (an `ok_or` of a borrow of a local: E0373)
+    let e = "fn bad<'a>(d: &'a [u8]) -> Result<&'a u8, &'a String> {\n    let e = String::from(\"no\");\n    let f = || d.first().ok_or(&e);\n    f()\n}\nfn main() { println!(\"{:?}\", bad(&[1])); }\n";
+    let diagnostics = check(e);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0373") && diagnostics[0].msg.contains("`e`"), "{e}\n{diagnostics:?}");
+    // (a tuple with a copy of one local and a borrow of another: E0373)
+    let f = "fn bad() -> (usize, &'static String) {\n    let s = String::from(\"x\");\n    let f = || (s.len(), &s);\n    f()\n}\nfn main() { println!(\"{:?}\", bad()); }\n";
+    let diagnostics = check(f);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0373") && diagnostics[0].msg.contains("`s`"), "{f}\n{diagnostics:?}");
+    // (a `&mut` capture's field updated, then the capture returned: E0373)
+    let g = "struct Stream<'a> { data: &'a [u8], at: usize }\nfn bad<'a>(data: &'a [u8]) -> Option<&'a Stream<'a>> {\n    let mut s = Stream { data, at: 0 };\n    let mut f = || { s.at += 1; Some(&s) };\n    f()\n}\nfn main() { println!(\"{:?}\", bad(&[0, 2, 0]).map(|s| (s.at, s.data.len()))); }\n";
+    let diagnostics = check(g);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0373") && diagnostics[0].msg.contains("`s`"), "{g}\n{diagnostics:?}");
+    // (a closure that returns a captured borrow of a local: E0515)
+    let h = "fn bad() -> &'static String {\n    let s = String::new();\n    let r = &s;\n    let f = || r;\n    f()\n}\nfn main() { let _ = bad; }\n";
+    let diagnostics = check(h);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0515") && diagnostics[0].msg.contains("`s`"), "{h}\n{diagnostics:?}");
+}
+
+#[test]
+fn deref_coercion_borrows_returned_fail_where_rustc_does() {
+    // (a borrow of a reference coerced to a `&str` or a slice (`&w` with `w: &str`), or reborrowed (`&*w`), returned: it
+    // holds what `w` holds, so a borrow of a local `String` that `w` holds is returned (E0515); and a borrow of a
+    // local reference that is not coerced, or of a `&mut` one (rustc reborrows a `&mut` as a borrow of the local),
+    // is a borrow of that local (tests/probe/deref_coercion_reborrows.rs has the ones rustc accepts))
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let cases = [
+        // (`&*w` returned, by itself and in an Option: missed before)
+        ("fn bad<'a>() -> Option<&'a str> { let v = String::from(\"x\"); let w = &v[..]; Some(&*w) }\nfn main() { println!(\"{:?}\", bad()); }\n", "`v`"),
+        ("fn bad<'a>() -> &'a str { let v = String::from(\"x\"); let w = &v[..]; &*w }\nfn main() { println!(\"{:?}\", bad()); }\n", "`v`"),
+        // (the coerced `&w`, by itself, in an Option, and from a `&Vec<u8>` to a `&[u8]`)
+        ("fn bad<'a>() -> &'a str { let v = String::from(\"x\"); let w = &v[..]; &w }\nfn main() { println!(\"{:?}\", bad()); }\n", "`v`"),
+        ("fn bad<'a>() -> Option<&'a str> { let v = String::from(\"x\"); let w = &v[..]; Some(&w) }\nfn main() { println!(\"{:?}\", bad()); }\n", "`v`"),
+        ("fn bad<'a>() -> &'a [u8] { let v = vec![1u8]; let w = &v; &w }\nfn main() { println!(\"{:?}\", bad()); }\n", "`v`"),
+        // (a `&mut` binding's: a borrow of the binding)
+        ("fn bad<'a>(s: &'a mut [u8]) -> &'a [u8] { let w = s; &w }\nfn main() { let mut v = [1u8]; println!(\"{:?}\", bad(&mut v)); }\n", "`w`"),
+        ("fn bad<'a>(s: &'a mut Vec<u8>) -> &'a [u8] { let w = s; &w }\nfn main() { let mut v = vec![1u8]; println!(\"{:?}\", bad(&mut v)); }\n", "`w`"),
+        ("fn bad<'a>(s: &'a mut u8) -> &'a u8 { let w = s; &w }\nfn main() { let mut v = 1u8; println!(\"{:?}\", bad(&mut v)); }\n", "`w`"),
+        // (not coerced: a `&&[u8]` returned)
+        ("fn bad<'a>(d: &'a [u8]) -> &'a &'a [u8] {\n    let buf = &d[1..];\n    &buf\n}\nfn main() { let d = [1u8, 2, 3]; println!(\"{:?}\", bad(&d)); }\n", "`buf`"),
+    ];
+    for (source, name) in cases {
+        let diagnostics = check(source);
+        assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0515") && diagnostics[0].msg.contains(name), "{source}\n{diagnostics:?}");
+    }
+}
