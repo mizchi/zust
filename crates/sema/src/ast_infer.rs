@@ -8407,6 +8407,39 @@ impl Inf<'_> {
                     }
                 }
             }
+            // (`u16::to_le_bytes(a)` / `u8::leading_zeros(t.0)` of an integer literal's value (`let a = 3;`): the
+            // path's type, as the method's `self` makes it in rustc. The method call made of the path has the receiver's
+            // own type, which left the literal i32: fax's `let (typ_num, val) = match val { Short(n) => (3, n as u32), ..
+            // }; u16::to_le_bytes(typ_num)` was a mismatch, and `u8::leading_zeros(a)` of `let a = 1;` counted an i32's
+            // zeros, 31. And of a value whose type nothing gave yet: `|x| u8::count_ones(x)`, `"5".parse().unwrap()` or
+            // `Default::default()`, a u8 too, not a closure's i32 of `f(3)`. Not an integer literal's value given to a
+            // float's method, E0308. The receiver's value is bound to a name the method call reads, as `\0cow_from` above)
+            if let (Expr::Path(None, p), Expr::MethodCall(recv, method, tf, rest, at)) = (fq, &x)
+                && let [owner, _] = p.segs.as_slice()
+                && owner.args.is_empty()
+                && let Some(t) = Ty::prim(&owner.name).filter(|t| t.is_int() || t.is_float())
+                && !matches!(crate::program::strip_parens(recv), Expr::Cast(..))
+                && let Some(receiver) = args.first()
+            {
+                // (the argument as written, which the records outlive: not its copy in x)
+                let value = self.expr(receiver);
+                let r = self.find(value) as usize;
+                if self.shape[r].is_none() && !(t.is_int() && self.float_lit[r] || t.is_float() && self.int_lit[r]) {
+                    let k = self.known(t);
+                    self.unify(value, k);
+                }
+                let mut name = owner.clone();
+                name.name = "\u{0}prim_recv".into();
+                name.text = name.name.clone();
+                let local = Path { call_origin: None, global: false, segs: vec![name], pos: p.pos };
+                self.scopes.push(vec![(local.segs[0].name.clone(), value)]);
+                let call = Expr::MethodCall(Box::new(Expr::Path(None, local)), method.clone(), tf.clone(), rest.clone(), *at);
+                self.pos_record += 1;
+                let v = self.expr_kept(call, false);
+                self.pos_record -= 1;
+                self.scopes.pop();
+                return v;
+            }
             self.pos_record += 1;
             let v = self.expr_kept(x, false);
             self.pos_record -= 1;
