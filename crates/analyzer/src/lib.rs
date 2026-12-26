@@ -152,6 +152,8 @@ fn file_stamp(md: &std::fs::Metadata) -> (u64, u64) {
 
 pub struct Server {
     lookups: RefCell<navigate::Lookups>,
+    /// Root positions in the full view, invalidated along with lookups.
+    full_roots: std::cell::OnceCell<Vec<(String, usize)>>,
     docs: HashMap<String, Doc>,
     /// The documents opened so far (Doc::opening)
     opened: u64,
@@ -305,6 +307,7 @@ impl Server {
             lib: vec![],
             layout: None,
             lookups: Default::default(),
+            full_roots: Default::default(),
             feats: HashMap::default(),
             budget: std::env::var("ZUST_ANALYZER_MEM_MB").ok().and_then(|v| v.parse::<f64>().ok()).map(|m| (m * 1048576.0) as usize).unwrap_or(4 << 20),
             cache: RefCell::new(vec![]),
@@ -710,20 +713,24 @@ impl Server {
             }
         }
         // (crate name → root file: the definition and references of the first name of a `std::..` / `fixture::..` path)
-        let mut roots: Vec<(String, usize)> = vec![];
-        for (i, (u, _)) in out.iter().enumerate() {
-            if let Some(n) = lib_crate_root(u) {
-                roots.push((n, i));
+        let collect = || {
+            let mut roots: Vec<(String, usize)> = vec![];
+            for (i, (u, _)) in out.iter().enumerate() {
+                if let Some(n) = lib_crate_root(u) {
+                    roots.push((n, i));
+                }
             }
-        }
-        for (n, u) in &self.crates {
-            if matches!(n.as_str(), "core" | "alloc" | "std" | "test" | "proc_macro") {
-                continue;
+            for (n, u) in &self.crates {
+                if matches!(n.as_str(), "core" | "alloc" | "std" | "test" | "proc_macro") {
+                    continue;
+                }
+                if let Some(i) = out.iter().position(|x| x.0 == u) {
+                    roots.push((n.clone(), i));
+                }
             }
-            if let Some(i) = out.iter().position(|x| x.0 == u) {
-                roots.push((n.clone(), i));
-            }
-        }
+            roots
+        };
+        let roots = if with_lib { self.full_roots.get_or_init(collect).clone() } else { collect() };
         navigate::set_crate_roots(roots);
         out
     }
@@ -754,6 +761,7 @@ impl Server {
         if with_lib {
             if let Some(j) = self.lib_job.take() {
                 self.lookups.take();
+                self.full_roots.take();
                 self.lib = j.join().unwrap_or_default();
             }
         }
@@ -773,6 +781,7 @@ impl Server {
             return;
         }
         self.lookups.take();
+        self.full_roots.take();
         if self.layout.is_none() {
             self.layout = Some(match root.as_ref().map(|r| (r, cargo_files(r))) {
                 Some((_, Some((v, feats, names)))) => {
@@ -948,7 +957,7 @@ impl Server {
             idx[fi] = h;
         }
         let text = &idx[fi].text;
-        let off = if text.contains('\r') {
+        let off = if idx[fi].lines().has_cr() {
             offset(text, line, ch)?
         } else {
             let start = idx[fi].lines().start(line)?;
@@ -1275,7 +1284,7 @@ fn skip_lib(rel: &str) -> bool {
 fn offset(text: &str, line: u32, ch: u32) -> Option<usize> {
     let b = text.as_bytes();
     // (most texts have no `\r`: their line ends are found with `find`)
-    let cr = text.contains('\r');
+    let cr = line != 0 && text.contains('\r');
     let mut at = 0usize;
     for _ in 0..line {
         if cr {
@@ -1800,6 +1809,31 @@ mod tests {
             mod_decls("mod outer { #[path = \"source.rs\"] pub mod /* gap */inner/* gap */; }"),
             vec![(vec!["outer".to_string()], "inner".to_string(), Some("source.rs".to_string()))]
         );
+    }
+
+    #[test]
+    fn root_indices_follow_library_and_document_changes() {
+        use super::{Server, FileIndex};
+        use serde_json::{Value, json};
+        let mut srv = Server::new();
+        srv.layout = Some(vec![]);
+        srv.workspace(true);
+        assert!(srv.full_roots.get().unwrap().is_empty());
+        srv.lib_job = Some(std::thread::spawn(|| vec![(
+            "file:///toolchain/rustlib/src/rust/library/core/src/lib.rs".to_string(),
+            FileIndex::library(String::new(), vec![]),
+        )]));
+        srv.workspace(true);
+        assert_eq!(srv.full_roots.get().unwrap(), &[("core".to_string(), 0)]);
+        let uri = "file:///main.rs";
+        for src in ["fn a() {}\nfn b() {}\n", "fn a() {}\rfn b() {}\n", "fn a() {}\r\nfn b() {}\n"] {
+            srv.diagnose(uri.to_string(), src, Value::Null);
+            assert_eq!(srv.at(uri, 1, 3, |_, _, _, _, off| off), src.find("b()"));
+            assert_eq!(srv.full_roots.get().unwrap(), &[("core".to_string(), 1)]);
+        }
+        srv.handle(&json!({"method":"textDocument/didClose","params":{"textDocument":{"uri":uri}}}).to_string());
+        srv.workspace(true);
+        assert_eq!(srv.full_roots.get().unwrap(), &[("core".to_string(), 0)]);
     }
 
     /// Lines end at `\n`, `\r\n` and a lone `\r`; a column past a line's end stops before its terminator (all of

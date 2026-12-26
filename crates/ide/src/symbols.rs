@@ -767,6 +767,7 @@ pub fn flatten(syms: &[Symbol]) -> Vec<(Symbol, String)> {
 
 /// byte position → (line, column). Columns are in UTF-16 units (same as LSP)
 pub struct LineIndex {
+    cr: bool,
     starts: Vec<usize>,
 }
 
@@ -774,7 +775,13 @@ impl LineIndex {
     pub fn new(src: &str) -> LineIndex {
         let mut starts = vec![0];
         zust_syntax::newlines::each(src.as_bytes(), |i| starts.push(i + 1));
-        LineIndex { starts }
+        LineIndex { starts, cr: src.contains('\r') }
+    }
+
+    /// LSP also treats lone CR as a line terminator. Only use the
+    /// LF index to find LSP request positions in files without CR.
+    pub fn has_cr(&self) -> bool {
+        self.cr
     }
     pub fn start(&self, line: u32) -> Option<usize> {
         self.starts.get(line as usize).copied()
