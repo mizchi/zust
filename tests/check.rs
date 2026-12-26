@@ -4759,6 +4759,14 @@ fn expanded_standard_assertions_are_checked_during_const_evaluation() {
 }
 
 #[test]
+fn mixed_generic_const_fn_checks_selected_branch_assertions() {
+    let source = include_str!("acg/const_fn_mixed_bounds.rs");
+    let source = source.replace("assert!(P::LEVEL < P::Next::LEVEL)", "assert!(false)");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0080")), "{diagnostics:?}");
+}
+
+#[test]
 fn named_const_arguments_keep_their_declared_types() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = include_str!("acg/named_integer_const_arguments.rs");

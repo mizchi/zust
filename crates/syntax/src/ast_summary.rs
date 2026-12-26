@@ -7202,21 +7202,15 @@ fn summarize_fn(item: &Item, sm: &mut Summary, fs: &PSig, body: &Block) -> R<()>
         }
     }
     note_unit_const_fn(item, sm, &sig, fs, body, &name);
-    // Layout helpers can require a named bound even when they take no value arguments.
+    // A scalar const fn can combine a type with a simple named
+    // trait bound and integer const parameters, even without value
+    // arguments (e.g. a limit check using an associated constant).
+    // The evaluator checks the instantiated signature and bounds.
     if sig.is_const && !sig.is_unsafe && !sig.generics.is_empty() && !item.init_text.is_empty()
         && sig.preds.is_empty()
-        && (sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| bound == "Copy" || bound.starts_with(CONST_GENERIC)))
-            || sig.params.is_empty() && sig.ret == TySyn::Prim(Ty::Usize)
-                && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| {
-                    !bound.contains(['<', '('])
-                }))
-            // (a value of a type parameter with a trait of its own, whose constants the body reads:
-            // `const fn output<T: MyTrait>(_: T) -> usize { <T as MyTrait>::ASSOC }`, given an opaque
-            // `impl MyTrait` value in an array length (impl-trait/in-ctfe))
-            || !sig.params.is_empty()
-                && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| {
-                    !bound.starts_with(CONST_GENERIC) && !bound.contains(['<', '('])
-                })))
+        && sig.generics.iter().all(|(_, bounds)| bounds.iter().all(|bound| {
+            bound.starts_with(CONST_GENERIC) || !bound.contains(['<', '('])
+        }))
         && let Some(parameters) = fs.params.iter().map(|(pattern, _)| match pattern {
             Pat::Ident(false, _, name, None) => Some(name.clone()),
             Pat::Wild => Some("_".to_string()),
