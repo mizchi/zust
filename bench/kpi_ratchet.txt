@@ -26,7 +26,7 @@ rw async no-op	0.971	2	53369f7b
 rw async edit-app	893.307	0.5	9bf84e86
 rw async edit-type	122.385	0.5	92c7b4e4
 rw service no-op	1.055	2	53369f7b
-rw service edit-app	1676.033	0.5	9bf84e86
+rw service edit-app	1529.225	0.5	0ce87087
 rw service edit-type	335.137	0.5	cf1aa978
 gen5000 +line check	25.279	0.5	8347d7dc
 gen5000 +line build	67.625	0.5	8347d7dc
