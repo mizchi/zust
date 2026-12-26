@@ -141,6 +141,8 @@ pub struct Solver<'p> {
     pub pos_record: u32,
     /// `it.collect()` の (受け手, 結果): 最後に結果が Vec<T> / HashMap<K, V> なら Item と単一化する
     pub collects: Vec<(u32, u32)>,
+    /// `it.partition(f)`: (the receiver, the element of the two Vecs), for partition_into
+    pub partitions: Vec<(u32, u32)>,
     /// クロージャの型を解くための文脈: (根の関数, closure_key → 前順の番号)
     pub clo_ctx: Option<(u32, crate::fxhash::FxMap<(usize, usize), u32>)>,
     /// Shape::Clo の st → (クロージャの関数 id, キャプチャの型変数, 注釈のない引数の位置)
@@ -231,6 +233,7 @@ impl<'p> Solver<'p> {
             no_record: 0,
             pos_record: 0,
             collects: vec![],
+            partitions: vec![],
             clo_ctx: None,
             clo_info: Default::default(),
             late: vec![],
@@ -5134,6 +5137,77 @@ impl<'p> Solver<'p> {
         for (recv, r) in cs {
             self.collect_into(recv, r);
         }
+        self.ready_partitions();
+        self.partitions.clear();
+    }
+
+    /// The `partition`s whose iterator's item is known now: their Vecs' element from it (partition_into). The others
+    /// wait for the next `let` of a partition, or finish_collects
+    pub fn ready_partitions(&mut self) {
+        let ps = std::mem::take(&mut self.partitions);
+        for (recv, element) in ps {
+            if !self.partition_into(recv, element) {
+                self.partitions.push((recv, element));
+            }
+        }
+    }
+
+    /// A `partition`'s element from its iterator's item (false: not known yet). std's Vec<T> extends from T, and
+    /// from &T for a T: Copy. So an item that is not a reference is the element, and so is a reference to a type that
+    /// is never Copy (`&str`, `&String`): rustc selects the impl at the call, and a later push that coerces
+    /// (`s.push(&dummy)` of a String, string_cache_codegen) or a literal (`s.push(9)` of u8 items) does not decide the
+    /// element. A reference to a type that may be Copy waits for the element: a reference element is the item when the
+    /// item's referent is not a reference (`s.push(&9)` of `&u8` items), and an element that is not a reference is
+    /// the referent
+    fn partition_into(&mut self, recv: u32, element: u32) -> bool {
+        // (Iterator's Item: not another trait's of the name that the receiver's type implements too, `impl Other for
+        // Numbers { type Item = u8; }` beside its `Iterator<Item = u64>`)
+        let Some(item) = self.assoc_var(recv, crate::program::ITERATOR_ITEM) else { return false };
+        let ir = self.find(item);
+        let referent = match self.shape[ir as usize] {
+            // (a numeric literal is not a reference: `(0..10).partition(..)`)
+            None if self.int_lit[ir as usize] || self.float_lit[ir as usize] => {
+                self.unify(element, item);
+                return true;
+            }
+            None => return false,
+            Some(Shape::Ref(_, inner)) => inner,
+            Some(Shape::Known(Ty::Ref(_, inner))) => self.known(*inner),
+            Some(_) => {
+                self.unify(element, item);
+                return true;
+            }
+        };
+        let rr = self.find(referent);
+        let er = self.find(element);
+        match self.shape[er as usize] {
+            None => {
+                let never_copy = match self.shape[rr as usize] {
+                    Some(Shape::Known(Ty::Str | Ty::Slice(_) | Ty::Dyn(_) | Ty::Box(_)) | Shape::Slc(_) | Shape::Bx(_)) => true,
+                    Some(Shape::Known(Ty::Struct(sid))) => self.never_copy_std(self.prog.base_of(sid)),
+                    Some(Shape::Adt(b, _, _)) => self.never_copy_std(b),
+                    _ => false,
+                };
+                if !never_copy {
+                    return false;
+                }
+                self.unify(element, item);
+            }
+            Some(Shape::Ref(..) | Shape::Known(Ty::Ref(..))) => {
+                if matches!(self.shape[rr as usize], Some(sh) if !matches!(sh, Shape::Ref(..) | Shape::Known(Ty::Ref(..)))) {
+                    self.unify(element, item);
+                }
+            }
+            Some(_) => self.unify(element, referent),
+        }
+        true
+    }
+
+    /// std's owning types, which are never Copy (not a program's type of the name)
+    fn never_copy_std(&self, base: u32) -> bool {
+        !self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
+            && matches!(crate::prelude::unrenamed(&self.prog.structs[base as usize].name),
+                "String" | "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "Rc" | "Arc" | "PathBuf" | "OsString")
     }
 
     /// The `collect`s whose iterator's item and result's type are known now (a `let` with `Vec<_>` written): their
@@ -5162,7 +5236,8 @@ impl<'p> Solver<'p> {
 
     /// A `collect`'s elements from its iterator's item (false: not known yet)
     fn collect_into(&mut self, recv: u32, r: u32) -> bool {
-        let Some(item) = self.assoc_var(recv, "Item") else { return false };
+        // (Iterator's Item, as for a partition: partition_into)
+        let Some(item) = self.assoc_var(recv, crate::program::ITERATOR_ITEM) else { return false };
         self.collect_item_into(item, r)
     }
 

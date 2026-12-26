@@ -14577,7 +14577,8 @@ impl Cx<'_> {
                 sol[slot as usize] = Some(Ty::Struct(self.prog.instantiate(self.prog.base_of(vec), vec![item])?));
             }
             // Iterator::partition can infer Vec<Item> from a non-reference item.
-            // A reference item can extend either Vec<&T> or Vec<T>, so leave it to the context.
+            // A reference item can extend either Vec<&T> or Vec<T>, so leave it to the context,
+            // but for a reference to a type that is not Copy (`&String`): Vec<T> extends from &T for a T: Copy only.
             if self.prog.names[id as usize] == "Iterator::partition"
                 && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
                 && let Some(slot) = sig.generics.iter().position(|param| param.0 == "__VecElem")
@@ -14590,8 +14591,8 @@ impl Cx<'_> {
                         let [Ty::Ref(false, item)] = inputs.as_slice() else { return None };
                         Some(**item)
                     })
-                && !matches!(item, Ty::Ref(..))
                 && !has_hole(self.prog, item)
+                && !matches!(item, Ty::Ref(_, inner) if self.prog.has_param(*inner) || crate::acg::borrowck::is_copy(self.prog, *inner, 0))
                 && sol[slot].is_none_or(|hint| crate::acg::hole_fits(self.prog, hint, item))
             {
                 sol[slot] = Some(item);
@@ -14662,6 +14663,9 @@ impl Cx<'_> {
                 return err(span, format!("cannot infer type parameter `{}`", sig.generics[i].0));
             }
         };
+        if self.prog.names[id as usize] == "Iterator::partition" {
+            self.check_partition_element(id, &sig, &args, arg_tys, span)?;
+        }
         if self.user_code && !self.hr_lost.is_empty() {
             self.check_wrapped_closures(&sig, &args, span)?;
         }
@@ -16339,6 +16343,38 @@ impl Cx<'_> {
             (Ty::Ref(m, x), Ty::Ref(n, y)) => m == n && self.surely_other_head(*x, *y),
             (Ty::Ref(..), x) | (x, Ty::Ref(..)) => scalar(x) && x != Ty::Str || base(x).is_some(),
             _ => false,
+        }
+    }
+
+    /// `it.partition(f)` into Vecs of an element that the item does not extend, rustc's E0277: std's Vec<T> extends
+    /// from T, and from `&T` for a T: Copy. The prelude's `__push_auto` copied the value out of the reference
+    /// (`Vec<String>` of `&String` items freed each String twice), and `Vec<u16>` of u8 items stopped in its body
+    #[cold]
+    fn check_partition_element(&self, id: u32, sig: &FnSig, args: &[Ty], arg_tys: &[Ty], span: Sp) -> R<()> {
+        if !self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from) {
+            return Ok(());
+        }
+        let Some(slot) = sig.generics.iter().position(|param| param.0 == "__VecElem") else { return Ok(()) };
+        let (Some(&element), Some(item)) = (args.get(slot), arg_tys.first().and_then(|&iter| self.prog.normalize(iter, "Iterator", "Item"))) else {
+            return Ok(());
+        };
+        if element == item || [element, item].iter().any(|&t| self.prog.has_param(t) || has_hole(self.prog, t) || t == Ty::Never) {
+            return Ok(());
+        }
+        let tn = |t: Ty| self.prog.tn(t);
+        let extend = || err(span, format!("the trait bound `Vec<{}>: Extend<{}>` is not satisfied (E0277)", tn(element), tn(item)));
+        match (element, item) {
+            (_, Ty::Ref(false, inner)) if *inner == element => {
+                if !crate::acg::borrowck::is_copy(self.prog, element, 0) {
+                    return err(span, format!("the trait bound `{}: Copy` is not satisfied (E0277)", tn(element)));
+                }
+                Ok(())
+            }
+            // (`Vec<u8>` / `Vec<&u8>` of `&mut u8` items: no impl takes a `&mut T`)
+            (_, Ty::Ref(true, inner)) if *inner == element => extend(),
+            (Ty::Ref(false, x), Ty::Ref(true, y)) if x == y => extend(),
+            _ if self.surely_other_head(element, item) => extend(),
+            _ => Ok(()),
         }
     }
 
@@ -18648,8 +18684,25 @@ impl Cx<'_> {
             }
             // 自動 deref 強制: `&&T` を `&T` の引数に渡す
             let want = self.prog.partial_subst(pt, &sol);
+            // (`m.get(name)` with `name: &str` of a map keyed by `Arc<str>` / `Rc<[T]>` (regex-automata's
+            // `name_to_index`): std's `Arc<T>: Borrow<T>`. The `&str` pair is laid out as the Arc's pointer field, and an
+            // Rc's eq and hash read only the value: the pair's address is the key's, nothing to drop)
+            // (only for the prelude's collections' lookups, which hash and compare the key alone: no other callee may
+            // take the pair for an Rc, whose counts it would read)
+            let lookup = || {
+                let n = self.prog.names[id as usize].as_str();
+                let (ty, m) = n.split_once("::").unwrap_or(("", n));
+                matches!(ty, "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
+                    && matches!(m, "get" | "get_mut" | "get_key_value" | "contains_key" | "contains" | "remove" | "remove_entry" | "take")
+                    && self.prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i >= self.prog.prelude_from)
+            };
             // `m.get("k")` (キーが &str / String の map: std の Borrow 相当): &str を &&str / &String にする
-            if let (Ty::Ref(_, wi), Ty::Ref(_, Ty::Str), Some(val)) = (want, t, v) {
+            // (only for those lookups: a `&str` given for a parameter of `&String` or `&&str` elsewhere is rustc's
+            // E0308, `v.push("x")` with `v: Vec<&String>` or `w.has("a")` of a `fn has(&self, x: &String)`, and the
+            // String made here is dropped after the call: a Vec that kept the reference read freed memory)
+            if let (Ty::Ref(_, wi), Ty::Ref(_, Ty::Str), Some(val)) = (want, t, v)
+                && lookup()
+            {
                 if matches!(wi, Ty::Ref(_, Ty::Str)) {
                     let tmp = self.temp(*wi);
                     self.copy(tmp, val, *wi);
@@ -18699,18 +18752,7 @@ impl Cx<'_> {
                     }
                 }
             }
-            // (`m.get(name)` with `name: &str` of a map keyed by `Arc<str>` / `Rc<[T]>` (regex-automata's
-            // `name_to_index`): std's `Arc<T>: Borrow<T>`. The `&str` pair is laid out as the Arc's pointer field, and an
-            // Rc's eq and hash read only the value: the pair's address is the key's, nothing to drop)
-            // (only for the prelude's collections' lookups, which hash and compare the key alone: no other callee may
-            // take the pair for an Rc, whose counts it would read)
-            let lookup = || {
-                let n = self.prog.names[id as usize].as_str();
-                let (ty, m) = n.split_once("::").unwrap_or(("", n));
-                matches!(ty, "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet")
-                    && matches!(m, "get" | "get_mut" | "get_key_value" | "contains_key" | "contains" | "remove" | "remove_entry" | "take")
-                    && self.prog.item_of.get(id as usize).copied().flatten().is_none_or(|i| i >= self.prog.prelude_from)
-            };
+            // (a map keyed by `Arc<str>` / `Rc<[T]>`, looked up by a `&str` / `&[T]`: lookup, above)
             if let (Ty::Ref(_, Ty::Struct(ws)), Ty::Ref(_, gi @ (Ty::Str | Ty::Slice(_))), Some(_)) = (want, t, v) {
                 if self.prog.is_prelude_rc(self.prog.base_of(*ws)) && self.prog.structs[*ws as usize].args.first() == Some(gi) && lookup() {
                     t = want;
@@ -19060,7 +19102,8 @@ impl Cx<'_> {
         let name = self.prog.names[id as usize].as_str();
         if self.user_code && matches!(name, "Iterator::collect" | "Iterator::sum" | "Iterator::product")
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
-            && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.assoc_of(iter, "Item"))
+            // (Iterator's Item: not another trait's of the name the iterator's type implements too)
+            && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.normalize(iter, "Iterator", "Item"))
         {
             let at = if span.line == 0 { rg_sp } else { span };
             if name == "Iterator::collect" {

@@ -4012,6 +4012,9 @@ impl Inf<'_> {
                             self.s.ready_collects();
                         }
                     }
+                    if !self.s.partitions.is_empty() && matches!(init.as_ref(), Some(Expr::MethodCall(_, m, _, a, _)) if m == "partition" && a.len() == 1) {
+                        self.s.ready_partitions();
+                    }
                     if self.no_record == 0 {
                         self.lets.push((stmt_key(st), v));
                         if self.user && init.is_none() && (ann_ty.is_none() || ann_len.is_some())
@@ -13130,6 +13133,21 @@ impl Inf<'_> {
                 let res = self.adt(tb, vec![va, vb2]);
                 self.unify(r, res);
             }
+        }
+        // (`it.partition(f)`: the prelude's `(Vec<__VecElem>, Vec<__VecElem>)`, whose element the item gives as std's
+        // Extend impls do, at the `let` of the call or at the end (Solver::partition_into))
+        let prog = self.prog;
+        if n == "partition" && args.len() == 1
+            && callee.is_some_and(|id| prog.names[id as usize] == "Iterator::partition"
+                && prog.item_of[id as usize].is_some_and(|item| item >= prog.prelude_from))
+            && let Some(&vb) = prog.struct_index.get("Vec")
+        {
+            let element = self.var();
+            let v = self.adt(vb, vec![element]);
+            let tb = prog.tuple_base(2);
+            let pair = self.adt(tb, vec![v, v]);
+            self.unify(r, pair);
+            self.s.partitions.push((rv, element));
         }
         r
     }
