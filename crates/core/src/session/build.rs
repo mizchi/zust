@@ -7265,7 +7265,7 @@ impl Session {
         let mut interfaces = Vec::new();
         let mut pending = vec![];
         let mut par = self.opts.jobs.min(stale.len()).max(1);
-        if std::env::var_os("ZUSTC_RMETA").is_some() {
+        if std::env::var_os("ZUSTC_RMETA").is_some_and(|v| v != "0") {
             let t = now_ns();
             self.ws_rmeta = vec![None; crates.len()];
             pending = vec![false; crates.len()];
