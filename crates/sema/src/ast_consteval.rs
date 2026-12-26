@@ -2284,6 +2284,33 @@ fn write_const_struct_block(prog: &Program, b: &crate::parse::Block, sid: u32, v
     let Some((Stmt::Expr(tail, false), stmts)) = b.stmts.split_last() else { return Err(unsupported()) };
     let sd = &prog.structs[sid as usize];
     if sd.is_enum { return Err(unsupported()); }
+    // A local tuple struct whose array field is updated before returning it.
+    // Normalize its constructor so indexed field writes use the record evaluator.
+    if let Expr::Path(None, p) = strip_parens(tail) && let Some(name) = ident(p) {
+        use crate::parse::Pat;
+        let mut statements = stmts.to_vec();
+        let init = statements.iter_mut().rev().find_map(|s| match s {
+            Stmt::Let(Pat::Ident(false, _, local, None), _, Some(value), None, _) if local == name => Some(value),
+            _ => None,
+        }).ok_or_else(unsupported)?;
+        let ctor = self_named(init, &sd.name);
+        if let Expr::Call(target, _) = &ctor && let Expr::Path(None, path) = strip_parens(target)
+            && prog.fn_by_p(&crate::program::PPath::of(path), None).is_some()
+        {
+            return Err(unsupported());
+        }
+        *init = prog.const_record_initializer(&ctor, depth + 1)?;
+        let mut env = Vec::new();
+        if !matches!(run_array_const_block(prog, &statements, &mut env, None, None)?, ArrayFlow::Next) {
+            return Err(unsupported());
+        }
+        if let Some((_, CVal::Record(value))) = env.iter().rev().find(|(key, _)| key == name)
+            && prog.const_ty_of(value) == Some(Ty::Struct(sid))
+        {
+            return write(prog, value, Ty::Struct(sid), v, off, depth + 1);
+        }
+        return Err(unsupported());
+    }
     let initializers: Vec<_> = match strip_parens(tail) {
         Expr::Struct(_, values, None) if values.len() == sd.fields.len() => values.iter().map(|(name, value)| {
             let field = sd.fields.iter().find(|(field, ..)| field == name).ok_or_else(unsupported)?;
