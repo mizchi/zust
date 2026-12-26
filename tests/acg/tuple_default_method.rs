@@ -79,7 +79,78 @@ where
 fn line<'a>(i: &mut &'a str) -> Result<&'a str, ()> {
     ("//", scan(0.., |c| c != '\n')).take().parse_next(i)
 }
+trait AsChar {
+    fn alpha(self) -> bool;
+}
+impl AsChar for char {
+    fn alpha(self) -> bool {
+        self.is_alphabetic()
+    }
+}
+impl AsChar for u8 {
+    fn alpha(self) -> bool {
+        self == 97
+    }
+}
+impl Contains<char> for char {}
+impl<T, F: Contains<T>, G: Contains<T>> Contains<T> for (F, G) {}
+fn single<S, I: Stream, E>(s: S) -> impl Parse<I, I::Token, E>
+where
+    S: Contains<I::Token>,
+    I: First,
+{
+    move |i: &mut I| {
+        let _ = &s;
+        Ok((*i).first())
+    }
+}
+trait First: Stream {
+    fn first(self) -> Self::Token;
+}
+impl First for &str {
+    fn first(self) -> char {
+        self.chars().next().unwrap()
+    }
+}
+fn ident<'a>(i: &mut &'a str) -> Result<&'a str, ()> {
+    (
+        single(('_', AsChar::alpha)),
+        scan(0.., ('_', AsChar::alpha)),
+    )
+        .take()
+        .parse_next(i)
+}
+fn terminated<I, X, Y, E, A: Parse<I, X, E>, B: Parse<I, Y, E>>(
+    mut a: A,
+    mut b: B,
+) -> impl Parse<I, X, E> {
+    move |i: &mut I| {
+        let x = a.parse_next(i)?;
+        let _ = b.parse_next(i)?;
+        Ok(x)
+    }
+}
+fn until<I: Stream, E>(s: &str) -> impl Parse<I, I::Slice, E> {
+    let n = s.len();
+    move |i: &mut I| {
+        let _ = n;
+        Ok((*i).slice())
+    }
+}
+fn wrap<I, X, E>(mut p: impl Parse<I, X, E>) -> impl Parse<I, X, E> {
+    move |i: &mut I| p.parse_next(i)
+}
+fn cm<'a>(i: &mut &'a str) -> Result<&'a str, ()> {
+    ("/*", wrap(terminated(until("*/"), "*/")))
+        .take()
+        .parse_next(i)
+}
 fn main() {
+    println!(
+        "{} {}",
+        ident(&mut "alpha").unwrap(),
+        cm(&mut "comment").unwrap()
+    );
     let mut input = "first";
     println!("{}", line(&mut input).unwrap());
     let mut second = "second";

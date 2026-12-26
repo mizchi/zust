@@ -16881,6 +16881,26 @@ impl Program {
                 _ => None,
             };
             if let Some(value) = value {
+                // A tail if may have statements before its value. Keep
+                // the enclosing locals in scope for macro arguments (e.g.
+                // assertions), which are only parsed in the chosen arm.
+                if function_body && let Expr::If(condition, yes, Some(other)) = strip_parens(value)
+                    && !matches!(strip_parens(condition), Expr::Let(..))
+                    && let Expr::Block(None, false, no) = strip_parens(other)
+                    && (yes.stmts.len() > 1 || no.stmts.len() > 1)
+                {
+                    let take_yes = self.const_statement_condition(condition, env, depth + 1, types)?;
+                    if types.is_some() {
+                        let skipped = if take_yes { no } else { yes };
+                        let block = Expr::Block(None, false, skipped.clone());
+                        self.check_skipped_const_ops(&subst_consts(&block, env))?;
+                    }
+                    b = if take_yes { yes } else { no };
+                    depth += 1;
+                    if depth > 64 { return Err("constant is too deeply nested".into()); }
+                    next = 0;
+                    continue;
+                }
                 // Keep enclosing bindings available to assertion arguments
                 // that are parsed only while evaluating a tail block.
                 if !env.is_empty() && let Expr::Block(None, _, block) = strip_parens(value) {
@@ -18048,6 +18068,18 @@ impl Program {
                 let kind = It::of_name(declared)?;
                 let expression = match argument {
                     GArg::Const(expr) => expr.clone(),
+                    // A bare forwarded parameter in foo::<P, N>() is
+                    // parsed as a type. Only in a declared const slot does
+                    // it shadow an item of that name. An ordinary value
+                    // path may name an item even when a type parameter
+                    // is represented as [(); n].
+                    GArg::Ty(crate::parse::Ty::Path(None, path)) if !path.global
+                        && let [seg] = path.segs.as_slice() && seg.args.is_empty()
+                        && let Some(bits) = env.and_then(|env| const_generic_value(env, &seg.name))
+                        && self.const_index.contains_key(seg.name.as_str()) =>
+                    {
+                        typed_lit(kind.wrap(bits as i128), Some(kind), path.pos)
+                    }
                     GArg::Ty(crate::parse::Ty::Path(None, path)) => Expr::Path(None, path.clone()),
                     _ => return None,
                 };

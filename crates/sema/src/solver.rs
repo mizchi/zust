@@ -4564,12 +4564,12 @@ impl<'p> Solver<'p> {
         // (a closure's type, its body inferred by now, is known with its captures: nom's `many0(|i| self.string(i))`
         // of `F: Parser<I, O, E>`)
         // The tuple itself cannot satisfy a blanket Fn impl. Nor can
-        // a borrowed string or slice in one of the tuple's predicates.
-        // The parts can still have open trait arguments, even if the
-        // tuple's own type is known.
+        // a borrowed string, slice or array, whether passed directly
+        // or in a tuple. A known subject can still have open trait
+        // arguments determined by its impl predicates.
         let components = match self.shape[root as usize] {
             Some(Shape::Adt(base, ..)) => self.prog.is_tuple(base),
-            Some(Shape::Ref(..)) if depth > 0 => matches!(self.resolve(root), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_) | Ty::Array(..)))),
+            Some(Shape::Ref(..)) => matches!(self.resolve(root), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_) | Ty::Array(..)))),
             _ => false,
         } && self.prog.tdb.callable_signature_template(tr, args.len()).is_some();
         let open_pointer = matches!(self.shape[root as usize], Some(Shape::Adt(base, ..)) if self.prog.is_tuple(base))
