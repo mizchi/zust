@@ -29,7 +29,7 @@ rw service no-op	1.055	2	53369f7b
 rw service edit-app	355.69	0.5	e194cc8c
 rw service edit-type	313.804	0.5	f5000e0d
 gen5000 +line check	20.582	0.5	87475338
-gen5000 +line build	67.255	0.5	2067440a
+gen5000 +line build	64.646	0.5	4351d0a6
 traits +line check	6.67	0.5	87475338
 traits +line build	46.519	0.5	87475338
 patterns +line check	13.718	0.5	87475338
