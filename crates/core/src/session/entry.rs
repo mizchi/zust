@@ -112,18 +112,17 @@ pub(super) fn record(src: &str, a: &Analysis) -> Option<Vec<u8>> {
         bytes.push(u8::from(direct));
         bytes.extend_from_slice(&i.to_le_bytes());
     }
-    if bytes.len() > 36 {
+    if bytes.len() > 36 && independent_file(src) {
         let sum = text_key(&bytes[16..]);
         bytes[..16].copy_from_slice(&sum.to_le_bytes());
         Some(bytes)
     } else { None }
 }
 
-// A header on a line of a macro's definition or invocation is not
-// evidence that another line in its input would also be a statement.
-// Require ordinary enclosing module, trait or impl blocks. The fast
-// path is an item split directly out of an unchanged input.
-fn ordinary(src: &str, header: usize, direct: bool) -> bool {
+// The source digest covers the whole previous file. Check for lints
+// and location-sensitive macros once when recording the entries, rather
+// than tokenizing or searching the same text again on every edit.
+fn independent_file(src: &str) -> bool {
     if ["deny", "forbid", "expect", "line", "column", "track_caller", "include"].iter().any(|s| {
         memchr::memmem::find(src.as_bytes(), s.as_bytes()).is_some()
     }) {
@@ -136,6 +135,14 @@ fn ordinary(src: &str, header: usize, direct: bool) -> bool {
             return false;
         }
     }
+    true
+}
+
+// A header on a line of a macro's definition or invocation is not
+// evidence that another line in its input would also be a statement.
+// Require ordinary enclosing module, trait or impl blocks. The fast
+// path is an item split directly out of an unchanged input.
+fn ordinary(src: &str, header: usize, direct: bool) -> bool {
     if direct { return true; }
     let t = crate::lexer::tokenize(src.as_bytes());
     let mut stack = Vec::new();

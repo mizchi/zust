@@ -80,7 +80,12 @@ fn large_file_decimal_edits_match_full_preparation() {
             fs::write(dir.join("a.front"), b"truncated").unwrap();
         }
     }
-    assert!(fs::metadata(dir.join("a.front")).unwrap().len() > 132_000);
+    // The truncated file must have been replaced by a complete table.
+    // The payload is compressed and starts after its fixed-size header.
+    let front = fs::read(dir.join("a.front")).unwrap();
+    assert!(front.len() < source.len());
+    let decoded = zust_core::cache_codec::unpack(&front[49..], 1 << 20).unwrap();
+    assert!(decoded.starts_with(source.replace("= 9;", "= 7;").as_bytes()));
     fs::remove_dir_all(dir).unwrap();
 }
 

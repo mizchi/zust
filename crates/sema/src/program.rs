@@ -2767,6 +2767,7 @@ pub struct Insts {
     pub decoded_args: FxMap<Vec<u8>, Ty>,
     pub n_fns: u32,
     restored: Vec<StoredInst>,
+    restored_index: Vec<(u32, u32)>,
     /// New instances. Only native object builds restore a prefix; check
     /// and IDE sessions always start empty.
     list: Vec<Inst>,
@@ -3124,6 +3125,7 @@ impl Insts {
             decoded_args: FxMap::default(),
             n_fns: prog.names.len() as u32,
             restored: vec![],
+            restored_index: vec![],
             list: vec![],
             map: HashMap::default(),
             pending: vec![],
@@ -3151,6 +3153,37 @@ impl Insts {
         }
     }
 
+    // The snapshot is compiler-local. This index only narrows the search:
+    // every candidate still needs an exact comparison, including shims.
+    fn lookup_hash(key: &(u32, Vec<Ty>)) -> u32 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = crate::fxhash::FxHasher::default();
+        key.hash(&mut hash);
+        (hash.finish() >> 32) as u32
+    }
+
+    fn lookup(&self, key: &(u32, Vec<Ty>)) -> Option<u32> {
+        if let Some(&id) = self.map.get(key) { return Some(id); }
+        if self.restored_index.is_empty() { return None; }
+        let hash = Self::lookup_hash(key);
+        let at = self.restored_index.partition_point(|e| e.0 < hash);
+        for &(h, id) in &self.restored_index[at..] {
+            if h != hash { break; }
+            let inst = self.get(id)?;
+            let args = if inst.fnptr {
+                key.1.strip_suffix(&[Ty::Param(FNPTR_MARK)])
+            } else if inst.once {
+                key.1.strip_suffix(&[Ty::Param(FNONCE_MARK)])
+            } else {
+                Some(key.1.as_slice())
+            };
+            if inst.base == key.0 && args == Some(inst.args.as_slice()) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     /// A complete object snapshot owns both the program and its instance
     /// numbering. Recover it in order so that indexed relocations keep their
     /// targets. Never use this representation across different programs.
@@ -3158,7 +3191,9 @@ impl Insts {
         use crate::penc::PEnc;
         // Fallback instances are deliberately absent from the lookup table.
         if !self.restored.is_empty() || self.map.len() != self.list.len() { return None; }
-        crate::penc::put_var(out, self.list.len() as u64);
+        let mut index: Vec<_> = self.map.iter().map(|(key, &id)| (Self::lookup_hash(key), id)).collect();
+        index.sort_unstable();
+        index.penc(out);
         let mut row = Vec::new();
         for inst in &self.list {
             inst.base.penc(out);
@@ -3179,20 +3214,15 @@ impl Insts {
     pub fn load_instances(prog: &Program, r: &mut crate::penc::PRd) -> Option<Self> {
         use crate::penc::PEnc;
         let mut out = Self::new(prog);
-        let n = r.len()?;
+        out.restored_index = Vec::pdec(r)?;
+        let n = out.restored_index.len();
         out.restored.reserve(n);
-        out.map.reserve(n);
         for _ in 0..n {
             let base = u32::pdec(r)?;
             let symbol = String::pdec(r)?;
             let size = r.len()?;
             let data = r.take(size)?;
-            let mut row = crate::penc::PRd::new(data);
-            let mut key = Vec::pdec(&mut row)?;
-            if bool::pdec(&mut row)? { key.push(Ty::Param(FNPTR_MARK)); }
-            if bool::pdec(&mut row)? { key.push(Ty::Param(FNONCE_MARK)); }
-            let id = out.n_fns + out.restored.len() as u32;
-            if base >= out.n_fns || out.map.insert((base, key), id).is_some() { return None; }
+            if base >= out.n_fns { return None; }
             out.restored.push(StoredInst { base, symbol, data: data.to_vec(), value: OnceLock::new() });
         }
         Some(out)
@@ -3239,7 +3269,7 @@ impl Insts {
         // Probe with the owned argument list. Repeated requests on a
         // warm cache should not allocate another copy just to hash it.
         let key = (base, args);
-        let cached = self.map.get(&key).copied();
+        let cached = self.lookup(&key);
         let (_, args) = key;
         if let Some(id) = cached && (!explicit || self.get(id).is_some_and(|inst| inst.checked_explicit)) {
             return Ok(id);
@@ -3830,7 +3860,7 @@ impl Insts {
         let args = self.get(target).map_or_else(Vec::new, |i| i.args.clone());
         let mut key = args.clone();
         key.push(Ty::Param(FNONCE_MARK));
-        if let Some(&id) = self.map.get(&(base, key.clone())) { return id; }
+        if let Some(id) = self.lookup(&(base, key.clone())) { return id; }
         let mut sig = self.sig(prog, target).clone();
         sig.symbol.push_str("#once");
         let id = self.n_fns + self.instance_count() as u32;
@@ -3844,7 +3874,7 @@ impl Insts {
     pub fn request_fnptr(&mut self, prog: &Program, base: u32, args: Vec<Ty>) -> R<u32> {
         let mut key = args.clone();
         key.push(Ty::Param(FNPTR_MARK));
-        if let Some(&id) = self.map.get(&(base, key.clone())) {
+        if let Some(id) = self.lookup(&(base, key.clone())) {
             return Ok(id);
         }
         let id0 = self.request(prog, base, args.clone())?;
