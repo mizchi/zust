@@ -232,6 +232,11 @@ impl FunctionBuilder {
         self.gvs.push(name.to_string());
         GlobalValue(self.gvs.len() as u32 - 1)
     }
+    /// A relocatable operand must never suppress an arithmetic check.
+    pub fn editable_operand(&mut self, v: Value) {
+        self.consts.remove(&v.0);
+    }
+
     /// The constant, if the value is the result of an iconst
     pub fn iconst_value(&self, v: Value) -> Option<i64> {
         self.consts.get(&v.0).copied()

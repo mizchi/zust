@@ -35,6 +35,8 @@ mod const_argument_types;
 mod build;
 #[cfg(feature = "build")]
 mod messages;
+#[cfg(feature = "build")]
+mod literals;
 mod dead;
 mod docattrs;
 mod dyncompat;
@@ -26245,7 +26247,7 @@ fn compile_body(a: &Analysis, insts: &Mutex<Insts>, id: u32, mode: &acg::Inline)
     if mode.check_only {
         return Ok((Blob { clo_facts, ..acg::Compiled::empty_blob() }, req));
     }
-    lower_blob(a, c, req).map(|(b, req)| (Blob { clo_facts, ..b }, req))
+    lower_blob(a, id, c, req).map(|(b, req)| (Blob { clo_facts, ..b }, req))
 }
 
 /// What `check` keeps of a checked fn: no machine code, only the relocations to the instances it requested
@@ -26527,7 +26529,7 @@ impl Session {
 
 /// 記録を機械語にして Blob を作る (バックエンドなしでは作れない)
 #[cfg(not(feature = "build"))]
-fn lower_blob(_: &Analysis, _: acg::Compiled, _: Vec<u32>) -> R<(Blob, Vec<u32>)> { Err("internal: zust-core was built without the backend (feature `build`)".into()) }
+fn lower_blob(_: &Analysis, _: u32, _: acg::Compiled, _: Vec<u32>) -> R<(Blob, Vec<u32>)> { Err("internal: zust-core was built without the backend (feature `build`)".into()) }
 
 impl Session {
     /// Map an analysis error to the original source for both builds and diagnostics.

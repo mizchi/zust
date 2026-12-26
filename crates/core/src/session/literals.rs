@@ -1,0 +1,493 @@
+//! Re-link an unchanged native object after editing an integer operand.
+//! Both the source location (from type checking) and each materialization
+//! (from the emitter) are required. No inference from machine-code bytes.
+use super::{BuildReport, FxMap, Options, R};
+use crate::key::text_key;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+const MAGIC: &[u8] = b"zust-literals-1\n";
+
+const MAX_OBJECT: usize = 32 * 1024 * 1024;
+const MAX_FILE: usize = 48 * 1024 * 1024;
+
+// A one- or two-digit positive integer (including zero) fits every
+// signed and unsigned integer type. Only accept complete runtime
+// operands whose value cannot affect type selection or array lengths.
+fn operand(line: &str) -> Option<(usize, u32)> {
+    let line = line.trim_end();
+    let end = line
+        .strip_suffix(';')
+        .or_else(|| line.strip_suffix(','))
+        .unwrap_or(line);
+    let text = end.strip_suffix(')').unwrap_or(end);
+    let pos = text.as_bytes().iter().rposition(|c| !c.is_ascii_digit())? + 1;
+    let digits = &text[pos..];
+    if digits.is_empty() || digits.len() > 2 || !line.is_ascii() {
+        return None;
+    }
+    let left = text[..pos].trim();
+    if left.contains(['!', '"', '#', '/', '[', '{', ';']) {
+        return None;
+    }
+    let identifier = |s: &str| {
+        s.as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_lowercase() || *b == b'_')
+            && s.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+    };
+    let init = line.ends_with(';')
+        && left
+            .strip_prefix("let ")
+            .and_then(|s| s.strip_suffix('='))
+            .is_some_and(|binding| {
+                let binding = binding.strip_prefix("mut ").unwrap_or(binding);
+                let (name, ty) = binding.split_once(':').unwrap_or((binding, ""));
+                identifier(name.trim())
+                    && matches!(
+                        ty.trim(),
+                        "" | "u8"
+                            | "i8"
+                            | "i16"
+                            | "u16"
+                            | "i32"
+                            | "u32"
+                            | "i64"
+                            | "u64"
+                            | "usize"
+                            | "isize"
+                    )
+            });
+    let rhs = left.strip_suffix('+').is_some_and(|prefix| {
+        prefix
+            .split(['+', '-', '*'])
+            .all(|term| identifier(term.trim()))
+    });
+    // Require a complete final call argument. No turbofish or macro
+    // invocation can occur between the method name and the argument.
+    let method = end.ends_with(')')
+        && left
+            .strip_suffix('(')
+            .and_then(|s| s.rsplit_once('.'))
+            .is_some_and(|(receiver, name)| !receiver.is_empty() && identifier(name));
+    (init || rhs || method).then(|| (pos, digits.parse().unwrap()))
+}
+
+/// Only runtime operands at the end of a source line. Require an ordinary
+/// (non-const) function body and reject macro arguments, attributes,
+/// comments, strings and array sizes using the original lexical context.
+pub(super) fn candidates(raw: &str, prepared: &str) -> FxMap<(u32, u32), u32> {
+    let mut out = FxMap::default();
+    let mut offset = 0;
+    let mut pending = vec![];
+    for (i, (line, made)) in raw.split('\n').zip(prepared.split('\n')).enumerate() {
+        if let Some((col, value)) = operand(line) {
+            // Flattening a module can qualify the leading identifier on
+            // this line. Accept one added prefix only, leaving all of
+            // the expression's remaining tokens and spacing identical.
+            let word = line.trim_start();
+            let indent = line.len() - word.len();
+            let extra = made
+                .strip_suffix(word)
+                .and_then(|start| start.strip_prefix(&line[..indent]));
+            if let Some(extra) = extra
+                && (extra.is_empty()
+                    || extra.ends_with("__")
+                        && extra
+                            .bytes()
+                            .all(|c| c == b'_' || c.is_ascii_alphanumeric()))
+            {
+                pending.push((
+                    offset + col,
+                    (i as u32 + 1, (col + extra.len()) as u32 + 1),
+                    value,
+                ));
+            }
+        }
+        offset += line.len() + 1;
+    }
+    if pending.is_empty() {
+        return out;
+    }
+    let mut pending = pending.into_iter().peekable();
+    #[derive(Clone, Copy, PartialEq)]
+    enum Frame {
+        Body,
+        Opaque,
+        Other,
+    }
+    let mut stack = vec![];
+    let mut prev = "";
+    let mut before = "";
+    let (mut function, mut constant) = (false, false);
+    let tokens = crate::lexer::tokenize_shared(raw.as_bytes());
+    for &(_, a, b) in tokens.iter() {
+        while pending.peek().is_some_and(|p| p.0 < a) {
+            pending.next();
+        }
+        let Some(&(at, pos, value)) = pending.peek() else {
+            break;
+        };
+        let Some(word) = raw.get(a..b) else {
+            return FxMap::default();
+        };
+        // This lexer returns digits as one symbol each. operand checked
+        // the complete decimal spelling. Verify its first byte is a
+        // token in code, outside comments and string literals.
+        if at == a
+            && raw.as_bytes()[a].is_ascii_digit()
+            && stack.contains(&Frame::Body)
+            && !stack.contains(&Frame::Opaque)
+        {
+            out.insert(pos, value);
+        }
+        match word {
+            "fn" => function = true,
+            "const" | "static" => constant = true,
+            "[" => stack.push(Frame::Opaque),
+            "(" => stack.push(if prev == "!" || before == "!" {
+                Frame::Opaque
+            } else {
+                Frame::Other
+            }),
+            "{" => {
+                stack.push(if prev == "!" || before == "!" || constant {
+                    Frame::Opaque
+                } else if function {
+                    Frame::Body
+                } else {
+                    Frame::Other
+                });
+                (function, constant) = (false, false);
+            }
+            ")" | "]" => {
+                stack.pop();
+            }
+            "}" => {
+                stack.pop();
+                (function, constant) = (false, false);
+            }
+            ";" => (function, constant) = (false, false),
+            _ => {}
+        }
+        before = prev;
+        prev = word;
+    }
+    out
+}
+
+pub(super) struct Cache {
+    path: PathBuf,
+    key: u128,
+}
+
+impl Cache {
+    pub(super) fn new(
+        opts: &Options,
+        map: &crate::srcmap::SrcMap,
+        output: &Path,
+        src: &str,
+        key: &str,
+    ) -> Option<Self> {
+        if opts.no_cache
+            || opts.prefer_minclif
+            || opts.backend.is_none()
+            || opts.opt
+            || opts.test
+            || opts.target != crate::target::Target::X86_64Linux
+            || opts.module_writer.is_some()
+            || map.volatile
+            || !map.included.is_empty()
+            || map.inputs.len() != 1
+            || !map.probes.is_empty()
+            || src.len() < 64 * 1024
+            || src.len() > 16 * 1024 * 1024
+            || std::env::var_os("ZUSTC_NO_LITERAL_CACHE").is_some()
+        {
+            return None;
+        }
+        let mut name = output.as_os_str().to_owned();
+        name.push(".literals");
+        let path = PathBuf::from(name);
+        if map.inputs.contains(&path) {
+            return None;
+        }
+        // Leave any unrelated file or symlink alongside the output alone.
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_FILE as u64 => {
+                let mut bytes = [0; MAGIC.len()];
+                std::fs::File::open(&path)
+                    .and_then(|mut f| f.read_exact(&mut bytes))
+                    .ok()?;
+                if bytes != MAGIC {
+                    return None;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return None,
+        }
+        Some(Self {
+            path,
+            key: u128::from_str_radix(key, 16).ok()?,
+        })
+    }
+
+    pub(super) fn save(
+        &self,
+        src: &str,
+        obj: &[u8],
+        sites: &FxMap<(u32, u32), u32>,
+        spots: &[(u32, u32, usize)],
+    ) {
+        if spots.is_empty()
+            || obj.len() > MAX_OBJECT
+            || spots.len() > (MAX_FILE - obj.len() - 80) / 10
+        {
+            return;
+        }
+        // A missed materialization in any instance rules out that
+        // position in all of them, including other forked workers.
+        let invalid: super::FxSet<_> = spots
+            .iter()
+            .filter(|s| s.2 == usize::MAX)
+            .map(|s| (s.0, s.1))
+            .collect();
+        let mut lines = vec![0];
+        lines.extend(memchr::memchr_iter(b'\n', src.as_bytes()).map(|i| i + 1));
+        let mut records = Vec::new();
+        for &(line, col, code) in spots {
+            if invalid.contains(&(line, col)) {
+                continue;
+            }
+            let Some(&value) = sites.get(&(line, col)) else {
+                return;
+            };
+            if !obj
+                .get(code..)
+                .is_some_and(|b| b.starts_with(&value.to_le_bytes()))
+            {
+                return;
+            }
+            let Some(base) = lines.get((line as usize).wrapping_sub(1)) else {
+                return;
+            };
+            let end = lines.get(line as usize).map_or(src.len(), |end| end - 1);
+            let Some((raw_col, n)) = operand(&src[*base..end]) else {
+                return;
+            };
+            if n != value {
+                return;
+            }
+            let pos = base + raw_col;
+            let tail = &src[pos..];
+            let n = tail.bytes().take_while(u8::is_ascii_digit).count();
+            if n == 0 || n > 2 || tail[..n].parse::<u32>() != Ok(value) {
+                return;
+            }
+            records.push((pos as u32, code as u32, n as u8, value as u8));
+        }
+        if records.is_empty() {
+            return;
+        }
+        records.sort_unstable();
+        let mut b = Vec::with_capacity(obj.len() + records.len() * 10 + 80);
+        b.extend_from_slice(MAGIC);
+        b.extend_from_slice(&[0; 16]);
+        b.extend_from_slice(&self.key.to_le_bytes());
+        b.extend_from_slice(&text_key(src.as_bytes()).to_le_bytes());
+        b.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        for (at, code, n, v) in records {
+            b.extend_from_slice(&at.to_le_bytes());
+            b.extend_from_slice(&code.to_le_bytes());
+            b.extend([n, v]);
+        }
+        b.extend_from_slice(obj);
+        let sum = text_key(&b[MAGIC.len() + 16..]);
+        b[MAGIC.len()..MAGIC.len() + 16].copy_from_slice(&sum.to_le_bytes());
+        let _ = crate::fsw::write(&self.path, b);
+    }
+
+    /// Restore the small decimal tokens in a copy of the new source,
+    /// requiring the complete key of the previous input. Offsets in the
+    /// rest of the line and file cannot move.
+    fn read<'a>(&self, src: &str, data: &'a mut [u8]) -> Option<&'a [u8]> {
+        let (header, bytes) = data.split_at_mut_checked(MAGIC.len() + 16)?;
+        if header.strip_prefix(MAGIC)? != text_key(bytes).to_le_bytes() {
+            return None;
+        }
+        let (head, rest) = bytes.split_at_mut_checked(36)?;
+        if head[..16] != self.key.to_le_bytes() {
+            return None;
+        }
+        let n = u32::from_le_bytes(head[32..].try_into().ok()?) as usize;
+        let (records, obj) = rest.split_at_mut_checked(n.checked_mul(10)?)?;
+        if n == 0 || obj.len() > MAX_OBJECT || !obj.starts_with(b"\x7fELF") {
+            return None;
+        }
+        let mut original = src.as_bytes().to_vec();
+        for r in records.chunks_exact(10) {
+            let start = u32::from_le_bytes(r[..4].try_into().ok()?) as usize;
+            let at = u32::from_le_bytes(r[4..8].try_into().ok()?) as usize;
+            let (n, old) = (r[8] as usize, r[9]);
+            let new = src.as_bytes().get(start..)?.get(..n)?;
+            if !matches!(n, 1 | 2)
+                || old >= if n == 1 { 10 } else { 100 }
+                || !new.iter().all(u8::is_ascii_digit)
+            {
+                return None;
+            }
+            let value = new.iter().fold(0, |v, c| v * 10 + (c - b'0'));
+            let imm = obj.get_mut(at..)?.get_mut(..4)?;
+            if imm != (old as u32).to_le_bytes() {
+                return None;
+            }
+            if old == value {
+                continue;
+            }
+            imm.copy_from_slice(&(value as u32).to_le_bytes());
+            if n == 2 {
+                original[start] = b'0' + old / 10;
+            }
+            original[start + n - 1] = b'0' + old % 10;
+        }
+        (head[16..32] == text_key(&original).to_le_bytes()).then_some(obj)
+    }
+
+    pub(super) fn update(
+        &self,
+        src: &str,
+        opts: &Options,
+        output: &Path,
+    ) -> Option<R<BuildReport>> {
+        if std::env::var_os("ZUSTC_NO_STAMP").is_some() {
+            return None;
+        }
+        let file = std::fs::File::open(&self.path).ok()?;
+        let mut data =
+            Vec::with_capacity(file.metadata().ok()?.len().min(MAX_FILE as u64) as usize);
+        file.take(MAX_FILE as u64 + 1).read_to_end(&mut data).ok()?;
+        if data.len() > MAX_FILE {
+            return None;
+        }
+        let obj = self.read(src, &mut data)?;
+        let mut name = output.as_os_str().to_owned();
+        name.push(".o");
+        let object = PathBuf::from(name);
+        Some((|| {
+            crate::fsw::write(&object, obj).map_err(|e| e.to_string())?;
+            let linked = opts.link(&[&object], output);
+            if !opts.keep_obj {
+                let _ = std::fs::remove_file(&object);
+            }
+            let linker = linked?;
+            if opts.time {
+                eprintln!("  edit: reused object with integer literals ({linker})");
+            }
+            Ok(BuildReport {
+                linked: true,
+                object_bytes: obj.len(),
+                ..BuildReport::default()
+            })
+        })())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidates_require_runtime_source_tokens() {
+        let raw = r##"
+fn f(v: i32) {
+    let mut x: i32 = 12;
+    x * v + 3
+    Expr::A => v.foo(8),
+    /* let skipped = 1;
+    let skipped = 2;
+    */
+    let s = r#"
+    let skipped = 3;
+    "#;
+    let extent = [0;
+    4];
+    let y = const {
+        let skipped = 5;
+        3
+    };
+    invoke!({
+        let skipped = 6;
+    });
+    let long = 100;
+    let suffix = 7u8;
+    let divide = v / 7;
+    let hidden = 6;
+}
+const fn c() {
+    let skipped = 8;
+}
+macro_rules! m { () => {
+    fn g() {
+        let skipped = 9;
+    }
+}}
+"##;
+        let prepared = raw
+            .replace("Expr::", "m__Expr::")
+            .replace("let hidden", "let other");
+        let sites = candidates(raw, &prepared);
+        assert_eq!(sites.len(), 3, "{sites:?}");
+        for (line, value) in [(3, 12), (4, 3), (5, 8)] {
+            let text = prepared.lines().nth(line as usize - 1).unwrap();
+            let col = text.rfind(&value.to_string()).unwrap() as u32 + 1;
+            assert_eq!(sites.get(&(line, col)), Some(&value));
+        }
+    }
+
+    #[test]
+    fn edits_require_all_instances_and_the_complete_previous_source() {
+        let source = "fn f() {\n    let x = 10;\n    let y = 3;\n}\n";
+        let sites = candidates(source, source);
+        let path = std::env::temp_dir().join(format!("zust-literals-test-{}", std::process::id()));
+        let cache = Cache {
+            path: path.clone(),
+            key: 17,
+        };
+        let bytes = b"\x7fELF\x0a\0\0\0\x0a\0\0\0\x03\0\0\0";
+        cache.save(
+            source,
+            bytes,
+            &sites,
+            &[(2, 13, 4), (2, 13, 8), (3, 13, 12), (3, 13, usize::MAX)],
+        );
+        let data = std::fs::read(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let edited = source.replace("10", "05");
+        let mut copy = data.clone();
+        assert_eq!(
+            cache.read(&edited, &mut copy).unwrap(),
+            b"\x7fELF\x05\0\0\0\x05\0\0\0\x03\0\0\0"
+        );
+        for invalid in [
+            source.replace("10", "1"),
+            source.replace("10", "1;"),
+            source.replace("10", "2u"),
+            source.replace("3;", "4;"),
+            source.replace('x', "y"),
+            source.replace("10", "3π"),
+        ] {
+            assert!(
+                cache.read(&invalid, &mut data.clone()).is_none(),
+                "{invalid:?}"
+            );
+        }
+        let other = Cache { path: cache.path.clone(), key: 18 };
+        assert!(other.read(&edited, &mut data.clone()).is_none());
+        for i in 0..data.len() {
+            assert!(cache.read(&edited, &mut data[..i].to_vec()).is_none());
+            let mut broken = data.clone();
+            broken[i] ^= 1;
+            assert!(cache.read(&edited, &mut broken).is_none());
+        }
+    }
+}
