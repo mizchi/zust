@@ -39,12 +39,15 @@ pub(super) fn save(s: &mut Session, src: &str, a: &Analysis) {
     if s.prog_path.is_none() || !enabled(s, src) || s.root_file.is_none() {
         return;
     }
-    if let Some(bytes) = record(src, a) {
+    if let Some(bytes) = record::<false>(src, a) {
         s.put(key(s), bytes);
     }
 }
 
-pub(super) fn record(src: &str, a: &Analysis) -> Option<Vec<u8>> {
+/// Only the compressed body image uses relative coordinates. Keep the
+/// standalone check table directly searchable as before.
+pub(super) fn record<const RELATIVE: bool>(src: &str, a: &Analysis) -> Option<Vec<u8>> {
+    let (mut previous, mut index) = (0, 0);
     let mut bytes = vec![0; 16];
     bytes.extend_from_slice(&text_key(src.as_bytes()).to_le_bytes());
     bytes.extend_from_slice(&(src.len() as u32).to_le_bytes());
@@ -105,12 +108,22 @@ pub(super) fn record(src: &str, a: &Analysis) -> Option<Vec<u8>> {
                 }
             }
         }
-        bytes.extend_from_slice(&(start as u32).to_le_bytes());
-        bytes.extend_from_slice(&((start + line.len() + 1) as u32).to_le_bytes());
+        let pos = start as u32;
+        let mut at = (start + line.len() + 1) as u32;
+        let (mut offset, mut item) = (pos, i);
+        if RELATIVE {
+            // Signature order need not be source order.
+            offset = pos.wrapping_sub(previous);
+            at -= pos;
+            item = i.wrapping_sub(index);
+            (previous, index) = (pos, i);
+        }
+        bytes.extend_from_slice(&offset.to_le_bytes());
+        bytes.extend_from_slice(&at.to_le_bytes());
         bytes.extend_from_slice(&args);
         bytes.push(ret);
         bytes.push(u8::from(direct));
-        bytes.extend_from_slice(&i.to_le_bytes());
+        bytes.extend_from_slice(&item.to_le_bytes());
     }
     if bytes.len() > 36 && independent_file(src) {
         let sum = text_key(&bytes[16..]);
@@ -246,10 +259,11 @@ fn word(b: &[u8]) -> usize {
 pub(super) struct Edit<'a> {
     pub item: usize,
     pub text: &'a str,
+    pub original: String,
     unit: String,
 }
 
-pub(super) fn insertion<'a>(bytes: &[u8], src: &'a str, checked: impl Fn(&str) -> bool) -> Option<Edit<'a>> {
+pub(super) fn insertion<'a, const RELATIVE: bool>(bytes: &[u8], src: &'a str, checked: impl Fn(&str) -> bool) -> Option<Edit<'a>> {
     let (head, rows) = bytes.split_at_checked(36)?;
     let len = word(&head[32..]);
     let delta = src.len().checked_sub(len)?;
@@ -259,8 +273,17 @@ pub(super) fn insertion<'a>(bytes: &[u8], src: &'a str, checked: impl Fn(&str) -
     // Reject ambiguous edits cheaply. The digest of *all* remaining
     // bytes and the caller's success key establish which cut is valid.
     let mut candidates = 0;
+    let (mut position, mut index) = (0u32, 0u32);
     for row in rows.chunks_exact(ROW) {
-        let (start, at) = (word(row), word(&row[4..]));
+        let (mut start, mut at) = (word(row), word(&row[4..]));
+        let mut item = word(&row[ROW - 4..]);
+        if RELATIVE {
+            position = position.wrapping_add(start as u32);
+            index = index.wrapping_add(item as u32);
+            start = position as usize;
+            at = start.checked_add(at)?;
+            item = index as usize;
+        }
         if at > len || src.as_bytes().get(at + delta - 1) != Some(&b'\n') { continue; }
         let Some(add) = src.get(at..at + delta) else { continue };
         if !add.trim_start().starts_with("if") { continue; }
@@ -277,7 +300,7 @@ pub(super) fn insertion<'a>(bytes: &[u8], src: &'a str, checked: impl Fn(&str) -
         {
             return None;
         }
-        return Some(Edit { item: word(&row[ROW - 4..]), text: add, unit: prefix(header.trim_end(), add, row)? });
+        return Some(Edit { item, text: add, unit: prefix(header.trim_end(), add, row)?, original: old });
     }
     None
 }
@@ -287,7 +310,7 @@ impl Session {
     /// original success key, including all CLI and environment inputs.
     pub fn standalone_prefix_hit(&self, src: &str, checked: impl Fn(&str) -> bool) -> bool {
         if !enabled(self, src) { return false; }
-        let Some(edit) = self.disk.get(key(self)).and_then(|data| insertion(data, src, checked)) else { return false };
+        let Some(edit) = self.disk.get(key(self)).and_then(|data| insertion::<false>(data, src, checked)) else { return false };
         self.valid_entry(&edit)
     }
 

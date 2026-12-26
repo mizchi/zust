@@ -19,9 +19,9 @@ pub enum TokKind {
 }
 
 #[derive(Clone, Debug)]
-pub struct Tok {
+pub struct Tok<T = String> {
     pub kind: TokKind,
-    pub text: String,
+    pub text: T,
     /// Whether another punctuation character immediately follows (for assembling `>>` / `::` / `->`). On an
     /// identifier: a raw one, whose text is its name without the `r#` (unraw, is_raw)
     pub joint: bool,
@@ -30,7 +30,11 @@ pub struct Tok {
     pub lo: u32,
 }
 
-impl Tok {
+// The parser only needs tokens until it has built the owned AST.
+// Public tokenize callers and stored macro input still own their text.
+type ParseTok<'a> = Tok<std::borrow::Cow<'a, str>>;
+
+impl<T> Tok<T> {
     /// A raw identifier whose text is its name without the `r#` (unraw): a macro's text spells it with it
     /// (`stringify!(r#foo)` is "r#foo")
     pub fn is_raw(&self) -> bool {
@@ -127,10 +131,13 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
     tokenize_source(src, false)
 }
 
-fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
+fn tokenize_source<'a, T>(src: &'a str, fragment: bool) -> Result<Vec<Tok<T>>, String>
+where
+    T: From<&'a str> + From<String> + std::ops::Deref<Target = str>,
+{
     let b = src.as_bytes();
     let ascii = src.is_ascii();
-    let mut out: Vec<Tok> = Vec::new();
+    let mut out: Vec<Tok<T>> = Vec::with_capacity((src.len() / 3).min(512));
     let mut raws: Vec<usize> = Vec::new();
     let mut i = 0;
     let mut line: u32 = 1;
@@ -328,7 +335,7 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
                     } else {
                         if n != b'.' && !(n == b'_' || n.is_ascii_alphabetic()) {
                             // A tuple index can follow a dot, but a range ends in two joined dots.
-                            let is_dot = |t: &Tok| t.kind == TokKind::Punct && t.text == ".";
+                            let is_dot = |t: &Tok<T>| t.kind == TokKind::Punct && &*t.text == ".";
                             let after_dot = out.last().is_some_and(is_dot)
                                 && !(out.len() >= 2 && is_dot(&out[out.len() - 2]) && out[out.len() - 2].joint);
                             if !after_dot {
@@ -414,7 +421,7 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
             return Err(format!("{tline}:{}: unexpected character {ch:?}", col + 1));
         }
         let joint = kind == TokKind::Punct && i < b.len() && is_punct_byte(b[i]);
-        out.push(Tok { kind: kind, text: src[start..i].to_string(), joint: joint, line: tline, col: col, lo: start as u32 });
+        out.push(Tok { kind: kind, text: T::from(&src[start..i]), joint: joint, line: tline, col: col, lo: start as u32 });
     }
     // (`r#foo` is the name `foo`: only a keyword's raw form, `r#struct`, stays marked as one. Afterwards, so that the
     // other tokens take no test for it)
@@ -427,11 +434,11 @@ fn tokenize_source(src: &str, fragment: bool) -> Result<Vec<Tok>, String> {
 /// The raw identifiers at `raws` (token indices) without their `r#`, but a keyword's (raw_kept)
 #[cold]
 #[inline(never)]
-fn unraw(out: &mut [Tok], raws: &[usize]) {
+fn unraw<T: From<String> + std::ops::Deref<Target = str>>(out: &mut [Tok<T>], raws: &[usize]) {
     for &k in raws {
         if let Some(t) = out.get_mut(k) {
             if let Some(n) = t.text.strip_prefix("r#").filter(|n| !raw_kept(n)) {
-                t.text = n.to_string();
+                t.text = n.to_string().into();
                 t.joint = true;
             }
         }
@@ -468,9 +475,9 @@ fn reserved_raw(src: &str, i: usize) -> Option<&str> {
 /// `'r#break` is a name where a label goes, `'break` a keyword
 #[cold]
 #[inline(never)]
-fn raw_lifetime(out: &mut Vec<Tok>, src: &str, start: usize, end: usize, line: u32, col: u32) {
+fn raw_lifetime<T: From<String>>(out: &mut Vec<Tok<T>>, src: &str, start: usize, end: usize, line: u32, col: u32) {
     let text = format!("'{}", &src[start + 3..end]);
-    out.push(Tok { kind: TokKind::Lifetime, text, joint: true, line, col, lo: start as u32 });
+    out.push(Tok { kind: TokKind::Lifetime, text: text.into(), joint: true, line, col, lo: start as u32 });
 }
 
 /// Rust's white space characters other than ASCII (and the vertical tab / form feed)
@@ -957,13 +964,13 @@ fn erase_elidable_binder(seg: &mut Seg, lts: &[String]) {
 /// where_clause's E0261 of a predicate whose type (tokens ty) declares lifetimes in a binder of its own (`dyn
 /// for<'a> ..`, `for<'a> fn(..)`) that its bounds (tokens bs) use outside any binder that declares them: neither the
 /// predicate's (`binder`), the item's (g), nor one within the bounds (`: for<'a> Tr<'a>`)
-fn binder_scope_error(ty: &[Tok], bs: &[Tok], binder: &[GArg], g: &Generics) -> Option<String> {
-    let is_lt = |t: &Tok| t.text.len() > 1 && t.text.starts_with('\'') && !t.text.ends_with('\'');
-    let binders_in = |ts: &[Tok]| -> Vec<String> {
+fn binder_scope_error(ty: &[ParseTok<'_>], bs: &[ParseTok<'_>], binder: &[GArg], g: &Generics) -> Option<String> {
+    let is_lt = |t: &ParseTok<'_>| t.text.len() > 1 && t.text.starts_with('\'') && !t.text.ends_with('\'');
+    let binders_in = |ts: &[ParseTok<'_>]| -> Vec<String> {
         let mut out = vec![];
         for (k, t) in ts.iter().enumerate() {
             if t.text == "for" && ts.get(k + 1).is_some_and(|x| x.text == "<") {
-                out.extend(ts[k + 2..].iter().take_while(|x| x.text != ">").filter(|x| is_lt(x)).map(|x| x.text.clone()));
+                out.extend(ts[k + 2..].iter().take_while(|x| x.text != ">").filter(|x| is_lt(x)).map(|x| x.text.to_string()));
             }
         }
         out
@@ -980,7 +987,7 @@ fn binder_scope_error(ty: &[Tok], bs: &[Tok], binder: &[GArg], g: &Generics) -> 
             || binder.iter().any(|a| matches!(a, GArg::Lifetime(x) if x == l))
             || g.params.iter().any(|p| matches!(p, GParam::Lifetime(x) if x == l))
     };
-    let t = bs.iter().find(|t| is_lt(t) && nested.contains(&t.text) && !declared(&t.text))?;
+    let t = bs.iter().find(|t| is_lt(t) && nested.iter().any(|n| n == &*t.text) && !declared(&t.text))?;
     Some(format!("{}:{}: use of undeclared lifetime name `{}` (E0261)", t.line, t.col + 1, t.text))
 }
 
@@ -1372,7 +1379,7 @@ pub struct Parser<'a> {
     /// A macro may capture syntax and discard it. Name resolution, type checks and
     /// contextual diagnostics only apply when the transcriber emits that syntax.
     fragment: bool,
-    toks: Vec<Tok>,
+    toks: Vec<ParseTok<'a>>,
     i: usize,
     init_text: String,
     /// The base of positions (when re-reading a macro's arguments, the position of the start of that text; at line 0, no shift)
@@ -1421,13 +1428,17 @@ type R<T> = Result<T, String>;
 /// joint: a token apart from the next by one space, a joint punctuation's next and a group's contents not (as
 /// proc_macro2's Display)
 pub fn join_tokens(toks: &[Tok], after: Option<&Tok>) -> String {
+    join_text(toks, after)
+}
+
+fn join_text<T: std::ops::Deref<Target = str>>(toks: &[Tok<T>], after: Option<&Tok<T>>) -> String {
     let mut s = String::new();
     let mut prev_joint = true;
     let mut prev_open = false;
     for (k, t) in toks.iter().enumerate() {
         if t.kind == TokKind::Close {
             // (`{ .. }` has a space on both sides of the contents: same as proc_macro2)
-            if t.text == "}" && !prev_open {
+            if &*t.text == "}" && !prev_open {
                 s.push(' ');
             }
             s.push_str(&t.text);
@@ -1446,7 +1457,7 @@ pub fn join_tokens(toks: &[Tok], after: Option<&Tok>) -> String {
         // (a punctuation is Joint when the next token is punctuation too (`,` is not joined); a lifetime is one token)
         prev_joint = t.kind == TokKind::Punct
             && t.joint
-            && toks.get(k + 1).or(if k + 1 == toks.len() { after } else { None }).is_some_and(|n| n.kind == TokKind::Punct && n.text != ",");
+            && toks.get(k + 1).or(if k + 1 == toks.len() { after } else { None }).is_some_and(|n| n.kind == TokKind::Punct && &*n.text != ",");
     }
     s
 }
@@ -1544,7 +1555,7 @@ fn parse_file_recording(
 /// End offsets of statements starting at the given source offsets. Tokenize the source
 /// once, and parse each statement with a fresh fragment context.
 pub fn statement_ends(src: &str, starts: impl IntoIterator<Item = usize>) -> R<Vec<Option<usize>>> {
-    let mut toks = tokenize(src)?;
+    let mut toks = tokenize_source(src, false)?;
     Ok(starts.into_iter().map(|start| {
         let i = toks.partition_point(|tok| (tok.lo as usize) < start);
         let mut p = Parser { label_errors: None, parens: None, closure_ranges: None, macro_spans: None, fragment: true, toks: std::mem::take(&mut toks), i, init_text: String::new(), base: Pos::default(), async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
@@ -1560,13 +1571,16 @@ pub fn statement_ends(src: &str, starts: impl IntoIterator<Item = usize>) -> R<V
 
 /// Reuse the lexer output across statement captures in one macro argument list.
 pub(crate) struct MacroStatements {
-    toks: Vec<Tok>,
+    toks: Vec<ParseTok<'static>>,
     len: usize,
 }
 
 impl MacroStatements {
     pub(crate) fn new(src: &str) -> Option<Self> {
-        Some(Self { toks: tokenize_source(src, true).ok()?, len: src.len() })
+        let toks = tokenize_source::<String>(src, true).ok()?.into_iter().map(|t| Tok {
+            text: t.text.into(), kind: t.kind, joint: t.joint, line: t.line, col: t.col, lo: t.lo,
+        }).collect();
+        Some(Self { toks, len: src.len() })
     }
 
     pub(crate) fn statement_end(&mut self, start: usize) -> Option<usize> {
@@ -1644,7 +1658,7 @@ pub(crate) fn parse_expr_with_closure_ranges(src: &str) -> R<(Expr, Vec<ClosureR
 }
 
 fn parse_recording_closures(src: &str, base: Pos, fragment: bool, allow_struct: bool, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>, closure_ranges: Option<&mut Vec<ClosureRange>>) -> R<Expr> {
-    let toks = tokenize(src)?;
+    let toks = tokenize_source(src, false)?;
     let mut p = Parser { label_errors: None, parens: None, closure_ranges, macro_spans, fragment, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
     let e = p.expr(allow_struct)?;
     if p.i < p.toks.len() {
@@ -1664,7 +1678,7 @@ pub fn parse_pat_guard_at(src: &str, base: Pos) -> Option<(Pat, Option<Expr>)> {
 }
 
 pub(crate) fn parse_pat_guard_at_with_spans(src: &str, base: Pos, macro_spans: Option<(&crate::macro_spans::MacroSpans, usize)>) -> Option<(Pat, Option<Expr>)> {
-    let toks = tokenize(src).ok()?;
+    let toks = tokenize_source(src, false).ok()?;
     let mut p = Parser { label_errors: None, parens: None, closure_ranges: None, macro_spans, fragment: false, toks: toks, i: 0, init_text: String::new(), base, async_on: false, in_async: false, in_extern: false, trait_member: false, deferred: None, struct_rests: Vec::new(), in_const: false, no_dup_check: false, gdefaults: Vec::new(), outer_bounds: 0, in_params: false, hr_frames: Vec::new(), pred_binder: false, relaxed_seen: false, in_body: 0 };
     // The first token must be valid at the start of a `pat` macro fragment.
     if p.is_punct("..=") {
@@ -1680,7 +1694,7 @@ pub(crate) fn parse_pat_guard_at_with_spans(src: &str, base: Pos, macro_spans: O
     Some((pat, guard))
 }
 
-impl Parser<'_> {
+impl<'src> Parser<'src> {
     /// E0582: a lifetime a binder (`for<'a>`) declares that the bound's result (`-> T`) or an associated type's binding
     /// (`Item = T`) names, but not its inputs (`Fn(..)`'s parameters, the trait's arguments): no type can be it
     fn hr_output_check(&self, binder: &[GArg], p: &Path, at: usize, self_ty: Option<&Ty>) -> R<()> {
@@ -1740,7 +1754,7 @@ impl Parser<'_> {
     fn at_end(&self) -> bool {
         self.i >= self.toks.len()
     }
-    fn tok(&self, k: usize) -> Option<&Tok> {
+    fn tok(&self, k: usize) -> Option<&ParseTok<'src>> {
         self.toks.get(self.i + k)
     }
     fn is_ident(&self, s: &str) -> bool {
@@ -1791,7 +1805,7 @@ impl Parser<'_> {
                 let begins = match t.kind {
                     TokKind::Ident | TokKind::Lit | TokKind::Lifetime | TokKind::Open => true,
                     TokKind::Close => t.text == "}",
-                    TokKind::Punct => matches!(t.text.as_str(), "-" | "!" | "*" | "&" | "|" | "||" | ".." | "<" | "::" | "&&"),
+                    TokKind::Punct => matches!(t.text.as_ref(), "-" | "!" | "*" | "&" | "|" | "||" | ".." | "<" | "::" | "&&"),
                 };
                 if p.line < t.line && begins && !p.text.contains('\n') {
                     let pos = self.shift(p.line, p.col + p.text.chars().count() as u32);
@@ -1836,11 +1850,11 @@ impl Parser<'_> {
     fn decl_ident(&mut self) -> R<String> {
         if let Some(t) = self.tok(0).filter(|t| t.kind == TokKind::Ident) {
             if reserved_kw(&t.text, true) {
-                let k = t.text.clone();
+                let k = t.text.to_string();
                 return Err(self.err_plain(&format!("expected identifier, found keyword `{k}`")));
             }
             if unused_kw(&t.text) {
-                let k = t.text.clone();
+                let k = t.text.to_string();
                 return Err(self.err_plain(&format!("expected identifier, found reserved keyword `{k}`")));
             }
         }
@@ -1849,7 +1863,7 @@ impl Parser<'_> {
     fn ident(&mut self) -> R<String> {
         match self.tok(0) {
             Some(t) if t.kind == TokKind::Ident => {
-                let s = t.text.clone();
+                let s = t.text.to_string();
                 self.i += 1;
                 Ok(s)
             }
@@ -1966,7 +1980,7 @@ impl Parser<'_> {
     /// The text of tokens a..b (same as proc_macro2's Display: one space between tokens, none after a Joint punctuation,
     /// brackets enclose their contents tightly)
     fn tokens_text(&self, a: usize, b: usize) -> String {
-        join_tokens(&self.toks[a..b.min(self.toks.len())], self.toks.get(b))
+        join_text(&self.toks[a..b.min(self.toks.len())], self.toks.get(b))
     }
 
     fn attr(&mut self) -> R<String> {
@@ -2031,7 +2045,7 @@ impl Parser<'_> {
         if !t.joint && keyword_lifetime(&t.text[1..]) {
             return Err(self.err_plain("lifetimes cannot use keyword names"));
         }
-        let s = t.text.clone();
+        let s = t.text.to_string();
         self.i += 1;
         Ok(s)
     }
@@ -2155,7 +2169,7 @@ impl Parser<'_> {
         let mut k = 1;
         while let Some(t) = self.tok(k) {
             if t.kind == TokKind::Punct {
-                match t.text.as_str() {
+                match t.text.as_ref() {
                     "<" => depth += 1,
                     ">" if !(k > 0 && self.toks[self.i + k - 1].text == "-" && self.toks[self.i + k - 1].joint) => {
                         depth -= 1;
@@ -2173,7 +2187,7 @@ impl Parser<'_> {
                 while braces > 0 {
                     k += 1;
                     let Some(token) = self.tok(k) else { return false };
-                    match token.text.as_str() {
+                    match token.text.as_ref() {
                         "{" => braces += 1,
                         "}" => braces -= 1,
                         _ => {}
@@ -2203,7 +2217,7 @@ impl Parser<'_> {
         // is. Kept for `::crate` / `::self` / `::super`, which are errors (E0433). One name, `::f()` (2015: the crate
         // root's), is the item `f`, which is where the flattened program has it)
         let leading_colon = self.eat_punct("::");
-        let global = leading_colon && self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "crate" | "self" | "super" | "Self"));
+        let global = leading_colon && self.tok(0).is_some_and(|t| matches!(t.text.as_ref(), "crate" | "self" | "super" | "Self"));
         let mut segs = Vec::new();
         loop {
             let st = self.i;
@@ -3015,13 +3029,13 @@ impl Parser<'_> {
         }
         if self.eat_punct("-") {
             let lp = self.pos();
-            let t = self.tok(0).ok_or_else(|| self.err("expected a literal"))?.text.clone();
+            let t = self.tok(0).ok_or_else(|| self.err("expected a literal"))?.text.to_string();
             self.check_literal_suffix(&t)?;
             self.i += 1;
             return Ok(Expr::Unary("-".to_string(), Box::new(Expr::Lit(t, lp)), Span { start: p0, at: p0 }));
         }
         if self.tok(0).is_some_and(|t| t.kind == TokKind::Lit) {
-            let t = self.toks[self.i].text.clone();
+            let t = self.toks[self.i].text.to_string();
             self.check_literal_suffix(&t)?;
             self.i += 1;
             return Ok(Expr::Lit(t, p0));
@@ -3036,7 +3050,7 @@ impl Parser<'_> {
             return Err(self.err("only `char` and numeric types are allowed in range patterns"));
         }
         if !self.fragment && hi.is_some()
-            && self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "+" | "-" | "*" | "/" | "%" | "^"))
+            && self.tok(0).is_some_and(|t| matches!(t.text.as_ref(), "+" | "-" | "*" | "/" | "%" | "^"))
         {
             return Err(self.err_plain("expected a pattern range bound, found an expression"));
         }
@@ -3127,7 +3141,7 @@ impl Parser<'_> {
             if v.len() == 1 && !comma && !matches!(v[0], Pat::Rest) {
                 let pattern = v.pop().unwrap();
                 if self.parens.is_some() {
-                    let prev = |n| open.checked_sub(n).map_or("", |i| self.toks[i].text.as_str());
+                    let prev = |n| open.checked_sub(n).map_or("", |i| self.toks[i].text.as_ref());
                     // A second enclosing group keeps an or-pattern grouped even if the
                     // outer parentheses are dropped. Separate groups on each side of | do not.
                     let nested = matches!(pattern, Pat::Or(..)) && self.toks[open + 1].text == "(" && self.toks[self.i - 2].text == ")"
@@ -3162,7 +3176,7 @@ impl Parser<'_> {
         // (`true` / `false` are literal patterns)
         if (self.is_ident("true") || self.is_ident("false")) && !self.punct_at(1, "::") {
             let lp = self.pos();
-            let t = self.toks[self.i].text.clone();
+            let t = self.toks[self.i].text.to_string();
             self.i += 1;
             return Ok(Pat::Lit(Box::new(Expr::Lit(t, lp))));
         }
@@ -3221,7 +3235,7 @@ impl Parser<'_> {
                     Some(t) if t.kind == TokKind::Lit && !r && !m && self.punct_at(1, ":")
                         && t.text.as_bytes()[0].is_ascii_digit() =>
                     {
-                        let name = t.text.clone();
+                        let name = t.text.to_string();
                         self.i += 1;
                         name
                     }
@@ -3349,7 +3363,7 @@ impl Parser<'_> {
             None => false,
             Some(t) => match t.kind {
                 TokKind::Close => false,
-                TokKind::Punct => matches!(t.text.as_str(), "-" | "*" | "!" | "&" | "|" | "<" | ":")
+                TokKind::Punct => matches!(t.text.as_ref(), "-" | "*" | "!" | "&" | "|" | "<" | ":")
                     || self.fragment && t.text == "#",
                 // (`{` too: `(1..{ 2 })`; the callers do not take it where a block follows (`for i in 0.. {`))
                 TokKind::Open => true,
@@ -3389,7 +3403,7 @@ impl Parser<'_> {
         if t.kind != TokKind::Punct {
             return None;
         }
-        let op = match t.text.as_str() {
+        let op = match t.text.as_ref() {
             "|" if t.joint && self.punct_at(1, "|") => return Some(("||", 3)),
             "&" if t.joint && self.punct_at(1, "&") => return Some(("&&", 4)),
             "=" if t.joint && self.punct_at(1, "=") => return Some(("==", 5)),
@@ -3500,7 +3514,7 @@ impl Parser<'_> {
         }
         if self.is_punct("-") || self.is_punct("!") || (self.is_punct("*") && !self.punct_at(0, "*=")) {
             let p0 = self.pos();
-            let op = self.toks[self.i].text.clone();
+            let op = self.toks[self.i].text.to_string();
             self.i += 1;
             let e = self.unary_expr(ss)?;
             return Ok(Expr::Unary(op, Box::new(e), Span { start: p0, at: p0 }));
@@ -3605,7 +3619,7 @@ impl Parser<'_> {
                         // (`t.0. 0`: the literal `0.` ends with the next field's dot)
                         if part.is_empty() {
                             if self.tok(0).is_some_and(|n| n.kind == TokKind::Lit && n.text.bytes().all(|c| c.is_ascii_digit())) {
-                                let n = self.toks[self.i].text.clone();
+                                let n = self.toks[self.i].text.to_string();
                                 self.i += 1;
                                 e = Expr::Field(Box::new(e), n, Span { start, at: fpos });
                             }
@@ -3683,14 +3697,14 @@ impl Parser<'_> {
         if self.keyword_label()? {
             // Already diagnosed as a label, so skip the lifetime keyword check.
             self.i += 1;
-            return Ok(Some(self.toks[self.i - 1].text.clone()));
+            return Ok(Some(self.toks[self.i - 1].text.to_string()));
         }
         self.lifetime()
     }
 
     fn label(&mut self) -> Option<String> {
         if self.tok(0).is_some_and(|t| t.kind == TokKind::Lifetime) && self.punct_at(1, ":") && !self.punct_at(1, "::") {
-            let l = self.toks[self.i].text.clone();
+            let l = self.toks[self.i].text.to_string();
             self.i += 2;
             return Some(l);
         }
@@ -3826,13 +3840,13 @@ impl Parser<'_> {
         let mut depth = 0i32;
         let mut start = from + 1;
         for k in from + 1..end {
-            match self.toks[k].text.as_str() {
+            match self.toks[k].text.as_ref() {
                 "<" => depth += 1,
                 ">" => depth -= 1,
                 ">>" => depth -= 2,
                 "," if depth == 0 => start = k + 1,
                 ":" if depth == 0 => {
-                    let empty = self.toks.get(k + 1).is_none_or(|t| matches!(t.text.as_str(), "," | ";" | "{" | "(")) || k + 1 >= end;
+                    let empty = self.toks.get(k + 1).is_none_or(|t| matches!(t.text.as_ref(), "," | ";" | "{" | "(")) || k + 1 >= end;
                     let names = self.toks[start..k].iter().any(|t| t.kind == TokKind::Ident && (t.text == "Self" || t.text == n));
                     if empty && names {
                         // (the type as rustc shows it: without the binder, `Self` by the struct's name)
@@ -3843,7 +3857,7 @@ impl Parser<'_> {
                             }
                             a += 1;
                         }
-                        let shown: Vec<String> = self.toks[a.min(k)..k].iter().map(|t| if t.text == "Self" { n.to_string() } else { t.text.clone() }).collect();
+                        let shown: Vec<String> = self.toks[a.min(k)..k].iter().map(|t| if t.text == "Self" { n.to_string() } else { t.text.to_string() }).collect();
                         let shown = norm_tokens(&shown.join(" ")).unwrap_or_else(|| shown.join(" "));
                         self.defer(k, &format!("overflow evaluating whether `{shown}` is well-formed (E0275)"));
                         return;
@@ -3953,7 +3967,7 @@ impl Parser<'_> {
                 let lp = self.pos();
                 self.check_literal_suffix(&t.text)?;
                 self.i += 1;
-                return Ok(Expr::Lit(t.text, lp));
+                return Ok(Expr::Lit(t.text.into_owned(), lp));
             }
             TokKind::Lifetime => {
                 self.keyword_label()?;
@@ -4117,11 +4131,11 @@ impl Parser<'_> {
             TokKind::Close => return Err(self.err("expected an expression")),
             TokKind::Ident => {}
         }
-        match t.text.as_str() {
+        match t.text.as_ref() {
             "true" | "false" => {
                 let lp = self.pos();
                 self.i += 1;
-                return Ok(Expr::Lit(t.text, lp));
+                return Ok(Expr::Lit(t.text.into_owned(), lp));
             }
             "if" => {
                 self.i += 1;
@@ -4152,7 +4166,7 @@ impl Parser<'_> {
                     }
                     let guard = if self.eat_ident("if") { Some(self.expr(true)?) } else { None };
                     if let Err(error) = self.expect_punct("=>") {
-                        if guard.is_none() && self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "+" | "-" | "*" | "/" | "%" | ".")) {
+                        if guard.is_none() && self.tok(0).is_some_and(|t| matches!(t.text.as_ref(), "+" | "-" | "*" | "/" | "%" | ".")) {
                             let t = &self.toks[start];
                             return Err(format!("{}:{}: expected a pattern, found an expression", t.line, t.col + 1));
                         }
@@ -4233,7 +4247,7 @@ impl Parser<'_> {
                 self.i += 1;
                 if let Some(tok) = self.tok(0)
                     && tok.kind == TokKind::Ident
-                    && matches!(tok.text.as_str(), "enum" | "fn" | "impl" | "mod" | "pub" | "static" | "struct" | "trait" | "type" | "use" | "where")
+                    && matches!(tok.text.as_ref(), "enum" | "fn" | "impl" | "mod" | "pub" | "static" | "struct" | "trait" | "type" | "use" | "where")
                 {
                     return Err(self.err_plain(&format!("expected one of `;`, `}}`, or an operator, found keyword `{}`", tok.text)));
                 }
@@ -4279,7 +4293,7 @@ impl Parser<'_> {
                 TokKind::Close => false,
                 // A bare return or break may itself be the operand of a cast.
                 TokKind::Ident if t.text == "as" => false,
-                TokKind::Punct => !matches!(t.text.as_str(), ";" | "," | "=" ) || t.text == "-" || t.text == "!" || t.text == "*" || t.text == "&" || t.text == "|",
+                TokKind::Punct => !matches!(t.text.as_ref(), ";" | "," | "=" ) || t.text == "-" || t.text == "!" || t.text == "*" || t.text == "&" || t.text == "|",
                 _ => true,
             },
         }
@@ -4369,7 +4383,7 @@ impl Parser<'_> {
                 let at = self.pos();
                 let n = match self.tok(0) {
                     Some(t) if t.kind == TokKind::Lit => {
-                        let s = t.text.clone();
+                        let s = t.text.to_string();
                         self.i += 1;
                         s
                     }
@@ -4437,7 +4451,7 @@ impl Parser<'_> {
             // (`let (a, mut b);` / `let (a, b): (T, U);`: a `let` for each name, without a value yet. Only a `let (`
             // is looked at: moving every statement once more costs a copy of it)
             let need = match self.tok(0) {
-                Some(t) if t.kind == TokKind::Ident => match t.text.as_str() {
+                Some(t) if t.kind == TokKind::Ident => match t.text.as_ref() {
                     "loop" | "unsafe" | "const" | "async" => true,
                     "return" => self.peek_is(1, ";") || self.tok(1).is_some_and(|t| t.kind == TokKind::Close),
                     "match" => self.peek_is(1, "(") && self.tok(2).is_some_and(|t| t.kind == TokKind::Close),
@@ -4449,12 +4463,12 @@ impl Parser<'_> {
                 // (`&mut if c { a } else { b }`: a reference has no position of its own, nor has what it borrows here)
                 Some(t) if t.kind == TokKind::Punct && (t.text == "&" || t.text == "&&") => {
                     let k = if self.tok(1).is_some_and(|t| t.kind == TokKind::Ident && t.text == "mut") { 2 } else { 1 };
-                    self.tok(k).is_some_and(|t| t.kind == TokKind::Ident && matches!(t.text.as_str(), "if" | "match" | "loop" | "unsafe" | "while" | "for"))
+                    self.tok(k).is_some_and(|t| t.kind == TokKind::Ident && matches!(t.text.as_ref(), "if" | "match" | "loop" | "unsafe" | "while" | "for"))
                 }
                 // (`{ .. }`, `[]`, `()`, `(return)(..)`)
                 Some(t) if t.kind == TokKind::Open => {
                     t.text == "{"
-                        || self.tok(1).is_some_and(|t| t.kind == TokKind::Close || (t.kind == TokKind::Ident && matches!(t.text.as_str(), "return" | "loop" | "break" | "match" | "unsafe")))
+                        || self.tok(1).is_some_and(|t| t.kind == TokKind::Close || (t.kind == TokKind::Ident && matches!(t.text.as_ref(), "return" | "loop" | "break" | "match" | "unsafe")))
                 }
                 _ => false,
             };
@@ -4519,7 +4533,7 @@ impl Parser<'_> {
         if t.kind != TokKind::Ident {
             return false;
         }
-        match t.text.as_str() {
+        match t.text.as_ref() {
             "fn" | "struct" | "enum" | "trait" | "impl" | "mod" | "use" | "static" | "type" | "extern" => true,
             "union" => self.tok(k + 1).is_some_and(|name| {
                 name.kind == TokKind::Ident && name.text != "as" && (!self.fragment || !reserved_kw(&name.text, true) && !unused_kw(&name.text))
@@ -4681,8 +4695,8 @@ impl Parser<'_> {
         // or `std:io::stdin();` at the colon instead.
         if self.is_punct(":") && !self.is_punct("::") && self.i >= 2 && self.toks[self.i - 2].text == "{"
             && self.toks[self.i - 1].kind == TokKind::Ident && !self.fragment
-            && self.toks[self.i + 1..].iter().find(|t| matches!(t.text.as_str(), "=" | ";" | "," | "}"))
-                .is_some_and(|t| matches!(t.text.as_str(), "," | "}"))
+            && self.toks[self.i + 1..].iter().find(|t| matches!(t.text.as_ref(), "=" | ";" | "," | "}"))
+                .is_some_and(|t| matches!(t.text.as_ref(), "," | "}"))
         {
             let start = &self.toks[self.i - 2];
             return Err(format!("{}:{}: struct literal body without path", start.line, start.col + 1));
@@ -5070,7 +5084,7 @@ impl Parser<'_> {
         let in_params = std::mem::replace(&mut self.in_params, true);
         while !self.is_close() {
             self.attrs()?;
-            if self.tok(0).is_some_and(|t| matches!(t.text.as_str(), "&" | "mut" | "self")) {
+            if self.tok(0).is_some_and(|t| matches!(t.text.as_ref(), "&" | "mut" | "self")) {
                 let save = self.i;
                 let by_ref = if self.eat_punct("&") { Some(self.lifetime()?) } else { None };
                 let mutable = self.eat_ident("mut");
@@ -5383,7 +5397,7 @@ impl Parser<'_> {
                     {
                         "\"Rust\"".to_owned()
                     } else {
-                        abi.clone()
+                        abi.to_string()
                     }
                 } else {
                     String::new()
@@ -5397,7 +5411,7 @@ impl Parser<'_> {
         if t.kind != TokKind::Ident {
             return Err(self.err("expected an item"));
         }
-        let kw = t.text.as_str();
+        let kw = t.text.as_ref();
         let is_union = kw == "union";
         let is_auto = kw == "auto";
         match kw {
@@ -5689,7 +5703,7 @@ impl Parser<'_> {
                             return Err(self.err_plain("imports need to be explicitly named"));
                         }
                     }
-                    match t.text.as_str() {
+                    match t.text.as_ref() {
                         "{" => {
                             prefixes.push(format!("{}{}", prefixes.last().map_or("", String::as_str), path));
                             path.clear();
@@ -5718,7 +5732,7 @@ impl Parser<'_> {
                         if t.text == ":" && !pair {
                             return Err(self.err_plain("expected `::`, found `:`"));
                         }
-                        if !prefixes.is_empty() && !pair && !matches!(t.text.as_str(), "," | "}" | "{" | "*" | ":") {
+                        if !prefixes.is_empty() && !pair && !matches!(t.text.as_ref(), "," | "}" | "{" | "*" | ":") {
                             return Err(self.err_plain(&format!("expected one of `,`, `::`, `as`, or `}}`, found `{}`", t.text)));
                         }
                     }
@@ -5885,7 +5899,7 @@ impl Parser<'_> {
 
 /// E0586: `1..=` / `0..= =` / `X...`, an inclusive range with no end. at: the `..=`'s first token
 #[cold]
-fn no_end_err(toks: &[Tok], at: usize) -> String {
+fn no_end_err(toks: &[ParseTok<'_>], at: usize) -> String {
     match toks.get(at) {
         Some(t) => format!("{}:{}: inclusive range with no end (E0586)", t.line, t.col + 1),
         None => "inclusive range with no end (E0586)".to_string(),
@@ -5894,20 +5908,20 @@ fn no_end_err(toks: &[Tok], at: usize) -> String {
 
 /// E0229: `<I as Foo<A = Bar>>::A`, `where T<Bogus = Foo>: A`, an associated item's constraint where a path names a
 /// type, or a trait it is not a bound of. st: the path's first token
-fn constraint_check(toks: &[Tok], p: &Path, st: usize) -> R<()> {
+fn constraint_check(toks: &[ParseTok<'_>], p: &Path, st: usize) -> R<()> {
     if let Some(name) = p.segs.iter().flat_map(|s| &s.args).find_map(|a| match a {
         GArg::Bind(name, _) => Some(name),
         _ => None,
     }) {
         let at = (st + 1..toks.len()).find(|&i| toks[i].kind == TokKind::Ident && toks[i].text == *name
-            && toks.get(i + 1).is_some_and(|next| matches!(next.text.as_str(), "=" | ":" | "<"))).unwrap_or(st);
+            && toks.get(i + 1).is_some_and(|next| matches!(next.text.as_ref(), "=" | ":" | "<"))).unwrap_or(st);
         return Err(constraint_err(toks, at));
     }
     Ok(())
 }
 
 #[cold]
-fn constraint_err(toks: &[Tok], st: usize) -> String {
+fn constraint_err(toks: &[ParseTok<'_>], st: usize) -> String {
     match toks.get(st) {
         Some(t) => format!("{}:{}: associated item constraints are not allowed here (E0229)", t.line, t.col + 1),
         None => "associated item constraints are not allowed here (E0229)".to_string(),

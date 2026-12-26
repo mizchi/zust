@@ -259,6 +259,8 @@ pub struct Analysis {
     pub prelude_line0: usize,
     /// 読んだ関数の本体 (関数 id → 構文木)
     pub asts: Mutex<FxMap<u32, ItemFn>>,
+    #[cfg(feature = "build")]
+    lowerings: Mutex<build::recordings::Lowerings>,
     /// 囲む関数 (アイテム番号) ごとのクロージャの式 (クロージャの本体を引くたびに囲む関数を読み直さない)
     /// item → its closures, and whether each is written inside `unsafe { }`
     pub encl: Mutex<FxMap<u32, Vec<(Expr, bool)>>>,
@@ -1790,7 +1792,7 @@ impl Session {
         self.prog_path = None;
         self.prog_used = None;
         if let Some((path, key, prog)) = self.prog_write.take() {
-            let _ = crate::fsw::write(&path, encode_program(key, &prog));
+            let _ = crate::fsw::write(&path, encode_program_inner(key, &prog, true));
         }
     }
 
@@ -7537,7 +7539,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { #[cfg(feature = "build")] doc_table: std::sync::OnceLock::new(), archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, blanket_scope_cache, trait_scope_names: std::sync::OnceLock::new(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { #[cfg(feature = "build")] doc_table: std::sync::OnceLock::new(), archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, blanket_scope_cache, trait_scope_names: std::sync::OnceLock::new(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), #[cfg(feature = "build")] lowerings: Default::default(), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys(&sums);
         #[cfg(feature = "build")]
         if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
@@ -8440,6 +8442,29 @@ fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::
     }
     let Some(r @ crate::parse::Ty::Impl(bs)) = ret else { return };
     prog.record_path_iterator(id, bs);
+    // In impl<'a> Word<'a>, a method taking &'b self and returning
+    // impl Iterator<Item = Word<'a>> + 'b borrows the local Word for 'b.
+    // Only its fields' 'a can flow through the items to the caller.
+    let sig = &prog.sigs[id as usize];
+    if sig.has_self && sig.generics.is_empty() && matches!(sig.params.first(), Some(Ty::Ref(false, _)))
+        && let Some(rs) = sig.regions.as_deref()
+        && let [outer] = rs.self_slots.as_slice()
+        && *outer < rs.outer && rs.outlives.is_empty()
+        && let Some([autoref, _]) = rs.slots.first().map(Vec::as_slice)
+        && *autoref >= rs.outer
+        && bs.iter().any(|b| {
+            use crate::parse::{Bound, GArg, Ty};
+            let Bound::Trait(false, path) = b else { return false };
+            let Some(seg) = path.segs.last() else { return false };
+            seg.name == "Iterator" && seg.args.iter().any(|arg| {
+                let GArg::Bind(name, Ty::Path(None, item)) = arg else { return false };
+                let [item] = item.segs.as_slice() else { return false };
+                name == "Item" && matches!(item.args.as_slice(), [GArg::Lifetime(lt)] if rs.lts.get(*outer as usize) == Some(lt))
+            })
+        })
+    {
+        prog.iterator_item_from_self.insert(id);
+    }
     prog.opaque_shown.entry(id).or_insert_with(|| crate::parse::ty_text(r));
     // (a result that captures no lifetime of the caller's: Program::opaque_static, as the fn's summary has it)
     let st = crate::regions::opaque_static_code(bs);
@@ -18170,12 +18195,31 @@ fn prog_disk_key(prog_fp: Key, cid: Key, opts: &Options) -> Key {
 
 const PROGRAM_MAGIC: &[u8] = b"zust-program-2\n";
 
-/// A program as kept on disk: PROGRAM_MAGIC, its key (prog_disk_key), its PEnc encoding and a checksum
+const PACKED_PROGRAM_MAGIC: &[u8] = b"zust-program-3\n";
+const MAX_PACKED_PROGRAM: usize = 64 << 20;
+
+fn program_header(bytes: &[u8]) -> Option<&[u8]> {
+    bytes.strip_prefix(PROGRAM_MAGIC).or_else(|| bytes.strip_prefix(PACKED_PROGRAM_MAGIC))
+}
+
+/// A program on disk keeps its key in the clear, followed by PEnc data and a checksum.
 fn encode_program(key: Key, prog: &Program) -> Vec<u8> {
+    encode_program_inner(key, prog, false)
+}
+
+fn encode_program_inner(key: Key, prog: &Program, standalone: bool) -> Vec<u8> {
     let mut w = Vec::with_capacity(1 << 20);
     w.extend_from_slice(PROGRAM_MAGIC);
     w.extend_from_slice(&key.to_le_bytes());
+    let start = w.len();
     crate::penc::PEnc::penc(prog, &mut w);
+    if standalone && (32768..=MAX_PACKED_PROGRAM).contains(&(w.len() - start)) {
+        let mut packed = Vec::with_capacity(w.len() / 2);
+        packed.extend_from_slice(PACKED_PROGRAM_MAGIC);
+        packed.extend_from_slice(&key.to_le_bytes());
+        crate::cache_codec::pack(&mut packed, &w[start..]);
+        if packed.len() < w.len() { w = packed; }
+    }
     let sum = crate::key::text_key(&w);
     w.extend_from_slice(&sum.to_le_bytes());
     w
@@ -18184,12 +18228,19 @@ fn encode_program(key: Key, prog: &Program) -> Vec<u8> {
 fn read_program(b: &[u8], key: Key) -> Option<Program> {
     let (b, sum) = b.split_at_checked(b.len().checked_sub(16)?)?;
     if sum != crate::key::text_key(b).to_le_bytes() { return None; }
-    let rest = b.strip_prefix(PROGRAM_MAGIC)?;
+    let rest = program_header(b)?;
     let (k, rest) = rest.split_at_checked(16)?;
     if k != key.to_le_bytes() {
         return None;
     }
-    let mut r = crate::penc::PRd::new(rest);
+    let decoded;
+    let payload = if b.starts_with(PACKED_PROGRAM_MAGIC) {
+        decoded = crate::cache_codec::unpack(rest, MAX_PACKED_PROGRAM)?;
+        decoded.as_slice()
+    } else {
+        rest
+    };
+    let mut r = crate::penc::PRd::new(payload);
     let p = <Program as crate::penc::PEnc>::pdec(&mut r)?;
     r.at_end().then_some(p)
 }
@@ -18201,7 +18252,7 @@ fn decode_program(path: &std::path::Path, key: Key) -> Option<Program> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut head = [0u8; PROGRAM_MAGIC.len() + 16];
     f.read_exact(&mut head).ok()?;
-    if head[..PROGRAM_MAGIC.len()] != *PROGRAM_MAGIC || head[PROGRAM_MAGIC.len()..] != key.to_le_bytes() {
+    if program_header(&head)? != key.to_le_bytes() {
         return None;
     }
     let mut b = head.to_vec();
@@ -18214,7 +18265,7 @@ fn program_key(path: &std::path::Path) -> Option<Key> {
     use std::io::Read;
     let mut head = [0u8; PROGRAM_MAGIC.len() + 16];
     std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
-    let k = head.strip_prefix(PROGRAM_MAGIC)?;
+    let k = program_header(&head)?;
     Some(Key::from_le_bytes(k.try_into().ok()?))
 }
 
@@ -18231,7 +18282,7 @@ fn prog_uses_path(path: &std::path::Path) -> std::path::PathBuf {
 /// The program kept at `path`, with its key, whatever the key
 fn decode_any_program(path: &std::path::Path) -> Option<(Key, Program)> {
     let b = std::fs::read(path).ok()?;
-    let k = b.strip_prefix(PROGRAM_MAGIC)?.get(..16)?;
+    let k = program_header(&b)?.get(..16)?;
     let key = Key::from_le_bytes(k.try_into().ok()?);
     read_program(&b, key).map(|p| (key, p))
 }

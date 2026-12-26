@@ -464,13 +464,15 @@ impl<'a> Runner<'a> {
     pub(crate) fn proc_macro_worker_specs(&mut self, pm: Node) -> R<Vec<(Node, CrateSpec)>> {
         let mut crates: Vec<(Node, CrateSpec)> = vec![];
         let inputs = self.normal_closure_until([pm], |node| node != pm && self.g.pkgs[node.0].m.is_proc_macro());
+        let mut duplicates = false;
         for node in inputs {
             let package = &self.g.pkgs[node.0].m;
             let output = self.run(node)?;
             let mut spec = self.library_spec(node, output.as_ref())?;
-            if spec.name == "proc_macro" || spec.aliases.iter().any(|(alias, _)| alias == "proc_macro") || crates.iter().any(|(_, c)| c.name == spec.name) {
+            if spec.name == "proc_macro" || spec.aliases.iter().any(|(alias, _)| alias == "proc_macro") {
                 return Err(format!("duplicate host library `{}`", spec.name));
             }
+            duplicates = duplicates || crates.iter().any(|(_, c)| c.name == spec.name);
             // Use the compiler wrapper with the worker's proc_macro API. The unstable probes
             // describe the installed rustc's libproc_macro, not the worker.
             if package.name == "proc-macro2" {
@@ -480,6 +482,16 @@ impl<'a> Runner<'a> {
                     && !(semver_exempt && name == "wrap_proc_macro"));
             }
             crates.push((node, spec));
+        }
+        if duplicates {
+            // A worker can depend on multiple versions, even of a nested
+            // proc macro. Rebuild the edges by package ID before writing
+            // worker sources, preserving the Cargo spelling of each import.
+            let (names, _) = crate::compile::library_names(self.g, crates.iter().map(|(n, _)| n));
+            for (node, spec) in &mut crates {
+                spec.name = names[&node.0].clone();
+                (spec.deps, spec.aliases) = crate::compile::deps_of(self.g, self.r, &names, *node, false);
+            }
         }
         Ok(crates)
     }

@@ -1,6 +1,6 @@
 # Performance
 
-The KPIs were measured <!-- measured -->2026-12-26, 072f47d<!-- /measured --> by CI on each push to main (bench.yml runs
+The KPIs were measured <!-- measured -->2026-12-26, 48aaac9<!-- /measured --> by CI on each push to main (bench.yml runs
 `bench/ci_bench.py`, then `scripts/update_readme.py` writes them here and their summary in the
 [README](README.md#speed)). Times come from shared GitHub Actions runners and vary by about ±20%; the instruction
 counts (valgrind) do not. How to measure a change yourself: [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -13,19 +13,19 @@ In parentheses: the instruction count (valgrind), which does not vary with the r
 <!-- auto:kpi -->
 | KPI | gen1000 | gen5000 |
 |---|---:|---:|
-| cold build | 85 ms | 328 ms |
-| no-op build | 1.2 ms (0.4 M) | 1.1 ms (0.4 M) |
-| build after editing one function | 2.5 ms (1.4 M) | 4.8 ms (3.4 M) |
+| cold build | 80 ms | 281 ms |
+| no-op build | 0.6 ms (0.4 M) | 0.6 ms (0.4 M) |
+| build after editing one function | 1.4 ms (1.3 M) | 3.5 ms (3.3 M) |
 | `check` | 1 ms (3.0 M) | 1 ms (13.1 M) |
 | build cache on disk | 64.5 KiB | 282.1 KiB |
 | binary | 325.5 KiB | 1559.8 KiB |
-| cold build peak RSS | 51.2 MiB | 101.3 MiB |
+| cold build peak RSS | 50.2 MiB | 99.9 MiB |
 
 | zust-analyzer (zustc's own sources) | |
 |---|---:|
-| p50: definition, hover, completion, references, rename | 0.65 ms / 0.53 ms / 0.70 ms / 5.43 ms / 0.67 ms |
-| startup until indexed | 204 ms |
-| peak RSS | 420.8 MiB |
+| p50: definition, hover, completion, references, rename | 0.16 ms / 0.39 ms / 0.41 ms / 0.32 ms / 0.17 ms |
+| startup until indexed | 169 ms |
+| peak RSS | 391.9 MiB |
 <!-- /auto:kpi -->
 
 Every change is also measured on its own with `python3 bench/kpi_track.py`, so that small increases that add up stay
@@ -34,9 +34,11 @@ reference (Σ). The [benchmark history](https://mizchi.github.io/zust/benchmarks
 
 The dashboard measures repeated commands. A successful standalone `check` can reuse validated body summaries in
 `$XDG_CACHE_HOME/zust/check` (default `~/.cache/zust/check`, 256 slots). Use `--no-cache` to measure a full check.
-The build cache size above measures the `.cache` file. Large standalone builds can also store the prepared source and
-item boundaries in `<output>.front` (about 3 MiB for gen5000). A decimal initializer edit in an unchanged function
-structure can reuse that split. The crates edit changes a plain print literal. Native development builds can update
+The build cache size above measures the `.cache` file. To measure total disk use, include all output sidecars.
+Large standalone builds can save the prepared source and item boundaries in `<output>.front`, the program in
+`.prog`, and data for editing function bodies and integer literals in `.bodies` and `.literals`. The body cache
+can recover an unchanged source prefix from the edited input after verifying the full original source.
+A decimal initializer edit in an unchanged function structure can reuse the item split. The crates edit changes a plain print literal. Native development builds can update
 its private object data using `.messages` metadata and relink. Changes to formatting, other code or dependencies
 still go through the compiler.
 

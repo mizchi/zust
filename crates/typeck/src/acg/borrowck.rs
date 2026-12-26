@@ -1138,7 +1138,7 @@ fn variant_fields<'p>(prog: &'p Program, sid: u32, path: &crate::parse::Path) ->
 const VIEWS: &[&str] = &[
     "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "__SetHeapIter", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "Ref", "RefMut", "PeekMut", "HmIter",
     "HmIterMut", "HmSetIter", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "DqIterMut", "Split", "SplitTerminator", "__SplitTerminatorFn", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "__MatchIndicesFn", "__MatchesFn", "__RSplitFn", "__SplitInclusiveFn", "__SplitInclusiveStr", "CharIndices", "EncodeUtf16", "Bytes", "SplitFn", "EscapeDebug", "EscapeDefault",
-    "__LinkedListIter", "__VecDrain", "StrDrain",
+    "__LinkedListIter", "__VecDrain", "__VecSplice", "StrDrain",
 ];
 
 /// Whether a closure's body ends only with values that borrow nothing: a literal (`"big"`, `&5`, a number) at each
@@ -4537,7 +4537,7 @@ impl Cx<'_> {
                 }
                 // (a guard of the prelude (`c.borrow()`'s `Ref`, a `MutexGuard`): its `Drop` releases what it borrows, so
                 // that must still be there, as std's guards (no `#[may_dangle]`))
-                if prelude && matches!(prog.structs[base as usize].name.as_str(), "Ref" | "RefMut" | "PeekMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "__VecDrain" | "StrDrain") {
+                if prelude && matches!(prog.structs[base as usize].name.as_str(), "Ref" | "RefMut" | "PeekMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "__VecDrain" | "__VecSplice" | "StrDrain") {
                     return true;
                 }
                 // (one of the prelude's containers that owns its elements behind a pointer (`Vec`, `Rc`, `HashMap`)
@@ -6452,6 +6452,24 @@ impl Cx<'_> {
         // (a path written without its lifetimes, R_ELIDED_ADT: in the result only of a type that has none, so that each
         // region of the result is one it names; in the parameter, fresh ones)
         let rc_named = rc.iter().filter(|&&c| c <= R_STATIC).count();
+        // The prelude erases Cow<'static, str>'s region. In a tuple of
+        // these and owned values, account for every explicit static
+        // lifetime before concluding that the arguments can be released.
+        if rc_named > 0 && rc.iter().all(|&c| c == R_STATIC)
+            && let Ty::Struct(id) = sig.ret
+        {
+            let cow = |ty| matches!(ty, Ty::Struct(s) if self.std_struct_name(s) == "__CowStr");
+            if self.prog.is_tuple(id) {
+                let fields = &self.prog.structs[id as usize].fields;
+                if fields.iter().filter(|f| cow(f.1)).count() == rc_named
+                    && fields.iter().all(|f| cow(f.1) || !has_refs(self.prog, f.1, 0))
+                {
+                    return true;
+                }
+            } else if cow(sig.ret) && rc_named == 1 {
+                return true;
+            }
+        }
         if !rc.iter().all(|&c| c <= R_STATIC || c == R_ELIDED_ADT) || super::regionck::count(self.prog, sig.ret, 0) != Some(rc_named) {
             return false;
         }
@@ -8780,6 +8798,19 @@ impl Cx<'_> {
             if let Some(callee) = self.bk_borrowing_opaque_call(init) {
                 self.bk.locals[l as usize].refs = true;
                 let sig = &self.prog.sigs[callee as usize];
+                // The iterator retains the receiver's loan, even when
+                // collecting the items can keep only its stored references.
+                if self.prog.iterator_item_from_self.contains(&callee)
+                    && let Expr::MethodCall(recv, _, _, _, _) = strip_paren(init)
+                    && let Some((place, _)) = self.bk_place(recv)
+                    && place.proj.is_empty() && srcs.contains(&Src::Local(place.local))
+                    && let Some(&loan) = srcs.iter().find(|s| matches!(s, Src::Loan(i)
+                        if !self.bk.loans[*i as usize].mutable && self.bk.loans[*i as usize].place == place))
+                {
+                    let items = srcs.iter().copied().filter(|s| *s != loan).collect();
+                    let item = self.bk_scope_sources(self.bk.locals[l as usize].ty, items);
+                    self.bk.iter_items.insert(l, item);
+                }
                 let captures_value = self.bk_opaque_mask(callee, sig.ret_from).is_some_and(|mask| {
                     sig.params.iter().take(31).enumerate().any(|(i, t)| mask & (1 << i) != 0 && matches!(t, Ty::Param(_)))
                 });

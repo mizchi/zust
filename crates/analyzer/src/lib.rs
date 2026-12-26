@@ -25,6 +25,8 @@ use serde_core::ser::{Serialize, SerializeStruct, Serializer};
 use serde_json::{Value, json};
 
 use zust_core::session::{Options, Session};
+#[cfg(target_os = "linux")]
+mod watch;
 pub mod ws;
 mod library_files;
 use library_files::{rs_files, skip_lib};
@@ -140,16 +142,16 @@ struct Doc {
     opening: u64,
 }
 
-/// The index of a workspace file (one that is not open), and (modification time, size) when it was built
+/// An unopened workspace file and its metadata when it was indexed.
 struct WsFile {
     uri: String,
-    stamp: (u64, u64),
+    stamp: FileStamp,
     idx: FileIndex,
 }
 
 enum IndexTarget<'a> {
     Open(&'a mut Option<FileIndex>),
-    Disk(PathBuf, (u64, u64)),
+    Disk(PathBuf, FileStamp),
 }
 
 /// Decide which text to retain in layout order, before distributing
@@ -234,12 +236,38 @@ enum IndexUse {
     MayReload,
 }
 
-fn file_stamp(md: &std::fs::Metadata) -> (u64, u64) {
-    let time = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-    (time.map_or(0, |d| d.as_nanos() as u64), md.len())
+#[derive(Default, Debug, Clone, Copy, Eq, PartialEq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    size: u64,
+    // A file replaced by rename can retain the old length and timestamp.
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
 }
 
+fn file_stamp(md: &std::fs::Metadata) -> FileStamp {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    FileStamp {
+        modified: md.modified().ok(),
+        size: md.len(),
+        #[cfg(unix)]
+        identity: (md.dev(), md.ino(), md.ctime(), md.ctime_nsec()),
+    }
+}
+
+struct ModuleSource {
+    stamp: FileStamp,
+    text: IndexSource,
+    modules: Vec<(Vec<String>, String, Option<String>)>,
+    includes: Vec<(bool, String)>,
+}
+
+type ModuleSources = HashMap<PathBuf, ModuleSource>;
+
 pub struct Server {
+    #[cfg(target_os = "linux")]
+    watch: watch::State,
     lookups: RefCell<navigate::Lookups>,
     /// Root positions in the full view, invalidated along with lookups.
     full_roots: std::cell::OnceCell<Vec<(String, usize)>>,
@@ -252,6 +280,7 @@ pub struct Server {
     files: Vec<(PathBuf, Box<WsFile>)>,
     /// The definitions of std / core / alloc (built on a thread after initialize; used by definition / references)
     lib_job: Option<std::thread::JoinHandle<Vec<(String, FileIndex)>>>,
+    module_job: Option<std::thread::JoinHandle<ModuleSources>>,
     lib: Vec<(String, FileIndex)>,
     /// The list of workspace files (path, module, crate, whether main). Rebuilt on document changes / file changes
     layout: Option<Vec<(PathBuf, Vec<String>, u32, bool)>>,
@@ -388,11 +417,14 @@ impl Default for Server {
 impl Server {
     pub fn new() -> Server {
         Server {
+            #[cfg(target_os = "linux")]
+            watch: watch::State::default(),
             docs: HashMap::default(),
             opened: 0,
             root: None,
             files: vec![],
             lib_job: None,
+            module_job: None,
             lib: vec![],
             layout: None,
             lookups: Default::default(),
@@ -552,6 +584,16 @@ impl Server {
                     .and_then(uri_path)
                     .or_else(|| p["rootPath"].as_str().map(PathBuf::from))
                     .or_else(|| p["workspaceFolders"][0]["uri"].as_str().and_then(uri_path));
+                // Read and tokenize modules while the client transfers the
+                // initial document. Only cache per-file results. Re-read
+                // manifests and resolve child paths at the first request.
+                self.module_job = root.clone().filter(|r| r.join("Cargo.toml").is_file()).and_then(|root| {
+                    std::thread::Builder::new().spawn(move || {
+                        let mut sources = ModuleSources::default();
+                        cargo_files(&root, &mut sources, true);
+                        sources
+                    }).ok()
+                });
                 self.root = root;
                 if self.ws.state == WsState::Off && std::env::var_os("ZUST_ANALYZER_NO_CRATES").is_none() {
                     if let Some(m) = self.root.as_ref().map(|r| r.join("Cargo.toml")).filter(|m| m.is_file()) {
@@ -863,6 +905,14 @@ impl Server {
         Some(r)
     }
 
+    fn disk_unchanged(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.watch.unchanged(&self.files) {
+            return true;
+        }
+        self.files.iter().all(|(p, f)| std::fs::metadata(p).is_ok_and(|md| file_stamp(&md) == f.stamp))
+    }
+
     fn refresh(&mut self, with_lib: bool) {
         if with_lib {
             if let Some(j) = self.lib_job.take() {
@@ -880,17 +930,19 @@ impl Server {
         };
         // (for a Cargo workspace, the files of its module tree; otherwise all .rs under the root)
         // No edits or changes on disk: keep the same workspace order, file
-        // indexes and resolved names. Still stat every file on every request.
+        // indexes and resolved names.
         if self.layout.is_some() && self.docs.values().all(|d| d.idx.is_some())
-            && self.files.iter().all(|(p, f)| std::fs::metadata(p).is_ok_and(|md| file_stamp(&md) == f.stamp))
+            && self.disk_unchanged()
         {
             return;
         }
+        #[cfg(target_os = "linux")]
+        { self.watch = watch::State::default(); }
         self.lookups.take();
         self.full_roots.take();
-        let mut sources = HashMap::default();
+        let mut sources = self.module_job.take().and_then(|job| job.join().ok()).unwrap_or_default();
         if self.layout.is_none() {
-            self.layout = Some(match root.as_ref().map(|r| (r, cargo_files(r, &mut sources))) {
+            self.layout = Some(match root.as_ref().map(|r| (r, cargo_files(r, &mut sources, false))) {
                 Some((_, Some((v, feats, names)))) => {
                     self.feats = feats;
                     // (crate names: the packages, and the std crates (located at the root of the first package: same as rust-analyzer))
@@ -923,7 +975,7 @@ impl Server {
                     Some(&(m, kr, main)) => (m.clone(), kr, main),
                     None => (module(&p), 0, in_src(root.as_deref(), &p)),
                 };
-                let source = sources.remove(&p).map(|(_, s)| s)
+                let source = sources.remove(&p).map(|s| s.text)
                     .filter(|s| s.text() == d.text).unwrap_or_else(|| d.text.clone().into());
                 bytes += source.text().len();
                 batch.push(PendingIndex {
@@ -962,8 +1014,8 @@ impl Server {
                         if previous.is_some() {
                             changed = true;
                         }
-                        let source = sources.remove(&p).filter(|(s, _)| *s == stamp)
-                            .map(|(_, source)| source).unwrap_or_else(|| {
+                        let source = sources.remove(&p).filter(|s| s.stamp == stamp)
+                            .map(|s| s.text).unwrap_or_else(|| {
                                 let text = if md.len() <= 8 << 20 { std::fs::read_to_string(&p).unwrap_or_default() } else { String::new() };
                                 text.into()
                             });
@@ -1619,7 +1671,7 @@ fn default_features(toml: &str) -> Vec<String> {
 }
 
 #[allow(clippy::type_complexity)]
-fn cargo_files(root: &Path, sources: &mut HashMap<PathBuf, ((u64, u64), IndexSource)>) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, HashMap<u32, Vec<String>>, Vec<(String, PathBuf)>)> {
+fn cargo_files(root: &Path, sources: &mut ModuleSources, prefetch: bool) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, HashMap<u32, Vec<String>>, Vec<(String, PathBuf)>)> {
     let top = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
     let mut pkgs: Vec<PathBuf> = vec![];
     if top.contains("[package]") {
@@ -1713,26 +1765,35 @@ fn cargo_files(root: &Path, sources: &mut HashMap<PathBuf, ((u64, u64), IndexSou
                 }
                 let stamp = (remaining > 0).then(|| std::fs::metadata(&f).ok()).flatten()
                     .filter(|md| md.len() <= 8 << 20).map(|md| file_stamp(&md));
-                let mut source = IndexSource::from(std::fs::read_to_string(&f).unwrap_or_default());
+                if prefetch && stamp.is_none_or(|s| s.size > remaining as u64) {
+                    return None;
+                }
+                let cached = sources.remove(&f).filter(|s| Some(s.stamp) == stamp);
+                let source = cached.unwrap_or_else(|| {
+                    let mut text = IndexSource::from(std::fs::read_to_string(&f).unwrap_or_default());
+                    let modules = mod_decls(&mut text);
+                    let includes = includes(text.text());
+                    ModuleSource { text, modules, includes, stamp: stamp.unwrap_or_default() }
+                });
                 // (where child files are: the same directory for the root and mod.rs, under a/ for a.rs)
                 let dir = if is_root || f.file_name().is_some_and(|n| n == "mod.rs") {
                     f.parent().map(|p| p.to_path_buf()).unwrap_or_default()
                 } else {
                     f.with_extension("")
                 };
-                for (inline, name, path) in mod_decls(&mut source) {
+                for (inline, name, path) in &source.modules {
                     let mut cm = m.clone();
                     cm.extend(inline.iter().cloned());
                     cm.push(name.clone());
                     let mut d = dir.clone();
-                    for x in &inline {
+                    for x in inline {
                         d = d.join(x);
                     }
                     let cand = match path {
                         // (`#[path]` is relative to the directory of the file; inside an inline mod, relative to the directory under that)
                         Some(p) if inline.is_empty() => vec![f.parent().map(|x| x.join(&p)).unwrap_or_default()],
                         Some(p) => vec![d.join(p)],
-                        None => vec![d.join(format!("{name}.rs")), d.join(&name).join("mod.rs")],
+                        None => vec![d.join(format!("{name}.rs")), d.join(name).join("mod.rs")],
                     };
                     if let Some(c) = cand.into_iter().find(|c| c.exists()) {
                         stack.push((c, cm, false));
@@ -1740,20 +1801,23 @@ fn cargo_files(root: &Path, sources: &mut HashMap<PathBuf, ((u64, u64), IndexSou
                 }
                 // (`include!("x.rs")` / `include!(concat!(env!("OUT_DIR"), "/x.rs"))`: a continuation of the same module. OUT_DIR is
                 // the build script's output under target (the newest one))
-                for (out_dir, rel) in includes(source.text()) {
-                    let c = if out_dir { out_dir_file(root, &pkg_name(&toml), &rel) } else { f.parent().map(|p| p.join(&rel)).filter(|c| c.exists()) };
+                for (out_dir, rel) in &source.includes {
+                    let c = if *out_dir { out_dir_file(root, &pkg_name(&toml), rel) } else { f.parent().map(|p| p.join(rel)).filter(|c| c.exists()) };
                     if let Some(c) = c {
                         stack.push((c, m.clone(), false));
                     }
                 }
-                if let Some(stamp) = stamp && source.capacity_bytes() <= remaining {
-                    remaining -= source.capacity_bytes();
-                    sources.insert(f.clone(), (stamp, source));
+                if stamp.is_some() && source.text.capacity_bytes() <= remaining {
+                    remaining -= source.text.capacity_bytes();
+                    sources.insert(f.clone(), source);
+                } else if prefetch {
+                    return None;
                 }
                 out.push((f, m, krate, main));
             }
         }
     }
+    if prefetch { return None; }
     // (dependency crates: the packages of Cargo.lock; located at the root of the first package (same as rust-analyzer))
     if let (Ok(lock), Some(first)) = (std::fs::read_to_string(root.join("Cargo.lock")), names.first().map(|x| x.1.clone())) {
         for l in lock.lines() {
@@ -1905,6 +1969,36 @@ mod tests {
     use super::offset;
 
     #[test]
+    fn prefetched_modules_revalidate_stamps_and_discover_new_children() {
+        use super::{ModuleSources, Server, cargo_files};
+        let root = std::env::temp_dir().join(format!("zust-modules-{}-{:?}", std::process::id(), std::thread::current().id()));
+        std::fs::create_dir(&root).unwrap();
+        let src = root.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"before\"\n").unwrap();
+        std::fs::write(src.join("lib.rs"), "mod one; mod two;").unwrap();
+        std::fs::write(src.join("one.rs"), "struct Before;").unwrap();
+        let mut sources = ModuleSources::default();
+        cargo_files(&root, &mut sources, true);
+        assert_eq!(sources.len(), 2);
+
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"updated\"\n").unwrap();
+        std::fs::write(src.join("one.rs"), "pub struct Changed;").unwrap();
+        std::fs::write(src.join("two.rs"), "pub struct NewFile;").unwrap();
+        let mut srv = Server::new();
+        srv.root = Some(root.clone());
+        srv.module_job = Some(std::thread::spawn(move || sources));
+        srv.refresh(false);
+        assert!(srv.module_job.is_none());
+        assert_eq!(srv.crates[0].0, "updated");
+        assert_eq!(srv.files.len(), 3);
+        for name in ["Changed", "NewFile"] {
+            assert!(srv.files.iter().any(|(_, f)| f.idx.defs.iter().any(|d| d.name == name)));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn layout_source_never_replaces_an_unsaved_document() {
         use super::{Server, path_uri};
         let mut srv = Server::new();
@@ -1928,7 +2022,7 @@ mod tests {
         use std::path::PathBuf;
         let path = |i| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("src/batch{i}.rs"));
         let mut jobs: Vec<_> = (0..8u32).map(|i| PendingIndex {
-            target: IndexTarget::Disk(path(i), (42, i.into())),
+            target: IndexTarget::Disk(path(i), super::FileStamp { size: i.into(), ..Default::default() }),
             module: vec![format!("m{i}")],
             krate: i,
             in_src: i < 5,
@@ -1944,7 +2038,7 @@ mod tests {
         for i in 0..8u32 {
             let file = &files[&path(i)];
             assert_eq!(file.uri, path_uri(&path(i)));
-            assert_eq!(file.stamp, (42, i.into()));
+            assert_eq!(file.stamp, super::FileStamp { size: i.into(), ..Default::default() });
             let idx = &file.idx;
             assert_eq!(idx.krate, i);
             assert_eq!(idx.module, [format!("m{i}")]);

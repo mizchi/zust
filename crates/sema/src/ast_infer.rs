@@ -565,6 +565,9 @@ struct Inf<'p> {
     /// (`Ok(x?)`): the result's error is the operand's only if nothing else in the body gives it (`Err(Error::new())`
     /// in another arm converts the operand's error by From instead, darling's `Ok(inner.require_path_only()?)`)
     try_ret_defaults: Vec<(u32, u32)>,
+    // The residual arm of a try expression diverges. Supply its fallback
+    // only after the success type has had a chance to be constrained.
+    try_outputs: Vec<u32>,
     /// A `char` conversion's success and error variables. The destination selects the error type.
     char_try_into: Vec<(u32, u32)>,
     /// An integer's `try_into()` in a program with its own `impl TryFrom<..> for X`, or a value's of a type of the
@@ -926,6 +929,7 @@ fn infer_block(
         extend_map_items: vec![],
         try_errs: vec![],
         try_ret_defaults: vec![],
+        try_outputs: vec![],
         char_try_into: vec![],
         int_try_into: vec![],
         ptr_casts: vec![],
@@ -1319,6 +1323,12 @@ fn infer_block(
     let lets = std::mem::take(&mut s.lets);
     let r = s.resolve(ret);
     let ps = pvars.into_iter().map(|v| s.resolve(v)).collect();
+    for v in std::mem::take(&mut s.try_outputs) {
+        let root = s.find(v) as usize;
+        if s.shape[root].is_none() && !s.int_lit[root] && !s.float_lit[root] {
+            s.shape[root] = Some(Shape::Known(if prog.edition < 2024 { Ty::Unit } else { Ty::Never }));
+        }
+    }
     let mut out = LetTypes::default();
     let mut open = false;
     for (k, v) in lets {
@@ -1329,34 +1339,20 @@ fn infer_block(
         }
     }
     let higher_ranked_origin = if s.user && open { higher_ranked_origin(&mut s) } else { None };
-    // (同じ式を何度か推論し直すことがある: lets と同じく後の記録を使う)
-    let mut recs: Vec<(*const Expr, u32)> = std::mem::take(&mut s.exprs);
-    // (アドレスで並べ、同じアドレスは最後の記録だけ残す: 安定ソートなので記録順は保たれる)
-    recs.sort_by_key(|r| r.0 as usize);
-    let mut dedup: Vec<(*const Expr, u32)> = Vec::with_capacity(recs.len());
-    for r in recs {
-        match dedup.last_mut() {
-            Some(l) if l.0 == r.0 => *l = r,
-            _ => dedup.push(r),
-        }
-    }
-    let recs = dedup;
+    // Each expression may have been inferred several times. Visit the
+    // last occurrence first, even when it did not resolve. Parents are
+    // normally recorded last, so their hashes populate the child memo.
+    let recs = std::mem::take(&mut s.exprs);
+    let mut seen = crate::fxhash::FxSet::with_capacity_and_hasher(recs.len(), Default::default());
     let mut texts = crate::fxhash::FxMap::with_capacity_and_hasher(recs.len(), Default::default());
-    let mut memo = crate::fxhash::FxMap::default();
-    for (e, v) in recs {
+    let mut memo = crate::fxhash::FxMap::with_capacity_and_hasher(recs.len(), Default::default());
+    for (e, v) in recs.into_iter().rev() {
+        if !seen.insert(e as usize) { continue; }
         let Some(t) = s.resolve(v) else { continue };
-        let t = Some(t);
-        // SAFETY: 記録した式は本体か keep の中にあり、まだ生きている
-        let h = expr_hash_memo(unsafe { &*e }, &mut memo);
-        match texts.get(&h) {
-            Some(&old) if old != t => {
-                texts.insert(h, None);
-            }
-            Some(_) => {}
-            None => {
-                texts.insert(h, t);
-            }
-        }
+        // SAFETY: recorded expressions are in the live body or keep.
+        let h = memo.get(&(e as usize)).copied().unwrap_or_else(|| expr_hash_memo(unsafe { &*e }, &mut memo));
+        let previous = texts.entry(h).or_insert(Some(t));
+        if *previous != Some(t) { *previous = None; }
     }
     let mut margs = MacroArgs::default();
     let keep = std::mem::take(&mut s.keep);
@@ -5857,11 +5853,13 @@ impl Inf<'_> {
                         } else if let Some(error) = self.try_return_error(ret0, b) {
                             self.try_errs.push((vars[1], error));
                         }
+                        self.try_outputs.push(vars[0]);
                         self.inherit_path_payload(operand, vars[0], PathWrapper::Result);
                         vars[0]
                     }
                     Some(b) if self.prog.structs[b as usize].name == "Option" => {
                         let payload = self.adt_view(v, b)[0];
+                        self.try_outputs.push(payload);
                         self.inherit_path_payload(operand, payload, PathWrapper::Option);
                         payload
                     },

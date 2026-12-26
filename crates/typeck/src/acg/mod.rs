@@ -2337,6 +2337,18 @@ impl Compiled {
     }
 }
 
+fn breaks_value(e: &Expr, depth: u32) -> bool {
+    if depth > 64 || matches!(e, Expr::Closure(..)) {
+        return false;
+    }
+    if matches!(e, Expr::Break(_, Some(_), _)) {
+        return true;
+    }
+    let mut found = false;
+    crate::ast_closure::each_child_pub(e, &mut |c| found = found || breaks_value(c, depth + 1));
+    found
+}
+
 /// `&x` / `&mut x.f` などでアドレスを取られるローカル変数名 (shadowing は無視した過大近似)
 pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::FxSet<String>) -> HashSet<String> {
     fn root(e: &Expr) -> Option<String> {
@@ -2493,8 +2505,8 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
         crate::ast_closure::each_child_pub(e, &mut |c| visit(c, out, mm));
     }
     let mut out = HashSet::default();
-    let blk = Expr::Block(None, false, b.clone());
-    visit(&blk, &mut out, mut_methods);
+    ref_lets(b, &mut out);
+    crate::ast_closure::block_exprs(b, &mut |e| visit(e, &mut out, mut_methods));
     out
 }
 
@@ -4181,6 +4193,33 @@ impl Cx<'_> {
             };
         }
         Some((loc, Ty::Ref(*mutable, intern(ty)), offset))
+    }
+
+    /// Instantiate an elided lifetime inside a returned object binding.
+    /// With a single borrowed input, a call returning Box<dyn Iterator<
+    /// Item = Word<'_>> + '_> carries that input's lifetime. Verify the
+    /// actual argument's region before changing the object's spelling.
+    pub(super) fn elided_dyn_call_result(&mut self, e: &Expr, actual: Ty, want: Ty) -> bool {
+        if !self.rg_on() { return false; }
+        let Expr::Call(callee, args) = strip_paren(e) else { return false };
+        let [arg] = args.as_slice() else { return false };
+        let Some((formal, given)) = dyn_lifetime_texts(self.prog, want, actual) else { return false };
+        let Some(pairs) = dyn_reference_lifetime_pairs(formal, given) else { return false };
+        if pairs.is_empty() || !pairs.iter().all(|&(_, s)| s == "'_") { return false; }
+        let Some((mut ty, _)) = self.rt_expr(callee) else { return false };
+        while let Ty::Ref(_, inner) = ty { ty = *inner; }
+        let Ty::Fn(sig) = ty else { return false };
+        let [Ty::Ref(_, input)] = sig.params.as_slice() else { return false };
+        if sig.ret != actual || regionck::count(self.prog, **input, 0) != Some(0) { return false; }
+        let Some((Ty::Ref(..), regions)) = self.rt_expr(arg) else { return false };
+        let [region] = regions.as_slice() else { return false };
+        if !pairs.iter().all(|&(target, _)| {
+            target == "'_" || self.rg_named_dyn_region(target) == Some(*region)
+        }) {
+            return false;
+        }
+        self.rg.calls.insert(e as *const Expr as usize, (want, vec![*region]));
+        true
     }
 
     fn fixed_dyn_lifetimes_match(&self, actual: Ty, want: Ty) -> bool {
@@ -5925,6 +5964,11 @@ impl Cx<'_> {
         };
         // (`fn f(x: &&T) -> &T { x }`: the deref coercion; not of a value that is the result type already but in its
         // trait objects' lifetimes (`&'c &'b dyn Fn(&i32)` for `&'c &'b dyn Fn(&'static i32)`, a subtype))
+        // An iterator adapter can infer a closure result from the collection type.
+        // Its placeholder lifetime is filled by the boxed object the closure produced.
+        let t = if t != self.ret && matches!(self.ret, Ty::Box(Ty::Dyn(_)))
+            && self.prog.closures.contains_key(&self.rg.base) && elided_dyn_lifetimes_fit(self.prog, self.ret, t)
+        { self.ret } else { t };
         let (v, t) = if t != self.ret && self.same(SP, t, self.ret).is_err() { self.deref_coerce(v, t, self.ret) } else { (v, t) };
         if let Err(m) = self.same(SP, t, self.ret) {
             return Err(self.at(tail(), m));
@@ -6543,17 +6587,6 @@ impl Cx<'_> {
     }
 
     fn block_stmts(&mut self, blk: &crate::parse::Block, expected: Option<Ty>, propagate_divergence: bool) -> R<V> {
-        fn breaks_value(e: &Expr, depth: u32) -> bool {
-            if depth > 64 || matches!(e, Expr::Closure(..)) {
-                return false;
-            }
-            if matches!(e, Expr::Break(_, Some(_), _)) {
-                return true;
-            }
-            let mut found = false;
-            crate::ast_closure::each_child_pub(e, &mut |c| found = found || breaks_value(c, depth + 1));
-            found
-        }
         // (`let V(s) = cap else { .. };` with cap held by value by the closure: `let t = cap;` first, as for match)
         let macro_edition = blk.spos.edition();
         if !self.caps.is_empty()

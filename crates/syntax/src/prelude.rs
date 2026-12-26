@@ -1275,6 +1275,7 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "__SliceRSplit" => (NO, &["RSplit"]),
         "__SliceSplitInclusive" => (NO, &["SplitInclusive"]),
         "__VecDrain" => (NO, &["Drain"]),
+        "__VecSplice" => (NO, &["Splice"]),
         // (`std::iter::Once` and `btree_map::IterMut` are written `__I1` / `__BtIMu` by then (STD_RENAMES))
         "__IterOnce" => (NO, &["Once", "__I1"]),
         "__IterRepeat" => (NO, &["Repeat"]),
@@ -1632,6 +1633,11 @@ pub fn own_modules(orig: &str, crates: &[String]) -> Vec<String> {
 
 /// The marker `vec::Drain` of std's `vec` becomes (std_vec_drain): as long as the path, so no column moves
 pub const STD_VEC_DRAIN: &str = "__vecDrain";
+pub const STD_VEC_SPLICE: &str = "__vecSplice";
+
+fn has_vec_iterator(src: &str) -> bool {
+    src.contains("vec::Drain") || src.contains("vec::Splice")
+}
 
 /// The prelude's name of `std::os::unix::net::SocketAddr`, as long as `SocketAddr`: std::net's has that name here, and
 /// a path is read by its last name
@@ -1676,7 +1682,7 @@ pub fn unix_socket_addr(src: &str) -> Option<String> {
 /// `name__vec__Drain`): no `mod vec` there in orig (the source before prep flattened its modules, which leaves a path
 /// through one of the program's as written), nor a `use` of another `vec`. None if there is nothing to write
 pub fn std_vec_drain(src: &str, orig: &str, crates: &[String]) -> Option<String> {
-    if !src.contains("vec::Drain") {
+    if !has_vec_iterator(src) {
         return None;
     }
     if own_modules(orig, crates).iter().any(|m| m == "vec") {
@@ -1691,7 +1697,7 @@ pub fn std_vec_drain(src: &str, orig: &str, crates: &[String]) -> Option<String>
 /// std_vec_drain of a text whose dependencies' part (front::DepMemo) is read by part: the crate's own lines and the
 /// rest each time, the dependencies' module names, `vec` imports and `vec::Drain` paths kept by their text
 pub(crate) fn std_vec_drain_in(src: &str, orig: &str, crates: &[String], deps: &mut crate::front::DepMemo) -> Option<String> {
-    if !src.contains("vec::Drain") {
+    if !has_vec_iterator(src) {
         return None;
     }
     let (Some((a, z)), Some((oa, oz))) = (deps.range(src), deps.range(orig)) else { return std_vec_drain(src, orig, crates) };
@@ -1736,7 +1742,7 @@ fn std_vec_drain_by_part(
     let Some(interfaces) = deps.interfaces(src, a, z) else { return std_vec_drain(src, orig, crates) };
     for (from, to, _) in interfaces {
         let part = &src[from..to];
-        if !part.contains("vec::Drain") { continue; }
+        if !has_vec_iterator(part) { continue; }
         let kept = deps.get_or(part_key("front: vec::Drain paths", &[part]), || {
             let mut b = vec![];
             for at in drain_paths(part) {
@@ -1811,13 +1817,15 @@ fn vec_imports(orig: &str, crates: &[String]) -> Option<bool> {
 /// Where src writes `vec::Drain` as a path's start (as one: not `std::vec::Drain`, nor a field or method `.vec`, nor
 /// a `use`'s)
 fn drain_paths(src: &str) -> Vec<usize> {
-    if !src.contains("vec::Drain") { return vec![]; }
+    if !has_vec_iterator(src) { return vec![]; }
     let b = src.as_bytes();
     let toks = crate::lexer::tokenize_shared(b);
     let w = |i: usize| &b[toks[i].1..toks[i].2];
     let mut out = vec![];
     for k in 0..toks.len().saturating_sub(3) {
-        if !(toks[k].0 == 0 && w(k) == b"vec" && toks[k + 3].0 == 0 && w(k + 3) == b"Drain") || &b[toks[k].1..toks[k + 3].2] != b"vec::Drain" {
+        if !(toks[k].0 == 0 && w(k) == b"vec" && toks[k + 3].0 == 0)
+            || !matches!(&b[toks[k].1..toks[k + 3].2], b"vec::Drain" | b"vec::Splice")
+        {
             continue;
         }
         let after_path = k >= 2 && toks[k - 1].0 == 1 && w(k - 1) == b":" && toks[k - 2].0 == 1 && w(k - 2) == b":" && toks[k - 2].2 == toks[k - 1].1;
@@ -1838,8 +1846,9 @@ fn drained_at(src: &str, at: &[usize]) -> Option<String> {
     let mut last = 0;
     for &x in at {
         out.push_str(&src[last..x]);
-        out.push_str(STD_VEC_DRAIN);
-        last = x + "vec::Drain".len();
+        let marker = if src[x..].starts_with("vec::Splice") { STD_VEC_SPLICE } else { STD_VEC_DRAIN };
+        out.push_str(marker);
+        last = x + marker.len();
     }
     out.push_str(&src[last..]);
     Some(out)
@@ -4215,6 +4224,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // Select the owning array iterator for written array iteration or an explicit standard type.
     if (need.contains("into_iter") && sc.any_pre("array_iteration_syntax", &["["], &has_array_iteration_syntax))
         || need.contains("__ArrayIntoIter")
+        || need.contains("splice")
         || ((need.contains("chain") || need.contains("zip")) && sc.any_pre("array_chain_argument", &["(["], &has_array_chain_argument))
         || (need.contains("IntoIter") && sc.has("array") && sc.any("array_into_iter_fn", &|s| {
             crate::lexer::may_have_module_function(s, "array", "IntoIter") && has_module_function(s, b"array", b"IntoIter")
@@ -5399,9 +5409,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("replace_range") || need.contains("splice") || need.contains("extract_if") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
-    cache.vec_drain = sc.has("vec::Drain");
+    cache.vec_drain = sc.has("vec::Drain") || sc.has("vec::Splice");
     if cache.vec_drain {
-        need.extend(["__VecDrain", "IntoIter", "Iterator"]);
+        need.extend(["IntoIter", "Iterator"]);
+        if sc.has("vec::Drain") { need.insert("__VecDrain"); }
+        if sc.has("vec::Splice") { need.insert("__VecSplice"); }
     }
     if cache.vec_drain || need.contains("__VecDrain") || need.contains("drain") && need.contains("Vec") {
         if need.contains("next_back") || need.contains("rev") {

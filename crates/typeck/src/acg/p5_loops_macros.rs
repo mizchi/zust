@@ -3462,6 +3462,7 @@ impl Cx<'_> {
             self.checked.1.push((i, key));
             return;
         }
+        let mut first = None;
         let pb = match self.index_panic_block {
             Some(b) => b,
             None => {
@@ -3471,12 +3472,7 @@ impl Cx<'_> {
                 let x = self.b.append_block_param(pb, types::I64);
                 let ln = self.b.append_block_param(pb, types::I32);
                 let cl = self.b.append_block_param(pb, types::I32);
-                let cur = self.b.current_block().unwrap();
-                self.b.switch_to_block(pb);
-                self.restore_caller();
-                let _ = self.call_named("__exr_panic_index", vec![Ty::Unit], &[(l, Ty::Usize), (x, Ty::Usize), (ln, Ty::U32), (cl, Ty::U32)], span);
-                self.b.ins().trap(TrapCode::unwrap_user(3));
-                self.b.switch_to_block(cur);
+                first = Some((l, x, ln, cl));
                 self.index_panic_block = Some(pb);
                 pb
             }
@@ -3490,6 +3486,14 @@ impl Cx<'_> {
         let cl = self.b.ins().iconst(types::I32, sc as i64);
         let cont = self.b.create_block();
         self.b.ins().brif(ok, cont, &[], pb, &[len, i, ln, cl]);
+        // Finish the source block before switching to the shared cold
+        // block. Cranelift requires a terminator even on the first check.
+        if let Some((l, x, ln, cl)) = first {
+            self.b.switch_to_block(pb);
+            self.restore_caller();
+            let _ = self.call_named("__exr_panic_index", vec![Ty::Unit], &[(l, Ty::Usize), (x, Ty::Usize), (ln, Ty::U32), (cl, Ty::U32)], span);
+            self.b.ins().trap(TrapCode::unwrap_user(3));
+        }
         self.b.switch_to_block(cont);
         let prev = std::mem::take(&mut self.checked.1);
         self.checked = (Some(cont), prev);

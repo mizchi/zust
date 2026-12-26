@@ -5,17 +5,17 @@
 # another one nothing is checked, and the next push to main measures them anew.
 # KPI	ceiling (M instructions; cache: KiB; LSP session: G)	tolerance (%)	commit measured
 env	rustc 1.101.0 (4fe83d837 2026-12-22) | valgrind-3.22.0 | ubuntu24 | ldd (Ubuntu GLIBC 2.39-0ubuntu8.14) 2.39
-no-op build	0.362	2	6fe56e33
-edit one fn	3.285	0.5	2067440a
-check	0.356	0.5	072f47d4
+no-op build	0.326	2	e88ccfc8
+edit one fn	3.25	0.5	e88ccfc8
+check	0.324	0.5	e88ccfc8
 cache	282.1	0.5	e543aaf9
 LSP session	0.8398	1	fc2b2ae6
-traits check	0.445	0.5	072f47d4
-traits edit	0.932	0.5	2067440a
-crates no-op	3.24	2	f6430f55
-crates edit	4.563	0.5	25b07f6c
-patterns check	0.447	0.5	e47c440c
-patterns edit	0.842	0.5	2067440a
+traits check	0.414	0.5	e88ccfc8
+traits edit	0.897	0.5	e88ccfc8
+crates no-op	3.014	2	e88ccfc8
+crates edit	4.348	0.5	e88ccfc8
+patterns check	0.414	0.5	e88ccfc8
+patterns edit	0.808	0.5	e88ccfc8
 rw errors no-op	0.972	2	6fe56e33
 rw errors edit-app	39.453	0.5	e543aaf9
 rw errors edit-type	46.534	0.5	2067440a
@@ -26,11 +26,11 @@ rw async no-op	0.971	2	53369f7b
 rw async edit-app	230.523	0.5	4bd01fe7
 rw async edit-type	121.397	0.5	00cf5474
 rw service no-op	1.055	2	53369f7b
-rw service edit-app	357.748	0.5	4bd01fe7
+rw service edit-app	355.69	0.5	e194cc8c
 rw service edit-type	315.444	0.5	62322fcd
 gen5000 +line check	20.73	0.5	e543aaf9
 gen5000 +line build	67.255	0.5	2067440a
-traits +line check	6.83	0.5	e543aaf9
+traits +line check	6.791	0.5	e88ccfc8
 traits +line build	46.778	0.5	8347d7dc
 patterns +line check	13.884	0.5	2067440a
 patterns +line build	45.912	0.5	2067440a

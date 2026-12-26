@@ -834,6 +834,7 @@ name = "zust-analyzer"
 version = "0.1.0"
 dependencies = [
  "itoa",
+ "libc",
  "memchr",
  "mimalloc",
  "serde_core",

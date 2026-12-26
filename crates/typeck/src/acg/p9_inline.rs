@@ -76,6 +76,12 @@ impl<'p> Cx<'p> {
         }) {
             return Ok(None);
         }
+        // Resolving a lifetime inside an associated type binding (e.g.
+        // Iterator<Item = Word<'a>>) also needs the callee's region state,
+        // even when the trait itself has no lifetime parameters.
+        if matches!(sig.ret, Ty::Box(Ty::Dyn(name)) if name.contains('=') && name.contains('\'')) {
+            return Ok(None);
+        }
         // The callee's region state resolves the trait lifetimes in its result.
         if self.prog.tdb.has_trait_arg_regions && sig.regions.as_deref().is_some_and(|regions| {
             regions.slots.last().is_some_and(|slots| slots.contains(&crate::types::R_DYN_ARGS))
@@ -109,6 +115,9 @@ impl<'p> Cx<'p> {
         // A closure body: the captures (name, variable type, by-ref?, offset) are fields of `__env` (same as compile)
         let mut caps: Vec<(String, Ty, bool, u32)> = vec![];
         let (root, base_k) = match self.prog.closures.get(&body_id) {
+            // The closure resolves the item lifetime inferred from its
+            // consumer. The caller's region context cannot do that here.
+            Some(_) if matches!(sig.ret, Ty::Box(Ty::Dyn(name)) if name.contains("'_")) => return Ok(None),
             Some(cd) => {
                 if let Some(Ty::Ptr(_, Ty::Struct(sid))) = sig.params.first() {
                     let sd = &self.prog.structs[*sid as usize];

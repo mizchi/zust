@@ -21731,6 +21731,17 @@ fn item_errors_match_in_check_and_build() {
 }
 
 #[test]
+fn deref_fmt_uses_only_the_bounds_of_the_declared_target() {
+    let check = |src: &str| Session::new(Options { edition: 2021, ..Options::default() }).check(src);
+    let src = include_str!("acg/deref_fmt_bound.rs");
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let ambiguous = src.replace("?Sized + Display>", "?Sized + Display + Debug>");
+    let errors = check(&ambiguous);
+    assert!(errors.iter().any(|e| e.msg.contains("E0034")), "{errors:?}");
+}
+
+#[test]
 fn receiver_steps_preserve_borrow_errors_and_fmt_ambiguity() {
     let check = |src: &str| Session::new(Options { edition: 2021, ..Options::default() }).check(src);
     let src = "trait Tc { fn abs(&mut self, x: &u8) -> u8; }

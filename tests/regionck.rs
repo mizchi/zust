@@ -3,6 +3,39 @@
 use zustc::{Options, Session};
 
 #[test]
+fn a_named_splice_keeps_the_mutable_vector_loan() {
+    let src = include_str!("acg/named_vec_splice.rs");
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let conflicting = src.replace("drop(more);", "xs.push(6); drop(more);");
+    let errors = check(&conflicting);
+    assert!(errors.iter().any(|(_, m)| m.contains("mutably borrowed")), "{errors:?}");
+
+    let escaping = r#"fn bad<'a>() -> std::vec::Splice<'a, std::vec::IntoIter<u8>> {
+        let mut xs = vec![1u8, 2];
+        xs.splice(0..1, vec![7u8, 8])
+    }
+    fn main() {}"#;
+    let errors = check(escaping);
+    assert!(errors.iter().any(|(_, m)| m.contains("E0515")), "{errors:?}");
+}
+
+#[test]
+fn owned_cow_results_release_only_finished_borrows() {
+    for (src, msg) in [
+        (r#"fn main(){ let mut text=String::from("x"); let a=format!("{} {}",text,{text.clear(); 4}); println!("{}",a); }"#, "E0502"),
+        (r#"fn bad<'a>() -> &'a str { let s=String::from("x"); let r = loop { let _ = format!("{}", { if true {break s.as_str();} 0}); break "ok"; }; r } fn main(){}"#, "E0515"),
+        (r#"use std::borrow::Cow; fn bad<'a>()->Cow<'a,str>{ let s=String::from("x"); let result=Cow::Borrowed(s.as_str()); result } fn main(){}"#, "E0515"),
+        (r#"use std::borrow::Cow; fn pair(s:&str)->(Cow<'static,str>,&str) { (Cow::Owned(s.to_string()),s) } fn main() { let mut s=String::from("abcd"); let (a,b)=pair(s.as_str()); s.clear(); println!("{} {}",a,b); }"#, "E0502"),
+        (r#"use std::borrow::Cow; fn pair(s:&str)->(Cow<'_,str>,bool) { (Cow::Borrowed(s),true) } fn main() { let mut s=String::from("abcd"); let (a,b)=pair(s.as_str()); s.clear(); println!("{} {}",a,b); }"#, "E0502"),
+        (r#"use std::{borrow::Cow,iter::Peekable}; fn pair<'a>(x:Option<&'a String>)->(Cow<'a,str>,bool) { (Cow::Borrowed(x.unwrap().as_str()),true) } fn next(it:&mut Peekable<std::vec::IntoIter<String>>){ let (result,eat)=pair(it.peek()); if eat {it.next();} println!("{}",result); } fn main() {let mut it=vec![String::from("x")].into_iter().peekable();next(&mut it);}"#, "mutably borrowed"),
+    ] {
+        let ds = check(src);
+        assert!(ds.iter().any(|(_, m)| m.contains(msg)), "{src}: {ds:?}");
+    }
+}
+
+#[test]
 fn copied_slice_keeps_the_element_lifetimes_and_loans() {
     for src in [
         r#"fn f<'a>(s: &[&'a str]) -> Vec<&'a str> { s.to_vec() }"#,
@@ -129,6 +162,38 @@ fn main() {{
 }
 
 #[test]
+fn iterator_items_can_carry_references_stored_in_the_receiver() {
+    let source = include_str!("acg/iterator_receiver_borrow.rs");
+    for case in [source.to_owned(), source.replace("out.extend(piece.parts());", "for t in piece.parts() { out.push(t); }")] {
+        let ds = check_ed(&case, 2024);
+        assert!(ds.is_empty(), "{ds:?}");
+        let bad = case.replace("Item = Piece<'a>> + 'b", "Item = Piece<'b>> + 'b");
+        let ds = check_ed(&bad, 2024);
+        assert!(ds.iter().any(|(_, m)| m.contains("E0515")), "{bad}\n{ds:?}");
+    }
+    let (definitions, _) = source.split_once("fn split").unwrap();
+    for (body, err) in [
+        (r#"fn bad<'a>() -> Vec<Piece<'a>> {
+            let s = String::from("foo");
+            let p = Piece { text: &s };
+            let mut v = Vec::new();
+            v.extend(p.parts());
+            v
+        }"#, "E0515"),
+        ("fn bad<'a>(piece: Piece<'a>) -> impl Iterator<Item = Piece<'a>> + 'a { piece.parts() }", "E0515"),
+        (r#"fn bad() {
+            let mut piece = Piece { text: "a" };
+            let it = piece.parts();
+            piece.text = "b";
+            for p in it { println!("{}", p.text); }
+        }"#, "E0506"),
+    ] {
+        let ds = check_ed(&format!("{definitions}\n{body}\nfn main() {{}}"), 2024);
+        assert!(ds.iter().any(|(_, m)| m.contains(err)), "{body}\n{ds:?}");
+    }
+}
+
+#[test]
 fn promoted_const_arrays_keep_their_bytes_and_require_static_inputs() {
     let labels = include_str!("acg/const_table_labels.rs");
     let ds = check_ed(labels, 2024);
@@ -136,6 +201,23 @@ fn promoted_const_arrays_keep_their_bytes_and_require_static_inputs() {
     let local = format!("{labels}\nfn bad(c: u8) -> &'static str {{ text(&[c, b'!']) }}");
     let ds = check_ed(&local, 2024);
     assert!(ds.iter().any(|(_, msg)| msg.contains("temporary value dropped while borrowed")), "{ds:?}");
+}
+
+#[test]
+fn iterator_object_item_lifetimes_follow_the_call_argument() {
+    let src = include_str!("acg/boxed_iterator_output.rs");
+    for good in [src.to_owned(), src.replace("func(line)", "whole(line)")] {
+        let ds = check_ed(&good, 2024);
+        assert!(ds.is_empty(), "{ds:?}");
+        for invalid in [
+            good.replace(" + 'a>", " + 'static>"),
+            good.replace("Token<'a>>", "Token<'static>>"),
+            good.replace("words<'a>", "words<'a, 'b>").replace("Token<'a>>", "Token<'b>>"),
+        ] {
+            let ds = check_ed(&invalid, 2024);
+            assert!(ds.iter().any(|(_, m)| m.contains("mismatched types") || m.contains("lifetime may not live long enough")), "{invalid}\n{ds:?}");
+        }
+    }
 }
 
 #[test]

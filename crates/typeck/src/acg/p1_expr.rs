@@ -1920,6 +1920,11 @@ impl Cx<'_> {
         // (`Box<dyn Tr + Send>` → `Box<dyn Tr>`, also behind `&` / `*const`: an object that drops auto traits is the
         // same value)
         if let (Some(want), Some(v)) = (expected, v) {
+            if let (Ty::Box(Ty::Dyn(src)), Ty::Box(Ty::Dyn(_))) = (t, want)
+                && src.contains("'_") && self.elided_dyn_call_result(e, t, want)
+            {
+                return Ok((Some(v), want));
+            }
             // A nullary factory has no input whose lifetime the result
             // could carry. Its impl's generic lifetime can instantiate the
             // elided argument of the expected boxed object.
@@ -12194,6 +12199,20 @@ impl Cx<'_> {
                             && !self.prog.user_traits.contains("From")
                         {
                             return self.expr(x, Some(t));
+                        }
+                        // Implementations for different boxed trait objects all live under
+                        // Box::from. Select a concrete impl by both ends of the conversion
+                        // before trying the blanket From<T> implementations.
+                        if let Some(t @ Ty::Box(Ty::Dyn(_))) = target
+                            && !self.prog.user_traits.contains("From")
+                            && let Some(source) = self.peek(x)
+                            && let Some(id) = self.trait_candidate_where("Box::from", "From", |id| {
+                                let sig = &self.prog.sigs[id as usize];
+                                self.prog.is_user_fn(id) && !sig.is_generic()
+                                    && sig.self_ty == Some(t) && sig.params == [source]
+                            })
+                        {
+                            return self.call_fn(id, None, &[x], None, Some(t), p.pos);
                         }
                         if let Some(t) = target.filter(|&t| simple(t) && !self.prog.has_param(t)) {
                             if (t.is_int() || t.is_float()) && !self.prog.user_traits.contains("From") && self.peek(x) == Some(t) {
