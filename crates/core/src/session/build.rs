@@ -3364,7 +3364,7 @@ impl ReachWords {
     }
 
     /// The extra words of a small edit cannot activate an item or trait
-    /// if none occurs in the dependency interfaces. All identifier keys
+    /// if none can affect the dependency closure. All identifier keys
     /// in stub::items come from those texts (a synthetic glob key starts
     /// with '*'). A substring hit is inconclusive, so recompute as usual.
     fn additions_are_local(&self, other: &ReachWords, mut absent: impl FnMut(&str) -> bool) -> bool {
@@ -3432,7 +3432,7 @@ impl ReachWords {
 /// (trait_fns: a trait's provided fns (StubItem::parent, of a trait) reached by their names, read anywhere once the
 /// trait is: a check's. Else with the trait, as a build compiles them: a trait object's vtable has a slot for each, in
 /// the crates that make one and those that call through it)
-fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[CrateSpec], dep_items: &[Option<Vec<crate::stub::StubItem>>], sig_only: Option<&[Vec<bool>]>, trait_fns: bool) -> Vec<(usize, usize)> {
+fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[CrateSpec], dep_items: &[Option<Vec<crate::stub::StubItem>>], sig_only: Option<&[Vec<bool>]>, trait_fns: bool, watch: Option<&mut String>) -> Vec<(usize, usize)> {
     if std::env::var_os("ZUSTC_REACH_OR").is_some() || deps.len() >= 127 {
         return reach_by_any_name(c, words, deps, dep_items);
     }
@@ -3852,6 +3852,33 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             eprintln!("why {line}");
         }
     }
+    // Save a superset of the names that can do more work at this
+    // fixed point. An added word originates in the caller, so a private
+    // use (Via::Own) cannot read a new leaf. Include every trait gate
+    // and member: two additions together could enable a pending impl.
+    if let Some(watch) = watch {
+        let mut names: Vec<&str> = by_name.iter().filter_map(|(&name, v)| {
+            v.iter().any(|&(_, _, via)| !matches!(via, Via::Own)).then_some(name)
+        }).collect();
+        names.extend(traits.keys().copied());
+        // Even a trait with no open impl can affect trait_ok.
+        for (_, members, _) in traits.values().flatten() {
+            names.extend(members.iter().map(String::as_str));
+        }
+        names.extend(pending.keys().copied());
+        for (&name, v) in by_method.iter().chain(&by_trait_fn) {
+            if v.iter().any(|&(p, k)| items(p)[k].is_pub && !seen_item.contains(&(p, k))) {
+                names.push(name);
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        watch.push('\t');
+        for name in names {
+            watch.push_str(name);
+            watch.push('\t');
+        }
+    }
     reached.sort_unstable();
     if std::env::var_os("ZUSTC_DEBUG_REACH").is_some() {
         let mut cnt: FxMap<String, usize> = FxMap::default();
@@ -3943,10 +3970,12 @@ fn reach_by_any_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], dep_item
 /// key of its text). The reach keeps the words it was found from (ReachWords)
 /// (bodies: the crate's record of the dependency bodies its builds leave out (session/bodies.rs), as read: the reach
 /// reads only the signatures of the fns whose bodies it leaves out)
-fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>], bodies: Option<&[u8]>, trait_fns: bool) -> String {
+fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>], bodies: Option<&[u8]>, trait_fns: bool, stable: bool) -> String {
     let mut h = KeyHasher::new();
     h.add(cid);
-    h.add("reach by name 6");
+    h.add("reach by name 7");
+    h.add(&stable);
+    h.add(&std::env::var_os("ZUSTC_REACH_OR").is_some());
     h.add(&trait_fns);
     for &j in deps {
         h.add(&crates[j].name);
@@ -3964,13 +3993,78 @@ fn reach_file_name(name: &str, trait_fns: bool) -> String {
     format!("{name}.{}", if trait_fns { "check-reach" } else { "reach" })
 }
 
+/// Keep a native development binary's full dependency layout stable
+/// across source edits. It can then reuse the same reach, program,
+/// item offsets and caller keys even when the body record changes.
+/// For a single dependency pruning bodies has no cross-crate layout
+/// fanout, so retain the usual body pruning and retry behavior.
+fn stable_binary(c: &CrateSpec, deps: &[usize], opts: &Options) -> bool {
+    !c.lib && !c.test && !c.shared && !opts.opt && !opts.no_cache && opts.module_writer.is_none()
+        && deps.len() > 1 && opts.target == crate::target::Target::X86_64Linux
+}
+
 /// A crate's reach (reach_by_name): (crate, item, the item's hash) of every item reached when every body is read,
 /// and of those reached when the bodies the record leaves out are not, if it leaves out any (`part`: what a build
 /// that leaves them out reads; `full`, what one with every body does)
 #[derive(Clone, PartialEq, Debug)]
 struct Reach {
+    /// Tab-delimited candidate names. Empty when using the general lookup.
+    watch: String,
     full: Vec<(usize, usize, Key)>,
     part: Option<Vec<(usize, usize)>>,
+}
+
+impl Reach {
+    fn excludes(&self, name: &str) -> bool {
+        !self.watch.is_empty() && !self.watch.contains(&format!("\t{name}\t"))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn kept_binary_reach_detects_dependencies_and_validates_the_record() {
+    let dir = std::env::temp_dir().join(format!("zust-reach-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ws");
+    std::fs::write(&file, "lib dep lib.rs\nbin app main.rs dep\n").unwrap();
+    let crates = read_workspace(&file).unwrap();
+    let dep = r#"use std::convert::identity;
+pub struct A;
+pub trait Tr { fn call(&self); }
+impl A { pub fn run(&self) {} pub fn another(&self) {} }
+impl Tr for A { fn call(&self) {} }
+pub fn unused() {}
+"#;
+    let deps = [0];
+    let items = [Some(crate::stub::items(dep))];
+    let measure = |text: &str| {
+        let words = ReachWords::of(&crates[1], text, &deps, &crates);
+        let mut watch = String::new();
+        let full = reach_by_name(&crates[1], &words, &deps, &crates, &items, None, false, Some(&mut watch))
+            .into_iter().map(|(i, k)| (i, k, items[i].as_ref().unwrap()[k].hash)).collect();
+        (words, Reach { watch, full, part: None })
+    };
+    let (base, reach) = measure("fn main() { dep::A.run(); }");
+    let path = dir.join("app.reach");
+    write_reach(&path, "key", &base, &deps, &reach);
+    let (old, kept) = read_reach(&path, "key", &deps).unwrap();
+    assert_eq!(base, old);
+    assert_eq!(reach, kept);
+    if std::env::var_os("ZUSTC_REACH_OR").is_none() {
+        for (call, local) in [("let temp = 0;", true), ("std::convert::identity(42);", true),
+            ("dep::A.another();", false), ("dep::unused();", false), ("dep::A.call();", false),
+            ("use dep::*;", false)]
+        {
+            let (changed, new) = measure(&format!("fn main() {{ dep::A.run(); {call} }}"));
+            let reusable = old.additions_are_local(&changed, |w| kept.excludes(w));
+            assert_eq!(reusable, local, "{call}");
+            if reusable { assert_eq!(new.full, kept.full); }
+        }
+    }
+    let bytes = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, bytes.replace("run", "new")).unwrap();
+    assert!(read_reach(&path, "key", &deps).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A reach write_reach kept under key: the words it was found from, and (crate, item, the item's hash), each crate by its
@@ -3982,8 +4076,11 @@ fn read_reach(path: &std::path::Path, key: &str, deps: &[usize]) -> Option<(Reac
 /// read_reach under whichever key it was kept (the first line's)
 fn read_kept_reach(path: &std::path::Path, deps: &[usize]) -> Option<(String, ReachWords, Reach)> {
     let text = std::fs::read_to_string(path).ok()?;
-    let (key, rest) = text.split_once('\n')?;
+    let (body, digest) = text.rsplit_once('\n')?;
+    if Key::from_str_radix(digest, 16).ok()? != crate::key::text_key(body.as_bytes()) { return None; }
+    let (key, rest) = body.split_once('\n')?;
     let (words, rest) = rest.split_once('\n')?;
+    let (watch, rest) = rest.split_once('\n')?;
     let (has_part, rest) = match rest.split_once('\n')? {
         ("part", rest) => (true, rest),
         ("full", rest) => (false, rest),
@@ -4004,7 +4101,7 @@ fn read_kept_reach(path: &std::path::Path, deps: &[usize]) -> Option<(String, Re
         }
         f.next().is_none().then_some((j, k, hash))
     }).collect::<Option<Vec<_>>>()?;
-    Some((key.to_string(), words, Reach { full, part: has_part.then_some(part) }))
+    Some((key.to_string(), words, Reach { watch: watch.to_owned(), full, part: has_part.then_some(part) }))
 }
 
 fn write_reach(path: &std::path::Path, key: &str, words: &ReachWords, deps: &[usize], reach: &Reach) {
@@ -4014,6 +4111,8 @@ fn write_reach(path: &std::path::Path, key: &str, words: &ReachWords, deps: &[us
     out.push('\n');
     out.push_str(&words.encode());
     out.push('\n');
+    out.push_str(&reach.watch);
+    out.push('\n');
     out.push_str(if reach.part.is_some() { "part\n" } else { "full\n" });
     let in_part: FxSet<(usize, usize)> = reach.part.iter().flatten().copied().collect();
     for &(j, k, hash) in &reach.full {
@@ -4021,6 +4120,8 @@ fn write_reach(path: &std::path::Path, key: &str, words: &ReachWords, deps: &[us
         let mark = if reach.part.is_some() && !in_part.contains(&(j, k)) { " -" } else { "" };
         let _ = writeln!(out, "{at} {k} {hash:x}{mark}");
     }
+    let digest = crate::key::text_key(out.as_bytes());
+    let _ = write!(out, "\n{digest:x}");
     let _ = crate::fsw::write(path, out);
 }
 
@@ -5407,7 +5508,10 @@ impl Session {
         // or an error is not in the crate's own lines, the crate is built again with every body: an error comes from
         // that build. One in its own lines is the crate's, shown at once (bodies::may_need_a_body))
         let bp = out_dir.join(format!("{}.bodies", c.name).as_str());
-        let record = (!self.opts.no_cache && bodies::enabled()).then(|| bodies::BodyRecord::read(bp.as_path()));
+        // A stable layout never drops a body. Skip tracking their
+        // positions and reachability as well as reading the record.
+        let record = (!self.opts.no_cache && bodies::enabled() && !stable_binary(c, deps, &self.opts))
+            .then(|| bodies::BodyRecord::read(bp.as_path()));
         let all = bodies::BodyRecord::default();
         let mut needed = bodies::BodyRecord::default();
         // When omitting bodies also removes whole dependency items,
@@ -7007,14 +7111,15 @@ impl Session {
                 let body_path = out_dir.join(format!("{}.bodies", crates[i].name).as_str());
                 // (a check's: with the bodies earlier checks needed kept, BodyRecord::with_kept, as check_one reads it)
                 let keeps_path = bodies::check_keeps_path(out_dir, &crates[i].name);
-                let body_bytes = (!self.opts.no_cache && bodies::enabled()).then(|| {
+                let stable = !checking && stable_binary(&crates[i], &deps, &self.opts);
+                let body_bytes = (!stable && !self.opts.no_cache && bodies::enabled()).then(|| {
                     let mut b = std::fs::read(body_path.as_path()).unwrap_or_default();
                     if checking && !b.is_empty() {
                         b.extend(std::fs::read(keeps_path.as_path()).unwrap_or_default());
                     }
                     b
                 });
-                let reach_key = (!self.opts.no_cache).then(|| reach_key(&self.cid, &deps, crates, &item_keys, body_bytes.as_deref(), trait_fns));
+                let reach_key = (!self.opts.no_cache).then(|| reach_key(&self.cid, &deps, crates, &item_keys, body_bytes.as_deref(), trait_fns, stable));
                 // (a kept reach found from words that cover own's is the reach; else one is found from its words and
                 // own's (from own's alone where it has many own has not: what was written and taken away))
                 let cur = ReachWords::of(&crates[i], own, &deps, crates);
@@ -7026,6 +7131,7 @@ impl Session {
                     Some((words, kept)) if words.covers(&cur) => (words, Some(kept), false),
                     Some((mut words, previous)) if words.beyond(&cur) <= 256 => {
                         let local = words.additions_are_local(&cur, |word| {
+                            if !previous.watch.is_empty() { return previous.excludes(word); }
                             let find = memchr::memmem::Finder::new(word.as_bytes());
                             deps.iter().all(|&j| dep_v[j].as_ref().is_some_and(|(t, _)| find.find(t.as_bytes()).is_none()))
                         });
@@ -7070,8 +7176,9 @@ impl Session {
                     let hashed = |r: Vec<(usize, usize)>| -> Vec<(usize, usize, Key)> {
                         r.into_iter().map(|(j, k)| (j, k, dep_items[j].as_ref().unwrap()[k].hash)).collect()
                     };
-                    let full = hashed(reach_by_name(&crates[i], &words, &deps, crates, &dep_items, None, trait_fns));
-                    let part = sig.map(|sig| reach_by_name(&crates[i], &words, &deps, crates, &dep_items, Some(&sig), trait_fns));
+                    let mut watch = String::new();
+                    let full = hashed(reach_by_name(&crates[i], &words, &deps, crates, &dep_items, None, trait_fns, stable.then_some(&mut watch)));
+                    let part = sig.map(|sig| reach_by_name(&crates[i], &words, &deps, crates, &dep_items, Some(&sig), trait_fns, None));
                     if verify_reach && let Some(part) = &part {
                         let full: FxSet<(usize, usize)> = full.iter().map(|&(j, k, _)| (j, k)).collect();
                         if part.iter().any(|x| !full.contains(x)) {
@@ -7081,7 +7188,7 @@ impl Session {
                     if std::env::var_os("ZUSTC_DEBUG_REACH").is_some() {
                         eprintln!("reach {}: {} items, {} without the bodies left out", crates[i].name, full.len(), part.as_ref().map_or(full.len(), Vec::len));
                     }
-                    Reach { full, part }
+                    Reach { watch, full, part }
                 } else {
                     kept.clone().unwrap()
                 };
