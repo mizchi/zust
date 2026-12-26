@@ -281,16 +281,13 @@ impl Session {
         if a.target.is_aarch64() && a.cl.is_none() {
             return Err(format!("the minclif backend writes x86-64 only (use the Cranelift backend for {})", a.target.triple()));
         }
-        // A format call can reach every fmt impl by name. Follow the prelude's
-        // implementations through relocations and vtables instead, so a Display
-        // call alone doesn't compile the Unicode tables for Debug.
-        let prelude_fmt = |i: usize| {
-            a.prog.item_of[i].is_some_and(|ii| ii >= a.prog.prelude_from)
-                && matches!(a.prog.sigs[i].impl_trait.as_deref(), Some("Display" | "Debug"))
-        };
+        // The prelude contains many unrelated methods with the same
+        // name. Follow actual calls, vtables and data references to them
+        // below. Keep the source-level reach for diagnostics on user code.
+        let prelude = |i: usize| a.prog.item_of[i].is_some_and(|ii| ii >= a.prog.prelude_from);
         let mut live = a.prog.reachable(&a.refs);
         for (i, seen) in live.iter_mut().enumerate() {
-            if *seen && prelude_fmt(i) {
+            if *seen && prelude(i) {
                 *seen = false;
             }
         }
@@ -476,7 +473,7 @@ impl Session {
                 stack.extend((0..a.prog.names.len() as u32).filter(|&i| matches!(a.prog.sigs[i as usize].impl_trait.as_deref(), Some("Display" | "Debug"))));
             }
             while let Some(i) = stack.pop() {
-                if prelude_fmt(i as usize) || std::mem::replace(&mut live[i as usize], true) {
+                if prelude(i as usize) || std::mem::replace(&mut live[i as usize], true) {
                     continue;
                 }
                 if a.is_ext(i) {
