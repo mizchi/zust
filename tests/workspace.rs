@@ -33,6 +33,41 @@ fn run(exe: &Path, dir: &Path, n: usize) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn field_check_records_require_complete_renames_and_prior_success() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_field_changes_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("workspace.txt");
+    let out = dir.join("target");
+    let file = dir.join("app.rs");
+    std::fs::write(&ws, "bin app app.rs\n").unwrap();
+    let crates = read_workspace(&ws).unwrap();
+    let check = |declaration: &str, init: &str, value: &str, tail: &str, fresh: bool| {
+        let mut session = Session::new(Options { no_cache: fresh, edition: 2021, ..Options::default() });
+        std::fs::write(&file, format!("pub struct Event {{ pub {declaration}: u32, pub tail: bool }}\nfn main() {{ let x = Event {{ {init}: {value}, tail: false }}; {tail} }}\n")).unwrap();
+        session.check_workspace(&crates, &out, vec![]).unwrap().into_iter().flat_map(|x| x.errors).collect::<Vec<_>>()
+    };
+    let record = out.join("app.check-fields");
+    let bad = |decl, init, value, tail| {
+        let expected = check(decl, init, value, tail, true);
+        assert!(!expected.is_empty(), "{decl} {init} {value} {tail}");
+        assert_eq!(check(decl, init, value, tail, false), expected);
+    };
+    bad("balance","balance","false","");
+    assert!(!record.exists());
+    assert!(check("balance","balance","3","",false).is_empty());
+    let data = std::fs::read(&record).unwrap();
+    assert!(check("credits","credits","3","",false).is_empty());
+    bad("credits","balance","3","");
+    bad("balance","credits","3","");
+    bad("credits","credits","false","");
+    bad("credits","credits","3","let _: bool = x.credits;");
+    std::fs::write(&record, &data[..data.len()-1]).unwrap();
+    assert!(check("amounts","amounts","3","",false).is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn reexported_attributes_and_tools_cannot_be_invoked_through_an_import() {
     use zustc::session::{Options, Session, read_workspace};
     let dir = std::env::temp_dir().join(format!("zustc_attr_reexports_{}", std::process::id()));
