@@ -103,7 +103,7 @@ pub struct FileIndex {
     /// (kind, start, end). Held as u32 (small, since it is held for every file in the workspace)
     toks: Vec<(u8, u32, u32)>,
     /// Name → the indices of the tokens of that identifier
-    idents: FxMap<String, Vec<u32>>,
+    idents: Idents,
     /// Possible cfg predicate heads in token order, for looking up references.
     cfg_sites: Vec<u32>,
     /// What `use` brought in: (the name in this file ("*" for a glob), path)
@@ -144,12 +144,99 @@ struct Retained {
     macros: Vec<(usize, usize)>,
 }
 
-#[inline(always)]
-fn record_ident(map: &mut FxMap<String, Vec<u32>>, name: &str, i: usize) {
-    if let Some(ids) = map.get_mut(name) {
-        ids.push(i as u32);
-    } else {
-        map.insert(name.to_string(), vec![i as u32]);
+// Keep a file's identifier occurrences in a single buffer in source
+// order within each name. The first token gives us the spelling for
+// exact lookup, including when different identifiers hash alike.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Idents {
+    heads: Vec<u32>,
+    spans: Vec<IdentSpan>,
+    positions: Vec<u32>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IdentSpan {
+    next: u32,
+    start: u32,
+    end: u32,
+}
+
+const NO_NAME: u32 = u32::MAX;
+
+fn name_bucket(name: &str, len: usize) -> usize {
+    use std::hash::Hasher;
+    let mut h = zust_syntax::fxhash::FxHasher::default();
+    h.write(name.as_bytes());
+    (h.finish() >> 32) as usize & (len - 1)
+}
+
+#[derive(Default)]
+struct IdentBuilder<'a> {
+    ids: Idents,
+    names: Vec<&'a str>,
+    tokens: Vec<(u32, u32)>,
+}
+
+impl<'a> IdentBuilder<'a> {
+    fn new(n: usize) -> Self {
+        let mut b = Self::default();
+        b.ids.heads = vec![NO_NAME; (n / 12).next_power_of_two()];
+        b.ids.spans.reserve(n / 20);
+        b.names.reserve(n / 20);
+        b.tokens.reserve(n / 3);
+        b
+    }
+
+    #[inline(always)]
+    fn push(&mut self, name: &'a str, token: usize) {
+        let bucket = name_bucket(name, self.ids.heads.len());
+        let mut id = self.ids.heads[bucket];
+        while id != NO_NAME && self.names[id as usize] != name {
+            id = self.ids.spans[id as usize].next;
+        }
+        if id == NO_NAME {
+            id = self.ids.spans.len() as u32;
+            self.names.push(name);
+            self.ids.spans.push(IdentSpan { next: self.ids.heads[bucket], start: 0, end: 0 });
+            self.ids.heads[bucket] = id;
+        }
+        self.ids.spans[id as usize].end += 1;
+        self.tokens.push((id, token as u32));
+    }
+
+    fn finish(mut self) -> Idents {
+        let mut end = 0;
+        for span in &mut self.ids.spans {
+            end += span.end;
+            span.start = end;
+            span.end = end;
+        }
+        self.ids.positions.resize(self.tokens.len(), 0);
+        for (id, token) in self.tokens.into_iter().rev() {
+            let span = &mut self.ids.spans[id as usize];
+            span.start -= 1;
+            self.ids.positions[span.start as usize] = token;
+        }
+        self.ids
+    }
+}
+
+impl FileIndex {
+    fn occurrences(&self, name: &str) -> Option<&[u32]> {
+        let ids = &self.idents;
+        if ids.heads.is_empty() {
+            return None;
+        }
+        let mut id = ids.heads[name_bucket(name, ids.heads.len())];
+        while id != NO_NAME {
+            let span = &ids.spans[id as usize];
+            let positions = &ids.positions[span.start as usize..span.end as usize];
+            if self.tok(positions[0] as usize) == name {
+                return Some(positions);
+            }
+            id = span.next;
+        }
+        None
     }
 }
 
@@ -420,19 +507,68 @@ fn impl_self(name: &str) -> String {
     n.rsplit("::").next().unwrap_or(n).trim().to_string()
 }
 
+/// A source read while discovering modules. Keep its token stream
+/// paired with the exact bytes that produced it until building the index.
+pub struct IndexSource {
+    text: String,
+    tokens: Option<Vec<(u8, u32, u32)>>,
+}
+
+impl From<String> for IndexSource {
+    fn from(text: String) -> Self {
+        Self { text, tokens: None }
+    }
+}
+
+impl IndexSource {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn tokens(&mut self) -> (&str, &[(u8, u32, u32)]) {
+        let tokens = self.tokens.get_or_insert_with(|| tokenize_compact(self.text.as_bytes()));
+        (&self.text, tokens)
+    }
+
+    pub fn capacity_bytes(&self) -> usize {
+        self.text.capacity() + self.tokens.as_ref().map_or(0, |t| t.capacity() * 12)
+    }
+}
+
 impl FileIndex {
     pub fn new(text: String, module: Vec<String>) -> FileIndex {
-        Self::index::<false>(text, module)
+        Self::index::<false, false>(text.into(), module)
     }
 
     pub fn lines(&self) -> &LineIndex {
         self.lines.get_or_init(|| LineIndex::new(&self.text))
     }
 
-    fn index<const LIBRARY: bool>(text: String, module: Vec<String>) -> FileIndex {
-        let toks = tokenize_compact(text.as_bytes());
-        let mut idents: FxMap<String, Vec<u32>> = FxMap::default();
-        if !LIBRARY { idents.reserve(toks.len() / 20); }
+    /// A slim workspace index only needs distinct name hashes for
+    /// reference searches. Keep derive positions through cfg filtering.
+    pub fn workspace(source: IndexSource, module: Vec<String>, features: Option<Vec<String>>, slim: bool) -> FileIndex {
+        let mut f = if slim {
+            Self::index::<false, true>(source, module)
+        } else {
+            Self::index::<false, false>(source, module)
+        };
+        if let Some(features) = features {
+            f.apply_cfg(features);
+        }
+        if slim {
+            f.finish_slim();
+        }
+        f
+    }
+
+    fn index<const LIBRARY: bool, const SLIM: bool>(source: IndexSource, module: Vec<String>) -> FileIndex {
+        let IndexSource { text, tokens } = source;
+        let toks = tokens.unwrap_or_else(|| tokenize_compact(text.as_bytes()));
+        let mut idents = if LIBRARY || SLIM { IdentBuilder::default() } else { IdentBuilder::new(toks.len()) };
+        let mut names = FxSet::default();
+        if SLIM {
+            names.reserve(toks.len() / 20);
+        }
         let mut imports = Vec::new();
         let mut derives = Vec::new();
         let mut cfg_sites = Vec::new();
@@ -445,10 +581,17 @@ impl FileIndex {
                 "cfg" | "cfg_attr" if !LIBRARY => cfg_sites.push(i as u32),
                 _ => {}
             }
-            if !LIBRARY {
-                record_ident(&mut idents, name, i);
+            if SLIM {
+                names.insert(name_hash(name));
+                if name == "derive" {
+                    if idents.ids.heads.is_empty() { idents = IdentBuilder::new(1); }
+                    idents.push(name, i);
+                }
+            } else if !LIBRARY {
+                idents.push(name, i);
             }
         });
+        let idents = idents.finish();
         let mut defs = Vec::with_capacity(syms.len());
         // (the containers and module paths are shared: since one is held for each definition of libraries and large workspaces)
         fn walk(text: &str, v: Vec<Symbol>, owner: &str, container: &Arc<str>, module: &Arc<[String]>, outer: &[String], out: &mut Vec<Def>) {
@@ -553,6 +696,10 @@ impl FileIndex {
         f.index_names();
         f.derives = f.collect_derives(&derives);
         f.impls = f.collect_impls();
+        if SLIM {
+            f.names = names.into_iter().collect();
+            f.names.sort_unstable();
+        }
         f
     }
 
@@ -674,11 +821,11 @@ impl FileIndex {
 
     /// A library file: only definitions and uses (the text, token list and name table are dropped; positions are turned into lines and columns first)
     pub fn library(text: String, module: Vec<String>) -> FileIndex {
-        let mut f = FileIndex::index::<true>(text, module);
+        let mut f = FileIndex::index::<true, false>(text.into(), module);
         f.lib = true;
         // (only `pub use` (re-exports) is visible from other files. Collected before the token list is dropped)
         f.toks = vec![];
-        f.idents = FxMap::default();
+        f.idents = Idents::default();
         f.make_slim();
         f.names = vec![];
         f
@@ -689,10 +836,14 @@ impl FileIndex {
         if self.slim {
             return;
         }
-        let mut names: Vec<u64> = self.idents.keys().map(|k| name_hash(k)).collect();
+        let mut names: Vec<u64> = self.idents.spans.iter().map(|r| name_hash(self.tok(self.idents.positions[r.start as usize] as usize))).collect();
         names.sort_unstable();
         names.dedup();
         self.names = names;
+        self.finish_slim();
+    }
+
+    fn finish_slim(&mut self) {
         let li = self.lines.take().unwrap_or_else(|| LineIndex::new(&self.text));
         for d in self.defs.iter_mut() {
             let a = li.pos(&self.text, d.start);
@@ -722,7 +873,7 @@ impl FileIndex {
         }
         self.text = String::new();
         self.toks = vec![];
-        self.idents = FxMap::default();
+        self.idents = Idents::default();
         self.uses.shrink_to_fit();
         self.defs.shrink_to_fit();
         self.slim = true;
@@ -731,7 +882,7 @@ impl FileIndex {
     /// Only the text, used with the original index to read signatures,
     /// doc comments and positions without producing a new token stream.
     pub fn text_only(&self, text: String) -> FileIndex {
-        FileIndex { lines: Default::default(), positions: Default::default(), locals: Default::default(), text, lib: self.lib, in_src: self.in_src, krate: self.krate, module: self.module.clone(), defs: vec![], toks: vec![], idents: FxMap::default(), cfg_sites: vec![], uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], retained: None, impls: vec![], derives: vec![], inactive: vec![], features: None }
+        FileIndex { lines: Default::default(), positions: Default::default(), locals: Default::default(), text, lib: self.lib, in_src: self.in_src, krate: self.krate, module: self.module.clone(), defs: vec![], toks: vec![], idents: Idents::default(), cfg_sites: vec![], uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], retained: None, impls: vec![], derives: vec![], inactive: vec![], features: None }
     }
 
     /// A slim file rebuilt from its text (same module and crate)
@@ -741,13 +892,14 @@ impl FileIndex {
             // belong to exactly this text. Rebuild only the dropped tables.
             let mut f = self.text_only(text);
             f.toks = tokenize_compact(f.text.as_bytes());
-            f.idents.reserve(f.toks.len() / 20);
+            let mut idents = IdentBuilder::new(f.toks.len());
             for (i, &(kind, at, end)) in f.toks.iter().enumerate() {
                 if kind == 0 {
                     let name = &f.text[at as usize..end as usize];
-                    record_ident(&mut f.idents, name, i);
+                    idents.push(name, i);
                 }
             }
+            f.idents = idents.finish();
             f.defs = self.defs.clone();
             for d in &mut f.defs {
                 d.pos = [0; 4];
@@ -809,7 +961,7 @@ impl FileIndex {
             self.defs.retain(|d| !ina.iter().any(|&(a, b)| a <= d.item_start && d.item_end <= b));
             self.index_names();
             self.inactive = ina;
-            self.derives = self.collect_derives(self.idents.get("derive").map_or(&[], Vec::as_slice));
+            self.derives = self.collect_derives(self.occurrences("derive").unwrap_or_default());
             self.impls = self.collect_impls();
         }
         self.features = Some(features);
@@ -1178,7 +1330,7 @@ impl FileIndex {
 
     /// Whether an identifier name may occur (by the name table if not slim, by the hashes if slim)
     fn may_have(&self, name: &str) -> bool {
-        if self.slim { self.names.binary_search(&name_hash(name)).is_ok() } else { self.idents.contains_key(name) }
+        if self.slim { self.names.binary_search(&name_hash(name)).is_ok() } else { self.occurrences(name).is_some() }
     }
 
     /// An estimate of the heap size (bytes): (definitions, the text + token list + name table, uses and the rest)
@@ -1186,7 +1338,7 @@ impl FileIndex {
         let vs = |v: &Vec<String>| v.capacity() * 24 + v.iter().map(|x| x.capacity()).sum::<usize>();
         let defs = self.defs.capacity() * std::mem::size_of::<Def>()
             + self.defs.iter().map(|d| d.name.capacity() + d.owner.capacity() + d.ty.capacity() + vs(&d.params)).sum::<usize>();
-        let body = self.text.capacity() + self.toks.capacity() * 12 + self.idents.iter().map(|(k, v)| k.capacity() + v.capacity() * 4 + 48).sum::<usize>();
+        let body = self.text.capacity() + self.toks.capacity() * 12 + self.idents.spans.capacity() * 12 + (self.idents.heads.capacity() + self.idents.positions.capacity()) * 4;
         let other = self.uses.iter().map(|(a, b)| a.capacity() + vs(b) + 48).sum::<usize>()
             + self.impls.iter().map(|(a, b)| a.capacity() + b.capacity() + 48).sum::<usize>()
             + self.derives.iter().map(|(a, b, _)| a.capacity() + b.capacity() + 56).sum::<usize>()
@@ -1411,7 +1563,7 @@ impl FileIndex {
         if let Some(hit) = self.locals.lock().unwrap().bindings.get(&k) {
             return *hit;
         }
-        let binding = self.idents.get(name).and_then(|indices| {
+        let binding = self.occurrences(name).and_then(|indices| {
             let before = indices.partition_point(|&i| (i as usize) < k);
             let prior = &indices[..before];
             if prior.is_empty() {
@@ -1992,7 +2144,7 @@ fn self_refs(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool) -> 
     if include_decl {
         out.push(Loc { file, start: f.toks[h].1 as usize, end: f.toks[h].2 as usize });
     }
-    for &k in f.idents.get("Self").map(|v| v.as_slice()).unwrap_or(&[]) {
+    for &k in f.occurrences("Self").unwrap_or(&[]) {
         let at = f.toks[k as usize].1 as usize;
         if a <= at && at < e && !f.in_macro_body(at) {
             out.push(Loc { file, start: at, end: f.toks[k as usize].2 as usize });
@@ -3139,14 +3291,14 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
         let w = wsx[i];
         let mut out = vec![];
         let none: Vec<u32> = vec![];
-        let mut ks = w.idents.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        let mut ks = w.occurrences(name).unwrap_or(&[]);
         if let Some(range) = &scope {
             let start = ks.partition_point(|&k| (w.toks[k as usize].1 as usize) < range.start);
             let end = ks.partition_point(|&k| (w.toks[k as usize].1 as usize) < range.end);
             ks = &ks[start..end];
         }
-        let selfs = if is_type { w.idents.get("Self").unwrap_or(&none) } else { &none };
-        let mods = if is_mod { w.idents.get("self").into_iter().chain(w.idents.get("super")).flatten().collect() } else { vec![] };
+        let selfs = if is_type { w.occurrences("Self").unwrap_or(&none) } else { &none };
+        let mods = if is_mod { w.occurrences("self").into_iter().chain(w.occurrences("super")).flatten().collect() } else { vec![] };
         // (the Pt of `use a::Point as Pt` is not counted: as in rust-analyzer. The references of Pt are looked up with Pt)
         let mut last = LastItem::default();
         for &k in ks.iter().chain(selfs.iter()).chain(mods) {
@@ -3242,8 +3394,7 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
     // Spawning workers also loses the snapshot's name and owner lookups.
     // Share them on the calling thread for short posting lists.
     let large = files.len() >= 8 && files.iter().map(|&i| {
-        let ids = &wsx[i].idents;
-        ids.get(name).map_or(0, Vec::len) + if is_type { ids.get("Self").map_or(0, Vec::len) } else { 0 }
+        wsx[i].occurrences(name).map_or(0, <[u32]>::len) + if is_type { wsx[i].occurrences("Self").map_or(0, <[u32]>::len) } else { 0 }
     }).sum::<usize>() >= 1024;
     if large && par > 1 {
         let roots = CRATE_ROOTS.with(|c| c.borrow().clone());
@@ -3328,7 +3479,7 @@ fn prim_refs(ws: &[&FileIndex], file: usize, off: usize, load: Load, only: Optio
         } else {
             w0
         };
-        let Some(ks) = w.idents.get(&name) else { continue };
+        let Some(ks) = w.occurrences(&name) else { continue };
         for &k in ks {
             let k = k as usize;
             let at = w.toks[k].1 as usize;
@@ -5377,6 +5528,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn identifier_buckets_keep_exact_spellings_and_source_order() {
+        // With fewer than twelve tokens all names share a single bucket.
+        let f = FileIndex::new("a b code a c b a code".into(), vec![]);
+        assert_eq!(f.idents.heads.len(), 1);
+        assert_eq!(f.occurrences("a").unwrap(), &[0, 3, 6]);
+        assert_eq!(f.occurrences("b").unwrap(), &[1, 5]);
+        assert_eq!(f.occurrences("code").unwrap(), &[2, 7]);
+        assert_eq!(f.occurrences("absent"), None);
+        assert_eq!(FileIndex::new(String::new(), vec![]).occurrences("a"), None);
+    }
+
+    #[test]
     fn workspace_buckets_preserve_order_and_filter_collisions() {
         assert_eq!(NameIndex::new(vec![]).matching(0).count(), 0);
         let rows = vec![(1, 0, 8), (9, 1, 0), (1, 1, 3), (0, 1, 5), (1, 1, 6), (u64::MAX, 2, 0)];
@@ -5413,7 +5576,7 @@ mod tests {
             fn third() { get().code(); let code = 42; emit(code); }
         "#;
         let f = FileIndex::new(src.into(), vec![]);
-        let ids = &f.idents["code"];
+        let ids = f.occurrences("code").unwrap();
         let local = |n: usize| f.local(ids[n] as usize, "code");
         assert_eq!(local(1), Some(ids[0] as usize));
         assert_eq!(local(3), None);
@@ -5468,9 +5631,19 @@ mod tests {
         };
         let mut f = make(src);
         f.make_slim();
+        let mut source = super::IndexSource::from(src.to_string());
+        source.tokens();
+        let slim = FileIndex::workspace(source, vec!["inner".into()], Some(vec!["on".into()]), true);
+        assert!(slim.slim && slim.text.is_empty() && slim.idents.positions.is_empty());
+        assert_eq!(slim.names, f.names);
+        assert_eq!(slim.impls, f.impls);
+        assert_eq!(slim.derives, f.derives);
+        assert_eq!(slim.inactive, f.inactive);
+        assert_eq!(slim.name_ix, f.name_ix);
+        assert_eq!(slim.use_syms, f.use_syms);
         for s in [src.to_string(), src.replace("Node", "Leaf"), src.replace("on", "no")] {
             let expected = make(&s);
-            let got = f.reload(s);
+            let got = slim.reload(s);
             assert_eq!(got.toks, expected.toks);
             assert_eq!(got.idents, expected.idents);
             assert_eq!(got.cfg_sites, expected.cfg_sites);
@@ -5559,7 +5732,7 @@ mod tests {
         let mut scan = LastItem::default();
         for name in ["value", "read", "into"] {
             let mut targets = vec![];
-            let positions = &f.idents[name];
+            let positions = f.occurrences(name).unwrap();
             for &k in positions.iter().chain(positions.iter().rev()) {
                 let k = k as usize;
                 if k == 0 || !f.sym(k - 1, b'.') { continue; }
@@ -5591,7 +5764,7 @@ mod tests {
         let ws = [&f];
         for name in ["T", "new"] {
             let mut scan = LastItem::default();
-            let positions = &f.idents[name];
+            let positions = f.occurrences(name).unwrap();
             for &k in positions.iter().chain(positions.iter().rev()) {
                 let at = f.toks[k as usize].1 as usize;
                 assert_eq!(def_at_in(&ws, 0, at, Some(&mut scan)), def_at(&ws, 0, at), "{name} at {at}");
@@ -5852,7 +6025,7 @@ pub fn rename(ws: &[&FileIndex], file: usize, off: usize, new: &str, load: Load)
         let f = ws[file];
         let u = at.start;
         let mut out = vec![(Loc { file, start: u + old.len(), end: u + old.len() }, format!(" as {new}"))];
-        for &k in f.idents.get(old.as_str()).map(|v| v.as_slice()).unwrap_or(&[]) {
+        for &k in f.occurrences(old.as_str()).unwrap_or(&[]) {
             let a = f.toks[k as usize].1 as usize;
             if a != u && !f.in_inactive(a) && !f.after_path(k as usize) && def_at(ws, file, a).first() == Some(&t) {
                 out.push((Loc { file, start: a, end: a + old.len() }, new.to_string()));
@@ -6727,7 +6900,7 @@ fn refine_by_use(ws: &[&FileIndex], file: usize, b: usize, t: &str, depth: u32) 
     }
     let name = f.tok(b);
     let fe = f.enclosing_fn(f.toks[b].1 as usize)?.item_end;
-    for &q in f.idents.get(name)? {
+    for &q in f.occurrences(name)? {
         let q = q as usize;
         if q <= b || (f.toks[q].1 as usize) >= fe || f.local(q, name) != Some(b) {
             continue;

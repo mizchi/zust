@@ -1049,7 +1049,7 @@ fn unplaced(e: String) -> String {
 
 /// An E0080 that has no place, at p (start and operator both)
 #[cold]
-fn placed_at(e: String, p: crate::parse::Pos) -> String {
+pub(crate) fn placed_at(e: String, p: crate::parse::Pos) -> String {
     if !e.ends_with("(E0080)") || p.line == 0 {
         return e;
     }
@@ -1140,6 +1140,21 @@ pub struct RefImplFn {
     /// with such methods: Self is any reference that meets them (`(&&s).loud()` runs it with Self = &S, and its
     /// `self.name()` is the impl's for `&S`), not only one of `mutable`
     pub blanket: bool,
+}
+
+/// Last immutable table evaluated by a const function. Cache only
+/// completed evaluations within this program. A clone or a decoded
+/// program gets its own empty slot with no change to the wire format.
+#[derive(Default)]
+pub(crate) struct ConstTableCache(pub Mutex<Option<(u32, Arc<Vec<u8>>)>>);
+
+impl Clone for ConstTableCache {
+    fn clone(&self) -> Self { Self::default() }
+}
+
+impl crate::penc::PEnc for ConstTableCache {
+    fn penc(&self, _: &mut Vec<u8>) {}
+    fn pdec(_: &mut crate::penc::PRd) -> Option<Self> { Some(Self::default()) }
 }
 
 /// A Mutex that clones its content (Program's caches)
@@ -2052,6 +2067,7 @@ pub struct Program {
     pub member_parts: (Vec<u32>, FxMap<String, Vec<(u32, Key)>>),
     /// Which fields of a nominal definition are written as references, with no outer type alias.
     pub direct_ref_fields: FxMap<u32, u64>,
+    pub(crate) const_table: ConstTableCache,
 }
 
 /// A definition's member names in the order its text writes them (SrcItem::shape's): a struct's or union's fields;
@@ -5452,6 +5468,7 @@ impl Program {
             adt_regions: FxMap::default(),
             member_parts: Default::default(),
             direct_ref_fields: FxMap::default(),
+            const_table: ConstTableCache::default(),
         };
         // 0. Type aliases (before the types of struct fields)
         // (a struct / enum of the same name wins: the user's `struct Path` over the prelude's `type Path = str`)
@@ -14746,7 +14763,18 @@ impl Program {
         Some((base, decl, candidates))
     }
 
-    /// A trait's default constructor through an owner whose generic arguments are inferred.
+    /// A single concrete impl can determine the omitted owner arguments
+    /// even if the default associated function never mentions Self.
+    pub fn default_impl_owner(&self, base: u32, declaration: u32) -> Option<Ty> {
+        let tr = self.sigs[declaration as usize].trait_of.as_ref()?;
+        if self.trait_ngen.get(tr) != Some(&1) || self.blanket_bounds.contains_key(tr) {
+            return None;
+        }
+        let [(owner @ Ty::Struct(sid), _, _)] = self.impl_selfs.get(&(base, tr.clone()))?.as_slice() else { return None };
+        (self.base_of(*sid) == base && !self.has_param(*owner) && !self.holds_placeholder(*owner, 0)).then_some(*owner)
+    }
+
+    /// A trait's default associated function through an owner whose generic arguments are inferred.
     pub fn inferred_default_constructor(&self, path: &crate::parse::Path) -> Option<(u32, u32)> {
         let [owner, method] = path.segs.as_slice() else { return None };
         if path.global || !owner.args.is_empty() || !method.args.is_empty() {
@@ -14767,7 +14795,7 @@ impl Program {
                 let sig = &self.sigs[id as usize];
                 sig.has_body && !sig.has_self
                     && self.names[id as usize].path_tail() == Some(method.name.as_str())
-                    && self.names_param(sig.ret, 0)
+                    && (self.names_param(sig.ret, 0) || self.default_impl_owner(base, id).is_some())
             });
         let id = candidates.next()?;
         candidates.all(|other| other == id).then_some((base, id))
@@ -14810,9 +14838,11 @@ impl Program {
                 if self.sigs[d as usize].has_body
                     && (!self_only || self.sigs[d as usize].has_self)
                     && self.names[d as usize].path_tail() == Some(name)
-                    // Excluding a conditional Cow override also excludes
-                    // the default method from the same inapplicable impl.
-                    && (self.cow_sized_base != Some(sid) || self.impl_applies(Ty::Struct(instance), tr))
+                    // A default associated function must belong to an impl
+                    // of the written owner. Cow also checks its conditional
+                    // overrides for methods with a receiver.
+                    && (self.sigs[d as usize].has_self && self.cow_sized_base != Some(sid)
+                        || self.impl_applies(Ty::Struct(instance), tr))
                     && allowed(d)
                 {
                     others.push((d, tr.as_str()));
@@ -15498,9 +15528,21 @@ impl Program {
             // (a function pattern by its type, `fn(char) -> bool` or a `P: FnMut(char) -> bool`: `split` takes the
             // `_fn` version for it)
             ("Split", &[f @ (Ty::Fn(_) | Ty::Param(_))]) => (named("SplitFn")?, vec![f]),
-            // (not `MatchIndices<'a, char>`: `match_indices('c')` passes the char as a &str of the caller's frame, which
-            // an iterator returned from there would outlive)
-            ("MatchIndices", &[Ty::Ref(_, Ty::Str)]) => (id, vec![]),
+            // MatchIndices stores a single char's UTF-8 inline. For a set,
+            // __exr_str_match_indices_chars owns the chars and uses a dummy
+            // predicate of type fn(char) -> bool in the shared iterator.
+            ("MatchIndices", &[Ty::Char | Ty::Ref(_, Ty::Str | Ty::Ref(_, Ty::Str))]) => (id, vec![]),
+            ("MatchIndices", &[Ty::Ref(_, Ty::Struct(s))]) if Some(*s) == named("String") => (id, vec![]),
+            ("MatchIndices", &[pat]) if is_split_chars_pattern(pat) => {
+                let pred = Ty::Fn(intern_fn(FnTy {
+                    variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false,
+                    params: vec![Ty::Char], ret: Ty::Bool,
+                }));
+                (named("__MatchIndicesFn")?, vec![pred])
+            }
+            ("MatchIndices", &[f]) if matches!(f, Ty::Fn(_) | Ty::Param(_)) || matches!(f, Ty::Struct(s) if self.is_closure(self.base_of(s))) => {
+                (named("__MatchIndicesFn")?, vec![f])
+            }
             ("Bytes", &[r]) => (named("IoBytes")?, vec![r]),
             _ => return None,
         })
@@ -17418,9 +17460,17 @@ impl Program {
 
     /// Bind scalar const parameters before evaluating a promoted expression.
     pub fn instantiate_const_operands(&self, root: u32, e: &crate::parse::Expr, env: &TyEnv) -> Option<crate::parse::Expr> {
-        let values: Vec<_> = env.params.iter().filter_map(|(name, ty)| {
+        // Bindings for the inner impl come first. subst_consts looks
+        // up from the end, so preserve the same shadowing as TyEnv.
+        let values: Vec<_> = env.params.iter().rev().filter_map(|(name, ty)| {
             let value = ty.const_argument_bits()?;
-            let ty = self.const_generic_type(root, name).unwrap_or(Ty::Usize);
+            let ty = self.const_generic_type(root, name).or_else(|| {
+                let Ty::Struct(sid) = env.self_ty? else { return None };
+                let base = self.base_of(sid);
+                let pos = self.structs[base as usize].generics.iter().position(|p| p == name)?;
+                let (_, declared) = self.const_param_tys.get(&base)?.iter().find(|(index, _)| *index == pos)?;
+                self.const_decl_ty(declared)
+            }).unwrap_or(Ty::Usize);
             Some((name.clone(), value as i128, It::of_ty(ty), None))
         }).collect();
         (!values.is_empty()).then(|| subst_consts(e, &values))

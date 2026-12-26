@@ -153,7 +153,7 @@ fn lib_rank_order() {
 fn cfg_sites_preserve_nested_predicates_and_the_search_boundary() {
     let text = format!("fn f() {{ cfg!(any(all(unix), test)); }}\n#[cfg_attr(not(windows), derive(Clone))] struct X;\ncfg!({}last)", "x ".repeat(127));
     let file = FileIndex::new(text, vec![]);
-    let inside = |name: &str| in_cfg_pred(&file, file.idents[name][0] as usize);
+    let inside = |name: &str| in_cfg_pred(&file, file.occurrences(name).unwrap()[0] as usize);
     for name in ["unix", "test", "windows", "last"] {
         assert!(inside(name), "{name}");
     }

@@ -1755,6 +1755,21 @@ fn main() {}
 }
 
 #[test]
+fn unchecked_string_ranges_require_unsafe_and_mutable_access() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(include_str!("acg/str_unchecked_index.rs"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for method in ["get_unchecked", "get_unchecked_mut"] {
+        let source = format!(r#"fn main() {{ let mut text = String::from("abc"); let _ = text.{method}(..); }}"#);
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0133")), "{diagnostics:?}");
+    }
+    let immutable = r#"fn main() { let text = String::from("abc"); let _ = unsafe { text.get_unchecked_mut(..) }; }"#;
+    let diagnostics = session.check(immutable);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot borrow `text` as mutable")), "{diagnostics:?}");
+}
+
+#[test]
 fn pinned_array_indexing_requires_unsafe_and_respects_unpin() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let valid = include_str!("acg/pinned_array_unchecked.rs");
@@ -2116,6 +2131,30 @@ fn main() {}
     let rejected = check("true");
     assert_eq!(rejected.len(), 1, "{rejected:?}");
     assert!(rejected[0].msg.contains("found `bool`"), "{rejected:?}");
+}
+
+#[test]
+fn default_associated_function_can_use_a_unique_concrete_owner() {
+    let src = r#"
+trait ByteVec {
+    fn length(x: &[u8]) -> usize { x.len() }
+}
+impl ByteVec for Vec<u8> {}
+fn main() { assert_eq!(Vec::length(b"abc"), 3); }
+"#;
+    let check = |s: &str| Session::new(Options::default()).check(s);
+    for ok in [src.to_string(), src.replace("Vec::", "Vec::<u8>::"), src.replace("Vec::", "<Vec<u8> as ByteVec>::")] {
+        let ds = check(&ok);
+        assert!(ds.is_empty(), "{ok}\n{ds:?}");
+    }
+    for bad in [
+        src.replace("Vec::", "Vec::<i32>::"),
+        src.replace("fn main", "impl ByteVec for Vec<u16> {}\nfn main"),
+        src.replace("impl ByteVec for Vec<u8>", "impl<T> ByteVec for Vec<T>"),
+    ] {
+        let ds = check(&bad);
+        assert!(ds.iter().any(|d| d.msg.contains("length") || d.msg.contains("infer")), "{bad}\n{ds:?}");
+    }
 }
 
 #[test]

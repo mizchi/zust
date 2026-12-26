@@ -798,7 +798,7 @@ const STD_ITER_TYPE_PATHS: &[(&str, &[&str])] = &[
     ("str::SplitAsciiWhitespace", &["Split"]),
     ("str::Lines", &["Split"]),
     ("str::Matches", &["Matches", "MatchIndices"]),
-    ("str::MatchIndices", &["MatchIndices"]),
+    ("str::MatchIndices", &["MatchIndices", "__MatchIndicesFn"]),
     ("str::SplitTerminator", &["SplitTerminator", "__SplitTerminatorStr"]),
     ("str::SplitInclusive", &["__SplitInclusiveStr"]),
     ("str::SplitN", &["SplitNStr"]),
@@ -6937,8 +6937,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         // (`s.as_mut()` of a String: acg rewrites it to `s.as_mut_str()`. In the loop: String can enter `need` after
         // the rules above, from `fs::` / `env::` / a dyn Error)
+        if need.contains("String") && need.contains("get_unchecked") {
+            changed |= need.insert("as_str");
+        }
         if need.contains("String") && (need.contains("make_ascii_uppercase") || need.contains("make_ascii_lowercase")
-            || need.contains("__exr_slice_bound_pair") || need.contains("borrow_mut"))
+            || need.contains("__exr_slice_bound_pair") || need.contains("borrow_mut") || need.contains("get_unchecked_mut"))
         {
             changed |= need.insert("as_mut_str");
         }

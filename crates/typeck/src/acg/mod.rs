@@ -8082,6 +8082,18 @@ impl Cx<'_> {
     pub fn peek(&self, e: &Expr) -> Option<Ty> {
         // (組み込みの AsRef: 型推論の結果より先に)
         if let Expr::MethodCall(r, m, type_args, a, span) = e {
+            // A resolved local can be more precise than a method hint.
+            // In particular, NonNull<[T]>::as_mut returns the full slice,
+            // even when a same-named allocator method returned NonNull<T>.
+            if matches!(m.as_str(), "as_mut" | "as_ref") && a.is_empty() && type_args.is_empty()
+                && let Expr::Path(None, path) = strip_paren(r)
+                && let Some((_, Ty::Struct(sid))) = ident_of(path).and_then(|name| self.lookup(name))
+                && self.std_struct_name(sid) == "NonNull"
+                && let [inner] = self.prog.structs[sid as usize].args.as_slice()
+                && !self.prog.has_param(*inner)
+            {
+                return Some(Ty::Ref(m == "as_mut", intern(*inner)));
+            }
             if m == "as_ref" && a.is_empty() {
                 if let Some(t) = self.as_ref_ty(r, None) {
                     return Some(t);

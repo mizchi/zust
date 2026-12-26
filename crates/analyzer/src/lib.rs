@@ -28,7 +28,7 @@ use zust_core::session::{Options, Session};
 pub mod ws;
 mod library_files;
 use library_files::{rs_files, skip_lib};
-use zust_ide::navigate::{self, FileIndex, Loc};
+use zust_ide::navigate::{self, FileIndex, IndexSource, Loc};
 use zust_ide::symbols::{self, LineIndex, Symbol};
 
 // A single references or rename response can contain thousands of ranges.
@@ -145,6 +145,78 @@ struct WsFile {
     uri: String,
     stamp: (u64, u64),
     idx: FileIndex,
+}
+
+enum IndexTarget<'a> {
+    Open(&'a mut Option<FileIndex>),
+    Disk(PathBuf, (u64, u64)),
+}
+
+/// Decide which text to retain in layout order, before distributing
+/// the independent work. Never queue the whole text of a large tree.
+struct PendingIndex<'a> {
+    target: IndexTarget<'a>,
+    module: Vec<String>,
+    krate: u32,
+    in_src: bool,
+    features: Option<Vec<String>>,
+    source: IndexSource,
+    slim: bool,
+}
+
+impl PendingIndex<'_> {
+    fn build(self) -> Option<(PathBuf, Box<WsFile>)> {
+        let mut idx = FileIndex::workspace(self.source, self.module, self.features, self.slim);
+        idx.in_src = self.in_src;
+        idx.krate = self.krate;
+        match self.target {
+            IndexTarget::Open(slot) => {
+                *slot = Some(idx);
+                None
+            }
+            IndexTarget::Disk(path, stamp) => {
+                let uri = path_uri(&path);
+                Some((path, Box::new(WsFile { uri, stamp, idx })))
+            }
+        }
+    }
+}
+
+fn index_batch(batch: &mut Vec<PendingIndex<'_>>, bytes: usize, keep: &mut HashMap<PathBuf, Box<WsFile>>) {
+    if batch.is_empty() {
+        return;
+    }
+    let n = if batch.len() > 1 && bytes >= 512 << 10 {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(batch.len()).min(4))
+    } else {
+        1
+    };
+    if n == 1 {
+        keep.extend(batch.drain(..).filter_map(PendingIndex::build));
+        return;
+    }
+    // Start the largest files first. The calling thread also takes work,
+    // including when the OS has no spare thread for a helper.
+    batch.sort_unstable_by_key(|job| job.source.text().len());
+    let queue = std::sync::Mutex::new(batch);
+    std::thread::scope(|scope| {
+        let worker = || {
+            let mut files = Vec::new();
+            loop {
+                let job = queue.lock().unwrap().pop();
+                let Some(job) = job else { break };
+                files.extend(job.build());
+            }
+            files
+        };
+        let helpers: Vec<_> = (1..n)
+            .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, worker).ok())
+            .collect();
+        keep.extend(worker());
+        for helper in helpers {
+            keep.extend(helper.join().unwrap());
+        }
+    });
 }
 
 /// One LRU entry. A text-only read can later be upgraded without
@@ -816,8 +888,9 @@ impl Server {
         }
         self.lookups.take();
         self.full_roots.take();
+        let mut sources = HashMap::default();
         if self.layout.is_none() {
-            self.layout = Some(match root.as_ref().map(|r| (r, cargo_files(r))) {
+            self.layout = Some(match root.as_ref().map(|r| (r, cargo_files(r, &mut sources))) {
                 Some((_, Some((v, feats, names)))) => {
                     self.feats = feats;
                     // (crate names: the packages, and the std crates (located at the root of the first package: same as rust-analyzer))
@@ -840,6 +913,9 @@ impl Server {
         let layout = self.layout.clone().unwrap_or_default();
         let place: HashMap<&PathBuf, (&Vec<String>, u32, bool)> = layout.iter().map(|x| (&x.0, (&x.1, x.2, x.3))).collect();
         let mut open: Vec<PathBuf> = vec![];
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        let mut keep = HashMap::with_capacity_and_hasher(layout.len(), Default::default());
         for (uri, d) in self.docs.iter_mut() {
             let p = uri_path(uri).unwrap_or_default();
             if d.idx.is_none() {
@@ -847,13 +923,17 @@ impl Server {
                     Some(&(m, kr, main)) => (m.clone(), kr, main),
                     None => (module(&p), 0, in_src(root.as_deref(), &p)),
                 };
-                let mut ix = FileIndex::new(d.text.clone(), m);
-                ix.in_src = main;
-                ix.krate = kr;
-                if let Some(fs) = self.feats.get(&kr) {
-                    ix.apply_cfg(fs.clone());
+                let source = sources.remove(&p).map(|(_, s)| s)
+                    .filter(|s| s.text() == d.text).unwrap_or_else(|| d.text.clone().into());
+                bytes += source.text().len();
+                batch.push(PendingIndex {
+                    target: IndexTarget::Open(&mut d.idx), module: m, krate: kr, in_src: main,
+                    features: self.feats.get(&kr).cloned(), source, slim: false,
+                });
+                if bytes >= 16 << 20 || batch.len() >= 1024 {
+                    index_batch(&mut batch, bytes, &mut keep);
+                    bytes = 0;
                 }
-                d.idx = Some(ix);
             }
             open.push(p);
         }
@@ -863,7 +943,6 @@ impl Server {
             // (the total size of the files that keep their text: once it exceeds budget, the files from there on are slim)
             let mut full: usize = self.files.iter().filter(|(_, f)| !f.idx.slim).map(|(_, f)| f.idx.text_len()).sum();
             let mut prior: HashMap<_, _> = std::mem::take(&mut self.files).into_iter().collect();
-            let mut keep = HashMap::with_capacity_and_hasher(paths.len(), Default::default());
             for (p, pm, kr, main) in paths {
                 if open.contains(&p) {
                     continue;
@@ -874,39 +953,50 @@ impl Server {
                     continue;
                 };
                 let stamp = file_stamp(&md);
-                let f = match prior.remove(&p) {
-                    Some(f) if f.stamp == stamp => f,
+                match prior.remove(&p) {
+                    Some(f) if f.stamp == stamp => {
+                        keep.insert(p, f);
+                    }
                     previous => {
                         // (a changed file: its mod declarations may have changed too, so rebuild the list next time)
                         if previous.is_some() {
                             changed = true;
                         }
-                        let text = if md.len() <= 8 << 20 { std::fs::read_to_string(&p).unwrap_or_default() } else { String::new() };
-                        let mut ix = FileIndex::new(text, pm.clone());
-                        ix.in_src = main;
-                        ix.krate = kr;
-                        if let Some(fs) = self.feats.get(&kr) {
-                            ix.apply_cfg(fs.clone());
+                        let source = sources.remove(&p).filter(|(s, _)| *s == stamp)
+                            .map(|(_, source)| source).unwrap_or_else(|| {
+                                let text = if md.len() <= 8 << 20 { std::fs::read_to_string(&p).unwrap_or_default() } else { String::new() };
+                                text.into()
+                            });
+                        let len = source.text().len();
+                        let slim = full + len > self.budget;
+                        if !slim {
+                            full += len;
                         }
-                        if full + ix.text_len() > self.budget {
-                            ix.make_slim();
-                        } else {
-                            full += ix.text_len();
+                        if !self.cache.get_mut().is_empty() {
+                            let u = path_uri(&p);
+                            self.cache.get_mut().retain(|x| x.uri != u);
                         }
-                        // (what was re-read before is stale)
-                        let u = path_uri(&p);
-                        self.cache.get_mut().retain(|x| x.uri != u);
-                        Box::new(WsFile { uri: u, stamp, idx: ix })
+                        bytes += len;
+                        batch.push(PendingIndex {
+                            target: IndexTarget::Disk(p, stamp), module: pm, krate: kr, in_src: main,
+                            features: self.feats.get(&kr).cloned(), source, slim,
+                        });
+                        if bytes >= 16 << 20 || batch.len() >= 1024 {
+                            index_batch(&mut batch, bytes, &mut keep);
+                            bytes = 0;
+                        }
                     }
-                };
-                keep.insert(p, f);
+                }
             }
+            index_batch(&mut batch, bytes, &mut keep);
             // All requests in this snapshot use the same file order and URIs.
             self.files = keep.into_iter().collect();
             self.files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             if changed {
                 self.layout = None;
             }
+        } else {
+            index_batch(&mut batch, bytes, &mut keep);
         }
     }
 
@@ -1529,7 +1619,7 @@ fn default_features(toml: &str) -> Vec<String> {
 }
 
 #[allow(clippy::type_complexity)]
-fn cargo_files(root: &Path) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, HashMap<u32, Vec<String>>, Vec<(String, PathBuf)>)> {
+fn cargo_files(root: &Path, sources: &mut HashMap<PathBuf, ((u64, u64), IndexSource)>) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, HashMap<u32, Vec<String>>, Vec<(String, PathBuf)>)> {
     let top = std::fs::read_to_string(root.join("Cargo.toml")).ok()?;
     let mut pkgs: Vec<PathBuf> = vec![];
     if top.contains("[package]") {
@@ -1559,6 +1649,9 @@ fn cargo_files(root: &Path) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, H
     let mut seen: zust_core::fxhash::FxSet<PathBuf> = Default::default();
     let mut krate = 0u32;
     let mut names: Vec<(String, PathBuf)> = vec![];
+    // Reuse one bounded batch of source text across discovery and indexing.
+    // The map lives only for this refresh. A changed stamp requires a reread.
+    let mut remaining = 32 << 20;
     for pkg in pkgs {
         let toml = std::fs::read_to_string(pkg.join("Cargo.toml")).unwrap_or_default();
         if let Some(r) = ["src/lib.rs", "src/main.rs"].iter().map(|f| pkg.join(f)).find(|p| p.exists()) {
@@ -1618,14 +1711,16 @@ fn cargo_files(root: &Path) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, H
                 if !seen.insert(f.clone()) {
                     continue;
                 }
-                let text = std::fs::read_to_string(&f).unwrap_or_default();
+                let stamp = (remaining > 0).then(|| std::fs::metadata(&f).ok()).flatten()
+                    .filter(|md| md.len() <= 8 << 20).map(|md| file_stamp(&md));
+                let mut source = IndexSource::from(std::fs::read_to_string(&f).unwrap_or_default());
                 // (where child files are: the same directory for the root and mod.rs, under a/ for a.rs)
                 let dir = if is_root || f.file_name().is_some_and(|n| n == "mod.rs") {
                     f.parent().map(|p| p.to_path_buf()).unwrap_or_default()
                 } else {
                     f.with_extension("")
                 };
-                for (inline, name, path) in mod_decls(&text) {
+                for (inline, name, path) in mod_decls(&mut source) {
                     let mut cm = m.clone();
                     cm.extend(inline.iter().cloned());
                     cm.push(name.clone());
@@ -1645,11 +1740,15 @@ fn cargo_files(root: &Path) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, H
                 }
                 // (`include!("x.rs")` / `include!(concat!(env!("OUT_DIR"), "/x.rs"))`: a continuation of the same module. OUT_DIR is
                 // the build script's output under target (the newest one))
-                for (out_dir, rel) in includes(&text) {
+                for (out_dir, rel) in includes(source.text()) {
                     let c = if out_dir { out_dir_file(root, &pkg_name(&toml), &rel) } else { f.parent().map(|p| p.join(&rel)).filter(|c| c.exists()) };
                     if let Some(c) = c {
                         stack.push((c, m.clone(), false));
                     }
+                }
+                if let Some(stamp) = stamp && source.capacity_bytes() <= remaining {
+                    remaining -= source.capacity_bytes();
+                    sources.insert(f.clone(), (stamp, source));
                 }
                 out.push((f, m, krate, main));
             }
@@ -1760,12 +1859,12 @@ fn may_declare_module(text: &str) -> bool {
 }
 
 /// The `mod x;` in a file (the names of the enclosing `mod a { .. }`, name, `#[path = ".."]`)
-fn mod_decls(text: &str) -> Vec<(Vec<String>, String, Option<String>)> {
-    if !may_declare_module(text) { return vec![]; }
+fn mod_decls(source: &mut IndexSource) -> Vec<(Vec<String>, String, Option<String>)> {
+    if !may_declare_module(source.text()) { return vec![]; }
+    let (text, t) = source.tokens();
     let s = text.as_bytes();
-    let t = zust_core::lexer::tokenize(s);
-    let tk = |k: usize| -> &str { &text[t[k].1..t[k].2] };
-    let sym = |k: usize, c: u8| k < t.len() && t[k].0 == 1 && s[t[k].1] == c;
+    let tk = |k: usize| -> &str { &text[t[k].1 as usize..t[k].2 as usize] };
+    let sym = |k: usize, c: u8| k < t.len() && t[k].0 == 1 && s[t[k].1 as usize] == c;
     let mut out = vec![];
     // (inline mods: (name, depth at which it opened))
     let mut inl: Vec<(String, i32)> = vec![];
@@ -1804,6 +1903,57 @@ fn mod_decls(text: &str) -> Vec<(Vec<String>, String, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::offset;
+
+    #[test]
+    fn layout_source_never_replaces_an_unsaved_document() {
+        use super::{Server, path_uri};
+        let mut srv = Server::new();
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let uri = path_uri(&root.join("src/lib.rs"));
+        srv.root = Some(root);
+        for (version, name) in [(1, "FirstDraft"), (2, "OtherDraft")] {
+            let text = format!("pub struct {name};");
+            srv.diagnose(uri.clone(), &text, version.into());
+            srv.refresh(false);
+            let idx = srv.docs[&uri].idx.as_ref().unwrap();
+            assert_eq!(idx.text, text);
+            assert!(idx.defs.iter().any(|d| d.name == name));
+            assert!(srv.files.iter().all(|(_, f)| f.uri != uri));
+        }
+    }
+
+    #[test]
+    fn workspace_batch_keeps_each_files_features_and_retention() {
+        use super::{HashMap, IndexTarget, PendingIndex, index_batch, path_uri};
+        use std::path::PathBuf;
+        let path = |i| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("src/batch{i}.rs"));
+        let mut jobs: Vec<_> = (0..8u32).map(|i| PendingIndex {
+            target: IndexTarget::Disk(path(i), (42, i.into())),
+            module: vec![format!("m{i}")],
+            krate: i,
+            in_src: i < 5,
+            features: Some(if i % 2 == 0 { vec!["on".into()] } else { vec![] }),
+            source: format!("#[cfg(feature = \"on\")] struct Node{i};\n// {}", "あ".repeat(23000 + i as usize)).into(),
+            slim: i >= 3,
+        }).collect();
+        let mut files = HashMap::default();
+        let bytes = jobs.iter().map(|job| job.source.text().len()).sum();
+        index_batch(&mut jobs, bytes, &mut files);
+        assert!(jobs.is_empty());
+        assert_eq!(files.len(), 8);
+        for i in 0..8u32 {
+            let file = &files[&path(i)];
+            assert_eq!(file.uri, path_uri(&path(i)));
+            assert_eq!(file.stamp, (42, i.into()));
+            let idx = &file.idx;
+            assert_eq!(idx.krate, i);
+            assert_eq!(idx.module, [format!("m{i}")]);
+            assert_eq!(idx.in_src, i < 5);
+            assert_eq!(idx.slim, i >= 3);
+            assert_eq!(idx.text.is_empty(), idx.slim);
+            assert_eq!(idx.defs.iter().any(|d| d.name == format!("Node{i}")), i % 2 == 0);
+        }
+    }
 
     #[test]
     fn loading_text_and_then_references_upgrades_one_slim_entry() {
@@ -1849,7 +1999,7 @@ mod tests {
             assert!(may_declare_module(source), "{source}");
         }
         assert_eq!(
-            mod_decls("mod outer { #[path = \"source.rs\"] pub mod /* gap */inner/* gap */; }"),
+            mod_decls(&mut super::IndexSource::from("mod outer { #[path = \"source.rs\"] pub mod /* gap */inner/* gap */; }".to_string())),
             vec![(vec!["outer".to_string()], "inner".to_string(), Some("source.rs".to_string()))]
         );
     }

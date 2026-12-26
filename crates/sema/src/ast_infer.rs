@@ -8999,8 +8999,12 @@ impl Inf<'_> {
             && let Some((base, id)) = self.prog.inferred_default_constructor(path)
         {
             let arguments = self.argument_vars(args, Some(id), None, &[], None, expected);
-            let parameters = (0..self.prog.structs[base as usize].generics.len()).map(|_| self.var()).collect();
-            let owner = self.adt(base, parameters);
+            let owner = if let Some(concrete) = self.prog.default_impl_owner(base, id) {
+                self.known(concrete)
+            } else {
+                let parameters = (0..self.prog.structs[base as usize].generics.len()).map(|_| self.var()).collect();
+                self.adt(base, parameters)
+            };
             return self.apply_with(Some(id), arguments, 0, None, vec![Some(owner)]);
         }
         if callee.is_none()
@@ -12445,7 +12449,17 @@ impl Inf<'_> {
             while let Ty::Ref(_, inner) = receiver {
                 receiver = *inner;
             }
-            if let Some(Ty::Array(element, _) | Ty::Slice(element)) = prog.unchecked_index_pointee(receiver, n.ends_with("_mut")) {
+            let pointee = prog.unchecked_index_pointee(receiver, n.ends_with("_mut"));
+            if let Ty::Struct(sid) = pointee.unwrap_or(receiver)
+                && prog.is_prelude_struct(sid) && prog.structs[sid as usize].name == "String"
+            {
+                // String dereferences to str. A following method on an
+                // unsafe block needs the slice type before lowering.
+                let range = self.expr(&args[0]);
+                self.is_range_value(range);
+                return self.known(Ty::Ref(n.ends_with("_mut"), intern(Ty::Str)));
+            }
+            if let Some(Ty::Array(element, _) | Ty::Slice(element)) = pointee {
                 let elem = self.known(*element);
                 return self.seq_method(rv, elem, n, tf, args);
             }

@@ -899,7 +899,9 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             // which do not take the pattern's type; the ones collected first, an IntoIter of the pieces)
             ("str", "SplitWhitespace" | "SplitAsciiWhitespace" | "Lines" | "LinesAny") => return Ok(TySyn::Named("Split".into())),
             ("str", "Matches") => return Ok(TySyn::Named("Matches".into())),
-            ("str", "MatchIndices") => return Ok(TySyn::Named("MatchIndices".into())),
+            // Keep the pattern until type resolution. A set of chars
+            // and a predicate use a different iterator from a substring.
+            ("str", "MatchIndices") => return Ok(TySyn::App("MatchIndices".into(), tys()?)),
             // (split_terminator's by its pattern, as the call makes it: a `&str`'s, or a char's (the others' too))
             ("str", "SplitTerminator") => {
                 let by_str = tys()?.last().is_some_and(|p| matches!(p, TySyn::Ref(_, t) if matches!(**t, TySyn::Str)));

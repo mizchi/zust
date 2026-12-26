@@ -4972,7 +4972,7 @@ impl Cx<'_> {
             let target = receiver.map(|t| self.prog.unchecked_index_pointee(t, method == "get_unchecked_mut").unwrap_or(t));
             let seq = match target {
                 Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
-                Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
+                Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some() || self.std_struct_name(sid) == "String",
                 _ => false,
             };
             if seq {
@@ -14477,6 +14477,22 @@ impl Cx<'_> {
         }
     }
 
+    // Resolve the element before lowering the ordinary shared-reference
+    // coercion. For example, &Arc<Vec<T>> can supply a parameter of &[U]
+    // even when no other argument has determined U.
+    fn borrowed_slice_element(&self, mut ty: Ty) -> Option<Ty> {
+        for _ in 0..8 {
+            if let Ty::Slice(element) | Ty::Array(element, _) = ty {
+                return Some(*element);
+            }
+            if let Ty::Struct(id) = ty && let Some((_, _, element)) = self.vec_fields(id) {
+                return Some(element);
+            }
+            ty = self.prog.std_deref_target(ty)?;
+        }
+        None
+    }
+
     fn resolve_call_with_exprs(
         &mut self, id: u32, arg_tys: &[Ty], mut sol: Vec<Option<Ty>>, ret_hint: Option<Ty>, span: Sp,
         expressions: Option<(&[&Expr], usize, u64)>,
@@ -18943,6 +18959,16 @@ impl Cx<'_> {
                 {
                     v = Some(fat);
                     t = ft;
+                } else if let (Ty::Ref(false, Ty::Slice(_)), Some(val), Ty::Ref(_, Ty::Struct(sid))) = (pt, slice_value, slice_source)
+                    && self.prog.has_param(pt)
+                    && let Some(item) = self.borrowed_slice_element(Ty::Struct(*sid))
+                    && !self.prog.has_param(item)
+                {
+                    let slice = Ty::Slice(intern(item));
+                    if let Some(fat) = self.deref_coerce_user(val, *sid, slice, false, expr_start(a))? {
+                        v = Some(fat);
+                        t = Ty::Ref(false, intern(slice));
+                    }
                 }
             }
             if let (Ty::Ref(pm, wi @ Ty::Struct(_)), Ty::Ref(am, gi), Some(val)) = (pt, t, v) {

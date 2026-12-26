@@ -4498,7 +4498,9 @@ impl Cx<'_> {
         let def = &self.prog.consts[ci as usize];
         if def.stat.is_some() || self.promote_blocked(ty) { return None; }
         let init = crate::parse::parse_expr(&def.expr).ok()?;
-        if !matches!(init, Expr::Array(_) | Expr::Struct(..) | Expr::Tuple(_)) { return None; }
+        let array = matches!(ty, Ty::Array(element, _) if element.is_int() || *element == Ty::Bool);
+        if !matches!(init, Expr::Array(_) | Expr::Struct(..) | Expr::Tuple(_))
+            && !(array && matches!(init, Expr::Call(..) | Expr::Repeat(..))) { return None; }
         let saved = (self.self_sid, self.env.self_ty);
         let mut params = None;
         if self.prog.const_generics.contains_key(&ci) {
@@ -4543,10 +4545,14 @@ impl Cx<'_> {
                 if matches!(strip_paren(source), Expr::Ref(false, _)) => strip_paren(source),
             _ => rexpr,
         };
-        // Substitute const parameters only for scalar expressions. The
-        // instance tables for aggregates use the original nodes' addresses.
-        let instantiated = if t.is_some_and(Ty::is_int) && !self.env.params.is_empty()
-            && matches!(strip_paren(rexpr), Expr::Binary(..) | Expr::Unary(..) | Expr::Path(..) | Expr::Cast(..))
+        // The instance tables use the original nodes' addresses. A
+        // primitive array can be evaluated after substitution when it
+        // carries no such paths, including an impl's associated array.
+        let plain_array = matches!(t, Some(Ty::Array(element, _)) if element.is_int() || *element == Ty::Bool)
+            && self.promote_consts.is_empty() && self.promote_fns.is_empty()
+            && matches!(strip_paren(rexpr), Expr::Array(_) | Expr::Repeat(..) | Expr::Call(..));
+        let instantiated = if !self.env.params.is_empty() && (plain_array || t.is_some_and(Ty::is_int)
+            && matches!(strip_paren(rexpr), Expr::Binary(..) | Expr::Unary(..) | Expr::Path(..) | Expr::Cast(..)))
         {
             self.prog.instantiate_const_operands(self.root, rexpr, &self.env)
         } else { None };
@@ -5137,7 +5143,19 @@ impl Cx<'_> {
         // trailer_offset: OffsetHelper::<T, S>::TRAILER_OFFSET }`, tokio's task vtable)
         let promote_consts = if mark.is_some() && !self.prog.const_generics.is_empty() { self.promoted_const_values(rexpr) } else { vec![] };
         let inferred = self.bk.exp_hint;
-        let (v, t) = self.expr(rexpr, inner_exp)?;
+        let shared_call = !m && matches!(expected, Some(Ty::Ref(false, _)))
+            && matches!(strip_paren(rexpr), Expr::Call(..) | Expr::MethodCall(..));
+        // An outer borrow can disappear in a deref coercion. Any temporary
+        // the call itself borrows still ends at the end of the statement.
+        let direct = self.bk.direct.len();
+        if shared_call && self.bk_on() && self.bk.level >= 2
+            && !matches!(strip_paren(rexpr), Expr::Call(f, _) if borrowck::is_ctor_path(self.prog, f))
+        {
+            borrowck::direct_temps(self.prog, rexpr, &mut self.bk.direct);
+        }
+        let result = self.expr(rexpr, inner_exp);
+        self.bk.direct.truncate(direct);
+        let (v, t) = result?;
         // An await desugars to a block. A sized expectation on a
         // borrowed block applies to its result before borrowing, so a
         // deref coercion of the outer reference cannot rescue the tail.
@@ -5156,6 +5174,15 @@ impl Cx<'_> {
                 return err(expr_start(rexpr), "mismatched types: expected `()`, found `&_` (E0308)");
             }
             return Ok((None, Ty::Never));
+        }
+        // When a shared borrow of a call result is coerced back to the
+        // same shared reference, it copies the inner reference. Keep the
+        // call's loans without borrowing a temporary pointer slot.
+        if shared_call && expected == Some(t) {
+            if self.bk_on() {
+                self.bk.coerced_refs.insert(&**rexpr as *const Expr as usize, ());
+            }
+            return Ok((v, t));
         }
         // Promoted zero-sized literals have no storage. Use the alignment
         // as their non-null address, including when constant pointer arithmetic
@@ -13216,7 +13243,8 @@ impl Cx<'_> {
                 self.prog.match_ty_exact(self.prog.sigs[id as usize].ret, ty, &mut sol)
                     .then_some(sol[0]).flatten().filter(owner)
             };
-            self.seg_self = expected.and_then(from_result).or_else(|| self.peek(c).and_then(from_result));
+            self.seg_self = self.prog.default_impl_owner(base, id)
+                .or_else(|| expected.and_then(from_result)).or_else(|| self.peek(c).and_then(from_result));
             if self.seg_self.is_none() {
                 return Err(self.at(path.pos, format!("cannot infer the type arguments for `{}`", self.prog.structs[base as usize].name)));
             }
