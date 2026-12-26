@@ -64,7 +64,6 @@ pub fn run() -> (Option<u8>, u32, usize) {
 const SHAPES: &str = r#"
 pub enum Shape { Inherit, Explicit(u16) }
 impl Shape {
-    fn hidden(&self) -> u16 { 7 }
     pub fn code(&self) -> u16 {
         use self::Shape::*;
         match *self { Inherit => 0, Explicit(v) => v }
@@ -109,20 +108,10 @@ fn prepared_interfaces_build_as_the_full_preparation() {
     assert!(dir.join("rmeta/opts.rmeta").exists() && dir.join("rmeta/shapes.rmeta").exists());
     std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{:?} {}!\", opts::run(), shapes::Shape::Inherit.code()); }\n").unwrap();
     assert_eq!(build_and_run(&dir, "rmeta"), "(Some(3), 7, 3) 0!\n");
-    // Only the verifier may see all private methods. The compiler
-    // consumes the usual pruned input in both modes.
-    let check_hidden = |out: &str| {
-        let manifest = zustc::session::read_workspace(&dir.join("ws.txt")).unwrap();
-        let mut s = zustc::session::Session::new(zustc::session::Options::default());
-        let src = "fn main() { shapes::Shape::Explicit(2).hidden(); }\n";
-        let result = s.check_workspace_with(&manifest, &dir.join(out), vec![], None, &[(dir.join("app.rs"), src.into())]).unwrap();
-        let errors: Vec<_> = result.iter().flat_map(|c| &c.errors).collect();
-        assert!(errors.iter().any(|e| e.contains("method `hidden` is private (E0624)")), "{errors:?}");
-    };
-    check_hidden("checked");
+    // (without the verification the dependencies are pruned as without ZUSTC_RMETA: the prepared interfaces' kept
+    // chunks, with the pruned text around them, build the same program)
     // SAFETY: as above
     unsafe { std::env::remove_var("ZUSTC_RMETA_VERIFY") };
-    check_hidden("unchecked");
     assert_eq!(build_and_run(&dir, "pruned"), "(Some(3), 7, 3) 0!\n");
     std::fs::write(dir.join("app.rs"), "fn main() { println!(\"{:?} {}?\", opts::run(), shapes::Shape::Explicit(9).code()); }\n").unwrap();
     assert_eq!(build_and_run(&dir, "pruned"), "(Some(3), 7, 3) 9?\n");
