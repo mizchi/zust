@@ -5046,6 +5046,28 @@ fn main() {
     assert!(d.is_empty(), "{d:?}");
 }
 
+/// A closure calling a trait's `&mut self` method on a `&mut` field (`holder.reader.value(e)` with `impl Decode for
+/// Reader`) holds a unique borrow of `*holder.reader` while it lives: reading the referent before the closure's last call
+/// is E0503, as rustc's
+#[test]
+fn closure_calling_a_trait_mut_self_method_on_a_mut_field_borrows_the_referent() {
+    let src = r#"trait Decode { fn value(&mut self, entry: &u32) -> u32; }
+struct Reader(u32);
+impl Decode for Reader { fn value(&mut self, entry: &u32) -> u32 { self.0 += *entry; self.0 } }
+struct Holder<'a> { reader: &'a mut Reader }
+fn main() {
+    let mut reader = Reader(0);
+    let holder = Holder { reader: &mut reader };
+    let mut count = |entry: &u32| holder.reader.value(entry);
+    let seen = holder.reader.0;
+    println!("{} {}", count(&1), seen);
+}
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let d = s.check(src);
+    assert!(d.iter().any(|d| d.line == 9 && d.msg.contains("cannot use `holder.reader.0` because it was mutably borrowed")), "{d:?}");
+}
+
 /// A constant whose value needs its own is E0391 at the constant, not an endless evaluation
 #[test]
 fn constant_cycles() {

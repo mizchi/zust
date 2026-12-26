@@ -7678,6 +7678,29 @@ impl Cx<'_> {
         }
     }
 
+    /// Whether `m` called on a `&mut` of `referent` is a trait's `&mut self` method whose `Self` is the referent: of the
+    /// trait's impl for the type itself (not for a reference to it), or of a trait object's trait. The call reborrows
+    /// the referent, as rustc's probe takes the `&mut` by value
+    fn referent_mut_self_method(&self, referent: Ty, m: &str) -> bool {
+        match referent {
+            Ty::Struct(sid) => self.prog.self_method_of(sid, m).is_some_and(|id| {
+                let sig = &self.prog.sigs[id as usize];
+                sig.has_self && sig.impl_trait.is_some()
+                    && matches!(sig.params.first(), Some(Ty::Ref(true, Ty::Struct(s))) if self.prog.base_of(*s) == self.prog.base_of(sid))
+            }),
+            Ty::Dyn(object) => {
+                let name = crate::types::dyn_autos(object).0;
+                let name = name.split('<').next().unwrap_or(name).trim();
+                self.prog.dyn_methods(name).into_iter().any(|id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    sig.has_self && matches!(sig.params.first(), Some(Ty::Ref(true, _)))
+                        && self.prog.names[id as usize].rsplit("::").next() == Some(m)
+                })
+            }
+            _ => false,
+        }
+    }
+
     /// The places rooted at n that the closure body assigns (`n.a = ..`, `n += 1`) or borrows mutably (`&mut n.b`)
     fn bk_cap_muts(&self, e: &Expr, n: &str, out: &mut Vec<BPlace>, calls: &mut Vec<BPlace>) {
         // (a `&mut` of the capture passed where a `&mut` is expected (`foo(x)` with `x: &mut u32`, `fn foo(_: &mut
@@ -7749,6 +7772,14 @@ impl Cx<'_> {
                         && self.prog.self_method_of(*sid, m).is_some_and(|id| self.prog.sigs[id as usize].impl_trait.is_none() && mut_self(id))
                     {
                         // The implicit mutable reborrow is of the referent, including when another call uses a field.
+                        p.proj.push(Proj::Deref(false));
+                        out.push(p);
+                    } else if let Ty::Ref(true, referent) = t && !p.proj.is_empty() && self.referent_mut_self_method(*referent, m) {
+                        // (also a trait's `&mut self` method of the referent, of its impl for the type or of a trait
+                        // object: tiff's `.map(|(tag, entry)| self.inner.decoder.entry_val(entry))` with `decoder: &'lt
+                        // mut dyn EntryDecoder` in a returned iterator, a unique borrow of `*self.inner.decoder`. Only
+                        // through a field, whose capture the closure is made with: a bare `&mut` local is captured by
+                        // reference)
                         p.proj.push(Proj::Deref(false));
                         out.push(p);
                     }

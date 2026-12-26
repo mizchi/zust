@@ -18340,9 +18340,18 @@ impl Cx<'_> {
             // but only the copied reference escapes into a collection.
             let referent = if self.bk_on() && !top_ref && !ref_self && !apart
                 && matches!(strip_paren(a), Expr::Path(None, _))
-                && let Some((place, Some(Ty::Ref(false, inner)))) = self.bk_place(a)
+                && let Some((place, Some(Ty::Ref(mutable, inner)))) = self.bk_place(a)
                 && place.proj.is_empty()
-                && (matches!(pt, Ty::Ref(false, pointee) if sig0.regions.is_some() || matches!(pointee, Ty::Param(_)))
+                // (a `&mut` local passed for a `&mut T` whose T is the result, in a signature naming no lifetime
+                // (`mem::replace(slot, v)`, `mem::take(slot)` with `slot: &mut &'a mut [u8]`): the result is what the
+                // referent held, not the reborrow of it, as weezl's `let slice = mem::replace(new_last, &mut [])`
+                // kept past the array new_last borrows)
+                && (if mutable {
+                    matches!(pt, Ty::Ref(true, Ty::Param(k)) if sig0.ret == Ty::Param(*k))
+                        && sig0.regions.as_deref().is_none_or(|regions| regions.lts.is_empty())
+                        && !store_args.contains(&(i + skip))
+                } else {
+                    matches!(pt, Ty::Ref(false, pointee) if sig0.regions.is_some() || matches!(pointee, Ty::Param(_)))
                     && !store_args.contains(&(i + skip))
                     && self.bk_ret_skips_argument_region(id, i + skip)
                     || exp.is_some_and(|expected| {
@@ -18354,7 +18363,8 @@ impl Cx<'_> {
                             current = *next;
                         }
                         false
-                    }))
+                    })
+                })
             {
                 Some((place.local, *inner))
             } else {

@@ -20082,12 +20082,28 @@ impl Program {
         if let Ty::Array(_, len) = ty {
             return (len < CONST_LEN_BASE).then_some(u64::from(len));
         }
-        let mut declared = self.early_syn.get(&index)?;
-        while let TySyn::Ref(_, inner) = declared {
-            declared = inner;
+        let mut declared = self.early_syn.get(&index);
+        while let Some(TySyn::Ref(_, inner)) = declared {
+            declared = Some(&**inner);
         }
-        let TySyn::Array(_, ArrLen::Lit(len)) = declared else { return None };
-        (*len < u64::from(CONST_LEN_BASE)).then_some(*len)
+        if let Some(TySyn::Array(_, ArrLen::Lit(len))) = declared {
+            return (*len < u64::from(CONST_LEN_BASE)).then_some(*len);
+        }
+        // (a slice constant written out, whatever its elements are: target-features' `const FEATURES: &[(Architecture,
+        // &str, &str, &[Feature])] = &[..]` sizing `[bool; FEATURES.len()]`)
+        if matches!(ty, Ty::Slice(_)) || matches!(declared, Some(TySyn::Slice(_))) {
+            let initializer = crate::parse::parse_expr(&self.consts[index as usize].expr).ok()?;
+            let mut written = strip_parens(&initializer);
+            while let crate::parse::Expr::Ref(false, inner) = written {
+                written = strip_parens(inner);
+            }
+            return match written {
+                crate::parse::Expr::Array(elements) => Some(elements.len() as u64),
+                crate::parse::Expr::Repeat(_, len) => self.eval_const(len, depth + 1).ok().and_then(|len| u64::try_from(len).ok()),
+                _ => None,
+            };
+        }
+        None
     }
 
     /// The declared type of the constant e names (through parentheses and `&`)
@@ -25210,6 +25226,10 @@ impl Program {
         enum Slot {
             Open(u32),
             Done(Option<Ty>),
+            /// What one that ran into the depth bound found, asked at this depth: the same asked as deep or deeper.
+            /// (A failed lookup's fallback asks the same again: exr's `Chain` of `Chain`s thirty-odd deep, each
+            /// asking `A::Item` twice under the bound, which did not end)
+            Bounded(u32, Option<Ty>),
         }
         thread_local! {
             static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -25241,7 +25261,7 @@ impl Program {
         // type: a cycle through the blanket impl. Bounded, and such a definition is not used to answer its own name.
         // A qualified one's too, `<T as B>::Out` in A's impl and `<T as A>::Out` in B's)
         let depth = DEPTH.with(|d| d.get());
-        if depth > 32 {
+        if depth > 64 {
             CUT.with(|c| c.set(0));
             return None;
         }
@@ -25255,7 +25275,11 @@ impl Program {
                     CUT.with(|c| c.set(c.get().min(at)));
                     return None;
                 }
-                None => {}
+                Some(Slot::Bounded(at, r)) if depth >= at => {
+                    CUT.with(|c| c.set(0));
+                    return r;
+                }
+                Some(Slot::Bounded(..)) | None => {}
             }
             // (nor one for the type of an unfinished lookup of the name under references: rayon's `impl<I>
             // IntoParallelRefIterator for I where &I: IntoParallelIterator { type Item = <&I as
@@ -25287,6 +25311,8 @@ impl Program {
                 if let Some(by) = m.get_mut(&(t, std_impls)) {
                     if whole {
                         by.insert(name.to_string(), Slot::Done(r));
+                    } else if cut == 0 {
+                        by.insert(name.to_string(), Slot::Bounded(depth, r));
                     } else {
                         by.remove(name);
                     }
