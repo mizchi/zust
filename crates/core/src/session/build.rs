@@ -3993,6 +3993,9 @@ fn write_reach(path: &std::path::Path, key: &str, words: &ReachWords, deps: &[us
 
 /// Creates a directory (and its parents) (in place of std::fs::create_dir_all: zustc's std does not have it)
 fn mkdir_all(dir: &std::path::Path) -> R<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
     let s = format!("{}", dir.display());
     let b = s.as_bytes();
     for i in 1..=b.len() {
@@ -4291,6 +4294,13 @@ impl Session {
             h.add(&self.opts.module_archive_linker.is_some());
             h.add(&self.opts.component_module_writer.is_some());
         }
+        let mut path = std::path::PathBuf::with_capacity(out_dir.as_os_str().len() + 64);
+        let artifact = |path: &mut std::path::PathBuf, name: &str, ext: &str| {
+            path.clear();
+            path.push(out_dir);
+            path.push(name);
+            path.as_mut_os_string().push(ext);
+        };
         for &i in order {
             let c = &crates[i];
             h.add(c);
@@ -4298,13 +4308,16 @@ impl Session {
                 // A macro artifact can change at the same path.
                 add_crate_cfg(&mut h, c, &self.opts, true);
             }
-            h.add(&std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())).ok()?);
-            h.add(&file_stat(out_dir.join(format!("{}.o", c.name).as_str()).as_path())?);
+            artifact(&mut path, &c.name, ".fp");
+            h.add(&std::fs::read_to_string(&path).ok()?);
+            artifact(&mut path, &c.name, ".o");
+            h.add(&file_stat(&path)?);
             if c.produces_linked_output(wasm) {
                 let exe_name = c.exe.as_deref().unwrap_or(c.name.as_str());
-                let exe = if wasm { out_dir.join(format!("{exe_name}.wasm").as_str()) } else { out_dir.join(exe_name) };
-                h.add(&file_stat(exe.as_path())?);
-                h.add(&std::fs::read_to_string(out_dir.join(format!("{exe_name}.linked").as_str())).ok()?);
+                artifact(&mut path, exe_name, if wasm { ".wasm" } else { "" });
+                h.add(&file_stat(&path)?);
+                artifact(&mut path, exe_name, ".linked");
+                h.add(&std::fs::read_to_string(&path).ok()?);
             }
         }
         let changing = WorkspaceInputs::changing_files(crates);
