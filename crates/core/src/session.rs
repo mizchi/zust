@@ -1498,9 +1498,6 @@ unsafe extern "C" {
     #[cfg(not(target_arch = "wasm32"))]
     #[link_name = "sysconf"]
     fn c_sysconf(name: i32) -> i64;
-    #[cfg(not(target_arch = "wasm32"))]
-    #[link_name = "stat"]
-    fn c_stat(path: *const u8, buf: *mut u8) -> i32;
     #[link_name = "fork"]
     fn c_fork() -> i32;
     #[link_name = "pipe"]
@@ -1531,23 +1528,30 @@ pub fn cpu_count() -> usize {
 #[cfg(target_arch = "wasm32")]
 pub fn cpu_count() -> usize { 1 }
 
-/// 単調時計 (ナノ秒)
-
-/// コンパイラ自身の識別 (実行ファイルの大きさと更新時刻): 作り直したらキャッシュを使わない
+/// Identify the compiler once for all sessions in this process. When a
+/// launcher runs the program, stat("/proc/self/exe") can describe the
+/// launcher itself. Use the executable path, as the CLI stamps do.
 fn compiler_id() -> Key {
-    let mut h = KeyHasher::new();
-    h.add("session-8");
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut buf = [0u8; 256];
-        // SAFETY: the path is NUL-terminated and the buffer fits Linux's struct stat.
-        if unsafe { c_stat(b"/proc/self/exe\0".as_ptr(), buf.as_mut_ptr()) } == 0 {
-            // (x86-64: st_size は 48、st_mtim は 88 / 96)
-            h.add(&buf[48..56]);
-            h.add(&buf[88..104]);
+    static ID: std::sync::OnceLock<Key> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        let mut h = KeyHasher::new();
+        h.add("session-9");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // An executable can be unlinked while still running.
+            if let Ok(m) = std::env::current_exe().and_then(std::fs::metadata)
+                .or_else(|_| std::fs::metadata("/proc/self/exe"))
+            {
+                h.add(&m.dev());
+                h.add(&m.ino());
+                h.add(&m.len());
+                h.add(&m.mtime());
+                h.add(&m.mtime_nsec());
+            }
         }
-    }
-    h.finish()
+        h.finish()
+    })
 }
 
 /// 時間の計測 (-time)

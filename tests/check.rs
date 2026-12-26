@@ -11701,6 +11701,23 @@ fn unused_lints_locate_initializers_and_safe_blocks_on_the_written_line() {
 /// `if (return 0) {}`, a lazy `let` scrutinee), not without a deny or under an allow, not around what a macro's
 /// expansion put in parentheses
 #[test]
+fn unused_parens_long_lines_and_offsets() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let padding = " ".repeat(16384);
+    for nl in ["", "\n", "\r\n"] {
+        let first = "#![deny(unused_parens)]\nfn side() {} ";
+        let line = format!("fn main() {{ let _ = \"あ\";{nl}{padding}let _ = (1); }}");
+        let src = format!("{first}{line}");
+        let at = src.find("(1)").unwrap();
+        let row = src[..at].matches('\n').count() + 1;
+        let col = src[..at].rsplit('\n').next().unwrap().chars().count() + 1;
+        let ds = session.check(&src);
+        assert!(ds.iter().any(|d| d.line == row && d.col == col
+            && d.msg == "unnecessary parentheses around assigned value"), "{ds:?}");
+    }
+}
+
+#[test]
 fn unused_parens_under_deny() {
     let mut s = Session::new(Options { jobs: 1, ..Options::default() });
     let mut first = |src: &str| s.check(src).first().map(|d| (d.line, d.col, d.msg.clone()));

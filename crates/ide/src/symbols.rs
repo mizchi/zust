@@ -786,7 +786,7 @@ impl LineIndex {
     pub fn new(src: &str) -> LineIndex {
         let mut starts = vec![0];
         zust_syntax::newlines::each(src.as_bytes(), |i| starts.push(i + 1));
-        LineIndex { starts, cr: src.contains('\r') }
+        LineIndex { starts, cr: zust_syntax::newlines::has_cr(src.as_bytes()) }
     }
 
     /// LSP also treats lone CR as a line terminator. Only use the

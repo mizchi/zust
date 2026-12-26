@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cache_codec;
 
-const MAGIC: &[u8] = b"zust-literals-3\n";
+const MAGIC: &[u8] = b"zust-literals-4\n";
 
 const MAX_OBJECT: usize = 32 * 1024 * 1024;
 const MAX_FILE: usize = 48 * 1024 * 1024;
@@ -245,6 +245,7 @@ impl Cache {
         spots: &[(u32, u32, usize)],
     ) {
         if spots.is_empty()
+            || src.len() > u32::MAX as usize
             || obj.len() > MAX_OBJECT
             || spots.len() > (MAX_FILE - obj.len() - 80) / 10
         {
@@ -301,6 +302,8 @@ impl Cache {
         b.extend_from_slice(&self.key.to_le_bytes());
         b.extend_from_slice(&text_key(src.as_bytes()).to_le_bytes());
         b.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        b.extend_from_slice(&(src.len() as u32).to_le_bytes());
+        b.extend_from_slice(&((lines.len() - 1) as u32).to_le_bytes());
         for (at, code, n, v) in records {
             b.extend_from_slice(&at.to_le_bytes());
             b.extend_from_slice(&code.to_le_bytes());
@@ -313,37 +316,101 @@ impl Cache {
     }
 
     /// Restore the small decimal tokens in a copy of the new source,
-    /// requiring the complete key of the previous input. Offsets in the
-    /// rest of the line and file cannot move.
+    /// requiring the complete key of the previous input. Only a final
+    /// operand on a line is eligible, so changing its digit count cannot
+    /// move any following expression on that line.
     fn read(&self, src: &str, data: &[u8]) -> Option<Vec<u8>> {
         let (header, bytes) = data.split_at_checked(MAGIC.len() + 16)?;
         if header.strip_prefix(MAGIC)? != text_key(bytes).to_le_bytes() {
             return None;
         }
-        let (head, rest) = bytes.split_at_checked(36)?;
+        let (head, rest) = bytes.split_at_checked(44)?;
         if head[..16] != self.key.to_le_bytes() {
             return None;
         }
-        let n = u32::from_le_bytes(head[32..].try_into().ok()?) as usize;
+        let n = u32::from_le_bytes(head[32..36].try_into().ok()?) as usize;
+        let len = u32::from_le_bytes(head[36..40].try_into().ok()?) as usize;
+        if src.len() != len {
+            // Decimal edits cannot change line breaks. Reject added or
+            // removed lines before unpacking the object or walking sites.
+            let breaks = u32::from_le_bytes(head[40..44].try_into().ok()?) as usize;
+            if src.len().abs_diff(len) > n || memchr::memchr_iter(b'\n', src.as_bytes()).count() != breaks {
+                return None;
+            }
+        }
         let (records, packed) = rest.split_at_checked(n.checked_mul(10)?)?;
+        let (records, _) = records.as_chunks::<10>();
+        let src = src.as_bytes();
+        let key = &head[16..32];
+        // Most edits preserve token widths. Try the direct offsets first.
+        if src.len() == len
+            && let Some(obj) = Self::restore::<false>(src, key, records, packed)
+        {
+            return Some(obj);
+        }
+        // Edits at different sites can cancel out in the total length.
+        Self::restore::<true>(src, key, records, packed)
+    }
+
+    fn restore<const RESIZE: bool>(
+        src: &[u8],
+        key: &[u8],
+        records: &[[u8; 10]],
+        packed: &[u8],
+    ) -> Option<Vec<u8>> {
         let mut obj = cache_codec::unpack(packed, MAX_OBJECT)?;
-        if n == 0 || !obj.starts_with(b"\x7fELF") {
+        if records.is_empty() || !obj.starts_with(b"\x7fELF") {
             return None;
         }
-        let src = src.as_bytes();
-        let mut original = src.to_vec();
-        // (records of 10 bytes each: the start of the token, the immediate's offset, its digits, its old value)
-        let (records, _) = records.as_chunks::<10>();
+        let mut original = if RESIZE { Vec::with_capacity(src.len()) } else { src.to_vec() };
+        let mut cursor = 0usize;
+        let mut previous = None;
         for r in records {
             let start = u32::from_le_bytes([r[0], r[1], r[2], r[3]]) as usize;
             let at = u32::from_le_bytes([r[4], r[5], r[6], r[7]]) as usize;
             let (n, old) = (r[8] as usize, r[9]);
-            // (the token's digits now, as many as it had, one or two; the old value one that fits them)
-            let digit = |i: usize| src.get(start + i).map(|c| c.wrapping_sub(b'0')).filter(|d| *d < 10);
-            let value = match n {
-                1 if old < 10 => digit(0)?,
-                2 if old < 100 => digit(0)? * 10 + digit(1)?,
-                _ => return None,
+            let value = if RESIZE {
+                // One site can be materialized in several instances.
+                // Consume it once and patch all the recorded immediates.
+                if let Some((site, digits, v, edited)) = previous && site == start {
+                    if (n, old) != (digits, v) {
+                        return None;
+                    }
+                    edited
+                } else {
+                    // Offsets refer to the old source. Copy the unchanged
+                    // gap starting at the corresponding new position.
+                    let pos = cursor.checked_add(start.checked_sub(original.len())?)?;
+                    original.extend_from_slice(src.get(cursor..pos)?);
+                    match n {
+                        1 if old < 10 => {}
+                        2 if old < 100 => original.push(b'0' + old / 10),
+                        _ => return None,
+                    }
+                    original.push(b'0' + old % 10);
+                    let tail = src.get(pos..)?;
+                    let mut v = tail.first()?.wrapping_sub(b'0');
+                    if v >= 10 {
+                        return None;
+                    }
+                    cursor = pos + 1;
+                    if let Some(&d) = tail.get(1).filter(|c| c.is_ascii_digit()) {
+                        if tail.get(2).is_some_and(u8::is_ascii_digit) {
+                            return None;
+                        }
+                        v = v * 10 + (d - b'0');
+                        cursor += 1;
+                    }
+                    previous = Some((start, n, old, v));
+                    v
+                }
+            } else {
+                let digit = |i: usize| src.get(start + i).map(|c| c.wrapping_sub(b'0')).filter(|d| *d < 10);
+                match n {
+                    1 if old < 10 => digit(0)?,
+                    2 if old < 100 => digit(0)? * 10 + digit(1)?,
+                    _ => return None,
+                }
             };
             let imm = obj.get_mut(at..at.checked_add(4)?)?;
             if *imm != (old as u32).to_le_bytes() {
@@ -353,12 +420,17 @@ impl Cache {
                 continue;
             }
             imm.copy_from_slice(&(value as u32).to_le_bytes());
-            if n == 2 {
-                original[start] = b'0' + old / 10;
+            if !RESIZE {
+                if n == 2 {
+                    original[start] = b'0' + old / 10;
+                }
+                original[start + n - 1] = b'0' + old % 10;
             }
-            original[start + n - 1] = b'0' + old % 10;
         }
-        (head[16..32] == text_key(&original).to_le_bytes()).then_some(obj)
+        if RESIZE {
+            original.extend_from_slice(src.get(cursor..)?);
+        }
+        (key == text_key(&original).to_le_bytes()).then_some(obj)
     }
 
     pub(super) fn update(
@@ -483,8 +555,14 @@ macro_rules! m { () => {
             cache.read(&edited, &data).unwrap(),
             b"\x7fELF\x05\0\0\0\x05\0\0\0\x03\0\0\0"
         );
+        assert_eq!(
+            cache.read(&source.replace("10", "1"), &data).unwrap(),
+            b"\x7fELF\x01\0\0\0\x01\0\0\0\x03\0\0\0"
+        );
         for invalid in [
-            source.replace("10", "1"),
+            source.replace("10", "100"),
+            source.replace("10", "1\n0"),
+            source.replace("10", "1").replace("3;", "0;"),
             source.replace("10", "1;"),
             source.replace("10", "2u"),
             source.replace("3;", "4;"),

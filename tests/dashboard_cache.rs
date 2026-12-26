@@ -467,6 +467,13 @@ fn check_stamp_tracks_source_flags_environment_and_cache() {
     std::thread::sleep(std::time::Duration::from_millis(40));
     assert!(check().status.success());
     assert!(hit(&check()));
+    for args in [
+        &["check", "-j", "1", "--time", "a.rs"][..],
+        &["check", "--time", "-j", "2", "a.rs", "-j", "3"],
+    ] {
+        let out = cli(&dir, args);
+        assert!(out.status.success() && hit(&out), "{out:?}");
+    }
     let witness = entry(stamp);
     assert_eq!(fs::metadata(&witness).unwrap().len(), 16);
     let slot = entry(dir.join("cache/zust/check"));
@@ -552,6 +559,9 @@ fn main() {
             ("= 6;", "= 8;"),
             ("6", "6"),
             ("= 6;", "= 15;"),
+            ("11;", "5;"),
+            ("= 6;", "= 98;"),
+            ("+ 6", "+ 100"),
         ]
         .iter()
         .enumerate()
@@ -560,9 +570,12 @@ fn main() {
             if i == 5 {
                 source = source.replace("+ 6", "+ 4").replace("(6)", "(2)");
             }
+            if i == 9 {
+                source = source.replace("+ 6", "+ 40").replace("(6)", "(25)").replace("11;", "2;");
+            }
             fs::write(dir.join("a.rs"), source).unwrap();
             let (hit, stdout) = invoke(&file, false);
-            assert_eq!(hit, (1..7).contains(&i), "{jobs} jobs: {i}");
+            assert_eq!(hit, (1..10).contains(&i), "{jobs} jobs: {i}");
             let fresh = format!("fresh-{jobs}-{i}");
             assert_eq!(invoke(&fresh, false), (false, stdout.clone()), "{i}");
             assert_eq!(invoke("uncached", true), (false, stdout), "{i}");

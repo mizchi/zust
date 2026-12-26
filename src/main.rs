@@ -76,7 +76,8 @@ fn die(msg: String) -> ! {
 }
 
 fn main() {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut job_flags = Vec::new();
     let mut args = argv.iter().map(String::as_str).peekable();
     let mut o = Options::default();
     let mut input = PathBuf::new();
@@ -114,7 +115,12 @@ fn main() {
                 let d = args.next().unwrap_or_else(|| usage());
                 o.lib_dirs.push(d.strip_prefix("native=").or_else(|| d.strip_prefix("all=")).unwrap_or(d).into());
             }
-            "-j" => o.jobs = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()),
+            "-j" => {
+                o.jobs = args.next().and_then(|s| s.parse().ok()).unwrap_or_else(|| usage());
+                if mode == "check" {
+                    job_flags.push(argv.len() - args.len() - 2);
+                }
+            }
             s if s.starts_with("--edition=") => o.edition = edition(&s["--edition=".len()..]),
             "--edition" => o.edition = edition(args.next().unwrap_or_else(|| usage())),
             s if s.starts_with("--backend=") => backend = s["--backend=".len()..].to_string(),
@@ -207,6 +213,12 @@ fn main() {
         die(format!("invalid character '{c}' in crate name: `{}`", stem.replace('-', "_")));
     }
     if mode == "check" {
+        // Changing parallelism cannot invalidate a successful check.
+        // Remove only parsed options, preserving e.g. a literal "-j"
+        // passed as the directory following -L.
+        for i in job_flags.into_iter().rev() {
+            argv.drain(i..i + 2);
+        }
         let slot = if o.no_cache { None } else { check_cache::slot(&argv) };
         let (cache, witness) = match slot {
             Some((path, key)) => {
