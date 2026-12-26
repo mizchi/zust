@@ -18,11 +18,19 @@ pub fn which(name: &str) -> Option<PathBuf> {
 
 #[cfg(unix)]
 fn find_in_path(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    find_in_dirs(path, name, |_| true)
+}
+
+#[cfg(unix)]
+fn find_in_dirs(path: &std::ffi::OsStr, name: &str, include: impl Fn(&[u8]) -> bool) -> Option<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     // Unix PATH entries are unquoted byte strings. Borrow each directory
     // and reuse the candidate buffer when probing a long search path.
     let mut candidate = PathBuf::new();
     for dir in path.as_bytes().split(|&b| b == b':') {
+        if !include(dir) {
+            continue;
+        }
         candidate.clear();
         candidate.push(std::ffi::OsStr::from_bytes(dir));
         candidate.push(name);
@@ -38,8 +46,27 @@ fn find_in_path(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
     std::env::split_paths(path).map(|d| d.join(name)).find(|p| p.is_file())
 }
 
+#[cfg(target_os = "linux")]
+fn wsl_drive(dir: &[u8]) -> bool {
+    matches!(dir.strip_prefix(b"/mnt/"), Some([drive] | [drive, b'/', ..]) if drive.is_ascii_alphabetic())
+}
+
 /// The linker executable to use. The default is wild > mold > rustup's rust-lld > ld.lld > ld.
 pub fn pick(requested: Option<&str>) -> Result<PathBuf, String> {
+    // WSL appends the Windows PATH. Probing two absent tools on every
+    // mounted drive directory can cost more than the entire build. Try
+    // Linux paths and rustup's bundled linker first. Keep the complete
+    // search below for explicit requests and when rustup is absent.
+    #[cfg(target_os = "linux")]
+    if requested.is_none() && std::env::var_os("WSL_DISTRO_NAME").is_some() {
+        if let Some(path) = std::env::var_os("PATH") {
+            let native = ["wild", "mold"].iter()
+                .find_map(|name| find_in_dirs(&path, name, |dir| !wsl_drive(dir)));
+            if let Some(found) = native.or_else(rust_lld) {
+                return Ok(found);
+            }
+        }
+    }
     let cands: &[&str] = match &requested {
         Some("lld") => &["rust-lld", "ld.lld"],
         Some("bfd") => &["ld.bfd", "ld"],
@@ -249,4 +276,20 @@ fn linker_search_preserves_path_components() {
             assert_eq!(find_in_path(path, name), expected);
         }
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn wsl_skips_only_mounted_drives_for_automatic_probes() {
+    use std::ffi::OsStr;
+    for dir in [b"/mnt/c".as_slice(), b"/mnt/D/", b"/mnt/z/Program Files/\xff"] {
+        assert!(wsl_drive(dir));
+    }
+    for dir in [b"".as_slice(), b"/mnt", b"/mnt/wsl", b"/mnt/ci", b"/mnt/1/bin", b"mnt/c"] {
+        assert!(!wsl_drive(dir));
+    }
+    let path = OsStr::new("/mnt/c/Windows:src:/mnt/d/bin");
+    assert_eq!(find_in_dirs(path, "link.rs", |d| !wsl_drive(d)), Some("src/link.rs".into()));
+    assert_eq!(find_in_dirs(path, "link.rs", |_| false), None);
+    assert_eq!(find_in_path(path, "link.rs"), Some("src/link.rs".into()));
 }
