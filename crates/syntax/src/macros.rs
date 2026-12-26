@@ -4555,7 +4555,7 @@ fn collect_defs(
     local: &mut LocalMacros, edit_count: usize,
 ) -> Result<Vec<String>, String> {
         let b = text.as_bytes();
-        let toks = crate::lexer::tokenize(b);
+        let toks = crate::lexer::tokenize_shared(b);
         let (close, depth) = brackets(b, &toks);
         let tk_str = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
         let std_aliases = if may_have_std_aliases {
@@ -4879,7 +4879,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
             return None;
         }
     }
-    let toks = crate::lexer::tokenize(b);
+    let toks = crate::lexer::tokenize_shared(b);
     let (close, depth) = brackets(b, &toks);
     let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
     let tk_str = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
@@ -6539,7 +6539,7 @@ fn expand_joined(
     let mut has_macro_use_extern = false;
     if memchr::memmem::find(text.as_bytes(), b"macro_use").is_some() {
         let b = text.as_bytes();
-        let toks = crate::lexer::tokenize(b);
+        let toks = crate::lexer::tokenize_shared(b);
         let (close, _) = bracket_tables::<false>(b, &toks);
         let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
         let mut spans: Vec<(usize, usize)> = vec![];
@@ -6631,36 +6631,47 @@ fn expand_joined(
         }
         let b = text.as_bytes();
         // (a proc macro's items may have changed the text: tokenized again)
-        let toks = match next_toks.take().filter(|_| !pm_done) {
+        let shared;
+        let spliced = next_toks.take().filter(|_| !pm_done);
+        let toks = match &spliced {
             Some(toks) => {
-                if verify_toks && toks != crate::lexer::tokenize(b) {
+                if verify_toks && *toks != crate::lexer::tokenize(b) {
                     panic!("internal: the tokens moved with the expansions differ from the text's");
                 }
                 toks
             }
-            None => crate::lexer::tokenize(b),
+            None => {
+                shared = crate::lexer::tokenize_shared(b);
+                &*shared
+            }
         };
-        let (close, depth, sites) = indexed_brackets::<true, true>(b, &toks);
         let local = LocalMacroSources { macros: &local_macros, edits: &origins.edits };
         if recheck_local_imports && !may_have_local_imports {
-            may_have_local_imports = local_macros.may_import(&text, &toks);
+            may_have_local_imports = local_macros.may_import(&text, toks);
         }
-        let aliases = if dependency_routes.is_some()
-            || !exported.is_empty() && (text.contains("use") || text.contains("extern")) || may_have_local_imports
-        {
-            MacroAliases::from_sites(&text, &toks, &close, crate_module, MacroSources::Exported {
+        let need_aliases = dependency_routes.is_some()
+            || !exported.is_empty() && (text.contains("use") || text.contains("extern")) || may_have_local_imports;
+        if pm_done && !has_pin_module {
+            has_pin_module = may_use_pin_module(&text);
+        }
+        let need_std = has_pin_module || track_module_path
+            || may_have_std_aliases && (may_import_as_stringify(&text) || origins.track_file || !source_lines.is_empty());
+        // Rounds without imports need only the brackets. When tracking module_path!
+        // we always build the standard aliases and the module sites together.
+        let (close, depth, sites) = if need_aliases || need_std {
+            indexed_brackets::<true, true>(b, toks)
+        } else {
+            indexed_brackets::<true, false>(b, toks)
+        };
+        let aliases = if need_aliases {
+            MacroAliases::from_sites(&text, toks, &close, crate_module, MacroSources::Exported {
                 names: &exported, dependencies: dependency_routes, public_only: false, local: may_have_local_imports.then_some(local),
             }, Some(&sites))
         } else {
             MacroAliases::default()
         };
-        if pm_done && !has_pin_module {
-            has_pin_module = may_use_pin_module(&text);
-        }
-        let std_aliases = if has_pin_module || track_module_path
-            || may_have_std_aliases && (may_import_as_stringify(&text) || origins.track_file || !source_lines.is_empty())
-        {
-            standard_aliases_for_definitions(&text, &toks, &close, crate_module, Some(&sites))
+        let std_aliases = if need_std {
+            standard_aliases_for_definitions(&text, toks, &close, crate_module, Some(&sites))
         } else {
             MacroAliases::default()
         };
@@ -6675,7 +6686,7 @@ fn expand_joined(
         } else {
             vec![]
         };
-        let pm_scope = (!pms.is_empty()).then(|| crate::pm::Scope::new(pms, b, &toks));
+        let pm_scope = (!pms.is_empty()).then(|| crate::pm::Scope::new(pms, b, toks));
         let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
         let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && b[toks[k].1] == c;
         let mut reps: Vec<(usize, usize, String, OriginMarks, Option<Context>)> = vec![];
@@ -6792,7 +6803,7 @@ fn expand_joined(
             }
             if has_pin_module {
                 let explicit = (name == "pin" && i >= 6 && colons(i) && tk(i - 3) == b"pin"
-                    && colons(i - 3) && matches!(tk(i - 6), b"core" | b"std") && std_path(b, &toks, i))
+                    && colons(i - 3) && matches!(tk(i - 6), b"core" | b"std") && std_path(b, toks, i))
                     .then(|| if colons(i - 6) { i - 8 } else { i - 6 });
                 // A local macro_rules! binding has textual precedence over
                 // an import. Macros supplied by dependencies do not.
@@ -6835,7 +6846,7 @@ fn expand_joined(
             }
             // (a path from `core` / `std` / `alloc` names their macro, not a `macro_rules!` of that name: embassy's
             // `macro_rules! assert { .. => { ::core::assert!($($x)*); } }`, which would call itself without end)
-            if rules.is_some() && i >= 3 && sym(i - 1, b':') && std_path(b, &toks, i) && module_target.is_none() {
+            if rules.is_some() && i >= 3 && sym(i - 1, b':') && std_path(b, toks, i) && module_target.is_none() {
                 rules = None;
             }
             // (a proc macro's function-like call: `name!(..)`, `path::name!(..)`, a name no `macro_rules!` has. A path
@@ -6859,7 +6870,7 @@ fn expand_joined(
                 _ => None,
             };
             let builtin_reexport = if !builtin_reexports.is_empty() && pm_bang.is_none() {
-                builtin_reexport_call(&toks, i, tk_str, builtin_reexports)
+                builtin_reexport_call(toks, i, tk_str, builtin_reexports)
             } else {
                 None
             };
@@ -6872,7 +6883,7 @@ fn expand_joined(
             }
             if origins.track_file && close[i + 2] == i + 3 && pm_bang.is_none()
                 && let Some((start, filename)) = file_macro_expansion(
-                    &src_lines, source_files, &origins, &std_aliases, b, &toks, i, rules.is_none(),
+                    &src_lines, source_files, &origins, &std_aliases, b, toks, i, rules.is_none(),
                     builtin_reexport.filter(|&(_, macro_)| macro_ == ReexportedBuiltinMacro::File).map(|(start, _)| start),
                 )
             {
@@ -6885,7 +6896,7 @@ fn expand_joined(
                 Some((start, ReexportedBuiltinMacro::Line)) => Some(start),
                 // (not a `macro_rules!` a path names: `std::line!()` of a local `mod std`)
                 None if !source_lines.is_empty() && pm_bang.is_none() && rules.is_none() => {
-                    location_macro_start("line", &std_aliases, b, &toks, i, rules.is_none())
+                    location_macro_start("line", &std_aliases, b, toks, i, rules.is_none())
                 }
                 _ => None,
             };
@@ -6900,7 +6911,7 @@ fn expand_joined(
             }
             if track_module_path && close[i + 2] == i + 3 && pm_bang.is_none()
                 && let Some(start) = builtin_reexport.filter(|&(_, macro_)| macro_ == ReexportedBuiltinMacro::ModulePath).map(|(start, _)| start)
-                    .or_else(|| location_macro_start("module_path", &std_aliases, b, &toks, i, rules.is_none()))
+                    .or_else(|| location_macro_start("module_path", &std_aliases, b, toks, i, rules.is_none()))
             {
                 let mut path = crate_name.unwrap().to_owned();
                 for &(_, _, name) in modules.iter().filter(|&&(open, end, _)| open < i && i < end) {
@@ -6925,7 +6936,7 @@ fn expand_joined(
                         continue;
                     }
                 }
-                if eager_literal_builtin(name) && (!colons(i) || std_path(b, &toks, i)) {
+                if eager_literal_builtin(name) && (!colons(i) || std_path(b, toks, i)) {
                     eager_args.push((close[i + 2], depth[i] + 1));
                 }
                 i += 1;
@@ -6973,7 +6984,7 @@ fn expand_joined(
             // The expression guard and replacement both need the containing
             // scope. Scanning back to the opening brace can cross a large body.
             let item_position = std::cell::OnceCell::new();
-            let in_items = || *item_position.get_or_init(|| depth[i] == 0 || item_scope(b, &toks, &close, &depth, i));
+            let in_items = || *item_position.get_or_init(|| depth[i] == 0 || item_scope(b, toks, &close, &depth, i));
             // (`line:col` of the call, for an error: counted only then, as it reads the text up to the call)
             let at = toks[i].1;
             let pos = || {
@@ -7061,7 +7072,7 @@ fn expand_joined(
                                 fragment_starts: HashMap::default(),
                                 struct_fields: false,
                             });
-                            if (!binds.is_empty() || r.pat.is_empty()) && let Some((span, input, msg)) = restricted_path(r, &binds, src, || matches_pattern(b, &toks, &close, &depth, i)) {
+                            if (!binds.is_empty() || r.pat.is_empty()) && let Some((span, input, msg)) = restricted_path(r, &binds, src, || matches_pattern(b, toks, &close, &depth, i)) {
                                 // For an argument generated by another local rule, replay
                                 // with token locations only on the diagnostic path. Procedural
                                 // macros must not run a second time.
@@ -7172,7 +7183,7 @@ fn expand_joined(
                                     Some(format!("variable `{name}` is still repeating at this depth"))
                                 } else if matches!(fragment(&r.pat, name), Some("expr" | "expr_2021"))
                                     && i > 0 && matches!(tk(i - 1), b"{" | b";" | b"}")
-                                    && item_scope(b, &toks, &close, &depth, i)
+                                    && item_scope(b, toks, &close, &depth, i)
                                 {
                                     Some("macro expansion ignores `expr` metavariable in item context".to_owned())
                                 } else { None };
@@ -7205,7 +7216,7 @@ fn expand_joined(
                                 while start >= 3 && colons(start) && toks[start - 3].0 == 0 { start -= 3; }
                                 if start > 0 && (sym(start - 1, b'=') || start > 1 && sym(start - 2, b'=') && sym(start - 1, b'>')
                                     || sym(ge + 1, b'}') && matches!(tk(start - 1), b"{" | b";" | b"}") && !in_items())
-                                    && unused::Scope::foreign_semicolon_denied(&unused::Scope::all(b, &toks, &close), i)
+                                    && unused::Scope::foreign_semicolon_denied(&unused::Scope::all(b, toks, &close), i)
                                 {
                                     let at = crate::parse::pos_at(&text, toks[start].1, crate::parse::Pos { line: 1, col: 0 });
                                     return Err(format!("{}:{}: trailing semicolon in macro used in expression position", at.line, at.col + 1));
@@ -7289,7 +7300,7 @@ fn expand_joined(
                                     && expansion.as_bytes()[ts[j + 1].1] == b'[' && ends[j + 1] != usize::MAX {
                                     j = ends[j + 1] + 1;
                                 }
-                                if j + 1 == ts.len() && unused::Scope::redundant_semicolons_denied(&unused::Scope::all(b, &toks, &close), i) {
+                                if j + 1 == ts.len() && unused::Scope::redundant_semicolons_denied(&unused::Scope::all(b, toks, &close), i) {
                                     let at = span_start(*span).and_then(|at| r.site.as_ref()?.locate(at,
                                         lines.as_ref().unwrap_or_else(|| error_lines.get_or_init(|| LineIndex::new(src)))));
                                     let (line, col) = at.unwrap_or_else(|| (pos().0 as u32, pos().1 as u32));
@@ -7587,7 +7598,7 @@ fn expand_joined(
             }
             if one_pass { edits.push((a, e, r)) } else { text.replace_range(a..e, &r) }
         }
-        next_toks = if one_pass && !full_rounds { spliced_tokens(text.as_bytes(), &toks, &edits) } else { None };
+        next_toks = if one_pass && !full_rounds { spliced_tokens(text.as_bytes(), toks, &edits) } else { None };
         splice_from_back(&mut text, edits);
         if let Some(located) = located {
             located_edits.reverse();
