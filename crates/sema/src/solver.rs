@@ -5160,7 +5160,9 @@ impl<'p> Solver<'p> {
     /// item's referent is not a reference (`s.push(&9)` of `&u8` items), and an element that is not a reference is
     /// the referent
     fn partition_into(&mut self, recv: u32, element: u32) -> bool {
-        let Some(item) = self.assoc_var(recv, "Item") else { return false };
+        // (Iterator's Item: not another trait's of the name that the receiver's type implements too, `impl Other for
+        // Numbers { type Item = u8; }` beside its `Iterator<Item = u64>`)
+        let Some(item) = self.assoc_var(recv, crate::program::ITERATOR_ITEM) else { return false };
         let ir = self.find(item);
         let referent = match self.shape[ir as usize] {
             // (a numeric literal is not a reference: `(0..10).partition(..)`)
@@ -5234,7 +5236,8 @@ impl<'p> Solver<'p> {
 
     /// A `collect`'s elements from its iterator's item (false: not known yet)
     fn collect_into(&mut self, recv: u32, r: u32) -> bool {
-        let Some(item) = self.assoc_var(recv, "Item") else { return false };
+        // (Iterator's Item, as for a partition: partition_into)
+        let Some(item) = self.assoc_var(recv, crate::program::ITERATOR_ITEM) else { return false };
         self.collect_item_into(item, r)
     }
 

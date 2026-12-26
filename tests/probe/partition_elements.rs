@@ -69,6 +69,35 @@ fn kinds() -> String {
     format!("{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}", copies(&[1, 2]), copied(&[3u8]), r, k, l, o, p, t, u, w, x, c, d)
 }
 
+// (Iterator's Item, beside another trait's of the name: the element of the Vecs is a u64, not Other's u8)
+trait Other {
+    type Item;
+}
+
+struct Numbers(u64);
+
+impl Other for Numbers {
+    type Item = u8;
+}
+
+impl Iterator for Numbers {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        if self.0 == 0 {
+            return None;
+        }
+        self.0 -= 1;
+        Some(self.0 + 300)
+    }
+}
+
+fn items() -> String {
+    let all: Vec<_> = Numbers(2).collect();
+    let (a, b): (Vec<_>, Vec<_>) = Numbers(3).partition(|x| *x > 300);
+    format!("{:?} {:?} {:?} {} {}", all, a, b, std::mem::size_of_val(&all[0]), std::mem::size_of_val(&a[0]))
+}
+
 fn main() {
     let mut names = BTreeSet::new();
     names.insert("ab".to_string());
@@ -79,4 +108,5 @@ fn main() {
     println!("{}", numbers());
     println!("{}", lookups());
     println!("{}", kinds());
+    println!("{}", items());
 }

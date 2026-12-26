@@ -19102,7 +19102,8 @@ impl Cx<'_> {
         let name = self.prog.names[id as usize].as_str();
         if self.user_code && matches!(name, "Iterator::collect" | "Iterator::sum" | "Iterator::product")
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
-            && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.assoc_of(iter, "Item"))
+            // (Iterator's Item: not another trait's of the name the iterator's type implements too)
+            && let Some(item) = arg_tys.first().and_then(|&iter| self.prog.normalize(iter, "Iterator", "Item"))
         {
             let at = if span.line == 0 { rg_sp } else { span };
             if name == "Iterator::collect" {
