@@ -9,7 +9,7 @@ no-op build	0.362	2	6fe56e33
 edit one fn	3.585	0.5	8347d7dc
 check	0.361	0.5	86de829a
 cache	284.2	0.5	1f05c346
-LSP session	1.55	1	9bf84e86
+LSP session	1.4739	1	2cdb3a44
 traits check	0.452	0.5	86de829a
 traits edit	1.02	0.5	8347d7dc
 crates no-op	3.24	2	f6430f55
