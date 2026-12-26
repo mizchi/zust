@@ -3197,6 +3197,36 @@ fn workspace_cache_tracks_lines_in_generic_dependency_panics() {
 }
 
 #[test]
+fn verified_preparation_tracks_decimal_edits_and_can_force_a_miss() {
+    let p = Scratch::new("decimal-edits");
+    let target = p.0.join("target");
+    p.write(&[
+        ("Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[workspace]\n[dependencies]\ndep={path='dep'}\n"),
+        ("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n"),
+        ("dep/src/lib.rs", "pub fn bump(value: u32) -> u32 { value + 1 }\n"),
+    ]);
+    for value in [13, 14, 15, 16, 100] {
+        let src = format!("fn main() {{\n    let value = {value}u32;\n    println!(\"{{}}\", dep::bump(value));\n}}\n");
+        p.write(&[("src/main.rs", &src)]);
+        let mut cmd = Command::new(ZAGO);
+        cmd.current_dir(&p.0).args(["build", "--offline"]).env("CARGO_TARGET_DIR", &target)
+            .env("ZUSTC_PREP_SPEC_LOG", "1");
+        if value == 16 {
+            cmd.env("ZUSTC_PREP_SPEC_MISS", "full");
+        }
+        let (ok, _, log) = run(&mut cmd);
+        assert!(ok, "{log}");
+        assert_eq!(log.contains("reused verified preparation"), matches!(value, 14 | 15), "{log}");
+        if value == 16 {
+            assert!(log.contains("the prediction missed"), "{log}");
+        }
+        let (ok, out, err) = run(&mut Command::new(target.join("zust/debug/app")));
+        assert!(ok, "{err}");
+        assert_eq!(out, format!("{}\n", value + 1));
+    }
+}
+
+#[test]
 fn package_switch_reuses_the_selected_workspace_and_bounds_disk_use() {
     let p = Scratch::new("package-switch");
     let target = p.0.join("target");
