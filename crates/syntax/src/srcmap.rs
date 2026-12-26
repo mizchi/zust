@@ -903,7 +903,7 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
         return Ok(text);
     }
     let b = text.as_bytes();
-    let mut toks = crate::lexer::tokenize(b);
+    let mut toks = crate::lexer::tokenize_shared(b);
     // (a raw name as one token, as load_mods does: `mod r#ref;` in a macro's body declares `ref.rs`)
     if text.contains("r#") {
         let mut m: Vec<(u8, usize, usize)> = Vec::with_capacity(toks.len());
@@ -917,7 +917,7 @@ fn hoist_macro_mods(text: String, path: &Path, mod_dir: &Path, disp_dir: &str, s
             m.push(toks[k]);
             k += 1;
         }
-        toks = m;
+        toks = std::sync::Arc::new(m);
     }
     let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && b[toks[k].1] == c;
@@ -1296,7 +1296,7 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<M
     // (the branches of `cfg_if!` calls not taken: their `mod x;` is blanked and not read)
     let not_taken = crate::cfg::cfg_if_not_taken(src, cfg);
     let s = src.as_bytes();
-    let mut toks = crate::lexer::tokenize(s);
+    let mut toks = crate::lexer::tokenize_shared(s);
     // (a raw name, `r`, `#` and the name adjacent, as one: `mod r#ref;` (zerocopy, #374) declares `ref.rs`)
     if src.contains("r#") {
         let mut m: Vec<(u8, usize, usize)> = Vec::with_capacity(toks.len());
@@ -1310,7 +1310,7 @@ fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<M
             m.push(toks[k]);
             k += 1;
         }
-        toks = m;
+        toks = std::sync::Arc::new(m);
     }
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let is_sym = |k: usize, c: u8| toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && s[toks[k].1] == c;

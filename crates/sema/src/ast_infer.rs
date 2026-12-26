@@ -4279,6 +4279,7 @@ impl Inf<'_> {
         let sig = &self.prog.sigs[id as usize];
         if sig.trait_of.is_some() {
             vars[0] = Some(recv);
+            self.callable_default_args(id, vars);
         } else if let Some(st) = sig.self_ty {
             let k = self.known_g(st, vars);
             self.unify(k, recv);
@@ -4451,7 +4452,7 @@ impl Inf<'_> {
         }
         let Expr::MethodCall(recv, _, _, _, _) = crate::program::strip_parens(expr) else { return false };
         let Expr::Call(_, args) = crate::program::strip_parens(recv) else { return false };
-        args.iter().any(|arg| matches!(crate::program::strip_parens(arg), Expr::Closure(..)))
+        args.iter().any(|arg| self.opaque_callback_in(arg, 0))
     }
 
     fn expr_expected_var(&mut self, e: &Expr, mut expected: Option<u32>) -> u32 {
@@ -4637,6 +4638,21 @@ impl Inf<'_> {
             }
             self.finish_assocs();
         }
+        // A callback tuple can need the stream type to resolve one
+        // of its function items. Keep arguments already fixed by the
+        // surrounding calls even when the opaque result is still open.
+        // Place these before any existing hints, which take precedence.
+        let mut partial = Vec::new();
+        for call in pending.iter().filter(|call| !call.callable) {
+            let arguments: Vec<_> = call.factory_args.iter().map(|&var| var.and_then(|var| self.resolve(var))).collect();
+            if arguments.iter().any(Option::is_some) {
+                partial.push(OpaqueCallTypes { site: call.site, callee: call.callee, arguments });
+            }
+        }
+        if !partial.is_empty() {
+            let calls = self.opaque_call_types.get_or_insert_with(|| Box::new(Vec::new()));
+            calls.splice(..0, partial);
+        }
         // (an `impl Fn` result's whose type arguments a later step gives: the error of `take(2u8)(i)?`, which
         // finish_try_errs makes the fn's own. Kept for the pass after it)
         pending.retain(|call| call.callable);
@@ -4715,6 +4731,77 @@ impl Inf<'_> {
         matches.next() == Some(true) && matches.next().is_none()
     }
 
+    // Given a combinator on a tuple, the individual callbacks can all
+    // be bound to the same trait arguments as the opaque return type.
+    // A concrete function item then supplies those arguments to its siblings.
+    #[cold]
+    fn opaque_tuple_items(&mut self, callee: &Expr, id: u32, items: &[Expr]) -> Option<()> {
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        let [Ty::Param(index)] = sig.params.as_slice() else { return None };
+        let (tr, formal) = self.single_opaque_bound(id)?;
+        let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let expected = formal.iter().map(|arg| prog.resolve_g(arg, &names).ok()).collect::<Option<Vec<_>>>()?;
+        let mut bounds = sig.generics.get(*index as usize)?.1.iter().filter_map(|bound| {
+            let (name, args) = crate::ast_summary::bound_args(bound)?;
+            let actual = args.iter().map(|arg| prog.resolve_g(arg, &names).ok()).collect::<Option<Vec<_>>>()?;
+            (actual == expected).then_some(name)
+        });
+        let (Some(tuple_trait), None) = (bounds.next(), bounds.next()) else { return None };
+        let base = prog.tuple_base(items.len());
+        let mut clauses = prog.tdb.clauses.get(&tuple_trait)?.iter().filter_map(|clause| {
+            let Ty::Struct(sid) = clause.self_ty? else { return None };
+            (prog.base_of(sid) == base).then_some((sid, clause))
+        });
+        let (Some((sid, clause)), None) = (clauses.next(), clauses.next()) else { return None };
+        let fields = &prog.structs[sid as usize].args;
+        if fields.len() != items.len() || clause.args.is_none() || !fields.iter().all(|&field| {
+            matches!(field, Ty::Param(_)) && clause.body.iter().any(|b| b.ty == field && b.tr == tr && b.args == clause.args)
+        }) { return None; }
+        let mut inferred = None;
+        for item in items {
+            let Expr::Path(None, path) = crate::program::strip_parens(item) else { continue };
+            if ident(path).is_some_and(|name| self.lookup(name).is_some()) { continue; }
+            let Some(f) = self.fn_by(path) else { continue };
+            let func = &prog.sigs[f as usize];
+            if func.is_generic() || func.pointer_is_unsafe() || func.variadic || func.foreign_abi { continue; }
+            let pointer = Ty::Fn(intern_fn(FnTy {
+                variadic: false, static_adt_output: func.static_adt_output(), foreign_abi: false, is_unsafe: false,
+                params: func.pointer_params().to_vec(), ret: func.ret,
+            }));
+            let args = prog.tdb.callable_receiver_trait_args(prog, pointer, &tr, &vec![None; expected.len()])?;
+            if inferred.as_ref().is_some_and(|a| a != &args) { return None; }
+            inferred = Some(args);
+        }
+        let actual = inferred?;
+        let solve = |id: u32, site: &Expr| {
+            let (name, args) = self.single_opaque_bound(id)?;
+            if name != tr || args.len() != actual.len() { return None; }
+            let sig = &prog.sigs[id as usize];
+            let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+            let mut arguments = vec![None; names.len()];
+            for (arg, &ty) in args.iter().zip(&actual) {
+                let formal = prog.partial_subst(prog.resolve_g(arg, &names).ok()?, &arguments);
+                if !prog.match_ty_exact(formal, ty, &mut arguments) { return None; }
+            }
+            Some(OpaqueCallTypes { site: site as *const Expr as usize, callee: id, arguments })
+        };
+        let mut calls = vec![solve(id, callee)?];
+        for item in items {
+            if let Expr::Call(f, _) = crate::program::strip_parens(item)
+                && let Expr::Path(None, path) = f.as_ref()
+                && path.segs.last()?.args.is_empty()
+                && !ident(path).is_some_and(|name| self.lookup(name).is_some())
+                && let Some(inner) = self.fn_by(path)
+                && let Some(hint) = solve(inner, f)
+            {
+                calls.push(hint);
+            }
+        }
+        for call in calls { self.record_opaque_call_types(call); }
+        Some(())
+    }
+
     #[cold]
     fn opaque_bound_call(&mut self, callee: &Expr, id: u32, args: &[Expr], written: &[GArg], tr: &str, expected: &[Ty]) -> Option<u32> {
         let prog = self.prog;
@@ -4737,6 +4824,32 @@ impl Inf<'_> {
             }
         }
         let arguments = args.iter().zip(&sig.params).map(|(arg, &param)| {
+            if let Expr::Call(f, _) = crate::program::strip_parens(arg)
+                && let Expr::Path(None, path) = f.as_ref()
+                && self.opaque_callback_in(arg, 0)
+                && !ident(path).is_some_and(|name| self.lookup(name).is_some())
+                && let Ty::Param(index) = param
+                && let Some((_, bounds)) = sig.generics.get(index as usize)
+                && let Some(inner) = self.fn_by(path)
+                && let Some((target, _)) = self.single_opaque_bound(inner)
+            {
+                let mut hints = bounds.iter().filter_map(|bound| {
+                    let (tr, args) = crate::ast_summary::bound_args(bound)?;
+                    if tr != target { return None; }
+                    args.iter().map(|arg| {
+                        let ty = prog.partial_subst(prog.resolve_g(arg, &names).ok()?, &types);
+                        (!prog.has_param(ty)).then_some(ty)
+                    }).collect::<Option<Vec<_>>>()
+                });
+                if let (Some(arguments), None) = (hints.next(), hints.next()) {
+                    let prev = self.opaque_receiver.replace(Box::new(OpaqueReceiver {
+                        site: f.as_ref(), callee: inner, trait_name: target, arguments,
+                    }));
+                    let v = self.expr(arg);
+                    self.opaque_receiver = prev;
+                    return v;
+                }
+            }
             if matches!(crate::program::strip_parens(arg), Expr::Closure(..) | Expr::Path(..) | Expr::MethodCall(..))
                 && let Ty::Param(index) = param
                 && let Some((_, bounds)) = sig.generics.get(index as usize)
@@ -4776,12 +4889,24 @@ impl Inf<'_> {
         Some(self.apply_with(Some(id), arguments, 0, None, pre))
     }
 
+    // A tuple of callbacks can also be wrapped in one or more
+    // combinators before the method fixes the input and output.
+    fn opaque_callback_in(&self, expr: &Expr, depth: u8) -> bool {
+        if depth >= 8 { return false; }
+        match crate::program::strip_parens(expr) {
+            Expr::Closure(..) => true,
+            Expr::Path(None, path) => matches!(path.segs.as_slice(), [owner, _] if self.prog.traits.contains_key(&owner.name)),
+            Expr::Call(_, args) | Expr::Tuple(args) => args.iter().any(|a| self.opaque_callback_in(a, depth + 1)),
+            _ => false,
+        }
+    }
+
     /// The method of a returned opaque trait supplies the types needed to infer
-    /// a closure passed to the function that produces the receiver.
+    /// a callback passed to the function that produces the receiver.
     #[cold]
     fn opaque_method_receiver(&mut self, recv: &Expr, name: &str, args: &[Expr], expected: u32) -> Option<u32> {
         let Expr::Call(callee, arguments) = crate::program::strip_parens(recv) else { return None };
-        if !arguments.iter().any(|arg| matches!(crate::program::strip_parens(arg), Expr::Closure(..))) {
+        if !arguments.iter().any(|arg| self.opaque_callback_in(arg, 0)) {
             return None;
         }
         let Expr::Path(None, path) = callee.as_ref() else { return None };
@@ -4814,9 +4939,7 @@ impl Inf<'_> {
             }
         }
         let arguments = types.into_iter().skip(1).collect::<Option<Vec<_>>>()?;
-        if prog.tdb.closure_signature(prog, &tr, &arguments).is_none() {
-            return None;
-        }
+        prog.tdb.closure_signature(prog, &tr, &arguments)?;
         let previous = self.opaque_receiver.replace(Box::new(OpaqueReceiver {
             site: callee.as_ref(), callee: factory, trait_name: tr, arguments,
         }));
@@ -9029,6 +9152,12 @@ impl Inf<'_> {
             Expr::Path(None, p) => p.segs.last().map_or(&[][..], |s| s.args.as_slice()),
             _ => &[],
         };
+        if let [Expr::Tuple(items)] = args && generics.is_empty()
+            && let Some(id) = callee && self.prog.opaque_return_bounds.contains_key(&id)
+            && items.iter().any(|item| matches!(item, Expr::Call(..)) && self.opaque_callback_in(item, 0))
+        {
+            self.opaque_tuple_items(f, id, items);
+        }
         if self.opaque_tail.is_some_and(|(site, _)| std::ptr::eq(site, f))
             && let Some(id) = callee
             && let Some(result) = self.opaque_tail_call(f, id, args, generics)
@@ -10604,6 +10733,14 @@ impl Inf<'_> {
             self.pre_recv = Some((recv as *const Expr as usize, receiver));
         }
         let expected = self.aggregate_expected.filter(|(site, _, _)| *site == ExpectedSite::MethodReceiver(recv)).map(|(_, v, _)| v);
+        // Dispatch can inspect the receiver before method_call_rest.
+        // Give it the concrete signature before that first inspection.
+        if let Some(v) = expected && tf.is_empty() && matches!(recv, Expr::Call(..) | Expr::Paren(..))
+            && self.prog.tdb.has_callable_signatures()
+            && let Some(r) = self.opaque_method_receiver(recv, n, args, v)
+        {
+            self.pre_recv = Some((recv as *const Expr as usize, r));
+        }
         if self.gen_root.is_some() && let Some(result) = self.enclosing_trait_call(recv, n, tf, args, named.as_deref(), expected) {
             return result;
         }
@@ -11947,15 +12084,7 @@ impl Inf<'_> {
             self.unify(avs[1], k);
             return self.known(Ty::Unit);
         }
-        let receiver = if let Some(expected) = expected
-            && tf.is_empty() && matches!(recv, Expr::Call(..) | Expr::Paren(..))
-            && self.prog.tdb.has_callable_signatures()
-        {
-            self.opaque_method_receiver(recv, n, args, expected)
-        } else {
-            None
-        };
-        let r = receiver.unwrap_or_else(|| self.expr(recv));
+        let r = self.expr(recv);
         // Match the view used by lowering before primitive method
         // inference can assign its fallback result to a closure body.
         if n == "borrow" && args.is_empty() && tf.is_empty()
@@ -12033,6 +12162,14 @@ impl Inf<'_> {
             return self.adt(vec, vec![item]);
         }
         let mut rv = self.deref_expr(r);
+        if r != rv && args.is_empty() && tf.is_empty() && named_trait.is_none()
+            && let referent = self.find(rv)
+            && matches!(self.shape[referent as usize], Some(Shape::Known(Ty::Str)))
+            && matches!(self.resolve(r), Some(Ty::Ref(false, Ty::Str)))
+            && let Some(id) = self.prog.str_callable_default(n)
+        {
+            return self.apply_recv(Some(id), Vec::new(), r);
+        }
         if tf.is_empty() && self.deferred_opaque.is_some()
             && let Some(result) = self.deferred_opaque_method(rv, n, args, expected)
         {

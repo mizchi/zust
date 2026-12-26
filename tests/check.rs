@@ -4759,6 +4759,14 @@ fn expanded_standard_assertions_are_checked_during_const_evaluation() {
 }
 
 #[test]
+fn mixed_generic_const_fn_checks_selected_branch_assertions() {
+    let source = include_str!("acg/const_fn_mixed_bounds.rs");
+    let source = source.replace("assert!(P::LEVEL < P::Next::LEVEL)", "assert!(false)");
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(&source);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("E0080")), "{diagnostics:?}");
+}
+
+#[test]
 fn named_const_arguments_keep_their_declared_types() {
     let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
     let source = include_str!("acg/named_integer_const_arguments.rs");
@@ -13100,6 +13108,19 @@ fn main() {
     assert!(ds.iter().any(|d| d.msg.contains("expected `u8`")), "{ds:?}");
     let ds = check("trait T { fn apply(&mut self) {} } impl<F: FnMut(u8)> T for F {} fn f(_: u32) {} fn main() { f.apply() }");
     assert!(!ds.is_empty(), "the argument of FnMut must match");
+}
+
+#[test]
+fn tuple_callback_inference_respects_explicit_input_types() {
+    let src = include_str!("acg/tuple_callback_hint.rs");
+    let run = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let ds = run(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let wrong = src.replace("AsChar::is_space, b'x'", "char::is_space, b'x'");
+    assert!(!run(&wrong).is_empty());
+    let wrong = src.replace("other, check((", "other, check::<_, &[u8]>((");
+    let ds = run(&wrong);
+    assert!(ds.iter().any(|d| d.msg.contains("mismatched types") || d.msg.contains("not satisfied")), "{ds:?}");
 }
 
 #[test]

@@ -16913,6 +16913,26 @@ impl Program {
                 _ => None,
             };
             if let Some(value) = value {
+                // A tail if may have statements before its value. Keep
+                // the enclosing locals in scope for macro arguments (e.g.
+                // assertions), which are only parsed in the chosen arm.
+                if function_body && let Expr::If(condition, yes, Some(other)) = strip_parens(value)
+                    && !matches!(strip_parens(condition), Expr::Let(..))
+                    && let Expr::Block(None, false, no) = strip_parens(other)
+                    && (yes.stmts.len() > 1 || no.stmts.len() > 1)
+                {
+                    let take_yes = self.const_statement_condition(condition, env, depth + 1, types)?;
+                    if types.is_some() {
+                        let skipped = if take_yes { no } else { yes };
+                        let block = Expr::Block(None, false, skipped.clone());
+                        self.check_skipped_const_ops(&subst_consts(&block, env))?;
+                    }
+                    b = if take_yes { yes } else { no };
+                    depth += 1;
+                    if depth > 64 { return Err("constant is too deeply nested".into()); }
+                    next = 0;
+                    continue;
+                }
                 // Keep enclosing bindings available to assertion arguments
                 // that are parsed only while evaluating a tail block.
                 if !env.is_empty() && let Expr::Block(None, _, block) = strip_parens(value) {
@@ -18080,6 +18100,18 @@ impl Program {
                 let kind = It::of_name(declared)?;
                 let expression = match argument {
                     GArg::Const(expr) => expr.clone(),
+                    // A bare forwarded parameter in foo::<P, N>() is
+                    // parsed as a type. Only in a declared const slot does
+                    // it shadow an item of that name. An ordinary value
+                    // path may name an item even when a type parameter
+                    // is represented as [(); n].
+                    GArg::Ty(crate::parse::Ty::Path(None, path)) if !path.global
+                        && let [seg] = path.segs.as_slice() && seg.args.is_empty()
+                        && let Some(bits) = env.and_then(|env| const_generic_value(env, &seg.name))
+                        && self.const_index.contains_key(seg.name.as_str()) =>
+                    {
+                        typed_lit(kind.wrap(bits as i128), Some(kind), path.pos)
+                    }
                     GArg::Ty(crate::parse::Ty::Path(None, path)) => Expr::Path(None, path.clone()),
                     _ => return None,
                 };
@@ -28855,6 +28887,23 @@ impl Program {
         }).as_ref().is_some_and(|names| names.contains(m))
     }
 
+    /// A trait with a callable blanket impl can also define an adapter
+    /// on a string literal. Keep &str as Self for a by-value default
+    /// method, so its result carries the trait's arguments.
+    pub fn str_callable_default(&self, method: &str) -> Option<u32> {
+        let id = self.blanket_method(method)?;
+        let sig = &self.sigs[id as usize];
+        let tr = sig.trait_of.as_deref()?;
+        if !sig.has_self || !sig.has_body || sig.params != [Ty::Param(0)]
+            || self.trait_ngen.get(tr) != Some(&sig.generics.len())
+            || !self.ref_impl_defaults(method).iter().any(|(ty, name)| name == tr && matches!(ty, Ty::Ref(false, Ty::Str)))
+        {
+            return None;
+        }
+        self.tdb.callable_signature_template(tr, sig.generics.len().checked_sub(1)?)?;
+        Some(id)
+    }
+
     /// The impls for a reference whose trait, one of the program's, has a default method m taking self (see
     /// Program::ref_impl_defaults): the reference type and the trait
     #[inline]
@@ -33518,6 +33567,11 @@ impl Program {
         }
         // `core::cmp::max` / `core::mem::swap` and the like go to the prelude's `__core_*`
         if n >= 2 && matches!(name(0), "core" | "std") {
+            // The char module re-exports these primitive constructors.
+            // Resolve the same prelude function for inference and calls.
+            if n == 3 && name(1) == "char" && matches!(name(2), "from_digit" | "from_u32" | "from_u32_unchecked") {
+                return self.fn_by_p_inner(&p.tail(1), self_sid);
+            }
             if n == 3 && name(1) == "ptr" && name(2) == "replace" {
                 return self.index.get("__core_ptr_replace").copied();
             }

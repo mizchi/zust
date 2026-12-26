@@ -139,7 +139,7 @@ fn independent_file(src: &str) -> bool {
     if ["deny", "forbid", "expect", "line", "column", "track_caller", "include"].iter().any(|s| {
         memchr::memmem::find(src.as_bytes(), s.as_bytes()).is_some()
     }) {
-        let tokens = crate::lexer::tokenize(src.as_bytes());
+        let tokens = crate::lexer::tokenize_shared(src.as_bytes());
         let words = tokens.iter().map(|&(_, a, z)| &src[a..z]).collect::<Vec<_>>();
         if words.windows(2).any(|p| matches!(p,
             ["line" | "column" | "include" | "include_str" | "include_bytes", "!"]
@@ -157,10 +157,10 @@ fn independent_file(src: &str) -> bool {
 // path is an item split directly out of an unchanged input.
 fn ordinary(src: &str, header: usize, direct: bool) -> bool {
     if direct { return true; }
-    let t = crate::lexer::tokenize(src.as_bytes());
+    let t = crate::lexer::tokenize_shared(src.as_bytes());
     let mut stack = Vec::new();
     let mut open = false;
-    for (_, a, b) in t {
+    for &(_, a, b) in t.iter() {
         if a >= header {
             return a == header && stack.iter().all(|v| *v);
         }
