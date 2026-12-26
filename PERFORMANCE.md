@@ -34,9 +34,11 @@ reference (Σ). The [benchmark history](https://mizchi.github.io/zust/benchmarks
 
 The dashboard measures repeated commands. A successful standalone `check` can reuse validated body summaries in
 `$XDG_CACHE_HOME/zust/check` (default `~/.cache/zust/check`, 256 slots). Use `--no-cache` to measure a full check.
-The build cache size above measures the `.cache` file. Large standalone builds can also store the prepared source and
-item boundaries in `<output>.front` (about 3 MiB for gen5000). A decimal initializer edit in an unchanged function
-structure can reuse that split. The crates edit changes a plain print literal. Native development builds can update
+The build cache size above measures the `.cache` file. To measure total disk use, include all output sidecars.
+Large standalone builds can save the prepared source and item boundaries in `<output>.front`, the program in
+`.prog`, and data for editing function bodies and integer literals in `.bodies` and `.literals`. The body cache
+can recover an unchanged source prefix from the edited input after verifying the full original source.
+A decimal initializer edit in an unchanged function structure can reuse the item split. The crates edit changes a plain print literal. Native development builds can update
 its private object data using `.messages` metadata and relink. Changes to formatting, other code or dependencies
 still go through the compiler.
 

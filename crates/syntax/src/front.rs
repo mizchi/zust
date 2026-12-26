@@ -214,12 +214,32 @@ fn put_items(items: &[SrcItem]) -> Option<Vec<u8>> {
 // preserve repeated patterns between items at different positions.
 fn encode_items<const RELATIVE: bool>(items: &[SrcItem]) -> Option<Vec<u8>> {
     let mut b = Vec::with_capacity(items.len() * 48);
-    put_u32(&mut b, u32::try_from(items.len()).ok()?);
-    for it in items {
-        for v in [it.start, it.end, it.line] {
-            put_u32(&mut b, u32::try_from(v).ok()?);
+    let count = u32::try_from(items.len()).ok()?;
+    // Keep incompressible hashes together. The high bit of the item
+    // count distinguishes older flat tables with interleaved hashes.
+    if RELATIVE && count >> 31 != 0 { return None; }
+    put_u32(&mut b, count | (u32::from(RELATIVE) << 31));
+    if RELATIVE {
+        for it in items {
+            b.extend_from_slice(&it.hash.to_le_bytes());
         }
-        b.extend_from_slice(&it.hash.to_le_bytes());
+    }
+    let (mut pos, mut row) = (0u32, 0u32);
+    for it in items {
+        let start = u32::try_from(it.start).ok()?;
+        let end = u32::try_from(it.end).ok()?;
+        let line = u32::try_from(it.line).ok()?;
+        if RELATIVE {
+            put_u32(&mut b, start.wrapping_sub(pos));
+            put_u32(&mut b, end.checked_sub(start)?);
+            put_u32(&mut b, line.wrapping_sub(row));
+            (pos, row) = (start, line);
+        } else {
+            put_u32(&mut b, start);
+            put_u32(&mut b, end);
+            put_u32(&mut b, line);
+            b.extend_from_slice(&it.hash.to_le_bytes());
+        }
         let (tag, h) = match it.kind {
             ItemKind::Normal => (0u8, 0),
             ItemKind::ImplHeader => (1, 0),
@@ -263,14 +283,26 @@ fn decode_items<const RELATIVE: bool>(b: &[u8], at: usize, lines: usize, n: u32)
         r = rest;
         Some(a)
     };
-    let count = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
+    let count = u32::from_le_bytes(take(4)?.try_into().ok()?);
+    let split = RELATIVE && count >> 31 != 0;
+    let count = if split { count & 0x7fff_ffff } else { count } as usize;
     if count > b.len() / 38 { return None; }
+    let mut hashes = if split { take(count * 16)? } else { &[] }.chunks_exact(16);
     let mut out = Vec::with_capacity(count);
+    let (mut pos, mut row) = (0u32, 0u32);
     for _ in 0..count {
-        let start = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize + at;
-        let end = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize + at;
-        let line = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize + lines;
-        let hash = crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?);
+        let start = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let end = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let line = u32::from_le_bytes(take(4)?.try_into().ok()?);
+        let (start, end, line, hash) = if split {
+            pos = pos.wrapping_add(start);
+            row = row.wrapping_add(line);
+            (pos, pos.checked_add(end)?, row, hashes.next()?)
+        } else {
+            (start, end, line, take(16)?)
+        };
+        let (start, end, line) = (start as usize + at, end as usize + at, line as usize + lines);
+        let hash = crate::key::Key::from_le_bytes(hash.try_into().ok()?);
         let tag = take(1)?[0];
         let def_hash = if tag & 0x80 != 0 { crate::key::Key::from_le_bytes(take(16)?.try_into().ok()?) } else { hash };
         let shape = if tag & 0x40 != 0 {
@@ -1054,6 +1086,26 @@ mod tests {
         assert!(!deps.ascii_identifiers(&format!("/*\n{tail}"), 1));
         assert!(!deps.ascii_identifiers(&format!("fn 猫() {{}}\n{tail}"), 1));
         assert!(!deps.ascii_identifiers("fn f() {}\npub mod x { pub fn 猫() {} }", 1));
+    }
+
+    #[test]
+    fn flat_items_read_split_and_interleaved_hashes() {
+        use super::{decode_items, encode_items, same_items};
+        let src = "struct S;\ntrait Tr { fn f(); }\nimpl Tr for S { fn f() {} }\nfn g() { S::f() }\n";
+        let items = crate::lexer::split(src).unwrap();
+        let current = encode_items::<true>(&items).unwrap();
+        assert!(same_items(&decode_items::<true>(&current, 0, 0, 0).unwrap(), &items));
+        assert!(decode_items::<true>(&current[..current.len() - 1], 0, 0, 0).is_none());
+        // Old standalone tables used the dependency layout with relative identifiers.
+        let mut old = crate::lexer::split(src).unwrap();
+        for item in &mut old {
+            for (a, b) in &mut item.idents {
+                *a -= item.start as u32;
+                *b -= item.start as u32;
+            }
+        }
+        let previous = encode_items::<false>(&old).unwrap();
+        assert!(same_items(&decode_items::<true>(&previous, 0, 0, 0).unwrap(), &items));
     }
 
     #[test]
