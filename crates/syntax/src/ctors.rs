@@ -38,13 +38,22 @@ fn arities(s: &[u8], toks: &[(u8, usize, usize)], defs: &mut Vec<(usize, usize)>
         let mut n = 0usize;
         let mut any = false;
         let mut j = k;
+        // Inside the enum body and const blocks, < and > may be
+        // comparisons or shifts in discriminants. Only a type list
+        // needs angle nesting to count its comma-separated fields.
+        let mut braces = 0usize;
         while j < toks.len() {
-            if is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{') || is_sym(j, b'<') {
+            if is_sym(j, b'{') {
+                braces += 1;
+            } else if is_sym(j, b'}') {
+                braces = braces.saturating_sub(1);
+            }
+            if is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{') || (braces == 0 && is_sym(j, b'<')) {
                 d += 1;
                 if d > 1 {
                     any = true;
                 }
-            } else if is_sym(j, b')') || is_sym(j, b']') || is_sym(j, b'}') || (is_sym(j, b'>') && !(j >= 1 && is_sym(j - 1, b'-'))) {
+            } else if is_sym(j, b')') || is_sym(j, b']') || is_sym(j, b'}') || (braces == 0 && is_sym(j, b'>') && !(j >= 1 && is_sym(j - 1, b'-'))) {
                 d -= 1;
                 if d == 0 {
                     return (if any { n + 1 } else { n }, j);
@@ -1078,6 +1087,17 @@ mod tests {
             let text = format!("const fn build() {{ let f = Some; let a = f(1); {other} }}");
             let lowered = rewrite_ctor_values(&text, false).unwrap_or(text);
             assert!(lowered.contains("let a = f(1)"), "{lowered}");
+        }
+    }
+
+    #[test]
+    fn discriminant_shifts_do_not_hide_later_constructor_values() {
+        for value in ["1 << 2", "16 >> 2", "{ (1 < 2) as u8 }"] {
+            let src = format!("enum Flags {{ A = {value} }} enum Packet {{ Data(Result<u8, u8>) }} \
+                               fn f() {{ xs.fold(0, Add::add); ys.map(Packet::Data); }}");
+            let out = rewrite_ctor_values(&src, true).unwrap();
+            assert!(out.contains("xs.fold(0, (|__fv, __fw| __fv + __fw))"), "{out}");
+            assert!(out.contains("ys.map(|__c0| Packet::Data(__c0))"), "{out}");
         }
     }
 

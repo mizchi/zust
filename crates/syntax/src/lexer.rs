@@ -1560,6 +1560,20 @@ fn main() { dep::ready.run(); }
     /// `crate::io::Error` of a crate whose root has `use std::{error, io};` (flate2's gz module), beside another crate
     /// that declares a `mod io` of its own (zopfli's, in zip's graph): std's io for the first crate still
     #[test]
+    fn prelude_variant_aliases_ignore_other_crates_type_names() {
+        let dep = "pub mod dep {\n\
+                   use Result::{Err as Stop, Ok as Next};\n\
+                   use Option::{None as Empty, Some as Have};\n\
+                   fn f() { Next(0); Stop(1); Have(2); let _ = Empty; }\n}";
+        let local = "pub mod app { pub enum Result { Ok(u8) } use Result::Ok as Make; fn g() { Make(0); } pub type Option = u8; }";
+        let got = super::flatten_modules_in(&format!("{local}\n{dep}"), &["app".into(), "dep".into()]).unwrap();
+        let own = super::flatten_modules_in(dep, &["dep".into()]).unwrap();
+        assert!(own.contains("std::result::Result::Ok(0)") && own.contains("std::option::Option::Some(2)"), "{own}");
+        assert!(got.ends_with(&own), "{got}");
+        assert!(!got.contains("app__g() { std::result"), "{got}");
+    }
+
+    #[test]
     fn crate_std_alias_beside_another_crates_module_of_the_name() {
         let src = "mod flate2 {\n    use std::{error, io};\n    mod gz {\n        use crate::io::{ErrorKind, Error};\n        pub fn bad() -> Error { Error::new(ErrorKind::InvalidInput, \"x\") }\n    }\n}\nmod zopfli {\n    mod io {\n        pub struct Error;\n    }\n    use crate::io::Error;\n}\nfn main() {}\n";
         let out = qualify_crate_std_aliases(src, &["flate2".to_string(), "zopfli".to_string()], &mut vec![]).unwrap();
@@ -10982,9 +10996,9 @@ fn rename_module_collisions_pass(
                 continue;
             }
             // (a path from std's prelude enum under its bare name, `use Option::{self as State, None as Ended};`
-            //  (itertools'): `std::option::Option::..`, where the program defines no item of the name)
+            //  (itertools'): `std::option::Option::..`, where this crate defines no item of the name)
             let path = match path.first().map(|p| p.as_slice()) {
-                Some(r @ (b"Option" | b"Result")) if !def_set.iter().any(|(_, n)| *n == r) => {
+                Some(r @ (b"Option" | b"Result")) if !def_set.iter().any(|&(owner, n)| n == r && crate_root(owner) == crate_root(sc)) => {
                     let m: &[u8] = if r == b"Option" { b"option" } else { b"result" };
                     [vec![b"std".to_vec(), m.to_vec()], path].concat()
                 }
