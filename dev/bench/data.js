@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798258113542,
+  "lastUpdate": 1798258124061,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -614878,6 +614878,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/84d31110ed9e5d9e90e01d74ff3dfe75acdae25a"
         },
         "date": 1798256854061,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e46b2ea7ccb25ba2fdcf639ca3c959c9f3a92a6f",
+          "message": "Share function locations across users of a dependency interface (#2797)",
+          "timestamp": "2026-12-26T12:40:43+09:00",
+          "tree_id": "08414e3a97bad2796f720eb1d2cf15a412c3b8ed",
+          "url": "https://github.com/mizchi/zust/commit/e46b2ea7ccb25ba2fdcf639ca3c959c9f3a92a6f"
+        },
+        "date": 1798258122384,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
