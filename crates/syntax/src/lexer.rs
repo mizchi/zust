@@ -2387,6 +2387,17 @@ fn dep__two<T>() -> u32 { fn imp<U>() -> u32 { fn imp() -> u32 { 5 } imp() } imp
     }
 
     #[test]
+    fn nested_derive_consts_keep_their_local_enum_names() {
+        let dep = "struct dep__S; const _: () = { const _: () = { impl dep__S { fn check() {} } \
+                   const _: () = { enum Field {} const _: () = { impl dep__Trait<Field> for dep__S {} }; }; } };";
+        let own = hoisted_in(dep, &["dep"]);
+        let all = hoisted_in(&format!("fn app__f() {{ fn helper() {{}} }}\n{dep}"), &["app", "dep"]);
+        let names = hoisted_names_of(&own, "Field");
+        assert_eq!(names.len(), 1, "{own}");
+        assert_eq!(names, hoisted_names_of(&all, "Field"), "{all}");
+    }
+
+    #[test]
     fn nested_crate_items_keep_their_names_without_outer_docs() {
         let documented = "struct dep__S; #[doc = \"API\"] impl dep__S { #[doc = \"entry\"] fn run<T>(arg: T) { fn helper() {} helper(); } }";
         let interface = "struct dep__S; impl dep__S { fn run<T>(arg: T) { fn helper() {} helper(); } }";
@@ -4627,7 +4638,7 @@ impl<'a> StableHoist<'a> {
                 h = (h ^ c as u64).wrapping_mul(0x0000_0100_0000_01b3);
             }
         };
-        let (mut top_head, mut anon_const) = (0, false);
+        let mut anonymous = 0;
         for (depth, &o) in around.iter().rev().enumerate() {
             // (the head: back to the `;` / `{` / `}` before it, outside the parentheses and brackets of its own)
             let (mut j, mut d) = (o, 0i32);
@@ -4664,19 +4675,22 @@ impl<'a> StableHoist<'a> {
                 let t = &self.s[self.toks[k].1..self.toks[k].2];
                 feed(t);
                 of_crate |= self.toks[k].0 == 0 && (self.prefixes.iter().any(|p| t.starts_with(p)) || stable_hoisted(t));
-                if depth == 0 && k + 1 < o && t == b"const" && &self.s[self.toks[k + 1].1..self.toks[k + 1].2] == b"_" {
-                    anon_const = true;
+                if depth == anonymous && k + 1 < o && t == b"const" && &self.s[self.toks[k + 1].1..self.toks[k + 1].2] == b"_" {
+                    anonymous += 1;
                 }
                 k += 1;
             }
             feed(&[0xFF]);
-            if depth == 0 {
-                top_head = o;
-            }
         }
         // (an anonymous const's head names nothing, `const _: () = { fn check() { .. } };`: what its block holds
         // outside the blocks in it does, the heads of its items)
-        if !of_crate && anon_const {
+        // Derives can wrap an item in several anonymous consts. The
+        // outer one may contain nothing but the next const, so keep
+        // looking for the owning impl among their direct item heads.
+        for &top_head in around.iter().rev().take(anonymous) {
+            if of_crate {
+                break;
+            }
             let mut d = 0i32;
             for k in top_head..self.toks.len() {
                 match self.sym(k) {
