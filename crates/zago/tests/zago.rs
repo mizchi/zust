@@ -1266,6 +1266,73 @@ pub fn {name}(_: TokenStream) -> TokenStream {{ "{value}u32".parse().unwrap() }}
 }
 
 #[test]
+fn cold_workers_share_host_dependencies_but_keep_distinct_externs() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let sc = Scratch::new("worker-host-graph");
+    let worker = |name, dep| format!(r#"[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+[dependencies]
+shared = {{ path = "../shared" }}
+numbers = {{ package = "{dep}", path = "../{dep}" }}
+"#);
+    let helper = |name, version| format!(r#"[package]
+name = "{name}"
+version = "{version}"
+edition = "2024"
+[lib]
+name = "helper"
+"#);
+    let code = r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    format!("{}u32", shared::adjust(numbers::base())).parse().unwrap()
+}
+"#;
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nleft = { path = \"left\" }\nright = { path = \"right\" }\n[workspace]\n"),
+        ("src/main.rs", r#"fn main() { println!("{} {}", left::answer!(), right::answer!()); }"#),
+        ("shared/Cargo.toml", "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("shared/src/lib.rs", "pub fn adjust(x: u32) -> u32 { x + 1 }"),
+        ("first/Cargo.toml", &helper("first", "1.0.0")),
+        ("second/Cargo.toml", &helper("second", "2.0.0")),
+        ("first/src/lib.rs", "pub fn base() -> u32 { 11 }"),
+        ("second/src/lib.rs", "pub fn base() -> u32 { 22 }"),
+        ("left/Cargo.toml", &worker("left", "first")),
+        ("left/src/lib.rs", code),
+        ("right/Cargo.toml", &worker("right", "second")),
+        ("right/src/lib.rs", code),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let compile = |expected: &str, cold: bool| {
+        let (ok, got, log) = zago_no_server(
+            &["run", "--offline", "--time", "--proc-macro-compiler", "zustc"],
+            &manifest, &sc.0.join("zust"),
+        );
+        assert!(ok, "{log}");
+        assert_eq!(got, expected, "{log}");
+        assert_eq!(log.matches("shared host graph").count(), if cold { 2 } else { 0 }, "{log}");
+        log
+    };
+    let (ok, expected, err) = cargo(&["run", "--offline", "-q"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "{err}");
+    assert_eq!(expected, "12 23\n");
+    compile(&expected, true);
+    let log = compile(&expected, false);
+    assert!(!log.contains("built by zustc"), "{log}");
+    sc.write(&[("shared/src/lib.rs", "pub fn adjust(x: u32) -> u32 { x + 9 }")]);
+    compile("20 31\n", false);
+    sc.write(&[("first/src/lib.rs", "pub fn base() -> u32 { 33 }")]);
+    compile("42 31\n", false);
+}
+
+#[test]
 fn proc_macro_worker_expands_macros_in_host_dependencies() {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return;
