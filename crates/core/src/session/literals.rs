@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::cache_codec;
 
-const MAGIC: &[u8] = b"zust-literals-3\n";
+const MAGIC: &[u8] = b"zust-literals-4\n";
 
 const MAX_OBJECT: usize = 32 * 1024 * 1024;
 const MAX_FILE: usize = 48 * 1024 * 1024;
@@ -245,6 +245,7 @@ impl Cache {
         spots: &[(u32, u32, usize)],
     ) {
         if spots.is_empty()
+            || src.len() > u32::MAX as usize
             || obj.len() > MAX_OBJECT
             || spots.len() > (MAX_FILE - obj.len() - 80) / 10
         {
@@ -301,6 +302,8 @@ impl Cache {
         b.extend_from_slice(&self.key.to_le_bytes());
         b.extend_from_slice(&text_key(src.as_bytes()).to_le_bytes());
         b.extend_from_slice(&(records.len() as u32).to_le_bytes());
+        b.extend_from_slice(&(src.len() as u32).to_le_bytes());
+        b.extend_from_slice(&((lines.len() - 1) as u32).to_le_bytes());
         for (at, code, n, v) in records {
             b.extend_from_slice(&at.to_le_bytes());
             b.extend_from_slice(&code.to_le_bytes());
@@ -321,18 +324,32 @@ impl Cache {
         if header.strip_prefix(MAGIC)? != text_key(bytes).to_le_bytes() {
             return None;
         }
-        let (head, rest) = bytes.split_at_checked(36)?;
+        let (head, rest) = bytes.split_at_checked(44)?;
         if head[..16] != self.key.to_le_bytes() {
             return None;
         }
-        let n = u32::from_le_bytes(head[32..].try_into().ok()?) as usize;
+        let n = u32::from_le_bytes(head[32..36].try_into().ok()?) as usize;
+        let len = u32::from_le_bytes(head[36..40].try_into().ok()?) as usize;
+        if src.len() != len {
+            // Decimal edits cannot change line breaks. Reject added or
+            // removed lines before unpacking the object or walking sites.
+            let breaks = u32::from_le_bytes(head[40..44].try_into().ok()?) as usize;
+            if src.len().abs_diff(len) > n || memchr::memchr_iter(b'\n', src.as_bytes()).count() != breaks {
+                return None;
+            }
+        }
         let (records, packed) = rest.split_at_checked(n.checked_mul(10)?)?;
         let (records, _) = records.as_chunks::<10>();
         let src = src.as_bytes();
         let key = &head[16..32];
         // Most edits preserve token widths. Try the direct offsets first.
-        Self::restore::<false>(src, key, records, packed)
-            .or_else(|| Self::restore::<true>(src, key, records, packed))
+        if src.len() == len
+            && let Some(obj) = Self::restore::<false>(src, key, records, packed)
+        {
+            return Some(obj);
+        }
+        // Edits at different sites can cancel out in the total length.
+        Self::restore::<true>(src, key, records, packed)
     }
 
     fn restore<const RESIZE: bool>(
@@ -544,6 +561,7 @@ macro_rules! m { () => {
         );
         for invalid in [
             source.replace("10", "100"),
+            source.replace("10", "1\n0"),
             source.replace("10", "1").replace("3;", "0;"),
             source.replace("10", "1;"),
             source.replace("10", "2u"),
