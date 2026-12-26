@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798299715859,
+  "lastUpdate": 1798299726691,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -625266,6 +625266,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/4602f3ea6946607bda8b8ef1626de68882dabb50"
         },
         "date": 1798298065836,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "26a12a7a3f2a0754075fcacfce09de8643c90c76",
+          "message": "Group matching machine code before comparing generic instances (#2862)",
+          "timestamp": "2026-12-27T00:00:04+09:00",
+          "tree_id": "83aeb7fbe7ca46e34101f85871c19907079dc960",
+          "url": "https://github.com/mizchi/zust/commit/26a12a7a3f2a0754075fcacfce09de8643c90c76"
+        },
+        "date": 1798299724952,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
