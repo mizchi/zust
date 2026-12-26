@@ -1082,6 +1082,15 @@ fn in_src(root: Option<&Path>, p: &Path) -> bool {
     rel.components().any(|c| c.as_os_str() == "src")
 }
 
+/// Only index libraries on disk. Workspace documents and unsaved
+/// text never enter this cache.
+fn library_cache() -> navigate::LibraryCache {
+    let dir = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")));
+    navigate::LibraryCache::new(dir.filter(|_| std::env::var_os("ZUST_ANALYZER_NO_LIBRARY_CACHE").is_none())
+        .map(|d| d.join("zust/library-index")))
+}
+
 /// The index of the definitions of std / core / alloc (the rust-src of rustc --print sysroot; empty if there is none)
 fn index_std() -> Vec<(String, FileIndex)> {
     let sysroot = std::env::var("ZUST_ANALYZER_SYSROOT").ok().or_else(|| {
@@ -1091,6 +1100,7 @@ fn index_std() -> Vec<(String, FileIndex)> {
     let Some(sysroot) = sysroot else { return vec![] };
     let lib = Path::new(&sysroot).join("lib/rustlib/src/rust/library");
     let mut out = vec![];
+    let cache = library_cache();
     for (ki, krate) in ["core", "alloc", "std"].into_iter().enumerate() {
         let dir = lib.join(krate).join("src");
         let mut paths = vec![];
@@ -1104,7 +1114,7 @@ fn index_std() -> Vec<(String, FileIndex)> {
             let Ok(text) = std::fs::read_to_string(&p) else { continue };
             // (even if one file crashes due to a bug in how the index is built, the whole std index is not lost: only that file is skipped)
             let m = navigate::module_of(&rel);
-            match std::panic::catch_unwind(move || FileIndex::library(text, m)) {
+            match std::panic::catch_unwind(|| cache.index(&p, text, m)) {
                 Ok(mut ix) => {
                     // (a number per library crate: to look for the file of `mod x;` within the same crate)
                     ix.krate = navigate::LIB_KRATE_BASE + ki as u32;
@@ -1185,6 +1195,7 @@ fn index_deps(root: &Path) -> Vec<(String, FileIndex)> {
     let Some(home) = home else { return vec![] };
     let regs: Vec<PathBuf> = std::fs::read_dir(home.join("registry/src")).into_iter().flatten().flatten().map(|e| e.path()).collect();
     let mut out = vec![];
+    let cache = library_cache();
     for (ni, n) in names.into_iter().enumerate() {
         let Some(v) = vers.get(&n) else { continue };
         let Some(dir) = regs.iter().map(|r| r.join(format!("{n}-{v}"))).find(|d| d.join("src").exists()) else { continue };
@@ -1197,7 +1208,7 @@ fn index_deps(root: &Path) -> Vec<(String, FileIndex)> {
             }
             let Ok(text) = std::fs::read_to_string(&p) else { continue };
             let m = navigate::module_of(&rel);
-            if let Ok(mut ix) = std::panic::catch_unwind(move || FileIndex::library(text, m)) {
+            if let Ok(mut ix) = std::panic::catch_unwind(|| cache.index(&p, text, m)) {
                 ix.krate = navigate::LIB_KRATE_BASE + 100 + ni as u32;
                 out.push((path_uri(&p), ix));
             }
