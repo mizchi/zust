@@ -2139,16 +2139,27 @@ fn macro_token_error(text: &str, start: usize, args: &str) -> Option<String> {
 }
 
 fn raw_doc_arguments(tokens: TokenStream, source: &str, arguments: &str) -> TokenStream {
-    if !(arguments.contains("///") || arguments.contains("//!") || arguments.contains("/**") || arguments.contains("/*!")) {
-        return tokens;
+    // Most groups have no doc comments. Search for the common first
+    // byte once, including when a comment immediately follows a slash.
+    let b = arguments.as_bytes();
+    for at in memchr::memchr_iter(b'/', b) {
+        if matches!(b.get(at + 1..at + 3), Some(b"//" | b"/!" | b"**" | b"*!")) {
+            return raw_doc_tokens(tokens, source);
+        }
     }
-    raw_doc_tokens(tokens, source)
+    tokens
 }
 
 /// proc_macro2 desugars doc comments to cooked literals. rustc exposes raw literals to macro matchers and stringify.
 #[cold]
 fn raw_doc_tokens(tokens: TokenStream, source: &str) -> TokenStream {
     tokens.into_iter().map(|token| {
+        // Only groups and literals can contain a desugared doc comment.
+        // Looking up an identifier or punctuation's byte range builds
+        // unnecessary char-to-byte entries in proc_macro2's source map.
+        if matches!(token, TokenTree::Ident(_) | TokenTree::Punct(_)) {
+            return token;
+        }
         let span = token.span();
         let Some(original) = source.get(span.byte_range()) else { return token };
         match token {
@@ -2581,9 +2592,17 @@ fn tt_text_with_editions(
     t: &TokenTree, out: &mut String, mut editions: Option<&mut DefinitionEditions<'_>>, metavariable: Option<FragmentOrigin>,
     macros: Option<&dyn Fn(&str) -> bool>, in_rules: bool, preserve_spacing: bool,
 ) {
-    if let Some(editions) = editions.as_deref_mut() {
-        editions.input_token(out.len(), t.span().byte_range(), metavariable);
-    }
+    // An edition-only transcription reads the location of macro_rules
+    // definitions, but does not need an origin for every input token.
+    // Both delimiters of a group come from the same span.
+    let input = editions.as_deref_mut()
+        .filter(|ed| ed.spans.is_some() || ed.locations.is_some())
+        .map(|ed| {
+            let range = t.span().byte_range();
+            let bounds = (range.start, range.end);
+            ed.input_token(out.len(), range, metavariable);
+            bounds
+        });
     match t {
         TokenTree::Group(g) => {
             let (o, c) = match g.delimiter() {
@@ -2621,9 +2640,8 @@ fn tt_text_with_editions(
                     out.push_str(") ");
                 }
             }
-            if !c.is_empty() && let Some(editions) = editions.as_deref_mut() {
+            if !c.is_empty() && let (Some((_, end)), Some(editions)) = (input, editions) {
                 // The delimiter is one ASCII byte at the end of the group's span.
-                let end = g.span().byte_range().end;
                 editions.input_token(out.len(), end.saturating_sub(1)..end, metavariable);
             }
             out.push_str(c);
@@ -2637,7 +2655,8 @@ fn tt_text_with_editions(
         }
         TokenTree::Ident(i) => {
             if let Some(editions) = editions && i == "macro_rules" {
-                editions.marks.push((out.len(), OriginMark::Definition((editions.input)(i.span().byte_range().start))));
+                let start = input.map_or_else(|| i.span().byte_range().start, |(start, _)| start);
+                editions.marks.push((out.len(), OriginMark::Definition((editions.input)(start))));
             }
             out.push_str(&i.to_string());
             out.push(' ');
