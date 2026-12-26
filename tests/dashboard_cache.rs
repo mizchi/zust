@@ -624,6 +624,15 @@ fn a_repeated_literal_error_preserves_the_fresh_diagnostic() {
     build("", "124i16", false, false);
     build("\n", "125i16", false, false);
     build("fn other() { let bad: i32 = false; }\n", "126i16", false, false);
+    // Expansion changes the source. Only actual lint levels require
+    // retaining the original text and comparing it byte for byte.
+    let expansion = "macro_rules! one { () => { 1 } }\nfn extra() -> u32 { one!() }\n";
+    let ordinary = format!("#[allow(dead_code)]\nfn deny_unknown_fields() {{}}\n{expansion}");
+    build(&ordinary, "\"first\"", false, false);
+    build(&ordinary, "\"other\"", true, false);
+    let denied = format!("#![deny(unused_must_use)]\n{expansion}");
+    build(&denied, "\"first\"", false, false);
+    build(&denied, "\"other\"", false, false);
     build("", "3u32", false, true);
     assert_eq!(Command::new(dir.join("out/app")).output().unwrap().stdout, b"10\n");
     fs::remove_dir_all(dir).unwrap();

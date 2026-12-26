@@ -6846,7 +6846,7 @@ impl Session {
                     }
                 } else if let Some((text, _)) = &loaded[i]
                     && text.contains('#')
-                    && (memchr::memmem::find(text.as_bytes(), b"deny").is_some() || memchr::memmem::find(text.as_bytes(), b"forbid").is_some())
+                    && may_deny_lint(text)
                     && *own != *text
                 {
                     self.ws_written[i] = Some(std::sync::Arc::from(text.as_str()));
@@ -7615,6 +7615,28 @@ fn native_libs(src: &str, items: &[SrcItem], dirs: &[std::path::PathBuf]) -> Vec
 fn path_under(f: &[u8], dir: &str) -> bool {
     let d = dir.trim_end_matches('/').as_bytes();
     !d.is_empty() && f.starts_with(d) && f.get(d.len()).is_none_or(|&b| b == b'/')
+}
+
+/// Only a whole lint level can require retaining the unexpanded
+/// source for lint checks. Attributes and identifiers such as
+/// serde's deny_unknown_fields must not invalidate an unrelated
+/// diagnostic or field edit. Treat non-ASCII boundaries conservatively.
+fn may_deny_lint(text: &str) -> bool {
+    let b = text.as_bytes();
+    let boundary = |c: &u8| !c.is_ascii_alphanumeric() && *c != b'_';
+    ["deny", "forbid"].iter().any(|level| {
+        memchr::memmem::find_iter(b, level.as_bytes()).any(|i| {
+            (i == 0 || boundary(&b[i - 1])) && b.get(i + level.len()).is_none_or(boundary)
+        })
+    })
+}
+
+#[test]
+fn lint_levels_are_whole_identifiers() {
+    for s in ["deny(unused)", "#![forbid (unsafe_code)]", "#[cfg_attr(test, deny/*...*/(dead_code))]", "mod x {} deny"] {
+        assert!(may_deny_lint(s), "{s}");
+    }
+    assert!(!may_deny_lint("#[serde(deny_unknown_fields)] struct T; fn forbidden() {} fn not_deny() {}"));
 }
 
 /// The key of a crate's loading (`<crate>.load`): the compiler's (`cid`), the crate's, its configuration and what it
