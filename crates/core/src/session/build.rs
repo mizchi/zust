@@ -5644,7 +5644,6 @@ impl Session {
             h.add(&(c.lib as u8));
             h.add(&cfg_keys[i]);
             let (_, map) = loaded[i].as_mut().unwrap();
-            h.add(&text_keys[i]);
             // (the lines of included code: `line!()` and the locations after an `include!` follow them, also where the
             //  text does not change: `include!(\n"g.rs"\n)` in place of `include!("g.rs")`)
             if !map.included_code.is_empty() {
@@ -5680,12 +5679,18 @@ impl Session {
                     h.add(portable_display(f, out_s));
                 }
             }
-            let mut fp = key_hex(h.finish());
             let alternate = !c.lib && !c.shared && !deps.is_empty() && !wasm && !checking && !self.opts.no_cache;
-            if alternate {
-                // Only rotate the alternate object on dependency edits.
-                fp.push_str(&key_hex(text_keys[i]));
-            }
+            let fingerprint = |text_key: Key| {
+                let mut h = h.clone();
+                h.add(&text_key);
+                let mut fp = key_hex(h.finish());
+                if alternate {
+                    // Only rotate the alternate object on dependency edits.
+                    fp.push_str(&key_hex(text_key));
+                }
+                fp
+            };
+            let fp = fingerprint(text_keys[i]);
             let fp_path = out_dir.join(format!("{}.fp", c.name).as_str());
             let op = out_dir.join(format!("{}.o", c.name).as_str());
             // Editors need type records and must still run the check.
@@ -5729,6 +5734,25 @@ impl Session {
                 } else {
                     return Err(e);
                 }
+            }
+            // If the previously compiled text was exactly its input and the
+            // coarse fingerprint still covers all other inputs, the editable
+            // slot needs no expansion or reachability pass. Discard fp2:
+            // the next dependency change must compute a new precise key.
+            if alternate && !self.opts.opt && !c.test && prior.is_some()
+                && !deps.iter().any(|&j| crates[j].proc_macro.is_some())
+                && let Some((own, map)) = &loaded[i]
+                && !map.volatile && map.inputs.len() == 1 && map.included_code.is_empty() && map.externs.is_empty()
+                && own.len() <= 256 * 1024 && own.contains("print")
+                && messages::update(&op, own, &fp, None, |old| fingerprint(crate::key::text_key(old.as_bytes()))).is_some()
+            {
+                if self.opts.time {
+                    eprintln!("  {:<12} updated message data before expansion", c.name);
+                }
+                changed[i] = true;
+                rep.objects_written += 1;
+                rep.crates.push((c.name.clone(), BuildReport::default()));
+                continue;
             }
             if alternate && let Some(old) = prior
                 && old.len() == fp.len() && old.ends_with(&key_hex(text_keys[i]))
@@ -6623,7 +6647,7 @@ impl Session {
                 }
                 if !self.opts.no_cache && !checking && !self.opts.opt && !wasm && !crates[i].lib
                     && !crates[i].shared && !own_map.volatile && own.len() <= 256 * 1024 && own.contains("print")
-                    && messages::update(&op, own, &fp, &fp2, |old| {
+                    && messages::update(&op, own, &fp, Some(&fp2), |old| {
                         self.precise_fp(&crates[i], old, own_map, &deps, crates, &loaded, &dep_v, &reach.full, paths[i], out_s)
                     }).is_some()
                 {

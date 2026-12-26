@@ -2937,6 +2937,34 @@ struct DeferredBlanketImports {
     root_scopes: OnceLock<Vec<crate::lexer::TraitScope>>,
 }
 
+/// The dependency ranges are normally in source order. Find their boundaries
+/// in a single forward pass without allocating an offset for every line.
+fn line_start_cursor(source: &str) -> impl FnMut(u32) -> usize + '_ {
+    let (mut line, mut at) = (1, 0);
+    move |next| {
+        if next < line {
+            (line, at) = (1, 0);
+        }
+        if next > line {
+            let rest = &source.as_bytes()[at..];
+            at += crate::newlines::after_nth(rest, (next - line) as usize).unwrap_or(rest.len());
+            line = next;
+        }
+        at
+    }
+}
+
+#[test]
+fn dependency_boundaries_follow_the_original_lines() {
+    for source in ["", "α\n\nend", "one\r\ntwo\n", "tail"] {
+        let all: Vec<_> = std::iter::once(0).chain(source.match_indices('\n').map(|(i, _)| i + 1)).collect();
+        let mut start = line_start_cursor(source);
+        for n in [1, 2, 2, 3, 5, 6, 1, 3, 2] {
+            assert_eq!(start(n), all.get(n as usize - 1).copied().unwrap_or(source.len()));
+        }
+    }
+}
+
 struct BlanketImportRange {
     bytes: std::ops::Range<usize>,
     lines: std::ops::Range<u32>,
@@ -14272,10 +14300,7 @@ impl Program {
         }
         let mut traits: Vec<_> = traits.into_iter().map(str::to_owned).collect();
         traits.sort_unstable();
-        let line_starts: Vec<_> = std::iter::once(0)
-            .chain(source.match_indices('\n').map(|(index, _)| index + 1))
-            .collect();
-        let start_of = |line: u32| line_starts.get((line - 1) as usize).copied().unwrap_or(source.len());
+        let mut start_of = line_start_cursor(source);
         let ranges = dependencies.iter().map(|(start, end, visible, _)| BlanketImportRange {
             bytes: start_of(*start)..start_of(*end),
             lines: *start..*end,

@@ -117,6 +117,10 @@ fn message_edits_preserve_distinct_records_and_validate_dependencies() {
         let trace = String::from_utf8(result.stderr).unwrap();
         assert!(result.status.success(), "{trace}");
         assert_eq!(trace.contains("updated message data"), hit, "{trace}");
+        assert_eq!(trace.contains("updated message data before expansion"), hit, "{trace}");
+        if hit {
+            assert!(!dir.join("out/app.fp2").exists());
+        }
         let output = Command::new(dir.join("out/app")).output().unwrap();
         assert!(output.status.success());
         assert_eq!(
@@ -186,6 +190,9 @@ fn parallel_codegen_keeps_editable_message_slots() {
         let trace = String::from_utf8(result.stderr).unwrap();
         assert!(result.status.success(), "{trace}");
         assert_eq!(trace.contains("updated message data"), hit, "{trace}");
+        // The other macro calls require the precise, post-expansion check.
+        assert!(!trace.contains("updated message data before expansion"), "{trace}");
+        assert!(dir.join("out/app.fp2").exists());
         let output = Command::new(dir.join("out/app")).output().unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{message}\n"));

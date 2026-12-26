@@ -4051,26 +4051,53 @@ fn brackets(s: &[u8], toks: &[(u8, usize, usize)]) -> (Vec<usize>, Vec<u32>) {
 // Checks of individual macro arguments and definitions only need the
 // delimiter pairs. Avoid allocating and filling a depth table for them.
 fn bracket_tables<const DEPTH: bool>(s: &[u8], toks: &[(u8, usize, usize)]) -> (Vec<usize>, Vec<u32>) {
+    let (close, depth, _) = indexed_brackets::<DEPTH, false>(s, toks);
+    (close, depth)
+}
+
+// Expansion consults the same scopes for exported macros, standard macros and
+// module_path! on each round. Collect their entry points as the brackets are
+// paired, including the openers of the groups enclosing each import or module.
+fn indexed_brackets<const DEPTH: bool, const IMPORTS: bool>(
+    s: &[u8], toks: &[(u8, usize, usize)],
+) -> (Vec<usize>, Vec<u32>, Vec<usize>) {
     let mut close = vec![usize::MAX; toks.len()];
     let mut depth = if DEPTH { vec![0u32; toks.len()] } else { vec![] };
     let mut st: Vec<usize> = vec![];
+    let mut sites = vec![];
+    // Only this prefix of the current stack has already been emitted.
+    let mut emitted = 0;
     for (k, t) in toks.iter().enumerate() {
         if DEPTH { depth[k] = st.len() as u32; }
+        if IMPORTS && t.0 == 0 && matches!(&s[t.1..t.2], b"use" | b"extern") {
+            sites.extend_from_slice(&st[emitted..]);
+            sites.push(k);
+            emitted = st.len();
+        }
         if t.0 != 1 {
             continue;
         }
         match s[t.1] {
-            b'(' | b'[' | b'{' => st.push(k),
+            b'(' | b'[' | b'{' => {
+                st.push(k);
+                if IMPORTS && s[t.1] == b'{' && k >= 2 && toks[k - 1].0 == 0
+                    && &s[toks[k - 2].1..toks[k - 2].2] == b"mod"
+                {
+                    sites.extend_from_slice(&st[emitted..]);
+                    emitted = st.len();
+                }
+            }
             b')' | b']' | b'}' => {
                 if let Some(o) = st.pop() {
                     close[o] = k;
                 }
+                if IMPORTS { emitted = emitted.min(st.len()); }
                 if DEPTH { depth[k] = st.len() as u32; }
             }
             _ => {}
         }
     }
-    (close, depth)
+    (close, depth, sites)
 }
 
 /// The second argument of matches! is a pattern up to its guard.
@@ -4532,7 +4559,7 @@ fn collect_defs(
         let (close, depth) = brackets(b, &toks);
         let tk_str = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
         let std_aliases = if may_have_std_aliases {
-            standard_aliases_for_definitions(text, &toks, &close, crate_module)
+            standard_aliases_for_definitions(text, &toks, &close, crate_module, None)
         } else {
             MacroAliases::default()
         };
@@ -4863,7 +4890,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         (close[start] == end && sym(start, b'[') && sym(start - 1, b'#')).then_some(start)
     };
     let std_aliases = if may_use_std_macro_alias(text) {
-        standard_aliases_for_definitions(text, &toks, &close, crate_module)
+        standard_aliases_for_definitions(text, &toks, &close, crate_module, None)
     } else {
         MacroAliases::default()
     };
@@ -5315,6 +5342,13 @@ type DependencyMacroRoutes<'a> = HashMap<&'a str, DependencyMacroModules<'a>>;
 
 impl<'a> MacroAliases<'a> {
     fn new(text: &'a str, toks: &[(u8, usize, usize)], close: &[usize], crate_module: Option<&str>, sources: MacroSources<'a>) -> Self {
+        Self::from_sites(text, toks, close, crate_module, sources, None)
+    }
+
+    fn from_sites(
+        text: &'a str, toks: &[(u8, usize, usize)], close: &[usize], crate_module: Option<&str>, sources: MacroSources<'a>,
+        mut sites: Option<&[usize]>,
+    ) -> Self {
         let tk = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
         let ident = |k: usize| toks.get(k).is_some_and(|t| t.0 == 0);
         let mut aliases = Self::default();
@@ -5334,6 +5368,16 @@ impl<'a> MacroAliases<'a> {
         let mut self_aliases = Vec::new();
         let mut k = start;
         while k < end {
+            if let Some(remaining) = &mut sites {
+                // A use tree can advance k past several entries at once.
+                while remaining.first().is_some_and(|&i| i < k) {
+                    *remaining = &remaining[1..];
+                }
+                let Some((&site, rest)) = remaining.split_first() else { break };
+                if site >= end { break; }
+                k = site;
+                *remaining = rest;
+            }
             // (only an opening bracket, `use` or `extern` does anything: the others are passed over in a tight loop.
             // The scopes a token ends are popped at the next one that does something: the same ones, as their ends only
             // grow toward the top)
@@ -6596,7 +6640,7 @@ fn expand_joined(
             }
             None => crate::lexer::tokenize(b),
         };
-        let (close, depth) = brackets(b, &toks);
+        let (close, depth, sites) = indexed_brackets::<true, true>(b, &toks);
         let local = LocalMacroSources { macros: &local_macros, edits: &origins.edits };
         if recheck_local_imports && !may_have_local_imports {
             may_have_local_imports = local_macros.may_import(&text, &toks);
@@ -6604,9 +6648,9 @@ fn expand_joined(
         let aliases = if dependency_routes.is_some()
             || !exported.is_empty() && (text.contains("use") || text.contains("extern")) || may_have_local_imports
         {
-            MacroAliases::new(&text, &toks, &close, crate_module, MacroSources::Exported {
+            MacroAliases::from_sites(&text, &toks, &close, crate_module, MacroSources::Exported {
                 names: &exported, dependencies: dependency_routes, public_only: false, local: may_have_local_imports.then_some(local),
-            })
+            }, Some(&sites))
         } else {
             MacroAliases::default()
         };
@@ -6616,13 +6660,14 @@ fn expand_joined(
         let std_aliases = if has_pin_module || track_module_path
             || may_have_std_aliases && (may_import_as_stringify(&text) || origins.track_file || !source_lines.is_empty())
         {
-            standard_aliases_for_definitions(&text, &toks, &close, crate_module)
+            standard_aliases_for_definitions(&text, &toks, &close, crate_module, Some(&sites))
         } else {
             MacroAliases::default()
         };
         let tk_str = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
         let modules: Vec<_> = if track_module_path {
-            (0..toks.len().saturating_sub(2)).filter_map(|i| {
+            sites.iter().filter_map(|&open| {
+                let i = open.checked_sub(2)?;
                 (tk_str(i) == "mod" && toks[i + 1].0 == 0 && tk_str(i + 2) == "{" && close[i + 2] != usize::MAX
                     && !(i == 1 && crate_module == Some(tk_str(i + 1)) && tk_str(0) == "pub"))
                     .then(|| (i + 2, close[i + 2], tk_str(i + 1).trim_start_matches("r#")))
@@ -8607,7 +8652,7 @@ fn standard_code_alias_offsets(text: &str) -> Vec<usize> {
     }
     let toks = crate::lexer::tokenize(text.as_bytes());
     let (close, _) = bracket_tables::<false>(text.as_bytes(), &toks);
-    let aliases = standard_aliases_for_definitions(text, &toks, &close, None);
+    let aliases = standard_aliases_for_definitions(text, &toks, &close, None, None);
     let tk = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
     toks.iter().enumerate().filter_map(|(i, &(_, start, _))| {
         (tk(i + 1) == "!" && aliases.standard_call(i, tk).is_some_and(|(_, _, name)| macro_arguments_are_code(name)))
@@ -8673,9 +8718,9 @@ fn may_import_as_stringify(src: &str) -> bool {
 }
 
 fn standard_aliases_for_definitions<'a>(
-    src: &'a str, toks: &[(u8, usize, usize)], close: &[usize], crate_module: Option<&str>,
+    src: &'a str, toks: &[(u8, usize, usize)], close: &[usize], crate_module: Option<&str>, sites: Option<&[usize]>,
 ) -> MacroAliases<'a> {
-    let mut aliases = MacroAliases::new(src, toks, close, crate_module, MacroSources::Standard(STD_MACRO_ALIASES));
+    let mut aliases = MacroAliases::from_sites(src, toks, close, crate_module, MacroSources::Standard(STD_MACRO_ALIASES), sites);
     if !aliases.names.is_empty() {
         let tk = |i: usize| toks.get(i).map_or("", |&(_, a, b)| &src[a..b]);
         let bytes = src.as_bytes();
@@ -9615,6 +9660,17 @@ const VALUE: V = include!("value.rs");
         let again = expand_with_alias_hint(src, Some(&cfg), &[], None, false, true, Some(&mut plain), None).unwrap().0.unwrap();
         assert_eq!(again, text);
         assert!(!plain.has_proc_locations());
+    }
+
+    #[test]
+    fn bracket_index_keeps_modules_and_ancestors_of_imports() {
+        let text = "mod a { fn f() { f(x); { use std::stringify as s; } } mod b {} extern crate self as app; }";
+        let tokens = crate::lexer::tokenize(text.as_bytes());
+        let (close, depth, sites) = indexed_brackets::<true, true>(text.as_bytes(), &tokens);
+        assert_eq!((close, depth), brackets(text.as_bytes(), &tokens));
+        let names = sites.iter().map(|&i| &text[tokens[i].1..tokens[i].2]).collect::<Vec<_>>();
+        assert_eq!(names, ["{", "{", "{", "use", "{", "extern"]);
+        assert!(sites.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]
