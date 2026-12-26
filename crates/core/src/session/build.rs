@@ -1115,6 +1115,23 @@ impl ObjectGraph {
     }
 }
 
+/// ICF compares the same machine code on each pass. Assign equal byte
+/// strings the same ID once. Code with no peer can never fold, regardless
+/// of which callees were made equivalent by the preceding pass.
+fn code_groups<'a>(code: impl ExactSizeIterator<Item = &'a [u8]>) -> Vec<Option<usize>> {
+    let mut groups = vec![None; code.len()];
+    let mut first = FxMap::default();
+    first.reserve(code.len());
+    for (i, bytes) in code.enumerate() {
+        let j = *first.entry(bytes).or_insert(i);
+        if i != j {
+            groups[j] = Some(j);
+            groups[i] = Some(j);
+        }
+    }
+    groups
+}
+
 fn fold_instances(
     prog: &Program, insts: &Insts, blobs: &FxMap<u32, Blob>, mut order: Vec<u32>,
 ) -> (Vec<u32>, FxMap<u32, u32>) {
@@ -1122,25 +1139,27 @@ fn fold_instances(
     order.sort_by(|a, b| sym_of(*a).cmp(sym_of(*b)));
     // Instances that become the same machine code are emitted only once (ICF)
     let mut fold: FxMap<u32, u32> = FxMap::default();
-    // (each one's signature as its key has it, the same in every round: one after another, and where each ends)
+    let groups = code_groups(order.iter().map(|id| blobs[id].code.as_slice()));
+    // The code group and the signature are independent of the fold map.
     let mut sigs = vec![];
-    let sig_ends: Vec<usize> = order.iter().map(|&iid| {
+    let candidates: Vec<_> = order.iter().zip(groups).filter_map(|(&iid, group)| {
+        let start = sigs.len();
+        sigs.extend_from_slice(&group?.to_le_bytes());
         sig_key(&acg::clif_sig(prog, &insts.get(iid).unwrap().sig), &mut sigs);
-        sigs.len()
+        Some((iid, start..sigs.len()))
     }).collect();
     for _ in 0..4 {
         let canon = |f: u32, fold: &FxMap<u32, u32>| *fold.get(&f).unwrap_or(&f);
         let mut seen: HashMap<Vec<u8>, u32> = HashMap::default();
         let mut changed = false;
-        for (n, &iid) in order.iter().enumerate() {
+        seen.reserve(candidates.len().saturating_sub(fold.len()));
+        for &(iid, ref span) in &candidates {
             if fold.contains_key(&iid) {
                 continue;
             }
             let b = &blobs[&iid];
-            let sig = &sigs[n.checked_sub(1).map_or(0, |before| sig_ends[before])..sig_ends[n]];
-            let mut key = Vec::with_capacity(b.code.len() + 64 + sig.len() + 24 * b.relocs.len());
-            key.extend_from_slice(&(b.code.len() as u32).to_le_bytes());
-            key.extend_from_slice(&b.code);
+            let sig = &sigs[span.clone()];
+            let mut key = Vec::with_capacity(64 + sig.len() + 24 * b.relocs.len());
             key.extend_from_slice(sig);
             for r in &b.relocs {
                 key.extend_from_slice(&r.offset.to_le_bytes());
@@ -1952,6 +1971,13 @@ mod data_key_tests {
         // (the same contents in another order of the list: one key)
         let reordered = blob(vec![b"x".to_vec(), b"B".to_vec(), b"A".to_vec()], vec![(2, 0, 1)]);
         assert_eq!(k1, key(&reordered, 2));
+    }
+
+    #[test]
+    fn only_identical_code_can_share_a_fold_key() {
+        let code: [&[u8]; 8] = [b"abc", b"abd", b"a", b"abc", b"", b"abc", b"", b"xyz"];
+        assert_eq!(super::code_groups(code.into_iter()),
+                   [Some(0), None, None, Some(0), Some(4), Some(0), Some(4), None]);
     }
 
     /// Signatures that differ in a type, or in which side a type is on, have keys of their own
