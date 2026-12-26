@@ -350,6 +350,281 @@ impl<'a> SharedWorker<'a> {
     }
 }
 
+fn worker_options(o: &BuildOpts, deps: Option<&Store>) -> Options {
+    let mut opts = Options {
+        backend: native_backend(), prefer_minclif: true, no_cache: o.no_cache, opt: o.release, store: deps.cloned(), ..Options::default()
+    };
+    if let Some(jobs) = o.jobs {
+        opts.jobs = jobs;
+    }
+    opts
+}
+
+fn worker_dir(bs: &Runner<'_>, pm: Node, name: &str) -> PathBuf {
+    let package = &bs.g.pkgs[pm.0].m;
+    let mut key = DefaultHasher::new();
+    (&package.dir, &package.version).hash(&mut key);
+    bs.out.join("proc-macro-workers").join(format!("{name}-{:016x}", key.finish()))
+}
+
+fn worker_configuration(opts: &Options, crates: &[CrateSpec], spec: &CrateSpec) -> u64 {
+    let mut configuration = DefaultHasher::new();
+    ("worker inputs 4", opts.backend_id(), opts.opt, crates, spec).hash(&mut configuration);
+    configuration.finish()
+}
+
+struct WorkerSource {
+    entries: Vec<proc_macro_stub::WorkerEntry>,
+    map: zust_core::srcmap::SrcMap,
+    env: Vec<(String, Option<String>)>,
+    source_out_dir: bool,
+    nested_workers: Vec<PathBuf>,
+}
+
+fn write_worker_sources(
+    dir: &Path, opts: &Options, crates: &mut Vec<CrateSpec>, mut spec: CrateSpec, fresh: bool, shared: bool,
+) -> R<WorkerSource> {
+    let stub = dir.join("stub.rs");
+    let mut cfg = opts.cfg_of(&spec.features, &spec.cfgs, &spec.env);
+    cfg.edition = spec.edition.unwrap_or(opts.edition);
+    cfg.crate_name = Some(spec.name.clone());
+    let ((source, env), source_out_dir) = zust_core::cfg::recording_out_dir_read(fresh, || zust_core::cfg::recording_env_reads(|| {
+        let (src, map) = zust_core::srcmap::load_crate_keeping_externs(&spec.root, &spec.display, &cfg)?;
+        let (text, entries) = proc_macro_stub::worker_input(&src, &cfg)?;
+        Ok::<_, String>((text, entries, map))
+    }));
+    let (mut text, entries, map) = source?;
+    text.push_str("\nfn __zpm_dispatch(name: &str, input: proc_macro::TokenStream, attr: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    match name {\n");
+    for entry in &entries {
+        let args = if entry.kind == Kind::Attr { "attr, input" } else { "input" };
+        text.push_str(&format!("        {:?} => crate::{}({args}),\n", entry.kind.worker_export(&entry.name), entry.function));
+    }
+    // Use the compiler's explicit entry point so a macro can export `main`.
+    text.push_str("        _ => panic!(\"unknown proc macro requested by the compiler\"),\n    }\n}\n#[zust_test_entry]\nfn __zust_test_entry() { proc_macro::__zpm_run(__zpm_dispatch); }\n");
+    let root = dir.join("main.rs");
+    if std::fs::read_to_string(&root).ok().as_deref() != Some(&text) {
+        std::fs::write(&root, text).map_err(|e| format!("{}: {e}", root.display()))?;
+    }
+    if !stub.is_file() {
+        std::fs::write(&stub, "").map_err(|e| format!("{}: {e}", stub.display()))?;
+    }
+    let shim = include_str!("proc_macro_worker.rs.in");
+    let shim_root = dir.join("proc_macro.rs");
+    if std::fs::read_to_string(&shim_root).ok().as_deref() != Some(shim) {
+        std::fs::write(&shim_root, shim).map_err(|e| format!("{}: {e}", shim_root.display()))?;
+    }
+    for c in &mut *crates {
+        if uses_proc_macro(&c.root) {
+            c.deps.push("proc_macro".into());
+        }
+    }
+    let nested_workers: Vec<_> = crates.iter().filter_map(|spec| spec.proc_macro.as_ref().map(|p| p.path().to_owned())).collect();
+    crates.push(CrateSpec {
+        name: "proc_macro".into(),
+        display: "proc_macro.rs".to_owned(),
+        root: shim_root.clone(),
+        lib: true,
+        edition: Some(2024),
+        deps: vec![],
+        aliases: vec![],
+        features: vec![],
+        exe: None,
+        cfgs: vec![],
+        env: vec![],
+        native_archives: vec![],
+        proc_macro: None,
+        proc_macro_key: None,
+        derive_helpers: vec![],
+        // All workers use the same compiler-provided proc_macro shim.
+        shared,
+        cap_lints: false,
+        test: false,
+    });
+    // The generated wrapper carries the input crate's identity across target directories.
+    spec.root = root.clone();
+    spec.lib = false;
+    spec.exe = Some("worker".into());
+    spec.deps.push("proc_macro".into());
+    crates.push(spec);
+    Ok(WorkerSource { entries, map, env, source_out_dir, nested_workers })
+}
+
+fn library_names<'a>(g: &Graph, nodes: impl Iterator<Item = &'a Node>) -> (BTreeMap<usize, String>, BTreeSet<String>) {
+    // The compiler namespace is unique per package. Preserve the Cargo
+    // library name at each dependency edge, even when its target is renamed.
+    let mut groups = BTreeMap::<&str, BTreeSet<usize>>::new();
+    for &(package, _) in nodes {
+        if let Some(lib) = &g.pkgs[package].m.lib {
+            groups.entry(&lib.name).or_default().insert(package);
+        }
+    }
+    let mut used_names: BTreeSet<String> = groups.keys().map(|name| (*name).to_string()).collect();
+    let mut lib_names = BTreeMap::new();
+    for (name, packages) in groups {
+        if packages.len() == 1 {
+            lib_names.insert(*packages.first().unwrap(), name.to_string());
+            continue;
+        }
+        for package in packages {
+            let version = g.pkgs[package].m.version.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+            let stem = format!("{name}_v{version}");
+            let mut name = stem.clone();
+            let mut suffix = 1;
+            while !used_names.insert(name.clone()) {
+                suffix += 1;
+                name = format!("{stem}_{suffix}");
+            }
+            lib_names.insert(package, name);
+        }
+    }
+    (lib_names, used_names)
+}
+
+/// A single cold target can have many proc macros behind the same
+/// host libraries. Build their executables in the same session so the
+/// compiler only needs each resolved host node (and the bridge) once.
+/// Existing targets use their independent worker stamps and caches.
+fn prebuild_workers(
+    bs: &mut Runner<'_>, o: &BuildOpts, pms: &[Node], deps: &Store, built: &mut BTreeMap<Node, Artifact>,
+) -> R<()> {
+    let parent = bs.out.join("proc-macro-workers");
+    if bs.store.is_some() || parent.exists() || o.release {
+        return Ok(());
+    }
+    let mut groups = Vec::new();
+    let mut nodes = BTreeSet::new();
+    let mut common = false;
+    for &pm in pms {
+        let mut inputs = bs.proc_macro_worker_specs(pm)?;
+        let (_, spec) = inputs.pop().expect("the host graph contains the proc macro");
+        for (node, input) in &mut inputs {
+            // Workers which need another macro while compiling are
+            // handled recursively in build_proc_macro_worker.
+            if bs.g.pkgs[node.0].m.is_proc_macro() {
+                return Ok(());
+            }
+            input.shared = bs.g.pkgs[node.0].source.as_deref().is_some_and(crate::lock::is_registry);
+            common |= !nodes.insert(*node);
+        }
+        let dir = worker_dir(bs, pm, &spec.name);
+        groups.push((dir, pm, spec, inputs));
+    }
+    if !common {
+        return Ok(());
+    }
+    // Acquire worker locks in a fixed order. A simultaneous ordinary
+    // build may already have created a worker while we ran build scripts.
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    if groups.windows(2).any(|p| p[0].0 == p[1].0) || std::fs::create_dir(&parent).is_err() {
+        return Ok(());
+    }
+    // Retain every lock until all the workers and stamps are installed.
+    let mut locks = Vec::new();
+    for (dir, ..) in &groups {
+        if std::fs::create_dir(dir).is_err() {
+            return Ok(());
+        }
+        locks.push(build_script::lock_file(&dir.join("lock"))?);
+        if dir.join("worker").exists() || dir.join("worker.inputs").exists() {
+            return Ok(());
+        }
+    }
+    crate::fresh::stop();
+    let started = std::time::Instant::now();
+    let loaded_at = std::time::SystemTime::now();
+    let opts = worker_options(o, Some(deps));
+    let (names, _) = library_names(bs.g, nodes.iter().chain(pms));
+    if names.values().any(|name| name == "proc_macro") {
+        return Ok(());
+    }
+    let mut workers = Vec::new();
+    let mut all = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (index, (dir, pm, spec, inputs)) in groups.into_iter().enumerate() {
+        let (ordered, mut crates): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
+        let configuration = worker_configuration(&opts, &crates, &spec);
+        let source = write_worker_sources(&dir, &opts, &mut crates, spec, false, true)?;
+        let mut inputs = WorkspaceInputs::default();
+        inputs.add_source_map(&source.map);
+        inputs.env = source.env;
+        let exports = source.entries.iter().map(|e| e.kind.worker_export(&e.name)).collect::<Vec<_>>().join(" ");
+        let mut exe = crates.pop().unwrap();
+        let shim = crates.pop().unwrap();
+        if index == 0 {
+            all.push(shim);
+        }
+        // As for target libraries, disambiguate different versions in
+        // the compiler's namespace and keep the original extern names.
+        let renames: BTreeMap<_, _> = ordered.iter().zip(&crates).filter_map(|(node, c)| {
+            let name = &names[&node.0];
+            (name != &c.name).then_some((c.name.clone(), name.clone()))
+        }).collect();
+        let rename_deps = |c: &mut CrateSpec| {
+            for dep in &mut c.deps {
+                if let Some(name) = renames.get(dep) {
+                    let mut aliases = false;
+                    for (_, actual) in &mut c.aliases {
+                        if actual == dep {
+                            *actual = name.clone();
+                            aliases = true;
+                        }
+                    }
+                    if !aliases {
+                        c.aliases.push((dep.clone(), name.clone()));
+                    }
+                    *dep = name.clone();
+                }
+            }
+        };
+        for (node, mut c) in ordered.into_iter().zip(crates) {
+            if seen.insert(node) {
+                rename_deps(&mut c);
+                c.name = names[&node.0].clone();
+                all.push(c);
+            }
+        }
+        rename_deps(&mut exe);
+        let name = exe.name.clone();
+        exe.name = names[&pm.0].clone();
+        exe.exe = Some(format!("worker-{index}"));
+        all.push(exe);
+        workers.push((pm, name, dir, configuration, inputs, exports));
+    }
+    let out = parent.join("shared");
+    std::fs::create_dir(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    Session::new(opts).build_workspace(&all, &out)?;
+    let generated: Vec<_> = all.iter().filter(|c| !c.lib || c.name == "proc_macro").map(|c| c.root.as_path()).collect();
+    if o.time {
+        eprintln!("  built {} proc-macro workers together: {:.2} ms", workers.len(), started.elapsed().as_secs_f64() * 1000.0);
+    }
+    let common_inputs = WorkspaceInputs::from_workspace(&out);
+    for (index, (pm, name, dir, configuration, mut inputs, exports)) in workers.into_iter().enumerate() {
+        let worker = dir.join("worker");
+        std::fs::rename(out.join(format!("worker-{index}")), &worker).map_err(|e| format!("{}: {e}", worker.display()))?;
+        // Include all host dependencies in the stamp. A later change to
+        // any one of them can only result in an ordinary per-worker build.
+        if let Some(common) = &common_inputs {
+            let compiler = Path::new("/proc/self/exe");
+            let stub = dir.join("stub.rs");
+            inputs.files.extend(common.files.iter().cloned());
+            inputs.env.extend(common.env.iter().cloned());
+            inputs.files.extend([compiler.to_owned(), worker.clone(), stub.clone()]);
+            let mut exempt = generated.clone();
+            exempt.extend([compiler, &worker, &stub]);
+            if inputs.normalize() && inputs.unchanged_since(loaded_at, &exempt) {
+                let key = inputs.fingerprint(&configuration);
+                inputs.write_stamp(&dir.join("worker.inputs"), format!("{key}\t{exports}"));
+            }
+        }
+        if o.time {
+            eprintln!("  proc-macro worker {name} built by zustc (shared host graph)");
+        }
+        built.insert(pm, worker_artifact(&worker, &exports));
+    }
+    Ok(())
+}
+
+
 fn build_proc_macro_worker(
     bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: &mut BTreeMap<Node, Artifact>, deps: Option<&Store>,
 ) -> R<Artifact> {
@@ -357,7 +632,7 @@ fn build_proc_macro_worker(
         return Ok(artifact.clone());
     }
     let mut inputs = bs.proc_macro_worker_specs(pm)?;
-    let (_, mut spec) = inputs.pop().expect("the host graph contains the proc macro");
+    let (_, spec) = inputs.pop().expect("the host graph contains the proc macro");
     let mut crates = Vec::with_capacity(inputs.len() + 2);
     let mut wrapped = Vec::new();
     for (node, mut input) in inputs {
@@ -380,24 +655,14 @@ fn build_proc_macro_worker(
             && bs.g.pkgs[node.0].source.as_deref().is_some_and(crate::lock::is_registry);
         crates.push(input);
     }
-    let mut opts = Options {
-        backend: native_backend(), prefer_minclif: true, no_cache: o.no_cache, opt: o.release, store: deps.cloned(), ..Options::default()
-    };
-    if let Some(jobs) = o.jobs {
-        opts.jobs = jobs;
-    }
-    let package = &bs.g.pkgs[pm.0].m;
-    let mut key = DefaultHasher::new();
-    (&package.dir, &package.version).hash(&mut key);
+    let opts = worker_options(o, deps);
     let name = spec.name.clone();
-    let dir = bs.out.join("proc-macro-workers").join(format!("{name}-{:016x}", key.finish()));
+    let dir = worker_dir(bs, pm, &name);
     let worker = dir.join("worker");
     let stamp = dir.join("worker.inputs");
     let stub = dir.join("stub.rs");
     // Use the unmodified plan as the key, so a cache hit avoids reading and transforming the sources.
-    let mut configuration = DefaultHasher::new();
-    ("worker inputs 4", opts.backend_id(), opts.opt, &crates, &spec).hash(&mut configuration);
-    let configuration = configuration.finish();
+    let configuration = worker_configuration(&opts, &crates, &spec);
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let _lock = build_script::lock_file(&dir.join("lock"))?;
     let started = std::time::Instant::now();
@@ -439,67 +704,10 @@ fn build_proc_macro_worker(
         return Ok(artifact);
     }
     let loaded_at = std::time::SystemTime::now();
-    let mut cfg = opts.cfg_of(&spec.features, &spec.cfgs, &spec.env);
-    cfg.edition = spec.edition.unwrap_or(opts.edition);
-    cfg.crate_name = Some(spec.name.clone());
-    let ((source, env), source_out_dir) = zust_core::cfg::recording_out_dir_read(fresh, || zust_core::cfg::recording_env_reads(|| {
-        let (src, map) = zust_core::srcmap::load_crate_keeping_externs(&spec.root, &spec.display, &cfg)?;
-        let (text, entries) = proc_macro_stub::worker_input(&src, &cfg)?;
-        Ok::<_, String>((text, entries, map))
-    }));
-    let (mut text, entries, map) = source?;
-    text.push_str("\nfn __zpm_dispatch(name: &str, input: proc_macro::TokenStream, attr: proc_macro::TokenStream) -> proc_macro::TokenStream {\n    match name {\n");
-    for entry in &entries {
-        let args = if entry.kind == Kind::Attr { "attr, input" } else { "input" };
-        text.push_str(&format!("        {:?} => crate::{}({args}),\n", entry.kind.worker_export(&entry.name), entry.function));
-    }
-    // Use the compiler's explicit entry point so a macro can export `main`.
-    text.push_str("        _ => panic!(\"unknown proc macro requested by the compiler\"),\n    }\n}\n#[zust_test_entry]\nfn __zust_test_entry() { proc_macro::__zpm_run(__zpm_dispatch); }\n");
+    let WorkerSource { entries, map, env, source_out_dir, nested_workers } =
+        write_worker_sources(&dir, &opts, &mut crates, spec, fresh, deps.is_some())?;
     let root = dir.join("main.rs");
-    if std::fs::read_to_string(&root).ok().as_deref() != Some(&text) {
-        std::fs::write(&root, text).map_err(|e| format!("{}: {e}", root.display()))?;
-    }
-    if !stub.is_file() {
-        std::fs::write(&stub, "").map_err(|e| format!("{}: {e}", stub.display()))?;
-    }
-    let shim = include_str!("proc_macro_worker.rs.in");
     let shim_root = dir.join("proc_macro.rs");
-    if std::fs::read_to_string(&shim_root).ok().as_deref() != Some(shim) {
-        std::fs::write(&shim_root, shim).map_err(|e| format!("{}: {e}", shim_root.display()))?;
-    }
-    for c in &mut crates {
-        if uses_proc_macro(&c.root) {
-            c.deps.push("proc_macro".into());
-        }
-    }
-    let nested_workers: Vec<_> = crates.iter().filter_map(|spec| spec.proc_macro.as_ref().map(|p| p.path().to_owned())).collect();
-    crates.push(CrateSpec {
-        name: "proc_macro".into(),
-        display: "proc_macro.rs".to_owned(),
-        root: shim_root.clone(),
-        lib: true,
-        edition: Some(2024),
-        deps: vec![],
-        aliases: vec![],
-        features: vec![],
-        exe: None,
-        cfgs: vec![],
-        env: vec![],
-        native_archives: vec![],
-        proc_macro: None,
-        proc_macro_key: None,
-        derive_helpers: vec![],
-        // All workers use the same compiler-provided proc_macro shim.
-        shared: deps.is_some(),
-        cap_lints: false,
-        test: false,
-    });
-    // The generated wrapper carries the input crate's identity across target directories.
-    spec.root = root.clone();
-    spec.lib = false;
-    spec.exe = Some("worker".into());
-    spec.deps.push("proc_macro".into());
-    crates.push(spec);
     let mut failure = None;
     let compile = || match Session::new(opts.clone()).build_workspace_tracking_errors(&crates, &dir, remember.then_some(&mut failure)) {
         Err(wrapper_error) if !wrapped.is_empty() => {
@@ -683,33 +891,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             return Err(format!("no bin target named `{}`", missing.iter().map(|b| b.as_str()).collect::<Vec<_>>().join("`, `")));
         }
     }
-    // The compiler namespace is unique per package. Preserve the Cargo
-    // library name at each dependency edge, even when its target is renamed.
-    let mut groups = BTreeMap::<&str, BTreeSet<usize>>::new();
-    for &(package, _) in order.iter().chain(&pms) {
-        if let Some(lib) = &g.pkgs[package].m.lib {
-            groups.entry(&lib.name).or_default().insert(package);
-        }
-    }
-    let mut used_names: BTreeSet<String> = groups.keys().map(|name| (*name).to_string()).collect();
-    let mut lib_names = BTreeMap::new();
-    for (name, packages) in groups {
-        if packages.len() == 1 {
-            lib_names.insert(*packages.first().unwrap(), name.to_string());
-            continue;
-        }
-        for package in packages {
-            let version = g.pkgs[package].m.version.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
-            let stem = format!("{name}_v{version}");
-            let mut name = stem.clone();
-            let mut suffix = 1;
-            while !used_names.insert(name.clone()) {
-                suffix += 1;
-                name = format!("{stem}_{suffix}");
-            }
-            lib_names.insert(package, name);
-        }
-    }
+    let (lib_names, used_names) = library_names(g, order.iter().chain(&pms));
     let native_host = cfg!(all(target_os = "linux", target_arch = "x86_64"));
     if !native_host && !pms.is_empty() && o.pm_compiler == Compiler::Zustc {
         return Err("zustc proc-macro workers require a Linux x86-64 host".into());
@@ -807,6 +989,12 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             max: store::DEFAULT_MAX,
         });
         let mut built_workers = BTreeMap::new();
+        if let Some(deps) = &worker_deps
+            && let Err(e) = prebuild_workers(&mut bs, o, &pms, deps, &mut built_workers)
+            && (o.time || o.verbose)
+        {
+            eprintln!("  retrying proc-macro workers individually: {e}");
+        }
         let mut fallback_workers = Vec::new();
         for &pn in &pms {
             let p = pn.0;
