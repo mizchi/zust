@@ -1425,6 +1425,91 @@ edition = "2024"
 }
 
 #[test]
+fn one_worker_keeps_both_versions_of_a_nested_macro() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let sc = Scratch::new("two-host-macro-versions");
+    let inner = |value| format!(r#"extern crate proc_macro;
+#[proc_macro]
+pub fn value(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{ "{value}u32".parse().unwrap() }}
+"#);
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+outer = { path = "outer" }
+[workspace]
+exclude = ["old", "new"]
+"#),
+        ("src/main.rs", r#"fn main() { println!("{}", outer::both!()); }"#),
+        ("outer/Cargo.toml", r#"[package]
+name = "outer"
+version = "0.1.0"
+edition = "2021"
+[lib]
+proc-macro = true
+[dependencies]
+left = { path = "../left" }
+right = { path = "../right" }
+"#),
+        ("outer/src/lib.rs", r#"extern crate proc_macro;
+#[proc_macro]
+pub fn both(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    (left::get() * 100 + right::get()).to_string().parse().unwrap()
+}
+"#),
+        ("left/Cargo.toml", r#"[package]
+name = "left"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+old_macro = { package = "inner", path = "../old" }
+"#),
+        ("left/src/lib.rs", "pub fn get() -> u32 { old_macro::value!() }"),
+        ("right/Cargo.toml", r#"[package]
+name = "right"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+inner = { path = "../new" }
+"#),
+        ("right/src/lib.rs", "pub fn get() -> u32 { inner::value!() }"),
+        ("old/Cargo.toml", r#"[package]
+name = "inner"
+version = "1.0.0"
+edition = "2021"
+[lib]
+proc-macro = true
+"#),
+        ("new/Cargo.toml", r#"[package]
+name = "inner"
+version = "2.0.0"
+edition = "2021"
+[lib]
+proc-macro = true
+"#),
+        ("old/src/lib.rs", &inner(17)),
+        ("new/src/lib.rs", &inner(29)),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "--offline", "-q"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "{err}");
+    assert_eq!(expected, "1729\n");
+    let target = sc.0.join("zust");
+    let args = ["run", "--offline", "--time", "--proc-macro-compiler", "zustc"];
+    let (ok, got, err) = zago_no_server(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(got, expected);
+    sc.write(&[("new/src/lib.rs", &inner(41))]);
+    let (ok, got, err) = zago_no_server(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(got, "1741\n");
+}
+
+#[test]
 fn proc_macro_worker_expands_macros_in_host_dependencies() {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return;
