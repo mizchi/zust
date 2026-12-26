@@ -1755,6 +1755,37 @@ mod interface_hash_tests {
 
     const TEXT: &str = "pub mod c {\nmod a {\n    pub fn f(x: u32) -> u32 {\n        x + 1\n    }\n    pub fn g<T: Copy>(x: T) -> T {\n        x\n    }\n    pub struct S { pub v: u32 }\n    impl S {\n        pub fn get(&self) -> u32 {\n            self.v\n        }\n    }\n    impl<T> Tr for Vec<T> {\n        fn m(&self) -> u32 { 1 }\n    }\n    pub trait Tr {\n        fn m(&self) -> u32 { 0 }\n    }\n    pub(crate) fn h() -> u32 { 2 }\n    pub fn i() -> impl Copy { 3 }\n    #[inline]\n    pub fn j() -> u32 { 4 }\n    /// Doc (x).\n    pub fn d() -> u32 { 6 }\n    m! { fn k() -> u32 { 5 } }\n}\npub fn top() -> Option<u32> {\n    None\n}\n}\n";
 
+    #[test]
+    fn interface_functions_outlive_the_dependent_cache() {
+        let dir = std::env::temp_dir().join(format!("zust-fn-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("dep.fn-index");
+        let read = |src: &str, no_cache| {
+            let mut s = Session::new(Options { no_cache, ..Default::default() });
+            let fns = s.kept_fn_bodies(&dir, "dep", src, bodies::text_fp(src));
+            assert_eq!(fns, crate::stub::fn_bodies(src));
+            assert_eq!(s.kept_fn_bodies(&dir, "dep", src, bodies::text_fp(src)), fns);
+            assert!(s.used.is_empty());
+        };
+        read(TEXT, false);
+        let saved = std::fs::read(&file).unwrap();
+        read(TEXT, false);
+        let changed = TEXT.replace("x + 1", "x + 1000");
+        read(&changed, true);
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        read(&changed, false);
+        assert_ne!(std::fs::read(&file).unwrap(), saved);
+        let mut damaged = saved.clone();
+        damaged[4] ^= 1;
+        for bad in [&damaged[..], &saved[..10]] {
+            std::fs::write(&file, bad).unwrap();
+            read(TEXT, false);
+            assert_eq!(std::fs::read(&file).unwrap(), saved);
+        }
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     /// An edit the hash does not see is one the flattened items' hash does not see either; the bodies of the fns
     /// that are not generic, in a module, an impl or at the top, are left out
     #[test]
@@ -2899,22 +2930,50 @@ impl Session {
         }
     }
 
-    /// A dependency interface text's fns (stub::fn_bodies), kept by the text's fingerprint (bodies::text_fp)
-    fn kept_fn_bodies(&mut self, t: &str, fp: Key) -> crate::stub::FnBodies {
+    /// The function locations of an interface belong to the dependency. Reachability
+    /// needs them before the dependent's build or check cache has been opened.
+    /// Share one record per interface between that pass and ws_source.
+    fn kept_fn_bodies(&mut self, out_dir: &std::path::Path, name: &str, t: &str, fp: Key) -> crate::stub::FnBodies {
+        if self.opts.no_cache {
+            return crate::stub::fn_bodies(t);
+        }
         let key = {
             let mut h = KeyHasher::new();
-            h.add("stub: fn bodies 2");
+            h.add(&self.cid);
+            h.add("stub: fn bodies 3");
             h.add(&fp);
             h.finish()
         };
-        if let Some(fns) = self.get(key).and_then(|b| crate::stub::fn_bodies_of(&b)) {
-            if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && fns != crate::stub::fn_bodies(t) {
+        let verify = |fns: &crate::stub::FnBodies| {
+            if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && *fns != crate::stub::fn_bodies(t) {
                 panic!("internal: the kept fn bodies of a dependency differ from its text's");
             }
+        };
+        if let Some(fns) = self.mem.get(&key).and_then(|b| crate::stub::fn_bodies_of(b)) {
+            verify(&fns);
+            return fns;
+        }
+        let path = out_dir.join(format!("{name}.fn-index").as_str());
+        if let Ok(mut data) = std::fs::read(path.as_path())
+            && let Some(n) = data.len().checked_sub(32)
+            && data[n..n + 16] == key.to_le_bytes()
+            && crate::key::text_key(&data[..n + 16]).to_le_bytes() == data[n + 16..]
+            && let Some(fns) = crate::stub::fn_bodies_of(&data[..n])
+        {
+            verify(&fns);
+            data.truncate(n);
+            self.mem.insert(key, data);
             return fns;
         }
         let fns = crate::stub::fn_bodies(t);
-        self.put(key, crate::stub::fn_bodies_bytes(&fns));
+        let mut data = crate::stub::fn_bodies_bytes(&fns);
+        let len = data.len();
+        data.extend_from_slice(&key.to_le_bytes());
+        let checksum = crate::key::text_key(&data);
+        data.extend_from_slice(&checksum.to_le_bytes());
+        let _ = crate::fsw::write(path.as_path(), &data);
+        data.truncate(len);
+        self.mem.insert(key, data);
         fns
     }
 
@@ -2922,7 +2981,7 @@ impl Session {
     /// the record leaves out all of those bodies, as ws_source leaves them out (reach_by_name then reads only the item's
     /// words outside them). A fn's place is the one it has in the whole text, as in the pruned text ws_source drops
     /// bodies in (stub::fns_after_prune). None where the record leaves out no body of any
-    fn sig_only_items(&mut self, crates: &[CrateSpec], deps: &[usize], texts: &[Option<(String, crate::srcmap::SrcMap)>],
+    fn sig_only_items(&mut self, out_dir: &std::path::Path, crates: &[CrateSpec], deps: &[usize], texts: &[Option<(String, crate::srcmap::SrcMap)>],
         dep_items: &[Option<Vec<crate::stub::StubItem>>], record: &bodies::BodyRecord) -> Option<Vec<Vec<bool>>> {
         let mut any = false;
         let mut out = Vec::with_capacity(deps.len());
@@ -2932,7 +2991,7 @@ impl Session {
             let t = &texts[j].as_ref().unwrap().0;
             let fp = bodies::text_fp(t);
             if let Some(set) = record.places(&crates[j].name, fp) {
-                let fns = self.kept_fn_bodies(t, fp);
+                let fns = self.kept_fn_bodies(out_dir, &crates[j].name, t, fp);
                 for (k, it) in items.iter().enumerate() {
                     let from = fns.partition_point(|f| f.at < it.start);
                     let inside = fns[from..].iter().take_while(|f| f.at < it.end).filter_map(|f| f.body.map(|b| (f.line, f.ord, b)));
@@ -4674,6 +4733,7 @@ impl Session {
     /// (pruned to what it reaches), with self.ctx set for it
     fn ws_source(
         &mut self,
+        out_dir: &std::path::Path,
         crates: &[CrateSpec],
         loaded: &[Option<(String, crate::srcmap::SrcMap)>],
         dep_loaded: &[Option<(String, crate::srcmap::SrcMap)>],
@@ -4742,7 +4802,7 @@ impl Session {
             let t: &str = match (fp, drop) {
                 (Some(fp), Some(rec)) => {
                     // (the text's fns, kept by its fingerprint: a dependency's text is the last build's)
-                    let fns0 = self.kept_fn_bodies(t0, fp);
+                    let fns0 = self.kept_fn_bodies(out_dir, &crates[j].name, t0, fp);
                     let fns = crate::stub::fns_after_prune(&fns0, t0, &cuts);
                     if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() {
                         let read: Vec<(u32, Option<(usize, usize)>)> = crate::stub::fn_bodies(t).iter().map(|f| (f.line, f.body.map(|b| (b.0, b.1)))).collect();
@@ -4974,7 +5034,7 @@ impl Session {
         // (the reach without the bodies left out (Reach::part) with them; the whole one without)
         let full = (prune.0, prune.1.map(|(full, _)| full));
         let part = (prune.0, prune.1.map(|(full, part)| if record.is_some() { part.unwrap_or(full) } else { full }));
-        let mut src = self.ws_source(crates, loaded, dep_loaded, part, i, deps, record.as_ref());
+        let mut src = self.ws_source(out_dir, crates, loaded, dep_loaded, part, i, deps, record.as_ref());
         // (record_types: this crate's records, not another's of the same fns' names)
         let name = &crates[i].name;
         if self.record_types {
@@ -5001,7 +5061,7 @@ impl Session {
                     needed.add_keeps(&rec.needed(Some(d.line).filter(|&l| l > 0), None, &self.ctx.deps, &self.ctx.dep_ranges, &self.ctx.dep_fns));
                 }
             }
-            src = self.ws_source(crates, loaded, dep_loaded, full, i, deps, None);
+            src = self.ws_source(out_dir, crates, loaded, dep_loaded, full, i, deps, None);
             diags = self.check(&src);
             let own_lines = self.ctx.own_lines as usize;
             if !self.opts.no_cache && !needed.deps.is_empty()
@@ -5133,7 +5193,7 @@ impl Session {
         let (a, obj) = loop {
             // (the reach without the bodies left out (Reach::part) with them; the whole one with every body)
             let reach = prune.1.map(|(full, part)| if drop.is_some_and(|d| std::ptr::eq(d, &all)) || record.is_none() { full } else { part.unwrap_or(full) });
-            let src = self.ws_source(crates, loaded, dep_loaded, (prune.0, reach), i, deps, drop);
+            let src = self.ws_source(out_dir, crates, loaded, dep_loaded, (prune.0, reach), i, deps, drop);
             let dropped = self.ctx.bodies_dropped;
             // (an error: at the combined source's line, and as it is shown)
             let res = (|| {
@@ -6572,7 +6632,7 @@ impl Session {
                             if checking {
                                 rec = rec.with_kept(&bodies::BodyRecord::read(keeps_path.as_path()));
                             }
-                            self.sig_only_items(crates, &deps, &dep_v, &dep_items, &rec)
+                            self.sig_only_items(out_dir, crates, &deps, &dep_v, &dep_items, &rec)
                         }
                         _ => None,
                     };
