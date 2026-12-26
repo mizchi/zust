@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798248701750,
+  "lastUpdate": 1798248711864,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -612652,6 +612652,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/6a9c37148edc3ac6a64fb9ac2d70233ad4e01a53"
         },
         "date": 1798245983670,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0e6dd6c6424065d732de853ba39381116e6ed061",
+          "message": "Speed up repeated standalone checks and compact the incremental cache (#2783)\n\n* Skip unmodified standalone checks and compact the incremental object cache\n\n* Only read standalone stamp variables for standalone commands",
+          "timestamp": "2026-12-26T10:15:06+09:00",
+          "tree_id": "53fa98c81618d755f7f7ad6f3989fd54c55abb4a",
+          "url": "https://github.com/mizchi/zust/commit/0e6dd6c6424065d732de853ba39381116e6ed061"
+        },
+        "date": 1798248710442,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
