@@ -3216,7 +3216,7 @@ fn verified_preparation_tracks_decimal_edits_and_can_force_a_miss() {
         }
         let (ok, _, log) = run(&mut cmd);
         assert!(ok, "{log}");
-        assert_eq!(log.contains("reused verified preparation"), value == 15, "{log}");
+        assert_eq!(log.contains("reused verified preparation"), matches!(value, 14 | 15), "{log}");
         if value == 16 {
             assert!(log.contains("the prediction missed"), "{log}");
         }

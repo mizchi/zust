@@ -442,7 +442,7 @@ fn plain_lines(text: &str) -> bool {
     true
 }
 
-/// A single decimal literal in a plain let statement. Its digits do
+/// Digits inside one literal in a plain let statement. Its digits do
 /// not participate in name resolution or path rewriting. Keep the
 /// line, byte column and spelling to require a verbatim passage
 /// through flattening and hoisting, without moving any source offsets.
@@ -456,24 +456,36 @@ fn decimal_statement(src: &str, at: usize, end: usize) -> Option<(&str, usize, u
     let line = &src[from..to];
     let stmt = line.trim();
     if !stmt.starts_with("let ") || !stmt.ends_with(';') || !plain_lines(line)
-        || stmt.contains(['!', '/', '{', '}', '\'', '"', '[', ']'])
+        || stmt.contains(['!', '/', '{', '}', '\'', '[', ']'])
         || stmt[..stmt.len() - 1].contains(';')
     {
         return None;
     }
-    let start = at - s[from..at].iter().rev().take_while(|b| b.is_ascii_digit()).count();
-    let limit = end + s[end..to].iter().take_while(|b| b.is_ascii_digit()).count();
-    let lhs = src[from..start].trim_end();
-    if !lhs.contains('=') || !lhs.ends_with(['=', '(', ',', '+', '-', '*', '%', '|', '&', '^']) {
-        return None;
-    }
-    let suffix = &s[limit..to];
-    let n = suffix.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
-    if !matches!(&suffix[..n], b"" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize"
-        | b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize")
-        || !matches!(suffix.get(n), Some(b';' | b',' | b')' | b' ' | b'\t'))
-    {
-        return None;
+    if line.contains('"') {
+        // A single plain string as the entire initializer, with its
+        // delimiters, size and non-digit contents unchanged.
+        let (left, literal) = stmt.strip_suffix("\";")?.split_once('"')?;
+        let start = from + line.len() - line.trim_start().len() + left.len() + 1;
+        if !left.trim_end().ends_with('=') || literal.contains(['"', '\\'])
+            || at < start || end > start + literal.len()
+        {
+            return None;
+        }
+    } else {
+        let start = at - s[from..at].iter().rev().take_while(|b| b.is_ascii_digit()).count();
+        let limit = end + s[end..to].iter().take_while(|b| b.is_ascii_digit()).count();
+        let lhs = src[from..start].trim_end();
+        if !lhs.contains('=') || !lhs.ends_with(['=', '(', ',', '+', '-', '*', '%', '|', '&', '^']) {
+            return None;
+        }
+        let suffix = &s[limit..to];
+        let n = suffix.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+        if !matches!(&suffix[..n], b"" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize"
+            | b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize")
+            || !matches!(suffix.get(n), Some(b';' | b',' | b')' | b' ' | b'\t'))
+        {
+            return None;
+        }
     }
     // Exclude multiline comments and literals, attributes, and unexpanded
     // macro token trees that happen to contain statement-shaped text.
@@ -1240,7 +1252,7 @@ fn reports_clear() -> bool {
 
 /// f's result on this thread, and whether it read nothing the session reads after it there: the macros' and cfg's
 /// reports as they start (reports_clear), no OUT_DIR, no variable of the process's environment
-fn recorded<T>(f: impl FnOnce() -> T) -> (T, bool) {
+pub(crate) fn recorded<T>(f: impl FnOnce() -> T) -> (T, bool) {
     let ((v, out_dir_read), env_reads) = crate::cfg::recording_env_reads(|| crate::cfg::recording_out_dir_read(true, f));
     (v, reports_clear() && !out_dir_read && env_reads.is_empty())
 }
@@ -1591,6 +1603,9 @@ mod tests {
         assert_eq!(prediction.text, expected);
         assert_eq!(prediction.fix, fix);
         assert_eq!(prediction.spans, other.spans_out);
+        assert_eq!(rec.pure_lines, Some(usize::MAX));
+        assert!(reusable(&rec, rec.key, &changed, None, None, &prediction));
+        rec.pure_lines = None;
         assert!(!reusable(&rec, rec.key, &changed, None, Some(3), &prediction));
         rec.pure_lines = Some(3);
         let mut bytes = rec.to_bytes();
@@ -1612,6 +1627,33 @@ mod tests {
         prediction.scope = None;
         prediction.fix.push((2, 2, 1));
         assert!(!reusable(&rec, rec.key, &changed, None, Some(3), &prediction));
+    }
+
+    #[test]
+    fn nested_recording_preserves_reads_and_disables_reuse() {
+        let mut cfg = crate::cfg::CfgSet::default();
+        cfg.env.push(("OUT_DIR".into(), "target/out".into()));
+        let ((_, clear), out) = crate::cfg::recording_out_dir_read(true, || recorded(|| cfg.env_var("OUT_DIR")));
+        assert!(out && !clear);
+        let ((_, clear), reads) = crate::cfg::recording_env_reads(|| recorded(|| cfg.env_var("ZUST_PREP_TEST_VALUE")));
+        assert!(!clear);
+        assert_eq!(reads, vec![("ZUST_PREP_TEST_VALUE".to_string(), std::env::var("ZUST_PREP_TEST_VALUE").ok())]);
+    }
+
+    #[test]
+    fn digits_in_plain_strings_are_part_of_the_initializer() {
+        let src = "fn f() {\nlet x = \"trial 17\";\n}";
+        let at = src.find("17").unwrap();
+        assert!(decimal_statement(src, at, at + 2).is_some());
+        for src in [
+            "fn f() {\nlet x17 = \"example\";\n}",
+            "fn f() {\nlet x = \"\\x17\";\n}",
+            "fn f() {\nlet x = r\"trial 17\";\n}",
+            "fn f() {\nlet x = \"trial 17\" + \"x\";\n}",
+        ] {
+            let at = src.find("17").unwrap();
+            assert!(decimal_statement(src, at, at + 2).is_none(), "{src}");
+        }
     }
 
     #[test]
