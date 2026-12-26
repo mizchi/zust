@@ -142,6 +142,34 @@ fn prepared_file_keeps_associated_type_diagnostics() {
 }
 
 #[test]
+fn message_stamp_validates_all_readers_and_linked_output() {
+    let dir = scratch("message-stamp");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    let build = |msg: &str, included: bool, stamped: bool| {
+        let app = format!("fn main() {{\n    println!(\"{msg}\");\n    println!(\"{{}}\", dep::text());\n}}\n");
+        fs::write(dir.join("app.rs"), &app).unwrap();
+        let result = cli(&dir, &["build", "ws.txt", "-o", "out", "--time", "-j", "1"]);
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{trace}");
+        assert_eq!(trace.contains("updated message data before expansion (workspace stamp)"), stamped, "{trace}");
+        let output = Command::new(dir.join("out/app")).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{msg}\n{}\n", if included { &app } else { "dep" }));
+    };
+    fs::write(dir.join("dep.rs"), "pub fn text() -> &'static str { \"dep\" }\n").unwrap();
+    build("first", false, false);
+    build("second", false, true);
+    fs::remove_file(dir.join("out/app")).unwrap();
+    build("third", false, false);
+    build("fourth", false, true);
+    // One write changes both the app and the data embedded in the dependency.
+    fs::write(dir.join("dep.rs"), "pub fn text() -> &'static str { include_str!(\"app.rs\") }\n").unwrap();
+    build("fifth", true, false);
+    build("sixth", true, false);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn message_edits_preserve_distinct_records_and_validate_dependencies() {
     let dir = scratch("message-edit");
     fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();

@@ -3250,7 +3250,13 @@ fn write_failed_check(path: &std::path::Path, key: Key, errors: &[String]) {
 }
 
 fn key_hex(k: Key) -> String {
-    format!("{:016x}{:016x}", (k >> 64) as u64, k as u64)
+    let mut buf = Vec::with_capacity(32);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for b in k.to_be_bytes() {
+        buf.push(HEX[(b >> 4) as usize]);
+        buf.push(HEX[(b & 15) as usize]);
+    }
+    String::from_utf8(buf).unwrap()
 }
 
 /// The words a crate's reach (reach_by_name) is found from: each of own's identifiers with how it is read (bits: 1 as a
@@ -4264,9 +4270,18 @@ impl Session {
     /// fingerprint or an executable is missing
     fn ws_stamp_key(
         &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool, inputs: &WorkspaceInputs,
-    ) -> Option<Key> {
+        separate: Option<usize>,
+    ) -> Option<String> {
         let mut h = KeyHasher::new();
-        h.add("workspace stamp 2");
+        h.add("workspace stamp 3");
+        // Every per-crate option is part of CrateSpec. Include the
+        // shared inputs to workspace_cfg once, without cloning each
+        // crate's environment or feature list on the no-op path.
+        h.add(&self.opts.cfgs);
+        h.add(&self.opts.edition);
+        h.add(&self.opts.test);
+        h.add(&self.opts.linker);
+        h.add(&self.opts.target.id());
         h.add(&self.cid);
         h.add(&(self.opts.opt as u8));
         h.add(&self.opts.backend_id());
@@ -4278,8 +4293,10 @@ impl Session {
         for &i in order {
             let c = &crates[i];
             h.add(c);
-            h.add(&workspace_cfg(&self.opts, c));
-            add_crate_cfg(&mut h, c, &self.opts, true);
+            if c.proc_macro.is_some() {
+                // A macro artifact can change at the same path.
+                add_crate_cfg(&mut h, c, &self.opts, true);
+            }
             h.add(&std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())).ok()?);
             h.add(&file_stat(out_dir.join(format!("{}.o", c.name).as_str()).as_path())?);
             if c.produces_linked_output(wasm) {
@@ -4289,15 +4306,45 @@ impl Session {
                 h.add(&std::fs::read_to_string(out_dir.join(format!("{exe_name}.linked").as_str())).ok()?);
             }
         }
-        inputs.hash_into_with(&mut h, WorkspaceInputs::changing_files(crates));
-        Some(h.finish())
+        let changing = WorkspaceInputs::changing_files(crates);
+        let Some(i) = separate else {
+            inputs.hash_into_with(&mut h, changing);
+            return Some(key_hex(h.finish()));
+        };
+        // Bind the root separately, after all the other inputs, outputs,
+        // and fingerprints. Comparing the first half alone never proves
+        // freshness. It permits a validated data edit in that root.
+        let root = &crates[i].root;
+        h.add("direct input");
+        h.add(&i);
+        inputs.hash_into_with(&mut h, |path| path != root && changing(path));
+        let mut key = key_hex(h.finish());
+        h.add(&file_stat(root)?);
+        key.push_str(&key_hex(h.finish()));
+        Some(key)
     }
 
-    /// Whether the stamp an earlier build of this workspace left still holds: then nothing it read changed and every
-    /// crate is fresh, without loading a crate's text
-    fn ws_stamp_fresh(&self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool) -> bool {
-        let Some((key, inputs)) = WorkspaceInputs::read_stamp(&out_dir.join(WS_STAMP)) else { return false };
-        self.ws_stamp_key(crates, order, out_dir, wasm, &inputs).is_some_and(|k| key_hex(k) == key)
+    /// Only a terminal native binary, not a dependency, can be edited
+    /// independently of the other crates in this build.
+    fn message_root(&self, crates: &[CrateSpec], order: &[usize], wasm: bool) -> Option<usize> {
+        let i = *order.last()?;
+        let c = &crates[i];
+        (!wasm && !self.opts.opt && !self.opts.test && self.opts.store.is_none()
+            && !c.lib && !c.shared && !c.test && !c.deps.is_empty()
+            && crates.iter().all(|k| k.proc_macro.is_none() && k.native_archives.is_empty())).then_some(i)
+    }
+
+    fn message_edit(&self, c: &CrateSpec, out_dir: &std::path::Path) -> Option<()> {
+        use std::io::Read;
+        let mut text = String::new();
+        std::fs::File::open(&c.root).ok()?.take(256 * 1024 + 1).read_to_string(&mut text).ok()?;
+        if text.len() > 256 * 1024 || !text.contains("print") { return None; }
+        let op = out_dir.join(format!("{}.o", c.name));
+        let fp = std::fs::read_to_string(op.with_extension("fp")).ok()?;
+        if fp.len() != 64 { return None; }
+        let context = fp.get(..32)?;
+        let fingerprint = |src: &str| format!("{context}{}", key_hex(crate::key::text_key(src.as_bytes())));
+        messages::update(&op, &text, &fingerprint(&text), None, fingerprint)
     }
 
     /// The key of a crate's cached loading (out_dir/<name>.load): the compiler, the crate as specified and as configured
@@ -4361,8 +4408,21 @@ impl Session {
         if !inputs.normalize() || !inputs.unchanged_since(loaded_at, &[]) {
             return;
         }
-        let Some(key) = self.ws_stamp_key(crates, order, out_dir, wasm, &inputs) else { return };
-        inputs.write_stamp(&out_dir.join(WS_STAMP), key_hex(key));
+        let separate = self.message_root(crates, order, wasm).filter(|&i| {
+            let Some((src, map)) = &maps[i] else { return false };
+            let c = &crates[i];
+            // A dependency may itself include the root. Test this before
+            // the deduplication of paths can hide the second reader.
+            src.len() <= 256 * 1024 && src.contains("print") && !map.volatile
+                && map.inputs.len() == 1 && map.inputs[0] == c.root && map.probes.is_empty()
+                && map.included.is_empty() && map.included_code.is_empty() && map.externs.is_empty()
+                && !maps.iter().enumerate().any(|(j, m)| j != i && m.as_ref().is_some_and(|(_, m)|
+                    m.inputs.iter().chain(&m.included).chain(&m.probes).any(|p| *p == c.root)))
+                && out_dir.join(format!("{}.messages", c.name)).is_file()
+                && std::fs::read(&c.root).is_ok_and(|b| b == src.as_bytes())
+        });
+        let Some(key) = self.ws_stamp_key(crates, order, out_dir, wasm, &inputs, separate) else { return };
+        inputs.write_stamp(&out_dir.join(WS_STAMP), key);
     }
 }
 
@@ -5563,8 +5623,31 @@ impl Session {
         // after a build that ended well, and not for a check or an editor's unsaved texts)
         let wasm = module_writer.is_some();
         let stamped = !self.opts.no_cache && !checking && self.ws_only.is_none() && self.ws_overlay.is_empty();
+        // (transitive dependencies: in dependency order)
+        let all_deps = |i: usize| -> Vec<usize> {
+            let mut seen = vec![false; crates.len()];
+            let mut st: Vec<usize> = vec![i];
+            while let Some(k) = st.pop() {
+                for d in &crates[k].deps {
+                    if let Some(j) = crates.iter().position(|c| &c.name == d) {
+                        if !seen[j] {
+                            seen[j] = true;
+                            st.push(j);
+                        }
+                    }
+                }
+            }
+            order.iter().copied().filter(|&j| seen[j]).collect()
+        };
         if stamped {
-            if self.ws_stamp_fresh(crates, &order, out_dir, wasm) {
+            let loaded_at = std::time::SystemTime::now();
+            let stamp = out_dir.join(WS_STAMP);
+            let kept = WorkspaceInputs::read_stamp(&stamp).and_then(|(prior, inputs)| {
+                let separate = if prior.len() == 64 { Some(self.message_root(crates, &order, wasm)?) } else { None };
+                let now = self.ws_stamp_key(crates, &order, out_dir, wasm, &inputs, separate)?;
+                Some((prior, now, separate, inputs))
+            });
+            if kept.as_ref().is_some_and(|(prior, now, ..)| prior == now) {
                 let mut rep = WsReport { from_stamp: true, ..WsReport::default() };
                 for &i in &order {
                     if self.opts.time {
@@ -5578,7 +5661,26 @@ impl Session {
                 return Ok(rep);
             }
             // (not kept while this build runs: a build that stops leaves none)
-            let _ = std::fs::remove_file(out_dir.join(WS_STAMP).as_path());
+            let _ = std::fs::remove_file(&stamp);
+            if let Some((prior, now, Some(i), inputs)) = kept
+                && prior.starts_with(&now[..32])
+                && self.message_edit(&crates[i], out_dir).is_some()
+            {
+                let mut changed = vec![false; crates.len()];
+                changed[i] = true;
+                let mut rep = WsReport { objects_written: 1, ..WsReport::default() };
+                for &j in &order {
+                    rep.crates.push((crates[j].name.clone(), BuildReport::default()));
+                }
+                if self.opts.time { eprintln!("  {:<12} updated message data before expansion (workspace stamp)", crates[i].name); }
+                self.link_workspace(crates, &order, out_dir, module_writer, &changed, &all_deps, &mut rep)?;
+                if inputs.unchanged_since(loaded_at, &[])
+                    && let Some(key) = self.ws_stamp_key(crates, &order, out_dir, wasm, &inputs, Some(i))
+                {
+                    inputs.write_stamp(&stamp, key);
+                }
+                return Ok(rep);
+            }
         }
         let mut prep_err: Vec<Option<String>> = vec![None; crates.len()];
         // (the crates check_workspace was given as failed)
@@ -5714,22 +5816,6 @@ impl Session {
         env_reads.extend(cached_env);
         let mut rep = WsReport::default();
         let mut changed = vec![false; crates.len()];
-        // (transitive dependencies: in dependency order)
-        let all_deps = |i: usize| -> Vec<usize> {
-            let mut seen = vec![false; crates.len()];
-            let mut st: Vec<usize> = vec![i];
-            while let Some(k) = st.pop() {
-                for d in &crates[k].deps {
-                    if let Some(j) = crates.iter().position(|c| &c.name == d) {
-                        if !seen[j] {
-                            seen[j] = true;
-                            st.push(j);
-                        }
-                    }
-                }
-            }
-            order.iter().copied().filter(|&j| seen[j]).collect()
-        };
         // (the hash of the parts of a library that affect its users)
         // (if the source is the same as last time, read last time's from out_dir/<name>.iface: `source-hash interface-hash`)
         let mut ifaces: Vec<Key> = vec![0; crates.len()];
@@ -5865,14 +5951,12 @@ impl Session {
             }
             let alternate = !c.lib && !c.shared && !deps.is_empty() && !wasm && !checking && !self.opts.no_cache;
             let fingerprint = |text_key: Key| {
+                // Keep the complete context and text fingerprints in
+                // separate halves for independently editable binaries.
+                if alternate { return format!("{}{}", key_hex(h.finish()), key_hex(text_key)); }
                 let mut h = h.clone();
                 h.add(&text_key);
-                let mut fp = key_hex(h.finish());
-                if alternate {
-                    // Only rotate the alternate object on dependency edits.
-                    fp.push_str(&key_hex(text_key));
-                }
-                fp
+                key_hex(h.finish())
             };
             if checked_before && !c.shared && !c.test && c.proc_macro.is_none()
                 && std::env::var_os("ZUSTC_NO_DISCARDED_CACHE").is_none()
@@ -7255,7 +7339,37 @@ impl Session {
             }
             rep.crates.push((crates[i].name.clone(), r));
         }
-        for &i in &order {
+        self.link_workspace(crates, &order, out_dir, module_writer, &changed, &all_deps, &mut rep)?;
+        // (the crates of registry packages built here, for other projects: put in the store under their
+        //  fingerprints, then the store kept within its budget)
+        if let Some(st) = self.opts.store.as_ref().filter(|_| !self.opts.no_cache && self.ws_diags.is_none()) {
+            for c in crates.iter().filter(|c| c.shared && c.proc_macro.is_none()) {
+                if let Ok(fp) = std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())) {
+                    if st.put(&store_key(&fp), out_dir, &c.name) {
+                        rep.stored += 1;
+                    }
+                }
+            }
+            if rep.stored > 0 {
+                st.gc(st.max);
+            }
+        }
+        if stamped {
+            self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at);
+        }
+        self.drop_ctx();
+        self.finish_writes();
+        if self.opts.time {
+            eprintln!("  {:<12} {:>8.2} ms", "total", (now_ns() - t0) as f64 / 1e6);
+        }
+        Ok(rep)
+    }
+
+    fn link_workspace(&self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path,
+        module_writer: Option<ModuleWriter>, changed: &[bool], all_deps: &impl Fn(usize) -> Vec<usize>, rep: &mut WsReport,
+    ) -> R<()> {
+        let wasm = module_writer.is_some();
+        for &i in order {
             let c = &crates[i];
             if !c.produces_linked_output(wasm) {
                 continue;
@@ -7337,29 +7451,7 @@ impl Session {
                 eprintln!("  {:<12} {:>8.2} ms  link {} objects", format!("link {}", c.name), (now_ns() - t1) as f64 / 1e6, objs.len());
             }
         }
-        // (the crates of registry packages built here, for other projects: put in the store under their
-        //  fingerprints, then the store kept within its budget)
-        if let Some(st) = self.opts.store.as_ref().filter(|_| !self.opts.no_cache && self.ws_diags.is_none()) {
-            for c in crates.iter().filter(|c| c.shared && c.proc_macro.is_none()) {
-                if let Ok(fp) = std::fs::read_to_string(out_dir.join(format!("{}.fp", c.name).as_str())) {
-                    if st.put(&store_key(&fp), out_dir, &c.name) {
-                        rep.stored += 1;
-                    }
-                }
-            }
-            if rep.stored > 0 {
-                st.gc(st.max);
-            }
-        }
-        if stamped {
-            self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at);
-        }
-        self.drop_ctx();
-        self.finish_writes();
-        if self.opts.time {
-            eprintln!("  {:<12} {:>8.2} ms", "total", (now_ns() - t0) as f64 / 1e6);
-        }
-        Ok(rep)
+        Ok(())
     }
 }
 
