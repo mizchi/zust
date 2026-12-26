@@ -127,6 +127,18 @@ fn byte_literal_error(src: &str, start: usize, end: usize, kind: &str) -> Option
     Some(format!("{}:{}: non-ASCII character in {kind}", pos.line, pos.col + 1))
 }
 
+// A non-ASCII byte needs the Unicode identifier check.
+const WORD: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let c = i as u8;
+        table[i] = c.is_ascii_alphanumeric() || c == b'_';
+        i += 1;
+    }
+    table
+};
+
 pub fn tokenize(src: &str) -> Result<Vec<Tok>, String> {
     tokenize_source(src, false)
 }
@@ -206,7 +218,16 @@ where
         // (ASCII stays a byte; it is made a char only when it is not ASCII)
         let ch = if c < 0x80 { c as char } else { src[i..].chars().next().unwrap() };
         let kind;
-        if c == b'"' || ((c == b'b' || c == b'c') && b.get(i + 1) == Some(&b'"')) {
+        if c == b'(' || c == b'[' || c == b'{' {
+            i += 1;
+            kind = TokKind::Open;
+        } else if c == b')' || c == b']' || c == b'}' {
+            i += 1;
+            kind = TokKind::Close;
+        } else if c < 0x80 && is_punct_byte(c) {
+            i += 1;
+            kind = TokKind::Punct;
+        } else if c == b'"' || ((c == b'b' || c == b'c') && b.get(i + 1) == Some(&b'"')) {
             if c != b'"' {
                 i += 1;
             }
@@ -320,7 +341,7 @@ where
             let hex = c == b'0' && matches!(b.get(i + 1), Some(b'x' | b'b' | b'o'));
             while i < b.len() {
                 let d = b[i];
-                if d.is_ascii_alphanumeric() || d == b'_' {
+                if WORD[d as usize] {
                     let e = (d == b'e' || d == b'E') && !hex;
                     i += 1;
                     if e && i < b.len() && (b[i] == b'-' || b[i] == b'+') {
@@ -386,14 +407,16 @@ where
                 if let Some(w) = reserved_raw(src, i) {
                     return Err(format!("{tline}:{}: `{w}` cannot be a raw identifier", col + 1));
                 }
+            } else {
+                i += ch.len_utf8();
             }
             while i < b.len() {
                 let d0 = b[i];
+                if WORD[d0 as usize] {
+                    i += 1;
+                    continue;
+                }
                 if d0 < 0x80 {
-                    if d0.is_ascii_alphanumeric() || d0 == b'_' {
-                        i += 1;
-                        continue;
-                    }
                     break;
                 }
                 let d = src[i..].chars().next().unwrap();
@@ -403,15 +426,6 @@ where
                 i += d.len_utf8();
             }
             kind = TokKind::Ident;
-        } else if c == b'(' || c == b'[' || c == b'{' {
-            i += 1;
-            kind = TokKind::Open;
-        } else if c == b')' || c == b']' || c == b'}' {
-            i += 1;
-            kind = TokKind::Close;
-        } else if c < 0x80 && is_punct_byte(c) {
-            i += 1;
-            kind = TokKind::Punct;
         } else if other_white_space(ch) {
             // (Rust's other white space characters: vertical tab, next line, the direction marks, line / paragraph
             // separators)
