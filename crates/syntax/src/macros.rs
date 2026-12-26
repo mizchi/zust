@@ -47,9 +47,40 @@ enum FragmentOrigin {
     Parsed,
 }
 
+/// Only a selected arm needs its transcriber. Keep the original tokens
+/// (including their spans) until expansion or a lint first reads it.
+/// Matcher validation still runs eagerly for every arm.
+struct RuleBody {
+    tokens: std::cell::Cell<Option<TokenStream>>,
+    parsed: std::cell::OnceCell<Vec<Pt>>,
+}
+
+impl RuleBody {
+    fn new(tokens: TokenStream, eager: bool) -> Self {
+        let body = Self { tokens: std::cell::Cell::new(Some(tokens)), parsed: Default::default() };
+        if eager { let _ = body.as_slice(); }
+        body
+    }
+}
+
+impl std::ops::Deref for RuleBody {
+    type Target = Vec<Pt>;
+
+    fn deref(&self) -> &Self::Target {
+        self.parsed.get_or_init(|| parse_pt(self.tokens.take().unwrap(), false))
+    }
+}
+
+impl std::ops::DerefMut for RuleBody {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        std::ops::Deref::deref(self);
+        self.parsed.get_mut().unwrap()
+    }
+}
+
 struct Rule {
     pat: Vec<Pt>,
-    body: Vec<Pt>,
+    body: RuleBody,
     lets: std::cell::OnceCell<TemplateLocals>,
     path_checks: std::cell::OnceCell<Vec<PathCheck>>,
     module_scope: bool,
@@ -2049,7 +2080,37 @@ pub fn matching_rule_in_edition(definition: &str, arguments: &str, edition: u16)
         selected
     })
 }
+/// Reject a fixed prefix before copying captures for a losing arm.
+/// Stop at any fragment whose parsing could commit a diagnostic, even
+/// inside a group. A group containing just a raw tt repetition is safe
+/// to step over without opening it. The full matcher still checks it.
+fn possible_prefix(pat: &[Pt], mut toks: &[TokenTree], edition: u16) -> bool {
+    for part in pat {
+        match part {
+            Pt::Tok(t) => {
+                if !toks.first().is_some_and(|x| same_tok(t, x)) { return false; }
+            }
+            Pt::Var(_, kind, _) if kind == "tt" => {
+                let Some((n, _)) = take_frag(toks, "tt", None, edition) else { return false };
+                toks = &toks[n..];
+                continue;
+            }
+            Pt::Group(d, inner, _) => {
+                if !matches!(toks.first(), Some(TokenTree::Group(g)) if g.delimiter() == *d) { return false; }
+                if !inner.is_empty() && !matches!(inner.as_slice(), [Pt::Rep(rep, None, '*', _)]
+                    if matches!(rep.as_slice(), [Pt::Var(_, kind, _)] if kind == "tt")) {
+                    return true;
+                }
+            }
+            _ => return true,
+        }
+        toks = &toks[1..];
+    }
+    toks.is_empty()
+}
+
 fn match_pat(pat: &[Pt], toks: &[TokenTree], binds: &mut HashMap<String, Bind>, edition: u16) -> bool {
+    if pat.len() >= 4 && !possible_prefix(pat, toks, edition) { return false; }
     if alternatives::overlaps(pat) && let Some(result) = alternatives::matches(pat, toks, binds, edition) {
         return result;
     }
@@ -4012,6 +4073,13 @@ fn bad_matcher<'a>(pat: &'a [Pt], seen: &mut Vec<&'a str>) -> bool {
 fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option<&mut Vec<Option<usize>>>) -> Result<Vec<Rule>, String> {
     let ts = TokenStream::from_str(inner).map_err(|e| format!("1:1: {e}"))?;
     let ts = edition_tokens(ts, inner, edition);
+    // parse_pt reports misplaced dollar groups and gated transcriber
+    // expressions even in unused arms. Defer only when every dollar
+    // starts an ordinary variable or repetition. Let the token parser
+    // distinguish comments, strings, and actual diagnostics otherwise.
+    let eager = memchr::memchr_iter(b'$', inner.as_bytes()).any(|i| {
+        !inner[i + 1..].trim_start().as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'('))
+    });
     let body: Vec<TokenTree> = ts.into_iter().collect();
     // (no rule, or one rustc rejects: noted, for the driver to read where it is)
     if body.is_empty() {
@@ -4046,7 +4114,7 @@ fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option
         if let Some(sites) = &mut lint_sites {
             sites.push((!unused::has_compile_error(t.stream())).then(|| m.span().byte_range().start));
         }
-        rules.push(Rule { pat, body: parse_pt(t.stream(), false), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition, external, site: None });
+        rules.push(Rule { pat, body: RuleBody::new(t.stream(), eager), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition, external, site: None });
         j += 4;
         if matches!(body.get(j), Some(TokenTree::Punct(p)) if p.as_char() == ';') {
             j += 1;
@@ -8318,7 +8386,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                     // (matcher) => {transcriber} ;
                     let TokenTree::Group(m) = &body[j] else { j += 1; continue };
                     let Some(TokenTree::Group(t)) = body.get(j + 3) else { break };
-                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: parse_pt(t.stream(), false), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition: 2021, external: false, site: None });
+                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: RuleBody::new(t.stream(), true), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition: 2021, external: false, site: None });
                     j += 4;
                     if let Some(TokenTree::Punct(p)) = body.get(j) {
                         if p.as_char() == ';' {
@@ -9506,6 +9574,49 @@ b"#"##, r#"b"a\nb""#),
             };
             assert_eq!(rendered(token_text.trim_end()), rendered(expected));
         }
+    }
+
+    #[test]
+    fn unused_transcribers_still_report_definition_errors() {
+        use super::*;
+        BAD_DEF.with(|bad| {
+            let save = bad.replace(false);
+            for body in ["$[count($i)]", "($ /*gap*/ [x])", "$  {count($i)}", "[$ $]"] {
+                let _ = parse_rules(&format!("() => {{}}; (unused) => {{ {body} }}"), 2021, false, None).unwrap();
+                assert!(bad.replace(false), "{body}");
+            }
+            let _ = parse_rules(r#"() => { "$[x]" }"#, 2021, false, None).unwrap();
+            assert!(!bad.replace(save));
+        });
+    }
+
+    #[test]
+    fn fixed_macro_prefix_handles_joint_tokens_and_preserves_fragment_errors() {
+        use super::*;
+        let rules = parse_rules(
+            "($a:tt ($($b:tt)*) $c:tt skip) => { $a }; ($a:tt ($($b:tt)*) $c:tt take) => { $c };",
+            2021, true, None,
+        ).unwrap();
+        let args = |s: &str| s.parse::<TokenStream>().unwrap().into_iter().collect::<Vec<_>>();
+        for text in ["'life (a, b) ..= take", ":: () -> take", "[x] (7) 'a take"] {
+            let tokens = args(text);
+            assert!(!possible_prefix(&rules[0].pat, &tokens, 2021), "{text}");
+            assert!(match_pat(&rules[1].pat, &tokens, &mut HashMap::default(), 2021), "{text}");
+        }
+        assert!(rules.iter().all(|r| r.body.parsed.get().is_none()));
+        assert!(matches!(rules[1].body.as_slice(), [Pt::Var(name, ..)] if name == "c"));
+        assert!(rules[0].body.parsed.get().is_none());
+
+        // Do not reject a later literal until an earlier expression
+        // matcher has had a chance to commit its diagnostic.
+        let pat = parse_pt("start ($e:expr) and end".parse().unwrap(), true);
+        let tokens = args("start (box x) and wrong");
+        assert!(possible_prefix(&pat, &tokens, 2021));
+        FRAG_FATAL.with(|fatal| {
+            let old = fatal.replace(None);
+            assert!(!match_pat(&pat, &tokens, &mut HashMap::default(), 2021));
+            assert_eq!(fatal.replace(old), Some("box"));
+        });
     }
 
     /// LineIndex: columns in characters, an offset before the last one asked for on its line as well as one after it

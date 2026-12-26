@@ -656,6 +656,15 @@ fn a_repeated_literal_error_preserves_the_fresh_diagnostic() {
     build("", "124i16", false, false);
     build("\n", "125i16", false, false);
     build("fn other() { let bad: i32 = false; }\n", "126i16", false, false);
+    // Expansion changes the source. Only actual lint levels require
+    // retaining the original text and comparing it byte for byte.
+    let expansion = "macro_rules! one { () => { 1 } }\nfn extra() -> u32 { one!() }\n";
+    let ordinary = format!("#[allow(dead_code)]\nfn deny_unknown_fields() {{}}\n{expansion}");
+    build(&ordinary, "\"first\"", false, false);
+    build(&ordinary, "\"other\"", true, false);
+    let denied = format!("#![deny(unused_must_use)]\n{expansion}");
+    build(&denied, "\"first\"", false, false);
+    build(&denied, "\"other\"", false, false);
     build("", "3u32", false, true);
     assert_eq!(Command::new(dir.join("out/app")).output().unwrap().stdout, b"10\n");
     fs::remove_dir_all(dir).unwrap();
@@ -683,5 +692,59 @@ fn standalone_added_statements_still_check_the_changed_body() {
     assert!(dir.join("app.front").is_file());
     assert!(fs::read_dir(dir.join("cache/zust/check")).unwrap()
         .any(|f| f.unwrap().path().extension().is_some_and(|ext| ext == "front")));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn standalone_entry_checks_require_the_original_success_and_type_check_the_prefix() {
+    let dir = scratch("entry-guards");
+    let run = |header: &str, add: &str, tail: &str, valid: bool, reuse: bool| {
+        let text = format!("{}{header}\n{add}{tail}", "\n".repeat(66_000));
+        fs::write(dir.join("guards.rs"), text).unwrap();
+        let warmed = cli(&dir, &["check", "--time", "guards.rs"]);
+        let fresh = cli(&dir, &["check", "--no-cache", "--time", "guards.rs"]);
+        let stderr = String::from_utf8_lossy(&warmed.stderr);
+        assert_eq!(warmed.status.success(), valid, "{stderr}");
+        assert_eq!(warmed.status.success(), fresh.status.success(), "{stderr}");
+        assert_eq!(stderr.contains("checked independent function prefix"), reuse, "{add}\n{stderr}");
+        if !valid {
+            assert_eq!(warmed.stderr, fresh.stderr, "{stderr}");
+        }
+    };
+    let head = "fn choose(v: u8, limit: u8) -> u8 {";
+    let tail = "    v\n}\nfn main() { let _ = choose(0, 4); }\n";
+    run(head, "", tail, true, false);
+    run(head, "    if v > limit && limit != 0 { return limit; }\n    if v == 0 { return 1; }\n", tail, true, true);
+    run(head, "    if v == true { return 9; }\n", tail, false, false);
+    run(head, "    if v > 0 { return false; }\n", tail, false, false);
+    run(head, "    if v > 0 { return 511; }\n", tail, false, false);
+    run(head, "    if v > 0 { return v; }\n", &tail.replacen("    v", "    false", 1), false, false);
+    run(head, "    if v > 0 { return v; } let v = false;\n", tail, false, false);
+    let head = "fn size(xs: &mut Vec<u32>) -> usize {";
+    let tail = "    xs.len()\n}\nfn main() {}\n";
+    run(head, "", tail, true, false);
+    run(head, "    if xs.is_empty() { return 0; }\n", tail, true, true);
+    run(head, "    if xs.len() > true { return 1; }\n", tail, false, false);
+    run(head, "    if xs.pop() == None { return 0; }\n", tail, true, false);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn standalone_prefixes_in_macro_inputs_and_position_sensitive_code_are_not_separable() {
+    let dir = scratch("guard-context");
+    for (start, end) in [
+        ("macro_rules! pass { ($($t:tt)*) => {$($t)*}; }\npass! {\n", "}\n"),
+        ("", "const LINE: u32 = line!();\n"),
+        ("", "fn another() { let _ = column!(); }\n"),
+    ] {
+        for add in ["", "    if z == 1 { return 2; }\n"] {
+            let text = format!("{}{start}fn read(z: i32) -> i32 {{\n{add}    z\n}}\n{end}fn main() {{}}\n", "\n".repeat(66_000));
+            fs::write(dir.join("nested.rs"), text).unwrap();
+            let p = cli(&dir, &["check", "--time", "nested.rs"]);
+            let stderr = String::from_utf8_lossy(&p.stderr);
+            assert!(p.status.success(), "{stderr}");
+            assert!(!stderr.contains("checked independent function prefix"), "{stderr}");
+        }
+    }
     fs::remove_dir_all(dir).unwrap();
 }

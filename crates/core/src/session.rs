@@ -28,6 +28,7 @@ fn expansion_contexts(map: &crate::srcmap::SrcMap) -> Option<&crate::macro_spans
 
 mod associated_names;
 mod check_fields;
+mod entry;
 mod drop_projections;
 mod bodies;
 mod const_argument_types;
@@ -31590,6 +31591,7 @@ impl Session {
         }
         d.sort_by(|x, y| (x.line, x.col).cmp(&(y.line, y.col)));
         d.dedup();
+        if d.is_empty() { entry::save(self, src, &a); }
         self.drop_later(a);
         d
     }

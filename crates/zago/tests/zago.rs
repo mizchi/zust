@@ -1334,16 +1334,30 @@ pub fn answer(_: TokenStream) -> TokenStream {
 
 #[test]
 fn cold_workers_can_overlap_a_closed_set_of_target_libraries() {
+    check_target_overlap("worker-target-libraries", &["left", "right"]);
+}
+
+#[test]
+fn cold_single_worker_can_overlap_independent_target_libraries() {
+    check_target_overlap("single-worker-target-libraries", &["left"]);
+}
+
+fn check_target_overlap(name: &str, workers: &[&str]) {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) { return; }
-    let project = Scratch::new("worker-target-libraries");
+    let project = Scratch::new(name);
     let mut lock = String::from("version = 4\n");
     let mut package = |name: &str, deps: &str, registry: bool| {
         lock.push_str(&format!("\n[[package]]\nname = \"{name}\"\nversion = \"1.0.0\"\n"));
         if registry { lock.push_str("source = \"registry+https://github.com/rust-lang/crates.io-index\"\n"); }
         if !deps.is_empty() { lock.push_str(&format!("dependencies = [{deps}]\n")); }
     };
-    package("app", "\"left\", \"right\", \"total\"", false);
-    for name in ["left", "right"] {
+    let deps = workers.iter().map(|n| format!("\"{n}\", ")).collect::<String>();
+    package("app", &format!("{deps}\"total\""), false);
+    let mut paths = String::new();
+    let mut calls = String::new();
+    for &name in workers {
+        paths.push_str(&format!("{name} = {{ path = \"{name}\" }}\n"));
+        calls.push_str(&format!("{name}::value!() + "));
         package(name, "\"shared\"", false);
         project.write(&[
             (&format!("{name}/Cargo.toml"), &format!(r#"[package]
@@ -1379,18 +1393,16 @@ pub fn value(_: TokenStream) -> TokenStream {
         ]);
     }
     project.write(&[
-        ("Cargo.toml", r#"[workspace]
+        ("Cargo.toml", &format!(r#"[workspace]
 [package]
 name = "app"
 version = "1.0.0"
 edition = "2024"
 [dependencies]
-left = { path = "left" }
-right = { path = "right" }
-total = "1"
-"#),
+{paths}total = "1"
+"#)),
         ("Cargo.lock", &lock),
-        ("src/main.rs", r#"fn main() { println!("{}", left::value!() + right::value!() + total::val()); }"#),
+        ("src/main.rs", &format!(r#"fn main() {{ println!("{{}}", {calls}total::val()); }}"#)),
     ]);
     let build = |jobs: &str| {
         let (ok, out, log) = run(Command::new(ZAGO)
@@ -1398,7 +1410,7 @@ total = "1"
             .current_dir(&project.0).env("CARGO_HOME", project.0.join("home")).env("CARGO_TARGET_DIR", project.0.join(jobs))
             .env("ZUSTC_PROC_MACRO_SRV", "").env_remove("ZUST_STORE").env_remove("ZUSTC_NO_STAMP"));
         assert!(ok, "{log}");
-        assert_eq!(out, "22\n", "{log}");
+        assert_eq!(out, format!("{}\n", 12 + workers.len() * 5), "{log}");
         log
     };
     let log = build("4");
