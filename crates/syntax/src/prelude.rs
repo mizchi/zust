@@ -4772,8 +4772,15 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             need.extend(["components", "Component", "Components", "PrefixComponent", "__PathIter", "__PathComponents", "as_os_str",
                          "iter", "DoubleEndedIterator", "next_back", "FusedIterator"]);
             // (the Debug of Components and of a path's Iter: for a program that names them or iterates a path, not for
-            // every one that has the iterators for a Path's own methods)
-            if sc.has("components") || sc.has("Components") || sc.has("path::Iter") || (sc.has("Path::") || sc.has("&Path")) && sc.has("iter()") {
+            // every one that has the iterators for a Path's own methods. A path iterated: `Path::new(p).iter()`, or an
+            // `.iter()` close after a Path / PathBuf, `let p = PathBuf::from(..); println!("{:?}", p.iter())`)
+            if sc.has("components") || sc.has("Components") || sc.has("path::Iter")
+                || sc.has("iter()") && ((sc.has("Path::") || sc.has("&Path"))
+                    || sc.any_at_by_part("a path iterated", "Path", &|t, at| {
+                        let b = t.as_bytes();
+                        memchr::memmem::find(&b[at..(at + 160).min(b.len())], b".iter()").is_some()
+                    }))
+            {
                 need.insert("__path_iter_debug");
             }
         }

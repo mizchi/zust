@@ -11,6 +11,7 @@ Components(
 )
 Components([CurDir, Normal("x"), ParentDir])
 Iter(["/", "tmp", "a"])
+Iter(["a", "b"])
 true false true
 Less Greater Some(Equal)
 Less true

@@ -21416,12 +21416,14 @@ impl Program {
     /// the capture is held by value (a `move` closure's raw pointer is its own); or a closure, tuple or array that owns
     /// such a closure (`move || inner()` of an `inner` that borrows mutably). A RepeatWith of one is not Copy (the
     /// pointer field, which is, stands for a `&mut` that is not)
+    /// (depth counts the closures and tuples it goes into, not an array's elements: a nesting that deep is taken as
+    /// holding one, though a type's own nesting is finite)
     pub fn holds_ref_capture(&self, t: Ty, depth: u32) -> bool {
-        if depth > 8 {
+        if depth > 32 {
             return true;
         }
         match t {
-            Ty::Array(e, _) => self.holds_ref_capture(*e, depth + 1),
+            Ty::Array(e, _) => self.holds_ref_capture(*e, depth),
             Ty::Struct(c) => {
                 let b = self.base_of(c);
                 let cd = self.closure_of_struct.get(&b).and_then(|f| self.closures.get(f));

@@ -8,6 +8,8 @@ fn main() {
     println!("{:#?}", c);
     println!("{:?}", d);
     println!("{:?}", Path::new("/tmp/a").iter());
+    let owned = std::path::PathBuf::from("a/b");
+    println!("{:?}", owned.iter());
     println!("{} {} {}", a == b, a == c, a != c);
     println!("{:?} {:?} {:?}", Ord::cmp(&a, &c), Ord::cmp(&c, &a), PartialOrd::partial_cmp(&a, &b));
     let e = Path::new("a/b").components();
