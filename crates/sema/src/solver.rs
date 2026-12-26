@@ -2702,6 +2702,11 @@ impl<'p> Solver<'p> {
                 }
                 _ => continue,
             };
+            // A range passed to a concrete Into target can determine an
+            // unsuffixed endpoint from a unique From implementation.
+            if len == 1 && let Some(bound) = bounds.iter().find(|b| trait_arg(b, "Into").is_some()) {
+                self.hint_into(root, bound);
+            }
             let query = match bounds.iter().find_map(|bound| trait_arg(bound, "RangeBounds")) {
                 Some(TySyn::Prim(ty)) => Some(self.known(ty)),
                 Some(TySyn::Named(name)) => {
@@ -4558,6 +4563,15 @@ impl<'p> Solver<'p> {
         }
         // (a closure's type, its body inferred by now, is known with its captures: nom's `many0(|i| self.string(i))`
         // of `F: Parser<I, O, E>`)
+        // The tuple itself cannot satisfy a blanket Fn impl. Nor can
+        // a borrowed string or slice in one of the tuple's predicates.
+        // The parts can still have open trait arguments, even if the
+        // tuple's own type is known.
+        let components = match self.shape[root as usize] {
+            Some(Shape::Adt(base, ..)) => self.prog.is_tuple(base),
+            Some(Shape::Ref(..)) if depth > 0 => matches!(self.resolve(root), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_) | Ty::Array(..)))),
+            _ => false,
+        } && self.prog.tdb.callable_signature_template(tr, args.len()).is_some();
         let open_pointer = matches!(self.shape[root as usize], Some(Shape::Adt(base, ..)) if self.prog.is_tuple(base))
             && args.iter().any(|&arg| {
                 let r = self.find(arg);
@@ -4567,7 +4581,7 @@ impl<'p> Solver<'p> {
             || self.known_in_full_m::<true>(root, 0, &mut Default::default()))
         {
             let inferred = self.hint_known_subject_args(root, tr, args, caller);
-            if inferred || !open_pointer {
+            if inferred || !open_pointer && !components {
                 return inferred;
             }
         }
@@ -4576,6 +4590,8 @@ impl<'p> Solver<'p> {
         }
         let prog = self.prog;
         let mut candidates = prog.impl_targs[tr].iter().enumerate().filter(|(_, (st, params, _))| {
+            // callable_signature_template requires a single blanket impl of this arity.
+            if components && matches!(st, Ty::Param(_)) { return false; }
             let mut fit = ImplFit { concrete: Some(Default::default()), ..ImplFit::default() };
             if args.len() != params.len() || !self.fits_in(root, *st, 0, &mut fit)
                 || !args.iter().zip(params).all(|(&arg, &param)| self.fits_in(arg, param, 0, &mut fit))
@@ -4643,6 +4659,14 @@ impl<'p> Solver<'p> {
         for (&arg, &param) in args.iter().zip(params) {
             self.unify_pat(arg, param, &mut vars, 0);
         }
+        if components {
+            // An output such as (A, B) or I::Slice can contain
+            // variables that only the impl's predicates will decide.
+            for (&arg, &param) in args.iter().zip(params) {
+                let formal = self.known_g(param, &mut vars);
+                self.unify(formal, arg);
+            }
+        }
         let open_callable = prog.tdb.has_nominal_callable_bounds() && self.has_open_callable(root, 0);
         // (an impl whose where clause puts a part of its type under a trait with a callable blanket impl: nom's `impl<I,
         // O, E, A: Parser<I, O, E>, B: Parser<I, O, E>> Alt<I, O, E> for (A, B)`, whose parts are parsers still open)
@@ -4676,6 +4700,17 @@ impl<'p> Solver<'p> {
                         let formal = self.known_g(arg, &mut vars);
                         self.unify(formal, actual);
                     }
+                } else if components && predicate.tr == tr
+                    && let Some(ty) = self.resolve(subject)
+                    && (matches!(ty, Ty::Struct(s) if prog.is_closure(prog.base_of(s)))
+                        || matches!(ty, Ty::Fn(_)) && !prog.fnptr_impls.iter().any(|(_, t)| t == tr))
+                    && let Some(actual) = prog.tdb.callable_receiver_trait_args(prog, ty, tr, &vec![None; args.len()])
+                {
+                    for (&arg, ty) in args.iter().zip(actual) {
+                        let formal = self.known_g(arg, &mut vars);
+                        let actual = self.known(ty);
+                        self.unify(formal, actual);
+                    }
                 } else if open_callable && !args.is_empty() && prog.impl_targs.contains_key(&predicate.tr)
                     && self.has_open_callable(subject, 0)
                 {
@@ -4684,7 +4719,8 @@ impl<'p> Solver<'p> {
                 } else if callable_parts && !args.is_empty()
                     && prog.tdb.callable_signature_template(&predicate.tr, args.len()).is_some()
                     && let root = self.find(subject)
-                    && matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..)))
+                    && (matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..)))
+                        || components && matches!(self.shape[root as usize], Some(Shape::Ref(..))))
                 {
                     let arguments: Vec<_> = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
                     self.hint_impl_args(subject, &predicate.tr, &arguments, caller, depth + 1);

@@ -21739,7 +21739,7 @@ impl Cx<'_> {
             x = *i;
         }
         let key = match x {
-            p if p.is_int() || p.is_float() || matches!(p, Ty::Bool | Ty::Char) => self.prog.tn(p),
+            p if p.is_int() || p.is_float() || matches!(p, Ty::Bool | Ty::Char | Ty::Str) => self.prog.tn(p),
             Ty::Struct(s) if !self.prog.is_placeholder(s) => self.ty_key(x),
             Ty::Dyn(_) => format!("__dyn_{}", Self::dyn_ref_principal(x)?),
             Ty::Slice(_) if matches!(rt, Ty::Ref(_, Ty::Ref(..))) => "__slice".into(),
