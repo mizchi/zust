@@ -3920,6 +3920,9 @@ impl<'p> Solver<'p> {
                     self.unify_argument(a, k);
                 }
                 let prog = self.prog;
+                if sig.trait_of.is_some() {
+                    self.callable_default_args(id, &mut pv);
+                }
                 self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
                 self.int_lit_by_preds(id, &pv);
                 self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
@@ -3947,6 +3950,29 @@ impl<'p> Solver<'p> {
                 r
             }
             None => self.var(),
+        }
+    }
+
+    // A default method can return a wrapper over the receiver and all of
+    // the trait parameters, even when no argument names them. Infer those
+    // parameters from the concrete callable before resolving an opaque tail.
+    pub(crate) fn callable_default_args(&mut self, id: u32, vars: &mut [Option<u32>]) {
+        let prog = self.prog;
+        let sig = &prog.sigs[id as usize];
+        if sig.has_self && sig.has_body && sig.self_ty.is_none() && prog.tdb.has_callable_signatures()
+            && let Some(tr) = sig.trait_of.as_deref()
+            && let Some(&count) = prog.trait_ngen.get(tr)
+            && count > 1 && vars.len() >= count
+            && let Some(recv) = vars[0]
+            && let Some(ty) = self.resolve(recv)
+            && (matches!(ty, Ty::Fn(_)) && !prog.fnptr_impls.iter().any(|(_, t)| t == tr)
+                || matches!(ty, Ty::Struct(s) if prog.is_closure(prog.base_of(s))))
+            && let Some(args) = prog.tdb.callable_receiver_trait_args(prog, ty, tr, &vec![None; count - 1])
+        {
+            for (slot, arg) in vars.iter_mut().skip(1).zip(args) {
+                let value = self.known(arg);
+                if let Some(old) = *slot { self.unify(old, value); } else { *slot = Some(value); }
+            }
         }
     }
 

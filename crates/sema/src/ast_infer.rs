@@ -4279,6 +4279,7 @@ impl Inf<'_> {
         let sig = &self.prog.sigs[id as usize];
         if sig.trait_of.is_some() {
             vars[0] = Some(recv);
+            self.callable_default_args(id, vars);
         } else if let Some(st) = sig.self_ty {
             let k = self.known_g(st, vars);
             self.unify(k, recv);
