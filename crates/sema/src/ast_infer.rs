@@ -617,6 +617,8 @@ struct Inf<'p> {
     /// A `Cow::Borrowed(x)` whose x nothing typed yet: (the Cow, x, the variant, the constructor's struct), the
     /// prelude's Cow it is chosen at the end, by what the uses made of either
     cow_borrows: Vec<(u32, u32, usize, u32)>,
+    /// Bare Cow::default calls whose borrowed type depends on later uses.
+    cow_defaults: Vec<u32>,
     /// A Cow built from a local that nothing has typed yet, and that local: a closure's parameter that only its
     /// calls give a type to (`let v = |name| Cow::Borrowed(name); v("a")`, target-lexicon). The standard Cow's
     /// representation is chosen once the calls have typed it, as for `cow_collects`.
@@ -948,6 +950,7 @@ fn infer_block(
         aggregate_expected: None,
         cow_collects: vec![],
         cow_borrows: vec![],
+        cow_defaults: vec![],
         cow_open_args: vec![],
         user: root.is_some_and(|r| prog.item_of.get(r.0 as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)),
     };
@@ -5623,6 +5626,22 @@ impl Inf<'_> {
                     "<<=" => "shl_assign",
                     _ => "shr_assign",
                 };
+                // Only the string representation implements += &str.
+                if op == "+=" && !self.cow_defaults.is_empty()
+                    && let Some(&sid) = self.prog.struct_index.get("__CowStr")
+                    && let Some(t) = self.resolve(r)
+                    && (matches!(t, Ty::Ref(false, Ty::Str)) || t == Ty::Struct(sid))
+                {
+                    let root = self.find(l);
+                    if self.shape[root as usize].is_none() && (0..self.cow_defaults.len()).any(|i| {
+                        let value = self.cow_defaults[i];
+                        self.find(value) == root
+                    }) {
+                        let string = self.known(Ty::Struct(sid));
+                        self.unify(l, string);
+                        return self.known(Ty::Unit);
+                    }
+                }
                 let found = match self.resolve(l) {
                     Some(Ty::Struct(sid)) if adt => self.prog.method(sid, m),
                     _ => None,
@@ -8737,6 +8756,15 @@ impl Inf<'_> {
                     })
                 {
                     return self.known_g(pattern, &mut vec![None; arity]);
+                }
+                // The prelude uses different types for Cow<str> and Cow<[T]>.
+                // A bare Cow::default() takes its representation from later uses.
+                if q.is_none() && let [owner, _] = rest && owner.name == "Cow" && owner.args.is_empty()
+                    && self.prog.struct_index.get("Cow").is_some_and(|&sid| self.prog.is_prelude_cow_slice(sid))
+                {
+                    let result = self.var();
+                    self.cow_defaults.push(result);
+                    return result;
                 }
                 // `Store::default()` is a value expression, so omitted type arguments can be inferred.
                 if q.is_none()

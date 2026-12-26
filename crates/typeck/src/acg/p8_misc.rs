@@ -1156,6 +1156,8 @@ impl Cx<'_> {
                     let from_exp = || {
                         exp.filter(|&e| {
                             self.prog.aliases.contains_key(x.as_str())
+                                || (x == "Cow" && self.prog.struct_index.get(x.as_str())
+                                    .and_then(|&sid| self.prog.specialized_cow_variant(sid, Some(e))).is_some())
                                 || matches!(e, Ty::Struct(sid) if self.prog.structs[self.prog.base_of(sid) as usize].name == *x)
                                 // (`huff: Box::default()` / `let b: Box<S> = Box::default();` (miniz_oxide))
                                 || (x == "Box" && matches!(e, Ty::Box(_)))
@@ -1345,6 +1347,13 @@ impl Cx<'_> {
                 // (zeros are the variant of discriminant 0, but not in an Option whose None is a niche's value: zeros
                 // are a Some there)
                 let sd = &self.prog.structs[sid as usize];
+                // Cow::default() is Owned(B::Owned::default()). A zeroed
+                // Borrowed variant would contain an invalid reference.
+                if let Some((vi, owned, offset)) = self.cow_owned_field(sid) {
+                    self.store_tag(dst, sid, vi);
+                    let field = self.addr_plus(dst, offset);
+                    return self.default_into(field, owned);
+                }
                 let vi = self.prog.structs[self.prog.base_of(sid) as usize].default_variant
                     .or_else(|| sd.niche.and_then(|_| sd.variants.iter().position(|v| v.discr == 0)));
                 if let Some(vi) = vi {
