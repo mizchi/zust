@@ -2,6 +2,7 @@
 //! Analysis and check (LSP) live in the parent session and do not depend on the backend
 
 mod discarded;
+mod expansion;
 mod failed_literal;
 
 use super::*;
@@ -6057,7 +6058,14 @@ impl Session {
                     Some(qualified)
                 }).unwrap_or_default()
             }).collect();
-            for &i in &order {
+            let jobs = if self.opts.jobs > 1 && !checking && !self.opts.no_cache
+                && compiled.iter().filter(|v| **v).take(3).count() >= 3
+                && std::env::var_os("ZUSTC_NO_PAR_EXPAND").is_none()
+            { self.opts.jobs } else { 1 };
+            let mut queue = expansion::Queue::new(&order, crates, jobs, |i| {
+                if need[i] && compiled[i] { loaded[i].as_ref().map_or(0, |(t, _)| t.len()) } else { 0 }
+            });
+            while let Some((i, ahead)) = queue.next() {
                 if !need[i] || (checking && (prep_err[i].is_some() || all_deps(i).iter().any(|&j| prep_err[j].is_some()))) {
                     continue;
                 }
@@ -6129,14 +6137,16 @@ impl Session {
                 if let Some(error) = extern_macro_error(text, &map, &crates[i], &dependencies, crates, &macro_aliases) {
                     let error = map.relocate_err(&error);
                     if !checking {
-                        return Err(error);
+                        queue.failed(i, error);
+                        continue;
                     }
                     prep_err[i] = Some(error);
                     continue;
                 }
                 if let Some(e) = pm_err {
                     if !checking {
-                        return Err(format!("crate `{}`: {e}", crates[i].name));
+                        queue.failed(i, format!("crate `{}`: {e}", crates[i].name));
+                        continue;
                     }
                     prep_err[i] = Some(e);
                     continue;
@@ -6436,7 +6446,8 @@ impl Session {
                 {
                     let error = map.relocate_err(&error);
                     if checking { prep_err[i] = Some(error); continue; }
-                    return Err(format!("crate `{}`: {error}", crates[i].name));
+                    queue.failed(i, format!("crate `{}`: {error}", crates[i].name));
+                    continue;
                 }
                 // (a local crate's text changed in one place its expansion copies as it is: the last expansion with the edit
                 // made in it (macros::splice_expansion), from the last text, kept beside it under the key of all but the
@@ -6553,7 +6564,18 @@ impl Session {
                         }
                         (crate::pm::ItemCache::load(&mut pms, &path, &key_hex(context.finish())), path)
                     });
-                    let expanded = crate::macros::expand_workspace(&full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports).and_then(|expanded| {
+                    if ahead.is_none() && pms.is_empty()
+                        && queue.start(i, &pkey, &full, &cfg, &crates[i].name, &spans)
+                    {
+                        continue;
+                    }
+                    let (expanded, has_exports) = if let Some(done) = ahead.filter(|x| pms.is_empty() && x.reusable(&pkey)) {
+                        done.finish(&full, &cfg, &crates[i].name, &mut spans, &mut generated_exports)
+                    } else {
+                        let result = crate::macros::expand_workspace(&full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports);
+                        (result, crate::macros::EXPORTED.with(|c| !c.borrow().is_empty()))
+                    };
+                    let expanded = expanded.and_then(|expanded| {
                         let own = match expanded {
                             Some(mut result) => {
                                 if let Some(k) = result.find(marker) {
@@ -6563,7 +6585,7 @@ impl Session {
                             }
                             None => text.to_string(),
                         };
-                        if crate::macros::EXPORTED.with(|c| !c.borrow().is_empty()) && own.contains("use") {
+                        if has_exports && own.contains("use") {
                             // Libraries were wrapped in a module for the backend. Resolve their paths from
                             // the actual crate root, just like the binary's, before flattening that wrapper.
                             let interfaces: Vec<_> = dependencies.iter().filter_map(|&j| {
@@ -6591,7 +6613,10 @@ impl Session {
                             prep_err[i] = Some(map.relocate_err(&e));
                             continue;
                         }
-                        Err(e) => return Err(format!("crate `{}`: {}", crates[i].name, map.relocate_err(&e))),
+                        Err(e) => {
+                            queue.failed(i, format!("crate `{}`: {}", crates[i].name, map.relocate_err(&e)));
+                            continue;
+                        }
                     }
                 };
                 let crate_module = crates[i].lib.then_some(crates[i].name.as_str());
@@ -6658,6 +6683,7 @@ impl Session {
                 }
                 self.ws_expanded[i] = true;
             }
+            queue.finish()?;
             // (of the crates compiled or checked here: a capped crate's own text with its lint levels capped, as its
             // analysis reads it, those its dependencies' macros wrote in it too; not the text its exported macros came
             // from, which its dependents expand as written. Another's own text as written, where an expansion changed
