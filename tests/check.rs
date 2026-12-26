@@ -24306,3 +24306,285 @@ fn main() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), "Some(T1) Some(T1) Some(T1)\n");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Part 321: `s.try_into().map_err(..)?` and `.map_err(..).unwrap()` where the binding's struct is written (ureq 3.6.0's
+/// `let name: ServerName<'_> = host.try_into().map_err(..)?` of rustls-pki-types): the impl of `TryFrom<&str>` for it;
+/// `<[u8]>::len(s)` / `str::trim(s)` of an `s: &mut &[u8]` / `&mut &str` is no mutable borrow of what s points to
+/// (rustc's call coerces it to `&[u8]`, E0596 before); and `self.send(&[])` of a `data: impl AsSendBody`, whose one impl
+/// for arrays is `&[u8; N]`'s, is a `&[u8; 0]` (ureq's `send_empty`)
+#[test]
+fn a_try_into_with_map_err_a_slice_method_by_its_path_and_an_empty_array_for_a_bound() {
+    let source = r#"use std::convert::TryFrom;
+use std::fmt;
+#[derive(Debug)]
+pub enum ServerName<'a> { Dns(&'a str), Owned(String), Bytes(usize) }
+#[derive(Debug)] pub struct Invalid;
+impl fmt::Display for Invalid { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "invalid") } }
+impl<'a> TryFrom<&'a str> for ServerName<'a> {
+    type Error = Invalid;
+    fn try_from(s: &'a str) -> Result<Self, Invalid> { if s.is_empty() { Err(Invalid) } else { Ok(ServerName::Dns(s)) } }
+}
+impl TryFrom<String> for ServerName<'static> {
+    type Error = Invalid;
+    fn try_from(s: String) -> Result<Self, Invalid> { Ok(ServerName::Owned(s)) }
+}
+impl<'a> TryFrom<&'a [u8]> for ServerName<'a> {
+    type Error = Invalid;
+    fn try_from(s: &'a [u8]) -> Result<Self, Invalid> { Ok(ServerName::Bytes(s.len())) }
+}
+#[derive(Debug)] enum Error { Tls(&'static str) }
+struct Auth(String);
+impl Auth { fn host_bare(&self) -> &str { &self.0 } }
+fn conn(a: &Auth) -> Result<String, Error> {
+    let name: ServerName<'_> = a.host_bare().try_into().map_err(|e| {
+        println!("invalid dns name: {}", e);
+        Error::Tls("invalid")
+    })?;
+    Ok(format!("{:?}", name))
+}
+fn conn2(s: String) -> Result<String, Error> {
+    let name: ServerName<'static> = s.try_into().map_err(|_| Error::Tls("x"))?;
+    Ok(format!("{:?}", name))
+}
+fn conn3(b: &[u8]) -> Result<String, Error> {
+    let name: ServerName = b.try_into().map_err(|_| Error::Tls("x"))?;
+    Ok(format!("{:?}", name))
+}
+fn a(s: &mut &[u8]) -> usize { <[u8]>::len(s) }
+fn b<'a>(s: &mut &'a [u8]) -> Option<&'a u8> { <[u8]>::first(s) }
+fn c<'a>(s: &mut &'a str) -> &'a str { str::trim(s) }
+fn d(s: &mut &str) -> bool { str::is_empty(s) }
+trait AsBody { fn len(&mut self) -> usize; }
+impl AsBody for &[u8] { fn len(&mut self) -> usize { <[u8]>::len(self) } }
+impl AsBody for &str { fn len(&mut self) -> usize { str::len(self) } }
+impl AsBody for String { fn len(&mut self) -> usize { String::len(self) } }
+impl<const N: usize> AsBody for &[u8; N] { fn len(&mut self) -> usize { N + 100 } }
+impl AsBody for () { fn len(&mut self) -> usize { 7 } }
+struct Req;
+impl Req {
+    fn send(self, mut data: impl AsBody) -> usize { data.len() }
+    fn send_empty(self) -> usize { self.send(&[]) }
+}
+fn send2<B: AsBody>(mut b: B) -> usize { b.len() }
+trait ByValue { fn n(&mut self) -> usize; }
+impl<const N: usize> ByValue for [u8; N] { fn n(&mut self) -> usize { N + 10 } }
+impl<const N: usize> ByValue for &mut [i64; N] { fn n(&mut self) -> usize { N + 20 } }
+impl ByValue for &[u8] { fn n(&mut self) -> usize { 30 } }
+fn by_value<T: ByValue>(mut x: T) -> usize { x.n() }
+fn main() {
+    println!("{:?} {:?}", conn(&Auth("h".into())), conn(&Auth("".into())));
+    println!("{:?} {:?}", conn2("o".into()), conn3(&[1, 2]));
+    let n: ServerName = "q".try_into().map_err(|e: Invalid| e.to_string()).unwrap();
+    let m: u8 = 300u16.try_into().map_err(|_| 0u8).unwrap_or(7);
+    println!("{:?} {}", n, m);
+    let mut x: &[u8] = &[1, 2];
+    let mut y = " abc";
+    println!("{} {:?} {} {}", a(&mut x), b(&mut x), c(&mut y), d(&mut y));
+    println!("{} {} {} {} {}", Req.send_empty(), Req.send(&[1u8, 2]), send2(&[]), by_value([]), by_value(&mut []));
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0283 for two impls for arrays, E0282 for one of any element, E0277 for none: still errors)
+    for (bad, line) in [(r#"trait Tr { fn n(&self) -> usize; }
+impl<const N: usize> Tr for &[u8; N] { fn n(&self) -> usize { N + 1 } }
+impl<const N: usize> Tr for &[u16; N] { fn n(&self) -> usize { N + 2 } }
+fn f(x: impl Tr) -> usize { x.n() }
+fn main() { println!("{}", f(&[])); }
+"#, 5), (r#"trait Tr { fn n(&self) -> usize; }
+impl<T, const N: usize> Tr for &[T; N] { fn n(&self) -> usize { N + 1 } }
+fn f(x: impl Tr) -> usize { x.n() }
+fn main() { println!("{}", f(&[])); }
+"#, 4), (r#"trait Tr { fn n(&self) -> usize; }
+impl Tr for &[u8] { fn n(&self) -> usize { self.len() } }
+fn f(x: impl Tr) -> usize { x.n() }
+fn main() { println!("{}", f(&[])); }
+"#, 4), (r#"fn f(s: &mut &[u8]) { <[u8]>::sort(s) }
+fn main() {}
+"#, 1)] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line, "{bad}\n{errors:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("zust-try-into-map-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "invalid dns name: invalid\nOk(\"Dns(\\\"h\\\")\") Err(Tls(\"invalid\"))\nOk(\"Owned(\\\"o\\\")\") Ok(\"Bytes(2)\")\nDns(\"q\") 7\n2 Some(1) abc false\n100 102 100 10 20\n"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Part 321: `Arc::downgrade(&s) as Weak<dyn Sh>`, `make(3) as Rc<dyn Sh>` and other casts of a call's `Rc<T>` /
+/// `Arc<T>` / `Weak<T>` to the unsized pointer (ureq's `Arc::downgrade(&tls) as Weak<dyn ..>`); and `T::shut(t, 1)` /
+/// `R::read(t, b)` of a `T: Tr + ?Sized` instantiated at `dyn Tr` (the prelude's `impl<R: Read + ?Sized> Read for &mut R`
+/// calls `R::read(&mut **self, ..)`, which `rd(&mut r, ..)` of an `r: &mut dyn Read` reaches)
+#[test]
+fn a_call_cast_to_an_unsized_pointer_and_a_param_path_call_at_a_dyn_instance() {
+    let source = r#"use std::cell::RefCell;
+use std::io::{BufRead, Read, Write};
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
+trait Sh { fn shut(&self, k: i32) -> i32; fn name(&self) -> String { "sh".into() } }
+struct T(i32);
+impl Sh for T { fn shut(&self, k: i32) -> i32 { self.0 + k } }
+impl Drop for T { fn drop(&mut self) { println!("drop {}", self.0); } }
+fn make(n: i32) -> Rc<T> { Rc::new(T(n)) }
+fn g<X: Sh + ?Sized>(t: &X) -> (i32, String) { (X::shut(t, 1), X::name(t)) }
+fn w<W: Write + ?Sized>(x: &mut W) { W::write_all(x, b"hi").unwrap(); W::flush(x).unwrap(); }
+fn b<B: BufRead + ?Sized>(x: &mut B) -> usize { let r = B::fill_buf(x).unwrap(); let n = r.len(); B::consume(x, n); n }
+fn it<I: Iterator<Item = u8> + ?Sized>(i: &mut I) -> Option<u8> { I::next(i) }
+fn rd<R: Read + ?Sized>(t: &mut R, b: &mut [u8]) -> usize { R::read(t, b).unwrap() }
+fn casts() {
+    let a = Rc::new(T(1)) as Rc<dyn Sh>;
+    let r = make(2);
+    let b = Rc::clone(&r) as Rc<dyn Sh>;
+    let c = make(3) as Rc<dyn Sh>;
+    let d = Arc::new([1u8, 2, 3]) as Arc<[u8]>;
+    let e = Rc::new(RefCell::new(T(4))) as Rc<RefCell<dyn Sh>>;
+    let s = Arc::new(T(5));
+    let w = Arc::downgrade(&s) as Weak<dyn Sh>;
+    let f = Some(make(6)).unwrap() as Rc<dyn Sh>;
+    let g = vec![make(7)].pop().unwrap() as Rc<dyn Sh>;
+    println!("{} {} {} {:?} {} {} {} {}", a.shut(0), b.shut(0), c.shut(0), d, e.borrow().shut(0), w.upgrade().unwrap().shut(0), f.shut(0), g.shut(0));
+    drop(s);
+    println!("{}", w.upgrade().is_none());
+}
+fn main() {
+    casts();
+    let a = T(4);
+    let d: &dyn Sh = &a;
+    let mut out: Vec<u8> = Vec::new();
+    w(&mut out as &mut dyn Write);
+    let mut src: &[u8] = b"xyz";
+    let n = b(&mut src as &mut dyn BufRead);
+    let mut v = vec![7u8, 8].into_iter();
+    let x = it(&mut v as &mut dyn Iterator<Item = u8>);
+    let mut bw: Box<dyn Write> = Box::new(Vec::<u8>::new());
+    w(&mut *bw);
+    w(&mut bw);
+    println!("{:?} {:?} {} {:?} {:?}", g(d), out, n, x, g(&a));
+    let mut s: &[u8] = &[1, 2, 3];
+    let mut r: &mut dyn Read = &mut s;
+    let mut buf = [0u8; 1];
+    let n = <&mut dyn Read as Read>::read(&mut r, &mut buf).unwrap();
+    let m = rd(r, &mut buf);
+    let k = rd(&mut r, &mut buf);
+    println!("{} {} {} {:?}", n, m, k, buf);
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0277: `U: Sh` is not satisfied for the cast)
+    let errors = check(r#"use std::sync::{Arc, Weak};
+trait Sh { fn shut(&self) -> i32; }
+struct T(i32);
+struct U;
+impl Sh for T { fn shut(&self) -> i32 { self.0 } }
+fn main() {
+    let s = Arc::new(U);
+    let w = Arc::downgrade(&s) as Weak<dyn Sh>;
+    println!("{}", w.upgrade().is_none());
+}
+"#);
+    assert!(errors.len() == 1 && errors[0].line == 8, "{errors:?}");
+    let dir = std::env::temp_dir().join(format!("zust-call-cast-dyn-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "1 2 3 [1, 2, 3] 4 5 6 7\ndrop 5\ntrue\ndrop 7\ndrop 6\ndrop 4\ndrop 3\ndrop 2\ndrop 1\n(5, \"sh\") [104, 105] 3 Some(7) (5, \"sh\")\n1 1 1 [3]\ndrop 4\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Part 321: dropck of a struct / enum with a `&'a mut` field and a `Box<dyn Read>` / `Box<dyn Fn() -> i32>` /
+/// `Rc<dyn Fn()>` / `String` field: the trait object's default `'static` bound and the owned fields hold no `'a`, so
+/// the drop at the scope's end uses no borrow (ureq's `BodyInner<'a>`, whose `OwnedReader(Box<dyn Read>)` sits beside
+/// `Reader(&'a mut dyn Read)`; E0502 before). A `dyn Fn() + 'a`, a Drop impl, or a `Box<D<'a>>` of a Drop type still
+/// keeps the borrow live
+#[test]
+fn dropck_skips_owned_and_static_trait_object_fields_beside_a_borrow() {
+    let source = r#"use std::io::Read;
+struct S<'a> { r: &'a mut Vec<u8>, b: Box<dyn Read> }
+enum E<'a> { R(&'a mut Vec<u8>), B(Box<dyn Read>) }
+struct T<'a> { r: &'a mut Vec<u8>, name: String, b: Box<i32> }
+struct U<'a> { r: &'a mut Vec<u8>, b: Vec<Box<dyn Fn() -> i32>>, c: std::rc::Rc<dyn Fn()> }
+enum F<'a> { A(&'a mut Vec<u8>), B(Box<dyn Fn()>), C(String) }
+fn main() {
+    let mut out: Vec<u8> = Vec::new();
+    let s = S { r: &mut out, b: Box::new(&[1u8][..]) };
+    s.r.push(1);
+    let mut o2: Vec<u8> = Vec::new();
+    let e = E::R(&mut o2);
+    if let E::R(v) = e { v.push(2); }
+    let mut o3: Vec<u8> = Vec::new();
+    let e3 = E::R(&mut o3);
+    match &e3 { E::R(_) => {}, E::B(_) => {} }
+    println!("{:?} {:?} {:?}", out, o2, o3);
+    let mut o4: Vec<u8> = Vec::new();
+    let t = T { r: &mut o4, name: String::from("x"), b: Box::new(4) };
+    t.r.push(*t.b as u8 + t.name.len() as u8);
+    let mut o5: Vec<u8> = Vec::new();
+    let u = U { r: &mut o5, b: vec![Box::new(|| 3)], c: std::rc::Rc::new(|| ()) };
+    u.r.push((u.b[0])() as u8);
+    (u.c)();
+    let mut o6: Vec<u8> = Vec::new();
+    let f = F::A(&mut o6);
+    if let F::A(v) = &f { let _ = v.len(); }
+    println!("{:?} {:?} {:?}", o4, o5, o6);
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0502 for each)
+    for (bad, line) in [(r#"struct U<'a> { r: &'a mut Vec<u8>, b: Box<dyn Fn() -> i32 + 'a> }
+fn main() {
+    let mut o3: Vec<u8> = Vec::new();
+    let u = U { r: &mut o3, b: Box::new(|| 3) };
+    u.r.push(1);
+    println!("{:?}", o3);
+}
+"#, 6), (r#"struct U<'a> { r: &'a mut Vec<u8>, b: Box<dyn Fn() -> i32> }
+impl Drop for U<'_> { fn drop(&mut self) { self.r.push(9); } }
+fn main() {
+    let mut o3: Vec<u8> = Vec::new();
+    let u = U { r: &mut o3, b: Box::new(|| 3) };
+    u.r.push(1);
+    println!("{:?}", o3);
+}
+"#, 7), (r#"struct D<'a>(&'a mut Vec<u8>);
+impl Drop for D<'_> { fn drop(&mut self) { self.0.push(1); } }
+struct U<'a> { r: &'a mut Vec<u8>, d: Box<dyn std::any::Any> }
+struct W<'a> { b: Box<D<'a>> }
+fn main() {
+    let mut o3: Vec<u8> = Vec::new();
+    let w = W { b: Box::new(D(&mut o3)) };
+    let _ = &w;
+    println!("{:?}", o3);
+}
+"#, 9)] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line, "{bad}\n{errors:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("zust-dropck-static-fields-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "[1] [2] []\n[5] [3] []\n");
+    std::fs::remove_dir_all(&dir).ok();
+}

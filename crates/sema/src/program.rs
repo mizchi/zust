@@ -10141,6 +10141,38 @@ impl Program {
         })
     }
 
+    /// The element type of an empty array literal, `[]` (`by_ref` None) or `&[]` / `&mut []` (Some of its
+    /// mutability), where a type parameter bound by the program's trait tr goes: the one element type among tr's impls
+    /// for arrays of length 0 or of a const parameter's, as rustc's selection takes the goal's only candidate (ureq's
+    /// `self.send(&[])` of a `data: impl AsSendBody`, whose one array impl is `impl<const N: usize> AsSendBody for
+    /// &[u8; N]`). None with no such impl, two of other element types, one of a type parameter's, or a blanket impl
+    pub fn empty_array_elem(&self, tr: &str, by_ref: Option<bool>) -> Option<Ty> {
+        if !self.traits.contains_key(tr) || self.has_user_blanket_impl(tr) {
+            return None;
+        }
+        let pats = if by_ref.is_some() { &self.ref_impl_pats } else { &self.slice_impls };
+        let mut found = None;
+        for (pt, ptr, _, _) in pats {
+            if ptr != tr {
+                continue;
+            }
+            let at = match (by_ref, *pt) {
+                (Some(m), Ty::Ref(pm, a)) if pm == m => *a,
+                (None, a) => a,
+                _ => continue,
+            };
+            let Ty::Array(e, n) = at else { continue };
+            if n != 0 && n < CONST_LEN_BASE {
+                continue;
+            }
+            if self.has_param(*e) || found.is_some_and(|f| f != *e) {
+                return None;
+            }
+            found = Some(*e);
+        }
+        found
+    }
+
     /// The primitive t implements tr by an impl of the program's (prim_impls), not one for a reference to t only
     fn prim_has(&self, t: Ty, tr: &str) -> bool {
         let k = (t, tr.to_string());
