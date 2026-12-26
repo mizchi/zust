@@ -9151,25 +9151,9 @@ fn contains_macro_token(src: &str, macro_name: &str) -> bool {
 /// Whether src may call `env!` / `option_env!` (also written `env !` or `env /* .. */ !`): the one look a file gets
 /// before expand_env
 pub fn may_use_env(src: &str) -> bool {
-    if memchr::memmem::find(src.as_bytes(), b"env").is_none() {
-        return false;
-    }
     let b = src.as_bytes();
     crate::lexer::match_indices_mm(src, "env").any(|(k, _)| {
-        let mut j = k + 3;
-        loop {
-            while j < b.len() && b[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if b[j..].starts_with(b"/*") {
-                j = src[j + 2..].find("*/").map_or(b.len(), |e| j + 2 + e + 2);
-            } else if b[j..].starts_with(b"//") {
-                j = src[j..].find('\n').map_or(b.len(), |e| j + e);
-            } else {
-                break;
-            }
-        }
-        b.get(j) == Some(&b'!')
+        b.get(crate::cfg::skip_trivia(b, k + 3)) == Some(&b'!')
     })
 }
 
@@ -9185,7 +9169,7 @@ pub fn expand_env(src: &str, cfg: &crate::cfg::CfgSet) -> Option<String> {
 
 fn expand_env_with_origins(src: &str, cfg: &crate::cfg::CfgSet, mut origins: Option<&mut ExpansionOrigins>) -> Option<String> {
     let s = src.as_bytes();
-    let toks = crate::lexer::tokenize(s);
+    let toks = crate::lexer::tokenize_shared(s);
     let t = |k: usize| -> &[u8] {
         match toks.get(k) {
             Some(&(_, a, b)) => &s[a..b],
