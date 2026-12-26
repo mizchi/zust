@@ -186,6 +186,23 @@ fn promoted_const_arrays_keep_their_bytes_and_require_static_inputs() {
 }
 
 #[test]
+fn iterator_object_item_lifetimes_follow_the_call_argument() {
+    let src = include_str!("acg/boxed_iterator_output.rs");
+    for good in [src.to_owned(), src.replace("func(line)", "whole(line)")] {
+        let ds = check_ed(&good, 2024);
+        assert!(ds.is_empty(), "{ds:?}");
+        for invalid in [
+            good.replace(" + 'a>", " + 'static>"),
+            good.replace("Token<'a>>", "Token<'static>>"),
+            good.replace("words<'a>", "words<'a, 'b>").replace("Token<'a>>", "Token<'b>>"),
+        ] {
+            let ds = check_ed(&invalid, 2024);
+            assert!(ds.iter().any(|(_, m)| m.contains("mismatched types") || m.contains("lifetime may not live long enough")), "{invalid}\n{ds:?}");
+        }
+    }
+}
+
+#[test]
 fn returned_collections_keep_loans_of_their_elements() {
     let program = |value: &str| format!(r#"
 fn f<'a>() -> Vec<&'a str> {{

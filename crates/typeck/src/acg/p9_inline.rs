@@ -76,6 +76,12 @@ impl<'p> Cx<'p> {
         }) {
             return Ok(None);
         }
+        // Resolving a lifetime inside an associated type binding (e.g.
+        // Iterator<Item = Word<'a>>) also needs the callee's region state,
+        // even when the trait itself has no lifetime parameters.
+        if matches!(sig.ret, Ty::Box(Ty::Dyn(name)) if name.contains('=') && name.contains('\'')) {
+            return Ok(None);
+        }
         // The callee's region state resolves the trait lifetimes in its result.
         if self.prog.tdb.has_trait_arg_regions && sig.regions.as_deref().is_some_and(|regions| {
             regions.slots.last().is_some_and(|slots| slots.contains(&crate::types::R_DYN_ARGS))
