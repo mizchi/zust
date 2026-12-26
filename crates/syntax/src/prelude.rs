@@ -1255,7 +1255,7 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "TakeWhile" => (ITER, &["TakeWhile"]),
         "SkipWhile" => (ITER, &["SkipWhile"]),
         "Scan" => (ITER, &["Scan"]),
-        "Chain" => (&["iter::", "io::"], &["Chain"]),
+        "Chain" => (ITER, &["Chain"]),
         "Fuse" => (ITER, &["Fuse"]),
         "Cycle" => (ITER, &["Cycle"]),
         "StepBy" => (ITER, &["StepBy"]),
@@ -1280,6 +1280,9 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "__IterRepeat" => (NO, &["Repeat"]),
         "RepeatN" => (NO, &["RepeatN"]),
         "__IterSuccessors" => (NO, &["Successors"]),
+        "__IterOnceWith" => (ITER, &["OnceWith", "once_with"]),
+        "__IterRepeatWith" => (ITER, &["RepeatWith", "repeat_with"]),
+        "__IterFromFn" => (ITER, &["FromFn", "from_fn"]),
         "__IterEmpty" => (NO, &["Empty"]),
         "__FutReady" => (NO, &["Ready"]),
         "__FutPending" => (NO, &["Pending"]),
@@ -3809,6 +3812,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if matches!(*n, "String" | "OsString") && !names.contains(&STRING_PARSE) && parsed(&mut parse_text) {
                 names.push(STRING_PARSE);
             }
+            if *n == "CString" && !names.contains(&CSTRING_PARSE) && parsed(&mut parse_text) {
+                names.push(CSTRING_PARSE);
+            }
             if *n == "bool" {
                 continue;
             }
@@ -3950,6 +3956,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if !need.contains(&BOOL_PARSE) && sc.any_at_by_part("the word bool", "bool", &whole_word("bool")) {
             need.insert(BOOL_PARSE);
         }
+    }
+    // (CString's FromStr, CSTRING_PARSE, by an item's own text above; and for a FromStr bound the crate's own text
+    // writes beside a CString of its own, `__N::<CString>()` of a `fn __N<X: FromStr>()`)
+    if need.contains("CString") && !need.contains(&CSTRING_PARSE) && sc.has_own("FromStr") && sc.crate_may_have("CString") {
+        need.insert(CSTRING_PARSE);
     }
     // (a parse into an alias of char or String, `type Letter = char;`: the alias's item names the type, and the item
     // that parses names the alias)
@@ -4748,11 +4759,40 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             if sc.has("starts_with") { need.insert("__exr_path_starts_with"); }
             if sc.has("ends_with") { need.insert("__exr_path_ends_with"); }
         }
+        // (a PathBuf's IntoIterator by reference, `for part in &path_buf`: an item that names a PathBuf and iterates
+        // by reference, or `&PathBuf` written where the program bounds by IntoIterator. Not for a program with a
+        // PathBuf (thiserror's AsDisplay of one, serde's impls) and some loop elsewhere; the crate's own PathBuf)
+        let pathbuf_iter = sc.has("PathBuf") && sc.crate_may_have("PathBuf") && {
+            let bound = sc.has("IntoIterator");
+            let key = if bound { "a PathBuf iterated or referred to" } else { "a PathBuf iterated" };
+            let finders = [memchr::memmem::Finder::new(b"in &"), memchr::memmem::Finder::new(b"into_iter")];
+            sc.any_at_by_part(key, "PathBuf", &|t, at| path_buf_iterated_at(t, at, bound, &finders))
+        };
+        if pathbuf_iter {
+            need.insert("__pathbuf_into_iter");
+        }
         if need.contains("__exr_path_cmp") || sc.has("components") || sc.has("Component") || sc.has("Components") || sc.has("path::Iter") || need.contains("__exr_path_strip_prefix")
             || sc.has("iter") && (sc.has("Path::") || sc.has("std::path") || sc.has("&Path"))
+            || pathbuf_iter
         {
             need.extend(["components", "Component", "Components", "PrefixComponent", "__PathIter", "__PathComponents", "as_os_str",
                          "iter", "DoubleEndedIterator", "next_back", "FusedIterator"]);
+            // (the Debug of Components and of a path's Iter: for a program that names them or iterates a path, not for
+            // every one that has the iterators for a Path's own methods. A path iterated: `Path::new(p).iter()`, or an
+            // `.iter()` close after a Path / PathBuf, `let p = PathBuf::from(..); println!("{:?}", p.iter())`)
+            if sc.has("components") || sc.has("Components") || sc.has("path::Iter")
+                || sc.has("iter()") && ((sc.has("Path::") || sc.has("&Path"))
+                    || sc.crate_may_have("Path") && {
+                        // (the crate's own: a dependency's Path, serde's impls, is not formatted so)
+                        let iter = memchr::memmem::Finder::new(b".iter()");
+                        sc.any_at_by_part("a path iterated", "Path", &|t, at| {
+                            let b = t.as_bytes();
+                            iter.find(&b[at..(at + 160).min(b.len())]).is_some()
+                        })
+                    })
+            {
+                need.insert("__path_iter_debug");
+            }
         }
     }
     if sc.has("NonZero") {
@@ -5599,7 +5639,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (`io::repeat(byte)`: its reader, IoRepeat, not Iterator's `repeat`. Asked of the items' names first: a search of
     // the text for a word it does not have looks at every place of the word's rarest letter)
-    if need.contains("repeat") && sc.has("io") && sc.any("io_repeat", &|src| crate::lexer::may_have_module_function(src, "io", "repeat") && has_module_function(src, b"io", b"repeat")) {
+    // (and `io::Repeat` written as a type, ast_types' IoRepeat: looked for only where an item names `Repeat`, as
+    // written: the selection takes `Repeat` out of `need` without an `iter::`)
+    if (need.contains("repeat") && sc.has("io") && sc.any("io_repeat", &|src| crate::lexer::may_have_module_function(src, "io", "repeat") && has_module_function(src, b"io", b"repeat")))
+        || written.contains("Repeat") && sc.has("io::Repeat")
+    {
         need.extend(["__exr_io_repeat", "IoRepeat", "Read", "read", "IoError", "Result"]);
     }
     let env_path = sc.has("env::");
@@ -5641,6 +5685,24 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if sc.has("iter::") && (sc.has("Once") || sc.has("__I1")) {
         if sc.has("__I1") { need.insert("__I1"); }
         need.extend(["__IterOnce", "Iterator", "next"]);
+    }
+    // (`ascii::EscapeDefault` written as a type: the prelude's AsciiEscape (ast_types). The text looked for only
+    // where an item names one: each pattern a source lacks is a search of all of it, and this runs for every program)
+    if written.contains("__AsciiEscDef") || written.contains("EscapeDefault") && sc.has("ascii::EscapeDefault") {
+        need.extend(["AsciiEscape", "Iterator", "next"]);
+    }
+    // (the len of a Take of iter::repeat, std's ExactSizeIterator: for a program that takes from one and asks a len)
+    if written.contains("repeat") && written.contains("take") && written.contains("len") {
+        need.insert("__take_repeat_len");
+    }
+    // (`iter::RepeatWith<F>` / `OnceWith<F>` / `FromFn<F>` written as types: the prelude's (ast_types), with no
+    // constructor call written. Only where an item names one)
+    if ["RepeatWith", "OnceWith", "FromFn"].iter().any(|w| written.contains(w)) && sc.has("iter::") {
+        for (w, owner) in [("RepeatWith", "__IterRepeatWith"), ("OnceWith", "__IterOnceWith"), ("FromFn", "__IterFromFn")] {
+            if written.contains(w) && sc.any(w, &|src| names_word(src, w)) {
+                need.extend([owner, "Iterator", "next"]);
+            }
+        }
     }
     if sc.has("iter::") && (sc.has("repeat") || sc.has("once") || sc.has("empty") || sc.has("successors") || sc.has("from_fn")) {
         need.extend(["Iterator", "next"]);
@@ -5789,10 +5851,17 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("Read") && (need.contains(BYTES_CALL) || need.contains("Bytes")) {
         need.insert("IoBytes");
     }
-    // (Read's `chain(next)` and the IoChain it makes: beside a `chain`, which Iterator's is too, and an io path, as for
-    // `take` below (tar's `data.chain(io::repeat(0).take(1))`))
-    if need.contains("Read") && need.contains("chain") && sc.has("io::") {
-        need.insert("IoChain");
+    // (io's Lines / Bytes / Chain named by their paths, `io::Lines<&[u8]>`: the prelude's types and their traits.
+    // Looked for only where an item names the type)
+    for (name, path, owner, tr) in [("Lines", "io::Lines", "IoLines", "BufRead"), ("Bytes", "io::Bytes", "IoBytes", "Read"), ("Chain", "io::Chain", "__IoChain", "Read")] {
+        if written.contains(name) && sc.has(path) {
+            need.extend([owner, tr, "Iterator", "next"]);
+        }
+    }
+    // (io::Bytes' Debug, std's derived one: where the crate's own text reads bytes or names Bytes, not a dependency's
+    // io::Bytes alone, serde_json's IoRead in a crate's dependencies' part)
+    if need.contains("IoBytes") && (sc.crate_may_have("Bytes") || sc.crate_may_have("bytes")) {
+        need.insert("__io_bytes_debug");
     }
     // (Read's `take(limit)` and the __IoTake it makes: only beside a `take`, which Iterator's and Option's are too,
     // and an io path, which std's Read is named through: not for a `Perm::Read` variant beside an iterator's take)
@@ -6145,6 +6214,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     {
         need.extend(["__iter_default", "default"]);
     }
+    // (std's Default of the lazy cells, `T::default` their function: with trait Default's declaration)
+    let lazy_default = (need.contains("LazyCell") || need.contains("LazyLock"))
+        && (need.contains("Default") || need.contains("default"));
+    if lazy_default {
+        need.extend(["Default", "default", "__lazy_default"]);
+    }
     let lock_default = (need.contains("Mutex") || need.contains("RwLock"))
         && (need.contains("Default") || need.contains("default"));
     if lock_default {
@@ -6177,7 +6252,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         || need.contains("Reverse") || need.contains("SipHasher") || weak_default || lock_default || dyn_cmp_super;
     // (the gates that keep `trait Default`'s declaration without a comparison impl of the program's, and so whether
     // the prelude holds it: an impl of Default of the prelude's own needs it)
-    let default_exc = refcell_default || random_state_default || rc_default || repeat_n_default;
+    let default_exc = refcell_default || random_state_default || rc_default || repeat_n_default || lazy_default;
     let default_decl = cmp_impl || default_exc;
     let mut op_impls: Vec<&str> = user_impls.iter().map(String::as_str).filter(|t| OP_TRAITS.contains(t)).collect();
     // Generic operators need their trait declarations to type-check an operation without a concrete implementation.
@@ -6407,6 +6482,34 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 need.insert(gate);
             }
         }
+        cmp_impl = true;
+    }
+    // (String's TryFrom of bytes / of a CString, for a program that converts to a String so: one that names
+    // `String::try_from`, a try_into to a String or a TryFrom bound of the source type. Not for every program with a
+    // TryFrom and a String: zerocopy-derive's repr parsing (its generic `T::try_from(u)` of its own impls) then freed a
+    // bad pointer in its proc-macro worker)
+    if ["try_from", "try_into", "TryFrom", "TryInto"].iter().any(|n| need.contains(n)) && sc.has("String") {
+        let named = sc.has("String::try_from")
+            || sc.has("String as TryFrom")
+            || sc.has("String as std::convert::TryFrom")
+            || sc.any_pre("try_into_string", &["try_into"], &has_try_into_string);
+        // (a TryFrom bound of the source type, by any of its paths: none without a `TryFrom<` at all)
+        let bound = |sc: &mut PreludeScan, paths: &[&str]| sc.has("TryFrom<") && paths.iter().any(|p| sc.has(p));
+        const BYTES: &[&str] = &["TryFrom<Vec<u8>>", "TryFrom<vec::Vec<u8>>", "TryFrom<std::vec::Vec<u8>>", "TryFrom<alloc::vec::Vec<u8>>"];
+        const CSTRING: &[&str] = &["TryFrom<CString>", "TryFrom<ffi::CString>", "TryFrom<std::ffi::CString>", "TryFrom<alloc::ffi::CString>"];
+        if named || bound(&mut sc, BYTES) {
+            need.extend(["__string_try_from_bytes", "FromUtf8Error", "from_utf8"]);
+        }
+        if need.contains("CString") && (named || bound(&mut sc, CSTRING)) {
+            need.extend(["__string_try_from_cstring", "IntoStringError", "into_string"]);
+        }
+    }
+    // (a path's Components compared, sorted or kept in a BTreeMap: their comparisons, with the traits' declarations)
+    if need.contains("Components")
+        && (sc.has("components") || sc.has("Components"))
+        && (cow_cmp(&mut sc) || ["<", ">", "cmp", "sort", "Ord", "BTree", "max", "min", "Eq"].iter().any(|t| sc.has(t)))
+    {
+        need.extend(["__components_cmp", "partial_cmp", "cmp", "eq", "__exr_ord_i32", "__exr_pord_code", "Ordering"]);
         cmp_impl = true;
     }
     let cow_from = ["From", "from", "Into", "into"].iter().any(|n| need.contains(n));
@@ -6657,6 +6760,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     let mut as_mut_gate = false;
     // (whether the program writes `thread` / `Layout`: asked once one of the functions below is wanted)
     let mut thread_text: Option<bool> = None;
+    let mut read_in_scope: Option<bool> = None;
     // (the text the gates of the prelude's methods of common names look for, below: `Option<`, `IntoIter`, a `&mut
     // str`, `CString`, `Weak`, NonNull's `addr`. Each looked for once)
     let mut member_text: [Option<bool>; 6] = [None; 6];
@@ -7143,6 +7247,19 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 } {
                     continue;
                 }
+                // (io::Read's `chain` only for a program that has Read in scope or names it. Beside another trait's
+                // `chain`, a program's own or a dependency's, a `.chain(..)` is told apart by the traits in scope, as by
+                // rustc's probe: h2's `(&mut buf).chain(..)` of a Cursor under bytes' Buf alone is Buf::chain, not Read's
+                // nor tokio's AsyncReadExt::chain (the buf_chain tests))
+                if name.as_deref() == Some("chain") && {
+                    let hd = &items()[h as usize].0;
+                    hd.kind == ItemKind::TraitHeader
+                        && hd.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).skip_while(|&w| w != "trait").nth(1) == Some("Read")
+                } && !*read_in_scope.get_or_insert_with(|| {
+                    sc.any_pre("io_read_in_scope", &["Read", "io::prelude", "io::*", "prelude::*"], &has_io_read_in_scope)
+                }) {
+                    continue;
+                }
                 // (but ExactSizeIterator's own declaration for the ranges' `len`, whose impls are taken alone)
                 if !iter_lib && is_iterator_trait(h as usize) && !(range_len && gated_trait(h as usize) == Some("ExactSizeIterator")) {
                     continue;
@@ -7178,7 +7295,6 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     if !wanted
                         || (tn == "Read" && name.as_deref() == Some("bytes") && !need.contains("IoBytes"))
                         || (tn == "Read" && name.as_deref() == Some("take") && !need.contains("__IoTake"))
-                        || (tn == "Read" && name.as_deref() == Some("chain") && !need.contains("IoChain"))
                     {
                         continue;
                     }
@@ -8143,6 +8259,70 @@ fn selects_as_str_for_str_methods_of_strings_the_source_never_names() {
     let source = "fn main() { let a = std::env::args().nth(0).unwrap(); std::process::exit(a.trim().len() as i32); }";
     let items = crate::lexer::split(source).unwrap();
     assert!(select(source, &items).contains("fn as_str"), "{source}");
+}
+
+/// Whether the `PathBuf` at `at` of t is iterated by reference close after it, `let p = PathBuf::from(..); for part in
+/// &p` (or `(&p).into_iter()`), or (with `bound`, an IntoIterator in the program) is a reference's type: `&PathBuf`,
+/// `&'a PathBuf`, `&'static std::path::PathBuf`
+fn path_buf_iterated_at(t: &str, at: usize, bound: bool, finders: &[memchr::memmem::Finder; 2]) -> bool {
+    let b = t.as_bytes();
+    let near = &b[at..(at + 160).min(b.len())];
+    if finders.iter().any(|f| f.find(near).is_some()) {
+        return true;
+    }
+    if !bound {
+        return false;
+    }
+    // (the path before the name, `std::path::`, and then a lifetime, `'static `)
+    let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_';
+    let mut i = at;
+    while i > 0 && (word(&b[i - 1]) || b[i - 1] == b':') {
+        i -= 1;
+    }
+    let before = b[..i].trim_ascii_end();
+    let mut j = before.len();
+    while j > 0 && word(&before[j - 1]) {
+        j -= 1;
+    }
+    let before = match before[..j].strip_suffix(b"'") {
+        Some(rest) => rest.trim_ascii_end(),
+        None => before,
+    };
+    before.ends_with(b"&")
+}
+
+/// Whether std's io::Read is in scope or named: `io::Read` (`use std::io::Read`, `R: std::io::Read`), a `use`
+/// of it with others (`use std::io::{self, Read}`) or of io's prelude or all of io. (Not tokio's `io::ReadBuf`)
+fn has_io_read_in_scope(src: &str) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let ends_word = |at: usize| !src.as_bytes().get(at).is_some_and(word);
+    src.contains("io::prelude")
+        || src.contains("io::*")
+        || crate::lexer::match_indices_mm(src, "io::Read").any(|(at, n)| ends_word(at + n.len()))
+        || crate::lexer::match_indices_mm(src, "io::{").any(|(at, _)| {
+            // (`use std::io::{self, Read}`, and `use std::io::{self, prelude::*}`)
+            let list = &src[at..at + src[at..].find('}').unwrap_or(src.len() - at)];
+            list.contains("prelude::*") || crate::lexer::match_indices_mm(list, "Read").any(|(i, n)| {
+                !list.as_bytes()[..i].last().is_some_and(word) && !list.as_bytes().get(i + n.len()).is_some_and(word)
+            })
+        })
+}
+
+/// Whether a `try_into` converts to a String, its statement naming the String (`let s: String = v.try_into()?`,
+/// `let r: Result<String, _> = c.try_into()`). (Not zerocopy-derive's `try_into_safe`)
+fn has_try_into_string(src: &str) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    crate::lexer::match_indices_mm(src, "try_into").any(|(at, n)| {
+        if src.as_bytes()[..at].last().is_some_and(word) || src.as_bytes().get(at + n.len()).is_some_and(word) {
+            return false;
+        }
+        // (the statement before it, spaces aside, only when it names a String at all)
+        let stmt = &src[src[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1)..at];
+        stmt.contains("String") && {
+            let stmt: String = stmt.split_whitespace().collect();
+            stmt.contains(":String") || stmt.contains("Result<String")
+        }
+    })
 }
 
 /// Whether an array is written as the argument of a `.chain(..)` / `.zip(..)` (x509-cert's `find(s, b).chain([s.len()])`):

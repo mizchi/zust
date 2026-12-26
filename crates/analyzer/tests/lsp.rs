@@ -195,6 +195,10 @@ fn nav(budget: usize, dir: &str) {
     let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(dir);
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("src")).unwrap();
+    // Exercise the shared name index as well as the reload path.
+    for i in 0..18 {
+        std::fs::write(root.join(format!("src/other{i}.rs")), "pub struct Unrelated;\n").unwrap();
+    }
     std::fs::write(root.join("src/geom.rs"), "pub struct Point { pub x: f64 }\nimpl Point {\n    pub fn new() -> Point { Point { x: 0.0 } }\n    pub fn norm(&self) -> f64 { self.x }\n}\npub fn norm() {}\n").unwrap();
     let uri_root = format!("file://{}", root.display());
     let mut srv = Server::new();
@@ -247,8 +251,13 @@ fn nav(budget: usize, dir: &str) {
         let method = line.map(|n| format!("{}pub fn norm(&self) {{}}", "\n".repeat(n))).unwrap_or_default();
         std::fs::write(&geom, format!("pub struct Point; impl Point {{ pub fn new() -> Point {{ Point }} {method} }}")).unwrap();
         let expected = line.map(|l| at("geom.rs", l as u64, 7)).into_iter().collect::<Vec<_>>();
+        let mut locations = expected.clone();
+        if line.is_some() {
+            locations.push(at("main.rs", 4, 14));
+        }
         for _ in 0..2 {
             assert_eq!(ask("textDocument/definition", 4, 14), expected);
+            assert_eq!(ask("textDocument/references", 4, 14), locations);
         }
     }
 }

@@ -2114,7 +2114,12 @@ pub(crate) fn std_renames_edits(
     let has_bt_entry = has("btree_map") && (has("Entry") || has("IterMut") || has("RangeMut"));
     let has_env = has("env") && (has("vars_os") || has("var_os"));
     let has_iter_once = has("Once") && has("iter");
-    if !has_atomic && !has_mpsc && !has_fmt_write && !has_bt_entry && !has_env && !has_iter_once {
+    let others = has_atomic || has_mpsc || has_fmt_write || has_bt_entry || has_env || has_iter_once;
+    // (ascii's EscapeDefault, for a bare name a `use` imports: a path `ascii::EscapeDefault` is ast_types'. Where
+    // another rename goes on, asked of the `use`s, which those read anyway, below: not of the whole text, a search of
+    // all of it for a word it does not have at every build. Else of the text)
+    let ascii_text = !others && has("EscapeDefault") && has("ascii");
+    if !others && !ascii_text {
         return None;
     }
     let is_id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -2150,7 +2155,11 @@ pub(crate) fn std_renames_edits(
     });
     let mut renamed: Vec<(u32, u8)> = vec![];
     for (ri, &(m, name, to)) in STD_RENAMES.iter().enumerate() {
-        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, "iter" => has_iter_once, _ => has_mpsc })
+        let ascii_import = || {
+            let escape = memchr::memmem::Finder::new(b"EscapeDefault");
+            use_texts().iter().any(|u| escape.find(u.as_bytes()).is_some() && u.contains("ascii"))
+        };
+        if !(match m { "atomic" => has_atomic, "fmt" => has_fmt_write, "btree_map" => has_bt_entry, "env" => has_env, "iter" => has_iter_once, "ascii" => ascii_text || ascii_import(), _ => has_mpsc })
             || !has(name)
         {
             continue;

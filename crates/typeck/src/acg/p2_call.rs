@@ -3115,7 +3115,7 @@ impl Cx<'_> {
         if matches!(method.as_str(), "chain" | "bytes" | "take") && gargs.is_empty()
             && self.explicit_trait.as_ref().is_none_or(|(m, tr)| m != method || tr == "Read")
             && match method.as_str() {
-                "chain" => self.prog.struct_index.contains_key("IoChain"),
+                "chain" => self.prog.struct_index.contains_key("__IoChain"),
                 "bytes" => self.prog.struct_index.contains_key("IoBytes"),
                 _ => self.prog.index.contains_key("__exr_read_take"),
             }

@@ -1242,6 +1242,9 @@ pub struct Options {
     pub time: bool,
     /// minclif の代わりのバックエンド (Cranelift: crate::clif_backend::compile)
     pub backend: Option<Backend>,
+    /// Prefer minclif on x86-64 development builds, with the supplied
+    /// backend for functions that require SIMD.
+    pub prefer_minclif: bool,
     /// `#[cfg(feature = "..")]` で真になる feature (1 つのクレートのビルド。ワークスペースはクレートごとに CrateSpec が持つ)
     pub features: Vec<String>,
     /// The target (`--target`, x86-64 Linux by default): what `#[cfg(..)]` sees, and part of every cache key
@@ -1273,9 +1276,13 @@ pub type ModuleArchiveLinker = fn(&mut Vec<ModuleFunction>, &[ModuleData], &[Str
 
 impl Default for Options {
     fn default() -> Self {
-        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, workspace_output_root: None, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, module_archive_linker: None, component_module_writer: None, edition: 2021, cfgs: vec![], test: false, exits_after: false }
+        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, workspace_output_root: None, time: false, backend: None, prefer_minclif: false, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, module_archive_linker: None, component_module_writer: None, edition: 2021, cfgs: vec![], test: false, exits_after: false }
     }
 }
+
+// Separate cache identity for mixed x86-64 code. Both pure backends
+// keep their existing IDs, as do wasm targets.
+const MIXED_X86: u8 = 0x80;
 
 impl Options {
     /// Links objs into the executable out: the host's linker, or for another architecture its C compiler driver
@@ -1288,13 +1295,16 @@ impl Options {
         }
     }
 
-    /// The backend and target in a cache key: bit 0 the backend (Cranelift 1, minclif 0), the target above it
-    /// (x86-64 Linux 0, so its keys are as they were). wasm keeps 2 / 3
+    /// Cache identities for the pure native backends (bit 0, target above it),
+    /// mixed x86-64 development code (MIXED_X86), and wasm (2 / 3).
     pub fn backend_id(&self) -> u8 {
         // (wasm: the address checks are part of the code, so a build without them (ZUSTC_WASM_NO_ADDR_CHECK, for
         // measuring) has its own cache entries)
         if self.module_writer.is_some() {
             return if std::env::var_os("ZUSTC_WASM_NO_ADDR_CHECK").is_some() { 3 } else { 2 };
+        }
+        if self.prefer_minclif && !self.opt && self.backend.is_some() && self.target == crate::target::Target::X86_64Linux {
+            return MIXED_X86;
         }
         self.backend.is_some() as u8 | self.target.id() << 2
     }
@@ -1595,6 +1605,18 @@ pub struct Session {
     deferred: Vec<Box<dyn Send>>,
 }
 
+/// Checking and building can select different dependency bodies. Keep
+/// the front's dependency record and ordered summary keys with their
+/// preparation, even when prefetching before the session enters check mode.
+/// The keyed program cache and the summaries themselves are still shared.
+fn analysis_record(spec: &std::path::Path, extension: &str) -> std::path::PathBuf {
+    if spec.extension().is_some_and(|ext| ext == "check-pspec") {
+        spec.with_extension(format!("check-{extension}"))
+    } else {
+        spec.with_extension(extension)
+    }
+}
+
 /// What a workspace crate's analysis reads of its last build's, read on threads before it starts (Session::
 /// prefetch_for_analysis): the record of its preparation (spec_path), its program (prog_prefetch), its summaries
 /// (sum_prefetch)
@@ -1676,6 +1698,42 @@ impl Session {
             return Ok(0);
         }
         self.save_cache_keep(path)
+    }
+
+    /// A standalone build exits after writing the cache, so entries
+    /// read directly from disk need not be copied into the session.
+    pub fn finish_standalone_build(&mut self, path: &std::path::Path) -> Result<usize, String> {
+        if self.opts.no_cache {
+            return Ok(0);
+        }
+        let budget = self.disk.append_budget();
+        if budget > 0 && self.used.len() >= self.disk.len() / 2 && self.fresh.len() <= budget / 9 {
+            // The CLI exits after this build. It only has to save entries
+            // changed in this invocation, without copying old blobs.
+            let mut refs = vec![];
+            let mut bytes = 10usize;
+            for &k in &self.fresh {
+                if let Some(v) = self.mem.get(&k) {
+                    bytes += 18 + v.len();
+                    if bytes > budget {
+                        break;
+                    }
+                    refs.push((k, v.as_slice()));
+                }
+            }
+            if bytes <= budget {
+                if refs.is_empty() {
+                    return Ok(0);
+                }
+                return crate::build_cache::BuildCache::append(path, &refs);
+            }
+        }
+        let mut keys: Vec<Key> = self.used.iter().copied().collect();
+        keys.sort_unstable();
+        let mut refs: Vec<(Key, &[u8])> = keys.into_iter()
+            .filter_map(|k| Some((k, self.mem.get(&k).map(|v| &v[..]).or_else(|| self.disk.get(k))?)))
+            .collect();
+        crate::build_cache::BuildCache::save_compact(path, &mut refs)
     }
 
     /// 今回使ったエントリだけを書く
@@ -1771,14 +1829,15 @@ impl Session {
     }
 
     fn get(&mut self, k: Key) -> Option<Vec<u8>> {
+        self.get_bytes(k).map(|v| v.to_vec())
+    }
+
+    fn get_bytes(&mut self, k: Key) -> Option<&[u8]> {
         if self.opts.no_cache {
             return None;
         }
         self.used.insert(k);
-        match self.mem.get(&k) {
-            Some(v) => Some(v.clone()),
-            None => self.disk.get(k).or_else(|| self.disk_check.get(k)).map(|v| v.to_vec()),
-        }
+        self.mem.get(&k).map(|v| v.as_slice()).or_else(|| self.disk.get(k)).or_else(|| self.disk_check.get(k))
     }
 
     fn put(&mut self, k: Key, v: Vec<u8>) {
@@ -1933,7 +1992,7 @@ impl Session {
         let record = std::env::var_os("ZUSTC_NO_PREP_SPEC").is_none().then(|| spawn_record_read(path.clone()));
         let prog = (!self.opts.no_cache && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() && std::env::var_os("ZUSTC_NO_PROG_PREFETCH").is_none())
             .then(|| spawn_program_read(path.with_extension("prog"))).flatten();
-        let sums = self.sums_prefetched().then(|| self.prefetch_summaries(path.with_extension("sum-keys")));
+        let sums = self.sums_prefetched().then(|| self.prefetch_summaries(analysis_record(&path, "sum-keys")));
         self.spec_prefetch = Some(Prefetch { path, record, prog, sums });
     }
 
@@ -1981,7 +2040,7 @@ impl Session {
             self.prog_path = Some(p);
         }
         // (the summaries of the keys the last analysis read, decoded beside the front)
-        let keys_path = path.with_extension("sum-keys");
+        let keys_path = analysis_record(&path, "sum-keys");
         if self.sums_prefetched() {
             self.sum_prefetch = Some(pre_sums.take().unwrap_or_else(|| self.prefetch_summaries(keys_path.clone())));
             self.sum_keys_path = Some(keys_path);
@@ -1989,7 +2048,7 @@ impl Session {
         // (what was read and is not taken)
         (Prefetch { path: path.clone(), record: None, prog: pre_prog, sums: pre_sums }).join(self);
         // (what the front keeps of the dependencies' part: `<name>.front-deps`, read once)
-        let deps_path = path.with_extension("front-deps");
+        let deps_path = analysis_record(&path, "front-deps");
         self.sel.deps.on = true;
         self.sel.deps.compiler = self.cid;
         self.sel.deps.kept.clear();
@@ -7113,9 +7172,12 @@ impl Session {
             eprintln!("refs memo of {}: disk {}, kept {}, missed {missed}, items {}", self.ctx.lib.as_deref().unwrap_or("-"), disk_key.is_some(), memo.as_ref().map_or(0, |m| m.1.len()), prog.item_of.len());
         }
         match (memo, disk_key) {
-            // (written again when an item's refs were made or one kept is no item's now)
+            // On small edits the packed base still provides almost all
+            // lookups. Leave that table in place, recomputing a miss by
+            // item hash, instead of serializing the entire table each time.
             (Some((_, rest)), Some(k)) => {
-                if missed > 0 || rest.len() > 0 {
+                let changed = missed + rest.len();
+                if changed > 0 && (self.disk.append_budget() == 0 || changed > first_of.len() / 16) {
                     self.put(k, encode_refs_memo(&first_of, [&refs, &srefs, &crefs]));
                 }
             }
@@ -24336,7 +24398,12 @@ impl Session {
             if ii < pf && !a.prog.capture_migration_lints.is_empty() {
                 h.add(&a.prog.capture_migration_lints);
             }
-            if ii < pf && !a.prog.deny_unused_alloc.is_empty() {
+            // unused_allocation only diagnoses a method on a Box::new
+            // expression. Moving a lint scope below an unrelated edit
+            // must not invalidate every instantiated dependency body.
+            if ii < pf && !a.prog.deny_unused_alloc.is_empty()
+                && (inlines || item_names("new") || consts_name("new"))
+            {
                 h.add(&a.prog.deny_unused_alloc);
             }
             if ii < pf && !a.prog.unsafe_op_lints.is_empty() {
@@ -24948,11 +25015,35 @@ fn lint_attrs(text: &str, n: &str) -> Vec<(usize, usize, u8, u8)> {
 }
 
 fn lint_attrs_in_group(text: &str, n: &str, group: &str) -> Vec<(usize, usize, u8, u8)> {
+    let mut out = vec![];
+    visit_lint_attrs(text, |a| {
+        if let Some(scope) = a.scope(text, n, group) {
+            out.push(scope);
+        }
+    });
+    out
+}
+
+struct LintAttribute {
+    at: usize,
+    after: usize,
+    outer: bool,
+    attr: String,
+}
+
+impl LintAttribute {
+    fn scope(&self, text: &str, name: &str, group: &str) -> Option<(usize, usize, u8, u8)> {
+        let (level, names) = lint_attr_in_group(&self.attr, name, group)?;
+        let end = if self.outer { text.len() } else { scope_end(text.as_bytes(), self.after) };
+        Some((self.at, end, level, names))
+    }
+}
+
+fn visit_lint_attrs(text: &str, mut visit: impl FnMut(LintAttribute)) {
     let b = text.as_bytes();
     // Attributes commonly precede a long function body. A literal
     // or comment may hide the last hash, but cannot add a later one.
-    let Some(last) = memchr::memrchr(b'#', b) else { return Vec::new() };
-    let mut out = vec![];
+    let Some(last) = memchr::memrchr(b'#', b) else { return };
     let (mut i, mut outer) = (0, true);
     while i <= last {
         // (a literal ends the item's own attributes; a comment does not)
@@ -24970,11 +25061,10 @@ fn lint_attrs_in_group(text: &str, n: &str, group: &str) -> Vec<(usize, usize, u
         let Some(close) = attr_close(b, at + 1) else { break };
         i = close + 1;
         let attr: String = text[at + 2..close].chars().filter(|c| !c.is_whitespace()).collect();
-        if let Some((level, names)) = lint_attr_in_group(&attr, n, group) {
-            out.push((at, if outer { b.len() } else { scope_end(b, i) }, level, names));
+        if lint_arguments(&attr).is_some() {
+            visit(LintAttribute { at, after: i, outer, attr });
         }
     }
-    out
 }
 
 /// The opening bracket of an attribute at `#` and whether the attribute is inner.
@@ -25063,14 +25153,19 @@ fn names_lint_raising(text: &str, n: &str) -> bool {
     })
 }
 
-fn lint_attr_in_group(attr: &str, n: &str, group: &str) -> Option<(u8, u8)> {
+fn lint_arguments(attr: &str) -> Option<(&str, &str)> {
     let (name, rest) = attr.split_once('(')?;
     let name = name.strip_prefix("r#").unwrap_or(name);
     if !matches!(name, "allow" | "expect" | "warn" | "deny" | "forbid") {
         return None;
     }
+    Some((name, rest.strip_suffix(')')?))
+}
+
+fn lint_attr_in_group(attr: &str, n: &str, group: &str) -> Option<(u8, u8)> {
+    let (name, rest) = lint_arguments(attr)?;
     // A reason is a separate meta item and its string can contain arbitrary commas.
-    let lints: Vec<&str> = attr_entries(rest.strip_suffix(')')?).into_iter()
+    let lints: Vec<&str> = attr_entries(rest).into_iter()
         .map(|lint| lint.strip_prefix("r#").unwrap_or(lint))
         .filter(|lint| *lint == n || *lint == group || *lint == "warnings")
         .collect();
@@ -25104,7 +25199,17 @@ fn lint_source_scopes_in(src: &str, name: &str, group: &str) -> Option<Vec<crate
     lint_scopes_with_items(src, name, group, &LintItems::new())
 }
 
-type LintItems = std::cell::OnceCell<Option<(Vec<SrcItem>, Vec<usize>)>>;
+// A dependency interface can be one large module. Many lint groups
+// inspect the same module, so scan its attributes at most once. Leave
+// the lint-specific matching and scope calculation lazy.
+struct LintItem {
+    start: usize,
+    end: usize,
+    inner: bool,
+    attrs: std::cell::OnceCell<Vec<LintAttribute>>,
+}
+
+type LintItems = std::cell::OnceCell<Option<(Vec<LintItem>, Vec<usize>)>>;
 
 // Each input has different offsets. Keep its index local to the
 // analysis, also for groups that need the whole source as a fallback.
@@ -25123,7 +25228,13 @@ fn lint_scopes_with_items(src: &str, name: &str, group: &str, index: &LintItems)
         return Some(vec![]);
     }
     let (items, lines) = index.get_or_init(|| {
-        Some((crate::lexer::split(src).ok()?, crate::session::line_starts(src)))
+        let items = crate::lexer::split(src).ok()?.into_iter().map(|item| LintItem {
+            start: item.start,
+            end: item.end,
+            inner: item.kind == crate::lexer::ItemKind::InnerAttr,
+            attrs: std::cell::OnceCell::new(),
+        }).collect();
+        Some((items, crate::session::line_starts(src)))
     }).as_ref()?;
     let position = |offset| {
         let line = lines.partition_point(|&start| start <= offset);
@@ -25135,7 +25246,7 @@ fn lint_scopes_with_items(src: &str, name: &str, group: &str, index: &LintItems)
         if !text.contains(name) && !text.contains("warnings") && (group.is_empty() || !text.contains(group)) {
             continue;
         }
-        if item.kind == crate::lexer::ItemKind::InnerAttr {
+        if item.inner {
             if let Some((open, true)) = attribute_open(text.as_bytes(), 0)
                 && let Some(close) = attr_close(text.as_bytes(), open)
             {
@@ -25145,12 +25256,49 @@ fn lint_scopes_with_items(src: &str, name: &str, group: &str, index: &LintItems)
                 }
             }
         } else {
-            scopes.extend(lint_attrs_in_group(text, name, group).into_iter().map(|(start, end, level, names)| {
+            let attrs = item.attrs.get_or_init(|| {
+                let mut attrs = vec![];
+                visit_lint_attrs(text, |a| attrs.push(a));
+                attrs
+            });
+            scopes.extend(attrs.iter().filter_map(|a| a.scope(text, name, group)).map(|(start, end, level, names)| {
                 (position(item.start + start), position(item.start + end), level, names)
             }));
         }
     }
     Some(scopes)
+}
+
+#[test]
+fn indexed_lint_attributes_keep_scopes_across_groups() {
+    let src = r##"pub mod dep {
+    // #[deny(warnings)]
+    #[doc = "#[forbid(unused_variables)]"]
+    #[r#allow(unused, reason = "x, ]")]
+    pub fn f() {
+        let s = "#[warn(warnings)]";
+        /* 🐈 */ #[deny(non_snake_case)] let Name = 0;
+        #[forbid(r#unused_variables)] let x = 0;
+    }
+    #[warn(warnings)]
+    pub fn g() {}
+}"##;
+    let index = LintItems::new();
+    for (name, group, expected) in [
+        ("unused_variables", "unused", vec![(0, 1), (2, 1), (0, 6)]),
+        ("non_snake_case", "nonstandard_style", vec![(1, 1), (0, 6)]),
+        ("unused_imports", "unused", vec![(0, 1), (0, 6)]),
+    ] {
+        let scopes = lint_scopes_with_items(src, name, group, &index).unwrap();
+        assert_eq!(scopes.iter().map(|s| (s.2, s.3)).collect::<Vec<_>>(), expected);
+        let pos = |i| {
+            let prefix = &src[..i];
+            (prefix.lines().count() as u32, prefix.rsplit('\n').next().unwrap().chars().count() as u32)
+        };
+        let direct = lint_attrs_in_group(src, name, group).into_iter()
+            .map(|(start, end, level, names)| (pos(start), pos(end), level, names)).collect::<Vec<_>>();
+        assert_eq!(scopes, direct);
+    }
 }
 
 /// A workspace crate's source as ws_source makes it: the crate's own lines, then its dependencies' interfaces, each a

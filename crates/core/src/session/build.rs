@@ -71,7 +71,7 @@ pub(super) fn lower_blob(a: &Analysis, c: acg::Compiled, req: Vec<u32>) -> R<(Bl
         let (code, relocs) = assemble_naked(&body.text, &body.symbols)?;
         return Ok((c.into_blob(code, relocs, vec![])?, req));
     }
-    let (code, relocs, traps) = crate::lower::lower(&c.rec, &c.late, a.prog.opt, a.cl)?;
+    let (code, relocs, traps) = crate::lower::lower_with_preference(&c.rec, &c.late, a.prog.opt, a.cl, a.backend_id == super::MIXED_X86)?;
     let mut code = code;
     let mut relocs = relocs;
     let mut traps = traps;
@@ -281,16 +281,13 @@ impl Session {
         if a.target.is_aarch64() && a.cl.is_none() {
             return Err(format!("the minclif backend writes x86-64 only (use the Cranelift backend for {})", a.target.triple()));
         }
-        // A format call can reach every fmt impl by name. Follow the prelude's
-        // implementations through relocations and vtables instead, so a Display
-        // call alone doesn't compile the Unicode tables for Debug.
-        let prelude_fmt = |i: usize| {
-            a.prog.item_of[i].is_some_and(|ii| ii >= a.prog.prelude_from)
-                && matches!(a.prog.sigs[i].impl_trait.as_deref(), Some("Display" | "Debug"))
-        };
+        // The prelude contains many unrelated methods with the same
+        // name. Follow actual calls, vtables and data references to them
+        // below. Keep the source-level reach for diagnostics on user code.
+        let prelude = |i: usize| a.prog.item_of[i].is_some_and(|ii| ii >= a.prog.prelude_from);
         let mut live = a.prog.reachable(&a.refs);
         for (i, seen) in live.iter_mut().enumerate() {
-            if *seen && prelude_fmt(i) {
+            if *seen && prelude(i) {
                 *seen = false;
             }
         }
@@ -366,9 +363,9 @@ impl Session {
                     let g = insts.lock().unwrap();
                     a.line_base_for(&*g, id)
                 };
-                let raw = self.get(k);
+                let raw = self.get_bytes(k);
                 if log_compiled && raw.is_some() {
-                    let d = crate::build_cache::decode_blob(raw.as_ref().unwrap(), &a.prog, &insts);
+                    let d = crate::build_cache::decode_blob(raw.unwrap(), &a.prog, &insts);
                     match &d {
                         None => eprintln!("decode-fail {}", a.prog.names[insts.lock().unwrap().body_of(id) as usize]),
                         Some(b) if !(b.line_base.is_none() || b.line_base == lb) => eprintln!("line-mismatch {} {:?} -> {:?} (prelude_line0 {})", a.prog.names[insts.lock().unwrap().body_of(id) as usize], b.line_base, lb, a.prelude_line0),
@@ -377,7 +374,7 @@ impl Session {
                 }
                 // (one whose places are only its trap table's is used where its item has moved, the table's lines
                 // moved with it)
-                let hit = raw.and_then(|d| crate::build_cache::decode_blob(&d, &a.prog, &insts)).filter(|b| b.line_base.is_none() || b.line_base == lb)
+                let hit = raw.and_then(|d| crate::build_cache::decode_blob(d, &a.prog, &insts)).filter(|b| b.line_base.is_none() || b.line_base == lb)
                     .and_then(|mut b| match (b.trap_base, lb) {
                         (Some(from), Some(to)) if from != to => shift_trap_lines(&mut b, from, to).then_some(b),
                         (Some(_), None) => None,
@@ -476,7 +473,7 @@ impl Session {
                 stack.extend((0..a.prog.names.len() as u32).filter(|&i| matches!(a.prog.sigs[i as usize].impl_trait.as_deref(), Some("Display" | "Debug"))));
             }
             while let Some(i) = stack.pop() {
-                if prelude_fmt(i as usize) || std::mem::replace(&mut live[i as usize], true) {
+                if prelude(i as usize) || std::mem::replace(&mut live[i as usize], true) {
                     continue;
                 }
                 if a.is_ext(i) {
@@ -4055,6 +4052,20 @@ impl WorkspaceInputs {
         Self::read_stamp(&out_dir.join(WS_STAMP)).map(|(_, inputs)| inputs)
     }
 
+    /// Inputs the workspace stamp checks by metadata. Shared registry files
+    /// are identified by path, except for generated files in OUT_DIR.
+    pub fn changing_files(crates: &[CrateSpec]) -> impl Fn(&std::path::Path) -> bool + '_ {
+        fn var<'a>(c: &'a CrateSpec, k: &str) -> Option<&'a str> {
+            c.env.iter().find(|(n, _)| n == k).map(|(_, d)| d.as_str())
+        }
+        let pkgs: Vec<&str> = crates.iter().filter(|c| c.shared).filter_map(|c| var(c, "CARGO_MANIFEST_DIR")).collect();
+        let outs: Vec<&str> = crates.iter().filter_map(|c| var(c, "OUT_DIR")).collect();
+        move |f| {
+            let f = f.as_os_str().as_encoded_bytes();
+            !pkgs.iter().any(|d| path_under(f, d)) || outs.iter().any(|d| path_under(f, d))
+        }
+    }
+
     fn hash_into(&self, h: &mut KeyHasher) {
         self.hash_into_with(h, |_| true);
     }
@@ -4144,17 +4155,7 @@ impl Session {
                 h.add(&std::fs::read_to_string(out_dir.join(format!("{exe_name}.linked").as_str())).ok()?);
             }
         }
-        // (the files of a registry package (CrateSpec::shared) by their paths, as load_key takes them: hundreds of
-        // files (tokio's, syn's) are not looked at one by one at each build)
-        fn var<'a>(c: &'a CrateSpec, k: &str) -> Option<&'a str> {
-            c.env.iter().find(|(n, _)| n == k).map(|(_, d)| d.as_str())
-        }
-        let pkgs: Vec<&str> = crates.iter().filter(|c| c.shared).filter_map(|c| var(c, "CARGO_MANIFEST_DIR")).collect();
-        let outs: Vec<&str> = crates.iter().filter_map(|c| var(c, "OUT_DIR")).collect();
-        inputs.hash_into_with(&mut h, |f| {
-            let f = f.as_os_str().as_encoded_bytes();
-            !pkgs.iter().any(|d| path_under(f, d)) || outs.iter().any(|d| path_under(f, d))
-        });
+        inputs.hash_into_with(&mut h, WorkspaceInputs::changing_files(crates));
         Some(h.finish())
     }
 
@@ -4954,7 +4955,7 @@ impl Session {
         // (what its analysis reads of the last build's (spec_path below), read beside what comes before it, from the
         // caches opened above)
         // A check reaches a different set of dependency bodies. Keep its
-        // prediction across builds while sharing the .prog and .sum-keys files.
+        // prediction and associated analysis records across builds.
         let spec = marks.as_ref().map(|p| p.with_extension("check-pspec"));
         if let Some(path) = &spec {
             self.prefetch_for_analysis(path.clone());
@@ -6806,6 +6807,10 @@ impl Session {
                     ready.push((WorkspaceJob::Compile(k), all_deps(i)));
                 }
             }
+            // For short builds, let the second batch inherit the entire first
+            // batch's cache. With more work, refill slots as workers finish.
+            // Keep result slots in their original order for diagnostics.
+            let refill = pipelined || stale.len() > par.saturating_mul(2);
             let mut builds = 0..stale.len();
             let mut kids = Vec::new();
             let mut failed = None;
@@ -6884,10 +6889,9 @@ impl Session {
                     kids.push((job, pid, fds[0]));
                 }
                 if kids.is_empty() { break; }
-                // Keep the normal build's batch boundaries and cache sharing.
-                let count = if pipelined { 1 } else { kids.len() };
+                let count = if refill { 1 } else { kids.len() };
                 for _ in 0..count {
-                    let at = if pipelined && kids.len() > 1 { ready_worker(&kids) } else { 0 };
+                    let at = if refill && kids.len() > 1 { ready_worker(&kids) } else { 0 };
                     let (job, pid, fd) = kids.remove(at);
                     let d = read_all(fd);
                     unsafe { c_close(fd) };

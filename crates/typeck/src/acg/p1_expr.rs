@@ -4369,6 +4369,13 @@ impl Cx<'_> {
         if depth > 16 {
             return false;
         }
+        // A macro can wrap each call in a block. Only peel a single
+        // tail expression, preserving the evaluation of any statements.
+        if let Expr::Block(None, false, block) = strip_paren(expr)
+            && let [crate::parse::Stmt::Expr(tail, false)] = block.stmts.as_slice()
+        {
+            return self.const_array_element(tail, depth + 1);
+        }
         is_promotable(self, expr) || matches!(strip_paren(expr), Expr::Call(function, args)
             if matches!(strip_paren(function), Expr::Path(None, path) if self.prog.const_fn_name(path).is_some())
                 && args.iter().all(|arg| self.const_array_element(arg, depth + 1)))
@@ -4537,7 +4544,11 @@ impl Cx<'_> {
             let value = if method.name == "size_of" { size } else { u64::from(align) };
             crate::ast_consteval::eval_src(self.prog, &value.to_string(), t).ok()?
         } else if self.promote_fns.is_empty() && self.promote_consts.is_empty() {
-            crate::ast_consteval::eval(self.prog, rexpr, t).ok()?
+            crate::ast_consteval::eval(self.prog, rexpr, t).ok().or_else(|| {
+                if !self.const_initializer || !matches!(t, Ty::Array(..)) { return None; }
+                let Ty::Struct(owner) = self.env.self_ty? else { return None };
+                crate::ast_consteval::eval_impl_array(self.prog, rexpr, t, owner).ok()
+            })?
         } else {
             crate::ast_consteval::eval_with_instances(self.prog, rexpr, t, self.promote_fns.clone(), self.promote_consts.clone()).ok()?
         };
@@ -4674,6 +4685,11 @@ impl Cx<'_> {
                 self.bk_temp_borrow(rexpr, m, t);
             }
         }
+        self.borrow_place_value(rexpr, pl, m, expected)
+    }
+
+    /// The value of a borrow of the place pl (borrow_resolved_place), with no borrow check events
+    fn borrow_place_value(&mut self, rexpr: &Expr, pl: Place, m: bool, expected: Option<Ty>) -> R<V> {
         match pl {
             // `&mut v[i]` (v: Vec<Box<T>>) in a `&mut T` position: points to the Box's contents (deref coercion)
             Place::Mem(a, o, Ty::Box(x)) if matches!(expected, Some(Ty::Ref(_, e)) if *e == *x) && !x.is_unsized() => {
@@ -4978,15 +4994,44 @@ impl Cx<'_> {
                 // incorrectly limit the result to the local scope.
                 let string = |ty: Ty| matches!(expected, Some(Ty::Ref(false, Ty::Str))) && !m
                     && matches!(ty, Ty::Struct(sid) if self.std_struct_name(sid) == "String");
+                // (a `Vec<E>` where a `&[E]` is (`&w` of `w: &Vec<u8>` returned as a `&[u8]`): a reborrow of `*w` too, its
+                // value coerced at its site)
+                let vec_slice = |ty: Ty| !m && matches!((ty, *want), (Ty::Struct(sid), Ty::Slice(e))
+                    if self.std_struct_name(sid) == "Vec" && self.prog.structs[sid as usize].args.first() == Some(e));
                 while let Ty::Ref(rm, i) = t {
                     muts &= rm;
-                    if *i == *want || string(*i) || n > 4 {
+                    if *i == *want || string(*i) || vec_slice(*i) || n > 4 {
                         break;
                     }
                     t = *i;
                     n += 1;
                 }
                 let thin = !matches!(want, Ty::Str | Ty::Slice(_) | Ty::Dyn(_));
+                // (an unsized `&U` the same way, of a local that is a shared `&U` itself (`Some(&buf)` with `buf: &[u8]`,
+                // yasna's `Contents::Primitive(&buf)`), and a `&Vec<E>` where a `&[E]` is: a reborrow of `*buf`, which
+                // outlives the local buf and holds what buf holds (Bk::coerced_refs), while the value is the borrow of the
+                // place as before, which its site coerces. Through a `&mut` (`&w` of `w: &mut [u8]`) the reborrow needs
+                // the borrow of w itself, as rustc has it)
+                if !m && n == 0 && (!thin && matches!(t, Ty::Ref(_, i) if *i == *want) || matches!(t, Ty::Ref(_, i) if vec_slice(*i)))
+                    && matches!(pl, Place::Mem(..) | Place::Var(..))
+                    && self.bk_on() && self.bk_shared_path(pl.ty(), n)
+                {
+                    let sp = crate::parse::Span { start: expr_start(rexpr), at: expr_start(rexpr) };
+                    let mut star: &Expr = rexpr;
+                    for _ in 0..=n {
+                        star = self.keep_expr(Expr::Unary("*".into(), Box::new(star.clone()), sp));
+                    }
+                    let n0 = self.bk.loans.len();
+                    self.bk_borrow(star, false, err_pos(rexpr));
+                    if self.bk.loans.len() > n0 {
+                        self.bk.loan_of.insert(&**rexpr as *const Expr as usize, n0 as u32);
+                    }
+                    self.bk.coerced_refs.insert(&**rexpr as *const Expr as usize, ());
+                    if self.rg_on() || self.rg.eligible {
+                        self.rg.coerced.push((e as *const Expr as usize, n));
+                    }
+                    return self.borrow_place_value(rexpr, pl, m, expected);
+                }
                 if matches!(t, Ty::Ref(_, i) if *i == *want && thin || string(*i)) && (muts || !m) && matches!(pl, Place::Mem(..) | Place::Var(..)) {
                     let sp = crate::parse::Span { start: expr_start(rexpr), at: expr_start(rexpr) };
                     let mut star: &Expr = rexpr;
@@ -10154,6 +10199,7 @@ impl Cx<'_> {
                     && let Some(n) = outer_len && self.bk.frames.len() >= 2
                     && let Some(output) = self.bk_closure_output(*local)
                 {
+                    self.bk.closure_call_outputs.insert(c as *const Expr as usize, output);
                     let k = self.bk.frames.len() - 2;
                     for source in self.bk.frames[k].iter_mut().skip(n) {
                         if *source == borrowck::Src::Local(*local) {

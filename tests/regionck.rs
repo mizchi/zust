@@ -5157,6 +5157,13 @@ fn polonius_alpha() {
     assert!(d.len() == 1 && d[0].0 == 2 && d[0].1.contains("E0499"), "{d:?}");
     // (accepted by Alpha: the returned reborrow made in a loop, which goes on with a new borrow when it does not return)
     ok("fn f<'a>(x: &'a mut i32, n: i32) -> &'a mut i32 {\n    let mut i = 0;\n    loop {\n        let b = &mut *x;\n        if i == n {\n            return b;\n        }\n        i += 1;\n    }\n}\nfn main() {}\n");
+    // (accepted by both: two reborrows made in exclusive arms of a `match` or an `if`, which the value after it holds
+    // either of (tendril's try_to_complete_codepoint, tests/probe/exclusive_arm_borrows_returned.rs): neither is made
+    // while the other is live)
+    ok("fn f<'a>(x: &'a mut i32, k: u8) -> Result<&'a mut i32, &'a mut i32> {\n    let r = match k {\n        0 => Err(&mut *x),\n        _ => Ok(&mut *x),\n    };\n    r\n}\nfn main() {}\n");
+    ok("fn f<'a>(x: &'a mut i32, k: bool) -> Result<&'a mut i32, &'a mut i32> {\n    let r = if k { Err(&mut *x) } else { Ok(&mut *x) };\n    r\n}\nfn main() {}\n");
+    // (rejected by both: the same in a loop, whose back edge reaches the other arm)
+    err("fn f<'a>(x: &'a mut i32, k: u8) -> Option<Result<&'a mut i32, &'a mut i32>> {\n    let mut r = None;\n    for i in 0..2 {\n        r = Some(match k + i { 0 => Err(&mut *x), _ => Ok(&mut *x) });\n    }\n    r\n}\nfn main() {}\n");
 }
 
 #[test]
@@ -24275,7 +24282,8 @@ fn part218_std_methods_and_impls_in_instances() {
         ("#![allow(dead_code, unused)]\nfn g() {\n    let _ = 1i8.neg();\n}\n", Some((3, "no method")), Some((3, "no method"))),
         ("#![allow(dead_code, unused)]\nfn g() {\n    let v = vec![1u8];\n    let _ = v.index(0);\n}\n", Some((4, "no method")), Some((4, "no method"))),
         ("#![allow(dead_code, unused)]\nuse std::ops::Neg;\nfn g() {\n    let _ = 1u8.neg();\n}\n", Some((4, "no method")), Some((4, "no method"))),
-        ("#![allow(dead_code, unused)]\nfn f<T: std::iter::FusedIterator>(_: T) {}\nfn call() {\n    f((0..3u8).step_by(2));\n}\n", Some((4, "FusedIterator")), Some((4, "FusedIterator"))),
+        // (std's StepBy is FusedIterator where its source is, as rustc 1.100's)
+        ("#![allow(dead_code, unused)]\nfn f<T: std::iter::FusedIterator>(_: T) {}\nfn call() {\n    f((0..3u8).step_by(2));\n}\n", None, None),
         ("#![allow(dead_code, unused)]\nfn g() {\n    let mut it = std::iter::from_fn(|| Some(1u8));\n    let _ = it.nth_back(0);\n}\n", Some((4, "no method")), Some((4, "no method"))),
         ("#![allow(dead_code, unused)]\nfn g() {\n    let mut x = 1u8;\n    x.add_assign(2);\n}\n", Some((4, "no method")), Some((4, "no method"))),
         ("#![allow(dead_code, unused)]\nfn f<T: Copy>(mut x: T, y: T) {\n    x.add_assign(y);\n}\nfn call() {\n    f(1u8, 2u8);\n}\n", Some((3, "no method")), Some((3, "no method"))),

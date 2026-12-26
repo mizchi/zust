@@ -52,6 +52,7 @@ struct Doc {
 
 /// The index of a workspace file (one that is not open), and (modification time, size) when it was built
 struct WsFile {
+    uri: String,
     stamp: (u64, u64),
     idx: FileIndex,
 }
@@ -69,7 +70,7 @@ pub struct Server {
     /// The workspace root (initialize's rootUri / rootPath / workspaceFolders)
     root: Option<PathBuf>,
     /// The symbols of the workspace files (those that are not open)
-    files: HashMap<PathBuf, WsFile>,
+    files: Vec<(PathBuf, Box<WsFile>)>,
     /// The definitions of std / core / alloc (built on a thread after initialize; used by definition / references)
     lib_job: Option<std::thread::JoinHandle<Vec<(String, FileIndex)>>>,
     lib: Vec<(String, FileIndex)>,
@@ -211,7 +212,7 @@ impl Server {
             docs: HashMap::default(),
             opened: 0,
             root: None,
-            files: HashMap::default(),
+            files: vec![],
             lib_job: None,
             lib: vec![],
             layout: None,
@@ -368,7 +369,7 @@ impl Server {
             |result: Value| {
                 let mut response = json!({"jsonrpc": "2.0", "id": id});
                 response["result"] = result;
-                response.to_string()
+                serde_json::to_string(&response).unwrap()
             };
         match method {
             "initialize" => {
@@ -429,7 +430,7 @@ impl Server {
                 let uri = p["textDocument"]["uri"].as_str().unwrap_or("").to_string();
                 let (line, ch) = (p["position"]["line"].as_u64().unwrap_or(0) as u32, p["position"]["character"].as_u64().unwrap_or(0) as u32);
                 let r = self.at(&uri, line, ch, |srv, ws, idx, fi, off| {
-                    let typed = |o: usize| srv_typed(srv, &ws[fi].0, idx[fi], o);
+                    let typed = |o: usize| srv_typed(srv, ws[fi].0, idx[fi], o);
                     navigate::type_at_with(idx, fi, off, &typed)
                 }).flatten();
                 vec![reply(json!(r))]
@@ -603,27 +604,27 @@ impl Server {
     }
 
     /// Refreshes the indexes of the documents and workspace files and returns the list of (uri, index) (open ones first)
-    fn workspace(&mut self, with_lib: bool) -> Vec<(String, &FileIndex)> {
+    fn workspace(&mut self, with_lib: bool) -> Vec<(&str, &FileIndex)> {
         self.refresh(with_lib);
         self.view(with_lib)
     }
 
     /// Open documents → workspace files (in path order) → (with with_lib) the std index
-    fn view(&self, with_lib: bool) -> Vec<(String, &FileIndex)> {
-        let mut out: Vec<(String, &FileIndex)> = vec![];
+    fn view(&self, with_lib: bool) -> Vec<(&str, &FileIndex)> {
+        let mut out: Vec<(&str, &FileIndex)> = Vec::with_capacity(
+            self.docs.len() + self.files.len() + if with_lib { self.lib.len() } else { 0 }
+        );
         for (uri, d) in &self.docs {
             if let Some(ix) = d.idx.as_ref() {
-                out.push((uri.clone(), ix));
+                out.push((uri, ix));
             }
         }
-        let mut fs: Vec<(&PathBuf, &WsFile)> = self.files.iter().collect();
-        fs.sort_by(|a, b| a.0.cmp(b.0));
-        for (p, f) in fs {
-            out.push((path_uri(p), &f.idx));
+        for (_, f) in &self.files {
+            out.push((&f.uri, &f.idx));
         }
         if with_lib {
             for (u, f) in &self.lib {
-                out.push((u.clone(), f));
+                out.push((u, f));
             }
         }
         // (crate name → root file: the definition and references of the first name of a `std::..` / `fixture::..` path)
@@ -637,7 +638,7 @@ impl Server {
             if matches!(n.as_str(), "core" | "alloc" | "std" | "test" | "proc_macro") {
                 continue;
             }
-            if let Some(i) = out.iter().position(|x| &x.0 == u) {
+            if let Some(i) = out.iter().position(|x| x.0 == u) {
                 roots.push((n.clone(), i));
             }
         }
@@ -646,10 +647,10 @@ impl Server {
     }
 
     /// If ws[i] is slim, rebuild it from the text (remembered in the LRU)
-    fn load(&self, ws: &[(String, &FileIndex)], i: usize) -> Option<Rc<FileIndex>> {
-        let uri = &ws.get(i)?.0;
+    fn load(&self, ws: &[(&str, &FileIndex)], i: usize) -> Option<Rc<FileIndex>> {
+        let uri = ws.get(i)?.0;
         let mut c = self.cache.borrow_mut();
-        if let Some(j) = c.iter().position(|x| &x.0 == uri) {
+        if let Some(j) = c.iter().position(|x| x.0 == uri) {
             let e = c.remove(j);
             let r = e.1.clone();
             c.push(e);
@@ -658,7 +659,7 @@ impl Server {
         let text = std::fs::read_to_string(uri_path(uri)?).ok()?;
         // (library files get only the text: they are not searched for references, and hover / signatureHelp only read signatures from them)
         let r = Rc::new(if ws[i].1.lib { ws[i].1.text_only(text) } else { ws[i].1.reload(text) });
-        c.push((uri.clone(), r.clone()));
+        c.push((uri.to_owned(), r.clone()));
         let mut total: usize = c.iter().map(|x| x.1.text_len()).sum();
         while total > self.budget && c.len() > 1 {
             total -= c[0].1.text_len();
@@ -684,11 +685,9 @@ impl Server {
         // (for a Cargo workspace, the files of its module tree; otherwise all .rs under the root)
         // No edits or changes on disk: keep the same workspace order, file
         // indexes and resolved names. Still stat every file on every request.
-        if let Some(layout) = &self.layout
-            && self.docs.values().all(|d| d.idx.is_some())
-            && layout.iter().all(|(p, _, _, _)| self.files.get(p).map_or_else(
-                || self.docs.keys().any(|u| uri_path(u).as_ref() == Some(p)),
-                |f| std::fs::metadata(p).is_ok_and(|md| file_stamp(&md) == f.stamp))) {
+        if self.layout.is_some() && self.docs.values().all(|d| d.idx.is_some())
+            && self.files.iter().all(|(p, f)| std::fs::metadata(p).is_ok_and(|md| file_stamp(&md) == f.stamp))
+        {
             return;
         }
         self.lookups.take();
@@ -734,22 +733,27 @@ impl Server {
             open.push(p);
         }
         if root.is_some() {
-            let paths = layout.clone();
+            let paths = layout;
             let mut changed = false;
             // (the total size of the files that keep their text: once it exceeds budget, the files from there on are slim)
-            let mut full: usize = self.files.values().filter(|f| !f.idx.slim).map(|f| f.idx.text_len()).sum();
-            let mut keep: HashMap<PathBuf, WsFile> = HashMap::default();
+            let mut full: usize = self.files.iter().filter(|(_, f)| !f.idx.slim).map(|(_, f)| f.idx.text_len()).sum();
+            let mut prior: HashMap<_, _> = std::mem::take(&mut self.files).into_iter().collect();
+            let mut keep = HashMap::with_capacity_and_hasher(paths.len(), Default::default());
             for (p, pm, kr, main) in paths {
                 if open.contains(&p) {
                     continue;
                 }
-                let Ok(md) = std::fs::metadata(&p) else { continue };
+                let Ok(md) = std::fs::metadata(&p) else {
+                    // Do not cache a view missing a member of this layout.
+                    changed = true;
+                    continue;
+                };
                 let stamp = file_stamp(&md);
-                let f = match self.files.remove(&p) {
+                let f = match prior.remove(&p) {
                     Some(f) if f.stamp == stamp => f,
-                    _ => {
+                    previous => {
                         // (a changed file: its mod declarations may have changed too, so rebuild the list next time)
-                        if self.files.contains_key(&p) || !self.files.is_empty() {
+                        if previous.is_some() {
                             changed = true;
                         }
                         let text = if md.len() <= 8 << 20 { std::fs::read_to_string(&p).unwrap_or_default() } else { String::new() };
@@ -767,12 +771,14 @@ impl Server {
                         // (what was re-read before is stale)
                         let u = path_uri(&p);
                         self.cache.get_mut().retain(|x| x.0 != u);
-                        WsFile { stamp, idx: ix }
+                        Box::new(WsFile { uri: u, stamp, idx: ix })
                     }
                 };
                 keep.insert(p, f);
             }
-            self.files = keep;
+            // All requests in this snapshot use the same file order and URIs.
+            self.files = keep.into_iter().collect();
+            self.files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
             if changed {
                 self.layout = None;
             }
@@ -813,11 +819,11 @@ impl Server {
                 }
                 let ((l0, c0), (l1, c1)) = ends(f, d.start, d.end);
                 let c = if d.container.starts_with("impl") { d.owner.clone() } else { d.container.to_string() };
-                hits.push((d.name.clone(), d.kind.lsp(), uri.clone(), [l0, c0, l1, c1], c));
+                hits.push((d.name.clone(), d.kind.lsp(), (*uri).to_owned(), [l0, c0, l1, c1], c));
             }
             for (name, l, c, n) in &f.use_syms {
                 if matches(name) {
-                    hits.push((name.clone(), kind_of.get(name.as_str()).copied().unwrap_or(13), uri.clone(), [*l, *c, *l, c + n], String::new()));
+                    hits.push((name.clone(), kind_of.get(name.as_str()).copied().unwrap_or(13), (*uri).to_owned(), [*l, *c, *l, c + n], String::new()));
                 }
             }
         }
@@ -848,12 +854,12 @@ impl Server {
     }
 
     /// Calls f at (line, ch) of uri: (server, ws, list of indexes, file number, byte position)
-    fn at<R>(&mut self, uri: &str, line: u32, ch: u32, f: impl FnOnce(&Self, &[(String, &FileIndex)], &[&FileIndex], usize, usize) -> R) -> Option<R> {
+    fn at<R>(&mut self, uri: &str, line: u32, ch: u32, f: impl FnOnce(&Self, &[(&str, &FileIndex)], &[&FileIndex], usize, usize) -> R) -> Option<R> {
         self.refresh(true);
         let ws = self.view(true);
         // (an open document or a workspace file; differences in how the uri is written are compared by path)
         let want = uri_path(uri);
-        let fi = ws.iter().position(|(u, _)| u == uri || (want.is_some() && uri_path(u) == want))?;
+        let fi = ws.iter().position(|(u, _)| *u == uri || (want.is_some() && uri_path(u) == want))?;
         let held = if ws[fi].1.slim { Some(self.load(&ws, fi)?) } else { None };
         let mut idx: Vec<&FileIndex> = ws.iter().map(|x| x.1).collect();
         if let Some(h) = held.as_ref() {
@@ -886,7 +892,7 @@ impl Server {
     }
 
     /// List of locations → (uri, LSP range). Positions inside a slim file are turned into line and column with the re-read text (the positions of definition names are remembered by the index)
-    fn ranges(&self, ws: &[(String, &FileIndex)], idx: &[&FileIndex], locs: &[Loc]) -> Vec<(String, Value)> {
+    fn ranges(&self, ws: &[(&str, &FileIndex)], idx: &[&FileIndex], locs: &[Loc]) -> Vec<(String, Value)> {
         let mut held: HashMap<usize, Rc<FileIndex>> = HashMap::default();
         locs.iter()
             .map(|l| {
@@ -902,7 +908,7 @@ impl Server {
                     }
                 }
                 let ((l0, c0), (l1, c1)) = ends(f, l.start, l.end);
-                (ws[l.file].0.clone(), json!({ "start": {"line": l0, "character": c0}, "end": {"line": l1, "character": c1} }))
+                (ws[l.file].0.to_owned(), json!({ "start": {"line": l0, "character": c0}, "end": {"line": l1, "character": c1} }))
             })
             .collect()
     }
@@ -965,7 +971,7 @@ impl Server {
     fn hover(&mut self, uri: &str, line: u32, ch: u32) -> Value {
         self.at(uri, line, ch, |srv, ws, idx, fi, off| {
             let load = |i: usize| srv.load(ws, i);
-            let typed = |o: usize| srv_typed(srv, &ws[fi].0, idx[fi], o);
+            let typed = |o: usize| srv_typed(srv, ws[fi].0, idx[fi], o);
             match navigate::hover_with(idx, fi, off, &load, &typed) {
                 Some(md) => json!({ "contents": { "kind": "markdown", "value": md } }),
                 None => Value::Null,
