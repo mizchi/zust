@@ -3924,6 +3924,18 @@ pub(crate) fn tokenize_text(s: &[u8]) -> Vec<(u8, usize, usize)> {
     toks
 }
 
+/// Is the byte at this offset the start of a token, with no
+/// unterminated string or comment crossing into it? Use the actual
+/// source for lookahead, including the bytes past the boundary.
+pub(crate) fn starts_token(s: &[u8], at: usize) -> bool {
+    if at >= s.len() { return false; }
+    let mut i = 0;
+    while i < at {
+        i = lex_step(s, i).0;
+    }
+    i == at && lex_step(s, i).1.is_some()
+}
+
 /// One step of tokenize_text at i (i < s.len(), where a token, a run of whitespace or a comment may start): where the
 /// next step starts, and the token read, which starts at i. What it reads is s[i..], never a byte before i, and no
 /// further than the token's end and RELEX_LOOK bytes after it (see token_reach), or the whitespace's or comment's end

@@ -1643,15 +1643,15 @@ pub fn unix_socket_addr(src: &str) -> Option<String> {
     // Separate mentions of Unix APIs and TCP addresses are common in
     // dependency interfaces. Only tokenize if the Unix path is possible.
     // Check the actual tokens below to exclude comments and literals.
-    let candidate = |(i, word): (usize, &str)| {
-        let mut rest = &src[i + word.len()..];
+    let candidate = |i: usize| {
+        let mut rest = &src[i + "unix".len()..];
         for part in [":", ":", "net", ":", ":", "SocketAddr"] {
             let Some(more) = crate::cfg::trim_trivia(rest).strip_prefix(part) else { return false };
             rest = more;
         }
         true
     };
-    if !src.contains("SocketAddr") || !src.match_indices("unix").any(candidate) {
+    if memchr::memmem::find(src.as_bytes(), b"SocketAddr").is_none() || !memchr::memmem::find_iter(src.as_bytes(), b"unix").any(candidate) {
         return None;
     }
     let b = src.as_bytes();
@@ -1939,22 +1939,28 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
 /// finds in each part, the dependencies' kept by their text, put together as the scan of the whole finds them
 pub(crate) fn shadowed_defs_by_part<'a>(user_src: &'a str, items: &[SrcItem], deps: &mut crate::front::DepMemo) -> Vec<&'a str> {
     let Some((a, z)) = deps.range(user_src) else { return shadowed_defs(user_src, items) };
-    let key = {
+    let mut names_b = vec![];
+    let mut constants_b = vec![];
+    let Some(ranges) = deps.interfaces(user_src, a, z) else { return shadowed_defs(user_src, items) };
+    for (from, to, _) in ranges {
         let mut h = crate::key::KeyHasher::new();
         h.add("front: shadowed definitions 2");
-        h.add(&crate::key::text_key(user_src[a..z].as_bytes()));
-        h.finish()
-    };
-    let kept = deps.get_or(key, || {
-        let (names, constants) = shadowed_defs_in(user_src, items, a, z);
-        Some(format!("{}\t{}", names.join("\n"), constants.join("\n")).into_bytes())
-    });
-    let part = kept.as_deref().and_then(|b| {
-        let (names, constants) = std::str::from_utf8(b).ok()?.split_once('\t')?;
-        let read = |t: &str| t.split('\n').filter(|w| !w.is_empty()).map(shadowable_static).collect::<Option<Vec<&'static str>>>();
-        Some((read(names)?, read(constants)?))
-    });
-    let Some((names_b, constants_b)) = part else { return shadowed_defs(user_src, items) };
+        h.add(&crate::key::text_key(user_src[from..to].as_bytes()));
+        let kept = deps.get_or(h.finish(), || {
+            let lo = items.partition_point(|i| i.start < from);
+            let hi = items.partition_point(|i| i.start < to);
+            let (names, constants) = shadowed_defs_in(user_src, &items[lo..hi], from, to);
+            Some(format!("{}\t{}", names.join("\n"), constants.join("\n")).into_bytes())
+        });
+        let part = kept.as_deref().and_then(|b| {
+            let (names, constants) = std::str::from_utf8(b).ok()?.split_once('\t')?;
+            let read = |t: &str| t.split('\n').filter(|w| !w.is_empty()).map(shadowable_static).collect::<Option<Vec<&'static str>>>();
+            Some((read(names)?, read(constants)?))
+        });
+        let Some((names, constants)) = part else { return shadowed_defs(user_src, items) };
+        names_b.extend(names);
+        constants_b.extend(constants);
+    }
     let (names_a, constants_a) = shadowed_defs_in(user_src, items, 0, a);
     // (the text after the part: its names kept by its text too, when it is long (DepMemo::tail_key))
     let tail = deps.tail_key(user_src, z).and_then(|t| {
@@ -2368,12 +2374,17 @@ fn part_key(what: &str, parts: &[&str]) -> crate::key::Key {
 /// those of the text after them too when it is long (DepMemo::tail_key: the items preprocessing hoisted)
 fn shadow_reps_by_part(user_src: &str, defined: &[&str], orig: &str, crates: &[String], deps: &mut crate::front::DepMemo, (a, z): (usize, usize)) -> Option<Vec<(usize, usize, String)>> {
     let (oa, oz) = deps.range(orig)?;
+    let ranges = deps.interfaces(user_src, a, z)?;
     let tail = deps.tail_key(user_src, z);
     let mut aliases: Vec<String> = vec![];
     if user_src.contains("use") {
         let uses = |t: &str| std_module_uses(t, &crate::lexer::tokenize_shared(t.as_bytes())).into_iter().map(str::to_string).collect::<Vec<_>>();
-        let part = &user_src[a..z];
-        let uses_b = names_of(&deps.get_or(part_key("front: std module uses", &[part]), || Some(names_bytes(&uses(part))))?)?;
+        let mut uses_b = vec![];
+        for &(from, to, _) in &ranges {
+            let part = &user_src[from..to];
+            let key = part_key("front: std module uses", &[part]);
+            uses_b.extend(names_of(&deps.get_or(key, || Some(names_bytes(&uses(part))))?)?);
+        }
         let uses_c = match &tail {
             Some(k) => names_of(&deps.get_or(kept_key("front: std module uses after the part", k, b""), || Some(names_bytes(&uses(&user_src[z..]))))?)?,
             None => uses(&user_src[z..]),
@@ -2384,9 +2395,13 @@ fn shadow_reps_by_part(user_src: &str, defined: &[&str], orig: &str, crates: &[S
             }
         }
         if !aliases.is_empty() {
-            let opart = &orig[oa..oz];
             let crates_key = crates.join("\n");
-            let own_b = names_of(&deps.get_or(part_key("front: own modules", &[opart, &crates_key]), || Some(names_bytes(&own_modules(opart, crates))))?)?;
+            let mut own_b = vec![];
+            for (from, to, _) in deps.interfaces(orig, oa, oz)? {
+                let opart = &orig[from..to];
+                let key = part_key("front: own modules", &[opart, &crates_key]);
+                own_b.extend(names_of(&deps.get_or(key, || Some(names_bytes(&own_modules(opart, crates))))?)?);
+            }
             let own_c = match deps.tail_key(orig, oz) {
                 Some(k) => names_of(&deps.get_or(kept_key("front: own modules after the part", &k, crates_key.as_bytes()), || {
                     Some(names_bytes(&own_modules(&orig[oz..], crates)))
@@ -2398,12 +2413,16 @@ fn shadow_reps_by_part(user_src: &str, defined: &[&str], orig: &str, crates: &[S
         }
     }
     let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
-    let part = &user_src[a..z];
+    // A replacement depends on aliases and shadowing in every module.
+    // Compute those globally before reading any per-interface replacements.
     let (defined_key, aliases_key) = (defined.join("\n"), aliases.join("\n"));
-    let key = part_key("front: std paths to shadowed names", &[part, &defined_key, &aliases_key]);
-    let kept = deps.get_or(key, || reps_bytes(&shadow_reps(part, defined, &alias_refs)))?;
     let mut reps = shadow_reps(&user_src[..a], defined, &alias_refs);
-    reps.extend(reps_of(&kept, a)?);
+    for (from, to, _) in ranges {
+        let part = &user_src[from..to];
+        let key = part_key("front: std paths to shadowed names", &[part, &defined_key, &aliases_key]);
+        let kept = deps.get_or(key, || reps_bytes(&shadow_reps(part, defined, &alias_refs)))?;
+        reps.extend(reps_of(&kept, from)?);
+    }
     match &tail {
         Some(k) => {
             let extra = [defined_key.as_bytes(), b"\0", aliases_key.as_bytes()].concat();
@@ -2714,14 +2733,22 @@ struct ScanPart<'a> {
     /// The key of the text after the part (z to the end, DepMemo::tail_key): what is found in it kept by its text
     /// too, when it is long
     tail: Option<crate::key::Key>,
-    /// The part's byte index, built at the first pattern none was kept for
-    idx: Option<ByteIdx>,
+    /// Chunks end at complete interface boundaries. Keep whole-part keys
+    /// for predicates that relate names from different interfaces.
+    chunks: Vec<ScanChunk>,
     /// The byte indexes of the text before the part and after it (each built at the first pattern that reads it)
     before: Option<ByteIdx>,
     after: Option<ByteIdx>,
     /// The ranges of the text after the part hoisted out of a dependency's lines (deps_hoisted): built at the first
     /// pattern has_crate looks for
     deps_tail: Option<Vec<(usize, usize)>>,
+}
+
+struct ScanChunk {
+    a: usize,
+    z: usize,
+    key: crate::key::Key,
+    idx: Option<ByteIdx>,
 }
 
 /// The ranges of t, the text after a workspace crate's dependencies' part, of the items preprocessing hoisted out of a
@@ -2850,27 +2877,45 @@ impl<'a> PreludeScan<'a> {
         {
             let key = crate::key::text_key(&self.src.as_bytes()[a..z]);
             let tail = deps.tail_key(self.src, z);
-            self.part = Some(ScanPart { a, z, key, tail, deps, idx: None, before: None, after: None, deps_tail: None });
+            // Amortize each pattern lookup over a group of small crates.
+            let mut chunks = vec![];
+            let mut start = a;
+            if let Some(ranges) = deps.interfaces(self.src, a, z) {
+                for (_, end, _) in ranges {
+                    if end < z && end - start >= 128 * 1024 {
+                        // An item spanning the split would not be accounted
+                        // for by either chunk's item-name set.
+                        let i = self.spans.partition_point(|span| span.0 < end);
+                        if i > 0 && self.spans[i - 1].1 > end { continue; }
+                        let key = crate::key::text_key(&self.src.as_bytes()[start..end]);
+                        chunks.push(ScanChunk { a: start, z: end, key, idx: None });
+                        start = end;
+                    }
+                }
+            }
+            let last = if start == a { key } else { crate::key::text_key(&self.src.as_bytes()[start..z]) };
+            chunks.push(ScanChunk { a: start, z, key: last, idx: None });
+            self.part = Some(ScanPart { a, z, key, tail, deps, chunks, before: None, after: None, deps_tail: None });
         }
         self
     }
 
-    /// What make gives for the dependencies' part ((a, z), its range), kept by the part's text, what (the name of
-    /// the result) and extra: (a, z, the bytes). None without a part
-    fn kept_for_part(&mut self, what: &str, extra: &[u8], make: impl FnOnce((usize, usize)) -> Option<Vec<u8>>) -> Option<(usize, usize, Vec<u8>)> {
+    /// Combine the item-name sets and the iterator-chain flags of all
+    /// chunks. The caller inserts the names into a set, in source order.
+    fn kept_names(&mut self, extra: &[u8], make: impl Fn((usize, usize)) -> Option<Vec<u8>>) -> Option<(usize, usize, Vec<u8>)> {
         let part = self.part.as_mut()?;
-        let key = {
-            let mut h = crate::key::KeyHasher::new();
-            h.add(what);
-            h.add(&part.key);
-            h.add(extra);
-            h.finish()
-        };
-        let (a, z) = (part.a, part.z);
-        Some((a, z, part.deps.get_or(key, || make((a, z)))?))
+        let mut names = vec![0];
+        for chunk in &part.chunks {
+            let key = kept_key("prelude selection: the dependencies' items' names", &chunk.key, extra);
+            let b = part.deps.get_or(key, || make((chunk.a, chunk.z)))?;
+            let (&chain, text) = b.split_first()?;
+            names[0] |= chain;
+            names.extend_from_slice(text);
+        }
+        Some((part.a, part.z, names))
     }
 
-    /// kept_for_part for the text after the dependencies' part, kept by its text when it is long (ScanPart::tail):
+    /// What make gives for the text after the dependencies' part, kept by its text when it is long (ScanPart::tail):
     /// (z, the source's end, the bytes). None without a part or such a text
     fn kept_for_tail(&mut self, what: &str, extra: &[u8], make: impl FnOnce((usize, usize)) -> Option<Vec<u8>>) -> Option<(usize, usize, Vec<u8>)> {
         let part = self.part.as_mut()?;
@@ -2902,31 +2947,31 @@ impl<'a> PreludeScan<'a> {
         let (deps, after) = (&mut part.deps, &mut part.after);
         let after_has = match &part.tail {
             Some(t) => {
-                let kept = deps.get_or(kept_key("prelude scan: the text after the dependencies' part has", t, p), || {
+                deps.get_bool(kept_key("prelude scan: the text after the dependencies' part has", t, p), || {
                     let idx = after.get_or_insert_with(|| ByteIdx::new(&src[z..]));
-                    Some(vec![found_in(idx, &src[z..]) as u8])
-                })?;
-                kept.first() == Some(&1)
+                    found_in(idx, &src[z..])
+                })
             }
             None => found_in(after.get_or_insert_with(|| ByteIdx::new(&src[z..])), &src[z..]),
         };
         if after_has {
             return Some(true);
         }
-        let key = {
-            let mut h = crate::key::KeyHasher::new();
-            h.add("prelude scan: the dependencies' part has");
-            h.add(&part.key);
-            h.add(pat);
-            h.finish()
-        };
-        let (deps, idx) = (&mut part.deps, &mut part.idx);
-        let kept = deps.get_or(key, || {
-            let text = &src[a..z];
-            let idx = idx.get_or_insert_with(|| ByteIdx::new(text));
-            Some(vec![idx.contains(text, p).unwrap_or_else(|| found(text)) as u8])
-        })?;
-        Some(kept.first() == Some(&1))
+        for chunk in &mut part.chunks {
+            let (start, end) = (chunk.a, chunk.z);
+            // An internal boundary follows a newline. A pattern without
+            // one is wholly within a chunk, even when the pattern is long.
+            if start != a && p.contains(&b'\n') && found(&src[start.saturating_sub(n)..(start + n).min(z)]) {
+                return Some(true);
+            }
+            let key = kept_key("prelude scan: the dependencies' part has", &chunk.key, p);
+            if deps.get_bool(key, || {
+                let text = &src[start..end];
+                let idx = chunk.idx.get_or_insert_with(|| ByteIdx::new(text));
+                found_in(idx, text)
+            }) { return Some(true); }
+        }
+        Some(false)
     }
 
     /// any by part (None without one): f on the text before the dependencies' part and after it, and f's answer on
@@ -3009,13 +3054,14 @@ impl<'a> PreludeScan<'a> {
         if items[i..j].last().is_some_and(|it| it.end > z) {
             return f(items);
         }
-        let found = f(&items[..i]) || f(&items[j..]) || {
-            let k = kept_key("prelude scan: the dependencies' part's items any", &part.key, key.as_bytes());
-            match part.deps.get_or(k, || Some(vec![f(&items[i..j]) as u8])) {
-                Some(b) => b.first() == Some(&1),
-                None => f(&items[i..j]),
-            }
-        };
+        let mut lo = i;
+        let found = f(&items[..i]) || f(&items[j..]) || part.chunks.iter().any(|chunk| {
+            let hi = lo + items[lo..j].partition_point(|it| it.start < chunk.z);
+            let slice = &items[lo..hi];
+            lo = hi;
+            let k = kept_key("prelude scan: the dependencies' part's items any", &chunk.key, key.as_bytes());
+            part.deps.get_bool(k, || f(slice))
+        });
         if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && found != f(items) {
             panic!("internal: the prelude scan's kept answer of the dependencies' part's items differs for {key:?}");
         }
@@ -3079,11 +3125,11 @@ impl<'a> PreludeScan<'a> {
         if !pat.contains("::") {
             return false;
         }
-        if *self.spaced.get_or_insert_with(|| self.src.contains("  ::  ")) && self.has_text(&pat.replace("::", "  ::  ")) {
+        if *self.spaced.get_or_insert_with(|| memchr::memmem::find(self.src.as_bytes(), b"  ::  ").is_some()) && self.has_text(&pat.replace("::", "  ::  ")) {
             return true;
         }
         // (or by one space: `env :: var ("NO_COLOR")` of tracing-subscriber's fmt_layer.rs, in a `feature! { .. }`)
-        *self.spaced_one.get_or_insert_with(|| self.src.contains(" :: ")) && self.has_text(&pat.replace("::", " :: "))
+        *self.spaced_one.get_or_insert_with(|| memchr::memmem::find(self.src.as_bytes(), b" :: ").is_some()) && self.has_text(&pat.replace("::", " :: "))
     }
 
     /// Whether the program's own text has `pat`: the text outside the dependencies' part, where the source has one (a
@@ -3852,33 +3898,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
         (names, c)
     };
-    // (the items wholly in the dependencies' part: what they add, kept by the part's text (PreludeScan::kept_for_part))
-    let part_names = sc.kept_for_part("prelude selection: the dependencies' items' names", &[shadow_paths as u8, may_have_range as u8], |(a, z)| {
-        let (mut names, mut chain): (Vec<&'static str>, bool) = (vec![], false);
-        for it in user_items.iter().filter(|it| a <= it.start && it.end <= z) {
-            let (n, c) = item_names(it);
-            for n in n {
-                if !names.contains(&n) {
-                    names.push(n);
-                }
-            }
-            chain |= c;
-        }
-        Some(names_bytes_with(&names, chain))
-    });
-    if let Some((_, _, b)) = &part_names {
-        part_names_kept = b.clone();
-    }
-    let part_range = part_names.as_ref().map(|&(a, z, _)| (a, z));
-    if part_range.is_some() {
-        let (names, c) = names_with_of(&part_names_kept).unwrap_or_default();
-        need.extend(names);
-        chain |= c;
-    }
-    // (the items after the part (the hoisted ones): theirs kept by their text too, when it is long)
     let names_in = |(a, z): (usize, usize)| {
         let (mut names, mut chain): (Vec<&'static str>, bool) = (vec![], false);
-        for it in user_items.iter().filter(|it| a <= it.start && it.end <= z) {
+        let lo = user_items.partition_point(|it| it.start < a);
+        for it in user_items[lo..].iter().take_while(|it| it.start < z).filter(|it| it.end <= z) {
             let (n, c) = item_names(it);
             for n in n {
                 if !names.contains(&n) {
@@ -3889,6 +3912,17 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         Some(names_bytes_with(&names, chain))
     };
+    let part_names = sc.kept_names(&[shadow_paths as u8, may_have_range as u8], names_in);
+    let part_range = part_names.map(|(a, z, b)| {
+        part_names_kept = b;
+        (a, z)
+    });
+    if part_range.is_some() {
+        let (names, c) = names_with_of(&part_names_kept).unwrap_or_default();
+        need.extend(names);
+        chain |= c;
+    }
+    // (the items after the part (the hoisted ones): theirs kept by their text too, when it is long)
     let tail_names = part_range.and_then(|_| sc.kept_for_tail("prelude selection: the names of the items after the dependencies' part", &[shadow_paths as u8, may_have_range as u8], names_in));
     let tail_names_kept = tail_names.as_ref().map(|(_, _, b)| b.clone());
     let tail_range = tail_names.as_ref().map(|&(z, e, _)| (z, e));
@@ -8390,7 +8424,7 @@ fn has_array_iteration_syntax(src: &str) -> bool {
     })) {
         return false;
     }
-    let tokens = crate::lexer::tokenize(src.as_bytes());
+    let tokens = crate::lexer::tokenize_shared(src.as_bytes());
     let text: Vec<_> = tokens.iter().map(|&(_, start, end)| &src[start..end]).collect();
     let mut arrays = crate::fxhash::FxSet::default();
     let mut array_return = false;
@@ -8674,4 +8708,51 @@ fn shadowed_paths_ignore_comments_literals_and_non_root_aliases() {
     let found = shadow_reps(src, &["Duration", "Instant"], &["time"]);
     let fields: Vec<_> = found.iter().map(|(start, end, _)| &src[*start..*end]).collect();
     assert_eq!(fields, ["Duration", "Instant", "time::Duration", "::std::time::Duration"]);
+}
+
+#[cfg(test)]
+#[test]
+fn shadowed_paths_keep_global_aliases_across_dependency_edits() {
+    let mut deps = crate::front::DepMemo { on: true, own_lines: 1, ..Default::default() };
+    let mut seen = vec![];
+    for first in ["use std::time;\n", "use std::time;\nstruct Other;\n", "use std::io;\n", "use std::time;\nmod time {}\n"] {
+        let src = format!("fn main() {{}}\n{first}struct Duration;\nfn f(t: time::Duration, u: std::time::Duration) {{}}\n");
+        deps.newlines = src.lines().count();
+        deps.dependency_ends = vec![deps.newlines - 2, deps.newlines];
+        let items = crate::lexer::split(&src).unwrap();
+        let names = shadowed_defs_by_part(&src, &items, &mut deps);
+        assert_eq!(names, shadowed_defs(&src, &items));
+        assert!(names.contains(&"Duration"));
+        let expected = std_paths_to_shadowed(&src, &names, &src, &[]);
+        let got = std_paths_to_shadowed_in(&src, &names, &src, &[], None, &mut deps);
+        assert_eq!(got, expected);
+        seen.push(got.unwrap().contains("t: time::Duration"));
+    }
+    assert_eq!(seen, [false, false, true, true]);
+}
+
+#[cfg(test)]
+#[test]
+fn prelude_scans_reuse_complete_interfaces_and_check_boundaries() {
+    let padding = " ".repeat(132 * 1024);
+    let mut deps = crate::front::DepMemo {
+        on: true, own_lines: 1, newlines: 3, dependency_ends: vec![2, 3], ..Default::default()
+    };
+    for ty in ["String", "Duration", "String"] {
+        let src = format!("fn main() {{}}\n{padding}pub mod a {{ pub fn x() -> Vec<u8> {{ todo!() }} }}\npub mod b {{ pub struct S({ty}); }}{padding}\n");
+        let items = crate::lexer::split(&src).unwrap();
+        let mut memo = Default::default();
+        let mut sc = PreludeScan::new(&src, &items, &mut memo).by_part(Some(&mut deps));
+        assert_eq!(sc.part.as_ref().unwrap().chunks.len(), 2);
+        assert_eq!(sc.has_text_by_part("} }\npub mod b"), Some(true));
+        assert_eq!(sc.has_text_by_part("Vec<u8>"), Some(true));
+        assert_eq!(sc.has_text_by_part("Duration"), Some(ty == "Duration"));
+        let got = select_with_in(&src, &items, &mut SelectCache::default(), Some(&mut deps));
+        assert_eq!(got, select_with_in(&src, &items, &mut SelectCache::default(), None));
+    }
+    let src = format!("fn main() {{}}\npub mod a {{ {padding}\npub struct S(String); }}{padding}\n");
+    let items = crate::lexer::split(&src).unwrap();
+    let mut memo = Default::default();
+    let sc = PreludeScan::new(&src, &items, &mut memo).by_part(Some(&mut deps));
+    assert_eq!(sc.part.as_ref().unwrap().chunks.len(), 1);
 }
