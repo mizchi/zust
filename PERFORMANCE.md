@@ -40,6 +40,34 @@ structure can reuse that split. The crates edit changes a plain print literal. N
 its private object data using `.messages` metadata and relink. Changes to formatting, other code or dependencies
 still go through the compiler.
 
+### Measuring startup on x86-64 Linux
+
+On a warm cache, processing a no-op build can take fewer instructions than starting the dynamic loader.
+To measure the cost of starting a statically linked compiler, build this optional variant from the repository root.
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo rustc --release --locked --target x86_64-unknown-linux-musl --bin zustc -- -C relocation-model=static
+compiler=target/x86_64-unknown-linux-musl/release/zustc
+file "$compiler"
+```
+
+This produces a non-PIE compiler, so its executable code has a fixed load address. Keep the default build when
+you need a position-independent executable. The flag applies only to the compiler binary. Compiling and linking
+programs with it still requires the usual [host tools](README.md#requirements).
+
+To compare instructions, run the following commands with each compiler, using a separate temporary directory
+for each run. The first invocation populates the cache. The second measures the same command with a warm cache.
+
+```sh
+work=$(mktemp -d)
+python3 bench/gen.py 5000 > "$work/main.rs"
+"$compiler" "$work/main.rs" -o "$work/app"
+valgrind --tool=cachegrind --cachegrind-out-file="$work/counts" "$compiler" "$work/main.rs" -o "$work/app"
+```
+
+The dashboard uses the standard release build in `target/release`. Its measurements include that build's startup costs.
+
 ## Against rustc, every week (real crates and apps included)
 
 The KPIs hold zustc to its own past. The `rustc ratio` workflow (`.github/workflows/rustc-ratio.yml`, weekly) holds it
