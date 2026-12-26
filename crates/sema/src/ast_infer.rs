@@ -4596,8 +4596,11 @@ impl Inf<'_> {
 
     #[cold]
     fn remember_opaque_bound(&mut self, expr: &Expr, id: u32, result: u32, mut factory_args: Vec<Option<u32>>) {
-        let Expr::Call(callee, _) = expr else { return };
-        let Expr::Path(None, _) = callee.as_ref() else { return };
+        let site = match expr {
+            Expr::Call(callee, _) if matches!(callee.as_ref(), Expr::Path(None, _)) => callee.as_ref(),
+            Expr::MethodCall(..) => expr,
+            _ => return,
+        };
         // (a hidden type of a closure whose captures' types the fn's summary does not know (`let c =
         // count.to_usize(); move |i: Input| ..` of nom 7's `take`): its Fn bound's inputs and output, which a call of
         // the value or a bound of the trait's one callable blanket impl give the type arguments of (Solver::callable,
@@ -4613,7 +4616,7 @@ impl Inf<'_> {
         let Some(arguments) = arguments.iter().map(|arg| prog.resolve_g(arg, &names).ok()).collect::<Option<Vec<_>>>() else { return };
         let trait_args = arguments.into_iter().map(|ty| self.known_g(ty, &mut factory_args)).collect();
         self.deferred_opaque.get_or_insert_with(|| Box::new(Vec::new())).push(DeferredOpaque {
-            site: callee.as_ref() as *const Expr as usize,
+            site: site as *const Expr as usize,
             callee: id, result, factory_args, trait_name, trait_args, callable,
         });
     }
@@ -4674,6 +4677,37 @@ impl Inf<'_> {
             let concrete = self.known(ty);
             self.unify(result, concrete);
         }
+    }
+
+    // A method restricted to a particular instantiation, such as
+    // Repeat<P, I, O, (), E>::fold, fixes an argument of the factory
+    // even when an opaque callback keeps the receiver type open.
+    #[cold]
+    fn hint_factory_receiver(&mut self, factory: &Expr, fid: u32, method: u32) -> Option<()> {
+        let p = self.prog;
+        let sig = &p.sigs[method as usize];
+        let f = &p.sigs[fid as usize];
+        if sig.trait_of.is_some() || sig.impl_trait.is_some() || f.generics.is_empty() {
+            return None;
+        }
+        let (Ty::Struct(owner), Ty::Struct(result)) = (sig.self_ty?, f.ret) else { return None };
+        if p.base_of(owner) != p.base_of(result) { return None; }
+        let site = factory as *const Expr as usize;
+        if self.opaque_call_types.as_deref().is_some_and(|calls| calls.iter().any(|call| call.site == site)) {
+            return None;
+        }
+        let mut solutions = Vec::new();
+        for (&arg, &formal) in p.structs[owner as usize].args.iter().zip(&p.structs[result as usize].args) {
+            if let Ty::Param(k) = formal && (k as usize) < f.generics.len() && !p.has_param(arg) {
+                if solutions.is_empty() { solutions.resize(f.generics.len(), None); }
+                if solutions[k as usize].is_some_and(|prev| prev != arg) { return None; }
+                solutions[k as usize] = Some(arg);
+            }
+        }
+        if !solutions.is_empty() {
+            self.record_opaque_call_types(OpaqueCallTypes { site, callee: fid, arguments: solutions });
+        }
+        Some(())
     }
 
     fn record_opaque_call_types(&mut self, call: OpaqueCallTypes) {
@@ -13542,6 +13576,14 @@ impl Inf<'_> {
             && prog.sigs[id as usize].trait_of.is_some() && avs.iter().any(|&v| !self.known_in_full(v, 0))
         {
             self.hint_receiver_bound(recv, id, &avs);
+        }
+        if let Some(id) = callee && let Expr::Call(factory, _) = crate::program::strip_parens(recv)
+            && let Expr::Path(None, path) = factory.as_ref()
+            && prog.opaque_return_bounds.contains_key(&id)
+            && ident(path).is_none_or(|name| self.lookup(name).is_none())
+            && let Some(fid) = self.fn_by(path)
+        {
+            self.hint_factory_receiver(factory, fid, id);
         }
         let r = self.apply_recv(callee, avs, rv);
         self.turbofish = None;
