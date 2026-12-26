@@ -5264,7 +5264,7 @@ impl Cx<'_> {
 
     /// t holds u values, through references too (ty_holds, which does not follow them): a reference to a place that
     /// holds them, `Pin<&mut State>` of `State { error: Option<E> }`
-    fn ty_reaches(&self, t: Ty, u: Ty, depth: u32) -> bool {
+    fn ty_reaches(&self, t: Ty, u: Ty, depth: u32, seen: &mut [(u32, u32); 32]) -> bool {
         if t == u {
             return true;
         }
@@ -5272,15 +5272,23 @@ impl Cx<'_> {
             return false;
         }
         match t {
-            Ty::Ref(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => self.ty_reaches(*i, u, depth + 1),
+            Ty::Ref(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => self.ty_reaches(*i, u, depth + 1, seen),
             Ty::Struct(sid) => {
+                // Many fields and variants lead to the same type. Revisiting
+                // it at equal or greater depth can't reveal another path to u.
+                // A shorter path still needs the full remaining depth budget.
+                // A collision only evicts an entry, and the table is local to
+                // this search since a successful walk may return early.
+                let slot = &mut seen[sid as usize % 32];
+                if slot.0 == sid && slot.1 <= depth { return false; }
+                *slot = (sid, depth);
                 let st = &self.prog.structs[sid as usize];
-                if st.args.iter().any(|&a| self.ty_reaches(a, u, depth + 1)) {
+                if st.args.iter().any(|&a| self.ty_reaches(a, u, depth + 1, seen)) {
                     return true;
                 }
                 let base = self.prog.base_of(sid);
                 let prelude = self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from);
-                !prelude && (st.fields.iter().any(|f| self.ty_reaches(f.1, u, depth + 1)) || st.variants.iter().any(|v| v.fields.iter().any(|f| self.ty_reaches(f.1, u, depth + 1))))
+                !prelude && (st.fields.iter().any(|f| self.ty_reaches(f.1, u, depth + 1, seen)) || st.variants.iter().any(|v| v.fields.iter().any(|f| self.ty_reaches(f.1, u, depth + 1, seen))))
             }
             _ => false,
         }
@@ -10534,7 +10542,7 @@ impl Cx<'_> {
                             // pointee: `error.take()` of tower's projection `error: &mut Option<BoxError>`, made from
                             // `state.as_mut().project()` with `state: Pin<&mut State>`, holds what state holds)
                             BorrowedContents::Dereference => {
-                                !matches!(u, Ty::Ref(_, p) if *p == t) && *holds.entry(t).or_insert_with(|| self.ty_reaches(t, u, 0))
+                                !matches!(u, Ty::Ref(_, p) if *p == t) && *holds.entry(t).or_insert_with(|| self.ty_reaches(t, u, 0, &mut [(0, u32::MAX); 32]))
                             }
                             BorrowedContents::Pin => lo.mutable && t == u,
                         })

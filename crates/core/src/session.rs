@@ -2499,7 +2499,9 @@ impl Session {
         // (the first `::` once: a source with none is not searched for `::*` or `crate::`, nor its paths for std's modules)
         let first_path = std::cell::OnceCell::new();
         let first_path = || *first_path.get_or_init(|| memchr::memmem::find(src0.as_bytes(), b"::"));
-        let modules = has_mod && src0.contains("mod ") || first_path().is_some_and(|p| memchr::memmem::find(&src0.as_bytes()[p..], b"::*").is_some())
+        let glob_path = std::cell::OnceCell::new();
+        let has_glob_path = || *glob_path.get_or_init(|| first_path().is_some_and(|p| memchr::memmem::find(&src0.as_bytes()[p..], b"::*").is_some()));
+        let modules = has_mod && src0.contains("mod ") || has_glob_path()
             || has_use && (self.edition() < 2018 && src0.contains("use ") || memchr::memmem::find(src0.as_bytes(), b"use crate::").is_some());
         let standalone = self.ctx.deps.is_empty() && self.ctx.externs.is_empty();
         let aliased_modules = standalone && !modules && has_use && src0.match_indices("self").any(|(at, name)| {
@@ -2512,7 +2514,7 @@ impl Session {
         // Search the expanded user source so that ordinary uses of Self as a type keep the fast path.
         let standalone_privacy = self.ctx.standalone_path && self.ctx.map.inputs.len() == 1 && modules && {
             let end = items[..user_src].last().map_or(0, |item| item.end);
-            (has_use && src0.contains("::*")) || src[..end].match_indices("Self").any(|(at, name)| {
+            (has_use && has_glob_path()) || src[..end].match_indices("Self").any(|(at, name)| {
                 crate::cfg::trim_trivia(&src[at + name.len()..end]).starts_with("::")
             })
         };
@@ -2540,7 +2542,7 @@ impl Session {
         let first_pub = std::cell::OnceCell::new();
         let first_pub = || *first_pub.get_or_init(|| memchr::memmem::find(src0.as_bytes(), b"pub"));
         let src0_shared = ((self.ctx.map.inputs.is_empty() || standalone_privacy || workspace_privacy || std_paths)
-            && (std_paths || (modules || aliased_modules) && (src0.contains("::") || has_use && src0.contains("use self")) || first_pub().is_some_and(|p| has_restricted_visibility(&src0[p..]))
+            && (std_paths || (modules || aliased_modules) && (first_path().is_some() || has_use && src0.contains("use self")) || first_pub().is_some_and(|p| has_restricted_visibility(&src0[p..]))
                 || workspace_privacy && src0.contains("type ")
                 || standalone && !modules && has_use && memchr::memmem::find(src0.as_bytes(), b"trait ").is_some()
                     && memchr::memmem::find_iter(src0.as_bytes(), b"use ").any(|at| src0.as_bytes().get(at + 4).is_some_and(u8::is_ascii_uppercase))
@@ -2582,7 +2584,7 @@ impl Session {
             return Err(e);
         }
         // (E0116, E0118, E0091: an inherent impl's self type, a type alias's parameters)
-        if let Some(e) = item_decl_err(&src, src0, &marks, &items[..user_src], self.ctx.deps.is_empty()) {
+        if let Some(e) = item_decl_err(&src, src0, &marks, &items[..user_src], self.ctx.deps.is_empty(), &mut self.sel.deps) {
             return Err(e);
         }
         // (the dependencies' items in a workspace crate's source: past its own lines, and not hoisted out of them. The
@@ -2637,7 +2639,7 @@ impl Session {
             if let Some(e) = duplicate_import(src0, &src, &items[..user_src]) {
                 // A glob can make an unresolved import look like a duplicate
                 // in the wrong namespace. Resolve the import first.
-                if src0_toks.is_none() || !src0.contains("::*") {
+                if src0_toks.is_none() || !has_glob_path() {
                     return Err(e);
                 }
                 import_conflict = Some(e);
@@ -28329,8 +28331,9 @@ fn impl_projection_cycle(src: &str, items: &[SrcItem], index: usize, text: &str)
 /// dependencies) or of a type parameter (E0118), a type parameter of a type alias that the alias's type does not
 /// name (E0091: `type Foo<T> = u32;`; a lifetime or a const parameter may go unused, and so may the parameters of an
 /// `impl Trait` alias)
-fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcItem], foreign: bool) -> Option<String> {
+fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcItem], foreign: bool, deps: &mut crate::front::DepMemo) -> Option<String> {
     use crate::lexer::ItemKind as K;
+    let mut impl_check = None;
     let mut aliases = None;
     // (the program's types and traits with lifetime parameters, read once when an impl is met)
     let mut lts: Option<crate::fxhash::FxSet<&str>> = None;
@@ -28361,7 +28364,27 @@ fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcIt
         let is_async = t.starts_with("async");
         if is_async || it.kind == K::ImplHeader {
             let l = lts.get_or_insert_with(|| lt_names(src, items));
-            if !l.is_empty() && (is_async || it.idents.iter().any(|&(a, e)| src.get(a as usize..e as usize).is_some_and(|w| l.contains(w))))
+            // E0726 reads an impl header and the set of names of types
+            // with lifetimes. Keep only success, never an error location.
+            // Async functions also read their parent and are always checked.
+            if it.kind == K::ImplHeader && deps.active() && !l.is_empty() {
+                impl_check.get_or_insert_with(|| {
+                    let mut h = KeyHasher::new();
+                    h.add("declarations: impl lifetime elision");
+                    let mut names: Vec<_> = l.iter().copied().collect();
+                    names.sort_unstable();
+                    h.add(&names);
+                    for header in items.iter().filter(|it| it.kind == K::ImplHeader) {
+                        h.add(&src[header.start..header.end]);
+                    }
+                    let k = h.finish();
+                    deps.used.insert(k);
+                    let hit = deps.kept.get(&k).is_some_and(|v| v.as_slice() == [1]);
+                    (k, hit && std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_none())
+                });
+            }
+            let checked = it.kind == K::ImplHeader && impl_check.is_some_and(|(_, hit)| hit);
+            if !checked && !l.is_empty() && (is_async || it.idents.iter().any(|&(a, e)| src.get(a as usize..e as usize).is_some_and(|w| l.contains(w))))
                 && let Some(e) = elided_lt(src, orig, marks, items, it, l)
             {
                 return Some(e);
@@ -28409,6 +28432,10 @@ fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcIt
                 return Some(e);
             }
         }
+    }
+    if let Some((key, false)) = impl_check {
+        deps.kept.insert(key, vec![1]);
+        deps.fresh = true;
     }
     None
 }
@@ -42354,7 +42381,8 @@ fn const_expr_type_parameter(e: &Expr, types: &[&str]) -> Option<crate::parse::P
 /// Check attributes on declarations that preprocessing removes.
 #[cold]
 fn stripped_item_attr_gate(src: &str, own_lines: usize, elf: bool) -> Option<String> {
-    if !(src.contains("export_stable") || src.contains("allow_internal_")) {
+    if memchr::memmem::find(src.as_bytes(), b"export_stable").is_none()
+        && memchr::memmem::find(src.as_bytes(), b"allow_internal_").is_none() {
         return None;
     }
     let mut feats = None;
@@ -43526,5 +43554,24 @@ fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Su
         for name in sm.structs.iter().map(|s| &s.0).chain(sm.enums.iter().map(|s| &s.0)).chain(sm.fns.iter().map(|s| &s.0)) {
             prog.type_name_owners.push((name.clone(), owner));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn impl_elision_success_requires_matching_headers_and_type_lifetimes() {
+    let mut deps = crate::front::DepMemo { on: true, own_lines: 1, newlines: 3, ..Default::default() };
+    for (decl, header, error) in [
+        ("struct S;", "impl S", false),
+        ("struct S;", "impl S", false),
+        ("struct S<'a>(&'a u8);", "impl S", true),
+        ("struct S<'a>(&'a u8);", "impl S<'_>", false),
+        ("struct S<'a>(&'a u8);", "impl S<'_>", false),
+        ("struct S<'a>(&'a u8);", "impl S", true),
+    ] {
+        let src = format!("struct Other<'a>(&'a u8);\n{decl}\n{header} {{}}\n");
+        let items = crate::lexer::split(&src).unwrap();
+        let got = item_decl_err(&src, &src, &[], &items, false, &mut deps);
+        assert_eq!(got.as_ref().is_some_and(|e| e.contains("E0726")), error, "{src} gave {got:?}");
     }
 }

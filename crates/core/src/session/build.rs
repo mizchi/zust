@@ -4485,12 +4485,16 @@ impl DependencyDiagnostics<'_> {
 /// be invoked as an attribute or tool path. Limit this check to direct
 /// root imports and skip nested items and macro input token trees.
 fn imported_attribute_error(source: &str, dependency: &str, lib: &str) -> Option<String> {
-    if !["ignore as", "inline as", "rustfmt as", "clippy as"].iter().any(|s| dependency.contains(s))
-    {
+    // The four possible re-exports share a suffix. Search the interface
+    // once, and still validate every candidate on tokens below.
+    if !memchr::memmem::find_iter(dependency.as_bytes(), b" as").any(|at| {
+        let head = &dependency[..at];
+        head.ends_with("ignore") || head.ends_with("inline") || head.ends_with("rustfmt") || head.ends_with("clippy")
+    }) {
         return None;
     }
     fn root_tokens(text: &str) -> Vec<(usize, &str)> {
-        let tokens = crate::lexer::tokenize(text.as_bytes());
+        let tokens = crate::lexer::tokenize_shared(text.as_bytes());
         let ends = delimiter_ends(text.as_bytes(), &tokens);
         let mut result = Vec::new();
         let mut i = 0;

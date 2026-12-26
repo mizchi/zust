@@ -27435,3 +27435,10 @@ impl Worker {
 fn main() { Worker { sizes: Size(1) }.run(&[1]); }"#;
     errors_at(src, &[(13, "E0502")], "an explicit receiver lifetime keeps the getter borrowed");
 }
+
+#[test]
+fn variance_after_a_concrete_cycle_and_tuple_fields() {
+    let src = "struct Link(*const Link);\nstruct Pair<'a>((Link, u32), &'a u32);\nfn narrow<'a, 'b: 'a>(p: Pair<'b>) -> Pair<'a> {\n    p\n}\nfn main() {}\n";
+    assert_eq!(check(src), vec![]);
+    one_error(&src.replace(", &'a u32", ", *mut &'a u32"), 4);
+}
