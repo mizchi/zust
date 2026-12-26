@@ -381,7 +381,7 @@ fn build_proc_macro_worker(
         crates.push(input);
     }
     let mut opts = Options {
-        backend: native_backend(), no_cache: o.no_cache, opt: o.release, store: deps.cloned(), ..Options::default()
+        backend: native_backend(), prefer_minclif: true, no_cache: o.no_cache, opt: o.release, store: deps.cloned(), ..Options::default()
     };
     if let Some(jobs) = o.jobs {
         opts.jobs = jobs;
@@ -1356,7 +1356,10 @@ pub(crate) fn session_opts(o: &BuildOpts, out: &Path) -> R<Options> {
         opts.jobs = j;
     }
     match o.target.as_deref() {
-        None | Some("x86_64-unknown-linux-gnu") => opts.backend = native_backend(),
+        None | Some("x86_64-unknown-linux-gnu") => {
+            opts.backend = native_backend();
+            opts.prefer_minclif = true;
+        }
         #[cfg(feature = "backends")]
         Some("wasm32-unknown-unknown") => {
             opts.backend = Some(zustc::wasm_backend::compile);
@@ -1471,4 +1474,20 @@ pub fn derive_second() {}"#;
     assert_eq!(derive_helpers(&stub, &gated, &enabled, &cfgs, false, true), first);
     assert!(derive_helpers(&stub, &gated, &enabled, &[], false, true).is_empty());
     std::fs::remove_file(stamp).unwrap();
+}
+
+#[cfg(all(test, feature = "backends"))]
+#[test]
+fn native_dev_backend_has_its_own_cache_identity() {
+    let opts = session_opts(&BuildOpts::default(), Path::new("target")).unwrap();
+    let pure = Options { prefer_minclif: false, ..opts.clone() };
+    assert_ne!(opts.backend_id(), pure.backend_id());
+    assert_ne!(opts.backend_id(), Options::default().backend_id());
+    let release = session_opts(&BuildOpts { release: true, ..BuildOpts::default() }, Path::new("target")).unwrap();
+    assert_eq!(release.backend_id(), pure.backend_id());
+    let mut other = opts;
+    other.target = zust_core::target::Target::Aarch64Linux;
+    let arm = other.backend_id();
+    other.prefer_minclif = false;
+    assert_eq!(other.backend_id(), arm);
 }

@@ -447,8 +447,8 @@ impl<'a> Runner<'a> {
             test: false,
         });
         let zd = dir.join("zust");
-        // (Cranelift with the `backends` feature, as the zustc binary; without it minclif, the backend zust-core has)
-        let mut opts = Options { backend: crate::compile::native_backend(), ..Options::default() };
+        // As for the main build, keep Cranelift available for SIMD.
+        let mut opts = Options { backend: crate::compile::native_backend(), prefer_minclif: !self.release, ..Options::default() };
         if let Some(j) = self.jobs {
             opts.jobs = j;
         }

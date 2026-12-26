@@ -1242,6 +1242,9 @@ pub struct Options {
     pub time: bool,
     /// minclif の代わりのバックエンド (Cranelift: crate::clif_backend::compile)
     pub backend: Option<Backend>,
+    /// Prefer minclif on x86-64 development builds, with the supplied
+    /// backend for functions that require SIMD.
+    pub prefer_minclif: bool,
     /// `#[cfg(feature = "..")]` で真になる feature (1 つのクレートのビルド。ワークスペースはクレートごとに CrateSpec が持つ)
     pub features: Vec<String>,
     /// The target (`--target`, x86-64 Linux by default): what `#[cfg(..)]` sees, and part of every cache key
@@ -1273,9 +1276,13 @@ pub type ModuleArchiveLinker = fn(&mut Vec<ModuleFunction>, &[ModuleData], &[Str
 
 impl Default for Options {
     fn default() -> Self {
-        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, workspace_output_root: None, time: false, backend: None, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, module_archive_linker: None, component_module_writer: None, edition: 2021, cfgs: vec![], test: false, exits_after: false }
+        Options { opt: false, jobs: cpu_count(), linker: None, lib_dirs: vec![], no_cache: false, keep_obj: false, store: None, workspace_output_root: None, time: false, backend: None, prefer_minclif: false, features: vec![], target: crate::target::Target::X86_64Linux, module_writer: None, module_archive_linker: None, component_module_writer: None, edition: 2021, cfgs: vec![], test: false, exits_after: false }
     }
 }
+
+// Separate cache identity for mixed x86-64 code. Both pure backends
+// keep their existing IDs, as do wasm targets.
+const MIXED_X86: u8 = 0x80;
 
 impl Options {
     /// Links objs into the executable out: the host's linker, or for another architecture its C compiler driver
@@ -1288,13 +1295,16 @@ impl Options {
         }
     }
 
-    /// The backend and target in a cache key: bit 0 the backend (Cranelift 1, minclif 0), the target above it
-    /// (x86-64 Linux 0, so its keys are as they were). wasm keeps 2 / 3
+    /// Cache identities for the pure native backends (bit 0, target above it),
+    /// mixed x86-64 development code (MIXED_X86), and wasm (2 / 3).
     pub fn backend_id(&self) -> u8 {
         // (wasm: the address checks are part of the code, so a build without them (ZUSTC_WASM_NO_ADDR_CHECK, for
         // measuring) has its own cache entries)
         if self.module_writer.is_some() {
             return if std::env::var_os("ZUSTC_WASM_NO_ADDR_CHECK").is_some() { 3 } else { 2 };
+        }
+        if self.prefer_minclif && !self.opt && self.backend.is_some() && self.target == crate::target::Target::X86_64Linux {
+            return MIXED_X86;
         }
         self.backend.is_some() as u8 | self.target.id() << 2
     }

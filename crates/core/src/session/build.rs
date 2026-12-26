@@ -71,7 +71,7 @@ pub(super) fn lower_blob(a: &Analysis, c: acg::Compiled, req: Vec<u32>) -> R<(Bl
         let (code, relocs) = assemble_naked(&body.text, &body.symbols)?;
         return Ok((c.into_blob(code, relocs, vec![])?, req));
     }
-    let (code, relocs, traps) = crate::lower::lower(&c.rec, &c.late, a.prog.opt, a.cl)?;
+    let (code, relocs, traps) = crate::lower::lower_with_preference(&c.rec, &c.late, a.prog.opt, a.cl, a.backend_id == super::MIXED_X86)?;
     let mut code = code;
     let mut relocs = relocs;
     let mut traps = traps;
