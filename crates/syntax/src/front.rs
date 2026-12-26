@@ -207,6 +207,12 @@ fn put_u32(b: &mut Vec<u8>, v: u32) {
 
 /// Items as bytes (read_items); None when a position does not fit in 32 bits
 fn put_items(items: &[SrcItem]) -> Option<Vec<u8>> {
+    encode_items::<false>(items)
+}
+
+// Standalone tables are compressed as one block. Relative offsets
+// preserve repeated patterns between items at different positions.
+fn encode_items<const RELATIVE: bool>(items: &[SrcItem]) -> Option<Vec<u8>> {
     let mut b = Vec::with_capacity(items.len() * 48);
     put_u32(&mut b, u32::try_from(items.len()).ok()?);
     for it in items {
@@ -236,9 +242,10 @@ fn put_items(items: &[SrcItem]) -> Option<Vec<u8>> {
         put_u32(&mut b, h);
         b.push(it.float_literal as u8);
         put_u32(&mut b, u32::try_from(it.idents.len()).ok()?);
+        let base = if RELATIVE { it.start as u32 } else { 0 };
         for &(x, y) in &it.idents {
-            put_u32(&mut b, x);
-            put_u32(&mut b, y);
+            put_u32(&mut b, x.checked_sub(base)?);
+            put_u32(&mut b, y.checked_sub(base)?);
         }
     }
     Some(b)
@@ -246,6 +253,10 @@ fn put_items(items: &[SrcItem]) -> Option<Vec<u8>> {
 
 /// put_items' items, moved by `at` bytes, `lines` lines and `n` items (the index of a member's header)
 fn read_items(b: &[u8], at: usize, lines: usize, n: u32) -> Option<Vec<SrcItem>> {
+    decode_items::<false>(b, at, lines, n)
+}
+
+fn decode_items<const RELATIVE: bool>(b: &[u8], at: usize, lines: usize, n: u32) -> Option<Vec<SrcItem>> {
     let mut r = b;
     let mut take = |k: usize| -> Option<&[u8]> {
         let (a, rest) = r.split_at_checked(k)?;
@@ -282,7 +293,7 @@ fn read_items(b: &[u8], at: usize, lines: usize, n: u32) -> Option<Vec<SrcItem>>
         let float_literal = take(1)?[0] == 1;
         let ni = u32::from_le_bytes(take(4)?.try_into().ok()?) as usize;
         let raw = take(ni * 8)?;
-        let at = at as u32;
+        let at = if RELATIVE { start as u32 } else { at as u32 };
         let idents = raw.chunks_exact(8).map(|c| (u32::from_le_bytes(c[0..4].try_into().unwrap()) + at, u32::from_le_bytes(c[4..8].try_into().unwrap()) + at)).collect();
         out.push(SrcItem { start, end, line, hash, def_hash, shape, idents, float_literal, kind });
     }
@@ -602,6 +613,8 @@ fn decimal_edit(old: &str, new: &str, at: usize) -> Option<usize> {
     Some(start)
 }
 
+const MAX_FLAT: usize = 64 << 20;
+
 fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<(Prepared, bool)> {
     use crate::key::text_key;
     let (sum, bytes) = bytes.split_at_checked(16)?;
@@ -615,10 +628,11 @@ fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<(Prepared, bool)> {
     let word = |i| u32::from_le_bytes(hdr[i..i + 4].try_into().unwrap()) as usize;
     let (len, full, user, lines) = (word(16), word(20), word(24), word(28));
     let associated_trait = hdr[32] != 0;
-    let (text, encoded) = bytes.split_at_checked(full)?;
+    let decoded = crate::cache_codec::unpack(bytes, MAX_FLAT)?;
+    let (text, encoded) = decoded.split_at_checked(full)?;
     let (old, extra) = text.split_at_checked(len)?;
     let same = old == src.as_bytes();
-    let mut items = read_items(encoded, 0, 0, 0)?;
+    let mut items = decode_items::<true>(encoded, 0, 0, 0)?;
     let mut lines = lines;
     if !same {
         let at = common_prefix(old, src.as_bytes());
@@ -704,8 +718,13 @@ fn write_flat(key: u128, src: &str, result: &Prepared, associated_trait: bool) -
     // The session consults this selection result before checking bindings
     // such as Iterator<Item = T>. The item list alone does not preserve it.
     bytes.push(associated_trait as u8);
-    bytes.extend_from_slice(text.as_bytes());
-    bytes.extend_from_slice(&put_items(items)?);
+    let table = encode_items::<true>(items)?;
+    let n = text.len().checked_add(table.len())?;
+    if n > MAX_FLAT { return None; }
+    let mut payload = Vec::with_capacity(n);
+    payload.extend_from_slice(text.as_bytes());
+    payload.extend_from_slice(&table);
+    crate::cache_codec::pack(&mut bytes, &payload);
     let sum = crate::key::text_key(&bytes[16..]);
     bytes[..16].copy_from_slice(&sum.to_le_bytes());
     Some(bytes)
@@ -731,7 +750,7 @@ pub fn with_prelude_with_spans(
         return prepare(src, crates, fix, cfg, cache, spans);
     };
     let mut h = crate::key::KeyHasher::new();
-    h.add("flat-2");
+    h.add("flat-3");
     h.add(&compiler);
     h.add(&crate::prep_spec::key(0, crates, cfg, false, false, false));
     let key = h.finish();
@@ -1051,6 +1070,24 @@ mod tests {
         }
         // Of two interfaces only the first needed another entry.
         assert_eq!(deps.kept.len(), 3);
+    }
+
+    #[test]
+    fn drain_imports_and_path_offsets_survive_other_interface_edits() {
+        let mut deps = super::DepMemo { on: true, own_lines: 1, newlines: 3, dependency_ends: vec![2, 3], ..Default::default() };
+        let crates = vec!["a".to_owned(), "b".to_owned()];
+        let mut check = |own, import, field| {
+            let src = format!("{own}\npub mod a {{ {import} struct A {{ {field}: usize }} }}\npub mod b {{ type D = vec::Drain<'static, u8>; }}\n");
+            let actual = crate::prelude::std_vec_drain_in(&src, &src, &crates, &mut deps);
+            assert_eq!(actual, crate::prelude::std_vec_drain(&src, &src, &crates));
+            actual.is_some()
+        };
+        assert!(check("", "use std::vec;", "x"));
+        assert!(check("", "use std::vec;", "longer_field"));
+        assert!(!check("", "", "x"));
+        assert!(check("use std::vec;", "", "x"));
+        assert!(!check("mod vec {}", "use std::vec;", "x"));
+        assert!(!check("use other::vec;", "use std::vec;", "x"));
     }
 
     #[test]

@@ -80,7 +80,12 @@ fn large_file_decimal_edits_match_full_preparation() {
             fs::write(dir.join("a.front"), b"truncated").unwrap();
         }
     }
-    assert!(fs::metadata(dir.join("a.front")).unwrap().len() > 132_000);
+    // The truncated file must have been replaced by a complete table.
+    // The payload is compressed and starts after its fixed-size header.
+    let front = fs::read(dir.join("a.front")).unwrap();
+    assert!(front.len() < source.len());
+    let decoded = zust_core::cache_codec::unpack(&front[49..], 1 << 20).unwrap();
+    assert!(decoded.starts_with(source.replace("= 9;", "= 7;").as_bytes()));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -462,6 +467,13 @@ fn check_stamp_tracks_source_flags_environment_and_cache() {
     std::thread::sleep(std::time::Duration::from_millis(40));
     assert!(check().status.success());
     assert!(hit(&check()));
+    for args in [
+        &["check", "-j", "1", "--time", "a.rs"][..],
+        &["check", "--time", "-j", "2", "a.rs", "-j", "3"],
+    ] {
+        let out = cli(&dir, args);
+        assert!(out.status.success() && hit(&out), "{out:?}");
+    }
     let witness = entry(stamp);
     assert_eq!(fs::metadata(&witness).unwrap().len(), 16);
     let slot = entry(dir.join("cache/zust/check"));
@@ -547,6 +559,9 @@ fn main() {
             ("= 6;", "= 8;"),
             ("6", "6"),
             ("= 6;", "= 15;"),
+            ("11;", "5;"),
+            ("= 6;", "= 98;"),
+            ("+ 6", "+ 100"),
         ]
         .iter()
         .enumerate()
@@ -555,9 +570,12 @@ fn main() {
             if i == 5 {
                 source = source.replace("+ 6", "+ 4").replace("(6)", "(2)");
             }
+            if i == 9 {
+                source = source.replace("+ 6", "+ 40").replace("(6)", "(25)").replace("11;", "2;");
+            }
             fs::write(dir.join("a.rs"), source).unwrap();
             let (hit, stdout) = invoke(&file, false);
-            assert_eq!(hit, (1..7).contains(&i), "{jobs} jobs: {i}");
+            assert_eq!(hit, (1..10).contains(&i), "{jobs} jobs: {i}");
             let fresh = format!("fresh-{jobs}-{i}");
             assert_eq!(invoke(&fresh, false), (false, stdout.clone()), "{i}");
             assert_eq!(invoke("uncached", true), (false, stdout), "{i}");
@@ -746,5 +764,176 @@ fn standalone_prefixes_in_macro_inputs_and_position_sensitive_code_are_not_separ
             assert!(!stderr.contains("checked independent function prefix"), "{stderr}");
         }
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_build_edits_all_instances_and_preserves_panic_positions() {
+    let dir = scratch("body-insertion");
+    let program = r#"trait Read {
+    fn read(&self, x: u8) -> u8 {
+        x + 1
+    }
+}
+impl Read for u16 {}
+impl Read for u32 {}
+fn trip(x: usize) {
+    let a = [1u8, 2];
+    if x == 0 {
+        let missing: Option<u8> = None;
+        println!("{}", missing.unwrap());
+    }
+    println!("{}", a[x]);
+}
+fn main() {
+    let n = 7;
+    let x = 10u16.read(n);
+    let y = 12u32.read(n);
+    println!("{} {}", x, y);
+    trip(y as usize);
+}
+"#;
+    let base = format!("{program}// {}\n", "a".repeat(66_000));
+    for jobs in ["1", "3"] {
+        let output = format!("warm-{jobs}");
+        let build = |name: &str, fresh: bool| {
+            let mut args = vec!["a.rs", "-o", name, "--time", "--keep-obj", "-j", jobs];
+            if fresh {
+                args.push("--no-cache");
+            }
+            let p = cli(&dir, &args);
+            let stderr = String::from_utf8_lossy(&p.stderr);
+            assert!(p.status.success(), "{stderr}");
+            assert!(dir.join(format!("{name}.o")).exists());
+            let result = Command::new(dir.join(name)).output().unwrap();
+            (stderr.contains("recompiled edited function"), result)
+        };
+        fs::write(dir.join("a.rs"), &base).unwrap();
+        assert!(!build(&output, false).0);
+        for (value, padding) in [(1, ""), (8, "\n"), (0, "\n\n")] {
+            let guard = format!("    if x == 7 {{ return {value}; }}\n{padding}        x + 1");
+            fs::write(dir.join("a.rs"), base.replace("    x + 1", &guard)).unwrap();
+            let (hit, result) = build(&output, false);
+            assert!(hit);
+            let (fresh_hit, clean) = build("clean", true);
+            assert!(!fresh_hit);
+            assert_eq!(result, clean);
+            assert_eq!(result.status.success(), value == 1);
+            if value == 1 {
+                assert!(result.stdout.starts_with(b"1 1\n"));
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_body_reuse_requires_matching_context_and_a_valid_edit() {
+    let dir = scratch("body-insertion-misses");
+    let input = dir.join("a.rs");
+    let sidecar = dir.join("app.bodies");
+    let base = format!("fn inc(x: u8) -> u8 {{\n    x + 1\n}}\nfn main() {{ println!(\"{{}}\", inc(7)); }}\n// {}\n", "a".repeat(66_000));
+    let try_build = |source: &str, option: &str, ok: bool| {
+        fs::write(&input, source).unwrap();
+        let result = cli(&dir, &["a.rs", "--time", "-o", "app", option]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), ok, "{stderr}");
+        assert!(!stderr.contains("recompiled edited function"), "{stderr}");
+    };
+    let option = "--features=";
+    let unrelated = dir.join("other.bodies");
+    fs::write(&input, &base).unwrap();
+    fs::write(&unrelated, b"user file").unwrap();
+    assert!(cli(&dir, &["a.rs", "-o", "other"]).status.success());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"user file");
+    try_build(&base, option, true);
+    let bytes = fs::read(&sidecar).unwrap();
+    let edit = |prefix: &str| base.replace("    x + 1", &format!("    {prefix}\n    x + 1"));
+    let good = edit("if x == 7 { return 3; }");
+    try_build(&good, "--features=other", true);
+    fs::write(&sidecar, &bytes[..bytes.len() - 1]).unwrap();
+    try_build(&good, option, true);
+    fs::write(&sidecar, &bytes).unwrap();
+    try_build(&good.replace("inc(7)", "inc(9)"), option, true);
+    for bad in ["if x == true { return 1; }", "if x == 7 { return false; }", "if x == 7 { return missing; }"] {
+        try_build(&edit(bad), option, false);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_insertions_preserve_caller_and_panic_locations_after_doc_edits() {
+    let dir = scratch("workspace-insert");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nlib num num.rs\nbin app app.rs dep num\n").unwrap();
+    fs::write(dir.join("dep.rs"), "#[track_caller]\npub fn at() -> u32 { std::panic::Location::caller().line() }\n").unwrap();
+    fs::write(dir.join("num.rs"), "pub fn sample() -> u32 { 41 }\n").unwrap();
+    let src = r#"
+pub struct Value;
+fn main() {
+    println!("{} {} {}", dep::at(), num::sample(), std::panic::Location::caller().line());
+    other();
+    panic!("stop");
+}
+pub struct After;
+fn other() {
+    println!("{}", dep::at());
+}
+"#;
+    let run = |out: &str, source: &str, body: bool, docs: bool| {
+        fs::write(dir.join("app.rs"), source).unwrap();
+        let p = cli(&dir, &["build", "ws.txt", "-o", out, "--time"]);
+        let log = String::from_utf8_lossy(&p.stderr);
+        assert!(p.status.success(), "{log}");
+        assert_eq!(log.contains("recompiled edited function from workspace image"), body, "{log}");
+        assert_eq!(log.contains("updated source map for documentation"), docs, "{log}");
+        let p = Command::new(dir.join(out).join("app")).env_remove("RUST_BACKTRACE").output().unwrap();
+        assert!(!p.status.success());
+        assert!(String::from_utf8_lossy(&p.stderr).contains("app.rs:"), "{p:?}");
+        (p.stdout, p.stderr)
+    };
+    for (i, (function, item)) in [("main", "Value"), ("main", "After"), ("other", "Value")].iter().enumerate() {
+        let inc = format!("inc{i}");
+        assert_eq!(run(&inc, src, false, false).0, b"4 41 4\n10\n");
+        let header = format!("fn {function}() {{\n");
+        let edited = src.replace(&header, &format!("{header}    let _ = 1234u32;\n"));
+        assert_eq!(run(&inc, &edited, true, false), run(&format!("full{i}"), &edited, false, false));
+        let name = format!("pub struct {item}");
+        let documented = edited.replace(&name, &format!("/// Current name.\n{name}"));
+        assert_eq!(run(&inc, &documented, false, true), run(&format!("docs{i}"), &documented, false, false));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_insertions_reject_stale_images_and_invalid_statements() {
+    let dir = scratch("workspace-invalid");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nlib num num.rs\nbin app app.rs dep num\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub fn get() -> u32 { 3 }\n").unwrap();
+    fs::write(dir.join("num.rs"), "pub fn value() -> u32 { 10 }\n").unwrap();
+    let build = |out: &str, line: &str, error: Option<&str>| {
+        let code = format!("fn main() {{\n{line}    println!(\"{{}}\", dep::get() + num::value());\n}}\n");
+        fs::write(dir.join("app.rs"), code).unwrap();
+        let p = cli(&dir, &["build", "ws.txt", "-o", out, "--time"]);
+        let log = String::from_utf8_lossy(&p.stderr);
+        assert!(!log.contains("recompiled edited function from workspace image"), "{log}");
+        assert_eq!(p.status.success(), error.is_none(), "{log}");
+        if let Some(msg) = error {
+            assert!(log.contains(msg), "{log}");
+        }
+    };
+    build("inc", "", None);
+    build("inc", "    let _ = 300u8;\n", Some("out of range"));
+    build("inc", "    let _ = core::convert::missing(3u32);\n", Some("missing"));
+    build("cut", "", None);
+    let path = dir.join("cut/app.wimage");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.truncate(bytes.len() / 2);
+    fs::write(path, bytes).unwrap();
+    build("cut", "    let _ = 1;\n", None);
+    build("dep", "", None);
+    fs::write(dir.join("num.rs"), "pub fn value(n: u32) -> u32 { n }\n").unwrap();
+    build("dep", "    let _ = 2;\n", Some("E0061"));
     fs::remove_dir_all(dir).unwrap();
 }

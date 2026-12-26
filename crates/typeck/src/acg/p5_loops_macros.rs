@@ -2029,6 +2029,39 @@ impl Cx<'_> {
         (span.line + self.origin.line_base, span.col + 1)
     }
 
+    /// The line constants used by index checks and tracked calls can be
+    /// moved with the containing body if the backend identifies every
+    /// materialization. A different origin or any other use of loc()
+    /// makes the entire body position-dependent as before.
+    pub(crate) fn call_pos(&mut self, span: Sp) -> (u32, u32) {
+        let base = self.origin.line_base;
+        if self.inl.editable.get().is_none() || span.col >= 0xffff || self.loc_trap.is_some_and(|v| v != base) {
+            return self.loc(span);
+        }
+        self.loc_trap = Some(base);
+        (span.line + base, span.col + 1)
+    }
+
+    pub(crate) fn line_operand(&mut self, value: i64, shift: u32) -> Value {
+        let ty = if shift == 0 { types::I32 } else { types::I64 };
+        let raw = value & i64::MAX;
+        if self.loc_used || self.inl.editable.get().is_none() || raw > i32::MAX as i64 {
+            self.loc_used = true;
+            return self.b.ins().iconst(ty, value);
+        }
+        // Source literals always have positive line numbers. Reserve zero
+        // for the compiler's own line, shifted by 16 for a packed caller.
+        let op = self.b.m.ops.len();
+        let v = self.b.ins().iconst(ty, raw);
+        self.b.m.literals.push((op, 0, shift));
+        if value < 0 {
+            let flag = self.b.ins().iconst(types::I64, i64::MIN);
+            self.b.ins().bor(v, flag)
+        } else {
+            v
+        }
+    }
+
     pub(crate) fn trap_site(&mut self, kind: u8, span: Sp, msg: Option<String>) -> TrapCode {
         let k = self.traps.len();
         if k >= TRAP_SITE_MAX {
@@ -2088,7 +2121,7 @@ impl Cx<'_> {
         }
         let ix = &self.prog.const_index;
         let (Some(&ci), Some(&ti), Some(&tt)) = (ix.get("__EXR_CALLER"), ix.get("__EXR_CALLER_TAB"), ix.get("__EXR_TRAP_TABLE")) else { return };
-        let v = self.b.ins().iconst(types::I64, loc | i64::MIN);
+        let v = self.line_operand(loc | i64::MIN, 16);
         let a = self.static_sym(ci);
         self.b.ins().store(mf(), v, a, 0);
         let t = self.static_sym(tt);
@@ -3448,8 +3481,12 @@ impl Cx<'_> {
                 pb
             }
         };
-        let (sl, sc) = if self.caller_in.is_some() { (0, 0) } else { self.loc(span) };
-        let ln = self.b.ins().iconst(types::I32, sl as i64);
+        let (ln, sc) = if self.caller_in.is_some() {
+            (self.b.ins().iconst(types::I32, 0), 0)
+        } else {
+            let (sl, sc) = self.call_pos(span);
+            (self.line_operand(sl as i64, 0), sc)
+        };
         let cl = self.b.ins().iconst(types::I32, sc as i64);
         let cont = self.b.create_block();
         self.b.ins().brif(ok, cont, &[], pb, &[len, i, ln, cl]);

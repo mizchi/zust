@@ -33,6 +33,34 @@ fn run(exe: &Path, dir: &Path, n: usize) -> (String, String, Option<i32>) {
 }
 
 #[test]
+fn adding_a_line_before_another_file_preserves_the_files_line_numbers() {
+    let dir = std::env::temp_dir().join(format!("zustc_splice_lines_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("workspace"), "bin app app.rs\n").unwrap();
+    std::fs::write(dir.join("helper.rs"), "\npub fn here() -> u32 { line!() }\n").unwrap();
+    std::fs::write(dir.join("more.rs"), "pub fn add() -> u32 { 1 }\n").unwrap();
+    for tail in ["", "fn local() -> u32 { line!() }\n", "include!(\"more.rs\");\nfn local() -> u32 { line!() }\n"] {
+        for (count, added) in [(0, false), (1, true), (2, true), (1, false)] {
+            let insert = "    let _ = 7u32;\n".repeat(count);
+            let value = if tail.is_empty() { "value" } else { "local()" };
+            let source = format!("fn main() {{\n{insert}    let value = helper::here();\n    println!(\"{{}} {{}}\", value, {value});\n}}\nmod helper;\n{tail}");
+            std::fs::write(dir.join("app.rs"), &source).unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_zustc"))
+                .args(["build", "workspace", "-o", "target"]).current_dir(&dir)
+                .env("ZUSTC_SPLICE_VERIFY", "1").env("ZUSTC_SPLICE_LOG", "1")
+                .env_remove("ZUSTC_NO_SPLICE").output().unwrap();
+            let log = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{log}");
+            let spliced = log.lines().any(|l| l.starts_with("splice app:") && l.ends_with("spliced true"));
+            assert_eq!(spliced, tail.is_empty() && added, "{log}");
+            let line = source.split_once("line!()").map_or(2, |(before, _)| before.lines().count());
+            assert_eq!(run(&dir.join("target/app"), &dir, 0), (format!("2 {line}\n"), String::new(), Some(0)));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn field_check_records_require_complete_renames_and_prior_success() {
     use zustc::session::{Options, Session, read_workspace};
     let dir = std::env::temp_dir().join(format!("zustc_field_changes_{}", std::process::id()));

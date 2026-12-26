@@ -11,7 +11,7 @@ const MAX: usize = 4 * 1024 * 1024;
 fn stamp(text: Key, module: &[String], data: &[u8]) -> Key {
     let mut key = KeyHasher::new();
     // Bump when library indexing or the layout changes.
-    key.add("library index 2");
+    key.add("library index 3");
     key.add(&text);
     key.add(module);
     key.add(&text_key(data));
@@ -20,24 +20,73 @@ fn stamp(text: Key, module: &[String], data: &[u8]) -> Key {
 
 /// A cache of definition-only indexes for the sysroot and registry.
 /// Each path gets one slot even when its contents change in place.
-pub struct LibraryCache(Option<PathBuf>);
+pub struct LibraryCache {
+    dir: Option<PathBuf>,
+    bundled: FxMap<Key, &'static [u8]>,
+}
 
 impl LibraryCache {
     pub fn new(dir: Option<PathBuf>) -> Self {
-        Self(dir.filter(|p| p.is_absolute() && std::fs::create_dir_all(p).is_ok()))
+        Self {
+            dir: dir.filter(|p| p.is_absolute() && std::fs::create_dir_all(p).is_ok()),
+            bundled: FxMap::default(),
+        }
+    }
+
+    /// Append an immutable library index to a build-time bundle. It
+    /// contains no source text, absolute paths, or stable crate numbers.
+    pub fn bundle(out: &mut Vec<u8>, text: String, module: Vec<String>) {
+        let key = Self::key(&text, &module);
+        let mut b = vec![];
+        FileIndex::library(text, module).save_library(&mut b);
+        if b.len() <= MAX {
+            out.extend_from_slice(&key.to_le_bytes());
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(&b);
+        }
+    }
+
+    fn key(text: impl AsRef<[u8]>, module: &[String]) -> Key {
+        let mut key = KeyHasher::new();
+        key.add(module);
+        key.add(&text_key(text.as_ref()));
+        key.finish()
+    }
+
+    /// Try bundled records only when the module path and the full
+    /// contents of the installed rust-src file still match.
+    pub fn with_bundle(mut self, data: &'static [u8]) -> Self {
+        let mut r = PRd::new(data);
+        while let (Some(key), Some(len)) = (r.take(16), r.take(4)) {
+            let n = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+            let Some(body) = r.take(n) else { break };
+            self.bundled.insert(Key::from_le_bytes(key.try_into().unwrap()), body);
+        }
+        self
     }
 
     pub fn index(&self, path: &Path, text: String, module: Vec<String>) -> FileIndex {
-        let Some(root) = &self.0 else {
-            return FileIndex::library(text, module);
+        self.index_bytes(path, text.into_bytes(), module).expect("valid library source")
+    }
+
+    /// Cache hits use only the source digest. Validate UTF-8 when
+    /// indexing new bytes, without scanning unchanged library text twice.
+    pub fn index_bytes(&self, path: &Path, text: Vec<u8>, module: Vec<String>) -> Option<FileIndex> {
+        if !self.bundled.is_empty() && let Some(b) = self.bundled.get(&Self::key(&text, &module))
+            && let Some(index) = FileIndex::load_library(b, &module)
+        {
+            return Some(index);
+        }
+        let Some(root) = &self.dir else {
+            return Some(FileIndex::library(String::from_utf8(text).ok()?, module));
         };
         let k = text_key(path.as_os_str().as_encoded_bytes());
         let file = root.join(format!("{k:032x}"));
         if let Some(index) = Self::read(&file, &text, &module) {
-            return index;
+            return Some(index);
         }
-        let src = text_key(text.as_bytes());
-        let index = FileIndex::library(text, module);
+        let src = text_key(&text);
+        let index = FileIndex::library(String::from_utf8(text).ok()?, module);
         let mut b = vec![0; 16];
         index.save_library(&mut b);
         if b.len() <= MAX {
@@ -46,10 +95,10 @@ impl LibraryCache {
             let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
             let _ = zust_syntax::fsw::replace(tmp, file, b);
         }
-        index
+        Some(index)
     }
 
-    fn read(file: &Path, text: &str, module: &[String]) -> Option<FileIndex> {
+    fn read(file: &Path, text: impl AsRef<[u8]>, module: &[String]) -> Option<FileIndex> {
         use std::io::Read;
         let f = std::fs::File::open(file).ok()?;
         let size = usize::try_from(f.metadata().ok()?.len()).ok()?;
@@ -59,7 +108,7 @@ impl LibraryCache {
         let mut data = Vec::with_capacity(size);
         f.take(size as u64).read_to_end(&mut data).ok()?;
         let (sig, body) = data.split_at_checked(16)?;
-        if sig != stamp(text_key(text.as_bytes()), module, body).to_le_bytes() {
+        if sig != stamp(text_key(text.as_ref()), module, body).to_le_bytes() {
             return None;
         }
         FileIndex::load_library(body, module)
@@ -96,7 +145,9 @@ impl FileIndex {
             d.params.penc(w);
             d.fnret.penc(w);
             d.has_self.penc(w);
-            d.pos.penc(w);
+            for n in d.pos {
+                w.extend_from_slice(&n.to_le_bytes());
+            }
         }
         self.uses.penc(w);
         self.use_syms.penc(w);
@@ -143,7 +194,13 @@ impl FileIndex {
                 params: Vec::pdec(r)?,
                 fnret: Vec::pdec(r)?,
                 has_self: bool::pdec(r)?,
-                pos: <[u32; 4]>::pdec(r)?,
+                pos: {
+                    let mut pos = [0; 4];
+                    for (p, b) in pos.iter_mut().zip(r.take(16)?.chunks_exact(4)) {
+                        *p = u32::from_le_bytes(b.try_into().ok()?);
+                    }
+                    pos
+                },
             });
         }
         let mut f = FileIndex {
@@ -163,6 +220,7 @@ impl FileIndex {
             derives: Vec::pdec(r)?,
             toks: vec![],
             idents: FxMap::default(),
+            cfg_sites: vec![],
             use_at: vec![],
             macros: vec![],
             name_ix: vec![],
@@ -182,6 +240,29 @@ impl FileIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_index_matches_by_module_and_contents_without_touching_disk() {
+        let root = std::env::temp_dir().join(format!("zust-bundled-index-{}", std::process::id()));
+        let source = "pub struct Value;\n";
+        let path = vec![String::from("module")];
+        let mut bundle = vec![];
+        LibraryCache::bundle(&mut bundle, String::from("pub fn first() {}"), vec![]);
+        LibraryCache::bundle(&mut bundle, source.into(), path.clone());
+        let cache = LibraryCache::new(Some(root.clone())).with_bundle(bundle.leak());
+        let file = root.join("relocated.rs");
+        let hit = cache.index(&file, source.into(), path.clone());
+        assert_eq!(hit.defs[0].name, "Value");
+        assert_eq!(&*hit.defs[0].module, &path);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let moved = cache.index(&file, source.into(), vec![]);
+        assert!(moved.defs[0].module.is_empty());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        let edited = cache.index(&file, String::from("pub struct Other;"), path);
+        assert_eq!(edited.defs[0].name, "Other");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn round_trip_library_contents_and_invalidate_by_module_and_source() {
         let root = std::env::temp_dir().join(format!("zust-library-index-{}", std::process::id()));
@@ -224,6 +305,7 @@ mod tests {
             std::fs::write(&slot, &bytes[..n]).unwrap();
             assert!(LibraryCache::read(&slot, src, &path).is_none());
         }
+        assert!(cache.index_bytes(&file, vec![0xff], path.clone()).is_none());
         let replaced = cache.index(&file, new.clone(), path.clone());
         assert!(replaced.defs.iter().any(|d| d.name == "Gray"));
         assert!(LibraryCache::read(&slot, &new, &path).is_some());

@@ -756,6 +756,9 @@ fn predict_why(rec: &PrepRecord, made: Made, key: u64, src: &str, spans_in: Opti
         if why == "r2" {
             return Err(why);
         }
+        if let Some(prediction) = predict_function(rec, made, src) {
+            return Ok(prediction);
+        }
         if let Some(prediction) = predict_rename(rec, made, src, spans_in) {
             return Ok(prediction);
         }
@@ -795,6 +798,74 @@ fn renamed_word<'a>(input: &'a str, src: &'a str) -> Option<(&'a str, &'a str)> 
         return None;
     }
     Some((was, now))
+}
+
+/// A renamed free function can lose its module prefix during flattening:
+/// "fn m__f" and "m__f()" become "fn g" and "m::g()". Try the new source
+/// lines verbatim at all three stages. This is only a prediction. In
+/// particular another use or a new collision can change other lines, so
+/// the complete preparation must still validate it before publication.
+fn predict_function(rec: &PrepRecord, made: Made, src: &str) -> Option<Predicted> {
+    if rec.input.len() == src.len() || made.scope.is_some() || !spans_recordable(made.spans) {
+        return None;
+    }
+    let mut edits = Vec::new();
+    let (mut a, mut b, mut line) = (0, 0, 0);
+    let (mut definition, mut call) = (false, false);
+    let mut names = None;
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    loop {
+        let n = common_prefix(&rec.input.as_bytes()[a..], &src.as_bytes()[b..]);
+        if a + n == rec.input.len() && b + n == src.len() { break; }
+        if edits.len() >= 32 { return None; }
+        line += crate::newlines::count(&src.as_bytes()[b..b + n]);
+        let back = src.as_bytes()[b..b + n].iter().rev().take_while(|&&c| word(c)).count();
+        let (i, j) = (a + n - back, b + n - back);
+        let name = |s: &str| s.bytes().take_while(|&c| word(c)).count();
+        let was = &rec.input[i..i + name(rec.input.get(i..)?)];
+        let now = &src[j..j + name(src.get(j..)?)];
+        if was.is_empty() || now.is_empty() || was.len() == now.len()
+            || *names.get_or_insert((was, now)) != (was, now)
+            || !rec.input[i + was.len()..].starts_with('(')
+        {
+            return None;
+        }
+        if src[..j].ends_with("fn ") { definition = true; }
+        else if src[..j].ends_with("::") { call = true; }
+        else { return None; }
+        let start = src[..j].rfind('\n').map_or(0, |p| p + 1);
+        let tail = src[j + now.len()..].split('\n').next()?;
+        let new_line = &src[start..j + now.len() + tail.len()];
+        if new_line.len() > 1024 || !new_line.is_ascii() || rec.input[i + was.len()..].split('\n').next()? != tail {
+            return None;
+        }
+        let at = line_offset(made.text.as_bytes(), line)?;
+        let old_line = made.text[at..].split('\n').next()?;
+        if old_line.len() > 1024 || !old_line.is_ascii() || !old_line.contains(was) { return None; }
+        let p = common_prefix(old_line.as_bytes(), new_line.as_bytes());
+        let q = common_suffix(&old_line.as_bytes()[p..], &new_line.as_bytes()[p..]);
+        edits.push((line + 1, at + p, at + old_line.len() - q, &new_line[p..new_line.len() - q]));
+        a = i + was.len() + tail.len();
+        b = j + now.len() + tail.len();
+    }
+    if !definition || !call { return None; }
+    let mut text = String::with_capacity(made.text.len() + src.len().saturating_sub(rec.input.len()));
+    let mut from = 0;
+    for &(_, start, end, part) in &edits {
+        text.push_str(made.text.get(from..start)?);
+        text.push_str(part);
+        from = end;
+    }
+    text.push_str(&made.text[from..]);
+    let mut spans = made.spans.cloned();
+    if let Some(s) = &mut spans {
+        for &(_, start, end, part) in edits.iter().rev() {
+            s.replace(start, end - start, part.len(), [(0, s.at(start))]);
+        }
+    }
+    let mut fix = made.fix.to_vec();
+    fix.retain(|&(l, _, _)| !edits.iter().any(|e| e.0 == l as usize));
+    Some(Predicted { text, spans, scope: None, fix })
 }
 
 /// Changing the length of an ordinary method's name moves every following
@@ -1250,10 +1321,25 @@ fn digits_moved(fix: &[(u32, u32, i32)], spans: Option<&MacroSpans>, body_lines:
 
 const DOC_OPEN: &[u8] = b"# [doc = \"";
 
-/// The length of the doc attributes at `at` of `text`, one after another, as a derive's expansion writes them
-/// (`# [doc = ".." ] `, a literal with no escape); 0 when none is there
-fn doc_attrs_len(text: &[u8], at: usize) -> usize {
-    let mut i = at;
+/// Built-in derives left intact by macro expansion are processed after
+/// preparation. Match only the plain, single-name form printed by expansion.
+fn builtin_derive_len(text: &[u8]) -> usize {
+    const OPEN: &[u8] = b"# [derive (";
+    const CLOSE: &[u8] = b" ) ] ";
+    let Some(rest) = text.strip_prefix(OPEN) else { return 0 };
+    let Some(n) = memchr::memchr(b' ', rest) else { return 0 };
+    if rest[n..].starts_with(CLOSE) && matches!(&rest[..n],
+        b"Clone" | b"Copy" | b"Debug" | b"Default" | b"Eq" | b"Hash" | b"Ord" | b"PartialEq" | b"PartialOrd")
+    {
+        OPEN.len() + n + CLOSE.len()
+    } else {
+        0
+    }
+}
+
+/// A built-in derive followed by documentation, either part optional.
+fn outer_attrs_len(text: &[u8], at: usize) -> usize {
+    let mut i = at + builtin_derive_len(&text[at..]);
     while text[i..].starts_with(DOC_OPEN) {
         let lit = i + DOC_OPEN.len();
         let Some(close) = text[lit..].iter().position(|&c| matches!(c, b'"' | b'\\' | b'\n' | b'\r')) else { break };
@@ -1308,8 +1394,8 @@ fn derive_item(input: &[u8], first: usize, at: usize) -> bool {
     prev == b"]" && depth == Some(stack.len())
 }
 
-/// In an expanded crate, outer documentation on a derive's output no
-/// longer participates in macro expansion. Only replay an insertion when
+/// In an expanded crate, outer documentation and built-in derives on a
+/// procedural macro's output are inert during preparation. Reuse only when
 /// the declaration and all generated code are identical and the only
 /// other change is the matching padding at the end of that expansion.
 pub(crate) fn reusable_docs(
@@ -1319,8 +1405,7 @@ pub(crate) fn reusable_docs(
     if key != rec.key || rec.input.len() >= src.len() { return false; }
     let (a, b) = (rec.input.as_bytes(), src.as_bytes());
     let q = common_prefix(a, b);
-    if !b[q..].starts_with(DOC_OPEN) { return false; }
-    let size = doc_attrs_len(b, q);
+    let size = outer_attrs_len(b, q);
     if size == 0 { return false; }
     let first = memchr::memrchr(b'\n', &a[..q]).map_or(0, |at| at + 1);
     let rest = a[q..].strip_prefix(b"pub ").unwrap_or(&a[q..]);
@@ -1331,8 +1416,9 @@ pub(crate) fn reusable_docs(
     if memchr::memmem::find(&a[q..q + end], b"} /*zust:pm*/").is_none() { return false; }
     // Keep this to prose that cannot introduce path syntax, comment
     // delimiters, module declarations or expansion markers in a text scan.
-    let mut at = q;
-    let mut count = 0;
+    let derive = builtin_derive_len(&b[q..]);
+    let mut at = q + derive;
+    let mut count = usize::from(derive != 0);
     while at < q + size {
         let start = at + DOC_OPEN.len();
         let Some(n) = memchr::memchr(b'"', &b[start..q + size]) else { return false };
@@ -1368,7 +1454,7 @@ pub(crate) fn reusable_docs(
 /// parsing, type checking and code generation. Restrict the new tokens to
 /// a discarded decimal literal or a call through an unshadowed std path.
 /// No binding, item, macro, constructor or user type can be introduced.
-fn isolated_statement(src: &str, start: usize, end: usize, own: usize, crates: &[String]) -> Option<()> {
+pub fn isolated_statement(src: &str, start: usize, end: usize, own: usize, crates: &[String]) -> Option<()> {
     let line = src.get(start..end)?.strip_suffix('\n')?;
     if line.len() > 512 || line.contains(['\n', '\r']) || !plain_lines(line) {
         return None;
@@ -1483,7 +1569,7 @@ fn chars(b: &[u8]) -> usize {
     b.iter().filter(|&&c| (c & 0xC0) != 0x80).count()
 }
 
-/// The prediction for doc comments added to, changed in or taken from an item a derive's expansion writes (the
+/// Predict outer attribute edits on an item a derive's expansion writes (the
 /// long line of the item and its derives' output, then the blank lines its source had, a doc comment's line being
 /// one of them): the doc attributes at one place of the line are others, and the blank lines after it more or fewer.
 /// The record's text has the line as the input had it up to that place (no rename before it): the attributes are
@@ -1499,10 +1585,10 @@ fn predict_doc_attrs(rec: &PrepRecord, made: Made, src: &str, spans_in: Option<&
     // when it reaches p; else p)
     let covering = |t: &[u8]| {
         let hi = (p + DOC_OPEN.len()).min(t.len());
-        memchr::memmem::rfind(&t[ls..hi], DOC_OPEN).map(|i| ls + i).filter(|&s| s + doc_attrs_len(t, s) >= p)
+        memchr::memmem::rfind(&t[ls..hi], DOC_OPEN).map(|i| ls + i).filter(|&s| s + outer_attrs_len(t, s) >= p)
     };
-    let q = covering(old).max(covering(new)).unwrap_or(p);
-    let (a, b) = (doc_attrs_len(old, q), doc_attrs_len(new, q));
+    let q = if builtin_derive_len(&new[p..]) > 0 { p } else { covering(old).max(covering(new)).unwrap_or(p) };
+    let (a, b) = (outer_attrs_len(old, q), outer_attrs_len(new, q));
     if (a == 0 && b == 0) || old[q..q + a] == new[q..q + b] {
         return Err("d2");
     }
@@ -2004,6 +2090,8 @@ mod tests {
         let change = |docs: &str, pad: &str| src.replace("pub struct", &format!("{docs}pub struct")).replace("\n\nfn extra", &format!("\n{pad}\nfn extra"));
         for (docs, pad, n) in [
             ("# [doc = \" A type.\" ] ", "\n", 6),
+            ("# [derive (Eq ) ] ", "\n", 6),
+            ("# [derive (Hash ) ] # [doc = \" More\" ] ", "\n\n", 7),
             ("# [doc = \" First\" ] # [doc = \" Second\" ] ", "\n\n", 7),
         ] {
             let changed = change(docs, pad);
@@ -2021,6 +2109,11 @@ mod tests {
         }
         for changed in [
             change("# [doc = \" unsafe::path\" ] ", "\n"),
+            change("# [derive (Custom ) ] ", "\n"),
+            change("# [derive (other :: Hash ) ] ", "\n"),
+            change("# [derive (Hash , Debug ) ] ", "\n"),
+            change("# [derive (Debug ) ] ", ""),
+            change("# [derive (Hash ) ] ", "\n").replace("self.x", "self.y"),
             change("# [doc = \" mod hidden\" ] ", "\n"),
             change("# [doc = \" prose\" ] ", ""),
             change("# [doc = \" prose\" ] ", "\n").replace("self.x", "self.y"),
@@ -2183,6 +2276,42 @@ mod tests {
             let at = source.find("17").unwrap();
             assert_eq!(decimal_statement(source, at, at + 2), None, "{source}");
         }
+    }
+
+    #[test]
+    fn free_function_renames_still_verify_module_collisions() {
+        let crates = vec!["dep".to_string()];
+        let prepare = |src: &str, previous: Option<PrepRecord>| {
+            let mut memo = crate::prep::PrepMemo::default();
+            memo.expanded = true;
+            memo.spec_keep = true;
+            memo.spec_record = previous;
+            let mut fix = vec![];
+            let text = crate::prep::prep(src, &crates, &mut fix, None, &mut memo).unwrap();
+            (text, fix, memo)
+        };
+        let src = "fn run() { a::read(); }\nmod a {\n    pub fn read() {}\n}\nmod b {\n    pub fn read() {}\n}\npub mod dep {\n    pub fn read() {}\n}\n";
+        let changed = src.replacen("read(", "read_input(", 2);
+        let (_, _, old) = prepare(src, None);
+        let before = old.spec_new.unwrap();
+        let (expected, shifts, _) = prepare(&changed, None);
+        let prediction = predict(&before, before.key, &changed, None).unwrap();
+        assert!(!reusable_member(&before, before.key, &changed, None, None, &prediction, &crates));
+        assert_eq!(prediction.text, expected);
+        assert_eq!(prediction.fix, shifts);
+        let (_, _, mut verified) = prepare(&changed, Some(before));
+        assert_eq!(verified.finish_speculation(), Some(true));
+        // The reverse edit brings the collision back. The source lines are
+        // no longer the right answer and the full preparation must win.
+        let (expected, shifts, _) = prepare(src, None);
+        let (_, _, mut verify) = prepare(src, verified.spec_new);
+        assert_eq!(verify.finish_speculation(), Some(false));
+        let mut fix = vec![];
+        let text = crate::prep::prep(src, &crates, &mut fix, None, &mut verify).unwrap();
+        assert_eq!((text, fix), (expected, shifts));
+        let (_, _, previous) = prepare("fn café() {}", None);
+        let prev = previous.spec_new.unwrap();
+        assert!(predict(&prev, prev.key, "fn cafè_1() {}", None).is_none());
     }
 
     #[test]

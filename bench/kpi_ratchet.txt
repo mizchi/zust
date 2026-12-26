@@ -6,31 +6,31 @@
 # KPI	ceiling (M instructions; cache: KiB; LSP session: G)	tolerance (%)	commit measured
 env	rustc 1.101.0 (4fe83d837 2026-12-22) | valgrind-3.22.0 | ubuntu24 | ldd (Ubuntu GLIBC 2.39-0ubuntu8.14) 2.39
 no-op build	0.362	2	6fe56e33
-edit one fn	3.745	0.5	6f1810c0
-check	0.363	0.5	e13ac09a
-cache	284.2	0.5	1f05c346
-LSP session	1.55	1	9bf84e86
-traits check	0.464	0.5	e13ac09a
-traits edit	1.062	0.5	ac526098
+edit one fn	3.585	0.5	8347d7dc
+check	0.361	0.5	86de829a
+cache	282.1	0.5	e543aaf9
+LSP session	0.8833	1	e543aaf9
+traits check	0.452	0.5	86de829a
+traits edit	1.02	0.5	8347d7dc
 crates no-op	3.24	2	f6430f55
 crates edit	4.563	0.5	25b07f6c
-patterns check	0.464	0.5	e13ac09a
-patterns edit	0.971	0.5	ac526098
+patterns check	0.452	0.5	86de829a
+patterns edit	0.959	0.5	86de829a
 rw errors no-op	0.972	2	6fe56e33
-rw errors edit-app	103.324	0.5	9bf84e86
-rw errors edit-type	91.394	0.5	9bf84e86
+rw errors edit-app	39.453	0.5	e543aaf9
+rw errors edit-type	46.773	0.5	e543aaf9
 rw derive no-op	0.989	2	6fe56e33
-rw derive edit-app	1331.56	0.5	9bf84e86
-rw derive edit-type	122.986	0.5	9bf84e86
+rw derive edit-app	203.192	0.5	e543aaf9
+rw derive edit-type	115.556	0.5	e543aaf9
 rw async no-op	0.971	2	53369f7b
-rw async edit-app	893.307	0.5	9bf84e86
-rw async edit-type	122.385	0.5	92c7b4e4
+rw async edit-app	230.523	0.5	4bd01fe7
+rw async edit-type	121.397	0.5	00cf5474
 rw service no-op	1.055	2	53369f7b
-rw service edit-app	1676.033	0.5	9bf84e86
-rw service edit-type	337.295	0.5	92c7b4e4
-gen5000 +line check	30.488	0.5	9bf84e86
-gen5000 +line build	178.714	0.5	6f1810c0
-traits +line check	11.817	0.5	9bf84e86
-traits +line build	217.457	0.5	6f1810c0
-patterns +line check	21.735	0.5	9bf84e86
-patterns +line build	270.189	0.5	6f1810c0
+rw service edit-app	357.748	0.5	4bd01fe7
+rw service edit-type	318.978	0.5	00cf5474
+gen5000 +line check	20.73	0.5	e543aaf9
+gen5000 +line build	67.625	0.5	8347d7dc
+traits +line check	6.83	0.5	e543aaf9
+traits +line build	46.778	0.5	8347d7dc
+patterns +line check	14.004	0.5	e543aaf9
+patterns +line build	46.164	0.5	e543aaf9

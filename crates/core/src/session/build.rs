@@ -4,6 +4,7 @@
 mod discarded;
 mod docs;
 mod expansion;
+mod image;
 mod failed_literal;
 
 use super::*;
@@ -84,6 +85,9 @@ pub(super) fn lower_blob(a: &Analysis, id: u32, c: acg::Compiled, req: Vec<u32>)
             // Its source locations must not be used by other instances.
             literals = c.rec.literals.iter().map(|&(_, l, c)| (l, c, usize::MAX)).collect();
         }
+        if !c.relative_lines() {
+            literals.retain(|&(line, _, _)| line != 0);
+        }
         a.inl.emitted_literals.lock().unwrap().insert(id, literals);
     }
     let mut code = code;
@@ -125,7 +129,7 @@ pub(super) fn lower_blob(a: &Analysis, id: u32, c: acg::Compiled, req: Vec<u32>)
 pub fn build_object(src0: &str, opt: bool) -> R<Vec<u8>> {
     let mut s = Session::new(Options { opt, no_cache: true, jobs: 1, ..Default::default() });
     let a = s.analyze(src0)?;
-    s.compile_object(&a, src0, &mut BuildReport::default(), None, false).map_err(|e| build_const_err(e, src0, &a))
+    s.compile_object(&a, src0, &mut BuildReport::default(), None, None).map_err(|e| build_const_err(e, src0, &a))
 }
 
 /// The build path also places evaluation failures diagnosed while lowering a use.
@@ -297,7 +301,8 @@ impl Session {
     }
 
     /// Makes the .o of an analyzed program (looks up the cache; if missing, compiles and puts it in the cache)
-    fn compile_object(&mut self, a: &Analysis, src: &str, rep: &mut BuildReport, tm: Option<&mut Timer>, mut editable: bool) -> R<Vec<u8>> {
+    fn compile_object(&mut self, a: &Analysis, src: &str, rep: &mut BuildReport, tm: Option<&mut Timer>, mut image: Option<&mut image::Pending>) -> R<Vec<u8>> {
+        let mut editable = image.is_some() && a.dep_ranges.is_empty();
         // (minclif's code is x86-64's: another architecture's comes from a backend, Cranelift's (Options::backend))
         if a.target.is_aarch64() && a.cl.is_none() {
             return Err(format!("the minclif backend writes x86-64 only (use the Cranelift backend for {})", a.target.triple()));
@@ -540,19 +545,25 @@ impl Session {
         if !errors.is_empty() { return Err(errors.join("\n")); }
         let insts = insts.into_inner().unwrap();
         self.record_bodies(a, &insts, &blobs);
-        if let Some(tm) = tm {
-            tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.list.len(), self.opts.jobs));
+        if let Some(pending) = image.as_deref_mut() && self.prog_path.is_some()
+            && (rep.fns_hit == 0 || !a.dep_ranges.is_empty() && rep.fns_compiled > rep.fns_hit)
+            && !a.archive && native_libs(&a.src, &a.items, &self.opts.lib_dirs).is_empty()
+        {
+            pending.capture(src, a, &insts, &user_live, &blobs, &used_statics, &self.ctx);
         }
-        let object = emit_object(a, &self.ctx, &insts, &user_live, &blobs, graph, (self.opts.module_writer, &used_statics))?;
+        if let Some(tm) = tm {
+            tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.instance_count(), self.opts.jobs));
+        }
+        let (object, funcs, data) = emit_object(a, &self.ctx, &insts, &user_live, &mut blobs, graph, (self.opts.module_writer, &used_statics, image::Layout::Capture(image)))?;
         let insts = Mutex::new(insts);
         if self.ctx.deps.is_empty() && self.ctx.lib.is_none() {
             check_unlinked(a, &insts, &blobs)?;
         }
-        self.drop_done((insts, blobs));
+        self.drop_done((insts, blobs, funcs, data));
         Ok(object)
     }
 
-    fn build_output(&mut self, src: &str, tm: &mut Timer, editable: bool) -> R<(Analysis, Vec<u8>, BuildReport)> {
+    fn build_output(&mut self, src: &str, tm: &mut Timer, editable: Option<&mut image::Pending>) -> R<(Analysis, Vec<u8>, BuildReport)> {
         let mut rep = BuildReport::default();
         let a = self.analyze(src).map_err(|e| self.analysis_error_location(src, e))?;
         rep.items_parsed = a.n_parsed;
@@ -585,7 +596,7 @@ impl Session {
         }
         let t0 = now_ns();
         let mut tm = Timer { on: self.opts.time, last: t0, start: t0 };
-        let (_, bytes, _) = self.build_output(src, &mut tm, false)?;
+        let (_, bytes, _) = self.build_output(src, &mut tm, None)?;
         Ok(bytes)
     }
 
@@ -597,7 +608,8 @@ impl Session {
     }
 
     fn build_with_edits(&mut self, src: &str, output: &std::path::Path, edits: Option<&literals::Cache>, tm: &mut Timer) -> R<BuildReport> {
-        let (a, obj, mut rep) = self.build_output(src, tm, edits.is_some())?;
+        let mut pending = image::Pending::default();
+        let (a, obj, mut rep) = self.build_output(src, tm, edits.map(|_| &mut pending))?;
         // (wasm32: the module is the output, nothing to link)
         if self.opts.module_writer.is_some() {
             if !std::fs::read(output).is_ok_and(|old| old == obj) {
@@ -665,6 +677,9 @@ impl Session {
             }
             rep.linked = true;
             tm.lap("link", used);
+        }
+        if let Some(cache) = edits && let Some(root) = self.ctx.map.inputs.first() {
+            pending.write(cache, root);
         }
         if let Some(cache) = edits && rep.fns_hit == 0 && let Some(sites) = a.inl.editable.get() {
             cache.save(src, &obj, sites, &a.inl.literal_offsets.lock().unwrap());
@@ -1101,39 +1116,51 @@ impl ObjectGraph {
     }
 }
 
-fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], blobs: &FxMap<u32, Blob>, mut graph: ObjectGraph, (writer, used_statics): (Option<ModuleWriter>, &[u32])) -> R<Vec<u8>> {
-    let prog = &a.prog;
-    let sym_of = |id: u32| -> &str {
-        match insts.get(id) {
-            Some(i) => &i.sig.symbol,
-            None => &prog.sigs[id as usize].symbol,
+/// ICF compares the same machine code on each pass. Assign equal byte
+/// strings the same ID once. Code with no peer can never fold, regardless
+/// of which callees were made equivalent by the preceding pass.
+fn code_groups<'a>(code: impl ExactSizeIterator<Item = &'a [u8]>) -> Vec<Option<usize>> {
+    let mut groups = vec![None; code.len()];
+    let mut first = FxMap::default();
+    first.reserve(code.len());
+    for (i, bytes) in code.enumerate() {
+        let j = *first.entry(bytes).or_insert(i);
+        if i != j {
+            groups[j] = Some(j);
+            groups[i] = Some(j);
         }
-    };
-    let reach = &graph.functions;
-    let mut placed: Vec<u32> = user_live.iter().copied().filter(|u| reach.contains(u) && blobs.contains_key(u)).collect();
-    let mut order: Vec<u32> = (0..insts.list.len() as u32).map(|i| insts.n_fns + i).filter(|i| reach.contains(i) && blobs.contains_key(i)).collect();
+    }
+    groups
+}
+
+fn fold_instances(
+    prog: &Program, insts: &Insts, blobs: &FxMap<u32, Blob>, mut order: Vec<u32>,
+) -> (Vec<u32>, FxMap<u32, u32>) {
+    let sym_of = |id: u32| insts.get(id).unwrap().sig.symbol.as_str();
     order.sort_by(|a, b| sym_of(*a).cmp(sym_of(*b)));
     // Instances that become the same machine code are emitted only once (ICF)
     let mut fold: FxMap<u32, u32> = FxMap::default();
-    // (each one's signature as its key has it, the same in every round: one after another, and where each ends)
+    let groups = code_groups(order.iter().map(|id| blobs[id].code.as_slice()));
+    // The code group and the signature are independent of the fold map.
     let mut sigs = vec![];
-    let sig_ends: Vec<usize> = order.iter().map(|&iid| {
+    let candidates: Vec<_> = order.iter().zip(groups).filter_map(|(&iid, group)| {
+        let start = sigs.len();
+        sigs.extend_from_slice(&group?.to_le_bytes());
         sig_key(&acg::clif_sig(prog, &insts.get(iid).unwrap().sig), &mut sigs);
-        sigs.len()
+        Some((iid, start..sigs.len()))
     }).collect();
     for _ in 0..4 {
         let canon = |f: u32, fold: &FxMap<u32, u32>| *fold.get(&f).unwrap_or(&f);
         let mut seen: HashMap<Vec<u8>, u32> = HashMap::default();
         let mut changed = false;
-        for (n, &iid) in order.iter().enumerate() {
+        seen.reserve(candidates.len().saturating_sub(fold.len()));
+        for &(iid, ref span) in &candidates {
             if fold.contains_key(&iid) {
                 continue;
             }
             let b = &blobs[&iid];
-            let sig = &sigs[n.checked_sub(1).map_or(0, |before| sig_ends[before])..sig_ends[n]];
-            let mut key = Vec::with_capacity(b.code.len() + 64 + sig.len() + 24 * b.relocs.len());
-            key.extend_from_slice(&(b.code.len() as u32).to_le_bytes());
-            key.extend_from_slice(&b.code);
+            let sig = &sigs[span.clone()];
+            let mut key = Vec::with_capacity(64 + sig.len() + 24 * b.relocs.len());
             key.extend_from_slice(sig);
             for r in &b.relocs {
                 key.extend_from_slice(&r.offset.to_le_bytes());
@@ -1192,6 +1219,18 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
         }
     }
     order.retain(|i| !fold.contains_key(i));
+    (order, fold)
+}
+
+fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], blobs: &mut FxMap<u32, Blob>, mut graph: ObjectGraph, (writer, used_statics, layout): (Option<ModuleWriter>, &[u32], image::Layout)) -> R<(Vec<u8>, Vec<WasmFn>, Vec<DataDef>)> {
+    let prog = &a.prog;
+    let sym_of = |id: u32| -> &str {
+        insts.symbol(id).unwrap_or_else(|| &prog.sigs[id as usize].symbol)
+    };
+    let reach = &graph.functions;
+    let mut placed: Vec<u32> = user_live.iter().copied().filter(|u| reach.contains(u) && blobs.contains_key(u)).collect();
+    let order: Vec<u32> = (0..insts.instance_count() as u32).map(|i| insts.n_fns + i).filter(|i| reach.contains(i) && blobs.contains_key(i)).collect();
+    let (order, fold) = layout.order(order, |ids| fold_instances(prog, insts, blobs, ids));
     let resolve = |mut f: u32| {
         while let Some(&n) = fold.get(&f) {
             f = n;
@@ -1394,7 +1433,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     let mut literal_slots = Vec::new();
     let mut emitted = a.inl.editable.get().is_some().then(|| a.inl.emitted_literals.lock().unwrap());
     for &uid in &placed {
-        let blob = &blobs[&uid];
+        let blob = blobs.get_mut(&uid).unwrap();
         let mut data_names: Vec<String> = Vec::with_capacity(blob.datas.len());
         // (the vtables are named after the data, as they were, but where data points to one)
         let mut vt_names: Vec<String> = match blob.data_syms.iter().any(|r| matches!(r.2, DataSym::Vtable(_))) {
@@ -1467,7 +1506,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             })
             .collect();
         let s = &prog.sigs.get(uid as usize);
-        let global = insts.get(uid).is_none() && (s.is_some_and(|s| s.is_main || s.export)
+        let global = uid < insts.n_fns && (s.is_some_and(|s| s.is_main || s.export)
             || a.archive && prog.item_of[uid as usize].is_some_and(|it| a.archive_export(it)));
         let has_traps = !blob.traps.is_empty();
         if !split_library || has_traps {
@@ -1490,10 +1529,15 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                 wasm_exports.push(sym_of(uid).to_owned());
             }
         }
-        if let Some(spots) = emitted.as_mut().and_then(|map| map.remove(&uid)) {
-            literal_slots.push((funcs.len(), spots));
+        if let Some(mut spots) = emitted.as_mut().and_then(|map| map.remove(&uid)) {
+            spots.retain(|&(line, _, _)| line != 0);
+            if !spots.is_empty() {
+                literal_slots.push((funcs.len(), spots));
+            }
         }
-        funcs.push((sym_of(uid).to_string(), blob.code.clone(), relocs, global));
+        // The cache has been saved. Later phases only use the trap
+        // records, data and function IDs, never the original code buffer.
+        funcs.push((sym_of(uid).to_string(), std::mem::take(&mut blob.code), relocs, global));
     }
     funcs.extend(import_wrappers);
     // The panic trap table (same format as driver.rs)
@@ -1707,7 +1751,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                     append_wasm_sections(&mut output, sections);
                 }
             }
-            Ok(output)
+            Ok((output, funcs, datas))
         }
         None => {
             let machine = if a.target.is_aarch64() { crate::minclif::Machine::Aarch64 } else { crate::minclif::Machine::X86_64 };
@@ -1756,7 +1800,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
             } else {
                 crate::minclif::write_object_with_weak_data_for(machine, &funcs, &datas, &shared_thread_statics)
             };
-            Ok(object)
+            Ok((object, funcs, datas))
         }
     }
 }
@@ -1928,6 +1972,13 @@ mod data_key_tests {
         // (the same contents in another order of the list: one key)
         let reordered = blob(vec![b"x".to_vec(), b"B".to_vec(), b"A".to_vec()], vec![(2, 0, 1)]);
         assert_eq!(k1, key(&reordered, 2));
+    }
+
+    #[test]
+    fn only_identical_code_can_share_a_fold_key() {
+        let code: [&[u8]; 8] = [b"abc", b"abd", b"a", b"abc", b"", b"abc", b"", b"xyz"];
+        assert_eq!(super::code_groups(code.into_iter()),
+                   [Some(0), None, None, Some(0), Some(4), Some(0), Some(4), None]);
     }
 
     /// Signatures that differ in a type, or in which side a type is on, have keys of their own
@@ -4972,6 +5023,39 @@ fn externs_of(
     externs
 }
 
+/// Undo one line inserted strictly inside a source segment. All following
+/// segments move in the joined text. Only continuations of the edited file
+/// move in the physical source. The caller compares the result to the old key.
+fn before_inserted_line(segs: &[(u32, u32, u32)], line: u32) -> Option<Vec<(u32, u32, u32)>> {
+    let next = segs.partition_point(|&(start, _, _)| start <= line);
+    let (start, file, _) = segs[next.checked_sub(1)?];
+    if start == line || segs.get(next).is_none_or(|s| s.0 <= line.saturating_add(1)) {
+        return None;
+    }
+    let mut old = segs.to_vec();
+    for (start, id, physical) in &mut old[next..] {
+        *start = start.checked_sub(1)?;
+        if *id == file {
+            *physical = physical.checked_sub(1).filter(|&n| n > 0)?;
+        }
+    }
+    Some(old)
+}
+
+#[test]
+fn undo_line_shifts_only_for_the_edited_source_file() {
+    let current = [(1, 0, 1), (10, 1, 1), (15, 0, 9), (20, 2, 1), (30, 0, 13)];
+    let old = before_inserted_line(&current, 4).unwrap();
+    assert_eq!(old, [(1, 0, 1), (9, 1, 1), (14, 0, 8), (19, 2, 1), (29, 0, 12)]);
+    let old = before_inserted_line(&current, 12).unwrap();
+    assert_eq!(old, [(1, 0, 1), (10, 1, 1), (14, 0, 9), (19, 2, 1), (29, 0, 13)]);
+    for line in [0, 1, 9, 10, 14, 30, u32::MAX] {
+        assert!(before_inserted_line(&current, line).is_none());
+    }
+    assert!(before_inserted_line(&[], 1).is_none());
+    assert!(before_inserted_line(&[(1, 0, 1), (7, 0, 1)], 3).is_none());
+}
+
 fn n_lines(s: &str) -> u32 {
     crate::newlines::count(s.as_bytes()) as u32
 }
@@ -5019,6 +5103,12 @@ impl Session {
             }
         }
         let edits = edits.filter(|_| literals::Cache::direct(&map, root, &src));
+        if let Some(hit) = edits.as_ref().and_then(|cache| image::update(self, &src, output, cache)) {
+            self.finish_standalone_program();
+            self.drop_ctx();
+            self.last_map = Some(map);
+            return hit.map(|report| (report, true));
+        }
         if let Some((path, _)) = cache {
             self.load_cache(path);
         }
@@ -5500,9 +5590,6 @@ impl Session {
         let fp_path = out_dir.join(format!("{}.fp", c.name).as_str());
         let op = out_dir.join(format!("{}.o", c.name).as_str());
         let cp = out_dir.join(format!("{}.cache", c.name).as_str());
-        if !self.opts.no_cache {
-            self.disk = crate::build_cache::BuildCache::open(cp.as_path());
-        }
         let mut r = BuildReport::default();
         // (the dependency bodies the last build reached none of are left out (session/bodies.rs). If one was needed,
         // or an error is not in the crate's own lines, the crate is built again with every body: an error comes from
@@ -5530,13 +5617,53 @@ impl Session {
             .then(|| out_dir.join(format!("{}.build-error", c.name)));
         let mut diag = diag_path.as_deref().and_then(failed_literal::Previous::read);
         let mut verify = None;
-        if !self.opts.no_cache && diag.is_none() {
-            self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
+        let workspace = stable_binary(c, deps, &self.opts) && !self.opts.test && !c.cap_lints && diag.is_none()
+            && std::env::var_os("ZUSTC_NO_STAMP").is_none()
+            && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none()
+            && std::env::var_os("ZUSTC_NO_WORKSPACE_IMAGE").is_none();
+        let path = op.with_extension("wimage");
+        let mut pending = image::Pending::default();
+        // A workspace image contains its own analysis and machine code.
+        // Avoid opening the normal caches unless the image misses.
+        if !workspace && !self.opts.no_cache {
+            self.disk = crate::build_cache::BuildCache::open(cp.as_path());
+            if diag.is_none() {
+                self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
+            }
         }
+        let mut key = 0;
         let (a, obj) = loop {
             // (the reach without the bodies left out (Reach::part) with them; the whole one with every body)
             let reach = prune.1.map(|(full, part)| if drop.is_some_and(|d| std::ptr::eq(d, &all)) || record.is_none() { full } else { part.unwrap_or(full) });
             let src = self.ws_source(out_dir, crates, loaded, dep_loaded, (prune.0, reach), i, deps, drop);
+            if workspace {
+                key = image::workspace_key(self, c);
+                if let Some(rebuilt) = image::object_at(self, &src, &path, key, true) {
+                    let obj = rebuilt.bytes;
+                    if let Some((table, gap)) = rebuilt.docs && let Some((own, own_map)) = &loaded[i] {
+                        docs::save_at(&op, own, own_map, &obj, table, Some(gap));
+                    }
+                    // Don't leave a previous fingerprint pointing at a
+                    // different object if either write is interrupted.
+                    for old in [&fp_path, &op.with_extension("fp2")] {
+                        if let Err(e) = std::fs::remove_file(old) && e.kind() != std::io::ErrorKind::NotFound {
+                            return Err(format!("{}: {e}", old.display()));
+                        }
+                    }
+                    crate::fsw::write(&op, &obj).map_err(|e| format!("{}: {e}", op.display()))?;
+                    crate::fsw::write(&fp_path, fp).map_err(|e| format!("{}: {e}", fp_path.display()))?;
+                    self.drop_ctx();
+                    self.finish_writes();
+                    r.object_bytes = obj.len();
+                    r.fns_compiled = rebuilt.compiled;
+                    r.fns_hit = rebuilt.hits;
+                    r.items_parsed = 1;
+                    if self.opts.time { eprintln!("  {:<12} recompiled edited function from workspace image", c.name); }
+                    return Ok((r, true, now_ns() - t1));
+                }
+                self.disk = crate::build_cache::BuildCache::open(cp.as_path());
+                self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
+            }
             if let Some(prior) = diag.take() {
                 if let Some(error) = prior.error(&c.name, self, &src) {
                     if self.opts.time { eprintln!("  {:<12} reused literal type mismatch", c.name); }
@@ -5556,7 +5683,7 @@ impl Session {
                 let counts = (r.fns_hit, r.fns_compiled);
                 let (a, obj) = self.analyze_then(&src, |s, a| {
                     (r.fns_hit, r.fns_compiled) = counts;
-                    s.compile_object(a, &src, &mut r, None, false)
+                    s.compile_object(a, &src, &mut r, None, workspace.then_some(&mut pending))
                 });
                 let a = a.map_err(|e| {
                     let e = self.unhoist_analysis_err(&src, e);
@@ -5605,6 +5732,7 @@ impl Session {
                 }
             }
         };
+        if workspace { pending.write_at(path, key, &op, Some(self)); }
         self.save_blanket_scopes(&a);
         r.items_parsed = a.n_parsed;
         if !self.opts.no_cache && !self.opts.opt && !c.lib && !c.shared && !c.test && !self.opts.test && let Some(&table) = a.doc_table.get()
@@ -6562,9 +6690,10 @@ impl Session {
                 }
                 if !builtin_reexports.is_empty() || expand_lines {
                     kh.add(&map.segs);
-                    // An include's call can move the physical lines without changing the text after loading.
                     if expand_lines {
-                        rk.add(&map.segs);
+                        // Includes can move physical lines independently of edits to the
+                        // loaded text. Require an exact segment key for either such input.
+                        rk.add(&map.included.is_empty());
                     } else {
                         rk.add(&map.segs.iter().map(|&(_, file, _)| file).collect::<Vec<_>>());
                     }
@@ -6624,7 +6753,12 @@ impl Session {
                 let pkey = key_hex(kh.finish());
                 // (the key of all but the text: a local crate's last text and expansion are for its next edit's (splice_expansion))
                 rk.add("splice");
-                let rkey = key_hex(rk.finish());
+                let splice_key = |segs: &[(u32, u32, u32)]| {
+                    let mut key = rk.clone();
+                    if expand_lines { key.add(segs); }
+                    key_hex(key.finish())
+                };
+                let rkey = splice_key(&map.segs);
                 let pp = out_dir.join(format!("{}.prep", crates[i].name).as_str());
                 let cache_expansion = !self.opts.no_cache;
                 // (`--no-cache`: expanded again, also a proc macro's output, which may read files of its own)
@@ -6758,19 +6892,29 @@ impl Session {
                     let (exports_len, body) = rest.split_once('\n')?;
                     let (own_len, exports_len) = (own_len.parse::<usize>().ok()?, exports_len.parse::<usize>().ok()?);
                     let exports_start = body.len().checked_sub(exports_len)?;
-                    if rk != rkey || pk != k || own_len > exports_start || !body.is_char_boundary(own_len) || !body.is_char_boundary(exports_start) {
+                    let check_shift = rk != rkey && expand_lines && map.included.is_empty() && before.len() < text.len();
+                    if (rk != rkey && !check_shift) || pk != k || own_len > exports_start || !body.is_char_boundary(own_len) || !body.is_char_boundary(exports_start) {
                         if std::env::var_os("ZUSTC_SPLICE_LOG").is_some() {
                             eprintln!("splice {}: keys (rest {}, last {})", crates[i].name, rk == rkey, pk == k);
                         }
                         return None;
                     }
-                    if !crates[i].lib && !crates[i].test && pms.is_empty() && own_spans.is_none() && exports_len == 0
+                    if !check_shift && !crates[i].lib && !crates[i].test && pms.is_empty() && own_spans.is_none() && exports_len == 0
                         && std::env::var_os("ZUSTC_NO_SPLICE").is_none()
                         && let Some(own) = messages::splice_print(before, &text, &body[..own_len], &dd)
                     {
                         return Some((own, String::new(), None));
                     }
                     let edit = crate::macros::splice_expansion(before, &text, &body[..own_len], &dd, keep_lines, !pms.is_empty())?;
+                    if check_shift {
+                        // splice_expansion checked that no macro after the insertion
+                        // in this file can observe a moved line. Verify the previous
+                        // map and the entire remaining key with just this shift undone.
+                        let [e] = &edit.edits[..] else { return None };
+                        if e.old_len != 0 || e.lines != 1 || rk != splice_key(&before_inserted_line(&map.segs, e.line)?) {
+                            return None;
+                        }
+                    }
                     // (a proc macro's output, as when it expanded here: the hoisting looks for its marked lines)
                     if !pms.is_empty() && edit.text.contains(crate::lexer::PM_MARK) {
                         crate::lexer::PM_EXPANDED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -6851,7 +6995,15 @@ impl Session {
                     let (expanded, has_exports) = if let Some(done) = ahead.filter(|x| pms.is_empty() && x.reusable(&pkey)) {
                         done.finish(&full, &cfg, &crates[i].name, &mut spans, &mut generated_exports)
                     } else {
-                        let result = crate::macros::expand_workspace(&full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports);
+                        let arms = (can_splice && splice_check.is_none() && dd.len() >= 4096
+                            && std::env::var_os("ZUSTC_NO_ARM_CACHE").is_none())
+                            .then(|| crate::macros::ArmCache::new(out_dir.join(format!("{}.arms", crates[i].name)), self.cid));
+                        let result = crate::macros::expand_workspace_cached(
+                            &full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports, arms.as_ref(),
+                        );
+                        if result.is_ok() && let Some(arms) = arms {
+                            arms.save();
+                        }
                         (result, crate::macros::EXPORTED.with(|c| !c.borrow().is_empty()))
                     };
                     let expanded = expanded.and_then(|expanded| {
@@ -7265,7 +7417,7 @@ impl Session {
         let mut interfaces = Vec::new();
         let mut pending = vec![];
         let mut par = self.opts.jobs.min(stale.len()).max(1);
-        if std::env::var_os("ZUSTC_RMETA").is_some() {
+        if std::env::var_os("ZUSTC_RMETA").is_some_and(|v| v != "0") {
             let t = now_ns();
             self.ws_rmeta = vec![None; crates.len()];
             pending = vec![false; crates.len()];

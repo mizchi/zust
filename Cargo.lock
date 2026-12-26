@@ -834,6 +834,7 @@ name = "zust-analyzer"
 version = "0.1.0"
 dependencies = [
  "itoa",
+ "memchr",
  "mimalloc",
  "serde_core",
  "serde_json",
@@ -874,6 +875,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-security",
  "zust-codegen",
+ "zust-syntax",
  "zust-typeck",
 ]
 

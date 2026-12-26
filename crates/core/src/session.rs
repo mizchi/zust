@@ -26,6 +26,50 @@ fn expansion_contexts(map: &crate::srcmap::SrcMap) -> Option<&crate::macro_spans
     map.macro_spans.as_ref().filter(|spans| !spans.has_proc_locations() || spans.has_macro_context())
 }
 
+/// Generated from the full prelude. Item hashes include the original
+/// impl or trait header even after selection renumbers the members.
+#[cfg(zust_prelude_summaries)]
+fn builtin_summary(key: Key) -> Option<&'static [u8]> {
+    let table = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.bin"));
+    let word = |i: usize| u32::from_le_bytes(table[i..i + 4].try_into().unwrap()) as usize;
+    let mask = word(0);
+    let mut slot = key as usize & mask;
+    loop {
+        let at = word(4 + 4 * slot);
+        if at == 0 { return None; }
+        if table[at..at + 16] == key.to_le_bytes() {
+            return Some(&table[at + 20..at + 20 + word(at + 16)]);
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+#[cfg(all(test, zust_prelude_summaries))]
+#[test]
+fn builtin_table_matches_fresh_summaries() {
+    let text = crate::prelude::PRELUDE;
+    let items = crate::lexer::split(text).unwrap();
+    let mut summaries = Vec::new();
+    let mut found = 0;
+    crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(true));
+    for it in &items {
+        let owner = crate::ast_summary::owner_of(it, &summaries);
+        let fresh = crate::ast_summary::parse_and_summarize(text, it, owner.as_ref());
+        if let Some(bytes) = builtin_summary(it.hash) {
+            let mut expected = Vec::new();
+            fresh.as_ref().unwrap().encode(&mut expected);
+            assert_eq!(bytes, expected, "prelude line {}", it.line);
+            let mut encoded = Vec::new();
+            Summary::decode(bytes).unwrap().encode(&mut encoded);
+            assert_eq!(encoded, expected);
+            found += 1;
+        }
+        summaries.push(fresh.unwrap_or_default());
+    }
+    assert!(found > items.len() / 2);
+    assert!(builtin_summary(0).is_none());
+}
+
 mod associated_names;
 mod check_fields;
 mod entry;
@@ -1454,9 +1498,6 @@ unsafe extern "C" {
     #[cfg(not(target_arch = "wasm32"))]
     #[link_name = "sysconf"]
     fn c_sysconf(name: i32) -> i64;
-    #[cfg(not(target_arch = "wasm32"))]
-    #[link_name = "stat"]
-    fn c_stat(path: *const u8, buf: *mut u8) -> i32;
     #[link_name = "fork"]
     fn c_fork() -> i32;
     #[link_name = "pipe"]
@@ -1487,23 +1528,30 @@ pub fn cpu_count() -> usize {
 #[cfg(target_arch = "wasm32")]
 pub fn cpu_count() -> usize { 1 }
 
-/// 単調時計 (ナノ秒)
-
-/// コンパイラ自身の識別 (実行ファイルの大きさと更新時刻): 作り直したらキャッシュを使わない
+/// Identify the compiler once for all sessions in this process. When a
+/// launcher runs the program, stat("/proc/self/exe") can describe the
+/// launcher itself. Use the executable path, as the CLI stamps do.
 fn compiler_id() -> Key {
-    let mut h = KeyHasher::new();
-    h.add("session-8");
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let mut buf = [0u8; 256];
-        // SAFETY: the path is NUL-terminated and the buffer fits Linux's struct stat.
-        if unsafe { c_stat(b"/proc/self/exe\0".as_ptr(), buf.as_mut_ptr()) } == 0 {
-            // (x86-64: st_size は 48、st_mtim は 88 / 96)
-            h.add(&buf[48..56]);
-            h.add(&buf[88..104]);
+    static ID: std::sync::OnceLock<Key> = std::sync::OnceLock::new();
+    *ID.get_or_init(|| {
+        let mut h = KeyHasher::new();
+        h.add("session-9");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // An executable can be unlinked while still running.
+            if let Ok(m) = std::env::current_exe().and_then(std::fs::metadata)
+                .or_else(|_| std::fs::metadata("/proc/self/exe"))
+            {
+                h.add(&m.dev());
+                h.add(&m.ino());
+                h.add(&m.len());
+                h.add(&m.mtime());
+                h.add(&m.mtime_nsec());
+            }
         }
-    }
-    h.finish()
+        h.finish()
+    })
 }
 
 /// 時間の計測 (-time)
@@ -2926,7 +2974,12 @@ impl Session {
             // (キャッシュにないもの: (番号, キー))
             let mut miss: Vec<(usize, Key)> = vec![];
             // (the kept summaries' bytes: (number, key, bytes))
-            let mut fetched: Vec<(usize, Key, Vec<u8>)> = vec![];
+            enum Encoded {
+                Cached(Vec<u8>),
+                #[cfg(zust_prelude_summaries)]
+                Builtin(&'static [u8]),
+            }
+            let mut fetched: Vec<(usize, Key, Encoded)> = vec![];
             for (i, it) in items.iter().enumerate() {
                 let header = matches!(it.kind, ItemKind::ImplHeader | ItemKind::TraitHeader);
                 if header != (pass == 0) {
@@ -2955,14 +3008,29 @@ impl Session {
                     }
                     continue;
                 }
+                // Only builtins are eligible. Their hashes include the
+                // original impl/trait header. User and projected items,
+                // including ones with identical text, use the normal cache.
+                #[cfg(zust_prelude_summaries)]
+                if i >= user && item_edition(i) >= 2021 && projections.is_empty()
+                    && let Some(bytes) = builtin_summary(it.hash)
+                {
+                    fetched.push((i, k, Encoded::Builtin(bytes)));
+                    continue;
+                }
                 if let Some(d) = self.get(k) {
-                    fetched.push((i, k, d));
+                    fetched.push((i, k, Encoded::Cached(d)));
                     continue;
                 }
                 miss.push((i, k));
             }
             // (the kept summaries decoded, on a few threads for many: each is its own bytes')
-            let decoded = in_parallel(&fetched, 512, |&(i, _, ref d)| {
+            let decoded = in_parallel(&fetched, 512, |&(i, _, ref record)| {
+                let d: &[u8] = match record {
+                    Encoded::Cached(v) => v,
+                    #[cfg(zust_prelude_summaries)]
+                    Encoded::Builtin(bytes) => bytes,
+                };
                 let sm = Summary::decode(d)?;
                 // (the hash of its bytes, what the fingerprint below hashes: a summary encodes to the bytes it
                 // decodes from)
@@ -33479,9 +33547,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
     let mut g = insts.lock().unwrap();
     g.lenient = true;
     let mut made: FxMap<u32, Vec<Vec<Ty>>> = FxMap::default();
-    for i in &g.list {
-        let args = made.entry(i.base).or_default();
-        if recheck_instances {
+    for id in g.n_fns..g.n_fns + g.instance_count() as u32 {
+        let args = made.entry(g.body_of(id)).or_default();
+        if recheck_instances && let Some(i) = g.get(id) {
             args.push(i.args.clone());
         }
     }

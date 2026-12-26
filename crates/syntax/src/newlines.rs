@@ -28,6 +28,11 @@ pub fn each(b: &[u8], mut f: impl FnMut(usize)) {
     }
 }
 
+/// Whether the editor needs to handle CRLF and standalone CR line breaks.
+pub fn has_cr(b: &[u8]) -> bool {
+    memchr::memchr(b'\r', b).is_some()
+}
+
 /// How many newlines b has
 pub fn count(b: &[u8]) -> usize {
     #[cfg(target_arch = "x86_64")]

@@ -87,7 +87,7 @@ pub struct FileIndex {
     // Positions and local scopes depend only on this file's text and cfg.
     lines: std::sync::OnceLock<LineIndex>,
     positions: std::sync::OnceLock<Positions>,
-    locals: std::sync::Mutex<FxMap<usize, Option<usize>>>,
+    locals: std::sync::Mutex<LocalLookups>,
     pub text: String,
     /// A library (std / core / alloc) file: holds only definitions (no token list). Used only when the workspace has no candidate
     pub lib: bool,
@@ -103,6 +103,8 @@ pub struct FileIndex {
     toks: Vec<(u8, u32, u32)>,
     /// Name → the indices of the tokens of that identifier
     idents: FxMap<String, Vec<u32>>,
+    /// Possible cfg predicate heads in token order, for looking up references.
+    cfg_sites: Vec<u32>,
     /// What `use` brought in: (the name in this file ("*" for a glob), path)
     uses: Vec<(String, Vec<String>)>,
     /// For each of uses, the byte position of the last name of the path (usize::MAX for a glob)
@@ -202,7 +204,7 @@ fn fn_bounds(sig: &str) -> Vec<(u8, String, String, String)> {
     // parameters or Fn bounds the only remaining case is a bare
     // one-letter type from the enclosing impl, e.g. fn push(x: T).
     if !sig.contains(':') { return vec![]; }
-    let has_fn = sig.contains("Fn");
+    let has_fn = sig.contains('F') && sig.contains("Fn");
     if !has_fn && !sig.split_once('(').is_some_and(|(head, _)| head.contains('<'))
         && !sig.split(':').skip(1).any(|tail| {
             let ty = tail.trim_start().as_bytes();
@@ -399,28 +401,30 @@ fn impl_self(name: &str) -> String {
 
 impl FileIndex {
     pub fn new(text: String, module: Vec<String>) -> FileIndex {
-        Self::index(text, module, false)
+        Self::index::<false>(text, module)
     }
 
     pub fn lines(&self) -> &LineIndex {
         self.lines.get_or_init(|| LineIndex::new(&self.text))
     }
 
-    fn index(text: String, module: Vec<String>, library: bool) -> FileIndex {
+    fn index<const LIBRARY: bool>(text: String, module: Vec<String>) -> FileIndex {
         let toks = tokenize_compact(text.as_bytes());
         let mut idents: FxMap<String, Vec<u32>> = FxMap::default();
-        if !library { idents.reserve(toks.len() / 20); }
+        if !LIBRARY { idents.reserve(toks.len() / 20); }
         let mut imports = Vec::new();
         let mut derives = Vec::new();
+        let mut cfg_sites = Vec::new();
         let syms = crate::symbols::scan_with(&text, &toks, |i, a, b| {
-            if library && !matches!(b - a, 3 | 6) { return; }
+            if LIBRARY && !matches!(b - a, 3 | 6) { return; }
             let name = &text[a..b];
             match name {
                 "use" => imports.push(i),
                 "derive" => derives.push(i as u32),
+                "cfg" | "cfg_attr" if !LIBRARY => cfg_sites.push(i as u32),
                 _ => {}
             }
-            if !library {
+            if !LIBRARY {
                 if let Some(ids) = idents.get_mut(name) {
                     ids.push(i as u32);
                 } else {
@@ -461,7 +465,7 @@ impl FileIndex {
                             SymKind::Function | SymKind::Method => {
                                 let t = ret_type(&s.detail);
                                 // (Self inside an impl is the impl's self type)
-                                if container.starts_with("impl") && t.contains("Self") { subst(&t, &["Self".to_string()], &[impl_self_full(&container[..]).to_string()]) } else { t }
+                                if container.starts_with("impl") && t.contains('S') && t.contains("Self") { subst(&t, &["Self".to_string()], &[impl_self_full(&container[..]).to_string()]) } else { t }
                             }
                             SymKind::Variant => owner.to_string(),
                             _ => String::new(),
@@ -521,14 +525,14 @@ impl FileIndex {
             }
         }
         walk(&text, syms, "", &Arc::from(""), &Arc::from(module.clone()), &[], &mut defs);
-        let mut f = FileIndex { lines: Default::default(), positions: Default::default(), locals: Default::default(), text, lib: false, in_src: true, krate: 0, module, defs, toks, idents, uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], impls: vec![], derives: vec![], inactive: vec![], features: None };
+        let mut f = FileIndex { lines: Default::default(), positions: Default::default(), locals: Default::default(), text, lib: false, in_src: true, krate: 0, module, defs, toks, idents, cfg_sites, uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], impls: vec![], derives: vec![], inactive: vec![], features: None };
         (f.uses, f.use_at) = f.collect_uses(&imports, false).into_iter().map(|(a, b, c)| ((a, b), c)).unzip();
         let public = f.collect_uses(&imports, true);
         f.use_syms = f.collect_use_syms(&public);
-        if library {
+        if LIBRARY {
             f.uses = public.into_iter().map(|(a, b, _)| (a, b)).collect();
         }
-        if !library { f.macros = f.macro_bodies(); }
+        if !LIBRARY { f.macros = f.macro_bodies(); }
         f.index_names();
         f.derives = f.collect_derives(&derives);
         f.impls = f.collect_impls();
@@ -644,7 +648,7 @@ impl FileIndex {
 
     /// A library file: only definitions and uses (the text, token list and name table are dropped; positions are turned into lines and columns first)
     pub fn library(text: String, module: Vec<String>) -> FileIndex {
-        let mut f = FileIndex::index(text, module, true);
+        let mut f = FileIndex::index::<true>(text, module);
         f.lib = true;
         // (only `pub use` (re-exports) is visible from other files. Collected before the token list is dropped)
         f.toks = vec![];
@@ -676,11 +680,12 @@ impl FileIndex {
             };
             d.pos = [a.0, a.1, b.0, b.1];
         }
-        self.locals.get_mut().unwrap().clear();
+        *self.locals.get_mut().unwrap() = LocalLookups::default();
         self.positions.take();
         self.text = String::new();
         self.toks = vec![];
         self.idents = FxMap::default();
+        self.cfg_sites = vec![];
         self.macros = vec![];
         self.use_at = vec![];
         self.uses.shrink_to_fit();
@@ -691,7 +696,7 @@ impl FileIndex {
     /// One holding only the text of a library file (used by hover / signatureHelp to read signatures and doc comments; the definitions
     /// of the original index are used, so neither a token list nor definitions are made)
     pub fn text_only(&self, text: String) -> FileIndex {
-        FileIndex { lines: Default::default(), positions: Default::default(), locals: Default::default(), text, lib: self.lib, in_src: self.in_src, krate: self.krate, module: self.module.clone(), defs: vec![], toks: vec![], idents: FxMap::default(), uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], impls: vec![], derives: vec![], inactive: vec![], features: None }
+        FileIndex { lines: Default::default(), positions: Default::default(), locals: Default::default(), text, lib: self.lib, in_src: self.in_src, krate: self.krate, module: self.module.clone(), defs: vec![], toks: vec![], idents: FxMap::default(), cfg_sites: vec![], uses: vec![], use_at: vec![], macros: vec![], use_syms: vec![], name_ix: vec![], owner_ix: vec![], slim: false, names: vec![], impls: vec![], derives: vec![], inactive: vec![], features: None }
     }
 
     /// A slim file rebuilt from its text (same module and crate)
@@ -710,7 +715,7 @@ impl FileIndex {
     /// Understood are feature = ".." / test / debug_assertions / unix / windows / target_os / target_arch etc. and all / any / not.
     /// Other cfgs are taken as false (as in rustc)
     pub fn apply_cfg(&mut self, features: Vec<String>) {
-        self.locals.get_mut().unwrap().clear();
+        *self.locals.get_mut().unwrap() = LocalLookups::default();
         if self.toks.is_empty() && !self.text.is_empty() {
             return;
         }
@@ -1335,7 +1340,7 @@ impl FileIndex {
         if !name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_') {
             return None;
         }
-        if let Some(hit) = self.locals.lock().unwrap().get(&k) {
+        if let Some(hit) = self.locals.lock().unwrap().bindings.get(&k) {
             return *hit;
         }
         let binding = self.idents.get(name).and_then(|indices| {
@@ -1345,20 +1350,31 @@ impl FileIndex {
             if (self.toks[prev].1 as usize) < f.start { return None; }
             self.live(k).into_iter().rev().find(|&j| self.tok(j) == name && j != k)
         });
-        self.locals.lock().unwrap().insert(k, binding);
+        self.locals.lock().unwrap().bindings.insert(k, binding);
         binding
     }
 
     /// The local bindings visible at the position of token k (token indices, from the outermost)
     fn live(&self, k: usize) -> Vec<usize> {
         let Some(f) = self.enclosing_fn(self.toks[k].1 as usize) else { return vec![] };
-        // (from the token of the fn name)
-        let i = self.toks.partition_point(|t| (t.1 as usize) < f.start);
-        // (fn parameters: the `x:` in the `(` .. `)` after the name. They become live in the body's block)
-        let mut pend_block: Vec<usize> = vec![];
-        let mut i = self.param_binds(i + 1, k, &mut pend_block);
-        // (the body)
-        let mut s = LiveScan { live: vec![], pend_block, pend_let: vec![], depth: 0, stmt_kind: 0, body_seen: false, pat_start: 0, arm_start: i };
+        // A reference scan visits successive tokens of the same function.
+        // Resume at a complete prefix, never inside a truncated pattern.
+        let old = {
+            let mut memo = self.locals.lock().unwrap();
+            if memo.prefix.as_ref().is_some_and(|(start, i, _)| *start == f.start && *i <= k) {
+                memo.prefix.take()
+            } else {
+                None
+            }
+        };
+        let (mut i, mut s) = if let Some((_, i, state)) = old {
+            (i, state)
+        } else {
+            let name = self.toks.partition_point(|t| (t.1 as usize) < f.start);
+            let mut pend_block = vec![];
+            let i = self.param_binds(name + 1, k, &mut pend_block);
+            (i, LiveScan { live: vec![], pend_block, pend_let: vec![], depth: 0, stmt_kind: 0, body_seen: false, pat_start: 0, arm_start: i, truncated: false })
+        };
         while i < k {
             let t = self.toks[i];
             if t.0 == 1 {
@@ -1373,7 +1389,11 @@ impl FileIndex {
         if !s.body_seen {
             s.live.extend(s.pend_block.iter().map(|&j| (j, s.depth, 0)));
         }
-        s.live.into_iter().map(|l| l.0).collect()
+        let result = s.live.iter().map(|l| l.0).collect();
+        if s.body_seen && !s.truncated && i == k {
+            self.locals.lock().unwrap().prefix = Some((f.start, i, s));
+        }
+        result
     }
 
     /// Whether token j can be the name of a local binding (a lowercase identifier that is not a keyword, a path segment, a call, a macro or a
@@ -1578,6 +1598,7 @@ impl FileIndex {
                     }
                     j += 1;
                 }
+                s.truncated |= j >= k;
             }
             "let" => {
                 // (`if let` / `while let` become live in the next block)
@@ -1693,8 +1714,15 @@ impl FileIndex {
     }
 }
 
+#[derive(Default)]
+struct LocalLookups {
+    bindings: FxMap<usize, Option<usize>>,
+    prefix: Option<(usize, usize, LiveScan)>,
+}
+
 /// What `FileIndex::live` keeps while it walks a fn body
 struct LiveScan {
+    truncated: bool,
     /// Live bindings: (token, the depth at which it goes away, 1: it also goes away at a `,` at that depth (a match arm's) / 2: at a `;`
     /// (a closure's parameters))
     live: Vec<(usize, i32, u8)>,
@@ -2008,6 +2036,9 @@ struct LastItem {
     // With no item boundary in this range, the enclosing generics and
     // module are the same. Locals and import sites still need checking.
     scope: std::ops::Range<usize>,
+    // Resolved receiver (including its type arguments) and any local
+    // trait bounds. This table lives only for a scan of one file.
+    members: FxMap<(String, bool, Option<String>, Vec<String>), Vec<Loc>>,
     path_name: String,
     paths: FxMap<String, Option<Vec<Loc>>>,
     name: String,
@@ -2023,6 +2054,11 @@ fn def_at_in(ws: &[&FileIndex], file: usize, off: usize, last: Option<&mut LastI
     let Some(k) = f.tok_at(off) else {
         return f.capture_at(off).map(|(_, b, _)| vec![Loc { file, start: f.toks[b].1 as usize, end: f.toks[b].2 as usize }]).unwrap_or_default();
     };
+    def_at_token(ws, file, off, k, last)
+}
+
+fn def_at_token(ws: &[&FileIndex], file: usize, off: usize, k: usize, last: Option<&mut LastItem>) -> Vec<Loc> {
+    let f = ws[file];
     let resolve = || {
         if f.in_inactive(f.toks[k].1 as usize) {
             inactive_def_at(ws, file, k)
@@ -2076,6 +2112,12 @@ fn in_cfg_pred(f: &FileIndex, k: usize) -> bool {
     let mut j = k;
     let mut d = 0i32;
     let lo = k.saturating_sub(128);
+    // A cfg!(...) head can start two tokens before the opening
+    // parenthesis. Skip the backward walk unless a head is in range.
+    let end = f.cfg_sites.partition_point(|&site| (site as usize) < k);
+    if end == 0 || (f.cfg_sites[end - 1] as usize) < lo.saturating_sub(2) {
+        return false;
+    }
     while j > lo {
         j -= 1;
         if f.sym(j, b')') {
@@ -2146,7 +2188,7 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
     // (visible definitions: libraries, the files under src, and this file)
     // A macro call `name!(..)` / `a::name!(..)`: macros only (`vec!` is not `mod vec`, `format!` is not `fn format`)
     if f.sym(k + 1, b'!') && !f.sym(k + 2, b'=') && !(k >= 1 && f.sym(k - 1, b'.')) {
-        let c: Vec<(usize, &Def)> = named(ws, file, name).into_iter().filter(|(_, d)| d.kind == SymKind::Macro && d.owner.is_empty()).collect();
+        let c: Vec<(usize, &Def)> = named_matching(ws, file, name, |_, d| d.kind == SymKind::Macro && d.owner.is_empty());
         if !c.is_empty() {
             // (this file's macro_rules! first)
             let here: Vec<(usize, &Def)> = c.iter().copied().filter(|x| x.0 == file).collect();
@@ -2158,54 +2200,63 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
         let call = f.sym(k + 1, b'(') || (f.before_path(k) && f.sym(k + 3, b'<'));
         let kinds: &[SymKind] = if call { &[SymKind::Method] } else { &[SymKind::Field] };
         let owner = k.checked_sub(2).and_then(|r| expr_type(ws, file, r, 0)).filter(|t| !matches!(head_name(t), "" | "_"));
-        let (mut owners, concrete) = owner.as_ref().map(|o| owners_of2(ws, file, o)).unwrap_or_default();
-        // (if the receiver type is a type parameter `T`, the methods of the traits of its bounds (`impl<T: Clone>` / `where T: Clone`))
-        if let Some(o) = owner.as_deref() {
-            owners.extend(f.param_bounds(start, strip_ref(o)));
-        }
-        let c: Vec<(usize, &Def)> = named(ws, file, name).into_iter().filter(|(_, d)| kinds.contains(&d.kind) && (owner.is_none() || owners.contains(&d.owner))).collect();
-        let mut c = prefer_concrete(c, &concrete);
-        // (impls of another type with the same name (an impl of slice's `Split<'a, T, P>` for str's `Split<'a, P>`): if some have a matching number of type parameters,
-        // the impls that do not match are dropped)
-        if let Some(o) = owner.as_deref() {
-            let head = head_name(o);
-            let n = targs(strip_ref(o)).len();
-            let fits = |d: &Def| !d.container.starts_with("impl") || d.owner != head || targs(impl_self_full(&d.container)).len() == n;
-            if n > 0 && c.iter().any(|x| x.1.owner == head && fits(x.1)) || c.iter().any(|x| x.1.owner == "__str_pat_iter") {
-                c.retain(|x| fits(x.1));
+        let bounds = owner.as_deref().map(|o| f.param_bounds(start, strip_ref(o))).unwrap_or_default();
+        let resolve = || {
+            let (mut owners, concrete) = owner.as_ref().map(|o| owners_of2(ws, file, o)).unwrap_or_default();
+            owners.extend(bounds.iter().cloned());
+            let c: Vec<(usize, &Def)> = named_matching(ws, file, name, |_, d| kinds.contains(&d.kind) && (owner.is_none() || owners.contains(&d.owner)));
+            let mut c = prefer_concrete(c, &concrete);
+            // (impls of another type with the same name (an impl of slice's `Split<'a, T, P>` for str's `Split<'a, P>`): if some have a matching number of type parameters,
+            // the impls that do not match are dropped)
+            if let Some(o) = owner.as_deref() {
+                let head = head_name(o);
+                let n = targs(strip_ref(o)).len();
+                let fits = |d: &Def| !d.container.starts_with("impl") || d.owner != head || targs(impl_self_full(&d.container)).len() == n;
+                if n > 0 && c.iter().any(|x| x.1.owner == head && fits(x.1)) || c.iter().any(|x| x.1.owner == "__str_pat_iter") {
+                    c.retain(|x| fits(x.1));
+                }
+                // (the methods of str's `Split<'a, P>` (1 type parameter) are the ones inside a core macro (not `io::Split<B>`))
+                if n == 1 && c.iter().any(|x| x.1.owner == "__str_pat_iter") {
+                    c.retain(|x| x.1.owner == "__str_pat_iter" || x.1.owner != head);
+                }
             }
-            // (the methods of str's `Split<'a, P>` (1 type parameter) are the ones inside a core macro (not `io::Split<B>`))
-            if n == 1 && c.iter().any(|x| x.1.owner == "__str_pat_iter") {
-                c.retain(|x| x.1.owner == "__str_pat_iter" || x.1.owner != head);
+            // (the ones on both the receiver type and its Deref target (`String::len` and `str::len`): the one closer to the receiver)
+            if let Some(first) = concrete.iter().find(|o| c.iter().any(|x| &x.1.owner == *o)) {
+                let first = first.clone();
+                c.retain(|x| x.1.owner == first || !concrete.contains(&x.1.owner));
             }
-        }
-        // (the ones on both the receiver type and its Deref target (`String::len` and `str::len`): the one closer to the receiver)
-        if let Some(first) = concrete.iter().find(|o| c.iter().any(|x| &x.1.owner == *o)) {
-            let first = first.clone();
-            c.retain(|x| x.1.owner == first || !concrete.contains(&x.1.owner));
-        }
-        // (`let h: Hidden = n.into();`: the from of `impl From<..> for Hidden` of the expected type Hidden (as in rust-analyzer))
-        if call && name == "into" {
-            if let Some(l) = into_from(ws, file, k, owner.as_deref()) {
-                return vec![l];
+            // (`let h: Hidden = n.into();`: the from of `impl From<..> for Hidden` of the expected type Hidden (as in rust-analyzer))
+            if call && name == "into" {
+                if let Some(l) = into_from(ws, file, k, owner.as_deref()) {
+                    return vec![l];
+                }
             }
-        }
-        // (methods made by derive: if there is no candidate whose owner is a concrete type, the derive name rather than the library trait's declaration)
-        if owner.is_some() && !c.iter().any(|x| concrete.contains(&x.1.owner)) {
-            if let Some(l) = derive_method(ws, file, &concrete, name) {
-                return vec![l];
+            // (methods made by derive: if there is no candidate whose owner is a concrete type, the derive name rather than the library trait's declaration)
+            if owner.is_some() && !c.iter().any(|x| concrete.contains(&x.1.owner)) {
+                if let Some(l) = derive_method(ws, file, &concrete, name) {
+                    return vec![l];
+                }
             }
+            if c.is_empty() && owner.is_some() {
+                // (methods of the traits of blanket impls: `"x".to_string()`)
+                let bl = blanket_traits(ws, file, false);
+                c = named_matching(ws, file, name, |_, d| kinds.contains(&d.kind) && bl.contains(&d.owner));
+            }
+            if owner.is_none() {
+                // (when the receiver type is unknown, only when it is the only one, libraries included)
+                return pick(c, file);
+            }
+            prefer_ws(ws, c, file)
+        };
+        // into() can depend on the expected type at the call site.
+        let Some(cache) = last.filter(|_| !(call && name == "into")) else { return resolve() };
+        let key = (name.to_owned(), call, owner.clone(), bounds.clone());
+        if let Some(locs) = cache.members.get(&key) { return locs.clone(); }
+        let result = resolve();
+        if result.len() <= 16 && cache.members.len() < 128 {
+            cache.members.insert(key, result.clone());
         }
-        if c.is_empty() && owner.is_some() {
-            // (methods of the traits of blanket impls: `"x".to_string()`)
-            let bl = blanket_traits(ws, file, false);
-            c = named(ws, file, name).into_iter().filter(|(_, d)| kinds.contains(&d.kind) && bl.contains(&d.owner)).collect();
-        }
-        if owner.is_none() {
-            // (when the receiver type is unknown, only when it is the only one, libraries included)
-            return pick(c, file);
-        }
-        return prefer_ws(ws, c, file);
+        return result;
     }
     // A path `Q::name`
     if f.after_path(k) && k >= 3 && f.ident(k - 3) {
@@ -2277,7 +2328,7 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
     }
     // The Name of `#[derive(Name)]` is the derive macro
     if f.in_derive(k) {
-        let c: Vec<(usize, &Def)> = named(ws, file, name).into_iter().filter(|(_, d)| d.kind == SymKind::Macro).collect();
+        let c: Vec<(usize, &Def)> = named_matching(ws, file, name, |_, d| d.kind == SymKind::Macro);
         return prefer_ws(ws, c, file);
     }
     // (the x of `let x` / `let mut x` is itself)
@@ -2295,7 +2346,7 @@ fn def_at1(ws: &[&FileIndex], file: usize, off: usize, k: usize, mut last: Optio
         if let Some(t) = f.struct_lit_at(k) {
             let t = if t == "Self" { f.enclosing_owner(off).unwrap_or(t) } else { t };
             let (os, _) = owner_split(ws, file, &t);
-            let c: Vec<(usize, &Def)> = named(ws, file, name).into_iter().filter(|(_, d)| d.kind == SymKind::Field && os.contains(&d.owner)).collect();
+            let c: Vec<(usize, &Def)> = named_matching(ws, file, name, |_, d| d.kind == SymKind::Field && os.contains(&d.owner));
             return prefer_ws(ws, c, file);
         }
     }
@@ -2348,10 +2399,10 @@ fn path_def(ws: &[&FileIndex], file: usize, q: &str, name: &str) -> Option<Vec<L
     let (qs, nc) = owner_split(ws, file, q);
     // (`std::collections` / `fixture::Counter`: if Q is a crate name, the items of its root file)
     let root = crate_root(ws, q);
-    let c: Vec<(usize, &Def)> = named(ws, file, name)
-        .into_iter()
-        .filter(|(i, d)| qs.contains(&d.owner) || (d.owner.is_empty() && d.module.last().is_some_and(|m| m == q)) || root.is_some_and(|r| *i == r && d.owner.is_empty() && d.module[..] == ws[r].module[..]))
-        .collect();
+    let c = named_matching(ws, file, name, |i, d| {
+        qs.contains(&d.owner) || d.owner.is_empty() && (d.module.last().is_some_and(|m| m == q)
+            || root.is_some_and(|r| i == r && d.module[..] == ws[r].module[..]))
+    });
     let mut c = prefer_concrete(c, &qs[..nc]);
     // (the ones on both the type and its Deref target (`String::as_str` and `str::as_str`): the type itself)
     if let Some(first) = qs[..nc].iter().find(|o| c.iter().any(|x| &x.1.owner == *o)).cloned() {
@@ -2380,7 +2431,7 @@ fn path_def(ws: &[&FileIndex], file: usize, q: &str, name: &str) -> Option<Vec<L
 fn item_defs(ws: &[&FileIndex], file: usize, here: &[String], name: &str, import: Option<usize>) -> Vec<Loc> {
     let f = ws[file];
     // Items: the same module → use → the only one in the workspace → libraries (Option / Some etc. of the prelude)
-    let mut cands: Vec<(usize, &Def)> = named(ws, file, name).into_iter().filter(|(_, d)| d.owner.is_empty() && ITEM_KINDS.contains(&d.kind)).collect();
+    let mut cands: Vec<(usize, &Def)> = named_matching(ws, file, name, |_, d| d.owner.is_empty() && ITEM_KINDS.contains(&d.kind));
     if cands.is_empty() {
         // (the Pt of `use a::Point as Pt`: the definition of the original name, looked up through that use)
         if let Some(real) = f.use_alias(name) {
@@ -2486,18 +2537,19 @@ pub fn references(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool
     // A snapshot contains the exact same ordered workspace, and excludes
     // workspace files whose text would need to be loaded on demand.
     let key = (file, off, include_decl);
-    if let Some(v) = REFERENCES.with(|r| r.borrow().get(&key).cloned()) {
+    if let Some(v) = REFERENCES.with(|r| r.borrow().by_position.get(&key).cloned()) {
         return v;
     }
     let v = references_in(ws, file, off, include_decl, load, None);
     REFERENCES.with(|r| {
         let mut r = r.borrow_mut();
         // Bound both the number and the total size of the posting lists.
-        if r.len() >= 128 || r.values().map(Vec::len).sum::<usize>() + v.len() > 65536 {
-            r.clear();
+        if r.by_position.len() >= 128 || r.by_position.values().map(Vec::len).sum::<usize>() + v.len() > 65536 {
+            r.by_position.clear();
+            r.by_target.clear();
         }
         if v.len() <= 65536 {
-            r.insert(key, v.clone());
+            r.by_position.insert(key, v.clone());
         }
     });
     v
@@ -2505,7 +2557,17 @@ pub fn references(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool
 
 /// textDocument/documentHighlight: only the references in file file (other files are not searched)
 pub fn highlights(ws: &[&FileIndex], file: usize, off: usize, load: Load) -> Vec<Loc> {
-    let mut v = references_in(ws, file, off, true, load, Some(file));
+    // Highlights are the current file's slice of a reference list that
+    // includes declarations. Only reuse a list from this exact snapshot.
+    // A shorthand can still add a second set of locations below.
+    let cached = if IN_SNAPSHOT.get() && !ws[file].lib {
+        REFERENCES.with(|r| r.borrow().by_position.get(&(file, off, true)).map(|all| {
+            all.iter().copied().filter(|l| l.file == file).collect()
+        }))
+    } else {
+        None
+    };
+    let mut v = cached.unwrap_or_else(|| references_in(ws, file, off, true, load, Some(file)));
     // (on the x of a shorthand `T { x }`: both the local's references and the field's references (as in rust-analyzer))
     if let Some(k) = ws[file].tok_at(off) {
         if let Some(fl) = shorthand_pair(ws, file, k) {
@@ -2892,6 +2954,7 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
     if let Some(r) = exit_points(ws[file], file, off) {
         return r;
     }
+    let query = (file, off, include_decl);
     let off = kw_to_name(ws[file], off);
     if let Some(r) = self_refs(ws, file, off, include_decl) {
         return r;
@@ -2914,9 +2977,24 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
         Some(d) if tf.slim => d.name.as_str(),
         _ => &tf.text[target.start..target.end],
     };
+    // Two different uses of a declaration have the same reference
+    // set in this snapshot. Control flow and Self queries returned
+    // above and keep their site-specific answers.
+    let resolved = (only.is_none() && IN_SNAPSHOT.get())
+        .then(|| (target.file, target.start, target.end, name.to_owned(), include_decl));
+    if let Some(key) = &resolved && let Some(hits) = REFERENCES.with(|r| {
+        let r = r.borrow();
+        r.by_position.get(r.by_target.get(key)?).cloned()
+    }) {
+        return hits;
+    }
     // (for a local, only inside the fn that has the definition)
     let is_local = !via_derive && !crate_ref && !tf.defs.iter().any(|x| x.start == target.start && x.kind != SymKind::Impl);
     let mut out = vec![];
+    // A local (including a format capture) cannot resolve outside its
+    // enclosing function. File-wide posting lists also include the same
+    // spelling in every other function.
+    let scope = if is_local { tf.enclosing_fn(target.start).map(|d| d.item_start..d.item_end) } else { None };
     // (library indexes have no tokens, so the declaration is added here. The derive name too (it has a different name, so it is not found below))
     if include_decl && ((tf.lib && only.is_none()) || ((via_derive || crate_ref) && only.is_none_or(|o| o == target.file))) {
         out.push(target);
@@ -2927,6 +3005,7 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
     // (for a module, `self::` / `super::` too)
     let is_mod = tdef.is_some_and(|x| x.kind == SymKind::Module);
     let is_field = tdef.is_some_and(|x| x.kind == SymKind::Field);
+    let is_method = tdef.is_some_and(|x| x.kind == SymKind::Method);
     // (for a trait method, the impls' methods and their calls too: as in rust-analyzer)
     let mut targets = vec![target];
     if let Some(td) = tdef.filter(|x| x.kind == SymKind::Method && !x.container.starts_with("impl")) {
@@ -2973,7 +3052,12 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
         let w = wsx[i];
         let mut out = vec![];
         let none: Vec<u32> = vec![];
-        let ks = w.idents.get(name).unwrap_or(&none);
+        let mut ks = w.idents.get(name).map(Vec::as_slice).unwrap_or(&[]);
+        if let Some(range) = &scope {
+            let start = ks.partition_point(|&k| (w.toks[k as usize].1 as usize) < range.start);
+            let end = ks.partition_point(|&k| (w.toks[k as usize].1 as usize) < range.end);
+            ks = &ks[start..end];
+        }
         let selfs = if is_type { w.idents.get("Self").unwrap_or(&none) } else { &none };
         let mods = if is_mod { w.idents.get("self").into_iter().chain(w.idents.get("super")).flatten().collect() } else { vec![] };
         // (the Pt of `use a::Point as Pt` is not counted: as in rust-analyzer. The references of Pt are looked up with Pt)
@@ -3002,7 +3086,24 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
                     }
                 }
             }
-            if def_at_in(wsx, i, at, Some(&mut last)).first().is_some_and(|l| targets.contains(l)) {
+            // Posting lists already contain the identifier number. tok_at
+            // prefers the previous identifier at a shared byte boundary.
+            let mut token = k as usize;
+            if token != 0 && w.toks[token - 1].0 == 0 && w.toks[token - 1].2 as usize == at {
+                token -= 1;
+            }
+            // Dot resolution only selects fields and methods. Derives
+            // and From::from inferred from into() have their own rules.
+            if !via_derive && !crate_ref && token == k as usize && token >= 1 && w.sym(token - 1, b'.')
+                && !(token >= 2 && w.sym(token - 2, b'.')) && !w.in_inactive(at)
+                && name != "into" && w.name_at(at).is_none()
+            {
+                let call = w.sym(token + 1, b'(') || w.before_path(token) && w.sym(token + 3, b'<');
+                if (call && !is_method) || (!call && !is_field) {
+                    continue;
+                }
+            }
+            if def_at_token(wsx, i, at, token, Some(&mut last)).first().is_some_and(|l| targets.contains(l)) {
                 out.push(here);
             } else if is_field && shorthand_field(wsx, i, k as usize).first() == Some(&target) {
                 // (the x of a shorthand `T { x }` is also a reference of the field)
@@ -3028,7 +3129,14 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
         }
         // (for a local, the x inside `format!("{x}")` too)
         if is_local {
-            for (t, tk) in w.toks.iter().enumerate() {
+            let (lo, hi) = if let Some(range) = &scope {
+                (w.toks.partition_point(|tk| (tk.1 as usize) < range.start),
+                 w.toks.partition_point(|tk| (tk.1 as usize) < range.end))
+            } else {
+                (0, w.toks.len())
+            };
+            for (j, tk) in w.toks[lo..hi].iter().enumerate() {
+                let t = lo + j;
                 if tk.0 != 2 || !w.text[tk.1 as usize..].starts_with('"') {
                     continue;
                 }
@@ -3063,6 +3171,7 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
                     sc.spawn(move || {
                         WORKSPACE_NAMES.with(|m| *m.borrow_mut() = names);
                         set_crate_roots(roots);
+                        INFERRED.with(|m| *m.borrow_mut() = Some(FxMap::default()));
                         files.iter().skip(t).step_by(par).map(|&i| (i, scan(i))).collect::<Vec<_>>()
                     })
                 })
@@ -3080,6 +3189,9 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
         for &i in &files {
             out.extend(scan(i));
         }
+    }
+    if let Some(key) = resolved && out.len() <= 65536 {
+        REFERENCES.with(|r| { r.borrow_mut().by_target.insert(key, query); });
     }
     out
 }
@@ -3193,7 +3305,7 @@ fn head_name(t: &str) -> &str {
     }
     let end = t.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(t.len());
     let p = &t[..end];
-    p.rsplit("::").next().unwrap_or("")
+    if p.contains(':') { p.rsplit("::").next().unwrap_or("") } else { p }
 }
 
 /// The type arguments (`HashMap<K, V>` → [K, V], `[T]` / `[T; N]` → [T], lifetimes removed)
@@ -3321,29 +3433,36 @@ fn alias_parts(detail: &str) -> (Vec<String>, String) {
 /// (`MutexGuard<T>` / `Box<T>` / `Rc<T>` / `Ref<T>` ..), its contents
 fn expand(ws: &[&FileIndex], file: usize, t: &str) -> Vec<String> {
     let mut out = vec![t.to_string()];
-    let mut cur = t.to_string();
     for _ in 0..4 {
-        let h = type_head(&cur);
+        let cur = out.last().unwrap();
+        let h = head_name(cur);
         if h.is_empty() {
             break;
         }
-        // (if there are several aliases with the same name (`io::Result<T>` and `fmt::Result`): the one whose qualifying module matches, the one whose number of type parameters matches)
-        let qual = strip_ref(&cur).split('<').next().unwrap_or("").rsplit("::").nth(1).map(|s| s.to_string());
-        let nargs = targs(&cur).len();
         // (even if the right-hand side is a type of the same name, an alias with a different number of type parameters (`io::Result<T>` = `Result<T, Error>`) is expanded)
-        let aliases: Vec<(usize, &Def)> = named(ws, file, &h).into_iter().filter(|(_, d)| d.kind == SymKind::TypeAlias && d.owner.is_empty() && !d.ty.is_empty() && (head_name(&d.ty) != h || targs(&d.ty).len() != d.params.len())).collect();
-        // (without a qualifier, only the ones whose number of type parameters matches: `Result<X, Y>` is the enum Result, not the alias `io::Result<T>`)
-        // (without a qualifier, the ones visible from the use site: in the order same file, same crate, workspace)
-        let kr = ws[file].krate;
-        let best = aliases.iter().copied().filter(|(_, d)| qual.is_some() || d.params.len() == nargs || nargs == 0).min_by_key(|(i, d)| (qual.as_ref().is_some_and(|q| d.module.last() != Some(q)), d.params.len() != nargs, *i != file, ws[*i].krate != kr, ws[*i].lib)).map(|x| x.1);
-        let next = if let Some(d) = best {
-            subst(&d.ty, &d.params, &targs(&cur))
-        } else if matches!(h.as_str(), "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "Box" | "Rc" | "Arc" | "Ref" | "RefMut" | "ManuallyDrop") {
-            match targs(&cur).into_iter().next() {
+        let aliases: Vec<(usize, &Def)> = aliases_of(ws, file, "", h).into_iter().filter(|(_, d)| head_name(&d.ty) != h || targs(&d.ty).len() != d.params.len()).collect();
+        // Skip parsing arguments and qualifiers for the common case
+        // where no alias has the requested name.
+        let alias = if aliases.is_empty() {
+            None
+        } else {
+            let qual = strip_ref(cur).split('<').next().unwrap_or("").rsplit("::").nth(1);
+            let args = targs(cur);
+            let kr = ws[file].krate;
+            aliases.iter().copied()
+                .filter(|(_, d)| qual.is_some() || d.params.len() == args.len() || args.is_empty())
+                .min_by_key(|(i, d)| (qual.is_some_and(|q| d.module.last().map(String::as_str) != Some(q)),
+                    d.params.len() != args.len(), *i != file, ws[*i].krate != kr, ws[*i].lib))
+                .map(|(_, d)| subst(&d.ty, &d.params, &args))
+        };
+        let next = if let Some(t) = alias {
+            t
+        } else if matches!(h, "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "Box" | "Rc" | "Arc" | "Ref" | "RefMut" | "ManuallyDrop") {
+            match targs(cur).into_iter().next() {
                 Some(a) => a,
                 None => break,
             }
-        } else if let Some(tg) = assoc_type(ws, file, strip_ref(&cur), "Deref", "Target").filter(|tg| head_name(tg) != h && !tg.is_empty()) {
+        } else if let Some(tg) = assoc_type(ws, file, strip_ref(cur), "Deref", "Target").filter(|tg| head_name(tg) != h && !tg.is_empty()) {
             // (the Deref target, e.g. of `impl Deref for PathBuf { type Target = Path; }`)
             tg
         } else {
@@ -3352,8 +3471,7 @@ fn expand(ws: &[&FileIndex], file: usize, t: &str) -> Vec<String> {
         if out.contains(&next) {
             break;
         }
-        out.push(next.clone());
-        cur = next;
+        out.push(next);
     }
     out
 }
@@ -3438,21 +3556,69 @@ thread_local! {
 /// workspace. Within a hash group, keep the file and declaration order.
 type Names = Arc<WorkspaceNames>;
 struct WorkspaceNames {
-    members: std::sync::OnceLock<Vec<(u64, u32, u32)>>,
-    defs: Vec<(u64, u32, u32)>,
-    impls: Vec<(u64, u32, u32)>,
+    members: std::sync::OnceLock<NameIndex>,
+    modules: std::sync::OnceLock<NameIndex>,
+    defs: NameIndex,
+    aliases: NameIndex,
+    impls: NameIndex,
+}
+
+// Bucket by the low bits of the hash in two linear passes. Only equal hashes
+// need to stay in file and declaration order. Keep the full hash and let
+// each caller check the spelling, as with the per-file indexes.
+struct NameIndex {
+    starts: Vec<usize>,
+    entries: Vec<(u64, u32, u32)>,
+}
+
+impl NameIndex {
+    fn new(entries: Vec<(u64, u32, u32)>) -> Self {
+        let n = (entries.len() / 2).next_power_of_two();
+        let mut starts = vec![0usize; n + 1];
+        for &(h, _, _) in &entries {
+            starts[h as usize & (n - 1)] += 1;
+        }
+        for i in 1..=n {
+            starts[i] += starts[i - 1];
+        }
+        // Consume each bucket from the end, leaving the offsets at
+        // the start of each bucket. The final sentinel stays at len.
+        let mut sorted = vec![(0, 0, 0); entries.len()];
+        for entry in entries.into_iter().rev() {
+            let end = &mut starts[entry.0 as usize & (n - 1)];
+            *end -= 1;
+            sorted[*end] = entry;
+        }
+        Self { starts, entries: sorted }
+    }
+
+    fn matching(&self, hash: u64) -> impl Iterator<Item = &(u64, u32, u32)> {
+        let i = hash as usize & (self.starts.len() - 2);
+        self.entries[self.starts[i]..self.starts[i + 1]].iter().filter(move |x| x.0 == hash)
+    }
 }
 
 fn workspace_names(ws: &[&FileIndex]) -> Names {
     let mut entries = Vec::with_capacity(ws.iter().map(|w| w.name_ix.len()).sum());
+    let mut aliases = vec![];
     let mut impls = Vec::with_capacity(ws.iter().map(|w| w.impls.len()).sum());
     for (i, w) in ws.iter().enumerate() {
-        entries.extend(w.name_ix.iter().map(|&(h, j)| (h, i as u32, j)));
+        for &(h, j) in &w.name_ix {
+            entries.push((h, i as u32, j));
+            let d = &w.defs[j as usize];
+            if d.kind == SymKind::TypeAlias && !d.ty.is_empty() {
+                aliases.push((h ^ name_hash(&d.owner).rotate_left(19), i as u32, j));
+            }
+        }
         impls.extend(w.impls.iter().enumerate().map(|(j, (owner, _))| (name_hash(owner), i as u32, j as u32)));
     }
-    entries.sort_unstable();
-    impls.sort_unstable();
-    Arc::new(WorkspaceNames { members: Default::default(), defs: entries, impls })
+    Arc::new(WorkspaceNames {
+        members: Default::default(),
+        modules: Default::default(),
+        defs: NameIndex::new(entries),
+        aliases: NameIndex::new(aliases),
+        impls: NameIndex::new(impls),
+    })
 }
 
 thread_local! {
@@ -3480,8 +3646,7 @@ fn for_impls(ws: &[&FileIndex], file: usize, owners: &[impl AsRef<str>], mut vis
         for owner in owners {
             let owner = owner.as_ref();
             let hash = name_hash(owner);
-            let start = index.impls.partition_point(|x| x.0 < hash);
-            for &(_, i, j) in index.impls[start..].iter().take_while(|x| x.0 == hash) {
+            for &(_, i, j) in index.impls.matching(hash) {
                 if visible(i as usize) && ws[i as usize].impls[j as usize].0 == owner {
                     hits.push((i, j));
                 }
@@ -3507,17 +3672,41 @@ fn for_impls(ws: &[&FileIndex], file: usize, owners: &[impl AsRef<str>], mut vis
 }
 
 /// The definitions of name name visible from file file (same crate, src, libraries)
+// Projection and deref resolution repeatedly ask for common associated
+// names such as Target and Item. Narrow them by owner in the index and
+// verify both spellings before returning definitions in source order.
+fn aliases_of<'a>(ws: &[&'a FileIndex], file: usize, owner: &str, name: &str) -> Vec<(usize, &'a Def)> {
+    let kr = ws[file].krate;
+    with_workspace_names(ws, |names| {
+        let hash = name_hash(name) ^ name_hash(owner).rotate_left(19);
+        names.aliases.matching(hash).filter_map(|&(_, i, j)| {
+            let i = i as usize;
+            let w = ws[i];
+            let d = &w.defs[j as usize];
+            (d.name == name && d.owner == owner && (i == file || w.in_src || w.lib || w.krate == kr)).then_some((i, d))
+        }).collect()
+    }).unwrap_or_else(|| named(ws, file, name).into_iter()
+        .filter(|(_, d)| d.kind == SymKind::TypeAlias && d.owner == owner && !d.ty.is_empty()).collect())
+}
+
 fn named<'a>(ws: &[&'a FileIndex], file: usize, name: &str) -> Vec<(usize, &'a Def)> {
+    named_matching(ws, file, name, |_, _| true)
+}
+
+/// Filter before collecting. A common name like "new" can have
+/// hundreds of candidates in the standard library alone.
+fn named_matching<'a>(
+    ws: &[&'a FileIndex], file: usize, name: &str, matches: impl Fn(usize, &Def) -> bool,
+) -> Vec<(usize, &'a Def)> {
     let kr = ws[file].krate;
     if let Some(found) = with_workspace_names(ws, |names| {
         let index = &names.defs;
         let hash = name_hash(name);
-        let start = index.partition_point(|x| x.0 < hash);
-        index[start..].iter().take_while(|x| x.0 == hash).filter_map(|&(_, i, j)| {
+        index.matching(hash).filter_map(|&(_, i, j)| {
             let i = i as usize;
             let w = ws[i];
             let d = &w.defs[j as usize];
-            (d.name == name && (i == file || w.in_src || w.lib || w.krate == kr)).then_some((i, d))
+            ((i == file || w.in_src || w.lib || w.krate == kr) && matches(i, d) && d.name == name).then_some((i, d))
         }).collect()
     }) {
         return found;
@@ -3536,13 +3725,17 @@ fn named<'a>(ws: &[&'a FileIndex], file: usize, name: &str) -> Vec<(usize, &'a D
     };
     ids.into_iter()
         .map(|(i, j)| (i as usize, &ws[i as usize].defs[j as usize]))
-        .filter(|(i, _)| { let w = ws[*i]; *i == file || w.in_src || w.lib || w.krate == kr })
+        .filter(|(i, d)| { let w = ws[*i]; (*i == file || w.in_src || w.lib || w.krate == kr) && matches(*i, d) })
         .collect()
 }
 
+// An owner and its implemented traits are shared across lookups.
+type Owners = (Arc<[String]>, usize);
+type OwnerCache = FxMap<u32, FxMap<String, Owners>>;
+
 thread_local! {
     /// The results of owner_names (only for the duration of one query: cleared at the entry of definition / references / hover / complete)
-    static OWNERS: RefCell<FxMap<(String, u32), (Vec<String>, usize)>> = RefCell::new(FxMap::default());
+    static OWNERS: RefCell<OwnerCache> = RefCell::new(FxMap::default());
 }
 
 /// The start of the `krate` numbers of library crates (so that they do not overlap the numbers of the workspace crates)
@@ -3570,15 +3763,25 @@ pub struct Lookups {
     definitions: Definitions,
     workspace_names: Option<Names>,
     named: FxMap<(usize, String), Vec<(u32, u32)>>,
-    owners: FxMap<(String, u32), (Vec<String>, usize)>,
+    owners: OwnerCache,
+    types: Inferred,
 }
 
+type Inferred = FxMap<(usize, usize, u32), Option<String>>;
 type Definitions = FxMap<(usize, usize), Vec<Loc>>;
-type ReferenceLists = FxMap<(usize, usize, bool), Vec<Loc>>;
+type Query = (usize, usize, bool);
+#[derive(Default)]
+struct ReferenceLists {
+    by_position: FxMap<Query, Vec<Loc>>,
+    // Include the resolved spelling for crate aliases and derive methods
+    // that can share a source range.
+    by_target: FxMap<(usize, usize, usize, String, bool), Query>,
+}
 
 thread_local! {
+    static INFERRED: RefCell<Option<Inferred>> = const { RefCell::new(None) };
     static DEFINITIONS: RefCell<Definitions> = RefCell::new(FxMap::default());
-    static REFERENCES: RefCell<ReferenceLists> = RefCell::new(FxMap::default());
+    static REFERENCES: RefCell<ReferenceLists> = RefCell::new(ReferenceLists::default());
     static IN_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -3588,6 +3791,7 @@ impl Lookups {
         impl Drop for Scope {
             fn drop(&mut self) {
                 WORKSPACE_NAMES.with(|m| m.take());
+                INFERRED.with(|m| m.take());
                 IN_SNAPSHOT.set(false);
             }
         }
@@ -3596,6 +3800,7 @@ impl Lookups {
         REFERENCES.with(|m| *m.borrow_mut() = std::mem::take(&mut self.references));
         NAMED.with(|m| *m.borrow_mut() = std::mem::take(&mut self.named));
         OWNERS.with(|m| *m.borrow_mut() = std::mem::take(&mut self.owners));
+        INFERRED.with(|m| *m.borrow_mut() = Some(std::mem::take(&mut self.types)));
         IN_SNAPSHOT.set(true);
         let _scope = Scope;
         let result = f();
@@ -3604,6 +3809,7 @@ impl Lookups {
         self.references = REFERENCES.with(|m| m.take());
         self.named = NAMED.with(|m| m.take());
         self.owners = OWNERS.with(|m| m.take());
+        self.types = INFERRED.with(|m| m.take()).unwrap_or_default();
         result
     }
 }
@@ -3616,24 +3822,22 @@ fn clear_memo() {
 
 /// The owner names used when looking up members of type o (head name): o itself, the right side of a type alias, Vec → slice, String → str (Deref targets),
 /// the traits impl'd / derived for that type
-fn owner_names(ws: &[&FileIndex], file: usize, o: &str) -> Vec<String> {
+fn owner_names(ws: &[&FileIndex], file: usize, o: &str) -> Arc<[String]> {
     owner_split(ws, file, o).0
 }
 
 /// owner_names, and how many of them are not traits (the type itself, aliases, Deref targets)
-fn owner_split(ws: &[&FileIndex], file: usize, o: &str) -> (Vec<String>, usize) {
+fn owner_split(ws: &[&FileIndex], file: usize, o: &str) -> Owners {
     // (an alias from `use a::Point as Pt` by its original name)
     let o = ws[file].use_alias(o).unwrap_or(o);
     let kr = ws[file].krate;
-    let key = (o.to_string(), kr);
-    if let Some(v) = OWNERS.with(|m| m.borrow().get(&key).cloned()) {
+    if let Some(v) = OWNERS.with(|m| m.borrow().get(&kr)?.get(o).cloned()) {
         return v;
     }
     let mut v = vec![o.to_string()];
     let mut cur = o.to_string();
     for _ in 0..3 {
-        let next = named(ws, file, &cur).into_iter().map(|(_, d)| d)
-            .find(|d| d.kind == SymKind::TypeAlias && d.owner.is_empty() && !d.ty.is_empty())
+        let next = aliases_of(ws, file, "", &cur).into_iter().map(|(_, d)| d).next()
             .map(|d| type_head(&d.ty))
             .filter(|n| !n.is_empty() && *n != cur);
         match next {
@@ -3687,8 +3891,9 @@ fn owner_split(ws: &[&FileIndex], file: usize, o: &str) -> (Vec<String>, usize) 
         }
     }
     v.extend(traits);
-    OWNERS.with(|m| m.borrow_mut().insert(key, (v.clone(), nc)));
-    (v, nc)
+    let owners: Owners = (v.into(), nc);
+    OWNERS.with(|m| m.borrow_mut().entry(kr).or_default().insert(o.to_owned(), owners.clone()));
+    owners
 }
 
 /// The trait names of blanket impls (`impl<T: Display> ToString for T`). If only_common, only the commonly used ones offered in completion
@@ -3722,12 +3927,12 @@ fn owners_of2(ws: &[&FileIndex], file: usize, t: &str) -> (Vec<String>, Vec<Stri
     let mut c: Vec<String> = vec![];
     for x in expand(ws, file, t) {
         let (all, nc) = owner_split(ws, file, head_name(&x));
-        for (i, o) in all.into_iter().enumerate() {
-            if i < nc && !c.contains(&o) {
+        for (i, o) in all.iter().enumerate() {
+            if i < nc && !c.contains(o) {
                 c.push(o.clone());
             }
-            if !v.contains(&o) {
-                v.push(o);
+            if !v.contains(o) {
+                v.push(o.clone());
             }
         }
     }
@@ -4356,6 +4561,23 @@ fn expr_end(f: &FileIndex, a: usize, stop_brace: bool) -> Option<usize> {
 
 /// The type of local binding b (type annotation, initializer expression, parameter type, the element of `for x in ..`, the contents of `if let Some(x) = ..`)
 fn binding_type(ws: &[&FileIndex], file: usize, b: usize, depth: u32) -> Option<String> {
+    // A receiver can be used many times in one function. Inference depends
+    // on the recursion budget, as well as the workspace and binding.
+    let key = (file, b, depth);
+    if let Some(ty) = INFERRED.with(|m| m.borrow().as_ref()?.get(&key).cloned()) {
+        return ty;
+    }
+    let ty = binding_type_inner(ws, file, b, depth);
+    INFERRED.with(|m| {
+        if let Some(m) = m.borrow_mut().as_mut() && ty.as_ref().is_none_or(|s| s.len() <= 512) {
+            if m.len() >= 4096 { m.clear(); }
+            m.insert(key, ty.clone());
+        }
+    });
+    ty
+}
+
+fn binding_type_inner(ws: &[&FileIndex], file: usize, b: usize, depth: u32) -> Option<String> {
     let f = ws[file];
     let n = f.toks.len();
     if f.sym(b + 1, b':') && !f.sym(b + 2, b':') {
@@ -4649,6 +4871,61 @@ const MACROS: [&str; 22] = [
     "matches", "debug_assert", "debug_assert_eq", "include_str", "concat", "stringify", "dbg",
 ];
 
+// Both receiver and qualified completions need members in file and
+// declaration order. Paths can also name a module, including an inline
+// module whose name differs from the file. Collect only matching groups.
+fn completion_hits(
+    ws: &[&FileIndex], file: usize, owners: &[String], module: Option<&str>,
+) -> Option<Vec<(usize, usize)>> {
+    let kr = ws[file].krate;
+    if module.is_some() && owners.iter().any(String::is_empty) {
+        return None;
+    }
+    with_workspace_names(ws, |names| {
+        let index = names.members.get_or_init(|| {
+            let mut entries = Vec::with_capacity(ws.iter().map(|w| w.owner_ix.len()).sum());
+            for (i, w) in ws.iter().enumerate() {
+                entries.extend(w.owner_ix.iter().map(|&(h, j)| (h, i as u32, j)));
+            }
+            NameIndex::new(entries)
+        });
+        let mut hits = vec![];
+        for owner in owners {
+            let h = name_hash(owner);
+            for &(_, i, j) in index.matching(h) {
+                let (i, j) = (i as usize, j as usize);
+                let w = ws[i];
+                if (i == file || w.in_src || w.lib || w.krate == kr) && w.defs[j].owner == *owner {
+                    hits.push((i, j));
+                }
+            }
+        }
+        if let Some(q) = module {
+            let index = names.modules.get_or_init(|| {
+                let mut entries = vec![];
+                for (i, w) in ws.iter().enumerate() {
+                    for (j, d) in w.defs.iter().enumerate() {
+                        if d.owner.is_empty() && let Some(m) = d.module.last() {
+                            entries.push((name_hash(m), i as u32, j as u32));
+                        }
+                    }
+                }
+                NameIndex::new(entries)
+            });
+            for &(_, i, j) in index.matching(name_hash(q)) {
+                let (i, j) = (i as usize, j as usize);
+                let w = ws[i];
+                if (i == file || w.in_src || w.lib || w.krate == kr)
+                    && w.defs[j].module.last().is_some_and(|m| m == q)
+                {
+                    hits.push((i, j));
+                }
+            }
+        }
+        hits
+    })
+}
+
 /// Completion at off (byte): `x.|` (members of the receiver type), `Q::|` (members of a type / items of a module), anything else (locals, items,
 /// prelude, keywords). Narrowed by the part of the identifier before the cursor. Returns (candidates, whether it was cut off)
 pub fn complete(ws: &[&FileIndex], file: usize, off: usize) -> (Vec<Item>, bool) {
@@ -4693,29 +4970,7 @@ pub fn complete(ws: &[&FileIndex], file: usize, off: usize) -> (Vec<Item>, bool)
                 let mut os = owners_of(ws, file, &o);
                 os.extend(blanket_traits(ws, file, true));
                 // (looked up per owner with the index. The order is the same as before: file → definition)
-                let mut hits = with_workspace_names(ws, |names| {
-                    let index = names.members.get_or_init(|| {
-                        let mut entries = Vec::with_capacity(ws.iter().map(|w| w.owner_ix.len()).sum());
-                        for (i, w) in ws.iter().enumerate() {
-                            entries.extend(w.owner_ix.iter().map(|&(h, j)| (h, i as u32, j)));
-                        }
-                        entries.sort_unstable();
-                        entries
-                    });
-                    let mut hits = vec![];
-                    for owner in &os {
-                        let h = name_hash(owner);
-                        let a = index.partition_point(|x| x.0 < h);
-                        for &(_, i, j) in index[a..].iter().take_while(|x| x.0 == h) {
-                            let (i, j) = (i as usize, j as usize);
-                            let w = ws[i];
-                            if (i == file || w.in_src || w.lib || w.krate == kr) && w.defs[j].owner == *owner {
-                                hits.push((i, j));
-                            }
-                        }
-                    }
-                    hits
-                }).unwrap_or_else(|| {
+                let mut hits = completion_hits(ws, file, &os, None).unwrap_or_else(|| {
                     let mut hits = vec![];
                     for (i, w) in ws.iter().enumerate().filter(|(i, w)| *i == file || w.in_src || w.lib || w.krate == kr) {
                         for o in &os { hits.extend(w.defs_owned(o).map(|j| (i, j))); }
@@ -4744,11 +4999,21 @@ pub fn complete(ws: &[&FileIndex], file: usize, off: usize) -> (Vec<Item>, bool)
         let q = f.tok(k - 2).to_string();
         let q = if q == "Self" { f.enclosing_owner(off).unwrap_or(q) } else { q };
         let os = owner_names(ws, file, &q);
-        for (i, d) in all() {
-            let mem = os.contains(&d.owner) && d.kind != SymKind::Impl;
-            let in_mod = d.owner.is_empty() && d.kind != SymKind::Impl && d.module.last() == Some(&q);
-            if mem || in_mod {
+        let mut offer = |i: usize, d: &Def| {
+            if d.kind != SymKind::Impl {
                 add(&mut out, if ws[i].lib { 1 } else { 0 }, &d.name, Some(d.kind), false, &d.container, true);
+            }
+        };
+        if let Some(mut hits) = completion_hits(ws, file, &os, Some(&q)) {
+            hits.sort_unstable();
+            for (i, j) in hits {
+                offer(i, &ws[i].defs[j]);
+            }
+        } else {
+            for (i, d) in all() {
+                if os.contains(&d.owner) || d.owner.is_empty() && d.module.last() == Some(&q) {
+                    offer(i, d);
+                }
             }
         }
         // (names that module q brought in (re-exported) by use: `std::sync::Mutex`)
@@ -4778,8 +5043,7 @@ pub fn complete(ws: &[&FileIndex], file: usize, off: usize) -> (Vec<Item>, bool)
             let mut hits = vec![];
             for name in &used {
                 let h = name_hash(name);
-                let a = index.partition_point(|x| x.0 < h);
-                for &(_, i, j) in index[a..].iter().take_while(|x| x.0 == h) {
+                for &(_, i, j) in index.matching(h) {
                     let (i, j) = (i as usize, j as usize);
                     if ws[i].lib && ws[i].defs[j].name == *name {
                         hits.push((i, j));
@@ -5006,6 +5270,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_buckets_preserve_order_and_filter_collisions() {
+        assert_eq!(NameIndex::new(vec![]).matching(0).count(), 0);
+        let rows = vec![(1, 0, 8), (9, 1, 0), (1, 1, 3), (0, 1, 5), (1, 1, 6), (u64::MAX, 2, 0)];
+        let index = NameIndex::new(rows.clone());
+        for h in [0, 1, 2, 9, 17, u64::MAX] {
+            assert!(index.matching(h).eq(rows.iter().filter(|r| r.0 == h)));
+        }
+    }
+
+    #[test]
     fn retains_callback_and_inferred_argument_types() {
         assert!(fn_bounds("fn push(&mut self, x: String)").is_empty());
         assert_eq!(fn_bounds("fn push(&mut self, x: T)"), [(0, "T".into(), "=".into(), String::new())]);
@@ -5022,6 +5296,102 @@ mod tests {
     fn def_text(ws: &[&FileIndex], file: usize, off: usize) -> Option<(usize, String, usize)> {
         let d = definition(ws, file, off);
         d.first().map(|l| (l.file, ws[l.file].text[l.start..l.end].to_string(), l.start))
+    }
+
+    #[test]
+    fn local_scan_resumes_only_after_complete_patterns() {
+        let src = r#"
+            fn first((x, y): (u8, u8), rest: &[Option<u8>]) {
+                let z = x + y;
+                for &v in rest {
+                    if let Some(k) = v {
+                        let f = |z: u8| z + k;
+                        if matches!(v, Some(n) if n > f(z)) { use_it(f(k)); }
+                    }
+                }
+                match x { 0 => {}, n if n > y => use_it(n), _ => {} }
+            }
+            fn second(x: Option<u8>) {
+                let Some(x) = x else { return; };
+                let y = |z| { let t = z + x; t };
+                use_it(y(x));
+            }
+        "#;
+        let file = FileIndex::new(src.to_owned(), vec![]);
+        let fresh = FileIndex::new(src.to_owned(), vec![]);
+        let n = file.toks.len();
+        let expected: Vec<_> = (0..n).map(|k| {
+            fresh.locals.lock().unwrap().prefix = None;
+            fresh.live(k)
+        }).collect();
+        // Scan forwards, jump between functions and revisit earlier tokens.
+        for k in (0..n).chain((0..n).rev()).chain((0..n * 3).map(|i| i * 43 % n)) {
+            assert_eq!(file.live(k), expected[k], "token {k}: {}", file.tok(k));
+        }
+    }
+
+    #[test]
+    fn repeated_uses_share_references_only_for_the_same_target() {
+        let text = r#"
+            struct Node;
+            fn a() { let _ = Node; let _ = Node; }
+            fn b() { let _ = Node; }
+            fn c() { let value = 1; let _ = value; }
+            fn d() { let value = 2; let _ = value; }
+        "#;
+        let f = FileIndex::new(text.to_owned(), vec![]);
+        let ws = [&f];
+        let mut snapshot = Lookups::default();
+        for word in ["Node", "value"] {
+            for include_decl in [true, false] {
+                for (i, _) in text.match_indices(word) {
+                    let find = || references(&ws, 0, i, include_decl, &|_| None);
+                    let expected = find();
+                    assert_eq!(snapshot.query(find), expected);
+                    assert_eq!(snapshot.query(find), expected);
+                }
+            }
+        }
+        assert_eq!(snapshot.references.by_target.len(), 6);
+        let at = text.rfind("Node").unwrap();
+        let expected = highlights(&ws, 0, at, &|_| None);
+        assert_eq!(snapshot.query(|| highlights(&ws, 0, at, &|_| None)), expected);
+    }
+
+    #[test]
+    fn member_scan_tracks_receiver_types_bounds_and_call_context() {
+        let src = r#"
+            struct One { value: u32 }
+            struct Two { value: u32 }
+            impl One { fn value(&self) -> u32 { self.value } }
+            impl Two { fn value(&self) -> u32 { self.value } }
+            trait First { fn read(&self); }
+            trait Second { fn read(&self); }
+            fn one<T: First>(x: T) { x.read(); x.read(); }
+            fn two<T: Second>(x: T) { x.read(); }
+            impl From<One> for Two { fn from(x: One) -> Self { Self { value: x.value } } }
+            fn use_it(x: One, y: Two) {
+                let _ = (x.value(), y.value(), x.value, y.value, x.value());
+                let a: Two = x.into();
+                let b: One = y.into();
+            }
+        "#;
+        let f = FileIndex::new(src.to_owned(), vec![]);
+        let ws = [&f];
+        let mut scan = LastItem::default();
+        for name in ["value", "read", "into"] {
+            let mut targets = vec![];
+            let positions = &f.idents[name];
+            for &k in positions.iter().chain(positions.iter().rev()) {
+                let k = k as usize;
+                if k == 0 || !f.sym(k - 1, b'.') { continue; }
+                let at = f.toks[k].1 as usize;
+                let expected = def_at(&ws, 0, at);
+                assert_eq!(def_at_in(&ws, 0, at, Some(&mut scan)), expected, "{name} at {at}");
+                if !targets.contains(&expected) { targets.push(expected); }
+            }
+            if name != "into" { assert!(targets.len() > 1, "{name}"); }
+        }
     }
 
     #[test]
@@ -5107,10 +5477,10 @@ mod tests {
 
     #[test]
     fn completion_indexes_preserve_visibility_order_and_library_imports() {
-        let src = "use a::Choice;\nuse b::Choice;\nstruct Boxed;\nfn f(x: Boxed) { x.run(); let _ = Choice; missing.test; }";
+        let src = "use a::Choice;\nuse b::Choice;\nstruct Boxed;\nfn f(x: Boxed) { x.run(); let _ = Choice; missing.test; Boxed::run3; types::M3; }";
         let mut files = vec![FileIndex::new(src.into(), vec![])];
         for i in 1..24 {
-            let text = format!("pub struct Choice; pub struct Hidden{i}; impl Boxed {{ pub fn run{i}(&self) {{}} }}");
+            let text = format!("pub struct Choice; pub struct Hidden{i}; pub mod types {{ pub struct M{i}; }} impl Boxed {{ pub fn run{i}(&self) {{}} }}");
             let mut f = if i % 3 == 0 {
                 FileIndex::library(text, vec![format!("lib{i}")])
             } else {
@@ -5122,7 +5492,13 @@ mod tests {
         }
         let ws: Vec<_> = files.iter().collect();
         let mut lookups = Lookups::default();
-        for (anchor, wanted, missing) in [("x.", "run3", "run1"), ("_ = Ch", "Choice", "Hidden3"), ("missing.", "run2", "run3")] {
+        for (anchor, wanted, missing) in [
+            ("x.", "run3", "run1"),
+            ("_ = Ch", "Choice", "Hidden3"),
+            ("missing.", "run2", "run3"),
+            ("Boxed::", "run3", "run1"),
+            ("types::", "M3", "M1"),
+        ] {
             let pos = src.find(anchor).unwrap() + anchor.len();
             let expected = complete(&ws, 0, pos);
             assert!(expected.0.iter().any(|x| x.label == wanted), "{anchor} {expected:?}");
@@ -5679,10 +6055,10 @@ fn assoc_type(ws: &[&FileIndex], file: usize, ty: &str, tr: &str, name: &str) ->
     let path = strip_ref(ty).split('<').next().unwrap_or("");
     let qual = path.rsplit_once("::").map(|(q, _)| q.to_string());
     let exact = qual.as_ref().is_some_and(|q| named(ws, file, &h).iter().any(|(_, x)| x.owner.is_empty() && matches!(x.kind, SymKind::Struct | SymKind::Enum) && x.module.join("::") == *q));
-    let (_, d) = named(ws, file, name)
+    let (_, d) = aliases_of(ws, file, &h, name)
         .into_iter()
         .filter(|(_, d)| {
-            d.kind == SymKind::TypeAlias && d.owner == h && !d.ty.is_empty() && d.container.strip_prefix("impl ").and_then(|n| n.rsplit_once(" for ")).is_some_and(|(t2, _)| type_head(t2.trim_start_matches('!')) == tr)
+            d.container.strip_prefix("impl ").and_then(|n| n.rsplit_once(" for ")).is_some_and(|(t2, _)| type_head(t2.trim_start_matches('!')) == tr)
         })
         .filter(|(_, d)| !exact || qual.as_ref().is_some_and(|q| d.module.join("::") == *q))
         .min_by_key(|(i, d)| (targs(impl_self_full(&d.container)).len() != n, *i != file, ws[*i].krate != kr))?;

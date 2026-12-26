@@ -1174,6 +1174,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn block_tokens_match_scalar_at_every_alignment() {
+        fn check(s: &[u8]) {
+            let mut expected = Vec::new();
+            let mut at = 0;
+            while at < s.len() {
+                let (next, tok) = lex_step(s, at);
+                expected.extend(tok);
+                at = next;
+            }
+            assert_eq!(tokenize_text(s), expected, "{s:?}");
+            let compact: Vec<_> = expected.iter().map(|&(k, a, b)| (k, a as u32, b as u32)).collect();
+            assert_eq!(tokenize_compact(s), compact);
+        }
+        for pad in 0..32 {
+            let mut text = vec![b' '; pad];
+            text.extend_from_slice(br####"0123u8 id_09ab1 b'c' 'a 'x' '\"' "a\"b" r##"abc"## br#"hi"# c"c" cr"hi"
+                a/b /* outer /* inner */ tail */ a // line
+                _A0a9________________________________________________XYZ12 "####);
+            text.extend_from_slice("変数42 α9β".as_bytes());
+            check(&text);
+            for b in 0..=255 {
+                text[pad + 37] = b;
+                check(&text);
+            }
+        }
+    }
+
+
+    #[test]
     fn cyclic_module_alias_keeps_glob_formatting_traits() {
         // An alias can hide the root module it imports from. Its resolution
         // oscillates while an unrelated formatting re-export stays in scope.
@@ -1185,6 +1214,19 @@ mod tests {
         let line = src.lines().position(|l| l.contains("fn f")).unwrap() as u32 + 1;
         let scopes = fmt_trait_scopes(&src, None);
         assert!(scopes.iter().any(|&(start, end, flags)| start.0 <= line && line <= end.0 && flags & 1 != 0), "{scopes:?}");
+    }
+
+    #[test]
+    fn module_aliases_ignore_collisions_in_other_crates() {
+        let library = "mod a { use std::thread; fn f() { thread::yield_now(); } }";
+        let other = "mod b { mod thread {} }";
+        let crates = ["a".to_string(), "b".to_string()];
+        for text in [format!("{library} {other}"), format!("{other} {library}")] {
+            assert_eq!(super::expand_module_aliases_with_spans(&text, &crates, None), None);
+        }
+        let same = "mod a { mod thread {} mod worker { use std::thread; fn f() { thread::yield_now(); } } }";
+        let expected = same.replace("thread::yield_now", "std::thread::yield_now");
+        assert_eq!(super::expand_module_aliases_with_spans(same, &crates, None), Some(expected));
     }
 
     #[test]
@@ -1832,6 +1874,18 @@ mod caller {
                    mod user { use dep::dep; fn item() -> dep::Item { dep::Item } }";
         let out = flatten_modules_in(src, &["dep".into(), "user".into()]).unwrap();
         assert!(out.contains("fn user__item() -> dep__inner__dep__Item { dep__inner__dep__Item }"), "{out}");
+    }
+
+    #[test]
+    fn a_dependency_cannot_resolve_a_consumers_root_module() {
+        let src = "mod fmt { pub struct Result; }\n\
+                   pub mod dep { mod inner { use core::fmt; pub fn f() -> fmt::Result { loop {} } } }\n\
+                   pub mod other { pub struct Item; }\n\
+                   pub mod user { pub fn take(_: other::Item) {} }";
+        let names = ["dep", "other", "user"].map(String::from);
+        let got = super::flatten_modules_in(src, &names).unwrap();
+        assert!(got.contains("dep__inner__f() -> core::fmt::Result"), "{got}");
+        assert!(got.contains("user__take(_: other__Item)"), "{got}");
     }
 
     #[test]
@@ -3954,9 +4008,95 @@ pub fn tokenize_compact(s: &[u8]) -> Vec<(u8, u32, u32)> {
     tokenize_as(s, |(k, a, b)| (k, a as u32, b as u32))
 }
 
+// Find identifier runs and single-byte tokens in 32-byte blocks.
+// At the start of a block we are always between tokens. Strings,
+// comments, lifetimes, and ambiguous prefixes use the scalar lexer with
+// access to the entire remaining input, including the next block.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
+unsafe fn tokenize_avx<T>(s: &[u8], convert: impl Fn((u8, usize, usize)) -> T) -> Vec<T> {
+    use std::arch::x86_64::*;
+    let mut out = Vec::with_capacity(s.len() / 4 + 8);
+    let mut i = 0;
+    while i + 32 <= s.len() {
+        // SAFETY: there are at least 32 bytes left. No alignment required.
+        let x = unsafe { _mm256_loadu_si256(s.as_ptr().add(i).cast()) };
+        // Map the start of each range to i8::MIN, then compare signed.
+        let lower = _mm256_or_si256(x, _mm256_set1_epi8(32));
+        let alpha = _mm256_cmpgt_epi8(_mm256_set1_epi8(i8::MIN + 26),
+            _mm256_sub_epi8(lower, _mm256_set1_epi8((b'a' ^ 128) as i8)));
+        let underscore = _mm256_cmpeq_epi8(x, _mm256_set1_epi8(b'_' as i8));
+        // The sign bits of x include all non-ASCII bytes.
+        let ids = _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(alpha, x), underscore)) as u32;
+        let digits = _mm256_cmpgt_epi8(_mm256_set1_epi8(i8::MIN + 10),
+            _mm256_sub_epi8(x, _mm256_set1_epi8((b'0' ^ 128) as i8)));
+        let d = _mm256_movemask_epi8(digits) as u32;
+
+        // Intersect low and high nibble classes. 1 = space, 2 = " ' /,
+        // 4 = tab / newline / form feed / CR, 8 = b c, 16 = r, 32 = #.
+        // A shuffle looks up the same table in each 128-bit half.
+        let lo = _mm256_setr_epi8(
+            1,0,26,40,0,0,0,2,0,4,4,0,4,4,0,2, 1,0,26,40,0,0,0,2,0,4,4,0,4,4,0,2);
+        let hi = _mm256_setr_epi8(
+            4,0,35,0,0,0,8,16,0,0,0,0,0,0,0,0, 4,0,35,0,0,0,8,16,0,0,0,0,0,0,0,0);
+        let high = _mm256_and_si256(_mm256_srli_epi16::<4>(x), _mm256_set1_epi8(15));
+        let classes = _mm256_and_si256(_mm256_shuffle_epi8(lo, x), _mm256_shuffle_epi8(hi, high));
+        let spaces = _mm256_and_si256(classes, _mm256_set1_epi8(5));
+        let non_space = _mm256_movemask_epi8(_mm256_cmpeq_epi8(spaces, _mm256_setzero_si256())) as u32;
+        let special = _mm256_movemask_epi8(_mm256_cmpeq_epi8(classes, _mm256_set1_epi8(2))) as u32;
+        let prefixes = _mm256_movemask_epi8(_mm256_cmpgt_epi8(classes, _mm256_set1_epi8(7))) as u32;
+        // A possible literal prefix before a quote, r, # or the block end.
+        let slow = special | (prefixes & (((prefixes | special) >> 1) | (1 << 31)));
+
+        // A digit after a letter continues an identifier. Carry the bit
+        // through the whole run of digits. Leading digits stay individual
+        // symbols, even when immediately followed by an identifier.
+        let words = ids | (d & !d.wrapping_add(d & (ids << 1)));
+        let mut starts = non_space & !(words & (words << 1));
+        let more = words & (words >> 1);
+        let mut next = i + 32;
+        while starts != 0 {
+            let bit = starts.trailing_zeros();
+            let at = i + bit as usize;
+            starts &= starts - 1;
+            if slow & (1 << bit) != 0 {
+                let (end, tok) = lex_step(s, at);
+                if let Some(t) = tok { out.push(convert(t)); }
+                if end >= next {
+                    next = end;
+                    break;
+                }
+                starts &= u32::MAX << (end - i);
+            } else {
+                let mut end = at + 1 + (more >> bit).trailing_ones() as usize;
+                let kind = ((!words >> bit) & 1) as u8;
+                if end == next && kind == 0 {
+                    while end < s.len() && is_ident_cont(s[end]) { end += 1; }
+                    next = end;
+                }
+                out.push(convert((kind, at, end)));
+            }
+        }
+        i = next;
+    }
+    while i < s.len() {
+        let (next, tok) = lex_step(s, i);
+        if let Some(t) = tok { out.push(convert(t)); }
+        i = next;
+    }
+    out
+}
+
 #[inline]
 fn tokenize_as<T>(s: &[u8], convert: impl Fn((u8, usize, usize)) -> T) -> Vec<T> {
     let n = s.len();
+    #[cfg(target_arch = "x86_64")]
+    if n >= 128 && std::is_x86_feature_detected!("avx2")
+        && std::is_x86_feature_detected!("bmi1") && std::is_x86_feature_detected!("bmi2")
+    {
+        // SAFETY: the features required by tokenize_avx were detected.
+        return unsafe { tokenize_avx(s, convert) };
+    }
     // (種類, 開始, 終了): 0 = 識別子, 1 = 記号 1 文字, 2 = リテラル
     // (about a token for every four bytes of source: growing the vector one doubling at a time copied it again and again)
     let mut toks = Vec::with_capacity(n / 4 + 8);
@@ -6010,7 +6150,7 @@ pub fn opener_of(c: u8) -> u8 {
 }
 
 /// The tokens that name a member an `impl` / `trait` block declares, `impl S { fn len(&self) .. }` (hoist_parts_at)
-fn hoist_member_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<bool> {
+pub(crate) fn hoist_member_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<bool> {
     let tok = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let mut m = vec![false; toks.len()];
     // (0: another block, 1: an impl's or trait's body, 2: a block within a header, a const argument's
@@ -9995,10 +10135,11 @@ fn rename_module_collisions_pass(
             if rest.len() > 1 && rest.last().is_some_and(|name| name == b"atomic") && trie.get(base, &rest[..1]).is_some() {
                 return None;
             }
-            if let Some(croot) = croot
-                && let Some(i) = trie.get(croot, rest)
-            {
-                return Some(i);
+            if let Some(croot) = croot {
+                // A wrapper can see sibling crates at the joined root,
+                // never a module of the consuming binary. In particular
+                // its own fmt import must not bind to the binary's mod fmt.
+                return trie.get(croot, rest).or_else(|| trie.get(ModTrie::ROOT, rest).filter(|&m| in_crate(m)));
             }
             base = ModTrie::ROOT;
         }
@@ -12400,7 +12541,7 @@ pub(crate) fn flatten_modules_paths_with_spans(
     }
     let std_alias = qualify_crate_std_aliases_with_spans(src, crates, fix, spans.as_deref_mut());
     let src = std_alias.as_deref().unwrap_or(src);
-    expand_module_aliases_with_spans(src, spans).or(std_alias)
+    expand_module_aliases_with_spans(src, crates, spans).or(std_alias)
 }
 
 /// The later passes of flatten_modules_fix_with_spans: the modules' names renamed where they collide, and the
@@ -12416,10 +12557,10 @@ pub(crate) fn flatten_modules_core_with_spans(
 /// module's path instead (`crate::arch::generic::memchr::Iter`), which the flattening of modules renames. None if
 /// there is none.
 pub fn expand_module_aliases(src: &str) -> Option<String> {
-    expand_module_aliases_with_spans(src, None)
+    expand_module_aliases_with_spans(src, &[], None)
 }
 
-fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> Option<String> {
+fn expand_module_aliases_with_spans(src: &str, crates: &[String], spans: Option<&mut MacroSpans>) -> Option<String> {
     if memchr::memmem::find(src.as_bytes(), b"mod").is_none() || memchr::memmem::find(src.as_bytes(), b"use").is_none() {
         return None;
     }
@@ -12436,9 +12577,19 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
     let mut blocks: Vec<(usize, usize)> = vec![];
     let mut stack: Vec<(usize, i32)> = vec![];
     let mut open: Vec<usize> = vec![];
+    // A module in another dependency cannot shadow a standard module
+    // in this one. Track the outer crate wrappers as disjoint intervals.
+    let mut wrapper = None;
+    let mut wrappers = Vec::new();
+    let mut local_modules = LSet::default();
     let mut depth = 0i32;
     for k in 0..toks.len() {
         if is_id(k) && tk(k) == b"mod" && is_id(k + 1) && is_sym(k + 2, b'{') {
+            if depth == 0 && crates.iter().any(|c| c.as_bytes() == tk(k + 1)) {
+                wrapper = Some(k + 2);
+            } else if !crates.is_empty() {
+                local_modules.insert((wrapper, tk(k + 1)));
+            }
             declared_in.push((tk(k + 1), open.last().copied()));
             stack.push((k + 2, depth + 1));
         } else if is_sym(k, b'{') {
@@ -12451,6 +12602,10 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             if stack.last().is_some_and(|&(_, d)| d == depth) {
                 let (o, _) = stack.pop().unwrap();
                 ranges.push((o, k));
+                if wrapper == Some(o) {
+                    wrappers.push((o, k));
+                    wrapper = None;
+                }
             }
             depth -= 1;
         }
@@ -12537,6 +12692,13 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
         let (lo, hi) = sc.map_or((0, toks.len()), |(o, c)| (o + 1, c));
         // (the modules inside it do not see the name)
         let inner: Vec<(usize, usize)> = ranges.iter().copied().filter(|&(o, c)| lo <= o && c < hi && Some((o, c)) != sc).collect();
+        let root = wrappers.get(wrappers.partition_point(|&(_, close)| close < k))
+            .filter(|&&(open, _)| open < k).map(|&(open, _)| open);
+        let local = |name: &[u8]| if crates.is_empty() {
+            declared_names.contains(name)
+        } else {
+            local_modules.contains(&(root, name))
+        };
         for (path, alias) in binds {
             let Some(last) = path.last() else { continue };
             if path.len() < 2 || matches!(alias.as_slice(), b"*" | b"_") {
@@ -12545,7 +12707,7 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             // The standard macro can share its name with the external `thread_local` crate.
             // Its import has no effect on paths in the type namespace.
             if matches!(path.as_slice(), [root, name] if root == b"std" && name == b"thread_local")
-                && !declared_in.iter().any(|&(name, _)| name == b"std")
+                && !local(b"std")
             {
                 continue;
             }
@@ -12554,7 +12716,10 @@ fn expand_module_aliases_with_spans(src: &str, spans: Option<&mut MacroSpans>) -
             // (and a name given to a module of std's that the program has none of, `use std::io as imp;`: only where the
             //  scope's own `use`s go on from it, a facade's `pub use self::imp::{Error, Write};` (serde_json's `io`),
             //  which the modules' resolution then follows to std's paths; elsewhere the name is resolved as before)
-            let declared = declared_names.contains(last.as_slice());
+            let declared = match path[0].as_slice() {
+                b"std" | b"core" | b"alloc" | b"super" | b"self" | b"crate" => local(last),
+                _ => declared_names.contains(last.as_slice()),
+            };
             let facade = !declared && alias != last && matches!(path[0].as_slice(), b"std" | b"core" | b"alloc");
             if path.first() == Some(last) || !(declared || facade) {
                 continue;

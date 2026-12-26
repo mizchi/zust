@@ -26,6 +26,8 @@ use serde_json::{Value, json};
 
 use zust_core::session::{Options, Session};
 pub mod ws;
+mod library_files;
+use library_files::{rs_files, skip_lib};
 use zust_ide::navigate::{self, FileIndex, Loc};
 use zust_ide::symbols::{self, LineIndex, Symbol};
 
@@ -1148,7 +1150,10 @@ fn index_std() -> Vec<(String, FileIndex)> {
     let Some(sysroot) = sysroot else { return vec![] };
     let lib = Path::new(&sysroot).join("lib/rustlib/src/rust/library");
     let mut out = vec![];
-    let cache = library_cache();
+    let mut cache = library_cache();
+    if std::env::var_os("ZUST_ANALYZER_NO_LIBRARY_CACHE").is_none() {
+        cache = cache.with_bundle(include_bytes!(concat!(env!("OUT_DIR"), "/sysroot.idx")));
+    }
     for (ki, krate) in ["core", "alloc", "std"].into_iter().enumerate() {
         let dir = lib.join(krate).join("src");
         let mut paths = vec![];
@@ -1159,11 +1164,12 @@ fn index_std() -> Vec<(String, FileIndex)> {
             if skip_lib(&rel) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let Ok(text) = std::fs::read(&p) else { continue };
             // (even if one file crashes due to a bug in how the index is built, the whole std index is not lost: only that file is skipped)
             let m = navigate::module_of(&rel);
-            match std::panic::catch_unwind(|| cache.index(&p, text, m)) {
-                Ok(mut ix) => {
+            match std::panic::catch_unwind(|| cache.index_bytes(&p, text, m)) {
+                Ok(None) => continue,
+                Ok(Some(mut ix)) => {
                     // (a number per library crate: to look for the file of `mod x;` within the same crate)
                     ix.krate = navigate::LIB_KRATE_BASE + ki as u32;
                     out.push((path_uri(&p), ix))
@@ -1254,9 +1260,9 @@ fn index_deps(root: &Path) -> Vec<(String, FileIndex)> {
             if rel.contains("/tests/") || rel.contains("/benches/") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let Ok(text) = std::fs::read(&p) else { continue };
             let m = navigate::module_of(&rel);
-            if let Ok(mut ix) = std::panic::catch_unwind(|| cache.index(&p, text, m)) {
+            if let Ok(Some(mut ix)) = std::panic::catch_unwind(|| cache.index_bytes(&p, text, m)) {
                 ix.krate = navigate::LIB_KRATE_BASE + 100 + ni as u32;
                 out.push((path_uri(&p), ix));
             }
@@ -1265,26 +1271,12 @@ fn index_deps(root: &Path) -> Vec<(String, FileIndex)> {
     out
 }
 
-/// Files left out of the std index (paths relative to library)
-fn skip_lib(rel: &str) -> bool {
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts.iter().any(|p| matches!(*p, "tests" | "benches" | "sys" | "sys_common")) {
-        return true;
-    }
-    // std/src/os/<os>/: only the OS in use (unix / linux) and the common ones
-    if parts.len() > 4 && parts[0] == "std" && parts[2] == "os" {
-        let keep = if cfg!(target_os = "linux") { ["unix", "linux", "fd", "raw", "net"] } else { ["unix", "fd", "raw", "net", "windows"] };
-        return !keep.contains(&parts[3]);
-    }
-    false
-}
-
 /// (line, UTF-16 column) → byte position. A line ends at `\n`, `\r\n` or a lone `\r`, as LSP counts them; a column
 /// past the end of its line is the line's end, before its terminator (None: no such line)
 fn offset(text: &str, line: u32, ch: u32) -> Option<usize> {
     let b = text.as_bytes();
     // (most texts have no `\r`: their line ends are found with `find`)
-    let cr = line != 0 && text.contains('\r');
+    let cr = line != 0 && memchr::memchr(b'\r', b).is_some();
     let mut at = 0usize;
     for _ in 0..line {
         if cr {
@@ -1310,7 +1302,12 @@ fn ends(f: &FileIndex, a: usize, b: usize) -> ((u32, u32), (u32, u32)) {
         return (f.lib_pos(a).unwrap_or((0, 0)), f.lib_pos(b).unwrap_or((0, 0)));
     }
     let li = f.lines();
-    (li.pos(&f.text, a), li.pos(&f.text, b))
+    let start = li.pos(&f.text, a);
+    let end = match f.text.get(a..b) {
+        Some(s) if s.is_ascii() && !s.contains('\n') => (start.0, start.1 + s.len() as u32),
+        _ => li.pos(&f.text, b),
+    };
+    (start, end)
 }
 
 fn range(text: &str, li: &LineIndex, a: usize, b: usize) -> Value {
@@ -1350,26 +1347,6 @@ fn path_uri(p: &Path) -> String {
         }
     }
     s
-}
-
-/// The .rs files under dir (hidden directories, target, out and node_modules are not looked at; up to 20000 in total)
-fn rs_files(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
-    if depth > 16 || out.len() >= 20000 {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    let mut es: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    es.sort();
-    for p in es {
-        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if p.is_dir() {
-            if !name.starts_with('.') && name != "target" && name != "out" && name != "node_modules" {
-                rs_files(&p, out, depth + 1);
-            }
-        } else if name.ends_with(".rs") {
-            out.push(p);
-        }
-    }
 }
 
 /// A diagnostic at zustc's line and column (1-based)
@@ -1660,7 +1637,7 @@ fn cargo_files(root: &Path) -> Option<(Vec<(PathBuf, Vec<String>, u32, bool)>, H
 /// The `include!("x")` and `include!(concat!(env!("OUT_DIR"), "/x"))` in a file: (whether under OUT_DIR, path)
 fn includes(text: &str) -> Vec<(bool, String)> {
     let mut out = vec![];
-    for (i, _) in text.match_indices("include!(") {
+    for i in memchr::memmem::find_iter(text.as_bytes(), b"include!(") {
         let r = text[i + 9..].trim_start();
         let lit = |s: &str| -> Option<String> { s.strip_prefix('"').and_then(|s| s.split('"').next()).map(|x| x.to_string()) };
         if let Some(r) = r.strip_prefix("concat!(") {
@@ -1730,7 +1707,16 @@ fn out_dir_file(root: &Path, pkg: &str, rel: &str) -> Option<PathBuf> {
 // entire source here and again while indexing it. Leave comments,
 // Unicode identifiers and unusual whitespace to the full lexer.
 fn may_declare_module(text: &str) -> bool {
-    text.match_indices("mod").any(|(at, _)| {
+    let bytes = text.as_bytes();
+    memchr::memmem::find_iter(bytes, b"mod").any(|at| {
+        // A substring of a longer identifier (model, submodule, ...) is
+        // never the keyword. Keep possible comments and unusual separators
+        // for the full token pass.
+        if bytes.get(at + 3).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            || at > 0 && (bytes[at - 1].is_ascii_alphabetic() || bytes[at - 1] == b'_')
+        {
+            return false;
+        }
         let rest = text[at + 3..].trim_ascii_start();
         let tail = rest.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '#');
         let after = tail.trim_ascii_start();
@@ -1802,6 +1788,7 @@ mod tests {
     fn module_prefilter_preserves_declarations() {
         use super::{may_declare_module, mod_decls};
         assert!(!may_declare_module("mod tests { fn model() {} }"));
+        assert!(!may_declare_module("let x = model; let y = submod;"));
         for source in ["pub mod foo;", "mod/* skip */bar;", "mod a// next\n;", "mod 語;", "mod r#type;"] {
             assert!(may_declare_module(source), "{source}");
         }

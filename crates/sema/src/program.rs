@@ -2735,6 +2735,30 @@ pub struct Inst {
     caller: u32,
 }
 
+/// A complete snapshot keeps its own function numbering. Re-emission
+/// needs the symbol and body ID, but only a new call or a changed body
+/// needs the full signature.
+struct StoredInst {
+    base: u32,
+    symbol: String,
+    data: Vec<u8>,
+    value: OnceLock<Option<Box<Inst>>>,
+}
+
+impl StoredInst {
+    fn get(&self) -> Option<&Inst> {
+        use crate::penc::PEnc;
+        self.value.get_or_init(|| {
+            let mut r = crate::penc::PRd::new(&self.data);
+            let inst = Inst {
+                base: self.base, args: Vec::pdec(&mut r)?, fnptr: bool::pdec(&mut r)?, once: bool::pdec(&mut r)?,
+                checked_explicit: bool::pdec(&mut r)?, caller: u32::pdec(&mut r)?, sig: FnSig::pdec(&mut r)?,
+            };
+            (r.at_end() && inst.sig.symbol == self.symbol).then(|| Box::new(inst))
+        }).as_deref()
+    }
+}
+
 /// The instance table. Fn IDs continue after the Program's fns.
 /// What codegen requests (in parallel) is pushed on pending, and the driver processes it to a fixpoint
 pub struct Insts {
@@ -2742,7 +2766,11 @@ pub struct Insts {
     /// encoded TySyn. Type IDs and placeholder names are local to this Program.
     pub decoded_args: FxMap<Vec<u8>, Ty>,
     pub n_fns: u32,
-    pub list: Vec<Inst>,
+    restored: Vec<StoredInst>,
+    restored_index: Vec<(u32, u32)>,
+    /// New instances. Only native object builds restore a prefix; check
+    /// and IDE sessions always start empty.
+    list: Vec<Inst>,
     map: HashMap<(u32, Vec<Ty>), u32>,
     pub pending: Vec<u32>,
     /// A closure's region signature, by its fn id, from the bound it is passed to or its annotations, and the regions
@@ -3096,6 +3124,8 @@ impl Insts {
         Insts {
             decoded_args: FxMap::default(),
             n_fns: prog.names.len() as u32,
+            restored: vec![],
+            restored_index: vec![],
             list: vec![],
             map: HashMap::default(),
             pending: vec![],
@@ -3123,9 +3153,107 @@ impl Insts {
         }
     }
 
+    // The snapshot is compiler-local. This index only narrows the search:
+    // every candidate still needs an exact comparison, including shims.
+    fn lookup_hash(key: &(u32, Vec<Ty>)) -> u32 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = crate::fxhash::FxHasher::default();
+        key.hash(&mut hash);
+        (hash.finish() >> 32) as u32
+    }
+
+    fn lookup(&self, key: &(u32, Vec<Ty>)) -> Option<u32> {
+        if let Some(&id) = self.map.get(key) { return Some(id); }
+        if self.restored_index.is_empty() { return None; }
+        let hash = Self::lookup_hash(key);
+        let at = self.restored_index.partition_point(|e| e.0 < hash);
+        for &(h, id) in &self.restored_index[at..] {
+            if h != hash { break; }
+            let inst = self.get(id)?;
+            let args = if inst.fnptr {
+                key.1.strip_suffix(&[Ty::Param(FNPTR_MARK)])
+            } else if inst.once {
+                key.1.strip_suffix(&[Ty::Param(FNONCE_MARK)])
+            } else {
+                Some(key.1.as_slice())
+            };
+            if inst.base == key.0 && args == Some(inst.args.as_slice()) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// A complete object snapshot owns both the program and its instance
+    /// numbering. Recover it in order so that indexed relocations keep their
+    /// targets. Never use this representation across different programs.
+    pub fn save_instances(&self, out: &mut Vec<u8>) -> Option<()> {
+        use crate::penc::PEnc;
+        // Fallback instances are deliberately absent from the lookup table.
+        if !self.restored.is_empty() || self.map.len() != self.list.len() { return None; }
+        let mut index: Vec<_> = self.map.iter().map(|(key, &id)| (Self::lookup_hash(key), id)).collect();
+        index.sort_unstable();
+        index.penc(out);
+        let mut row = Vec::new();
+        for inst in &self.list {
+            inst.base.penc(out);
+            inst.sig.symbol.penc(out);
+            row.clear();
+            inst.args.penc(&mut row);
+            inst.fnptr.penc(&mut row);
+            inst.once.penc(&mut row);
+            inst.checked_explicit.penc(&mut row);
+            inst.caller.penc(&mut row);
+            inst.sig.penc(&mut row);
+            crate::penc::put_var(out, row.len() as u64);
+            out.extend_from_slice(&row);
+        }
+        Some(())
+    }
+
+    pub fn load_instances(prog: &Program, r: &mut crate::penc::PRd) -> Option<Self> {
+        use crate::penc::PEnc;
+        let mut out = Self::new(prog);
+        out.restored_index = Vec::pdec(r)?;
+        let n = out.restored_index.len();
+        out.restored.reserve(n);
+        for _ in 0..n {
+            let base = u32::pdec(r)?;
+            let symbol = String::pdec(r)?;
+            let size = r.len()?;
+            let data = r.take(size)?;
+            if base >= out.n_fns { return None; }
+            out.restored.push(StoredInst { base, symbol, data: data.to_vec(), value: OnceLock::new() });
+        }
+        Some(out)
+    }
+
+    pub fn instance_count(&self) -> usize {
+        self.restored.len() + self.list.len()
+    }
+
+    pub fn symbol(&self, id: u32) -> Option<&str> {
+        let i = id.checked_sub(self.n_fns)? as usize;
+        if let Some(inst) = self.restored.get(i) { return Some(&inst.symbol); }
+        self.list.get(i - self.restored.len()).map(|inst| inst.sig.symbol.as_str())
+    }
+
     pub fn get(&self, id: u32) -> Option<&Inst> {
-        id.checked_sub(self.n_fns)
-            .and_then(|i| self.list.get(i as usize))
+        let i = id.checked_sub(self.n_fns)? as usize;
+        if let Some(inst) = self.restored.get(i) { return inst.get(); }
+        self.list.get(i - self.restored.len())
+    }
+
+    fn mark_checked(&mut self, id: u32) -> Option<()> {
+        let i = id.checked_sub(self.n_fns)? as usize;
+        let inst = if let Some(slot) = self.restored.get_mut(i) {
+            slot.get()?;
+            slot.value.get_mut()?.as_deref_mut()?
+        } else {
+            self.list.get_mut(i - self.restored.len())?
+        };
+        inst.checked_explicit = true;
+        Some(())
     }
 
     /// Requests an instance (makes it and pushes it on pending if absent). Trait bounds are checked here too
@@ -3141,12 +3269,12 @@ impl Insts {
         // Probe with the owned argument list. Repeated requests on a
         // warm cache should not allocate another copy just to hash it.
         let key = (base, args);
-        let cached = self.map.get(&key).copied();
+        let cached = self.lookup(&key);
         let (_, args) = key;
-        if let Some(id) = cached && (!explicit || self.list[(id - self.n_fns) as usize].checked_explicit) {
+        if let Some(id) = cached && (!explicit || self.get(id).is_some_and(|inst| inst.checked_explicit)) {
             return Ok(id);
         }
-        if cached.is_none() && self.list.len() >= 128 && caller != u32::MAX {
+        if cached.is_none() && self.instance_count() >= 128 && caller != u32::MAX {
             let mut ancestor = caller;
             let mut depth = 0;
             while let Some(inst) = self.get(ancestor) {
@@ -3627,7 +3755,7 @@ impl Insts {
         }
         // An earlier request may have matched defaulted numerics leniently.
         if let Some(id) = cached {
-            self.list[(id - self.n_fns) as usize].checked_explicit = true;
+            self.mark_checked(id).ok_or_else(|| "invalid cached instance".to_string())?;
             return Ok(id);
         }
         // Write the same symbol directly, avoiding an owned name for
@@ -3700,7 +3828,7 @@ impl Insts {
                 None => return Err(format!("cannot infer the `impl Trait` return type of `{}`", prog.names[base as usize])),
             }
         }
-        let id = self.n_fns + self.list.len() as u32;
+        let id = self.n_fns + self.instance_count() as u32;
         if unknown {
             self.opaque_unknown.insert(id);
         }
@@ -3732,10 +3860,10 @@ impl Insts {
         let args = self.get(target).map_or_else(Vec::new, |i| i.args.clone());
         let mut key = args.clone();
         key.push(Ty::Param(FNONCE_MARK));
-        if let Some(&id) = self.map.get(&(base, key.clone())) { return id; }
+        if let Some(id) = self.lookup(&(base, key.clone())) { return id; }
         let mut sig = self.sig(prog, target).clone();
         sig.symbol.push_str("#once");
-        let id = self.n_fns + self.list.len() as u32;
+        let id = self.n_fns + self.instance_count() as u32;
         self.list.push(Inst { base, args, sig, fnptr: false, once: true, checked_explicit: false, caller: u32::MAX });
         self.map.insert((base, key), id);
         self.pending.push(id);
@@ -3746,7 +3874,7 @@ impl Insts {
     pub fn request_fnptr(&mut self, prog: &Program, base: u32, args: Vec<Ty>) -> R<u32> {
         let mut key = args.clone();
         key.push(Ty::Param(FNPTR_MARK));
-        if let Some(&id) = self.map.get(&(base, key.clone())) {
+        if let Some(id) = self.lookup(&(base, key.clone())) {
             return Ok(id);
         }
         let id0 = self.request(prog, base, args.clone())?;
@@ -3756,7 +3884,7 @@ impl Insts {
         }
         sig.has_self = false;
         sig.symbol = format!("{}#fnptr", sig.symbol);
-        let id = self.n_fns + self.list.len() as u32;
+        let id = self.n_fns + self.instance_count() as u32;
         self.list.push(Inst { base, args, sig, fnptr: true, once: false, checked_explicit: false, caller: u32::MAX });
         self.map.insert((base, key), id);
         self.pending.push(id);
@@ -3835,7 +3963,10 @@ impl Insts {
     }
 
     pub fn body_of(&self, id: u32) -> u32 {
-        self.get(id).map(|i| i.base).unwrap_or(id)
+        let Some(i) = id.checked_sub(self.n_fns) else { return id };
+        let i = i as usize;
+        if let Some(inst) = self.restored.get(i) { return inst.base; }
+        self.list.get(i - self.restored.len()).map(|inst| inst.base).unwrap_or(id)
     }
 
     /// The type environment for type-checking the body
