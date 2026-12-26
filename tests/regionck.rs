@@ -5157,6 +5157,13 @@ fn polonius_alpha() {
     assert!(d.len() == 1 && d[0].0 == 2 && d[0].1.contains("E0499"), "{d:?}");
     // (accepted by Alpha: the returned reborrow made in a loop, which goes on with a new borrow when it does not return)
     ok("fn f<'a>(x: &'a mut i32, n: i32) -> &'a mut i32 {\n    let mut i = 0;\n    loop {\n        let b = &mut *x;\n        if i == n {\n            return b;\n        }\n        i += 1;\n    }\n}\nfn main() {}\n");
+    // (accepted by both: two reborrows made in exclusive arms of a `match` or an `if`, which the value after it holds
+    // either of (tendril's try_to_complete_codepoint, tests/probe/exclusive_arm_borrows_returned.rs): neither is made
+    // while the other is live)
+    ok("fn f<'a>(x: &'a mut i32, k: u8) -> Result<&'a mut i32, &'a mut i32> {\n    let r = match k {\n        0 => Err(&mut *x),\n        _ => Ok(&mut *x),\n    };\n    r\n}\nfn main() {}\n");
+    ok("fn f<'a>(x: &'a mut i32, k: bool) -> Result<&'a mut i32, &'a mut i32> {\n    let r = if k { Err(&mut *x) } else { Ok(&mut *x) };\n    r\n}\nfn main() {}\n");
+    // (rejected by both: the same in a loop, whose back edge reaches the other arm)
+    err("fn f<'a>(x: &'a mut i32, k: u8) -> Option<Result<&'a mut i32, &'a mut i32>> {\n    let mut r = None;\n    for i in 0..2 {\n        r = Some(match k + i { 0 => Err(&mut *x), _ => Ok(&mut *x) });\n    }\n    r\n}\nfn main() {}\n");
 }
 
 #[test]
