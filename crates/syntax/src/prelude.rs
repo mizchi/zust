@@ -4765,7 +4765,8 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         let pathbuf_iter = sc.has("PathBuf") && sc.crate_may_have("PathBuf") && {
             let bound = sc.has("IntoIterator");
             let key = if bound { "a PathBuf iterated or referred to" } else { "a PathBuf iterated" };
-            sc.any_at_by_part(key, "PathBuf", &|t, at| path_buf_iterated_at(t, at, bound))
+            let finders = [memchr::memmem::Finder::new(b"in &"), memchr::memmem::Finder::new(b"into_iter")];
+            sc.any_at_by_part(key, "PathBuf", &|t, at| path_buf_iterated_at(t, at, bound, &finders))
         };
         if pathbuf_iter {
             need.insert("__pathbuf_into_iter");
@@ -4781,10 +4782,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             // `.iter()` close after a Path / PathBuf, `let p = PathBuf::from(..); println!("{:?}", p.iter())`)
             if sc.has("components") || sc.has("Components") || sc.has("path::Iter")
                 || sc.has("iter()") && ((sc.has("Path::") || sc.has("&Path"))
-                    || sc.any_at_by_part("a path iterated", "Path", &|t, at| {
-                        let b = t.as_bytes();
-                        memchr::memmem::find(&b[at..(at + 160).min(b.len())], b".iter()").is_some()
-                    }))
+                    || sc.crate_may_have("Path") && {
+                        // (the crate's own: a dependency's Path, serde's impls, is not formatted so)
+                        let iter = memchr::memmem::Finder::new(b".iter()");
+                        sc.any_at_by_part("a path iterated", "Path", &|t, at| {
+                            let b = t.as_bytes();
+                            iter.find(&b[at..(at + 160).min(b.len())]).is_some()
+                        })
+                    })
             {
                 need.insert("__path_iter_debug");
             }
@@ -5852,6 +5857,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if written.contains(name) && sc.has(path) {
             need.extend([owner, tr, "Iterator", "next"]);
         }
+    }
+    // (io::Bytes' Debug, std's derived one: where the crate's own text reads bytes or names Bytes, not a dependency's
+    // io::Bytes alone, serde_json's IoRead in a crate's dependencies' part)
+    if need.contains("IoBytes") && (sc.crate_may_have("Bytes") || sc.crate_may_have("bytes")) {
+        need.insert("__io_bytes_debug");
     }
     // (Read's `take(limit)` and the __IoTake it makes: only beside a `take`, which Iterator's and Option's are too,
     // and an io path, which std's Read is named through: not for a `Perm::Read` variant beside an iterator's take)
@@ -8255,10 +8265,10 @@ fn selects_as_str_for_str_methods_of_strings_the_source_never_names() {
 /// Whether the `PathBuf` at `at` of t is iterated by reference close after it, `let p = PathBuf::from(..); for part in
 /// &p` (or `(&p).into_iter()`), or (with `bound`, an IntoIterator in the program) is a reference's type: `&PathBuf`,
 /// `&'a PathBuf`, `&'static std::path::PathBuf`
-fn path_buf_iterated_at(t: &str, at: usize, bound: bool) -> bool {
+fn path_buf_iterated_at(t: &str, at: usize, bound: bool, finders: &[memchr::memmem::Finder; 2]) -> bool {
     let b = t.as_bytes();
     let near = &b[at..(at + 160).min(b.len())];
-    if memchr::memmem::find(near, b"in &").is_some() || memchr::memmem::find(near, b"into_iter").is_some() {
+    if finders.iter().any(|f| f.find(near).is_some()) {
         return true;
     }
     if !bound {

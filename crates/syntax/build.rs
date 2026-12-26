@@ -561,6 +561,9 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (String's TryFrom of bytes and of a CString: only for a program that converts so (prelude::select), and has a
         // CString for the second)
         ["impl", "TryFrom", "Vec", "u8", "for", "String"] => Some("__string_try_from_bytes"),
+        // (io::Bytes' Debug: for a crate that reads bytes itself (prelude::select), not for one whose dependency keeps
+        // an io::Bytes, serde_json's IoRead)
+        ["impl", "R", "Debug", "Debug", "for", "IoBytes", "R"] => Some("__io_bytes_debug"),
         // (a PathBuf's IntoIterator by reference, and the Debug of a path's Components and Iter: only for a program that
         // iterates a PathBuf so, or names components / an Iter (prelude::select), not for every one that has a Path)
         [.., "IntoIterator", "for", "PathBuf"] => Some("__pathbuf_into_iter"),
