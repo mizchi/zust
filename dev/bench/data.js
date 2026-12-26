@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798303135974,
+  "lastUpdate": 1798303145660,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -626008,6 +626008,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/03a535f18770b5cf17cacbcb964a8835f0ecc10c"
         },
         "date": 1798301591196,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ca466ee0d6ccea17d276f514e507e8e46272ec4f",
+          "message": "Share reference results by target and build workspace indexes in linear time (#2868)",
+          "timestamp": "2026-12-27T01:08:14+09:00",
+          "tree_id": "47b37e3a3375adaa16cde5a3a85d511868610010",
+          "url": "https://github.com/mizchi/zust/commit/ca466ee0d6ccea17d276f514e507e8e46272ec4f"
+        },
+        "date": 1798303144212,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
