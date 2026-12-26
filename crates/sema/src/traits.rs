@@ -4345,13 +4345,16 @@ impl Cx<'_> {
         found
     }
 
-    /// A concrete closure's signature determines arguments of a forwarded
+    /// A concrete callable's signature determines arguments of a forwarded
     /// callable impl. Prove the impl's other predicates with those arguments.
     /// Capture checks stay conservative because inference does not lower the body.
     #[cold]
     fn forwarded_callable_args(&mut self, subject: Ty, tr: &str, args: &[Ty]) -> Option<Vec<Ty>> {
-        let Ty::Struct(sid) = subject else { return None };
-        let closure = self.p.closure_of_struct.get(&self.p.base_of(sid))?;
+        let closure = match subject {
+            Ty::Struct(sid) => Some((sid, self.p.closure_of_struct.get(&self.p.base_of(sid))?)),
+            Ty::Fn(sig) if sig.implements_call_traits() && !self.p.fnptr_impls.iter().any(|(_, name)| name == tr) => None,
+            _ => return None,
+        };
         let clause = self.db.callable_blanket(tr, args.len())?;
         if !self.db.callable_signatures.contains_key(&clause.item) {
             return None;
@@ -4365,15 +4368,17 @@ impl Cx<'_> {
         {
             return None;
         }
-        let def = &self.p.closures[closure];
-        match predicate.tr.as_str() {
-            "FnOnce" => {},
-            "FnMut" if def.captures.is_empty() || def.moved.iter().all(|&moved| moved)
-                && self.p.structs[sid as usize].fields.iter().all(|field| {
-                    self.p.evaluate(field.1, "Copy") == crate::program::Certainty::Yes
-                }) => {},
-            "Fn" if def.captures.is_empty() => {},
-            _ => return None,
+        if let Some((sid, closure)) = closure {
+            let def = &self.p.closures[closure];
+            match predicate.tr.as_str() {
+                "FnOnce" => {},
+                "FnMut" if def.captures.is_empty() || def.moved.iter().all(|&moved| moved)
+                    && self.p.structs[sid as usize].fields.iter().all(|field| {
+                        self.p.evaluate(field.1, "Copy") == crate::program::Certainty::Yes
+                    }) => {},
+                "Fn" if def.captures.is_empty() => {},
+                _ => return None,
+            }
         }
         let known: Vec<_> = args.iter().map(|&arg| ground(self.p, arg, 0).then_some(arg)).collect();
         let inferred = self.db.callable_receiver_trait_args(self.p, subject, tr, &known)?;

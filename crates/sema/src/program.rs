@@ -3910,6 +3910,20 @@ impl Insts {
         Ok(id)
     }
 
+    /// A closure returned as an opaque value still satisfies the public
+    /// bounds of the exact factory instance that returned it.
+    pub fn opaque_closure_factory(&self, prog: &Program, ty: Ty, tr: &str) -> Option<(u32, Vec<Ty>)> {
+        let Ty::Struct(sid) = ty else { return None };
+        let closure = prog.closure_of_struct.get(&prog.base_of(sid))?;
+        let def = prog.closures.get(closure)?;
+        if !prog.opaque_binds.get(&def.parent)?.iter().any(|(name, _)| name == tr) {
+            return None;
+        }
+        let args = prog.structs[sid as usize].args.get(..def.n_parent)?.to_vec();
+        let inst = self.get(self.lookup(&(def.parent, args))?)?;
+        (inst.sig.ret == ty).then(|| (inst.base, inst.args.clone()))
+    }
+
     /// The signature of fn (or instance) id
     pub fn sig<'a>(&'a self, prog: &'a Program, id: u32) -> &'a FnSig {
         match self.get(id) {
