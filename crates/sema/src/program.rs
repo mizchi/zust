@@ -10193,6 +10193,32 @@ impl Program {
         matches!(last, "Path" | "OsStr") && !self.struct_index.contains_key(last)
     }
 
+    /// Whether `Owner::m(s)` is str's method m by an alias of str's path, as `str::m(s)` is: `OsStr::len(s)` /
+    /// `OsStr::to_os_string(s)` of std's OsStr, which the prelude has as str (of the methods of str's names it has;
+    /// its others are the prelude's fns), or `A::to_owned(s)` of a program's `type A = str;`. Not Path's, whose
+    /// methods are the prelude's fns, nor a program's own type of the name
+    pub fn str_alias_method(&self, owner: &str, m: &str) -> bool {
+        // (one lookup for a name that is no alias, as most owners of a path call are)
+        if owner != "std::ffi::OsStr" && !self.aliases.contains_key(owner) {
+            return false;
+        }
+        if self.std_os_str_type(owner) {
+            return matches!(m, "len" | "is_empty" | "to_os_string" | "to_owned" | "is_ascii" | "to_ascii_lowercase" | "to_ascii_uppercase");
+        }
+        let mut name = owner;
+        for _ in 0..16 {
+            if self.struct_index.contains_key(name) || matches!(name, "Path" | "OsStr") {
+                return false;
+            }
+            match self.aliases.get(name) {
+                Some((params, TySyn::Str)) if params.is_empty() => return true,
+                Some((params, TySyn::Named(alias))) if params.is_empty() => name = alias,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn std_os_str_type<'a>(&'a self, mut name: &'a str) -> bool {
         for _ in 0..16 {
             if name == "std::ffi::OsStr" {

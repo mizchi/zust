@@ -330,21 +330,23 @@ impl Cache {
         if n == 0 || !obj.starts_with(b"\x7fELF") {
             return None;
         }
-        let mut original = src.as_bytes().to_vec();
-        for r in records.chunks_exact(10) {
-            let start = u32::from_le_bytes(r[..4].try_into().ok()?) as usize;
-            let at = u32::from_le_bytes(r[4..8].try_into().ok()?) as usize;
+        let src = src.as_bytes();
+        let mut original = src.to_vec();
+        // (records of 10 bytes each: the start of the token, the immediate's offset, its digits, its old value)
+        let (records, _) = records.as_chunks::<10>();
+        for r in records {
+            let start = u32::from_le_bytes([r[0], r[1], r[2], r[3]]) as usize;
+            let at = u32::from_le_bytes([r[4], r[5], r[6], r[7]]) as usize;
             let (n, old) = (r[8] as usize, r[9]);
-            let new = src.as_bytes().get(start..)?.get(..n)?;
-            if !matches!(n, 1 | 2)
-                || old >= if n == 1 { 10 } else { 100 }
-                || !new.iter().all(u8::is_ascii_digit)
-            {
-                return None;
-            }
-            let value = new.iter().fold(0, |v, c| v * 10 + (c - b'0'));
-            let imm = obj.get_mut(at..)?.get_mut(..4)?;
-            if imm != (old as u32).to_le_bytes() {
+            // (the token's digits now, as many as it had, one or two; the old value one that fits them)
+            let digit = |i: usize| src.get(start + i).map(|c| c.wrapping_sub(b'0')).filter(|d| *d < 10);
+            let value = match n {
+                1 if old < 10 => digit(0)?,
+                2 if old < 100 => digit(0)? * 10 + digit(1)?,
+                _ => return None,
+            };
+            let imm = obj.get_mut(at..at.checked_add(4)?)?;
+            if *imm != (old as u32).to_le_bytes() {
                 return None;
             }
             if old == value {

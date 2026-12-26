@@ -123,6 +123,10 @@ const STR_UNARY: &[&str] = &[
     "into_string", "into_boxed_str",
 ];
 
+/// std's OsStr's methods of str's names and of no other parameter, as values (`.map(OsStr::to_os_string)`): see
+/// STR_UNARY (its others, `to_str`, are the prelude's fns)
+const OS_STR_UNARY: &[&str] = &["len", "is_empty", "to_os_string", "to_owned", "is_ascii", "to_ascii_lowercase", "to_ascii_uppercase"];
+
 const PRIM_UNARY: &[&str] = &[
     "is_ascii_digit", "is_ascii_alphabetic", "is_ascii_alphanumeric", "is_ascii_uppercase", "is_ascii_lowercase",
     "is_ascii_whitespace", "is_ascii_hexdigit", "is_ascii_punctuation", "is_ascii_graphic", "is_ascii_control", "is_ascii",
@@ -639,7 +643,12 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 && primitive_alias(s, &toks, ty)
                     .is_some_and(|t| !matches!(t, crate::types::Ty::Bool | crate::types::Ty::Unit))
                 // (`str`'s, `.map(str::len)` / `.map(str::trim)`)
-                || ty == "str" && STR_UNARY.contains(&name))
+                || ty == "str" && STR_UNARY.contains(&name)
+                // (std's OsStr's, `.map(OsStr::to_os_string)` (inotify): the prelude's OsStr is str, and the path
+                // call is str's method; not a program's own type of the name)
+                || ty == "OsStr" && OS_STR_UNARY.contains(&name) && !declares_type(src, "OsStr")
+                // (and of a program's `type A = str;`, `.map(A::len)`)
+                || STR_UNARY.contains(&name) && !ty.is_empty() && str_alias(s, &toks, ty))
         {
             repl.push((toks[k].1, toks[last].2, format!("(|__fv| {ty}::{name}(__fv))")));
             k = last + 1;
@@ -987,6 +996,23 @@ fn declares_type(src: &str, name: &str) -> bool {
                 && b.get(i + m.len()).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
         })
     })
+}
+
+/// Whether name is a program's alias of str, `type A = str;`, or of one, `type B = A;`
+fn str_alias<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], name: &'a str) -> bool {
+    // (the tokens are read only where a `type` of the name may be: most names of a path are none)
+    if memchr::memmem::find(s, format!("type {name}").as_bytes()).is_none() {
+        return false;
+    }
+    let mut name = name;
+    for _ in 0..8 {
+        match alias_of(s, toks, name, true) {
+            Some(("str", true)) => return true,
+            Some((target, true)) if target != name => name = target,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Follow simple aliases after nested items are hoisted and modules flattened.

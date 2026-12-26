@@ -5894,6 +5894,10 @@ impl Inf<'_> {
                             (None, [owner, _]) if owner.args.is_empty() && self.prog.aliases.get(first).is_some_and(|(params, _)| params.is_empty()) => {
                                 self.parse_ty(&PTy::Path(None, Path { segs: vec![owner.clone()], ..p.clone() })).filter(|t| t.is_int())
                             }
+                            // (and a C type's, `c_int::MAX` of a `use core::ffi::c_int;`: `i32::count_ones(c_int::MAX)`)
+                            (None, [owner, _]) if owner.args.is_empty() && first.starts_with("c_") && !self.prog.struct_index.contains_key(first) => {
+                                crate::ast_types::ffi_alias(first).filter(|t| t.is_int())
+                            }
                             (written, _) => written,
                         };
                         match written {
@@ -7832,10 +7836,12 @@ impl Inf<'_> {
         }
         // (`str::trim(s)` / `str::to_string(s)`: a method of `str` by the primitive's path, the method call on s, as
         // the code generator's; what `.map(str::trim)` is written as (ctors). Not `core::str`'s functions,
-        // `str::from_utf8(b)`, nor a program's own `str` module's)
+        // `str::from_utf8(b)`, nor a program's own `str` module's. And by an alias of str's path, `OsStr::len(s)` /
+        // `OsStr::to_os_string(s)` (inotify's `.map(OsStr::to_os_string)`), where no fn of the path's is)
         if let (Expr::Path(None, p), [x, rest @ ..]) = (f, args) {
             if let [ty, m] = &p.segs[..] {
-                if ty.name == "str" && ty.args.is_empty() && m.args.is_empty() && !p.global && !m.name.starts_with("from_") && !self.prog.index.contains_key(&format!("str::{}", m.name)) {
+                let owner = || ty.name == "str" || self.prog.str_alias_method(&ty.name, &m.name) && self.fn_by(p).is_none();
+                if ty.args.is_empty() && m.args.is_empty() && !p.global && !m.name.starts_with("from_") && owner() && !self.prog.index.contains_key(&format!("str::{}", m.name)) {
                     return self.method_call(x, &m.name, &vec![], rest, Default::default());
                 }
             }

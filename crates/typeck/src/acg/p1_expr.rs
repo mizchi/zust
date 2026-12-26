@@ -12629,7 +12629,10 @@ impl Cx<'_> {
                 _ => &[],
             };
             if let [ty, m] = segments {
-                if ty.name == "str" && ty.args.is_empty() && !m.name.starts_with("from_") {
+                // (and an alias of str's, `OsStr::len(s)`, where no fn of the path's is: str's method)
+                if ty.args.is_empty() && !m.name.starts_with("from_")
+                    && (ty.name == "str" || self.prog.str_alias_method(&ty.name, &m.name) && self.callee(func).is_none())
+                {
                     let receiver = self.peek(first);
                     // (or a trait's method of the name beside std's own one of str's, as in builtin_ufcs)
                     let trait_callee = |s: &FnSig| (s.trait_of.is_some() || s.impl_trait.is_some()) && crate::program::Program::std_inherent(Ty::Str, &m.name);
