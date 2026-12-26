@@ -1159,11 +1159,12 @@ fn index_std() -> Vec<(String, FileIndex)> {
             if skip_lib(&rel) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let Ok(text) = std::fs::read(&p) else { continue };
             // (even if one file crashes due to a bug in how the index is built, the whole std index is not lost: only that file is skipped)
             let m = navigate::module_of(&rel);
-            match std::panic::catch_unwind(|| cache.index(&p, text, m)) {
-                Ok(mut ix) => {
+            match std::panic::catch_unwind(|| cache.index_bytes(&p, text, m)) {
+                Ok(None) => continue,
+                Ok(Some(mut ix)) => {
                     // (a number per library crate: to look for the file of `mod x;` within the same crate)
                     ix.krate = navigate::LIB_KRATE_BASE + ki as u32;
                     out.push((path_uri(&p), ix))
@@ -1254,9 +1255,9 @@ fn index_deps(root: &Path) -> Vec<(String, FileIndex)> {
             if rel.contains("/tests/") || rel.contains("/benches/") {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(&p) else { continue };
+            let Ok(text) = std::fs::read(&p) else { continue };
             let m = navigate::module_of(&rel);
-            if let Ok(mut ix) = std::panic::catch_unwind(|| cache.index(&p, text, m)) {
+            if let Ok(Some(mut ix)) = std::panic::catch_unwind(|| cache.index_bytes(&p, text, m)) {
                 ix.krate = navigate::LIB_KRATE_BASE + 100 + ni as u32;
                 out.push((path_uri(&p), ix));
             }
@@ -1310,7 +1311,12 @@ fn ends(f: &FileIndex, a: usize, b: usize) -> ((u32, u32), (u32, u32)) {
         return (f.lib_pos(a).unwrap_or((0, 0)), f.lib_pos(b).unwrap_or((0, 0)));
     }
     let li = f.lines();
-    (li.pos(&f.text, a), li.pos(&f.text, b))
+    let start = li.pos(&f.text, a);
+    let end = match f.text.get(a..b) {
+        Some(s) if s.is_ascii() && !s.contains('\n') => (start.0, start.1 + s.len() as u32),
+        _ => li.pos(&f.text, b),
+    };
+    (start, end)
 }
 
 fn range(text: &str, li: &LineIndex, a: usize, b: usize) -> Value {

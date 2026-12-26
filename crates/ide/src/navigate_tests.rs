@@ -150,6 +150,19 @@ fn lib_rank_order() {
 }
 
 #[test]
+fn cfg_sites_preserve_nested_predicates_and_the_search_boundary() {
+    let text = format!("fn f() {{ cfg!(any(all(unix), test)); }}\n#[cfg_attr(not(windows), derive(Clone))] struct X;\ncfg!({}last)", "x ".repeat(127));
+    let file = FileIndex::new(text, vec![]);
+    let inside = |name: &str| in_cfg_pred(&file, file.idents[name][0] as usize);
+    for name in ["unix", "test", "windows", "last"] {
+        assert!(inside(name), "{name}");
+    }
+    for name in ["f", "Clone", "X"] {
+        assert!(!inside(name), "{name}");
+    }
+}
+
+#[test]
 fn cfg_predicates() {
     let src = "#[cfg(any(feature = \"a\", feature = \"b\"))]\nfn any_ab() {}\n\
                #[cfg(any(feature = \"b\", feature = \"c\"))]\nfn any_bc() {}\n\
@@ -1341,5 +1354,59 @@ fn repeated_item_lookup_respects_modules_imports_and_generics() {
     for (p, _) in src.match_indices("Foo") {
         let cached = def_at_in(&[&f], 0, p, Some(&mut last));
         assert_eq!(cached, def_at(&[&f], 0, p), "at {p}");
+    }
+}
+
+#[test]
+fn highlights_after_references_preserve_local_scopes_captures_and_shorthand() {
+    let src = r#"
+        struct Point { x: u8 }
+        fn first(x: u8) {
+            let _ = Point { x };
+            fn nested(x: u8) { let _ = x; }
+            println!("{x}");
+        }
+        fn second(x: u8) { println!("{x}"); }
+    "#;
+    let file = FileIndex::new(src.into(), vec![]);
+    let ws = &[&file];
+    let mut lookups = Lookups::default();
+    let first = at(src, "x: u8", 1);
+    let refs = references(ws, 0, first, true, &no);
+    let starts: Vec<_> = refs.iter().map(|r| r.start).collect();
+    assert!(starts.contains(&first));
+    assert!(starts.contains(&(at(src, "{x}", 0) + 1)));
+    assert!(!starts.contains(&at(src, "x: u8", 2)));
+    assert!(!starts.contains(&(at(src, "{x}", 1) + 1)));
+    for (off, _) in src.match_indices('x') {
+        let plain = highlights(ws, 0, off, &no);
+        for include_decl in [false, true] {
+            let expected = references(ws, 0, off, include_decl, &no);
+            assert_eq!(lookups.query(|| references(ws, 0, off, include_decl, &no)), expected);
+            assert_eq!(lookups.query(|| highlights(ws, 0, off, &no)), plain);
+        }
+    }
+}
+
+#[test]
+fn indexed_aliases_keep_owner_visibility_and_definition_order() {
+    let files: Vec<_> = (0..20).map(|i| {
+        let mut file = FileIndex::new(format!("impl Trait for A {{ type Item = A{i}; }} impl Trait for B {{ type Item = B{i}; }}"), vec![]);
+        file.in_src = i % 3 == 0;
+        file.krate = i % 2;
+        file
+    }).collect();
+    let ws: Vec<_> = files.iter().collect();
+    let mut lookups = Lookups::default();
+    for file in [0, 1] {
+        for owner in ["A", "B", "Unknown"] {
+            let aliases = || aliases_of(&ws, file, owner, "Item").into_iter()
+                .map(|(i, d)| (i, d.ty.clone())).collect::<Vec<_>>();
+            clear_memo();
+            let expected = aliases();
+            assert_eq!(expected.is_empty(), owner == "Unknown");
+            assert_eq!(lookups.query(aliases), expected);
+            assert_eq!(lookups.query(aliases), expected);
+        }
     }
 }
