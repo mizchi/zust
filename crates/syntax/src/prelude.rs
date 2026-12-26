@@ -1436,7 +1436,7 @@ pub(crate) fn rename_user_collisions_with_spans(
     }
     // (then exactly, on the tokens: not in strings or comments, nor where the definition sits in a std path)
     let b = src.as_bytes();
-    let toks = crate::lexer::tokenize(b);
+    let toks = crate::lexer::tokenize_shared(b);
     let defined: Vec<&str> = toks
         .windows(2)
         .filter(|w| w[0].0 == 0 && w[1].0 == 0 && matches!(&src[w[0].1..w[0].2], "struct" | "enum" | "trait" | "union" | "type"))
@@ -1640,11 +1640,22 @@ pub const UNIX_ADDR: &str = "__UnixAddr";
 /// Use the prelude's name for `std::os::unix::net::SocketAddr`, keeping the original token length.
 /// Import resolution writes a name brought in by `use` as a path.
 pub fn unix_socket_addr(src: &str) -> Option<String> {
-    if !src.contains("SocketAddr") || !src.contains("unix") {
+    // Separate mentions of Unix APIs and TCP addresses are common in
+    // dependency interfaces. Only tokenize if the Unix path is possible.
+    // Check the actual tokens below to exclude comments and literals.
+    let candidate = |(i, word): (usize, &str)| {
+        let mut rest = &src[i + word.len()..];
+        for part in [":", ":", "net", ":", ":", "SocketAddr"] {
+            let Some(more) = crate::cfg::trim_trivia(rest).strip_prefix(part) else { return false };
+            rest = more;
+        }
+        true
+    };
+    if !src.contains("SocketAddr") || !src.match_indices("unix").any(candidate) {
         return None;
     }
     let b = src.as_bytes();
-    let toks = crate::lexer::tokenize(b);
+    let toks = crate::lexer::tokenize_shared(b);
     let word = |k: usize, w: &[u8]| toks[k].0 == 0 && &b[toks[k].1..toks[k].2] == w;
     let colons = |k: usize| toks[k].0 == 1 && toks[k + 1].0 == 1 && &b[toks[k].1..toks[k].2] == b":" && &b[toks[k + 1].1..toks[k + 1].2] == b":";
     let mut out: Option<Vec<u8>> = None;
@@ -8030,6 +8041,11 @@ fn unix_sockets_come_only_by_name() {
         Some(format!("fn f(a: std::os::unix::net::{UNIX_ADDR}, b: std::net::SocketAddr, c: sys::unix::net::SocketAddr) {{}}").as_str())
     );
     assert_eq!(unix_socket_addr("fn f(b: std::net::SocketAddr) {}"), None);
+    let path = "std::os::unix /* a /* nested */ comment */ : : net:: // line
+SocketAddr";
+    assert_eq!(unix_socket_addr(path), Some(path.replace("SocketAddr", UNIX_ADDR)));
+    assert_eq!(unix_socket_addr(r#"const S: &str = "std::os::unix::net::SocketAddr";"#), None);
+    assert_eq!(unix_socket_addr("use std::os::unix::ffi::OsStrExt; use std::net::SocketAddr;"), None);
     assert_eq!(unix_socket_addr("mod unix {} fn f(b: std::net::SocketAddr) {}"), None);
 }
 
