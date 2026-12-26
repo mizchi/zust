@@ -23012,7 +23012,7 @@ impl Cx<'_> {
                         }
                         if !ref_tr && !std_fmt && self.prog.user_traits.contains(&tr) && !self.prog.blanket_traits.contains(&tr) && !self.prog.has_user_blanket_impl(&tr)
                             && let Some(st @ Ty::Ref(_, i)) = path_self()
-                            && (i.is_int() || i.is_float() || matches!(*i, Ty::Bool | Ty::Char) || matches!(*i, Ty::Struct(sid) if self.prog.structs[sid as usize].placeholder.is_none()))
+                            && (i.is_int() || i.is_float() || matches!(*i, Ty::Bool | Ty::Char | Ty::Str) || matches!(*i, Ty::Struct(sid) if self.prog.structs[sid as usize].placeholder.is_none()))
                             && !self.prog.has_param(st)
                             && (matches!(*i, Ty::Struct(_)) || !self.prog.implements(st, &tr) || self.trait_candidate(&format!("{}::__ref_{ms}", self.prog.tn(*i)), &tr).is_some()
                                 || ref_default(st, &self.ty_key(*i)))
