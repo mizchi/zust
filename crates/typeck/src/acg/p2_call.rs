@@ -13008,6 +13008,30 @@ impl Cx<'_> {
         }
     }
 
+    /// Use a returned closure's declared bound when its captures alone
+    /// cannot establish which call traits it implements. The tuple impl
+    /// still has to prove every other predicate.
+    #[cold]
+    fn opaque_tuple_bound(&self, receiver: Ty, tr: &str, partial: &[Ty]) -> Option<Vec<Ty>> {
+        let prog = self.prog;
+        let Ty::Struct(tuple) = receiver else { return None };
+        if !prog.is_tuple(tuple) || prog.opaque_binds.is_empty() { return None; }
+        for &ty in &prog.structs[tuple as usize].args {
+            if !matches!(ty, Ty::Struct(id) if prog.is_closure(prog.base_of(id))) { continue; }
+            let factory = self.insts.lock().unwrap().opaque_closure_factory(prog, ty, tr);
+            let Some((id, args)) = factory else { continue };
+            let Some(bounds) = prog.opaque_return_bounds.get(&id) else { continue };
+            let mut bounds = bounds.iter().filter_map(|b| crate::ast_summary::bound_args(b)).filter(|(name, _)| name == tr);
+            let (Some((_, formal)), None) = (bounds.next(), bounds.next()) else { continue };
+            let names: Vec<_> = prog.sigs[id as usize].generics.iter().map(|(name, _)| name.as_str()).collect();
+            let given = formal.iter().map(|t| prog.resolve_g(t, &names).ok().map(|t| prog.subst(t, &args))).collect::<Option<Vec<_>>>()?;
+            if let Some(solution) = prog.tdb.infer_bound_args_in(prog, receiver, tr, partial, Some((ty, tr, &given))) {
+                return Some(solution);
+            }
+        }
+        None
+    }
+
     /// Fill omitted trait arguments from the receiver's declared bound or matching default-method impl.
     /// When Self is known before lowering the arguments, a literal can take the inferred type
     /// (`p.translate(3)` with `impl Movable<isize> for Point`).
@@ -13121,7 +13145,8 @@ impl Cx<'_> {
                 }
                 Some(types)
             };
-            inferred = self.prog.tdb.infer_bound_args(self.prog, st, tr, &partial).or_else(forwarded);
+            inferred = self.prog.tdb.infer_bound_args(self.prog, st, tr, &partial)
+                .or_else(|| self.opaque_tuple_bound(st, tr, &partial)).or_else(forwarded);
             let Some(arguments) = inferred.as_ref() else { return };
             arguments
         };
