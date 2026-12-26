@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798270151038,
+  "lastUpdate": 1798270162147,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -617846,6 +617846,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/690afe39366634af56557fd4b150c6cc87f110ff"
         },
         "date": 1798268300490,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "be8a175ef66e9e68c71dc215b1c0c63f26488681",
+          "message": "Reuse verified workspace checks for consistent public field renames (#2816)",
+          "timestamp": "2026-12-26T15:55:56+09:00",
+          "tree_id": "70bcc57feb8c70b7b410a3e143325ed09cf12181",
+          "url": "https://github.com/mizchi/zust/commit/be8a175ef66e9e68c71dc215b1c0c63f26488681"
+        },
+        "date": 1798270160439,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
