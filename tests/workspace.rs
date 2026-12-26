@@ -5026,3 +5026,42 @@ fn main() { println!("{}", nested::run(provider::Tag(42))); }"#),
     assert_eq!(want, "42\n");
     assert_eq!(got, want);
 }
+
+#[test]
+fn local_dependency_field_positions_and_names_invalidate_callers() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_dependent_fields_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib data data.rs\nbin app app.rs data\n").unwrap();
+    std::fs::write(dir.join("app.rs"), r#"
+fn value(p: data::Pair) -> i32 { p.x }
+fn main() { println!("{}", value(data::get())); }
+"#).unwrap();
+    let out = dir.join("target");
+    let crates = read_workspace(&ws).unwrap();
+    let session = || Session::new(Options { edition: 2021, ..Options::default() });
+    for (fields, init, valid) in [
+        ("pub x: i32, pub y: i32", "x: 1, y: 2", true),
+        ("pub y: i32, pub x: i32", "x: 1, y: 2", true),
+        ("pub y: i32, pub z: i32", "z: 1, y: 2", false),
+        ("pub y: i32, pub x: i32", "x: 1, y: 2", true),
+    ] {
+        std::fs::write(dir.join("data.rs"), format!(
+            "pub struct Pair {{ {fields} }}\npub fn get() -> Pair {{ Pair {{ {init} }} }}\n"
+        )).unwrap();
+        let checks = session().check_workspace(&crates, &out, vec![]).unwrap();
+        let build = session().build_workspace(&crates, &out);
+        if valid {
+            assert!(checks.iter().all(|c| c.errors.is_empty()), "{checks:?}");
+            build.unwrap();
+            let (stdout, stderr, status) = run(&out.join("app"), &dir, 0);
+            assert_eq!(status, Some(0), "{stderr}");
+            assert_eq!(stdout, "1\n");
+        } else {
+            assert!(checks[1].errors.iter().any(|e| e.contains("field") && e.contains('x')), "{checks:?}");
+            assert!(build.is_err(), "field removal reused stale code");
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
