@@ -1138,7 +1138,7 @@ fn variant_fields<'p>(prog: &'p Program, sid: u32, path: &crate::parse::Path) ->
 const VIEWS: &[&str] = &[
     "Windows", "Chunks", "ChunksExact", "Iter", "IterMut", "__SetHeapIter", "Chars", "DebugStruct", "DebugTuple", "DebugMap", "MutexGuard", "Ref", "RefMut", "PeekMut", "HmIter",
     "HmIterMut", "HmSetIter", "BtIter", "BtIterMut", "__BtProjection", "DqIter", "DqIterMut", "Split", "SplitTerminator", "__SplitTerminatorFn", "SplitStr", "__SliceSplit", "MatchIndices", "RSplitStr", "__MatchIndicesFn", "__MatchesFn", "__RSplitFn", "__SplitInclusiveFn", "__SplitInclusiveStr", "CharIndices", "EncodeUtf16", "Bytes", "SplitFn", "EscapeDebug", "EscapeDefault",
-    "__LinkedListIter", "__VecDrain", "StrDrain",
+    "__LinkedListIter", "__VecDrain", "__VecSplice", "StrDrain",
 ];
 
 /// Whether a closure's body ends only with values that borrow nothing: a literal (`"big"`, `&5`, a number) at each
@@ -4537,7 +4537,7 @@ impl Cx<'_> {
                 }
                 // (a guard of the prelude (`c.borrow()`'s `Ref`, a `MutexGuard`): its `Drop` releases what it borrows, so
                 // that must still be there, as std's guards (no `#[may_dangle]`))
-                if prelude && matches!(prog.structs[base as usize].name.as_str(), "Ref" | "RefMut" | "PeekMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "__VecDrain" | "StrDrain") {
+                if prelude && matches!(prog.structs[base as usize].name.as_str(), "Ref" | "RefMut" | "PeekMut" | "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "__VecDrain" | "__VecSplice" | "StrDrain") {
                     return true;
                 }
                 // (one of the prelude's containers that owns its elements behind a pointer (`Vec`, `Rc`, `HashMap`)
