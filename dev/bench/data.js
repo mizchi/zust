@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798314862672,
+  "lastUpdate": 1798314873852,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -628976,6 +628976,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/857e424f3a9ebed2c947bf3d646dbd2c96ee3c11"
         },
         "date": 1798313808008,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "072f47d4b01703c9c3e7aa3dc598b431b6d6cd90",
+          "message": "Preserve iterator patterns, string ranges and slice pointer types in dependency builds (#2884)",
+          "timestamp": "2026-12-27T04:27:40+09:00",
+          "tree_id": "ec9462f9a399a3dc25a761b0c580fa5d9575ea0c",
+          "url": "https://github.com/mizchi/zust/commit/072f47d4b01703c9c3e7aa3dc598b431b6d6cd90"
+        },
+        "date": 1798314872367,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
