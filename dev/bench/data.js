@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798289356501,
+  "lastUpdate": 1798289366503,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -622669,6 +622669,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/696d53b68ed3ba0c2af18b8e7c549fe5924fbcaa"
         },
         "date": 1798288313104,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "9bf84e864be992a89ac4e8ffaddb5978a6e2ae31",
+          "message": "Recheck independent function guards against the last successful standalone check (#2851)",
+          "timestamp": "2026-12-26T21:17:47+09:00",
+          "tree_id": "dfa3ff7ad1062e9324ea8264a4ec161b131f768d",
+          "url": "https://github.com/mizchi/zust/commit/9bf84e864be992a89ac4e8ffaddb5978a6e2ae31"
+        },
+        "date": 1798289364949,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
