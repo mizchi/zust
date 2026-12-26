@@ -302,7 +302,7 @@ impl Session {
 
     /// Makes the .o of an analyzed program (looks up the cache; if missing, compiles and puts it in the cache)
     fn compile_object(&mut self, a: &Analysis, src: &str, rep: &mut BuildReport, tm: Option<&mut Timer>, mut image: Option<&mut image::Pending>) -> R<Vec<u8>> {
-        let mut editable = image.is_some();
+        let mut editable = image.is_some() && a.dep_ranges.is_empty();
         // (minclif's code is x86-64's: another architecture's comes from a backend, Cranelift's (Options::backend))
         if a.target.is_aarch64() && a.cl.is_none() {
             return Err(format!("the minclif backend writes x86-64 only (use the Cranelift backend for {})", a.target.triple()));
@@ -545,10 +545,11 @@ impl Session {
         if !errors.is_empty() { return Err(errors.join("\n")); }
         let insts = insts.into_inner().unwrap();
         self.record_bodies(a, &insts, &blobs);
-        if let Some(pending) = image.as_deref_mut() && self.prog_path.is_some() && rep.fns_hit == 0
+        if let Some(pending) = image.as_deref_mut() && self.prog_path.is_some()
+            && (rep.fns_hit == 0 || !a.dep_ranges.is_empty() && rep.fns_compiled > rep.fns_hit)
             && !a.archive && native_libs(&a.src, &a.items, &self.opts.lib_dirs).is_empty()
         {
-            pending.capture(src, a, &insts, &user_live, &blobs, &used_statics, &self.ctx.map.colfix);
+            pending.capture(src, a, &insts, &user_live, &blobs, &used_statics, &self.ctx);
         }
         if let Some(tm) = tm {
             tm.lap("codegen", format!("{} hit / {} compiled ({} generic instances, {} jobs)", rep.fns_hit, rep.fns_compiled, insts.instance_count(), self.opts.jobs));
@@ -5589,9 +5590,6 @@ impl Session {
         let fp_path = out_dir.join(format!("{}.fp", c.name).as_str());
         let op = out_dir.join(format!("{}.o", c.name).as_str());
         let cp = out_dir.join(format!("{}.cache", c.name).as_str());
-        if !self.opts.no_cache {
-            self.disk = crate::build_cache::BuildCache::open(cp.as_path());
-        }
         let mut r = BuildReport::default();
         // (the dependency bodies the last build reached none of are left out (session/bodies.rs). If one was needed,
         // or an error is not in the crate's own lines, the crate is built again with every body: an error comes from
@@ -5619,13 +5617,53 @@ impl Session {
             .then(|| out_dir.join(format!("{}.build-error", c.name)));
         let mut diag = diag_path.as_deref().and_then(failed_literal::Previous::read);
         let mut verify = None;
-        if !self.opts.no_cache && diag.is_none() {
-            self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
+        let workspace = stable_binary(c, deps, &self.opts) && !self.opts.test && !c.cap_lints && diag.is_none()
+            && std::env::var_os("ZUSTC_NO_STAMP").is_none()
+            && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none()
+            && std::env::var_os("ZUSTC_NO_WORKSPACE_IMAGE").is_none();
+        let path = op.with_extension("wimage");
+        let mut pending = image::Pending::default();
+        // A workspace image contains its own analysis and machine code.
+        // Avoid opening the normal caches unless the image misses.
+        if !workspace && !self.opts.no_cache {
+            self.disk = crate::build_cache::BuildCache::open(cp.as_path());
+            if diag.is_none() {
+                self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
+            }
         }
+        let mut key = 0;
         let (a, obj) = loop {
             // (the reach without the bodies left out (Reach::part) with them; the whole one with every body)
             let reach = prune.1.map(|(full, part)| if drop.is_some_and(|d| std::ptr::eq(d, &all)) || record.is_none() { full } else { part.unwrap_or(full) });
             let src = self.ws_source(out_dir, crates, loaded, dep_loaded, (prune.0, reach), i, deps, drop);
+            if workspace {
+                key = image::workspace_key(self, c);
+                if let Some(rebuilt) = image::object_at(self, &src, &path, key, true) {
+                    let obj = rebuilt.bytes;
+                    if let Some((table, gap)) = rebuilt.docs && let Some((own, own_map)) = &loaded[i] {
+                        docs::save_at(&op, own, own_map, &obj, table, Some(gap));
+                    }
+                    // Don't leave a previous fingerprint pointing at a
+                    // different object if either write is interrupted.
+                    for old in [&fp_path, &op.with_extension("fp2")] {
+                        if let Err(e) = std::fs::remove_file(old) && e.kind() != std::io::ErrorKind::NotFound {
+                            return Err(format!("{}: {e}", old.display()));
+                        }
+                    }
+                    crate::fsw::write(&op, &obj).map_err(|e| format!("{}: {e}", op.display()))?;
+                    crate::fsw::write(&fp_path, fp).map_err(|e| format!("{}: {e}", fp_path.display()))?;
+                    self.drop_ctx();
+                    self.finish_writes();
+                    r.object_bytes = obj.len();
+                    r.fns_compiled = rebuilt.compiled;
+                    r.fns_hit = rebuilt.hits;
+                    r.items_parsed = 1;
+                    if self.opts.time { eprintln!("  {:<12} recompiled edited function from workspace image", c.name); }
+                    return Ok((r, true, now_ns() - t1));
+                }
+                self.disk = crate::build_cache::BuildCache::open(cp.as_path());
+                self.prefetch_for_analysis(out_dir.join(format!("{}.pspec", c.name).as_str()));
+            }
             if let Some(prior) = diag.take() {
                 if let Some(error) = prior.error(&c.name, self, &src) {
                     if self.opts.time { eprintln!("  {:<12} reused literal type mismatch", c.name); }
@@ -5645,7 +5683,7 @@ impl Session {
                 let counts = (r.fns_hit, r.fns_compiled);
                 let (a, obj) = self.analyze_then(&src, |s, a| {
                     (r.fns_hit, r.fns_compiled) = counts;
-                    s.compile_object(a, &src, &mut r, None, None)
+                    s.compile_object(a, &src, &mut r, None, workspace.then_some(&mut pending))
                 });
                 let a = a.map_err(|e| {
                     let e = self.unhoist_analysis_err(&src, e);
@@ -5694,6 +5732,7 @@ impl Session {
                 }
             }
         };
+        if workspace { pending.write_at(path, key, &op, Some(self)); }
         self.save_blanket_scopes(&a);
         r.items_parsed = a.n_parsed;
         if !self.opts.no_cache && !self.opts.opt && !c.lib && !c.shared && !c.test && !self.opts.test && let Some(&table) = a.doc_table.get()

@@ -849,3 +849,78 @@ fn standalone_body_reuse_requires_matching_context_and_a_valid_edit() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn workspace_insertions_preserve_caller_and_panic_locations_after_doc_edits() {
+    let dir = scratch("workspace-insert");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nlib num num.rs\nbin app app.rs dep num\n").unwrap();
+    fs::write(dir.join("dep.rs"), "#[track_caller]\npub fn at() -> u32 { std::panic::Location::caller().line() }\n").unwrap();
+    fs::write(dir.join("num.rs"), "pub fn sample() -> u32 { 41 }\n").unwrap();
+    let src = r#"
+pub struct Value;
+fn main() {
+    println!("{} {} {}", dep::at(), num::sample(), std::panic::Location::caller().line());
+    other();
+    panic!("stop");
+}
+pub struct After;
+fn other() {
+    println!("{}", dep::at());
+}
+"#;
+    let run = |out: &str, source: &str, body: bool, docs: bool| {
+        fs::write(dir.join("app.rs"), source).unwrap();
+        let p = cli(&dir, &["build", "ws.txt", "-o", out, "--time"]);
+        let log = String::from_utf8_lossy(&p.stderr);
+        assert!(p.status.success(), "{log}");
+        assert_eq!(log.contains("recompiled edited function from workspace image"), body, "{log}");
+        assert_eq!(log.contains("updated source map for documentation"), docs, "{log}");
+        let p = Command::new(dir.join(out).join("app")).env_remove("RUST_BACKTRACE").output().unwrap();
+        assert!(!p.status.success());
+        assert!(String::from_utf8_lossy(&p.stderr).contains("app.rs:"), "{p:?}");
+        (p.stdout, p.stderr)
+    };
+    for (i, (function, item)) in [("main", "Value"), ("main", "After"), ("other", "Value")].iter().enumerate() {
+        let inc = format!("inc{i}");
+        assert_eq!(run(&inc, src, false, false).0, b"4 41 4\n10\n");
+        let header = format!("fn {function}() {{\n");
+        let edited = src.replace(&header, &format!("{header}    let _ = 1234u32;\n"));
+        assert_eq!(run(&inc, &edited, true, false), run(&format!("full{i}"), &edited, false, false));
+        let name = format!("pub struct {item}");
+        let documented = edited.replace(&name, &format!("/// Current name.\n{name}"));
+        assert_eq!(run(&inc, &documented, false, true), run(&format!("docs{i}"), &documented, false, false));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn workspace_insertions_reject_stale_images_and_invalid_statements() {
+    let dir = scratch("workspace-invalid");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nlib num num.rs\nbin app app.rs dep num\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub fn get() -> u32 { 3 }\n").unwrap();
+    fs::write(dir.join("num.rs"), "pub fn value() -> u32 { 10 }\n").unwrap();
+    let build = |out: &str, line: &str, error: Option<&str>| {
+        let code = format!("fn main() {{\n{line}    println!(\"{{}}\", dep::get() + num::value());\n}}\n");
+        fs::write(dir.join("app.rs"), code).unwrap();
+        let p = cli(&dir, &["build", "ws.txt", "-o", out, "--time"]);
+        let log = String::from_utf8_lossy(&p.stderr);
+        assert!(!log.contains("recompiled edited function from workspace image"), "{log}");
+        assert_eq!(p.status.success(), error.is_none(), "{log}");
+        if let Some(msg) = error {
+            assert!(log.contains(msg), "{log}");
+        }
+    };
+    build("inc", "", None);
+    build("inc", "    let _ = 300u8;\n", Some("out of range"));
+    build("inc", "    let _ = core::convert::missing(3u32);\n", Some("missing"));
+    build("cut", "", None);
+    let path = dir.join("cut/app.wimage");
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.truncate(bytes.len() / 2);
+    fs::write(path, bytes).unwrap();
+    build("cut", "    let _ = 1;\n", None);
+    build("dep", "", None);
+    fs::write(dir.join("num.rs"), "pub fn value(n: u32) -> u32 { n }\n").unwrap();
+    build("dep", "    let _ = 2;\n", Some("E0061"));
+    fs::remove_dir_all(dir).unwrap();
+}
