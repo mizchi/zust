@@ -22701,6 +22701,63 @@ fn capture_getters_of_impl_lifetimes_fail_where_rustc_does() {
 }
 
 #[test]
+fn str_given_for_a_string_reference_fails_where_rustc_does() {
+    // (a `&str` given for a parameter that is a `&String`, of a method of a Vec of `&String` or of the program's: rustc's
+    // E0308. zustc made a String of the text for the call, as for a map's lookup by a `&str`, and a Vec that kept the
+    // reference read it after it was dropped)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let a = "    let a = \"a\".to_string();\n    let v = vec![\"b\".to_string()];\n";
+    for body in [
+        "    let mut s = vec![&a];\n    s.push(\"x\");\n",
+        "    let mut s: Vec<&String> = Vec::new();\n    s.push(&a);\n    s.push(\"x\");\n",
+        "    let mut s = vec![&a];\n    s.insert(0, \"x\");\n",
+        "    let mut s: Vec<_> = v.iter().collect();\n    s.push(\"x\");\n",
+        "    let (mut s, t): (Vec<_>, Vec<_>) = v.iter().partition(|s| s.len() > 1);\n    s.push(\"x\");\n    let _ = (&a, t);\n",
+    ] {
+        let source = format!("fn main() {{\n{a}{body}}}\n");
+        let diagnostics = check(&source);
+        assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("mismatched types: expected `&String`, found `&str`"), "{source}\n{diagnostics:?}");
+    }
+    for source in [
+        "fn take(v: &mut Vec<&String>) {\n    v.push(\"x\");\n}\nfn main() {\n    let a = \"a\".to_string();\n    let mut s = vec![&a];\n    take(&mut s);\n}\n",
+        "struct W {\n    v: Vec<String>,\n}\nimpl W {\n    fn has(&self, x: &String) -> bool {\n        self.v.contains(x)\n    }\n}\nfn main() {\n    let w = W { v: vec![] };\n    let _ = w.has(\"a\");\n}\n",
+    ] {
+        let diagnostics = check(source);
+        assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("mismatched types: expected `&String`, found `&str`"), "{source}\n{diagnostics:?}");
+    }
+    // (the element of `partition`'s Vecs is the item's (tests/probe/partition_elements.rs): a later push of another
+    // type is rustc's E0308, or a literal out of the item's range)
+    let source = "fn main() {\n    let v = vec![\"a\".to_string()];\n    let (mut s, t): (Vec<_>, Vec<_>) = v.iter().map(String::as_str).partition(|s| s.len() > 1);\n    s.push(5);\n    let _ = t;\n}\n";
+    let diagnostics = check(source);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("mismatched types: expected `&str`, found `i32`"), "{source}\n{diagnostics:?}");
+    let source = "fn main() {\n    let v = vec![1u8, 2];\n    let (mut s, t): (Vec<_>, Vec<_>) = v.iter().copied().partition(|x| *x > 1);\n    s.push(300);\n    let _ = t;\n}\n";
+    let diagnostics = check(source);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("literal out of range for `u8`"), "{source}\n{diagnostics:?}");
+}
+
+#[test]
+fn partition_into_vecs_the_item_does_not_extend_fails_where_rustc_does() {
+    // (std's Vec<T> extends from T, and from `&T` for a T: Copy: `partition` into Vecs of another element is rustc's
+    // E0277, at the call. zustc copied a String out of each `&String` (freed twice when both were dropped), and
+    // reported `Vec<u16>` of u8 items in the prelude's body)
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    for (pair, items, message) in [
+        ("(Vec<String>, Vec<String>)", "v.iter()", "the trait bound `String: Copy` is not satisfied (E0277)"),
+        ("(Vec<(u8, String)>, Vec<_>)", "p.iter()", "the trait bound `(u8, String): Copy` is not satisfied (E0277)"),
+        ("(Vec<&str>, Vec<&str>)", "v.iter()", "the trait bound `Vec<&str>: Extend<&String>` is not satisfied (E0277)"),
+        ("(Vec<u16>, Vec<u16>)", "n.clone().into_iter()", "the trait bound `Vec<u16>: Extend<u8>` is not satisfied (E0277)"),
+        ("(Vec<u8>, Vec<u8>)", "n.iter_mut()", "the trait bound `Vec<u8>: Extend<&mut u8>` is not satisfied (E0277)"),
+        ("(Vec<&u8>, Vec<&u8>)", "n.iter_mut()", "the trait bound `Vec<&u8>: Extend<&mut u8>` is not satisfied (E0277)"),
+    ] {
+        let source = format!(
+            "fn main() {{\n    let v = vec![\"a\".to_string()];\n    let p = vec![(1u8, \"b\".to_string())];\n    let mut n = vec![1u8];\n    let (a, b): {pair} = {items}.partition(|_| true);\n    let _ = (a, b, &v, &p, &mut n);\n}}\n"
+        );
+        let diagnostics = check(&source);
+        assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains(message), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn conflicting_borrows_in_one_value_fail_where_rustc_does() {
     // (two borrows that conflict, made in the value a `let` binds (a tuple, an array, a struct literal): the first is
     // live where the second is made, E0502 / E0499 at the second, as for the arguments of a call. Not two made in
