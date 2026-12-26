@@ -1731,15 +1731,10 @@ impl<T> Vec<T> {
     }
     // `v.splice(a..b, it)`: the range's elements as an iterator; `it` is put in their place when that is dropped, as
     // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
-    pub fn splice<I: IntoIterator<Item = T>>(&mut self, r: Range<usize>, replace_with: I) -> __VecSplice<T, I> {
-        if r.start > r.end {
-            panic!("slice index starts at {} but ends at {}", r.start, r.end);
-        }
-        if r.end > self.len {
-            panic!("range end index {} out of range for slice of length {}", r.end, self.len);
-        }
-        let mut removed = self.split_off(r.start);
-        let tail = removed.split_off(r.end - r.start);
+    pub fn splice<R: RangeBounds<usize>, I: IntoIterator<Item = T>>(&mut self, r: R, replace_with: I) -> __VecSplice<T, I> {
+        let (lo, hi) = __std_slice_range(&r, self.len);
+        let mut removed = self.split_off(lo);
+        let tail = removed.split_off(hi - lo);
         __VecSplice { vec: self as *mut Vec<T>, removed: removed.into_iter(), replace: Some(replace_with), tail: Some(tail) }
     }
     pub fn __flat_prep(&mut self) {

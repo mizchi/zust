@@ -4830,6 +4830,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("replace_range") {
         need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
     }
+    // (Vec::splice too, and what it gives is an iterator that takes the values of any `IntoIterator`)
+    if need.contains("splice") {
+        need.extend(["RangeBounds", "Range", "RangeInclusive", "RangeFrom", "RangeTo", "RangeToInclusive", "RangeFull", "Bound", "start_bound", "end_bound"]);
+        need.extend(["__VecSplice", "IntoIter", "IntoIterator", "into_iter", "Iterator", "next"]);
+    }
     cache.vec_drain = sc.has("vec::Drain");
     if cache.vec_drain {
         need.extend(["__VecDrain", "IntoIter", "Iterator"]);
