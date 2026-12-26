@@ -795,6 +795,7 @@ dependencies = [
 name = "zago"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "mimalloc",
  "serde_json",
  "zust-core",

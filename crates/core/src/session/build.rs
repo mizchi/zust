@@ -71,7 +71,7 @@ pub(super) fn lower_blob(a: &Analysis, c: acg::Compiled, req: Vec<u32>) -> R<(Bl
         let (code, relocs) = assemble_naked(&body.text, &body.symbols)?;
         return Ok((c.into_blob(code, relocs, vec![])?, req));
     }
-    let (code, relocs, traps) = crate::lower::lower(&c.rec, &c.late, a.prog.opt, a.cl)?;
+    let (code, relocs, traps) = crate::lower::lower_with_preference(&c.rec, &c.late, a.prog.opt, a.cl, a.backend_id == super::MIXED_X86)?;
     let mut code = code;
     let mut relocs = relocs;
     let mut traps = traps;
@@ -4955,7 +4955,7 @@ impl Session {
         // (what its analysis reads of the last build's (spec_path below), read beside what comes before it, from the
         // caches opened above)
         // A check reaches a different set of dependency bodies. Keep its
-        // prediction across builds while sharing the .prog and .sum-keys files.
+        // prediction and associated analysis records across builds.
         let spec = marks.as_ref().map(|p| p.with_extension("check-pspec"));
         if let Some(path) = &spec {
             self.prefetch_for_analysis(path.clone());

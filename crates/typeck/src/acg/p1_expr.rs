@@ -4355,6 +4355,13 @@ impl Cx<'_> {
         if depth > 16 {
             return false;
         }
+        // A macro can wrap each call in a block. Only peel a single
+        // tail expression, preserving the evaluation of any statements.
+        if let Expr::Block(None, false, block) = strip_paren(expr)
+            && let [crate::parse::Stmt::Expr(tail, false)] = block.stmts.as_slice()
+        {
+            return self.const_array_element(tail, depth + 1);
+        }
         is_promotable(self, expr) || matches!(strip_paren(expr), Expr::Call(function, args)
             if matches!(strip_paren(function), Expr::Path(None, path) if self.prog.const_fn_name(path).is_some())
                 && args.iter().all(|arg| self.const_array_element(arg, depth + 1)))

@@ -2742,6 +2742,30 @@ fn proc_macro_in_test_crates_like_cargo() {
     }
 }
 
+/// The x86-64 dev backend can call and return from a SIMD function
+/// through ordinary scalar code, on a fresh build and an incremental one.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn native_dev_scalar_calls_simd() {
+    let project = Scratch::new("scalar-calls-simd");
+    let src = r#"
+use std::arch::wasm32::*;
+fn scalar(x: i32) -> i32 { x + 1 }
+fn lane(x: i32) -> i32 {
+    let v = i32x4_add(i32x4(1, 2, 3, 4), i32x4_splat(scalar(x)));
+    i32x4_extract_lane::<2>(v)
+}
+fn main() { println!("{}", lane(38)); }
+"#;
+    project.write(&[("Cargo.toml", "[workspace]\n[package]\nname = \"mixed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")]);
+    for (source, want) in [(src.to_owned(), "42"), (src.replace("x + 1", "x + 2"), "43")] {
+        project.write(&[("src/main.rs", &source)]);
+        let (ok, out, err) = zago(&["run", "--offline"], &project.0.join("Cargo.toml"), &project.0.join("target"));
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), want);
+    }
+}
+
 #[test]
 fn wasm32_runs_like_native() {
     if !Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
@@ -3106,8 +3130,10 @@ fn workspace_cache_keeps_build_and_check_predictions_separate() {
     let target = p.0.join("target");
     let manifest = p.0.join("Cargo.toml");
     p.write(&[
-        ("Cargo.toml", "[workspace]\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n"),
-        ("src/main.rs", "fn main() {\n    println!(\"{}\", 1u32);\n}\n"),
+        ("Cargo.toml", "[workspace]\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlib_a={path='lib_a'}\n"),
+        ("lib_a/Cargo.toml", "[package]\nname='lib_a'\nversion='0.1.0'\nedition='2021'\n"),
+        ("lib_a/src/lib.rs", "pub fn value(x: u32) -> u32 { x + 1 }"),
+        ("src/main.rs", "fn main() {\n    println!(\"{}\", lib_a::value(1u32));\n}\n"),
     ]);
     let invoke = |cmd: &str| {
         let (ok, _, err) = zago(&[cmd, "--offline"], &manifest, &target);
@@ -3116,14 +3142,24 @@ fn workspace_cache_keeps_build_and_check_predictions_separate() {
     invoke("build");
     let build = files_with(&target, "app.pspec").pop().unwrap();
     let check = build.with_extension("check-pspec");
+    let records = |prefix: &str| {
+        ["front-deps", "sum-keys"].map(|ext| {
+            let path = build.with_extension(format!("{prefix}{ext}"));
+            std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        })
+    };
     let initial = std::fs::read(&build).unwrap();
-    p.write(&[("src/main.rs", "fn main() {\n    println!(\"{}\", 2u32);\n}\n")]);
+    let build_records = records("");
+    p.write(&[("src/main.rs", "fn main() {\n    println!(\"{}\", lib_a::value(2u32));\n}\n")]);
     invoke("check");
     let checked = std::fs::read(&check).unwrap();
+    let check_records = records("check-");
+    assert_eq!(records(""), build_records);
     assert_eq!(std::fs::read(&build).unwrap(), initial);
     invoke("build");
     assert_ne!(std::fs::read(&build).unwrap(), initial);
     assert_eq!(std::fs::read(&check).unwrap(), checked);
+    assert_eq!(records("check-"), check_records);
     p.write(&[("src/main.rs", "fn main() {\n    let x: u32 = false;\n}\n")]);
     let (ok, _, err) = zago(&["check", "--offline"], &manifest, &target);
     assert!(!ok && err.contains("mismatched types"), "{err}");
