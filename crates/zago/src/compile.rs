@@ -541,12 +541,12 @@ fn prebuild_workers(
     for &pm in pms {
         let mut inputs = bs.proc_macro_worker_specs(pm)?;
         let (_, spec) = inputs.pop().expect("the host graph contains the proc macro");
+        // Leave dependent workers for build_proc_macro_worker. Their
+        // dependencies can still participate in the shared host graph.
+        if inputs.iter().any(|(node, _)| bs.g.pkgs[node.0].m.is_proc_macro()) {
+            continue;
+        }
         for (node, input) in &mut inputs {
-            // Workers which need another macro while compiling are
-            // handled recursively in build_proc_macro_worker.
-            if bs.g.pkgs[node.0].m.is_proc_macro() {
-                return Ok(());
-            }
             input.shared = bs.g.pkgs[node.0].source.as_deref().is_some_and(crate::lock::is_registry);
             common |= !nodes.insert(*node);
         }
@@ -577,7 +577,7 @@ fn prebuild_workers(
     let started = std::time::Instant::now();
     let loaded_at = std::time::SystemTime::now();
     let opts = worker_options(o, Some(deps));
-    let (names, _) = library_names(bs.g, nodes.iter().chain(pms));
+    let (names, _) = library_names(bs.g, nodes.iter().chain(groups.iter().map(|g| &g.1)));
     if names.values().any(|name| name == "proc_macro") {
         return Ok(());
     }
@@ -636,15 +636,44 @@ fn prebuild_workers(
     }
     let out = parent.join("shared");
     std::fs::create_dir(&out).map_err(|e| format!("{}: {e}", out.display()))?;
-    compile_workers(o, opts, &all, &out, None, libraries, &bs.out)?;
+    let mut ready = None;
+    if let Err(error) = compile_workers(o, opts.clone(), &all, &out, None, libraries, &bs.out) {
+        // Linking follows compilation. One bad macro can leave many
+        // complete workers waiting for the linker. Retry the closed
+        // subset once, letting the session validate the fingerprints
+        // and regenerate the input manifest for this smaller graph.
+        let mut available = BTreeSet::new();
+        let mut exes = BTreeSet::new();
+        all.retain(|c| {
+            if !c.deps.iter().all(|d| available.contains(d)) || !out.join(format!("{}.o", c.name)).is_file() {
+                return false;
+            }
+            available.insert(c.name.clone());
+            if let Some(exe) = &c.exe {
+                exes.insert(exe.clone());
+            }
+            true
+        });
+        if exes.is_empty() || exes.len() == workers.len() {
+            return Err(error);
+        }
+        if o.time {
+            eprintln!("  linking {} completed proc-macro workers after {error}", exes.len());
+        }
+        Session::new(opts).build_workspace(&all, &out)?;
+        ready = Some(exes);
+    }
     let generated: Vec<_> = all.iter().filter(|c| !c.lib || c.name == "proc_macro").map(|c| c.root.as_path()).collect();
     if o.time {
-        eprintln!("  built {} proc-macro workers together: {:.2} ms", workers.len(), started.elapsed().as_secs_f64() * 1000.0);
+        let count = ready.as_ref().map_or(workers.len(), BTreeSet::len);
+        eprintln!("  built {count} proc-macro workers together: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
     }
     let common_inputs = WorkspaceInputs::from_workspace(&out);
     for (index, (pm, name, dir, configuration, mut inputs, exports)) in workers.into_iter().enumerate() {
+        let exe = format!("worker-{index}");
+        if ready.as_ref().is_some_and(|ready| !ready.contains(&exe)) { continue; }
         let worker = dir.join("worker");
-        std::fs::rename(out.join(format!("worker-{index}")), &worker).map_err(|e| format!("{}: {e}", worker.display()))?;
+        std::fs::rename(out.join(exe), &worker).map_err(|e| format!("{}: {e}", worker.display()))?;
         // Include all host dependencies in the stamp. A later change to
         // any one of them can only result in an ordinary per-worker build.
         if let Some(common) = &common_inputs {
