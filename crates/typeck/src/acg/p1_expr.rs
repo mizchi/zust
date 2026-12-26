@@ -11066,11 +11066,12 @@ impl Cx<'_> {
             }
         }
         // (`<[T; N]>::try_from(v)` of a Vec: `v.try_into()` into that array, its Result inference's; also `<&[T;
-        // N]>::try_from(&s[..N])` of a slice (chrono's parse_rfc3339))
+        // N]>::try_from(&s[..N])` of a slice (chrono's parse_rfc3339), and `<&mut [T; N]>::try_from(&mut s[..N])`
+        // (blake3's `*<&mut [u8; 4]>::try_from(&mut out[i..][..4]).unwrap() = w.to_le_bytes()`))
         if let Expr::Call(f, args) = c {
             if let (Expr::Path(Some(q), p), [x]) = (&**f, &args[..]) {
                 let array = |t: &crate::parse::Ty| matches!(t, crate::parse::Ty::Array(..));
-                if (array(q) || matches!(&**q, crate::parse::Ty::Ref(_, false, a) if array(a))) && p.segs.len() == 1 && p.segs[0].name == "try_from" {
+                if (array(q) || matches!(&**q, crate::parse::Ty::Ref(_, _, a) if array(a))) && p.segs.len() == 1 && p.segs[0].name == "try_from" {
                     // (else the Result of the written array, `<&[u16; 2]>::try_from(s)` into a `Result<_, _>`)
                     let written = self.parse_ty(q).ok().filter(|&t| !has_hole(self.prog, t));
                     let rt = expected.filter(|&t| !has_hole(self.prog, t))

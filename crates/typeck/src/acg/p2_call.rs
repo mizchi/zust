@@ -4241,15 +4241,11 @@ impl Cx<'_> {
                     let target = match self.prog.sigs[did as usize].ret {
                         // Since 2021 an array's own IntoIterator takes precedence over the slice borrow.
                         Ty::Ref(_, Ty::Array(..)) if method == "into_iter" && self.edition() >= 2021 => None,
-                        // (of a generic impl, the instance's: `&[T]` of `impl<T: Clone> Deref for Cow<'_, [T]>` is `&[u8]`
-                        // of a `Cow<[u8]>`, whose `[u8]` a trait of the program's may be implemented for, globset's
-                        // `self.path.as_bstr()`)
-                        Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str | Ty::Box(Ty::Slice(_) | Ty::Str))) => Some(
-                            self.prog.has_param(*target).then(|| self.deref_target(sid))
-                                .flatten()
-                                .filter(|t| std::mem::discriminant(t) == std::mem::discriminant(target) && !self.prog.has_param(*t))
-                                .unwrap_or(*target),
-                        ),
+                        // (the instance's, `[u8]` of a `Cow<[u8]>` by std's `impl<T> Deref for Cow<[T]>`: a program's trait
+                        // implemented for `[u8]` has its default methods there, globset's `path.rfind_byte(b'/')`)
+                        Ty::Ref(_, target @ (Ty::Array(..) | Ty::Slice(_) | Ty::Str | Ty::Box(Ty::Slice(_) | Ty::Str))) => {
+                            Some(if self.prog.has_param(*target) { self.deref_target(sid).unwrap_or(*target) } else { *target })
+                        }
                         Ty::Ref(_, Ty::Param(_)) if self.explicit_trait.is_none() => referenced_sequence(self).or_else(|| owned_sequence(self)),
                         _ if self.explicit_trait.is_none() => referenced_sequence(self),
                         _ => None,
@@ -10929,6 +10925,16 @@ impl Cx<'_> {
         if own.is_some_and(takes_at) {
             return true;
         }
+        // (or a default method of a trait an impl for X has, whose `&self` / `&mut self` the reference is: `w.write_all(b)`
+        // of a `w: &mut W` with `impl Write for W` is the default's, before std's `impl<W: Write + ?Sized> Write for
+        // &mut W` takes `&mut w` by the autoref (E0596 of a w not declared mut))
+        if let (Ty::Struct(sid), Ty::Ref(mt, inner)) = (x, at)
+            && *inner == x
+            && let Some(d) = self.prog.impl_default_method(sid, m)
+            && matches!(self.prog.sigs[d as usize].params.first(), Some(Ty::Ref(dm, _)) if *dm == mt)
+        {
+            return true;
+        }
         // (or another fn of the group, an inherent one: `Big::pow(&self, u32)` beside `impl Pow<u8> for Big`'s `pow`,
         // the one indexed)
         if let (Ty::Struct(sid), Some(o)) = (x, own)
@@ -15211,6 +15217,17 @@ impl Cx<'_> {
                 self.prog.names[id as usize].path_tail().map(|n| n.split('#').next().unwrap_or(n)),
                 Some("find" | "find_map" | "position" | "rposition" | "any" | "all" | "try_fold" | "try_for_each")
             )
+        {
+            return true;
+        }
+        // (and std::io's Read / BufRead / Write methods, whose buffers std's signatures keep out of self (lifetimes
+        // elided, no type parameter): `iter.read_exact(slice)` of an `iter: &mut BufReader<&mut File>` leaves slice's
+        // borrow free once it returns, for `slice = &mut buf[96..]` after it (rapidhash's file hashing))
+        if s.has_self
+            && matches!(s.params.first(), Some(Ty::Ref(true, _)))
+            && s.trait_of.as_deref().or(s.impl_trait.as_deref()).is_some_and(|t| matches!(t, "Read" | "BufRead" | "Write"))
+            && s.params[1..].iter().all(|&t| !self.prog.has_param(t))
+            && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i >= self.prog.prelude_from)
         {
             return true;
         }
