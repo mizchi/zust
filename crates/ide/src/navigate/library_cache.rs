@@ -219,7 +219,7 @@ impl FileIndex {
             impls: Vec::pdec(r)?,
             derives: Vec::pdec(r)?,
             toks: vec![],
-            idents: FxMap::default(),
+            idents: Default::default(),
             cfg_sites: vec![],
             use_at: vec![],
             macros: vec![],
