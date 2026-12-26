@@ -2345,11 +2345,11 @@ impl Cx<'_> {
                 let expected = self.peek(e);
                 self.lit(l, expected)
             }
-            Expr::Lit(l, at) if !self.inl.editable.is_empty() && self.user_code && at.line != 0 => {
+            Expr::Lit(l, at) if self.user_code && at.line != 0 && let Some(sites) = self.inl.editable.get() => {
                 let pos = self.origin.scope_pos(*at);
                 let op = self.b.m.ops.len();
                 let result = self.lit(l, expected)?;
-                if let Some(&value) = self.inl.editable.get(&pos) {
+                if let Some(&value) = sites.get(&pos) {
                     let at = if let Some(v) = result.0
                         && result.1.is_int() && result.1.bits() <= 64
                         && l.parse::<u32>().ok() == Some(value)

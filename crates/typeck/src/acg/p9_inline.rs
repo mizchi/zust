@@ -17,7 +17,7 @@ use super::*;
 pub struct Inline {
     /// Literal positions in the source that are eligible for a data-only
     /// edit. The concrete materializations are per function instance.
-    pub editable: crate::fxhash::FxMap<(u32, u32), u32>,
+    pub editable: std::sync::OnceLock<crate::fxhash::FxMap<(u32, u32), u32>>,
     pub emitted_literals: Mutex<crate::fxhash::FxMap<u32, Vec<(u32, u32, usize)>>>,
     pub literal_offsets: Mutex<Vec<(u32, u32, usize)>>,
     /// Standalone output statements in a native workspace executable. A slot
