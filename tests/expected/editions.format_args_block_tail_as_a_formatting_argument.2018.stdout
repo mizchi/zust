@@ -1,0 +1,2 @@
+(UniCase::ascii("application"), 3, 4)[UniCase::ascii("x-tar")] <  7> a8
+x-tar-11

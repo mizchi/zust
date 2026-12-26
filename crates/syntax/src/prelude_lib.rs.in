@@ -18618,6 +18618,10 @@ pub const EXE_SUFFIX: &str = "";
 pub const EXE_EXTENSION: &str = "";
 pub const MAIN_SEPARATOR: char = '/';
 pub const MAIN_SEPARATOR_STR: &str = "/";
+// `std::path::is_separator(c)`: the one separator of the targets zustc builds for
+pub fn __core_is_separator(c: char) -> bool {
+    c == '/'
+}
 
 impl AtomicUsize {
     pub const fn new(v: usize) -> AtomicUsize {
@@ -24050,6 +24054,11 @@ pub trait Borrow {
 }
 pub trait BorrowMut {
     fn borrow_mut(&mut self) -> &mut Self;
+}
+// A program can implement ToString for its own types by hand, as elliptic-curve's `impl<C> ToString for PublicKey<C>`
+// does (declared only where it does: OP_TRAITS); std's ToString of a Display is the type check's own.
+pub trait ToString {
+    fn to_string(&self) -> String;
 }
 // A program can implement ToOwned for its own borrowed types, such as winnow's BStr.
 pub trait ToOwned {

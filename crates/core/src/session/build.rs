@@ -124,7 +124,7 @@ pub(super) fn lower_blob(a: &Analysis, id: u32, c: acg::Compiled, req: Vec<u32>)
 pub fn build_object(src0: &str, opt: bool) -> R<Vec<u8>> {
     let mut s = Session::new(Options { opt, no_cache: true, jobs: 1, ..Default::default() });
     let a = s.analyze(src0)?;
-    s.compile_object(&a, src0, &mut BuildReport::default(), None).map_err(|e| build_const_err(e, src0, &a))
+    s.compile_object(&a, src0, &mut BuildReport::default(), None, false).map_err(|e| build_const_err(e, src0, &a))
 }
 
 /// The build path also places evaluation failures diagnosed while lowering a use.
@@ -180,7 +180,7 @@ impl Session {
         // recorded during lowering, 3 a blob with literal positions.
         // The two uses are disjoint (workspace and standalone).
         // Child writes to the mutex are private.
-        let track_literals = !a.inl.editable.is_empty();
+        let track_literals = a.inl.editable.get().is_some();
         let track_messages = !a.inl.messages.is_empty();
         let mut kids = vec![];
         for k in 0..jobs {
@@ -296,7 +296,7 @@ impl Session {
     }
 
     /// Makes the .o of an analyzed program (looks up the cache; if missing, compiles and puts it in the cache)
-    fn compile_object(&mut self, a: &Analysis, src: &str, rep: &mut BuildReport, tm: Option<&mut Timer>) -> R<Vec<u8>> {
+    fn compile_object(&mut self, a: &Analysis, src: &str, rep: &mut BuildReport, tm: Option<&mut Timer>, mut editable: bool) -> R<Vec<u8>> {
         // (minclif's code is x86-64's: another architecture's comes from a backend, Cranelift's (Options::backend))
         if a.target.is_aarch64() && a.cl.is_none() {
             return Err(format!("the minclif backend writes x86-64 only (use the Cranelift backend for {})", a.target.triple()));
@@ -422,6 +422,19 @@ impl Session {
             if self.compile_jobs(misses.len()) > 1 && !self.settle_speculation() {
                 return Err(SPEC_MISSED.into());
             }
+            // Literal offsets come from the emitter. Even one cached function
+            // means this object cannot seed a complete literal cache. Wait
+            // for the first wave's lookups before scanning the source, but
+            // set the table before any worker starts emitting code.
+            if editable {
+                editable = false;
+                if rep.fns_hit == 0 && !a.archive && native_libs(&a.src, &a.items, &self.opts.lib_dirs).is_empty() {
+                    let sites = literals::candidates(src, &a.src);
+                    if !sites.is_empty() {
+                        let _ = a.inl.editable.set(sites);
+                    }
+                }
+            }
             let compiled = self.compile_many(a, &insts, &misses)?;
             rep.fns_compiled += misses.len();
             // (the first error in the wave's order is the build's; the fns compiled before and beside it are kept in the
@@ -540,10 +553,7 @@ impl Session {
 
     fn build_output(&mut self, src: &str, tm: &mut Timer, editable: bool) -> R<(Analysis, Vec<u8>, BuildReport)> {
         let mut rep = BuildReport::default();
-        let mut a = self.analyze(src).map_err(|e| self.analysis_error_location(src, e))?;
-        if editable && !a.archive && native_libs(&a.src, &a.items, &self.opts.lib_dirs).is_empty() {
-            a.inl.editable = literals::candidates(src, &a.src);
-        }
+        let a = self.analyze(src).map_err(|e| self.analysis_error_location(src, e))?;
         rep.items_parsed = a.n_parsed;
         tm.lap("front", format!("{} items, {} parsed", a.items.len(), a.n_parsed));
         // (a name a constant's or a static's value writes that resolves to nothing, E0425 / E0433, before the code that
@@ -558,7 +568,7 @@ impl Session {
         let mut mismatches = Vec::new();
         super::const_literal_errors(&a, src, &mut mismatches);
         if !mismatches.is_empty() { return Err(mismatches.join("\n")); }
-        let obj = self.compile_object(&a, src, &mut rep, Some(tm)).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
+        let obj = self.compile_object(&a, src, &mut rep, Some(tm), editable).map_err(|e| build_const_err(super::unhoist_err(&a, e), src, &a))?;
         if let Some(e) = &a.late_err {
             return Err(super::unhoist_err(&a, e.clone()));
         }
@@ -655,8 +665,8 @@ impl Session {
             rep.linked = true;
             tm.lap("link", used);
         }
-        if let Some(cache) = edits && rep.fns_hit == 0 && !a.inl.editable.is_empty() {
-            cache.save(src, &obj, &a.inl.editable, &a.inl.literal_offsets.lock().unwrap());
+        if let Some(cache) = edits && rep.fns_hit == 0 && let Some(sites) = a.inl.editable.get() {
+            cache.save(src, &obj, sites, &a.inl.literal_offsets.lock().unwrap());
         }
         // (a skipped link: `--keep-obj` still finds the object, and one left by an earlier `--keep-obj` or by an
         // older zustc goes)
@@ -1380,7 +1390,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
     let messages = a.inl.emitted_messages.lock().unwrap();
     let mut slots = Vec::new();
     let mut literal_slots = Vec::new();
-    let mut emitted = (!a.inl.editable.is_empty()).then(|| a.inl.emitted_literals.lock().unwrap());
+    let mut emitted = a.inl.editable.get().is_some().then(|| a.inl.emitted_literals.lock().unwrap());
     for &uid in &placed {
         let blob = &blobs[&uid];
         let mut data_names: Vec<String> = Vec::with_capacity(blob.datas.len());
@@ -5425,7 +5435,7 @@ impl Session {
                 let counts = (r.fns_hit, r.fns_compiled);
                 let (a, obj) = self.analyze_then(&src, |s, a| {
                     (r.fns_hit, r.fns_compiled) = counts;
-                    s.compile_object(a, &src, &mut r, None)
+                    s.compile_object(a, &src, &mut r, None, false)
                 });
                 let a = a.map_err(|e| {
                     let e = self.unhoist_analysis_err(&src, e);

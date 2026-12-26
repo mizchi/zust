@@ -1705,6 +1705,27 @@ mod caller {
         assert!(out.contains("let value: ::core::primitive::u32 = { value };"), "{out}");
     }
 
+    /// A name a pattern binds, in an `if let`, a `let .. else` or a match arm, is the local beside an import of std's
+    /// of that name, as a plain `let`'s: env_logger's `if let Some(fmt) = built.custom_format { fmt }` in a module
+    /// with `use std::fmt;` (which is std::fmt's in a type's place, `fmt::Result`)
+    #[test]
+    fn a_pattern_binding_keeps_the_name_of_a_std_import() {
+        let src = "
+            mod m {
+                use std::fmt;
+                pub type F = Box<u8>;
+                pub fn a(o: Option<F>) -> F { if let Some(fmt) = o { fmt } else { Box::new(1) } }
+                pub fn b(o: Option<F>) -> F { let Some(fmt) = o else { return Box::new(2) }; fmt }
+                pub fn c(o: Option<(F, u8)>) -> F { match o { Some((fmt, 0)) => fmt, Some((fmt, n)) if n > 1 => { fmt } _ => Box::new(3) } }
+                pub fn e() -> fmt::Result { Ok(()) }
+            }";
+        let out = flatten_modules_in(src, &["m".into()]).unwrap();
+        assert!(out.contains("if let Some(fmt) = o { fmt }"), "{out}");
+        assert!(out.contains("let Some(fmt) = o else { return Box::new(2) }; fmt }"), "{out}");
+        assert!(out.contains("Some((fmt, 0)) => fmt, Some((fmt, n)) if n > 1 => { fmt }"), "{out}");
+        assert!(out.contains("-> std::fmt::Result"), "{out}");
+    }
+
     /// From outside the crate, a tuple struct's field and a struct literal's name are types' places too: nix's
     /// `struct SysInfo(libc::sysinfo);` takes the struct that globs bring from deeper down than unix's `fn sysinfo`
     /// (#254), while a call, and a name in an `if` head before its block, are values
@@ -5301,17 +5322,29 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
             let mut names = vec![];
             let (mut depth, mut angle, mut ty) = (0i32, 0i32, false);
             for j in start..end {
-                if is_sym(j, b'(') || is_sym(j, b'[') || is_sym(j, b'{') { depth += 1; }
-                else if is_sym(j, b')') || is_sym(j, b']') || is_sym(j, b'}') { depth -= 1; }
-                else if ty && is_sym(j, b'<') { angle += 1; }
-                else if ty && is_sym(j, b'>') && !is_sym(j - 1, b'-') { angle -= 1; }
-                else if depth == 0 && angle <= 0 && is_sym(j, b',') { ty = false; angle = 0; }
-                else if depth == 0 && annotation_colon(j) { ty = true; }
-                else if !ty && toks[j].0 == 0 && is_renamed(tok(j)) && binding(j)
+                // (a one-character symbol by its character: read for every match arm's pattern too)
+                if toks[j].0 == 1 && toks[j].2 == toks[j].1 + 1 {
+                    match s[toks[j].1] {
+                        b'(' | b'[' | b'{' => depth += 1,
+                        b')' | b']' | b'}' => depth -= 1,
+                        b'<' if ty => angle += 1,
+                        b'>' if ty && !is_sym(j - 1, b'-') => angle -= 1,
+                        b',' if depth == 0 && angle <= 0 => {
+                            ty = false;
+                            angle = 0;
+                        }
+                        b':' if depth == 0 && annotation_colon(j) => ty = true,
+                        _ => {}
+                    }
+                }
+                // (binding last: it looks the name up in the scope, and a match arm's `Value::Int(n)` or `Rc::new` of a
+                // renamed name is no binding by its tokens already)
+                else if !ty && toks[j].0 == 0 && is_renamed(tok(j))
                     && !matches!(tok(j), b"mut" | b"ref" | b"box" | b"_")
                     && !(j >= 2 && path_separator(j - 2))
                     && !(is_sym(j + 1, b':') && (depth > 0 || path_separator(j + 1)))
                     && !matches!(tok(j + 1), b"(" | b"{" | b"!" | b"<")
+                    && binding(j)
                 {
                     names.push(j);
                 }
@@ -5379,12 +5412,35 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                 bound.push((tok(q), q, q));
                 if body { bound.push((tok(q), b + 1, be)); }
             }
+            // (the body of the last `match` read with no renamed name in it: the patterns in it, of a nested match's
+            // arms, a `let`, a `for` or a closure, have none either, and are not read again for one)
+            let mut unnamed = (0usize, 0usize);
+            let renamed_in = |unnamed: (usize, usize), from: usize, to: usize| {
+                !(unnamed.0 <= from && to <= unnamed.1) && (from..to).any(|j| toks[j].0 == 0 && is_renamed(tok(j)))
+            };
             for q in (b + 1..be).filter(|_| body) {
                 if is_id(q, b"let") {
                     let n = if q + 1 < be && is_id(q + 1, b"mut") { q + 2 } else { q + 1 };
                     // (a plain name: `let FnvHasher(mut h) = ..` is a pattern of the struct)
                     let plain = n + 1 < be && (is_sym(n + 1, b'=') || is_sym(n + 1, b';') || annotation_colon(n + 1));
-                    if n < be && toks[n].0 == 0 && plain && is_renamed(tok(n)) && !item_pattern(n) {
+                    // (or the names a pattern binds, as a `for`'s: `if let Some(fmt) = o { fmt }`, `let (a, b) = ..`, `let
+                    // Some(x) = o else { .. };`, to its `=`. Not a path's segment, a variant's or a struct's name, a field's
+                    // label, nor a value item of the scope (env_logger's `if let Some(fmt) = built.custom_format` beside
+                    // `use std::fmt`, whose `fmt` is no `std::fmt`))
+                    let (names, from) = if plain {
+                        (if n < be && toks[n].0 == 0 && is_renamed(tok(n)) && !item_pattern(n) { vec![n] } else { vec![] }, n + 1)
+                    } else {
+                        let mut e = q + 1;
+                        while e < be && !is_sym(e, b';') && !(is_sym(e, b'=') && !is_sym(e + 1, b'=') && !is_sym(e + 1, b'>')) {
+                            if close[e] != usize::MAX {
+                                e = close[e];
+                            }
+                            e += 1;
+                        }
+                        let named = e < be && is_sym(e, b'=') && renamed_in(unnamed, q + 1, e);
+                        (if named { pattern_names(q + 1, e, loop_binding) } else { vec![] }, e + 1)
+                    };
+                    if !names.is_empty() {
                         // (the end of the innermost block around the `let`)
                         let mut d = 0usize;
                         let mut o = q;
@@ -5407,7 +5463,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                         // (the scrutinee's own blocks are not the body: `= { 3 } {`, after an operator, and the block of
                         // a `match` / `if` / `loop` .. in it)
                         let mut pend = 0usize;
-                        let mut j = n + 1;
+                        let mut j = from;
                         while j < be && !is_sym(j, b';') {
                             if cond && is_sym(j, b'{') {
                                 let after_op = toks[j - 1].0 == 1 && b"=+-*/%&|^!<>,([".contains(&s[toks[j - 1].1]);
@@ -5427,8 +5483,72 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                             j += 1;
                         }
                         let until = if cond && j < be && is_sym(j, b'{') && close[j] != usize::MAX { close[j] } else { until };
-                        bound.push((tok(n), n, n));
-                        bound.push((tok(n), j, until));
+                        for n in names {
+                            bound.push((tok(n), n, n));
+                            bound.push((tok(n), j, until));
+                        }
+                    }
+                } else if is_id(q, b"match") {
+                    // (a match's arms: the names each pattern binds, as a `for`'s, in its guard and its body, `Some(fmt) =>
+                    // fmt`. The match's `{`: not a block in its scrutinee, after an operator or `unsafe`)
+                    let mut mb = q + 1;
+                    while mb < be && !is_sym(mb, b';') {
+                        if is_sym(mb, b'{') {
+                            let after_op = toks[mb - 1].0 == 1 && b"=+-*/%&|^!<>,([".contains(&s[toks[mb - 1].1]);
+                            if !(after_op || matches!(tok(mb - 1), b"unsafe" | b"async" | b"move" | b"const")) || close[mb] == usize::MAX {
+                                break;
+                            }
+                        }
+                        if close[mb] != usize::MAX {
+                            mb = close[mb];
+                        }
+                        mb += 1;
+                    }
+                    if mb >= be || !is_sym(mb, b'{') || close[mb] == usize::MAX {
+                        continue;
+                    }
+                    if !renamed_in(unnamed, mb + 1, close[mb]) {
+                        if !(unnamed.0 <= mb + 1 && close[mb] <= unnamed.1) {
+                            unnamed = (mb + 1, close[mb]);
+                        }
+                        continue;
+                    }
+                    let me = close[mb];
+                    let mut a = mb + 1;
+                    while a < me {
+                        // (the arm's `=>`, and its guard's `if` before it)
+                        let (mut r, mut guard) = (a, None);
+                        while r < me && !(is_sym(r, b'=') && is_sym(r + 1, b'>') && toks[r].2 == toks[r + 1].1) {
+                            if guard.is_none() && is_id(r, b"if") {
+                                guard = Some(r);
+                            }
+                            if close[r] != usize::MAX {
+                                r = close[r];
+                            }
+                            r += 1;
+                        }
+                        if r >= me {
+                            break;
+                        }
+                        let pat_end = guard.unwrap_or(r);
+                        // (the arm's end: its block's `}`, or the `,` after its expression, outside brackets)
+                        let mut e = r + 2;
+                        if e < me && is_sym(e, b'{') && close[e] != usize::MAX {
+                            e = close[e];
+                        } else {
+                            while e < me && !is_sym(e, b',') {
+                                if close[e] != usize::MAX {
+                                    e = close[e];
+                                }
+                                e += 1;
+                            }
+                        }
+                        let e = e.min(me);
+                        for n in pattern_names(a, pat_end, loop_binding) {
+                            bound.push((tok(n), n, n));
+                            bound.push((tok(n), pat_end, e));
+                        }
+                        a = if e < me && is_sym(e + 1, b',') { e + 2 } else { e + 1 };
                     }
                 } else if is_id(q, b"for") {
                     let mut sep = q + 1;
@@ -5437,7 +5557,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                         if close[sep] != usize::MAX { sep = close[sep]; }
                         sep += 1;
                     }
-                    if sep >= be || !is_id(sep, b"in") { continue; }
+                    if sep >= be || !is_id(sep, b"in") || unnamed.0 <= q + 1 && sep <= unnamed.1 { continue; }
                     let names = pattern_names(q + 1, sep, loop_binding);
                     if names.is_empty() { continue; }
                     let body = loop_body(sep + 1, be);
@@ -5459,7 +5579,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
                     }
                     closure_parameters.push(q + 1..c);
                     // (most closures' parameters have no such name: nothing more to read of them)
-                    if !(q + 1..c.min(be)).any(|j| toks[j].0 == 0 && is_renamed(tok(j))) {
+                    if !renamed_in(unnamed, q + 1, c.min(be)) {
                         continue;
                     }
                     let names = pattern_names(q + 1, c.min(be), &parameter_binding);
@@ -8408,8 +8528,9 @@ pub fn os_string_ext_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) ->
             b"hermit" | b"vxworks" if rest.first().is_some_and(|segment| segment == b"ext") => &rest[1..],
             _ => return 0,
         };
-        u8::from(matches!(tail, [ffi] if ffi == b"ffi" && binding == b"*")
-            || matches!(tail, [ffi, name] if ffi == b"ffi" && name == b"OsStringExt"))
+        // (`ffi::*`, `ffi::OsStringExt`, or the platform's prelude, which has it: tar's `use std::os::unix::prelude::*`)
+        u8::from(matches!(tail, [module] if (module == b"ffi" || module == b"prelude") && binding == b"*")
+            || matches!(tail, [module, name] if (module == b"ffi" || module == b"prelude") && name == b"OsStringExt"))
     })
 }
 
@@ -12840,7 +12961,7 @@ fn validate_doc_comments(s: &[u8], docs: Vec<(usize, usize)>) -> Result<(), Stri
 }
 
 /// Whether n is a primitive type's name (`u8`, `char`, `str`, ..)
-fn is_primitive_name(n: &[u8]) -> bool {
+pub(crate) fn is_primitive_name(n: &[u8]) -> bool {
     matches!(
         n,
         b"bool" | b"char" | b"str" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize" | b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize" | b"f16" | b"f32" | b"f64" | b"f128"

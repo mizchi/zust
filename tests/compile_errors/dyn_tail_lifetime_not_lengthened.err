@@ -1,0 +1,1 @@
+ 18:5: lifetime may not live long enough (`'a` must outlive `'static`)

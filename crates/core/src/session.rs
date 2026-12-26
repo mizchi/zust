@@ -1709,6 +1709,20 @@ impl Session {
         }
     }
 
+    /// Standalone checks can also reuse a split and the selected prelude.
+    /// The fixed set of CLI cache slots bounds the number of entries.
+    pub fn check_standalone(&mut self, src: &str, path: &std::path::Path) -> Vec<Diagnostic> {
+        if !self.opts.no_cache && (128 * 1024..=2 * 1024 * 1024).contains(&src.len()) {
+            let path = path.with_extension("front");
+            if self.root_file.as_ref() != Some(&path) {
+                self.sel.flat_path = Some((path, self.cid));
+            }
+        }
+        let diagnostics = self.check(src);
+        self.sel.flat_path = None;
+        diagnostics
+    }
+
     /// A successful standalone check covers the whole input. Check all
     /// 128 bits of the key even though the disk index uses only the low half.
     pub fn standalone_check_hit(&self, key: Key) -> bool {
@@ -7364,7 +7378,7 @@ impl Session {
             for item in (0..root_items).filter(|&item| prog.item_crate[item] == u32::MAX - 1) {
                 if items[item].idents.iter().any(|&(start, end)| prog.has_scoped_blanket_method(&src[start as usize..end as usize])) {
                     hash.add(&item);
-                    hash.add(&prog.blanket_import_key_at_item(item));
+                    hash.add(&prog.blanket_import_key_at_item(item, &src[items[item].start..items[item].end]));
                 }
             }
             hash.finish()
@@ -24437,7 +24451,7 @@ impl Session {
             }) {
                 // Keep a dependency's cached body reusable when unrelated source
                 // edits shift its position within the combined program.
-                h.add(&a.prog.blanket_import_key_at_item(item));
+                h.add(&a.prog.blanket_import_key_at_item(item, &a.src[a.items[item].start..a.items[item].end]));
             }
             if let Some(key) = a.trait_import_scope_key && item < pf {
                 let source = &a.src[a.items[item].start..a.items[item].end];

@@ -8313,6 +8313,14 @@ impl Cx<'_> {
                         Some(_) => {}
                         None => self.bk_direct(bp, &mut srcs),
                     }
+                } else if let Some((p, Some(Ty::Ref(_, u)))) = self.bk_place(strip_paren(b)).filter(|(p, _)| p.proj.is_empty())
+                    && self.bk.locals[p.local as usize].refs
+                {
+                    // (a reference local, what its referent holds: pest's `for node in &self.nodes { push_node(&mut
+                    // queue, self.input, node) }` with `node: &BuilderNode<'i, R>` stores into queue what the nodes hold,
+                    // not the loan of self.nodes)
+                    let c = self.bk_copy_out_of(p.local, *u);
+                    srcs.push(Src::Local(c));
                 } else if !before && !by_lt && matches!(sig.params[j], Ty::Ref(true, Ty::Param(_)))
                     && let Some(Ty::Ref(true, target)) = self.peek(b)
                 {
@@ -10373,7 +10381,14 @@ impl Cx<'_> {
                 if let Some(&t) = self.bk.block_val.get(&(e as *const Expr as usize)) {
                     out.push(Src::Local(t));
                 }
-                if let Some(crate::parse::Stmt::Expr(t, false)) = b.stmts.last() {
+                // (the then block's value by its hidden local, as a block's, where a `let` there may bind its tail's
+                // names: they are the block's, gone after it. `let inner = ..; State::Rest { index, inner }` there is
+                // not the arm's `ref mut inner` (typed-arena's IterMut::next). Not otherwise: the tail's own reading
+                // keeps a coercion's (`if let [c, ..] = &parts[..] { Some(c) }` to an `Option<&'a str>`))
+                let rebinds = b.stmts.iter().any(|s| matches!(s, crate::parse::Stmt::Let(..)));
+                if let Some(&t) = self.bk.block_val.get(&(b as *const crate::parse::Block as usize)).filter(|_| rebinds) {
+                    out.push(Src::Local(t));
+                } else if let Some(crate::parse::Stmt::Expr(t, false)) = b.stmts.last() {
                     self.bk_direct(t, out);
                 }
                 if let Some(x) = els {

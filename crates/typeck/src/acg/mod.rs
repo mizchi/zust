@@ -1947,7 +1947,8 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         bound_eqs.extend(sig.generics.iter().flat_map(|(_, bs)| bs.iter().map(|b| b.as_str())).filter(|b| b.contains('=')));
         // (a parameter with an equation in its bounds (`T: Deref<Target = i32>`): its mismatches may be the projection's)
         // (behind a reference only: `&T` to `&i32` through `T: Deref<Target = i32>`, not `T` to `i32`)
-        bound_params.extend(sig.generics.iter().filter(|(_, bs)| bs.iter().any(|b| b.contains('='))).map(|(n, _)| format!("=& {n}")));
+        // (or in a supertrait's: litrs's `B: Buffer` of `trait Buffer: Sealed + Deref<Target = str>`, `&B` to `&str`)
+        bound_params.extend(sig.generics.iter().filter(|(_, bs)| bs.iter().any(|b| b.contains('=') || prog.bound_has_eq(b, 0))).map(|(n, _)| format!("=& {n}")));
     }
     // (and the fn's own where clauses, on any type: `where Back: Backend<Layout = DSL>`)
     for (subj, bs) in f.sig.generics.preds.iter().filter(|_| placeholder && r.is_err()) {
@@ -8626,8 +8627,12 @@ impl Cx<'_> {
                         })
                         // (or to an array or a std Vec, the range of its element: `&self.buf[a..]` of blake3's
                         // `Aligned64: Deref<Target = [u8; 64]>`, `self.tokens[start..].is_empty()` of globset's
-                        // `Tokens: Deref<Target = Vec<Token>>`)
-                        .or_else(|| self.sized_seq_deref_of(sid).map(|slice| Ty::Ref(m, intern(slice)))),
+                        // `Tokens: Deref<Target = Vec<Token>>`; or to a String, the str's)
+                        .or_else(|| self.sized_seq_deref_of(sid).map(|slice| Ty::Ref(m, intern(slice))))
+                        .or_else(|| match self.deref_target(sid)? {
+                            target @ Ty::Struct(_) if self.builtin_string(target) => Some(Ty::Ref(m, intern(Ty::Str))),
+                            _ => None,
+                        }),
                     },
                     _ => None,
                 }

@@ -826,7 +826,7 @@ const OP_TRAITS: &[&str] = &[
     "Add", "Sub", "Mul", "Div", "Rem", "Neg", "Not", "BitAnd", "BitOr", "BitXor", "AddAssign", "SubAssign",
     "MulAssign", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign",
     "Shl", "Shr", "Index", "IndexMut", "From", "Deref", "IntoIterator", "Error", "AsRef", "AsMut", "Into", "Borrow", "BorrowMut",
-    "FromIterator", "Extend", "Sum", "Product",
+    "FromIterator", "Extend", "Sum", "Product", "ToString",
 ];
 
 /// The trait's name, when h declares an operator trait (computed once per item)
@@ -7292,17 +7292,16 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 } {
                     continue;
                 }
-                // (io::Read's `chain` only for a program that has Read in scope or names it, and has no `chain` of its
-                // own (nor of its dependencies'): with another trait's `chain` in reach a `.chain(..)` is not told
-                // apart by the traits in scope. h2's `(&mut buf).chain(..)` of a Cursor, bytes' Buf::chain, went to
-                // tokio's AsyncReadExt::chain with Read's taken, its bound unmet)
+                // (io::Read's `chain` only for a program that has Read in scope or names it. Beside another trait's
+                // `chain`, a program's own or a dependency's, a `.chain(..)` is told apart by the traits in scope, as by
+                // rustc's probe: h2's `(&mut buf).chain(..)` of a Cursor under bytes' Buf alone is Buf::chain, not Read's
+                // nor tokio's AsyncReadExt::chain (the buf_chain tests))
                 if name.as_deref() == Some("chain") && {
                     let hd = &items()[h as usize].0;
                     hd.kind == ItemKind::TraitHeader
                         && hd.idents.iter().map(|&(a, b)| &PRELUDE[a as usize..b as usize]).skip_while(|&w| w != "trait").nth(1) == Some("Read")
                 } && !*read_in_scope.get_or_insert_with(|| {
-                    !sc.any_pre("fn_chain", &["fn chain"], &has_fn_chain)
-                        && sc.any_pre("io_read_in_scope", &["Read", "io::prelude", "io::*", "prelude::*"], &has_io_read_in_scope)
+                    sc.any_pre("io_read_in_scope", &["Read", "io::prelude", "io::*", "prelude::*"], &has_io_read_in_scope)
                 }) {
                     continue;
                 }
@@ -8386,12 +8385,6 @@ fn has_try_into_string(src: &str) -> bool {
             stmt.contains(":String") || stmt.contains("Result<String")
         }
     })
-}
-
-/// Whether the source declares a fn `chain` (bytes' Buf::chain, tokio's AsyncReadExt::chain). (Not `fn chain_id`)
-fn has_fn_chain(src: &str) -> bool {
-    crate::lexer::match_indices_mm(src, "fn chain")
-        .any(|(at, n)| !src.as_bytes().get(at + n.len()).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_'))
 }
 
 /// Whether an array is written as the argument of a `.chain(..)` / `.zip(..)` (x509-cert's `find(s, b).chain([s.len()])`):

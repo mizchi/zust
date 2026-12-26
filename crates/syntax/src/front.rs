@@ -489,16 +489,55 @@ pub fn with_prelude_in(src: &str, crates: &[String], fix: &mut Vec<(u32, u32, i3
 }
 
 /// For large standalone files which preparation leaves byte-for-byte alone,
-/// keep the split and the selected prelude. A change to a plain decimal
-/// initializer in a function cannot change identifier uses, punctuation,
-/// item boundaries or the prelude. Re-split the changed function, including
-/// its hashes. The usual analysis, type checking and codegen still apply.
+/// keep the split and the selected prelude. Accept decimal initializer
+/// edits and inserted scalar statements that preserve the selection.
+/// Re-split the changed function, including its hashes. The usual
+/// analysis, type checking and codegen still apply.
 type Prepared = (String, Vec<SrcItem>, usize, usize);
 
-fn decimal_edit(old: &str, new: &str) -> Option<usize> {
-    let (a, b) = (old.as_bytes(), new.as_bytes());
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     let common = a.chunks_exact(64).zip(b.chunks_exact(64)).take_while(|(a, b)| a == b).count() * 64;
-    let at = common + a[common..].iter().zip(&b[common..]).take_while(|(a, b)| a == b).count();
+    common + a[common..].iter().zip(&b[common..]).take_while(|(a, b)| a == b).count()
+}
+
+// A new block of statements made of control flow, integer literals,
+// comparisons and existing scalar parameters does not require any
+// imports or new prelude members. Only at a line boundary immediately
+// inside the body: never a continuation of a token or a comment. The
+// whole function is still split, parsed, checked and compiled as usual.
+fn scalar_statements(header: &str, addition: &str) -> bool {
+    let Some(parameters) = header.strip_suffix('{').and_then(|s| s.split_once('('))
+        .and_then(|(_, s)| s.split_once(')')).map(|(s, _)| s) else { return false };
+    if !addition.is_ascii() || !addition.ends_with('\n') || addition.len() > 4096 {
+        return false;
+    }
+    let scalar = |word: &str| parameters.split(',').any(|param| {
+        let Some((name, ty)) = param.split_once(':') else { return false };
+        name.trim() == word && matches!(ty.trim(), "bool" | "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize")
+    });
+    let mut stack = Vec::new();
+    let mut prev = "";
+    // Check the entire spelling, including tokens the lexer could skip.
+    if !addition.bytes().all(|b| b.is_ascii_alphanumeric() || b.is_ascii_whitespace() || b"_{}();=<>".contains(&b)) {
+        return false;
+    }
+    for &(_, a, b) in crate::lexer::tokenize_shared(addition.as_bytes()).iter() {
+        let token = &addition[a..b];
+        match token {
+            "{" => stack.push("}"),
+            "(" if !scalar(prev) => stack.push(")"),
+            "}" | ")" if stack.pop() == Some(token) => {}
+            "if" | "return" | "else" | "true" | "false" | ";" | "=" | "<" | ">" => {}
+            _ if token.bytes().all(|b| b.is_ascii_digit()) || scalar(token) => {}
+            _ => return false,
+        }
+        prev = token;
+    }
+    stack.is_empty() && matches!(prev, "}" | ";")
+}
+
+fn decimal_edit(old: &str, new: &str, at: usize) -> Option<usize> {
+    let (a, b) = (old.as_bytes(), new.as_bytes());
     let start = a[..at].iter().rposition(|c| !c.is_ascii_digit())? + 1;
     let tail = |s: &[u8]| s[start..].iter().position(|c| !c.is_ascii_digit()).map(|k| start + k);
     let (x, y) = (tail(a)?, tail(b)?);
@@ -524,13 +563,33 @@ fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<(Prepared, bool)> {
     let (text, encoded) = bytes.split_at_checked(full)?;
     let (old, extra) = text.split_at_checked(len)?;
     let same = old == src.as_bytes();
-    let at = if same {
-        0
-    } else {
-        decimal_edit(std::str::from_utf8(old).ok()?, src)?
-    };
     let mut items = read_items(encoded, 0, 0, 0)?;
+    let mut lines = lines;
     if !same {
+        let at = common_prefix(old, src.as_bytes());
+        let mut extra_lines = 0;
+        let at = if let Some(at) = decimal_edit(std::str::from_utf8(old).ok()?, src, at) {
+            at
+        } else {
+            let start = old[..at].iter().rposition(|b| *b == b'\n')? + 1;
+            let end = start.checked_add(src.len().checked_sub(len)?)?;
+            if old[start..] != src.as_bytes()[end..] {
+                return None;
+            }
+            let i = items.get(..user)?.iter().find(|it| it.start < start && it.end > start)?;
+            let header = src.get(i.start..start)?.trim_end();
+            let addition = src.get(start..end)?;
+            // "if" can also affect debug formatter selection. Require
+            // the keyword to be present already, in this same body.
+            if addition.contains("if") && !old.get(i.start..i.end)?.split(|&c| !c.is_ascii_alphanumeric() && c != b'_').any(|w| w == b"if") {
+                return None;
+            }
+            if header.matches('{').count() != 1 || !scalar_statements(header, addition) {
+                return None;
+            }
+            extra_lines = crate::newlines::count(addition.as_bytes());
+            start
+        };
         let i = items.get(..user)?.iter().position(|it| it.start <= at && it.end > at)?;
         let it = &items[i];
         let end = (it.end + src.len()).checked_sub(len)?;
@@ -552,7 +611,11 @@ fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<(Prepared, bool)> {
         let mut changed = moved(vec![next], it.start, it.line - 1, 0);
         items[i] = changed.next()?;
         if len != src.len() {
+            if lines != 0 {
+                lines += extra_lines;
+            }
             for it in &mut items[i + 1..] {
+                it.line += extra_lines;
                 it.start = it.start + src.len() - len;
                 it.end = it.end + src.len() - len;
                 for (a, b) in &mut it.idents {
@@ -933,6 +996,38 @@ mod tests {
         }
         // Of two interfaces only the first needed another entry.
         assert_eq!(deps.kept.len(), 3);
+    }
+
+    #[test]
+    fn additional_statements_move_following_items_and_prelude() {
+        use super::{read_flat, same_items, with_prelude_in, write_flat};
+        let full = |src: &str| with_prelude_in(src, &[], &mut Vec::new(), None, &mut Default::default()).unwrap();
+        let old = "fn choose(n: i32, flag: bool) -> i32 {\n    if flag { n } else { 0 }\n}\nfn more() -> Option<i32> { Some(choose(3, true)) }\nfn main() {}\n";
+        let bytes = write_flat(77, old, &full(old), false).unwrap();
+        let inserted = |s: &str| old.replacen("{\n", &format!("{{\n{s}"), 1);
+        for body in [
+            "    if n > 20 { return 30; }\n",
+            "    if flag {\n        return n;\n    }\n",
+            "    if n == true { return 0; }\n",
+        ] {
+            let new = inserted(body);
+            let ((s, items, user, lines), _) = read_flat(&bytes, 77, &new).unwrap();
+            let expected = full(&new);
+            assert!(s == expected.0 && same_items(&items, &expected.1));
+            assert_eq!((user, lines), (expected.2, expected.3));
+        }
+        for body in [
+            "    if n.abs() > 0 { return n; }\n",
+            "    if ready { return n; }\n",
+            "    return Vec::new();\n",
+            "    return 1.0;\n",
+            "    return n; // later\n",
+            "    } fn other() {\n",
+            "    if flag {\n",
+        ] {
+            assert!(read_flat(&bytes, 77, &inserted(body)).is_none(), "{body}");
+        }
+        assert!(read_flat(&bytes, 78, old).is_none());
     }
 
     /// An edit that leaves a doc comment before `;` (the item it documented replaced by `;`) is E0585 there too

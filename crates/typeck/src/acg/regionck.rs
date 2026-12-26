@@ -2214,6 +2214,20 @@ impl RgSt {
                 }
                 return;
             }
+            // (the same for a struct whose unsized tail is the object, `&'a Archive<dyn Read + '_>` as
+            // `&'a Archive<dyn Read + 'a>` (tar): its last region, the object's, may be shortened whatever the struct's
+            // variance in it; the others are related as they are)
+            if let Ty::Ref(_, inner @ Ty::Struct(_)) | Ty::Box(inner @ Ty::Struct(_)) = from
+                && dyn_tail(prog, *inner, 0)
+                && sub.len() == sup.len()
+                && let (Some(&x), Some(&y)) = (sub.last(), sup.last())
+            {
+                let mut kept = sup.to_vec();
+                *kept.last_mut().unwrap() = x;
+                self.relate(prog, to, sub, &kept, sp);
+                self.constrain(x, y, Var::Co, sp);
+                return;
+            }
             return self.relate(prog, to, sub, sup, sp);
         }
         let (mut i, mut j) = (0, 0);
@@ -2254,8 +2268,10 @@ impl RgSt {
             // than the references it goes through from the inside out, and a shared one stops that (NLL's reborrow
             // constraints): of `&'1 &'a str` only 'a)
             // (not an unsizing to a trait object (`x: &'a &'static u32` as `&dyn Tr`, with `&u32: Tr`): that keeps the
-            // outer reference, whose region is the object's)
-            (Ty::Ref(..), Ty::Ref(m, b)) if refs(from) > refs(to) && !(matches!(base(to), Ty::Dyn(_)) && !matches!(base(from), Ty::Dyn(_))) => {
+            // outer reference, whose region is the object's. So too of a reference to one, which rustc unsizes rather
+            // than derefs: `&mut dst` of `dst: &mut dyn Write` as a `&mut dyn Write` (tar) is an object of the `&mut dyn
+            // Write`, whose regions outlive its own, not a reborrow of the one inside that must be as long)
+            (Ty::Ref(..), Ty::Ref(m, b)) if refs(from) > refs(to) && !matches!(base(to), Ty::Dyn(_)) => {
                 let mut f = from;
                 let mut crossed: Vec<(u32, bool)> = vec![];
                 while refs(f) >= refs(to) {
@@ -8190,10 +8206,21 @@ impl Cx<'_> {
             tree
         } else {
             // (a placeholder's region in the result is its own, not the receiver's: `v.iter()` of `&[T]` is `Iter<T>`)
-            match self.rg.fresh(prog, t).filter(|_| !self.rg.ph.is_empty()) {
+            let mut tree = match self.rg.fresh(prog, t).filter(|_| !self.rg.ph.is_empty()) {
                 Some(tr) => tr.into_iter().map(|v| if self.rg.ph.iter().any(|x| x.1 == v) { v } else { r }).collect(),
                 None => vec![r; n],
+            };
+            // (nor a fn pointer's signature's, which its caller gives it (fn_ptr_slots): `a.split(is_newline)` as a
+            // `Split<'e, u8, fn(&u8) -> bool>`, whose `&u8` the type binds; tar's `split(is_newline)` in pax.rs)
+            let mut fp = Vec::with_capacity(n);
+            if fn_ptr_slots(prog, t, 0, false, &mut fp).is_some() && fp.len() == tree.len() {
+                for (v, f) in tree.iter_mut().zip(fp) {
+                    if f {
+                        *v = self.rg.var();
+                    }
+                }
             }
+            tree
         };
         self.rg.calls.insert(e as *const Expr as usize, (t, tree));
     }

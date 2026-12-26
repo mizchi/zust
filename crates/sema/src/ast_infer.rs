@@ -3251,8 +3251,12 @@ impl Inf<'_> {
             let Some(Shape::Adt(base, _, _)) = self.shape[root] else { continue };
             let Some(Ty::Struct(sid)) = self.resolve(result) else { continue };
             if self.prog.base_of(sid) != base {
-                if self.prog.is_tuple(base) && let Some(from) = self.prog.method(sid, "from") {
-                    self.constrain_tuple_conversion(from, receiver);
+                if self.prog.is_tuple(base) {
+                    if let Some(from) = self.prog.method(sid, "from") {
+                        self.constrain_tuple_conversion(from, receiver);
+                    }
+                } else if self.resolve(receiver).is_none() {
+                    self.constrain_blanket_from(receiver, sid);
                 }
                 continue;
             }
@@ -3284,6 +3288,40 @@ impl Inf<'_> {
             });
             if !other {
                 self.unify(receiver, result);
+            }
+        }
+    }
+
+    /// `x.into()` of a struct with a parameter left open into another struct of the program whose one `From` impl is a
+    /// blanket one, `impl<A, T> From<A> for AggregateFns<T> where A: Measure<T> + ComputeAggregation`
+    /// (opentelemetry_sdk's `LastValue::new(limit).into()`): the bound at the destination's arguments, `Measure<T>`,
+    /// picks the receiver's impl, `impl<T: Number> Measure<T> for LastValue<T>`, and its parameter
+    #[cold]
+    fn constrain_blanket_from(&mut self, receiver: u32, sid: u32) {
+        let prog = self.prog;
+        let name = format!("{}::from", prog.structs[prog.base_of(sid) as usize].name);
+        let mut froms = prog.index.get(&name).into_iter().chain(prog.overloads.get(&name).into_iter().flatten())
+            .filter(|&&id| prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|tr| tr.split('<').next() == Some("From")));
+        let (Some(&id), None) = (froms.next(), froms.next()) else { return };
+        let sig = &prog.sigs[id as usize];
+        let [Ty::Param(k)] = sig.params[..] else { return };
+        let mut types = vec![None; sig.generics.len()];
+        if !prog.match_ty_exact(sig.ret, Ty::Struct(sid), &mut types) {
+            return;
+        }
+        let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let mut vars: Vec<Option<u32>> = types.into_iter().map(|ty| ty.map(|ty| self.known(ty))).collect();
+        vars[k as usize] = Some(receiver);
+        for bound in &sig.generics[k as usize].1 {
+            let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { continue };
+            if args.is_empty() || !prog.user_traits.contains(&tr) || !prog.impl_targs.contains_key(&tr) {
+                continue;
+            }
+            let Some(args) = args.iter().map(|arg| prog.resolve_impl_bound_ty(arg, &names, &sig.generics, None).ok())
+                .collect::<Option<Vec<_>>>() else { continue };
+            let arguments: Vec<_> = args.into_iter().map(|arg| self.known_g(arg, &mut vars)).collect();
+            if self.hint_impl_args(receiver, &tr, &arguments, None, 0) {
+                return;
             }
         }
     }
@@ -8758,24 +8796,30 @@ impl Inf<'_> {
                     }
                     if sol.iter().skip(1).any(|x| x.is_some()) && sig.params.len() == args.len() {
                         let (ps, ret) = (sig.params.clone(), sig.ret);
+                        // (Self's associated types of the impl these trait arguments select, where they are all known,
+                        //  in the parameters as in the result)
+                        let prog = self.prog;
+                        let count = prog.trait_ngen.get(&tseg.name).copied().unwrap_or(0);
+                        let all: Option<Vec<Ty>> = match sol.get(..count) {
+                            Some(head) if count > 1 && head.iter().all(Option::is_some) => {
+                                Some((0..sol.len()).map(|i| sol[i].unwrap_or(Ty::Param(i as u8))).collect())
+                            }
+                            _ => None,
+                        };
+                        let subst = |t: Ty| match &all {
+                            Some(args) => prog.subst_self_projections(t, args, &tseg.name, &args[1..count]),
+                            None => prog.partial_subst(t, &sol),
+                        };
                         let avs: Vec<u32> = args.iter().map(|a| self.expr(a)).collect();
                         for (a, pt) in avs.into_iter().zip(ps) {
-                            let pt = self.prog.partial_subst(pt, &sol);
-                            if !self.prog.has_param(pt) {
+                            let pt = subst(pt);
+                            if !prog.has_param(pt) {
                                 let k = self.known(pt);
                                 self.unify(a, k);
                             }
                         }
-                        // (Self's associated types of the impl these trait arguments select, where they are all known)
-                        let count = self.prog.trait_ngen.get(&tseg.name).copied().unwrap_or(0);
-                        let ret = match sol.get(..count) {
-                            Some(head) if count > 1 && head.iter().all(Option::is_some) => {
-                                let args: Vec<Ty> = (0..sol.len()).map(|i| sol[i].unwrap_or(Ty::Param(i as u8))).collect();
-                                self.prog.subst_self_projections(ret, &args, &tseg.name, &args[1..count])
-                            }
-                            _ => self.prog.partial_subst(ret, &sol),
-                        };
-                        return if self.prog.has_param(ret) { self.var() } else { self.known(ret) };
+                        let ret = subst(ret);
+                        return if prog.has_param(ret) { self.var() } else { self.known(ret) };
                     }
                 }
             }
@@ -11661,6 +11705,28 @@ impl Inf<'_> {
             let rr = self.with(Shape::Ref(n == "get_mut", sl));
             return self.option_of(rr);
         }
+        // (`v.index(r)` / `v.index_mut(r)` of a Vec with `r` a Range value, std's Index (pest's
+        // `self.cache.index(range)`): `&[T]`, as `&v[r]`, which the lowering makes of it)
+        if matches!(n, "index" | "index_mut") && named_trait.is_none() && tf.is_empty()
+            && let [a] = args
+            && matches!(a, Expr::Path(..) | Expr::Field(..) | Expr::MethodCall(..) | Expr::Paren(..) | Expr::Unary(..))
+        {
+            let r = self.expr(recv);
+            let d = self.deref_expr(r);
+            let root = self.find(d);
+            let vec = match self.shape[root as usize] {
+                Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
+                Some(Shape::Adt(b, _, _)) => Some(b),
+                _ => None,
+            };
+            if vec.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)) && self.prog.method(sid, n).is_none()) {
+                let v = self.expr(a);
+                if self.is_range_value(v) && let Some(el) = self.elem_of(d) {
+                    let sl = self.with(Shape::Slc(el));
+                    return self.with(Shape::Ref(n == "index_mut", sl));
+                }
+            }
+        }
         // (a Vec's `try_into()`, into an array: `Result<[T; N], Vec<T>>`, its T the array's the uses decide
         // (finish_box_try_into))
         if n == "try_into" && args.is_empty() && self.prog.struct_index.contains_key("Result") {
@@ -12247,7 +12313,11 @@ impl Inf<'_> {
         // bindgen's `input_headers.split_last()` of a `Vec<Box<str>>`, whose `header.clone().into()` is a String)
         if callee.is_none() && (matches!(n, "first_chunk" | "last_chunk" | "first_chunk_mut" | "last_chunk_mut" | "split_first_chunk" | "split_last_chunk" | "as_chunks" | "as_chunks_mut" | "as_rchunks" | "as_rchunks_mut"
             | "split_first" | "split_last" | "split_first_mut" | "split_last_mut") && args.is_empty()
-            || matches!(n, "get_unchecked" | "get_unchecked_mut" | "split_at" | "split_at_mut") && args.len() == 1)
+            || matches!(n, "get_unchecked" | "get_unchecked_mut" | "split_at" | "split_at_mut") && args.len() == 1
+            // (and its splits by a predicate, `machine_info.split(|b| *b == b'\n')` of whoami's `fs::read` Vec: the
+            // `&[T]` items, whose `strip_prefix(..).unwrap_or(i)` is a slice's)
+            || matches!(n, "split" | "rsplit" | "split_mut" | "rsplit_mut" | "split_inclusive" | "split_inclusive_mut") && args.len() == 1
+            || matches!(n, "splitn" | "rsplitn" | "splitn_mut" | "rsplitn_mut") && args.len() == 2)
             && sid.is_some_and(|sid| self.is_vec(self.prog.base_of(sid)))
             && let Some(elem) = self.elem_of(rv)
         {
@@ -12436,7 +12506,32 @@ impl Inf<'_> {
             let element = self.known(element);
             return self.adt(base, vec![r, element]);
         }
-        let mut avs = self.argument_vars(args, callee, Some(rv), tf, None, expected);
+        // (a lookup by a borrowed key of a map or set whose key is not known yet, `if !m.contains_key(chunk) {
+        // m.insert(chunk, ..) }` with `chunk: &[u8]` (ucd-trie's): rustc's `K: Borrow<Q>` does not decide K, which the
+        // insert does, where the prelude's `&K` would make it `[u8]`. The argument is inferred by itself)
+        let unknown_key = args.len() == 1
+            && matches!(n, "get" | "get_mut" | "get_key_value" | "contains_key" | "contains" | "remove" | "remove_entry" | "take")
+            && sid.is_some_and(|s| {
+                let base = self.prog.base_of(s) as usize;
+                matches!(self.prog.structs[base].name.as_str(), "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet")
+                    && self.prog.struct_item.get(base).is_some_and(|&i| i >= self.prog.prelude_from)
+            })
+            && {
+                let root = self.find(rv);
+                match self.shape[root as usize] {
+                    Some(Shape::Adt(_, st, l)) => self.adt_vars_of(st, l).first().is_some_and(|&k| {
+                        let k = self.find(k);
+                        self.shape[k as usize].is_none()
+                    }),
+                    _ => false,
+                }
+            };
+        let mut avs = if unknown_key {
+            let _ = self.expr(&args[0]);
+            vec![self.var()]
+        } else {
+            self.argument_vars(args, callee, Some(rv), tf, None, expected)
+        };
         // The prelude's direct lookup methods take &K. For std's
         // borrowed lookup the query instead has type &Q with K: Borrow<Q>.
         // An unsized Q cannot be the stored key. Leave K to insertions

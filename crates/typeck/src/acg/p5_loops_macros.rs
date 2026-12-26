@@ -1304,9 +1304,12 @@ impl Cx<'_> {
                 Some(Expr::Call(Box::new(callee), vec![(**fexpr).clone()]))
             } else {
                 let fe: &Expr = fexpr;
+                // (a field's receiver unparenthesized: its read is at the field, where the loop's loan of it is
+                // (for_), `for (k, v) in &mut self.inner` of a map (multimap's retain))
+                let recv = |inner: &Expr| if matches!(inner, Expr::Field(..)) { inner.clone() } else { paren(inner) };
                 Some(match strip_paren(fe) {
-                    Expr::Ref(true, inner) => mcall(paren(inner), "iter_mut", vec![]),
-                    Expr::Ref(false, inner) => mcall(paren(inner), "iter", vec![]),
+                    Expr::Ref(true, inner) => mcall(recv(inner), "iter_mut", vec![]),
+                    Expr::Ref(false, inner) => mcall(recv(inner), "iter", vec![]),
                     e if adapters.is_empty() && matches!(input, Some(Ty::Ref(true, _))) => mcall(paren(e), "iter_mut", vec![]),
                     e if adapters.is_empty() && matches!(input, Some(Ty::Ref(false, _))) => mcall(paren(e), "iter", vec![]),
                     e => mcall(paren(e), "into_iter", vec![]),
