@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798320154690,
+  "lastUpdate": 1798320164444,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -630460,6 +630460,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/278fbd04676b82ae597cd8e5fefaef5030c27f55"
         },
         "date": 1798318983546,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "48aaac9ecafe5fa61cb489845230fe97a640ff34",
+          "message": "Reuse matching native instruction recordings within one compilation (#2893)\n\n* Avoid loading libgcc_s for each native Linux CLI invocation\n\n* Reuse matching native instruction recordings within one compilation",
+          "timestamp": "2026-12-27T05:59:15+09:00",
+          "tree_id": "86ff9284c69cb4115f1874f20d8df7f4f144f175",
+          "url": "https://github.com/mizchi/zust/commit/48aaac9ecafe5fa61cb489845230fe97a640ff34"
+        },
+        "date": 1798320162892,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
