@@ -226,6 +226,7 @@ impl FileIndex {
             name_ix: vec![],
             owner_ix: vec![],
             names: vec![],
+            retained: None,
             inactive: vec![],
             features: None,
         };
