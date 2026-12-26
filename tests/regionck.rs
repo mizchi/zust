@@ -24282,7 +24282,8 @@ fn part218_std_methods_and_impls_in_instances() {
         ("#![allow(dead_code, unused)]\nfn g() {\n    let _ = 1i8.neg();\n}\n", Some((3, "no method")), Some((3, "no method"))),
         ("#![allow(dead_code, unused)]\nfn g() {\n    let v = vec![1u8];\n    let _ = v.index(0);\n}\n", Some((4, "no method")), Some((4, "no method"))),
         ("#![allow(dead_code, unused)]\nuse std::ops::Neg;\nfn g() {\n    let _ = 1u8.neg();\n}\n", Some((4, "no method")), Some((4, "no method"))),
-        ("#![allow(dead_code, unused)]\nfn f<T: std::iter::FusedIterator>(_: T) {}\nfn call() {\n    f((0..3u8).step_by(2));\n}\n", Some((4, "FusedIterator")), Some((4, "FusedIterator"))),
+        // (std's StepBy is FusedIterator where its source is, as rustc 1.100's)
+        ("#![allow(dead_code, unused)]\nfn f<T: std::iter::FusedIterator>(_: T) {}\nfn call() {\n    f((0..3u8).step_by(2));\n}\n", None, None),
         ("#![allow(dead_code, unused)]\nfn g() {\n    let mut it = std::iter::from_fn(|| Some(1u8));\n    let _ = it.nth_back(0);\n}\n", Some((4, "no method")), Some((4, "no method"))),
         ("#![allow(dead_code, unused)]\nfn g() {\n    let mut x = 1u8;\n    x.add_assign(2);\n}\n", Some((4, "no method")), Some((4, "no method"))),
         ("#![allow(dead_code, unused)]\nfn f<T: Copy>(mut x: T, y: T) {\n    x.add_assign(y);\n}\nfn call() {\n    f(1u8, 2u8);\n}\n", Some((3, "no method")), Some((3, "no method"))),
@@ -27433,4 +27434,11 @@ impl Worker {
 }
 fn main() { Worker { sizes: Size(1) }.run(&[1]); }"#;
     errors_at(src, &[(13, "E0502")], "an explicit receiver lifetime keeps the getter borrowed");
+}
+
+#[test]
+fn variance_after_a_concrete_cycle_and_tuple_fields() {
+    let src = "struct Link(*const Link);\nstruct Pair<'a>((Link, u32), &'a u32);\nfn narrow<'a, 'b: 'a>(p: Pair<'b>) -> Pair<'a> {\n    p\n}\nfn main() {}\n";
+    assert_eq!(check(src), vec![]);
+    one_error(&src.replace(", &'a u32", ", *mut &'a u32"), 4);
 }

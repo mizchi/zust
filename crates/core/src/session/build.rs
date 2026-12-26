@@ -1755,6 +1755,37 @@ mod interface_hash_tests {
 
     const TEXT: &str = "pub mod c {\nmod a {\n    pub fn f(x: u32) -> u32 {\n        x + 1\n    }\n    pub fn g<T: Copy>(x: T) -> T {\n        x\n    }\n    pub struct S { pub v: u32 }\n    impl S {\n        pub fn get(&self) -> u32 {\n            self.v\n        }\n    }\n    impl<T> Tr for Vec<T> {\n        fn m(&self) -> u32 { 1 }\n    }\n    pub trait Tr {\n        fn m(&self) -> u32 { 0 }\n    }\n    pub(crate) fn h() -> u32 { 2 }\n    pub fn i() -> impl Copy { 3 }\n    #[inline]\n    pub fn j() -> u32 { 4 }\n    /// Doc (x).\n    pub fn d() -> u32 { 6 }\n    m! { fn k() -> u32 { 5 } }\n}\npub fn top() -> Option<u32> {\n    None\n}\n}\n";
 
+    #[test]
+    fn interface_functions_outlive_the_dependent_cache() {
+        let dir = std::env::temp_dir().join(format!("zust-fn-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("dep.fn-index");
+        let read = |src: &str, no_cache| {
+            let mut s = Session::new(Options { no_cache, ..Default::default() });
+            let fns = s.kept_fn_bodies(&dir, "dep", src, bodies::text_fp(src));
+            assert_eq!(fns, crate::stub::fn_bodies(src));
+            assert_eq!(s.kept_fn_bodies(&dir, "dep", src, bodies::text_fp(src)), fns);
+            assert!(s.used.is_empty());
+        };
+        read(TEXT, false);
+        let saved = std::fs::read(&file).unwrap();
+        read(TEXT, false);
+        let changed = TEXT.replace("x + 1", "x + 1000");
+        read(&changed, true);
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        read(&changed, false);
+        assert_ne!(std::fs::read(&file).unwrap(), saved);
+        let mut damaged = saved.clone();
+        damaged[4] ^= 1;
+        for bad in [&damaged[..], &saved[..10]] {
+            std::fs::write(&file, bad).unwrap();
+            read(TEXT, false);
+            assert_eq!(std::fs::read(&file).unwrap(), saved);
+        }
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
     /// An edit the hash does not see is one the flattened items' hash does not see either; the bodies of the fns
     /// that are not generic, in a module, an impl or at the top, are left out
     #[test]
@@ -2899,22 +2930,50 @@ impl Session {
         }
     }
 
-    /// A dependency interface text's fns (stub::fn_bodies), kept by the text's fingerprint (bodies::text_fp)
-    fn kept_fn_bodies(&mut self, t: &str, fp: Key) -> crate::stub::FnBodies {
+    /// The function locations of an interface belong to the dependency. Reachability
+    /// needs them before the dependent's build or check cache has been opened.
+    /// Share one record per interface between that pass and ws_source.
+    fn kept_fn_bodies(&mut self, out_dir: &std::path::Path, name: &str, t: &str, fp: Key) -> crate::stub::FnBodies {
+        if self.opts.no_cache {
+            return crate::stub::fn_bodies(t);
+        }
         let key = {
             let mut h = KeyHasher::new();
-            h.add("stub: fn bodies 2");
+            h.add(&self.cid);
+            h.add("stub: fn bodies 3");
             h.add(&fp);
             h.finish()
         };
-        if let Some(fns) = self.get(key).and_then(|b| crate::stub::fn_bodies_of(&b)) {
-            if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && fns != crate::stub::fn_bodies(t) {
+        let verify = |fns: &crate::stub::FnBodies| {
+            if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && *fns != crate::stub::fn_bodies(t) {
                 panic!("internal: the kept fn bodies of a dependency differ from its text's");
             }
+        };
+        if let Some(fns) = self.mem.get(&key).and_then(|b| crate::stub::fn_bodies_of(b)) {
+            verify(&fns);
+            return fns;
+        }
+        let path = out_dir.join(format!("{name}.fn-index").as_str());
+        if let Ok(mut data) = std::fs::read(path.as_path())
+            && let Some(n) = data.len().checked_sub(32)
+            && data[n..n + 16] == key.to_le_bytes()
+            && crate::key::text_key(&data[..n + 16]).to_le_bytes() == data[n + 16..]
+            && let Some(fns) = crate::stub::fn_bodies_of(&data[..n])
+        {
+            verify(&fns);
+            data.truncate(n);
+            self.mem.insert(key, data);
             return fns;
         }
         let fns = crate::stub::fn_bodies(t);
-        self.put(key, crate::stub::fn_bodies_bytes(&fns));
+        let mut data = crate::stub::fn_bodies_bytes(&fns);
+        let len = data.len();
+        data.extend_from_slice(&key.to_le_bytes());
+        let checksum = crate::key::text_key(&data);
+        data.extend_from_slice(&checksum.to_le_bytes());
+        let _ = crate::fsw::write(path.as_path(), &data);
+        data.truncate(len);
+        self.mem.insert(key, data);
         fns
     }
 
@@ -2922,7 +2981,7 @@ impl Session {
     /// the record leaves out all of those bodies, as ws_source leaves them out (reach_by_name then reads only the item's
     /// words outside them). A fn's place is the one it has in the whole text, as in the pruned text ws_source drops
     /// bodies in (stub::fns_after_prune). None where the record leaves out no body of any
-    fn sig_only_items(&mut self, crates: &[CrateSpec], deps: &[usize], texts: &[Option<(String, crate::srcmap::SrcMap)>],
+    fn sig_only_items(&mut self, out_dir: &std::path::Path, crates: &[CrateSpec], deps: &[usize], texts: &[Option<(String, crate::srcmap::SrcMap)>],
         dep_items: &[Option<Vec<crate::stub::StubItem>>], record: &bodies::BodyRecord) -> Option<Vec<Vec<bool>>> {
         let mut any = false;
         let mut out = Vec::with_capacity(deps.len());
@@ -2932,7 +2991,7 @@ impl Session {
             let t = &texts[j].as_ref().unwrap().0;
             let fp = bodies::text_fp(t);
             if let Some(set) = record.places(&crates[j].name, fp) {
-                let fns = self.kept_fn_bodies(t, fp);
+                let fns = self.kept_fn_bodies(out_dir, &crates[j].name, t, fp);
                 for (k, it) in items.iter().enumerate() {
                     let from = fns.partition_point(|f| f.at < it.start);
                     let inside = fns[from..].iter().take_while(|f| f.at < it.end).filter_map(|f| f.body.map(|b| (f.line, f.ord, b)));
@@ -3164,6 +3223,25 @@ struct ReachWords {
     glob: bool,
 }
 
+#[cfg(test)]
+#[test]
+fn reach_word_additions_require_absence_and_unchanged_glob() {
+    let mut known = ReachWords::default();
+    known.words.insert("run".to_string(), 1);
+    let mut now = known.clone();
+    now.words.insert("label".to_string(), 2);
+    let absent = |word: &str| !"pub fn run() {}".contains(word);
+    assert!(known.additions_are_local(&now, absent));
+    now.glob = true;
+    assert!(!known.additions_are_local(&now, absent));
+    now.glob = false;
+    now.words.insert("run".to_string(), 3);
+    assert!(!known.additions_are_local(&now, absent));
+    now.words.remove("run");
+    now.words.insert("new_method".to_string(), 4);
+    assert!(!known.additions_are_local(&now, |w| !"fn new_method() {}".contains(w)));
+}
+
 impl ReachWords {
     /// own's words (c's own text, its dependencies deps)
     fn of(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec]) -> ReachWords {
@@ -3202,6 +3280,21 @@ impl ReachWords {
     /// from more words)
     fn covers(&self, other: &ReachWords) -> bool {
         (self.glob || !other.glob) && other.words.iter().all(|(w, &m)| self.words.get(w).is_some_and(|&x| x & m == m))
+    }
+
+    /// The extra words of a small edit cannot activate an item or trait
+    /// if none occurs in the dependency interfaces. All identifier keys
+    /// in stub::items come from those texts (a synthetic glob key starts
+    /// with '*'). A substring hit is inconclusive, so recompute as usual.
+    fn additions_are_local(&self, other: &ReachWords, mut absent: impl FnMut(&str) -> bool) -> bool {
+        if other.glob && !self.glob { return false; }
+        let mut probes = 0;
+        for (word, &mask) in &other.words {
+            if self.words.get(word).is_some_and(|&old| old & mask == mask) { continue; }
+            probes += 1;
+            if probes > 8 || word == "impl" || !absent(word) { return false; }
+        }
+        true
     }
 
     fn extend(&mut self, other: &ReachWords) {
@@ -4392,12 +4485,16 @@ impl DependencyDiagnostics<'_> {
 /// be invoked as an attribute or tool path. Limit this check to direct
 /// root imports and skip nested items and macro input token trees.
 fn imported_attribute_error(source: &str, dependency: &str, lib: &str) -> Option<String> {
-    if !["ignore as", "inline as", "rustfmt as", "clippy as"].iter().any(|s| dependency.contains(s))
-    {
+    // The four possible re-exports share a suffix. Search the interface
+    // once, and still validate every candidate on tokens below.
+    if !memchr::memmem::find_iter(dependency.as_bytes(), b" as").any(|at| {
+        let head = &dependency[..at];
+        head.ends_with("ignore") || head.ends_with("inline") || head.ends_with("rustfmt") || head.ends_with("clippy")
+    }) {
         return None;
     }
     fn root_tokens(text: &str) -> Vec<(usize, &str)> {
-        let tokens = crate::lexer::tokenize(text.as_bytes());
+        let tokens = crate::lexer::tokenize_shared(text.as_bytes());
         let ends = delimiter_ends(text.as_bytes(), &tokens);
         let mut result = Vec::new();
         let mut i = 0;
@@ -4638,10 +4735,23 @@ impl Session {
         self.ctx = CrateCtx { map: map.clone(), standalone_path: true, ..Default::default() };
         // (with one file, locations stay as `line:col:` (the caller adds the file name); so do the root file's in a
         // crate of one module whose other files are what `include!` put in)
-        if !self.opts.no_cache && !map.volatile && map.inputs.len() == 1 && src.len() >= 128 * 1024 {
-            let mut path = output.as_os_str().to_owned();
-            path.push(".front");
-            self.sel.flat_path = Some((path.into(), self.cid));
+        if !self.opts.no_cache && !map.volatile && map.inputs.len() == 1 {
+            if src.len() >= 128 * 1024 {
+                let mut path = output.as_os_str().to_owned();
+                path.push(".front");
+                self.sel.flat_path = Some((path.into(), self.cid));
+            }
+            // A body edit in a large standalone crate can reuse the same
+            // signatures and layouts as a workspace build. Keep one slot
+            // alongside the output, and still check the edited bodies.
+            if src.len() >= 64 * 1024 && std::env::var_os("ZUSTC_NO_PROG_CACHE").is_none() {
+                let mut path = output.as_os_str().to_owned();
+                path.push(".prog");
+                let path = std::path::PathBuf::from(path);
+                if path != root && (!path.exists() || program_key(&path).is_some()) {
+                    self.prog_path = Some(path);
+                }
+            }
         }
         let r = self.build(&src, output).map_err(|e| {
             if map.files.len() == 1 {
@@ -4653,6 +4763,11 @@ impl Session {
                 _ => e,
             }
         });
+        self.prog_path = None;
+        self.prog_used = None;
+        if let Some((path, key, prog)) = self.prog_write.take() {
+            let _ = crate::fsw::write(&path, encode_program(key, &prog));
+        }
         self.drop_ctx();
         self.finish_writes();
         self.last_map = Some(map);
@@ -4674,6 +4789,7 @@ impl Session {
     /// (pruned to what it reaches), with self.ctx set for it
     fn ws_source(
         &mut self,
+        out_dir: &std::path::Path,
         crates: &[CrateSpec],
         loaded: &[Option<(String, crate::srcmap::SrcMap)>],
         dep_loaded: &[Option<(String, crate::srcmap::SrcMap)>],
@@ -4742,7 +4858,7 @@ impl Session {
             let t: &str = match (fp, drop) {
                 (Some(fp), Some(rec)) => {
                     // (the text's fns, kept by its fingerprint: a dependency's text is the last build's)
-                    let fns0 = self.kept_fn_bodies(t0, fp);
+                    let fns0 = self.kept_fn_bodies(out_dir, &crates[j].name, t0, fp);
                     let fns = crate::stub::fns_after_prune(&fns0, t0, &cuts);
                     if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() {
                         let read: Vec<(u32, Option<(usize, usize)>)> = crate::stub::fn_bodies(t).iter().map(|f| (f.line, f.body.map(|b| (b.0, b.1)))).collect();
@@ -4848,6 +4964,9 @@ impl Session {
             test_harness: c.test,
             // (only on the lines of the expanded text: an expansion keeps a call's lines)
             written: self.ws_written.get(i).cloned().flatten().filter(|w| n_lines(w) == own_lines - 1),
+            editable_deps: deps.iter().enumerate().filter_map(|(k, &j)| {
+                (!crates[j].shared && !crates[j].cap_lints).then_some((ranges[k].0, ranges[k].1))
+            }).collect(),
             dep_ranges: ranges,
             dep_editions,
             standalone_path: false,
@@ -4974,7 +5093,7 @@ impl Session {
         // (the reach without the bodies left out (Reach::part) with them; the whole one without)
         let full = (prune.0, prune.1.map(|(full, _)| full));
         let part = (prune.0, prune.1.map(|(full, part)| if record.is_some() { part.unwrap_or(full) } else { full }));
-        let mut src = self.ws_source(crates, loaded, dep_loaded, part, i, deps, record.as_ref());
+        let mut src = self.ws_source(out_dir, crates, loaded, dep_loaded, part, i, deps, record.as_ref());
         // (record_types: this crate's records, not another's of the same fns' names)
         let name = &crates[i].name;
         if self.record_types {
@@ -5001,7 +5120,7 @@ impl Session {
                     needed.add_keeps(&rec.needed(Some(d.line).filter(|&l| l > 0), None, &self.ctx.deps, &self.ctx.dep_ranges, &self.ctx.dep_fns));
                 }
             }
-            src = self.ws_source(crates, loaded, dep_loaded, full, i, deps, None);
+            src = self.ws_source(out_dir, crates, loaded, dep_loaded, full, i, deps, None);
             diags = self.check(&src);
             let own_lines = self.ctx.own_lines as usize;
             if !self.opts.no_cache && !needed.deps.is_empty()
@@ -5133,7 +5252,7 @@ impl Session {
         let (a, obj) = loop {
             // (the reach without the bodies left out (Reach::part) with them; the whole one with every body)
             let reach = prune.1.map(|(full, part)| if drop.is_some_and(|d| std::ptr::eq(d, &all)) || record.is_none() { full } else { part.unwrap_or(full) });
-            let src = self.ws_source(crates, loaded, dep_loaded, (prune.0, reach), i, deps, drop);
+            let src = self.ws_source(out_dir, crates, loaded, dep_loaded, (prune.0, reach), i, deps, drop);
             let dropped = self.ctx.bodies_dropped;
             // (an error: at the combined source's line, and as it is shown)
             let res = (|| {
@@ -5644,7 +5763,6 @@ impl Session {
             h.add(&(c.lib as u8));
             h.add(&cfg_keys[i]);
             let (_, map) = loaded[i].as_mut().unwrap();
-            h.add(&text_keys[i]);
             // (the lines of included code: `line!()` and the locations after an `include!` follow them, also where the
             //  text does not change: `include!(\n"g.rs"\n)` in place of `include!("g.rs")`)
             if !map.included_code.is_empty() {
@@ -5680,12 +5798,18 @@ impl Session {
                     h.add(portable_display(f, out_s));
                 }
             }
-            let mut fp = key_hex(h.finish());
             let alternate = !c.lib && !c.shared && !deps.is_empty() && !wasm && !checking && !self.opts.no_cache;
-            if alternate {
-                // Only rotate the alternate object on dependency edits.
-                fp.push_str(&key_hex(text_keys[i]));
-            }
+            let fingerprint = |text_key: Key| {
+                let mut h = h.clone();
+                h.add(&text_key);
+                let mut fp = key_hex(h.finish());
+                if alternate {
+                    // Only rotate the alternate object on dependency edits.
+                    fp.push_str(&key_hex(text_key));
+                }
+                fp
+            };
+            let fp = fingerprint(text_keys[i]);
             let fp_path = out_dir.join(format!("{}.fp", c.name).as_str());
             let op = out_dir.join(format!("{}.o", c.name).as_str());
             // Editors need type records and must still run the check.
@@ -5729,6 +5853,25 @@ impl Session {
                 } else {
                     return Err(e);
                 }
+            }
+            // If the previously compiled text was exactly its input and the
+            // coarse fingerprint still covers all other inputs, the editable
+            // slot needs no expansion or reachability pass. Discard fp2:
+            // the next dependency change must compute a new precise key.
+            if alternate && !self.opts.opt && !c.test && prior.is_some()
+                && !deps.iter().any(|&j| crates[j].proc_macro.is_some())
+                && let Some((own, map)) = &loaded[i]
+                && !map.volatile && map.inputs.len() == 1 && map.included_code.is_empty() && map.externs.is_empty()
+                && own.len() <= 256 * 1024 && own.contains("print")
+                && messages::update(&op, own, &fp, None, |old| fingerprint(crate::key::text_key(old.as_bytes()))).is_some()
+            {
+                if self.opts.time {
+                    eprintln!("  {:<12} updated message data before expansion", c.name);
+                }
+                changed[i] = true;
+                rep.objects_written += 1;
+                rep.crates.push((c.name.clone(), BuildReport::default()));
+                continue;
             }
             if alternate && let Some(old) = prior
                 && old.len() == fp.len() && old.ends_with(&key_hex(text_keys[i]))
@@ -6537,13 +6680,19 @@ impl Session {
                     Some(kept) => kept.filter(|(k, _, _)| k == key).map(|(_, words, reach)| (words, reach)),
                     None => read_reach(reach_file.as_path(), key, &deps),
                 });
-                let (words, mut kept) = match stored {
-                    Some((words, kept)) if words.covers(&cur) => (words, Some(kept)),
-                    Some((mut words, _)) if words.beyond(&cur) <= 256 => {
+                let (words, mut kept, extended) = match stored {
+                    Some((words, kept)) if words.covers(&cur) => (words, Some(kept), false),
+                    Some((mut words, previous)) if words.beyond(&cur) <= 256 => {
+                        let local = words.additions_are_local(&cur, |word| {
+                            let find = memchr::memmem::Finder::new(word.as_bytes());
+                            deps.iter().all(|&j| dep_v[j].as_ref().is_some_and(|(t, _)| find.find(t.as_bytes()).is_none()))
+                        });
+                        // Keep the same accumulated words and eviction policy
+                        // as a full recomputation, including for verification.
                         words.extend(&cur);
-                        (words, None)
+                        (words, local.then_some(previous), local)
                     }
-                    _ => (cur, None),
+                    _ => (cur, None, false),
                 };
                 for full in [false, true] {
                     let full = full || kept.is_none() || verify_reach;
@@ -6572,7 +6721,7 @@ impl Session {
                             if checking {
                                 rec = rec.with_kept(&bodies::BodyRecord::read(keeps_path.as_path()));
                             }
-                            self.sig_only_items(crates, &deps, &dep_v, &dep_items, &rec)
+                            self.sig_only_items(out_dir, crates, &deps, &dep_v, &dep_items, &rec)
                         }
                         _ => None,
                     };
@@ -6598,7 +6747,7 @@ impl Session {
                 if verify_reach && kept.as_ref().is_some_and(|k| *k != reach) {
                     panic!("internal: the kept reach of crate `{}` differs from its own", crates[i].name);
                 }
-                if kept.is_none() && let Some(key) = &reach_key {
+                if (kept.is_none() || extended) && let Some(key) = &reach_key {
                     write_reach(reach_file.as_path(), key, &words, &deps, &reach);
                 }
                 let reached: Vec<(usize, usize)> = reach.full.iter().map(|&(j, k, _)| (j, k)).collect();
@@ -6623,7 +6772,7 @@ impl Session {
                 }
                 if !self.opts.no_cache && !checking && !self.opts.opt && !wasm && !crates[i].lib
                     && !crates[i].shared && !own_map.volatile && own.len() <= 256 * 1024 && own.contains("print")
-                    && messages::update(&op, own, &fp, &fp2, |old| {
+                    && messages::update(&op, own, &fp, Some(&fp2), |old| {
                         self.precise_fp(&crates[i], old, own_map, &deps, crates, &loaded, &dep_v, &reach.full, paths[i], out_s)
                     }).is_some()
                 {
@@ -6807,6 +6956,10 @@ impl Session {
                     ready.push((WorkspaceJob::Compile(k), all_deps(i)));
                 }
             }
+            // For short builds, let the second batch inherit the entire first
+            // batch's cache. With more work, refill slots as workers finish.
+            // Keep result slots in their original order for diagnostics.
+            let refill = pipelined || stale.len() > par.saturating_mul(2);
             let mut builds = 0..stale.len();
             let mut kids = Vec::new();
             let mut failed = None;
@@ -6885,10 +7038,9 @@ impl Session {
                     kids.push((job, pid, fds[0]));
                 }
                 if kids.is_empty() { break; }
-                // Keep the normal build's batch boundaries and cache sharing.
-                let count = if pipelined { 1 } else { kids.len() };
+                let count = if refill { 1 } else { kids.len() };
                 for _ in 0..count {
-                    let at = if pipelined && kids.len() > 1 { ready_worker(&kids) } else { 0 };
+                    let at = if refill && kids.len() > 1 { ready_worker(&kids) } else { 0 };
                     let (job, pid, fd) = kids.remove(at);
                     let d = read_all(fd);
                     unsafe { c_close(fd) };

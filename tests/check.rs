@@ -22790,6 +22790,22 @@ fn conflicting_borrows_in_one_value_fail_where_rustc_does() {
 }
 
 #[test]
+fn closure_returning_a_reexported_format_does_not_lend_its_capture() {
+    let source = r#"
+mod helpers { pub use std::format; }
+struct Tag<'a> { name: &'a str }
+fn fail<'a>(value: &'a str) -> Result<&'a str, String> {
+    let import = Tag { name: value };
+    let err = || { return Err(crate::helpers::format!("failure {}", import.name)) };
+    err()
+}
+fn main() { assert_eq!(fail("z").unwrap_err(), "failure z"); }
+"#;
+    let diagnostics = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+}
+
+#[test]
 fn local_closure_calls_returned_fail_where_rustc_does() {
     // (a local closure's call returned (`let f = || &s; f()`), as the fn's value or in it: what the closure holds of the
     // fn's locals is returned, as with `let r = f(); r` (tests/probe/closure_call_results_returned.rs has the calls that

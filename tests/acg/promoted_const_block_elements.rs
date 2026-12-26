@@ -21,8 +21,8 @@ impl Mode {
     const READ: Self = Self(1);
     const WRITE: Self = Self(2);
     const LIST: &'static [Entry<Mode>] = &[
-        item!("read", Mode::READ),
-        item!("write", Mode::WRITE),
+        item!("read", Self::READ),
+        item!("write", Self::WRITE),
     ];
 }
 

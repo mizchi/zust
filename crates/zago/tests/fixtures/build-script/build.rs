@@ -1,6 +1,5 @@
 use std::env;
 use std::fs;
-use std::io::Read;
 use std::path::PathBuf;
 
 fn main() {
@@ -15,9 +14,8 @@ fn main() {
     let feats: Vec<String> = env::vars().map(|(k, _)| k).filter(|k| k.starts_with("CARGO_FEATURE_")).collect();
     println!("cargo:rustc-env=FEATS={}", feats.join(","));
     println!("cargo:rustc-env=CFG_ARCH={} {} {}", env::var("CARGO_CFG_TARGET_ARCH").unwrap(), env::var("CARGO_CFG_TARGET_OS").unwrap(), env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap());
-    // (a byte slice's Read::chain, which zustc does not compile: `--build-script-compiler auto` takes rustc here)
-    let mut joined = String::new();
-    (&b"a"[..]).chain(&b"b"[..]).read_to_string(&mut joined).unwrap();
-    assert_eq!(joined, "ab");
+    // (a CString indexed by a range, which zustc does not compile: `--build-script-compiler auto` takes rustc here)
+    let c = std::ffi::CString::new("ab").unwrap();
+    assert_eq!(c[..].to_bytes(), b"ab");
     println!("cargo:rerun-if-changed=build.rs");
 }

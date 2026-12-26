@@ -1,0 +1,19 @@
+Lines { buf: [97, 10, 98, 13, 10, 99] }
+["a", "b", "c"]
+Bytes { inner: [120, 121] }
+[120, 121]
+Chain { first: [97, 98], second: [99, 100], done_first: false }
+abcd ([], [])
+[49, 50, 51] ([], [])
+[0, 1, 9, 4, 5]
+5
+ready Some("ready")
+[]
+7 Some(7)
+Conf { n: 0 } 0
+0 ""
+"" 0
+""
+"hi" "hi"
+NulError(1, [97, 0, 98]) 1
+"a" "b" "c" 

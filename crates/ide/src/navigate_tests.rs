@@ -1303,3 +1303,43 @@ fn prefix_ops_ranges_cfg_names_and_macro_calls() {
     // (the test of `#[cfg(test)]` does not point to fn test)
     assert!(definition(&ws, 0, at(src, "test)]", 0)).is_empty());
 }
+
+#[test]
+fn position_index_tracks_nested_items_and_cfg() {
+    let src = r#"#[cfg(feature = "x")]
+fn conditional() {}
+mod a { struct Foo; impl Foo { fn f<T>(&self, t: T) { fn g() {} g(); } } }
+fn tail() {}
+"#;
+    let mut f = FileIndex::new(src.into(), vec![]);
+    for pass in 0..2 {
+        for at in 0..=src.len() {
+            let expected = f.defs.iter().enumerate()
+                .filter(|(_, d)| d.item_start <= at && at < d.item_end)
+                .map(|(i, _)| i).collect::<Vec<_>>();
+            let mut actual = f.enclosing(at).map(|(i, _)| i).collect::<Vec<_>>();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "at {at}");
+            let first = f.defs.iter().find(|d| d.start == at && d.kind != SymKind::Impl);
+            assert_eq!(f.name_at(at).map(|d| &d.name), first.map(|d| &d.name));
+        }
+        assert_eq!(f.name_at(at(src, "conditional", 0)).is_some(), pass == 0);
+        if pass == 0 {
+            f.apply_cfg(vec![]);
+        }
+    }
+    f.make_slim();
+    assert!(f.positions.get().is_none());
+}
+
+#[test]
+fn repeated_item_lookup_respects_modules_imports_and_generics() {
+    let src = "struct Foo; fn f(_: Foo, _: Foo) {} mod inner { struct Foo; fn g(_: Foo) {} }
+        use inner::Foo as Alias; fn other<Foo>(_: Foo) {} fn h(_: Foo) {}";
+    let f = FileIndex::new(src.into(), vec![]);
+    let mut last = LastItem::default();
+    for (p, _) in src.match_indices("Foo") {
+        let cached = def_at_in(&[&f], 0, p, Some(&mut last));
+        assert_eq!(cached, def_at(&[&f], 0, p), "at {p}");
+    }
+}

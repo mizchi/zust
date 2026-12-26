@@ -1,0 +1,20 @@
+Components([RootDir, Normal("tmp"), Normal("a"), Normal("b")])
+Components(
+    [
+        Normal(
+            "tmp",
+        ),
+        Normal(
+            "a",
+        ),
+    ],
+)
+Components([CurDir, Normal("x"), ParentDir])
+Iter(["/", "tmp", "a"])
+Iter(["a", "b"])
+true false true
+Less Greater Some(Equal)
+Less true
+["/a", "a", "a/c", "b"]
+Ancestors { next: Some("/tmp/a") }
+Ancestors { next: None }

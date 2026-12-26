@@ -920,8 +920,10 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
     let mut scopes_at = 0;
     let mut i = 0;
     while i < toks.len() {
+        // (the token's text, read once: the checks below compare it many times, before i moves)
+        let ti = t(i);
         // `cfg!(p)` → `true` / `false`
-        if t(i) == b"cfg" && t(i + 1) == b"!" && is_open(t(i + 2)) {
+        if ti == b"cfg" && t(i + 1) == b"!" && is_open(t(i + 2)) {
             let close = matching(s, &toks, i + 2);
             // (`cfg!(version(..))` is unstable: left for acg, which says so (E0658))
             if (i + 3..close).any(|k| t(k) == b"version" && t(k + 1) == b"(") {
@@ -943,21 +945,21 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         // std's formatting macros (`println!("{}", cfg!(unix))`) are not expanded later, so their insides are evaluated too
         // (and `thread_local!`'s, statics written as items: a cfg'd field of an initializer's struct literal, tokio's
         //  `static CONTEXT: Context = const { Context { #[cfg(feature = "rt")] thread_id: .., .. } }`)
-        if toks[i].0 == 0 && t(i) != b"cfg" && t(i) != b"thread_local" && t(i + 1) == b"!" && !format_like(t(i)) {
+        if toks[i].0 == 0 && ti != b"cfg" && ti != b"thread_local" && t(i + 1) == b"!" && !format_like(ti) {
             // In a condition or after a control-flow keyword, `!` can negate a group of ordinary code.
-            if matches!(t(i), b"if" | b"while" | b"match" | b"in" | b"return" | b"break")
+            if matches!(ti, b"if" | b"while" | b"match" | b"in" | b"return" | b"break")
                 && !s[..toks[i].1].ends_with(b"r#")
             {
                 i += 1;
                 continue;
             }
-            *env |= matches!(t(i), b"env" | b"option_env");
+            *env |= matches!(ti, b"env" | b"option_env");
             let g = if t(i + 2) == b"(" || t(i + 2) == b"[" || t(i + 2) == b"{" {
                 Some(i + 2)
             // (`macro_rules! name { .. }`, or `( .. );` / `[ .. ];` (litemap's `litemap_impl!(..)` with a `#[cfg($cfg)]`
             // struct); not `if !done { .. }`, whose block is code: aho-corasick's `if !cfg!(..) { debug!(..); }` keeps a
             // `#[cfg(feature = "logging")]` from its expansion until it is stripped)
-            } else if t(i) == b"macro_rules" && toks.get(i + 2).is_some_and(|x| x.0 == 0) && is_open(t(i + 3)) {
+            } else if ti == b"macro_rules" && toks.get(i + 2).is_some_and(|x| x.0 == 0) && is_open(t(i + 3)) {
                 Some(i + 3)
             } else {
                 None
@@ -967,14 +969,14 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 // (`include!(concat!(env!("OUT_DIR"), ..))`, `env!($k)` in a macro_rules! body)
                 *env = *env || (end < toks.len() && crate::macros::may_use_env(&src[toks[g].1..toks[end].2]));
                 // (also in the arguments of a std macro that takes expressions: `println!(cfg_select! { .. })`)
-                *select |= t(i) == b"cfg_select"
-                    || (expr_macro(t(i)) && end < toks.len() && src[toks[g].1..toks[end].2].contains("cfg_select"));
+                *select |= ti == b"cfg_select"
+                    || (expr_macro(ti) && end < toks.len() && src[toks[g].1..toks[end].2].contains("cfg_select"));
                 i = end + 1;
                 continue;
             }
         }
         // `extern crate x [as y];`
-        if t(i) == b"extern" && t(i + 1) == b"crate"
+        if ti == b"extern" && t(i + 1) == b"crate"
             && let Some((name, alias, e)) = extern_crate_names(s, &toks, i)
         {
             externs.push((toks[i].1, toks[e].2));
@@ -1010,7 +1012,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         }
         // An attribute in a use tree is a syntax error. Validate it as
         // written, before cfg stripping can remove the attribute or leaf.
-        if t(i) == b"use" && t(i + 1) != b"<" && !s[..toks[i].1].ends_with(b"r#") {
+        if ti == b"use" && t(i + 1) != b"<" && !s[..toks[i].1].ends_with(b"r#") {
             let attr = (i + 1..toks.len()).take_while(|&k| {
                 toks[k].0 == 0 || matches!(t(k), b":" | b"{" | b"}" | b"," | b"*" | b"#")
             }).find(|&k| t(k) == b"#" && (t(k + 1) == b"[" || t(k + 1) == b"!" && t(k + 2) == b"["));
@@ -1023,7 +1025,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 continue;
             }
         }
-        if t(i) != b"#" {
+        if ti != b"#" {
             i += 1;
             continue;
         }

@@ -2452,6 +2452,13 @@ fn const_record_of(prog: &Program, e: &Expr, depth: u32) -> R<Expr> {
     }
 }
 
+/// Evaluate a promoted array in its enclosing impl. Bind the caller's
+/// `Self` before inlining a constructor whose own `Self` can be different.
+pub fn eval_impl_array(prog: &Program, e: &Expr, ty: Ty, owner: u32) -> R<DataVal> {
+    let name = &prog.structs[prog.base_of(owner) as usize].name;
+    eval(prog, &self_named(e, name), ty)
+}
+
 /// e with the `Self` a path of it begins with (`Self::PLAIN`, `Self(1)`, `Self { .. }`) named `name`
 fn self_named(e: &Expr, name: &str) -> Expr {
     let path = |p: &Path| {
@@ -2473,6 +2480,8 @@ fn self_named(e: &Expr, name: &str) -> Expr {
             Expr::MethodCall(r(x), m.clone(), types.clone(), args.iter().map(|a| self_named(a, name)).collect(), *span)
         }
         Expr::Struct(p, fields, None) => Expr::Struct(path(p), fields.iter().map(|(n, x)| (n.clone(), self_named(x, name))).collect(), None),
+        Expr::Array(xs) => Expr::Array(xs.iter().map(|x| self_named(x, name)).collect()),
+        Expr::Block(None, false, b) if let [crate::parse::Stmt::Expr(tail, false)] = b.stmts.as_slice() => self_named(tail, name),
         Expr::Tuple(xs) => Expr::Tuple(xs.iter().map(|x| self_named(x, name)).collect()),
         _ => e.clone(),
     }

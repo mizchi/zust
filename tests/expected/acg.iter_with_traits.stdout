@@ -1,0 +1,19 @@
+3
+4
+[5, 5]
+OnceWith(Some(_)) 1
+Some("made")
+OnceWith(None) 0
+[1]
+RepeatWith { .. }
+RepeatWith { .. }
+"xx"
+"x"
+[1, 1, 1]
+FromFn
+[2, 1, 0] [2, 1, 0]
+[1, 3, 5]
+has a Drop impl
+has a Drop impl
+has a Drop impl
+has a Drop impl

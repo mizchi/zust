@@ -1,0 +1,8 @@
+Read BufRead
+abcd
+"x"
+"yz"
+2 [49, 50]
+2 [51, 52]
+[] []
+Repeat { .. } "zzzz"

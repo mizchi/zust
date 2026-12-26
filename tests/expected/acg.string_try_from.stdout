@@ -1,0 +1,6 @@
+TryFrom
+TryFrom
+Ok("hi")
+Err([255, 97])
+Ok("tea")
+ok

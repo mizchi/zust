@@ -1194,6 +1194,9 @@ fn infer_block(
             Some(t @ Ty::Struct(sid)) if s.prog.struct_item.get(s.prog.base_of(sid) as usize).is_some_and(|&i| i < s.prog.prelude_from) => {
                 s.prog.assoc_of(t, "Error")
             }
+            // (into one of std's types by the prelude's impl of std's, `CString::new(t)?.try_into()` into a String:
+            // that impl's error, where one impl converts the two)
+            Some(t @ Ty::Struct(_)) => s.resolve(source).and_then(|src| s.prog.std_try_into_via_try_from(src, t)).map(|(_, _, error)| error),
             _ => None,
         };
         let known = s.known(own.unwrap_or(Ty::Struct(int_error)));

@@ -76,11 +76,35 @@ fn edit<'a>(old: &'a str, new: &'a str) -> Option<(u32, &'a str, &'a str)> {
     Some((line, a, b))
 }
 
+/// The coarse fingerprint checks the source *before* expansion. Only
+/// consider a direct call of a built-in macro here. User macro dispatch
+/// can depend on the exact spelling of a literal.
+fn direct_calls(src: &str) -> bool {
+    let toks = crate::lexer::tokenize(src.as_bytes());
+    let mut prev = "";
+    let mut qualified = false;
+    let mut importing = false;
+    for &(_, a, b) in &toks {
+        let word = src[a..b].strip_prefix("r#").unwrap_or(&src[a..b]);
+        match word {
+            "macro_rules" | "macro" | "macro_use" | "macro_export" | "extern" | "#" => return false,
+            "use" => importing = true,
+            ";" => importing = false,
+            "*" | "print" | "println" | "eprint" | "eprintln" | "vec" if importing => return false,
+            "!" if qualified || !matches!(prev, "print" | "println" | "eprint" | "eprintln" | "vec") => return false,
+            _ => {}
+        }
+        qualified = matches!(prev, ":" | "::");
+        prev = word;
+    }
+    true
+}
+
 pub(super) fn update(
     op: &Path,
     src: &str,
     fp: &str,
-    fp2: &str,
+    fp2: Option<&str>,
     fingerprint: impl FnOnce(&str) -> String,
 ) -> Option<()> {
     let b = std::fs::read(op.with_extension("messages")).ok()?;
@@ -99,8 +123,14 @@ pub(super) fn update(
     let at = matches.next()?.1;
     if matches.next().is_some()
         || std::fs::read_to_string(op.with_extension("fp")).ok()? != prior
-        || std::fs::read_to_string(op.with_extension("fp2")).ok()? != fingerprint(old)
     {
+        return None;
+    }
+    if fp2.is_some() {
+        if std::fs::read_to_string(op.with_extension("fp2")).ok()? != fingerprint(old) {
+            return None;
+        }
+    } else if fingerprint(old) != prior || !direct_calls(src) {
         return None;
     }
     let mut object = std::fs::read(op).ok()?;
@@ -115,10 +145,32 @@ pub(super) fn update(
     }
     data.copy_from_slice(&to);
     // Never leave an old fingerprint vouching for a replaced object.
-    std::fs::remove_file(op.with_extension("fp2")).ok()?;
+    if let Err(e) = std::fs::remove_file(op.with_extension("fp2"))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return None;
+    }
     std::fs::remove_file(op.with_extension("fp")).ok()?;
     crate::fsw::replace(op.with_extension("obj-tmp"), op, &object).ok()?;
     save(op, fp, src, &slots, &object);
-    crate::fsw::write(op.with_extension("fp2"), fp2).ok()?;
+    if let Some(precise) = fp2 {
+        crate::fsw::write(op.with_extension("fp2"), precise).ok()?;
+    }
     crate::fsw::write(op.with_extension("fp"), fp).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::direct_calls;
+
+    #[test]
+    fn only_unambiguous_builtin_calls_can_skip_expansion() {
+        assert!(direct_calls(r#"use dep::Foo; fn main() { println!("ok"); }"#));
+        for head in ["use dep::*;", "use dep::log as println;", "use dep::r#println;",
+                     "use dep::{r#vec};", "#[macro_use] extern crate dep;", "macro_rules! println {}"] {
+            assert!(!direct_calls(&format!(r#"{head} fn main() {{ println!("ok"); }}"#)), "{head}");
+        }
+        assert!(!direct_calls(r#"dep::println!("ok");"#));
+        assert!(!direct_calls(r#"wrapper! { println!("ok"); }"#));
+    }
 }
