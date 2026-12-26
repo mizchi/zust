@@ -208,6 +208,7 @@ fn analysis(r: &mut PRd<'_>, opts: &Options, edit: &Change<'_>) -> Option<Analys
     }
     if prelude_line0 > 0 { prelude_line0 += lines; }
     Some(Analysis {
+        lowerings: Default::default(),
         doc_table: Default::default(), archive: false, late_err: None, item_region_errors: vec![], iface_fp: 0, src, hoist_marks: vec![],
         macro_spans, macro_spans_key: 0, items, item_cols, prog, trait_import_scope_key: None,
         trait_scope_item_base: None, blanket_scope_cache: None, trait_scope_names: Default::default(),

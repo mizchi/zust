@@ -2505,8 +2505,8 @@ pub(crate) fn addr_taken(b: &crate::parse::Block, mut_methods: &crate::fxhash::F
         crate::ast_closure::each_child_pub(e, &mut |c| visit(c, out, mm));
     }
     let mut out = HashSet::default();
-    let blk = Expr::Block(None, false, b.clone());
-    visit(&blk, &mut out, mut_methods);
+    ref_lets(b, &mut out);
+    crate::ast_closure::block_exprs(b, &mut |e| visit(e, &mut out, mut_methods));
     out
 }
 

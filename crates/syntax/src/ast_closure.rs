@@ -328,7 +328,8 @@ fn each_child(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-fn block_exprs(b: &Block, f: &mut dyn FnMut(&Expr)) {
+/// Visit a block's expressions in the same order as the children of Expr::Block.
+pub fn block_exprs(b: &Block, f: &mut dyn FnMut(&Expr)) {
     for s in &b.stmts {
         match s {
             Stmt::Let(_, _, init, els, ..) => {
