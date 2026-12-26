@@ -252,3 +252,47 @@ fn successful_check_reuses_only_identical_self_contained_inputs() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+/// Exercise the metadata shortcut, including timestamps outside the
+/// racy-write window and a damaged slot with its witness still in place.
+#[test]
+fn check_stamp_tracks_source_flags_environment_and_cache() {
+    let dir = scratch("check-stamp");
+    let source = dir.join("a.rs");
+    let check = || cli(&dir, &["check", "--time", "a.rs"]);
+    let stamp = dir.join("cache/zust/check-stamps");
+    let entry = |p| fs::read_dir(p).unwrap().next().unwrap().unwrap().path();
+    let hit = |out: &Output| String::from_utf8_lossy(&out.stderr).contains("fresh (unchanged check input)");
+    fs::write(&source, "#[cfg(bad)] fn bad() { let _: u8 = false; } fn main() {}").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    assert!(check().status.success());
+    assert!(hit(&check()));
+    let witness = entry(stamp);
+    assert_eq!(fs::metadata(&witness).unwrap().len(), 16);
+    let slot = entry(dir.join("cache/zust/check"));
+    fs::write(&slot, b"bad header").unwrap();
+    let rebuilt = check();
+    assert!(rebuilt.status.success() && !hit(&rebuilt));
+    assert!(fs::metadata(&slot).unwrap().len() > 10);
+    fs::write(&witness, b"bad").unwrap();
+    assert!(check().status.success());
+    assert_eq!(fs::metadata(&witness).unwrap().len(), 16);
+    assert!(!cli(&dir, &["check", "--time", "--cfg", "bad", "a.rs"]).status.success());
+    for name in ["ZUSTC_NO_STAMP", "ACG_TEST_CACHE_VAR"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["check", "--time", "a.rs"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_SPLIT_VERIFY", "1")
+            .env(name, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success() && !hit(&out), "{out:?}");
+    }
+    assert!(check().status.success());
+    fs::write(&source, "fn main(){let _: u8 = false;}").unwrap();
+    assert!(!check().status.success());
+    fs::remove_file(&source).unwrap();
+    assert!(!check().status.success());
+    fs::remove_dir_all(dir).unwrap();
+}

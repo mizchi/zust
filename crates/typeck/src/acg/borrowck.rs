@@ -6503,22 +6503,35 @@ impl Cx<'_> {
         }
         // A shared getter may return a reference stored in the receiver
         // with an impl lifetime, independent of the closure's reborrow.
-        if keep_held && let Ty::Ref(_, Ty::Struct(sid)) = receiver
+        // (of a local of the type too, which the closure borrows, `comps.as_bytes()` of a `comps: Components<'a>` with
+        // `fn as_bytes(&self) -> &'a [u8]`; and the impl's of a program trait for the type, whose methods of the name
+        // all take `&self`, so that no other comes first at the receiver by value (typed-path's `Path::parent`,
+        // `comp.and_then(|p| Some(Self::new(comps.as_bytes())))`))
+        if keep_held && let Ty::Ref(_, Ty::Struct(sid)) | Ty::Struct(sid) = &receiver
             && let Expr::MethodCall(_, name, generics, args, _) = call
             && generics.is_empty() && args.is_empty()
-            && self.prog.ref_own_method(receiver, name).is_none()
-            && self.prog.user_trait_methods(name).is_empty()
+            && (matches!(receiver, Ty::Struct(_)) || self.prog.ref_own_method(receiver, name).is_none())
             && let Some(id) = self.prog.self_method_of(*sid, name)
             && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
             && let sig = &self.prog.sigs[id as usize]
-            && sig.impl_trait.is_none() && sig.trait_of.is_none() && !sig.is_generic()
+            && sig.trait_of.is_none() && !sig.is_generic()
+            && match sig.impl_trait.as_deref() {
+                // (a program trait's method of the name that takes `&self` / `&mut self` comes after the inherent one
+                // at a local of the type, whose `&self` the autoref is)
+                None => self.prog.user_trait_methods(name).iter().all(|(_, by_ref)| by_ref.is_some() && matches!(receiver, Ty::Struct(_))),
+                Some(tr) => self.prog.user_traits.contains(tr.split('<').next().unwrap_or(tr).trim())
+                    && self.prog.user_trait_methods(name).iter().all(|(_, by_ref)| *by_ref == Some(false))
+                    && self.prog.blanket_method(name).is_none() && !self.prog.ref_dispatch.contains_key(name)
+                    && self.prog.ref_impl_defaults(name).is_empty()
+                    && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from),
+            }
             && matches!(sig.params.as_slice(), [Ty::Ref(false, Ty::Struct(s))] if s == sid)
             && matches!(sig.ret, Ty::Ref(false, _))
             && let Some(regions) = sig.regions.as_deref()
             && let [input, output] = regions.slots.as_slice()
             && input.first() == Some(&crate::types::R_ELIDED)
             && regions.ret_proj.is_empty() && !output.is_empty()
-            && output.iter().all(|&code| code < regions.outer)
+            && output.iter().all(|&code| code < regions.outer && (sig.impl_trait.is_none() || input[1..].contains(&code)))
         {
             return true;
         }
