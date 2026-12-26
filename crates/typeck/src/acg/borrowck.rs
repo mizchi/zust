@@ -2706,6 +2706,31 @@ impl Bk {
                     }
                 }
                 Ev::Keep(l, srcs) => {
+                    // (two loans that the value itself is made of, which conflict (`let a = (&mut v, &v);`, `P { a: &mut v,
+                    // b: &v }`, `[v.first_mut(), v.last_mut()]`): the first is live where the second is made, as the
+                    // value being made holds it. Not two made in exclusive arms (`if k { &mut v } else { &v }`,
+                    // Bk::loans_coexist). The arguments of a call are checked by their temporaries)
+                    if let (true, Some(errs)) = (loans_on, errs.as_deref_mut()) {
+                        let mut made: Vec<u32> = srcs.iter().filter_map(|s| if let Src::Loan(ln) = s { Some(*ln) } else { None }).collect();
+                        if made.len() > 1 {
+                            made.sort_unstable();
+                            made.dedup();
+                            'pairs: for (k, &a) in made.iter().enumerate() {
+                                for &b in &made[k + 1..] {
+                                    let lo = &self.loans[b as usize];
+                                    let n0 = errs.len();
+                                    self.check_loans(&[a], &lo.place, Acc::Borrow(b), lo.sp, errs);
+                                    if errs.len() > n0 {
+                                        if !self.loans_coexist(a, b) {
+                                            errs.truncate(n0);
+                                            continue;
+                                        }
+                                        break 'pairs;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // (a loan of a local already gone, kept by a local still used: `let y = { let z = 0; &z };`)
                     if let Some(errs) = errs.as_deref_mut() {
                         if loans_on && is_live(&live_at[i * w..(i + 1) * w], *l) {
@@ -2832,6 +2857,10 @@ impl Bk {
                                     let n0 = errs.len();
                                     self.check_loans(&[ln], &lo.place, Acc::Borrow(later), lo.sp, errs);
                                     if errs.len() > n0 {
+                                        if !self.loans_coexist(ln, later) {
+                                            errs.truncate(n0);
+                                            continue;
+                                        }
                                         break;
                                     }
                                 }
@@ -2847,6 +2876,10 @@ impl Bk {
                                 let n0 = errs.len();
                                 self.check_loans(&[l1], &lo.place, Acc::Borrow(l2), lo.sp, errs);
                                 if errs.len() > n0 {
+                                    if !self.loans_coexist(l1, l2) {
+                                        errs.truncate(n0);
+                                        continue;
+                                    }
                                     break;
                                 }
                             }
@@ -3171,6 +3204,33 @@ impl Bk {
             g.local == p.local
                 && (prefix(&p.proj, &g.proj) || union_overlap(&p.proj, &g.proj) || *deep && prefix(&g.proj, &p.proj) && p.proj[g.proj.len()..].iter().all(|x| matches!(x, Proj::Deref(_))))
         }).map(|g| &g.0)
+    }
+
+    /// Whether one of the loans a and b can be made while the other lives: the block that makes one reaches the block
+    /// that makes the other (or it is the same block). Loans made in exclusive arms, which a value after the `match`
+    /// may hold either of (tendril's `match r { Bad => Err(self.take_buffer()), Valid => Ok(..(self.take_buffer())) }`
+    /// returned), never are; in a loop the back edge reaches. A loan that no event of the body makes counts as one that can
+    fn loans_coexist(&self, a: u32, b: u32) -> bool {
+        let site = |ln: u32| self.evs.iter().find_map(|(blk, e)| matches!(e, Ev::Acc(_, Acc::Borrow(l), _) if *l == ln).then_some(blk.0));
+        let (Some(x), Some(y)) = (site(a), site(b)) else { return true };
+        let reaches = |from: u32, to: u32| {
+            let mut seen = vec![from];
+            let mut stack = vec![from];
+            while let Some(c) = stack.pop() {
+                for e in self.edges.iter().filter(|e| e.0 .0 == c) {
+                    let t = e.1 .0;
+                    if t == to {
+                        return true;
+                    }
+                    if !seen.contains(&t) {
+                        seen.push(t);
+                        stack.push(t);
+                    }
+                }
+            }
+            false
+        };
+        x == y || reaches(x, y) || reaches(y, x)
     }
 
     fn check_loans(&self, live: &[u32], p: &BPlace, a: Acc, sp: Sp, errs: &mut Vec<BkError>) {

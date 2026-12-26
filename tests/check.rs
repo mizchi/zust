@@ -22701,6 +22701,38 @@ fn capture_getters_of_impl_lifetimes_fail_where_rustc_does() {
 }
 
 #[test]
+fn conflicting_borrows_in_one_value_fail_where_rustc_does() {
+    // (two borrows that conflict, made in the value a `let` binds (a tuple, an array, a struct literal): the first is
+    // live where the second is made, E0502 / E0499 at the second, as for the arguments of a call. Not two made in
+    // exclusive arms (tests/probe/exclusive_arm_borrows_returned.rs, and the last cases))
+    let check = |source: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    let v = "    let mut v = vec![1u8, 2];\n";
+    for (value, code) in [
+        ("(&mut v, &v)", "E0502"),
+        ("(v.first_mut(), &v)", "E0502"),
+        ("(v.iter_mut(), &v)", "E0502"),
+        ("(v.last_mut().unwrap(), &v)", "E0502"),
+        ("(&mut v[0], &v[1])", "E0502"),
+        ("(|| v.push(1), &v)", "E0502"),
+        ("[&mut v, &mut v]", "E0499"),
+        ("[v.first_mut(), v.last_mut()]", "E0499"),
+    ] {
+        let source = format!("fn main() {{\n{v}    let a = {value};\n    let _ = &a;\n}}\n");
+        let diagnostics = check(&source);
+        assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains(code) && diagnostics[0].msg.contains("`v"), "{source}\n{diagnostics:?}");
+    }
+    let s = "struct P<'a> { a: &'a mut Vec<u8>, b: &'a Vec<u8> }\nfn main() {\n    let mut v = vec![1u8, 2];\n    let p = P { a: &mut v, b: &v };\n    p.a.push(1);\n    println!(\"{}\", p.b.len());\n}\n";
+    let diagnostics = check(s);
+    assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0502") && diagnostics[0].msg.contains("`v`"), "{s}\n{diagnostics:?}");
+    // (accepted: disjoint fields, two shared borrows, and borrows made in exclusive arms)
+    for value in ["(&mut p.0, &p.1)", "(&p, &p, p.0)", "if k { (Some(&mut p), None) } else { (None, Some(&p)) }", "match k { true => (Some(&mut p.0), None), false => (None, Some(&p.1)) }"] {
+        let source = format!("fn main() {{\n    let mut p = (1u8, 2u8);\n    let k = p.0 > 0;\n    let a = {value};\n    let _ = &a;\n}}\n");
+        let diagnostics = check(&source);
+        assert!(diagnostics.is_empty(), "{source}\n{diagnostics:?}");
+    }
+}
+
+#[test]
 fn local_closure_calls_returned_fail_where_rustc_does() {
     // (a local closure's call returned (`let f = || &s; f()`), as the fn's value or in it: what the closure holds of the
     // fn's locals is returned, as with `let r = f(); r` (tests/probe/closure_call_results_returned.rs has the calls that
