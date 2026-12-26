@@ -9066,7 +9066,10 @@ impl Cx<'_> {
         let closure_method = self.prog.multi_blanket_methods.contains(&name) && self.prog.is_closure(self.prog.base_of(sid));
         let selected_overload = text_as_ref.or((recv_sid != sid || borrows_box || closure_method).then_some(id));
         let saved_overload = selected_overload.map(|id| self.keep_overload.replace(Some(id)));
-        let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, None, false, moved_field, None, None);
+        let inferred = self.texts.opaque_call_types.as_deref()
+            .and_then(|calls| calls.iter().rev().find(|types| types.site == e as *const Expr as usize && types.callee == id))
+            .cloned().map(Box::new);
+        let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, None, false, moved_field, inferred, None);
         if let Some(saved) = saved_overload {
             self.keep_overload.set(saved);
         }
