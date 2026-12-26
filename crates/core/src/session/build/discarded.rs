@@ -8,7 +8,7 @@ use crate::key::{Key, KeyHasher, text_key};
 /// an identical line in a macro input, a string, a const context, or a
 /// conditional item cannot match. Inspect the enclosing token trees,
 /// not just the current line.
-fn in_function(s: &[u8], at: usize) -> bool {
+pub(super) fn in_function(s: &[u8], at: usize) -> bool {
     let toks = crate::lexer::tokenize(&s[..at + 3]);
     if toks.last() != Some(&(0, at, at + 3)) {
         return false;
@@ -94,6 +94,11 @@ fn digits(stmt: &str) -> Option<(usize, usize)> {
     } else {
         expr
     };
+    let end = integer(literal)?;
+    Some((stmt.rfind(literal)?, end))
+}
+
+pub(super) fn integer(literal: &str) -> Option<usize> {
     let end = literal.bytes().take_while(u8::is_ascii_digit).count();
     let value = literal[..end].parse::<u128>().ok()?;
     let ty = &literal[end..];
@@ -113,7 +118,7 @@ fn digits(stmt: &str) -> Option<(usize, usize)> {
     if bits < 128 && value >= (1u128 << bits) {
         return None;
     }
-    Some((stmt.rfind(literal)?, end))
+    Some(end)
 }
 
 fn normalized(src: &str) -> Option<Key> {
