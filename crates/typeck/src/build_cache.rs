@@ -146,7 +146,10 @@ fn write_delta(out: &mut Vec<u8>, old: &[u8], new: &[u8]) {
 }
 
 fn pack(entries: &mut [(Key, &[u8])], size: usize) -> Vec<u8> {
-    entries.sort_unstable_by_key(|e| e.1.len());
+    // A delta is relative to the preceding entry. Group equal-sized
+    // blobs by common prefix too, so interleaved instantiations of the
+    // same length do not pay for an unrelated body at every step.
+    entries.sort_unstable_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| a.1.cmp(b.1)));
     let mut out = Vec::with_capacity(size / 4);
     out.extend_from_slice(PACKED);
     out.extend_from_slice(&(size as u64).to_le_bytes());
@@ -911,6 +914,25 @@ mod save_tests {
             assert_eq!(BuildCache::open(&path).len(), 0);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compact_interleaved_code_families() {
+        let values: Vec<_> = (0..64u8).map(|i| {
+            let mut code = vec![i % 4; 512];
+            code[510] = i;
+            code
+        }).collect();
+        let mut entries: Vec<_> = values.iter().enumerate().map(|(i, v)| (i as Key, v.as_slice())).collect();
+        let size = values.len() * 512;
+        let bytes = super::pack(&mut entries, size);
+        assert!(bytes.len() < size / 8);
+        let mut index = FxMap::default();
+        let data = unpack(&mut Rd { d: &bytes, pos: PACKED.len() }, &mut index).unwrap();
+        for (i, value) in values.iter().enumerate() {
+            let (a, b) = index[&(i as u64)];
+            assert_eq!(&data[a..b], value);
+        }
     }
 
     #[test]
