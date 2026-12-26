@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798248680760,
+  "lastUpdate": 1798248691466,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -376816,6 +376816,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 457.926,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0e6dd6c6424065d732de853ba39381116e6ed061",
+          "message": "Speed up repeated standalone checks and compact the incremental cache (#2783)\n\n* Skip unmodified standalone checks and compact the incremental object cache\n\n* Only read standalone stamp variables for standalone commands",
+          "timestamp": "2026-12-26T10:15:06+09:00",
+          "tree_id": "53fa98c81618d755f7f7ad6f3989fd54c55abb4a",
+          "url": "https://github.com/mizchi/zust/commit/0e6dd6c6424065d732de853ba39381116e6ed061"
+        },
+        "date": 1798248690151,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 1.117,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 1.169,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 1.955,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 62.754,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 1.742,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 1.08,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 4.811,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 600.807,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 466.543,
             "unit": "MiB"
           }
         ]
