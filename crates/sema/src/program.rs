@@ -1049,7 +1049,7 @@ fn unplaced(e: String) -> String {
 
 /// An E0080 that has no place, at p (start and operator both)
 #[cold]
-fn placed_at(e: String, p: crate::parse::Pos) -> String {
+pub(crate) fn placed_at(e: String, p: crate::parse::Pos) -> String {
     if !e.ends_with("(E0080)") || p.line == 0 {
         return e;
     }
@@ -1140,6 +1140,21 @@ pub struct RefImplFn {
     /// with such methods: Self is any reference that meets them (`(&&s).loud()` runs it with Self = &S, and its
     /// `self.name()` is the impl's for `&S`), not only one of `mutable`
     pub blanket: bool,
+}
+
+/// Last immutable table evaluated by a const function. Cache only
+/// completed evaluations within this program. A clone or a decoded
+/// program gets its own empty slot with no change to the wire format.
+#[derive(Default)]
+pub(crate) struct ConstTableCache(pub Mutex<Option<(u32, Arc<Vec<u8>>)>>);
+
+impl Clone for ConstTableCache {
+    fn clone(&self) -> Self { Self::default() }
+}
+
+impl crate::penc::PEnc for ConstTableCache {
+    fn penc(&self, _: &mut Vec<u8>) {}
+    fn pdec(_: &mut crate::penc::PRd) -> Option<Self> { Some(Self::default()) }
 }
 
 /// A Mutex that clones its content (Program's caches)
@@ -2052,6 +2067,7 @@ pub struct Program {
     pub member_parts: (Vec<u32>, FxMap<String, Vec<(u32, Key)>>),
     /// Which fields of a nominal definition are written as references, with no outer type alias.
     pub direct_ref_fields: FxMap<u32, u64>,
+    pub(crate) const_table: ConstTableCache,
 }
 
 /// A definition's member names in the order its text writes them (SrcItem::shape's): a struct's or union's fields;
@@ -5452,6 +5468,7 @@ impl Program {
             adt_regions: FxMap::default(),
             member_parts: Default::default(),
             direct_ref_fields: FxMap::default(),
+            const_table: ConstTableCache::default(),
         };
         // 0. Type aliases (before the types of struct fields)
         // (a struct / enum of the same name wins: the user's `struct Path` over the prelude's `type Path = str`)
@@ -17443,9 +17460,17 @@ impl Program {
 
     /// Bind scalar const parameters before evaluating a promoted expression.
     pub fn instantiate_const_operands(&self, root: u32, e: &crate::parse::Expr, env: &TyEnv) -> Option<crate::parse::Expr> {
-        let values: Vec<_> = env.params.iter().filter_map(|(name, ty)| {
+        // Bindings for the inner impl come first. subst_consts looks
+        // up from the end, so preserve the same shadowing as TyEnv.
+        let values: Vec<_> = env.params.iter().rev().filter_map(|(name, ty)| {
             let value = ty.const_argument_bits()?;
-            let ty = self.const_generic_type(root, name).unwrap_or(Ty::Usize);
+            let ty = self.const_generic_type(root, name).or_else(|| {
+                let Ty::Struct(sid) = env.self_ty? else { return None };
+                let base = self.base_of(sid);
+                let pos = self.structs[base as usize].generics.iter().position(|p| p == name)?;
+                let (_, declared) = self.const_param_tys.get(&base)?.iter().find(|(index, _)| *index == pos)?;
+                self.const_decl_ty(declared)
+            }).unwrap_or(Ty::Usize);
             Some((name.clone(), value as i128, It::of_ty(ty), None))
         }).collect();
         (!values.is_empty()).then(|| subst_consts(e, &values))

@@ -3189,6 +3189,42 @@ pub(crate) fn const_array_value(prog: &Program, array: &Expr, ty: Ty, depth: u32
     }
 }
 
+/// A row copied from a named constant table is itself an array
+/// local. Compute the table once for successive calls with new indices.
+fn const_table_row(prog: &Program, id: u32, base: &Expr, index: &Expr, pos: crate::parse::Pos) -> Option<R<CVal>> {
+    let def = &prog.consts[id as usize];
+    if def.stat.is_some() || prog.const_generics.contains_key(&id) {
+        return None;
+    }
+    let Ty::Array(Ty::Array(element, width), rows) = def.ty else { return None };
+    let kind = scalar_argument_kind(**element).ok()?;
+    Some((|| {
+        let index = prog.eval_const_as(index, Ty::Usize)?;
+        if index < 0 || index >= i128::from(rows) {
+            return Err(crate::program::placed_at(
+                format!("index out of bounds: the length is {rows} but the index is {index} (E0080)"), pos,
+            ));
+        }
+        let slot = &prog.const_table.0;
+        let cached = slot.lock().unwrap().as_ref().filter(|(key, _)| *key == id).map(|(_, bytes)| bytes.clone());
+        let bytes = if let Some(hit) = cached {
+            hit
+        } else {
+            // Evaluation may recursively read another table.
+            let data = eval_at(prog, base, def.ty, 0)?;
+            let bytes = std::sync::Arc::new(data.bytes);
+            if bytes.len() <= 1 << 20 {
+                *slot.lock().unwrap() = Some((id, bytes.clone()));
+            }
+            bytes
+        };
+        let size = prog.size_align(**element).0 as usize;
+        let stride = *width as usize * size;
+        let start = index as usize * stride;
+        Ok(unpack_scalar_array(&bytes[start..start + stride], size, kind))
+    })())
+}
+
 /// Preserve each element's type while substituting a by-reference array argument in a const body.
 fn array_view_value(prog: &Program, array: &Expr, ty: Ty, depth: u32) -> R<CVal> {
     let Ty::Array(element, count) = ty else { return Err("expected an array reference in constant call".into()) };
@@ -4255,6 +4291,22 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
         Err("no matching Option arm in array constant".into())
     }
     fn selected_arm<'a>(prog: &Program, scrutinee: &Expr, arms: &'a [Arm], env: &[(String, CVal)]) -> R<&'a Arm> {
+        if let Expr::Path(None, p) = strip_parens(scrutinee)
+            && let Some((_, CVal::Record(value @ Expr::Path(None, path)))) = ident(p).and_then(|n| env.iter().rev().find(|(key, _)| key == n))
+            && let Some((sid, _)) = prog.variant_by_p(&crate::program::PPath::of(path), None)
+        {
+            for arm in arms {
+                if const_enum_bindings(prog, &arm.pat, value, sid, 0)?.is_some_and(|bindings| bindings.is_empty())
+                    && match &arm.guard {
+                        Some(guard) => bool_from_bits(prog.eval_const(&put(prog, guard, env)?, 0)?),
+                        None => true,
+                    }
+                {
+                    return Ok(arm);
+                }
+            }
+            return Err("no matching arm in array constant".to_string());
+        }
         let want = arms.iter().find_map(|arm| pattern_int_type(prog, &arm.pat));
         let (value, ty) = eval(prog, scrutinee, env, want)?;
         for arm in arms {
@@ -4468,6 +4520,31 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                             _ => CVal::Bytes(contents),
                         };
                         env.push((name.clone(), value));
+                        continue;
+                    }
+                    if let Expr::Path(None, path) = strip_parens(init)
+                        && let Some((sid, variant)) = prog.variant_by_p(&crate::program::PPath::of(path), None)
+                        && prog.structs[sid as usize].variants[variant].fields.is_empty()
+                    {
+                        env.push((name.clone(), CVal::Record(strip_parens(init).clone())));
+                        continue;
+                    }
+                    if let Expr::Index(base, index, span) = strip_parens(init)
+                        && let Expr::Path(None, path) = strip_parens(base)
+                        && let Some(key) = ident(path)
+                        && !env.iter().any(|(n, _)| n == key)
+                        && let Some(&id) = prog.const_index.get(key)
+                        && let Some(value) = const_table_row(prog, id, base, &put(prog, index, env)?, span.start)
+                    {
+                        env.push((name.clone(), value?));
+                        continue;
+                    }
+                    if matches!(init, Expr::Unary(..) | Expr::Match(..))
+                        && let Ok(Expr::Unary(op, literal, _)) = put(prog, init, env)
+                        && op == "*"
+                        && let Some((ConstStringKind::ByteArray, bytes)) = const_string_bytes(prog, &literal, 0)
+                    {
+                        env.push((name.clone(), CVal::Arr(bytes.into_iter().map(i128::from).collect(), It::of_ty(Ty::U8), false)));
                         continue;
                     }
                     // (without a written type, the type a later assignment gives it, as rustc infers it: `let x =
