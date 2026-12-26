@@ -17,20 +17,41 @@ fn record(out: &mut Vec<u8>, bytes: &[u8], distance: usize, len: usize) {
 /// Long matches minimize the number of copies when reading a large
 /// native object. For front-end tables, favor denser storage instead.
 pub fn pack_object(out: &mut Vec<u8>, input: &[u8]) {
-    encode::<32>(out, input)
+    encode_once::<32>(out, input)
 }
 
 /// Prefer longer matches in the body cache to bound decoding work
 /// while keeping more run lengths than in the object-only format.
 pub fn pack_bodies(out: &mut Vec<u8>, input: &[u8]) {
-    encode::<20>(out, input)
+    // For body edits, bound the extra decode to at most a quarter of the original.
+    encode::<20, 4>(out, input)
 }
 
 pub fn pack(out: &mut Vec<u8>, input: &[u8]) {
-    encode::<8>(out, input)
+    encode::<8, 2>(out, input)
 }
 
-fn encode<const MIN: usize>(out: &mut Vec<u8>, input: &[u8]) {
+// Copy records for many similarly shaped functions often repeat in
+// turn. Try a second pass only on large, already compressible tables.
+// A sentinel distinguishes the two layers from existing single layers.
+const TWICE: [u8; 4] = u32::MAX.to_le_bytes();
+
+fn encode<const MIN: usize, const RATIO: usize>(out: &mut Vec<u8>, input: &[u8]) {
+    let start = out.len();
+    encode_once::<MIN>(out, input);
+    let first = &out[start..];
+    if first.len() >= 8192 && first.len() <= input.len() / RATIO {
+        let mut second = Vec::with_capacity(first.len());
+        encode_once::<8>(&mut second, first);
+        if second.len() + 4 <= first.len() - first.len() / 8 {
+            out.truncate(start);
+            out.extend_from_slice(&TWICE);
+            out.extend_from_slice(&second);
+        }
+    }
+}
+
+fn encode_once<const MIN: usize>(out: &mut Vec<u8>, input: &[u8]) {
     let size = u32::try_from(input.len()).expect("bounded cache payload");
     out.extend_from_slice(&size.to_le_bytes());
     let start = out.len();
@@ -82,6 +103,14 @@ fn encode<const MIN: usize>(out: &mut Vec<u8>, input: &[u8]) {
 
 /// The caller supplies a bound independent of the stored output size.
 pub fn unpack(data: &[u8], max: usize) -> Option<Vec<u8>> {
+    if let Some(outer) = data.strip_prefix(&TWICE) {
+        let inner = decode(outer, max / 2)?;
+        return decode(&inner, max);
+    }
+    decode(data, max)
+}
+
+fn decode(data: &[u8], max: usize) -> Option<Vec<u8>> {
     let (size, mut data) = data.split_at_checked(4)?;
     let size = u32::from_le_bytes(size.try_into().ok()?) as usize;
     if size > max || data.len() > size {
@@ -117,6 +146,24 @@ pub fn unpack(data: &[u8], max: usize) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     const MAX_RUN: usize = u16::MAX as usize;
+
+    #[test]
+    fn repeated_records_have_two_bounded_layers() {
+        let mut data = Vec::new();
+        for i in 0..9000u32 {
+            data.extend_from_slice(&i.to_le_bytes());
+            data.extend_from_slice(&[b'x'; 88]);
+        }
+        let mut packed = vec![];
+        pack(&mut packed, &data);
+        assert!(packed.starts_with(&TWICE));
+        assert_eq!(unpack(&packed, data.len()).unwrap(), data);
+        assert!(unpack(&packed, data.len() - 1).is_none());
+        assert!(unpack(&packed[..packed.len() - 1], data.len()).is_none());
+        let mut extra = TWICE.to_vec();
+        encode_once::<8>(&mut extra, &packed);
+        assert!(unpack(&extra, data.len()).is_none());
+    }
 
     #[test]
     fn copy_records_round_trip_and_respect_bounds() {
