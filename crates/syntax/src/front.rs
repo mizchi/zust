@@ -565,7 +565,7 @@ pub fn with_prelude_with_spans(
     let mut h = crate::key::KeyHasher::new();
     h.add("flat-2");
     h.add(&compiler);
-    h.add(&crate::prep_spec::key(crates, cfg, false, false, false));
+    h.add(&crate::prep_spec::key(0, crates, cfg, false, false, false));
     let key = h.finish();
     if let Ok(bytes) = std::fs::read(&path)
         && let Some((result, associated_trait)) = read_flat(&bytes, key, src)

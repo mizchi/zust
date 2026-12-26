@@ -2063,6 +2063,7 @@ impl Session {
             memo.spec_record_load = Some(pre_record.unwrap_or_else(|| spawn_record_read(path.clone())));
         }
         memo.spec_keep = true;
+        memo.spec_compiler = self.cid;
         memo.spec_record_path = Some(path.clone());
         let before = (self.externs.clone(), self.cfg_err.clone(), self.cfg_checked, memo.calls(), memo.expanded);
         let mut r = self.analyze_once(src0);

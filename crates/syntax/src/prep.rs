@@ -893,6 +893,8 @@ pub struct PrepMemo {
     pub spec_record_load: Option<std::thread::JoinHandle<Option<crate::prep_spec::PrepRecord>>>,
     /// Whether to keep the record of the full preparation (spec_new): the session will write it for the next build
     pub spec_keep: bool,
+    /// Compiler identity included in persisted preparation keys.
+    pub spec_compiler: u128,
     /// The record to keep, of the last preparation
     pub spec_new: Option<crate::prep_spec::PrepRecord>,
     /// Where the session keeps the record (with spec_keep): the full preparation running beside the analysis writes
@@ -936,7 +938,7 @@ impl PrepMemo {
         let (spec_record_path, spec_write) = (self.spec_record_path.take(), self.spec_write.take());
         *self = PrepMemo {
             calls: self.calls, keep_first: self.keep_first, rmeta, rmeta_from: self.rmeta_from, expanded: self.expanded,
-            spec_record, spec_record_load, spec_keep: self.spec_keep, spec_new, spec, spec_real, spec_renames, spec_guess,
+            spec_record, spec_record_load, spec_keep: self.spec_keep, spec_compiler: self.spec_compiler, spec_new, spec, spec_real, spec_renames, spec_guess,
             raw_tokens, spec_record_path, spec_write, ..PrepMemo::default()
         };
     }
@@ -992,7 +994,7 @@ pub(crate) fn guess_renamed(
     }
     let rec = memo.spec_record.as_ref()?;
     let scope_lines = (memo.rmeta_from > 0).then_some(memo.rmeta_from);
-    let key = crate::prep_spec::key(crates, cfg, memo.expanded, scope_lines.is_some(), true);
+    let key = crate::prep_spec::key(memo.spec_compiler, crates, cfg, memo.expanded, scope_lines.is_some(), true);
     let (renamed, _) = crate::prep_spec::predict_renamed(rec, src)?;
     let predicted = crate::prep_spec::predict(rec, key, &renamed, Some(spans_in))?;
     memo.spec_guess = Some(crate::prep_spec::Guess { raw: src.to_string(), predicted });
@@ -1025,8 +1027,21 @@ fn spec_prep(
     if let Some(real) = memo.spec_real.take() {
         return verified(memo, fix, spans, real);
     }
-    let key = crate::prep_spec::key(crates, cfg, memo.expanded, scope_lines.is_some(), spans.is_some());
+    let key = crate::prep_spec::key(memo.spec_compiler, crates, cfg, memo.expanded, scope_lines.is_some(), spans.is_some());
     let spans_in = spans.as_deref().cloned();
+    let can_reuse = |r: &crate::prep_spec::PrepRecord, predicted: &crate::prep_spec::Predicted| {
+        if !crate::prep_spec::reusable(r, key, src, spans_in.as_ref(), scope_lines, predicted)
+            || ["ZUSTC_PREP_VERIFY", "ZUSTC_PREP_EXPAND_VERIFY", "ZUSTC_PREP_SPLIT_VERIFY", "ZUSTC_PREP_SPEC_MISS",
+                "ZUSTC_PREP_SPLIT0_MISS", "ZUSTC_PREP_SPLIT_FIRST_MISS", "ZUSTC_DUMP_PRE"]
+                .iter().any(|name| std::env::var_os(name).is_some())
+        {
+            return false;
+        }
+        if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
+            eprintln!("prep: reused verified preparation");
+        }
+        true
+    };
     // (std_renames' result predicted (guess_renamed), and the preparation of that prediction: src is it)
     if let Some(guess) = memo.spec_guess.take() {
         let rec = memo.spec_record.take().map(std::sync::Arc::new);
@@ -1037,6 +1052,9 @@ fn spec_prep(
         }
         memo.module_scope_source = predicted.scope.clone();
         let text = predicted.text.clone();
+        if rec.as_ref().is_some_and(|r| can_reuse(r, &predicted)) {
+            return Ok(text);
+        }
         let (tokens, rx) = std::sync::mpsc::channel();
         memo.raw_tokens = Some(rx);
         let stage0 = crate::prep_spec::Stage0 { raw: guess.raw, tokens };
@@ -1063,6 +1081,9 @@ fn spec_prep(
         }
         memo.module_scope_source = predicted.scope.clone();
         let text = predicted.text.clone();
+        if can_reuse(&rec, &predicted) {
+            return Ok(text);
+        }
         let (src, crates, cfg) = (src.to_string(), crates.to_vec(), cfg.cloned());
         memo.spec = Some(if splits(&predicted) {
             crate::prep_spec::start_split(SplitPrediction::Final(predicted), rec, key, src, crates, cfg, spans_in, scope_lines, memo.expanded, Ok(renames), memo.spec_record_path.clone())
@@ -1097,7 +1118,7 @@ fn spec_prep(
         && crate::prep_spec::spans_recordable(spans.as_deref())
     {
         memo.spec_new = Some(crate::prep_spec::PrepRecord {
-            key, input: src.to_string(), spans_in, text: text.clone(), fix: f.clone(), spans_out: spans.as_deref().cloned(),
+            key, pure_lines: None, input: src.to_string(), spans_in, text: text.clone(), fix: f.clone(), spans_out: spans.as_deref().cloned(),
             scope: memo.module_scope_source.clone(),
             mid: mids.flattened.filter(|m| crate::prep_spec::spans_recordable(m.spans.as_ref())), renames,
             mid0: mids.before.filter(|m| crate::prep_spec::spans_recordable(m.spans.as_ref())),
