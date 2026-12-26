@@ -3716,6 +3716,43 @@ fn taking_an_item_through_and_then_releases_only_the_queue_slot() {
 }
 
 #[test]
+fn extend_defers_the_choice_between_copies_and_references() {
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    for items in ["&v", "v.iter()", "v.iter().map(|x| x)"] {
+        let source = format!("fn main() {{
+            let v = vec![1usize, 2];
+            let mut a = Vec::new();
+            a.extend({items});
+            println!(\"{{:?}}\", a);
+        }}");
+        let ds = check(&source);
+        assert!(ds.iter().any(|d| d.msg.contains("cannot infer") || d.msg.contains("type annotations needed")), "{items}: {ds:?}");
+        for item in ["3usize", "&v[0]"] {
+            let constrained = source.replace("println!", &format!("a.push({item}); println!"));
+            let ds = check(&constrained);
+            assert!(ds.is_empty(), "{constrained}: {ds:?}");
+        }
+    }
+    for items in ["[1usize, 2]", "v.iter().copied()", "v.iter().cloned()"] {
+        let src = format!("fn main() {{
+            let v = vec![1usize, 2];
+            let mut a = Vec::new();
+            a.extend({items});
+            println!(\"{{:?}}\", a);
+        }}");
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+    }
+    let ds = check(r#"fn main() {
+        let v = vec![String::from("x")];
+        let mut a = Vec::new();
+        a.extend(&v);
+        let _: &String = a[0];
+    }"#);
+    assert!(ds.is_empty(), "{ds:?}");
+}
+
+#[test]
 fn extending_with_copies_keeps_only_the_items_loans_after_the_call() {
     let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
     let src = "fn f<'a>(s: &'a str) -> Vec<&'a str> {

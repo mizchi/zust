@@ -13069,12 +13069,18 @@ impl Inf<'_> {
                     let known_elem = elem.is_some_and(|ev| self.resolve(ev).is_some());
                     if let (Some(ev), Some(at), false) = (elem, self.resolve(avs[0]), known_elem) {
                         if let Some(it) = self.extend_item(at) {
-                            let it = match it {
-                                Ty::Ref(_, i) if !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) => *i,
-                                t => t,
+                            // An array passed by value supplies T. For a real &T
+                            // item, Extend<&T> can either retain &T or copy T.
+                            // Leave that choice to later constraints when T: Copy.
+                            let inferred = match (at, it) {
+                                (Ty::Array(element, _), _) => Some(*element),
+                                (_, Ty::Ref(false, t)) if self.prog.implements(*t, "Copy") => None,
+                                _ => Some(it),
                             };
-                            let k = self.known(it);
-                            self.unify(ev, k);
+                            if let Some(ty) = inferred {
+                                let k = self.known(ty);
+                                self.unify(ev, k);
+                            }
                         }
                     }
                     // (the other way, the element known and the argument's items a literal's type still: `v.extend(0..3)`
