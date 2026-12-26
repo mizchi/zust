@@ -562,3 +562,28 @@ fn a_repeated_literal_error_preserves_the_fresh_diagnostic() {
     assert_eq!(Command::new(dir.join("out/app")).output().unwrap().stdout, b"10\n");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn standalone_added_statements_still_check_the_changed_body() {
+    let dir = scratch("scalar-statements");
+    let old = format!("{}fn pick(n: i32) -> i32 {{\n    if n < 0 {{ 0 }} else {{ n }}\n}}\nfn main() {{ let x: i32 = pick(4); }}\n", "\n".repeat(140_000));
+    let run = |body: &str, valid: bool| {
+        let src = old.replacen("{\n", &format!("{{\n{body}"), 1);
+        fs::write(dir.join("main.rs"), src).unwrap();
+        for args in [&["check", "main.rs"][..], &["main.rs", "-o", "app"][..]] {
+            let p = cli(&dir, args);
+            let stderr = String::from_utf8_lossy(&p.stderr);
+            assert_eq!(p.status.success(), valid, "{stderr}");
+            if !valid {
+                assert!(stderr.contains("140002:") && stderr.contains("mismatched types"), "{stderr}");
+            }
+        }
+    };
+    run("", true);
+    run("    if n == 8 { return 3; }\n", true);
+    run("    if n == true { return 3; }\n", false);
+    assert!(dir.join("app.front").is_file());
+    assert!(fs::read_dir(dir.join("cache/zust/check")).unwrap()
+        .any(|f| f.unwrap().path().extension().is_some_and(|ext| ext == "front")));
+    fs::remove_dir_all(dir).unwrap();
+}

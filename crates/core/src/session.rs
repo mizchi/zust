@@ -1709,6 +1709,20 @@ impl Session {
         }
     }
 
+    /// Standalone checks can also reuse a split and the selected prelude.
+    /// The fixed set of CLI cache slots bounds the number of entries.
+    pub fn check_standalone(&mut self, src: &str, path: &std::path::Path) -> Vec<Diagnostic> {
+        if !self.opts.no_cache && (128 * 1024..=2 * 1024 * 1024).contains(&src.len()) {
+            let path = path.with_extension("front");
+            if self.root_file.as_ref() != Some(&path) {
+                self.sel.flat_path = Some((path, self.cid));
+            }
+        }
+        let diagnostics = self.check(src);
+        self.sel.flat_path = None;
+        diagnostics
+    }
+
     /// A successful standalone check covers the whole input. Check all
     /// 128 bits of the key even though the disk index uses only the low half.
     pub fn standalone_check_hit(&self, key: Key) -> bool {
