@@ -8067,7 +8067,7 @@ impl Cx<'_> {
                 let location = self.panic_location(pos).unwrap_or_else(|| self.b.ins().iconst(PTR, 0));
                 self.swap_custom_panic_caller(location)
             } else {
-                let (line, column) = self.loc(pos);
+                let (line, column) = self.call_pos(pos);
                 self.store_tc_caller(((line as i64) << 16) | column as i64);
                 None
             }

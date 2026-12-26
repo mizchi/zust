@@ -13,7 +13,7 @@ use crate::key::text_key;
 const SCALARS: [&str; 14] = ["", "bool", "u8", "i8", "u16", "i16", "u32", "i32", "u64", "i64", "usize", "isize", "u128", "i128"];
 const VEC: u8 = SCALARS.len() as u8;
 const MAX_ARGS: usize = 8;
-const ROW: usize = 8 + MAX_ARGS + 2;
+const ROW: usize = 8 + MAX_ARGS + 2 + 4;
 
 fn scalar(ty: Ty) -> u8 {
     match ty {
@@ -25,7 +25,7 @@ fn scalar(ty: Ty) -> u8 {
 
 fn key(s: &Session) -> Key {
     let mut h = KeyHasher::new();
-    h.add("standalone-function-entries-1");
+    h.add("standalone-function-entries-2");
     h.add(&s.chk_file_key());
     h.finish()
 }
@@ -39,6 +39,12 @@ pub(super) fn save(s: &mut Session, src: &str, a: &Analysis) {
     if s.prog_path.is_none() || !enabled(s, src) || s.root_file.is_none() {
         return;
     }
+    if let Some(bytes) = record(src, a) {
+        s.put(key(s), bytes);
+    }
+}
+
+pub(super) fn record(src: &str, a: &Analysis) -> Option<Vec<u8>> {
     let mut bytes = vec![0; 16];
     bytes.extend_from_slice(&text_key(src.as_bytes()).to_le_bytes());
     bytes.extend_from_slice(&(src.len() as u32).to_le_bytes());
@@ -104,12 +110,13 @@ pub(super) fn save(s: &mut Session, src: &str, a: &Analysis) {
         bytes.extend_from_slice(&args);
         bytes.push(ret);
         bytes.push(u8::from(direct));
+        bytes.extend_from_slice(&i.to_le_bytes());
     }
     if bytes.len() > 36 {
         let sum = text_key(&bytes[16..]);
         bytes[..16].copy_from_slice(&sum.to_le_bytes());
-        s.put(key(s), bytes);
-    }
+        Some(bytes)
+    } else { None }
 }
 
 // A header on a line of a macro's definition or invocation is not
@@ -229,8 +236,13 @@ fn word(b: &[u8]) -> usize {
     u32::from_le_bytes(b[..4].try_into().unwrap()) as usize
 }
 
-fn insertion(s: &Session, src: &str, checked: impl Fn(&str) -> bool) -> Option<String> {
-    let bytes = s.disk.get(key(s))?;
+pub(super) struct Edit<'a> {
+    pub item: usize,
+    pub text: &'a str,
+    unit: String,
+}
+
+pub(super) fn insertion<'a>(bytes: &[u8], src: &'a str, checked: impl Fn(&str) -> bool) -> Option<Edit<'a>> {
     let (head, rows) = bytes.split_at_checked(36)?;
     let len = word(&head[32..]);
     let delta = src.len().checked_sub(len)?;
@@ -254,11 +266,11 @@ fn insertion(s: &Session, src: &str, checked: impl Fn(&str) -> bool) -> Option<S
         let first = old[at..].trim_start().as_bytes().first()?;
         let header = old.get(start..at)?.trim_start();
         if !first.is_ascii_alphabetic() || !checked(&old)
-            || !ordinary(&old, at - header.len(), row[ROW - 1] == 1)
+            || !ordinary(&old, at - header.len(), row[ROW - 5] == 1)
         {
             return None;
         }
-        return prefix(header.trim_end(), add, row);
+        return Some(Edit { item: word(&row[ROW - 4..]), text: add, unit: prefix(header.trim_end(), add, row)? });
     }
     None
 }
@@ -268,10 +280,14 @@ impl Session {
     /// original success key, including all CLI and environment inputs.
     pub fn standalone_prefix_hit(&self, src: &str, checked: impl Fn(&str) -> bool) -> bool {
         if !enabled(self, src) { return false; }
-        let Some(unit) = insertion(self, src, checked) else { return false };
+        let Some(edit) = self.disk.get(key(self)).and_then(|data| insertion(data, src, checked)) else { return false };
+        self.valid_entry(&edit)
+    }
+
+    pub(super) fn valid_entry(&self, edit: &Edit<'_>) -> bool {
         let mut probe = Session::new(super::Options {
             exits_after: false, no_cache: true, jobs: 1, ..self.opts.clone()
         });
-        probe.check(&unit).is_empty()
+        probe.check(&edit.unit).is_empty()
     }
 }

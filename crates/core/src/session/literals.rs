@@ -6,7 +6,7 @@ use crate::key::text_key;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-mod codec;
+pub(super) mod codec;
 
 const MAGIC: &[u8] = b"zust-literals-2\n";
 
@@ -179,8 +179,8 @@ pub(super) fn candidates(raw: &str, prepared: &str) -> FxMap<(u32, u32), u32> {
 }
 
 pub(super) struct Cache {
-    path: PathBuf,
-    key: u128,
+    pub(super) path: PathBuf,
+    pub(super) key: u128,
 }
 
 impl Cache {
@@ -384,25 +384,27 @@ impl Cache {
             .read_to_string(&mut src)
             .ok()?;
         let obj = self.read(&src, &data)?;
+        Some(self.link_object(&obj, opts, output, "reused object with integer literals"))
+    }
+
+    pub(super) fn link_object(&self, obj: &[u8], opts: &Options, output: &Path, action: &str) -> R<BuildReport> {
         let mut name = output.as_os_str().to_owned();
         name.push(".o");
         let object = PathBuf::from(name);
-        Some((|| {
-            crate::fsw::write(&object, &obj).map_err(|e| e.to_string())?;
-            let linked = opts.link(&[&object], output);
-            if !opts.keep_obj {
-                let _ = std::fs::remove_file(&object);
-            }
-            let linker = linked?;
-            if opts.time {
-                eprintln!("  edit: reused object with integer literals ({linker})");
-            }
-            Ok(BuildReport {
-                linked: true,
-                object_bytes: obj.len(),
-                ..BuildReport::default()
-            })
-        })())
+        crate::fsw::write(&object, obj).map_err(|e| e.to_string())?;
+        let linked = opts.link(&[&object], output);
+        if !opts.keep_obj {
+            let _ = std::fs::remove_file(&object);
+        }
+        let linker = linked?;
+        if opts.time {
+            eprintln!("  edit: {action} ({linker})");
+        }
+        Ok(BuildReport {
+            linked: true,
+            object_bytes: obj.len(),
+            ..BuildReport::default()
+        })
     }
 }
 

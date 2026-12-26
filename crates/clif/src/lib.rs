@@ -552,9 +552,9 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                 fnames.insert(res[0], n.clone());
             }
             Op::Iconst(t, x) => {
-                let x = if let Some(&(index, &(at, _, _))) = literals.peek() && at == i
+                let x = if let Some(&(index, &(at, line, _))) = literals.peek() && at == i
                     && arch == Arch::X86_64 && isa.flags().opt_level() == settings::OptLevel::None && matches!(*t, Type::I8 | Type::I16 | Type::I32 | Type::I64)
-                    && (0..=99).contains(x)
+                    && ((0..=99).contains(x) || line == 0 && (0..=i32::MAX as i64).contains(x))
                 {
                     // Keep the value opaque to folding and register allocation.
                     // User namespace 1 has no external symbols. Its relocations

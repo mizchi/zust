@@ -553,6 +553,18 @@ const DATA_SYMS: u32 = 34;
 
 /// Writes the machine code + relocations + anonymous data + vtables + panic locations (integers as varints, offsets and lines as deltas from the previous one)
 pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
+    encode_blob_with(b, prog, out, |w, id| put_func(w, id, prog, insts))
+}
+
+/// Only for a snapshot containing the exact instance table.
+pub fn encode_local_blob(b: &Blob, prog: &Program, out: &mut Vec<u8>) {
+    encode_blob_with(b, prog, out, |w, id| {
+        w.push(0);
+        put_uv(w, id as u64);
+    })
+}
+
+fn encode_blob_with(b: &Blob, prog: &Program, out: &mut Vec<u8>, put: impl Fn(&mut Vec<u8>, u32)) {
     // (the low bit: the closures' facts follow at the end; the next: the pointers in the anonymous data follow it;
     // DATA_SYMS, above the alignment: the fns, statics and vtables the anonymous data points to follow those)
     put_uv(out, (!b.data_syms.is_empty() as u64) << DATA_SYMS | (b.align as u64) << 2 | (!b.data_relocs.is_empty() as u64) << 1 | !b.clo_facts.is_empty() as u64);
@@ -565,7 +577,7 @@ pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
         out.push(r.kind);
         put_sv(out, r.addend);
         match &r.target {
-            Target::Func(id) => put_func(out, *id, prog, insts),
+            Target::Func(id) => put(out, *id),
             Target::SelfOffset(o) => {
                 out.push(1);
                 put_uv(out, *o as u64);
@@ -608,7 +620,7 @@ pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
             put_uv(out, o as u64);
             // (tagged as a relocation's target is)
             match t {
-                DataSym::Func(f) => put_func(out, f, prog, insts),
+                DataSym::Func(f) => put(out, f),
                 DataSym::Static(ci, addend) => {
                     out.push(if addend == 0 { 4 } else { 9 });
                     put_name(out, &prog.consts[ci as usize].name);
@@ -627,7 +639,7 @@ pub fn encode_blob(b: &Blob, prog: &Program, insts: &Insts, out: &mut Vec<u8>) {
     for vt in &b.vtables {
         put_uv(out, vt.len() as u64);
         for &f in vt {
-            put_func(out, f, prog, insts);
+            put(out, f);
         }
     }
     put_uv(out, b.traps.len() as u64);
@@ -748,6 +760,17 @@ fn get_clo_fact(r: &mut Rd, prog: &Program) -> Option<CloFact> {
 
 /// The inverse of encode_blob. Callee instances are requested again from insts
 pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blob> {
+    decode_blob_with(d, prog, insts, |r, tag| get_func(r, tag, prog, insts))
+}
+
+pub fn decode_local_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blob> {
+    decode_blob_with(d, prog, insts, |r, tag| {
+        (tag == 0).then_some(())?;
+        u32::try_from(r.uv()?).ok()
+    })
+}
+
+fn decode_blob_with(d: &[u8], prog: &Program, insts: &Mutex<Insts>, get: impl Fn(&mut Rd, u8) -> Option<u32>) -> Option<Blob> {
     let mut r = Rd { d, pos: 0 };
     let a0 = r.uv()?;
     let align = (a0 >> 2) as u32;
@@ -764,7 +787,7 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
         let addend = r.sv()?;
         let tag = r.u8()?;
         let target = match tag {
-            0 | 2 | 6 | 8 | 10 | 11 | 12 => Target::Func(get_func(&mut r, tag, prog, insts)?),
+            0 | 2 | 6 | 8 | 10 | 11 | 12 => Target::Func(get(&mut r, tag)?),
             1 => Target::SelfOffset(r.uv()? as u32),
             3 => Target::Data(r.uv()? as u32),
             4 => Target::Static(*prog.const_index.get(get_name(&mut r)?)?),
@@ -798,7 +821,7 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
             4 => DataSym::Static(*prog.const_index.get(get_name(&mut r)?)?, 0),
             9 => DataSym::Static(*prog.const_index.get(get_name(&mut r)?)?, r.uv()? as u32),
             5 => DataSym::Vtable(r.uv()? as u32),
-            _ => DataSym::Func(get_func(&mut r, tag, prog, insts)?),
+            _ => DataSym::Func(get(&mut r, tag)?),
         };
         data_syms.push((d, o, t));
     }
@@ -809,7 +832,7 @@ pub fn decode_blob(d: &[u8], prog: &Program, insts: &Mutex<Insts>) -> Option<Blo
         let mut vt = Vec::with_capacity(n);
         for _ in 0..n {
             let tag = r.u8()?;
-            vt.push(get_func(&mut r, tag, prog, insts)?);
+            vt.push(get(&mut r, tag)?);
         }
         vtables.push(vt);
     }

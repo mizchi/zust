@@ -13,7 +13,7 @@ fn record(out: &mut Vec<u8>, bytes: &[u8], from: usize, len: usize) {
 
 /// Write a size and the payload. Equal stored and decoded lengths denote
 /// an uncompressed copy. No part of the table is saved across payloads.
-pub(super) fn pack(out: &mut Vec<u8>, input: &[u8]) {
+pub(crate) fn pack(out: &mut Vec<u8>, input: &[u8]) {
     let size = u32::try_from(input.len()).expect("bounded cache payload");
     out.extend_from_slice(&size.to_le_bytes());
     let start = out.len();
@@ -67,7 +67,7 @@ pub(super) fn pack(out: &mut Vec<u8>, input: &[u8]) {
     }
 }
 
-pub(super) fn unpack(data: &[u8], max: usize) -> Option<Vec<u8>> {
+pub(crate) fn unpack(data: &[u8], max: usize) -> Option<Vec<u8>> {
     let (size, mut data) = data.split_at_checked(4)?;
     let size = u32::from_le_bytes(size.try_into().ok()?) as usize;
     if size > max || data.len() > size {

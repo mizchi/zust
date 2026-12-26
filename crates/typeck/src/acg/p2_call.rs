@@ -5091,9 +5091,9 @@ impl Cx<'_> {
                     self.restore_caller();
                     super::CallAt::CallerIn
                 } else {
-                    let (l, c) = self.loc(msp.at);
+                    let (l, c) = self.call_pos(msp.at);
                     let loc = ((l as i64) << 16) | c as i64;
-                    let v = self.b.ins().iconst(types::I64, loc);
+                    let v = self.line_operand(loc, 16);
                     let a = self.static_sym(ci);
                     self.b.ins().store(mf(), v, a, 0);
                     super::CallAt::Loc(loc)
@@ -19560,7 +19560,7 @@ impl Cx<'_> {
             _ => None,
         };
         let loc_of = |cx: &mut Self, at: Sp| {
-            let (l, c) = cx.loc(at);
+            let (l, c) = cx.call_pos(at);
             ((l as i64) << 16) | c as i64
         };
         let mut previous = None;
@@ -19588,7 +19588,7 @@ impl Cx<'_> {
             match (loc, self.prog.const_index.get("__EXR_CALLER")) {
                 (None, _) => self.restore_caller(),
                 (Some(loc), Some(&ci)) => {
-                    let v = self.b.ins().iconst(types::I64, loc);
+                    let v = self.line_operand(loc, 16);
                     let a = self.static_sym(ci);
                     self.b.ins().store(mf(), v, a, 0);
                 }

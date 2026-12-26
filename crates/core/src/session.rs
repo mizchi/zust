@@ -33479,9 +33479,9 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
     let mut g = insts.lock().unwrap();
     g.lenient = true;
     let mut made: FxMap<u32, Vec<Vec<Ty>>> = FxMap::default();
-    for i in &g.list {
-        let args = made.entry(i.base).or_default();
-        if recheck_instances {
+    for id in g.n_fns..g.n_fns + g.instance_count() as u32 {
+        let args = made.entry(g.body_of(id)).or_default();
+        if recheck_instances && let Some(i) = g.get(id) {
             args.push(i.args.clone());
         }
     }
