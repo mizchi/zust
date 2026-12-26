@@ -4,6 +4,12 @@
 //!   zustc check <input.rs> [-j N]     type check only (shows all diagnostics; with many fns, splits them across N child processes)
 //!   zustc check --workspace <workspace> [-o dir]   type check every crate of a workspace (no objects)
 
+// Avoid loading libgcc_s on every short-lived invocation. Scope the native
+// library to this binary, including when zustc is also used as a library.
+#[cfg(all(zust_gcc_eh, not(test), not(target_feature = "crt-static")))]
+#[link(name = "gcc_eh", kind = "static")]
+unsafe extern "C" {}
+
 use std::path::PathBuf;
 
 use zustc::session::{Options, Session};
