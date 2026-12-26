@@ -308,6 +308,59 @@ fn moved(items: Vec<SrcItem>, at: usize, lines: usize, n: u32) -> impl Iterator<
     })
 }
 
+/// Hoisting records the original line in a block comment before each
+/// item. An edit above the dependency changes those comments, even
+/// when not a single item has changed. Cache the split in coordinates
+/// with one digit per mark, then restore all byte positions. Never
+/// elide a digit in an item (e.g. the same text in a raw string).
+fn split_marked_tail(tail: &str, deps: &mut DepMemo, base: usize, lines: usize, n: u32) -> Option<Vec<SrcItem>> {
+    use crate::prep::{HOIST_MARK, hoist_mark_starts};
+    let mut marks = hoist_mark_starts(tail).peekable();
+    marks.peek()?;
+    let mut normalized = String::with_capacity(tail.len());
+    let mut changes = Vec::new();
+    let mut cursor = 0;
+    for mark in marks {
+        let digits = mark + HOIST_MARK.len();
+        let len = tail.as_bytes()[digits..].iter().take_while(|b| b.is_ascii_digit()).count();
+        if len == 0 || !tail[digits + len..].starts_with("*/") { return None; }
+        normalized.push_str(&tail[cursor..digits]);
+        cursor = digits + len;
+        normalized.push('0');
+        changes.push((normalized.len() - 1, cursor - normalized.len()));
+    }
+    normalized.push_str(&tail[cursor..]);
+    let mut h = crate::key::KeyHasher::new();
+    h.add("front: items between hoist marks 1");
+    h.add(&crate::key::text_key(normalized.as_bytes()));
+    let bytes = deps.get_bytes(h.finish(), || {
+        let items = lexer::split(&normalized).ok()?;
+        for item in &items {
+            let i = changes.partition_point(|&(at, _)| at < item.start);
+            if changes.get(i).is_some_and(|&(at, _)| at < item.end) { return None; }
+        }
+        put_items(&items)
+    })?;
+    let mut items = read_items(bytes, base, lines, n)?;
+    let mut next = 0;
+    let mut shift = 0;
+    for item in &mut items {
+        while next < changes.len() && base + changes[next].0 < item.start {
+            shift = changes[next].1;
+            next += 1;
+        }
+        item.start += shift;
+        item.end += shift;
+        if shift != 0 {
+            for (lo, hi) in &mut item.idents {
+                *lo += shift as u32;
+                *hi += shift as u32;
+            }
+        }
+    }
+    Some(items)
+}
+
 /// lexer::split of a text whose lines are a workspace crate's source (DepMemo), by part: the crate's own lines, the
 /// dependencies' (kept by their text's key) and the rest, each split as a text of its own and put together. None
 /// when the text has no such part, or a part does not split (the whole text's split gives the error)
@@ -327,7 +380,9 @@ fn split_by_part(src: &str, deps: &mut DepMemo) -> Option<Vec<SrcItem>> {
     let n1 = out.len() as u32;
     let lines = deps.newlines;
     let tail = &src[z..];
-    if let Some(t) = deps.tail_key(src, z) {
+    if tail.len() >= 1 << 14 && let Some(items) = split_marked_tail(tail, deps, z, lines, n1) {
+        out.extend(items);
+    } else if let Some(t) = deps.tail_key(src, z) {
         let mut h = crate::key::KeyHasher::new();
         h.add("front: the items after the dependency items 3");
         h.add(&t);
@@ -1028,6 +1083,20 @@ mod tests {
             assert!(read_flat(&bytes, 77, &inserted(body)).is_none(), "{body}");
         }
         assert!(read_flat(&bytes, 78, old).is_none());
+    }
+
+    #[test]
+    fn moved_hoist_marks_restore_positions_across_digit_boundaries() {
+        use super::{DepMemo, lexer, same_items, split_marked_tail};
+        let mut deps = DepMemo::default();
+        for line in [9, 10, 99, 100, 1] {
+            let tail = format!("/*zust:line={line}*/struct A;\n/*zust:line={}*/impl A {{ fn f() {{}} }}\n", line + 2);
+            let got = split_marked_tail(&tail, &mut deps, 0, 0, 0).unwrap();
+            assert!(same_items(&got, &lexer::split(&tail).unwrap()));
+        }
+        assert_eq!(deps.kept.len(), 1);
+        let raw = "fn f() { let _ = r\"\n/*zust:line=1*/hello\"; }\n";
+        assert!(split_marked_tail(raw, &mut deps, 0, 0, 0).is_none());
     }
 
     /// An edit that leaves a doc comment before `;` (the item it documented replaced by `;`) is E0585 there too
