@@ -509,6 +509,8 @@ struct Inf<'p> {
     /// The prelude's `sum` / `product` of an iterator over numbers or references to them: (S's variable, the
     /// number's, the method call's position in the program's code) (sum_of_numbers, finish_sums, finish_open_sums)
     sums: Vec<(u32, u32, Option<(crate::parse::Pos, &'static str)>)>,
+    /// A map's or a set's key not known at a lookup, and what the argument refers to (key_by_borrow)
+    key_lookups: Vec<(u32, u32)>,
     /// Unannotated bindings with no argument types to constrain their generic constructor.
     open_constructors: Vec<(u32, crate::parse::Pos)>,
     /// Default bindings and the iterator items projected from them before
@@ -845,6 +847,7 @@ fn infer_block(
         vec_box_conversions: vec![],
         int_into_conversions: vec![],
         sums: vec![],
+        key_lookups: vec![],
         ambiguity: None,
         open_constructors: Vec::new(),
         open_defaults: Vec::new(),
@@ -1014,6 +1017,7 @@ fn infer_block(
     if let Some(written) = opaque {
         s.constrain_opaque_return(ret, written);
     }
+    s.finish_key_lookups();
     s.finish_box_try_into();
     s.finish_vec_box_conversions();
     s.finish_unsize();
@@ -2182,6 +2186,47 @@ impl Inf<'_> {
         }
     }
 
+    /// Whether argument a of std fn id, whose parameter is the `&K` k, says nothing yet of K: a lookup in a map or a
+    /// set takes a `&Q` of `K: Borrow<Q>`, `m.contains_key(name)` before `m.insert(name, 1)` or `m.insert(name.into(),
+    /// 1)`. A Q that is no key itself (`str`, `[T]`) never does; another is K where nothing else gives it
+    fn key_by_borrow(&mut self, id: u32, parameter: Ty, a: u32, k: u32) -> bool {
+        let Ty::Ref(false, Ty::Param(_)) = parameter else { return false };
+        let prog = self.prog;
+        let name = prog.names[id as usize].as_str();
+        let Some((owner, method)) = name.rsplit_once("::") else { return false };
+        let lookup = match owner {
+            "HashMap" | "BTreeMap" => matches!(method, "get" | "get_mut" | "get_key_value" | "contains_key" | "remove" | "remove_entry"),
+            "HashSet" | "BTreeSet" => matches!(method, "get" | "contains" | "remove" | "take"),
+            _ => false,
+        };
+        if !lookup || prog.item_of[id as usize].is_none_or(|item| item < prog.prelude_from) {
+            return false;
+        }
+        let (a, k) = (self.find(a), self.find(k));
+        let (Some(Shape::Ref(_, key)), argument) = (self.shape[k as usize], self.shape[a as usize]) else { return false };
+        let key = self.find(key) as usize;
+        if self.shape[key].is_some() || self.int_lit[key] || self.float_lit[key] {
+            return false;
+        }
+        let looked_up = match argument {
+            Some(Shape::Ref(_, q)) => q,
+            Some(Shape::Known(Ty::Ref(_, q))) => self.known(*q),
+            _ => return false,
+        };
+        self.key_lookups.push((key as u32, looked_up));
+        true
+    }
+
+    /// The keys only lookups give a type to
+    fn finish_key_lookups(&mut self) {
+        for (key, looked_up) in std::mem::take(&mut self.key_lookups) {
+            let root = self.find(key) as usize;
+            if self.shape[root].is_none() && !matches!(self.resolve(looked_up), Some(Ty::Str | Ty::Slice(_) | Ty::Dyn(_))) {
+                self.unify(key, looked_up);
+            }
+        }
+    }
+
     fn apply_recv(&mut self, callee: Option<u32>, args: Vec<u32>, recv: u32) -> u32 {
         let Some(id) = callee else { return self.var() };
         let sig = &self.prog.sigs[id as usize];
@@ -2191,6 +2236,9 @@ impl Inf<'_> {
         self.receiver_args(id, recv, &mut pv);
         for (a, p) in args.into_iter().zip(params) {
             let k = self.known_g(p, &mut pv);
+            if self.key_by_borrow(id, p, a, k) {
+                continue;
+            }
             self.unify_argument(a, k);
             if let Ty::Param(parameter) = p
                 && {
