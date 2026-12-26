@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798308610777,
+  "lastUpdate": 1798308621894,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -627121,6 +627121,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/87eb3b3d86795d21e0b7b79a667bc0fa3365eda2"
         },
         "date": 1798306927475,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "62322fcdf4a847575349bdec55ea772036536ddb",
+          "message": "Reuse unaffected tokens when stripping conditional compilation attributes (#2875)",
+          "timestamp": "2026-12-27T02:38:20+09:00",
+          "tree_id": "3330d84eddcb5c4ea2aad6bb7de3742bec5aece7",
+          "url": "https://github.com/mizchi/zust/commit/62322fcdf4a847575349bdec55ea772036536ddb"
+        },
+        "date": 1798308620300,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
