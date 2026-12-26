@@ -8780,6 +8780,19 @@ impl Cx<'_> {
             if let Some(callee) = self.bk_borrowing_opaque_call(init) {
                 self.bk.locals[l as usize].refs = true;
                 let sig = &self.prog.sigs[callee as usize];
+                // The iterator retains the receiver's loan, even when
+                // collecting the items can keep only its stored references.
+                if self.prog.iterator_item_from_self.contains(&callee)
+                    && let Expr::MethodCall(recv, _, _, _, _) = strip_paren(init)
+                    && let Some((place, _)) = self.bk_place(recv)
+                    && place.proj.is_empty() && srcs.contains(&Src::Local(place.local))
+                    && let Some(&loan) = srcs.iter().find(|s| matches!(s, Src::Loan(i)
+                        if !self.bk.loans[*i as usize].mutable && self.bk.loans[*i as usize].place == place))
+                {
+                    let items = srcs.iter().copied().filter(|s| *s != loan).collect();
+                    let item = self.bk_scope_sources(self.bk.locals[l as usize].ty, items);
+                    self.bk.iter_items.insert(l, item);
+                }
                 let captures_value = self.bk_opaque_mask(callee, sig.ret_from).is_some_and(|mask| {
                     sig.params.iter().take(31).enumerate().any(|(i, t)| mask & (1 << i) != 0 && matches!(t, Ty::Param(_)))
                 });
@@ -9824,6 +9837,62 @@ impl Cx<'_> {
         self.bk.referent_copies.insert(key, vec![local]);
     }
 
+    /// A callback of `map` / `and_then` of an `Option<T>` (or a `Result<T, E>` whose E holds no reference) that takes
+    /// its T apart into bindings and uses none that holds a reference (`|(name, _)| config.find_kx_group(name, ..)` of an
+    /// `Option<(NamedGroup, &[u8])>`): its result is made of none of the receiver's references, as rustc's. Not where
+    /// the body has a macro, whose arguments mentions does not read
+    pub(crate) fn bk_clo_skips_borrowed_input(&self, receiver: Ty, c: &Expr) -> bool {
+        let Ty::Struct(id) = receiver else { return false };
+        if self.prog.has_param(receiver) {
+            return false;
+        }
+        let input = match (self.std_struct_name(id), self.prog.structs[id as usize].args.as_slice()) {
+            ("Option", [input]) => *input,
+            ("Result", [input, error]) if !has_refs(self.prog, *error, 0) => *input,
+            _ => return false,
+        };
+        let Expr::Closure(_, params, _, body, _) = strip_paren(c) else { return false };
+        let [(pat, _)] = params.as_slice() else { return false };
+        let mut held = vec![];
+        if !self.bk_ref_bindings(pat, input, &mut held, 0) {
+            return false;
+        }
+        fn has_macro(e: &Expr) -> bool {
+            let mut found = matches!(e, Expr::Macro(..));
+            crate::ast_closure::each_child_pub(e, &mut |x| found = found || has_macro(x));
+            found
+        }
+        !has_macro(body) && held.iter().all(|n| !mentions(body, n))
+    }
+
+    /// The bindings of pattern p, matched against a value of type t, whose values hold references (each `ref` binding
+    /// too). false where the pattern's shape is not followed (a struct's, a slice's, an alternative)
+    fn bk_ref_bindings<'p>(&self, p: &'p Pat, t: Ty, out: &mut Vec<&'p str>, depth: u8) -> bool {
+        if depth >= 8 {
+            return false;
+        }
+        match p {
+            Pat::Wild => true,
+            Pat::Ident(by_ref, _, name, sub) => {
+                if *by_ref || has_refs(self.prog, t, 0) {
+                    out.push(name);
+                }
+                sub.as_deref().is_none_or(|sub| self.bk_ref_bindings(sub, t, out, depth + 1))
+            }
+            Pat::Tuple(ps) => {
+                let Ty::Struct(sid) = t else { return false };
+                let args = &self.prog.structs[sid as usize].args;
+                self.prog.is_tuple(sid) && args.len() == ps.len()
+                    && ps.iter().zip(args.iter()).all(|(p, &a)| self.bk_ref_bindings(p, a, out, depth + 1))
+            }
+            Pat::Ref(_, inner) => {
+                let Ty::Ref(_, &u) = t else { return false };
+                self.bk_ref_bindings(inner, u, out, depth + 1)
+            }
+            _ => false,
+        }
+    }
+
     /// A direct slice selection in Option::and_then returns a borrow of
     /// the captured collection. The option's payload may still be used
     /// by a find predicate, which does not supply the returned element.
@@ -10310,6 +10379,11 @@ impl Cx<'_> {
                         }));
                     let made = made || name == "and_then" && args.len() == 1
                         && rt.is_some_and(|ty| self.bk_selects_capture(ty, &args[0]));
+                    // (and an Option's or a Result's `map` / `and_then` whose callback uses none of the bindings that
+                    // hold the receiver's references: `kx.hybrid_component().and_then(|(name, _)| config.find_kx_group(
+                    // name, ..))` of rustls' client/tls13.rs, whose result holds no loan of kx)
+                    let made = made || matches!(name.as_str(), "map" | "and_then") && args.len() == 1
+                        && rt.is_some_and(|ty| self.bk_clo_skips_borrowed_input(ty, &args[0]));
                     if let Some(cs) = self.bk.referent_copies.get(&(e as *const Expr as usize)) {
                         // (a callback copying out of what a place receiver's references point to: those copies)
                         out.extend(cs.iter().map(|&c| Src::Local(c)));

@@ -129,6 +129,38 @@ fn main() {{
 }
 
 #[test]
+fn iterator_items_can_carry_references_stored_in_the_receiver() {
+    let source = include_str!("acg/iterator_receiver_borrow.rs");
+    for case in [source.to_owned(), source.replace("out.extend(piece.parts());", "for t in piece.parts() { out.push(t); }")] {
+        let ds = check_ed(&case, 2024);
+        assert!(ds.is_empty(), "{ds:?}");
+        let bad = case.replace("Item = Piece<'a>> + 'b", "Item = Piece<'b>> + 'b");
+        let ds = check_ed(&bad, 2024);
+        assert!(ds.iter().any(|(_, m)| m.contains("E0515")), "{bad}\n{ds:?}");
+    }
+    let (definitions, _) = source.split_once("fn split").unwrap();
+    for (body, err) in [
+        (r#"fn bad<'a>() -> Vec<Piece<'a>> {
+            let s = String::from("foo");
+            let p = Piece { text: &s };
+            let mut v = Vec::new();
+            v.extend(p.parts());
+            v
+        }"#, "E0515"),
+        ("fn bad<'a>(piece: Piece<'a>) -> impl Iterator<Item = Piece<'a>> + 'a { piece.parts() }", "E0515"),
+        (r#"fn bad() {
+            let mut piece = Piece { text: "a" };
+            let it = piece.parts();
+            piece.text = "b";
+            for p in it { println!("{}", p.text); }
+        }"#, "E0506"),
+    ] {
+        let ds = check_ed(&format!("{definitions}\n{body}\nfn main() {{}}"), 2024);
+        assert!(ds.iter().any(|(_, m)| m.contains(err)), "{body}\n{ds:?}");
+    }
+}
+
+#[test]
 fn promoted_const_arrays_keep_their_bytes_and_require_static_inputs() {
     let labels = include_str!("acg/const_table_labels.rs");
     let ds = check_ed(labels, 2024);
@@ -27515,6 +27547,54 @@ fn variance_after_a_concrete_cycle_and_tuple_fields() {
     let src = "struct Link(*const Link);\nstruct Pair<'a>((Link, u32), &'a u32);\nfn narrow<'a, 'b: 'a>(p: Pair<'b>) -> Pair<'a> {\n    p\n}\nfn main() {}\n";
     assert_eq!(check(src), vec![]);
     one_error(&src.replace(", &'a u32", ", *mut &'a u32"), 4);
+}
+
+/// Part 319: an Option's (a Result's) `map` / `and_then` whose callback uses none of the bindings that hold the
+/// receiver's references: its result holds no loan of the receiver, as rustc's (rustls 0.23.49's client/tls13.rs:303,
+/// `kx.hybrid_component().and_then(|(name, _)| config.find_kx_group(name, ..))`, then kx moved into a key share)
+#[test]
+fn an_option_callback_that_skips_the_borrowed_bindings_holds_no_loan_of_the_receiver() {
+    let src = r#"trait Kx { fn hybrid(&self) -> Option<(u16, &[u8])> { None } }
+struct K(Vec<u8>);
+impl Kx for K { fn hybrid(&self) -> Option<(u16, &[u8])> { Some((1, &self.0)) } }
+trait G { fn name(&self) -> u16; }
+struct G1;
+impl G for G1 { fn name(&self) -> u16 { 1 } }
+static G1S: G1 = G1;
+struct Cfg { gs: Vec<&'static dyn G> }
+impl Cfg { fn find(&self, n: u16) -> Option<&'static dyn G> { self.gs.iter().copied().find(|g| g.name() == n) } }
+struct Share { kx: Box<dyn Kx>, c: Option<&'static dyn G> }
+fn f(cfg: &Cfg) -> Vec<Share> {
+    let mut v = vec![];
+    let kx: Box<dyn Kx> = Box::new(K(vec![1]));
+    let c = match kx.hybrid().and_then(|(n, _)| cfg.find(n)) { Some(c) if c.name() > 0 => Some(c), _ => None };
+    v.push(Share { kx, c });
+    v
+}
+fn main() { let cfg = Cfg { gs: vec![&G1S] }; let v = f(&cfg); println!("{}", v.len()); }
+"#;
+    let line = "    let c = match kx.hybrid().and_then(|(n, _)| cfg.find(n)) { Some(c) if c.name() > 0 => Some(c), _ => None };";
+    assert!(src.contains(line));
+    let ds = check(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    for ok in [
+        "    let c = kx.hybrid().map(|(n, _)| cfg.find(n)).flatten();",
+        "    let c = kx.hybrid().and_then(|_| cfg.find(1));",
+        "    let r: Result<(u16, &[u8]), u8> = kx.hybrid().ok_or(0); let c = r.and_then(|(n, _)| cfg.find(n).ok_or(1)).ok();",
+    ] {
+        let ds = check(&src.replace(line, ok));
+        assert!(ds.is_empty(), "{ok}\n{ds:?}");
+    }
+    // (rustc's E0505: the result holds the slice, or a capture that borrows kx)
+    let moved = "let c: Option<&'static dyn G> = None; drop(kx); println!(\"{:?}\", s); let kx: Box<dyn Kx> = Box::new(K(vec![1]));";
+    for bad in [
+        "let s = kx.hybrid().and_then(|(_, s)| Some(s));",
+        "let s = kx.hybrid().map(|(_, s)| s);",
+        "let s2 = kx.hybrid().unwrap().1; let s = kx.hybrid().and_then(|(n, _)| Some((n, s2)));",
+    ] {
+        let ds = check(&src.replace(line, &format!("    {bad} {moved}")));
+        assert!(ds.len() == 1 && ds[0].0 == 14 && ds[0].1.contains("cannot move out of `kx`"), "{bad}\n{ds:?}");
+    }
 }
 
 #[test]

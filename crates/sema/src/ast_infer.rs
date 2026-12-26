@@ -2103,10 +2103,87 @@ impl Inf<'_> {
         if !method.args.is_empty() {
             return None;
         }
-        let Some(Ty::Struct(sid)) = self.prog.path_self(p, self.env).filter(|&ty| !self.prog.has_param(ty)) else { return None };
-        let id = self.prog.default_method(sid, &method.name)?;
+        let id = match self.prog.path_self(p, self.env).filter(|&ty| !self.prog.has_param(ty))? {
+            Ty::Struct(sid) => self.prog.default_method(sid, &method.name)?,
+            // (and a number's, `u16::one()`: trait_provided)
+            owner if owner.is_int() || matches!(owner, Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char) => self.trait_provided(owner, None, &method.name, None)?,
+            _ => return None,
+        };
         let sig = &self.prog.sigs[id as usize];
         (sig.trait_of.as_ref().is_some_and(|tr| self.prog.user_traits.contains(tr.as_str())) && sig.has_body).then_some(id)
+    }
+
+    /// The provided fn named member, of argc arguments where that is given, of the program's trait that owner implements:
+    /// the named trait's, or else the one trait's that has such a fn (None where two have)
+    fn trait_provided(&self, owner: Ty, named: Option<&str>, member: &str, argc: Option<usize>) -> Option<u32> {
+        use crate::program::PathTail;
+        let prog = self.prog;
+        let provided = |tr: &str| prog.traits.get(tr)?.iter().copied().find(|&d| {
+            let sig = &prog.sigs[d as usize];
+            sig.has_body && prog.names[d as usize].path_tail() == Some(member) && argc.is_none_or(|n| sig.params.len() == n)
+        });
+        let holds = |tr: &str| prog.tdb.holds(prog, owner, tr) == crate::traits::Ans::Yes;
+        if let Some(tr) = named {
+            return provided(tr).filter(|_| holds(tr));
+        }
+        let mut found = prog.user_traits.iter().filter_map(|tr| provided(tr).filter(|_| holds(tr)));
+        let id = found.next()?;
+        found.next().is_none().then_some(id)
+    }
+
+    /// The fn that a qualified path names on the self type it writes, a type of any kind but a parameter (a struct, a
+    /// tuple, an array, a number): `<(SectionKind, Vec<u8>)>::pem_slice_iter(pem)` of ureq, `<S as Obj>::one()`,
+    /// `<[u8; 2]>::make(3)`. It is the type's own fn of that name (of the named trait's impl, where the path names a
+    /// trait), or else the provided fn of the program's trait that the type implements (the named one), whose Self is
+    /// the type (call's pre_pv). With argc arguments. None where the type has type parameters, or nothing fits
+    fn qualified_member(&self, q: &PTy, p: &Path, argc: usize) -> Option<(u32, Ty)> {
+        use crate::program::PathTail;
+        let (named, member) = match p.segs.as_slice() {
+            [member] => (None, member),
+            [tr, member] if tr.args.is_empty() => (Some(tr.name.as_str()), member),
+            _ => return None,
+        };
+        // (not a projection's member, `<T as Tr>::Assoc::f()`, which the parser gives as `<<T as Tr>::Assoc>::f`)
+        if p.global || !member.args.is_empty() || matches!(q, PTy::Path(Some(_), _)) {
+            return None;
+        }
+        let prog = self.prog;
+        let owner = self.parse_ty(q).filter(|&t| !prog.has_param(t) && !matches!(t, Ty::Ref(..) | Ty::Dyn(_)))?;
+        let base = |t: &str| t.split('<').next().unwrap_or(t).trim().path_tail().unwrap_or(t).to_string();
+        let fits = |id: u32| prog.sigs[id as usize].params.len() == argc;
+        let own = match owner {
+            Ty::Struct(sid) => prog.method(sid, &member.name),
+            t => prog.prim_method(t, &member.name),
+        };
+        // (of the fns of that name in impls for instances of the type, the one whose impl is for the type written:
+        //  `<(u16, u16)>::make()` beside `impl Make for (u8, u8)`; none where two are)
+        if let Some(own) = own {
+            // (the group's name: the fn's without an overload's `#1`; a tuple's own starts with `#`, `#tuple2::make`)
+            let name = prog.names[own as usize].as_str();
+            let name = name.rsplit_once('#').filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(name, |(head, _)| head);
+            let mut group = prog.overloads.get(name).cloned().unwrap_or_default();
+            if !group.contains(&own) {
+                group.push(own);
+            }
+            let fit: Vec<u32> = group.into_iter().filter(|&id| {
+                let sig = &prog.sigs[id as usize];
+                let mut sol = vec![None; sig.generics.len()];
+                fits(id)
+                    && named.is_none_or(|tr| sig.impl_trait.as_deref().is_some_and(|t| base(t) == tr))
+                    && sig.self_ty.is_some_and(|st| prog.match_ty(st, owner, &mut sol) && prog.arg_refs_agree(st, owner))
+            }).collect();
+            match fit.as_slice() {
+                [id] => return Some((*id, owner)),
+                [] => {}
+                _ => return None,
+            }
+        }
+        let id = match (named, owner) {
+            (None, Ty::Struct(sid)) => prog.default_method(sid, &member.name).filter(|&d| fits(d))?,
+            _ => self.trait_provided(owner, named, &member.name, Some(argc))?,
+        };
+        let sig = &prog.sigs[id as usize];
+        (sig.has_body && sig.trait_of.as_ref().is_some_and(|tr| prog.user_traits.contains(tr.as_str()))).then_some((id, owner))
     }
 
     fn fn_by(&self, p: &Path) -> Option<u32> {
@@ -8903,8 +8980,10 @@ impl Inf<'_> {
             {
                 let mut full = owner.clone();
                 full.segs.push(member.clone());
-                self.fn_by(&full)
+                self.fn_by(&full).or_else(|| self.qualified_member(q, p, args.len()).map(|(id, _)| id))
             }
+            // (and of a self type of any other kind, and with a trait named: qualified_member)
+            Expr::Path(Some(q), p) => self.qualified_member(q, p, args.len()).map(|(id, _)| id),
             _ => None,
         };
         // (a trait's provided fn through a type's path, `R64::put(&mut c)` of `trait Radix { type Base; fn put(n: &mut
@@ -9105,15 +9184,34 @@ impl Inf<'_> {
             //  Self::Base) {..} }` with `impl Radix for R64 { type Base = u64; }` (bigdecimal's
             //  `RADIX_10p19_u64::addassign_carry(&mut d0, &mut carry)`): Self is that type, whose impl's `Self::Base` the
             //  arguments' literals take, as rustc's)
+            // (and through a qualified path, `<u16 as Obj>::one()`, `<(u8, u32)>::one()`: the type it writes)
             if self.prog.sigs[id as usize].trait_of.is_some()
-                && let Expr::Path(None, p) = f
-                && p.segs.len() >= 2
                 && !self.pre_pv.iter().any(|&(index, _)| index == 0)
-                && let Some(owner) = self.prog.path_self(p, self.env)
-                    .filter(|&ty| matches!(ty, Ty::Struct(_)) && !self.prog.has_param(ty))
+                && let Some(owner) = match f {
+                    Expr::Path(None, p) if p.segs.len() >= 2 => self.prog.path_self(p, self.env)
+                        .filter(|&ty| (matches!(ty, Ty::Struct(_) | Ty::F32 | Ty::F64 | Ty::Bool | Ty::Char) || ty.is_int()) && !self.prog.has_param(ty)),
+                    Expr::Path(Some(q), p) => self.qualified_member(q, p, args.len()).filter(|&(found, _)| found == id).map(|(_, owner)| owner),
+                    _ => None,
+                }
             {
                 let owner = self.known(owner);
                 self.pre_pv.push((0, owner));
+            }
+            // (a qualified path's fn of an impl for the type written, generic over its parts: the impl's parameters
+            //  are the written type's, `<(u16, u8)>::mk(1)` of `impl<T: From<u8>> Mk for (T, u8)` gives T = u16)
+            if let Expr::Path(Some(q), p) = f
+                && let Some(st) = self.prog.sigs[id as usize].self_ty.filter(|&st| self.prog.has_param(st))
+                && let Some((_, owner)) = self.qualified_member(q, p, args.len()).filter(|&(found, _)| found == id)
+            {
+                let mut sol = vec![None; self.prog.sigs[id as usize].generics.len()];
+                if self.prog.match_ty(st, owner, &mut sol) {
+                    for (k, t) in sol.into_iter().enumerate() {
+                        if let Some(t) = t.filter(|&t| !self.prog.has_param(t)) && !self.pre_pv.iter().any(|x| x.0 == k) {
+                            let v = self.known(t);
+                            self.pre_pv.push((k, v));
+                        }
+                    }
+                }
             }
             let sig = &self.prog.sigs[id as usize];
             let mut sol: Vec<Option<Ty>> = vec![None; sig.generics.len()];
