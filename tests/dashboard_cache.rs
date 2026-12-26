@@ -125,7 +125,12 @@ fn standalone_check_reuses_layouts_and_rechecks_changed_code() {
 #[test]
 fn standalone_layouts_recheck_bodies_and_validate_saved_bytes() {
     let dir = scratch("layout-edits");
-    let prefix = "// padding\n".repeat(6500);
+    let mut prefix = "// padding\n".repeat(6500);
+    // Exercise a packed program, including an unchanged key, a damaged
+    // payload, and a field type change which invalidates the layout.
+    for i in 0..800 {
+        prefix.push_str(&format!("fn unused{i}() {{}}\n"));
+    }
     let build = |field: &str, value: &str, output: &str| {
         let src = format!("{prefix}struct S {{ x: {field} }}\nfn main() {{ let _ = S {{ x: {value} }}; }}\n");
         fs::write(dir.join("app.rs"), src).unwrap();
@@ -139,6 +144,7 @@ fn standalone_layouts_recheck_bodies_and_validate_saved_bytes() {
     let path = dir.join("app.prog");
     assert!(build("u32", "1", "app"));
     let first = fs::read(&path).unwrap();
+    assert!(first.starts_with(b"zust-program-3\n"));
     assert!(build("u32", "2", "app"));
     assert_eq!(fs::read(&path).unwrap(), first);
     assert!(!build("u32", "false", "app"));

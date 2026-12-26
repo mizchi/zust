@@ -1647,7 +1647,11 @@ impl Cx<'_> {
     /// call's (args after Self): `impl Get<u64> for S`'s `get` for a call of `Get<u8>`'s
     pub(crate) fn impl_targs_differ(&self, i: u32, args: &[Ty]) -> bool {
         // (only arguments the call knows: not one left to inference, `let [] = Gen::gen(x)`'s `[_; 0]`)
-        self.prog.impl_fn_targs.get(&i).is_some_and(|ia| {
+        let ia = self.prog.impl_fn_targs.get(&i).map(Vec::as_slice);
+        if args.len() > 1 && ia.is_none_or(|ia| args.len() != 1 + ia.len()) && let Some(differ) = self.impl_default_targs_differ(i, ia.unwrap_or(&[]), args) {
+            return differ;
+        }
+        ia.is_some_and(|ia| {
             args.len() > ia.len() && ia.iter().zip(&args[1..]).any(|(&a, &b)| a != b && !self.prog.has_param(b) && !has_hole(self.prog, b))
         }) || args.len() > 1 && !self.prog.generic_impl_fn_targs.is_empty()
             && self.prog.generic_impl_fn_targs.get(&i).is_some_and(|patterns| {
@@ -1655,6 +1659,38 @@ impl Cx<'_> {
                     !self.generic_impl_targs_match(i, args[0], patterns, actual)
                 })
             })
+    }
+
+    /// An impl's trait arguments with the trait's defaults it leaves out against the call's, which may leave them out
+    /// too: `impl Tw for S` / `impl Tw<u16> for S` of a `trait Tw<A = u8, B = A>` are [u8, u8] / [u16, u16], for a
+    /// `dyn Tw<u16>`'s vtable ([u16, u16]) or a `<S as Tw<u16>>::n` ([u16]). None where the trait has no defaults, the
+    /// impl gives them all or is generic, or an argument is not known yet
+    #[inline(never)]
+    fn impl_default_targs_differ(&self, i: u32, ia: &[Ty], args: &[Ty]) -> Option<bool> {
+        // (a generic impl's arguments are patterns, `impl<In> Connector<In> for C1`: generic_impl_targs_match's)
+        if self.prog.generic_impl_fn_targs.contains_key(&i) {
+            return None;
+        }
+        let tr = self.prog.sigs[i as usize].impl_trait.as_deref()?;
+        let tr = tr.split('<').next().unwrap_or(tr).trim();
+        let tr = tr.path_tail().unwrap_or(tr);
+        if !self.prog.has_trait_type_defaults(tr) {
+            return None;
+        }
+        let n = self.prog.trait_parameters(tr).len();
+        let given = &args[1..args.len().min(1 + n)];
+        let unknown = |b: Ty| self.prog.has_param(b) || has_hole(self.prog, b);
+        if ia.len() >= n && given.len() >= n || unknown(args[0]) || given.iter().any(|&b| unknown(b)) {
+            return None;
+        }
+        // (a default that names Self is the call's Self's, for both: the impl's Self is it, `W<u8>` for `impl<T> Tw<u16>
+        // for W<T>`)
+        let fill = |xs: &[Ty]| {
+            let mut xs = xs.to_vec();
+            (self.prog.fill_trait_type_defaults(tr, args[0], &mut xs).is_ok() && xs.len() == n).then_some(xs)
+        };
+        let (ours, theirs) = (fill(ia)?, fill(given)?);
+        Some(ours != theirs)
     }
 
     pub(crate) fn generic_impl_targs_match(&self, id: u32, receiver: Ty, patterns: &[Ty], actual: &[Ty]) -> bool {
@@ -3078,22 +3114,36 @@ impl Cx<'_> {
                 return err(msp.at, format!("this method takes 0 arguments but {} supplied (E0061)", margs.len()));
             }
         }
-        // (`b.hash(state)` of a `Box<S>`, an `Rc<S>` or an `Arc<S>` whose Hash S derives: std's `impl<T: Hash> Hash for
-        // Box<T>` (Rc's, Arc's) hashes the contents, `(**b).hash(state)`. The derived impl gives S no method for the
-        // pointer's autoderef to find (serde_yaml's `Value::Tagged(v) => v.hash(state)`, v: `&Box<TaggedValue>`))
+        // (`b.hash(state)` of a `Box<T>`, an `Rc<T>` or an `Arc<T>`: std's `impl<T: ?Sized + Hash> Hash for Box<T>`
+        // (Rc's, Arc's) hashes the contents, `(**b).hash(state)`. The prelude's pointers carry no Hash impl, and the
+        // autoderef finds only a method of the target's own: none for a struct whose Hash is derived (serde_yaml's
+        // `Value::Tagged(v) => v.hash(state)`, v: `&Box<TaggedValue>`), nor for a tuple, an array, a number or a
+        // reference (ureq's derived Hash of `ClientCert(Arc<(Vec<Certificate>, PrivateKey)>)`). A method `hash` of a
+        // program's impl for the pointer itself, and a trait other than Hash named, are left to the lookup)
         let pointee = |t: Ty| match t {
-            Ty::Box(&Ty::Struct(sid)) => Some(sid),
-            Ty::Struct(p) if matches!(self.std_struct_name(p), "Rc" | "Arc") => match self.prog.structs[p as usize].args.first() {
-                Some(&Ty::Struct(sid)) => Some(sid),
-                _ => None,
-            },
+            Ty::Box(&inner) => Some(inner),
+            Ty::Struct(p) if matches!(self.std_struct_name(p), "Rc" | "Arc") => self.prog.structs[p as usize].args.first().copied(),
             _ => None,
         };
+        let own_hash = |t: Ty| match t {
+            Ty::Struct(p) => self.prog.method(p, "hash").is_some(),
+            _ => self.prog.prim_method(t, "hash").is_some(),
+        };
+        let by_target = |target: Ty| match target {
+            Ty::Struct(_) if pointee(target).is_some() => true,
+            Ty::Struct(sid) => self.prog.method(sid, "hash").is_none()
+                && (self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == "Hash"))
+                    || self.prog.is_tuple(sid) || self.prog.hashes_by_fields(sid)),
+            Ty::Box(_) | Ty::Array(..) | Ty::Ref(..) | Ty::Bool | Ty::Char => true,
+            t => t.is_int() || t.is_float(),
+        };
         if method == "hash" && margs.len() == 1 && gargs.is_empty()
+            && self.explicit_trait.as_ref().is_none_or(|(m, tr)| m != "hash" || tr.rsplit("::").next() == Some("Hash"))
             && let Some(t) = self.peek(recv)
-            && let Some(sid) = pointee(self.strip_refs(t))
-            && self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == "Hash"))
-            && self.prog.method(sid, "hash").is_none()
+            && let p = self.strip_refs(t)
+            && let Some(target) = pointee(p)
+            && !own_hash(p)
+            && by_target(target)
         {
             let mut value = paren((**recv).clone());
             let mut ty = t;
@@ -3104,9 +3154,10 @@ impl Cx<'_> {
             let value = Expr::Ref(false, Box::new(paren(Expr::Unary("*".into(), Box::new(value), Default::default()))));
             let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(value), method.to_string(), vec![], margs.clone(), *msp));
             if let Expr::MethodCall(place, ..) = ne {
-                self.lets.insert(&**place as *const Expr as usize, Ty::Ref(false, intern(Ty::Struct(sid))));
+                self.lets.insert(&**place as *const Expr as usize, Ty::Ref(false, intern(target)));
             }
-            return self.expr(ne, expected);
+            // (an error of the target's hash, a field of a tuple that has no Hash, is the call's: rustc's E0599 there)
+            return self.expr(ne, expected).map_err(|m| self.at(msp.at, m));
         }
         if self.user_code && self.prog.recursion_limit < 128 && let Some(mut ty) = self.peek(recv) {
             let mut depth = 0;
@@ -5279,7 +5330,12 @@ impl Cx<'_> {
                         let bind = |n: &str| Pat::Ident(false, false, n.to_string(), None);
                         let both = Expr::Tuple(vec![rv, st.clone()]);
                         let mut stmts = vec![Stmt::Let(Pat::Tuple(vec![bind("__hv"), bind("__hs")]), None, Some(both), None, Default::default())];
-                        let hash = crate::parse::parse_expr("std::hash::Hash::hash")?;
+                        // (at the call: a field's error, one of no Hash, is rustc's E0599 there, not at the parsed
+                        // path's own first line)
+                        let mut hash = crate::parse::parse_expr("std::hash::Hash::hash")?;
+                        if let Expr::Path(_, path) = &mut hash {
+                            path.pos = msp.at;
+                        }
                         for n in names {
                             let f = Expr::Ref(false, Box::new(paren(Expr::Field(Box::new(path_expr("__hv")), n, crate::parse::Span::default()))));
                             let hs = Expr::Ref(true, Box::new(Expr::Unary("*".into(), Box::new(path_expr("__hs")), crate::parse::Span::default())));

@@ -6,7 +6,7 @@ use crate::penc::{PEnc, PRd, put_var};
 use crate::key::text_key;
 use std::path::Path;
 
-const MAGIC: &[u8] = b"zust-body-1\n";
+const MAGIC: &[u8] = b"zust-body-2\n";
 const HEADER: usize = MAGIC.len() + 16 + 4;
 const MAX: usize = 32 << 20;
 
@@ -63,7 +63,7 @@ impl Pending {
             Ok(m) if m.is_file() && m.len() <= MAX as u64 => {
                 use std::io::Read;
                 let mut head = [0; MAGIC.len()];
-                if std::fs::File::open(&path).and_then(|mut f| f.read_exact(&mut head)).is_err() || head != MAGIC {
+                if std::fs::File::open(&path).and_then(|mut f| f.read_exact(&mut head)).is_err() || (head != MAGIC && &head != b"zust-body-1\n") {
                     return;
                 }
             }
@@ -109,7 +109,7 @@ fn snapshot(src: &str, a: &Analysis, insts: &Insts, live: &[u32], blobs: &FxMap<
     {
         return None;
     }
-    let table = if workspace { entry_table(src, a, ctx)? } else { entry::record(src, a)? };
+    let table = if workspace { entry_table(src, a, ctx)? } else { entry::record::<true>(src, a)? };
     let mut out = Vec::with_capacity(2 * src.len());
     out.extend_from_slice(&(src.len() as u32).to_le_bytes());
     // For workspaces keep the small site index outside the compressed
@@ -128,15 +128,26 @@ fn snapshot(src: &str, a: &Analysis, insts: &Insts, live: &[u32], blobs: &FxMap<
         a.hoist_marks.penc(&mut out);
     }
     ctx.map.colfix.penc(&mut out);
-    put(&mut out, a.src.as_bytes());
+    // For an unchanged prefix entry::insertion verifies the entire old
+    // input before we decode any items. Keep only the appended prelude.
+    // An empty source field is the compact form. A valid edit always
+    // has a non-empty source with at least one function.
+    if !workspace && let Some(extra) = a.src.strip_prefix(src) {
+        put(&mut out, b"");
+        put(&mut out, extra.as_bytes());
+    } else {
+        put(&mut out, a.src.as_bytes());
+    }
     a.prelude_line0.penc(&mut out);
     a.macro_spans.penc(&mut out);
     put_var(&mut out, a.items.len() as u64);
+    let (mut previous, mut line) = (0, 0);
     for it in &a.items {
         it.kind.penc(&mut out);
-        it.start.penc(&mut out);
-        it.end.penc(&mut out);
-        it.line.penc(&mut out);
+        it.start.checked_sub(previous)?.penc(&mut out);
+        it.end.checked_sub(it.start)?.penc(&mut out);
+        it.line.checked_sub(line)?.penc(&mut out);
+        (previous, line) = (it.start, it.line);
     }
     a.item_cols.penc(&mut out);
     a.prog.penc(&mut out);
@@ -166,15 +177,24 @@ struct Change<'a> {
     inline: bool,
 }
 
-fn analysis(r: &mut PRd<'_>, opts: &Options, edit: &Change<'_>) -> Option<Analysis> {
-    let text = std::str::from_utf8(get(r)?).ok()?;
+fn analysis(r: &mut PRd<'_>, opts: &Options, edit: &Change<'_>, original: Option<&str>) -> Option<Analysis> {
+    let saved = std::str::from_utf8(get(r)?).ok()?;
+    let (text, extra) = if saved.is_empty() {
+        (original?, std::str::from_utf8(get(r)?).ok()?)
+    } else {
+        (saved, "")
+    };
     let mut prelude_line0 = usize::pdec(r)?;
     let mut macro_spans = Option::<crate::macro_spans::MacroSpans>::pdec(r)?;
     let n = r.len()?;
     let mut items = Vec::with_capacity(n);
     for _ in 0..n {
         let kind = ItemKind::pdec(r)?;
-        let (start, end, line) = (usize::pdec(r)?, usize::pdec(r)?, usize::pdec(r)?);
+        let previous: Option<&SrcItem> = items.last();
+        let start = previous.map_or(0, |it| it.start).checked_add(usize::pdec(r)?)?;
+        let end = start.checked_add(usize::pdec(r)?)?;
+        let line = previous.map_or(0, |it| it.line).checked_add(usize::pdec(r)?)?;
+        if end > text.len() + extra.len() { return None; }
         items.push(SrcItem { kind, start, end, line, hash: 0, def_hash: 0, shape: None, idents: vec![], float_literal: false });
     }
     let item_cols = Vec::pdec(r)?;
@@ -182,7 +202,7 @@ fn analysis(r: &mut PRd<'_>, opts: &Options, edit: &Change<'_>) -> Option<Analys
     let it = items.get_mut(edit.item)?;
     let (header, _) = text.get(it.start..it.end)?.split_once('\n')?;
     let at = it.start + header.len() + usize::from(!edit.inline);
-    let mut src = String::with_capacity(text.len() + edit.text.len());
+    let mut src = String::with_capacity(text.len() + edit.text.len() + extra.len());
     src.push_str(&text[..at]);
     // Keep all original lines and scope coordinates. The new expression
     // is a single independent statement which cannot observe its location.
@@ -196,6 +216,7 @@ fn analysis(r: &mut PRd<'_>, opts: &Options, edit: &Change<'_>) -> Option<Analys
         src.push_str(edit.text);
     }
     src.push_str(&text[at..]);
+    src.push_str(extra);
     let lines = if edit.inline { 0 } else { crate::newlines::count(edit.text.as_bytes()) };
     it.end += edit.text.len();
     if let Some(spans) = &mut macro_spans {
@@ -277,11 +298,11 @@ pub(super) fn object_at(s: &mut Session, src: &str, path: &Path, wanted: Key, wo
     } else { None };
     let body = crate::cache_codec::unpack(payload, MAX)?;
     let mut r = PRd::new(&body);
-    let (item, text) = if let Some(edit) = candidate {
-        edit
+    let (item, text, original) = if let Some((item, text)) = candidate {
+        (item, text, None)
     } else {
-        let edit = entry::insertion(get(&mut r)?, src, |_| true)?;
-        (edit.item, edit.text)
+        let edit = entry::insertion::<true>(get(&mut r)?, src, |_| true)?;
+        (edit.item, edit.text, Some(edit.original))
     };
     let edit = Change { item, text, inline: workspace };
     let extra = if workspace {
@@ -297,7 +318,7 @@ pub(super) fn object_at(s: &mut Session, src: &str, path: &Path, wanted: Key, wo
     // instances below. There is no need for a synthetic check session.
     let mut ctx = s.ctx.clone();
     ctx.map.colfix = Vec::pdec(&mut r)?;
-    let mut a = analysis(&mut r, &s.opts, &edit)?;
+    let mut a = analysis(&mut r, &s.opts, &edit, original.as_deref())?;
     let mut shift = None;
     if let Some((ranges, ext, marks)) = extra {
         a.ext_items = ext;

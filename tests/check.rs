@@ -24094,3 +24094,194 @@ fn main() {}
     let ds = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(source);
     assert!(ds.iter().any(|d| d.msg.contains("E0373")), "{ds:?}");
 }
+
+
+/// Part 320: `b.hash(state)` of a `Box<T>`, an `Rc<T>` or an `Arc<T>` hashes the target, as std's `impl<T: ?Sized + Hash>
+/// Hash for Box<T>` (Rc's, Arc's) does, for a target of any kind: a tuple, an array, a number, a reference, another
+/// pointer (ureq 3.6.0's derived Hash of `ClientCert(Arc<(Vec<Certificate<'static>>, PrivateKey<'static>)>)`)
+#[test]
+fn a_hash_through_a_box_an_rc_or_an_arc_hashes_the_target_of_any_kind() {
+    let source = r#"use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+use std::sync::Arc;
+fn h<T: Hash + ?Sized>(t: &T) -> u64 { let mut s = DefaultHasher::new(); t.hash(&mut s); s.finish() }
+#[derive(Hash, Clone)] struct P(u8);
+#[derive(Hash, Clone)] struct ClientCert(Arc<(Vec<P>, P)>);
+#[derive(Hash)]
+struct Many { a: Box<[u8; 3]>, b: Rc<u32>, c: Arc<&'static str>, d: Option<Arc<(u8, u8)>>, e: Vec<Box<(u8, char)>>, f: Arc<Arc<(bool, u8)>>, r: Box<std::ops::Range<u8>> }
+fn main() {
+    let a = Arc::new((1u8, 2u8));
+    let mut s = DefaultHasher::new();
+    a.hash(&mut s);
+    let x = s.finish();
+    let b: Box<(u8, String)> = Box::new((3, "x".into()));
+    let mut s = DefaultHasher::new();
+    Hash::hash(&b, &mut s);
+    let y = s.finish();
+    let c = ClientCert(Arc::new((vec![P(1)], P(2))));
+    let m = Many { a: Box::new([1, 2, 3]), b: Rc::new(7), c: Arc::new("s"), d: Some(Arc::new((4, 5))), e: vec![Box::new((6, 'c'))], f: Arc::new(Arc::new((true, 8))), r: Box::new(1..3) };
+    let r: &Arc<(u8, u8)> = &a;
+    let mut s = DefaultHasher::new();
+    r.hash(&mut s);
+    let z = s.finish();
+    let n = Rc::new(5u64);
+    let mut s = DefaultHasher::new();
+    n.hash(&mut s);
+    let w = s.finish();
+    println!("{} {} {} {}", x == h(&(1u8, 2u8)), y == h(&(3u8, String::from("x"))), z == x, w == h(&5u64));
+    println!("{} {}", h(&c) == h(&(vec![P(1)], P(2))), h(&m) == h(&([1u8, 2, 3], 7u32, "s", Some((4u8, 5u8)), vec![(6u8, 'c')], (true, 8u8), 1u8..3)));
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0599 at the call: no Hash for f32, or for a struct with none; E0277 at the derive)
+    for (bad, line) in [(r#"use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+fn f(a: Arc<(f32, u8)>) -> u64 {
+    let mut s = std::collections::hash_map::DefaultHasher::new();
+    a.hash(&mut s);
+    s.finish()
+}
+fn main() {}
+"#, 5), (r#"use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+struct NoHash;
+fn f(a: Box<(NoHash, u8)>) -> u64 {
+    let mut s = std::collections::hash_map::DefaultHasher::new();
+    a.hash(&mut s);
+    s.finish()
+}
+fn main() {}
+"#, 6), (r#"use std::sync::Arc;
+#[derive(Hash)]
+struct C(Arc<(f32, u8)>);
+fn main() {}
+"#, 3)] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line, "{bad}\n{errors:?}");
+    }
+    // (a method `hash` of a program's trait implemented for the pointer is that impl's)
+    let errors = check(r#"use std::hash::Hasher;
+use std::sync::Arc;
+trait Mine { fn hash(&self, k: u8) -> u8; }
+impl Mine for Arc<(u8, u8)> { fn hash(&self, k: u8) -> u8 { self.0 + k } }
+fn main() { let a = Arc::new((1u8, 2u8)); println!("{}", a.hash(3)); }
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (the target's hash: the pointer's hash is the target's, as std's)
+    let dir = std::env::temp_dir().join(format!("zust-pointer-hash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "true true true true\ntrue true\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Part 320: a `dyn` type that writes its trait's defaults, `dyn Connector<(), Out = T>` of a `trait Connector<In: Transport =
+/// ()>`, is the one that leaves them out, `dyn Connector<Out = T>`, as rustc names it (ureq 3.6.0's agent.rs passes a
+/// `Box<dyn Connector<(), Out = Box<dyn Transport>>>` for a field of the other); and an object of the trait whose
+/// arguments are the defaults is the impl's for them: `dyn Tw<u16>` of `impl Tw for S` beside `impl Tw<u16> for S` is the
+/// second's (the first impl of the trait for S took every object before)
+#[test]
+fn a_dyn_type_that_writes_its_traits_defaults_is_the_one_that_leaves_them_out() {
+    let source = r#"use std::fmt::Debug;
+pub trait Transport: Debug {}
+impl Transport for () {}
+#[derive(Debug)] struct T1;
+impl Transport for T1 {}
+pub trait Connector<In: Transport = ()>: Debug {
+    type Out: Transport;
+    fn connect(&self, chained: Option<In>) -> Option<Self::Out>;
+}
+#[derive(Debug)] struct C1;
+impl Connector for C1 { type Out = T1; fn connect(&self, _: Option<()>) -> Option<T1> { Some(T1) } }
+struct Pool { c: Box<dyn Connector<(), Out = T1>> }
+fn pool(c: Box<dyn Connector<Out = T1>>) -> Pool { Pool { c } }
+fn back(p: Pool) -> Box<dyn Connector<Out = T1>> { p.c }
+trait Tw<A = u8, B = A> { fn n(&self) -> usize; }
+struct S;
+struct W<T>(T);
+impl Tw for S { fn n(&self) -> usize { 1 } }
+impl Tw<u16> for S { fn n(&self) -> usize { 2 } }
+impl Tw<u16, u8> for S { fn n(&self) -> usize { 3 } }
+impl<T> Tw for W<T> { fn n(&self) -> usize { 10 } }
+impl<T> Tw<u16> for W<T> { fn n(&self) -> usize { 20 } }
+fn a(x: &dyn Tw<u8, u8>) -> &dyn Tw { x }
+fn b(x: &dyn Tw<u8>) -> &dyn Tw<u8, u8> { x }
+fn c(x: &dyn Tw<u16, u16>) -> &dyn Tw<u16> { x }
+fn d(x: &dyn Tw<u16, u8>) -> &dyn Tw<u16, u8> { x }
+mod m { pub trait C<I = ()> { fn k(&self) -> u8 { 5 } } impl C for u8 {} }
+fn e(x: Box<dyn m::C<()>>) -> Box<dyn m::C> { x }
+fn main() {
+    let c1 = back(pool(Box::new(C1)));
+    println!("{:?}", c1.connect(None));
+    let s = S;
+    println!("{} {} {} {} {}", a(&s).n(), b(&s).n(), c(&s).n(), d(&s).n(), e(Box::new(1u8)).k());
+    let v: Vec<Box<dyn Tw<u16>>> = vec![Box::new(S), Box::new(W(2))];
+    let u: Vec<Box<dyn Tw>> = vec![Box::new(S), Box::new(W(2))];
+    println!("{:?} {:?} {} {}", v.iter().map(|x| x.n()).collect::<Vec<_>>(), u.iter().map(|x| x.n()).collect::<Vec<_>>(), Tw::<u16, u16>::n(&W(3)), <S as Tw<u16>>::n(&s));
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (arguments other than the defaults are kept, and the types are named as rustc names them)
+    for (from, to, line, msg) in [
+        ("fn d(x: &dyn Tw<u16, u8>) -> &dyn Tw<u16, u8> { x }", "fn d(x: &dyn Tw<u16, u16>) -> &dyn Tw<u16, u8> { x }", 26, "expected `&dyn Tw<u16, u8>`, found `&dyn Tw<u16>`"),
+        ("fn d(x: &dyn Tw<u16, u8>) -> &dyn Tw<u16, u8> { x }", "fn d(x: &dyn Tw<u16, u8>) -> i32 { x }", 26, "expected `i32`, found `&dyn Tw<u16, u8>`"),
+        ("fn back(p: Pool) -> Box<dyn Connector<Out = T1>> { p.c }", "fn back(p: Pool) -> Box<dyn Connector<T1, Out = T1>> { p.c }", 14, "expected `Box<dyn Connector<T1, Out = T1>>`, found `Box<dyn Connector<Out = T1>>`"),
+        ("fn back(p: Pool) -> Box<dyn Connector<Out = T1>> { p.c }", "fn back(p: Pool) -> i32 { p.c }", 14, "expected `i32`, found `Box<dyn Connector<Out = T1>>`"),
+    ] {
+        assert_eq!(source.matches(from).count(), 1, "{from}");
+        let bad = source.replace(from, to);
+        let errors = check(&bad);
+        // (the first: a use of the value after it may add its own)
+        assert!(errors.first().is_some_and(|e| e.line == line && e.msg.contains(msg)), "{to}\n{errors:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("zust-dyn-defaults-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "Some(T1)\n1 1 2 3 5\n[2, 20] [1, 10] 20 2\n");
+    // (and an object a generic fn returns, `Box<dyn Connector<In, Out = T1>>` with In = (), as ureq's `boxed_connector`,
+    // for a field that writes the default and for one that leaves it out; with In = T1, of a generic impl)
+    let generic = r#"use std::fmt::Debug;
+pub trait Transport: Debug {}
+impl Transport for () {}
+#[derive(Debug)] struct T1;
+impl Transport for T1 {}
+pub trait Connector<In: Transport = ()>: Debug {
+    type Out: Transport;
+    fn connect(&self, chained: Option<In>) -> Option<Self::Out>;
+}
+#[derive(Debug)] struct C1;
+impl<In: Transport> Connector<In> for C1 { type Out = T1; fn connect(&self, _: Option<In>) -> Option<T1> { Some(T1) } }
+fn boxed<In: Transport, C: Connector<In, Out = T1> + 'static>(c: C) -> Box<dyn Connector<In, Out = T1>> { Box::new(c) }
+struct D { inner: Box<dyn Connector<(), Out = T1>> }
+struct E { inner: Box<dyn Connector<Out = T1>> }
+fn main() {
+    let d = D { inner: boxed(C1) };
+    let e = E { inner: boxed(C1) };
+    let f: Box<dyn Connector<T1, Out = T1>> = boxed(C1);
+    println!("{:?} {:?} {:?}", d.inner.connect(None), e.inner.connect(None), f.connect(None));
+}
+"#;
+    let errors = check(generic);
+    assert!(errors.is_empty(), "{errors:?}");
+    std::fs::write(dir.join("main.rs"), generic).unwrap();
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "Some(T1) Some(T1) Some(T1)\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
