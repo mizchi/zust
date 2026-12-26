@@ -30635,6 +30635,14 @@ impl VarianceCache {
         let sd = &prog.structs[base as usize];
         let nl = adt_region_count(prog, base);
         let ng = sd.generics.len();
+        // With no parameters there is nothing for any field to constrain.
+        // In particular, do not follow cycles of concrete types back into
+        // the fixed-point calculation of an enclosing generic definition.
+        if nl == 0 && ng == 0 {
+            let v = std::sync::Arc::<[Var]>::default();
+            self.variance.insert(base, v.clone());
+            return v;
+        }
         // (a placeholder: covariant in its one region. An associated type's of a bound whose lifetime is no one region
         // of the function's (`T: for<'z> Trait<'z>`): its region is the trait's lifetime argument the projection writes
         // (rg_hr_proj_ann), in which a projection is invariant)
@@ -30732,18 +30740,16 @@ impl VarianceCache {
                     c.ok = false;
                     return;
                 }
-                let n2 = adt_region_count(prog, base);
-                let nv = self.variance(prog, base, placeholders);
-                if !tuple {
-                    // (the marker of lifetimes not written is read whether or not the type has any)
-                    let elided = c.elided_adt();
-                    if n2 == 0 || elided {
-                    } else {
-                        for k in 0..n2 {
-                            let code = c.next();
-                            lt(acc, code, v.then(nv[k]));
-                        }
-                    }
+                // Consume the elision marker even for an ADT without
+                // lifetimes. Only ask for variances that the walk reads.
+                let n2 = if tuple { 0 } else { adt_region_count(prog, base) };
+                let regions = if tuple || c.elided_adt() { 0 } else { n2 };
+                if regions == 0 && sd.args.is_empty() { return; }
+                let variance = (!tuple).then(|| self.variance(prog, base, placeholders));
+                let nv = variance.as_deref().unwrap_or_default();
+                for k in 0..regions {
+                    let code = c.next();
+                    lt(acc, code, v.then(nv[k]));
                 }
                 for (j, &a) in sd.args.iter().enumerate() {
                     let w = if tuple { Var::Co } else { nv.get(n2 + j).copied().unwrap_or(Var::Inv) };
