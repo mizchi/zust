@@ -6348,7 +6348,17 @@ impl Inf<'_> {
                         self.unify(t, x);
                         t
                     }
-                    None => self.known(Ty::Unit),
+                    None => {
+                        // (the block's value of an `if` without `else` is `()`, where nothing else gives it: `if CAP >
+                        // MAX { [/*too large*/][CAP] }` (arrayvec's assert_capacity_limit_const!), whose empty array's
+                        // element is then `()`)
+                        let root = self.find(t);
+                        if self.shape[root as usize].is_none() && !self.int_lit[root as usize] && !self.float_lit[root as usize] {
+                            let unit = self.known(Ty::Unit);
+                            self.unify(t, unit);
+                        }
+                        self.known(Ty::Unit)
+                    }
                 }
             }
             Expr::While(_, c, b) => {
@@ -7965,6 +7975,26 @@ impl Inf<'_> {
             && self.prog.aliases.get(&owner.name).is_some_and(|(params, _)| params.is_empty())
             && !self.prog.tdb.user.contains("TryFrom")
             && let Some(array @ Ty::Array(..)) = self.parse_ty(&PTy::Path(None, Path { segs: vec![owner.clone()], ..p.clone() }))
+            && let (Some(&result), Some(&error)) = (self.prog.struct_index.get("Result"), self.prog.struct_index.get("TryFromSliceError"))
+        {
+            let source = self.expr(x);
+            let slice = self.deref_expr(source);
+            let root = self.find(slice);
+            if matches!(self.shape[root as usize], Some(Shape::Slc(_) | Shape::Known(Ty::Slice(_)))) {
+                let target = self.known(array);
+                let error = self.known(Ty::Struct(error));
+                return self.adt(result, vec![target, error]);
+            }
+        }
+        // (and `TryInto::<[u8; 4]>::try_into(c)` of a slice: the same, which a closure's result takes, image-webp's
+        // `.map(|c| TryInto::<[u8; 4]>::try_into(c).unwrap())`)
+        if let (Expr::Path(None, p), [x]) = (f, args)
+            && let [prefix @ .., tr, method] = p.segs.as_slice()
+            && tr.name == "TryInto" && method.name == "try_into" && method.args.is_empty()
+            && crate::program::std_convert_prefix(prefix)
+            && let [crate::parse::GArg::Ty(written)] = tr.args.as_slice()
+            && !self.prog.tdb.user.contains("TryInto")
+            && let Some(array @ Ty::Array(..)) = self.parse_ty(written)
             && let (Some(&result), Some(&error)) = (self.prog.struct_index.get("Result"), self.prog.struct_index.get("TryFromSliceError"))
         {
             let source = self.expr(x);

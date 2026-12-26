@@ -12885,6 +12885,12 @@ impl Program {
                     if own(*inner).is_some() {
                         return None;
                     }
+                    // (and a blanket impl's whose bounds X meets: Self = X at this step, which the lookup takes, not
+                    // Self = `&mut X` by the autoref, `writer.write_le(1u8)` of `writer: &mut W` with `impl<W: Write +
+                    // ?Sized> WriteBytesExt<u8> for W` (gif), which would ask writer to be declared mutable)
+                    if cs.iter().any(|c| c.blanket && self.ref_bounds_hold(*inner, &c.bounds, 0)) {
+                        return None;
+                    }
                 } else if let Some(f) = self.ref_impl_fn(&cs, method, *inner) {
                     return Some((f, s, None));
                 }

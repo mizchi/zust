@@ -12097,18 +12097,21 @@ impl Cx<'_> {
             // (or the program's impl, `impl TryFrom<Sign> for u8`: its `try_from`, which std's blanket TryInto of a
             // TryFrom calls, `TryInto::<u8>::try_into(sign)` / `<Sign as TryInto<u8>>::try_into(sign)`)
             // (and by its `impl From<Sign> for u8` only, std's blanket TryFrom of it, whose error is Infallible)
-            && let user = (!(target.is_int() && source.is_int()) && !Self::slice_to_array_ref(source, target))
+            // (or a slice into an array of its elements, `TryInto::<[u8; 4]>::try_into(c)` of a `c: &[u8]` (image-webp):
+            // std's copying impl, as `c.try_into()` into a `[u8; 4]`)
+            && let to_array = (Self::slice_to_array_ref(source, target) || self.slice_to_array_copy(source, target))
+            && let user = (!(target.is_int() && source.is_int()) && !to_array)
                 .then(|| self.user_conversion(target, source, "try_from", "TryFrom").map(Ok)
                     .or_else(|| self.user_conversion(target, source, "from", "From").map(Err)))
                 .flatten()
-            && (user.is_some() || target.is_int() && source.is_int() || Self::slice_to_array_ref(source, target))
+            && (user.is_some() || target.is_int() && source.is_int() || to_array)
         {
             match user {
                 Some(Ok(id)) => return self.call_fn(id, None, &[arg], None, expected, path.pos),
                 Some(Err(_)) => if let Some(r) = self.try_into_by_user_from(arg, target) { return r },
                 None => {}
             }
-            if Self::slice_to_array_ref(source, target) {
+            if to_array {
                 if let Some(result) = self.result_of(target, "TryFromSliceError") {
                     let call = self.keep_expr(mcall(arg.clone(), "try_into", vec![]));
                     self.lets.insert(call as *const Expr as usize, result);

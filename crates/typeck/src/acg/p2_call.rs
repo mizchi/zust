@@ -20494,6 +20494,10 @@ impl Cx<'_> {
         match e {
             Expr::Paren(i) => self.gen_ty(i, depth + 1),
             // (a struct's literal, `S { .. }`, of a struct with no type parameters: that struct)
+            // (or of a generic struct whose fields give each of its type parameters as the generic body has them, `let b
+            // = Writer { out: &mut *self.out }` of a `self.out: &mut B`: `Writer<B>`, so `b.out.reserve(n)` is the
+            // bound's method, not the instance's inherent `Vec::reserve` (avif-serialize))
+            Expr::Struct(_, fields, None) if self.concrete_struct_literal(e).is_none() => self.generic_struct_literal(e, fields, depth),
             Expr::Struct(..) => self.concrete_struct_literal(e),
             // (`T::ZERO`, a constant of a type parameter's bound: a value of T, as the bound's `const ZERO: Self`)
             Expr::Path(None, p) if p.segs.len() == 2 && p.segs.iter().all(|s| s.args.is_empty()) && p.segs[1].name.starts_with(|c: char| c.is_ascii_uppercase()) => {
@@ -20785,6 +20789,33 @@ impl Cx<'_> {
             }
             _ => None,
         }
+    }
+
+    /// gen_ty of a generic struct's literal: the struct over its type parameters as the fields' values give them in the
+    /// generic body, where one of them is a type parameter's
+    fn generic_struct_literal(&self, e: &Expr, fields: &[(String, Expr)], depth: u32) -> Option<Ty> {
+        let Ty::Struct(sid) = self.peek(e)? else { return None };
+        let base = self.prog.base_of(sid);
+        let def = &self.prog.structs[base as usize];
+        if def.generics.is_empty() || def.is_enum || self.prog.is_placeholder(sid) {
+            return None;
+        }
+        let mut sol = vec![None; def.generics.len()];
+        for (name, value) in fields {
+            let declared = def.fields.iter().find(|x| x.0 == *name)?.1;
+            if !self.prog.has_param(declared) {
+                continue;
+            }
+            let written = self.gen_ty(value, depth + 1)?;
+            if !self.prog.match_ty_exact(declared, written, &mut sol) {
+                return None;
+            }
+        }
+        let args: Vec<Ty> = sol.into_iter().collect::<Option<_>>()?;
+        if !args.iter().any(|&a| self.prog.has_param(a)) {
+            return None;
+        }
+        Some(Ty::Struct(self.prog.instantiate(base, args).ok()?))
     }
 
     pub(crate) fn written_field_ty(&self, sid: u32, f: &str) -> Option<Ty> {

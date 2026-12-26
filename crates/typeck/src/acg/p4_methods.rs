@@ -18,6 +18,11 @@ impl Cx<'_> {
         matches!((source, target), (Ty::Ref(sm, Ty::Slice(se)), Ty::Ref(tm, Ty::Array(te, _))) if sm == tm && se == te)
     }
 
+    /// std's `TryFrom<&[T]> for [T; N]` (and of a `&mut [T]`), which copies the elements: `T: Copy`
+    pub(crate) fn slice_to_array_copy(&self, source: Ty, target: Ty) -> bool {
+        matches!((source, target), (Ty::Ref(_, Ty::Slice(se)), Ty::Array(te, _)) if **se == *te && super::borrowck::is_copy(self.prog, *te, 0))
+    }
+
     /// Built-in methods of arrays / slices (len / is_empty / get / get_mut / first / last / swap / contains)
     /// The instance of `Result<t, E>` (E is the name of a type in the prelude)
     pub(crate) fn result_of(&self, t: Ty, e: &str) -> Option<Ty> {

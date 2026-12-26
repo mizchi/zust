@@ -1,0 +1,2 @@
+[TreeNode { left: 1, right: 2, prob: 255, index: 0 }, TreeNode { left: 128, right: 129, prob: 255, index: 1 }, TreeNode { left: 130, right: 131, prob: 255, index: 2 }]
+200 [60000, 60000]

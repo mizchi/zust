@@ -5013,6 +5013,39 @@ fn uncalled_generic_fns() {
     assert!(d[1].msg.contains("cannot add `T` to `T`"), "{d:?}");
 }
 
+/// A placeholder body's `writer.write_le(1u8)` of a `writer: &mut W`, the method of `impl<W: Write + ?Sized>
+/// WriteBytesExt<u8> for W`, is the blanket impl's with Self = W, the by-value step of rustc's probe, not Self = `&mut W`
+/// by the autoref, which would ask writer to be declared mutable: also where a `by_ref` in the program has std's
+/// `impl Write for &mut W` among the impls for references (gif's encoder)
+#[test]
+fn blanket_method_of_a_mut_reference_receiver_takes_self_as_the_referent() {
+    let src = r#"use std::io;
+pub trait WriteBytesExt<T> {
+    fn write_le(&mut self, n: T) -> io::Result<()>;
+}
+impl<W: io::Write + ?Sized> WriteBytesExt<u8> for W {
+    fn write_le(&mut self, n: u8) -> io::Result<()> { self.write_all(&[n]) }
+}
+pub struct Encoder<W: io::Write> { w: Option<W> }
+impl<W: io::Write> Encoder<W> {
+    fn writer(&mut self) -> io::Result<&mut W> { self.w.as_mut().ok_or(io::Error::other("none")) }
+    pub fn put(&mut self) -> io::Result<()> {
+        let writer = self.writer()?;
+        writer.write_le(0x21u8)?;
+        writer.write_le(0u8)
+    }
+}
+fn main() {
+    let data = [1u8, 2];
+    let mut iter = data.chunks_exact(1);
+    let _ = iter.by_ref();
+}
+"#;
+    let mut s = Session::new(Options { jobs: 1, ..Options::default() });
+    let d = s.check(src);
+    assert!(d.is_empty(), "{d:?}");
+}
+
 /// A constant whose value needs its own is E0391 at the constant, not an endless evaluation
 #[test]
 fn constant_cycles() {
