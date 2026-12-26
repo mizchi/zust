@@ -2559,7 +2559,7 @@ impl Session {
         // at the first)
         let dep_part_cell = std::cell::OnceCell::new();
         let dep_own_lines = self.ctx.own_lines as usize;
-        let dep_part_of = || *dep_part_cell.get_or_init(|| dep_part(src0, dep_own_lines));
+        let dep_part_of = || dep_part_cell.get_or_init(|| dep_part(src0, dep_own_lines)).as_ref();
         // (E0432: a top-level `use` of a path whose first segment names nothing; the `use` items come from the item
         // split, the names they could mean from the original text)
         let mut dyn_err: Option<String> = None;
@@ -5083,7 +5083,7 @@ impl Session {
                 let part = dep_part_of();
                 let end = part.map_or(src0.len(), |p| p.at);
                 hash.add(&crate::key::text_key(&src0.as_bytes()[..end]));
-                hash.add(&part.map(|p| p.key));
+                hash.add(&part.map(|p| p.whole.key));
                 hash.add(&self.ctx.lib);
                 hash.add(&crates);
                 hash.add(&imported_traits);
@@ -5120,7 +5120,7 @@ impl Session {
         // ppmd-rust's `self.mem.stamp(n)` of its ppmd7's and ppmd8's private `trait Records` in zip's program)
         if let Some(dep) = dep_part_of() {
             let toks = src0_toks.or_else(|| src0_tok_cell.get().map(|tokens| tokens.as_slice()));
-            let mut deps = self.dep_trait_scopes(src0, &dep, toks);
+            let mut deps = self.dep_trait_scopes(src0, dep, toks);
             if !deps.is_empty() {
                 for (lo, hi, _) in &mut deps {
                     *lo += dep.lines;
@@ -5131,7 +5131,7 @@ impl Session {
         }
         prog.set_hoisted_trait_scopes(if marks.is_empty() { "" } else { &src }, &items);
         if prog.os_string_into_vec.is_some() {
-            let scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "os_string_ext scopes", lexer::os_string_ext_scopes);
+            let scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("os_string_ext scopes", lexer::os_string_ext_scopes));
             if scopes.iter().any(|&(_, _, mask)| mask != 0) {
                 prog.os_string_ext_scopes = scopes;
                 prog.os_string_ext_hoists.clone_from(&marks);
@@ -5554,7 +5554,7 @@ impl Session {
             prog.future_collision_lints = future_collision_lints(scopes, warn_denied);
             prog.deny_future_prelude_collision = prog.future_collision_lints.iter().any(|scope| scope.2 != 0);
             if prog.deny_future_prelude_collision && src0.contains("use") && (src0.contains("future") || src0.contains("rust_2024")) {
-                prog.future_imports = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "future import scopes", lexer::future_import_scopes);
+                prog.future_imports = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("future import scopes", lexer::future_import_scopes));
             }
         }
         prog.fn_traits = items[..user].iter().any(|it| it.kind == crate::lexer::ItemKind::InnerAttr && src.get(it.start..it.end).is_some_and(|t| t.contains("fn_traits")));
@@ -5875,7 +5875,7 @@ impl Session {
                 memchr::memchr2(b'*', b'/', tree.as_bytes()).is_some() || tree.contains("Write") || tree.contains("__FWr")
             });
             if may_import {
-                prog.fmt_write_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt write scopes", lexer::fmt_write_scopes);
+                prog.fmt_write_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("fmt write scopes", lexer::fmt_write_scopes));
             }
             if prog.fmt_write_scopes.iter().all(|s| s.2 == 0) {
                 prog.fmt_write_scopes.clear();
@@ -5888,7 +5888,7 @@ impl Session {
         if may_use(b".fmt") {
             prog.fmt_imports = fmt_imports(&src, decls());
             if prog.fmt_imports != 0 {
-                prog.fmt_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "fmt trait scopes", lexer::fmt_trait_scopes);
+                prog.fmt_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Formatting);
                 // Local impls are hoisted past the original source. Keep the
                 // imports at their definition, including scopes inside the
                 // impl, instead of falling back to every module's imports.
@@ -5922,7 +5922,7 @@ impl Session {
             prog.index_imports = bits >> 12 & 3;
         }
         if may_use(b"type_id") && may_use(b"any") && prog.has_receiver_competition("type_id") {
-            prog.any_import_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "any import scopes", lexer::any_import_scopes);
+            prog.any_import_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("any import scopes", lexer::any_import_scopes));
             prog.trait_import_item_cols.clone_from(&item_cols);
             if prog.item_lines.is_empty() {
                 prog.item_lines = items.iter().map(|it| it.line as u32).collect();
@@ -5937,14 +5937,14 @@ impl Session {
             // (the scopes are asked only of a `.borrow()` call: none for serde_json's `use core::borrow::Borrow;`, which
             // is for its bounds)
             if prog.borrow_imported && match dep_part_of() {
-                Some(dep) => has_borrow_call(&src0.as_bytes()[..dep.at]) || self.dep_part_has(src0, &dep, "borrow calls", has_borrow_call),
+                Some(dep) => has_borrow_call(&src0.as_bytes()[..dep.at]) || self.dep_part_has(src0, dep, "borrow calls", has_borrow_call),
                 None => has_borrow_call(&sb[..user_end]),
             } {
-                prog.borrow_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow scopes", lexer::borrow_scopes);
+                prog.borrow_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("borrow scopes", lexer::borrow_scopes));
                 prog.trait_import_hoists.clone_from(&marks);
             }
             if imports & 2 != 0 && may_use(b"borrow_mut") {
-                prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), "borrow_mut scopes", lexer::borrow_mut_scopes);
+                prog.borrow_mut_scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("borrow_mut scopes", lexer::borrow_mut_scopes));
                 prog.trait_import_hoists.clone_from(&marks);
             }
             // Only an explicit `Borrow::<T>::borrow` needs the lexical name scopes.
@@ -25216,7 +25216,6 @@ type LintItems = std::cell::OnceCell<Option<(Vec<LintItem>, Vec<usize>)>>;
 #[derive(Default)]
 struct LintIndexes {
     own: LintItems,
-    dependencies: LintItems,
     whole: LintItems,
 }
 
@@ -25301,31 +25300,107 @@ fn indexed_lint_attributes_keep_scopes_across_groups() {
     }
 }
 
-/// A workspace crate's source as ws_source makes it: the crate's own lines, then its dependencies' interfaces, each a
-/// `pub mod` (where they start, the lines before them and their text's key). A whole-text scan whose result is the own
-/// part's and the dependencies' put together (Session::lint_scopes_by_part, Session::use_scopes_by_part) reads the
-/// dependencies' part once: its result is kept by its key, as the part is the same at each build of the crate.
-/// `ZUSTC_DEP_PART_VERIFY=1`: each such result is compared with the scan of the whole source
-#[derive(Clone, Copy)]
-struct DepPart {
-    at: usize,
+// ws_source joins a crate's own lines and its dependencies, each a
+// separate pub mod. Lexical scopes of an unchanged module survive a
+// change to any of its neighbours. Positions are relative to each
+// input so only the resulting rows need shifting. ZUSTC_DEP_PART_VERIFY
+// checks both cache hits and combined results against a fresh scan.
+struct ScopeInput<'s> {
+    text: &'s str,
     lines: u32,
     key: Key,
+    lint: LintItems,
+    tokens: std::cell::OnceCell<Vec<(u8, usize, usize)>>,
 }
 
-fn dep_part(src0: &str, own_lines: usize) -> Option<DepPart> {
+impl<'s> ScopeInput<'s> {
+    fn new(text: &'s str, lines: u32) -> Self {
+        let mut h = KeyHasher::new();
+        h.add("dependency part 2");
+        h.add(&crate::key::text_key(text.as_bytes()));
+        Self { text, lines, key: h.finish(), lint: LintItems::new(), tokens: std::cell::OnceCell::new() }
+    }
+
+    fn modules(&self, ctx: &CrateCtx) -> Option<Vec<Self>> {
+        if ctx.dep_ranges.len() < 2 {
+            return None;
+        }
+        let mut rest = self.text;
+        let mut lines = self.lines;
+        let mut parts = Vec::with_capacity(ctx.dep_ranges.len());
+        for &(first, end, _, _) in &ctx.dep_ranges {
+            if first != lines + 1 || end <= first {
+                return None;
+            }
+            let at = crate::newlines::after_nth(rest.as_bytes(), (end - first) as usize)?;
+            let (module, tail) = rest.split_at(at);
+            if !module.trim_start().starts_with("pub mod ") || !module.trim_end().ends_with('}') {
+                return None;
+            }
+            parts.push(Self::new(module, lines));
+            lines = end - 1;
+            rest = tail;
+        }
+        rest.is_empty().then_some(parts)
+    }
+}
+
+struct DepPart<'s> {
+    at: usize,
+    lines: u32,
+    whole: ScopeInput<'s>,
+    parts: std::cell::OnceCell<Option<Vec<ScopeInput<'s>>>>,
+}
+
+impl<'s> DepPart<'s> {
+    fn scope_inputs(&self, ctx: &CrateCtx) -> &[ScopeInput<'s>] {
+        self.parts.get_or_init(|| self.whole.modules(ctx)).as_deref().unwrap_or_else(|| std::slice::from_ref(&self.whole))
+    }
+}
+
+fn dep_part(src0: &str, own_lines: usize) -> Option<DepPart<'_>> {
     if own_lines == 0 || std::env::var_os("ZUSTC_NO_DEP_PART").is_some() {
         return None;
     }
-    let (nl, _) = src0.match_indices('\n').nth(own_lines - 1)?;
-    let rest = &src0[nl + 1..];
+    let at = crate::newlines::after_nth(src0.as_bytes(), own_lines)?;
+    let rest = &src0[at..];
     if !rest.trim_start().starts_with("pub mod ") {
         return None;
     }
-    let mut h = KeyHasher::new();
-    h.add("dependency part 2");
-    h.add(&crate::key::text_key(rest.as_bytes()));
-    Some(DepPart { at: nl + 1, lines: own_lines as u32, key: h.finish() })
+    let lines = own_lines as u32;
+    Some(DepPart { at, lines, whole: ScopeInput::new(rest, lines), parts: std::cell::OnceCell::new() })
+}
+
+type UseScan = fn(&str, Option<&[(u8, usize, usize)]>) -> Vec<crate::lexer::UseScope>;
+
+enum ImportScan {
+    Lexical(&'static str, UseScan),
+    Formatting,
+}
+
+#[test]
+fn dependency_scope_inputs_rebase_unedited_imports_and_lints() {
+    let mut session = Session::new(Options::default());
+    let last = "pub mod b {\nuse std::borrow::Borrow;\n/*猫*/ #[deny(unused)] pub fn f() {}\n}\n";
+    for (n, first) in ["pub mod a {}\n", "pub mod a {\npub use std::fmt::*;\n}\n"].iter().enumerate() {
+        let src = format!("fn main() {{}}\n{first}{last}");
+        let next = 2 + first.matches('\n').count() as u32;
+        session.ctx.dep_ranges = vec![(2, next, vec![], 0), (next, next + 4, vec![], 0)];
+        if std::env::var_os("ZUSTC_NO_DEP_PART").is_some() { return; }
+        let dep = dep_part(&src, 1).unwrap();
+        let parts = dep.scope_inputs(&session.ctx);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].text, last);
+        let uses = session.use_scopes_by_part(&src, None, Some(&dep), ImportScan::Lexical("borrow scopes", crate::lexer::borrow_scopes));
+        assert_eq!(uses, crate::lexer::borrow_scopes(&src, None));
+        let lints = session.lint_scopes_by_part(&src, Some(&dep), &LintIndexes::default(), "unused_variables", "unused");
+        assert_eq!(lints, lint_source_scopes(&src, "unused_variables", "unused"));
+        assert_eq!(lints[0].0, (next + 2, 6));
+        if n == 1 && std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_none() {
+            assert!(parts[1].tokens.get().is_none());
+            assert!(parts[1].lint.get().is_none());
+        }
+    }
 }
 
 /// A scope's row as a scan of the source gives it (lines first), as bytes, and moved down by lines
@@ -25392,7 +25467,7 @@ impl ScopeRow for crate::program::LintScope {
 
 impl Session {
     /// make's rows for the dependencies' part of src0 (in its own lines), kept by the part's key; None as make gives it
-    fn dep_rows<T: ScopeRow>(&mut self, src0: &str, dep: &DepPart, what: &str, params: &[&str], make: impl Fn(&str) -> Option<Vec<T>>) -> Option<Vec<T>> {
+    fn dep_rows<T: ScopeRow>(&mut self, dep: &ScopeInput, what: &str, params: &[&str], make: impl Fn(&str) -> Option<Vec<T>>) -> Option<Vec<T>> {
         let mut h = KeyHasher::new();
         h.add(&self.cid);
         h.add("dependency rows");
@@ -25400,8 +25475,8 @@ impl Session {
         h.add(params);
         h.add(&dep.key);
         let k = h.finish();
-        let text = &src0[dep.at..];
-        if let Some(b) = self.get(k)
+        let text = dep.text;
+        if let Some(b) = self.get_bytes(k)
             && let Some((&some, rows)) = b.split_first()
             && rows.len() % T::N == 0
         {
@@ -25426,7 +25501,7 @@ impl Session {
         h.add(&self.cid);
         h.add("dependency text has");
         h.add(what);
-        h.add(&dep.key);
+        h.add(&dep.whole.key);
         let k = h.finish();
         let text = &src0.as_bytes()[dep.at..];
         if let Some(b) = self.get(k)
@@ -25449,7 +25524,7 @@ impl Session {
         let mut h = KeyHasher::new();
         h.add(&self.cid);
         h.add("dependency trait scopes");
-        h.add(&dep.key);
+        h.add(&dep.whole.key);
         let k = h.finish();
         let text = &src0[dep.at..];
         let kept = self.get(k).and_then(|b| {
@@ -25478,17 +25553,18 @@ impl Session {
     }
 
     /// lint_source_scopes of src0, the own part's and the dependencies' (DepPart) put together
-    fn lint_scopes_by_part(&mut self, src0: &str, dep: Option<DepPart>, index: &LintIndexes, name: &str, group: &str) -> Vec<crate::program::LintScope> {
+    fn lint_scopes_by_part(&mut self, src0: &str, dep: Option<&DepPart>, index: &LintIndexes, name: &str, group: &str) -> Vec<crate::program::LintScope> {
         let Some(dep) = dep else { return lint_scopes_with_items(src0, name, group, &index.whole).unwrap_or_default() };
         let mut joined = || -> Option<Vec<crate::program::LintScope>> {
-            let own = lint_scopes_with_items(&src0[..dep.at], name, group, &index.own)?;
-            let deps = self.dep_rows(src0, &dep, "lint scopes", &[name, group], |t| lint_scopes_with_items(t, name, group, &index.dependencies))?;
-            // (an inner attribute's scope, the whole source, is the crate's root's: not one inside a `pub mod`)
-            if deps.iter().any(|r| r.1 == (u32::MAX, u32::MAX)) {
-                return Some(lint_scopes_with_items(src0, name, group, &index.whole).unwrap_or_default());
+            let mut out = lint_scopes_with_items(&src0[..dep.at], name, group, &index.own)?;
+            for input in dep.scope_inputs(&self.ctx) {
+                let rows = self.dep_rows(input, "lint scopes", &[name, group], |t| lint_scopes_with_items(t, name, group, &input.lint))?;
+                // An inner attribute of the root affects the whole source.
+                if rows.iter().any(|r| r.1 == (u32::MAX, u32::MAX)) {
+                    return Some(lint_scopes_with_items(src0, name, group, &index.whole).unwrap_or_default());
+                }
+                out.extend(rows.into_iter().map(|r| r.shifted(input.lines)));
             }
-            let mut out = own;
-            out.extend(deps.into_iter().map(|r| r.shifted(dep.lines)));
             Some(out)
         };
         let out = joined().unwrap_or_default();
@@ -25503,7 +25579,7 @@ impl Session {
     /// dependencies' part (DepPart), by the own part's skeleton and the part's key: the scopes in the part kept at
     /// their positions there, the skeleton and the positions read of the own part alone
     fn trait_scopes_by_skeleton(
-        &mut self, src0: &str, toks: Option<&[(u8, usize, usize)]>, dep: Option<DepPart>, crates: &[String], selected: &[&str],
+        &mut self, src0: &str, toks: Option<&[(u8, usize, usize)]>, dep: Option<&DepPart>, crates: &[String], selected: &[&str],
     ) -> Vec<crate::lexer::TraitScope> {
         if selected.is_empty() {
             return vec![];
@@ -25526,7 +25602,7 @@ impl Session {
             let mut h = KeyHasher::new();
             h.add("trait scopes by skeleton");
             h.add(&crate::key::text_key(&skeleton));
-            h.add(&split.map(|(d, _)| d.key));
+            h.add(&split.map(|(d, _)| d.whole.key));
             h.add(&self.ctx.lib);
             h.add(crates);
             h.add(selected);
@@ -25564,7 +25640,7 @@ impl Session {
 
     /// lexer::root_traits_in of src0: the own part's, then the dependencies' part's (DepPart), kept by the part's key
     /// (read where the own part ends at the root, no token running on into the other)
-    fn root_traits_by_part(&mut self, src0: &str, toks: &[(u8, usize, usize)], dep: Option<DepPart>) -> Vec<String> {
+    fn root_traits_by_part(&mut self, src0: &str, toks: &[(u8, usize, usize)], dep: Option<&DepPart>) -> Vec<String> {
         let whole = || crate::lexer::root_traits_in(src0, toks);
         let Some(d) = dep else { return whole() };
         let p = toks.partition_point(|x| x.2 <= d.at);
@@ -25578,7 +25654,7 @@ impl Session {
         let mut h = KeyHasher::new();
         h.add(&self.cid);
         h.add("dependency root traits");
-        h.add(&d.key);
+        h.add(&d.whole.key);
         let k = h.finish();
         let deps = match self.get(k).and_then(|b| String::from_utf8(b).ok()) {
             Some(kept) => {
@@ -25605,21 +25681,32 @@ impl Session {
     /// dependencies' (DepPart) put together: the root's scope, the own part's, to the end; the dependencies' part's
     /// scopes, past its own root's (a `use` of the part's root would be the crate's root's: then the whole is read)
     fn use_scopes_by_part(
-        &mut self, src0: &str, toks: Option<&[(u8, usize, usize)]>, dep: Option<DepPart>, what: &str,
-        scan: fn(&str, Option<&[(u8, usize, usize)]>) -> Vec<crate::lexer::UseScope>,
+        &mut self, src0: &str, toks: Option<&[(u8, usize, usize)]>, dep: Option<&DepPart>, kind: ImportScan,
     ) -> Vec<crate::lexer::UseScope> {
+        let (what, scan): (_, UseScan) = match kind {
+            ImportScan::Lexical(what, scan) => (what, scan),
+            ImportScan::Formatting => ("fmt trait scopes", lexer::fmt_trait_scopes),
+        };
         let Some(dep) = dep else { return scan(src0, toks) };
         let own_toks = toks.map(|t| &t[..t.partition_point(|x| x.2 <= dep.at)]);
         let mut out = scan(&src0[..dep.at], own_toks);
-        let deps = self.dep_rows(src0, &dep, what, &[], |t| Some(scan(t, None))).unwrap_or_default();
-        out = match (out.first(), deps.first()) {
-            (Some(_), Some(&root)) if root.2 == 0 && root.0 == (1, 0) => {
-                out[0].1 = root.shifted(dep.lines).1;
-                out.extend(deps[1..].iter().map(|r| r.shifted(dep.lines)));
-                out
-            }
-            _ => scan(src0, toks),
+        let inputs = match kind {
+            ImportScan::Lexical(..) => dep.scope_inputs(&self.ctx),
+            // Formatting trait globs can resolve re-exports across modules.
+            ImportScan::Formatting => std::slice::from_ref(&dep.whole),
         };
+        for input in inputs {
+            let rows = self.dep_rows(input, what, &[], |t| {
+                let tokens = input.tokens.get_or_init(|| crate::lexer::tokenize(t.as_bytes()));
+                Some(scan(t, Some(tokens)))
+            }).unwrap_or_default();
+            let Some(&root) = rows.first() else { return scan(src0, toks) };
+            if out.is_empty() || root.2 != 0 || root.0 != (1, 0) || rows[1..].iter().any(|r| r.1 == root.1) {
+                return scan(src0, toks);
+            }
+            out[0].1 = root.shifted(input.lines).1;
+            out.extend(rows[1..].iter().map(|r| r.shifted(input.lines)));
+        }
         if std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some() && out != scan(src0, toks) {
             panic!("internal: the {what} by part differ from the whole source's");
         }
@@ -25629,7 +25716,7 @@ impl Session {
     /// private_path's tuple fields scan (PrivacyScan::TupleFields) of src0, the own part's and the dependencies'
     /// (DepPart) put together, the dependencies' kept by their key; the whole source's scan where the two could
     /// read otherwise put together (join_tuple_parts). None as the scan gives it: no field hidden anywhere
-    fn tuple_field_priv_by_part(&mut self, src0: &str, toks: &[(u8, usize, usize)], externs: &[(usize, String)], injected: bool, dep: Option<DepPart>) -> Option<Box<crate::program::FieldPriv>> {
+    fn tuple_field_priv_by_part(&mut self, src0: &str, toks: &[(u8, usize, usize)], externs: &[(usize, String)], injected: bool, dep: Option<&DepPart>) -> Option<Box<crate::program::FieldPriv>> {
         let whole = || {
             let mut fp = None;
             let _ = private_path(src0, toks, externs, injected, false, &mut fp, &mut None, None, None, PrivacyScan::TupleFields, None, None);
@@ -25643,7 +25730,7 @@ impl Session {
         h.add(&self.cid);
         h.add("dependency tuple fields");
         h.add(&injected);
-        h.add(&dep.key);
+        h.add(&dep.whole.key);
         let k = h.finish();
         let kept: Option<KeptTupleParts> = self.get(k).and_then(|b| {
             let mut r = crate::penc::PRd::new(&b);
