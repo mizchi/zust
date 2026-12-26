@@ -2080,10 +2080,23 @@ pub fn matching_rule_in_edition(definition: &str, arguments: &str, edition: u16)
         selected
     })
 }
+/// Skipping the contents of a group is safe only if the matcher cannot
+/// observe a fragment diagnostic or commit to a parse inside it. A common
+/// token muncher carries several groups of raw tokens before the literal
+/// that selects the arm. The full matcher still validates the selected arm.
+fn token_group(pat: &[Pt]) -> bool {
+    pat.iter().all(|p| match p {
+        Pt::Tok(_) => true,
+        Pt::Var(_, kind, _) => kind == "tt",
+        Pt::Group(_, inner, _) => token_group(inner),
+        Pt::Rep(rep, None, _, _) => matches!(rep.as_slice(), [Pt::Var(_, kind, _)] if kind == "tt"),
+        Pt::Rep(..) => false,
+    })
+}
+
 /// Reject a fixed prefix before copying captures for a losing arm.
 /// Stop at any fragment whose parsing could commit a diagnostic, even
-/// inside a group. A group containing just a raw tt repetition is safe
-/// to step over without opening it. The full matcher still checks it.
+/// inside a group.
 fn possible_prefix(pat: &[Pt], mut toks: &[TokenTree], edition: u16) -> bool {
     for part in pat {
         match part {
@@ -2097,8 +2110,7 @@ fn possible_prefix(pat: &[Pt], mut toks: &[TokenTree], edition: u16) -> bool {
             }
             Pt::Group(d, inner, _) => {
                 if !matches!(toks.first(), Some(TokenTree::Group(g)) if g.delimiter() == *d) { return false; }
-                if !inner.is_empty() && !matches!(inner.as_slice(), [Pt::Rep(rep, None, '*', _)]
-                    if matches!(rep.as_slice(), [Pt::Var(_, kind, _)] if kind == "tt")) {
+                if !token_group(inner) {
                     return true;
                 }
             }
@@ -9587,6 +9599,28 @@ b"#"##, r#"b"a\nb""#),
             }
             let _ = parse_rules(r#"() => { "$[x]" }"#, 2021, false, None).unwrap();
             assert!(!bad.replace(save));
+        });
+    }
+
+    #[test]
+    fn raw_token_groups_can_precede_an_arm_selector() {
+        use super::*;
+        let args = |s: &str| s.parse::<TokenStream>().unwrap().into_iter().collect::<Vec<_>>();
+        let raw = parse_pt("start (~$($a:tt)*) {($b:tt) $($c:tt)+} finish".parse().unwrap(), true);
+        let wrong = args("start (~a b c) {(d) e} other");
+        assert!(!possible_prefix(&raw, &wrong, 2021));
+        let good = args("start (~a b c) {(d) e} finish");
+        assert!(match_pat(&raw, &good, &mut HashMap::default(), 2021));
+        let malformed = args("start (~a b c) {(d)} finish");
+        assert!(possible_prefix(&raw, &malformed, 2021));
+        assert!(!match_pat(&raw, &malformed, &mut HashMap::default(), 2021));
+        let expr = parse_pt("start (~$($a:tt)*) {($b:expr) $($c:tt)+} finish".parse().unwrap(), true);
+        let fatal = args("start (~a b c) {(box x) e} other");
+        assert!(possible_prefix(&expr, &fatal, 2021));
+        FRAG_FATAL.with(|f| {
+            let old = f.replace(None);
+            assert!(!match_pat(&expr, &fatal, &mut HashMap::default(), 2021));
+            assert_eq!(f.replace(old), Some("box"));
         });
     }
 
