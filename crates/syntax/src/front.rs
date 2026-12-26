@@ -132,16 +132,28 @@ impl DepMemo {
         (tail.len() >= 1 << 14).then(|| crate::key::text_key(tail))
     }
 
-    /// The kept bytes for key, or make's (kept for the next build)
-    pub(crate) fn get_or(&mut self, key: crate::key::Key, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    /// Read large item records in place. A hit doesn't need a second copy
+    /// of every identifier offset before read_items relocates the items.
+    fn get_bytes(&mut self, key: crate::key::Key, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<&[u8]> {
+        use std::collections::hash_map::Entry;
         self.used.insert(key);
-        if let Some(v) = self.kept.get(&key) {
-            return Some(v.clone());
-        }
-        let v = make()?;
-        self.kept.insert(key, v.clone());
-        self.fresh = true;
-        Some(v)
+        let bytes = match self.kept.entry(key) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let bytes = make()?;
+                self.fresh = true;
+                e.insert(bytes)
+            }
+        };
+        Some(bytes.as_slice())
+    }
+
+    pub(crate) fn get_or(&mut self, key: crate::key::Key, make: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+        self.get_bytes(key, make).map(|v| v.to_vec())
+    }
+
+    pub(crate) fn get_bool(&mut self, key: crate::key::Key, make: impl FnOnce() -> bool) -> bool {
+        self.get_bytes(key, || Some(vec![make() as u8])).is_some_and(|b| b == [1])
     }
 
     /// The record of what was asked for in this build
@@ -302,34 +314,27 @@ fn moved(items: Vec<SrcItem>, at: usize, lines: usize, n: u32) -> impl Iterator<
 fn split_by_part(src: &str, deps: &mut DepMemo) -> Option<Vec<SrcItem>> {
     let (a, z) = deps.range(src)?;
     let own = lexer::split(&src[..a]).ok()?;
-    // (the text after the part: its items kept by its text too, when it is long (DepMemo::tail_key))
-    let rest = match deps.tail_key(src, z) {
-        Some(t) => {
-            let mut h = crate::key::KeyHasher::new();
-            h.add("front: the items after the dependency items 3");
-            h.add(&t);
-            let tail = &src[z..];
-            Some(deps.get_or(h.finish(), || put_items(&lexer::split(tail).ok()?))?)
-        }
-        None => None,
-    };
-    let rest = match rest {
-        Some(b) => Err(b),
-        None => Ok(lexer::split(&src[z..]).ok()?),
-    };
     let mut out = own;
     for (from, to, lines) in deps.interfaces(src, a, z)? {
         let part = &src[from..to];
         let mut h = crate::key::KeyHasher::new();
         h.add("front: dependency items 4");
         h.add(&crate::key::text_key(part.as_bytes()));
-        let bytes = deps.get_or(h.finish(), || put_items(&lexer::split(part).ok()?))?;
-        out.extend(read_items(&bytes, from, lines, out.len() as u32)?);
+        let bytes = deps.get_bytes(h.finish(), || put_items(&lexer::split(part).ok()?))?;
+        out.extend(read_items(bytes, from, lines, out.len() as u32)?);
     }
+    // Hoisted items follow the dependencies. Cache a long tail separately.
     let n1 = out.len() as u32;
-    match rest {
-        Ok(rest) => out.extend(moved(rest, z, deps.newlines, n1)),
-        Err(b) => out.extend(read_items(&b, z, deps.newlines, n1)?),
+    let lines = deps.newlines;
+    let tail = &src[z..];
+    if let Some(t) = deps.tail_key(src, z) {
+        let mut h = crate::key::KeyHasher::new();
+        h.add("front: the items after the dependency items 3");
+        h.add(&t);
+        let bytes = deps.get_bytes(h.finish(), || put_items(&lexer::split(tail).ok()?))?;
+        out.extend(read_items(bytes, z, lines, n1)?);
+    } else {
+        out.extend(moved(lexer::split(tail).ok()?, z, lines, n1));
     }
     if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && !lexer::split(src).is_ok_and(|w| same_items(&w, &out)) {
         panic!("internal: the split by part differs from the whole text's");
@@ -838,7 +843,7 @@ impl TokenStream {
             let mut h = crate::key::KeyHasher::new();
             h.add("front: the prelude selection's items");
             h.add(&crate::key::text_key(extra.as_bytes()));
-            match cache.deps.get_or(h.finish(), || put_items(&lexer::split(&extra).ok()?)).and_then(|b| read_items(&b, 0, 0, 0)) {
+            match cache.deps.get_bytes(h.finish(), || put_items(&lexer::split(&extra).ok()?)).and_then(|b| read_items(b, 0, 0, 0)) {
                 Some(v) => {
                     if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() && !same_items(&v, &lexer::split(&extra)?) {
                         panic!("internal: the prelude selection's kept items differ from splitting its text");
