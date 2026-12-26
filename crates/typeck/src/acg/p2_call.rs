@@ -14643,6 +14643,16 @@ impl Cx<'_> {
             }
             _ => None,
         });
+        // A blanket implementation on a callable can determine a default
+        // method's output and error together. Do this before a fallback
+        // inferred for the success arm of `parser.parse(input)?` binds it.
+        if ret_hint.is_some() && sig.has_self && sig.trait_of.is_some() && sig.self_ty.is_none()
+            && sol.contains(&None)
+            && (matches!(sol.first(), Some(Some(Ty::Fn(_))))
+                || matches!(sol.first(), Some(Some(Ty::Struct(s))) if self.prog.is_closure(self.prog.base_of(*s))))
+        {
+            self.trait_args_from_receiver(&sig, &mut sol);
+        }
         // (a hint that is the type inference's for a `let` with no type written, where a closure the arguments gave
         // decides the rest by its Fn bound: that first. `let z = run(|| || 5u8)` of `fn run<U, B: FnOnce() -> U, F:
         // FnOnce() -> B>`, whose U the inference took for i32, the integers' default, as it does not read B's bound)
