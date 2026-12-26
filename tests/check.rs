@@ -2725,6 +2725,29 @@ fn main() {
 }
 
 #[test]
+fn comparison_preserves_the_slice_in_a_closures_return_type() {
+    let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
+    let ds = check(include_str!("acg/option_slice_comparison.rs"));
+    assert!(ds.is_empty(), "{ds:?}");
+    for comparison in [
+        "token() == array",
+        "array == token()",
+        "Some(b\"a\") == token()",
+        "token() != Some(&[1u16])",
+        "array == Some(b\"ab\")",
+    ] {
+        let source = format!(r#"fn main() {{
+            let bytes = "ab".as_bytes();
+            let token = || Some(bytes);
+            let array = Some(b"a");
+            let _ = {comparison};
+        }}"#);
+        let ds = check(&source);
+        assert!(ds.iter().any(|d| d.msg.contains("mismatched types")), "{comparison}: {ds:?}");
+    }
+}
+
+#[test]
 fn conditional_iterator_arguments_and_string_comparisons_remain_typed() {
     let check = |src: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(src);
     let source = include_str!("acg/iterator_branch_arguments.rs");

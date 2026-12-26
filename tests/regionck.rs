@@ -1502,6 +1502,54 @@ fn tuples_and_ref_bindings() {
 }
 
 #[test]
+fn iterating_a_lookup_borrows_the_map_but_not_the_key() {
+    let src = r#"use std::collections::HashMap;
+fn visit(map: &mut HashMap<String, Vec<String>>, keys: &mut Vec<String>) {
+    for value in map.get(keys[0].as_str()).into_iter().flatten() {
+        keys.push(value.clone());
+    }
+    map.clear();
+}
+fn main() {}"#;
+    for suffix in [".into_iter().flatten()", ".unwrap()", ".unwrap().iter()"] {
+        let valid = src.replace(".into_iter().flatten()", suffix);
+        let ds = check(&valid);
+        assert!(ds.is_empty(), "{valid}: {ds:?}");
+        let invalid = valid.replace("keys.push(value.clone());", "map.clear();");
+        let ds = check(&invalid);
+        assert!(ds.iter().any(|(_, d)| d.contains("E0502")), "{invalid}: {ds:?}");
+    }
+    let custom = r#"struct Map;
+impl Map { fn get<'a>(&self, key: &'a str) -> &'a str { key } }
+fn main() {
+    let mut key = String::from("a");
+    let value = Map.get(key.as_str());
+    key.clear();
+    println!("{value}");
+}"#;
+    let ds = check(custom);
+    assert!(ds.iter().any(|(_, d)| d.contains("E0502")), "{ds:?}");
+}
+
+#[test]
+fn borrowed_sequence_loops_keep_the_source_live_until_the_last_read() {
+    for iter in ["slice", "slice.iter()", "slice.into_iter()", "xs.as_slice()"] {
+        let src = format!(r#"fn main() {{
+            let mut xs = vec![1, 2];
+            let slice = xs.as_slice();
+            for value in {iter} {{ xs.clear(); break; }}
+        }}"#);
+        let ds = check(&src);
+        assert!(ds.is_empty(), "{src}: {ds:?}");
+        for tail in ["", r#"println!("{}", value); break;"#] {
+            let invalid = src.replace("break;", tail);
+            let ds = check(&invalid);
+            assert!(ds.iter().any(|(_, d)| d.contains("E0502")), "{invalid}: {ds:?}");
+        }
+    }
+}
+
+#[test]
 fn guarded_lookup_keeps_the_map_borrow_and_releases_the_key() {
     let src = r#"use std::collections::HashMap;
 struct Table { names: HashMap<String, String>, blocked: Vec<String> }

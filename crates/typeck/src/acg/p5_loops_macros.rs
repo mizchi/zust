@@ -1073,8 +1073,7 @@ impl Cx<'_> {
         // the locals of a block whose tail it is)
         self.bk_temps_end(st0);
         self.bk.for_items.pop();
-        self.bk.for_temps.pop();
-        if let Some(t0) = temp {
+        if let Some(t0) = self.bk.for_temps.pop().flatten() {
             self.bk_for_temps_end(t0);
         }
         r
@@ -1444,6 +1443,27 @@ impl Cx<'_> {
             self.store_scalar(Ty::Usize, zero, base, ptr_off);
             self.store_scalar(Ty::Usize, zero, base, len_off);
             (ptr, len, elem)
+        } else if self.bk_on() && by_ref.is_none()
+            && matches!(base_e, Expr::Call(..) | Expr::MethodCall(..) | Expr::Path(None, _))
+            && matches!(base_ty, Some(Ty::Ref(..)))
+        {
+            // The indexed loop reads the borrowed sequence again at
+            // every step. Hold what the reference already borrows,
+            // whether named or returned by map.get(key).unwrap().
+            self.bk_frame();
+            let result = self.indexable(base_e);
+            let srcs = self.bk_frame_end_quiet();
+            if !srcs.is_empty() {
+                let mark = self.bk.call_temps.len();
+                self.bk.for_temps.last_mut().unwrap().get_or_insert(mark);
+                self.bk_call_temp_all(&srcs);
+                let mut items = srcs;
+                if adapters.iter().any(|a| a == "copied" || a == "cloned") {
+                    items.retain(|s| !matches!(s, borrowck::Src::Loan(_)));
+                }
+                self.bk.for_items.last_mut().unwrap().extend(items);
+            }
+            result?
         } else {
             self.indexable(if sub { e } else { base_e })?
         };
