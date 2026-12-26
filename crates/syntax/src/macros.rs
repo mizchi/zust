@@ -15,6 +15,8 @@ type HashMap<K, V> = crate::fxhash::FxMap<K, V>;
 use std::str::FromStr;
 
 mod alternatives;
+mod arms;
+pub use arms::ArmCache;
 mod captures;
 mod splice;
 mod unused;
@@ -79,6 +81,8 @@ impl std::ops::DerefMut for RuleBody {
 }
 
 struct Rule {
+    /// Byte range of the matcher through the transcriber in a large definition.
+    source: Option<(u32, u32)>,
     pat: Vec<Pt>,
     body: RuleBody,
     lets: std::cell::OnceCell<TemplateLocals>,
@@ -191,16 +195,17 @@ struct Rules(std::rc::Rc<RulesCell>);
 
 struct RulesCell {
     rules: std::cell::OnceCell<std::rc::Rc<[Rule]>>,
+    digest: std::cell::OnceCell<crate::key::Key>,
     later: Option<(Box<str>, u16, bool, Option<std::rc::Rc<DefinitionSite>>)>,
 }
 
 impl Rules {
     fn now(rules: std::rc::Rc<[Rule]>) -> Self {
-        Rules(std::rc::Rc::new(RulesCell { rules: rules.into(), later: None }))
+        Rules(std::rc::Rc::new(RulesCell { digest: Default::default(), rules: rules.into(), later: None }))
     }
 
     fn later(inner: &str, edition: u16, external: bool, site: Option<std::rc::Rc<DefinitionSite>>) -> Self {
-        Rules(std::rc::Rc::new(RulesCell { rules: std::cell::OnceCell::new(), later: Some((inner.into(), edition, external, site)) }))
+        Rules(std::rc::Rc::new(RulesCell { digest: Default::default(), rules: std::cell::OnceCell::new(), later: Some((inner.into(), edition, external, site)) }))
     }
 
     fn get(&self) -> &std::rc::Rc<[Rule]> {
@@ -4114,7 +4119,9 @@ fn parse_rules(inner: &str, edition: u16, external: bool, mut lint_sites: Option
         if let Some(sites) = &mut lint_sites {
             sites.push((!unused::has_compile_error(t.stream())).then(|| m.span().byte_range().start));
         }
-        rules.push(Rule { pat, body: RuleBody::new(t.stream(), eager), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition, external, site: None });
+        let source = (inner.len() >= arms::MIN_BYTES && inner.len() <= u32::MAX as usize)
+            .then(|| (m.span().byte_range().start as u32, t.span().byte_range().end as u32));
+        rules.push(Rule { source, pat, body: RuleBody::new(t.stream(), eager), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition, external, site: None });
         j += 4;
         if matches!(body.get(j), Some(TokenTree::Punct(p)) if p.as_char() == ';') {
             j += 1;
@@ -4332,7 +4339,7 @@ pub fn recursion_limit(src: &str) -> usize {
 
 /// Expand the declarative macros as source text, retaining source-location builtins.
 pub fn expand(src: &str) -> Result<Option<String>, String> {
-    expand_with_alias_hint(src, None, &[], None, false, false, None, None).map(|(expanded, _)| expanded)
+    expand_with_alias_hint(src, None, &[], None, false, false, None, None, None).map(|(expanded, _)| expanded)
 }
 
 /// ソースの中の macro_rules! の定義のテキスト (`macro_rules! m { .. }` を改行で並べたもの)。
@@ -6155,7 +6162,7 @@ fn probe_expansion(prefix: &str, invocation: &str, cfg: &crate::cfg::CfgSet) -> 
     let bad_definition = BAD_DEF.with(|bad| bad.replace(false));
     let bad_fragment = BAD_FRAGMENT.with(|bad| bad.take());
     let bad_follow = BAD_FOLLOW.with(|bad| bad.take());
-    let expanded = expand_joined(joined.as_deref().unwrap_or(&isolated), Some(&probe_cfg), &[], None, false, false, None, None, Some(MARKER));
+    let expanded = expand_joined(joined.as_deref().unwrap_or(&isolated), Some(&probe_cfg), &[], None, false, false, None, None, Some(MARKER), None);
     EXPORTED.with(|current| *current.borrow_mut() = exports);
     BAD_DEF.with(|bad| bad.set(bad_definition));
     BAD_FRAGMENT.with(|bad| bad.replace(bad_fragment));
@@ -6381,7 +6388,7 @@ fn file_module_items(source: &str) -> bool {
 pub fn expand_with_crate_root(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>,
 ) -> Result<Option<String>, String> {
-    expand_with_alias_hint(src, cfg, pms, crate_module, false, true, None, None).map(|(expanded, _)| expanded)
+    expand_with_alias_hint(src, cfg, pms, crate_module, false, true, None, None, None).map(|(expanded, _)| expanded)
 }
 
 /// Expand a workspace crate and retain the origins of its emitted tokens.
@@ -6389,7 +6396,7 @@ pub fn expand_with_spans(
     src: &str, cfg: &crate::cfg::CfgSet, pms: &[crate::pm::Lib], crate_module: Option<&str>,
 ) -> Result<(Option<String>, MacroSpans), String> {
     let mut spans = MacroSpans::new(if cfg.edition == 0 { 2021 } else { cfg.edition });
-    let (expanded, _) = expand_with_alias_hint(src, Some(cfg), pms, crate_module, false, true, Some(&mut spans), None)?;
+    let (expanded, _) = expand_with_alias_hint(src, Some(cfg), pms, crate_module, false, true, Some(&mut spans), None, None)?;
     Ok((expanded, spans))
 }
 
@@ -6398,19 +6405,27 @@ pub fn expand_workspace(
     src: &str, cfg: &crate::cfg::CfgSet, pms: &[crate::pm::Lib], crate_module: Option<&str>,
     spans: Option<&mut MacroSpans>, exports: &mut String,
 ) -> Result<Option<String>, String> {
-    expand_with_alias_hint(src, Some(cfg), pms, crate_module, false, true, spans, Some(exports)).map(|(expanded, _)| expanded)
+    expand_workspace_cached(src, cfg, pms, crate_module, spans, exports, None)
+}
+
+/// Expand with an optional index of previously matched dependency arms.
+pub fn expand_workspace_cached(
+    src: &str, cfg: &crate::cfg::CfgSet, pms: &[crate::pm::Lib], crate_module: Option<&str>,
+    spans: Option<&mut MacroSpans>, exports: &mut String, arms: Option<&ArmCache>,
+) -> Result<Option<String>, String> {
+    expand_with_alias_hint(src, Some(cfg), pms, crate_module, false, true, spans, Some(exports), arms).map(|(expanded, _)| expanded)
 }
 
 /// Preprocessing can skip alias lowering when the expansion found no candidate imports.
 pub(crate) fn expand_for_prep_with_spans(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, spans: Option<&mut MacroSpans>,
 ) -> Result<(Option<String>, bool), String> {
-    expand_with_alias_hint(src, cfg, &[], None, true, true, spans, None)
+    expand_with_alias_hint(src, cfg, &[], None, true, true, spans, None, None)
 }
 
 fn expand_with_alias_hint(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>, track_aliases: bool,
-    resolve_columns: bool, spans: Option<&mut MacroSpans>, generated_exports: Option<&mut String>,
+    resolve_columns: bool, spans: Option<&mut MacroSpans>, generated_exports: Option<&mut String>, arms: Option<&ArmCache>,
 ) -> Result<(Option<String>, bool), String> {
     // (one scan, as before, for a source with no macro at all)
     if pms.is_empty() && memchr::memmem::find(src.as_bytes(), b"macro_rules").is_none() && !may_use_pin_module(src)
@@ -6420,9 +6435,9 @@ fn expand_with_alias_hint(
         return Ok((None, true));
     }
     let expanded = match join_macro_rules_bang(src) {
-        Some(t) => expand_joined(&t, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports, None)
+        Some(t) => expand_joined(&t, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports, None, arms)
             .map(|(expanded, may_have_aliases)| (Some(expanded.unwrap_or(t)), may_have_aliases)),
-        None => expand_joined(src, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports, None),
+        None => expand_joined(src, cfg, pms, crate_module, track_aliases, resolve_columns, spans, generated_exports, None, arms),
     };
     expanded.map_err(|error| macro_expansion_error(src, error))
 }
@@ -6594,7 +6609,7 @@ fn expansion_shadows_path(body: &str, name: &str, qualifier: Option<&str>, weak:
 fn expand_joined(
     src: &str, cfg: Option<&crate::cfg::CfgSet>, pms: &[crate::pm::Lib], crate_module: Option<&str>, track_aliases: bool,
     resolve_columns: bool, out_spans: Option<&mut MacroSpans>, mut generated_exports: Option<&mut String>,
-    module_discovery_marker: Option<&str>,
+    module_discovery_marker: Option<&str>, arms: Option<&ArmCache>,
 ) -> Result<(Option<String>, bool), String> {
     let _opaque = OpaqueScope::new(src);
     let mut has_pin_module = may_use_pin_module(src);
@@ -6930,8 +6945,17 @@ fn expand_joined(
                 };
                 Some((aliases.binding(key, i, qualifier)?.target, qualifier.is_some()))
             };
+            let choice = arms::Choice::default();
+            let direct_rules = |key: &str| {
+                let set = macros.0.get(key)?;
+                Some(choice.select(set, arms.filter(|_| usage.is_none()), || {
+                    let start = toks[i + 2].2;
+                    (&text[start..toks[close[i + 2]].1], origin_at(&origins, start).0)
+                }))
+            };
+            let lookup = |key: &str| if key.starts_with('\0') { local_macros.get(key) } else { direct_rules(key) };
             let mut rules = if let Some(target) = module_target {
-                local_macros.rules(target, &macros)
+                lookup(target)
             } else {
                 let preferred = || {
                     let (target, qualified) = imported()?;
@@ -6952,7 +6976,7 @@ fn expand_joined(
                     {
                         return None;
                     }
-                    let direct = macros.get(key)?;
+                    let direct = direct_rules(key)?;
                     // A generated local macro can be defined at several sites. Its
                     // literal references belong to the definition visible here.
                     if !qualified
@@ -6974,7 +6998,7 @@ fn expand_joined(
                     }
                     Some(direct)
                 })
-            }.or_else(|| local_macros.rules(imported()?.0, &macros));
+            }.or_else(|| lookup(imported()?.0));
             if is_stringify
                 && ((bare_stringify && rules.is_none())
                     || (i >= 3
@@ -7206,6 +7230,7 @@ fn expand_joined(
                             None => match_pat(&r.pat, &args, &mut binds, r.edition),
                         };
                         if matched {
+                            choice.remember(arms, rules, r);
                             if let Some(usage) = &mut usage {
                                 usage.mark(rules, index);
                             }
@@ -7266,7 +7291,7 @@ fn expand_joined(
                                     && origins.original_range(args_start, toks[ge].1).is_none()
                                 {
                                     let mut located = out_spans.as_deref().cloned().unwrap_or_else(|| MacroSpans::new(edition)).with_locations();
-                                    if let Err(error) = expand_joined(src, cfg, pms, crate_module, track_aliases, resolve_columns, Some(&mut located), None, module_discovery_marker) {
+                                    if let Err(error) = expand_joined(src, cfg, pms, crate_module, track_aliases, resolve_columns, Some(&mut located), None, module_discovery_marker, None) {
                                         return Err(error);
                                     }
                                 }
@@ -8386,7 +8411,7 @@ pub fn expand_reference(src: &str) -> Result<Option<String>, String> {
                     // (matcher) => {transcriber} ;
                     let TokenTree::Group(m) = &body[j] else { j += 1; continue };
                     let Some(TokenTree::Group(t)) = body.get(j + 3) else { break };
-                    rules.push(Rule { pat: parse_pt(m.stream(), true), body: RuleBody::new(t.stream(), true), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition: 2021, external: false, site: None });
+                    rules.push(Rule { source: None, pat: parse_pt(m.stream(), true), body: RuleBody::new(t.stream(), true), lets: Default::default(), path_checks: Default::default(), module_scope: false, edition: 2021, external: false, site: None });
                     j += 4;
                     if let Some(TokenTree::Punct(p)) = body.get(j) {
                         if p.as_char() == ';' {
@@ -9885,7 +9910,7 @@ const VALUE: V = include!("value.rs");
         let src = "macro_rules! m {\n    ($e:expr, $i:ident) => { $e.len() + $i + S { $i }.x };\n}\nfn f() { m!(v, w); }\n";
         let mut spans = MacroSpans::new(2021).with_locations();
         let cfg = crate::cfg::CfgSet { edition: 2021, ..Default::default() };
-        let text = expand_with_alias_hint(src, Some(&cfg), &[], None, false, true, Some(&mut spans), None).unwrap().0.unwrap();
+        let text = expand_with_alias_hint(src, Some(&cfg), &[], None, false, true, Some(&mut spans), None, None).unwrap().0.unwrap();
         let base = text.find("fn f").unwrap();
         let at = |s: &str, n: usize| base + text[base..].match_indices(s).nth(n).unwrap().0;
         let body = src.lines().nth(1).unwrap();
@@ -9899,7 +9924,7 @@ const VALUE: V = include!("value.rs");
         assert_eq!((spans.occurrence(at("w", 0)), spans.occurrence(at("w", 1))), (Some((2, col("$i", 0))), None));
         // (without locations asked for, none)
         let mut plain = MacroSpans::new(2021);
-        let again = expand_with_alias_hint(src, Some(&cfg), &[], None, false, true, Some(&mut plain), None).unwrap().0.unwrap();
+        let again = expand_with_alias_hint(src, Some(&cfg), &[], None, false, true, Some(&mut plain), None, None).unwrap().0.unwrap();
         assert_eq!(again, text);
         assert!(!plain.has_proc_locations());
     }
