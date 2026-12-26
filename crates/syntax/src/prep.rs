@@ -1032,7 +1032,8 @@ fn spec_prep(
     let can_reuse = |r: &crate::prep_spec::PrepRecord, predicted: &crate::prep_spec::Predicted, raw: Option<&str>| {
         let needs_check = !crate::prep_spec::reusable(r, key, src, spans_in.as_ref(), scope_lines, predicted);
         let statement = needs_check && memo.expanded && crate::prep_spec::reusable_statement(r, key, src, spans_in.as_ref(), scope_lines, predicted, crates, memo.rmeta_from);
-        if needs_check && !statement && (!memo.expanded || !crate::prep_spec::reusable_docs(r, key, src, spans_in.as_ref(), scope_lines, predicted)) {
+        let member = needs_check && !statement && memo.expanded && crate::prep_spec::reusable_member(r, key, src, spans_in.as_ref(), scope_lines, predicted, crates);
+        if needs_check && !statement && !member && (!memo.expanded || !crate::prep_spec::reusable_docs(r, key, src, spans_in.as_ref(), scope_lines, predicted)) {
             return false;
         }
         if ["ZUSTC_PREP_VERIFY", "ZUSTC_PREP_EXPAND_VERIFY", "ZUSTC_PREP_SPLIT_VERIFY", "ZUSTC_PREP_SPEC_MISS",
@@ -1042,17 +1043,24 @@ fn spec_prep(
             return false;
         }
         if needs_check {
-            // Documentation and inserted paths can contain names std_renames looks up.
-            // Confirm that pass independently when the input itself was a prediction.
-            if let Some(raw) = raw && std_renames(raw).as_deref().unwrap_or(raw) != src {
+            // predict_renamed preserved every recorded substitution.
+            // An isolated statement adds no import, binding or std rename
+            // target. A member suffix edit cannot change one either.
+            // Documentation still needs the full independent check.
+            let verify = std::env::var_os("ZUSTC_PREP_DOC_VERIFY").is_some();
+            if let Some(raw) = raw && (verify || !(statement || member))
+                && std_renames(raw).as_deref().unwrap_or(raw) != src
+            {
+                assert!(!(verify && (statement || member)), "internal: reused std renames differ from full preparation");
                 return false;
             }
-            if std::env::var_os("ZUSTC_PREP_DOC_VERIFY").is_some() {
+            if verify {
                 crate::prep_spec::verify_docs(src, crates, cfg, spans_in.clone(), scope_lines, predicted);
             }
         }
         if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
             if statement { eprintln!("prep: reused statement preparation"); }
+            else if member { eprintln!("prep: reused member preparation"); }
             else if needs_check { eprintln!("prep: reused doc preparation"); }
             else { eprintln!("prep: reused verified preparation"); }
         }
