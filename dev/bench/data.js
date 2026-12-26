@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798288294665,
+  "lastUpdate": 1798288304429,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -515322,6 +515322,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/614974c9a3497a8194771606085e55b16643f122"
         },
         "date": 1798287213429,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.926,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 83.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 73.333,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 81.25,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 95.238,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 88.235,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 88.632,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "696d53b68ed3ba0c2af18b8e7c549fe5924fbcaa",
+          "message": "Reuse preparation after isolated member and statement edits (#2850)",
+          "timestamp": "2026-12-26T21:12:12+09:00",
+          "tree_id": "a828a251d60139732b18a5508c6911d91bc4eb5e",
+          "url": "https://github.com/mizchi/zust/commit/696d53b68ed3ba0c2af18b8e7c549fe5924fbcaa"
+        },
+        "date": 1798288302893,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
