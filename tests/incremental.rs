@@ -854,3 +854,26 @@ fn main() { let _ = Box::new(Data(42)).value(); }
     assert!(error.contains("unnecessary allocation"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn moving_allocation_lint_keeps_unrelated_constructors() {
+    let dir = std::env::temp_dir().join(format!("other_constructors_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = dir.join("app");
+    let cache = dir.join("saved.cache");
+    let src = r#"
+fn values() -> Vec<u32> { Vec::new() }
+fn main() { let _ = values(); }
+#[deny(unused_allocation)]
+fn other() {}
+"#;
+    let mut first = Session::new(Options::default());
+    first.load_cache(&cache);
+    first.build(src, &output).unwrap();
+    first.save_cache(&cache).unwrap();
+    let mut next = Session::new(Options::default());
+    next.load_cache(&cache);
+    let report = next.build(&src.replace("#[deny(", "// documentation\n#[deny("), &output).unwrap();
+    assert_eq!(report.fns_compiled, 0, "{report:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

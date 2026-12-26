@@ -5537,6 +5537,10 @@ impl Session {
         } else {
             vec![]
         };
+        // An allow-only list can never make Program::denied_at true.
+        if !prog.deny_unused_alloc.iter().any(|scope| scope.2 != 0) {
+            prog.deny_unused_alloc.clear();
+        }
         // (not where an item or a statement may allow it: any `allow` / `warn` / `expect` of unused_mut, unused or
         // warnings in the source turns it off, as the borrow check does not follow lint levels below the crate)
         // (an attribute's: after `#[` / `#![` (not the word in a comment, `// allow (unused_mut)`), also with spaces
@@ -24457,11 +24461,10 @@ impl Session {
             if ii < pf && !a.prog.capture_migration_lints.is_empty() {
                 h.add(&a.prog.capture_migration_lints);
             }
-            // unused_allocation only diagnoses a method on a Box::new
-            // expression. Moving a lint scope below an unrelated edit
-            // must not invalidate every instantiated dependency body.
+            // is_box_new needs both segments of Box::new. Keep the
+            // conservative dependencies for inlined bodies and consts.
             if ii < pf && !a.prog.deny_unused_alloc.is_empty()
-                && (inlines || item_names("new") || consts_name("new"))
+                && (inlines || item_names("new") && item_names("Box") || consts_name("new"))
             {
                 h.add(&a.prog.deny_unused_alloc);
             }
