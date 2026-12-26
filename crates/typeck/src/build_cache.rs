@@ -58,9 +58,17 @@ impl Rd<'_> {
         }
         Some(v)
     }
+    // Lengths, flags and small offsets in a blob usually fit in a
+    // single byte. Keep only that case inline at each field read.
+    #[inline]
     pub fn uv(&mut self) -> Option<u64> {
-        let mut v = 0u64;
-        let mut sh = 0;
+        let first = self.u8()?;
+        if first < 128 { Some(first as u64) } else { self.uv_tail(first) }
+    }
+    #[inline(never)]
+    fn uv_tail(&mut self, first: u8) -> Option<u64> {
+        let mut v = (first & 0x7f) as u64;
+        let mut sh = 7;
         loop {
             let b = self.u8()?;
             v |= ((b & 0x7F) as u64) << sh;
@@ -958,6 +966,25 @@ mod save_tests {
         for (i, value) in values.iter().enumerate() {
             let (a, b) = index[&(i as u64)];
             assert_eq!(&data[a..b], value);
+        }
+    }
+
+    #[test]
+    fn adjacent_short_and_long_integers() {
+        let values = [0, 127, 128, 1, 16383, 16384, u64::MAX, 0];
+        let mut d = Vec::new();
+        for value in values {
+            put_uv(&mut d, value);
+        }
+        let mut rd = Rd { d: &d, pos: 0 };
+        for value in values {
+            assert_eq!(rd.uv(), Some(value));
+        }
+        assert_eq!(rd.pos, d.len());
+        assert_eq!(rd.uv(), None);
+        for len in 1..=11 {
+            let mut truncated = Rd { d: &[0x80; 11][..len], pos: 0 };
+            assert_eq!(truncated.uv(), None);
         }
     }
 
