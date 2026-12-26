@@ -20,11 +20,49 @@ fn stamp(text: Key, module: &[String], data: &[u8]) -> Key {
 
 /// A cache of definition-only indexes for the sysroot and registry.
 /// Each path gets one slot even when its contents change in place.
-pub struct LibraryCache(Option<PathBuf>);
+pub struct LibraryCache {
+    dir: Option<PathBuf>,
+    bundled: FxMap<Key, &'static [u8]>,
+}
 
 impl LibraryCache {
     pub fn new(dir: Option<PathBuf>) -> Self {
-        Self(dir.filter(|p| p.is_absolute() && std::fs::create_dir_all(p).is_ok()))
+        Self {
+            dir: dir.filter(|p| p.is_absolute() && std::fs::create_dir_all(p).is_ok()),
+            bundled: FxMap::default(),
+        }
+    }
+
+    /// Append an immutable library index to a build-time bundle. It
+    /// contains no source text, absolute paths, or stable crate numbers.
+    pub fn bundle(out: &mut Vec<u8>, text: String, module: Vec<String>) {
+        let key = Self::key(&text, &module);
+        let mut b = vec![];
+        FileIndex::library(text, module).save_library(&mut b);
+        if b.len() <= MAX {
+            out.extend_from_slice(&key.to_le_bytes());
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(&b);
+        }
+    }
+
+    fn key(text: impl AsRef<[u8]>, module: &[String]) -> Key {
+        let mut key = KeyHasher::new();
+        key.add(module);
+        key.add(&text_key(text.as_ref()));
+        key.finish()
+    }
+
+    /// Try bundled records only when the module path and the full
+    /// contents of the installed rust-src file still match.
+    pub fn with_bundle(mut self, data: &'static [u8]) -> Self {
+        let mut r = PRd::new(data);
+        while let (Some(key), Some(len)) = (r.take(16), r.take(4)) {
+            let n = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+            let Some(body) = r.take(n) else { break };
+            self.bundled.insert(Key::from_le_bytes(key.try_into().unwrap()), body);
+        }
+        self
     }
 
     pub fn index(&self, path: &Path, text: String, module: Vec<String>) -> FileIndex {
@@ -34,7 +72,12 @@ impl LibraryCache {
     /// Cache hits use only the source digest. Validate UTF-8 when
     /// indexing new bytes, without scanning unchanged library text twice.
     pub fn index_bytes(&self, path: &Path, text: Vec<u8>, module: Vec<String>) -> Option<FileIndex> {
-        let Some(root) = &self.0 else {
+        if !self.bundled.is_empty() && let Some(b) = self.bundled.get(&Self::key(&text, &module))
+            && let Some(index) = FileIndex::load_library(b, &module)
+        {
+            return Some(index);
+        }
+        let Some(root) = &self.dir else {
             return Some(FileIndex::library(String::from_utf8(text).ok()?, module));
         };
         let k = text_key(path.as_os_str().as_encoded_bytes());
@@ -197,6 +240,29 @@ impl FileIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_index_matches_by_module_and_contents_without_touching_disk() {
+        let root = std::env::temp_dir().join(format!("zust-bundled-index-{}", std::process::id()));
+        let source = "pub struct Value;\n";
+        let path = vec![String::from("module")];
+        let mut bundle = vec![];
+        LibraryCache::bundle(&mut bundle, String::from("pub fn first() {}"), vec![]);
+        LibraryCache::bundle(&mut bundle, source.into(), path.clone());
+        let cache = LibraryCache::new(Some(root.clone())).with_bundle(bundle.leak());
+        let file = root.join("relocated.rs");
+        let hit = cache.index(&file, source.into(), path.clone());
+        assert_eq!(hit.defs[0].name, "Value");
+        assert_eq!(&*hit.defs[0].module, &path);
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let moved = cache.index(&file, source.into(), vec![]);
+        assert!(moved.defs[0].module.is_empty());
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+        let edited = cache.index(&file, String::from("pub struct Other;"), path);
+        assert_eq!(edited.defs[0].name, "Other");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn round_trip_library_contents_and_invalidate_by_module_and_source() {
         let root = std::env::temp_dir().join(format!("zust-library-index-{}", std::process::id()));

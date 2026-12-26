@@ -16,5 +16,10 @@ documentSymbol, workspace/symbol, definition, references, hover and completion.
   reference or hover needs them, into a cache of the same budget that keeps at least the last one read (larger
   than the budget or not). Open documents are kept whole, outside it.
 
+- When the build toolchain has `rust-src`, the analyzer includes definition indexes for `std`, `core` and
+  `alloc`. Each index is used only after checking the installed source and its module path. A different
+  sysroot, a missing index or a changed file uses the regular library indexer. Set
+  `ZUST_ANALYZER_NO_LIBRARY_CACHE=1` to bypass both bundled and on-disk indexes.
+
 Depends on: zust-core (without `build`), zust-ide, serde_json. Tests: `tests/lsp.rs`; the KPI's LSP session
 (`bench/lsp_parity.py`).
