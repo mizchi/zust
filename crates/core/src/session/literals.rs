@@ -10,7 +10,8 @@ use crate::cache_codec;
 
 mod linked;
 
-const MAGIC: &[u8] = b"zust-literals-5\n";
+const MAGIC: &[u8] = b"zust-literals-6\n";
+const MAX_SOURCE: usize = 1 << 24;
 
 const MAX_OBJECT: usize = 32 * 1024 * 1024;
 const MAX_FILE: usize = 48 * 1024 * 1024;
@@ -204,7 +205,7 @@ impl Cache {
         let input = root.metadata().ok()?;
         if path == root
             || !input.is_file()
-            || !(64 * 1024..=16 * 1024 * 1024).contains(&input.len())
+            || !(64 * 1024..=MAX_SOURCE as u64).contains(&input.len())
         {
             return None;
         }
@@ -215,7 +216,7 @@ impl Cache {
                 std::fs::File::open(&path)
                     .and_then(|mut f| f.read_exact(&mut bytes))
                     .ok()?;
-                if bytes != MAGIC && &bytes != b"zust-literals-4\n" && &bytes != b"zust-literals-2\n" && &bytes != b"zust-literals-1\n" {
+                if bytes != MAGIC && &bytes != b"zust-literals-5\n" && &bytes != b"zust-literals-4\n" && &bytes != b"zust-literals-2\n" && &bytes != b"zust-literals-1\n" {
                     return None;
                 }
             }
@@ -248,9 +249,9 @@ impl Cache {
         output: Option<&Path>,
     ) {
         if spots.is_empty()
-            || src.len() > u32::MAX as usize
+            || src.len() > MAX_SOURCE
             || obj.len() > MAX_OBJECT
-            || spots.len() > (MAX_FILE - obj.len() - 84) / 10
+            || spots.len() > (MAX_FILE - obj.len() - 84) / 8
         {
             return;
         }
@@ -301,7 +302,7 @@ impl Cache {
         records.sort_unstable();
         let image = output.and_then(|file| linked::linked(file, obj, &mut records));
         let payload = image.as_deref().unwrap_or(obj);
-        let mut b = Vec::with_capacity(payload.len() + records.len() * 10 + 84);
+        let mut b = Vec::with_capacity(payload.len() + records.len() * 8 + 84);
         b.extend_from_slice(MAGIC);
         b.extend_from_slice(&[0; 16]);
         b.extend_from_slice(&self.key.to_le_bytes());
@@ -314,9 +315,11 @@ impl Cache {
         let size = if image.is_some() { obj.len() as u32 } else { 0 };
         b.extend_from_slice(&size.to_le_bytes());
         for (at, code, n, v) in records {
-            b.extend_from_slice(&at.to_le_bytes());
+            // Every site begins below 16 MiB. The high byte holds the
+            // two-digit flag and the original value (at most 99).
+            let site = at | ((v as u32) << 24) | (((n - 1) as u32) << 31);
+            b.extend_from_slice(&site.to_le_bytes());
             b.extend_from_slice(&code.to_le_bytes());
-            b.extend([n, v]);
         }
         cache_codec::pack_object(&mut b, payload);
         if b.len() > MAX_FILE { return; }
@@ -329,7 +332,8 @@ impl Cache {
     /// requiring the complete key of the previous input. Only a final
     /// operand on a line is eligible, so changing its digit count cannot
     /// move any following expression on that line.
-    fn read(&self, src: &str, data: &[u8]) -> Option<(Vec<u8>, usize)> {
+    fn read(&self, src: impl AsRef<[u8]>, data: &[u8]) -> Option<(Vec<u8>, usize)> {
+        let src = src.as_ref();
         let (header, bytes) = data.split_at_checked(MAGIC.len() + 16)?;
         if header.strip_prefix(MAGIC)? != text_key(bytes).to_le_bytes() {
             return None;
@@ -345,13 +349,12 @@ impl Cache {
             // Decimal edits cannot change line breaks. Reject added or
             // removed lines before unpacking the object or walking sites.
             let breaks = u32::from_le_bytes(head[40..44].try_into().ok()?) as usize;
-            if src.len().abs_diff(len) > n || memchr::memchr_iter(b'\n', src.as_bytes()).count() != breaks {
+            if src.len().abs_diff(len) > n || memchr::memchr_iter(b'\n', src).count() != breaks {
                 return None;
             }
         }
-        let (records, packed) = rest.split_at_checked(n.checked_mul(10)?)?;
-        let (records, _) = records.as_chunks::<10>();
-        let src = src.as_bytes();
+        let (records, packed) = rest.split_at_checked(n.checked_mul(8)?)?;
+        let (records, _) = records.as_chunks::<8>();
         let key = &head[16..32];
         // Most edits preserve token widths. Try the direct offsets first.
         if src.len() == len
@@ -366,7 +369,7 @@ impl Cache {
     fn restore<const RESIZE: bool>(
         src: &[u8],
         key: &[u8],
-        records: &[[u8; 10]],
+        records: &[[u8; 8]],
         packed: &[u8],
     ) -> Option<Vec<u8>> {
         let mut obj = cache_codec::unpack(packed, MAX_OBJECT)?;
@@ -377,9 +380,9 @@ impl Cache {
         let mut cursor = 0usize;
         let mut previous = None;
         for r in records {
-            let start = u32::from_le_bytes([r[0], r[1], r[2], r[3]]) as usize;
+            let start = u32::from_le_bytes([r[0], r[1], r[2], 0]) as usize;
             let at = u32::from_le_bytes([r[4], r[5], r[6], r[7]]) as usize;
-            let (n, old) = (r[8] as usize, r[9]);
+            let (n, old) = (1 + (r[3] >> 7) as usize, r[3] & 127);
             let value = if RESIZE {
                 // One site can be materialized in several instances.
                 // Consume it once and patch all the recorded immediates.
@@ -460,12 +463,12 @@ impl Cache {
         if data.len() > MAX_FILE {
             return None;
         }
-        let mut src = String::new();
-        std::fs::File::open(root)
-            .ok()?
-            .take(16 * 1024 * 1024 + 1)
-            .read_to_string(&mut src)
-            .ok()?;
+        // The full old source was valid UTF-8. Only verified ASCII digits
+        // may change, so a hit needs no second UTF-8 pass over the file.
+        let file = std::fs::File::open(root).ok()?;
+        let mut src = Vec::with_capacity(file.metadata().ok()?.len().min(MAX_SOURCE as u64) as usize + 1);
+        file.take(MAX_SOURCE as u64 + 1).read_to_end(&mut src).ok()?;
+        if src.len() > MAX_SOURCE { return None; }
         let (obj, size) = self.read(&src, &data)?;
         if size != 0 {
             #[cfg(unix)]
@@ -594,6 +597,9 @@ macro_rules! m { () => {
         ] {
             assert!(cache.read(&invalid, &data).is_none(), "{invalid:?}");
         }
+        let mut invalid = edited.as_bytes().to_vec();
+        invalid[0] = 0xff;
+        assert!(cache.read(&invalid, &data).is_none());
         let other = Cache {
             path: cache.path.clone(),
             key: 18,
