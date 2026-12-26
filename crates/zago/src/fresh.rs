@@ -4,7 +4,7 @@
 //! inputs and outputs of each of those stamps. Incomplete observations
 //! (including a script that had to run) never publish a shortcut.
 use crate::compile::BuildOpts;
-use std::ffi::OsStr;
+use std::ffi::CStr;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -15,7 +15,7 @@ use zust_core::key::{Key, KeyHasher, text_key};
 use zust_core::session::{CrateSpec, WorkspaceInputs};
 
 const FILE: &str = ".zago-build-inputs";
-const FORMAT: &str = "zago-inputs-1";
+const FORMAT: &str = "zago-inputs-2";
 type Stat = [u64; 7];
 const WIDTH: usize = std::mem::size_of::<Stat>();
 
@@ -37,6 +37,20 @@ fn stat(path: &Path) -> Option<Stat> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some([0; 7]),
         Err(_) => None,
     }
+}
+
+/// Use the record's already terminated path directly. This has the same
+/// symlink, timestamp and missing-file semantics as stat() above.
+fn recorded_stat(path: &CStr) -> Option<Stat> {
+    let mut result = std::mem::MaybeUninit::<libc::stat64>::uninit();
+    // SAFETY: path is terminated and result points to a writable stat64.
+    if unsafe { libc::stat64(path.as_ptr(), result.as_mut_ptr()) } != 0 {
+        return (std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)).then_some([0; 7]);
+    }
+    // SAFETY: a successful stat64 initialized the metadata.
+    let m = unsafe { result.assume_init() };
+    Some([m.st_dev as u64, m.st_ino as u64, m.st_mode as u64, m.st_size as u64,
+        m.st_mtime as u64, m.st_ctime as u64, (m.st_mtime_nsec as u64) << 32 | m.st_ctime_nsec as u64])
 }
 
 fn stable(s: Stat, since: u128) -> bool {
@@ -63,7 +77,7 @@ unsafe fn context(manifest: &Path, jobs: Option<usize>) -> Option<Key> {
     // Preserve order as well as exact bytes, including duplicate keys.
     // Hash the original name=value strings together instead of
     // allocating two OS strings per environment entry.
-    use std::ffi::{CStr, c_char};
+    use std::ffi::c_char;
     unsafe extern "C" {
         static environ: *const *const c_char;
     }
@@ -89,10 +103,19 @@ fn matches(mut buf: &[u8], key: Key) -> Option<()> {
     buf = &buf[16..end];
     while !buf.is_empty() {
         let len = u32::from_le_bytes(buf.get(..4)?.try_into().ok()?) as usize;
-        let path = Path::new(OsStr::from_bytes(buf[4..].get(..len)?));
-        buf = &buf[4 + len..];
+        let bytes = buf[4..].get(..=len)?;
+        if bytes[len] != 0 {
+            return None;
+        }
+        // SAFETY: the slice includes its terminating zero. from_ptr uses
+        // the platform strlen, and the length check rejects earlier zeros.
+        let path = unsafe { CStr::from_ptr(bytes.as_ptr().cast()) };
+        if path.to_bytes().len() != len {
+            return None;
+        }
+        buf = &buf[5 + len..];
         let expected = buf.get(..WIDTH)?;
-        for (bytes, word) in expected.chunks_exact(8).zip(stat(path)?) {
+        for (bytes, word) in expected.chunks_exact(8).zip(recorded_stat(path)?) {
             if bytes != word.to_le_bytes() {
                 return None;
             }
@@ -212,6 +235,7 @@ pub(crate) fn finish(out: &Path) {
         let path = p.as_os_str().as_bytes();
         bytes.extend_from_slice(&(path.len() as u32).to_le_bytes());
         bytes.extend_from_slice(path);
+        bytes.push(0);
         for word in s {
             bytes.extend_from_slice(&word.to_le_bytes());
         }
@@ -220,4 +244,33 @@ pub(crate) fn finish(out: &Path) {
     let to = out.join(FILE);
     let tmp = to.with_extension(format!("{}.tmp", std::process::id()));
     let _ = zust_core::fsw::replace(&tmp, &to, bytes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_metadata_matches_std() {
+        let exe = std::env::current_exe().unwrap();
+        for path in [exe.clone(), exe.with_file_name("missing-zago-input"), PathBuf::from("/proc/self/exe"), PathBuf::from("/")] {
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(recorded_stat(&name), stat(&path));
+        }
+    }
+
+    #[test]
+    fn malformed_path_is_a_cache_miss() {
+        fn record(len: u32, path: &[u8]) -> Vec<u8> {
+            let mut bytes = 0u128.to_le_bytes().to_vec();
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(path);
+            bytes.extend_from_slice(&[0; WIDTH]);
+            bytes.extend_from_slice(&text_key(&bytes).to_le_bytes());
+            bytes
+        }
+        assert!(matches(&record(4, b"test!"), 0).is_none());
+        assert!(matches(&record(4, b"t\0st\0"), 0).is_none());
+        assert!(matches(&record(u32::MAX, b"test\0"), 0).is_none());
+    }
 }
