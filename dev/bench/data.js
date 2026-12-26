@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798313774646,
+  "lastUpdate": 1798313786956,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -386620,6 +386620,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 360.859,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "857e424f3a9ebed2c947bf3d646dbd2c96ee3c11",
+          "message": "Build profiled Linux tools and reduce warm check startup work (#2882)\n\n* Build profiled release tools with a native training application\n\n* Reduce warm check startup work and record the separate profiled measurements",
+          "timestamp": "2026-12-27T04:06:28+09:00",
+          "tree_id": "14569cc61168cbd2c994030faf86471a1fb00c9d",
+          "url": "https://github.com/mizchi/zust/commit/857e424f3a9ebed2c947bf3d646dbd2c96ee3c11"
+        },
+        "date": 1798313785031,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 0.676,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.475,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 0.768,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 5.665,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 0.596,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 0.554,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 0.84,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 238.398,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 409.285,
             "unit": "MiB"
           }
         ]
