@@ -13103,6 +13103,19 @@ fn main() {
 }
 
 #[test]
+fn tuple_callback_inference_respects_explicit_input_types() {
+    let src = include_str!("acg/tuple_callback_hint.rs");
+    let run = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let ds = run(src);
+    assert!(ds.is_empty(), "{ds:?}");
+    let wrong = src.replace("AsChar::is_space, b'x'", "char::is_space, b'x'");
+    assert!(!run(&wrong).is_empty());
+    let wrong = src.replace("other, check((", "other, check::<_, &[u8]>((");
+    let ds = run(&wrong);
+    assert!(ds.iter().any(|d| d.msg.contains("mismatched types") || d.msg.contains("not satisfied")), "{ds:?}");
+}
+
+#[test]
 fn opaque_parser_items_keep_their_own_input_and_error_types() {
     let src = include_str!("acg/opaque_parser_item.rs");
     let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);

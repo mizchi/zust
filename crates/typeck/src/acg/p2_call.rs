@@ -16832,6 +16832,62 @@ impl Cx<'_> {
         collect(self, param, sig.ret, expected, bounds, &mut inferred).then_some(inferred).flatten()
     }
 
+    // A tuple implementation can forward a predicate bound to its
+    // members. Use each member's own bound to resolve a trait method
+    // passed as a function item, before evaluating the tuple.
+    #[cold]
+    fn tuple_callback_hint(&self, sig: &FnSig, bounds: &[String], es: &[Expr], sol: &[Option<Ty>]) -> Option<Ty> {
+        let trait_item = |e: &Expr| matches!(strip_paren(e), Expr::Path(None, path)
+            if matches!(path.segs.as_slice(), [owner, _] if self.prog.traits.contains_key(&owner.name)));
+        if !es.iter().any(trait_item) { return None; }
+        let p = self.prog;
+        let names: Vec<_> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let base = p.tuple_base(es.len());
+        let mut hint = None;
+        for bound in bounds {
+            let Some((tr, arguments)) = crate::ast_summary::bound_args(bound) else { continue };
+            let Some(clauses) = p.tdb.clauses.get(&tr) else { continue };
+            let args = arguments.iter().map(|arg|
+                Some(p.partial_subst(p.resolve_bound_g(arg, &names, sig.self_ty).ok()?, sol))
+            ).collect::<Option<Vec<_>>>()?;
+            if args.iter().any(|&ty| p.has_param(ty) || p.names_placeholder(ty, 0)) { continue; }
+            for clause in clauses {
+                let Some(Ty::Struct(sid)) = clause.self_ty else { continue };
+                if p.base_of(sid) != base { continue; }
+                let head = clause.args.as_deref()?;
+                let mut types = vec![None; clause.n];
+                if head.len() != args.len() || !head.iter().zip(&args).all(|(&a, &b)| p.match_ty_exact(a, b, &mut types)) {
+                    continue;
+                }
+                let fields = &p.structs[sid as usize].args;
+                if fields.len() != es.len() { continue; }
+                let mut actual = Vec::with_capacity(es.len());
+                for (expr, &field) in es.iter().zip(fields) {
+                    let ty = if trait_item(expr) {
+                        let mut hints = clause.body.iter().filter(|pred| pred.ty == field).filter_map(|pred| {
+                            let args = pred.args.as_ref()?.iter().map(|&t| p.partial_subst(t, &types)).collect::<Vec<_>>();
+                            let (ps, ret) = p.tdb.closure_type_hint(p, &pred.tr, &args)?;
+                            Some(Ty::Fn(crate::types::intern_fn(crate::types::FnTy {
+                                variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false,
+                                params: ps.to_vec(), ret: ret?,
+                            })))
+                        });
+                        let t = hints.next()?;
+                        if hints.any(|v| v != t) { return None; }
+                        t
+                    } else {
+                        self.peek(expr)?
+                    };
+                    if p.has_param(ty) || !p.match_ty_exact(field, ty, &mut types) { return None; }
+                    actual.push(ty);
+                }
+                let candidate = Ty::Struct(p.instantiate(base, actual).ok()?);
+                if hint.replace(candidate).is_some_and(|t| t != candidate) { return None; }
+            }
+        }
+        hint
+    }
+
     /// A callable blanket impl can supply the closure's expected signature.
     #[cold]
     fn trait_closure_hint(&self, sig: &FnSig, param: Ty, solution: &mut [Option<Ty>], arity: usize) -> Option<(Vec<Ty>, Option<Ty>)> {
@@ -18039,6 +18095,9 @@ impl Cx<'_> {
                 if let (Ty::Param(g), Expr::Tuple(es)) = (pt, strip_paren(a)) {
                     let lits: Vec<usize> = es.iter().enumerate().filter(|(_, e)| is_unsuffixed_int_lit(e)).map(|(j, _)| j).collect();
                     let bounds = sig0.generics.get(g as usize).map(|x| x.1.as_slice()).unwrap_or(&[]);
+                    if sol[g as usize].is_none() && !bounds.is_empty() {
+                        exp = self.tuple_callback_hint(&sig0, bounds, es, &sol);
+                    }
                     let traits: Vec<&str> = bounds.iter().map(|b| b.split('<').next().unwrap_or(b).trim()).filter(|b| self.prog.traits.contains_key(*b)).collect();
                     if (1..=2).contains(&lits.len()) && !traits.is_empty() && sol[g as usize].is_none() {
                         let base: Option<Vec<Ty>> = es.iter().enumerate().map(|(j, e)| if lits.contains(&j) { Some(Ty::I32) } else { self.peek(e).filter(|&t| !self.prog.has_param(t)) }).collect();
