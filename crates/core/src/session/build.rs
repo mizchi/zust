@@ -5721,10 +5721,11 @@ impl Session {
     /// Only the main workspace's result is authoritative.
     pub fn build_workspace_with_seed(
         &mut self, crates: &[CrateSpec], out_dir: &std::path::Path,
+        failed: Option<&mut Option<WorkspaceInputs>>,
         options: Options, libraries: &[CrateSpec], seed_dir: &std::path::Path,
     ) -> R<WsReport> {
         if !single_threaded() {
-            return self.build_workspace(crates, out_dir);
+            return self.build_workspace_tracking_errors(crates, out_dir, failed);
         }
         struct Reap(i32);
         impl Drop for Reap {
@@ -5746,7 +5747,7 @@ impl Session {
         // Also join the child on error or unwind, before releasing the
         // profile lock. If fork failed the ordinary build does all the work.
         let _reap = Reap(pid);
-        self.build_workspace(crates, out_dir)
+        self.build_workspace_tracking_errors(crates, out_dir, failed)
     }
 
     /// Builds a workspace: makes a .o per crate in out_dir (not written if unchanged),
