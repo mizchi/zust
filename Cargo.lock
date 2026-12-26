@@ -874,6 +874,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-security",
  "zust-codegen",
+ "zust-syntax",
  "zust-typeck",
 ]
 
