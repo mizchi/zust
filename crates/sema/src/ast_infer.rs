@@ -2155,8 +2155,28 @@ impl Inf<'_> {
             Ty::Struct(sid) => prog.method(sid, &member.name),
             t => prog.prim_method(t, &member.name),
         };
-        if let Some(id) = own.filter(|&id| fits(id) && named.is_none_or(|tr| prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|t| base(t) == tr))) {
-            return Some((id, owner));
+        // (of the fns of that name in impls for instances of the type, the one whose impl is for the type written:
+        //  `<(u16, u16)>::make()` beside `impl Make for (u8, u8)`; none where two are)
+        if let Some(own) = own {
+            // (the group's name: the fn's without an overload's `#1`; a tuple's own starts with `#`, `#tuple2::make`)
+            let name = prog.names[own as usize].as_str();
+            let name = name.rsplit_once('#').filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(name, |(head, _)| head);
+            let mut group = prog.overloads.get(name).cloned().unwrap_or_default();
+            if !group.contains(&own) {
+                group.push(own);
+            }
+            let fit: Vec<u32> = group.into_iter().filter(|&id| {
+                let sig = &prog.sigs[id as usize];
+                let mut sol = vec![None; sig.generics.len()];
+                fits(id)
+                    && named.is_none_or(|tr| sig.impl_trait.as_deref().is_some_and(|t| base(t) == tr))
+                    && sig.self_ty.is_some_and(|st| prog.match_ty(st, owner, &mut sol) && prog.arg_refs_agree(st, owner))
+            }).collect();
+            match fit.as_slice() {
+                [id] => return Some((*id, owner)),
+                [] => {}
+                _ => return None,
+            }
         }
         let id = match (named, owner) {
             (None, Ty::Struct(sid)) => prog.default_method(sid, &member.name).filter(|&d| fits(d))?,
@@ -9172,6 +9192,22 @@ impl Inf<'_> {
             {
                 let owner = self.known(owner);
                 self.pre_pv.push((0, owner));
+            }
+            // (a qualified path's fn of an impl for the type written, generic over its parts: the impl's parameters
+            //  are the written type's, `<(u16, u8)>::mk(1)` of `impl<T: From<u8>> Mk for (T, u8)` gives T = u16)
+            if let Expr::Path(Some(q), p) = f
+                && let Some(st) = self.prog.sigs[id as usize].self_ty.filter(|&st| self.prog.has_param(st))
+                && let Some((_, owner)) = self.qualified_member(q, p, args.len()).filter(|&(found, _)| found == id)
+            {
+                let mut sol = vec![None; self.prog.sigs[id as usize].generics.len()];
+                if self.prog.match_ty(st, owner, &mut sol) {
+                    for (k, t) in sol.into_iter().enumerate() {
+                        if let Some(t) = t.filter(|&t| !self.prog.has_param(t)) && !self.pre_pv.iter().any(|x| x.0 == k) {
+                            let v = self.known(t);
+                            self.pre_pv.push((k, v));
+                        }
+                    }
+                }
             }
             let sig = &self.prog.sigs[id as usize];
             let mut sol: Vec<Option<Ty>> = vec![None; sig.generics.len()];

@@ -23948,3 +23948,54 @@ fn main() {
         assert!(errors.iter().any(|e| e.line == line), "{to}: {errors:?}");
     }
 }
+
+/// Part 318: of the fns of one name in impls for instances of a type, a qualified path's is the one whose impl is for
+/// the type written (`<(u16, u16)>::make()` beside `impl Make for (u8, u8)`), and the parameters of a generic impl's
+/// self type are the written type's (`<(u16, u8)>::mk(1)` of `impl<T: From<u8>> Mk for (T, u8)` gives T = u16)
+#[test]
+fn a_qualified_paths_fn_is_of_the_impl_for_the_type_written() {
+    let source = r#"trait Make: Sized { fn make() -> Self; fn one() -> Option<Self> { Some(Self::make()) } }
+impl Make for (u8, u8) { fn make() -> Self { (1, 2) } }
+impl Make for (u16, u16) { fn make() -> Self { (300, 400) } }
+trait Mk: Sized { fn mk(v: u8) -> Self; }
+impl<T: From<u8>> Mk for (T, u8) { fn mk(v: u8) -> Self { (T::from(v), v) } }
+fn wide() -> impl std::fmt::Debug { <(u16, u16)>::make() }
+fn generic() -> impl std::fmt::Debug { <(u16, u8)>::mk(7) }
+fn main() {
+    let a = <(u8, u8)>::make();
+    let b = <(u16, u16)>::make();
+    let c = Some(<(u16, u16)>::make()).map(|t| t.0 + 300);
+    let d = <(u16, u16) as Make>::one().map(|t| t.1 + 1000);
+    let e = <(u8, u8)>::one().map(|t| t.0 + 1);
+    let f = Some(<(u16, u8)>::mk(1)).map(|t| t.0 + 60000);
+    let g: u16 = b.0 + 300;
+    println!("{:?} {:?} {:?} {:?} {:?} {:?} {}", a, b, c, d, e, f, g);
+    println!("{:?} {:?}", wide(), generic());
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (rustc's E0308: `b` is a (u16, u16); E0599: no impl of Mk for (u16, u16))
+    for (from, to, line) in [
+        ("let g: u16 = b.0 + 300;", "let g: u8 = b.0;", 15),
+        ("Some(<(u16, u8)>::mk(1))", "Some(<(u16, u16)>::mk(1))", 14),
+        ("<(u16, u8)>::mk(7)", "<(u16, u16)>::mk(7)", 7),
+    ] {
+        let other = source.replace(from, to);
+        assert!(other != source);
+        let errors = check(&other);
+        assert!(errors.iter().any(|e| e.line == line), "{to}: {errors:?}");
+    }
+    // (the impl for the type written is the one called: an `impl Trait` result of it too)
+    let dir = std::env::temp_dir().join(format!("zust-qualified-impl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let exe = dir.join("main");
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(&exe).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(&exe).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "(1, 2) (300, 400) Some(600) Some(1400) Some(2) Some(60001) 600\n(300, 400) (7, 7)\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
