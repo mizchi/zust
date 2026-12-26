@@ -54,6 +54,27 @@ fn through<'a>(d: &'a [u8]) -> &'a u8 { let f = || d; let g = || &f()[1]; g() }
 fn wrapped<'a>(d: &'a [u8]) -> Option<&'a u8> { let f = || d.get(1); Some(f()?) }
 fn counted() -> usize { let s = String::from("ab"); let f = || s.len(); f() }
 
+// (selfhost's `let word = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &text[a..b])` with a token table in an
+// `Arc`: the closure returns a slice of the `&str` it captures, at offsets read from the table, so its call holds no
+// borrow of the table; in a Box and an Rc too)
+fn word_at<'a>(src: &'a str, at: usize) -> Option<&'a str> {
+    let text = &src[..];
+    let tokens = std::sync::Arc::new(vec![(0u8, 0usize, 1usize), (0, 1, src.len())]);
+    let word = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &text[a..b]);
+    let at = (at..tokens.len()).find(|&k| word(k) != "#")?;
+    Some(word(at))
+}
+fn boxed_word<'a>(src: &'a str) -> &'a str {
+    let tokens: Box<[(usize, usize)]> = vec![(0, 1)].into_boxed_slice();
+    let word = |i: usize| tokens.get(i).map_or("", |&(a, b)| &src[a..b]);
+    word(0)
+}
+fn rc_word<'a>(src: &'a str) -> &'a str {
+    let tokens = std::rc::Rc::new(vec![(1usize, 2usize)]);
+    let word = |i: usize| tokens.get(i).map_or("", |&(a, b)| &src[a..b]);
+    word(0)
+}
+
 fn main() {
     println!("{:?}", parse(&[0, 2, 0, 0, 9]));
     println!("{:?}", parse(&[0, 0, 0, 0]));
@@ -61,4 +82,5 @@ fn main() {
     let s = String::from("xy");
     println!("{} {} {} {:?} {:?}", first(&v), first_of(&v), as_str(&s), with_len(&v), len_with(&v));
     println!("{:?} {:?} {:?} {} {:?} {}", rest(&v), moved(&v), or_err(&v), through(&v), wrapped(&v), counted());
+    println!("{:?} {} {}", word_at("#ab", 0), boxed_word("xy"), rc_word("xyz"));
 }
