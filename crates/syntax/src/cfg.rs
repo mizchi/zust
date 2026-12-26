@@ -903,6 +903,41 @@ pub(crate) fn extern_crate_names(src: &[u8], toks: &[(u8, usize, usize)], start:
     (t(end) == b";").then_some((name, alias, end))
 }
 
+/// strip_toks's `extern crate x [as y];` at toks[i..=e], of the names at name and alias: blanked, or a `use` in its place
+/// where it names the crate otherwise or exports it (out of strip_toks's loop: its code is not the loop's)
+#[cold]
+#[inline(never)]
+fn extern_crate_as_use(s: &[u8], toks: &[(u8, usize, usize)], out: &mut [u8], i: usize, name: usize, alias: Option<usize>, e: usize) {
+    let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, b)| &s[a..b]);
+    blank(out, toks[i].1, toks[e].2);
+    // A public crate remains available through its exporting module: a standard one, or a dependency
+    // (addr2line's `pub extern crate gimli;`, which backtrace names as `addr2line::gimli`).
+    // Imports used only within the crate can use the prelude path.
+    let standard = matches!(t(name), b"std" | b"core" | b"alloc");
+    let renamed = alias.is_some_and(|alias| t(alias) != b"_" && (!standard || t(alias) != t(name)));
+    let public_export = !renamed && i >= 1 && t(i - 1) == b"pub" && alias.is_none_or(|alias| t(alias) != b"_");
+    if !renamed && !public_export && i >= 1 {
+        let vs = if t(i - 1) == b"pub" {
+            Some(i - 1)
+        } else if i >= 4 && t(i - 1) == b")" && matches!(t(i - 2), b"crate" | b"self" | b"super") && t(i - 3) == b"(" && t(i - 4) == b"pub" {
+            Some(i - 4)
+        } else {
+            None
+        };
+        if let Some(vs) = vs {
+            blank(out, toks[vs].1, toks[i].1);
+        }
+    }
+    // (`extern crate util as u;` names the crate `u` too: `use util as u;` in its place. `use` where `extern`
+    // was, and `util as u;` where it was, so a line break in the item stays where it is)
+    if renamed || public_export {
+        let keyword: &[u8] = if standard || public_export { b"use ::" } else { b"use" };
+        out[toks[i].1..toks[i].1 + keyword.len()].copy_from_slice(keyword);
+        let (a, b) = (toks[name].1, toks[e].2);
+        out[a..b].copy_from_slice(&s[a..b]);
+    }
+}
+
 fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut bool, env: &mut bool, externs: &mut Vec<(usize, usize)>, mut disabled: Option<&mut dyn FnMut(usize, usize)>, inserted: &mut dyn FnMut(usize, usize)) -> Option<String> {
     let s = src.as_bytes();
     let toks = crate::lexer::tokenize(s);
@@ -920,6 +955,13 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
     let mut scopes_at = 0;
     let mut i = 0;
     while i < toks.len() {
+        // (most tokens start none of what is looked at below: a `cfg!` or another macro call, before a `!`;
+        // `extern crate`, `use`, or an attribute's `#`)
+        let w = t(i);
+        if t(i + 1) != b"!" && w != b"#" && w != b"use" && w != b"extern" {
+            i += 1;
+            continue;
+        }
         // `cfg!(p)` → `true` / `false`
         if t(i) == b"cfg" && t(i + 1) == b"!" && is_open(t(i + 2)) {
             let close = matching(s, &toks, i + 2);
@@ -978,33 +1020,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             && let Some((name, alias, e)) = extern_crate_names(s, &toks, i)
         {
             externs.push((toks[i].1, toks[e].2));
-            blank(&mut out, toks[i].1, toks[e].2);
-            // A public crate remains available through its exporting module: a standard one, or a dependency
-            // (addr2line's `pub extern crate gimli;`, which backtrace names as `addr2line::gimli`).
-            // Imports used only within the crate can use the prelude path.
-            let standard = matches!(t(name), b"std" | b"core" | b"alloc");
-            let renamed = alias.is_some_and(|alias| t(alias) != b"_" && (!standard || t(alias) != t(name)));
-            let public_export = !renamed && i >= 1 && t(i - 1) == b"pub" && alias.is_none_or(|alias| t(alias) != b"_");
-            if !renamed && !public_export && i >= 1 {
-                let vs = if t(i - 1) == b"pub" {
-                    Some(i - 1)
-                } else if i >= 4 && t(i - 1) == b")" && matches!(t(i - 2), b"crate" | b"self" | b"super") && t(i - 3) == b"(" && t(i - 4) == b"pub" {
-                    Some(i - 4)
-                } else {
-                    None
-                };
-                if let Some(vs) = vs {
-                    blank(&mut out, toks[vs].1, toks[i].1);
-                }
-            }
-            // (`extern crate util as u;` names the crate `u` too: `use util as u;` in its place. `use` where `extern`
-            // was, and `util as u;` where it was, so a line break in the item stays where it is)
-            if renamed || public_export {
-                let keyword: &[u8] = if standard || public_export { b"use ::" } else { b"use" };
-                out[toks[i].1..toks[i].1 + keyword.len()].copy_from_slice(keyword);
-                let (a, b) = (toks[name].1, toks[e].2);
-                out[a..b].copy_from_slice(&s[a..b]);
-            }
+            extern_crate_as_use(s, &toks, &mut out, i, name, alias, e);
             changed = true;
             i = e + 1;
             continue;
