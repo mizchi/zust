@@ -197,7 +197,7 @@ const PROC_MACRO_API: &str = include_str!("proc_macro_api.rs.in");
 
 /// Whether a crate's root writes `extern crate proc_macro;` (by zustc's tokens: not in a comment or a string)
 fn uses_proc_macro(root: &Path) -> bool {
-    let Ok(src) = std::fs::read_to_string(root) else { return false };
+    let Ok(src) = std::fs::read_to_string(crate::fresh::observe(root)) else { return false };
     if !src.contains("proc_macro") {
         return false;
     }
@@ -207,7 +207,8 @@ fn uses_proc_macro(root: &Path) -> bool {
 }
 
 fn worker_stamp(stamp: &Path, configuration: &impl Hash) -> Option<(String, WorkspaceInputs)> {
-    let (header, inputs) = WorkspaceInputs::read_stamp(stamp)?;
+    let (header, inputs) = WorkspaceInputs::read_stamp(crate::fresh::observe(stamp))?;
+    crate::fresh::sources(&inputs);
     let (key, exports) = header.split_once('\t')?;
     (key == inputs.fingerprint(configuration)).then(|| (exports.to_owned(), inputs))
 }
@@ -401,6 +402,8 @@ fn build_proc_macro_worker(
     let _lock = build_script::lock_file(&dir.join("lock"))?;
     let started = std::time::Instant::now();
     if !o.no_cache && let Some((exports, _)) = worker_stamp(&stamp, &configuration) {
+        crate::fresh::observe(&worker);
+        crate::fresh::observe(&stub);
         let artifact = worker_artifact(&worker, &exports);
         if o.time {
             eprintln!("  proc-macro worker {name} reused: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
@@ -408,6 +411,7 @@ fn build_proc_macro_worker(
         built.insert(pm, artifact.clone());
         return Ok(artifact);
     }
+    crate::fresh::stop();
     // A failed native build with a working rustc fallback can be as
     // expensive as checking the whole app. Only auto mode may reuse
     // this decision. The dylib still goes through its usual checks.
@@ -785,6 +789,9 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
         });
     }
     if !pms.is_empty() {
+        if !native_pms {
+            crate::fresh::stop();
+        }
         let stub_dir = out_dir(g, o).join("proc-macro-stubs");
         std::fs::create_dir_all(&stub_dir).map_err(|e| format!("{}: {e}", stub_dir.display()))?;
         // (all their host libraries first, as one graph, so that rustc builds those of different proc macros side by
@@ -809,7 +816,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
             // (a check: one whose root cannot be read, or that does not build, is its crate's error; it is not a stub
             //  then, whose uses would be errors of their own)
             let mut failed = false;
-            let src = match std::fs::read_to_string(&lib.path) {
+            let src = match std::fs::read_to_string(crate::fresh::observe(&lib.path)) {
                 Ok(t) => t,
                 Err(e) => {
                     let e = format!("{}: {e}", lib.path.display());
@@ -1403,14 +1410,22 @@ pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
     let mut s = Session::new(opts);
     let units = workspace_dir(&out, &crates);
     prepare_workspace(&units, if o.no_cache { &[] } else { &crates });
+    if crates.iter().any(|c| !c.native_archives.is_empty()) {
+        crate::fresh::stop();
+    }
+    crate::fresh::workspace(&units, &crates);
     let r = s.build_workspace(&crates, &units);
     s.finish();
-    r?;
+    if !r?.from_stamp {
+        crate::fresh::stop();
+    }
     for exe in crates.iter().filter_map(|c| c.exe.as_ref()) {
         let file = if wasm { format!("{exe}.wasm") } else { exe.clone() };
         let dst = out.join(&file);
+        crate::fresh::observe(&dst);
         publish_binary(&units.join(&file), &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
     }
+    crate::fresh::finish(&out);
     // (wasm32: a bin is the module `<name>.wasm`)
     let is_test: Vec<usize> = labels.iter().map(|l| l.0).collect();
     let bins = crates

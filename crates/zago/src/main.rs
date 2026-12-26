@@ -79,57 +79,7 @@ fn store_cmd(args: Vec<String>) {
     }
 }
 
-/// glibc's malloc as a build wants it: transparent huge pages for the heap, which grows 64 MiB at a time, and
-/// allocations up to 64 MiB taken from it, not mapped one by one. A check reads and writes a few hundred megabytes of
-/// short-lived memory: most of its kernel time went to faulting in fresh pages (an edited check of a crate with a
-/// large dependency graph had 100k minor faults; these settings leave a few thousand)
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-const MALLOC_TUNABLES: &str = "glibc.malloc.hugetlb=1:glibc.malloc.mmap_threshold=67108864:glibc.malloc.top_pad=67108864";
-
-/// The process again with MALLOC_TUNABLES, which glibc reads at its start only (GLIBC_TUNABLES); the started one
-/// puts back the environment it was given, for the processes it starts. The user's own tunables come after these
-/// and win. `ZAGO_NO_MALLOC_TUNING=1`: not done
-fn tune_malloc() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        use std::os::unix::process::CommandExt;
-        // (the environment's GLIBC_TUNABLES before these were put first: empty when it had none)
-        const GIVEN: &str = "ZAGO_GIVEN_GLIBC_TUNABLES";
-        if let Some(given) = std::env::var_os(GIVEN) {
-            // SAFETY: the first thing the process does, before any other thread starts
-            unsafe {
-                if given.is_empty() {
-                    std::env::remove_var("GLIBC_TUNABLES");
-                } else {
-                    std::env::set_var("GLIBC_TUNABLES", &given);
-                }
-                std::env::remove_var(GIVEN);
-            }
-            return;
-        }
-        if std::env::var_os("ZAGO_NO_MALLOC_TUNING").is_some() {
-            return;
-        }
-        // (not under valgrind: its client's /proc/self/exe is valgrind's tool, which refuses to be started so, and the
-        //  process it would start runs without it. The client's environment preloads valgrind's core library)
-        if std::env::var_os("LD_PRELOAD").is_some_and(|p| p.to_string_lossy().contains("vgpreload")) {
-            return;
-        }
-        let given = std::env::var_os("GLIBC_TUNABLES").unwrap_or_default();
-        let mut tunables = std::ffi::OsString::from(MALLOC_TUNABLES);
-        if !given.is_empty() {
-            tunables.push(":");
-            tunables.push(&given);
-        }
-        let mut args = std::env::args_os();
-        let Some(arg0) = args.next() else { return };
-        // (on a failure the process goes on as it is)
-        let _ = std::process::Command::new("/proc/self/exe").arg0(arg0).args(args).env("GLIBC_TUNABLES", tunables).env(GIVEN, given).exec();
-    }
-}
-
 fn main() {
-    tune_malloc();
     let mut args = std::env::args().skip(1).collect::<Vec<_>>().into_iter().peekable();
     let cmd = match args.next() {
         Some(c) if !c.starts_with('-') => c,
@@ -224,6 +174,12 @@ fn main() {
         }
     }
     let path = resolve::find_manifest(manifest.as_deref()).unwrap_or_else(|e| die(&e));
+    let started = std::time::Instant::now();
+    // SAFETY: no threads have been started.
+    if matches!(cmd.as_str(), "build" | "b") && unsafe { zago::fresh::try_build(&path, &o) } {
+        eprintln!("    Finished `dev` profile in {:.2}s (zustc)", started.elapsed().as_secs_f64());
+        return;
+    }
     let builds = matches!(cmd.as_str(), "build" | "b" | "check" | "c" | "run" | "r" | "test" | "t");
     o.test = matches!(cmd.as_str(), "test" | "t");
     let prepare = |action: &str, original: &str| {

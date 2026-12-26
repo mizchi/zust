@@ -4790,3 +4790,155 @@ impl<F: Flags> Debug for FlagSet<F> {
     let (ok, out, err) = zago(&["run", "-q"], &sc.0.join("app/Cargo.toml"), &sc.0.join("t"));
     assert!(ok && out == "2 11017\n", "{out}{err}");
 }
+
+// Files written in the same timestamp tick cannot be used for the
+// shortcut. Whole-second timestamps get the longer, two-second guard.
+#[cfg(target_os = "linux")]
+fn wait_for_plan(profile: &Path, build: impl Fn()) {
+    let started = std::time::Instant::now();
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        build();
+        if profile.join(".zago-build-inputs").is_file() {
+            return;
+        }
+        assert!(started.elapsed().as_secs() < 4, "unchanged build did not keep its inputs");
+    }
+}
+
+/// Validate the CLI shortcut with the usual resolver and build cache in
+/// place, including multiple target selections sharing a profile.
+#[cfg(target_os = "linux")]
+#[test]
+fn unchanged_plan_rechecks_inputs_and_publication() {
+    let project = Scratch::new("unchanged-plan");
+    let toml = "[workspace]\n[package]\nname = \"unchanged\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nalt = []\n";
+    project.write(&[
+        ("Cargo.toml", toml),
+        ("src/main.rs", "mod value; fn main() { println!(\"{}\", value::read()); }"),
+        ("src/value.rs", "#[cfg(feature=\"alt\")] pub fn read() -> u32 { 3 }\n#[cfg(not(feature=\"alt\"))] pub fn read() -> u32 { 1 }"),
+    ]);
+    let target = project.0.join("target");
+    let profile = target.join("zust/debug");
+    let exe = profile.join("unchanged");
+    let stamp = profile.join(".zago-build-inputs");
+    let build = |args: &[&str]| {
+        run(Command::new(ZAGO).arg("build").arg("--offline").args(args)
+            .current_dir(&project.0)
+            .env("CARGO_TARGET_DIR", &target).env_remove("ZUST_STORE").env_remove("ZUSTC_NO_STAMP"))
+    };
+    let expect = |args: &[&str], want: &str| {
+        let (ok, _, err) = build(args);
+        assert!(ok, "{err}");
+        let (ok, out, err) = run(&mut Command::new(&exe));
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), want);
+    };
+    expect(&[], "1");
+    wait_for_plan(&profile, || expect(&[], "1"));
+    let bytes = std::fs::read(&stamp).unwrap();
+    let saved = std::fs::metadata(&stamp).unwrap().modified().unwrap();
+    expect(&[], "1");
+    assert_eq!(std::fs::metadata(&stamp).unwrap().modified().unwrap(), saved);
+
+    // A truncated or damaged snapshot takes the ordinary build path.
+    std::fs::write(&stamp, &bytes[..bytes.len() / 2]).unwrap();
+    expect(&[], "1");
+    std::fs::write(&stamp, &bytes).unwrap();
+    std::fs::remove_file(&exe).unwrap();
+    expect(&[], "1");
+    expect(&["--features", "alt"], "3");
+    expect(&[], "1");
+    project.write(&[("src/value.rs", "pub fn read() -> u32 { 2 }")]);
+    expect(&[], "2");
+    wait_for_plan(&profile, || expect(&[], "2"));
+    // A previously absent module file changes resolution.
+    project.write(&[("src/value/mod.rs", "pub fn read() -> u32 { 4 }")]);
+    assert!(!build(&[]).0);
+    std::fs::remove_file(project.0.join("src/value/mod.rs")).unwrap();
+    expect(&[], "2");
+    project.write(&[("Cargo.toml", "[workspace]\n[package]\nname = []")]);
+    assert!(!build(&[]).0);
+    project.write(&[("Cargo.toml", toml), ("src/main.rs", "fn main() { let _: u8 = false; }")]);
+    assert!(!build(&[]).0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn unchanged_plan_observes_environment_and_new_targets() {
+    let project = Scratch::new("unchanged-plan-env");
+    project.write(&[
+        ("Cargo.toml", "[workspace]\n[package]\nname = \"showenv\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("src/main.rs", "fn main() { println!(\"{}\", env!(\"PLAN_TEST_VALUE\")); }"),
+    ]);
+    let target = project.0.join("target");
+    let profile = target.join("zust/debug");
+    let build = |value| {
+        let (ok, _, err) = run(Command::new(ZAGO).args(["build", "--offline"])
+            .current_dir(&project.0).env("CARGO_TARGET_DIR", &target).env("PLAN_TEST_VALUE", value)
+            .env_remove("ZUST_STORE").env_remove("ZUSTC_NO_STAMP"));
+        assert!(ok, "{err}");
+        let (ok, out, err) = run(&mut Command::new(profile.join("showenv")));
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), value);
+    };
+    build("one");
+    wait_for_plan(&profile, || build("one"));
+    build("one");
+    build("two");
+    wait_for_plan(&profile, || build("two"));
+    build("two");
+    project.write(&[("src/bin/extra.rs", "fn main() {}")]);
+    build("two");
+    assert!(profile.join("extra").is_file());
+}
+
+/// The worker and workspace stamps alone cannot prove that a build
+/// script's output is current. Exercise an explicit rerun input.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn unchanged_plan_rechecks_registry_script_inputs() {
+    let project = Scratch::new("plan-script");
+    let package = "home/registry/src/index.crates.io-1949cf8c6b5b557f/value-1.0.0";
+    let input = format!("{package}/number");
+    project.write(&[
+        ("Cargo.toml", "[workspace]\n[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nvalue = \"1\"\n"),
+        ("Cargo.lock", r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["value"]
+
+[[package]]
+name = "value"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#),
+        ("src/main.rs", "fn main() { println!(\"{}\", value::read()); }"),
+        (&format!("{package}/Cargo.toml"), "[package]\nname = \"value\"\nversion = \"1.0.0\"\nedition = \"2021\"\n"),
+        (&format!("{package}/src/lib.rs"), "pub fn read() -> &'static str { env!(\"FROM_BUILD\") }"),
+        (&format!("{package}/build.rs"), r#"fn main() {
+            println!("cargo:rerun-if-changed=number");
+            println!("cargo:rustc-env=FROM_BUILD={}", std::fs::read_to_string("number").unwrap());
+        }"#),
+        (&input, "first"),
+    ]);
+    let target = project.0.join("target");
+    let profile = target.join("zust/debug");
+    let build = |want: &str| {
+        let (ok, _, err) = run(Command::new(ZAGO).args(["build", "--frozen", "--build-script-compiler", "zustc"])
+            .current_dir(&project.0).env("CARGO_HOME", project.0.join("home")).env("CARGO_TARGET_DIR", &target)
+            .env_remove("ZUST_STORE").env_remove("ZUSTC_NO_STAMP"));
+        assert!(ok, "{err}");
+        let (ok, out, err) = run(&mut Command::new(profile.join("app")));
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), want);
+    };
+    build("first");
+    wait_for_plan(&profile, || build("first"));
+    build("first");
+    assert!(profile.join(".zago-build-inputs").is_file());
+    project.write(&[(&input, "second")]);
+    build("second");
+}
