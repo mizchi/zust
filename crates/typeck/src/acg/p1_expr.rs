@@ -7818,7 +7818,7 @@ impl Cx<'_> {
         // (a table of a trait with a callable supertrait ends with its call: vtable_call_entry)
         let calls: Vec<Option<u32>> = tables.iter().map(|(s, ..)| s.map_or(root, |s| s.text.as_str()).to_string()).collect::<Vec<_>>()
             .into_iter().map(|text| self.vtable_call_entry(t, &text, layout, span)).collect();
-        let mut slots = std::collections::HashMap::new();
+        let mut slots = crate::fxhash::FxMap::default();
         let mut total = 0;
         for ((s, methods, parents), call) in tables.iter().zip(&calls) {
             slots.insert(s.map(|s| s.key.as_str()), total);

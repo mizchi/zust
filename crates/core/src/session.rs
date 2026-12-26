@@ -2988,7 +2988,10 @@ impl Session {
             miss.sort_unstable_by_key(|&(i, _)| i);
             // (多ければ fork して分けて作る: 子 k は j % jobs == k のものを作り、直列化して返す)
             // (not in a process of more threads than this one: single_threaded)
-            let jobs = if !cfg!(target_arch = "wasm32") && single_threaded() { self.opts.jobs.min(miss.len() / 32).max(1) } else { 1 };
+            // Only inspect /proc when enough work is queued to fork. The
+            // status text includes counters that vary between serial runs.
+            let jobs = self.opts.jobs.min(miss.len() / 32);
+            let jobs = if jobs > 1 && !cfg!(target_arch = "wasm32") && single_threaded() { jobs } else { 1 };
             let mut got: Vec<Option<Summary>> = vec![None; miss.len()];
             if jobs > 1 {
                 let mut kids: Vec<(i32, i32)> = vec![];
@@ -40223,7 +40226,7 @@ fn opaque_argument_wf_error(prog: &Program, sums: &[Summary], src: &str, items: 
     // (the bounded structs and enums of the program's by name, with their items: None for a name two of them have.
     // Bounded by adt_bounds, or by a bound with arguments, which it leaves out, `struct W<T: Mark<u8>>`: the head
     // writes a `:` or a where clause)
-    let mut adts: std::collections::HashMap<&str, Option<(usize, &Summary)>> = std::collections::HashMap::new();
+    let mut adts: FxMap<&str, Option<(usize, &Summary)>> = FxMap::default();
     for (k, sm) in sums[..user].iter().enumerate() {
         if sm.adt_bounds.is_empty()
             && (sm.adt_generics.is_empty() || !src.get(items[k].start..items[k].end).is_some_and(|t| t.split(['{', '(', ';']).next().is_some_and(|h| h.contains(':')) || t.contains("where")))
@@ -40297,7 +40300,7 @@ fn opaque_argument_wf_error(prog: &Program, sums: &[Summary], src: &str, items: 
         }
         out
     };
-    let mut param_bounds_of: std::collections::HashMap<usize, Vec<(String, String, Vec<String>)>> = std::collections::HashMap::new();
+    let mut param_bounds_of: FxMap<usize, Vec<(String, String, Vec<String>)>> = FxMap::default();
     // (the first `S<.., impl B, ..>` whose parameter's bound B does not imply: the path, the `impl`'s text, the bound)
     fn walk<'t>(t: &'t PTy, hit: &mut dyn FnMut(&'t crate::parse::Path) -> Option<String>, depth: u32) -> Option<String> {
         if depth > 32 {

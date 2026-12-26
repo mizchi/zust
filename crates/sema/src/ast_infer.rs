@@ -1326,21 +1326,18 @@ fn infer_block(
         }
     }
     let higher_ranked_origin = if s.user && open { higher_ranked_origin(&mut s) } else { None };
-    // (同じ式を何度か推論し直すことがある: lets と同じく後の記録を使う)
-    let mut recs: Vec<(*const Expr, u32)> = std::mem::take(&mut s.exprs);
-    // (アドレスで並べ、同じアドレスは最後の記録だけ残す: 安定ソートなので記録順は保たれる)
-    recs.sort_by_key(|r| r.0 as usize);
-    let mut dedup: Vec<(*const Expr, u32)> = Vec::with_capacity(recs.len());
-    for r in recs {
-        match dedup.last_mut() {
-            Some(l) if l.0 == r.0 => *l = r,
-            _ => dedup.push(r),
-        }
-    }
-    let recs = dedup;
+    // A repeated inference of the same expression supersedes its
+    // previous entry, even if the final type is unresolved. Visit in
+    // reverse recording order so allocation addresses do not decide
+    // the order of resolution and expression hashing.
+    let recs = std::mem::take(&mut s.exprs);
+    let mut seen = crate::fxhash::FxSet::with_capacity_and_hasher(recs.len(), Default::default());
     let mut texts = crate::fxhash::FxMap::with_capacity_and_hasher(recs.len(), Default::default());
     let mut memo = crate::fxhash::FxMap::default();
-    for (e, v) in recs {
+    for (e, v) in recs.into_iter().rev() {
+        if !seen.insert(e as usize) {
+            continue;
+        }
         let Some(t) = s.resolve(v) else { continue };
         let t = Some(t);
         // SAFETY: 記録した式は本体か keep の中にあり、まだ生きている
