@@ -1276,7 +1276,7 @@ fn index_deps(root: &Path) -> Vec<(String, FileIndex)> {
 fn offset(text: &str, line: u32, ch: u32) -> Option<usize> {
     let b = text.as_bytes();
     // (most texts have no `\r`: their line ends are found with `find`)
-    let cr = line != 0 && text.contains('\r');
+    let cr = line != 0 && memchr::memchr(b'\r', b).is_some();
     let mut at = 0usize;
     for _ in 0..line {
         if cr {
