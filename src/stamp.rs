@@ -70,11 +70,17 @@ pub(super) unsafe fn startup_vars() -> Vars {
         unsafe {
             let mut entries = environ;
             while !entries.is_null() && !(*entries).is_null() {
-                let bytes = CStr::from_ptr(*entries).to_bytes();
+                // Test the key before scanning the value. In particular,
+                // ignore long unrelated variables without calling strlen.
+                let entry = *entries;
+                entries = entries.add(1);
+                if !matches!(*entry as u8, b'P' | b'R' | b'Z' | b'A' | b'M') {
+                    continue;
+                }
+                let bytes = CStr::from_ptr(entry).to_bytes();
                 if let Some(i) = bytes.iter().position(|b| *b == b'=') && relevant(&bytes[..i]) {
                     vars.push((OsStr::from_bytes(&bytes[..i]).to_owned(), OsStr::from_bytes(&bytes[i + 1..]).to_owned()));
                 }
-                entries = entries.add(1);
             }
         }
         vars
