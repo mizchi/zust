@@ -170,6 +170,34 @@ fn message_stamp_validates_all_readers_and_linked_output() {
 }
 
 #[test]
+fn message_after_an_unrelated_expansion_keeps_the_raw_fingerprint() {
+    let dir = scratch("expanded-message");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    let library = "#[macro_export] macro_rules! make { () => { fn n() -> u32 { 42 } } }\n";
+    fs::write(dir.join("dep.rs"), library).unwrap();
+    let build = |msg: &str, hit: bool| {
+        let src = format!("dep::make!();\nfn main() {{\n    println!(\"{{}}\", n());\n    println!(\"{msg}\");\n}}\n");
+        fs::write(dir.join("app.rs"), src).unwrap();
+        let output = cli(&dir, &["build", "ws.txt", "-o", "out", "--time", "-j", "1"]);
+        let trace = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{trace}");
+        assert_eq!(trace.contains("updated message data before expansion (workspace stamp)"), hit, "{trace}");
+        let output = Command::new(dir.join("out/app")).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("42\n{msg}\n"));
+    };
+    build("first", false);
+    build("second", true);
+    build("a longer third", true);
+    // Non-literal syntax or macro definitions invalidate the shortcut.
+    build("fourth!", false);
+    fs::write(dir.join("dep.rs"), format!("{library}#[macro_export] macro_rules! logger {{ () => {{ println!(\"hi\"); }} }}\n")).unwrap();
+    build("fifth", false);
+    build("sixth", false);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn message_edits_preserve_distinct_records_and_validate_dependencies() {
     let dir = scratch("message-edit");
     fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();

@@ -5371,6 +5371,7 @@ impl Session {
         prune: (&[Option<Vec<crate::stub::StubItem>>], Option<(&[(usize, usize)], Option<&[(usize, usize)]>)>),
         i: usize,
         deps: &[usize],
+        message_input: Option<&str>,
         fp: &str,
         out_dir: &std::path::Path,
     ) -> R<(BuildReport, bool, u64)> {
@@ -5476,7 +5477,7 @@ impl Session {
         r.items_parsed = a.n_parsed;
         if !self.opts.no_cache && !a.inl.messages.is_empty() {
             let slots = a.inl.message_offsets.lock().unwrap();
-            messages::save(&op, fp, &loaded[i].as_ref().unwrap().0, &slots, &obj);
+            messages::save(&op, fp, &loaded[i].as_ref().unwrap().0, message_input, &slots, &obj);
         }
         self.drop_later(a);
         r.object_bytes = obj.len();
@@ -6122,6 +6123,7 @@ impl Session {
         let mut dep_items_all: Vec<Option<Vec<crate::stub::StubItem>>> = (0..crates.len()).map(|_| None).collect();
         // (prepared below for the crates a stale one needs (need): their texts are megabytes, copied only for the others)
         let prepare = reuse && !stale.is_empty();
+        let mut message_input = None;
         let mut own_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = if prepare { vec![None; crates.len()] } else { loaded.clone() };
         let mut dep_v: Vec<Option<(String, crate::srcmap::SrcMap)>> = if prepare { vec![None; crates.len()] } else { loaded.clone() };
         self.ws_expanded = vec![false; crates.len()];
@@ -6781,6 +6783,11 @@ impl Session {
                         let _ = crate::fsw::write(splice_input.as_path(), format!("{rkey}\n{pkey}\n{text}"));
                     }
                 }
+                if Some(&i) == order.last() && !crates[i].lib && !crates[i].test && pms.is_empty()
+                    && map.macro_spans.is_none() && generated_exports.is_empty() && !dd.contains("print")
+                {
+                    message_input = Some(text);
+                }
                 crate::macros::append_dependency_macros(&mut defs[i], &generated_exports, &crates[i].name);
                 dep_v[i] = stub;
                 own_v[i] = Some((exp, map));
@@ -7212,6 +7219,7 @@ impl Session {
             }
             return Ok(rep);
         }
+        let input_for = |i| message_input.filter(|_| Some(&i) == order.last());
         let mut results: Vec<Option<R<(BuildReport, bool, u64)>>> = vec![None; stale.len()];
         // (forked only from a process of one thread (single_threaded))
         if par > 1 && single_threaded() {
@@ -7269,7 +7277,7 @@ impl Session {
                         self.opts.jobs = inner;
                         let (i, fp) = (stale[k].0, stale[k].1.clone());
                         self.fresh.clear();
-                        let r = self.build_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), &fp, out_dir);
+                        let r = self.build_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), input_for(i), &fp, out_dir);
                         let mut buf = vec![];
                         match r {
                             Ok((rp, ch, ns)) => {
@@ -7367,7 +7375,7 @@ impl Session {
             let (i, fp) = (stale[k].0, stale[k].1.clone());
             let r = match results[k].take() {
                 Some(r) => r,
-                None => self.build_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), &fp, out_dir),
+                None => self.build_one(crates, &own_v, &dep_v, (&dep_items_all, reach_of[i].as_ref().map(|(full, part)| (full.as_slice(), part.as_deref()))), i, &all_deps(i), input_for(i), &fp, out_dir),
             };
             let (r, ch, ns) = match r {
                 Ok(r) => r,
