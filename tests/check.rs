@@ -23463,3 +23463,139 @@ fn main() {}
     let errors = check(&callee_only);
     assert!(errors.iter().any(|d| d.line == 24 && d.msg.contains("E0310")), "{errors:?}");
 }
+
+/// `char::from(sign)` and `char::try_from(mark)` of a value of the program's type take its `impl From<Sign> for char`
+/// and `impl TryFrom<Mark> for char`, as `.into()` to a char does, and `char::try_from(sign)` std's blanket TryFrom of
+/// the From. The path's own reading is std's `char::from` of a u8 and `char::try_from` of a u32: "mismatched types:
+/// expected `u8`, found `Sign`" and "the trait bound `Mark: __CharCode` is not satisfied". Without the impls both are
+/// errors, as rustc's E0277
+#[test]
+fn a_chars_from_and_try_from_take_the_programs_impls() {
+    let source = r#"use std::convert::TryFrom;
+#[derive(Clone, Copy)]
+pub enum Sign { Plus, Minus }
+#[derive(Clone, Copy)]
+pub enum Mark { Dot, Bar }
+#[derive(Debug)]
+pub struct Bad;
+impl From<Sign> for char {
+    fn from(s: Sign) -> char { match s { Sign::Plus => '+', Sign::Minus => '-' } }
+}
+impl From<&Sign> for char {
+    fn from(s: &Sign) -> char { match s { Sign::Plus => 'p', Sign::Minus => 'm' } }
+}
+impl TryFrom<Mark> for char {
+    type Error = Bad;
+    fn try_from(m: Mark) -> Result<char, Bad> { match m { Mark::Dot => Ok('.'), Mark::Bar => Err(Bad) } }
+}
+fn main() {
+    let a = char::from(Sign::Minus);
+    let b = char::from(&Sign::Plus);
+    let c = char::try_from(Mark::Dot).unwrap();
+    let d = char::try_from(Mark::Bar).is_err();
+    let e = char::from(b'x');
+    let f = char::try_from(65u32).unwrap();
+    let g = char::try_from(Sign::Plus).unwrap();
+    println!("{a} {b} {c} {d} {e} {f} {g}");
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let without = source.replace("impl From<Sign> for char {\n    fn from(s: Sign) -> char { match s { Sign::Plus => '+', Sign::Minus => '-' } }\n}\n", "");
+    assert!(without != source);
+    let errors = check(&without);
+    assert!(errors.iter().any(|e| e.line == 16), "{errors:?}");
+    let without = source.replace("impl TryFrom<Mark> for char {", "impl TryFrom<Mark> for u8 {").replace("Result<char, Bad> { match m { Mark::Dot => Ok('.')", "Result<u8, Bad> { match m { Mark::Dot => Ok(1)");
+    assert!(without != source);
+    let errors = check(&without);
+    assert!(errors.iter().any(|e| e.line == 21), "{errors:?}");
+}
+
+/// `sign.try_into()` into a number or a char, and `TryInto::<u8>::try_into(sign)` / `<Sign as TryInto<W>>::try_into
+/// (sign)`, take the program's `impl TryFrom<Sign> for u8` (std's blanket TryInto of a TryFrom), with that impl's
+/// `Error`, and `TryInto::<u8>::try_into(unit)` the blanket TryFrom of its `impl From<Unit> for u8`. The type
+/// inference gave `Result<u8, _>` std's TryFromIntError, "mismatched types: expected `Result<u8, TryFromIntError>`,
+/// found `Result<u8, Bad>`", and the trait's path was read only between numbers, "no method named `try_into` found for
+/// `Sign`". Another error type written is an error, as rustc's E0271
+#[test]
+fn try_into_a_number_takes_the_programs_try_from() {
+    let source = r#"use std::convert::TryFrom;
+use std::convert::TryInto;
+#[derive(Clone, Copy)]
+pub enum Sign { Plus, Minus }
+#[derive(Debug)]
+pub struct Bad;
+#[derive(Debug)]
+pub struct Other;
+impl TryFrom<Sign> for u8 {
+    type Error = Bad;
+    fn try_from(s: Sign) -> Result<u8, Bad> { match s { Sign::Plus => Ok(1), Sign::Minus => Err(Bad) } }
+}
+impl TryFrom<Sign> for char {
+    type Error = Bad;
+    fn try_from(s: Sign) -> Result<char, Bad> { match s { Sign::Plus => Ok('+'), Sign::Minus => Err(Bad) } }
+}
+pub struct W(pub u8);
+impl TryFrom<Sign> for W {
+    type Error = Bad;
+    fn try_from(s: Sign) -> Result<W, Bad> { Ok(W(u8::try_from(s)?)) }
+}
+pub enum Unit { One }
+impl From<Unit> for u8 {
+    fn from(_: Unit) -> u8 { 1 }
+}
+fn main() {
+    let a: Result<u8, _> = Sign::Plus.try_into();
+    let b: u8 = Sign::Plus.try_into().unwrap();
+    let c: Result<char, _> = Sign::Minus.try_into();
+    let d: char = Sign::Plus.try_into().unwrap();
+    let e = TryInto::<u8>::try_into(Sign::Plus).unwrap();
+    let f = <Sign as TryInto<W>>::try_into(Sign::Plus).unwrap().0;
+    let g = TryInto::<u16>::try_into(300u32).unwrap();
+    let h = TryInto::<u8>::try_into(Unit::One).unwrap();
+    println!("{:?} {b} {:?} {d} {e} {f} {g} {h}", a, c);
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let other = source.replace("let a: Result<u8, _> =", "let a: Result<u8, Other> =");
+    assert!(other != source);
+    let errors = check(&other);
+    assert!(errors.iter().any(|e| e.line == 27), "{errors:?}");
+}
+
+/// Of a program trait's impls for a number (or `&str`) that the trait's arguments tell apart, `impl Scale for i32`
+/// (`Scale<Rhs = Self>`) beside `impl Scale<f32> for i32`, a method call is the impl its arguments take, as of a
+/// struct's: `x.scale(0.5f32)` is `Scale<f32>`'s, whose `type Out = f32`. The type inference took the first impl,
+/// "mismatched types: expected `i32`, found `f32`". A result written as the other impl's is an error, as rustc's E0308
+#[test]
+fn a_numbers_impls_told_apart_by_the_traits_arguments() {
+    let source = r#"pub trait Scale<Rhs = Self> { type Out; fn scale(&self, r: Rhs) -> Self::Out; }
+impl Scale for i32 { type Out = i64; fn scale(&self, r: i32) -> i64 { (*self * r) as i64 } }
+impl Scale<f32> for i32 { type Out = f32; fn scale(&self, r: f32) -> f32 { *self as f32 * r } }
+impl Scale<i32> for &str { type Out = i64; fn scale(&self, r: i32) -> i64 { self.len() as i64 * r as i64 } }
+impl Scale<f32> for &str { type Out = f32; fn scale(&self, r: f32) -> f32 { self.len() as f32 * r } }
+impl Scale<i32> for char { type Out = i64; fn scale(&self, r: i32) -> i64 { r as i64 } }
+impl Scale<f32> for char { type Out = f32; fn scale(&self, r: f32) -> f32 { r } }
+fn main() {
+    let x = 3i32;
+    let a = x.scale(4i32);
+    let b = x.scale(0.5f32);
+    let c = "ab".scale(2i32);
+    let d = "ab".scale(0.25f32);
+    let e = 'c'.scale(0.5f32);
+    let f: f32 = b * 2.0 + d + e;
+    let g: i64 = a + c + 'c'.scale(1i32);
+    println!("{f} {g}");
+}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let other = source.replace("let b = x.scale(0.5f32);", "let b: i64 = x.scale(0.5f32);");
+    assert!(other != source);
+    let errors = check(&other);
+    assert!(errors.iter().any(|e| e.line == 11), "{errors:?}");
+}
