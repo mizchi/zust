@@ -12347,7 +12347,17 @@ impl Inf<'_> {
             while let Ty::Ref(_, inner) = receiver {
                 receiver = *inner;
             }
-            if let Some(Ty::Array(element, _) | Ty::Slice(element)) = prog.unchecked_index_pointee(receiver, n.ends_with("_mut")) {
+            let pointee = prog.unchecked_index_pointee(receiver, n.ends_with("_mut"));
+            if let Ty::Struct(sid) = pointee.unwrap_or(receiver)
+                && prog.is_prelude_struct(sid) && prog.structs[sid as usize].name == "String"
+            {
+                // String dereferences to str. A following method on an
+                // unsafe block needs the slice type before lowering.
+                let range = self.expr(&args[0]);
+                self.is_range_value(range);
+                return self.known(Ty::Ref(n.ends_with("_mut"), intern(Ty::Str)));
+            }
+            if let Some(Ty::Array(element, _) | Ty::Slice(element)) = pointee {
                 let elem = self.known(*element);
                 return self.seq_method(rv, elem, n, tf, args);
             }

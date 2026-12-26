@@ -4972,7 +4972,7 @@ impl Cx<'_> {
             let target = receiver.map(|t| self.prog.unchecked_index_pointee(t, method == "get_unchecked_mut").unwrap_or(t));
             let seq = match target {
                 Some(Ty::Array(..) | Ty::Slice(_) | Ty::Str) => true,
-                Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some(),
+                Some(Ty::Struct(sid)) => self.vec_fields(sid).is_some() || self.std_struct_name(sid) == "String",
                 _ => false,
             };
             if seq {

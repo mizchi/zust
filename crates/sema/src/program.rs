@@ -15498,9 +15498,21 @@ impl Program {
             // (a function pattern by its type, `fn(char) -> bool` or a `P: FnMut(char) -> bool`: `split` takes the
             // `_fn` version for it)
             ("Split", &[f @ (Ty::Fn(_) | Ty::Param(_))]) => (named("SplitFn")?, vec![f]),
-            // (not `MatchIndices<'a, char>`: `match_indices('c')` passes the char as a &str of the caller's frame, which
-            // an iterator returned from there would outlive)
-            ("MatchIndices", &[Ty::Ref(_, Ty::Str)]) => (id, vec![]),
+            // MatchIndices stores a single char's UTF-8 inline. For a set,
+            // __exr_str_match_indices_chars owns the chars and uses a dummy
+            // predicate of type fn(char) -> bool in the shared iterator.
+            ("MatchIndices", &[Ty::Char | Ty::Ref(_, Ty::Str | Ty::Ref(_, Ty::Str))]) => (id, vec![]),
+            ("MatchIndices", &[Ty::Ref(_, Ty::Struct(s))]) if Some(*s) == named("String") => (id, vec![]),
+            ("MatchIndices", &[pat]) if is_split_chars_pattern(pat) => {
+                let pred = Ty::Fn(intern_fn(FnTy {
+                    variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false,
+                    params: vec![Ty::Char], ret: Ty::Bool,
+                }));
+                (named("__MatchIndicesFn")?, vec![pred])
+            }
+            ("MatchIndices", &[f]) if matches!(f, Ty::Fn(_) | Ty::Param(_)) || matches!(f, Ty::Struct(s) if self.is_closure(self.base_of(s))) => {
+                (named("__MatchIndicesFn")?, vec![f])
+            }
             ("Bytes", &[r]) => (named("IoBytes")?, vec![r]),
             _ => return None,
         })
