@@ -82,7 +82,6 @@ fn operand(line: &str) -> Option<(usize, u32)> {
 /// (non-const) function body and reject macro arguments, attributes,
 /// comments, strings and array sizes using the original lexical context.
 pub(super) fn candidates(raw: &str, prepared: &str) -> FxMap<(u32, u32), u32> {
-    let mut out = FxMap::default();
     let mut offset = 0;
     let mut pending = vec![];
     for (i, (line, made)) in raw.split('\n').zip(prepared.split('\n')).enumerate() {
@@ -112,9 +111,26 @@ pub(super) fn candidates(raw: &str, prepared: &str) -> FxMap<(u32, u32), u32> {
         offset += line.len() + 1;
     }
     if pending.is_empty() {
-        return out;
+        return FxMap::default();
     }
-    let mut pending = pending.into_iter().peekable();
+    if raw.is_ascii() {
+        filter_tokens::<true>(raw, pending)
+    } else {
+        filter_tokens::<false>(raw, pending)
+    }
+}
+
+// ASCII tokens always start and end on character boundaries. Check
+// once for the whole source instead of twice for each token.
+fn filter_tokens<const ASCII: bool>(
+    raw: &str,
+    pending: Vec<(usize, (u32, u32), u32)>,
+) -> FxMap<(u32, u32), u32> {
+    let mut out = FxMap::default();
+    let mut pending = pending.into_iter();
+    let Some(mut site) = pending.next() else {
+        return out;
+    };
     #[derive(Clone, Copy, PartialEq)]
     enum Frame {
         Body,
@@ -122,20 +138,23 @@ pub(super) fn candidates(raw: &str, prepared: &str) -> FxMap<(u32, u32), u32> {
         Other,
     }
     let mut stack = vec![];
-    let mut prev = "";
-    let mut before = "";
+    // An opening delimiter one or two tokens after ! can start
+    // a macro body, including the name in macro_rules! name { ... }.
+    let mut macro_until = 0;
     let (mut function, mut constant) = (false, false);
     let tokens = crate::lexer::tokenize_shared(raw.as_bytes());
-    for &(_, a, b) in tokens.iter() {
-        while pending.peek().is_some_and(|p| p.0 < a) {
-            pending.next();
+    for (index, &(_, a, b)) in tokens.iter().enumerate() {
+        while site.0 < a {
+            let Some(next) = pending.next() else {
+                return out;
+            };
+            site = next;
         }
-        let Some(&(at, pos, value)) = pending.peek() else {
-            break;
-        };
-        let Some(word) = raw.get(a..b) else {
+        let (at, pos, value) = site;
+        if !ASCII && raw.get(a..b).is_none() {
             return FxMap::default();
-        };
+        }
+        let word = &raw.as_bytes()[a..b];
         // This lexer returns digits as one symbol each. operand checked
         // the complete decimal spelling. Verify its first byte is a
         // token in code, outside comments and string literals.
@@ -147,16 +166,17 @@ pub(super) fn candidates(raw: &str, prepared: &str) -> FxMap<(u32, u32), u32> {
             out.insert(pos, value);
         }
         match word {
-            "fn" => function = true,
-            "const" | "static" => constant = true,
-            "[" => stack.push(Frame::Opaque),
-            "(" => stack.push(if prev == "!" || before == "!" {
+            b"!" => macro_until = index + 3,
+            b"fn" => function = true,
+            b"const" | b"static" => constant = true,
+            b"[" => stack.push(Frame::Opaque),
+            b"(" => stack.push(if index < macro_until {
                 Frame::Opaque
             } else {
                 Frame::Other
             }),
-            "{" => {
-                stack.push(if prev == "!" || before == "!" || constant {
+            b"{" => {
+                stack.push(if index < macro_until || constant {
                     Frame::Opaque
                 } else if function {
                     Frame::Body
@@ -165,18 +185,16 @@ pub(super) fn candidates(raw: &str, prepared: &str) -> FxMap<(u32, u32), u32> {
                 });
                 (function, constant) = (false, false);
             }
-            ")" | "]" => {
+            b")" | b"]" => {
                 stack.pop();
             }
-            "}" => {
+            b"}" => {
                 stack.pop();
                 (function, constant) = (false, false);
             }
-            ";" => (function, constant) = (false, false),
+            b";" => (function, constant) = (false, false),
             _ => {}
         }
-        before = prev;
-        prev = word;
     }
     out
 }
@@ -554,6 +572,19 @@ macro_rules! m { () => {
             let text = prepared.lines().nth(line as usize - 1).unwrap();
             let col = text.rfind(&value.to_string()).unwrap() as u32 + 1;
             assert_eq!(sites.get(&(line, col)), Some(&value));
+        }
+    }
+
+    #[test]
+    fn macro_delimiters_and_unicode_keep_the_same_runtime_sites() {
+        for comment in ["ascii", "日本語"] {
+            let text = format!(
+                "// {comment}\nfn f(x: i32) {{\n    let a = 12;\n    print!(\n        x + 8\n    );\n    let b = 4;\n}}\n"
+            );
+            let sites = candidates(&text, &text);
+            assert_eq!(sites.len(), 2, "{sites:?}");
+            assert_eq!(sites.get(&(3, 13)), Some(&12));
+            assert_eq!(sites.get(&(7, 13)), Some(&4));
         }
     }
 
