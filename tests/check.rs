@@ -1755,6 +1755,21 @@ fn main() {}
 }
 
 #[test]
+fn unchecked_string_ranges_require_unsafe_and_mutable_access() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let diagnostics = session.check(include_str!("acg/str_unchecked_index.rs"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for method in ["get_unchecked", "get_unchecked_mut"] {
+        let source = format!(r#"fn main() {{ let mut text = String::from("abc"); let _ = text.{method}(..); }}"#);
+        let diagnostics = session.check(&source);
+        assert!(diagnostics.iter().any(|d| d.msg.contains("E0133")), "{diagnostics:?}");
+    }
+    let immutable = r#"fn main() { let text = String::from("abc"); let _ = unsafe { text.get_unchecked_mut(..) }; }"#;
+    let diagnostics = session.check(immutable);
+    assert!(diagnostics.iter().any(|d| d.msg.contains("cannot borrow `text` as mutable")), "{diagnostics:?}");
+}
+
+#[test]
 fn pinned_array_indexing_requires_unsafe_and_respects_unpin() {
     let mut session = Session::new(Options { jobs: 1, ..Options::default() });
     let valid = include_str!("acg/pinned_array_unchecked.rs");

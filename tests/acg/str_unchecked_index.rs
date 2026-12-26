@@ -11,4 +11,7 @@ fn main() {
     let prefix = unsafe { text.as_mut_str().get_unchecked_mut(..1) };
     unsafe { prefix.as_bytes_mut()[0] = b'X' };
     println!("{text}");
+    unsafe { text.get_unchecked_mut(3..) }.make_ascii_uppercase();
+    let mid = unsafe { text.get_unchecked(1..3) };
+    println!("{text} {mid}");
 }
