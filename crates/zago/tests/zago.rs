@@ -1333,6 +1333,79 @@ pub fn answer(_: TokenStream) -> TokenStream {
 }
 
 #[test]
+fn shared_workers_survive_nested_and_failed_siblings() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) { return; }
+    let sc = Scratch::new("partial-worker-graph");
+    let worker = |name, dependency| format!(r#"[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+[dependencies]
+{dependency} = {{ path = "../{dependency}" }}
+"#);
+    let app = |last: &str| format!(r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+left = {{ path = "left" }}
+right = {{ path = "right" }}
+outer = {{ path = "outer" }}
+{last}
+[workspace]
+"#);
+    let code = |value| format!(r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn value(_: TokenStream) -> TokenStream {{
+    let n: u32 = {value};
+    format!("{{n}}u32").parse().unwrap()
+}}
+"#);
+    sc.write(&[
+        ("Cargo.toml", &app("")),
+        ("src/main.rs", r#"fn main() { println!("{} {} {}", left::value!(), right::value!(), outer::value!()); }"#),
+        ("shared/Cargo.toml", "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("shared/src/lib.rs", "pub fn base() -> u32 { 7 }"),
+        ("left/Cargo.toml", &worker("left", "shared")),
+        ("left/src/lib.rs", &code("shared::base()")),
+        ("right/Cargo.toml", &worker("right", "shared")),
+        ("right/src/lib.rs", &code("shared::base() + 1")),
+        ("outer/Cargo.toml", &worker("outer", "left")),
+        ("outer/src/lib.rs", &code("left::value!() + 2")),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let args = ["run", "--offline", "-j", "1", "--time", "--proc-macro-compiler", "zustc"];
+    let target = sc.0.join("target-good");
+    let (ok, got, log) = zago_no_server(&args, &manifest, &target);
+    assert!(ok, "{log}");
+    assert_eq!(got, "7 8 9\n");
+    assert_eq!(log.matches("shared host graph").count(), 2, "{log}");
+    assert!(log.contains("proc-macro worker outer built by zustc"), "{log}");
+    sc.write(&[("shared/src/lib.rs", "pub fn base() -> u32 { 17 }")]);
+    let (ok, got, log) = zago_no_server(&args, &manifest, &target);
+    assert!(ok, "{log}");
+    assert_eq!(got, "17 18 19\n");
+
+    sc.write(&[
+        ("Cargo.toml", &app(r#"zzbroken = { path = "zzbroken" }"#)),
+        ("zzbroken/Cargo.toml", &worker("zzbroken", "shared")),
+        ("zzbroken/src/lib.rs", &code("false")),
+    ]);
+    let target = sc.0.join("target-bad");
+    let (ok, _, log) = zago_no_server(&args, &manifest, &target);
+    assert!(!ok && log.contains("zzbroken"), "{log}");
+    assert!(log.contains("completed proc-macro workers"), "{log}");
+    sc.write(&[("zzbroken/src/lib.rs", &code("1"))]);
+    let (ok, got, log) = zago_no_server(&args, &manifest, &target);
+    assert!(ok, "{log}");
+    assert_eq!(got, "17 18 19\n");
+    assert!(log.contains("proc-macro worker left reused"), "{log}");
+}
+
+#[test]
 fn cold_workers_can_overlap_a_closed_set_of_target_libraries() {
     check_target_overlap("worker-target-libraries", &["left", "right"]);
 }
