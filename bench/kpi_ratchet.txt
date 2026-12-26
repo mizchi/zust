@@ -9,11 +9,11 @@ no-op build	0.362	2	6fe56e33
 edit one fn	4.06	0.5	ac526098
 check	0.363	0.5	e13ac09a
 cache	284.2	0.5	1f05c346
-LSP session	1.9804	1	f6430f55
+LSP session	1.7426	1	25b07f6c
 traits check	0.464	0.5	e13ac09a
 traits edit	1.062	0.5	ac526098
 crates no-op	3.24	2	f6430f55
-crates edit	5.428	0.5	f6430f55
+crates edit	4.563	0.5	25b07f6c
 patterns check	0.464	0.5	e13ac09a
 patterns edit	0.971	0.5	ac526098
 rw errors no-op	0.972	2	6fe56e33
@@ -28,3 +28,9 @@ rw async edit-type	2053.31	0.5	eadafd72
 rw service no-op	1.055	2	53369f7b
 rw service edit-app	5371.215	0.5	eadafd72
 rw service edit-type	1655.744	0.5	eadafd72
+gen5000 +line check	429.132	0.5	25b07f6c
+gen5000 +line build	541.543	0.5	25b07f6c
+traits +line check	225.736	0.5	25b07f6c
+traits +line build	221.555	0.5	25b07f6c
+patterns +line check	198.564	0.5	25b07f6c
+patterns +line build	272.675	0.5	25b07f6c
