@@ -632,6 +632,17 @@ impl Cx<'_> {
         Some(format!("the trait bound `{}: Default` is not satisfied (E0277)", p.tn(x)))
     }
 
+    // All representations of the standard Cow have one owned field.
+    // Its Default bound and its initialization must agree.
+    pub(crate) fn cow_owned_field(&self, sid: u32) -> Option<(usize, Ty, i32)> {
+        if !matches!(self.std_struct_name(sid), "Cow" | "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath" | "__CowOsStr") {
+            return None;
+        }
+        let (index, variant) = self.prog.structs[sid as usize].variants.iter().enumerate().find(|(_, v)| v.name == "Owned")?;
+        let [(_, owned, offset)] = variant.fields.as_slice() else { return None };
+        Some((index, *owned, *offset as i32))
+    }
+
     /// A type of the program's with no Default that t's Default requires: t itself, or an argument of a tuple or of
     /// an instance of a struct whose Default is derived (`impl<T: Default> Default for S<T>`; an enum's, of its
     /// `#[default]` variant, bounds none of its parameters). None where none is known to lack it
@@ -640,8 +651,12 @@ impl Cx<'_> {
         let p = self.prog;
         let sd = &p.structs[sid as usize];
         let b = p.base_of(sid);
-        if depth > 8 || sd.placeholder.is_some() || !p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from) {
+        if depth > 8 || sd.placeholder.is_some() {
             return None;
+        }
+        if !p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from) {
+            let (_, owned, _) = self.cow_owned_field(sid)?;
+            return self.default_lacking(owned, depth + 1);
         }
         let tuple = p.is_tuple(b);
         if !tuple && !p.impls.contains(&(b, "Default".to_string())) {
