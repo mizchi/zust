@@ -3106,8 +3106,10 @@ fn workspace_cache_keeps_build_and_check_predictions_separate() {
     let target = p.0.join("target");
     let manifest = p.0.join("Cargo.toml");
     p.write(&[
-        ("Cargo.toml", "[workspace]\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n"),
-        ("src/main.rs", "fn main() {\n    println!(\"{}\", 1u32);\n}\n"),
+        ("Cargo.toml", "[workspace]\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nlib_a={path='lib_a'}\n"),
+        ("lib_a/Cargo.toml", "[package]\nname='lib_a'\nversion='0.1.0'\nedition='2021'\n"),
+        ("lib_a/src/lib.rs", "pub fn value(x: u32) -> u32 { x + 1 }"),
+        ("src/main.rs", "fn main() {\n    println!(\"{}\", lib_a::value(1u32));\n}\n"),
     ]);
     let invoke = |cmd: &str| {
         let (ok, _, err) = zago(&[cmd, "--offline"], &manifest, &target);
@@ -3116,14 +3118,24 @@ fn workspace_cache_keeps_build_and_check_predictions_separate() {
     invoke("build");
     let build = files_with(&target, "app.pspec").pop().unwrap();
     let check = build.with_extension("check-pspec");
+    let records = |prefix: &str| {
+        ["front-deps", "sum-keys"].map(|ext| {
+            let path = build.with_extension(format!("{prefix}{ext}"));
+            std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        })
+    };
     let initial = std::fs::read(&build).unwrap();
-    p.write(&[("src/main.rs", "fn main() {\n    println!(\"{}\", 2u32);\n}\n")]);
+    let build_records = records("");
+    p.write(&[("src/main.rs", "fn main() {\n    println!(\"{}\", lib_a::value(2u32));\n}\n")]);
     invoke("check");
     let checked = std::fs::read(&check).unwrap();
+    let check_records = records("check-");
+    assert_eq!(records(""), build_records);
     assert_eq!(std::fs::read(&build).unwrap(), initial);
     invoke("build");
     assert_ne!(std::fs::read(&build).unwrap(), initial);
     assert_eq!(std::fs::read(&check).unwrap(), checked);
+    assert_eq!(records("check-"), check_records);
     p.write(&[("src/main.rs", "fn main() {\n    let x: u32 = false;\n}\n")]);
     let (ok, _, err) = zago(&["check", "--offline"], &manifest, &target);
     assert!(!ok && err.contains("mismatched types"), "{err}");
