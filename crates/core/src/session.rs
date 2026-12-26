@@ -8440,6 +8440,29 @@ fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::
     }
     let Some(r @ crate::parse::Ty::Impl(bs)) = ret else { return };
     prog.record_path_iterator(id, bs);
+    // In impl<'a> Word<'a>, a method taking &'b self and returning
+    // impl Iterator<Item = Word<'a>> + 'b borrows the local Word for 'b.
+    // Only its fields' 'a can flow through the items to the caller.
+    let sig = &prog.sigs[id as usize];
+    if sig.has_self && sig.generics.is_empty() && matches!(sig.params.first(), Some(Ty::Ref(false, _)))
+        && let Some(rs) = sig.regions.as_deref()
+        && let [outer] = rs.self_slots.as_slice()
+        && *outer < rs.outer && rs.outlives.is_empty()
+        && let Some([autoref, _]) = rs.slots.first().map(Vec::as_slice)
+        && *autoref >= rs.outer
+        && bs.iter().any(|b| {
+            use crate::parse::{Bound, GArg, Ty};
+            let Bound::Trait(false, path) = b else { return false };
+            let Some(seg) = path.segs.last() else { return false };
+            seg.name == "Iterator" && seg.args.iter().any(|arg| {
+                let GArg::Bind(name, Ty::Path(None, item)) = arg else { return false };
+                let [item] = item.segs.as_slice() else { return false };
+                name == "Item" && matches!(item.args.as_slice(), [GArg::Lifetime(lt)] if rs.lts.get(*outer as usize) == Some(lt))
+            })
+        })
+    {
+        prog.iterator_item_from_self.insert(id);
+    }
     prog.opaque_shown.entry(id).or_insert_with(|| crate::parse::ty_text(r));
     // (a result that captures no lifetime of the caller's: Program::opaque_static, as the fn's summary has it)
     let st = crate::regions::opaque_static_code(bs);

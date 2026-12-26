@@ -12195,6 +12195,20 @@ impl Cx<'_> {
                         {
                             return self.expr(x, Some(t));
                         }
+                        // Implementations for different boxed trait objects all live under
+                        // Box::from. Select a concrete impl by both ends of the conversion
+                        // before trying the blanket From<T> implementations.
+                        if let Some(t @ Ty::Box(Ty::Dyn(_))) = target
+                            && !self.prog.user_traits.contains("From")
+                            && let Some(source) = self.peek(x)
+                            && let Some(id) = self.trait_candidate_where("Box::from", "From", |id| {
+                                let sig = &self.prog.sigs[id as usize];
+                                self.prog.is_user_fn(id) && !sig.is_generic()
+                                    && sig.self_ty == Some(t) && sig.params == [source]
+                            })
+                        {
+                            return self.call_fn(id, None, &[x], None, Some(t), p.pos);
+                        }
                         if let Some(t) = target.filter(|&t| simple(t) && !self.prog.has_param(t)) {
                             if (t.is_int() || t.is_float()) && !self.prog.user_traits.contains("From") && self.peek(x) == Some(t) {
                                 return self.expr_with_fixed_type(x, t);
