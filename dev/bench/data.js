@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798313797995,
+  "lastUpdate": 1798313809892,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -628605,6 +628605,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/2067440aa793b2356426e665aa714261b629da9a"
         },
         "date": 1798312555070,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "857e424f3a9ebed2c947bf3d646dbd2c96ee3c11",
+          "message": "Build profiled Linux tools and reduce warm check startup work (#2882)\n\n* Build profiled release tools with a native training application\n\n* Reduce warm check startup work and record the separate profiled measurements",
+          "timestamp": "2026-12-27T04:06:28+09:00",
+          "tree_id": "14569cc61168cbd2c994030faf86471a1fb00c9d",
+          "url": "https://github.com/mizchi/zust/commit/857e424f3a9ebed2c947bf3d646dbd2c96ee3c11"
+        },
+        "date": 1798313808008,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
