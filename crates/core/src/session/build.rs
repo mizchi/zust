@@ -6807,6 +6807,10 @@ impl Session {
                     ready.push((WorkspaceJob::Compile(k), all_deps(i)));
                 }
             }
+            // For short builds, let the second batch inherit the entire first
+            // batch's cache. With more work, refill slots as workers finish.
+            // Keep result slots in their original order for diagnostics.
+            let refill = pipelined || stale.len() > par.saturating_mul(2);
             let mut builds = 0..stale.len();
             let mut kids = Vec::new();
             let mut failed = None;
@@ -6885,10 +6889,9 @@ impl Session {
                     kids.push((job, pid, fds[0]));
                 }
                 if kids.is_empty() { break; }
-                // Keep the normal build's batch boundaries and cache sharing.
-                let count = if pipelined { 1 } else { kids.len() };
+                let count = if refill { 1 } else { kids.len() };
                 for _ in 0..count {
-                    let at = if pipelined && kids.len() > 1 { ready_worker(&kids) } else { 0 };
+                    let at = if refill && kids.len() > 1 { ready_worker(&kids) } else { 0 };
                     let (job, pid, fd) = kids.remove(at);
                     let d = read_all(fd);
                     unsafe { c_close(fd) };
