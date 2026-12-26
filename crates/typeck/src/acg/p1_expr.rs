@@ -2345,6 +2345,26 @@ impl Cx<'_> {
                 let expected = self.peek(e);
                 self.lit(l, expected)
             }
+            Expr::Lit(l, at) if !self.inl.editable.is_empty() && self.user_code && at.line != 0 => {
+                let pos = self.origin.scope_pos(*at);
+                let op = self.b.m.ops.len();
+                let result = self.lit(l, expected)?;
+                if let Some(&value) = self.inl.editable.get(&pos) {
+                    let at = if let Some(v) = result.0
+                        && result.1.is_int() && result.1.bits() <= 64
+                        && l.parse::<u32>().ok() == Some(value)
+                        && let [crate::ir::Op::Iconst(_, x)] = &self.b.m.ops[op..]
+                        && *x == value as i64
+                    {
+                        self.b.editable_operand(v);
+                        op
+                    } else {
+                        usize::MAX
+                    };
+                    self.b.m.literals.push((at, pos.0, pos.1));
+                }
+                Ok(result)
+            }
             Expr::Lit(l, _) => self.lit(l, expected),
             Expr::Paren(p) => {
                 // (what the parenthesized expression is lowered as: `let o = (Some(v));`, `let b = (a);`)

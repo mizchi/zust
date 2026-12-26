@@ -27,6 +27,7 @@ fn expansion_contexts(map: &crate::srcmap::SrcMap) -> Option<&crate::macro_spans
 }
 
 mod associated_names;
+mod check_fields;
 mod drop_projections;
 mod bodies;
 mod const_argument_types;
@@ -35,6 +36,8 @@ mod const_argument_types;
 mod build;
 #[cfg(feature = "build")]
 mod messages;
+#[cfg(feature = "build")]
+mod literals;
 mod dead;
 mod docattrs;
 mod dyncompat;
@@ -2015,15 +2018,22 @@ impl Session {
     /// analyze, and `then` of its analysis (when it has one), which runs beside the full preparation that verifies a
     /// predicted one, before it is waited for: with the analysis done again, it is run again of that one
     /// (settle_speculation waits for it inside `then`)
-    pub fn analyze_then<T>(&mut self, src0: &str, mut then: impl FnMut(&mut Self, &Analysis) -> T) -> (R<Analysis>, Option<T>) {
+    pub fn analyze_then<T>(&mut self, src0: &str, then: impl FnMut(&mut Self, &Analysis) -> T) -> (R<Analysis>, Option<T>) {
+        let (r, t) = self.analyze_maybe(src0, None, then);
+        (r.map(|a| a.expect("analysis required")), t)
+    }
+
+    /// Only a check with a field record can finish without a full analysis.
+    /// The usual verification and retry of speculative preparations applies.
+    fn analyze_maybe<T>(&mut self, src0: &str, mut fields: Option<&mut check_fields::Record>, mut then: impl FnMut(&mut Self, &Analysis) -> T) -> (R<Option<Analysis>>, Option<T>) {
         // (what an earlier analysis writes aside is read below)
         self.finish_writes();
         if !self.deferred.is_empty() {
             drop_aside(std::mem::take(&mut self.deferred));
         }
         let Some(path) = self.spec_path.take() else {
-            let r = self.analyze_once(src0);
-            let t = r.as_ref().ok().map(|a| then(self, a));
+            let r = self.analyze_once(src0, fields.as_deref_mut());
+            let t = r.as_ref().ok().and_then(Option::as_ref).map(|a| then(self, a));
             return (r, t);
         };
         // (what was read beside what came before, if it is this one's)
@@ -2069,9 +2079,9 @@ impl Session {
         memo.spec_compiler = self.cid;
         memo.spec_record_path = Some(path.clone());
         let before = (self.externs.clone(), self.cfg_err.clone(), self.cfg_checked, memo.calls(), memo.expanded);
-        let mut r = self.analyze_once(src0);
+        let mut r = self.analyze_once(src0, fields.as_deref_mut());
         self.spec_open = true;
-        let mut t = r.as_ref().ok().map(|a| then(self, a));
+        let mut t = r.as_ref().ok().and_then(Option::as_ref).map(|a| then(self, a));
         self.spec_open = false;
         let waited = now_ns();
         let finished = match self.spec_settled.take() {
@@ -2094,8 +2104,8 @@ impl Session {
             (self.externs, self.cfg_err, self.cfg_checked) = (externs, cfg_err, cfg_checked);
             self.sel.prep.set_calls(calls);
             self.sel.prep.expanded = expanded;
-            r = self.analyze_once(src0);
-            t = r.as_ref().ok().map(|a| then(self, a));
+            r = self.analyze_once(src0, fields.as_deref_mut());
+            t = r.as_ref().ok().and_then(Option::as_ref).map(|a| then(self, a));
         } else if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
             let recorded = self.sel.prep.spec_new.is_some() || self.sel.prep.spec_write.is_some();
             eprintln!("prep: {}", if recorded { "recorded" } else { "not recorded" });
@@ -2269,7 +2279,7 @@ impl Session {
         if self.sel.prep.speculation_missed() { Err("internal: the predicted preparation missed".into()) } else { Ok(()) }
     }
 
-    fn analyze_once(&mut self, src0: &str) -> R<Analysis> {
+    fn analyze_once(&mut self, src0: &str, fields: Option<&mut check_fields::Record>) -> R<Option<Analysis>> {
         self.front_key = None;
         // (closures' captures by edition: `let _ = s;` captures s before 2021 only (ast_closure::WILD_FAKE_READS))
         crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(self.edition() >= 2021));
@@ -2753,6 +2763,11 @@ impl Session {
         let mut tm = Timer { on: std::env::var_os("ZUSTC_PROF").is_some(), last: now_ns(), start: now_ns() };
         if let Some(p) = std::env::var_os("ZUSTC_DUMP_SRC") {
             let _ = std::fs::write(p, &src);
+        }
+        if let Some(record) = fields
+            && record.observe(self, as_written, &src, &items, macro_spans_key)
+        {
+            return Ok(None);
         }
         let cid = self.cid;
         let mut n_parsed = 0;
@@ -7345,7 +7360,7 @@ impl Session {
             // (freed beside what follows: thousands of them, each of many parts)
             self.drop_later(sums);
         }
-        Ok(a)
+        Ok(Some(a))
     }
 }
 
@@ -26245,7 +26260,7 @@ fn compile_body(a: &Analysis, insts: &Mutex<Insts>, id: u32, mode: &acg::Inline)
     if mode.check_only {
         return Ok((Blob { clo_facts, ..acg::Compiled::empty_blob() }, req));
     }
-    lower_blob(a, c, req).map(|(b, req)| (Blob { clo_facts, ..b }, req))
+    lower_blob(a, id, c, req).map(|(b, req)| (Blob { clo_facts, ..b }, req))
 }
 
 /// What `check` keeps of a checked fn: no machine code, only the relocations to the instances it requested
@@ -26527,7 +26542,7 @@ impl Session {
 
 /// 記録を機械語にして Blob を作る (バックエンドなしでは作れない)
 #[cfg(not(feature = "build"))]
-fn lower_blob(_: &Analysis, _: acg::Compiled, _: Vec<u32>) -> R<(Blob, Vec<u32>)> { Err("internal: zust-core was built without the backend (feature `build`)".into()) }
+fn lower_blob(_: &Analysis, _: u32, _: acg::Compiled, _: Vec<u32>) -> R<(Blob, Vec<u32>)> { Err("internal: zust-core was built without the backend (feature `build`)".into()) }
 
 impl Session {
     /// Map an analysis error to the original source for both builds and diagnostics.
@@ -31191,6 +31206,17 @@ impl Session {
     }
 
     pub fn check(&mut self, src: &str) -> Vec<Diagnostic> {
+        let mut fields = self.chk_path.as_ref()
+            .filter(|_| !self.opts.no_cache && !self.record_types && !self.opts.test
+                && !self.ctx.test_harness && !self.ctx.map.volatile
+                && std::env::var_os("ZUSTC_NO_FIELD_CHECK_CACHE").is_none())
+            .map(|path| check_fields::Record::new(path.with_extension("check-fields")));
+        let diags = self.check_inner(src, fields.as_mut());
+        if let Some(record) = fields { record.finish(diags.is_empty()); }
+        diags
+    }
+
+    fn check_inner(&mut self, src: &str, fields: Option<&mut check_fields::Record>) -> Vec<Diagnostic> {
         let user_lines = crate::newlines::count(src.as_bytes()) + 1;
         self.chk_took = false;
         // (the last build's record of this crate's check, read before the analysis: its key is the options')
@@ -31204,10 +31230,11 @@ impl Session {
         self.checking = true;
         // (the bodies checked beside the full preparation that verifies a predicted one (analyze_then), as a build's
         // codegen is: of the analysis done again too, then without the last check's record, which the first took)
-        let (r, bodies) = self.analyze_then(src, |s, a| s.check_bodies(a, src));
+        let (r, bodies) = self.analyze_maybe(src, fields, |s, a| s.check_bodies(a, src));
         self.checking = false;
         let mut a = match r {
-            Ok(a) => a,
+            Ok(None) => return vec![],
+            Ok(Some(a)) => a,
             Err(e) => {
                 if let Some(errors) = Diagnostic::delimiter_errors(src) { return errors; }
                 let e = diff_marker_first(src, e);

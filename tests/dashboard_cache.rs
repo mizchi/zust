@@ -337,3 +337,140 @@ fn check_stamp_tracks_source_flags_environment_and_cache() {
     assert!(!check().status.success());
     fs::remove_dir_all(dir).unwrap();
 }
+
+// A dev build can retain immediate offsets in the object for simple
+// integer edits. Run the same cases with serial and forked lowering.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_literal_edits_match_clean_objects() {
+    let dir = scratch("integer-edits");
+    let main = r#"
+trait Scale {
+    fn scaled(&self, x: u64) -> u64 {
+        x + 6
+    }
+}
+struct A;
+struct B;
+impl Scale for A {}
+impl Scale for B {}
+fn pick(n: Option<u64>) -> u64 {
+    n.unwrap_or(6)
+}
+fn main() {
+    let mut acc: u64 = 6;
+    let next: u8 = 11;
+    acc += A.scaled(1) + B.scaled(2);
+    println!("{} {} {} {}", acc, pick(None), next, 6);
+}
+"#;
+    let original = format!("{main}// {}\n", "padding ".repeat(8250));
+    for jobs in ["1", "3"] {
+        let invoke = |out: &str, uncached: bool| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_zustc"));
+            if uncached {
+                cmd.arg("--no-cache");
+            }
+            let result = cmd
+                .current_dir(&dir)
+                .env("ZUSTC_BUILD_PAR_MIN", "1")
+                .args(["--time", "--keep-obj", "-j", jobs, "a.rs", "-o", out])
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success(), "{log}");
+            let run = Command::new(dir.join(out)).output().unwrap();
+            assert!(run.status.success());
+            (log.contains("edit: reused object"), run.stdout)
+        };
+        let file = format!("test-{jobs}");
+        for (i, (old, new)) in [
+            ("", ""),
+            ("+ 6", "+ 0"),
+            ("(6)", "(3)"),
+            ("= 6;", "= 7;"),
+            ("11;", "09;"),
+            ("= 6;", "= 8;"),
+            ("6", "6"),
+            ("= 6;", "= 15;"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut source = original.replace(old, new);
+            if i == 5 {
+                source = source.replace("+ 6", "+ 4").replace("(6)", "(2)");
+            }
+            fs::write(dir.join("a.rs"), source).unwrap();
+            let (hit, stdout) = invoke(&file, false);
+            assert_eq!(hit, (1..7).contains(&i), "{jobs} jobs: {i}");
+            let fresh = format!("fresh-{jobs}-{i}");
+            assert_eq!(invoke(&fresh, false), (false, stdout.clone()), "{i}");
+            assert_eq!(invoke("uncached", true), (false, stdout), "{i}");
+            if hit {
+                let obj = |name: &str| fs::read(dir.join(format!("{name}.o"))).unwrap();
+                assert!(obj(&file) == obj(&fresh), "{jobs} jobs: {i}");
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn standalone_literal_cache_rejects_invalid_context_and_unrelated_files() {
+    let dir = scratch("integer-edits-invalid");
+    let extra = format!("// {}\n", "padding ".repeat(8300));
+    let write = |value: &str| {
+        fs::write(
+            dir.join("a.rs"),
+            format!(
+                "fn main() {{\n    let n: u8 = {value};\n    println!(\"{{}}\", n);\n}}\n{extra}"
+            ),
+        )
+        .unwrap();
+    };
+    let build = |name: &str, flag: &str| {
+        let result = cli(&dir, &["--time", flag, "a.rs", "-o", name]);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(!stderr.contains("edit: reused object"), "{stderr}");
+        result.status.success()
+    };
+    write("9");
+    let unrelated = dir.join("a.literals");
+    fs::write(&unrelated, b"unrelated").unwrap();
+    assert!(build("a", "--features="));
+    assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
+    assert!(build("b", "--features="));
+    let path = dir.join("b.literals");
+    let data = fs::read(&path).unwrap();
+    write("4");
+    assert!(build("b", "--features=other"));
+    fs::write(&path, &data[..data.len() - 1]).unwrap();
+    assert!(build("b", "--features="));
+    fs::write(&path, &data).unwrap();
+    for invalid in ["false", "300", "-", "missing"] {
+        write(invalid);
+        assert!(!build("b", "--features="));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn direct_object_reuse_requires_unmodified_single_file_input() {
+    let dir = scratch("literal-map");
+    let base = format!("fn main() {{\n    let mut x = 3;\n    x += 1;\n    println!(\"{{}}\", x);\n}}\n// {}\n", "p".repeat(66000));
+    let build = |extra: &str, out: &str| {
+        fs::write(dir.join("a.rs"), format!("{extra}\n{base}")).unwrap();
+        let r = cli(&dir, &["a.rs", "-o", out, "--time"]);
+        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+        assert!(!dir.join(format!("{out}.literals")).exists());
+    };
+    fs::write(dir.join("dep.rs"), "pub fn value() -> u8 { 1 }").unwrap();
+    build("mod dep;", "module");
+    build("include!(\"dep.rs\");", "inc");
+    build("const NAME: Option<&str> = option_env!(\"TEST_NAME\");", "env");
+    build("#[cfg(any())] fn absent() {}", "cfg");
+    fs::remove_dir_all(dir).unwrap();
+}

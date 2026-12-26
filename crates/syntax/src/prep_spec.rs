@@ -1077,6 +1077,113 @@ fn doc_attrs_len(text: &[u8], at: usize) -> usize {
     i - at
 }
 
+/// The start of this derive must be at an item boundary in a module.
+/// In particular, a macro argument or string containing the printed text of
+/// a declaration is not a declaration. Check the outer attributes as well:
+/// an insertion inside some other attribute is not a new outer attribute.
+fn derive_item(input: &[u8], first: usize, at: usize) -> bool {
+    let Some(head) = input.get(first..at) else { return false };
+    if !head.starts_with(b"# [derive (") || !head.ends_with(b"] ")
+        || !crate::lexer::starts_token(input, first) || !crate::lexer::starts_token(input, at)
+    {
+        return false;
+    }
+    let mut stack = Vec::new();
+    let mut prev = &b""[..];
+    let mut before = prev;
+    let mut depth = None;
+    for (_, lo, hi) in crate::lexer::tokenize_text(&input[..at]) {
+        let w = &input[lo..hi];
+        if lo == first {
+            if !matches!(prev, b"" | b";" | b"{" | b"}" | b"]") || stack.iter().any(|&(_, module)| !module) {
+                return false;
+            }
+            depth = Some(stack.len());
+        }
+        if let Some(n) = depth {
+            if stack.len() < n || stack.len() == n && !matches!((prev, w), (_, b"#") | (b"#", b"[")) {
+                return false;
+            }
+            if matches!(w, b"!" | b"{" | b"}") { return false; }
+        }
+        match w {
+            b"(" => stack.push((b')', false)),
+            b"[" => stack.push((b']', false)),
+            b"{" => stack.push((b'}', before == b"mod" && prev != b"!")),
+            b")" | b"]" | b"}" if stack.pop().is_none_or(|(close, _)| close != w[0]) => return false,
+            _ => {}
+        }
+        before = prev;
+        prev = w;
+    }
+    prev == b"]" && depth == Some(stack.len())
+}
+
+/// In an expanded crate, outer documentation on a derive's output no
+/// longer participates in macro expansion. Only replay an insertion when
+/// the declaration and all generated code are identical and the only
+/// other change is the matching padding at the end of that expansion.
+pub(crate) fn reusable_docs(
+    rec: &PrepRecord, key: u64, src: &str, spans: Option<&MacroSpans>, scope_lines: Option<usize>, predicted: &Predicted,
+) -> bool {
+    let Some(lines) = rec.pure_lines else { return false };
+    if key != rec.key || rec.input.len() >= src.len() { return false; }
+    let (a, b) = (rec.input.as_bytes(), src.as_bytes());
+    let q = common_prefix(a, b);
+    if !b[q..].starts_with(DOC_OPEN) { return false; }
+    let size = doc_attrs_len(b, q);
+    if size == 0 { return false; }
+    let first = memchr::memrchr(b'\n', &a[..q]).map_or(0, |at| at + 1);
+    let rest = a[q..].strip_prefix(b"pub ").unwrap_or(&a[q..]);
+    if !rest.starts_with(b"struct ") && !rest.starts_with(b"enum ") || !derive_item(a, first, q) {
+        return false;
+    }
+    let Some(end) = memchr::memchr(b'\n', &a[q..]) else { return false };
+    if memchr::memmem::find(&a[q..q + end], b"} /*zust:pm*/").is_none() { return false; }
+    // Keep this to prose that cannot introduce path syntax, comment
+    // delimiters, module declarations or expansion markers in a text scan.
+    let mut at = q;
+    let mut count = 0;
+    while at < q + size {
+        let start = at + DOC_OPEN.len();
+        let Some(n) = memchr::memchr(b'"', &b[start..q + size]) else { return false };
+        let prose = &b[start..start + n];
+        if !prose.iter().all(|c| c.is_ascii_alphanumeric() || b" _.-,()/?:".contains(c))
+            || prose.windows(2).any(|s| s == b"::" || s == b"//")
+            || prose.split(|c| !c.is_ascii_alphanumeric() && *c != b'_').any(|s| matches!(s, b"mod" | b"use" | b"as" | b"pub"))
+        {
+            return false;
+        }
+        count += 1;
+        at = start + n + 4;
+    }
+    if a.len().checked_add(count + size) != Some(b.len())
+        || crate::newlines::count(&a[..first]) >= lines
+        || lines.saturating_add(count) != scope_lines.unwrap_or(usize::MAX)
+    {
+        return false;
+    }
+    let start = q + end + 1;
+    let next = start + size;
+    if a[q..start] != b[q + size..next] || !b[next..next + count].iter().all(|&c| c == b'\n')
+        || a[start..] != b[next + count..] {
+        return false;
+    }
+    // Check all macro origins, hoisted lines, column shifts and module
+    // offsets, including when another predictor also matched the edit.
+    let made = Made { text: &rec.text, fix: &rec.fix, spans: rec.spans_out.as_ref(), scope: rec.scope.as_deref() };
+    predict_doc_attrs(rec, made, src, spans).is_ok_and(|doc| doc == *predicted)
+}
+
+pub(crate) fn verify_docs(
+    src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<MacroSpans>, scope_lines: Option<usize>, prediction: &Predicted,
+) {
+    let mut fix = vec![];
+    let (p, clear) = recorded(|| crate::prep::prep_full_staged(src, crates, &mut fix, cfg, spans.as_mut(), scope_lines, true, None));
+    let real = real_of(p, fix, spans);
+    assert!(clear && same_as(&real, prediction), "internal: doc attribute replay differs from full preparation");
+}
+
 fn chars(b: &[u8]) -> usize {
     b.iter().filter(|&&c| (c & 0xC0) != 0x80).count()
 }
@@ -1581,6 +1688,69 @@ pub(crate) fn key(compiler: u128, crates: &[String], cfg: Option<&crate::cfg::Cf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doc_on_expanded_item_preserves_columns_and_hoists() {
+        let prepare = |src: &str, lines: usize| {
+            let mut memo = crate::prep::PrepMemo::default();
+            memo.expanded = true;
+            memo.spec_keep = true;
+            memo.rmeta_from = lines;
+            memo.spec_compiler = 9;
+            let mut fix = vec![];
+            let mut spans = MacroSpans::new(2021);
+            crate::prep::prep_with_spans(src, &["dep".to_string()], &mut fix, None, &mut memo, Some(&mut spans)).unwrap();
+            memo.spec_new.unwrap()
+        };
+        let src = "mod inner {\n# [derive (Debug ) ] # [repr (C ) ] pub struct Item {pub x : u32 , } /*zust:pm*/ impl Item { fn get(&self) -> u32 { self.x } }\n\nfn extra() { fn later() {} later(); }\n}\npub mod dep {\n    pub fn foo() {}\n}\n";
+        let rec = prepare(src, 5);
+        let spans = rec.spans_in.as_ref();
+        assert!(spans.is_some());
+        let change = |docs: &str, pad: &str| src.replace("pub struct", &format!("{docs}pub struct")).replace("\n\nfn extra", &format!("\n{pad}\nfn extra"));
+        for (docs, pad, n) in [
+            ("# [doc = \" A type.\" ] ", "\n", 6),
+            ("# [doc = \" First\" ] # [doc = \" Second\" ] ", "\n\n", 7),
+        ] {
+            let changed = change(docs, pad);
+            let other = prepare(&changed, n);
+            let prediction = predict(&rec, rec.key, &changed, spans).unwrap();
+            let reuse = |key, lines, spans| reusable_docs(&rec, key, &changed, spans, Some(lines), &prediction);
+            assert!(reuse(rec.key, n, spans));
+            assert_eq!(prediction.text, other.text);
+            assert_eq!(prediction.fix, other.fix);
+            assert!(prediction.scope == other.scope);
+            assert!(prediction.spans == other.spans_out);
+            assert!(!reuse(rec.key ^ 1, n, spans));
+            assert!(!reuse(rec.key, n - 1, spans));
+            assert!(!reuse(rec.key, n, None));
+        }
+        for changed in [
+            change("# [doc = \" unsafe::path\" ] ", "\n"),
+            change("# [doc = \" mod hidden\" ] ", "\n"),
+            change("# [doc = \" prose\" ] ", ""),
+            change("# [doc = \" prose\" ] ", "\n").replace("self.x", "self.y"),
+            change("# [doc = \" prose\" ] ", "\n").replace("pub fn foo", "pub fn bar"),
+        ] {
+            if let Some(p) = predict(&rec, rec.key, &changed, spans) {
+                assert!(!reusable_docs(&rec, rec.key, &changed, spans, Some(6), &p));
+            }
+        }
+    }
+
+    #[test]
+    fn derive_must_be_at_a_module_item_boundary() {
+        let at_item = |before: &str, attrs: &str| {
+            let text = format!("{before}{attrs}pub struct Example {{}} /*zust:pm*/");
+            derive_item(text.as_bytes(), before.len(), before.len() + attrs.len())
+        };
+        let head = "# [derive (Clone ) ] ";
+        assert!(at_item("", head));
+        assert!(at_item("mod m {\n", head));
+        for before in ["f! {\n", "macro_rules! f {\n", "fn f() {\n", "#[attr(\n", "/*\n", "let s = r#\"\n"] {
+            assert!(!at_item(before, head), "{before:?}");
+        }
+        assert!(!at_item("", "# [derive (Clone ) ] # [attr ( [x] "));
+    }
 
     #[test]
     fn verified_decimal_edits_keep_preparation_and_positions() {

@@ -15,6 +15,11 @@ use super::*;
 /// The bodies of the fns that may be expanded (fn ID → syntax tree)
 #[derive(Default)]
 pub struct Inline {
+    /// Literal positions in the source that are eligible for a data-only
+    /// edit. The concrete materializations are per function instance.
+    pub editable: crate::fxhash::FxMap<(u32, u32), u32>,
+    pub emitted_literals: Mutex<crate::fxhash::FxMap<u32, Vec<(u32, u32, usize)>>>,
+    pub literal_offsets: Mutex<Vec<(u32, u32, usize)>>,
     /// Standalone output statements in a native workspace executable. A slot
     /// is recorded only when codegen actually lowers that literal.
     pub messages: crate::fxhash::FxMap<u32, String>,

@@ -308,10 +308,16 @@ fn main() {
     let mut cp = output.as_os_str().to_owned();
     cp.push(".cache");
     let cp = PathBuf::from(cp);
-    s.load_cache(&cp);
-    match s.build_path(&input, "src/main.rs", &output) {
-        Ok(_) => {
-            if let Err(e) = s.finish_standalone_build(&cp) {
+    // A forced stamp miss changes freshness only. It must not change
+    // the compiler or environment identity of a newly written object.
+    let context = if std::env::var_os("ZUSTC_NO_STAMP").is_some() {
+        let mut vars = vars.clone();
+        vars.retain(|(name, _)| name != "ZUSTC_NO_STAMP");
+        stamp::key(&argv, &vars)
+    } else { key.clone() };
+    match s.build_path_cached(&input, "src/main.rs", &output, Some((&cp, &context))) {
+        Ok((_, reused)) => {
+            if !reused && let Err(e) = s.finish_standalone_build(&cp) {
                 eprintln!("warning: failed to write cache: {e}");
             }
             if let Some(m) = s.last_map.as_ref().filter(|m| !m.volatile && !no_cache) {
