@@ -6930,7 +6930,15 @@ impl Session {
                     let (expanded, has_exports) = if let Some(done) = ahead.filter(|x| pms.is_empty() && x.reusable(&pkey)) {
                         done.finish(&full, &cfg, &crates[i].name, &mut spans, &mut generated_exports)
                     } else {
-                        let result = crate::macros::expand_workspace(&full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports);
+                        let arms = (can_splice && splice_check.is_none() && dd.len() >= 4096
+                            && std::env::var_os("ZUSTC_NO_ARM_CACHE").is_none())
+                            .then(|| crate::macros::ArmCache::new(out_dir.join(format!("{}.arms", crates[i].name)), self.cid));
+                        let result = crate::macros::expand_workspace_cached(
+                            &full, &cfg, &pms, crate_module, spans.as_mut(), &mut generated_exports, arms.as_ref(),
+                        );
+                        if result.is_ok() && let Some(arms) = arms {
+                            arms.save();
+                        }
                         (result, crate::macros::EXPORTED.with(|c| !c.borrow().is_empty()))
                     };
                     let expanded = expanded.and_then(|expanded| {
