@@ -3020,6 +3020,12 @@ impl Cx<'_> {
 
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
+        let _blanket_call = if self.user_code && self.explicit_trait.is_none()
+            && msp.at.line != 0 && self.prog.has_scoped_blanket_method(method)
+        {
+            let (line, column) = self.origin.scope_pos(msp.at);
+            self.prog.blanket_call_guard(line, column.saturating_sub(1))
+        } else { None };
         // Box<MaybeUninit<T>>::assume_init consumes the box itself,
         // before deref can reach MaybeUninit<T>::assume_init.
         if method == "assume_init" && gargs.is_empty() && margs.is_empty() && self.explicit_trait.is_none()

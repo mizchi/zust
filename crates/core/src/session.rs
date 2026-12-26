@@ -7274,7 +7274,7 @@ impl Session {
             for item in (0..root_items).filter(|&item| prog.item_crate[item] == u32::MAX - 1) {
                 if items[item].idents.iter().any(|&(start, end)| prog.has_scoped_blanket_method(&src[start as usize..end as usize])) {
                     hash.add(&item);
-                    hash.add(&prog.blanket_import_key_at_item(item));
+                    hash.add(&prog.blanket_import_key_at_item(item, &src[items[item].start..items[item].end]));
                 }
             }
             hash.finish()
@@ -24347,7 +24347,7 @@ impl Session {
             }) {
                 // Keep a dependency's cached body reusable when unrelated source
                 // edits shift its position within the combined program.
-                h.add(&a.prog.blanket_import_key_at_item(item));
+                h.add(&a.prog.blanket_import_key_at_item(item, &a.src[a.items[item].start..a.items[item].end]));
             }
             if let Some(key) = a.trait_import_scope_key && item < pf {
                 let source = &a.src[a.items[item].start..a.items[item].end];

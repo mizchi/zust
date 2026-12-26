@@ -3963,6 +3963,17 @@ impl ReferenceImplAlias {
 thread_local! {
     /// The item whose body is being compiled, for blanket_method's choice by the traits in scope there
     static SCOPE_ITEM: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    /// The innermost explicit call in this item. A method may use a trait
+    /// imported in its block, invisible at the beginning of the item.
+    static BLANKET_CALL: std::cell::Cell<Option<(u32, (u32, u32))>> = const { std::cell::Cell::new(None) };
+}
+
+pub struct BlanketCallGuard(Option<(u32, (u32, u32))>);
+
+impl Drop for BlanketCallGuard {
+    fn drop(&mut self) {
+        BLANKET_CALL.with(|c| c.set(self.0));
+    }
 }
 
 /// Program::scope_guard's: the item before it is put back when this is dropped
@@ -14212,7 +14223,8 @@ impl Program {
     /// the other blanket implementations.
     #[cold]
     fn unique_imported_blanket(&self, item: usize, candidates: impl Iterator<Item = u32>) -> Option<u32> {
-        let visible = self.blanket_imports_at_item(item)?;
+        let call = BLANKET_CALL.with(|c| c.get()).filter(|&(caller, _)| caller as usize == item);
+        let visible = self.blanket_imports_at_item(item, call.map(|(_, at)| at))?;
         if visible.is_empty() {
             return None;
         }
@@ -14332,14 +14344,19 @@ impl Program {
         self.deferred_blanket_imports.as_ref().map(|input| input.source.as_str())
     }
 
-    pub fn blanket_import_key_at_item(&self, item: usize) -> Option<Key> {
+    pub fn blanket_import_key_at_item(&self, item: usize, body: &str) -> Option<Key> {
         let owner = *self.item_crate.get(item)?;
         let input = self.deferred_blanket_imports.as_ref()?;
         if owner == u32::MAX - 1 {
             // The root crate's body may change independently of its imports.
-            let visible = self.blanket_imports_at_item(item)?;
+            let visible = self.blanket_imports_at_item(item, None)?;
             let mut hash = KeyHasher::new();
             hash.add(visible);
+            // A local use (including a glob through a re-export) can
+            // resolve differently while the item's text stays unchanged.
+            if body.contains("use") {
+                hash.add(input.root_scopes());
+            }
             return Some(hash.finish());
         }
         let range = input.ranges.get(owner as usize)?;
@@ -14359,12 +14376,20 @@ impl Program {
         }))
     }
 
-    fn blanket_imports_at_item(&self, item: usize) -> Option<&[String]> {
+    /// Use the combined source position of this call until its method
+    /// lookup and overload selection finish. Nested calls restore it.
+    pub fn blanket_call_guard(&self, line: u32, column: u32) -> Option<BlanketCallGuard> {
+        let item = SCOPE_ITEM.with(|c| c.get())?;
+        let position = self.trait_import_position(line, column);
+        Some(BlanketCallGuard(BLANKET_CALL.with(|c| c.replace(Some((item, position))))))
+    }
+
+    fn blanket_imports_at_item(&self, item: usize, call: Option<(u32, u32)>) -> Option<&[String]> {
         let input = self.deferred_blanket_imports.as_ref()?;
         let owner = *self.item_crate.get(item)?;
         let line = *self.item_lines.get(item)?;
         let column = self.trait_import_item_cols.get(item).copied().unwrap_or_default();
-        let position = self.trait_import_position(line, column);
+        let position = call.unwrap_or_else(|| self.trait_import_position(line, column));
         let scopes = if owner == u32::MAX - 1 { input.root_scopes() } else { input.scopes(owner as usize)? };
         scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)
             .map(|(_, _, visible)| visible.as_slice())
