@@ -129,6 +129,38 @@ fn main() {{
 }
 
 #[test]
+fn iterator_items_can_carry_references_stored_in_the_receiver() {
+    let source = include_str!("acg/iterator_receiver_borrow.rs");
+    for case in [source.to_owned(), source.replace("out.extend(piece.parts());", "for t in piece.parts() { out.push(t); }")] {
+        let ds = check_ed(&case, 2024);
+        assert!(ds.is_empty(), "{ds:?}");
+        let bad = case.replace("Item = Piece<'a>> + 'b", "Item = Piece<'b>> + 'b");
+        let ds = check_ed(&bad, 2024);
+        assert!(ds.iter().any(|(_, m)| m.contains("E0515")), "{bad}\n{ds:?}");
+    }
+    let (definitions, _) = source.split_once("fn split").unwrap();
+    for (body, err) in [
+        (r#"fn bad<'a>() -> Vec<Piece<'a>> {
+            let s = String::from("foo");
+            let p = Piece { text: &s };
+            let mut v = Vec::new();
+            v.extend(p.parts());
+            v
+        }"#, "E0515"),
+        ("fn bad<'a>(piece: Piece<'a>) -> impl Iterator<Item = Piece<'a>> + 'a { piece.parts() }", "E0515"),
+        (r#"fn bad() {
+            let mut piece = Piece { text: "a" };
+            let it = piece.parts();
+            piece.text = "b";
+            for p in it { println!("{}", p.text); }
+        }"#, "E0506"),
+    ] {
+        let ds = check_ed(&format!("{definitions}\n{body}\nfn main() {{}}"), 2024);
+        assert!(ds.iter().any(|(_, m)| m.contains(err)), "{body}\n{ds:?}");
+    }
+}
+
+#[test]
 fn promoted_const_arrays_keep_their_bytes_and_require_static_inputs() {
     let labels = include_str!("acg/const_table_labels.rs");
     let ds = check_ed(labels, 2024);

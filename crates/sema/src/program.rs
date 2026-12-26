@@ -2068,6 +2068,9 @@ pub struct Program {
     /// Which fields of a nominal definition are written as references, with no outer type alias.
     pub direct_ref_fields: FxMap<u32, u64>,
     pub(crate) const_table: ConstTableCache,
+    /// Methods yielding an opaque iterator whose item borrows from a
+    /// lifetime of the receiver type, independent of the call's autoref.
+    pub iterator_item_from_self: crate::fxhash::FxSet<u32>,
 }
 
 /// A definition's member names in the order its text writes them (SrcItem::shape's): a struct's or union's fields;
@@ -5459,6 +5462,7 @@ impl Program {
             opaque_static: Default::default(),
             opaque_ref_captures: Default::default(),
             opaque_shown: Default::default(),
+            iterator_item_from_self: Default::default(),
             fn_where_hr: Default::default(),
             fn_ref_eq_hr: Default::default(),
             peq: vec![],
@@ -29613,6 +29617,9 @@ impl Program {
         // rg_call)
         if let Some(st) = self.opaque_static.get(&id) {
             h.add(&("opaque_static", st));
+        }
+        if self.iterator_item_from_self.contains(&id) {
+            h.add(&"iterator_item_from_self");
         }
         if self.opaque_ref_captures.contains(&id) {
             h.add(&"opaque_ref_captures");
