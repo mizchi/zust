@@ -43,7 +43,7 @@ impl Image {
         let last = slots.iter().map(|&(_, at)| at).max()?;
         let end = last.checked_add(acg::message_data(0, "").len())?;
         let mut fixed = KeyHasher::new();
-        fixed.add("message-record-3");
+        fixed.add("message-record-4");
         fixed.add(&crate::key::text_key(object.get(..start)?));
         fixed.add(&crate::key::text_key(object.get(end..)?));
         Some(Self { fixed, range: start..end })
@@ -57,18 +57,30 @@ impl Image {
     }
 }
 
-pub(super) fn save(op: &Path, fp: &str, src: &str, slots: &[(u32, usize)], obj: &[u8]) {
+pub(super) fn save(op: &Path, fp: &str, src: &str, input: Option<&str>, slots: &[(u32, usize)], obj: &[u8]) {
     if let Some(image) = Image::new(slots, obj) {
-        save_record(op, fp, src, slots, obj, &image);
+        // Resolve macro dispatch once, with the original expansion still
+        // available. A raw source can stand in for the expansion only if
+        // each emitted slot is on the very same, unexpanded statement.
+        let raw = input.filter(|old| {
+            *old != src && old.len() <= 256 * 1024 && src.len() <= 512 * 1024 && slots.len() <= 8
+                && slots.iter().all(|&(line, _)| {
+                    let Some(at) = print_offset(old, line, src, "") else { return false };
+                    crate::newlines::count(&src.as_bytes()[..at]) + 1 == line as usize
+                })
+        });
+        let direct = raw.is_some() || (src.len() <= 256 * 1024 && direct_calls(src));
+        save_record(op, fp, raw.unwrap_or(src), direct, slots, obj, &image);
     }
 }
 
-fn save_record(op: &Path, fp: &str, src: &str, slots: &[(u32, usize)], obj: &[u8], image: &Image) {
+fn save_record(op: &Path, fp: &str, src: &str, direct: bool, slots: &[(u32, usize)], obj: &[u8], image: &Image) {
     use std::io::Write;
     let mut b = Vec::with_capacity(18 + fp.len() + src.len() + slots.len() * 32);
     b.resize(16, 0);
     b.extend_from_slice(fp.as_bytes());
     b.push(b'\n');
+    if direct { b.push(b'@'); }
     for (line, offset) in slots {
         write!(&mut b, "{line},{offset} ").unwrap();
     }
@@ -135,6 +147,8 @@ pub(super) fn update(
     let (sum, record) = b.split_at_checked(16)?;
     let (prior, rest) = std::str::from_utf8(record).ok()?.split_once('\n')?;
     let (lines, old) = rest.split_once('\n')?;
+    let direct = lines.starts_with('@');
+    let lines = lines.strip_prefix('@').unwrap_or(lines);
     let (line, a, b) = edit(old, src)?;
     let slots: Vec<(u32, usize)> = lines
         .split_whitespace()
@@ -154,7 +168,7 @@ pub(super) fn update(
         if std::fs::read_to_string(op.with_extension("fp2")).ok()? != fingerprint(old) {
             return None;
         }
-    } else if fingerprint(old) != prior || !direct_calls(src) {
+    } else if fingerprint(old) != prior || (!(direct && plain(a, b)) && !direct_calls(src)) {
         return None;
     }
     let mut object = std::fs::read(op).ok()?;
@@ -177,7 +191,7 @@ pub(super) fn update(
     }
     std::fs::remove_file(op.with_extension("fp")).ok()?;
     crate::fsw::replace(op.with_extension("obj-tmp"), op, &object).ok()?;
-    save_record(op, fp, src, &slots, &object, &image);
+    save_record(op, fp, src, direct, &slots, &object, &image);
     if let Some(precise) = fp2 {
         crate::fsw::write(op.with_extension("fp2"), precise).ok()?;
     }
@@ -230,16 +244,21 @@ pub(super) fn splice_print(old: &str, new: &str, expanded: &str, deps: &str) -> 
         return None;
     }
     let (line, was, now) = edit(old, new)?;
-    if !was
-        .bytes()
-        .chain(now.bytes())
-        .all(|c| c.is_ascii_alphanumeric() || b" .,:_-".contains(&c))
-    {
-        return None;
-    }
+    if !plain(was, now) { return None; }
+    let at = print_offset(old, line, expanded, deps)?;
+    let mut out = expanded.to_owned();
+    out.replace_range(at..at + was.len(), now);
+    Some(out)
+}
+
+fn plain(was: &str, now: &str) -> bool {
+    was.bytes().chain(now.bytes()).all(|c| c.is_ascii_alphanumeric() || b" .,:_-".contains(&c))
+}
+
+fn print_offset(old: &str, line: u32, expanded: &str, deps: &str) -> Option<usize> {
     let row = line.checked_sub(1)? as usize;
-    let statement = old.lines().nth(row)?;
-    let name = statement.trim_start().split_once('!')?.0;
+    let row_text = old.lines().nth(row)?;
+    let (name, _) = statement(row_text)?;
     if deps.contains(name) || !direct_calls(expanded) {
         return None;
     }
@@ -299,17 +318,14 @@ pub(super) fn splice_print(old: &str, new: &str, expanded: &str, deps: &str) -> 
         .take(row)
         .map(|s| s.len() + 1)
         .sum::<usize>();
-    let pos = offset + statement.len() - statement.trim_start().len();
+    let pos = offset + row_text.len() - row_text.trim_start().len();
     let a = function(old, pos)?;
     let shifted = expanded.len().checked_sub(old.len() - pos)?;
     let b = function(expanded, shifted)?;
     if old[a..] != expanded[b..] {
         return None;
     }
-    let at = shifted + statement.trim_start().find('"')? + 1;
-    let mut out = expanded.to_owned();
-    out.replace_range(at..at + was.len(), now);
-    Some(out)
+    Some(shifted + row_text.trim_start().find('"')? + 1)
 }
 
 #[cfg(test)]
