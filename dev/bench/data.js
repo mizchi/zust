@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798291425342,
+  "lastUpdate": 1798291437038,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -623040,6 +623040,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/9bf84e864be992a89ac4e8ffaddb5978a6e2ae31"
         },
         "date": 1798289364949,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cf1aa9785fee11fca4b5430096314388165f974c",
+          "message": "Shift byte offsets through unambiguous method edits (#2852)\n\n* Shift byte offsets through unambiguous method edits\n\n* Borrow CLI arguments and skip unrelated environment values at startup",
+          "timestamp": "2026-12-26T21:55:17+09:00",
+          "tree_id": "b04af0d52f46b0959369899bb020ed7720da319b",
+          "url": "https://github.com/mizchi/zust/commit/cf1aa9785fee11fca4b5430096314388165f974c"
+        },
+        "date": 1798291435458,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
