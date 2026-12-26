@@ -204,7 +204,7 @@ fn fn_bounds(sig: &str) -> Vec<(u8, String, String, String)> {
     // parameters or Fn bounds the only remaining case is a bare
     // one-letter type from the enclosing impl, e.g. fn push(x: T).
     if !sig.contains(':') { return vec![]; }
-    let has_fn = sig.contains("Fn");
+    let has_fn = sig.contains('F') && sig.contains("Fn");
     if !has_fn && !sig.split_once('(').is_some_and(|(head, _)| head.contains('<'))
         && !sig.split(':').skip(1).any(|tail| {
             let ty = tail.trim_start().as_bytes();
@@ -401,30 +401,30 @@ fn impl_self(name: &str) -> String {
 
 impl FileIndex {
     pub fn new(text: String, module: Vec<String>) -> FileIndex {
-        Self::index(text, module, false)
+        Self::index::<false>(text, module)
     }
 
     pub fn lines(&self) -> &LineIndex {
         self.lines.get_or_init(|| LineIndex::new(&self.text))
     }
 
-    fn index(text: String, module: Vec<String>, library: bool) -> FileIndex {
+    fn index<const LIBRARY: bool>(text: String, module: Vec<String>) -> FileIndex {
         let toks = tokenize_compact(text.as_bytes());
         let mut idents: FxMap<String, Vec<u32>> = FxMap::default();
-        if !library { idents.reserve(toks.len() / 20); }
+        if !LIBRARY { idents.reserve(toks.len() / 20); }
         let mut imports = Vec::new();
         let mut derives = Vec::new();
         let mut cfg_sites = Vec::new();
         let syms = crate::symbols::scan_with(&text, &toks, |i, a, b| {
-            if library && !matches!(b - a, 3 | 6) { return; }
+            if LIBRARY && !matches!(b - a, 3 | 6) { return; }
             let name = &text[a..b];
             match name {
                 "use" => imports.push(i),
                 "derive" => derives.push(i as u32),
-                "cfg" | "cfg_attr" if !library => cfg_sites.push(i as u32),
+                "cfg" | "cfg_attr" if !LIBRARY => cfg_sites.push(i as u32),
                 _ => {}
             }
-            if !library {
+            if !LIBRARY {
                 if let Some(ids) = idents.get_mut(name) {
                     ids.push(i as u32);
                 } else {
@@ -465,7 +465,7 @@ impl FileIndex {
                             SymKind::Function | SymKind::Method => {
                                 let t = ret_type(&s.detail);
                                 // (Self inside an impl is the impl's self type)
-                                if container.starts_with("impl") && t.contains("Self") { subst(&t, &["Self".to_string()], &[impl_self_full(&container[..]).to_string()]) } else { t }
+                                if container.starts_with("impl") && t.contains('S') && t.contains("Self") { subst(&t, &["Self".to_string()], &[impl_self_full(&container[..]).to_string()]) } else { t }
                             }
                             SymKind::Variant => owner.to_string(),
                             _ => String::new(),
@@ -529,10 +529,10 @@ impl FileIndex {
         (f.uses, f.use_at) = f.collect_uses(&imports, false).into_iter().map(|(a, b, c)| ((a, b), c)).unzip();
         let public = f.collect_uses(&imports, true);
         f.use_syms = f.collect_use_syms(&public);
-        if library {
+        if LIBRARY {
             f.uses = public.into_iter().map(|(a, b, _)| (a, b)).collect();
         }
-        if !library { f.macros = f.macro_bodies(); }
+        if !LIBRARY { f.macros = f.macro_bodies(); }
         f.index_names();
         f.derives = f.collect_derives(&derives);
         f.impls = f.collect_impls();
@@ -648,7 +648,7 @@ impl FileIndex {
 
     /// A library file: only definitions and uses (the text, token list and name table are dropped; positions are turned into lines and columns first)
     pub fn library(text: String, module: Vec<String>) -> FileIndex {
-        let mut f = FileIndex::index(text, module, true);
+        let mut f = FileIndex::index::<true>(text, module);
         f.lib = true;
         // (only `pub use` (re-exports) is visible from other files. Collected before the token list is dropped)
         f.toks = vec![];
@@ -2537,18 +2537,19 @@ pub fn references(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool
     // A snapshot contains the exact same ordered workspace, and excludes
     // workspace files whose text would need to be loaded on demand.
     let key = (file, off, include_decl);
-    if let Some(v) = REFERENCES.with(|r| r.borrow().get(&key).cloned()) {
+    if let Some(v) = REFERENCES.with(|r| r.borrow().by_position.get(&key).cloned()) {
         return v;
     }
     let v = references_in(ws, file, off, include_decl, load, None);
     REFERENCES.with(|r| {
         let mut r = r.borrow_mut();
         // Bound both the number and the total size of the posting lists.
-        if r.len() >= 128 || r.values().map(Vec::len).sum::<usize>() + v.len() > 65536 {
-            r.clear();
+        if r.by_position.len() >= 128 || r.by_position.values().map(Vec::len).sum::<usize>() + v.len() > 65536 {
+            r.by_position.clear();
+            r.by_target.clear();
         }
         if v.len() <= 65536 {
-            r.insert(key, v.clone());
+            r.by_position.insert(key, v.clone());
         }
     });
     v
@@ -2560,7 +2561,7 @@ pub fn highlights(ws: &[&FileIndex], file: usize, off: usize, load: Load) -> Vec
     // includes declarations. Only reuse a list from this exact snapshot.
     // A shorthand can still add a second set of locations below.
     let cached = if IN_SNAPSHOT.get() && !ws[file].lib {
-        REFERENCES.with(|r| r.borrow().get(&(file, off, true)).map(|all| {
+        REFERENCES.with(|r| r.borrow().by_position.get(&(file, off, true)).map(|all| {
             all.iter().copied().filter(|l| l.file == file).collect()
         }))
     } else {
@@ -2953,6 +2954,7 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
     if let Some(r) = exit_points(ws[file], file, off) {
         return r;
     }
+    let query = (file, off, include_decl);
     let off = kw_to_name(ws[file], off);
     if let Some(r) = self_refs(ws, file, off, include_decl) {
         return r;
@@ -2975,6 +2977,17 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
         Some(d) if tf.slim => d.name.as_str(),
         _ => &tf.text[target.start..target.end],
     };
+    // Two different uses of a declaration have the same reference
+    // set in this snapshot. Control flow and Self queries returned
+    // above and keep their site-specific answers.
+    let resolved = (only.is_none() && IN_SNAPSHOT.get())
+        .then(|| (target.file, target.start, target.end, name.to_owned(), include_decl));
+    if let Some(key) = &resolved && let Some(hits) = REFERENCES.with(|r| {
+        let r = r.borrow();
+        r.by_position.get(r.by_target.get(key)?).cloned()
+    }) {
+        return hits;
+    }
     // (for a local, only inside the fn that has the definition)
     let is_local = !via_derive && !crate_ref && !tf.defs.iter().any(|x| x.start == target.start && x.kind != SymKind::Impl);
     let mut out = vec![];
@@ -3177,6 +3190,9 @@ fn references_in(ws: &[&FileIndex], file: usize, off: usize, include_decl: bool,
             out.extend(scan(i));
         }
     }
+    if let Some(key) = resolved && out.len() <= 65536 {
+        REFERENCES.with(|r| { r.borrow_mut().by_target.insert(key, query); });
+    }
     out
 }
 
@@ -3289,7 +3305,7 @@ fn head_name(t: &str) -> &str {
     }
     let end = t.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':')).unwrap_or(t.len());
     let p = &t[..end];
-    p.rsplit("::").next().unwrap_or("")
+    if p.contains(':') { p.rsplit("::").next().unwrap_or("") } else { p }
 }
 
 /// The type arguments (`HashMap<K, V>` → [K, V], `[T]` / `[T; N]` → [T], lifetimes removed)
@@ -3540,10 +3556,45 @@ thread_local! {
 /// workspace. Within a hash group, keep the file and declaration order.
 type Names = Arc<WorkspaceNames>;
 struct WorkspaceNames {
-    members: std::sync::OnceLock<Vec<(u64, u32, u32)>>,
-    defs: Vec<(u64, u32, u32)>,
-    aliases: Vec<(u64, u32, u32)>,
-    impls: Vec<(u64, u32, u32)>,
+    members: std::sync::OnceLock<NameIndex>,
+    defs: NameIndex,
+    aliases: NameIndex,
+    impls: NameIndex,
+}
+
+// Bucket by the low bits of the hash in two linear passes. Only equal hashes
+// need to stay in file and declaration order. Keep the full hash and let
+// each caller check the spelling, as with the per-file indexes.
+struct NameIndex {
+    starts: Vec<usize>,
+    entries: Vec<(u64, u32, u32)>,
+}
+
+impl NameIndex {
+    fn new(entries: Vec<(u64, u32, u32)>) -> Self {
+        let n = (entries.len() / 2).next_power_of_two();
+        let mut starts = vec![0usize; n + 1];
+        for &(h, _, _) in &entries {
+            starts[h as usize & (n - 1)] += 1;
+        }
+        for i in 1..=n {
+            starts[i] += starts[i - 1];
+        }
+        // Consume each bucket from the end, leaving the offsets at
+        // the start of each bucket. The final sentinel stays at len.
+        let mut sorted = vec![(0, 0, 0); entries.len()];
+        for entry in entries.into_iter().rev() {
+            let end = &mut starts[entry.0 as usize & (n - 1)];
+            *end -= 1;
+            sorted[*end] = entry;
+        }
+        Self { starts, entries: sorted }
+    }
+
+    fn matching(&self, hash: u64) -> impl Iterator<Item = &(u64, u32, u32)> {
+        let i = hash as usize & (self.starts.len() - 2);
+        self.entries[self.starts[i]..self.starts[i + 1]].iter().filter(move |x| x.0 == hash)
+    }
 }
 
 fn workspace_names(ws: &[&FileIndex]) -> Names {
@@ -3560,10 +3611,12 @@ fn workspace_names(ws: &[&FileIndex]) -> Names {
         }
         impls.extend(w.impls.iter().enumerate().map(|(j, (owner, _))| (name_hash(owner), i as u32, j as u32)));
     }
-    entries.sort_unstable();
-    impls.sort_unstable();
-    aliases.sort_unstable();
-    Arc::new(WorkspaceNames { members: Default::default(), defs: entries, aliases, impls })
+    Arc::new(WorkspaceNames {
+        members: Default::default(),
+        defs: NameIndex::new(entries),
+        aliases: NameIndex::new(aliases),
+        impls: NameIndex::new(impls),
+    })
 }
 
 thread_local! {
@@ -3591,8 +3644,7 @@ fn for_impls(ws: &[&FileIndex], file: usize, owners: &[impl AsRef<str>], mut vis
         for owner in owners {
             let owner = owner.as_ref();
             let hash = name_hash(owner);
-            let start = index.impls.partition_point(|x| x.0 < hash);
-            for &(_, i, j) in index.impls[start..].iter().take_while(|x| x.0 == hash) {
+            for &(_, i, j) in index.impls.matching(hash) {
                 if visible(i as usize) && ws[i as usize].impls[j as usize].0 == owner {
                     hits.push((i, j));
                 }
@@ -3625,8 +3677,7 @@ fn aliases_of<'a>(ws: &[&'a FileIndex], file: usize, owner: &str, name: &str) ->
     let kr = ws[file].krate;
     with_workspace_names(ws, |names| {
         let hash = name_hash(name) ^ name_hash(owner).rotate_left(19);
-        let start = names.aliases.partition_point(|x| x.0 < hash);
-        names.aliases[start..].iter().take_while(|x| x.0 == hash).filter_map(|&(_, i, j)| {
+        names.aliases.matching(hash).filter_map(|&(_, i, j)| {
             let i = i as usize;
             let w = ws[i];
             let d = &w.defs[j as usize];
@@ -3649,8 +3700,7 @@ fn named_matching<'a>(
     if let Some(found) = with_workspace_names(ws, |names| {
         let index = &names.defs;
         let hash = name_hash(name);
-        let start = index.partition_point(|x| x.0 < hash);
-        index[start..].iter().take_while(|x| x.0 == hash).filter_map(|&(_, i, j)| {
+        index.matching(hash).filter_map(|&(_, i, j)| {
             let i = i as usize;
             let w = ws[i];
             let d = &w.defs[j as usize];
@@ -3717,12 +3767,19 @@ pub struct Lookups {
 
 type Inferred = FxMap<(usize, usize, u32), Option<String>>;
 type Definitions = FxMap<(usize, usize), Vec<Loc>>;
-type ReferenceLists = FxMap<(usize, usize, bool), Vec<Loc>>;
+type Query = (usize, usize, bool);
+#[derive(Default)]
+struct ReferenceLists {
+    by_position: FxMap<Query, Vec<Loc>>,
+    // Include the resolved spelling for crate aliases and derive methods
+    // that can share a source range.
+    by_target: FxMap<(usize, usize, usize, String, bool), Query>,
+}
 
 thread_local! {
     static INFERRED: RefCell<Option<Inferred>> = const { RefCell::new(None) };
     static DEFINITIONS: RefCell<Definitions> = RefCell::new(FxMap::default());
-    static REFERENCES: RefCell<ReferenceLists> = RefCell::new(FxMap::default());
+    static REFERENCES: RefCell<ReferenceLists> = RefCell::new(ReferenceLists::default());
     static IN_SNAPSHOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -4862,14 +4919,12 @@ pub fn complete(ws: &[&FileIndex], file: usize, off: usize) -> (Vec<Item>, bool)
                         for (i, w) in ws.iter().enumerate() {
                             entries.extend(w.owner_ix.iter().map(|&(h, j)| (h, i as u32, j)));
                         }
-                        entries.sort_unstable();
-                        entries
+                        NameIndex::new(entries)
                     });
                     let mut hits = vec![];
                     for owner in &os {
                         let h = name_hash(owner);
-                        let a = index.partition_point(|x| x.0 < h);
-                        for &(_, i, j) in index[a..].iter().take_while(|x| x.0 == h) {
+                        for &(_, i, j) in index.matching(h) {
                             let (i, j) = (i as usize, j as usize);
                             let w = ws[i];
                             if (i == file || w.in_src || w.lib || w.krate == kr) && w.defs[j].owner == *owner {
@@ -4941,8 +4996,7 @@ pub fn complete(ws: &[&FileIndex], file: usize, off: usize) -> (Vec<Item>, bool)
             let mut hits = vec![];
             for name in &used {
                 let h = name_hash(name);
-                let a = index.partition_point(|x| x.0 < h);
-                for &(_, i, j) in index[a..].iter().take_while(|x| x.0 == h) {
+                for &(_, i, j) in index.matching(h) {
                     let (i, j) = (i as usize, j as usize);
                     if ws[i].lib && ws[i].defs[j].name == *name {
                         hits.push((i, j));
@@ -5169,6 +5223,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workspace_buckets_preserve_order_and_filter_collisions() {
+        assert_eq!(NameIndex::new(vec![]).matching(0).count(), 0);
+        let rows = vec![(1, 0, 8), (9, 1, 0), (1, 1, 3), (0, 1, 5), (1, 1, 6), (u64::MAX, 2, 0)];
+        let index = NameIndex::new(rows.clone());
+        for h in [0, 1, 2, 9, 17, u64::MAX] {
+            assert!(index.matching(h).eq(rows.iter().filter(|r| r.0 == h)));
+        }
+    }
+
+    #[test]
     fn retains_callback_and_inferred_argument_types() {
         assert!(fn_bounds("fn push(&mut self, x: String)").is_empty());
         assert_eq!(fn_bounds("fn push(&mut self, x: T)"), [(0, "T".into(), "=".into(), String::new())]);
@@ -5217,6 +5281,34 @@ mod tests {
         for k in (0..n).chain((0..n).rev()).chain((0..n * 3).map(|i| i * 43 % n)) {
             assert_eq!(file.live(k), expected[k], "token {k}: {}", file.tok(k));
         }
+    }
+
+    #[test]
+    fn repeated_uses_share_references_only_for_the_same_target() {
+        let text = r#"
+            struct Node;
+            fn a() { let _ = Node; let _ = Node; }
+            fn b() { let _ = Node; }
+            fn c() { let value = 1; let _ = value; }
+            fn d() { let value = 2; let _ = value; }
+        "#;
+        let f = FileIndex::new(text.to_owned(), vec![]);
+        let ws = [&f];
+        let mut snapshot = Lookups::default();
+        for word in ["Node", "value"] {
+            for include_decl in [true, false] {
+                for (i, _) in text.match_indices(word) {
+                    let find = || references(&ws, 0, i, include_decl, &|_| None);
+                    let expected = find();
+                    assert_eq!(snapshot.query(find), expected);
+                    assert_eq!(snapshot.query(find), expected);
+                }
+            }
+        }
+        assert_eq!(snapshot.references.by_target.len(), 6);
+        let at = text.rfind("Node").unwrap();
+        let expected = highlights(&ws, 0, at, &|_| None);
+        assert_eq!(snapshot.query(|| highlights(&ws, 0, at, &|_| None)), expected);
     }
 
     #[test]
