@@ -945,20 +945,47 @@ impl ConstPlace {
 /// 検査だけの印のキャッシュのキー (ビルドの Blob のキーと混ざらないように)
 const CHECK_SALT: Key = 0x5eed_c4ec_0000_0000_0000_0000_0000_0001;
 
+/// Only write! and writeln! consult fmt_write_scopes. Accept qualified
+/// calls, comments before the bang and raw identifiers conservatively.
+fn may_write_macro(text: &str) -> bool {
+    memchr::memmem::find_iter(text.as_bytes(), b"write").any(|at| {
+        let tail = &text[at + 5..];
+        tail.strip_prefix("ln").unwrap_or(tail).trim_start().starts_with(['!', '/'])
+    })
+}
+
 impl Analysis {
     /// The trait import scopes over item `item` (Program::trait_import_scope_list), and the I/O methods' scopes
     /// (Program::io_scope_key), cut to its lines and counted from its first: what the lookups at its calls read of them
     /// (a call's place is the item's line base plus its place in the item). None where that is not all they read
-    /// (trait_scope_item_base), or for an item hoisted out of a body, whose places are mapped back
-    /// (trait_import_position)
+    /// (trait_scope_item_base).
     fn item_trait_scope_key(&self, item: usize) -> Option<Key> {
         let base = self.trait_scope_item_base?;
         let it = &self.items[item];
         let first = it.line as u32;
-        if crate::prep::hoisted_at(&self.prog.trait_import_hoists, first as usize).is_some() {
-            return None;
-        }
-        let last = first + memchr::memchr_iter(b'\n', self.src.get(it.start..it.end)?.as_bytes()).count() as u32;
+        let extra = memchr::memchr_iter(b'\n', self.src.get(it.start..it.end)?.as_bytes()).count() as u32;
+        let last = first.checked_add(extra)?;
+        let marks = &self.prog.trait_import_hoists;
+        let Some(original) = crate::prep::hoisted_at(marks, first as usize) else {
+            return Some(self.trait_scope_range_key(base, first, last));
+        };
+        // A hoisted body uses both its diagnostic position and the
+        // original position mapped by Program::trait_import_position.
+        // Only compress a linear run. The implicit position on the
+        // preceding line can map to an entirely different scope.
+        let original = u32::try_from(original).ok()?;
+        let next = marks.partition_point(|&(at, _)| at <= first as usize);
+        if marks.get(next).is_some_and(|&(at, _)| at <= last as usize) { return None; }
+        let prev = self.prog.trait_import_position(first.saturating_sub(1), 0).0;
+        let mut hash = KeyHasher::new();
+        hash.add("hoisted trait scopes");
+        hash.add(&self.trait_scope_range_key(base, first, last));
+        hash.add(&self.trait_scope_range_key(base, original, original.checked_add(extra)?));
+        hash.add(&self.trait_scope_range_key(base, prev, prev));
+        Some(hash.finish())
+    }
+
+    fn trait_scope_range_key(&self, base: Key, first: u32, last: u32) -> Key {
         // (from the line before it: a place with no span is at the line base, the item's line less one)
         let line_base = first.saturating_sub(1);
         let mut h = KeyHasher::new();
@@ -1002,8 +1029,13 @@ impl Analysis {
                 h.add(mask);
             }
         }
+        for (lo, hi, mask) in &self.prog.borrow_mut_scopes {
+            if let Some(bounds) = relative(*lo, *hi) {
+                h.add(&("BorrowMut", bounds, mask));
+            }
+        }
         self.prog.io_scope_key(Some((line_base, first, last)), &mut h);
-        Some(h.finish())
+        h.finish()
     }
 
     // The Type::function visibility check looks up the owner in
@@ -5914,10 +5946,7 @@ impl Session {
         let decls = if any_use { std::cell::OnceCell::from(all_decls) } else { std::cell::OnceCell::new() };
         let decls = || -> &[(usize, usize)] { decls.get_or_init(|| use_decls(&src, &items[..user])) };
         prog.fmt_write_scopes.clear();
-        if has_bang && memchr::memmem::find_iter(src0.as_bytes(), b"write").any(|at| {
-            let tail = &src0[at+5..];
-            tail.strip_prefix("ln").unwrap_or(tail).trim_start().starts_with('!')
-        }) {
+        if has_bang && may_write_macro(src0) {
             // A name such as Write outside a use tree (for example an
             // enum variant) cannot import a trait. If a comment could
             // contain the terminator, leave the decision to the lexer.
@@ -24318,7 +24347,7 @@ impl Session {
         let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty() || !a.prog.borrow_scopes.is_empty();
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
             if !a.prog.fmt_write_scopes.is_empty() && item < pf
-                && a.src[a.items[item].start..a.items[item].end].contains("write")
+                && may_write_macro(&a.src[a.items[item].start..a.items[item].end])
             {
                 // Like item_trait_scope_key, retain only the visibility
                 // within the body, relative to it. Edits above a dependency
