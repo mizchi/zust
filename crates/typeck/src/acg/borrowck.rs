@@ -8780,6 +8780,19 @@ impl Cx<'_> {
             if let Some(callee) = self.bk_borrowing_opaque_call(init) {
                 self.bk.locals[l as usize].refs = true;
                 let sig = &self.prog.sigs[callee as usize];
+                // The iterator retains the receiver's loan, even when
+                // collecting the items can keep only its stored references.
+                if self.prog.iterator_item_from_self.contains(&callee)
+                    && let Expr::MethodCall(recv, _, _, _, _) = strip_paren(init)
+                    && let Some((place, _)) = self.bk_place(recv)
+                    && place.proj.is_empty() && srcs.contains(&Src::Local(place.local))
+                    && let Some(&loan) = srcs.iter().find(|s| matches!(s, Src::Loan(i)
+                        if !self.bk.loans[*i as usize].mutable && self.bk.loans[*i as usize].place == place))
+                {
+                    let items = srcs.iter().copied().filter(|s| *s != loan).collect();
+                    let item = self.bk_scope_sources(self.bk.locals[l as usize].ty, items);
+                    self.bk.iter_items.insert(l, item);
+                }
                 let captures_value = self.bk_opaque_mask(callee, sig.ret_from).is_some_and(|mask| {
                     sig.params.iter().take(31).enumerate().any(|(i, t)| mask & (1 << i) != 0 && matches!(t, Ty::Param(_)))
                 });
