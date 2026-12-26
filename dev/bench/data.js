@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798253815479,
+  "lastUpdate": 1798253825345,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -613765,6 +613765,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/464e6e6cf8ec0d3b549f0fd72a159f410d458270"
         },
         "date": 1798252396094,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "0ab40985b438263e1ed5cd3cfe2a38bb037020a3",
+          "message": "Reuse terminated paths when validating unchanged Linux build inputs (#2789)",
+          "timestamp": "2026-12-26T11:31:19+09:00",
+          "tree_id": "0be28498a2a44ef2eee5afbfecbcd37205cb251c",
+          "url": "https://github.com/mizchi/zust/commit/0ab40985b438263e1ed5cd3cfe2a38bb037020a3"
+        },
+        "date": 1798253823837,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
