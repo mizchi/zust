@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798293741641,
+  "lastUpdate": 1798293752513,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -623782,6 +623782,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/86de829a3c538e8c9be83eda1f8a6d1b5bd43d15"
         },
         "date": 1798292498728,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "8347d7dccccba05721b51cd9b84541a7611baa92",
+          "message": "Compress standalone compiler caches and defer instance lookup (#2855)",
+          "timestamp": "2026-12-26T22:40:57+09:00",
+          "tree_id": "ed66d30c9e15422fa6db6b8d759ee363f3788d09",
+          "url": "https://github.com/mizchi/zust/commit/8347d7dccccba05721b51cd9b84541a7611baa92"
+        },
+        "date": 1798293750550,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
