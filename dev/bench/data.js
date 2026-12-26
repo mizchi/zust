@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798311268459,
+  "lastUpdate": 1798311278403,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -627863,6 +627863,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/20b3428153e6b2cf8d36c27d4513f30807bb3077"
         },
         "date": 1798310126459,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b4cce8c4287a11d26e6efec1a57d14ecd645c9f2",
+          "message": "Bound partial initialization in the generated Program decoder (#2879)",
+          "timestamp": "2026-12-27T03:24:37+09:00",
+          "tree_id": "92f4aa7cfde0b54a737f4391699a74aa5138c992",
+          "url": "https://github.com/mizchi/zust/commit/b4cce8c4287a11d26e6efec1a57d14ecd645c9f2"
+        },
+        "date": 1798311277008,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
