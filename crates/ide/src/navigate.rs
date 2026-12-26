@@ -3358,39 +3358,88 @@ thread_local! {
 
 /// Merge the per-file indexes for repeated lookups against a fixed
 /// workspace. Within a hash group, keep the file and declaration order.
-type Names = Arc<[(u64, u32, u32)]>;
+type Names = Arc<WorkspaceNames>;
+struct WorkspaceNames {
+    defs: Vec<(u64, u32, u32)>,
+    impls: Vec<(u64, u32, u32)>,
+}
 
 fn workspace_names(ws: &[&FileIndex]) -> Names {
     let mut entries = Vec::with_capacity(ws.iter().map(|w| w.name_ix.len()).sum());
+    let mut impls = Vec::with_capacity(ws.iter().map(|w| w.impls.len()).sum());
     for (i, w) in ws.iter().enumerate() {
         entries.extend(w.name_ix.iter().map(|&(h, j)| (h, i as u32, j)));
+        impls.extend(w.impls.iter().enumerate().map(|(j, (owner, _))| (name_hash(owner), i as u32, j as u32)));
     }
     entries.sort_unstable();
-    entries.into()
+    impls.sort_unstable();
+    Arc::new(WorkspaceNames { defs: entries, impls })
 }
 
 thread_local! {
     static WORKSPACE_NAMES: RefCell<Option<Names>> = const { RefCell::new(None) };
 }
 
-/// The definitions of name name visible from file file (same crate, src, libraries)
-fn named<'a>(ws: &[&'a FileIndex], file: usize, name: &str) -> Vec<(usize, &'a Def)> {
-    let kr = ws[file].krate;
-    if let Some(found) = WORKSPACE_NAMES.with(|m| {
+fn with_workspace_names<T>(ws: &[&FileIndex], f: impl FnOnce(&WorkspaceNames) -> T) -> Option<T> {
+    WORKSPACE_NAMES.with(|m| {
         let mut names = m.borrow_mut();
         let index = if ws.len() >= 16 && IN_SNAPSHOT.get() {
             names.get_or_insert_with(|| workspace_names(ws))
         } else {
             names.as_ref()?
         };
+        Some(f(index))
+    })
+}
+
+/// Enumerate visible impls in file and source order, including when an
+/// alias and its target both contribute methods. Check names after hashing.
+fn for_impls(ws: &[&FileIndex], file: usize, owners: &[impl AsRef<str>], mut visit: impl FnMut(&FileIndex, &String)) {
+    let visible = |i: usize| i == file || ws[i].in_src || ws[i].lib || ws[i].krate == ws[file].krate;
+    if let Some(mut hits) = with_workspace_names(ws, |index| {
+        let mut hits = vec![];
+        for owner in owners {
+            let owner = owner.as_ref();
+            let hash = name_hash(owner);
+            let start = index.impls.partition_point(|x| x.0 < hash);
+            for &(_, i, j) in index.impls[start..].iter().take_while(|x| x.0 == hash) {
+                if visible(i as usize) && ws[i as usize].impls[j as usize].0 == owner {
+                    hits.push((i, j));
+                }
+            }
+        }
+        hits
+    }) {
+        hits.sort_unstable();
+        hits.dedup();
+        for (i, j) in hits {
+            let w = ws[i as usize];
+            visit(w, &w.impls[j as usize].1);
+        }
+    } else {
+        for (i, w) in ws.iter().enumerate() {
+            if visible(i) {
+                for (s, t) in &w.impls {
+                    if owners.iter().any(|o| o.as_ref() == s) { visit(w, t); }
+                }
+            }
+        }
+    }
+}
+
+/// The definitions of name name visible from file file (same crate, src, libraries)
+fn named<'a>(ws: &[&'a FileIndex], file: usize, name: &str) -> Vec<(usize, &'a Def)> {
+    let kr = ws[file].krate;
+    if let Some(found) = with_workspace_names(ws, |names| {
+        let index = &names.defs;
         let hash = name_hash(name);
         let start = index.partition_point(|x| x.0 < hash);
-        Some(index[start..].iter().take_while(|x| x.0 == hash).filter_map(|&(_, i, j)| {
+        index[start..].iter().take_while(|x| x.0 == hash).filter_map(|&(_, i, j)| {
             let i = i as usize;
             let w = ws[i];
             let d = &w.defs[j as usize];
             (d.name == name && (i == file || w.in_src || w.lib || w.krate == kr)).then_some((i, d))
-        }).collect())
+        }).collect()
     }) {
         return found;
     }
@@ -3501,7 +3550,6 @@ fn owner_split(ws: &[&FileIndex], file: usize, o: &str) -> (Vec<String>, usize) 
     if let Some(v) = OWNERS.with(|m| m.borrow().get(&key).cloned()) {
         return v;
     }
-    let vis = || ws.iter().enumerate().filter(move |(i, w)| *i == file || w.in_src || w.lib || w.krate == kr).map(|x| x.1);
     let mut v = vec![o.to_string()];
     let mut cur = o.to_string();
     for _ in 0..3 {
@@ -3541,13 +3589,11 @@ fn owner_split(ws: &[&FileIndex], file: usize, o: &str) -> (Vec<String>, usize) 
     v.extend(extra);
     let nc = v.len();
     let mut traits: Vec<String> = vec![];
-    for w in vis() {
-        for (s, t) in &w.impls {
-            if v.contains(s) && !v.contains(t) && !traits.contains(t) {
-                traits.push(t.clone());
-            }
+    for_impls(ws, file, &v, |_, t| {
+        if !v.contains(t) && !traits.contains(t) {
+            traits.push(t.clone());
         }
-    }
+    });
     for tr in prim_traits {
         if !traits.iter().any(|t| t == tr) {
             traits.push(tr.to_string());
@@ -3568,18 +3614,12 @@ fn owner_split(ws: &[&FileIndex], file: usize, o: &str) -> (Vec<String>, usize) 
 
 /// The trait names of blanket impls (`impl<T: Display> ToString for T`). If only_common, only the commonly used ones offered in completion
 fn blanket_traits(ws: &[&FileIndex], file: usize, only_common: bool) -> Vec<String> {
-    let kr = ws[file].krate;
     let mut out: Vec<String> = vec![];
-    for (i, w) in ws.iter().enumerate() {
-        if !(i == file || w.in_src || w.lib || w.krate == kr) {
-            continue;
+    for_impls(ws, file, &["*"], |w, t| {
+        if !out.contains(t) && (!only_common || !w.lib || matches!(t.as_str(), "ToString" | "Into" | "TryInto" | "ToOwned" | "Borrow" | "BorrowMut")) {
+            out.push(t.clone());
         }
-        for (s, t) in &w.impls {
-            if s == "*" && !out.contains(t) && (!only_common || !w.lib || matches!(t.as_str(), "ToString" | "Into" | "TryInto" | "ToOwned" | "Borrow" | "BorrowMut")) {
-                out.push(t.clone());
-            }
-        }
-    }
+    });
     out
 }
 
@@ -4843,12 +4883,21 @@ mod tests {
             let mut f = FileIndex::new("struct X; impl X { fn run() {} }".into(), vec![]);
             f.krate = i % 3;
             f.in_src = i % 5 == 0;
+            f.impls = vec![("B".into(), format!("B{i}")), ("A".into(), format!("A{i}")), ("*".into(), format!("Any{i}"))];
             f
         }).collect();
         let ws: Vec<_> = files.iter().collect();
         let find = |i, name| named(&ws, i, name).iter().map(|(j, d)| (*j, d.start)).collect::<Vec<_>>();
         let mut lookups = Lookups::default();
         for i in [0, 1, 2, 4, 21] {
+            let traits = || {
+                let mut names = vec![];
+                for_impls(&ws, i, &["A", "B", "A", "missing"], |_, name| names.push(name.clone()));
+                (names, blanket_traits(&ws, i, false))
+            };
+            let expected = traits();
+            assert!(!expected.0.is_empty() && expected.0.len() < files.len() * 2);
+            assert_eq!(lookups.query(traits), expected);
             for name in ["X", "run", "missing"] {
                 clear_memo();
                 let expected = find(i, name);

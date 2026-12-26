@@ -90,6 +90,8 @@ type Tok = (u8, usize, usize);
 struct Scan<'a> {
     s: &'a [u8],
     t: &'a [Tok],
+    braces: Vec<usize>,
+    statements: Vec<usize>,
 }
 
 impl Scan<'_> {
@@ -110,6 +112,9 @@ impl Scan<'_> {
     /// If unclosed, up to before the next item that starts at a line start (no indentation) (end - 1 if none)
     fn close(&self, k: usize, end: usize) -> usize {
         let brace = self.sym(k, b'{');
+        if brace && self.braces[k] < end {
+            return self.braces[k];
+        }
         let mut d = 0i32;
         let mut j = k;
         while j < end {
@@ -204,30 +209,29 @@ impl Scan<'_> {
     /// Items inside a fn body (tokens a..end): the ones with a keyword at the start of a statement (after `{` / `}` / `;` / an attribute's `]`)
     fn nested_items(&self, a: usize, end: usize) -> Vec<Symbol> {
         let mut out = vec![];
-        let mut j = a;
-        while j < end {
-            let at_stmt = j == a || self.sym(j - 1, b'{') || self.sym(j - 1, b'}') || self.sym(j - 1, b';') || self.sym(j - 1, b']');
-            let item = self.ident(j)
-                && at_stmt
-                && match self.text(j) {
-                    b"fn" | b"struct" | b"enum" | b"union" | b"trait" | b"mod" | b"type" => self.ident(j + 1),
-                    b"impl" => true,
-                    b"const" | b"static" => self.ident(j + 1) && !self.is(j + 1, b"fn") || self.is(j + 1, b"fn"),
-                    b"macro_rules" => self.sym(j + 1, b'!'),
-                    b"pub" | b"unsafe" | b"async" | b"extern" => true,
-                    _ => false,
-                }
-                // (A lifetime like `'static` is, lexically, an identifier after `'`)
-                && !(self.t[j].1 >= 1 && self.s[self.t[j].1 - 1] == b'\'');
-            if !item {
-                j += 1;
-                continue;
+        // The body starts just after an opening brace. Skip tokens
+        // that cannot start a statement, including inside nested blocks.
+        let start = self.statements.partition_point(|&j| j < a);
+        let mut next = a;
+        for &j in &self.statements[start..] {
+            if j >= end { break; }
+            if j < next { continue; }
+            let item = match self.text(j) {
+                b"fn" | b"struct" | b"enum" | b"union" | b"trait" | b"mod" | b"type" => self.ident(j + 1),
+                b"impl" => true,
+                b"const" | b"static" => self.ident(j + 1) && !self.is(j + 1, b"fn") || self.is(j + 1, b"fn"),
+                b"macro_rules" => self.sym(j + 1, b'!'),
+                b"pub" | b"unsafe" | b"async" | b"extern" => true,
+                _ => false,
             }
+            // (A lifetime like `'static` is, lexically, an identifier after `'`)
+            && !(self.t[j].1 >= 1 && self.s[self.t[j].1 - 1] == b'\'');
+            if !item { continue; }
             let n = out.len();
             let e = self.item_end(j, end, !matches!(self.text(j), b"const" | b"static" | b"type"));
             self.items(j, (e + 1).min(end), false, &mut out);
             // (For blocks that were not items, like `unsafe { .. }` / `async move { .. }`, look inside too)
-            j = if out.len() > n { e + 1 } else { j + 1 };
+            if out.len() > n { next = e + 1; }
         }
         out
     }
@@ -684,7 +688,27 @@ pub fn document_symbols(src: &str) -> Vec<Symbol> {
 }
 
 pub(crate) fn scan(src: &str, t: &[Tok]) -> Vec<Symbol> {
-    let sc = Scan { s: src.as_bytes(), t };
+    // The outer module, an impl, its methods and their nested items
+    // otherwise walk the same function bodies repeatedly. Match braces
+    // independently of parentheses, just as close() does on incomplete code.
+    let s = src.as_bytes();
+    let mut braces = vec![usize::MAX; t.len()];
+    let mut stack = vec![];
+    let mut statements = vec![];
+    for (i, &(kind, at, _)) in t.iter().enumerate() {
+        if kind != 1 { continue; }
+        let c = s[at];
+        match c {
+            b'{' => stack.push(i),
+            b'}' => if let Some(open) = stack.pop() { braces[open] = i; },
+            b';' | b']' => {}
+            _ => continue,
+        }
+        if t.get(i + 1).is_some_and(|t| t.0 == 0) {
+            statements.push(i + 1);
+        }
+    }
+    let sc = Scan { s, t, braces, statements };
     let mut out = vec![];
     let n = sc.t.len();
     sc.items(0, n, false, &mut out);
@@ -780,6 +804,21 @@ mod tests {
 
     fn names(v: &[Symbol]) -> Vec<String> {
         v.iter().map(|s| format!("{:?} {}", s.kind, s.name)).collect()
+    }
+
+    #[test]
+    fn nested_symbols_ignore_literal_braces_and_recover_after_unclosed_parens() {
+        let src = r#"fn outer() {
+            let s = "} fn fake() {";
+            fn first() { fn child() {} }
+            #[inline] fn second() { incomplete( }
+            if false { struct Inner; }
+        }
+        fn after() {}"#;
+        let items = document_symbols(src);
+        assert_eq!(names(&items), ["Function outer", "Function after"]);
+        assert_eq!(names(&items[0].children), ["Function first", "Function second", "Struct Inner"]);
+        assert_eq!(names(&items[0].children[0].children), ["Function child"]);
     }
 
     #[test]
