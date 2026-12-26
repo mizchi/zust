@@ -1928,22 +1928,28 @@ pub fn shadowed_defs<'a>(user_src: &'a str, items: &[SrcItem]) -> Vec<&'a str> {
 /// finds in each part, the dependencies' kept by their text, put together as the scan of the whole finds them
 pub(crate) fn shadowed_defs_by_part<'a>(user_src: &'a str, items: &[SrcItem], deps: &mut crate::front::DepMemo) -> Vec<&'a str> {
     let Some((a, z)) = deps.range(user_src) else { return shadowed_defs(user_src, items) };
-    let key = {
+    let mut names_b = vec![];
+    let mut constants_b = vec![];
+    let Some(ranges) = deps.interfaces(user_src, a, z) else { return shadowed_defs(user_src, items) };
+    for (from, to, _) in ranges {
         let mut h = crate::key::KeyHasher::new();
         h.add("front: shadowed definitions 2");
-        h.add(&crate::key::text_key(user_src[a..z].as_bytes()));
-        h.finish()
-    };
-    let kept = deps.get_or(key, || {
-        let (names, constants) = shadowed_defs_in(user_src, items, a, z);
-        Some(format!("{}\t{}", names.join("\n"), constants.join("\n")).into_bytes())
-    });
-    let part = kept.as_deref().and_then(|b| {
-        let (names, constants) = std::str::from_utf8(b).ok()?.split_once('\t')?;
-        let read = |t: &str| t.split('\n').filter(|w| !w.is_empty()).map(shadowable_static).collect::<Option<Vec<&'static str>>>();
-        Some((read(names)?, read(constants)?))
-    });
-    let Some((names_b, constants_b)) = part else { return shadowed_defs(user_src, items) };
+        h.add(&crate::key::text_key(user_src[from..to].as_bytes()));
+        let kept = deps.get_or(h.finish(), || {
+            let lo = items.partition_point(|i| i.start < from);
+            let hi = items.partition_point(|i| i.start < to);
+            let (names, constants) = shadowed_defs_in(user_src, &items[lo..hi], from, to);
+            Some(format!("{}\t{}", names.join("\n"), constants.join("\n")).into_bytes())
+        });
+        let part = kept.as_deref().and_then(|b| {
+            let (names, constants) = std::str::from_utf8(b).ok()?.split_once('\t')?;
+            let read = |t: &str| t.split('\n').filter(|w| !w.is_empty()).map(shadowable_static).collect::<Option<Vec<&'static str>>>();
+            Some((read(names)?, read(constants)?))
+        });
+        let Some((names, constants)) = part else { return shadowed_defs(user_src, items) };
+        names_b.extend(names);
+        constants_b.extend(constants);
+    }
     let (names_a, constants_a) = shadowed_defs_in(user_src, items, 0, a);
     // (the text after the part: its names kept by its text too, when it is long (DepMemo::tail_key))
     let tail = deps.tail_key(user_src, z).and_then(|t| {
@@ -2357,12 +2363,17 @@ fn part_key(what: &str, parts: &[&str]) -> crate::key::Key {
 /// those of the text after them too when it is long (DepMemo::tail_key: the items preprocessing hoisted)
 fn shadow_reps_by_part(user_src: &str, defined: &[&str], orig: &str, crates: &[String], deps: &mut crate::front::DepMemo, (a, z): (usize, usize)) -> Option<Vec<(usize, usize, String)>> {
     let (oa, oz) = deps.range(orig)?;
+    let ranges = deps.interfaces(user_src, a, z)?;
     let tail = deps.tail_key(user_src, z);
     let mut aliases: Vec<String> = vec![];
     if user_src.contains("use") {
         let uses = |t: &str| std_module_uses(t, &crate::lexer::tokenize_shared(t.as_bytes())).into_iter().map(str::to_string).collect::<Vec<_>>();
-        let part = &user_src[a..z];
-        let uses_b = names_of(&deps.get_or(part_key("front: std module uses", &[part]), || Some(names_bytes(&uses(part))))?)?;
+        let mut uses_b = vec![];
+        for &(from, to, _) in &ranges {
+            let part = &user_src[from..to];
+            let key = part_key("front: std module uses", &[part]);
+            uses_b.extend(names_of(&deps.get_or(key, || Some(names_bytes(&uses(part))))?)?);
+        }
         let uses_c = match &tail {
             Some(k) => names_of(&deps.get_or(kept_key("front: std module uses after the part", k, b""), || Some(names_bytes(&uses(&user_src[z..]))))?)?,
             None => uses(&user_src[z..]),
@@ -2373,9 +2384,13 @@ fn shadow_reps_by_part(user_src: &str, defined: &[&str], orig: &str, crates: &[S
             }
         }
         if !aliases.is_empty() {
-            let opart = &orig[oa..oz];
             let crates_key = crates.join("\n");
-            let own_b = names_of(&deps.get_or(part_key("front: own modules", &[opart, &crates_key]), || Some(names_bytes(&own_modules(opart, crates))))?)?;
+            let mut own_b = vec![];
+            for (from, to, _) in deps.interfaces(orig, oa, oz)? {
+                let opart = &orig[from..to];
+                let key = part_key("front: own modules", &[opart, &crates_key]);
+                own_b.extend(names_of(&deps.get_or(key, || Some(names_bytes(&own_modules(opart, crates))))?)?);
+            }
             let own_c = match deps.tail_key(orig, oz) {
                 Some(k) => names_of(&deps.get_or(kept_key("front: own modules after the part", &k, crates_key.as_bytes()), || {
                     Some(names_bytes(&own_modules(&orig[oz..], crates)))
@@ -2387,12 +2402,16 @@ fn shadow_reps_by_part(user_src: &str, defined: &[&str], orig: &str, crates: &[S
         }
     }
     let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
-    let part = &user_src[a..z];
+    // A replacement depends on aliases and shadowing in every module.
+    // Compute those globally before reading any per-interface replacements.
     let (defined_key, aliases_key) = (defined.join("\n"), aliases.join("\n"));
-    let key = part_key("front: std paths to shadowed names", &[part, &defined_key, &aliases_key]);
-    let kept = deps.get_or(key, || reps_bytes(&shadow_reps(part, defined, &alias_refs)))?;
     let mut reps = shadow_reps(&user_src[..a], defined, &alias_refs);
-    reps.extend(reps_of(&kept, a)?);
+    for (from, to, _) in ranges {
+        let part = &user_src[from..to];
+        let key = part_key("front: std paths to shadowed names", &[part, &defined_key, &aliases_key]);
+        let kept = deps.get_or(key, || reps_bytes(&shadow_reps(part, defined, &alias_refs)))?;
+        reps.extend(reps_of(&kept, from)?);
+    }
     match &tail {
         Some(k) => {
             let extra = [defined_key.as_bytes(), b"\0", aliases_key.as_bytes()].concat();
@@ -8658,4 +8677,25 @@ fn shadowed_paths_ignore_comments_literals_and_non_root_aliases() {
     let found = shadow_reps(src, &["Duration", "Instant"], &["time"]);
     let fields: Vec<_> = found.iter().map(|(start, end, _)| &src[*start..*end]).collect();
     assert_eq!(fields, ["Duration", "Instant", "time::Duration", "::std::time::Duration"]);
+}
+
+#[cfg(test)]
+#[test]
+fn shadowed_paths_keep_global_aliases_across_dependency_edits() {
+    let mut deps = crate::front::DepMemo { on: true, own_lines: 1, ..Default::default() };
+    let mut seen = vec![];
+    for first in ["use std::time;\n", "use std::time;\nstruct Other;\n", "use std::io;\n", "use std::time;\nmod time {}\n"] {
+        let src = format!("fn main() {{}}\n{first}struct Duration;\nfn f(t: time::Duration, u: std::time::Duration) {{}}\n");
+        deps.newlines = src.lines().count();
+        deps.dependency_ends = vec![deps.newlines - 2, deps.newlines];
+        let items = crate::lexer::split(&src).unwrap();
+        let names = shadowed_defs_by_part(&src, &items, &mut deps);
+        assert_eq!(names, shadowed_defs(&src, &items));
+        assert!(names.contains(&"Duration"));
+        let expected = std_paths_to_shadowed(&src, &names, &src, &[]);
+        let got = std_paths_to_shadowed_in(&src, &names, &src, &[], None, &mut deps);
+        assert_eq!(got, expected);
+        seen.push(got.unwrap().contains("t: time::Duration"));
+    }
+    assert_eq!(seen, [false, false, true, true]);
 }

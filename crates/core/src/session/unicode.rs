@@ -5,7 +5,9 @@ use unicode_normalization::UnicodeNormalization;
 use unicode_security::general_security_profile::IdentifierType;
 use unicode_security::{GeneralSecurityProfile, is_potential_mixed_script_confusable_char, mixed_script::AugmentedScriptSet, skeleton};
 
-pub(super) fn prepare(src: &str, externs: &mut [(usize, String)]) -> Result<Option<String>, String> {
+pub(super) fn prepare(
+    src: &str, externs: &mut [(usize, String)], deps: &mut crate::front::DepMemo, own_lines: usize,
+) -> Result<Option<String>, String> {
     // Active extern crate items removed during configuration are recorded separately from the source.
     for (at, item) in externs.iter() {
         if !item.is_ascii() {
@@ -16,7 +18,7 @@ pub(super) fn prepare(src: &str, externs: &mut [(usize, String)]) -> Result<Opti
             }
         }
     }
-    if src.is_ascii() {
+    if src.is_ascii() || deps.ascii_identifiers(src, own_lines) {
         return Ok(None);
     }
     let deny = |name: &str| (src.contains(name) || src.contains("warnings"))

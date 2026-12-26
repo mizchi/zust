@@ -2342,7 +2342,7 @@ impl Session {
                 }
             }
         }
-        let normalized = unicode::prepare(src0, &mut externs)?;
+        let normalized = unicode::prepare(src0, &mut externs, &mut self.sel.deps, self.ctx.own_lines as usize)?;
         let src0 = normalized.as_deref().unwrap_or(src0);
         // Without either marker, neither attribute nor macro scans can match.
         let marked = memchr::memchr2(b'#', b'!', src0.as_bytes()).is_some();
@@ -2393,6 +2393,18 @@ impl Session {
         // (a workspace crate's source: its own lines, then its dependencies' (FrontMemo::deps))
         self.sel.deps.own_lines = self.ctx.own_lines as usize;
         self.sel.deps.newlines = if self.sel.deps.on { crate::newlines::count(src0.as_bytes()) } else { 0 };
+        self.sel.deps.dependency_ends.clear();
+        if self.sel.deps.active() {
+            let mut next = self.sel.deps.own_lines + 1;
+            for &(start, end, ..) in &self.ctx.dep_ranges {
+                if start as usize != next || end <= start {
+                    self.sel.deps.dependency_ends.clear();
+                    break;
+                }
+                self.sel.deps.dependency_ends.push(end as usize - 1);
+                next = end as usize;
+            }
+        }
         let prepared = with_prelude_with_spans(src0, &crates, &mut fix, Some(&cfg), &mut self.sel, macro_spans.as_mut());
         // (ws_source's word for this source only)
         self.sel.prep.expanded = false;
