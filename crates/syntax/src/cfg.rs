@@ -978,13 +978,34 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
         // `cfg!(p)` → `true` / `false`
         if ti == b"cfg" && t(i + 1) == b"!" && is_open(t(i + 2)) {
             let close = matching(s, toks, i + 2);
+            // A path can name a different macro (e.g. rustversion::cfg!).
+            // Its tokens belong to that macro, including any nested cfg!.
+            let start = if i >= 2 && t(i - 2) == b":" && t(i - 1) == b":" {
+                if i < 3 || !matches!(t(i - 3), b"std" | b"core") {
+                    i = close + 1;
+                    continue;
+                }
+                if i >= 5 && t(i - 5) == b":" && t(i - 4) == b":" {
+                    if i >= 6 && toks[i - 6].0 == 0
+                        && (!crate::lexer::is_keyword(t(i - 6)) || matches!(t(i - 6), b"crate" | b"self" | b"super" | b"Self"))
+                    {
+                        i = close + 1;
+                        continue;
+                    }
+                    i - 5
+                } else {
+                    i - 3
+                }
+            } else {
+                i
+            };
             // (`cfg!(version(..))` is unstable: left for acg, which says so (E0658))
             if (i + 3..close).any(|k| t(k) == b"version" && t(k + 1) == b"(") {
                 i = close + 1;
                 continue;
             }
             let (v, _) = eval(s, toks, i + 3, c);
-            let (a, b) = (toks[i].1, toks[close].2);
+            let (a, b) = (toks[start].1, toks[close].2);
             blank(&mut out, a, b);
             let w: &[u8] = if v { b"true" } else { b"false" };
             if b - a >= w.len() {
@@ -1283,6 +1304,17 @@ mod tests {
         let o = strip(src, &c).unwrap_or_else(|| src.to_string());
         assert_eq!(o.len(), src.len());
         o.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn qualified_cfg_respects_the_macro_owner() {
+        for call in ["rustversion::cfg!(nightly)", "other :: cfg!{cfg!(all())}", "::other::cfg![x]", "lib::std::cfg!(test)", "self::core::cfg!(test)"] {
+            assert_eq!(run(call, &[]), call);
+        }
+        assert_eq!(run("return ::core::cfg!(all())", &[]), "return true");
+        for call in ["cfg!(all())", "std::cfg!(all())", "::core::cfg!(all())"] {
+            assert_eq!(run(call, &[]), "true");
+        }
     }
 
     #[test]
