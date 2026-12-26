@@ -27442,3 +27442,42 @@ fn variance_after_a_concrete_cycle_and_tuple_fields() {
     assert_eq!(check(src), vec![]);
     one_error(&src.replace(", &'a u32", ", *mut &'a u32"), 4);
 }
+
+#[test]
+fn recursive_variance_shares_descendants_across_back_edges() {
+    // Every definition reads the provisional root and the next one.
+    // Restarting each child for its parent's next round grows exponentially.
+    for (pointer, invariant) in [("const", false), ("mut", true)] {
+        let mut source = String::new();
+        for i in 0..28 {
+            let next = (i + 1) % 28;
+            let kind = if next == 0 { pointer } else { "const" };
+            source.push_str(&format!(
+                "struct Link{i}<'a> {{ head: *const Link0<'a>, next: *const Link{next}<'a>, value: *{kind} &'a u8 }}\n"
+            ));
+        }
+        source.push_str("fn shrink<'a, 'b: 'a>(x: Link0<'b>) -> Link0<'a> {\n    x\n}\nfn main() {}\n");
+        if invariant {
+            one_error(&source, 30);
+        } else {
+            assert_eq!(check(&source), vec![]);
+        }
+    }
+}
+
+#[test]
+fn recursive_variance_propagates_through_all_rotated_lifetime_slots() {
+    // Only the first lifetime is used directly. The mutable pointer
+    // forces invariance through more than sixteen substitutions.
+    let names = (0..20).map(|i| format!("'a{i}")).collect::<Vec<_>>();
+    let mut shifted = names.clone();
+    shifted.rotate_left(1);
+    let mut input = vec!["'x"; names.len()];
+    input[19] = "'y";
+    let source = format!(
+        "struct Shift<{}> {{ head: *mut &'a0 u8, next: *const Shift<{}> }}\n\
+         fn shrink<'x, 'y: 'x>(v: Shift<{}>) -> Shift<{}> {{\n    v\n}}\nfn main() {{}}\n",
+        names.join(","), shifted.join(","), input.join(","), vec!["'x"; names.len()].join(",")
+    );
+    one_error(&source, 3);
+}
