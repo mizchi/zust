@@ -21939,7 +21939,9 @@ impl Cx<'_> {
         // (only a slice, array or `str` written as such: no other `<T>::m` is resolved here)
         let builtin = match q {
             crate::parse::Ty::Slice(_) | crate::parse::Ty::Array(..) => true,
-            crate::parse::Ty::Path(None, qp) => matches!(&qp.segs[..], [s] if s.name == "str"),
+            // (or an alias of str's, `OsStr::len(s)` (str_alias_method))
+            crate::parse::Ty::Path(None, qp) => matches!(&qp.segs[..], [s] if s.name == "str"
+                || s.args.is_empty() && p.segs.len() == 1 && self.prog.str_alias_method(&s.name, &p.segs[0].name)),
             _ => false,
         };
         if let ([m], true) = (&p.segs[..], builtin) {

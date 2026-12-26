@@ -8301,6 +8301,16 @@ impl Cx<'_> {
                 let n = p.segs.len();
                 if p.segs[n - 1].name == "BITS" { Some(Ty::U32) } else { Ty::from_suffix(&p.segs[n - 2].name) }
             }
+            // (and a C type's, `c_int::MAX` of a `use core::ffi::c_int;`, the integer's: the receiver of
+            // `i32::count_ones(c_int::MAX)`)
+            Expr::Path(None, p)
+                if p.segs.len() == 2 && matches!(p.segs[1].name.as_str(), "MAX" | "MIN" | "BITS") && p.segs[0].name.starts_with("c_")
+                    && p.segs[0].args.is_empty() && !self.prog.struct_index.contains_key(&p.segs[0].name)
+                    && !self.prog.aliases.contains_key(&p.segs[0].name)
+                    && crate::ast_types::ffi_alias(&p.segs[0].name).is_some_and(|t| t.is_int()) =>
+            {
+                if p.segs[1].name == "BITS" { Some(Ty::U32) } else { crate::ast_types::ffi_alias(&p.segs[0].name) }
+            }
             Expr::Path(None, p) if p.segs.len() == 2 && let Some(ci) = self.const_of(e) => {
                 // The written owner can supply the type and const parameters of the value.
                 self.generic_const_inst(e, ci, None)

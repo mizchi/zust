@@ -22896,3 +22896,36 @@ fn deref_coercion_borrows_returned_fail_where_rustc_does() {
         assert!(diagnostics.len() == 1 && diagnostics[0].msg.contains("E0515") && diagnostics[0].msg.contains(name), "{source}\n{diagnostics:?}");
     }
 }
+
+#[test]
+fn os_string_ext_of_a_module_a_macro_declares() {
+    // (hostname's `cfg_if! { if #[cfg(unix)] { mod nix; use crate::nix as sys; } .. }`: the module's file imports
+    // OsStringExt, and its `OsString::from_vec` is not an error. Without the import, in the crate's root, it is
+    // rustc's E0599)
+    let dir = std::env::temp_dir().join(format!("zust-macro-mod-ext-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let nix = "use std::ffi::OsString;\nuse std::os::unix::ffi::OsStringExt;\npub fn get() -> OsString {\n    let bytes = vec![104u8, 105];\n    OsString::from_vec(bytes)\n}\n";
+    std::fs::write(dir.join("nix.rs"), nix).unwrap();
+    std::fs::write(dir.join("other.rs"), "pub fn get() -> std::ffi::OsString { std::ffi::OsString::new() }\n").unwrap();
+    let cfg_if = "macro_rules! cfg_if {\n    (if #[cfg($m:meta)] { $($i:item)* } else { $($e:item)* }) => {\n        #[cfg($m)] cfg_if! { @items $($i)* }\n        #[cfg(not($m))] cfg_if! { @items $($e)* }\n    };\n    (@items $($i:item)*) => { $($i)* };\n}\n";
+    let main = "fn main() {\n    let s: OsString = sys::get();\n    println!(\"{:?}\", s);\n}\n";
+    let pick = "macro_rules! pick {\n    ($($i:item)*) => { $($i)* };\n}\n";
+    let cases = [
+        format!("use std::ffi::OsString;\n{pick}pick! {{\n    mod nix;\n    use crate::nix as sys;\n}}\n{main}"),
+        format!("use std::ffi::OsString;\n{cfg_if}cfg_if! {{\n    if #[cfg(unix)] {{\n        mod nix;\n        use crate::nix as sys;\n    }} else {{\n        mod other;\n        use crate::other as sys;\n    }}\n}}\n{main}"),
+    ];
+    for (i, src) in cases.iter().enumerate() {
+        let f = dir.join(format!("c{i}.rs"));
+        std::fs::write(&f, src).unwrap();
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("check").arg(&f).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{src}\n{err}");
+    }
+    let f = dir.join("c2.rs");
+    let src = format!("use std::ffi::OsString;\n{pick}pick! {{\n    mod nix;\n}}\nfn main() {{\n    let s: OsString = nix::get();\n    let t = OsString::from_vec(vec![1u8]);\n    println!(\"{{:?}} {{:?}}\", s, t);\n}}\n");
+    std::fs::write(&f, &src).unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("check").arg(&f).output().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(err.contains(":10:") && err.contains("no associated function named `from_vec` found for `OsString`"), "{src}\n{err}");
+}

@@ -4084,10 +4084,13 @@ impl Parser<'_> {
                     if let (Ty::Path(None, qp), true) = (&q, had_as.is_none()) {
                         // A bare nominal type on a call uses type-position defaults.
                         // Keep the older constant-path lowering for a standalone value.
+                        // (a C type's name is a number's, as a primitive's is: `<c_int>::max_value()` (wait-timeout)
+                        // is `c_int::max_value()`)
+                        let number = |n: &str| crate::types::Ty::prim(n).is_some() || crate::ast_types::ffi_alias(n).is_some();
                         if !qp.global && qp.segs.len() == 1 && !path.segs.is_empty()
                             && !(qp.segs[0].args.is_empty()
                                 && (matches!(path.segs.as_slice(), [seg] if seg.name == "default")
-                                    || self.is_open("(") && crate::types::Ty::prim(&qp.segs[0].name).is_none()))
+                                    || self.is_open("(") && !number(&qp.segs[0].name)))
                         {
                             let mut segs = qp.segs.clone();
                             segs.extend(path.segs);

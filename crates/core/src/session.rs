@@ -5178,7 +5178,22 @@ impl Session {
         if prog.os_string_into_vec.is_some() {
             let scopes = self.use_scopes_by_part(src0, src0_toks.as_deref(), dep_part_of(), ImportScan::Lexical("os_string_ext scopes", lexer::os_string_ext_scopes));
             if scopes.iter().any(|&(_, _, mask)| mask != 0) {
-                prog.os_string_ext_scopes = scopes;
+                // (in the prepared source's columns, which os_string_ext_at reads an item's in (item_columns): renaming
+                // moves a line's tokens, which matters where a scope starts or ends within a line, as a macro's
+                // expansion of a module on one line (hostname's `cfg_if! { if #[cfg(unix)] { mod nix; .. } }`),
+                // the written scopes lowered as binding_levels' are)
+                let colfix = &self.ctx.map.colfix;
+                let lowered = |(line, col): (u32, u32)| {
+                    let shift = colfix.iter().rev().find_map(|&(row, end, delta)| {
+                        (row == line && i64::from(end) - i64::from(delta) < i64::from(col)).then_some(delta)
+                    }).unwrap_or(0);
+                    (line, col.saturating_add_signed(shift))
+                };
+                prog.os_string_ext_scopes = if colfix.is_empty() {
+                    scopes
+                } else {
+                    scopes.into_iter().map(|(lo, hi, visible)| (lowered(lo), lowered(hi), visible)).collect()
+                };
                 prog.os_string_ext_hoists.clone_from(&marks);
                 prog.os_string_ext_item_cols.clone_from(&item_cols);
             }
@@ -5223,6 +5238,40 @@ impl Session {
             && let Some(err) = written_syntax::expanded_module_error(own, expanded, self.edition())
         {
             return Err(err);
+        }
+        // (an import of OsStringExt in a module that a macro's expansion declares, `cfg_if! { if #[cfg(unix)] { mod nix;
+        // } }` of a module file that imports it (hostname): the scopes read from the written source do not hold the
+        // module's items where os_string_ext_at finds them, on the macro's line. Read in the expanded source, an item
+        // that starts in a scope of the import has it throughout, at the lines and columns os_string_ext_at gives it)
+        if prog.os_string_into_vec.is_some() && let (Some(scope), Some(expanded)) = (scope_source, expanded_scopes) && expanded != own {
+            let scopes = lexer::os_string_ext_scopes(expanded, None);
+            if scopes.iter().any(|scope| scope.2 != 0) {
+                let mut newlines = vec![];
+                crate::newlines::each(expanded.as_bytes(), |at| newlines.push(at));
+                let mut visible = vec![];
+                for (item, &column) in items[..user_src].iter().zip(&item_cols) {
+                    let start = scope.original_offset(item.start);
+                    if start >= expanded.len() {
+                        continue;
+                    }
+                    let start = expanded.floor_char_boundary(start);
+                    let row = newlines.partition_point(|&at| at < start);
+                    let base = row.checked_sub(1).map_or(0, |r| newlines[r] + 1);
+                    let at = (row as u32 + 1, expanded[base..start].chars().count() as u32);
+                    if scopes.iter().rev().find(|&&(lo, hi, _)| lo <= at && at < hi).is_some_and(|scope| scope.2 != 0) {
+                        let line = crate::prep::hoisted_at(&marks, item.line).unwrap_or(item.line) as u32;
+                        let lines = lexer::count_newlines(&src.as_bytes()[item.start..item.end]) as u32;
+                        visible.push(((line, column), (line + lines, u32::MAX), 1));
+                    }
+                }
+                if !visible.is_empty() {
+                    if prog.os_string_ext_scopes.is_empty() {
+                        prog.os_string_ext_hoists.clone_from(&marks);
+                        prog.os_string_ext_item_cols.clone_from(&item_cols);
+                    }
+                    prog.os_string_ext_scopes.extend(visible);
+                }
+            }
         }
         // (and where a module may import std's Deref that another does not, for std_deref_hidden)
         if scoped_io_methods || (has_mod_word || own_lines != 0) && (src0.contains("trait") || own.contains("Deref")) {
