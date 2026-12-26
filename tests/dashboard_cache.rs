@@ -85,6 +85,38 @@ fn large_file_decimal_edits_match_full_preparation() {
 }
 
 #[test]
+fn standalone_check_reuses_layouts_and_rechecks_changed_code() {
+    let dir = scratch("check-layout");
+    let padding = "// padding\n".repeat(6400);
+    let run = |field: &str, body: &str, valid| {
+        let source = format!("{padding}struct S {{ v: {field} }}\nfn take(s: &S) -> u32 {{\n{body}\n}}\nfn main() {{}}\n");
+        fs::write(dir.join("lib.rs"), source).unwrap();
+        let clean = cli(&dir, &["check", "--no-cache", "lib.rs"]);
+        let cached = cli(&dir, &["check", "lib.rs"]);
+        assert_eq!(clean.status.success(), valid, "{}", String::from_utf8_lossy(&clean.stderr));
+        assert_eq!(clean.status, cached.status);
+        assert_eq!(clean.stderr, cached.stderr);
+    };
+    run("u32", "s.v", true);
+    let layout = fs::read_dir(dir.join("cache/zust/check")).unwrap().flatten()
+        .map(|f| f.path()).find(|p| p.extension().is_some_and(|e| e == "prog")).unwrap();
+    fs::File::open(&layout).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
+    run("u32", "if s.v == 0 { return 1; }\ns.v", true);
+    assert_eq!(fs::metadata(&layout).unwrap().modified().unwrap(), std::time::UNIX_EPOCH);
+    run("u32", "false", false);
+    run("bool", "s.v", false);
+    run("bool", "if s.v { 1 } else { 2 }", true);
+    let mut saved = fs::read(&layout).unwrap();
+    *saved.last_mut().unwrap() ^= 1;
+    fs::write(&layout, saved).unwrap();
+    run("bool", "s.v", false);
+    fs::write(&layout, "unrelated").unwrap();
+    run("bool", "0", true);
+    assert_eq!(fs::read_to_string(&layout).unwrap(), "unrelated");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn standalone_layouts_recheck_bodies_and_validate_saved_bytes() {
     let dir = scratch("layout-edits");
     let prefix = "// padding\n".repeat(6500);

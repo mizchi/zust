@@ -4933,11 +4933,7 @@ impl Session {
                 _ => e,
             }
         });
-        self.prog_path = None;
-        self.prog_used = None;
-        if let Some((path, key, prog)) = self.prog_write.take() {
-            let _ = crate::fsw::write(&path, encode_program(key, &prog));
-        }
+        self.finish_standalone_program();
         self.drop_ctx();
         self.finish_writes();
         self.last_map = Some(map);
