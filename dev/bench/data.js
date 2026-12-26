@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798306917843,
+  "lastUpdate": 1798306929363,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -626750,6 +626750,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/c5d48182f8c1c5159bbfcc932302d6e93772afdc"
         },
         "date": 1798305008538,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "87eb3b3d86795d21e0b7b79a667bc0fa3365eda2",
+          "message": "Reuse checks across worker counts and relink resized integer operands (#2872)\n\n* Reuse checks across worker counts and relink resized integer operands\n\n* Reject changed line counts before decoding a literal edit",
+          "timestamp": "2026-12-27T02:09:13+09:00",
+          "tree_id": "dbbc6077a3b9d218f6483dccaa0d38e8b152eae0",
+          "url": "https://github.com/mizchi/zust/commit/87eb3b3d86795d21e0b7b79a667bc0fa3365eda2"
+        },
+        "date": 1798306927475,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
