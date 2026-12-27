@@ -3740,8 +3740,8 @@ impl Cx<'_> {
                         }
                     }
                     Some(Ty::U8)
-                } else if self.prog.target.is_wasm()
-                    && cast_target.is_some_and(|ty| matches!(ty, Ty::Ptr(_, pointee) if !pointee.is_unsized()))
+                } else if cast_target.is_some_and(|ty| matches!(ty, Ty::Ptr(_, pointee) if !pointee.is_unsized())
+                    || matches!(ty, Ty::Usize | Ty::Isize))
                     && self.fn_item(strip_paren(x)).is_some()
                 {
                     cast_target
