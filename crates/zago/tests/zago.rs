@@ -1415,6 +1415,12 @@ fn cold_single_worker_can_overlap_independent_target_libraries() {
     check_target_overlap("single-worker-target-libraries", &["left"]);
 }
 
+#[test]
+fn cold_target_outnumbers_slots_with_worker_stubs() {
+    // Four worker stubs and the application share four target jobs.
+    check_target_overlap("worker-stub-refill", &["first", "second", "third", "fourth"]);
+}
+
 fn check_target_overlap(name: &str, workers: &[&str]) {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) { return; }
     let project = Scratch::new(name);

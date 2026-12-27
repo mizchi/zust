@@ -7580,7 +7580,11 @@ impl Session {
             // For short builds, let the second batch inherit the entire first
             // batch's cache. With more work, refill slots as workers finish.
             // Keep result slots in their original order for diagnostics.
-            let refill = pipelined || stale.len() > par.saturating_mul(2);
+            // A proc-macro crate here is just a stub. Its worker has
+            // already been built. Let the next crate use that slot as
+            // soon as the stub finishes, even in a short second batch.
+            let refill = pipelined || stale.len() > par.saturating_mul(2)
+                || stale.len() > par && stale.iter().any(|(i, _)| crates[*i].proc_macro.is_some());
             let mut builds = 0..stale.len();
             let mut kids = Vec::new();
             let mut failed = None;
