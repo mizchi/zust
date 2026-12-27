@@ -879,7 +879,30 @@ impl Cx<'_> {
                 }
                 // (and `a op= b` by a bound with the right side, `T: MulAssign<u8>` (moxcms' Rgb<T>): `a.mul_assign(b)`;
                 // not of a right side of the left's own type, which `T: MulAssign` may give as well)
-                if bs.iter().any(|b| rhs_arg(b) || super_rhs(prog, b, &rhs_arg, 0)) && (!assign || self.peek(right).is_some_and(|r| r != lt)) {
+                // (or a bound that names the operator's trait itself for the left's own type, `T: Add<Output = T>` with
+                // `a + b` of two T: its method too, which the placeholder's bounds give; the numeric path has no
+                // operator for a placeholder, and the instance was not checked (`c + a` of a moved a, E0382))
+                let direct = |b: &String| {
+                    let n = b.split('<').next().unwrap_or(b).trim();
+                    n.rsplit("::").next().unwrap_or(n) == want && !b.contains("for<")
+                };
+                // (the compound assignments' traits the prelude does not declare, so that the call would find no method:
+                // `a += b` moves b and then borrows a mutably, `{ let r = b; let _ = &mut a; }`)
+                if assign && self.user_code && !prog.traits.contains_key(&want) && self.peek(right).is_some_and(|r| {
+                    r == lt && bs.iter().any(direct) || matches!(self.placeholder_bound_targs(sid, &want).as_deref(), Some(&[Some(t)]) if t == r)
+                }) {
+                    let at = expr_start(left);
+                    let bind = |pat, init| crate::parse::Stmt::Let(pat, None, Some(init), None, at);
+                    let stmts = vec![
+                        bind(crate::parse::Pat::Ident(false, false, "__op_rhs".into(), None), right.clone()),
+                        bind(crate::parse::Pat::Wild, Expr::Ref(true, Box::new(paren(left)))),
+                    ];
+                    let ne = self.keep_expr(Expr::Block(None, false, crate::parse::Block { stmts, spos: Default::default() }));
+                    return self.expr(ne, None);
+                }
+                if bs.iter().any(|b| rhs_arg(b) || super_rhs(prog, b, &rhs_arg, 0)) && (!assign || self.peek(right).is_some_and(|r| r != lt))
+                    || self.user_code && bs.iter().any(direct) && self.peek(right) == Some(lt)
+                {
                     let m = if assign { format!("{}_assign", tr.to_ascii_lowercase()) } else { tr.to_ascii_lowercase() };
                     let ne = self.keep_expr(mcall(paren(left), &m, vec![right.clone()]));
                     // (a compound assignment reserves its mutable borrow while the right side is evaluated)

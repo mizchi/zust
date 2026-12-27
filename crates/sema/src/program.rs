@@ -7585,7 +7585,13 @@ impl Program {
                 p.names.push(name.clone());
                 p.item_of.push((!ss.is_extern).then_some(ii as u32));
                 if !ss.preds.is_empty() {
-                    p.fn_preds.insert(p.sigs.len() as u32, ss.preds.clone());
+                    let mut preds = ss.preds.clone();
+                    for (subject, _, _) in &mut preds {
+                        if let Some(projection) = p.projection_of_alias(subject) {
+                            *subject = projection;
+                        }
+                    }
+                    p.fn_preds.insert(p.sigs.len() as u32, preds);
                 }
                 if !ss.hr_outlives.is_empty() && !ss.is_extern {
                     p.hr_outlives.insert(ii as u32, ss.hr_outlives.clone());
@@ -12251,6 +12257,28 @@ impl Program {
                 seen.push(sup.to_string());
                 todo.push(sup.to_string());
             }
+        }
+        None
+    }
+
+    /// The projection a where clause's subject written by a type alias stands for (`Square<X>: Pow<..>` with `type
+    /// Square<A> = <A as Mul>::Output`: `<X as Mul>::Output`), as the clause could have written it: what looks for the
+    /// clauses on a projection reads its form. None where the alias names another type, or leaves out arguments
+    fn projection_of_alias(&self, written: &TySyn) -> Option<TySyn> {
+        let mut found: Option<TySyn> = None;
+        for _ in 0..8 {
+            let t = found.as_ref().unwrap_or(written);
+            let (alias, args) = match t {
+                TySyn::Named(alias) => (alias, &[][..]),
+                TySyn::App(alias, args) => (alias, args.as_slice()),
+                TySyn::Assoc(..) => return found,
+                _ => return None,
+            };
+            let (params, body) = self.aliases.get(alias)?;
+            if params.len() != args.len() {
+                return None;
+            }
+            found = Some(subst_names_syn(body, params, args, 0));
         }
         None
     }

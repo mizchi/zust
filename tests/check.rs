@@ -26172,3 +26172,336 @@ fn main() { let b = Box::new(3u8); println!("{}", b.hello()); }
         }
     }
 }
+
+/// The bodies of generic fns whose parameters have std's bounds are checked with the bounds alone: one that formats a
+/// `T: Display` or `T: Debug`, or adds two values of a `T: Add`, and one that compares or clones its parameters and is
+/// only called with Copy types
+#[test]
+fn bodies_of_generic_fns_that_format_add_and_compare_their_parameters() {
+    let dir = std::env::temp_dir().join(format!("zustc-generic-std-bounds-{}", std::process::id()));
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"use std::fmt::{self, Debug, Display};
+use std::ops::{Add, Mul, Neg, Sub};
+mod g01 {
+use super::*;
+pub fn show<T: Display>(x: &T) -> String { format!("<{}>", x) }
+pub fn show2<T: Debug + Display>(x: T) -> String { let a = format!("{:?}", x); let b = format!("{}", x); a + &b }
+pub fn list<T: Debug>(xs: &[T]) { for x in xs { println!("{:?}", x); } }
+pub fn pair<A: Display, B: Debug>(a: A, b: B) -> String { format!("{a} {b:?}") }
+struct W<T>(T);
+impl<T: Display> Display for W<T> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "[{}]", self.0) } }
+pub fn wrap<T: Display>(t: T) -> String { W(t).to_string() }
+}
+mod g02 {
+use super::*;
+pub fn sum<T: Add<Output = T> + Default + Copy>(xs: &[T]) -> T { let mut s = T::default(); for &x in xs { s = s + x; } s }
+pub fn dot<T: Mul<Output = T> + Add<Output = T> + Copy>(a: (T, T), b: (T, T)) -> T { a.0 * b.0 + a.1 * b.1 }
+pub fn diff<T: Sub<Output = T>>(a: T, b: T) -> T { a - b }
+pub fn twice<T: Add<Output = T> + Clone>(a: T) -> T { a.clone() + a }
+pub fn acc<T: std::ops::AddAssign + Copy>(xs: &[T], mut s: T) -> T { for &x in xs { s += x; } s }
+}
+mod g03 {
+use super::*;
+pub fn join<T: Display>(xs: &[T], sep: &str) -> String { let mut s = String::new(); for (i, x) in xs.iter().enumerate() { if i > 0 { s.push_str(sep); } s += &x.to_string(); } s }
+pub fn maxs<T: PartialOrd + Display + Clone>(xs: &[T]) -> Option<String> { let mut m = xs.first()?.clone(); for x in xs { if *x > m { m = x.clone(); } } Some(format!("{m}")) }
+pub fn log<T: std::fmt::Debug>(t: &T) -> &T { eprintln!("{:?}", t); t }
+pub fn opt<T: Display>(o: Option<T>) -> String { match o { Some(v) => format!("{v}"), None => "-".into() } }
+pub fn res<T: Display, E: std::fmt::Debug>(r: Result<T, E>) -> String { match r { Ok(v) => v.to_string(), Err(e) => format!("{e:?}") } }
+}
+mod g04 {
+use super::*;
+struct Table<T> { rows: Vec<T> }
+impl<T: Display> Table<T> {
+    fn render(&self) -> String { self.rows.iter().map(|r| format!("|{:>5}|", r)).collect::<Vec<_>>().join("\n") }
+    fn first(&self) -> Option<&T> { self.rows.first() }
+    fn print(&self) { for r in &self.rows { println!("{}", r); } }
+}
+impl<T: Display + Clone> Table<T> { fn dup(&self) -> Self { Table { rows: self.rows.iter().cloned().chain(self.rows.iter().cloned()).collect() } } }
+}
+mod g08 {
+use super::*;
+pub fn neg<T: Neg<Output = T>>(a: T) -> T { -a }
+pub fn poly<T: Mul<Output = T> + Add<Output = T> + Copy>(x: T, a: T, b: T, c: T) -> T { a * x * x + b * x + c }
+pub fn lerp<T: Copy + Add<Output = T> + Sub<Output = T> + Mul<Output = T>>(a: T, b: T, t: T) -> T { a + (b - a) * t }
+pub fn sq<T>(x: T) -> T where T: Mul<Output = T> + Copy { x * x }
+}
+mod g09 {
+use super::*;
+pub fn shout<T: Display>(t: T) -> String { let s = t.to_string(); s.to_uppercase() }
+pub fn both<T: Display>(t: T) -> (String, String) { (t.to_string(), format!("{t}")) }
+pub fn keep<T: Display>(t: T) -> T { println!("{}", t); t }
+pub fn moved<T: Display>(t: T) -> Vec<T> { println!("{}", t); vec![t] }
+}
+mod g10 {
+use super::*;
+pub fn concat<T: Add<Output = T>>(a: T, b: T) -> T { a + b }
+pub fn fold<T: Add<Output = T> + Default>(v: Vec<T>) -> T { v.into_iter().fold(T::default(), |a, b| a + b) }
+pub fn chain<T: Add<Output = T>>(a: T, b: T, c: T) -> T { a + b + c }
+pub fn ref_add<T>(a: &T, b: &T) -> T where for<'x> &'x T: Add<&'x T, Output = T> { a + b }
+}
+fn main() {
+    println!("{} {} {}", g01::show(&1), g01::show2("a"), g01::wrap(2.5));
+    println!("{} {} {}", g02::sum(&[1, 2, 3]), g02::dot((1, 2), (3, 4)), g02::twice(4));
+    println!("{} {:?} {}", g03::join(&['a', 'b'], "-"), g03::maxs(&[1, 3, 2]), g03::res::<i32, i32>(Err(3)));
+    println!("{} {} {}", g08::neg(2), g08::lerp(1.0, 3.0, 0.5), g10::ref_add(&1, &2));
+}
+"#, "<1> \"a\"a [2.5]\n6 11 8\na-b Some(\"3\") 3\n-2 2 3\n"),
+        (r#"fn a<T: PartialEq + Clone>(v: &[T]) -> Vec<Vec<T>> { let mut r: Vec<Vec<T>> = vec![]; for x in v { match r.last_mut() { Some(g) if g[0] == *x => g.push(x.clone()), _ => r.push(vec![x.clone()]) } } r }
+fn b<T: PartialOrd>(mut v: Vec<T>) -> Option<T> { let mut m = v.pop()?; while let Some(x) = v.pop() { if x > m { m = x; } } Some(m) }
+fn c<T: PartialOrd>(v: Vec<T>) -> Option<T> { v.into_iter().reduce(|a, b| if a > b { a } else { b }) }
+fn d<T: PartialOrd>(v: Vec<T>) -> Option<T> { v.into_iter().fold(None, |m, x| match m { None => Some(x), Some(y) => Some(if x > y { x } else { y }) }) }
+fn e<T: PartialOrd + Clone>(v: &[T]) -> bool { v.windows(2).all(|w| w[0] <= w[1]) }
+fn f<T: Clone>(x: T, n: usize) -> Vec<T> { let mut v = Vec::new(); for _ in 0..n { v.push(x.clone()); } v.push(x); v }
+fn g<T: PartialEq>(x: Option<T>, y: T) -> bool { x == Some(y) }
+fn h<T: PartialEq>(x: Option<T>, y: T) -> T { match x { Some(z) if z != y => z, _ => y } }
+fn i<T: PartialEq + Clone>(x: &Option<T>, y: &T) -> T { if let Some(z) = x { if z == y { return z.clone(); } } y.clone() }
+fn j<T: Ord>(a: T, b: T, c: T) -> T { a.max(b).max(c) }
+fn k<T: Ord>(a: T, b: T) -> (T, T) { if a <= b { (a, b) } else { (b, a) } }
+fn l<T: PartialOrd>(a: &mut T, b: T) -> bool { if b > *a { *a = b; true } else { false } }
+fn m<T: Clone + PartialOrd>(v: &mut Vec<T>, x: T) { let p = v.iter().position(|y| *y > x).unwrap_or(v.len()); v.insert(p, x); }
+fn n<T: Clone>(v: &[T]) -> (T, Vec<T>) { let (h, t) = v.split_first().unwrap(); (h.clone(), t.to_vec()) }
+fn o<T: Default + PartialEq>(v: Vec<T>) -> Vec<T> { let z = T::default(); v.into_iter().filter(|x| *x != z).collect() }
+fn p<T: Default + Clone + PartialEq>(mut v: Vec<T>) -> Vec<T> { let x = std::mem::take(&mut v[0]); if x == T::default() { v.push(x); } else { v.push(x.clone()); v.push(x); } v }
+fn q<T: PartialEq, F: Fn(&T) -> T>(x: T, f: F) -> T { let mut c = x; for _ in 0..3 { let n = f(&c); if n == c { return n; } c = n; } c }
+fn r<T: PartialOrd, U: PartialOrd>(x: (T, U), y: (T, U)) -> (T, U) { if x < y { y } else { x } }
+fn s<T: PartialEq, const N: usize>(x: [T; N], y: T) -> usize { let mut c = 0; for z in x { if z == y { c += 1; } } c }
+fn t<T: Clone + Ord>(v: &[T]) -> Option<T> { v.iter().max().cloned() }
+fn u<T: Ord>(v: &[T]) -> Option<&T> { v.iter().max_by(|a, b| a.cmp(b)) }
+fn w<T: Ord + Clone>(v: &[T]) -> Vec<T> { let mut i: Vec<usize> = (0..v.len()).collect(); i.sort_by(|&a, &b| v[a].cmp(&v[b])); i.into_iter().map(|k| v[k].clone()).collect() }
+fn x<T: PartialOrd>(a: Box<T>, b: Box<T>) -> T { if *a > *b { *a } else { *b } }
+fn y<T: PartialEq>(v: &mut Vec<T>, x: T) -> Option<T> { let i = v.iter().position(|y| *y == x)?; Some(v.remove(i)) }
+fn z<T: PartialEq + Clone>(v: &[T], old: T, new: T) -> Vec<T> { v.iter().map(|x| if *x == old { new.clone() } else { x.clone() }).collect() }
+fn main() {
+    println!("{:?} {:?} {:?} {:?} {} {:?}", a(&[1, 1, 2]), b(vec![1, 3, 2]), c(vec![1, 3, 2]), d(vec![1, 3, 2]), e(&[1, 2]), f(7, 2));
+    println!("{} {} {} {} {:?}", g(Some(1), 1), h(Some(1), 2), i(&Some(1), &2), j(1, 2, 3), k(2, 1));
+    let mut m0 = 1; println!("{} {m0}", l(&mut m0, 4)); let mut v = vec![1, 3]; m(&mut v, 2); println!("{v:?} {:?} {:?} {:?}", n(&v), o(vec![0, 1]), p(vec![5, 6]));
+    println!("{} {:?} {} {:?} {:?} {:?}", q(9, |x| x / 2), r((1, 'a'), (1, 'b')), s([1, 2, 1], 1), t(&[1, 2]), u(&[1, 2]), w(&[2, 1]));
+    println!("{} {:?} {:?}", x(Box::new(1), Box::new(2)), y(&mut vec![1, 2], 2), z(&[1, 2], 1, 9));
+}
+"#, "[[1, 1], [2]] Some(3) Some(3) Some(3) true [7, 7, 7]\ntrue 1 2 3 (1, 2)\ntrue 4\n[1, 2, 3] (1, [2, 3]) [1] [0, 6, 5, 5]\n1 (1, 'b') 2 Some(2) Some(2) [1, 2]\n2 Some(2) [9, 2]\n"),
+        (r#"use std::ops::{Add, Mul, Sub, AddAssign};
+fn cap<T: Add<Output = T> + PartialOrd>(a: T, b: T, m: T) -> T { let s = a + b; if s > m { m } else { s } }
+fn total<T: AddAssign + Default + Clone + PartialOrd>(v: &[T], lim: &T) -> T { let mut s = T::default(); for x in v { if x < lim { s += x.clone(); } } s }
+fn absd<T: Sub<Output = T> + PartialOrd>(a: T, b: T) -> T { if a > b { a - b } else { b - a } }
+fn gcd<T: Copy + PartialEq + std::ops::Rem<Output = T> + Default>(a: T, b: T) -> T { if b == T::default() { a } else { gcd(b, a % b) } }
+fn norm<T: Mul<Output = T> + Add<Output = T> + Clone + PartialOrd>(v: Vec<T>) -> Option<T> { let mut it = v.into_iter().map(|x| x.clone() * x); let f = it.next()?; Some(it.fold(f, |a, b| a + b)) }
+fn pw<T: Mul<Output = T> + Clone + PartialEq>(b: T, n: u32) -> T { let mut r = b.clone(); for _ in 1..n { r = r * b.clone(); } r }
+struct M<T> { a: T, b: T }
+impl<T: Add<Output = T> + Clone + PartialEq> M<T> { fn tr(&self) -> T { self.a.clone() + self.b.clone() } fn sum(self) -> T { self.a + self.b } fn same(&self) -> bool { self.a == self.b } }
+struct Ref<'a, T> { t: &'a T }
+impl<'a, T: PartialOrd + 'a> Ref<'a, T> { fn max(self, o: Ref<'a, T>) -> &'a T { if self.t > o.t { self.t } else { o.t } } }
+fn st<T: Clone + 'static>(t: T) -> Box<dyn Fn() -> T> { Box::new(move || t.clone()) }
+fn main() { println!("{} {} {} {} {:?} {}", cap(1, 2, 2), total(&[1, 2, 9], &5), absd(3, 7), gcd(12, 18), norm(vec![3, 4]), pw(2, 5)); let m = M { a: 1, b: 2 }; println!("{} {} {}", m.tr(), m.same(), m.sum()); println!("{} {}", Ref { t: &1 }.max(Ref { t: &2 }), st(5)()); }
+"#, "2 3 4 6 Some(25) 32\n3 false 3\n2 5\n"),
+        (r#"use std::ops::{AddAssign, MulAssign, SubAssign, Add};
+fn total<T: AddAssign + Default + Clone>(v: &[T]) -> T { let mut s = T::default(); for x in v { s += x.clone(); } s }
+fn dbl<T: AddAssign + Clone>(mut s: T) -> T { s += s.clone(); s }
+fn inc<T: AddAssign>(s: &mut T, v: T) { *s += v; }
+struct Acc<T> { t: T, v: Vec<T> }
+impl<T: AddAssign + Copy> Acc<T> { fn add(&mut self, x: T) { self.t += x; self.v[0] += x; let i = 0; self.v[i] += self.t; } fn all(&mut self, xs: &[T]) { for x in xs { self.t += *x; } for y in self.v.iter_mut() { *y += self.t; } } }
+fn scale<T: MulAssign<u8>>(mut s: T, v: u8) -> T { s *= v; s *= 3; s }
+fn sc<T: MulAssign<U>, U: Copy>(xs: &mut [T], v: U) { for x in xs.iter_mut() { *x *= v; } for i in 0..xs.len() { xs[i] *= v; } }
+fn sub<T>(a: &mut T, b: T) where T: SubAssign { *a -= b }
+fn acc<I: Iterator<Item = T>, T: AddAssign + Default>(it: I) -> T { let mut s = T::default(); it.for_each(|x| s += x); s }
+fn mix<T: Add<Output = T> + AddAssign + Copy>(a: T, b: T) -> T { let mut c = a + b; c += a; c + c }
+fn opt<T: AddAssign>(a: &mut Option<T>, b: T) { if let Some(x) = a { *x += b; } else { *a = Some(b); } }
+#[derive(Clone, Copy, Debug)] struct V2<T>(T, T);
+impl<T: AddAssign> AddAssign for V2<T> { fn add_assign(&mut self, o: V2<T>) { self.0 += o.0; self.1 += o.1; } }
+fn main() { println!("{} {}", total(&[1, 2]), dbl(2)); let mut a = 1; inc(&mut a, 2); sub(&mut a, 1); println!("{a}"); let mut c = Acc { t: 1, v: vec![1, 2] }; c.add(3); c.all(&[1]); println!("{} {:?}", c.t, c.v); let mut x = [1, 2]; sc(&mut x, 2); println!("{x:?} {} {} {}", scale(2u8, 2), acc(vec![1, 2].into_iter()), mix(1, 2)); let mut o = None; opt(&mut o, 1); opt(&mut o, 2); let mut v = V2(1, 2); v += V2(1, 1); println!("{o:?} {v:?}"); }
+"#, "3 4\n2\n5 [13, 7]\n[4, 8] 12 3 8\nSome(3) V2(2, 3)\n"),
+        (r#"use std::ops::Mul;
+struct Zero;
+struct Wrap<U>(U);
+trait Pow<Y, N> { type Out; fn pow(self, y: Y, n: N) -> Self::Out; }
+impl<Y, X> Pow<Y, Zero> for X { type Out = Y; fn pow(self, y: Y, _: Zero) -> Y { y } }
+type Sq<A> = <A as Mul>::Output;
+fn f<X: Mul, Y, U>(x: X, z: X, y: Y, n: Wrap<Wrap<U>>) where Sq<X>: Pow<Y, Wrap<U>> { (x * z).pow(y, n.0); }
+fn main() { println!("{}", Pow::pow(3i32, 5i32, Zero)); }
+"#, "5\n"),
+        (r#"struct Zero;
+struct Wrap<U>(U);
+trait Get { type Output; fn get(self) -> Self::Output; }
+trait Pow<Y, N> { type Out; fn pow(self, y: Y, n: N) -> Self::Out; }
+impl<Y, X> Pow<Y, Zero> for X { type Out = Y; fn pow(self, y: Y, _: Zero) -> Y { y } }
+type Sq<A> = <A as Get>::Output;
+fn f<X: Get, Y, U>(x: X, y: Y, n: Wrap<Wrap<U>>) where Sq<X>: Pow<Y, Wrap<U>> { x.get().pow(y, n.0); }
+fn main() { println!("{}", Pow::pow(3i32, 5i32, Zero)); }
+"#, "5\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("p{i}.rs")), dir.join(format!("p{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    for (bad, at, message) in [
+        (r#"fn take<T: std::fmt::Display>(x: T) { let y = x; println!("{}", x); }
+fn main() { }
+"#, (1, 65), "use of moved value: `x`"),
+        (r#"fn take<T: std::fmt::Debug>(x: T) { let y = x; println!("{:?}", x); }
+fn main() { }
+"#, (1, 65), "use of moved value: `x`"),
+        (r#"fn take<T>(x: T) where T: std::fmt::Display { let y = x; println!("{}", x); }
+fn main() { }
+"#, (1, 73), "use of moved value: `x`"),
+        (r#"fn take<T: std::fmt::Display>(x: T) { let y = x; let s = x.to_string(); }
+fn main() { }
+"#, (1, 58), "use of moved value: `x`"),
+        (r#"fn take<T: std::fmt::Display>(x: T) { println!("{}", x); let a: u32 = "s"; }
+fn main() { }
+"#, (1, 71), "mismatched types: expected `u32`, found `&str`"),
+        (r#"fn take<T: std::fmt::Display>(x: T) { let y = x; println!("{}", x); }
+fn main() { take(1); }
+"#, (1, 65), "use of moved value: `x`"),
+        (r#"fn take<T: std::ops::Add<Output = T>>(a: T, b: T) -> T { let c = a + b; c + a }
+fn main() { take(1, 2); }
+"#, (1, 77), "use of moved value: `a`"),
+        (r#"fn twice<T: std::fmt::Display>(x: T) { let y = x; println!("{} {}", x, y); }
+fn main() { twice(1); }
+"#, (1, 69), "use of moved value: `x`"),
+        (r#"use std::ops::Add;
+fn take<T: Add<Output = T>>(a: T, b: T) -> T { let c = a + b; let d: u32 = "x"; c }
+fn main() { }
+"#, (2, 76), "mismatched types: expected `u32`, found `&str`"),
+        (r#"use std::fmt::{Display, Debug};
+fn dbg<T: Debug>(t: T) { println!("{:?}", t); }
+fn show<T: Display>(t: T) { println!("{}", t); dbg(t); }
+fn main() {}
+"#, (3, 48), "`T` doesn't implement `Debug` (E0277)"),
+        (r#"use std::ops::Add;
+fn f<T: Add<Output = T>>(a: T, b: T) -> usize { let c = a + b; c.len() }
+fn main() {}
+"#, (2, 66), "no method named `len` found for type parameter `T` in the current scope (E0599)"),
+        (r#"use std::fmt::Display;
+fn f<T: Display>(t: T) -> String { let s = format!("{}", t); s.len() }
+fn main() {}
+"#, (2, 64), "mismatched types: expected `String`, found `usize`"),
+        (r#"use std::fmt::Display;
+struct W<T>(T);
+impl<T: Display> W<T> { fn f(self) { println!("{}", self.0); let a = self.0; let b = self.0; } }
+fn main() {}
+"#, (3, 91), "use of moved value: `self.0`"),
+        (r#"use std::fmt::Display;
+fn f<T: Display>(t: T) -> T { println!("{}", t); t.clone() }
+fn main() {}
+"#, (2, 52), "no method named `clone` found for type parameter `T` in the current scope (E0599)"),
+        (r#"use std::ops::Add;
+fn f<T: Add<Output = T>>(a: T, b: T) -> T { let c = a + b; let d = a + c; d }
+fn main() {}
+"#, (2, 68), "use of moved value: `a`"),
+        (r#"use std::ops::Mul;
+fn sq<T: Mul<Output = T>>(x: T) -> T { x * x }
+fn main() { println!("{}", sq(3)); }
+"#, (2, 44), "use of moved value: `x`"),
+        (r#"use std::fmt::Display;
+fn f<T: Display>(t: T) { let r; { let t2 = t; r = &t2; } println!("{}", r); }
+fn main() {}
+"#, (2, 51), "`t2` does not live long enough (dropped while still borrowed) (E0597)"),
+        (r#"use std::fmt::Display;
+fn f<T: Display>(a: T, b: T) -> T { println!("{}", a); a + b }
+fn main() {}
+"#, (2, 58), "cannot add `T` to `T` (E0369)"),
+        (r#"use std::fmt::Debug;
+fn f<T: Debug>(v: Vec<T>) { for x in v { println!("{:?}", x); } println!("{:?}", v); }
+fn main() {}
+"#, (2, 82), "use of moved value: `v`"),
+        (r#"use std::fmt::Display;
+fn f<T: Display>(v: &Vec<T>) -> T { println!("{}", v[0]); v[0] }
+fn main() {}
+"#, (2, 59), "cannot move out of `*v[..]`, which is behind a reference"),
+        (r#"use std::fmt::Display;
+fn f<T: Display>(t: &mut T, u: T) { println!("{}", t); let old = *t; *t = u; }
+fn main() {}
+"#, (2, 66), "cannot move out of `*t`, which is behind a reference"),
+        (r#"fn largest<T: PartialOrd>(xs: &[T]) -> T { let mut m = xs[0]; for x in xs { if *x > m { m = *x; } } m }
+fn main() { println!("{}", largest(&[1, 3, 2])); }
+"#, (1, 56), "cannot move out of `*xs[..]`, which is behind a reference"),
+        (r#"fn dup<T: PartialEq>(a: T, b: T) -> Vec<T> { if a == b { vec![a, a] } else { vec![a, b] } }
+fn main() { println!("{:?}", dup(1, 2)); }
+"#, (1, 66), "use of moved value: `a`"),
+        (r#"#[derive(Debug)] struct Stack<T> { v: Vec<T> }
+impl<T: PartialOrd> Stack<T> { fn max(&self) -> Option<T> { let mut it = self.v.iter(); let mut m = it.next()?; for x in it { if x > m { m = x; } } Some(*m) } }
+fn main() { println!("{:?}", Stack { v: vec![1, 5, 2] }.max()); }
+"#, (2, 154), "cannot move out of `*m`, which is behind a reference"),
+        (r#"fn f<T: Clone>(x: T) -> (T, T) { (x, x) }
+fn main() { println!("{:?}", f(1)); }
+"#, (1, 38), "use of moved value: `x`"),
+        (r#"struct P<T> { x: T, y: T }
+impl<T: PartialOrd> P<T> { fn big(&self) -> T { if self.x > self.y { self.x } else { self.y } } }
+fn main() { println!("{}", P { x: 1, y: 2 }.big()); }
+"#, (2, 75), "cannot move out of `self.x`, which is behind a reference"),
+        (r#"use std::fmt::Display;
+fn show<T: Display + PartialOrd>(a: T, b: T) -> T { let m = if a > b { a } else { b }; println!("{a} {b}"); m }
+fn main() { println!("{}", show(1, 2)); }
+"#, (2, 97), "use of moved value: `a`"),
+        (r#"fn f<T: Clone + PartialEq>(v: &Vec<T>) -> Vec<T> { let mut r = vec![]; for i in 0..v.len() { r.push(v[i]); } r }
+fn main() { println!("{:?}", f(&vec![1, 2])); }
+"#, (1, 101), "cannot move out of `*v[..]`, which is behind a reference"),
+        (r#"fn f<T: Ord>(a: Option<T>, b: T) -> T { if let Some(x) = a { if x > b { return x; } } a.unwrap_or(b) }
+fn main() { println!("{:?}", f(Some(1), 2)); }
+"#, (1, 87), "use of partially moved value: `a`"),
+        (r#"use std::collections::HashMap; use std::hash::Hash;
+fn count<T: Eq + Hash>(v: &[T]) -> HashMap<T, usize> { let mut m = HashMap::new(); for i in 0..v.len() { *m.entry(v[i]).or_insert(0) += 1; } m }
+fn main() { println!("{:?}", count(&[1, 1])); }
+"#, (2, 115), "cannot move out of `*v[..]`, which is behind a reference"),
+        (r#"use std::ops::Add;
+fn cap<T: Add<Output = T> + PartialOrd>(a: T, b: T, m: T) -> T { let s = a + b; if s > m { m } else { a } }
+fn main() { println!("{}", cap(1, 2, 2)); }
+"#, (2, 103), "use of moved value: `a`"),
+        (r#"fn st<T: Clone + 'static>(t: &T) -> T { let r = t.clone(); let _ = r.clone(); *t }
+fn main() { println!("{}", st(&2)); }
+"#, (1, 79), "cannot move out of `*t`, which is behind a reference"),
+        (r#"use std::ops::AddAssign;
+fn total<T: AddAssign + Default + PartialOrd>(v: &[T]) -> T { let mut s = T::default(); for x in v { if *x > s { s += *x; } } s }
+fn main() { println!("{}", total(&[2, 3])); }
+"#, (2, 119), "cannot move out of `*x`, which is behind a reference"),
+        (r#"use std::ops::AddAssign;
+fn total<T: AddAssign>(mut s: T, v: T) -> T { s += v; s += v; s }
+fn main() { }
+"#, (2, 60), "use of moved value: `v`"),
+        (r#"use std::ops::AddAssign;
+fn total<T: AddAssign>(s: &mut T, v: &T) { *s += *v; }
+fn main() { }
+"#, (2, 50), "cannot move out of `*v`, which is behind a reference"),
+        (r#"use std::ops::Add;
+fn total<T: Add<Output = T>>(s: &T, v: T) -> T { *s + v }
+fn main() { }
+"#, (2, 50), "cannot move out of `*s`, which is behind a reference"),
+        (r#"use std::ops::MulAssign;
+fn total<T: MulAssign<u8>>(mut s: T, v: u8) -> T { s *= v; let k = s; s }
+fn main() { }
+"#, (2, 71), "use of moved value: `s`"),
+        (r#"use std::ops::AddAssign;
+fn f<T: AddAssign>(s: T, v: T) -> T { s += v; s }
+fn main() { }
+"#, (2, 39), "cannot borrow `s` as mutable, as `s` is not declared as mutable"),
+        (r#"use std::ops::AddAssign;
+fn f<T: AddAssign>(s: &T, v: T) { *s += v; }
+fn main() { }
+"#, (2, 35), "cannot borrow `*s` as mutable, as `*s` is behind a `&` reference"),
+        (r#"use std::ops::AddAssign;
+fn f<T: AddAssign + Clone>(mut s: T) -> T { let r = &s; s += r.clone(); s }
+fn g<T: AddAssign + Clone + std::fmt::Debug>(mut s: T, v: T) -> T { let r = &s; s += v; println!("{:?}", r); s }
+fn main() { }
+"#, (3, 81), "cannot borrow `s` as mutable because it is also borrowed as immutable"),
+        (r#"use std::ops::AddAssign;
+struct A<T> { t: T, v: Vec<T> }
+impl<T: AddAssign> A<T> { fn all(&mut self) { for x in &self.v { self.t += *x; } } }
+fn main() { }
+"#, (3, 76), "cannot move out of `*x`, which is behind a reference"),
+        (r#"use std::ops::AddAssign;
+fn f<T: AddAssign>(v: Vec<T>, mut s: T) -> T { for x in v { s += x; s += x; } s }
+fn main() { }
+"#, (2, 74), "use of moved value: `x`"),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == at && errors[0].msg.starts_with(message), "{bad}\n{errors:?}");
+    }
+}
