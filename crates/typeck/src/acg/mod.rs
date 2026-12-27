@@ -1173,6 +1173,8 @@ impl<'p> Cx<'p> {
             unsafe_ok: 0,
             const_fn: false,
             const_initializer: false,
+            const_site: None,
+            static_consts: vec![],
             trait_pick: false,
             overflow_checks: prog.overflow_checks,
             traps: vec![],
@@ -2945,6 +2947,12 @@ pub struct Cx<'p> {
     pub unsafe_ok: u32,
     const_fn: bool,
     const_initializer: bool,
+    /// What names the constant whose initializer is lowered here, by value (const_slot_key): the temporaries it
+    /// borrows are given static storage (const_slot). None where it loops, so that one of them has several values
+    const_site: Option<String>,
+    /// The named constants (their path expressions' addresses) read here only through a shared reference, a receiver
+    /// a `&self` method borrows, a scrutinee whose pattern binds by `ref`: their place is static data, as `&C` is
+    static_consts: Vec<usize>,
     /// Lowering the arguments of a path call to a generic trait's impl method (`ToolA::from(&buf)`): the impl is
     /// chosen by the argument's own type, so a `&PathBuf` is not coerced to the `&Path` (`&str`) of one of them
     pub trait_pick: bool,

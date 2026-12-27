@@ -473,6 +473,14 @@ impl Cx<'_> {
     }
 
     pub(crate) fn method_call(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
+        let Some(constant) = self.static_receiver(e) else { return self.method_call_any(e, expected) };
+        self.static_consts.push(constant);
+        let result = self.method_call_any(e, expected);
+        self.static_consts.pop();
+        result
+    }
+
+    fn method_call_any(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         if crate::acg::infer_fallback()
             && let Expr::MethodCall(r, ..) = e
         {

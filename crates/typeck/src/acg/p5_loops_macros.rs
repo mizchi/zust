@@ -910,6 +910,33 @@ impl Cx<'_> {
     }
 
     pub(crate) fn for_(&mut self, f: &Expr) -> R<V> {
+        // (`for x in &C`, `for (i, x) in C.iter().enumerate()`: the items are borrowed out of the constant's static data)
+        let constant = match f {
+            Expr::For(_, _, x, _) => {
+                let mut x = strip_paren(x);
+                loop {
+                    match x {
+                        Expr::Ref(false, place) => break self.const_root(place),
+                        Expr::MethodCall(recv, ..) => {
+                            if let Some(constant) = self.static_receiver(x) {
+                                break Some(constant);
+                            }
+                            x = strip_paren(recv);
+                        }
+                        _ => break None,
+                    }
+                }
+            }
+            _ => None,
+        };
+        let Some(constant) = constant else { return self.for_any(f) };
+        self.static_consts.push(constant);
+        let result = self.for_any(f);
+        self.static_consts.pop();
+        result
+    }
+
+    fn for_any(&mut self, f: &Expr) -> R<V> {
         if let Expr::For(label, fpat, fexpr, fbody) = f {
             if let Some((base, rebuilt)) = self.for_temp_base(fexpr) {
                 let at = expr_start(fexpr);

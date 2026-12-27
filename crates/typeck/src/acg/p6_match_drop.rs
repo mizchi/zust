@@ -22,7 +22,16 @@ impl Cx<'_> {
             self.scrut_mut = true;
         }
         let expected = expected.or_else(|| self.qualified_pattern_literal_ty(e, pats));
+        // (`match C { P { ref a, .. } => a }`: borrowed out of the constant's static data)
+        let constant = matches!(strip_paren(e), Expr::Path(..)) && pats.iter().any(|p| super::borrowck::pat_binds_ref(p))
+            && !pats.iter().any(|p| binds_ref_mut(p)) && self.named_const(e).is_some();
+        if constant {
+            self.static_consts.push(strip_paren(e) as *const Expr as usize);
+        }
         let r = self.bk_scrutinee(e, expected, pats);
+        if constant {
+            self.static_consts.pop();
+        }
         self.scrut_mut = false;
         r
     }

@@ -4119,11 +4119,14 @@ impl Cx<'_> {
                     return Err(self.at(at, "attempt to use a non-constant value in a constant (E0435)".into()));
                 }
                 let saved = std::mem::replace(&mut self.const_initializer, true);
+                let site = (!const_block_loops(b)).then(|| format!("{}\0{b:?}\0{}", self.prog.names[self.root as usize], self.const_env_key()));
+                let saved_site = std::mem::replace(&mut self.const_site, site);
                 // An inline const is checked independently of the enclosing expression.
                 let outer_dead = std::mem::take(&mut self.dead_stmt);
                 let result = self.block(b, expected);
                 self.dead_stmt = outer_dead;
                 self.const_initializer = saved;
+                self.const_site = saved_site;
                 result
             }
             e => {
@@ -4163,6 +4166,13 @@ impl Cx<'_> {
     /// type's, an x copied that is not Copy (E0277)). A part it does not read is judged by its type (promote_blocked)
     fn promote_blocked_val(&self, e: &Expr, t: Ty, depth: u32) -> bool {
         self.promote_blocked_at(e, t, depth, false)
+    }
+
+    /// Whether e's value, of type t, has no const_slot: neither its type nor what it builds rules out that it needs
+    /// dropping or changes behind a shared reference (promote_blocked_val alone also blocks what the evaluator would
+    /// write otherwise than the lowering, `f() as u16`; a slot's value is the lowering's)
+    fn slot_blocked(&self, e: &Expr, t: Ty) -> bool {
+        self.promote_blocked(t) && self.promote_blocked_val(e, t, 0)
     }
 
     /// promote_blocked_val, in_const inside a named constant's value: there a `&SOME_STATIC` is a part of the value
@@ -4464,6 +4474,159 @@ impl Cx<'_> {
             },
             _ => false,
         }
+    }
+
+    /// The named constant (no static) e is, or takes a field or an element of
+    pub(crate) fn named_const(&self, e: &Expr) -> Option<u32> {
+        match strip_paren(e) {
+            Expr::Field(x, ..) => self.named_const(x),
+            Expr::Index(x, i, _) if !matches!(&**i, Expr::Range(..)) => self.named_const(x),
+            e @ Expr::Path(..) => self.const_of(e).filter(|&ci| self.prog.consts[ci as usize].stat.is_none()),
+            _ => None,
+        }
+    }
+
+    /// The types this instance binds, which a constant's value can depend on
+    pub(crate) fn const_env_key(&self) -> String {
+        let mut key = String::new();
+        for (name, ty) in self.env.params.iter() {
+            key.push_str(&format!("{name}={}\0", self.prog.tn(*ty)));
+        }
+        if let Some(ty) = self.env.self_ty {
+            key.push_str(&self.prog.tn(ty));
+        }
+        key
+    }
+
+    /// What names the value of the constant ci of type t that the path e reads in this instance: no two values share it
+    pub(crate) fn const_slot_key(&self, e: &Expr, ci: u32, t: Ty) -> String {
+        let constant = &self.prog.consts[ci as usize];
+        let owner = match strip_paren(e) {
+            Expr::Path(Some(q), _) => self.parse_ty(q).ok(),
+            Expr::Path(None, path) => self.prog.path_self(path, &self.env),
+            _ => None,
+        }.map(|ty| self.prog.tn(ty));
+        format!("{}\0{}\0{}\0{owner:?}\0{:?}\0{}", constant.name, constant.expr, self.prog.tn(t), strip_paren(e), self.const_env_key())
+    }
+
+    /// Static storage for a borrowed constant the evaluator does not read (`&C` of `const C: P = P::parse(..)` with a
+    /// loop in it), and for a temporary borrowed in such a constant's initializer: rustc's reference to it is static.
+    /// The value is written there each time, and always the same one. Anonymous data is writable, and the same
+    /// contents share it: what names the value follows the storage. None where rustc does not promote either (a value
+    /// that needs dropping, or changes behind a shared reference)
+    fn const_slot(&mut self, rexpr: &Expr, t: Ty) -> Option<Value> {
+        let e = strip_paren(rexpr);
+        let size = self.prog.size_align(t).0;
+        if size == 0 || self.prog.maybe_unsized(t) || has_hole(self.prog, t) {
+            return None;
+        }
+        let key = match e {
+            Expr::Path(..) if self.named_const(e).is_some() => {
+                let ci = self.const_of(e)?;
+                let ci = self.pick_const_expr(e, ci, Some(t));
+                self.const_slot_key(e, ci, t)
+            }
+            _ => format!("{}\0{e:?}\0{}", self.const_site.as_ref().filter(|_| self.const_initializer)?, self.prog.tn(t)),
+        };
+        if self.slot_blocked(e, t) {
+            return None;
+        }
+        let mut bytes = vec![0; (size as usize).next_multiple_of(16)];
+        bytes.extend_from_slice(&crate::key::text_key(key.as_bytes()).to_le_bytes());
+        Some(self.data_addr(bytes))
+    }
+
+    /// A reference (e, where one is written) to the named constant c in static data: the evaluator's value, or, of one
+    /// it does not read, the value computed here in static storage of its own (const_slot). None where rustc does not
+    /// promote it
+    pub(crate) fn const_static_ref(&mut self, e: Option<&Expr>, c: &Expr, inner_exp: Option<Ty>) -> R<Option<V>> {
+        // (what is lowered here reads the value itself, not its static place again)
+        let marked = std::mem::take(&mut self.static_consts);
+        let r = self.const_static_ref_in(e, c, inner_exp);
+        self.static_consts = marked;
+        r
+    }
+
+    fn const_static_ref_in(&mut self, e: Option<&Expr>, c: &Expr, inner_exp: Option<Ty>) -> R<Option<V>> {
+        if let Some(r) = self.promote(strip_paren(c), inner_exp) {
+            return Ok(Some(r));
+        }
+        if self.peek(c).is_none_or(|t| self.slot_blocked(c, t)) {
+            return Ok(None);
+        }
+        let (v, t) = self.expr(c, inner_exp)?;
+        Ok(self.const_slot(c, t).map(|slot| self.fill_const_slot(e, slot, v, t)))
+    }
+
+    /// The named constant at the root of a method call's receiver that the method borrows by `&self`, `C.iter()` /
+    /// `C.tags.first()`, and whose reference its result may hold
+    pub(crate) fn static_receiver(&self, call: &Expr) -> Option<usize> {
+        let Expr::MethodCall(recv, method, ..) = call else { return None };
+        // (`(&C).iter()`: borrowed as written)
+        if let Expr::Ref(false, x) = strip_paren(recv) {
+            return self.const_root(x);
+        }
+        let root = self.const_root(recv)?;
+        let ty = self.peek(recv)?;
+        self.borrows_shared(ty, method, 0).then_some(root)
+    }
+
+    /// The address of the path to a named constant that the place x is, or is a part of
+    pub(crate) fn const_root(&self, x: &Expr) -> Option<usize> {
+        let mut root = strip_paren(x);
+        while let Expr::Field(x, ..) | Expr::Index(x, ..) = root {
+            root = strip_paren(x);
+        }
+        let Expr::Path(_, path) = root else { return None };
+        if ident_of(path).is_some_and(|name| self.lookup(name).is_some()) {
+            return None;
+        }
+        self.named_const(root)?;
+        Some(root as *const Expr as usize)
+    }
+
+    /// Whether the method of the name takes a receiver of type t by `&self`, and gives a value that may hold it
+    fn borrows_shared(&self, t: Ty, method: &str, depth: u32) -> bool {
+        let shared = |id: u32| {
+            let sig = &self.prog.sigs[id as usize];
+            matches!(sig.params.first(), Some(Ty::Ref(false, _)))
+                && !(sig.ret.is_int() || sig.ret.is_float() || matches!(sig.ret, Ty::Bool | Ty::Char | Ty::Unit | Ty::Never))
+        };
+        if depth > 4 {
+            return false;
+        }
+        match t {
+            Ty::Struct(sid) => match self.prog.self_method_of(sid, method).or_else(|| self.prog.self_default_method(sid, method)) {
+                Some(id) => shared(id),
+                None => match self.deref_target(sid) {
+                    Some(target) => self.borrows_shared(target, method, depth + 1),
+                    None => self.prog.blanket_method(method).is_some_and(shared),
+                },
+            },
+            _ => match self.prog.prim_self_method(t, method).or_else(|| self.prog.blanket_method(method)) {
+                Some(id) => shared(id),
+                None => matches!(t, Ty::Array(..) | Ty::Slice(_)) && !self.takes_mut_self(t, method)
+                    && !crate::program::Program::mut_self_inherent(t, method)
+                    && !method.ends_with("_mut")
+                    && !matches!(method, "len" | "is_empty" | "into_iter" | "map" | "contains" | "to_vec"),
+            },
+        }
+    }
+
+    /// The reference e to a const_slot, with the value v of type t written there
+    fn fill_const_slot(&mut self, e: Option<&Expr>, slot: Value, v: Option<Value>, t: Ty) -> V {
+        match v {
+            Some(v) if t.is_agg() => self.copy(slot, v, t),
+            Some(v) => {
+                self.b.ins().store(mf(), v, slot, 0);
+            }
+            None => {}
+        }
+        let ty = Ty::Ref(false, intern(t));
+        if let Some(e) = e {
+            self.rg_promoted_ref(e, ty);
+        }
+        (Some(slot), ty)
     }
 
     /// e is a named constant, or a field or an element of one (`C.tags`, `GRID[1]`)
@@ -4939,19 +5102,20 @@ impl Cx<'_> {
                 Some(Ty::Ref(_, i)) if !matches!(i, Ty::Dyn(_) | Ty::Slice(_) | Ty::Str) => Some(*i),
                 _ => None,
             };
-            if let Some(r) = self.promote(strip_paren(rexpr), inner_exp) {
+            if let Some(r) = self.const_static_ref(Some(e), rexpr, inner_exp)? {
                 return Ok(r);
             }
         }
-        let plain = |cx: &Self, b: &Expr| cx.peek(b).is_some_and(|t| !cx.promote_blocked_val(b, t, 0));
+        let plain = |cx: &Self, b: &Expr| cx.peek(b).is_some_and(|t| !cx.promote_blocked_val(b, t, 0) || cx.named_const(b).is_some() && !cx.slot_blocked(b, t));
         if !m {
             let promoted = |b: &Expr| Box::new(Expr::Paren(Box::new(Expr::Unary("*".into(), Box::new(Expr::Ref(false, Box::new(b.clone()))), Default::default()))));
+            let constant = |cx: &Self, b: &Expr| cx.const_pure(b, 0) || cx.named_const(b).is_some();
             let re = match strip_paren(rexpr) {
-                Expr::Field(b, f, sp) if !matches!(strip_paren(b), Expr::Unary(..)) && self.const_pure(b, 0) && plain(self, b) => Some(Expr::Field(promoted(b), f.clone(), *sp)),
+                Expr::Field(b, f, sp) if !matches!(strip_paren(b), Expr::Unary(..)) && constant(self, b) && plain(self, b) => Some(Expr::Field(promoted(b), f.clone(), *sp)),
                 // (`&C.tags[2..]` too, of a named constant: the slice of the promoted constant's elements. Not of a
                 // literal, `&[][..]`, whose element type the slice expected gives below)
                 Expr::Index(b, i, sp)
-                    if !matches!(strip_paren(b), Expr::Unary(..)) && (!matches!(&**i, Expr::Range(..)) || self.const_rooted(b)) && self.const_pure(b, 0) && plain(self, b) =>
+                    if !matches!(strip_paren(b), Expr::Unary(..)) && (!matches!(&**i, Expr::Range(..)) || self.const_rooted(b)) && constant(self, b) && plain(self, b) =>
                 {
                     Some(Expr::Index(promoted(b), i.clone(), *sp))
                 }
@@ -5313,6 +5477,10 @@ impl Cx<'_> {
                 self.rg_promoted_ref(e, ty);
                 return Ok((Some(a), ty));
             }
+        }
+        // (a temporary a constant's initializer borrows, whose value the evaluator does not read)
+        if !m && let Some(slot) = self.const_slot(rexpr, t) {
+            return Ok(self.fill_const_slot(Some(e), slot, v, t));
         }
         if !matches!(expected, Some(Ty::Ptr(..))) {
             self.rg_temp(rexpr, t, m);
@@ -14476,4 +14644,10 @@ fn surely_not_copy(prog: &Program, t: Ty, depth: u32) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether an inline const's block has a loop in it
+fn const_block_loops(block: &crate::parse::Block) -> bool {
+    let text = format!("{block:?}");
+    ["While(", "Loop(", "For("].iter().any(|word| text.contains(word))
 }

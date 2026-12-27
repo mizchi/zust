@@ -1460,6 +1460,13 @@ impl Cx<'_> {
         {
             return err(path.pos, "multiple applicable items in scope (E0034)");
         }
+        if !self.static_consts.is_empty() && !self.bk.place_mut
+            && self.static_consts.contains(&(strip_paren(p) as *const Expr as usize))
+            && let Some((Some(a), Ty::Ref(_, t))) = self.const_static_ref(None, p, hint)?
+            && t.is_agg()
+        {
+            return Ok((Some(a), *t));
+        }
         let saved = std::mem::replace(&mut self.const_initializer, true);
         let r = self.const_value_in(p, ci, hint);
         self.const_initializer = saved;
@@ -1693,6 +1700,9 @@ impl Cx<'_> {
         }
         let want = if has_hole(prog, t) { hint.filter(|&h| !has_hole(prog, h)) } else { Some(t) };
         self.const_depth += 1;
+        let site = (!["while", "loop", "for"].iter().any(|word| crate::program::names_word(&src, word)))
+            .then(|| self.const_slot_key(p, ci, t));
+        let saved_site = std::mem::replace(&mut self.const_site, site);
         let _scope = prog.const_scope_guard(ci);
         let saved_scope_line = self.origin.scope_line_base;
         if let Some(&line) = prog.item_lines.get(c.item as usize) {
@@ -1718,6 +1728,7 @@ impl Cx<'_> {
             _ => self.expr(ce, want),
         }.map_err(|e| format!("{}:1: in constant `{}`: {e}", SP.line, c.name));
         self.const_depth -= 1;
+        self.const_site = saved_site;
         self.origin.scope_line_base = saved_scope_line;
         self.cast_lints = saved_cast_lints;
         self.self_sid = saved.0;
