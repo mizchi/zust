@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798352304541,
+  "lastUpdate": 1798352315954,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -638993,6 +638993,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/aed7ec64725a9c77524d096a5afffa628580168a"
         },
         "date": 1798350815489,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "441d7c6d6ff4f8a58249613d06e9767cef8c269a",
+          "message": "Refresh the development loop snapshot from the 147-path comparison (#2980)",
+          "timestamp": "2026-12-27T14:49:02+09:00",
+          "tree_id": "01f9824e5da3d26b1e880450c1e349b205275145",
+          "url": "https://github.com/mizchi/zust/commit/441d7c6d6ff4f8a58249613d06e9767cef8c269a"
+        },
+        "date": 1798352314045,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
