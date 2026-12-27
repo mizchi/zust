@@ -23238,6 +23238,29 @@ impl Program {
         Some(self.const_array_size(&constant.name))
     }
 
+    // Most size queries have no early instances. Check only the types
+    // held by value before running a whole-program layout pass.
+    #[cold]
+    fn stale_layout_query(&self, queries: &[TySyn]) -> bool {
+        let mut seen = FxSet::default();
+        let mut todo: Vec<_> = queries.iter().filter_map(|ty| self.resolve_const_ty(ty)).collect();
+        while let Some(ty) = todo.pop() {
+            match ty {
+                Ty::Array(element, _) => todo.push(*element),
+                Ty::Struct(id) if seen.insert(id) => {
+                    let def = &self.structs[id as usize];
+                    if def.base.is_some() && self.known_size_align(ty, 0).is_some_and(|layout| layout != (def.size, def.align)) {
+                        return true;
+                    }
+                    todo.extend(def.fields.iter().map(|f| f.1));
+                    todo.extend(def.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1)));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn relayout_instances(&mut self) {
         // An instance reached through a pointer can precede the layout of
         // its argument. In reverse order a size change can propagate just
@@ -23253,6 +23276,7 @@ impl Program {
                     continue;
                 }
                 let b = &self.structs[base as usize];
+                if !b.laid { continue; }
                 if b.is_enum {
                     let mut vs = vec![];
                     for v in &b.variants {
@@ -23287,7 +23311,7 @@ impl Program {
             //  `enum ItemKind { Const(String, Option<Ty>, ..) }` when Option<Ty> was made before Ty)
             for id in 0..self.structs.len() {
                 let b = &self.structs[id];
-                if b.base.is_some() || !b.generics.is_empty() || b.name.starts_with('#') {
+                if !b.laid || b.base.is_some() || !b.generics.is_empty() || b.name.starts_with('#') {
                     continue;
                 }
                 if b.is_enum {
@@ -27619,6 +27643,7 @@ impl Program {
             .collect();
         let mut visited_bases = HashSet::default();
         let mut visited_aliases = HashSet::default();
+        let mut layout_queries = Vec::new();
         while let Some((t, gs, alias_depth)) = todo.pop() {
             match t {
                 // A concrete projection held by value needs its normalized layout
@@ -27720,6 +27745,7 @@ impl Program {
                     if let ArrLen::Const(text) = &len {
                         let mut deps = vec![];
                         self.size_of_deps(text, 0, &mut deps);
+                        layout_queries.extend(deps.iter().cloned());
                         todo.extend(deps.into_iter().map(|d| (d, gs.clone(), alias_depth)));
                     }
                     todo.push((*e, gs, alias_depth))
@@ -27727,10 +27753,18 @@ impl Program {
                 TySyn::ConstExpr(text) => {
                     let mut deps = vec![];
                     self.size_of_deps(&text, 0, &mut deps);
+                    layout_queries.extend(deps.iter().cloned());
                     todo.extend(deps.into_iter().map(|d| (d, gs.clone(), alias_depth)));
                 }
                 _ => {}
             }
+        }
+        // A generic definition can mention a concrete instance before
+        // its base has fields. Once the by-value dependencies are laid
+        // out, refresh such instances and their wrappers before an array
+        // length permanently records the result of size_of or align_of.
+        if !layout_queries.is_empty() && self.stale_layout_query(&layout_queries) {
+            self.relayout_instances();
         }
         let edition = self.edition_of_item(*ii, self.edition);
         let res = |this: &Program, fs: &[(String, TySyn)], variant: Option<&str>| -> R<Vec<(String, Ty)>> {
