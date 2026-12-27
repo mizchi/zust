@@ -3083,11 +3083,13 @@ fn replace_workspace_object(op: &std::path::Path, object: &[u8]) -> R<()> {
 /// either of its two most recent sources after a short series of edits.
 /// Keep the complete fingerprint with each object. The linker still
 /// sees the current dependency objects, including body-only changes.
-fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str, edit: bool) -> R<Option<bool>> {
-    fn lookup<'a>(data: &'a [u8], fp: &str) -> Option<&'a [u8]> {
+fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str, edit: bool, optimized: bool) -> R<Option<bool>> {
+    fn lookup<'a>(data: &'a [u8], fp: &str) -> Option<(&'a [u8], &'a [u8])> {
         let (payload, checksum) = data.split_at(data.len().checked_sub(16)?);
-        let object = payload.strip_prefix(fp.as_bytes())?;
-        (!object.is_empty() && checksum == crate::key::text_key(payload).to_le_bytes()).then_some(object)
+        let record = payload.strip_prefix(fp.as_bytes())?.strip_prefix(b"rev2")?;
+        let (size, rest) = record.split_at_checked(4)?;
+        let (extra, object) = rest.split_at_checked(u32::from_le_bytes(size.try_into().ok()?) as usize)?;
+        (!object.is_empty() && checksum == crate::key::text_key(payload).to_le_bytes()).then_some((object, extra))
     }
 
     let path = op.with_extension("prev-obj");
@@ -3100,7 +3102,7 @@ fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str, edit: bool)
         hit = second.as_deref().and_then(|data| lookup(data, fp));
     }
     let Ok(current) = std::fs::read(op) else { return Ok(None) };
-    let changed = hit.is_some_and(|obj| obj != current.as_slice());
+    let changed = hit.is_some_and(|(obj, _)| obj != current.as_slice());
     // A failed compile leaves the same primary object in place.
     // Retrying it should not evict the other saved revision.
     if previous.as_deref().and_then(|data| lookup(data, old)).is_none() {
@@ -3108,16 +3110,27 @@ fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str, edit: bool)
             let _ = std::fs::remove_file(&older);
             let _ = std::fs::rename(&path, &older);
         }
-        let mut record = Vec::with_capacity(old.len() + 16 + current.len());
+        // Keep the precise input key and format slots with the object.
+        // An undo can then be followed by another data-only edit.
+        let extra = if optimized { messages::saved_format(op, old) } else { None };
+        let size = extra.as_ref().map_or(0, Vec::len);
+        let mut record = Vec::with_capacity(old.len() + 24 + size + current.len());
         record.extend_from_slice(old.as_bytes());
+        record.extend_from_slice(b"rev2");
+        record.extend_from_slice(&(size as u32).to_le_bytes());
+        if let Some(extra) = extra { record.extend_from_slice(&extra); }
         record.extend_from_slice(&current);
         record.extend_from_slice(&crate::key::text_key(&record).to_le_bytes());
         let _ = crate::fsw::replace(path.with_extension("prev-tmp"), &path, record);
     }
-    let Some(object) = hit else { return Ok(None) };
+    let Some((object, extra)) = hit else { return Ok(None) };
     let primary = op.with_extension("fp");
     if changed {
         replace_workspace_object(op, object)?;
+    }
+    if optimized && let Some((precise, slots)) = extra.split_at_checked(32) {
+        let _ = crate::fsw::write(op.with_extension("messages"), slots);
+        let _ = crate::fsw::write(op.with_extension("fp2"), precise);
     }
     crate::fsw::write(&primary, fp).map_err(|e| format!("{}: {e}", primary.display()))?;
     Ok(Some(changed))
@@ -6700,7 +6713,9 @@ impl Session {
                 && old.len() == fp.len()
                 && let edit = old.starts_with(&fp[..32])
                 && (if edit {
-                    !self.opts.opt && !self.opts.test && !c.test
+                    // Both debug and release include the optimization
+                    // mode and backend in the context fingerprint.
+                    !self.opts.test && !c.test
                         && loaded[i].as_ref().is_some_and(|(_, map)| !map.volatile)
                         // A workspace image already keeps compiled code for
                         // small edits. Avoid copying and hashing another
@@ -6709,7 +6724,7 @@ impl Session {
                 } else {
                     old.ends_with(&fp[32..])
                 })
-                && let Some(written) = previous_binary_object(&op, &old, &fp, edit)?
+                && let Some(written) = previous_binary_object(&op, &old, &fp, edit, self.opts.opt)?
             {
                 if self.opts.time {
                     let why = if edit { "source" } else { "dependency interface" };
