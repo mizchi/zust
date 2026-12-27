@@ -13774,6 +13774,32 @@ fn main() {
     }
 }
 
+/// Before edition 2021 a closure captures the whole `self` of a `&mut self` method: what it gives of a `&'a mut [u8]`
+/// in there is lent by that capture, unlike what it gives of a `&'a [u8]`, which is copied out
+/// (tests/editions/shared_reference_read_through_a_captured_self.rs)
+#[test]
+fn a_2018_closure_gives_no_part_of_a_mut_reference_in_its_capture() {
+    let source = |held: &str, result: &str| {
+        format!(
+            "struct Table<'a> {{ data: &'a {held} }}\n\
+             impl<'a> Table<'a> {{\n\
+             fn at(&mut self, t: Option<usize>) -> Option<{result}> {{\n\
+             t.map(|t| {{ let e = t + 1; &self.data[e] }})\n\
+             }}\n}}\n\
+             fn main() {{}}\n"
+        )
+    };
+    let check = |text: &str| Session::new(Options { edition: 2018, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(&source("[u8]", "&'a u8"));
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for (held, result) in [("mut [u8]", "&u8"), ("mut [u8]", "&'a u8")] {
+        let diagnostics = check(&source(held, result));
+        let [d] = diagnostics.as_slice() else { panic!("{held} {result}: {diagnostics:?}") };
+        assert_eq!((d.line, d.col), (4, 7), "{held} {result}: {}", d.msg);
+        assert!(d.msg.starts_with("closure may outlive the current function, but it borrows `self`"), "{}", d.msg);
+    }
+}
+
 #[test]
 fn eager_map_only_releases_the_consumed_callback() {
     let group = include_str!("acg/eager_map_nested_callback.rs");

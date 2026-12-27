@@ -6616,7 +6616,11 @@ impl Cx<'_> {
                             continue;
                         }
                         let (copy, refs) = self.bk_ty(lt);
-                        if !mutable && fs.is_empty() && !refs && self.bk_slice_of_other_capture(c, &name) {
+                        // (or one that the body only reads plain values of, a `base: *mut u8` in `base.offset(i)` or a
+                        // `v: Vec<u8>` in `v.len()`: the result holds no borrow of it)
+                        if !mutable && !refs && (fs.is_empty() && self.bk_slice_of_other_capture(c, &name)
+                            || matches!(c, Expr::Closure(_, _, _, body, _) if self.bk_used_by_value(body, &name)))
+                        {
                             self.bk.confined.insert(ln, sid);
                             continue;
                         }
@@ -6703,8 +6707,15 @@ impl Cx<'_> {
                             let mut paths = Vec::new();
                             self.bk_cap_paths(body, &name, &mut paths);
                             let mut copies_ref = false;
+                            let mut through_ref = false;
                             if !paths.is_empty() && paths.iter().all(|(place, ty, mode, _)| {
                                 let [borrowck::Proj::Shr | borrowck::Proj::Deref(false), fields @ ..] = place.proj.as_slice() else { return false };
+                                // (`self.data.get(range)`, `&self.data[i]` of a `data: &'a [u8]` through a `&mut self`
+                                // (ttf-parser's DefaultTableProvider): what the field points to, not the borrow of self)
+                                if place.local == local && *mode == borrowck::CapMode::Use && self.bk_field_referent_only(c, &name, fields, *ty) {
+                                    through_ref = true;
+                                    return true;
+                                }
                                 if place.local != local || fields.is_empty() || *mode != borrowck::CapMode::Use
                                     || ty.is_none_or(|ty| !matches!(ty, Ty::Ref(false, _)) && self.bk_ty(ty) != (true, false))
                                 {
@@ -6717,6 +6728,10 @@ impl Cx<'_> {
                                 }).collect();
                                 fields.is_some_and(|fields| crate::ast_closure::value_uses_only(c, &name, &fields))
                             }) {
+                                if through_ref && let Ty::Ref(_, inner) = lt {
+                                    self.bk_confine_referent(c as *const Expr as usize, Some(ln), local, *inner, sid);
+                                    continue;
+                                }
                                 self.bk.confined.insert(ln, sid);
                                 if copies_ref {
                                     self.bk.confined_as.insert(ln, local);
@@ -11088,6 +11103,18 @@ impl Cx<'_> {
             return None;
         }
         let [prefix @ .., owner, m] = p.segs.as_slice() else { return None };
+        // (`TryFrom::try_from(x)` into an integer too, std's other half of the pair: png's `let len: usize =
+        // TryFrom::try_from(header.len)?`)
+        if owner.name == "TryFrom" && m.name == "try_from" {
+            let std = crate::program::std_convert_prefix(prefix)
+                && (!prefix.is_empty() || self.edition() >= 2021 || self.prog.use_names.contains("TryFrom"));
+            let target = match self.peek(c) {
+                Some(Ty::Struct(result)) if self.std_struct_name(result) == "Result" => self.prog.structs[result as usize].args.first().copied(),
+                _ => None,
+            };
+            return (std && !self.prog.tdb.user.contains("TryFrom") && self.peek(x).is_some_and(|t| t.is_int()) && target.is_none_or(|t| t.is_int()))
+                .then_some(x);
+        }
         if m.name != "try_into" || self.callee(func).is_some_and(|(id, _)| self.prog.is_user_fn(id)) {
             return None;
         }
@@ -11861,6 +11888,10 @@ impl Cx<'_> {
                 let path = crate::parse::Path { global: false, segs: p.segs[k..].to_vec(), ..p.clone() };
                 let tail = Expr::Path(owner.clone(), path);
                 let ne: &Expr = self.keep_expr(Expr::Call(Box::new(tail), cargs.clone()));
+                // (`std::convert::TryFrom::try_from(x)?`: the target that the inference gave the call)
+                if p.segs[k].name == "TryFrom" && let Some(&result) = self.lets.get(&(c as *const Expr as usize)) {
+                    self.lets.insert(ne as *const Expr as usize, result);
+                }
                 return self.expr(ne, expected);
             }
         }

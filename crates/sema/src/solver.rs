@@ -1580,6 +1580,10 @@ impl<'p> Solver<'p> {
             match self.shape[root as usize] {
                 Some(Shape::Ref(_, target) | Shape::Bx(target)) => return Some(target),
                 Some(Shape::Known(Ty::Ref(_, target) | Ty::Box(target))) => return Some(self.known(*target)),
+                Some(Shape::Adt(base, ..) | Shape::Known(Ty::Struct(base))) if self.is_vec(self.prog.base_of(base)) => {
+                    let element = self.elem_of(var)?;
+                    return Some(self.with(Shape::Slc(element)));
+                }
                 _ => {}
             }
         }
@@ -2174,23 +2178,22 @@ impl<'p> Solver<'p> {
     /// check.
     pub fn extend_literal_items(&mut self, av: u32, ev: u32) {
         let Some(et) = self.resolve(ev) else { return };
-        let r = self.find(av) as usize;
-        let elems_of = |s: &mut Self, r: usize| match s.shape[r] {
-            Some(Shape::Arr(el, _)) | Some(Shape::Slc(el)) => Some(el),
-            Some(Shape::Adt(b, st, l)) if s.is_vec(b) || s.prog.structs[b as usize].name == "Option" => s.adt_vars_of(st, l).first().copied(),
-            _ => None,
-        };
-        let item = match self.shape[r] {
-            Some(Shape::Ref(_, i)) => {
-                let i = self.find(i) as usize;
-                elems_of(self, i)
-            }
-            Some(Shape::Adt(..)) => elems_of(self, r).or_else(|| self.assoc_var(av, "Item")),
-            Some(Shape::Arr(..)) => elems_of(self, r),
-            _ => None,
-        };
-        let Some(item) = item else { return };
+        let Some(item) = self.extend_item_var(av) else { return };
         let mut item = self.find(item);
+        // (the element is a literal's type still too, `d.extend([1]); d.extend(&[2]); d.push(3u16)`: one type)
+        let element = self.find(ev) as usize;
+        if self.shape[element].is_none() && (self.int_lit[element] || self.float_lit[element]) {
+            if let Some(Shape::Ref(false, i)) = self.shape[item as usize] {
+                item = self.find(i);
+            }
+            let i = item as usize;
+            if self.shape[i].is_none() && (self.int_lit[i] || self.float_lit[i])
+                || matches!(self.shape[i], Some(Shape::Known(t)) if t.is_int() || t.is_float())
+            {
+                self.unify(item, element as u32);
+            }
+            return;
+        }
         // (items by reference, `a.iter()` of an array of literals: the element is what they point to)
         if let Some(Shape::Ref(_, i)) = self.shape[item as usize]
             && !matches!(et, Ty::Ref(..))
@@ -2198,6 +2201,51 @@ impl<'p> Solver<'p> {
             item = self.find(i);
         }
         self.literals_as(item, et, 0);
+    }
+
+    /// The item of `v.extend(av)`'s argument where it is a number literal's type still, or what the item points to
+    /// (`Extend<&T>`, and the items of a `&mut Vec`)
+    pub fn literal_item(&mut self, av: u32) -> Option<u32> {
+        let item = self.extend_item_var(av)?;
+        let mut item = self.find(item);
+        if let Some(Shape::Ref(_, i)) = self.shape[item as usize] {
+            item = self.find(i);
+        }
+        let i = item as usize;
+        (self.shape[i].is_none() && (self.int_lit[i] || self.float_lit[i])).then_some(item)
+    }
+
+    /// The item of an `extend` argument: an iterator's Item, a collection's, an array's or a `&[..]`'s elements
+    fn extend_item_var(&mut self, av: u32) -> Option<u32> {
+        let r = self.find(av) as usize;
+        let elems_of = |s: &mut Self, r: usize| match s.shape[r] {
+            Some(Shape::Arr(el, _)) | Some(Shape::Slc(el)) => Some(el),
+            Some(Shape::Adt(b, st, l)) if s.is_vec(b) || s.prog.structs[b as usize].name == "Option" => s.adt_vars_of(st, l).first().copied(),
+            _ => None,
+        };
+        match self.shape[r] {
+            Some(Shape::Ref(_, i)) => {
+                let i = self.find(i) as usize;
+                elems_of(self, i)
+            }
+            Some(Shape::Adt(..)) => elems_of(self, r).or_else(|| self.assoc_var(av, "Item")),
+            Some(Shape::Arr(..)) => elems_of(self, r),
+            _ => None,
+        }
+    }
+
+    /// `Box::from(source)` of a slice or collection into the boxed `slice`: their elements are one type,
+    /// `Box::<[u8]>::from(vec![0; n])` (font-kit's freetype.rs). False where one of them has none
+    pub fn boxed_elements(&mut self, source: u32, slice: u32) -> bool {
+        let root = self.find(slice);
+        let element = match self.shape[root as usize] {
+            Some(Shape::Slc(element)) => element,
+            Some(Shape::Known(Ty::Slice(element))) => self.known(*element),
+            _ => return false,
+        };
+        let Some(given) = self.elem_of(source) else { return false };
+        self.unify(given, element);
+        true
     }
 
     /// The literals' types in v, where v has the shape of the known type t: the types t has there (`(?int, ?int)`
@@ -2453,6 +2501,19 @@ impl<'p> Solver<'p> {
                         let w = self.known_g(want, pv);
                         self.unify(v, w);
                     }
+                    continue;
+                }
+                // (std's `Deref for &T`, `&mut T`, Box<T> and Vec<T>: `C: Deref<Target = [P::Subpixel]>` given a `&[u8]`
+                // makes P's Subpixel a u8, and so the `_` of a P that is a `Luma<_>` (image's `let i:
+                // ImageBuffer<Luma<_>, _> = ImageBuffer::from_raw(w, h, bytes)`))
+                if matches!(b.split('<').next().and_then(|tr| tr.trim().path_tail()), Some("Deref" | "DerefMut"))
+                    && !self.prog.user_traits.contains("Deref")
+                    && let Some((_, target)) = crate::ast_summary::assoc_bindings(b).into_iter().find(|(an, _)| an == "Target")
+                    && let Some(actual) = self.projection_var(v, "Deref", &[], "Target")
+                    && let Ok(want) = self.prog.resolve_g(&target, &names)
+                {
+                    let w = self.known_g(want, pv);
+                    self.unify(w, actual);
                     continue;
                 }
                 let tuple_trait = if b.contains("Item") || future {

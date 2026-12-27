@@ -2407,6 +2407,26 @@ fn conversion_error_projection(trait_name: &str, member: &str) -> bool {
     member == "Error" && matches!(trait_name, "TryFrom" | "TryInto")
 }
 
+/// The std traits that declare an associated type of the name
+fn std_traits_declaring(member: &str) -> &'static [&'static str] {
+    match member {
+        "IntoIter" => &["IntoIterator"],
+        "Item" => &["Iterator", "IntoIterator"],
+        "Target" => &["Deref"],
+        "Error" => &["TryFrom", "TryInto"],
+        "Err" => &["FromStr"],
+        "Owned" => &["ToOwned"],
+        "Hasher" => &["BuildHasher"],
+        "IntoFuture" => &["IntoFuture"],
+        "Iter" => &["ToSocketAddrs"],
+        "Output" => &[
+            "Future", "IntoFuture", "Fn", "FnMut", "FnOnce", "Index", "Neg", "Not", "Add", "Sub", "Mul", "Div", "Rem", "BitAnd", "BitOr",
+            "BitXor", "Shl", "Shr",
+        ],
+        _ => &[],
+    }
+}
+
 /// A field's `F::Output` of a parameter with one Fn bound (`struct A<F: FnOnce() -> T, T>(F::Output)`): the bound's
 /// result, T, as rustc normalizes the projection by the declaration's where clauses (nested-fnonce-output-projection)
 fn fn_bound_outputs(ty: &mut TySyn, generics: &[(String, Vec<String>)], depth: u32) {
@@ -9507,6 +9527,11 @@ impl Program {
             None => {
                 let mut of = self.assoc_bounds.keys().filter(|(t, n)| n == member && self.tdb.user.contains(t.as_str()));
                 let (Some(one), None) = (of.next(), of.next()) else { return None };
+                // (or one of std's, whose bound the type parameter has: `I::IntoIter` of an `I: IntoIterator` beside a
+                // program's `trait PointCollection { type IntoIter; .. }` (plotters))
+                if std_traits_declaring(member).iter().any(|std| self.evaluate(base, std) != Certainty::No) {
+                    return None;
+                }
                 one.0.clone()
             }
         };
@@ -9515,6 +9540,7 @@ impl Program {
             && self.evaluate(base, &tr) == Certainty::No)
             .then_some((base, tr))
     }
+
     /// The types of a definition's fields and its variants' fields
     fn adt_field_tys(&self, b: u32) -> impl Iterator<Item = Ty> + '_ {
         let sd = &self.structs[b as usize];

@@ -1,0 +1,6 @@
+Ok(4) Err("too high") 1 7
+None Some(30) 9 3
+Err(TryFromIntError(PosOverflow)) Ok(7) Ok(65535) Err(TryFromIntError(PosOverflow))
+Err("odd 1") Ok(Even(8)) Ok(Even(2)) None
+true 9 7 Ok(Even(2))
+Ok([1, 2])

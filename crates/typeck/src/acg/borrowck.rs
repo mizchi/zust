@@ -5137,6 +5137,25 @@ impl Cx<'_> {
         (!fields.is_empty()).then_some(fields)
     }
 
+    /// Whether closure c reads the place of these fields of what its capture `name` refers to, of type ty, only
+    /// through a shared reference that a field on the way holds (`&self.data[i]`), or the field is one, used only by
+    /// value and as the receiver of methods of what it points to (`self.data.get(i)`)
+    pub(crate) fn bk_field_referent_only(&self, c: &Expr, name: &str, place: &[Proj], ty: Option<Ty>) -> bool {
+        if place.contains(&Proj::Shr) {
+            return true;
+        }
+        let Some(ty @ Ty::Ref(false, _)) = ty else { return false };
+        let fields: Option<Vec<String>> = place.iter().map(|p| match p {
+            Proj::Field(f) => Some(f.clone()),
+            _ => None,
+        }).collect();
+        fields.is_some_and(|fields| !fields.is_empty() && crate::ast_closure::capture_uses_only(c, name, &fields, true, &|call, mode| {
+            matches!(mode, crate::ast_closure::CaptureBorrow::Receiver)
+                && matches!(call, Expr::MethodCall(_, method, _, _, _)
+                    if method != "deref" && self.prog.ref_own_method(ty, method).is_none() && self.prog.user_trait_methods(method).is_empty())
+        }))
+    }
+
     /// Whether some closure's captures are kept out of results that cannot hold it (Bk::confined, Bk::confined_pin)
     pub(crate) fn bk_any_confined(&self) -> bool {
         !self.bk.confined.is_empty() || !self.bk.confined_pin.is_empty()
@@ -10008,6 +10027,89 @@ impl Cx<'_> {
             sources.extend(loans.iter().copied().filter(|&ln| self.bk.loans[ln as usize].place.local == local).map(Src::Loan));
         }
         (!sources.is_empty()).then_some(sources)
+    }
+
+    /// The values e reads through its name n hold no reference: `*n`, `n.1` or `n + 1` of a number, `n.len()`. What e
+    /// makes then holds nothing that n borrows, nor a borrow of n
+    pub(crate) fn bk_used_by_value(&self, e: &Expr, n: &str) -> bool {
+        fn root(e: &Expr) -> Option<&str> {
+            match e {
+                Expr::Path(None, p) => ident_of(p),
+                Expr::Paren(x) | Expr::Field(x, ..) => root(x),
+                Expr::Unary(op, x, _) if op == "*" => root(x),
+                _ => None,
+            }
+        }
+        let plain = |x: &Expr| self.peek(x).is_some_and(|t| !self.prog.has_param(t) && !has_refs(self.prog, t, 0));
+        if root(e) == Some(n) {
+            return plain(e);
+        }
+        let apart = |x: &Expr| !mentions(x, n) && !has_macro(x);
+        let used = |x: &Expr| self.bk_used_by_value(x, n);
+        // (a number's operator, by reference too: `end - begin` of two `&u32`)
+        let operand = |x: &Expr| used(x)
+            || root(x) == Some(n) && plain(e) && self.peek(x).is_some_and(|t| matches!(self.strip_refs(t), t if t.is_int() || t.is_float()));
+        let block = |b: &crate::parse::Block| {
+            for s in &b.stmts {
+                let by_value = match s {
+                    crate::parse::Stmt::Let(Pat::Ident(false, ..) | Pat::Wild, _, Some(init), None, _) => used(init),
+                    crate::parse::Stmt::Let(_, _, init, None, _) => init.as_ref().is_none_or(apart),
+                    crate::parse::Stmt::Let(..) => false,
+                    crate::parse::Stmt::Expr(x, _) => used(x),
+                    crate::parse::Stmt::Item(_) => true,
+                };
+                if !by_value {
+                    return false;
+                }
+                // (n is another variable from here on: `let end = part(end - begin);`)
+                if let crate::parse::Stmt::Let(pattern, ..) = s {
+                    let mut names = vec![];
+                    crate::ast_closure::pat_idents(pattern, &mut names);
+                    if names.iter().any(|name| name == n) {
+                        return true;
+                    }
+                }
+            }
+            true
+        };
+        match e {
+            Expr::Lit(..) | Expr::Path(..) => true,
+            Expr::Paren(x) | Expr::Cast(x, _) | Expr::Try(x) => used(x),
+            Expr::Unary(op, x, _) if op != "*" => operand(x),
+            Expr::Binary(_, a, b, _) => operand(a) && operand(b),
+            // (a method of what n points to, given plain values: `s.len()`)
+            Expr::MethodCall(x, _, _, args, _) if root(x) == Some(n) => plain(e) && args.iter().all(|a| plain(a) && used(a)),
+            Expr::MethodCall(x, _, _, args, _) => used(x) && args.iter().all(used),
+            Expr::Call(f, args) => used(f) && args.iter().all(used),
+            Expr::Tuple(xs) | Expr::Array(xs) => xs.iter().all(used),
+            Expr::Struct(_, fields, base) => fields.iter().all(|(_, x)| used(x)) && base.as_deref().is_none_or(used),
+            Expr::Block(_, _, b) => block(b),
+            Expr::If(c, b, els) => used(c) && block(b) && els.as_deref().is_none_or(used),
+            _ => apart(e),
+        }
+    }
+
+    /// The items of an iterator made by `map` with a closure that uses only plain values of its input: what the
+    /// closure captures, which is all that they may hold (`sp.iter().map(|begin| part(data, 1 - begin)).collect()`)
+    pub(crate) fn bk_capture_items(&self, adapter: &Expr) -> Option<Vec<Src>> {
+        let Expr::MethodCall(_, method, _, args, _) = strip_paren(adapter) else { return None };
+        let [callback] = args.as_slice() else { return None };
+        let callback = strip_paren(callback);
+        let Expr::Closure(_, params, _, body, _) = callback else { return None };
+        if method != "map" || !matches!(self.peek(adapter)?, Ty::Struct(map) if self.std_struct_name(map) == "Map") {
+            return None;
+        }
+        let mut names = vec![];
+        for (param, _) in params {
+            crate::ast_closure::pat_idents(param, &mut names);
+        }
+        if !names.iter().all(|n| self.bk_used_by_value(body, n)) {
+            return None;
+        }
+        let key = callback as *const Expr as usize;
+        let loans = self.bk.cap_loans.get(&key).into_iter().flatten().filter_map(|&loan| self.bk_unconfined(Src::Loan(loan)));
+        let held = self.bk.cap_held.get(&key).into_iter().flatten().map(|&local| Src::Local(local));
+        Some(loans.chain(held).collect())
     }
 
     /// A standard Map can replace the iterator's item entirely or copy its referent into its output.

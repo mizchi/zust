@@ -305,6 +305,11 @@ impl Cx<'_> {
                     let st = Ty::Ref(false, intern(Ty::Slice(intern(elem))));
                     return self.call_named("__exr_concat_slices", vec![**inner], &[(fat, st)], SP).map(Some);
                 }
+                if name == "concat" && mc_args.is_empty() && let Ty::Array(inner, n) = elem {
+                    let fat = self.make_fat_v(base, len);
+                    let parts = Ty::Ref(false, intern(Ty::Slice(intern(elem))));
+                    return self.call_named("__exr_concat_arrays", vec![*inner, Ty::Array(intern(Ty::Unit), n)], &[(fat, parts)], SP).map(Some);
+                }
                 // concat of a Vec of Vecs: clone the elements into one Vec
                 if let (Ty::Struct(es), "concat") = (elem, name.as_str()) {
                     if let Some((_, _, inner)) = self.vec_fields(es) {

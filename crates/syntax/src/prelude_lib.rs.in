@@ -3305,6 +3305,17 @@ fn __exr_concat_vec<T: Clone>(s: &[Vec<T>]) -> Vec<T> {
     r
 }
 
+// (std's `[V]::concat` for `V = [T; N]`: `pairs.concat()` of a `Vec<[u8; 2]>`)
+fn __exr_concat_arrays<T: Clone, const N: usize>(parts: &[[T; N]]) -> Vec<T> {
+    let mut joined = Vec::with_capacity(parts.len().checked_mul(N).expect("capacity overflow"));
+    let mut i = 0;
+    while i < parts.len() {
+        joined.extend_from_slice(&parts[i]);
+        i += 1;
+    }
+    joined
+}
+
 // (std's `[V]::join` for `V: Borrow<[T]>`, of a separator `&T` or `&[T]`: `[vec![1], vec![2, 3]].join(&0)`)
 fn __exr_join_vec<T: Clone>(parts: &[Vec<T>], separator: &[T]) -> Vec<T> {
     let mut joined = Vec::new();
@@ -16867,6 +16878,13 @@ impl<W: Write> Write for BufWriter<W> {
     }
     fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
         self.w.write_all(buf)
+    }
+}
+
+// (std's `impl<W: Write + Seek> Seek for BufWriter<W>`, which writes its buffer out first: there is none here)
+impl<W: Write + Seek> Seek for BufWriter<W> {
+    fn seek(&mut self, pos: SeekFrom) -> Result<u64, IoError> {
+        self.w.seek(pos)
     }
 }
 

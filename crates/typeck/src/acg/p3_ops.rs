@@ -3667,7 +3667,9 @@ impl Cx<'_> {
     /// blanket impl's method of the name) and where the type of x is not known
     /// With it, rustc's lint of the call when it is std's `<&T as Deref>::deref` (deref_lint): noop_method_call (1)
     /// of a `&T` (the call gives what it is given), suspicious_double_ref_op (2) of a `&&T` (a `&T`)
-    pub(crate) fn std_deref_call(&mut self, recv: &Expr, mutable: bool) -> Option<(&'static Expr, u8)> {
+    /// inferred: the type the inference gave the call. `x.deref()` of a type parameter's value that is a `&X` in this
+    /// instance is `<&X as Deref>::deref`, `&*x`, whatever X derefs to (ast_infer's param_deref_target)
+    pub(crate) fn std_deref_call(&mut self, recv: &Expr, mutable: bool, inferred: Option<Ty>) -> Option<(&'static Expr, u8)> {
         let (tr, m) = if mutable { ("DerefMut", "deref_mut") } else { ("Deref", "deref") };
         if self.prog.std_deref_hidden(tr) || self.prog.blanket_method(m).is_some() {
             return None;
@@ -3693,7 +3695,9 @@ impl Cx<'_> {
             _ => !self.prog.has_param(x),
         };
         let mut lint = 0;
+        let as_written = |target: Ty| matches!(inferred, Some(Ty::Ref(m, i)) if m == mutable && *i == target);
         let (steps, target) = match t {
+            Ty::Ref(r, x) if (r || !mutable) && as_written(*x) && (step(*x).is_some() || !plain(*x)) => (1, *x),
             Ty::Ref(r, x) if r || !mutable => match step(*x).filter(|_| !matches!(*x, Ty::Ref(false, _)) || !mutable) {
                 Some(y) => {
                     lint = if matches!(*x, Ty::Ref(..)) && !mutable { 2 } else { 0 };
@@ -3722,6 +3726,7 @@ impl Cx<'_> {
         }
         if let Ty::Struct(sid) = inner
             && !self.builtin_string(inner)
+            && !as_written(target)
             && (self.deref_target(sid).is_some() || self.prog.method(sid, "deref").is_some())
         {
             return None;

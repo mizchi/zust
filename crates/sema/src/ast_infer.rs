@@ -561,6 +561,8 @@ struct Inf<'p> {
     /// `b.try_into()` of a `Box<[T]>`: (the Ok type's variable, T's), T taken from the Ok's `Box<[E; N]>` once the uses
     /// decide it (finish_box_try_into)
     box_try_into: Vec<(u32, u32)>,
+    /// `Box::from(x)` of literals: (the box's variable, x's), their type taken from the `Box<[E]>` the uses decide
+    boxed_from: Vec<(u32, u32)>,
     /// Vec receiver variables and the result variables of their Into calls.
     vec_into_conversions: Vec<(u32, u32)>,
     /// Unsuffixed integer receivers and the result variables of their Into calls.
@@ -983,6 +985,7 @@ fn infer_block(
         as_ref_text_results: Default::default(),
         os_texts: None,
         box_try_into: vec![],
+        boxed_from: vec![],
         vec_into_conversions: vec![],
         int_into_conversions: vec![],
         open_assign_ops: vec![],
@@ -3613,38 +3616,58 @@ impl Inf<'_> {
         choice
     }
 
-    /// The element of each `Box<[T]>` try_into'd into a `Box<[E; N]>`: E
+    /// The element of each `Box<[T]>` try_into'd into a `Box<[E; N]>`: E (and of a slice into an `&[E; N]` or `[E; N]`)
     fn finish_box_try_into(&mut self) {
         for (t, el) in std::mem::take(&mut self.box_try_into) {
-            // (an array whose element is not known yet, `<[_; 2]>::try_from(v)`: its element variable itself)
-            let r = self.find(t);
-            let arr = match self.shape[r as usize] {
-                Some(Shape::Arr(e, _)) => Some(e),
-                Some(Shape::Bx(b)) => {
-                    let rb = self.find(b);
-                    match self.shape[rb as usize] {
-                        Some(Shape::Arr(e, _)) => Some(e),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            };
-            if let Some(e) = arr {
-                self.unify(el, e);
-                continue;
-            }
-            match self.resolve(t) {
-                Some(Ty::Box(Ty::Array(e, _))) => {
-                    let k = self.known(**e);
-                    self.unify(el, k);
-                }
-                Some(Ty::Array(e, _)) => {
-                    let k = self.known(*e);
-                    self.unify(el, k);
-                }
-                _ => {}
-            }
+            self.settle_try_into(t, el);
         }
+        // (and those of `Box::from(x)`, a boxed slice's)
+        for (boxed, source) in std::mem::take(&mut self.boxed_from) {
+            let root = self.find(boxed);
+            let slice = match self.shape[root as usize] {
+                Some(Shape::Bx(slice)) => slice,
+                Some(Shape::Known(Ty::Box(slice))) => self.known(*slice),
+                _ => continue,
+            };
+            self.boxed_elements(source, slice);
+        }
+    }
+
+    /// finish_box_try_into of those whose array is known by now
+    #[cold]
+    #[inline(never)]
+    fn ready_try_into(&mut self) {
+        let mut conversions = std::mem::take(&mut self.box_try_into);
+        conversions.retain(|&(t, el)| !self.settle_try_into(t, el));
+        self.box_try_into = conversions;
+    }
+
+    /// The element el of what is try_into'd into t is t's, once t is an array, or a box of one or a reference to one.
+    /// Whether it is
+    fn settle_try_into(&mut self, t: u32, el: u32) -> bool {
+        // (an array whose element is not known yet, `<[_; 2]>::try_from(v)`: its element variable itself)
+        let r = self.find(t);
+        let arr = match self.shape[r as usize] {
+            Some(Shape::Arr(e, _)) => Some(e),
+            Some(Shape::Bx(b) | Shape::Ref(_, b)) => {
+                let rb = self.find(b);
+                match self.shape[rb as usize] {
+                    Some(Shape::Arr(e, _)) => Some(e),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let e = match arr {
+            Some(e) => e,
+            None => match self.resolve(t) {
+                Some(Ty::Box(Ty::Array(e, _)) | Ty::Ref(_, Ty::Array(e, _))) => self.known(**e),
+                Some(Ty::Array(e, _)) => self.known(*e),
+                _ => return false,
+            },
+        };
+        self.unify(el, e);
+        true
     }
 
     fn finish_closures(&mut self, mark: usize) {
@@ -4209,6 +4232,11 @@ impl Inf<'_> {
                     };
                     if ann.is_some() && !self.int_into_conversions.is_empty() {
                         self.box_int_into();
+                    }
+                    // (`let [y, cb, cr]: &[_; 3] = data.try_into().unwrap();`: the slice's element, before the
+                    // bindings' uses ask what they are)
+                    if !self.box_try_into.is_empty() && ann_ty.as_ref().is_some_and(crate::ast_summary::has_infer) {
+                        self.ready_try_into();
                     }
                     // A written collection shape determines its item before later uses
                     // can coerce it, including when `?` unwraps a fallible collect.
@@ -8221,6 +8249,26 @@ impl Inf<'_> {
             self.pre_recv = None;
             return r;
         }
+        // (`TryFrom::try_from(x)` of an integer, std's TryFrom with no target written: `x.try_into()` as well, as the
+        // lowering makes it (png's `let len: usize = TryFrom::try_from(header.len)?`))
+        if let (Expr::Path(None, p), [x]) = (f, args)
+            && !p.global
+            && let [prefix @ .., owner, m] = p.segs.as_slice()
+            && owner.name == "TryFrom" && m.name == "try_from"
+            && p.segs.iter().all(|s| s.args.is_empty())
+            && !self.prog.user_traits.contains("TryFrom")
+            && self.prog.struct_index.contains_key("Result")
+            && crate::program::std_convert_prefix(prefix)
+            && (!prefix.is_empty() || self.edition >= 2021 || self.prog.use_names.contains("TryFrom"))
+        {
+            let a = self.expr(x);
+            self.pre_recv = Some((x as *const Expr as usize, a));
+            if self.resolve(a).is_some_and(|t| t.is_int()) {
+                let r = self.method_call(x, "try_into", &vec![], &[], Default::default());
+                self.pre_recv = None;
+                return r;
+            }
+        }
         // (`Into::<U>::into(x)` / `<S as Into<U>>::into(x)`: U, the target the trait's argument names (ruzstd's
         // `<NonZeroUsize as Into<usize>>::into(x) - 1`))
         if let (Expr::Path(q, p), [x]) = (f, args)
@@ -9280,7 +9328,17 @@ impl Inf<'_> {
                     "from" if !self.prog.struct_index.contains_key("Box") => {
                         if let Some(GArg::Ty(t)) = p.segs[n - 2].args.first() {
                             let written = self.ty_var(t);
+                            self.boxed_elements(arg, written);
                             return self.with(Shape::Bx(written));
+                        }
+                        // (`let c: Box<[u8]> = Box::from([1, 2])`: the literals are the elements of the slice that a
+                        // later use boxes them into)
+                        if let Some(element) = self.elem_of(arg)
+                            && !self.known_in_full(element, 0)
+                        {
+                            let boxed = self.var();
+                            self.boxed_from.push((boxed, arg));
+                            return boxed;
                         }
                     }
                     operation @ ("into_raw" | "leak") if !self.prog.struct_index.contains_key("Box") => {
@@ -9309,6 +9367,7 @@ impl Inf<'_> {
             && tr.name == "From" && m.name == "from" && m.args.is_empty()
         {
             let written = self.ty_var(t);
+            self.boxed_elements(avs[0], written);
             return self.with(Shape::Bx(written));
         }
         if let Some(pre) = callee.and_then(|id| self.written_call_args(id, generics, false)) {
@@ -10538,6 +10597,33 @@ impl Inf<'_> {
         element
     }
 
+    /// The target of `deref` / `deref_mut` (mutable) of a type parameter's value recv, a reference in this instance:
+    /// `self.image.deref()` of an `image: I` with `I: Deref` is `<I as Deref>::deref`, whose target is what I points
+    /// to, not what that type's own Deref gives (image's SubImage)
+    fn param_deref_target(&mut self, recv: &Expr, receiver: u32, mutable: bool) -> Option<u32> {
+        self.gen_root?;
+        let root = self.find(receiver);
+        let target = match self.shape[root as usize]? {
+            Shape::Ref(m, target) if m || !mutable => target,
+            Shape::Known(Ty::Ref(m, target)) if m || !mutable => self.known(*target),
+            _ => return None,
+        };
+        matches!(self.declared_ty(recv), Some(Ty::Param(_))).then_some(target)
+    }
+
+    /// gen_ty of a value and of its fields by their structs' definitions, `self.inner.image` of an `inner: Inner<I>`
+    fn declared_ty(&self, e: &Expr) -> Option<Ty> {
+        let Expr::Field(owner, name, _) = crate::program::strip_parens(e) else { return self.gen_ty(e, 0) };
+        let Ty::Struct(sid) = Self::strip_refs_ty(self.declared_ty(owner)?) else { return None };
+        let instance = &self.prog.structs[sid as usize];
+        if let Some(field) = instance.fields.iter().find(|field| field.0 == *name) {
+            return Some(field.1);
+        }
+        let base = &self.prog.structs[instance.base? as usize];
+        let field = base.fields.iter().find(|field| field.0 == *name)?;
+        (instance.args.len() == base.generics.len()).then(|| self.prog.subst(field.1, &instance.args))
+    }
+
     /// The target of std's `deref` / `deref_mut` (mutable) that a call on receiver v takes, typeck's std_deref_call: of a
     /// `&X` / `&mut X`, X's own when X is a reference, a Box or a String, else the reference's (X); of a Box<T> or a
     /// String, theirs. None where the receiver is not known that far, or another method is the one taken (a type with a
@@ -10597,8 +10683,8 @@ impl Inf<'_> {
             }
             None => step(self, v),
         }?;
-        // (not what reaches a program's Deref through the references and Boxes, which the lowering leaves to the
-        // method call's autoderef too)
+        // (not a placeholder of a library's generic fn through the references and Boxes, whose bound's impl the
+        // lowering leaves to the method call's autoderef)
         let mut cur = target;
         loop {
             let r = self.find(cur);
@@ -10615,10 +10701,7 @@ impl Inf<'_> {
                 Some(Shape::Adt(base, ..)) => base,
                 _ => break,
             };
-            let base = self.prog.base_of(sid);
-            if Some(base) != string && (self.prog.method(sid, "deref").is_some() || self.prog.method(base, "deref").is_some())
-                || self.prog.is_placeholder(sid)
-            {
+            if self.prog.is_placeholder(sid) {
                 return None;
             }
             break;
@@ -10755,7 +10838,7 @@ impl Inf<'_> {
         {
             let mutable = n == "deref_mut";
             let receiver = self.expr(recv);
-            if let Some(target) = self.std_deref_target(receiver, mutable) {
+            if let Some(target) = self.param_deref_target(recv, receiver, mutable).or_else(|| self.std_deref_target(receiver, mutable)) {
                 return self.with(Shape::Ref(mutable, target));
             }
             self.pre_recv = Some((recv as *const Expr as usize, receiver));
@@ -13506,7 +13589,15 @@ impl Inf<'_> {
                                 Ty::Ref(false, i) if !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) => *i,
                                 t => t,
                             };
-                            let k = self.known(it);
+                            // (an item that is a literal's type still: the element's is what later uses say, `d.extend(
+                            // iter::repeat(0).take(n))` of a `d` whose pointer is a `*mut u8` later, font-kit's freetype.rs)
+                            let number = |t: Ty| t.is_int() || t.is_float();
+                            let literal = match it {
+                                Ty::Ref(true, i) if number(*i) => self.literal_item(avs[0]).map(|v| self.with(Shape::Ref(true, v))),
+                                it if number(it) => self.literal_item(avs[0]),
+                                _ => None,
+                            };
+                            let k = literal.unwrap_or_else(|| self.known(it));
                             self.unify(ev, k);
                         }
                     }
@@ -13788,6 +13879,11 @@ impl Inf<'_> {
             let inner = self.known(**inner);
             return Some(self.adt(vec, vec![inner]));
         }
+        // (and the concat of arrays, `Vec<[u8; 2]>`'s)
+        if method == "concat" && let Some(Ty::Array(inner, _)) = elem && let Some(&vec) = self.prog.struct_index.get("Vec") {
+            let inner = self.known(*inner);
+            return Some(self.adt(vec, vec![inner]));
+        }
         if let Some(element @ Ty::Struct(sid)) = elem && let Some(&vec) = self.prog.struct_index.get("Vec") {
             let base = self.prog.base_of(sid);
             // (and of Vecs, the element's type: `vv.join(&0u8).as_slice()`)
@@ -13950,6 +14046,7 @@ impl Inf<'_> {
                 let rb = self.prog.struct_index["Result"];
                 let eb = self.prog.struct_index["TryFromSliceError"];
                 let t = self.var();
+                self.box_try_into.push((t, el));
                 let e = self.known(Ty::Struct(eb));
                 self.adt(rb, vec![t, e])
             }

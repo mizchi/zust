@@ -546,7 +546,7 @@ impl Cx<'_> {
         // (`b.deref()` of a Box, `r.deref()` of a `&i32`, `s.deref()` of a String: std's impls, as `&*b`, `&*r`, `&*s`)
         if let Expr::MethodCall(recv, name, targs, args, sp) = e
             && targs.is_empty() && args.is_empty() && matches!(name.as_str(), "deref" | "deref_mut")
-            && let Some((ne, lint)) = self.std_deref_call(recv, name == "deref_mut")
+            && let Some((ne, lint)) = self.std_deref_call(recv, name == "deref_mut", self.peek(e))
         {
             if lint != 0 && self.user_code {
                 let (line, col) = self.origin.diagnostic_pos(sp.at);
@@ -9117,12 +9117,14 @@ impl Cx<'_> {
             && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from);
         let referent = referent || collect && self.collect_reborrows_reader(recv, recv_ty);
         let captured_slice = collect.then(|| self.bk_slice_capture(recv)).flatten();
-        let detached_collect = if collect && let Some(copies_referent) = captured_slice.as_ref().map(|_| false).or_else(|| self.bk_mapped_items(recv)) {
+        let mapped = collect.then(|| captured_slice.as_ref().map(|_| false).or_else(|| self.bk_mapped_items(recv))).flatten();
+        let captured_items = (collect && mapped.is_none()).then(|| self.bk_capture_items(recv)).flatten();
+        if let Some(copies_referent) = mapped {
             self.bk.mapped_collections.insert(e as *const Expr as usize, copies_referent);
-            !copies_referent
-        } else {
-            false
-        };
+        } else if let Some(sources) = &captured_items {
+            self.bk.returned_calls.insert(e as *const Expr as usize, sources.clone());
+        }
+        let detached_collect = captured_items.is_some() || mapped == Some(false);
         if self.bk_on() && method == "and_then" && margs.len() == 1 {
             self.bk_owned_error_map(recv_ty, &margs[0]);
         }
@@ -9153,8 +9155,8 @@ impl Cx<'_> {
             }
             apart
         };
-        if let Some(sources) = captured_slice {
-            for source in sources { self.bk.src(source); }
+        for source in captured_slice.into_iter().chain(captured_items).flatten() {
+            self.bk.src(source);
         }
         let zip_receiver = if method == "zip"
             && self.bk.zip_for_sources.as_ref().is_some_and(|(expr, _)| *expr == e as *const Expr as usize)

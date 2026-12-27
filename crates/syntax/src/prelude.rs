@@ -5415,7 +5415,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             need.insert("__exr_join_cowstr");
         }
         if need.contains("concat") {
-            need.extend(["__exr_concat_vec", "__exr_concat_slices", "__exr_clone", "extend_from_slice"]);
+            need.extend(["__exr_concat_vec", "__exr_concat_slices", "__exr_concat_arrays", "__exr_clone", "extend_from_slice"]);
             // (a concat of `Cow<str>`s, the join with no separator)
             if need.contains("Cow") || need.contains("__CowStr") {
                 need.insert("__exr_join_cowstr");
