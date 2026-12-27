@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798347682113,
+  "lastUpdate": 1798347695283,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -392320,6 +392320,75 @@ window.BENCHMARK_DATA = {
           {
             "name": "lsp peak RSS",
             "value": 427.445,
+            "unit": "MiB"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "21a30c3abd43fe866b8dc15f55b436625552ad7c",
+          "message": "Infer method impl arguments from bounds on projected receivers (#2965)",
+          "timestamp": "2026-12-27T13:25:47+09:00",
+          "tree_id": "91e21ba85ed423aef150ce65754786a0076f555d",
+          "url": "https://github.com/mizchi/zust/commit/21a30c3abd43fe866b8dc15f55b436625552ad7c"
+        },
+        "date": 1798347692878,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "lsp definition p50",
+            "value": 0.288,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp hover p50",
+            "value": 0.223,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp completion p50",
+            "value": 0.839,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp references p50",
+            "value": 0.395,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp rename p50",
+            "value": 0.29,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp signatureHelp p50",
+            "value": 0.203,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp documentHighlight p50",
+            "value": 0.406,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp ready (startup to indexed)",
+            "value": 183.926,
+            "unit": "ms"
+          },
+          {
+            "name": "lsp peak RSS",
+            "value": 362.262,
             "unit": "MiB"
           }
         ]
