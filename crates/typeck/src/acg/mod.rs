@@ -1300,6 +1300,7 @@ impl<'p> Cx<'p> {
             insts,
             requested: vec![],
             datas: vec![],
+            data_starts: None,
             data_relocs: vec![],
             data_syms: vec![],
             vtables: vec![],
@@ -3054,6 +3055,9 @@ pub struct Cx<'p> {
     pub insts: &'p Mutex<Insts>,
     pub requested: Vec<u32>,
     pub datas: Vec<Vec<u8>>,
+    // Number of anonymous data entries indexed and first possible
+    // match per hash. Most functions never need an index.
+    data_starts: Option<Box<(usize, HashMap<u64, usize>)>>,
     /// Blob::data_relocs
     pub data_relocs: Vec<(u32, u32, u32)>,
     /// Blob::data_syms
@@ -9304,25 +9308,21 @@ impl Cx<'_> {
 
     /// 無名データ i のアドレス
     pub fn data_sym(&mut self, i: u32) -> Value {
-        let g = self.b.symbol(&sym_name('d', i));
-        self.b.ins().symbol_value(PTR, g)
+        self.b.m.symbol_addr(&sym_name('d', i))
     }
 
     /// static i のアドレス
     pub fn static_sym(&mut self, i: u32) -> Value {
         // (a static of an extern block: the linked program's symbol)
         if let Some((_, sym)) = crate::parse::extern_static(&self.prog.consts[i as usize].expr) {
-            let g = self.b.symbol(sym);
-            return self.b.ins().symbol_value(PTR, g);
+            return self.b.m.symbol_addr(sym);
         }
-        let g = self.b.symbol(&sym_name('s', i));
-        self.b.ins().symbol_value(PTR, g)
+        self.b.m.symbol_addr(&sym_name('s', i))
     }
 
     /// vtable i のアドレス
     pub fn vtable_sym(&mut self, i: u32) -> Value {
-        let g = self.b.symbol(&sym_name('v', i));
-        self.b.ins().symbol_value(PTR, g)
+        self.b.m.symbol_addr(&sym_name('v', i))
     }
 }
 

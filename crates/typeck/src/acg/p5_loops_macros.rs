@@ -2086,7 +2086,8 @@ impl Cx<'_> {
         let m = match msg {
             Some(m) => {
                 let bytes = m.into_bytes();
-                match self.datas.iter().position(|d| *d == bytes) {
+                let start = self.data_start(&bytes);
+                match (start..self.datas.len()).find(|&i| self.datas[i] == bytes) {
                     Some(i) => i as u32,
                     None => {
                         self.datas.push(bytes);
@@ -7285,11 +7286,31 @@ impl Cx<'_> {
         self.symbol_addr(NS_DATA, k)
     }
 
+    /// Anonymous data is append-only. Skip the prefix that cannot
+    /// match, then check the bytes and the required relocations as usual.
+    /// Even a hash collision can only make the search start earlier.
+    fn data_start(&mut self, bytes: &[u8]) -> usize {
+        fn hash(bytes: &[u8]) -> u64 {
+            use std::hash::Hasher;
+            let mut h = crate::fxhash::FxHasher::default();
+            h.write(bytes);
+            h.finish()
+        }
+        if self.datas.len() < 32 { return 0; }
+        let (count, starts) = self.data_starts.get_or_insert_with(Default::default).as_mut();
+        for i in *count..self.datas.len() {
+            starts.entry(hash(&self.datas[i])).or_insert(i);
+        }
+        *count = self.datas.len();
+        starts.get(&hash(bytes)).copied().unwrap_or(*count)
+    }
+
     /// The index of anonymous data of these bytes, which points to nothing (a new one if there is none)
     fn data_index(&mut self, bytes: Vec<u8>) -> u32 {
+        let start = self.data_start(&bytes);
         let (rels, syms) = (&self.data_relocs, &self.data_syms);
         let plain = |k: usize| (rels.is_empty() || !rels.iter().any(|r| r.0 == k as u32)) && (syms.is_empty() || !syms.iter().any(|r| r.0 == k as u32));
-        match self.datas.iter().enumerate().position(|(k, d)| *d == bytes && plain(k)) {
+        match (start..self.datas.len()).find(|&k| self.datas[k] == bytes && plain(k)) {
             Some(k) => k as u32,
             None => {
                 self.datas.push(bytes);
@@ -7342,7 +7363,8 @@ impl Cx<'_> {
         fn points<T: Copy>(rels: &[(u32, u32, T)], k: u32) -> Vec<(u32, T)> {
             rels.iter().filter(|r| r.0 == k).map(|r| (r.1, r.2)).collect()
         }
-        if let Some(k) = (0..self.datas.len() as u32).find(|&k| self.datas[k as usize] == dv.bytes && points(&self.data_relocs, k) == to && points(&self.data_syms, k) == syms) {
+        let start = self.data_start(&dv.bytes) as u32;
+        if let Some(k) = (start..self.datas.len() as u32).find(|&k| self.datas[k as usize] == dv.bytes && points(&self.data_relocs, k) == to && points(&self.data_syms, k) == syms) {
             return Ok(k);
         }
         self.datas.push(dv.bytes);
