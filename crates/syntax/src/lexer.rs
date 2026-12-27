@@ -252,17 +252,21 @@ impl Members {
 }
 
 impl St<'_> {
+    #[cold]
+    #[inline(never)]
     fn line_at(&mut self, pos: usize) -> usize {
         let (p, l) = self.line_cache;
         let l = l + self.s[p..pos].iter().filter(|&&c| c == b'\n').count();
         self.line_cache = (pos, l);
         l
     }
+    #[inline(always)]
     fn tok(&mut self, st: usize, en: usize, kind: u8) {
         self.tok_text(st, en, kind, &[]);
     }
 
     /// tok, the token's text in the hash `text` (when not empty) for what the source writes
+    #[inline(always)]
     fn tok_text(&mut self, st: usize, en: usize, kind: u8, text: &[u8]) {
         if self.cur.is_none() {
             let ln = self.line_at(st);
@@ -6710,10 +6714,13 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                             None => {
                                 if init_item == Some(depth) && !outer {
                                     let mut start = if k > 0 && tok(k - 1) == b"unsafe" { k - 1 } else { k };
+                                    // Initializer blocks also occur as arguments of const calls and
+                                    // as array elements. Later passes visit any nested items moved out.
+                                    let element = nest > 0 && start > 0 && matches!(tok(start - 1), b"(" | b"[" | b",");
                                     while start > 0 && is_sym(start - 1, b"(") {
                                         start -= 1;
                                     }
-                                    if eq || eq_at(start) {
+                                    if eq || eq_at(start) || element {
                                         fn_bodies.push((depth, k));
                                     }
                                 }

@@ -29,7 +29,7 @@ fn lit_u64(t: &str) -> Option<u64> {
     u64::try_from(lit_u128(t)?).ok()
 }
 
-fn lit_u128(t: &str) -> Option<u128> {
+pub(crate) fn lit_u128(t: &str) -> Option<u128> {
     // (drop `_`, take the radix from the prefix, read while digits follow: a suffix such as `usize` is dropped)
     let t: String = t.chars().filter(|&c| c != '_').collect();
     let (radix, body) = if let Some(h) = t.strip_prefix("0x") {

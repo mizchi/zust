@@ -632,6 +632,17 @@ impl Cx<'_> {
         Some(format!("the trait bound `{}: Default` is not satisfied (E0277)", p.tn(x)))
     }
 
+    // All representations of the standard Cow have one owned field.
+    // Its Default bound and its initialization must agree.
+    pub(crate) fn cow_owned_field(&self, sid: u32) -> Option<(usize, Ty, i32)> {
+        if !matches!(self.std_struct_name(sid), "Cow" | "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath" | "__CowOsStr") {
+            return None;
+        }
+        let (index, variant) = self.prog.structs[sid as usize].variants.iter().enumerate().find(|(_, v)| v.name == "Owned")?;
+        let [(_, owned, offset)] = variant.fields.as_slice() else { return None };
+        Some((index, *owned, *offset as i32))
+    }
+
     /// A type of the program's with no Default that t's Default requires: t itself, or an argument of a tuple or of
     /// an instance of a struct whose Default is derived (`impl<T: Default> Default for S<T>`; an enum's, of its
     /// `#[default]` variant, bounds none of its parameters). None where none is known to lack it
@@ -640,8 +651,12 @@ impl Cx<'_> {
         let p = self.prog;
         let sd = &p.structs[sid as usize];
         let b = p.base_of(sid);
-        if depth > 8 || sd.placeholder.is_some() || !p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from) {
+        if depth > 8 || sd.placeholder.is_some() {
             return None;
+        }
+        if !p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from) {
+            let (_, owned, _) = self.cow_owned_field(sid)?;
+            return self.default_lacking(owned, depth + 1);
         }
         let tuple = p.is_tuple(b);
         if !tuple && !p.impls.contains(&(b, "Default".to_string())) {
@@ -9051,7 +9066,10 @@ impl Cx<'_> {
         let closure_method = self.prog.multi_blanket_methods.contains(&name) && self.prog.is_closure(self.prog.base_of(sid));
         let selected_overload = text_as_ref.or((recv_sid != sid || borrows_box || closure_method).then_some(id));
         let saved_overload = selected_overload.map(|id| self.keep_overload.replace(Some(id)));
-        let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, None, false, moved_field, None, None);
+        let inferred = self.texts.opaque_call_types.as_deref()
+            .and_then(|calls| calls.iter().rev().find(|types| types.site == e as *const Expr as usize && types.callee == id))
+            .cloned().map(Box::new);
+        let r = self.call_fn_mode(id, Some((recv_v, recv_ty)), &args, tf, expected, call_pos, None, false, moved_field, inferred, None);
         if let Some(saved) = saved_overload {
             self.keep_overload.set(saved);
         }
@@ -10275,6 +10293,16 @@ impl Cx<'_> {
             Some(g) => g.iter().copied().find(|&c| fits(c))?,
             None => Some(first).filter(|&c| fits(c))?,
         };
+        // A dependency may implement FromIterator<Local> for String.
+        // Leave ordinary characters and string pieces to the prelude.
+        if tr == "FromIterator" && self.std_struct_name(sid) == "String"
+            && !prog.user_traits.contains(tr)
+            && let Some(item) = self.peek(recv).and_then(|t| prog.assoc_of(t, "Item"))
+            && !prog.has_param(item)
+            && self.collection_type_from_item(target, prog.base_of(sid), item, tr).is_none()
+        {
+            return None;
+        }
         (!self.own_collect(recv, m)).then_some((id, target))
     }
 
@@ -12981,6 +13009,30 @@ impl Cx<'_> {
         }
     }
 
+    /// Use a returned closure's declared bound when its captures alone
+    /// cannot establish which call traits it implements. The tuple impl
+    /// still has to prove every other predicate.
+    #[cold]
+    fn opaque_tuple_bound(&self, receiver: Ty, tr: &str, partial: &[Ty]) -> Option<Vec<Ty>> {
+        let prog = self.prog;
+        let Ty::Struct(tuple) = receiver else { return None };
+        if !prog.is_tuple(tuple) || prog.opaque_binds.is_empty() { return None; }
+        for &ty in &prog.structs[tuple as usize].args {
+            if !matches!(ty, Ty::Struct(id) if prog.is_closure(prog.base_of(id))) { continue; }
+            let factory = self.insts.lock().unwrap().opaque_closure_factory(prog, ty, tr);
+            let Some((id, args)) = factory else { continue };
+            let Some(bounds) = prog.opaque_return_bounds.get(&id) else { continue };
+            let mut bounds = bounds.iter().filter_map(|b| crate::ast_summary::bound_args(b)).filter(|(name, _)| name == tr);
+            let (Some((_, formal)), None) = (bounds.next(), bounds.next()) else { continue };
+            let names: Vec<_> = prog.sigs[id as usize].generics.iter().map(|(name, _)| name.as_str()).collect();
+            let given = formal.iter().map(|t| prog.resolve_g(t, &names).ok().map(|t| prog.subst(t, &args))).collect::<Option<Vec<_>>>()?;
+            if let Some(solution) = prog.tdb.infer_bound_args_in(prog, receiver, tr, partial, Some((ty, tr, &given))) {
+                return Some(solution);
+            }
+        }
+        None
+    }
+
     /// Fill omitted trait arguments from the receiver's declared bound or matching default-method impl.
     /// When Self is known before lowering the arguments, a literal can take the inferred type
     /// (`p.translate(3)` with `impl Movable<isize> for Point`).
@@ -13094,7 +13146,8 @@ impl Cx<'_> {
                 }
                 Some(types)
             };
-            inferred = self.prog.tdb.infer_bound_args(self.prog, st, tr, &partial).or_else(forwarded);
+            inferred = self.prog.tdb.infer_bound_args(self.prog, st, tr, &partial)
+                .or_else(|| self.opaque_tuple_bound(st, tr, &partial)).or_else(forwarded);
             let Some(arguments) = inferred.as_ref() else { return };
             arguments
         };
@@ -13794,9 +13847,14 @@ impl Cx<'_> {
             || matches!(st, Ty::Struct(id) if self.prog.is_closure(self.prog.base_of(id))))
             && let Some(&count) = self.prog.trait_ngen.get(tr)
             && count > 1
-            && let Some(args) = self.prog.tdb.callable_receiver_trait_args(self.prog, st, tr, &vec![None; count - 1])
         {
-            candidates.push(args);
+            if let Some(args) = self.prog.tdb.callable_receiver_trait_args(self.prog, st, tr, &vec![None; count - 1]) {
+                candidates.push(args);
+            } else if let Some(args) = self.prog.tdb.infer_bound_args(self.prog, st, tr, &vec![Ty::Param(crate::program::HOLE); count - 1]) {
+                // Matching just the impl head can pick a concrete marker for
+                // the wrong arity. The solver also checked the Fn predicates.
+                return vec![args];
+            }
         }
         for (receiver, args, generics) in self.prog.impl_targs.get(tr).into_iter().flatten() {
             let mut solution = vec![None; *generics];
@@ -15663,6 +15721,27 @@ impl Cx<'_> {
         let gname = &self.prog.names[id as usize];
         let Some(cands) = self.prog.overloads.get(gname).or_else(|| self.prog.overloads.get(gname.split('#').next().unwrap_or(gname))) else {
             return id;
+        };
+        // String::from_iter also accepts a local element through a
+        // library impl. Its prelude helper only handles standard pieces.
+        let collection_impls;
+        let cands = if recv.is_none() && matches!(args, [_])
+            && gname.split('#').next() == Some("String::from_iter")
+            && !self.prog.user_traits.contains("FromIterator")
+            && let Some(target @ Ty::Struct(sid)) = self.prog.sigs[id as usize].self_ty
+            && self.std_struct_name(sid) == "String"
+            && let Some(item) = self.peek(args[0]).and_then(|ty| self.prog.std_into_iter_assoc(ty, "Item")
+                .or_else(|| self.prog.assoc_of(ty, "Item")))
+            && !self.prog.has_param(item)
+            && self.collection_type_from_item(target, self.prog.base_of(sid), item, "FromIterator").is_some()
+        {
+            collection_impls = cands.iter().copied().filter(|&c| {
+                self.prog.sigs[c as usize].impl_trait.as_deref() == Some("FromIterator")
+            }).collect::<Vec<_>>();
+            if let [only] = collection_impls[..] { return only; }
+            if collection_impls.is_empty() { cands } else { &collection_impls }
+        } else {
+            cands
         };
         let scoped;
         let cands = if recv.is_some()

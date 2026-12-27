@@ -617,6 +617,8 @@ struct Inf<'p> {
     /// A `Cow::Borrowed(x)` whose x nothing typed yet: (the Cow, x, the variant, the constructor's struct), the
     /// prelude's Cow it is chosen at the end, by what the uses made of either
     cow_borrows: Vec<(u32, u32, usize, u32)>,
+    /// Bare Cow::default calls whose borrowed type depends on later uses.
+    cow_defaults: Vec<u32>,
     /// A Cow built from a local that nothing has typed yet, and that local: a closure's parameter that only its
     /// calls give a type to (`let v = |name| Cow::Borrowed(name); v("a")`, target-lexicon). The standard Cow's
     /// representation is chosen once the calls have typed it, as for `cow_collects`.
@@ -948,6 +950,7 @@ fn infer_block(
         aggregate_expected: None,
         cow_collects: vec![],
         cow_borrows: vec![],
+        cow_defaults: vec![],
         cow_open_args: vec![],
         user: root.is_some_and(|r| prog.item_of.get(r.0 as usize).copied().flatten().is_some_and(|i| i < prog.prelude_from)),
     };
@@ -4596,8 +4599,11 @@ impl Inf<'_> {
 
     #[cold]
     fn remember_opaque_bound(&mut self, expr: &Expr, id: u32, result: u32, mut factory_args: Vec<Option<u32>>) {
-        let Expr::Call(callee, _) = expr else { return };
-        let Expr::Path(None, _) = callee.as_ref() else { return };
+        let site = match expr {
+            Expr::Call(callee, _) if matches!(callee.as_ref(), Expr::Path(None, _)) => callee.as_ref(),
+            Expr::MethodCall(..) => expr,
+            _ => return,
+        };
         // (a hidden type of a closure whose captures' types the fn's summary does not know (`let c =
         // count.to_usize(); move |i: Input| ..` of nom 7's `take`): its Fn bound's inputs and output, which a call of
         // the value or a bound of the trait's one callable blanket impl give the type arguments of (Solver::callable,
@@ -4613,7 +4619,7 @@ impl Inf<'_> {
         let Some(arguments) = arguments.iter().map(|arg| prog.resolve_g(arg, &names).ok()).collect::<Option<Vec<_>>>() else { return };
         let trait_args = arguments.into_iter().map(|ty| self.known_g(ty, &mut factory_args)).collect();
         self.deferred_opaque.get_or_insert_with(|| Box::new(Vec::new())).push(DeferredOpaque {
-            site: callee.as_ref() as *const Expr as usize,
+            site: site as *const Expr as usize,
             callee: id, result, factory_args, trait_name, trait_args, callable,
         });
     }
@@ -4674,6 +4680,37 @@ impl Inf<'_> {
             let concrete = self.known(ty);
             self.unify(result, concrete);
         }
+    }
+
+    // A method restricted to a particular instantiation, such as
+    // Repeat<P, I, O, (), E>::fold, fixes an argument of the factory
+    // even when an opaque callback keeps the receiver type open.
+    #[cold]
+    fn hint_factory_receiver(&mut self, factory: &Expr, fid: u32, method: u32) -> Option<()> {
+        let p = self.prog;
+        let sig = &p.sigs[method as usize];
+        let f = &p.sigs[fid as usize];
+        if sig.trait_of.is_some() || sig.impl_trait.is_some() || f.generics.is_empty() {
+            return None;
+        }
+        let (Ty::Struct(owner), Ty::Struct(result)) = (sig.self_ty?, f.ret) else { return None };
+        if p.base_of(owner) != p.base_of(result) { return None; }
+        let site = factory as *const Expr as usize;
+        if self.opaque_call_types.as_deref().is_some_and(|calls| calls.iter().any(|call| call.site == site)) {
+            return None;
+        }
+        let mut solutions = Vec::new();
+        for (&arg, &formal) in p.structs[owner as usize].args.iter().zip(&p.structs[result as usize].args) {
+            if let Ty::Param(k) = formal && (k as usize) < f.generics.len() && !p.has_param(arg) {
+                if solutions.is_empty() { solutions.resize(f.generics.len(), None); }
+                if solutions[k as usize].is_some_and(|prev| prev != arg) { return None; }
+                solutions[k as usize] = Some(arg);
+            }
+        }
+        if !solutions.is_empty() {
+            self.record_opaque_call_types(OpaqueCallTypes { site, callee: fid, arguments: solutions });
+        }
+        Some(())
     }
 
     fn record_opaque_call_types(&mut self, call: OpaqueCallTypes) {
@@ -5623,6 +5660,22 @@ impl Inf<'_> {
                     "<<=" => "shl_assign",
                     _ => "shr_assign",
                 };
+                // Only the string representation implements += &str.
+                if op == "+=" && !self.cow_defaults.is_empty()
+                    && let Some(&sid) = self.prog.struct_index.get("__CowStr")
+                    && let Some(t) = self.resolve(r)
+                    && (matches!(t, Ty::Ref(false, Ty::Str)) || t == Ty::Struct(sid))
+                {
+                    let root = self.find(l);
+                    if self.shape[root as usize].is_none() && (0..self.cow_defaults.len()).any(|i| {
+                        let value = self.cow_defaults[i];
+                        self.find(value) == root
+                    }) {
+                        let string = self.known(Ty::Struct(sid));
+                        self.unify(l, string);
+                        return self.known(Ty::Unit);
+                    }
+                }
                 let found = match self.resolve(l) {
                     Some(Ty::Struct(sid)) if adt => self.prog.method(sid, m),
                     _ => None,
@@ -6323,7 +6376,7 @@ impl Inf<'_> {
             Expr::Path(None, p) => match ident(p).and_then(|id| self.lookup(id)) {
                 Some(v) => v,
                 None if let Some(id) = ident(p) && crate::program::const_generic_value(self.env, id).is_some() => {
-                    let ty = self.clo_root.and_then(|(root, _, _)| self.prog.const_generic_type(root, id));
+                    let ty = self.body_root().and_then(|root| self.prog.const_generic_type(root, id));
                     self.known(ty.unwrap_or(Ty::Usize))
                 }
                 // (a unit struct as a value: `T`, or with its arguments written, `Uwu::<N>`: that instance)
@@ -8737,6 +8790,15 @@ impl Inf<'_> {
                     })
                 {
                     return self.known_g(pattern, &mut vec![None; arity]);
+                }
+                // The prelude uses different types for Cow<str> and Cow<[T]>.
+                // A bare Cow::default() takes its representation from later uses.
+                if q.is_none() && let [owner, _] = rest && owner.name == "Cow" && owner.args.is_empty()
+                    && self.prog.struct_index.get("Cow").is_some_and(|&sid| self.prog.is_prelude_cow_slice(sid))
+                {
+                    let result = self.var();
+                    self.cow_defaults.push(result);
+                    return result;
                 }
                 // `Store::default()` is a value expression, so omitted type arguments can be inferred.
                 if q.is_none()
@@ -13542,6 +13604,14 @@ impl Inf<'_> {
             && prog.sigs[id as usize].trait_of.is_some() && avs.iter().any(|&v| !self.known_in_full(v, 0))
         {
             self.hint_receiver_bound(recv, id, &avs);
+        }
+        if let Some(id) = callee && let Expr::Call(factory, _) = crate::program::strip_parens(recv)
+            && let Expr::Path(None, path) = factory.as_ref()
+            && prog.opaque_return_bounds.contains_key(&id)
+            && ident(path).is_none_or(|name| self.lookup(name).is_none())
+            && let Some(fid) = self.fn_by(path)
+        {
+            self.hint_factory_receiver(factory, fid, id);
         }
         let r = self.apply_recv(callee, avs, rv);
         self.turbofish = None;

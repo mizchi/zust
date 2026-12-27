@@ -3609,6 +3609,22 @@ impl Insts {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
                     let n = n.path_tail().unwrap_or(n);
                     let inst_tr = || {
+                        if matches!(n, "Fn" | "FnMut" | "FnOnce") && tr.contains("::")
+                            && matches!(t, Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)) | Ty::Dyn(_))
+                            && let Some((kind, inputs, output)) = parse_fn_bound(tr)
+                        {
+                            // Fn trait objects have a concrete signature. Resolve an associated
+                            // type such as Self::Item through the selected trait before comparing it.
+                            let resolve = |input: &TySyn| {
+                                let ty = prog.signature_projection(b, input, &gn, &args).or_else(|| {
+                                    let ty = prog.resolve_bound_g(input, &gn, b.self_ty).ok()?;
+                                    Some(prog.subst(ty, &args))
+                                })?;
+                                (!prog.has_param(ty) && !prog.mentions_assoc(ty) && !prog.names_placeholder(ty, 0)).then(|| prog.tn(ty))
+                            };
+                            let inputs = inputs.iter().map(resolve).collect::<Option<Vec<_>>>()?;
+                            return Some(format!("{kind}({}) -> {}", inputs.join(", "), resolve(&output)?));
+                        }
                         if (n == "From" || n == "Extend" && tr.contains("::"))
                             && let Some(input) = prog.projection_bound_input(b, tr, &gn, &args)
                         {
@@ -3908,6 +3924,20 @@ impl Insts {
         self.map.insert((base, key), id);
         self.pending.push(id);
         Ok(id)
+    }
+
+    /// A closure returned as an opaque value still satisfies the public
+    /// bounds of the exact factory instance that returned it.
+    pub fn opaque_closure_factory(&self, prog: &Program, ty: Ty, tr: &str) -> Option<(u32, Vec<Ty>)> {
+        let Ty::Struct(sid) = ty else { return None };
+        let closure = prog.closure_of_struct.get(&prog.base_of(sid))?;
+        let def = prog.closures.get(closure)?;
+        if !prog.opaque_binds.get(&def.parent)?.iter().any(|(name, _)| name == tr) {
+            return None;
+        }
+        let args = prog.structs[sid as usize].args.get(..def.n_parent)?.to_vec();
+        let inst = self.get(self.lookup(&(def.parent, args))?)?;
+        (inst.sig.ret == ty).then(|| (inst.base, inst.args.clone()))
     }
 
     /// The signature of fn (or instance) id
@@ -17812,7 +17842,7 @@ impl Program {
         Some(error(format!("evaluation panicked: {message} (E0080)")))
     }
 
-    fn const_unit_variant(&self, path: &crate::parse::Path) -> Option<(u32, usize)> {
+    pub(crate) fn const_unit_variant(&self, path: &crate::parse::Path) -> Option<(u32, usize)> {
         let (id, variant) = self.variant_by_p(&PPath::of(path), None)?;
         matches!(self.structs[id as usize].variants[variant].kind, VariantKind::Unit).then_some((id, variant))
     }
@@ -17852,7 +17882,7 @@ impl Program {
         matches.then_some((owner, variant))
     }
 
-    fn const_enum_pattern(&self, pattern: &crate::parse::Pat, value: (u32, usize)) -> Option<bool> {
+    pub(crate) fn const_enum_pattern(&self, pattern: &crate::parse::Pat, value: (u32, usize)) -> Option<bool> {
         use crate::parse::Pat;
         match pattern {
             Pat::Wild => Some(true),
@@ -19971,13 +20001,22 @@ impl Program {
                 if t == Some(It::CHAR) {
                     return Err(format!("unsupported method `{m}` in constant"));
                 }
-                if t == Some(It::U8) && args.is_empty() {
+                if t == Some(It::U8) && args.is_empty() && types.is_empty() {
                     let byte = v as u8;
                     match m.as_str() {
+                        "is_ascii" => return boolean(byte.is_ascii()),
+                        "is_ascii_control" => return boolean(byte.is_ascii_control()),
+                        "is_ascii_graphic" => return boolean(byte.is_ascii_graphic()),
+                        "is_ascii_hexdigit" => return boolean(byte.is_ascii_hexdigit()),
+                        "is_ascii_lowercase" => return boolean(byte.is_ascii_lowercase()),
+                        "is_ascii_uppercase" => return boolean(byte.is_ascii_uppercase()),
+                        "is_ascii_punctuation" => return boolean(byte.is_ascii_punctuation()),
+                        "is_ascii_whitespace" => return boolean(byte.is_ascii_whitespace()),
+                        "to_ascii_uppercase" => return Ok((i128::from(byte.to_ascii_uppercase()), Some(It::U8))),
                         "is_ascii_alphabetic" => return boolean(byte.is_ascii_alphabetic()),
                         "is_ascii_alphanumeric" => return boolean(byte.is_ascii_alphanumeric()),
                         "is_ascii_digit" => return boolean(byte.is_ascii_digit()),
-                        "to_ascii_lowercase" if types.is_empty() => return Ok((i128::from(byte.to_ascii_lowercase()), Some(It::U8))),
+                        "to_ascii_lowercase" => return Ok((i128::from(byte.to_ascii_lowercase()), Some(It::U8))),
                         _ => {}
                     }
                 }
