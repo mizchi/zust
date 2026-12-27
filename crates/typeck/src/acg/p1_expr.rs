@@ -3490,7 +3490,18 @@ impl Cx<'_> {
                             }
                         }
                     }
-                    let (v, t) = self.expr(x, Some(to))?;
+                    // A cast of a borrowed slice checks the element type
+                    // inferred from &T. It cannot cause a deref coercion at
+                    // the argument of this call. Retain the hint for array
+                    // unsizing and for calls with no such input.
+                    let infer_slice = matches!(to, Ty::Ref(_, Ty::Slice(_))) && match strip_paren(x) {
+                        Expr::Call(f, _) => self.callee(f).is_some_and(|(_, sig)| {
+                            matches!(sig.ret, Ty::Ref(_, Ty::Slice(Ty::Param(k)))
+                                if sig.params.iter().any(|t| matches!(t, Ty::Ref(_, Ty::Param(i)) if i == k)))
+                        }),
+                        _ => false,
+                    };
+                    let (v, t) = self.expr(x, (!infer_slice).then_some(to))?;
                     // (a trait object under a binder of its own, as one of its instances: `&dyn for<'a> Tr<&'a ()>` as
                     // `&dyn Tr<&'static ()>`, its text naming the binder's lifetime, none of the fn's
                     // (traits/trait-upcasting/multiple-supertraits-modulo-binder.rs))

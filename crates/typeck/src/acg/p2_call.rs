@@ -17497,12 +17497,15 @@ impl Cx<'_> {
             // alone and every other argument that mentions the parameter is of that type, as rustc's coercion of an
             // argument to the input the expected result gives (args_reach_by_deref); otherwise the arguments' own types
             // decide it)
-            let ptr_or_param = match (hint, sig0.ret) {
+            // A borrowed slice result can also supply the element
+            // type for a matching borrowed input, e.g. slice::from_ref.
+            let infer_from_result = match (hint, sig0.ret) {
                 (Ty::Ptr(m, _), Ty::Ptr(n, Ty::Param(_))) => m == n,
+                (Ty::Ref(m, Ty::Slice(_)), Ty::Ref(n, Ty::Slice(Ty::Param(_)))) => m == n,
                 (_, Ty::Param(_)) => true,
                 _ => false,
             };
-            if ptr_or_param && !self.prog.has_param(hint) && !has_hole(self.prog, hint) {
+            if infer_from_result && !self.prog.has_param(hint) && !has_hole(self.prog, hint) {
                 let mut by_ret = sol.clone();
                 let solved = self.prog.match_ty_exact(sig0.ret, hint, &mut by_ret)
                     && by_ret.iter().enumerate().all(|(i, x)| {
