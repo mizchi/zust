@@ -6510,9 +6510,16 @@ impl Program {
         }
         // An impl's associated value and the methods that use that value
         // must see the same projection before layout or signature resolution.
-        let associated_projection_names = p.assoc_bounds.keys()
-            .filter_map(|(tr, name)| (p.targ_traits.contains(tr) || conversion_error_projection(tr, name)).then_some(name.clone()))
-            .collect::<FxSet<_>>();
+        // Unqualified T::Assoc in a blanket impl must follow T's bound
+        // when multiple traits declare Assoc. Otherwise an unrelated
+        // implementation can win while a type alias is still unresolved.
+        let mut declared = FxSet::default();
+        let mut associated_projection_names = FxSet::default();
+        for (tr, name) in p.assoc_bounds.keys() {
+            if !declared.insert(name.as_str()) || p.targ_traits.contains(tr) || conversion_error_projection(tr, name) {
+                associated_projection_names.insert(name.clone());
+            }
+        }
         let standard_futures = p.impld_traits.contains("Future") && !p.user_traits.contains("Future");
         if !associated_projection_names.is_empty() || standard_futures {
             let mut qualified = Vec::new();
