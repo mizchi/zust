@@ -26846,6 +26846,29 @@ fn multiple_paths_to_a_supertrait_do_not_select_an_impl_argument() {
 }
 
 #[test]
+fn forwarding_closure_separates_a_label_from_a_generic_result() {
+    let source = r#"fn select<T>(name: &str, value: Option<T>) -> Result<Option<T>, String> {
+    if value.is_some() { Ok(value) } else { Err(format!("{name} missing")) }
+}
+fn pass<'a>(v: &'a str) -> Result<Option<&'a str>, String> {
+    let s = String::from("name");
+    let n = s.as_str();
+    let f = |val| select(n, val);
+    f(Some(v))
+}
+"#;
+    let escape = Some((8, "cannot return a reference to a local variable"));
+    let captured = Some((9, "cannot return a reference to a local variable"));
+    part118_cases(&[
+        (source, None, None),
+        (&source.replace("f(Some(v))", "f(Some(n))"), escape, escape),
+        (&source.replace("let f = |val| select(n, val);", "let val = Some(n);\n    let f = |name| select(name, val);")
+            .replace("f(Some(v))", "f(v)"), captured, captured),
+        (&source.replace("let f =", "let select = |x, _y: Option<&str>| Ok(Some(x)); let f ="), escape, escape),
+    ]);
+}
+
+#[test]
 fn repeat_copy_inference_waits_until_after_method_lookup() {
     let source = r#"use std::marker::PhantomData;
 struct Marker<T>(PhantomData<T>);
