@@ -3425,6 +3425,10 @@ impl Cx<'_> {
                 // (nll/closure-requirements/propagate-multiple-requirements.rs))
                 let to = match (to, expected) {
                     (Ty::Param(h), Some(e @ Ty::Ref(_, Ty::Dyn(_) | Ty::Slice(_)))) if h == crate::program::HOLE => e,
+                    // With `as &_` only the pointee is inferred. Preserve
+                    // the written mutability, then check the usual unsizing
+                    // coercion, including the bounds on the trait object.
+                    (Ty::Ref(m, Ty::Param(crate::program::HOLE)), Some(e @ Ty::Ref(n, Ty::Dyn(_) | Ty::Slice(_)))) if m == n => e,
                     // In `&f as &dyn Fn(A) -> _` the enclosing expression
                     // may supply the output. Preserve all explicit bounds.
                     (Ty::Ref(m, Ty::Dyn(written)), Some(target @ Ty::Ref(n, Ty::Dyn(want))))
