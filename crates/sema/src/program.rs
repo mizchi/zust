@@ -2845,6 +2845,8 @@ pub struct Insts {
     /// The region check's implied relations of struct types, by position (typeck's Rg::imp_cache): kept between
     /// the functions of a build
     pub imp_cache: HashMap<(u32, u32, bool), Option<Vec<(u32, u32)>>>,
+    /// Fixed points of ADT variances independent of region placeholders.
+    pub variances: VarianceCache,
     /// zustc check's last round: the instances with placeholders for type parameters (Program::placeholder), and
     /// what they request. A typeck error of one is not reported (acg::compile)
     pub lenient: bool,
@@ -3197,6 +3199,7 @@ impl Insts {
             path_captures: FxMap::default(),
             closure_param_bounds: HashMap::default(),
             imp_cache: HashMap::default(),
+            variances: VarianceCache::default(),
             lenient: false,
             recheck: FxSet::default(),
             recheck_static: FxMap::default(),
@@ -31570,10 +31573,21 @@ pub struct VarianceCache {
     variance: FxMap<u32, std::sync::Arc<[Var]>>,
     var_open: Vec<u32>,
     var_cycle: bool,
+    saw_placeholder: bool,
     var_log: Vec<u32>,
 }
 
 impl VarianceCache {
+    /// Even an ordinary struct can depend transitively on a placeholder.
+    /// Only share a completed cache if no lookup in it consulted the
+    /// function's list of placeholders.
+    pub fn shareable_entries(&self) -> usize {
+        if self.saw_placeholder || !self.var_open.is_empty() || self.var_cycle {
+            return 0;
+        }
+        self.variance.len()
+    }
+
     // During Program::build the driver has not yet recorded the prelude boundary.
     fn before_driver_setup(prelude_from: u32) -> Self {
         Self { prelude_from: Some(prelude_from), ..Self::default() }
@@ -31603,6 +31617,7 @@ impl VarianceCache {
         // of the function's (`T: for<'z> Trait<'z>`): its region is the trait's lifetime argument the projection writes
         // (rg_hr_proj_ann), in which a projection is invariant)
         if sd.placeholder.is_some() {
+            self.saw_placeholder = true;
             let inv = !placeholders.iter().any(|x| x.0 == base) && prog.assoc_placeholder_of(base).is_some();
             let v: std::sync::Arc<[Var]> = vec![if inv { Var::Inv } else { Var::Co }; nl + ng].into();
             self.variance.insert(base, v.clone());
