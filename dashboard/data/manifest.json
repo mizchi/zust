@@ -1,8 +1,8 @@
 {
  "contract": "repo-retrospective/v1",
  "repo": "mizchi/zust",
- "head": "70434a18",
- "generated_at": "2026-12-27T10:27:00Z",
+ "head": "d08030e4",
+ "generated_at": "2026-12-27T10:34:22Z",
  "generator": "scripts/retro/extract.py",
  "phases": [
   {
@@ -190,6 +190,114 @@
     "patterns_edit_M": {
      "type": "number",
      "description": "bench/gen_patterns.py mix 4, edit build, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "rw_errors_noop_M": {
+     "type": "number",
+     "description": "errors no-op, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "rw_errors_edit_M": {
+     "type": "number",
+     "description": "errors edit app, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "rw_errors_type_M": {
+     "type": "number",
+     "description": "errors edit type, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "rw_derive_noop_M": {
+     "type": "number",
+     "description": "derive no-op, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "rw_derive_edit_M": {
+     "type": "number",
+     "description": "derive edit app, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "rw_derive_type_M": {
+     "type": "number",
+     "description": "derive edit type, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "rw_async_noop_M": {
+     "type": "number",
+     "description": "async no-op, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "rw_async_edit_M": {
+     "type": "number",
+     "description": "async edit app, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "rw_async_type_M": {
+     "type": "number",
+     "description": "async edit type, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "rw_service_noop_M": {
+     "type": "number",
+     "description": "service no-op, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "rw_service_edit_M": {
+     "type": "number",
+     "description": "service edit app, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "rw_service_type_M": {
+     "type": "number",
+     "description": "service edit type, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "ln_gen5000_check_M": {
+     "type": "number",
+     "description": "gen5000 check after adding one line, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "ln_gen5000_build_M": {
+     "type": "number",
+     "description": "gen5000 build after adding one line, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "ln_traits_check_M": {
+     "type": "number",
+     "description": "traits check after adding one line, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "ln_traits_build_M": {
+     "type": "number",
+     "description": "traits build after adding one line, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "ln_patterns_check_M": {
+     "type": "number",
+     "description": "patterns check after adding one line, instructions, lower is better",
+     "unit": "M instr",
+     "nullable": true
+    },
+    "ln_patterns_build_M": {
+     "type": "number",
+     "description": "patterns build after adding one line, instructions, lower is better",
      "unit": "M instr",
      "nullable": true
     },
