@@ -114,6 +114,9 @@ pub struct Clause {
     pub n: usize,
     /// the self type (None: not resolved, any type)
     pub self_ty: Option<Ty>,
+    /// The concrete outer shape is known, but substitution may change
+    /// its representation (for example Cow<T> becoming Cow<str>).
+    pub specialized_self: bool,
     /// the trait's arguments (None: not resolved, any)
     pub args: Option<Vec<Ty>>,
     pub body: Vec<Pred>,
@@ -1141,7 +1144,8 @@ impl TraitDb {
             // is substituted. Do not reject a match using the unresolved head.
             let mut self_ty = self_ty;
             let mut args = args;
-            if self_ty.is_some_and(|t| specializes_representation(p, t, 0)) {
+            let specialized_self = self_ty.is_some_and(|t| specializes_representation(p, t, 0));
+            if specialized_self {
                 self_ty = None;
                 exact = false;
             }
@@ -1175,7 +1179,7 @@ impl TraitDb {
                 }
                 _ => false,
             };
-            let mut clause = Clause { n: gn.len(), self_ty, args, body, item: ii, exact, loose,
+            let mut clause = Clause { n: gn.len(), self_ty, specialized_self, args, body, item: ii, exact, loose,
                 where_ok: !future_binding && s.where_types.is_empty(), assocs, alias, head, direct_self_regions, maybe_unsized };
             if let Some(static_parameters) = future_static {
                 // These clauses are used only to normalize the shape of Future::Output.
@@ -1624,7 +1628,7 @@ impl TraitDb {
             return;
         }
         self.projected_subject_traits.insert(tr.to_string());
-        let clause = Clause { n, self_ty: Some(self_ty), args: Some(vec![]), body, item, exact: true, loose: false,
+        let clause = Clause { n, self_ty: Some(self_ty), specialized_self: false, args: Some(vec![]), body, item, exact: true, loose: false,
             where_ok: true, assocs: vec![], alias: None, head: None, direct_self_regions: false, maybe_unsized: 0 };
         self.std_impl_wheres.entry(tr.to_string()).or_default().push(clause);
     }
@@ -5034,7 +5038,7 @@ impl Cx<'_> {
                         };
                     }
                     rigid |= !(self.rigid_env && bs.iter().all(|b| {
-                        self.known(b) || self.known_associated_bindings(t, b) || self.closure_bound_for_user_trait(b, tr)
+                        self.known(b) || self.known_associated_bindings(t, b) || self.closure_bound_for_user_trait(b, tr) || self.plain_user_bound(b, tr)
                     }));
                 } else if bs.iter().any(|b| self.p.bound_implies(b, &[tr], self.rigid_env, 0)) {
                     return if self.strict { Ans::Overflow } else { Ans::Yes };
@@ -5139,6 +5143,12 @@ impl Cx<'_> {
     fn candidate(&mut self, fuel: u32, c: &Clause, t: Ty, tr: &str, args: Option<&[Ty]>) -> Ans {
         let mut sol: Vec<Option<Ty>> = vec![None; c.n];
         let lenient = !self.strict && !EXPLICIT_ARGS.with(|e| e.get());
+        // Different concrete representations are possible, but none is a
+        // bare rigid parameter. Treating the impl as a blanket would make
+        // an unrelated opaque return type a possible method receiver.
+        if c.specialized_self && self.rigid_bounds(t).is_some() {
+            return Ans::No;
+        }
         if let Some(st) = c.self_ty {
             if !mtch(self.p, st, t, &mut sol, lenient, 0) {
                 return Ans::No;
@@ -6167,6 +6177,23 @@ impl Cx<'_> {
         self.db.user.contains(tr)
             && !["Fn", "FnMut", "FnOnce"].iter().any(|n| self.db.user.contains(*n))
             && b.find('(').is_some_and(|k| matches!(b[..k].trim_end(), "Fn" | "FnMut" | "FnOnce"))
+    }
+
+    // The arguments of a trait without supertraits cannot introduce an
+    // unrelated user trait. An Iterator item equality only constrains its
+    // item. The goal trait's blanket impls still participate in the search.
+    fn plain_user_bound(&self, bound: &str, goal: &str) -> bool {
+        let Some((name, args)) = bound.trim().split_once('<') else { return false };
+        let name = name.trim_end();
+        if name == goal || !self.db.user.contains(goal) || !args.ends_with('>') {
+            return false;
+        }
+        if name == "Iterator" && !self.db.user.contains(name) {
+            return args.trim_start().strip_prefix("Item").is_some_and(|s| s.trim_start().starts_with('='));
+        }
+        self.db.user.contains(name) && !args.contains('=')
+            && self.db.assoc_supers.get(name).is_none_or(Vec::is_empty)
+            && self.p.trait_supers.get(name).is_none_or(Vec::is_empty)
     }
 
     fn known_associated_bindings(&self, subject: Ty, bound: &str) -> bool {
