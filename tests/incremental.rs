@@ -236,6 +236,37 @@ fn main() {
 }
 
 #[test]
+fn closure_body_edits_recompile_inlined_generic_calls() {
+    let dir = std::env::temp_dir().join(format!("zust_inline_closure_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("p");
+    let cache = dir.join("p.cache");
+    let source = r#"
+fn init<T: Copy + 'static>(f: impl FnOnce() -> T + 'static) -> T {
+    let read: Box<dyn Fn() -> T> = Box::new({
+        let value = f();
+        move || value
+    });
+    read()
+}
+
+fn main() {
+    println!("{}", init(|| VALUE));
+}
+"#;
+    for value in ["0", "7", "7", "12", "0"] {
+        let mut session = Session::new(Options { opt: true, jobs: 1, ..Default::default() });
+        session.load_cache(&cache);
+        session.build(&source.replace("VALUE", value), &out).unwrap();
+        session.save_cache(&cache).unwrap();
+        let run = std::process::Command::new(&out).output().unwrap();
+        assert!(run.status.success());
+        assert_eq!(String::from_utf8(run.stdout).unwrap().trim(), value);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn fmt_import_invalidates_an_inlined_helper() {
     let dir = std::env::temp_dir().join(format!("d2cache_inline_fmt_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

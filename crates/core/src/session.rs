@@ -25246,8 +25246,39 @@ impl Session {
                     }
                     h.finish()
                 };
-                let ik = of(k);
-                (ik, if kc == k { ik } else { of(kc) })
+                // Inlining a closure passed to a generic function embeds
+                // its body in that instance. The type hash identifies the
+                // closure by name and captures, which survive a body edit.
+                let mut ik = of(k);
+                let check_key = if kc == k { ik } else { of(kc) };
+                if self.opts.opt && !a.inl.user_origins.is_empty() && !a.prog.closure_of_struct.is_empty() {
+                    let mut stack = inst.args.clone();
+                    let mut seen = FxSet::default();
+                    while let Some(ty) = stack.pop() {
+                        match ty {
+                            Ty::Ref(_, t) | Ty::Ptr(_, t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::Box(t) => stack.push(*t),
+                            Ty::Struct(sid) if seen.insert(sid) => {
+                                stack.extend(a.prog.structs[sid as usize].args.iter().copied());
+                                if let Some(&id) = a.prog.closure_of_struct.get(&a.prog.base_of(sid))
+                                    && let Some(origin) = a.inl.user_origins.get(&id)
+                                {
+                                    let body = id as usize;
+                                    let prefix = memo.entry((body, None)).or_insert_with(|| self.fn_key_r(a, body, None, check));
+                                    let mut h = KeyHasher::new();
+                                    h.add(&(ik, prefix.0, origin.line_base, origin.first_col));
+                                    ik = h.finish();
+                                }
+                            }
+                            Ty::Fn(f) => {
+                                stack.extend(f.params.iter().copied());
+                                stack.push(f.ret);
+                            }
+                            Ty::Assoc(assoc) => stack.push(assoc.base),
+                            _ => {}
+                        }
+                    }
+                }
+                (ik, check_key)
             }
         }
     }
