@@ -2219,60 +2219,56 @@ fn macro_token_error(text: &str, start: usize, args: &str) -> Option<String> {
     Some(format!("{line}:{col}: {}", parts.next()?.trim_start()))
 }
 
-fn raw_doc_arguments(tokens: TokenStream, source: &str, arguments: &str) -> TokenStream {
+fn may_have_doc_comments(arguments: &str) -> bool {
     // Most groups have no doc comments. Search for the common first
     // byte once, including when a comment immediately follows a slash.
     let b = arguments.as_bytes();
-    for at in memchr::memchr_iter(b'/', b) {
-        if matches!(b.get(at + 1..at + 3), Some(b"//" | b"/!" | b"**" | b"*!")) {
-            return raw_doc_tokens(tokens, source);
-        }
-    }
-    tokens
+    memchr::memchr_iter(b'/', b).any(|at| matches!(b.get(at + 1..at + 3), Some(b"//" | b"/!" | b"**" | b"*!")))
+}
+
+fn raw_doc_arguments(tokens: TokenStream, source: &str, arguments: &str) -> TokenStream {
+    if may_have_doc_comments(arguments) { raw_doc_tokens(tokens, source) } else { tokens }
 }
 
 /// proc_macro2 desugars doc comments to cooked literals. rustc exposes raw literals to macro matchers and stringify.
 #[cold]
 fn raw_doc_tokens(tokens: TokenStream, source: &str) -> TokenStream {
     tokens.into_iter().map(|token| {
-        // Only groups and literals can contain a desugared doc comment.
-        // Looking up an identifier or punctuation's byte range builds
-        // unnecessary char-to-byte entries in proc_macro2's source map.
-        if matches!(token, TokenTree::Ident(_) | TokenTree::Punct(_)) {
-            return token;
-        }
-        let span = token.span();
+        // A desugared [doc = "..."] group spans the comment itself.
+        // Reuse that range for its literal instead of looking up every
+        // literal's byte offsets in proc_macro2's source map.
+        let TokenTree::Group(group) = &token else { return token };
+        let span = group.span();
         let Some(original) = source.get(span.byte_range()) else { return token };
-        match token {
-            TokenTree::Group(group) => {
-                let mut replacement = proc_macro2::Group::new(group.delimiter(), raw_doc_arguments(group.stream(), source, original));
-                replacement.set_span(span);
-                TokenTree::Group(replacement)
+        let comment = match original.as_bytes().get(..3) {
+            Some(b"///" | b"//!") => Some(&original[3..]),
+            Some(b"/**" | b"/*!") => original[3..].strip_suffix("*/"),
+            _ => None,
+        };
+        let stream = if let Some(text) = comment {
+            let text = text.strip_suffix('\r').unwrap_or(text);
+            // Transcription currently keeps each expansion on one line.
+            if text.contains('\n') {
+                return token;
             }
-            TokenTree::Literal(_) => {
-                let text = match original.as_bytes().get(..3) {
-                    Some(b"///" | b"//!") => &original[3..],
-                    Some(b"/**" | b"/*!") => {
-                        let Some(text) = original[3..].strip_suffix("*/") else { return token };
-                        text
-                    }
-                    _ => return token,
-                };
-                let text = text.strip_suffix('\r').unwrap_or(text);
-                // Transcription currently keeps each expansion on one line.
-                if text.contains('\n') {
-                    return token;
-                }
-                let hashes = text.match_indices('"').map(|(at, _)| {
-                    1 + text.as_bytes()[at + 1..].iter().take_while(|&&b| b == b'#').count()
-                }).max().unwrap_or(0);
-                let hashes = "#".repeat(hashes);
-                let Ok(mut literal) = format!("r{hashes}\"{text}\"{hashes}").parse::<proc_macro2::Literal>() else { return token };
-                literal.set_span(span);
-                TokenTree::Literal(literal)
-            }
-            _ => token,
-        }
+            let hashes = text.match_indices('"').map(|(at, _)| {
+                1 + text.as_bytes()[at + 1..].iter().take_while(|&&b| b == b'#').count()
+            }).max().unwrap_or(0);
+            let hashes = "#".repeat(hashes);
+            let Ok(mut literal) = format!("r{hashes}\"{text}\"{hashes}").parse::<proc_macro2::Literal>() else { return token };
+            literal.set_span(span);
+            let mut raw = Some(TokenTree::Literal(literal));
+            group.stream().into_iter().map(|t| {
+                if matches!(t, TokenTree::Literal(_)) { raw.take().unwrap_or(t) } else { t }
+            }).collect()
+        } else if may_have_doc_comments(original) {
+            raw_doc_tokens(group.stream(), source)
+        } else {
+            return token;
+        };
+        let mut replacement = proc_macro2::Group::new(group.delimiter(), stream);
+        replacement.set_span(span);
+        TokenTree::Group(replacement)
     }).collect()
 }
 
@@ -4727,10 +4723,10 @@ fn collect_defs(
 ) -> Result<Vec<String>, String> {
         let b = text.as_bytes();
         let toks = crate::lexer::tokenize_shared(b);
-        let (close, depth) = brackets(b, &toks);
+        let (close, depth, sites, calls) = definition_brackets(b, &toks, may_have_std_aliases);
         let tk_str = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
         let std_aliases = if may_have_std_aliases {
-            standard_aliases_for_definitions(text, &toks, &close, crate_module, None)
+            standard_aliases_for_definitions(text, &toks, &close, crate_module, &sites, &calls)
         } else {
             MacroAliases::default()
         };
@@ -5051,7 +5047,8 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         }
     }
     let toks = crate::lexer::tokenize_shared(b);
-    let (close, depth) = brackets(b, &toks);
+    let may_have_aliases = may_use_std_macro_alias(text);
+    let (close, depth, sites, calls) = definition_brackets(b, &toks, may_have_aliases);
     let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
     let tk_str = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
     let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && toks[k].2 == toks[k].1 + 1 && b[toks[k].1] == c;
@@ -5060,8 +5057,8 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         let start = (1..end).rev().find(|&i| depth[i] <= depth[end])?;
         (close[start] == end && sym(start, b'[') && sym(start - 1, b'#')).then_some(start)
     };
-    let std_aliases = if may_use_std_macro_alias(text) {
-        standard_aliases_for_definitions(text, &toks, &close, crate_module, None)
+    let std_aliases = if may_have_aliases {
+        standard_aliases_for_definitions(text, &toks, &close, crate_module, &sites, &calls)
     } else {
         MacroAliases::default()
     };
@@ -6962,7 +6959,7 @@ fn expand_joined(
             MacroAliases::default()
         };
         let std_aliases = if need_std {
-            standard_aliases_for_definitions(&text, toks, &close, crate_module, Some(&sites))
+            standard_aliases_for_definitions(&text, toks, &close, crate_module, &sites, &calls)
         } else {
             MacroAliases::default()
         };
@@ -8973,8 +8970,8 @@ fn standard_code_alias_offsets(text: &str) -> Vec<usize> {
         return Vec::new();
     }
     let toks = crate::lexer::tokenize(text.as_bytes());
-    let (close, _) = bracket_tables::<false>(text.as_bytes(), &toks);
-    let aliases = standard_aliases_for_definitions(text, &toks, &close, None, None);
+    let (close, _, sites, calls) = indexed_brackets::<false, true, true>(text.as_bytes(), &toks);
+    let aliases = standard_aliases_for_definitions(text, &toks, &close, None, &sites, &calls);
     let tk = |k: usize| toks.get(k).map_or("", |&(_, a, e)| &text[a..e]);
     toks.iter().enumerate().filter_map(|(i, &(_, start, _))| {
         (tk(i + 1) == "!" && aliases.standard_call(i, tk).is_some_and(|(_, _, name)| macro_arguments_are_code(name)))
@@ -9039,33 +9036,38 @@ fn may_import_as_stringify(src: &str) -> bool {
     })
 }
 
+fn definition_brackets(
+    src: &[u8], toks: &[(u8, usize, usize)], aliases: bool,
+) -> (Vec<usize>, Vec<u32>, Vec<usize>, Vec<usize>) {
+    if aliases {
+        indexed_brackets::<true, true, true>(src, toks)
+    } else {
+        indexed_brackets::<true, false, false>(src, toks)
+    }
+}
+
 fn standard_aliases_for_definitions<'a>(
-    src: &'a str, toks: &[(u8, usize, usize)], close: &[usize], crate_module: Option<&str>, sites: Option<&[usize]>,
+    src: &'a str, toks: &[(u8, usize, usize)], close: &[usize], crate_module: Option<&str>, sites: &[usize], calls: &[usize],
 ) -> MacroAliases<'a> {
-    let mut aliases = MacroAliases::from_sites(src, toks, close, crate_module, MacroSources::Standard(STD_MACRO_ALIASES), sites);
+    let mut aliases = MacroAliases::from_sites(src, toks, close, crate_module, MacroSources::Standard(STD_MACRO_ALIASES), Some(sites));
     if !aliases.names.is_empty() {
         let tk = |i: usize| toks.get(i).map_or("", |&(_, a, b)| &src[a..b]);
-        let bytes = src.as_bytes();
-        let mut i = 0;
-        while i + 2 < toks.len() {
-            // (both cases below are a name and `!`: the other tokens are passed over in a tight loop)
-            let (_, a, e) = toks[i + 1];
-            if toks[i].0 != 0 || e - a != 1 || bytes[a] != b'!' {
-                i += 1;
+        // Bracket pairing already found each name followed by a bang.
+        // Skip nested candidates inside definitions and opaque arguments.
+        let mut skip = 0;
+        for &i in calls {
+            if i < skip || tk(i + 1) != "!" {
                 continue;
             }
-            if toks[i].0 == 0 && tk(i) == "macro_rules" && tk(i + 1) == "!" && toks[i + 2].0 == 0
+            if tk(i) == "macro_rules" && toks[i + 2].0 == 0
                 && let Some(end) = close.get(i + 3).copied().filter(|&end| end != usize::MAX)
             {
                 aliases.names.remove(tk(i + 2));
-                i = end + 1;
-            } else if toks[i].0 == 0 && tk(i + 1) == "!" && matches!(tk(i + 2), "(" | "[" | "{")
-                && close[i + 2] != usize::MAX
+                skip = end + 1;
+            } else if matches!(tk(i + 2), "(" | "[" | "{") && close[i + 2] != usize::MAX
                 && !macro_arguments_are_code(aliases.standard_call(i, tk).map_or(tk(i), |(_, _, name)| name))
             {
-                i = close[i + 2] + 1;
-            } else {
-                i += 1;
+                skip = close[i + 2] + 1;
             }
         }
     }
