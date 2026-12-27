@@ -7936,6 +7936,15 @@ fn expand_joined(
             return Err(format!("{line}:{}: macro expansion is too large (a recursive macro that grows)", col + 1));
         }
         if has_cfg {
+            // The cfg pass needs the tokens we just moved. Seed the
+            // shared cache so it can also track its own edits instead
+            // of lexing the whole crate again after each expansion.
+            if crate::lexer::tracks_tokens(text.len()) && let Some(toks) = next_toks.take() {
+                if verify_toks && toks != crate::lexer::tokenize_text(text.as_bytes()) {
+                    panic!("internal: the tokens moved with the expansions differ from the text's");
+                }
+                crate::lexer::keep_tokens_of(text.as_bytes(), std::sync::Arc::new(toks));
+            }
             if let Some(t) = origins.strip_cfg(&text, cfg.unwrap()) {
                 text = t;
                 next_toks = None;
@@ -10681,6 +10690,33 @@ fn g() { include_str!(path!()); env!(path!()); stringify!(include!(path!())); }
                 assert_eq!(result.unwrap_err(), expected);
             }
         }
+    }
+
+    #[test]
+    fn cfg_edits_after_splicing_keep_the_next_expansion_in_sync() {
+        let mut src = "// padding for the shared token cache\n".repeat(300);
+        src.push_str(r#"
+macro_rules! item {
+    ($name:ident) => {
+        #[cfg(any())] fn discarded() { spin!() }
+        #[cfg(all())] fn $name() -> u32 { value!(live_value) }
+    };
+}
+macro_rules! spin { () => { spin!() }; }
+macro_rules! value { ($n:ident) => { $n }; }
+const live_value: u32 = 123;
+item!(first);
+item!(second);
+"#);
+        assert!(crate::lexer::tracks_tokens(src.len()));
+        let expanded = expand_cfg(&src, Some(&crate::cfg::CfgSet::default())).unwrap().unwrap();
+        let tokens = crate::lexer::tokenize_text(expanded.as_bytes());
+        assert_eq!(*crate::lexer::tokenize_shared(expanded.as_bytes()), tokens);
+        let words: Vec<_> = tokens.iter().map(|&(_, a, b)| &expanded[a..b]).collect();
+        assert!(words.contains(&"first") && words.contains(&"second"));
+        assert!(!words.contains(&"discarded"));
+        assert!(!words.contains(&"value"));
+        assert_eq!(words.iter().filter(|&&w| w == "live_value").count(), 3, "{expanded}");
     }
 
     #[test]
