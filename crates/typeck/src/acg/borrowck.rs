@@ -7166,20 +7166,46 @@ impl Cx<'_> {
         let Some(id) = self.prog.self_method_of(sid, name) else { return false };
         let sig = &self.prog.sigs[id as usize];
         let base = self.prog.base_of(sid);
-        // A reborrow of *self can end only when the result carries
-        // lifetimes from the impl, independent of the receiver borrow.
-        if reborrow && !sig.regions.as_deref().is_some_and(|r| {
-            r.slots.first().and_then(|s| s.first()) == Some(&crate::types::R_ELIDED)
-                && r.ret_proj.is_empty() && r.slots.get(sig.params.len()).is_some_and(|out| {
-                    !out.is_empty() && out.iter().all(|&code| code < r.outer)
-                })
-        }) {
+        if sig.params.len() != args.len() + 1 || sig.is_extern || sig.is_unsafe || sig.impl_trait.is_some() || sig.trait_of.is_some()
+            || self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            || !matches!(sig.params.first(), Some(Ty::Ref(true, Ty::Struct(s))) if self.prog.base_of(*s) == base)
+        {
             return false;
         }
-        sig.params.len() == args.len() + 1 && !sig.is_extern && !sig.is_unsafe && sig.impl_trait.is_none() && sig.trait_of.is_none()
-            && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+        // A reborrow of *self can end when every lifetime of the
+        // result comes from the impl, independently of the reborrow.
+        let from_impl = |method: &crate::program::FnSig| method.regions.as_deref().is_some_and(|r| {
+            r.slots.first().and_then(|s| s.first()) == Some(&crate::types::R_ELIDED)
+                && r.ret_proj.is_empty() && r.slots.get(method.params.len()).is_some_and(|out| {
+                    !out.is_empty() && out.iter().all(|&code| code < r.outer)
+                })
+        });
+        // A context helper may return a callback's output parameter:
+        // fn run<F: FnOnce(&mut Self) -> T, T>(&mut self, f: F) -> T.
+        // Check the actual method item that supplies T in that case.
+        if reborrow && let Ty::Param(out) = sig.ret
+            && let [plain @ .., Ty::Param(fun)] = &sig.params[1..] && *fun != out
+            && plain.iter().all(|&t| !self.prog.has_param(t) && !has_refs(self.prog, t, 0))
+            && sig.regions.as_deref().is_some_and(|r| r.slots.first().and_then(|s| s.first()) == Some(&crate::types::R_ELIDED))
+            && let Some((result, _)) = sig.generics.get(out as usize)
+            && let Some((_, bounds)) = sig.generics.get(*fun as usize)
+            && bounds.iter().any(|bound| {
+                use crate::types::TySyn;
+                matches!(crate::ast_summary::parse_fn_bound(bound), Some((_, inputs, TySyn::Named(output)))
+                    if output == *result && matches!(inputs.as_slice(), [TySyn::Ref(true, item)] if matches!(&**item, TySyn::Named(n) if n == "Self")))
+            })
+            && let Some(f) = args.last() && matches!(strip_paren(f), Expr::Path(..))
+            && let Some((cb, target)) = self.callee(f)
+            && target.has_self && target.impl_trait.is_none() && target.trait_of.is_none()
+            && !self.prog.overloads.contains_key(&self.prog.names[cb as usize])
+            && matches!(target.params.as_slice(), [Ty::Ref(true, Ty::Struct(s))] if self.prog.base_of(*s) == base)
+            && !target.is_unsafe && !target.is_extern && target.ret_from & crate::types::OPAQUE_FROM == 0
+            && from_impl(target)
+        {
+            return true;
+        }
+        (!reborrow || from_impl(sig))
             && sig.generics.len() == self.prog.structs[base as usize].generics.len()
-            && matches!(sig.params.first(), Some(Ty::Ref(true, Ty::Struct(s))) if self.prog.base_of(*s) == base)
             && sig.params[1..].iter().all(|&p| !self.prog.has_param(p) && !has_refs(self.prog, p, 0))
             && sig.ret_from & crate::types::OPAQUE_FROM == 0
             && !self.bk_ret_from(id, 0)

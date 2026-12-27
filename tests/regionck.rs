@@ -27718,3 +27718,12 @@ fn copied_field_callback_cannot_extend_a_borrow_of_the_field() {
     let ds = check(&borrowed);
     assert!(ds.iter().any(|(_, msg)| msg.contains("borrowed")), "{ds:?}");
 }
+
+#[test]
+fn callback_reborrowing_a_parser_requires_an_output_independent_of_the_receiver() {
+    let src = include_str!("acg/callback_method_output.rs");
+    assert_eq!(check(src), vec![]);
+    let bad = src.replace("-> Node<'a>", "-> Node<'_>").replace("Node(self.input)", "Node(&self.n)");
+    assert_ne!(src, bad);
+    assert!(!check(&bad).is_empty());
+}
