@@ -10173,6 +10173,23 @@ impl Program {
         found
     }
 
+    /// The self type of the one impl of a trait object's trait for the instances of a struct, where that has no
+    /// parameters: what rustc's selection makes a value of the struct's that is coerced to the object (`&mut
+    /// Vec::new()` to a `&mut dyn Write`: `impl Write for Vec<u8>`). Not of a trait with arguments, nor of one with a
+    /// blanket impl of the program's
+    pub fn object_impl_owner(&self, base: u32, object: &str) -> Option<Ty> {
+        let principal = crate::types::dyn_autos(object).0;
+        if principal.contains('<') {
+            return None;
+        }
+        let tr = principal.path_tail().unwrap_or(principal);
+        if self.has_user_blanket_impl(tr) {
+            return None;
+        }
+        let [(owner, _, _)] = self.impl_selfs.get(&(base, tr.to_string()))?.as_slice() else { return None };
+        (!self.has_param(*owner) && !self.holds_placeholder(*owner, 0)).then_some(*owner)
+    }
+
     /// The primitive t implements tr by an impl of the program's (prim_impls), not one for a reference to t only
     fn prim_has(&self, t: Ty, tr: &str) -> bool {
         let k = (t, tr.to_string());
@@ -19386,6 +19403,12 @@ impl Program {
                 let r = eval(&part, depth + 1, want.or(et));
                 if other { r.map_err(unplaced) } else { r }
             }
+            // (`r.start` / `r.end` of a `Range` a const fn's parameter was given: its bound)
+            Expr::Field(b, f, _) if matches!(f.as_str(), "start" | "end")
+                && let Expr::Range(Some(lo), Some(hi), false) = strip_parens(b) =>
+            {
+                eval(if f == "start" { lo } else { hi }, depth + 1, want)
+            }
             Expr::Field(b, f, span) => {
                 let (part, other) = self.const_field(b, f, depth).map_err(|error| {
                     if !self.unions.is_empty() && !const_eval_err(&error) && env.is_none()
@@ -19430,6 +19453,15 @@ impl Program {
                 }
             }
             Expr::Unary(op, x, sp) => {
+                // (`*r.start()` / `*r.end()` of the range a const fn's parameter was given: its bound (aws-lc-rs's
+                // `RsaParameters::new(&digest::SHA256, .., 2048..=8192)`, whose `min_modulus_bits: *range.start()`))
+                if op == "*"
+                    && let Expr::MethodCall(receiver, method, types, args, _) = strip_parens(x)
+                    && types.is_empty() && args.is_empty() && matches!(method.as_str(), "start" | "end")
+                    && let Expr::Range(Some(lo), Some(hi), true) = strip_parens(receiver)
+                {
+                    return eval(if method == "start" { lo } else { hi }, depth + 1, want);
+                }
                 if op == "*"
                     && let Expr::MethodCall(receiver, method, types, args, span) = strip_parens(x)
                     && types.is_empty() && args.is_empty()
@@ -19837,8 +19869,12 @@ impl Program {
                         Expr::Unary(op, operand, _) if op == "*" && matches!(strip_parens(operand), Expr::Lit(..)) => operand,
                         _ => recv,
                     }, depth + 1)
-                    // A trait method on a byte array can take precedence over the slice method.
-                    && kind != crate::ast_consteval::ConstStringKind::ByteArray =>
+                    // A trait method on a byte array can take precedence over the slice method (and with none, a
+                    // `b"******".len()` is the slice's: bytes' `Bytes::from_static(b"..")`, `len: bytes.len()`)
+                    && (kind != crate::ast_consteval::ConstStringKind::ByteArray
+                        || u32::try_from(contents.len()).is_ok_and(|n| {
+                            self.prim_self_method(Ty::Array(crate::types::intern(Ty::U8), n), name).is_none()
+                        })) =>
             {
                 if name == "len" {
                     Ok((contents.len() as i128, It::of_ty(Ty::Usize)))
