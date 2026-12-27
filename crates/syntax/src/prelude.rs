@@ -7751,7 +7751,19 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                                     found
                                 }
                             };
-                            let named = (modules.is_empty() || modules.iter().any(|m| module(m)))
+                            // A generic dependency body can format a map projection
+                            // directly. Its producing method may be the only name
+                            // present, including when monomorphized downstream.
+                            let projected = match o {
+                                "HmKeys" => written.contains("keys"),
+                                "HmValues" => written.contains("values"),
+                                "HmValuesMut" => written.contains("values_mut"),
+                                "HmIntoKeys" => written.contains("into_keys"),
+                                "HmIntoValues" => written.contains("into_values"),
+                                "__BtProjection" => written.contains("keys") || written.contains("values"),
+                                _ => false,
+                            };
+                            let named = projected || (modules.is_empty() || modules.iter().any(|m| module(m)))
                                 && words.iter().any(|w| {
                                     (if is_lookup_name(w) { written.contains(w) } else { sc.has(w) && sc.any(w, &|src| names_word(src, w)) })
                                         && sc.crate_may_have(w)
