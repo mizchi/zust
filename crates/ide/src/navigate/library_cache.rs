@@ -1,7 +1,7 @@
-//! A library index has no live token list, editor state, or project cfg.
-//! Save just the data FileIndex::library retains. The current crate number
-//! is assigned by the caller on each load, including a cache hit.
-use super::{Arc, Def, FileIndex, FxMap, SymKind};
+//! On-disk indexes without live tokens or editor state. Workspace files
+//! also keep their cfg and reload data, separate from public libraries.
+//! The caller assigns the current crate number on each load.
+use super::{Arc, Def, FileIndex, FxMap, IndexSource, Retained, SymKind};
 use std::path::{Path, PathBuf};
 use zust_syntax::key::{Key, KeyHasher, text_key};
 use zust_syntax::penc::{PEnc, PRd};
@@ -89,16 +89,25 @@ impl LibraryCache {
         let index = FileIndex::library(String::from_utf8(text).ok()?, module);
         let mut b = vec![0; 16];
         index.save_library(&mut b);
+        Self::write(&file, src, &index.module, b);
+        Some(index)
+    }
+
+    fn write(file: &Path, src: Key, module: &[String], mut b: Vec<u8>) {
         if b.len() <= MAX {
-            let hash = stamp(src, &index.module, &b[16..]);
+            let hash = stamp(src, module, &b[16..]);
             b[..16].copy_from_slice(&hash.to_le_bytes());
             let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
             let _ = zust_syntax::fsw::replace(tmp, file, b);
         }
-        Some(index)
     }
 
     fn read(file: &Path, text: impl AsRef<[u8]>, module: &[String]) -> Option<FileIndex> {
+        let data = Self::data(file, || text_key(text.as_ref()), module)?;
+        FileIndex::load_library(&data[16..], module)
+    }
+
+    fn data(file: &Path, src: impl FnOnce() -> Key, module: &[String]) -> Option<Vec<u8>> {
         use std::io::Read;
         let f = std::fs::File::open(file).ok()?;
         let size = usize::try_from(f.metadata().ok()?.len()).ok()?;
@@ -108,10 +117,84 @@ impl LibraryCache {
         let mut data = Vec::with_capacity(size);
         f.take(size as u64).read_to_end(&mut data).ok()?;
         let (sig, body) = data.split_at_checked(16)?;
-        if sig != stamp(text_key(text.as_ref()), module, body).to_le_bytes() {
+        if sig != stamp(src(), module, body).to_le_bytes() {
             return None;
         }
-        FileIndex::load_library(body, module)
+        Some(data)
+    }
+}
+
+/// Indexes of closed workspace files that would otherwise need to be
+/// tokenized and immediately discarded when the editor starts.
+pub struct WorkspaceCache(PathBuf);
+
+/// Out-of-line module declarations and literal include paths. Their
+/// resolution still depends on the current file hierarchy and build.
+pub type Layout = (Vec<(Vec<String>, String, Option<String>)>, Vec<(bool, String)>);
+
+impl WorkspaceCache {
+    pub fn new(dir: PathBuf) -> Option<Self> {
+        if !dir.is_absolute() {
+            return None;
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).ok()?;
+        Some(Self(dir))
+    }
+
+    /// Discovering modules comes before the workspace index. Cache only
+    /// syntax here so a change of features, crate or directory cannot
+    /// cause a stale path or module assignment.
+    pub fn layout(&self, path: &Path, source: &mut IndexSource, scan: impl FnOnce(&mut IndexSource) -> Layout) -> Layout {
+        let slot = text_key(path.as_os_str().as_encoded_bytes());
+        let file = self.0.join(format!("modules-{slot:032x}"));
+        let mut key = KeyHasher::new();
+        key.add("module syntax 1");
+        key.add(&text_key(source.text().as_bytes()));
+        let key = key.finish();
+        if let Some(data) = LibraryCache::data(&file, || key, &[]) {
+            let r = &mut PRd::new(&data[16..]);
+            if let Some(result) = Layout::pdec(r) && r.at_end() {
+                return result;
+            }
+        }
+        let result = scan(source);
+        let mut data = vec![0; 16];
+        result.penc(&mut data);
+        LibraryCache::write(&file, key, &[], data);
+        result
+    }
+
+    pub fn index(&self, path: &Path, source: IndexSource, module: Vec<String>, features: Option<Vec<String>>) -> FileIndex {
+        let slot = text_key(path.as_os_str().as_encoded_bytes());
+        let file = self.0.join(format!("{slot:032x}"));
+        let text = text_key(source.text().as_bytes());
+        let mut key = KeyHasher::new();
+        // cfg_pred uses the analyzer host as well as Cargo features.
+        key.add("workspace index 1");
+        key.add(&(std::env::consts::OS, std::env::consts::FAMILY, std::env::consts::ARCH, usize::BITS));
+        key.add(&(cfg!(target_endian = "little"), cfg!(target_env = "gnu"), cfg!(target_env = "msvc"),
+            cfg!(target_env = "musl"), cfg!(target_vendor = "apple"), cfg!(target_vendor = "pc")));
+        key.add(&text);
+        key.add(&features);
+        let key = key.finish();
+        if let Some(data) = LibraryCache::data(&file, || key, &module)
+            && let Some(mut index) = FileIndex::load_workspace(&data[16..], &module, text)
+        {
+            index.features = features;
+            return index;
+        }
+        let index = FileIndex::workspace(source, module, features, true);
+        let mut data = vec![0; 16];
+        index.save_workspace(&mut data);
+        LibraryCache::write(&file, key, &index.module, data);
+        index
     }
 }
 
@@ -155,15 +238,54 @@ impl FileIndex {
         self.derives.penc(w);
     }
 
+    fn save_workspace(&self, w: &mut Vec<u8>) {
+        self.save_library(w);
+        let saved = self.retained.as_ref().unwrap();
+        saved.use_at.penc(w);
+        saved.cfg_sites.penc(w);
+        saved.macros.penc(w);
+        self.inactive.penc(w);
+        // Hashes do not compress as varints.
+        self.names.len().penc(w);
+        for n in &self.names {
+            w.extend_from_slice(&n.to_le_bytes());
+        }
+    }
+
+    fn load_workspace(bytes: &[u8], path: &[String], key: Key) -> Option<Self> {
+        let r = &mut PRd::new(bytes);
+        let mut f = Self::load_symbols(r, path, bytes.len())?;
+        f.lib = false;
+        f.retained = Some(Box::new(Retained {
+            key,
+            use_at: Vec::pdec(r)?,
+            cfg_sites: Vec::pdec(r)?,
+            macros: Vec::pdec(r)?,
+        }));
+        f.inactive = Vec::pdec(r)?;
+        let n = r.len()?;
+        let names = r.take(n.checked_mul(8)?)?;
+        if !r.at_end() {
+            return None;
+        }
+        f.names = names.chunks_exact(8).map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+        Some(f)
+    }
+
     fn load_library(bytes: &[u8], path: &[String]) -> Option<Self> {
+        let r = &mut PRd::new(bytes);
+        let f = Self::load_symbols(r, path, bytes.len())?;
+        r.at_end().then_some(f)
+    }
+
+    fn load_symbols(r: &mut PRd<'_>, path: &[String], size: usize) -> Option<Self> {
         use SymKind::*;
         const KINDS: &[SymKind] = &[
             Module, Struct, Enum, Union, Trait, Impl, Function, Method, Const, Static, TypeAlias,
             Field, Variant, Macro, Extern,
         ];
-        let r = &mut PRd::new(bytes);
         let n = r.len()?;
-        if n > bytes.len() / 16 {
+        if n > size / 16 {
             return None;
         }
         let mut defs = Vec::with_capacity(n);
@@ -230,9 +352,6 @@ impl FileIndex {
             inactive: vec![],
             features: None,
         };
-        if !r.at_end() {
-            return None;
-        }
         f.index_names();
         Some(f)
     }
@@ -262,6 +381,73 @@ mod tests {
         let edited = cache.index(&file, String::from("pub struct Other;"), path);
         assert_eq!(edited.defs[0].name, "Other");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cached_module_syntax_matches_only_identical_source() {
+        let dir = std::env::temp_dir().join(format!("zust-module-cache-{}", std::process::id()));
+        let cache = WorkspaceCache::new(dir.clone()).unwrap();
+        let file = dir.join("lib.rs");
+        let mut source = IndexSource::from("mod one;".to_string());
+        let result = (vec![(vec![], "one".to_string(), None)], vec![]);
+        assert_eq!(cache.layout(&file, &mut source, |_| result.clone()), result);
+        assert_eq!(cache.layout(&file, &mut source, |_| panic!()), result);
+        let mut changed = IndexSource::from("mod two;".to_string());
+        let second = (vec![(vec![], "two".to_string(), None)], vec![]);
+        assert_eq!(cache.layout(&file, &mut changed, |_| second.clone()), second);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn workspace_reload_checks_source_module_and_features() {
+        let dir = std::env::temp_dir().join(format!("zust-workspace-index-{}", std::process::id()));
+        let cache = WorkspaceCache::new(dir.clone()).unwrap();
+        let path = dir.join("sample.rs");
+        let slot = dir.join(format!("{:032x}", text_key(path.as_os_str().as_encoded_bytes())));
+        let src = r#"
+            use crate::other::Widget as Alias;
+            #[cfg(feature = "on")] #[derive(Debug)] struct 東京(Alias);
+            #[cfg(feature = "off")] struct Disabled;
+            macro_rules! make { () => { 東京 } }
+            // private-comment
+        "#;
+        let make = |s: &str, module: &str, features: Option<Vec<String>>| {
+            cache.index(&path, s.to_string().into(), vec![module.into()], features)
+        };
+        let on = Some(vec!["on".to_string()]);
+        let expected = make(src, "mod1", on.clone());
+        let bytes = std::fs::read(&slot).unwrap();
+        assert!(!bytes.windows(15).any(|b| b == b"private-comment"));
+        let cached = FileIndex::load_workspace(&bytes[16..], &expected.module, text_key(src.as_bytes())).unwrap();
+        assert!(!cached.lib && cached.slim && cached.text.is_empty() && !cached.names.is_empty());
+        assert_eq!(cached.names, expected.names);
+        assert_eq!(cached.inactive, expected.inactive);
+        assert_eq!(cached.use_syms, expected.use_syms);
+        assert_eq!(cached.derives, expected.derives);
+        assert_eq!(format!("{:?}", cached.defs), format!("{:?}", expected.defs));
+        let fresh = expected.reload(src.into());
+        let hit = make(src, "mod1", on.clone()).reload(src.into());
+        assert_eq!(hit.features, on);
+        assert_eq!(hit.cfg_sites, fresh.cfg_sites);
+        assert_eq!(hit.use_at, fresh.use_at);
+        assert_eq!(hit.macros, fresh.macros);
+        assert_eq!(hit.idents, fresh.idents);
+        assert!(hit.defs.iter().any(|d| d.name == "東京"));
+        assert!(!hit.defs.iter().any(|d| d.name == "Disabled"));
+        assert!(!make(src, "mod1", Some(vec![])).defs.iter().any(|d| d.name == "東京"));
+        assert!(make(src, "mod1", None).defs.iter().any(|d| d.name == "Disabled"));
+        let moved = make(src, "mod2", None);
+        assert!(moved.defs.iter().all(|d| d.module.first().unwrap() == "mod2"));
+        let changed = make("struct Other;", "mod2", None);
+        assert_eq!(changed.defs[0].name, "Other");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        for mut damaged in [bytes.clone(), bytes[..bytes.len() / 2].to_vec(), vec![0]] {
+            damaged[0] ^= 1;
+            std::fs::write(&slot, &damaged).unwrap();
+            assert_eq!(make(src, "mod1", on.clone()).names, expected.names);
+            assert_eq!(std::fs::read(&slot).unwrap(), bytes);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

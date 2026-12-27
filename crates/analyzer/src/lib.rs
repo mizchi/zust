@@ -167,8 +167,12 @@ struct PendingIndex<'a> {
 }
 
 impl PendingIndex<'_> {
-    fn build(self) -> Option<(PathBuf, Box<WsFile>)> {
-        let mut idx = FileIndex::workspace(self.source, self.module, self.features, self.slim);
+    fn build(self, cache: Option<&navigate::WorkspaceCache>) -> Option<(PathBuf, Box<WsFile>)> {
+        let mut idx = match (&self.target, cache) {
+            (IndexTarget::Disk(path, _), Some(cache)) if self.slim =>
+                cache.index(path, self.source, self.module, self.features),
+            _ => FileIndex::workspace(self.source, self.module, self.features, self.slim),
+        };
         idx.in_src = self.in_src;
         idx.krate = self.krate;
         match self.target {
@@ -188,13 +192,14 @@ fn index_batch(batch: &mut Vec<PendingIndex<'_>>, bytes: usize, keep: &mut HashM
     if batch.is_empty() {
         return;
     }
+    let cache = batch.iter().any(|job| job.slim).then(workspace_cache).flatten();
     let n = if batch.len() > 1 && bytes >= 512 << 10 {
         std::thread::available_parallelism().map_or(1, |n| n.get().min(batch.len()).min(4))
     } else {
         1
     };
     if n == 1 {
-        keep.extend(batch.drain(..).filter_map(PendingIndex::build));
+        keep.extend(batch.drain(..).filter_map(|job| job.build(cache.as_ref())));
         return;
     }
     // Start the largest files first. The calling thread also takes work,
@@ -207,7 +212,7 @@ fn index_batch(batch: &mut Vec<PendingIndex<'_>>, bytes: usize, keep: &mut HashM
             loop {
                 let job = queue.lock().unwrap().pop();
                 let Some(job) = job else { break };
-                files.extend(job.build());
+                files.extend(job.build(cache.as_ref()));
             }
             files
         };
@@ -1325,12 +1330,22 @@ fn in_src(root: Option<&Path>, p: &Path) -> bool {
     rel.components().any(|c| c.as_os_str() == "src")
 }
 
+fn cache_root() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
+}
+
+fn workspace_cache() -> Option<navigate::WorkspaceCache> {
+    if std::env::var_os("ZUST_ANALYZER_NO_WORKSPACE_CACHE").is_some() {
+        return None;
+    }
+    navigate::WorkspaceCache::new(cache_root()?.join("zust/workspace-index"))
+}
+
 /// Only index libraries on disk. Workspace documents and unsaved
 /// text never enter this cache.
 fn library_cache() -> navigate::LibraryCache {
-    let dir = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")));
-    navigate::LibraryCache::new(dir.filter(|_| std::env::var_os("ZUST_ANALYZER_NO_LIBRARY_CACHE").is_none())
+    navigate::LibraryCache::new(cache_root().filter(|_| std::env::var_os("ZUST_ANALYZER_NO_LIBRARY_CACHE").is_none())
         .map(|d| d.join("zust/library-index")))
 }
 
@@ -1720,6 +1735,7 @@ fn cargo_files(root: &Path, sources: &mut ModuleSources, prefetch: bool) -> Opti
     // Reuse one bounded batch of source text across discovery and indexing.
     // The map lives only for this refresh. A changed stamp requires a reread.
     let mut remaining = 32 << 20;
+    let mut cache = None;
     for pkg in pkgs {
         let toml = std::fs::read_to_string(pkg.join("Cargo.toml")).unwrap_or_default();
         if let Some(r) = ["src/lib.rs", "src/main.rs"].iter().map(|f| pkg.join(f)).find(|p| p.exists()) {
@@ -1787,8 +1803,16 @@ fn cargo_files(root: &Path, sources: &mut ModuleSources, prefetch: bool) -> Opti
                 let cached = sources.remove(&f).filter(|s| Some(s.stamp) == stamp);
                 let source = cached.unwrap_or_else(|| {
                     let mut text = IndexSource::from(std::fs::read_to_string(&f).unwrap_or_default());
-                    let modules = mod_decls(&mut text);
-                    let includes = includes(text.text());
+                    let scan = |source: &mut IndexSource| (mod_decls(source), includes(source.text()));
+                    // Avoid keeping the tokens of a large file in the layout
+                    // budget just to rediscover a handful of declarations.
+                    let (modules, includes) = if text.text().len() >= 64 << 10
+                        && let Some(cache) = cache.get_or_insert_with(workspace_cache).as_ref()
+                    {
+                        cache.layout(&f, &mut text, scan)
+                    } else {
+                        scan(&mut text)
+                    };
                     ModuleSource { text, modules, includes, stamp: stamp.unwrap_or_default() }
                 });
                 // (where child files are: the same directory for the root and mod.rs, under a/ for a.rs)
@@ -2030,6 +2054,23 @@ mod tests {
             assert!(idx.defs.iter().any(|d| d.name == name));
             assert!(srv.files.iter().all(|(_, f)| f.uri != uri));
         }
+    }
+
+    #[test]
+    fn open_documents_do_not_write_a_workspace_index() {
+        use super::{IndexTarget, PendingIndex};
+        let dir = std::env::temp_dir().join(format!("zust-open-doc-{}", std::process::id()));
+        let cache = super::navigate::WorkspaceCache::new(dir.clone()).unwrap();
+        let mut slot = None;
+        let job = PendingIndex {
+            target: IndexTarget::Open(&mut slot),
+            module: vec![], krate: 1, in_src: true, features: None,
+            source: "struct Unsaved;".to_string().into(), slim: false,
+        };
+        assert!(job.build(Some(&cache)).is_none());
+        assert_eq!(slot.unwrap().defs[0].name, "Unsaved");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
