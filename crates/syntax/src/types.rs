@@ -777,7 +777,7 @@ impl std::ops::Deref for Summary {
 
     fn deref(&self) -> &Self::Target {
         static EMPTY: std::sync::LazyLock<SummaryDetails> = std::sync::LazyLock::new(SummaryDetails::default);
-        self.details.as_deref().unwrap_or_else(|| &EMPTY)
+        self.details.as_deref().unwrap_or_else(|| std::sync::LazyLock::force(&EMPTY))
     }
 }
 
