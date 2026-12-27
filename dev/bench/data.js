@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798359082481,
+  "lastUpdate": 1798359096082,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -640848,6 +640848,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/624976da5c87e8c74df6168d96cf1c6c1e1e158a"
         },
         "date": 1798357552081,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a0deed90d9e07221689af0da2e56c2fdbbc563d5",
+          "message": "Group column adjustments by line when lowering scope endpoints (#3001)",
+          "timestamp": "2026-12-27T16:39:13+09:00",
+          "tree_id": "0c45c2d16352cadd696c4c7476ec6537298c2adb",
+          "url": "https://github.com/mizchi/zust/commit/a0deed90d9e07221689af0da2e56c2fdbbc563d5"
+        },
+        "date": 1798359094278,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
