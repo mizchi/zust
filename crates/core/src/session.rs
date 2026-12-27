@@ -41479,6 +41479,20 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
             _ => None,
         }
     }
+    /// The array whose length is a const parameter in field type t, where t's Default needs that array's: t itself, or
+    /// what a tuple, a Box or an array of t holds (`([u8; N], u8)`)
+    fn const_len_default_lack(p: &Program, t: Ty, depth: u32) -> Option<Ty> {
+        match t {
+            _ if depth > 8 => None,
+            Ty::Array(_, n) if n >= crate::types::CONST_LEN_BASE => Some(t),
+            Ty::Array(element, n) if n > 0 => const_len_default_lack(p, *element, depth + 1),
+            Ty::Box(inner) => const_len_default_lack(p, *inner, depth + 1),
+            Ty::Struct(s) if p.structs[s as usize].base.is_some_and(|b| p.is_tuple(b)) => {
+                p.structs[s as usize].args.iter().find_map(|&item| const_len_default_lack(p, item, depth + 1))
+            }
+            _ => None,
+        }
+    }
     /// Type argument a of a std type whose impl of derive d asks trait r of it: the type that lacks r (a float for
     /// Eq / Ord / Hash, through Box and the types missing_in_field follows, a `String` for Copy), with r where it is not d
     fn std_arg_missing(p: &Program, a: Ty, r: &str, d: &str, user: usize, cmp: &[CmpImpl], depth: u32) -> Option<(Ty, Option<&'static str>)> {
@@ -41551,6 +41565,20 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                         && is_std_range(crate::prelude::unrenamed(&prog.structs[b as usize].name))
                 }));
                 if symbolic && !std_range {
+                    // (core's Default is for arrays of each length up to 32, none for a const parameter's: a struct's
+                    // `[u8; N]` field, or one in a tuple, a Box or an array, is rustc's E0277 for its derived Default,
+                    // unless a where clause asks it. An Option or a Vec of one defaults whatever it holds)
+                    if !has_where && !sd.is_enum && derives.iter().any(|d| d == "Default")
+                        && let Some(array) = const_len_default_lack(prog, *ft, 0)
+                    {
+                        // (a length CONST_LEN_BASE + k is the type's parameter k, shown by its name)
+                        let mut ty = crate::traits::display_ty(prog, prog.subst(array, &derive_placeholders(prog, sid)));
+                        for (k, name) in sd.generics.iter().enumerate() {
+                            ty = ty.replace(&format!("; {}]", u64::from(crate::types::CONST_LEN_BASE) + k as u64), &format!("; {name}]"));
+                        }
+                        bad = Some((vi, fi, format!("the trait bound `{ty}: Default` is not satisfied (E0277)")));
+                        break 'fields;
+                    }
                     // (a field of an instance of a generic type of the program's with the derive's parameters, `I<T>`:
                     // the derive's impl has `T: Clone` and the declared bounds of T, which an impl of I must meet)
                     if !has_where

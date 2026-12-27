@@ -25351,3 +25351,58 @@ fn main() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// std's Default of an array: core's is for each length up to 32, by the element's, and for `[T; 0]`, none for a
+/// const parameter's length. A derived Default of a struct with a `[u8; N]` field (or one in a tuple, a Box or an
+/// array) is rustc's E0277 unless a where clause asks it, and so is `Default::default()` or `unwrap_or_default()` of
+/// a `[u8; 40]`, of a `[X; 2]` of an X with no Default, or of a tuple or a Box of one; an Option or a Vec of one
+/// defaults
+#[test]
+fn default_of_arrays_beyond_core_impls() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-array-default-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        ("#[derive(Default, Debug)]\nstruct F<const N: usize> where [u8; N]: Default { d: [u8; N] }\nfn main() { println!(\"{:?}\", F::<3>::default()); }\n", "F { d: [0, 0, 0] }\n"),
+        ("#[derive(Default, Debug)]\nstruct G<const N: usize> { d: Option<[u8; N]>, v: Vec<[u8; N]>, e: [u8; 0] }\nfn main() { println!(\"{:?}\", G::<3>::default()); }\n", "G { d: None, v: [], e: [] }\n"),
+        ("#[derive(Default, Debug)]\nenum I<const N: usize> { #[default] A, B([u8; N]) }\nfn main() { println!(\"{:?}\", I::<3>::default()); }\n", "A\n"),
+        ("#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]\nstruct J<const N: usize> { d: [u8; N] }\nfn main() { println!(\"{:?}\", J::<3> { d: [1; 3] }); }\n", "J { d: [1, 1, 1] }\n"),
+        ("struct X;\nfn main() { let _a: [X; 0] = Default::default(); let _b: [u8; 32] = Default::default(); let _c: [[u8; 4]; 32] = Default::default(); println!(\"ok\"); }\n", "ok\n"),
+        ("#[derive(Default)]\nstruct W { a: u8 }\nfn main() { let _a: [W; 3] = Default::default(); let _b: (W, [W; 2]) = Default::default(); let _c: Box<[u8; 8]> = Default::default(); println!(\"ok\"); }\n", "ok\n"),
+        ("#[derive(Default, Debug)] struct W(u8);\nfn main() { let a: (W, u8, [W; 2], Box<W>) = Default::default(); let b: (String, Vec<u8>, Option<[u8; 40]>) = Default::default(); println!(\"{:?} {:?}\", a, b); }\n", "(W(0), 0, [W(0), W(0)], W(0)) (\"\", [], None)\n"),
+        ("fn mk<T: Default, const N: usize>() -> [T; N] { std::array::from_fn(|_| T::default()) }\nfn main() { let a: [u8; 40] = mk(); let b: [u8; 32] = Default::default(); let c = <[u8; 4]>::default(); println!(\"{} {} {:?}\", a.len(), b.len(), c); }\n", "40 32 [0, 0, 0, 0]\n"),
+        ("fn main() { let v: Vec<[u8; 40]> = Vec::default(); let m: std::collections::HashMap<u8, [u8; 40]> = Default::default(); println!(\"{} {}\", v.len(), m.len()); }\n", "0 0\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("d{i}.rs")), dir.join(format!("d{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    for (bad, line, col, ty) in [
+        ("#[derive(Default)]\nstruct A<const N: usize> { x: u8, d: [u8; N] }\nfn main() { let _ = A::<2> { x: 0, d: [0; 2] }; }\n", 2, 35, "[u8; N]"),
+        ("#[derive(Default)]\nstruct B<T, const N: usize> { d: [T; N] }\nfn main() { let _ = B::<u8, 2> { d: [0; 2] }; }\n", 2, 31, "[T; N]"),
+        ("#[derive(Default)]\nstruct C<const N: usize> { d: ([u8; N], u8) }\nfn main() { let _ = C::<2> { d: ([0; 2], 0) }; }\n", 2, 28, "[u8; N]"),
+        ("#[derive(Default)]\nstruct D<const N: usize> { d: Box<[u8; N]> }\nfn main() { let _ = D::<2> { d: Box::new([0; 2]) }; }\n", 2, 28, "[u8; N]"),
+        ("#[derive(Default)]\nstruct E<const N: usize> { d: [[u8; N]; 2] }\nfn main() { let _ = E::<2> { d: [[0; 2]; 2] }; }\n", 2, 28, "[u8; N]"),
+        ("#[derive(Default, Debug)]\nstruct H<const N: usize>([u8; N]);\nfn main() { println!(\"{:?}\", H::<3>([0; 3])); }\n", 2, 26, "[u8; N]"),
+        ("fn main() { let b: [u8; 40] = Default::default(); println!(\"{}\", b.len()); }\n", 1, 31, "[u8; 40]"),
+        ("fn main() { let o: Option<[u8; 40]> = None; let a = o.unwrap_or_default(); println!(\"{}\", a.len()); }\n", 1, 55, "[u8; 40]"),
+        ("struct X;\nfn main() { let _a: [X; 2] = Default::default(); }\n", 2, 30, "X"),
+        ("fn main() { let _a: ([u8; 40], u8) = Default::default(); }\n", 1, 38, "[u8; 40]"),
+        ("fn main() { let _a: [[u8; 40]; 2] = Default::default(); }\n", 1, 37, "[u8; 40]"),
+        ("fn main() { let o: Option<[u8; 33]> = Some([1; 33]); println!(\"{}\", o.unwrap_or_default().len()); }\n", 1, 71, "[u8; 33]"),
+        ("fn main() { let r: Result<[u8; 64], ()> = Err(()); println!(\"{}\", r.unwrap_or_default().len()); }\n", 1, 69, "[u8; 64]"),
+        ("fn main() { let _c: Box<[u8; 40]> = Default::default(); }\n", 1, 37, "[u8; 40]"),
+        ("struct X;\nfn main() { let _a: (X, u8) = Default::default(); }\n", 2, 31, "X"),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == (line, col), "{bad}\n{errors:?}");
+        assert!(errors[0].msg.contains(&format!("the trait bound `{ty}: Default` is not satisfied (E0277)")), "{bad}\n{errors:?}");
+    }
+}

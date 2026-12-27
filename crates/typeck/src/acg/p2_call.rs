@@ -645,20 +645,38 @@ impl Cx<'_> {
 
     /// A type of the program's with no Default that t's Default requires: t itself, or an argument of a tuple or of
     /// an instance of a struct whose Default is derived (`impl<T: Default> Default for S<T>`; an enum's, of its
-    /// `#[default]` variant, bounds none of its parameters). None where none is known to lack it
+    /// `#[default]` variant, bounds none of its parameters), or what an array or a Box of no type of the program's
+    /// holds. Or an array with none: core's Default of an array is for each length up to 32, by its element's, and for
+    /// `[T; 0]` whatever T is (`[u8; 40]` has none, nor a `([u8; 40], u8)`). None where none is known to lack it
+    /// (lengths from CONST_LEN_BASE - 256 up stand for const parameters, not judged here)
     pub(crate) fn default_lacking(&self, t: Ty, depth: u32) -> Option<Ty> {
-        let Ty::Struct(sid) = t else { return None };
+        let sid = match t {
+            _ if depth > 8 => return None,
+            Ty::Array(_, 0) => return None,
+            Ty::Array(_, n) if n > 32 && n < crate::types::CONST_LEN_BASE - 256 => return Some(t),
+            Ty::Array(element, n) if n <= 32 => return self.default_lacking(*element, depth + 1),
+            // (a program may implement Default for a Box of its own type, bstr's `impl Default for Box<BStr>`, as Box
+            // is fundamental: such a Box is not judged here. A Box of anything else has std's alone)
+            Ty::Box(&Ty::Struct(s) | &Ty::Ref(_, &Ty::Struct(s)))
+                if !self.prog.is_tuple(s) && self.prog.struct_item.get(self.prog.base_of(s) as usize).is_some_and(|&i| i < self.prog.prelude_from) =>
+            {
+                return None;
+            }
+            Ty::Box(inner) => return self.default_lacking(*inner, depth + 1),
+            Ty::Struct(sid) => sid,
+            _ => return None,
+        };
         let p = self.prog;
         let sd = &p.structs[sid as usize];
         let b = p.base_of(sid);
         if depth > 8 || sd.placeholder.is_some() {
             return None;
         }
-        if !p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from) {
+        let tuple = p.is_tuple(b);
+        if !tuple && !p.struct_item.get(b as usize).is_some_and(|&i| i < p.prelude_from) {
             let (_, owned, _) = self.cow_owned_field(sid)?;
             return self.default_lacking(owned, depth + 1);
         }
-        let tuple = p.is_tuple(b);
         if !tuple && !p.impls.contains(&(b, "Default".to_string())) {
             return Some(t);
         }
