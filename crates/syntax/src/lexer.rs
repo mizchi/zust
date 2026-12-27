@@ -4165,10 +4165,18 @@ fn tokenize_as<T>(s: &[u8], convert: impl Fn((u8, usize, usize)) -> T) -> Vec<T>
 /// unterminated string or comment crossing into it? Use the actual
 /// source for lookahead, including the bytes past the boundary.
 pub(crate) fn starts_token(s: &[u8], at: usize) -> bool {
+    starts_token_after(s, at, |_| true)
+}
+
+/// Validate the prefix during the same scan that checks its boundary.
+/// A literal or block comment can swallow the start of the next module.
+pub(crate) fn starts_token_after(s: &[u8], at: usize, accept: impl Fn((u8, usize, usize)) -> bool) -> bool {
     if at >= s.len() { return false; }
     let mut i = 0;
     while i < at {
-        i = lex_step(s, i).0;
+        let (next, token) = lex_step(s, i);
+        if let Some(t) = token && !accept(t) { return false; }
+        i = next;
     }
     i == at && lex_step(s, i).1.is_some()
 }
@@ -5345,10 +5353,10 @@ fn hoist_name_namespace(toks: &[(u8, usize, usize)], s: &[u8], k: usize) -> u8 {
 
 /// Tokens that a local or generic binding shadows when an item is renamed. Both renamers
 /// use the same type contexts, so a value binding cannot hide a type in a generic argument.
-fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[&[u8]], generic_aliases: Option<&LSet<Vec<u8>>>, item_pattern: &dyn Fn(usize) -> bool, loop_binding: &dyn Fn(usize) -> bool) -> Vec<u8> {
+fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], tags: &[u32], renamed_names: &[&[u8]], generic_aliases: Option<&LSet<Vec<u8>>>, item_pattern: &dyn Fn(usize) -> bool, loop_binding: &dyn Fn(usize) -> bool) -> Vec<u8> {
     let tok = |k: usize| &s[toks[k].1..toks[k].2];
-    let is_sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && s[toks[k].1] == c && toks[k].2 == toks[k].1 + 1;
-    let is_id = |k: usize, w: &[u8]| k < toks.len() && toks[k].0 == 0 && tok(k) == w;
+    let is_sym = |k: usize, c: u8| tags.get(k) == Some(&tok_tag(1, &[c]));
+    let is_id = |k: usize, w: &[u8]| tags.get(k) == Some(&tok_tag(0, w)) && tok(k) == w;
     let path_separator = |k: usize| is_sym(k, b':') && is_sym(k + 1, b':') && toks[k].2 == toks[k + 1].1;
     // In `name: ::dep::Type`, the annotation colon is separate from the path separator.
     let annotation_colon = |k: usize| is_sym(k, b':') && !path_separator(k) && (k == 0 || !path_separator(k - 1));
@@ -5361,19 +5369,26 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], renamed_names: &[
         // (and where the `<`s and the `fn`s are: the loops below start only there)
         let mut lts: Vec<usize> = vec![];
         let mut fns: Vec<usize> = vec![];
-        for (k, t) in toks.iter().enumerate() {
-            match t.0 {
-                1 if t.2 == t.1 + 1 => match s[t.1] {
-                    b'(' | b'{' | b'[' => st.push(k),
-                    b')' | b'}' | b']' => {
-                        if let Some(o) = st.pop() {
-                            close[o] = k;
-                        }
+        // Module renaming already classified every token. All the delimiters and
+        // the two-byte keyword below fit completely in a tag.
+        const FN: u32 = tok_tag(0, b"fn");
+        const LT: u32 = tok_tag(1, b"<");
+        const LP: u32 = tok_tag(1, b"(");
+        const LB: u32 = tok_tag(1, b"[");
+        const LC: u32 = tok_tag(1, b"{");
+        const RP: u32 = tok_tag(1, b")");
+        const RB: u32 = tok_tag(1, b"]");
+        const RC: u32 = tok_tag(1, b"}");
+        for (k, &tag) in tags.iter().enumerate() {
+            match tag {
+                LP | LB | LC => st.push(k),
+                RP | RB | RC => {
+                    if let Some(o) = st.pop() {
+                        close[o] = k;
                     }
-                    b'<' => lts.push(k),
-                    _ => {}
-                },
-                0 if t.2 == t.1 + 2 && &s[t.1..t.2] == b"fn" => fns.push(k),
+                }
+                LT => lts.push(k),
+                FN => fns.push(k),
                 _ => {}
             }
         }
@@ -6880,7 +6895,10 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
             && renames.iter().any(|r| r.0 == block && r.0 < k && k < r.1 && r.2 == name));
         let scoped_names: Vec<&[u8]> = renames.iter().filter(|r| owner_names.is_some() || lifted_anons.contains(&r.0))
             .map(|r| r.2.as_slice()).collect();
-        let scoped_bindings = if scoped_names.is_empty() { vec![] } else { local_binding_tokens(s, &toks, &scoped_names, None, &item_pattern, &|k| !item_pattern(k)) };
+        let scoped_bindings = if scoped_names.is_empty() { vec![] } else {
+            let tags: Vec<u32> = toks.iter().map(|t| tok_tag(t.0, &s[t.1..t.2])).collect();
+            local_binding_tokens(s, &toks, &tags, &scoped_names, None, &item_pattern, &|k| !item_pattern(k))
+        };
         let mut local_toks = vec![false; toks.len()];
         let unscoped_names: LSet<&[u8]> = renames.iter().filter(|r| !lifted_anons.contains(&r.0)).map(|r| r.2.as_slice()).collect();
         for k in 0..toks.len() {
@@ -11712,7 +11730,7 @@ fn rename_module_collisions_pass(
             matches!(names.item_at(sc, sc, n, NS_VALUE), GlobHit::None)
                 && !block_imports_of(n).any(|b| b.0 < k && k < b.1 && b.2 == n && b.4 == sc && b.5 & NS_VALUE != 0)
         };
-        local_tok = local_binding_tokens(s, &toks, &renamed_names, Some(&value_variant_aliases), &|_| false, &loop_binding);
+        local_tok = local_binding_tokens(s, &toks, &tags, &renamed_names, Some(&value_variant_aliases), &|_| false, &loop_binding);
     }
     // A declaration in a block can shadow a module's import in the type namespace. Keep the spelling of these
     // declarations, which have no value constructor of their own, until the item hoister runs.

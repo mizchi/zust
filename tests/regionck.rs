@@ -24,6 +24,32 @@ fn extending_from_a_borrowed_iterator_keeps_only_the_items_loans() {
 }
 
 #[test]
+fn matching_a_reference_reborrows_the_field_of_the_pointee() {
+    let src = r#"
+struct Input { data: Data }
+struct Entry { variants: Vec<u8> }
+enum Data { Enum(Entry), Other }
+fn make() -> Input { Input { data: Data::Enum(Entry { variants: vec![7] }) } }
+fn visit(ast: &mut Input) {
+    let variants = match &mut ast.data {
+        Data::Enum(ref mut entry) => &mut entry.variants,
+        Data::Other => return,
+    };
+    variants.push(8);
+}
+fn main() { visit(&mut make()); }
+"#;
+    for binding in ["ref mut entry", "entry"] {
+        let src = src.replace("ref mut entry", binding);
+        let errors = check(&src);
+        assert!(errors.is_empty(), "{src} {errors:?}");
+        let dangling = src.replace("ast.data", "make().data");
+        let errors = check(&dangling);
+        assert!(errors.iter().any(|(_, msg)| msg.contains("temporary value dropped while borrowed")), "{dangling} {errors:?}");
+    }
+}
+
+#[test]
 fn box_borrows_keep_lifetimes_inside_the_pointee() {
     let src = r#"trait Parser: 'static {}
 enum Inner { Custom(Box<dyn Parser>) }

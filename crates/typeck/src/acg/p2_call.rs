@@ -13937,6 +13937,12 @@ impl Cx<'_> {
                 {
                     continue;
                 }
+                if tr == "Into" && let [target] = want.as_slice()
+                    && let Some(got) = self.adt_conversion_target(st, *target, sol)
+                    && self.prog.match_ty_exact(*target, got, sol)
+                {
+                    continue;
+                }
                 if tr == "AsRef" && !self.prog.tdb.user.contains(&tr)
                     && let [Ty::Slice(formal)] = want.as_slice()
                     && let Some(element) = crate::traits::standard_as_ref_slice_element(self.prog, st)
@@ -16826,10 +16832,19 @@ impl Cx<'_> {
     /// The `from` of the target's impls whose source type x's form alone fits, where inference has no type of x yet:
     /// ciborium's `vec![(name.into(), data.into())].into()` into its Value, whose only `From` of a Vec of pairs is
     /// `From<Vec<(Value, Value)>>` (the `.into()`s in the pairs then into Value). None unless exactly one fits
-    fn from_by_form(&self, sid: u32, x: &Expr) -> Option<u32> {
-        if !matches!(strip_paren(x), Expr::Tuple(_) | Expr::Macro(..)) {
-            return None;
-        }
+    pub(crate) fn from_by_form(&self, sid: u32, x: &Expr) -> Option<u32> {
+        let constructor = match strip_paren(x) {
+            Expr::Tuple(_) | Expr::Macro(..) => None,
+            Expr::Call(f, args) => {
+                let Expr::Path(None, path) = strip_paren(f) else { return None };
+                let name = &path.segs.last()?.name;
+                let &base = self.prog.struct_index.get(name)?;
+                let sd = &self.prog.structs[base as usize];
+                if sd.is_enum || sd.fields.len() != args.len() || self.lookup(name).is_some() { return None; }
+                Some(base)
+            }
+            _ => return None,
+        };
         let target = Ty::Struct(sid);
         if self.prog.has_param(target) || has_hole(self.prog, target) {
             return None;
@@ -16842,8 +16857,20 @@ impl Cx<'_> {
         }
         let key = format!("{}::from", self.prog.structs[self.prog.base_of(sid) as usize].name);
         let group = self.prog.overloads.get(&key)?;
+        if constructor.is_some() && group.iter().any(|&id| self.prog.sigs[id as usize].impl_trait.is_none()) {
+            return None;
+        }
         let mut fits = group.iter().copied().filter(|&c| {
             let sig = &self.prog.sigs[c as usize];
+            if let Some(base) = constructor {
+                if sig.impl_trait.as_deref() != Some("From") { return false; }
+                // The destination can determine the generic arguments
+                // before the source constructor's fields are inferred.
+                let [input] = sig.params.as_slice() else { return false };
+                let mut sol = vec![None; sig.generics.len()];
+                return self.prog.match_ty_exact(sig.ret, target, &mut sol)
+                    && matches!(self.prog.partial_subst(*input, &sol), Ty::Struct(s) if self.prog.base_of(s) == base);
+            }
             sig.generics.is_empty() && sig.ret == target && matches!(sig.params.as_slice(), [input] if self.fits_form(x, *input, 0))
         });
         let id = fits.next()?;

@@ -222,6 +222,8 @@ pub struct Analysis {
     trait_scope_item_base: Option<Key>,
     /// The key of each trait import scope's names, in the order of Program::trait_import_scope_list (item_trait_scope_key)
     trait_scope_names: std::sync::OnceLock<Vec<Key>>,
+    /// Per-analysis index for the format trait imports hashed into every function key.
+    fmt_by_position: std::sync::OnceLock<crate::program::FmtImports>,
     /// Key, leading line count and number of restored dependency scope groups.
     blanket_scope_cache: Option<(Key, u32, usize)>,
     cache_numeric_from_scopes: bool,
@@ -4499,9 +4501,11 @@ impl Session {
         // dependencies', after its own lines), where the lint is denied; an early lint, reported before the others.
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the
         // source as written)
-        // A workspace input includes all dependency interfaces. Scan
-        // attributes once and retain only the slices that can raise a lint.
-        let denials = if has_attrs { denying_attrs(own_src0).collect::<Option<Vec<_>>>() } else { Some(vec![]) };
+        // Keep the two parts separate: a literal containing "#[" in the crate
+        // must never search all appended interfaces for a closing bracket.
+        let (own0, deps0) = lint_source_parts(own_src0, own_lines);
+        let denials = if has_attrs { indexed_denials(own0, deps0) } else { Some(vec![]) };
+        let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
         let attrs_deny = denials.as_ref().is_none_or(|attrs| !attrs.is_empty());
         let denies_any = |relevant: &dyn Fn(&str) -> bool| {
             denials.as_ref().is_none_or(|attrs| attrs.iter().any(|attr| relevant(attr)))
@@ -4515,8 +4519,6 @@ impl Session {
         }
         if attrs_deny {
             let ol = own_lines;
-            let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
-            let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
             scoped_dead_code = self.ctx.lib.is_none() && !deny_dead_code
                 && memchr::memmem::find(own0.as_bytes(), b"dead_code").is_some()
                 // A literal containing an unmatched "#[" can make the
@@ -4619,7 +4621,7 @@ impl Session {
             }
         }
         // (deprecated: a path through `std::intrinsics` to what is stable elsewhere (`std::mem::transmute`))
-        if attrs_deny && own_src0.contains("unnameable_types") && let Some(e) = dead::unnameable_impl_type(own_src0) {
+        if attrs_deny && own0.contains("unnameable_types") && let Some(e) = dead::unnameable_impl_type(own0) {
             return Err(e);
         }
         if deny_deprecated {
@@ -4660,8 +4662,6 @@ impl Session {
         // something and the source names one of them or their group)
         if attrs_deny && lifetimes::named(src0) {
             let ol = self.ctx.own_lines as usize;
-            let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
-            let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
             if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol, self.edition(), macro_spans.as_ref()) {
                 return Err(e);
             }
@@ -7569,7 +7569,7 @@ impl Session {
             hash.add(&prog.allow_unused_must_use_items);
             hash.finish()
         });
-        let mut a = Analysis { #[cfg(feature = "build")] doc_table: std::sync::OnceLock::new(), archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, blanket_scope_cache, trait_scope_names: std::sync::OnceLock::new(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), #[cfg(feature = "build")] lowerings: Default::default(), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
+        let mut a = Analysis { #[cfg(feature = "build")] doc_table: std::sync::OnceLock::new(), archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, blanket_scope_cache, trait_scope_names: std::sync::OnceLock::new(), fmt_by_position: Default::default(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), #[cfg(feature = "build")] lowerings: Default::default(), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys(&sums);
         #[cfg(feature = "build")]
         if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
@@ -13988,6 +13988,20 @@ fn has_deny_level(src: &str) -> bool {
 
 fn attr_denies_matching(src: &str, relevant: impl Fn(&str) -> bool) -> bool {
     denying_attrs(src).any(|attr| attr.is_none_or(&relevant))
+}
+
+fn lint_source_parts(src: &str, lines: usize) -> (&str, &str) {
+    if lines > 0 && let Some(at) = crate::newlines::after_nth(src.as_bytes(), lines) {
+        (&src[..at - 1], &src[at..])
+    } else {
+        (src, "")
+    }
+}
+
+fn indexed_denials<'a>(own: &'a str, deps: &'a str) -> Option<Vec<&'a str>> {
+    // Keep dependency levels for the scope tables. Without either keyword
+    // even an unmatched bracket cannot introduce a denial in this part.
+    [own, deps].into_iter().filter(|part| has_deny_level(part)).flat_map(denying_attrs).collect()
 }
 
 // A malformed attribute may affect any lint. Keep that conservative
@@ -24795,7 +24809,12 @@ impl Session {
         // (a closed fn's key holds the program's fmt imports only when its body calls a `fmt` method (#256): the mask
         // is the whole program's, which a crate's keys would otherwise take from its consumer)
         let fmt_imports_at = |item: usize| {
-            a.prog.fmt_imports_at((a.items[item].line as u32, a.item_cols.get(item).copied().unwrap_or(0)))
+            let pos = (a.items[item].line as u32, a.item_cols.get(item).copied().unwrap_or(0));
+            if a.prog.fmt_scopes.len() < 32 {
+                a.prog.fmt_imports_at(pos)
+            } else {
+                a.fmt_by_position.get_or_init(|| a.prog.fmt_import_index()).at(pos)
+            }
         };
         let fmt_mask = |item: usize| a.src.get(a.items[item].start..a.items[item].end)
             .is_some_and(|t| t.contains(".fmt")).then(|| fmt_imports_at(item));
@@ -44266,6 +44285,20 @@ fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Su
             prog.type_name_owners.push((name.clone(), owner));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_denials_keep_scopes_separate_at_the_crate_boundary() {
+    let own = "const PREFIX: &str = \"#[\";\nfn main() {}";
+    let deps = "pub mod dep {\n#![deny(unused)]\n}";
+    let src = format!("{own}\n{deps}");
+    assert_eq!(lint_source_parts(&src, 2), (own, deps));
+    assert_eq!(lint_source_parts(&src, 0), (src.as_str(), ""));
+    assert_eq!(lint_source_parts(&src, 99), (src.as_str(), ""));
+    assert_eq!(indexed_denials(own, deps).unwrap(), ["deny(unused)"]);
+    assert_eq!(indexed_denials("#![deny(warnings)]", deps).unwrap(), ["deny(warnings)", "deny(unused)"]);
+    assert!(indexed_denials("#[forbid(warnings)", "]").is_none());
 }
 
 #[cfg(test)]

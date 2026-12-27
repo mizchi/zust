@@ -244,6 +244,18 @@
         <tbody></tbody>
       </table></div>
     </details>
+    <details class="fold kpi-pair" id="kpi-similarity" hidden>
+      <summary></summary>
+      <p class="note" id="kpi-similarity-source"></p>
+      <p class="note">Median build times in milliseconds. Each pair starts with empty build and tool caches.
+        The edits run in order and the final build undoes both. Each step checks the CLI output.
+        The factor divides Cargo time by zago time. <a href="similarity.json">All samples</a> ·
+        <a href="https://github.com/mizchi/zust/blob/main/PERFORMANCE.md#building-similarity-rs">Reproduce this run</a></p>
+      <div class="tablewrap"><table class="table" aria-label="Local similarity-rs build times in milliseconds">
+        <thead><tr><th class="l">Operation</th><th>Cargo</th><th>zago</th><th>Factor</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </details>
   </section>
 
   <section class="sec" id="code">
@@ -530,6 +542,44 @@
     renderPair(panel, 'Main CI', base, current, columns);
   }
 
+  // Never round a small lead or deficit into a tie.
+  function speedup(ratio, digits) {
+    const rounded = ratio.toFixed(digits);
+    return Number(rounded) !== 1 ? rounded + '×' : ratio === 1 ? '1×' : ratio < 1 ? '<1×' : '>1×';
+  }
+
+  function renderSimilarity({date, commit, env, revision, jobs, unit, runs, medians: {cargo, zago}}) {
+    const stages = [
+      ['cold', 'Cold build'], ['noop', 'No changes'], ['message', 'Edit message'],
+      ['threshold', 'Edit threshold'], ['undo', 'Undo both edits'],
+    ];
+    const native = runs.filter((r) => r.tool === 'zago');
+    const pairs = native.length;
+    if (!pairs || runs.filter((r) => r.tool === 'cargo').length !== pairs || unit !== 'ms') return;
+    const {build_scripts, proc_macros} = native[0];
+    if (!build_scripts || !proc_macros ||
+        native.some((r) => r.build_scripts !== build_scripts || r.proc_macros !== proc_macros)) return;
+    if (stages.some(([k]) => ![cargo[k], zago[k]].every((n) => Number.isFinite(n) && n > 0))) return;
+    const panel = document.getElementById('kpi-similarity');
+    const met = stages.filter(([k]) => cargo[k] >= zago[k]).length;
+    panel.querySelector('summary').textContent =
+      `similarity-rs · ${met} of ${stages.length} builds reached 1× against Cargo`;
+    const link = (repo, rev) => el('a', {href: 'https://github.com/mizchi/' + repo + '/commit/' + rev},
+      repo + ' ' + rev.slice(0, 9));
+    panel.querySelector('#kpi-similarity-source').append('Local run on ', date, ' · ', env, ' · ',
+      link('zust', commit), ' · ', link('similarity', revision), '. ',
+      `${pairs} pairs with ${jobs} jobs. zustc built all ${build_scripts} build scripts and ${proc_macros} proc macros.`);
+    const body = panel.querySelector('tbody');
+    for (const [k, name] of stages) {
+      const ratio = cargo[k] / zago[k];
+      const row = el('tr');
+      row.append(el('td', {className: 'l'}, name), el('td', {}, cargo[k].toFixed(2)), el('td', {}, zago[k].toFixed(2)),
+        el('td', {className: ratio >= 1 ? 'good' : 'bad'}, speedup(ratio, 2)));
+      body.append(row);
+    }
+    showPanel(panel);
+  }
+
   function renderRustc({times, commit, date, url}) {
     const panel = document.getElementById('kpi-rustc');
     let total = 0, met = 0;
@@ -557,12 +607,9 @@
       el('a', {href: url}, date));
     const body = panel.querySelector('tbody');
     for (const {name, count, n, op, ratio} of groups.sort((a, b) => a.ratio - b.ratio)) {
-      // Never round a small lead or deficit into a tie.
-      const text = Number(ratio.toFixed(4)) !== 1 ? ratio.toFixed(4) + '×'
-        : ratio === 1 ? '1×' : ratio < 1 ? '<1×' : '>1×';
       const row = el('tr');
       row.append(el('td', {className: 'l'}, name), el('td', {}, count + ' / ' + n),
-        el('td', {className: 'l'}, op), el('td', {className: ratio >= 1 ? 'good' : 'bad'}, text));
+        el('td', {className: 'l'}, op), el('td', {className: ratio >= 1 ? 'good' : 'bad'}, speedup(ratio, 4)));
       body.append(row);
     }
     showPanel(panel);
@@ -759,6 +806,9 @@
     })
     .then((arr) => { D = Object.fromEntries(NAMES.map((n, i) => [n, arr[i]])); render(); renderCI(D.kpi, M.datasets.kpi.columns); })
     .then(() => {
+      fetchJSON('similarity.json')
+        .then(renderSimilarity)
+        .catch((e) => console.warn('Local similarity-rs comparison unavailable', e));
       fetchJSON('profiled.json')
         .then((data) => renderProfiled(data, M.datasets.kpi.columns))
         .catch((e) => console.warn('Local KPI snapshot unavailable', e));

@@ -83,7 +83,7 @@ impl Cx<'_> {
     /// solver
     pub(crate) fn unmet_adt_bound(&self, t: Ty, depth: u32) -> Option<(Ty, String)> {
         let prog = self.prog;
-        if depth > 8 || prog.adt_trait_bounds.is_empty() {
+        if depth > 8 || prog.adt_trait_bounds.is_empty() && prog.adt_signature_bounds.is_empty() {
             return None;
         }
         match t {
@@ -94,6 +94,16 @@ impl Cx<'_> {
                     let Some(&a) = sd.args.get(*k) else { continue };
                     if self.unmet_param_bound(a, tr) {
                         return Some((a, tr.trim().to_string()));
+                    }
+                }
+                // An associated output can supply a previously unknown parameter.
+                // Check a primitive against the standard string conversion bound too.
+                for (k, b) in prog.adt_signature_bounds.get(&base).into_iter().flatten() {
+                    let Some(&a) = sd.args.get(*k) else { continue };
+                    if b == "AsRef<str>" && !prog.tdb.user.contains("AsRef")
+                        && (a.is_int() || a.is_float() || matches!(a, Ty::Bool | Ty::Char | Ty::Unit))
+                    {
+                        return Some((a, b.clone()));
                     }
                 }
                 sd.args.iter().find_map(|&a| self.unmet_adt_bound(a, depth + 1))
@@ -116,12 +126,12 @@ impl Cx<'_> {
             let (tr, _) = b.split_once('<')?;
             let tr = tr.trim();
             let input = *sd.args.get(*i)?;
-            if !concrete(input) || !prog.tdb.user.contains(tr) { return None; }
+            if !concrete(input) { return None; }
             assoc_constraints(b).into_iter().find_map(|(member, rhs)| {
                 let crate::types::TySyn::Named(param) = rhs else { return None };
                 let j = names.iter().position(|name| name == &param)?;
                 let got = *sd.args.get(j)?;
-                let want = prog.unique_assoc_of_targs(input, tr, &[], &member)?;
+                let want = self.adt_projection(input, tr, &member)?;
                 (concrete(got) && concrete(want) && want != got).then_some((j as u32, want, got))
             })
         })
@@ -171,15 +181,41 @@ impl Cx<'_> {
         Ok(())
     }
 
+    fn adt_projection(&self, input: Ty, tr: &str, member: &str) -> Option<Ty> {
+        let prog = self.prog;
+        if prog.tdb.user.contains(tr) {
+            return prog.unique_assoc_of_targs(input, tr, &[], member);
+        }
+        if tr == "IntoIterator" && member == "Item" && !prog.user_traits.contains(tr) {
+            return prog.std_into_iter_assoc(input, member)
+                .or_else(|| prog.implements(input, "Iterator").then(|| prog.assoc_of(input, member)).flatten());
+        }
+        None
+    }
+
     /// (a parameter of a struct or enum that only a closure-trait bound's signature names, `R` of `struct S<F: Fn() ->
     /// R, R>`: what the value given for the bounded parameter takes and returns, as rustc infers it from the bound)
     #[cold]
-    pub(crate) fn sol_from_fn_bounds(&self, base: u32, sol: &mut [Option<Ty>]) {
+    pub(crate) fn sol_from_adt_bounds(&self, base: u32, sol: &mut [Option<Ty>]) {
         let prog = self.prog;
         let Some(bounds) = prog.adt_signature_bounds.get(&base) else { return };
         let names = &prog.structs[base as usize].generics;
         for (k, b) in bounds {
             let Some(Some(t)) = sol.get(*k).copied() else { continue };
+            if let Some((tr, _)) = b.split_once('<')
+                && !prog.has_param(t) && !has_hole(prog, t) && !prog.names_placeholder(t, 0)
+            {
+                for (member, rhs) in assoc_constraints(b) {
+                    if let crate::types::TySyn::Named(param) = rhs
+                        && let Some(j) = names.iter().position(|g| g == &param)
+                        && sol.get(j).is_some_and(Option::is_none)
+                        && let Some(got) = self.adt_projection(t, tr.trim(), &member)
+                        && !prog.has_param(got) && !has_hole(prog, got) && !prog.names_placeholder(got, 0)
+                    {
+                        sol[j] = Some(got);
+                    }
+                }
+            }
             let Some((ps, ret)) = prog.callable_sig(t) else { continue };
             let Some((_, bps, bret)) = crate::ast_summary::parse_fn_bound(b) else { continue };
             if bps.len() != ps.len() {
@@ -11795,6 +11831,15 @@ impl Cx<'_> {
             let from = p.segs.len() == 2 && p.segs[0].name == "From" && p.segs[1].name == "from" && p.segs.iter().all(|s| s.args.is_empty());
             // (a type parameter's placeholder, `R: From<Cow<'a, str>>` (serde's borrow_cow_str): its bound's `from`,
             // `R::from(x)`, not one of an impl the argument's type picks)
+            // A tuple constructor can distinguish competing From impls even when
+            // one field still needs its type from the destination.
+            if p.segs.len() == 2 && p.segs[1].name == "from" && p.segs.iter().all(|s| s.args.is_empty())
+                && !self.prog.tdb.user.contains("From") && matches!(strip_paren(arg), Expr::Call(..))
+                && (from || p.segs[0].name == self.prog.structs[self.prog.base_of(sid) as usize].name)
+                && let Some(id) = self.from_by_form(sid, arg)
+            {
+                return self.call_fn(id, None, &[arg], None, Some(want), SP);
+            }
             if from && !self.prog.tdb.user.contains("From") && self.prog.structs[sid as usize].placeholder.is_some() {
                 // (x of that parameter already: std's `impl<T> From<T> for T`, the value itself, bound or not
                 // (`From::from(f())` with `F: FnOnce() -> T` in a fn returning `F::Output`))
