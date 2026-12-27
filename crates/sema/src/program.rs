@@ -33169,6 +33169,19 @@ impl Program {
         false
     }
 
+    /// Find the declaration of an associated type through a single
+    /// supertrait path. The declaring trait supplies the parameter names.
+    pub fn assoc_bound_owner<'a>(&'a self, head: &'a str, item: &str) -> Option<&'a str> {
+        let paths = self.supertrait_repetitions(head);
+        let mut declarations = paths.iter().filter(|(owner, _)| {
+            self.assoc_bounds.contains_key(&(owner.to_string(), item.to_string()))
+        });
+        match (declarations.next(), declarations.next()) {
+            (Some((&name, false)), None) => Some(name),
+            _ => None,
+        }
+    }
+
     /// The arguments a caller's subtrait bound gives to a method's trait.
     /// If multiple paths reach it, their arguments can disagree.
     pub fn inherited_bound_args(&self, bound: &str, name: &str, target: &str) -> Option<Vec<TySyn>> {
