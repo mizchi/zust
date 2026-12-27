@@ -485,6 +485,41 @@ fn successful_check_reuses_only_identical_self_contained_inputs() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn check_stamp_revalidates_replaced_files_by_raw_content() {
+    let dir = scratch("check-replaced");
+    let input = dir.join("a.rs");
+    let check = || cli(&dir, &["check", "--time", "a.rs"]);
+    let replace = |contents: &str| {
+        let next = dir.join("temp.rs");
+        fs::write(&next, contents).unwrap();
+        fs::rename(next, &input).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    };
+    let source = "#[cfg(bad)] fn bad() { let _: u8 = false; } fn main() {}";
+    replace(source);
+    assert!(check().status.success());
+    let witness = fs::read_dir(dir.join("cache/zust/check-stamps")).unwrap().next().unwrap().unwrap().path();
+    let before = fs::read(&witness).unwrap();
+    replace(source);
+    let out = check();
+    assert!(out.status.success() && String::from_utf8_lossy(&out.stderr).contains("fresh (unchanged check input)"), "{out:?}");
+    let after = fs::read(&witness).unwrap();
+    // Only the metadata digest changes for a new inode holding the same bytes.
+    assert_ne!(before[..16], after[..16]);
+    assert_eq!(before[16..], after[16..]);
+    let mut corrupt = after.clone();
+    corrupt[31] ^= 0x80;
+    fs::write(&witness, corrupt).unwrap();
+    assert!(check().status.success());
+    assert_eq!(fs::read(&witness).unwrap(), after);
+    // This edit keeps the size but enables the ill-typed item.
+    replace(&source.replace("cfg(bad)", "cfg(all())").replace("fn bad()", "fn b()"));
+    assert_eq!(fs::metadata(&input).unwrap().len() as usize, source.len());
+    assert!(!check().status.success());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Exercise the metadata shortcut, including timestamps outside the
 /// racy-write window and a damaged slot with its witness still in place.
 #[test]
@@ -507,7 +542,7 @@ fn check_stamp_tracks_source_flags_environment_and_cache() {
         assert!(out.status.success() && hit(&out), "{out:?}");
     }
     let witness = entry(stamp);
-    assert_eq!(fs::metadata(&witness).unwrap().len(), 16);
+    assert_eq!(fs::metadata(&witness).unwrap().len(), 32);
     let slot = entry(dir.join("cache/zust/check"));
     fs::write(&slot, b"bad header").unwrap();
     let rebuilt = check();
@@ -515,14 +550,14 @@ fn check_stamp_tracks_source_flags_environment_and_cache() {
     assert!(fs::metadata(&slot).unwrap().len() > 10);
     fs::write(&witness, b"bad").unwrap();
     assert!(check().status.success());
-    assert_eq!(fs::metadata(&witness).unwrap().len(), 16);
+    assert_eq!(fs::metadata(&witness).unwrap().len(), 32);
     let mut bytes = fs::read(&witness).unwrap();
     bytes.push(0);
     fs::write(&witness, bytes).unwrap();
     let extra = check();
     // The content hit must replace the invalid witness, even when its prefix matched.
     assert!(extra.status.success(), "{extra:?}");
-    assert_eq!(fs::metadata(&witness).unwrap().len(), 16);
+    assert_eq!(fs::metadata(&witness).unwrap().len(), 32);
     assert!(!cli(&dir, &["check", "--time", "--cfg", "bad", "a.rs"]).status.success());
     for name in ["ZUSTC_NO_STAMP", "ACG_TEST_CACHE_VAR"] {
         let out = Command::new(env!("CARGO_BIN_EXE_zustc"))
