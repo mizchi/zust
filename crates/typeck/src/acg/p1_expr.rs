@@ -12766,9 +12766,16 @@ impl Cx<'_> {
             && self.prog.sigs.get(self.root as usize).is_some_and(|sg| sg.generics.iter().any(|g| g.0 == ty.name))
         {
             let q = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![ty.clone()], pos: p.pos });
-            if let Ok(Ty::Dyn(object)) = self.parse_ty(&q) {
-                let principal = crate::types::dyn_autos(object).0.trim();
-                let principal = principal.split('<').next().unwrap_or(principal).trim().to_string();
+            if let Ok(Ty::Dyn(object)) = self.parse_ty(&q)
+                && let Some(principal) = crate::types::dyn_autos(object).0.split('<').next().map(str::trim)
+                // A path on a type parameter can name another bound, such as
+                // Q::equivalent when Q is dyn Key. Only redirect methods of
+                // the object itself. Built-in traits may lack declarations.
+                && (!self.prog.user_traits.contains(principal) || self.prog.dyn_methods(principal).into_iter().any(|id| {
+                    self.prog.sigs[id as usize].has_self && self.prog.names[id as usize].path_tail() == Some(m.name.as_str())
+                }))
+            {
+                let principal = principal.to_string();
                 let tr = crate::parse::Seg { name: principal.clone(), args: vec![], fn_args: None, text: principal };
                 let qp = Path { call_origin: p.call_origin, global: false, segs: vec![tr, m.clone()], pos: p.pos };
                 if let Some(e) = self.dyn_ufcs(&q, &qp, first, &cargs[1..])? {
