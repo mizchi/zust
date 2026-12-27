@@ -776,6 +776,40 @@ fn direct_object_reuse_requires_unmodified_single_file_input() {
 }
 
 #[test]
+fn optimized_workspace_reuses_declarations_and_rebuilds_changed_bodies() {
+    let dir = scratch("opt-declarations");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const BASE: u32 = 9;\n").unwrap();
+    let source = r#"#[inline(always)]
+fn value() -> u32 { dep::BASE + 1 }
+fn main() { println!("{}", value()); }
+"#;
+    let run = |src: &str, expected: Option<&str>, reuse: bool| {
+        fs::write(dir.join("app.rs"), src).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "ws.txt", "-o", "out", "-j", "1", "-O"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_PROG_CACHE_LOG", "1")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.success(), expected.is_some(), "{trace}");
+        assert_eq!(trace.contains("program: read"), reuse, "{trace}");
+        if let Some(value) = expected {
+            let output = Command::new(dir.join("out/app")).output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), value);
+        }
+    };
+    run(source, Some("10"), false);
+    run(&source.replace("+ 1", "- 1"), Some("8"), true);
+    run(&source.replace("dep::BASE + 1", "false"), None, true);
+    run(&source.replace("u32 { dep::BASE + 1", "bool { false"), Some("false"), false);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn workspace_impl_bounds_revalidate_declarations_and_changed_bodies() {
     let dir = scratch("workspace-impl-bounds");
     fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
