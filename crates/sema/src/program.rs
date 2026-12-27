@@ -118,8 +118,25 @@ pub struct FnSig {
     pub is_const: bool,
     /// SigSyn::ret_from (which reference arguments the return value may borrow from)
     pub ret_from: u64,
+    /// Edge fields written as plain references in an Option of a tuple.
+    /// An alias may change the order or number of lifetime arguments.
+    pub option_tuple_refs: u8,
     /// SigSyn::regions
     pub regions: Option<std::sync::Arc<crate::types::RSigSyn>>,
+}
+
+fn option_tuple_refs(ret: &TySyn) -> u8 {
+    let TySyn::App(path, args) = ret else { return 0 };
+    if path != "Option" { return 0; }
+    let [TySyn::Tuple(fields)] = args.as_slice() else { return 0 };
+    let plain = |ty: &TySyn| {
+        let TySyn::Ref(_, inner) = ty else { return false };
+        match &**inner {
+            TySyn::Slice(elem) | TySyn::Array(elem, _) => matches!(&**elem, TySyn::Prim(_)),
+            t => matches!(t, TySyn::Prim(_) | TySyn::Str),
+        }
+    };
+    u8::from(fields.first().is_some_and(plain)) | (u8::from(fields.last().is_some_and(plain)) << 1)
 }
 
 impl FnSig {
@@ -3848,6 +3865,7 @@ impl Insts {
             export: false,
             panic_handler: false,
             ret_from: b.ret_from,
+            option_tuple_refs: b.option_tuple_refs,
             is_unsafe: b.is_unsafe,
             is_const: b.is_const,
             // (of the generic signature: its slots leave out the type parameters' own)
@@ -7598,6 +7616,7 @@ impl Program {
                     export: ss.export,
                     panic_handler: ss.panic_handler,
                     ret_from: ss.ret_from,
+                    option_tuple_refs: if ss.has_self { option_tuple_refs(&ss.ret) } else { 0 },
                     is_unsafe: ss.is_unsafe,
                     is_const: ss.is_const,
                     regions: (!own_region_codes.is_empty()).then(|| p.signature_regions(written_signature, &own_region_codes)).flatten()
@@ -29896,6 +29915,9 @@ impl Program {
         }
         if s.foreign_abi {
             h.add(&("foreign_abi", true));
+        }
+        if s.option_tuple_refs != 0 {
+            h.add(&("option_tuple_refs", s.option_tuple_refs));
         }
         // Fields empty for most fns go in only when non-empty (a no-op build hashes every fn)
         if !self.path_returns.is_empty() && self.path_returns.contains(&id) {

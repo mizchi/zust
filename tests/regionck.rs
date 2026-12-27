@@ -26813,6 +26813,38 @@ where
 }
 
 #[test]
+fn option_tuple_keeps_disjoint_input_lifetimes_through_if_let() {
+    let source = r#"struct Reader { byte:u8 }
+impl Reader {
+ fn split<'d>(&mut self,data:&'d [u8])->Option<(Result<&u8,&u8>, &'d [u8])>{
+     Some((Ok(&self.byte),data))
+ }
+}
+fn get(tail:&[u8])->usize{
+ let mut input=tail;
+ if let Some(mut r)= Some(Reader{byte:5}){
+     if let Some((result,rest))=r.split(input) {
+         input=rest;
+         if let Ok(b)=result { println!("{}",b); }
+     }
+ }
+ input.len()
+}
+"#;
+    let local = Some((10, "does not live long enough"));
+    let escapes = Some((12, "cannot return a reference to a local variable"));
+    part118_cases(&[
+        (source, None, None),
+        (&source.replace("Result<&u8,&u8>, &'d [u8]", "&'d [u8], Result<&u8,&u8>")
+            .replace("Ok(&self.byte),data", "data,Ok(&self.byte)").replace("(result,rest)", "(rest,result)"), None, None),
+        (&source.replace("&mut self", "&'d mut self"), local, local),
+        (&source.replace(", &'d [u8])>", ", &[u8])>")
+            .replace(",data))", ",std::slice::from_ref(&self.byte)))"), local, local),
+        (&source.replace("->usize", "->&u8").replace("println!(\"{}\",b);", "return b;").replace("input.len()", "&tail[0]"), escapes, escapes),
+    ]);
+}
+
+#[test]
 fn method_cannot_infer_trait_input_from_associated_output() {
     let source = r#"trait Source { type Value; }
 trait Consume<S: Source> { fn consume(&self, x: &S::Value); }
