@@ -695,8 +695,10 @@ pub struct Scope<'a> {
     libs: &'a [Lib],
     imported: Vec<String>,
     renames: Vec<(String, String)>,
+    /// Crate imports such as `use older as api;` also rename the first segment of a macro path.
+    roots: Vec<(String, String, std::ops::Range<usize>)>,
     /// (a name brought in, the crate its `use` starts from: `use b::make;` gives ("make", "b"))
-    origins: Vec<(String, String)>,
+    origins: Vec<(String, String, std::ops::Range<usize>)>,
     /// the crates glob imports start from (`use b::*;`): a bare name of theirs, after the names imported by name
     globs: Vec<String>,
 }
@@ -705,13 +707,18 @@ type Toks = [(u8, usize, usize)];
 
 impl<'a> Scope<'a> {
     pub fn new(libs: &'a [Lib], b: &[u8], toks: &Toks) -> Scope<'a> {
-        let mut scope = Scope { libs, imported: vec![], renames: vec![], origins: vec![], globs: vec![] };
-        use_names(b, toks, |_, root, name, alias| scope.add(root, name, alias));
+        let (close, _) = crate::macros::brackets_of(b, toks);
+        Self::with_brackets(libs, b, toks, &close)
+    }
+
+    pub(crate) fn with_brackets(libs: &'a [Lib], b: &[u8], toks: &Toks, close: &[usize]) -> Scope<'a> {
+        let mut scope = Scope { libs, imported: vec![], renames: vec![], roots: vec![], origins: vec![], globs: vec![] };
+        use_names(b, toks, close, |_, root, name, alias, block| scope.add(root, name, alias, block));
         scope
     }
 
     /// A name a `use` brings in (use_names: the crate its path starts from, the name, the name it is brought in under)
-    fn add(&mut self, root: &str, name: &str, alias: &str) {
+    fn add(&mut self, root: &str, name: &str, alias: &str, block: std::ops::Range<usize>) {
         if std_or_tool(root) {
             return;
         }
@@ -721,15 +728,36 @@ impl<'a> Scope<'a> {
         }
         self.imported.push(alias.to_string());
         if name != alias {
+            if root == name || name == "self" {
+                self.roots.push((alias.to_string(), root.to_string(), block.clone()));
+            }
             self.renames.push((name.to_string(), alias.to_string()));
         }
-        self.origins.push((alias.to_string(), root.to_string()));
+        self.origins.push((alias.to_string(), root.to_string(), block));
+    }
+
+    fn root<'s>(&'s self, name: &'s str, at: usize) -> &'s str {
+        // A chain can cross imports. Bound the walk even for invalid cycles.
+        let mut current = name;
+        for _ in 0..self.roots.len() {
+            let Some((_, next, _)) = self.roots.iter().rev()
+                .filter(|(alias, _, block)| alias == current && block.contains(&at))
+                .max_by_key(|(_, _, block)| block.start)
+            else { break };
+            current = next;
+        }
+        current
     }
 
     /// Whether a path starts from a proc-macro crate's name, or from a library's that re-exports its macro
     /// (`pm::answer!()`, `re::answer!()`): such a path is the proc macro's even beside a `macro_rules! answer`
     pub fn names_crate(&self, segs: &[&str]) -> bool {
+        self.names_crate_at(segs, 0)
+    }
+
+    pub(crate) fn names_crate_at(&self, segs: &[&str], at: usize) -> bool {
         let (Some(f), Some(last)) = (segs.first().map(|s| plain(s)), segs.last().map(|s| plain(s))) else { return false };
+        let f = self.root(f, at);
         segs.len() > 1 && self.libs.iter().any(|l| (l.named && l.name == f) || l.via.iter().any(|(c, a, _)| c == f && (a == "*" || a == last)))
     }
 
@@ -740,6 +768,10 @@ impl<'a> Scope<'a> {
 
     /// The macro a path names (its names in order, `r#` kept off): (the library, the macro's own name)
     pub fn resolve(&self, segs: &[&str], kind: Kind) -> Option<(&'a Lib, String)> {
+        self.resolve_at(segs, kind, 0)
+    }
+
+    pub(crate) fn resolve_at(&self, segs: &[&str], kind: Kind, at: usize) -> Option<(&'a Lib, String)> {
         let last = plain(segs.last()?);
         if segs.len() > 1 {
             if std_or_tool(segs[0]) && !self.renames.iter().any(|(_, a)| a == segs[0]) {
@@ -768,16 +800,18 @@ impl<'a> Scope<'a> {
         let first = if segs.len() > 1 {
             Some(plain(segs[0]).to_string())
         } else {
-            self.origins.iter().find(|(n, _)| *n == last).map(|(_, r)| r.clone())
+            self.origins.iter().rev().filter(|(n, _, block)| n == last && block.contains(&at))
+                .max_by_key(|(_, _, block)| block.start).map(|(_, r, _)| r.clone())
         };
         // (then, for a bare name, the crates its globs start from: `use b::*; make!()`)
         let globs: &[String] = if segs.len() == 1 && first.is_none() { &self.globs } else { &[] };
         for f in first.iter().chain(globs) {
+            let f = self.root(f, at);
             for l in self.libs {
                 // (the names the library gives it, to the macro's own: `pub use pm::make as run;` makes `re::run` pm's
                 // `make`, first, even when pm has a `run` of its own)
                 let own: Vec<&str> = l.via.iter().filter(|(c, a, _)| c == f && a != "*" && names.contains(a)).map(|(_, _, o)| o.as_str()).collect();
-                let direct = (l.named && l.name == *f) || l.via.iter().any(|(c, a, _)| c == f && a == "*");
+                let direct = (l.named && l.name == f) || l.via.iter().any(|(c, a, _)| c == f && a == "*");
                 if direct || !own.is_empty() {
                     let mine = names.iter().map(|n| n.as_str()).filter(|_| direct);
                     if let Some(n) = own.into_iter().chain(mine).find(|n| l.has(n, kind)) {
@@ -797,16 +831,35 @@ impl<'a> Scope<'a> {
 
 /// Each name a `use` brings in: (whether the `use` is `pub`, the crate its path starts from, the name, the name it is
 /// brought in under; `*` for a glob). `use {a::x, b::y as z};` gives (false, "a", "x", "x") and (false, "b", "y", "z")
-fn use_names(b: &[u8], toks: &Toks, mut f: impl FnMut(bool, &str, &str, &str)) {
+fn use_names(b: &[u8], toks: &Toks, close: &[usize], mut f: impl FnMut(bool, &str, &str, &str, std::ops::Range<usize>)) {
     let tk = |k: usize| -> &[u8] { toks.get(k).map_or(&[][..], |t| &b[t.1..t.2]) };
     let s = |k: usize| plain(std::str::from_utf8(tk(k)).unwrap_or("")).to_string();
     let n = toks.len();
     // (the end of a `stringify!(..)`'s arguments: a `use` in them is text)
     let mut inert = 0;
-    for k in 0..n {
-        if toks[k].0 == 0 && tk(k) == b"stringify" && tk(k + 1) == b"!" && matches!(tk(k + 2), b"(" | b"[" | b"{") {
+    // Keep imports local to the braces that contain them. A derive can
+    // generate another derive inside a block with the same crate alias
+    // as one used for a different version in a sibling module.
+    let mut blocks: Vec<std::ops::Range<usize>> = vec![];
+    let mut scanned = 0;
+    // Imports are sparse in generated source. Locate candidate words
+    // in the bytes, then require a whole identifier token at that offset.
+    let word_at = |at: usize, len: usize| {
+        let k = toks.partition_point(|t| t.1 < at);
+        (toks.get(k) == Some(&(0, at, at + len))).then_some(k)
+    };
+    let mut stringify = memchr::memmem::find_iter(b, b"stringify").peekable();
+    for at in memchr::memmem::find_iter(b, b"use") {
+        let Some(k) = word_at(at, 3) else { continue };
+        // `impl Sized + use<'a>` is a capture list.
+        if k < inert || tk(k + 1) == b"<" { continue; }
+        while let Some(pos) = stringify.next_if(|&p| p < at) {
+            let Some(call) = word_at(pos, 9) else { continue };
+            if call < inert || tk(call + 1) != b"!" || !matches!(tk(call + 2), b"(" | b"[" | b"{") {
+                continue;
+            }
             let mut d = 0usize;
-            let mut j = k + 2;
+            let mut j = call + 2;
             while j < n {
                 match tk(j) {
                     b"(" | b"[" | b"{" => d += 1,
@@ -822,10 +875,26 @@ fn use_names(b: &[u8], toks: &Toks, mut f: impl FnMut(bool, &str, &str, &str)) {
             }
             inert = inert.max(j);
         }
-        // (not `impl Sized + use<'a>`)
-        if k < inert || !(toks[k].0 == 0 && tk(k) == b"use") || tk(k + 1) == b"<" {
-            continue;
+        if k < inert { continue; }
+        // Visit scope boundaries only up to an actual import. Skip
+        // whole groups between imports using the existing close table.
+        if !close.is_empty() {
+            while blocks.last().is_some_and(|block| block.end < k) {
+                blocks.pop();
+            }
+            while scanned < k {
+                let end = close[scanned];
+                if end < k {
+                    scanned = end + 1;
+                    continue;
+                }
+                if end != usize::MAX && tk(scanned) == b"{" {
+                    blocks.push(scanned + 1..end);
+                }
+                scanned += 1;
+            }
         }
+        let block = blocks.last().cloned().unwrap_or(0..usize::MAX);
         let is_pub = k >= 1 && tk(k - 1) == b"pub";
         // (the crate each brace group's paths start from, outermost first: none before a path's first name)
         let mut roots: Vec<Option<String>> = vec![None];
@@ -836,12 +905,12 @@ fn use_names(b: &[u8], toks: &Toks, mut f: impl FnMut(bool, &str, &str, &str)) {
                 let name = s(j);
                 let r = root.get_or_insert_with(|| name.clone()).clone();
                 if tk(j + 1) == b"as" && toks.get(j + 2).is_some_and(|t| t.0 == 0) {
-                    f(is_pub, &r, &name, &s(j + 2));
+                    f(is_pub, &r, &name, &s(j + 2), block.clone());
                     j += 3;
                     continue;
                 }
                 if matches!(tk(j + 1), b"," | b";" | b"}") {
-                    f(is_pub, &r, &name, &name);
+                    f(is_pub, &r, &name, &name, block.clone());
                 }
             } else {
                 match tk(j) {
@@ -851,7 +920,7 @@ fn use_names(b: &[u8], toks: &Toks, mut f: impl FnMut(bool, &str, &str, &str)) {
                         root = roots.last().cloned().flatten();
                     }
                     b"," => root = roots.last().cloned().flatten(),
-                    b"*" => f(is_pub, root.as_deref().unwrap_or(""), "*", "*"),
+                    b"*" => f(is_pub, root.as_deref().unwrap_or(""), "*", "*", block.clone()),
                     _ => {}
                 }
             }
@@ -905,7 +974,7 @@ pub(crate) fn tail_uses(text: &str) -> Option<std::rc::Rc<Vec<(String, String, S
     }
     let uses = plain.then(|| {
         let mut uses = vec![];
-        use_names(b, &toks, |_, root, name, alias| uses.push((root.to_string(), name.to_string(), alias.to_string())));
+        use_names(b, &toks, &[], |_, root, name, alias, _| uses.push((root.to_string(), name.to_string(), alias.to_string())));
         std::rc::Rc::new(uses)
     });
     TAIL.with(|t| *t.borrow_mut() = Some((b.to_vec(), uses.clone())));
@@ -920,7 +989,7 @@ pub fn pub_uses(text: &str) -> Vec<(String, String, String)> {
     }
     let b = text.as_bytes();
     let toks = crate::lexer::tokenize_shared(b);
-    use_names(b, &toks, |p, root, name, alias| {
+    use_names(b, &toks, &[], |p, root, name, alias, _| {
         if p {
             v.push((root.to_string(), name.to_string(), alias.to_string()));
         }
@@ -975,9 +1044,9 @@ pub(crate) fn expand_items_spanned(
     };
     let n = toks.len();
     let (close, depth) = crate::macros::brackets_of(b, toks);
-    let mut scope = Scope::new(libs, b, toks);
+    let mut scope = Scope::with_brackets(libs, b, toks, &close);
     for (root, name, alias) in tail.unwrap_or(&[]) {
-        scope.add(root, name, alias);
+        scope.add(root, name, alias, 0..usize::MAX);
     }
     let tk = |k: usize| -> &[u8] { toks.get(k).map_or(&[][..], |t| &b[t.1..t.2]) };
     let sym = |k: usize, c: u8| k < n && toks[k].0 == 1 && b[toks[k].1] == c;
@@ -1031,9 +1100,9 @@ pub(crate) fn expand_items_spanned(
         // (std's own by its path too, as a proc macro writes it back, `#[::core::prelude::v1::derive(Copy, Pod)]`
         // (macro_rules_attribute): its derives are expanded as the plain one's are)
         let std_derive = matches!(seg_refs.as_slice(), ["core" | "std", "prelude", "v1", "derive"]);
-        let is_derive = (std_derive || seg_refs == ["derive"] && scope.resolve(&seg_refs, Kind::Attr).is_none()) && sym(j, b'(');
+        let is_derive = (std_derive || seg_refs == ["derive"] && scope.resolve_at(&seg_refs, Kind::Attr, k).is_none()) && sym(j, b'(');
         let derive_path = if is_derive { &text[toks[k + 2].1..toks[j - 1].2] } else { "" };
-        let found = if is_derive { None } else { scope.resolve(&seg_refs, Kind::Attr) };
+        let found = if is_derive { None } else { scope.resolve_at(&seg_refs, Kind::Attr, k) };
         // (the derives of a `#[derive(..)]`: (start byte, end byte, path, the proc macro))
         let derive_list = |j: usize| {
             let mut derives: Vec<(usize, usize, Option<(&Lib, String)>)> = vec![];
@@ -1059,7 +1128,7 @@ pub(crate) fn expand_items_spanned(
                     d += 1;
                 }
                 if en > st {
-                    derives.push((toks[st].1, toks[en - 1].2, scope.resolve(&ds, Kind::Derive)));
+                    derives.push((toks[st].1, toks[en - 1].2, scope.resolve_at(&ds, Kind::Derive, st)));
                 }
                 d += 1;
             }
@@ -1090,7 +1159,7 @@ pub(crate) fn expand_items_spanned(
                 }
                 // A derive's declared helpers are part of its input, even
                 // when an attribute macro with that name is in scope.
-                let is_macro = scope.resolve(&segs, Kind::Attr).is_some();
+                let is_macro = scope.resolve_at(&segs, Kind::Attr, k).is_some();
                 if !is_macro && matches!(segs.as_slice(), ["derive"] | ["core" | "std", "prelude", "v1", "derive"])
                     && sym(x, b'(') && close[x] < close[q + 1]
                 {
@@ -1611,6 +1680,47 @@ second"#] struct S;"##,
         assert_eq!(j.get("a").and_then(|a| a.at(1)).and_then(J::num), Some(-25.0));
         assert_eq!(j.get("b").and_then(J::str), Some("q\"\\\n\u{1}é😀"));
         assert_eq!(parse_json("\"\\ud83d\\ude00\"").unwrap(), J::Str("😀".into()));
+    }
+
+    #[test]
+    fn crate_imports_select_the_reexported_derive_even_when_two_versions_are_loaded() {
+        let mut libs = vec![
+            dylib_lib("new_macros", Path::new("new"), vec![("Encode".into(), Kind::Derive)]),
+            dylib_lib("old_macros", Path::new("old"), vec![("Encode".into(), Kind::Derive)]),
+        ];
+        note_reexports(&mut libs, "newer", &pub_uses("pub use new_macros::Encode;"));
+        note_reexports(&mut libs, "older", &pub_uses("pub use old_macros::Encode;"));
+        for imports in ["use older as api;", "use older::{self as api};", "use older as prev; use prev as api;"] {
+            let src = format!("{imports} use newer::Encode;");
+            let b = src.as_bytes();
+            let toks = crate::lexer::tokenize(b);
+            let scope = Scope::new(&libs, b, &toks);
+            assert!(scope.names_crate(&["api", "Encode"]), "{src}");
+            assert_eq!(scope.resolve(&["api", "Encode"], Kind::Derive).unwrap().0.name, "old_macros", "{src}");
+            assert_eq!(scope.resolve(&["Encode"], Kind::Derive).unwrap().0.name, "new_macros", "{src}");
+        }
+        let src = b"mod a { use older as api; use api::Encode; A }
+                    mod b { B use newer as api; use newer::Encode; { use older as api; C } D }";
+        let toks = crate::lexer::tokenize(src);
+        let scope = Scope::new(&libs, src, &toks);
+        for (site, qualified, bare) in [
+            ("A", "old_macros", "old_macros"),
+            ("B", "new_macros", "new_macros"),
+            ("C", "old_macros", "new_macros"),
+            ("D", "new_macros", "new_macros"),
+        ] {
+            let at = toks.iter().position(|&(_, lo, hi)| &src[lo..hi] == site.as_bytes()).unwrap();
+            assert!(scope.names_crate_at(&["api", "Encode"], at));
+            assert_eq!(scope.resolve_at(&["api", "Encode"], Kind::Derive, at).unwrap().0.name, qualified, "{site}");
+            assert_eq!(scope.resolve_at(&["Encode"], Kind::Derive, at).unwrap().0.name, bare, "{site}");
+        }
+        for imports in ["use api::*;", "use api::Encode;"] {
+            let src = format!("{imports} use older as api;");
+            let b = src.as_bytes();
+            let toks = crate::lexer::tokenize(b);
+            let scope = Scope::new(&libs, b, &toks);
+            assert_eq!(scope.resolve(&["Encode"], Kind::Derive).unwrap().0.name, "old_macros", "{src}");
+        }
     }
 
     #[test]

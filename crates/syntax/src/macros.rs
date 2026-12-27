@@ -6978,7 +6978,7 @@ fn expand_joined(
         } else {
             vec![]
         };
-        let pm_scope = (!pms.is_empty()).then(|| crate::pm::Scope::new(pms, b, toks));
+        let pm_scope = (!pms.is_empty()).then(|| crate::pm::Scope::with_brackets(pms, b, toks, &close));
         let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
         let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && b[toks[k].1] == c;
         let mut reps: Vec<(usize, usize, String, OriginMarks, Option<Context>)> = vec![];
@@ -7174,9 +7174,9 @@ fn expand_joined(
                         segs.insert(0, std::str::from_utf8(tk(k - 3)).unwrap_or(""));
                         k -= 3;
                     }
-                    let own = sc.names_crate(&segs);
+                    let own = sc.names_crate_at(&segs, i);
                     if rules.is_none() || own {
-                        sc.resolve(&segs, crate::pm::Kind::Bang).inspect(|_| rules = None)
+                        sc.resolve_at(&segs, crate::pm::Kind::Bang, i).inspect(|_| rules = None)
                     } else {
                         None
                     }
