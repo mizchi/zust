@@ -12306,13 +12306,14 @@ impl Inf<'_> {
             let avs = self.argument_vars(args, Some(id), Some(r), tf, None, expected);
             return self.apply_recv(Some(id), avs, r);
         }
-        if r != rv && args.is_empty() && tf.is_empty() && named_trait.is_none()
+        if r != rv && named_trait.is_none()
             && let referent = self.find(rv)
             && matches!(self.shape[referent as usize], Some(Shape::Known(Ty::Str)))
             && matches!(self.resolve(r), Some(Ty::Ref(false, Ty::Str)))
-            && let Some(id) = self.prog.str_callable_default(n)
+            && let Some(id) = self.prog.str_callable_default(n, args.len())
         {
-            return self.apply_recv(Some(id), Vec::new(), r);
+            let avs = self.argument_vars(args, Some(id), Some(r), tf, None, expected);
+            return self.apply_recv(Some(id), avs, r);
         }
         if tf.is_empty() && self.deferred_opaque.is_some()
             && let Some(result) = self.deferred_opaque_method(rv, n, args, expected)
