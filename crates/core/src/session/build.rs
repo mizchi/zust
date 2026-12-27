@@ -3480,7 +3480,7 @@ fn reach_word_additions_require_absence_and_unchanged_glob() {
     known.words.insert("run".to_string(), 1);
     let mut now = known.clone();
     now.words.insert("label".to_string(), 2);
-    let absent = |word: &str| !"pub fn run() {}".contains(word);
+    let absent = |word: &str, _: u8| !"pub fn run() {}".contains(word);
     assert!(known.additions_are_local(&now, absent));
     now.glob = true;
     assert!(!known.additions_are_local(&now, absent));
@@ -3489,7 +3489,7 @@ fn reach_word_additions_require_absence_and_unchanged_glob() {
     assert!(!known.additions_are_local(&now, absent));
     now.words.remove("run");
     now.words.insert("new_method".to_string(), 4);
-    assert!(!known.additions_are_local(&now, |w| !"fn new_method() {}".contains(w)));
+    assert!(!known.additions_are_local(&now, |w, _| !"fn new_method() {}".contains(w)));
 }
 
 impl ReachWords {
@@ -3546,13 +3546,13 @@ impl ReachWords {
     /// if none can affect the dependency closure. All identifier keys
     /// in stub::items come from those texts (a synthetic glob key starts
     /// with '*'). A substring hit is inconclusive, so recompute as usual.
-    fn additions_are_local(&self, other: &ReachWords, mut absent: impl FnMut(&str) -> bool) -> bool {
+    fn additions_are_local(&self, other: &ReachWords, mut absent: impl FnMut(&str, u8) -> bool) -> bool {
         if other.glob && !self.glob { return false; }
         let mut probes = 0;
         for (word, &mask) in &other.words {
             if self.words.get(word).is_some_and(|&old| old & mask == mask) { continue; }
             probes += 1;
-            if probes > 8 || word == "impl" || !absent(word) { return false; }
+            if probes > 8 || word == "impl" || !absent(word, mask) { return false; }
         }
         true
     }
@@ -4062,15 +4062,26 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             names.extend(members.iter().map(String::as_str));
         }
         names.extend(pending.keys().copied());
-        for (&name, v) in by_method.iter().chain(&by_trait_fn) {
+        for (&name, v) in &by_trait_fn {
             if v.iter().any(|&(p, k)| items(p)[k].is_pub && !seen_item.contains(&(p, k))) {
                 names.push(name);
             }
         }
         names.sort_unstable();
         names.dedup();
+        // An unreached public inherent method can only be activated by a call.
+        // Keep it separate from names which also matter as ordinary paths.
+        let mut methods: Vec<&str> = by_method.iter().filter_map(|(&name, v)| {
+            v.iter().any(|&(p, k)| items(p)[k].is_pub && !seen_item.contains(&(p, k))).then_some(name)
+        }).collect();
+        methods.sort_unstable();
         watch.push('\t');
         for name in names {
+            watch.push_str(name);
+            watch.push('\t');
+        }
+        for name in methods {
+            watch.push('.');
             watch.push_str(name);
             watch.push('\t');
         }
@@ -4169,7 +4180,7 @@ fn reach_by_any_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], dep_item
 fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>], bodies: Option<&[u8]>, trait_fns: bool, stable: bool) -> String {
     let mut h = KeyHasher::new();
     h.add(cid);
-    h.add("reach by name 8");
+    h.add("reach by name 9");
     h.add(&stable);
     h.add(&std::env::var_os("ZUSTC_REACH_OR").is_some());
     h.add(&trait_fns);
@@ -4211,8 +4222,9 @@ struct Reach {
 }
 
 impl Reach {
-    fn excludes(&self, name: &str) -> bool {
+    fn excludes(&self, name: &str, mask: u8) -> bool {
         !self.watch.is_empty() && !self.watch.contains(&format!("\t{name}\t"))
+            && (mask & 4 == 0 || !self.watch.contains(&format!("\t.{name}\t")))
     }
 }
 
@@ -4287,11 +4299,12 @@ pub fn unused() {}
     assert_eq!(reach, kept);
     if std::env::var_os("ZUSTC_REACH_OR").is_none() {
         for (call, local) in [("let temp = 0;", true), ("std::convert::identity(42);", true),
+            ("std::another::f();", true), ("dep::A::another(&dep::A);", false),
             ("dep::A.another();", false), ("dep::unused();", false), ("dep::A.call();", false),
             ("use dep::*;", false)]
         {
             let (changed, new) = measure(&format!("fn main() {{ dep::A.run(); {call} }}"));
-            let reusable = old.additions_are_local(&changed, |w| kept.excludes(w));
+            let reusable = old.additions_are_local(&changed, |w, mask| kept.excludes(w, mask));
             assert_eq!(reusable, local, "{call}");
             if reusable { assert_eq!(new.full, kept.full); }
         }
@@ -7596,8 +7609,8 @@ impl Session {
                 let (words, mut kept, extended) = match stored {
                     Some((words, kept)) if words.covers(&cur) => (words, Some(kept), false),
                     Some((mut words, previous)) if words.beyond(&cur) <= 256 => {
-                        let local = words.additions_are_local(&cur, |word| {
-                            if !previous.watch.is_empty() { return previous.excludes(word); }
+                        let local = words.additions_are_local(&cur, |word, mask| {
+                            if !previous.watch.is_empty() { return previous.excludes(word, mask); }
                             let find = memchr::memmem::Finder::new(word.as_bytes());
                             deps.iter().all(|&j| dep_v[j].as_ref().is_some_and(|(t, _)| find.find(t.as_bytes()).is_none()))
                         });
