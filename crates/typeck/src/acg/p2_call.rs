@@ -24434,7 +24434,7 @@ impl Cx<'_> {
     /// more is solved, for a chain of them (`F: Fn() -> G, G: Fn() -> H, H: Fn() -> U`, closures that return closures)
     #[cold]
     #[inline(never)]
-    fn solve_from_fn_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+    pub(super) fn solve_from_fn_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
         self.solve_callable_bounds(sig, sol, None);
     }
 
