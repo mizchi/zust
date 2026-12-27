@@ -193,33 +193,37 @@ pub fn link_many(requested: Option<&str>, objs: &[&Path], out: &Path) -> Result<
     lpath.push(".link");
     let lpath = PathBuf::from(lpath);
     // The saved link line depends only on the (obj, out) paths
+    use std::fmt::Write;
     let mut header = String::new();
-    for o in objs {
-        header.push_str(&format!("{}\n", o.display()));
+    for path in objs.iter().copied().chain(std::iter::once(out)) {
+        let _ = writeln!(header, "{}", path.display());
     }
-    header.push_str(&format!("{}\n", out.display()));
-    let args = match std::fs::read_to_string(&lpath) {
-        Ok(s) if s.starts_with(&header) => s[header.len()..].lines().map(String::from).collect(),
-        _ => {
-            let a = driver_args(objs, out)?;
-            let _ = std::fs::write(&lpath, format!("{header}{}", a.join("\n")));
-            a
+    let mut command = Command::new(&linker);
+    if linker.file_name().is_some_and(|n| n == "rust-lld") {
+        command.args(["-flavor", "gnu"]);
+    }
+    // Command owns each argument. On a hit, feed it the saved lines
+    // directly, without allocating a second copy of every string.
+    let keep = std::env::var_os("ZUSTC_NO_STRIP").is_some();
+    let mut add = |arg: &str| {
+        if !keep || arg != "-s" {
+            command.arg(arg);
         }
     };
-    // (For profiling: if ZUSTC_NO_STRIP is set, keep the symbols)
-    let args: Vec<String> = if std::env::var_os("ZUSTC_NO_STRIP").is_some() {
-        args.into_iter().filter(|a| a != "-s").collect()
-    } else {
-        args
-    };
-    // (rust-lld is told which linker it is by its first arguments)
-    let flavor: &[&str] = if linker.file_name().is_some_and(|n| n == "rust-lld") { &["-flavor", "gnu"] } else { &[] };
+    match std::fs::read_to_string(&lpath) {
+        Ok(s) if s.starts_with(&header) => s[header.len()..].lines().for_each(add),
+        _ => {
+            let args = driver_args(objs, out)?;
+            let _ = std::fs::write(&lpath, format!("{header}{}", args.join("\n")));
+            for arg in &args {
+                add(arg);
+            }
+        }
+    }
     // (the last build's executable removed first: lld renames its output onto `out`, and a rename onto a file that has
     // data waits on ext4 until the new file is on its way to the disk (fsw))
     let _ = std::fs::remove_file(out);
-    let st = Command::new(&linker)
-        .args(flavor)
-        .args(&args)
+    let st = command
         .status()
         .map_err(|e| format!("failed to run {}: {e}", linker.display()))?;
     if !st.success() {

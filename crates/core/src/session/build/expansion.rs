@@ -181,7 +181,7 @@ mod tests {
         let mut crates = super::super::read_workspace(&file).unwrap();
         std::fs::remove_file(file).unwrap();
         for c in &mut crates { c.shared = true; }
-        let order = super::super::topo(&crates).unwrap();
+        let order = super::super::topo(&crates, &super::super::crate_indices(&crates)).unwrap();
         Queue::new(&order, &crates, 2, |i| sizes[i] * MIN_INPUT)
     }
 

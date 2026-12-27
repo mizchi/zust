@@ -5345,7 +5345,7 @@ impl Cx<'_> {
             }
         } else {
             match &bound_params {
-                Some(bp) => self.overload_fitting(id, bp, bound_result),
+                Some(bp) => self.callback_overload(e, id, bp, bound_result),
                 None => id,
             }
         };

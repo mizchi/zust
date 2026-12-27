@@ -113,6 +113,8 @@ pub struct Runner<'a> {
     pub out: PathBuf,
     pub release: bool,
     pub compiler: Compiler,
+    /// The build's worker policy, also for host libraries and build.rs.
+    pub(crate) script_workers: Option<&'a crate::compile::BuildOpts>,
     pub jobs: Option<usize>,
     pub verbose: bool,
     /// the target directory: not part of a package's files, also when it is inside the package
@@ -137,7 +139,7 @@ impl<'a> Runner<'a> {
     pub fn new(g: &'a Graph, r: &'a Resolved, target: &'a Target, host: &'a Target, out: PathBuf, release: bool, compiler: Compiler, jobs: Option<usize>, verbose: bool) -> Self {
         let skip = crate::compile::target_dir(g);
         let contents = std::cell::RefCell::new(Contents::new(out.join("build").join("content-hashes")));
-        Runner { g, r, target, host, out, release, compiler, jobs, verbose, skip, done: BTreeMap::new(), running: BTreeMap::new(), script_libs: BTreeMap::new(), contents, ids: Default::default(), store: zust_core::store::Store::from_env(), time: false, stored: Default::default() }
+        Runner { g, r, target, host, out, release, compiler, script_workers: None, jobs, verbose, skip, done: BTreeMap::new(), running: BTreeMap::new(), script_libs: BTreeMap::new(), contents, ids: Default::default(), store: zust_core::store::Store::from_env(), time: false, stored: Default::default() }
     }
 
     /// Start independent build scripts while the next script is being
@@ -484,17 +486,37 @@ impl<'a> Runner<'a> {
     }
 
     fn compile_zustc(&mut self, n: Node, script: &Path, dir: &Path, closure: &[Node], outs: &BTreeMap<Node, Option<Output>>) -> R<PathBuf> {
+        // The full closure above still fingerprints every source. A
+        // worker links its own dependencies, so do not also expose those
+        // as ordinary libraries in the script workspace.
+        let direct;
+        let closure = if closure.iter().any(|m| self.g.pkgs[m.0].m.is_proc_macro()) {
+            let roots = self.edges(n, DepKind::Build).into_iter().map(|(_, dep)| dep);
+            direct = self.normal_closure_until(roots, |m| self.g.pkgs[m.0].m.is_proc_macro());
+            direct.as_slice()
+        } else {
+            closure
+        };
+        let mut workers = BTreeMap::new();
         let mut crates: Vec<CrateSpec> = vec![];
         for &m in closure {
             let p = &self.g.pkgs[m.0].m;
             let lib = p.lib.as_ref().ok_or_else(|| format!("`{}` has no library", p.name))?;
-            if lib.is_proc_macro() {
-                return Err(format!("its build-dependency `{}` is a proc-macro crate", p.name));
-            }
             if crates.iter().any(|c| c.name == lib.name) {
                 return Err(format!("two versions of `{}` among its build-dependencies", p.name));
             }
-            crates.push(self.library_spec(m, outs.get(&m).and_then(Option::as_ref))?);
+            let mut spec = self.library_spec(m, outs.get(&m).and_then(Option::as_ref))?;
+            if lib.is_proc_macro() {
+                let options = self.script_workers.ok_or_else(|| format!("its build-dependency `{}` is a proc-macro crate", p.name))?;
+                let artifact = crate::compile::build_proc_macro_worker(self, options, m, &mut workers, None, &[])
+                    .map_err(|e| format!("build-dependency `{}`: {e}", p.name))?;
+                spec.root = artifact.path().with_file_name("stub.rs");
+                spec.display = spec.root.display().to_string();
+                spec.deps.clear();
+                spec.aliases.clear();
+                spec.proc_macro = Some(artifact);
+            }
+            crates.push(spec);
         }
         let pk = &self.g.pkgs[n.0].m;
         let (deps, aliases) = self.zustc_deps(n, DepKind::Build);

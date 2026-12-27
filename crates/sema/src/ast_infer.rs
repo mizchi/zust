@@ -1087,7 +1087,7 @@ fn infer_block(
     let callable_hint = opaque.and_then(crate::ast_summary::opaque_callable_hint)
         .and_then(|ty| s.parse_ty(&ty));
     let expected = callable_hint.map(|ty| s.known(ty))
-        .or_else(|| ret.filter(|_| ordered_arguments || matches!(body.stmts.last(),
+        .or_else(|| ret.filter(|ty| ordered_arguments || matches!(ty, Ty::Box(Ty::Dyn(_))) || matches!(body.stmts.last(),
             Some(Stmt::Expr(expr, false)) if s.opaque_method_syntax(expr)
         )).map(|_| s.ret));
     let tail = s.block_expected(body, expected);
@@ -2352,7 +2352,12 @@ impl Inf<'_> {
             self.unify(a, k);
         }
         self.unify_fn_bounds(&sig.generics, sig.self_ty, &mut pv);
-        self.known_g(ret, &mut pv)
+        // A lowered helper still has its declared return type. In
+        // particular, to_os_string returns an OsString whose push
+        // takes another OsStr, unlike String::push(char).
+        let result = self.known_g(ret, &mut pv);
+        self.record_os_text_result(id, result);
+        result
     }
 
     fn array_into_iter_type(&mut self, element: u32, len: u32) -> u32 {
@@ -6085,7 +6090,14 @@ impl Inf<'_> {
                 let el = expected.unwrap_or_else(|| self.var());
                 for x in xs {
                     let v = if self.ordered_arguments { self.expr_expected_var(x, Some(el)) } else { self.expr(x) };
-                    self.unify(el, v);
+                    // Keep the first tuple as the coercion target. In
+                    // [(name, xs), (&owned, &[])], later fields can
+                    // coerce to &str and &[T] without changing the target.
+                    if matches!(x, Expr::Tuple(_)) {
+                        self.unify(v, el);
+                    } else {
+                        self.unify(el, v);
+                    }
                 }
                 self.with(Shape::Arr(el, xs.len() as u32))
             }
@@ -9269,6 +9281,28 @@ impl Inf<'_> {
             }
         } else { None };
         let avs = self.argument_vars(args, callee, None, generics, callable, expected);
+        // An untyped closure can be called later. With several From
+        // impls, the first one in the index does not determine the
+        // closure input. Retain the known target until the caller
+        // supplies the source (e.g. PathBuf::from beside From<Env>).
+        if self.clo_depth != 0
+            && let (Some(id), Expr::Path(None, path), [source]) = (callee, f, avs.as_slice())
+            && matches!(path.segs.as_slice(), [.., _, method] if method.name == "from")
+            && let root = self.find(*source) as usize
+            && self.shape[root].is_none() && !self.int_lit[root] && !self.float_lit[root]
+        {
+            let prog = self.prog;
+            let sig = &prog.sigs[id as usize];
+            let name = prog.names[id as usize].split('#').next().unwrap();
+            if sig.impl_trait.as_deref() == Some("From") && !prog.has_param(sig.ret)
+                && prog.overloads.get(name).is_some_and(|group| group.iter().any(|&candidate| {
+                    let other = &prog.sigs[candidate as usize];
+                    other.impl_trait.as_deref() == Some("From") && other.ret == sig.ret && other.params != sig.params
+                }))
+            {
+                return self.known(sig.ret);
+            }
+        }
         if let (Some(id), [source]) = (callee, avs.as_slice())
             && self.prog.sigs[id as usize].impl_trait.as_deref() == Some("From")
         {
@@ -9328,7 +9362,13 @@ impl Inf<'_> {
                                 self.unify(arg, written);
                             }
                         }
-                        return self.with(Shape::Bx(arg));
+                        let result = self.with(Shape::Bx(arg));
+                        // Constrain each allocation independently. Once the arms
+                        // meet, only one of them receives the outer expectation.
+                        if let Some(target) = expected {
+                            self.boxed_trait_arm(result, target);
+                        }
+                        return result;
                     }
                     // (`Box::<str>::from(s)`: the turbofish's Box, by whichever of std's `From` impls (the code
                     // generator's `Box::from`), also where nothing expects a Box of the argument (`SmallStr::from(..)`

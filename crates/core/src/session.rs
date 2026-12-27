@@ -88,6 +88,7 @@ mod docattrs;
 mod dyncompat;
 mod unicode;
 mod written_syntax;
+mod signatures;
 mod global_paths;
 mod module_reexport;
 mod linked_crates;
@@ -2921,12 +2922,21 @@ impl Session {
         };
         let item_edition = |i: usize| item_editions.get(i).copied().unwrap_or(edition);
         let projections = crate::ast_summary::concrete_impl_projections(&src, &items[..user_src]);
+        let signatures = (user_src >= 32 && item_editions.is_empty() && projections.is_empty()
+            && self.ctx.lib.is_none() && !self.opts.test && src.starts_with(src0)
+            && std::env::var_os("ZUSTC_NO_TEMPLATES").is_none())
+            .then(|| std::cell::RefCell::new(signatures::Signatures::default()));
         let summarize = |i: usize, owner: Option<&crate::types::Owner>| {
             if !item_editions.is_empty() {
                 crate::ast_closure::WILD_FAKE_READS.with(|c| c.set(item_edition(i) >= 2021));
             }
             if !projections.is_empty() && let Some((summary, ..)) = projections.get(&i) {
                 return Ok(summary.clone());
+            }
+            if i < user_src && owner.is_none() && let Some(cache) = &signatures
+                && let Some(result) = cache.borrow_mut().summarize(&src, &items[i])
+            {
+                return result;
             }
             crate::ast_summary::parse_and_summarize(&src, &items[i], owner)
         };

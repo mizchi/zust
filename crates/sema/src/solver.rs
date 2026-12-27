@@ -1088,7 +1088,10 @@ impl<'p> Solver<'p> {
             (Some(Shape::Bx(x)), Some(Shape::Bx(y))) if self.box_object_target(x, y).is_some() => {}
             // (`Box<RefCell<Max>>` and `Box<RefCell<Sum>>`, the branches of an `if` whose value is a `Box<RefCell<dyn
             // Obs>>`, each coerced: not one type)
-            (Some(Shape::Bx(x)), Some(Shape::Bx(y))) if self.tail_clash(x, y, 0) => {}
+            // Different concrete boxes may coerce separately to one trait
+            // object. Linking them would also change the return types of
+            // closures that allocated those boxes.
+            (Some(Shape::Bx(x)), Some(Shape::Bx(y))) if self.box_payload_clash(x, y) => {}
             (Some(Shape::Slc(x)), Some(Shape::Slc(y)))
             | (Some(Shape::Bx(x)), Some(Shape::Bx(y)))
             | (Some(Shape::Ptr(_, x)), Some(Shape::Ptr(_, y))) => {
@@ -4155,6 +4158,20 @@ impl<'p> Solver<'p> {
         }
     }
 
+    fn adt_base_at(&self, root: u32) -> Option<u32> {
+        match self.shape[root as usize] {
+            Some(Shape::Known(Ty::Struct(i))) => Some(self.prog.base_of(i)),
+            Some(Shape::Adt(base, ..)) => Some(base),
+            _ => None,
+        }
+    }
+
+    fn box_payload_clash(&mut self, x: u32, y: u32) -> bool {
+        let (x, y) = (self.find(x), self.find(y));
+        matches!((self.adt_base_at(x), self.adt_base_at(y)), (Some(a), Some(b)) if a != b)
+            || self.tail_clash(x, y, 0)
+    }
+
     /// x and y are two instances of one struct that may have an unsized tail (`RefCell<T: ?Sized>`) with an argument
     /// known to be another type in each (`RefCell<Max>` and `RefCell<Sum>`, or a struct holding those): pointers to
     /// them are not one type, but each coerces to one to the struct with the tail unsized (`Rc<RefCell<dyn Obs>>`).
@@ -4164,12 +4181,7 @@ impl<'p> Solver<'p> {
         if x == y || depth > 4 {
             return false;
         }
-        let base = |s: &Self, v: u32| match s.shape[v as usize] {
-            Some(Shape::Adt(b, ..)) => Some(b),
-            Some(Shape::Known(Ty::Struct(i))) => Some(s.prog.base_of(i)),
-            _ => None,
-        };
-        let (Some(b), Some(c)) = (base(self, x), base(self, y)) else { return false };
+        let (Some(b), Some(c)) = (self.adt_base_at(x), self.adt_base_at(y)) else { return false };
         if b != c || !self.prog.unsized_params.contains_key(&b) {
             return false;
         }

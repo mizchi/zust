@@ -2648,7 +2648,7 @@ fn string_from_other_argument(scan: &mut PreludeScan<'_>) -> bool {
 /// reference, or the fn as a value, in a program that has chars (`.chars()`, `: char`), so `From<char>` of String's
 /// From impls (`__string_from`) may be the one
 fn string_from_of_chars(scan: &mut PreludeScan<'_>) -> bool {
-    ["chars()", ": char", "-> char", "as char", "char_indices", "<char>", "&char"].into_iter().any(|h| scan.has(h))
+    ["chars()", ": char", "-> char", "as char", "char_indices", "<char>", "&char", "MAIN_SEPARATOR"].into_iter().any(|h| scan.has(h))
         && scan.any_at_by_part("String::from of a value that may be a char", "String::from", &|text, k| {
             let b = text.as_bytes();
             if k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_' || b[k - 1] == b':') {
@@ -5156,6 +5156,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         .iter().any(|name| need.contains(name))
     {
         need.extend(["__push_os", "__AsPathStr", "push_str"]);
+    }
+    if need.contains("OsString") && need.contains("from") {
+        need.extend(["__exr_os_string_from_ref", "__AsPathStr"]);
     }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     let into_boxed_path = need.contains("into_boxed_path");

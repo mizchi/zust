@@ -13883,6 +13883,10 @@ impl String {
     }
 }
 
+pub fn __exr_os_string_from_ref<T: __AsPathStr + ?Sized>(s: &T) -> OsString {
+    String::from(s.__as_path_str())
+}
+
 pub fn __exr_str_to_os_string<G>(s: &str) -> OsString {
     String::from(s)
 }
