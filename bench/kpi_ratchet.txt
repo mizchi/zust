@@ -18,10 +18,10 @@ patterns check	0.407	0.5	e69c2e92
 patterns edit	0.665	0.5	e69c2e92
 rw errors no-op	0.951	2	e69c2e92
 rw errors edit-app	36.622	0.5	e8e8ed58
-rw errors edit-type	40.843	0.5	e69c2e92
+rw errors edit-type	40.405	0.5	52e064ea
 rw derive no-op	0.963	2	e69c2e92
 rw derive edit-app	191.435	0.5	e69c2e92
-rw derive edit-type	102.603	0.5	e69c2e92
+rw derive edit-type	101.247	0.5	52e064ea
 rw async no-op	0.951	2	98f81451
 rw async edit-app	221.786	0.5	98f81451
 rw async edit-type	119.06	0.5	98f81451
@@ -32,5 +32,5 @@ gen5000 +line check	17.659	0.5	c27543d6
 gen5000 +line build	61.202	0.5	c27543d6
 traits +line check	6.365	0.5	c27543d6
 traits +line build	45.388	0.5	e69c2e92
-patterns +line check	11.597	0.5	e69c2e92
+patterns +line check	11.416	0.5	52e064ea
 patterns +line build	42.664	0.5	e69c2e92
