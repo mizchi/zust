@@ -6412,6 +6412,9 @@ impl Program {
             let self_ty = TySyn::App(owner.clone(), generics.iter().cloned().map(TySyn::Named).collect());
             let mut qualify = |(_, ty): &mut (String, TySyn)| {
                 fn_bound_outputs(ty, &bounds.params, 0);
+                if !p.gat_declared.is_empty() {
+                    p.qualify_field_gats(ty, &bounds.params);
+                }
                 let mut names = FxSet::default();
                 param_projection_names(ty, &mut names);
                 if !names.is_empty() {
@@ -21827,6 +21830,33 @@ impl Program {
         let tr = b.split('<').next().unwrap_or(b).trim();
         let tr = tr.path_tail().unwrap_or(tr);
         self.gat_declared.contains(&(tr.to_string(), crate::ast_types::split_trait_assoc(name).0.to_string()))
+    }
+
+    // S::View<M> can depend on a parameter of the trait, as in
+    // S: Storage<T>. Keep T alongside S and M so that field layout can
+    // select the same impl as <S as Storage<T>>::View<M> after substitution.
+    fn qualify_field_gats(&self, ty: &mut TySyn, bounds: &[(String, Vec<String>)]) {
+        use crate::ast_types::{TRAIT_ASSOC, gat_name};
+        match ty {
+            TySyn::Assoc(base, name) => {
+                self.qualify_field_gats(base, bounds);
+                let Some((member, 0)) = gat_name(name) else { return };
+                let TySyn::Tuple(parts) = base.as_mut() else { return };
+                let Some(TySyn::Named(owner)) = parts.first() else { return };
+                let mut providers = bounds.iter().filter(|(p, _)| p == owner).flat_map(|(_, bs)| bs)
+                    .filter(|b| self.gat_declared_of(b, member));
+                let Some(bound) = providers.next() else { return };
+                if providers.next().is_some() { return; }
+                let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { return };
+                if args.is_empty() { return; }
+                *name = format!("{TRAIT_ASSOC}{tr}:{name}:{}", args.len());
+                parts.splice(1..1, args);
+            }
+            TySyn::Tuple(parts) | TySyn::App(_, parts) | TySyn::FnPtr(parts, _) =>
+                parts.iter_mut().for_each(|t| self.qualify_field_gats(t, bounds)),
+            TySyn::Ref(_, v) | TySyn::Ptr(_, v) | TySyn::Slice(v) | TySyn::Array(v, _) => self.qualify_field_gats(v, bounds),
+            _ => {}
+        }
     }
 
     /// The closed placeholder (assoc_placeholder_closed) of a projection by the name an error shows it with,
