@@ -480,6 +480,13 @@ fn __zpm_encode(source: &str) -> String {
 pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
+    // The host runtime writes formatted output through putchar. Send large
+    // replies to the same pipe in bulk, keeping stdout for macro diagnostics.
+    #[cfg(unix)]
+    let mut pipe = {
+        use std::os::fd::AsFd;
+        stdout.as_fd().try_clone_to_owned().ok().map(std::fs::File::from)
+    };
     let mut line = String::new();
     let mut request_id = 0u64;
     loop {
@@ -507,12 +514,19 @@ pub fn __zpm_run(expand: fn(&str, TokenStream, TokenStream) -> TokenStream) {
         let mut source = String::new();
         render(&output, &mut source, request_id, &mut spans);
         // The last tab separates spans, so single-line source can be sent without encoding.
-        if source.contains('\n') {
-            let encoded = __zpm_encode(&source);
-            println!("ZPM4\t{nanos}\t{encoded}\t{spans}");
+        let (prefix, payload) = if source.contains('\n') {
+            ("ZPM4", __zpm_encode(&source))
         } else {
-            println!("ZPM4_TEXT\t{nanos}\t{source}\t{spans}");
+            ("ZPM4_TEXT", source)
+        };
+        let reply = format!("{prefix}\t{nanos}\t{payload}\t{spans}\n");
+        #[cfg(unix)]
+        if let Some(file) = pipe.as_mut() {
+            stdout.flush().unwrap();
+            file.write_all(reply.as_bytes()).unwrap();
+            continue;
         }
+        stdout.write_all(reply.as_bytes()).unwrap();
         stdout.flush().unwrap();
     }
 }

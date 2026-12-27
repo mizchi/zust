@@ -27989,6 +27989,15 @@ fn recursive_variance_propagates_through_all_rotated_lifetime_slots() {
 }
 
 #[test]
+fn updating_from_a_shared_argument_keeps_explicit_lifetime_constraints() {
+    let src = include_str!("acg/callback_update_argument.rs");
+    assert_eq!(check(src), vec![]);
+    let tied = src.replace("other: &Dwarf<'a>", "other: &'a Dwarf<'a>");
+    assert_ne!(src, tied);
+    assert!(!check(&tied).is_empty());
+}
+
+#[test]
 fn copied_field_callback_cannot_extend_a_borrow_of_the_field() {
     let src = r#"
         #[derive(Clone, Copy)]
@@ -28091,4 +28100,16 @@ fn callback_reborrowing_a_parser_requires_an_output_independent_of_the_receiver(
     let bad = src.replace("-> Node<'a>", "-> Node<'_>").replace("Node(self.input)", "Node(&self.n)");
     assert_ne!(src, bad);
     assert!(!check(&bad).is_empty());
+}
+
+#[test]
+fn nested_option_callback_keeps_the_data_borrow_independent_of_the_getter() {
+    let src = include_str!("acg/capture_section_data.rs");
+    assert_eq!(check(src), vec![]);
+    let reborrow = src.replace("-> Option<&'data [u8]>", "-> Option<&[u8]>");
+    let local = src.replace("let object = Object(bytes);", "let local = vec![0, 1]; let object = Object(&local);");
+    for bad in [reborrow, local] {
+        assert_ne!(src, bad);
+        assert!(!check(&bad).is_empty());
+    }
 }

@@ -3740,8 +3740,8 @@ impl Cx<'_> {
                         }
                     }
                     Some(Ty::U8)
-                } else if self.prog.target.is_wasm()
-                    && cast_target.is_some_and(|ty| matches!(ty, Ty::Ptr(_, pointee) if !pointee.is_unsized()))
+                } else if cast_target.is_some_and(|ty| matches!(ty, Ty::Ptr(_, pointee) if !pointee.is_unsized())
+                    || matches!(ty, Ty::Usize | Ty::Isize))
                     && self.fn_item(strip_paren(x)).is_some()
                 {
                     cast_target
@@ -6800,6 +6800,28 @@ impl Cx<'_> {
                         if deref_only || crate::ast_closure::capture_uses_only(c, &name, &fs, !refs || copy, &|call, mode| {
                             match mode {
                                 crate::ast_closure::CaptureBorrow::Receiver => self.bk_short_shared_receiver(call, lt, true),
+                                crate::ast_closure::CaptureBorrow::EagerCallback => {
+                                    let Expr::MethodCall(recv, method, _, _, _) = call else { return false };
+                                    if self.prog.user_trait_methods(method).iter().any(|(_, by_ref)| by_ref.is_none()) { return false; }
+                                    // Resolve the adapter from the closure input type. The parameter
+                                    // is not a local of the enclosing function.
+                                    let [(0, slot)] = pslots.as_slice() else { return false };
+                                    let [(Pat::Ident(false, _, param, None), _)] = inputs.as_slice() else { return false };
+                                    let Expr::MethodCall(base, getter, generics, actual, _) = strip_paren(recv) else { return false };
+                                    if !generics.is_empty() || !actual.is_empty()
+                                        || !matches!(strip_paren(base), Expr::Path(None, p) if ident_of(p) == Some(param.as_str()))
+                                        || crate::ast_closure::binds_name(body, param, 0)
+                                    {
+                                        return false;
+                                    }
+                                    let Ty::Struct(id) = args[*slot] else { return false };
+                                    let Some(mid) = self.prog.self_method_of(id, getter) else { return false };
+                                    let sig = &self.prog.sigs[mid as usize];
+                                    !sig.is_generic() && !sig.is_unsafe && !sig.is_extern && sig.impl_trait.is_none() && sig.trait_of.is_none()
+                                        && sig.params.as_slice() == [Ty::Struct(id)]
+                                        && !self.prog.overloads.contains_key(&self.prog.names[mid as usize])
+                                        && matches!(sig.ret, Ty::Struct(opt) if self.std_struct_name(opt) == "Option")
+                                }
                                 // str::strip_prefix and strip_suffix return a view of the closure
                                 // parameter. Only the adapter itself can keep the pattern borrowed.
                                 crate::ast_closure::CaptureBorrow::Argument(0)
@@ -6812,6 +6834,13 @@ impl Cx<'_> {
                                         && matches!(strip_paren(recv), Expr::Path(None, path) if ident_of(path) == Some(param.as_str()))
                                         && !crate::ast_closure::binds_name(body, param, 0)
                                         && self.prog.user_trait_methods(method).is_empty() => true,
+                                // A method called on a callback's own input can copy data from
+                                // a short shared argument without retaining the argument's borrow.
+                                crate::ast_closure::CaptureBorrow::Argument(0)
+                                    if let [(0, slot)] = pslots.as_slice()
+                                        && let [(Pat::Ident(false, _, param, None), _)] = inputs.as_slice()
+                                        && !crate::ast_closure::binds_name(body, param, 0)
+                                        && self.bk_input_update(call, param, args[*slot]) => true,
                                 crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i, false),
                                 crate::ast_closure::CaptureBorrow::MutableArgument(_) | crate::ast_closure::CaptureBorrow::ValueArgument(_) | crate::ast_closure::CaptureBorrow::Callee | crate::ast_closure::CaptureBorrow::Comparison => false,
                             }
