@@ -3567,8 +3567,12 @@ impl Cx<'_> {
         {
             Ok(())
         } else {
+            // (ACG_PANIC_ERR=<text>: only a mismatch whose message has the text, as err's)
             if panic_err() {
-                panic!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got));
+                let msg = format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got));
+                if std::env::var("ACG_PANIC_ERR").is_ok_and(|only| only == "1" || msg.contains(only.as_str())) {
+                    panic!("{msg}");
+                }
             }
             let mut message = format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(want), self.prog.tn(got));
             if self.projections_rigid && self.prog.any_placeholder() && self.rigid_associated_mismatch(got, want, 0) {

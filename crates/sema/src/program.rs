@@ -8936,7 +8936,10 @@ impl Program {
                 // (or a bool's, `impl Mul<M> for bool`)
                 && (lhs.is_int() || lhs.is_float() || matches!(lhs, Ty::Bool | Ty::Unit | Ty::Array(..))
                     || matches!(lhs, Ty::Ref(false, t) if t.is_int() || t.is_float() || **t == Ty::Str))
-                && sg.has_self && (!sg.is_generic() || matches!(lhs, Ty::Array(..)) && !by_mut && !p.has_param(*rhs))
+                // (a generic impl's by its right operand's parameters, `impl<O> Mul<F32<O>> for f32` (zerocopy's), the
+                // number itself not generic)
+                && sg.has_self && (!sg.is_generic() || matches!(lhs, Ty::Array(..)) && !by_mut && !p.has_param(*rhs)
+                    || (lhs.is_int() || lhs.is_float()) && !by_mut && matches!(rhs, Ty::Struct(_)))
                 && let Some(written_trait) = sg.impl_trait.as_deref().map(|tr| tr.split('<').next().unwrap_or(tr).trim())
             {
                 let trait_name = written_trait.strip_prefix("std::ops::")
@@ -14010,10 +14013,16 @@ impl Program {
     }
 
     pub fn primitive_binary_operator(&self, lhs: Ty, rhs: Ty, op: &str) -> Option<u32> {
+        // (a generic impl's right operand fits by its parameters, `impl<O> Mul<F32<O>> for f32` (zerocopy's) at an
+        // `F32<BE>`)
         let mut matches = self.primitive_binary_operators.iter().filter(|&&(left, right, oper, id)| {
-            right == rhs && oper == op && (left == lhs
-                || matches!((left, lhs), (Ty::Array(..), Ty::Array(..)))
-                    && self.match_ty(left, lhs, &mut vec![None; self.sigs[id as usize].generics.len()]))
+            if oper != op {
+                return false;
+            }
+            let generics = self.sigs[id as usize].generics.len();
+            let mut sol = vec![None; generics];
+            (right == rhs || generics > 0 && self.match_ty(right, rhs, &mut sol))
+                && (left == lhs || matches!((left, lhs), (Ty::Array(..), Ty::Array(..))) && self.match_ty(left, lhs, &mut sol))
         });
         let &(_, _, _, id) = matches.next()?;
         matches.next().is_none().then_some(id)

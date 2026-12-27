@@ -5230,8 +5230,12 @@ impl Inf<'_> {
             && let Some((lhs, rhs, id)) = self.unique_primitive_operator(op, l, r)
         {
             let left = self.known(lhs);
-            let right = self.known(rhs);
             self.unify(l, left);
+            // (a generic impl's, `impl<O> Mul<F32<O>> for f32`: its parameters by the right operand)
+            if self.prog.sigs[id as usize].is_generic() {
+                return self.apply_recv(Some(id), vec![r], l);
+            }
+            let right = self.known(rhs);
             self.unify(r, right);
             let ret = self.prog.sigs[id as usize].ret;
             return self.known(ret);

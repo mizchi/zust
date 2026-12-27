@@ -74,7 +74,23 @@ fn scalar_cmp_operator(cx: &Cx, t: Ty, method: &str) -> Option<&'static str> {
         b = *i;
     }
     let scalar = b.is_int() || b.is_float() || matches!(b, Ty::Bool | Ty::Char);
-    (scalar && !user_trait_method(cx, method)).then_some(op)
+    (scalar && !user_trait_method_on(cx, method, b)).then_some(op)
+}
+
+/// Whether a trait of the program's with a method of the name may be implemented for t or a reference to it: one only
+/// for other types, `fn eq` of a trait a dependency implements for its own struct (image's), leaves std's comparison
+/// of a number to its operator
+fn user_trait_method_on(cx: &Cx, method: &str, t: Ty) -> bool {
+    cx.prog.fns_named(method).into_iter().flatten().any(|&id| {
+        let sg = &cx.prog.sigs[id as usize];
+        sg.trait_of.as_deref().or(sg.impl_trait.as_deref()).is_some_and(|tr| {
+            let tr = tr.split('<').next().unwrap_or(tr).trim();
+            let name = tr.rsplit("::").next().unwrap_or(tr);
+            cx.prog.tdb.user.contains(name)
+                && [t, Ty::Ref(false, intern(t)), Ty::Ref(true, intern(t))].into_iter()
+                    .any(|t| cx.prog.tdb.holds(cx.prog, t, name) != crate::traits::Ans::No)
+        })
+    })
 }
 
 /// Whether a trait of the program's declares or implements a method of the name
@@ -6461,17 +6477,42 @@ impl Cx<'_> {
                 return Ok(result);
             }
         }
-        // The prelude also provides Mul<Duration> for u32. A numeric
-        // right operand instead selects the primitive multiplication.
-        if method == "mul" && gargs.is_empty() && let [rhs] = margs.as_slice()
-            && self.peek(recv) == Some(Ty::U32) && self.peek(rhs) == Some(Ty::U32)
-            && let Some(id) = self.prog.prim_self_method(Ty::U32, method)
-            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
-            && matches!(self.prog.sigs[id as usize].params.get(1), Some(Ty::Struct(s)) if self.std_struct_name(*s) == "Duration")
+        // The prelude also provides Mul<Duration> for u32, and a program its own operator impls for a number with
+        // another right operand, `impl Mul<BigInt> for u32` (num-bigint) or `impl<O> Mul<F32<O>> for f32` (zerocopy).
+        // A right operand of the number's own type, or an unsuffixed literal of its kind, instead selects std's impl
+        // for the number, the operator, as rustc selects the impl by the operand (image's `src.as_().mul(coeff)`)
+        if gargs.is_empty() && let [rhs] = margs.as_slice()
+            && let Some((op, tr)) = binary_operator_method(method)
+            && !self.prog.user_traits.contains(tr)
+            && self.explicit_trait.as_ref().is_none_or(|(m, named)| m != method || named.as_str() == tr)
+            && let Some(t) = self.peek(recv)
         {
-            let product = Expr::Binary("*".into(), Box::new(paren(recv.clone())), Box::new(paren(rhs.clone())), msp);
-            let product = self.keep_expr(product);
-            return self.expr(product, expected);
+            let mut lhs = recv.clone();
+            let mut number = t;
+            while let Ty::Ref(_, inner) = number {
+                number = *inner;
+                lhs = Expr::Unary("*".into(), Box::new(paren(lhs)), msp);
+            }
+            let operand = || match self.peek(rhs) {
+                Some(Ty::Ref(false, r)) => *r,
+                r => r.unwrap_or(Ty::Unit),
+            };
+            let literal = if number.is_float() { is_float_lit(rhs) } else { is_unsuffixed_int_lit(rhs) };
+            let operand = operand();
+            if (number.is_int() || number.is_float())
+                && let Some(id) = self.prog.prim_self_method(number, method)
+                && self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(|i| i.split('<').next().is_some_and(|i| i.trim() == tr))
+                && (operand == number || matches!(tr, "Shl" | "Shr") && number.is_int() && operand.is_int() || literal)
+            {
+                let product = Expr::Binary(op.into(), Box::new(paren(lhs)), Box::new(paren(rhs.clone())), msp);
+                let product = self.keep_expr(product);
+                // (the literal is the number's: inference gave the method's call its default type, `5` an i32)
+                if operand != number && literal && let Expr::Binary(_, _, r, _) = product {
+                    self.lets.insert(&**r as *const Expr as usize, number);
+                    self.lets.insert(strip_paren(r) as *const Expr as usize, number);
+                }
+                return self.expr(product, expected);
+            }
         }
         if !prim_own {
             // (the result's tree is the call's, as on the other paths: `x.m()` of an `impl X for u8` with
@@ -17818,6 +17859,24 @@ impl Cx<'_> {
                 unmarked_exp[i] = Some(um);
             }
             let mut exp = Some(um).filter(|&t| !defer_dyn && !self.prog.has_param(t));
+            // (an enum's variant built for a parameter whose type the arguments leave open in part, `r.or(Err(e))` of
+            // `fn or<F>(self, res: Result<T, F>)` with T the receiver's: that type with holes for the open parameters,
+            // whose known arguments fix the variant's that its fields do not, the T of `Err(e)` (image's pnm decoder))
+            if exp.is_none() && !defer_dyn
+                && let Ty::Struct(s) = um
+                && self.prog.structs[self.prog.base_of(s) as usize].is_enum
+                && let Expr::Call(callee, _) = strip_paren(a)
+                && let Expr::Path(None, path) = strip_paren(callee)
+                && path.segs.last().is_some_and(|seg| seg.name.starts_with(|c: char| c.is_ascii_uppercase()))
+            {
+                let holes: Vec<Ty> = sol.iter().map(|t| t.unwrap_or(Ty::Param(crate::program::HOLE))).collect();
+                let partial = self.prog.subst(pt, &holes);
+                if has_hole(self.prog, partial) && partial != Ty::Param(crate::program::HOLE)
+                    && matches!(partial, Ty::Struct(p) if self.prog.structs[p as usize].args.iter().any(|&a| !has_hole(self.prog, a)))
+                {
+                    exp = Some(partial);
+                }
+            }
             // The prelude implements the Debug builders generically. Their
             // arguments are coercion sites for &dyn Debug in std.
             if prelude_callee && matches!(pt, Ty::Ref(false, Ty::Param(_)))
@@ -23191,6 +23250,23 @@ fn dyn_pointer_target(mut ty: Ty) -> Option<&'static str> {
 
 /// An integer literal with no type suffix, by the literal's own parse (`3`, `-3`, `0xfe`; not `1u8`, nor `1f32`,
 /// which is_int_lit takes)
+/// The operator and the std trait of a binary operator trait's method, `mul`: `*` of `Mul`
+fn binary_operator_method(method: &str) -> Option<(&'static str, &'static str)> {
+    Some(match method {
+        "add" => ("+", "Add"),
+        "sub" => ("-", "Sub"),
+        "mul" => ("*", "Mul"),
+        "div" => ("/", "Div"),
+        "rem" => ("%", "Rem"),
+        "bitand" => ("&", "BitAnd"),
+        "bitor" => ("|", "BitOr"),
+        "bitxor" => ("^", "BitXor"),
+        "shl" => ("<<", "Shl"),
+        "shr" => (">>", "Shr"),
+        _ => return None,
+    })
+}
+
 pub(crate) fn is_unsuffixed_int_lit(e: &Expr) -> bool {
     match strip_paren(e) {
         Expr::Lit(t, _) => matches!(super::lit::lit(t), Some(Lit::Int(i)) if i.suffix().is_empty()),
