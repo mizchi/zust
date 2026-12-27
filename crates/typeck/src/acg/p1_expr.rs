@@ -6433,7 +6433,17 @@ impl Cx<'_> {
                     Expr::Closure(_, _, _, body, _) => self.removal_receiver(body),
                     _ => None,
                 };
-                if !self.bk_ty(rt).1 || matches!(c, Expr::Closure(_, _, _, b, _) if borrowck::static_results(b))
+                let from_input = matches!((pslots.as_slice(), inputs.as_slice()), ([(0, slot)], [(Pat::Ident(false, false, name, None), _)])
+                    if self.bk_returned_input(args[*slot], name, body, rt));
+                if from_input {
+                    let addr = c as *const Expr as usize;
+                    for ln in self.bk.cap_loans.get(&addr).cloned().unwrap_or_default() {
+                        self.bk.confined.insert(ln, sid);
+                    }
+                    for local in self.bk.cap_held.get(&addr).cloned().unwrap_or_default() {
+                        self.bk_confine_capture(addr, None, local, sid);
+                    }
+                } else if !self.bk_ty(rt).1 || matches!(c, Expr::Closure(_, _, _, b, _) if borrowck::static_results(b))
                     || matches!((pslots.as_slice(), inputs.as_slice()), ([(0, slot)], [(Pat::Ident(false, false, name, None), _)])
                         if self.bk_tuple_views_from_input(args[*slot], name, body, rt))
                 {

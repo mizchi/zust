@@ -1175,10 +1175,14 @@ fn may_exit(e: &Expr, depth: u32, opaque_macros: bool) -> bool {
 }
 
 fn may_exit_with(e: &Expr, depth: u32, opaque_macros: bool, include_try: bool) -> bool {
+    may_exit_except_err(e, depth, opaque_macros, include_try, false)
+}
+
+fn may_exit_except_err(e: &Expr, depth: u32, opaque_macros: bool, include_try: bool, owned_err: bool) -> bool {
     if depth > 64 {
         return true;
     }
-    let visit = |e: &Expr| may_exit_with(e, depth + 1, opaque_macros, include_try);
+    let visit = |e: &Expr| may_exit_except_err(e, depth + 1, opaque_macros, include_try, owned_err);
     let block = |b: &crate::parse::Block| {
         b.stmts.iter().any(|st| match st {
             crate::parse::Stmt::Expr(x, _) => visit(x),
@@ -1187,6 +1191,10 @@ fn may_exit_with(e: &Expr, depth: u32, opaque_macros: bool, include_try: bool) -
         })
     };
     match e {
+        Expr::Return(Some(value), _) if owned_err
+            && let Expr::Call(ctor, args) = strip_paren(value)
+            && matches!(strip_paren(ctor), Expr::Path(None, path) if ident_of(path) == Some("Err"))
+            && let [arg] = args.as_slice() => visit(arg),
         Expr::Return(..) => true,
         Expr::Try(x) => include_try || visit(x),
         Expr::Closure(..) | Expr::Lit(..) | Expr::Path(..) | Expr::Continue(..) | Expr::StructRest(_) => false,
@@ -9445,6 +9453,53 @@ impl Cx<'_> {
             && self.bk_referent_bindings(pat, input, 0, &mut refs, &mut copies, 0)
             && refs.is_empty() && copies.contains(&name)
             && !crate::ast_closure::free_vars(callback).iter().any(|var| var == local)
+    }
+
+    /// An eager consumer may retain a borrow of the map input itself.
+    /// Prove only that the callback captures are absent. Do not use this
+    /// proof to release the input collection.
+    pub(crate) fn bk_returned_input(&self, input: Ty, param: &str, body: &Expr, output: Ty) -> bool {
+        let Ty::Ref(false, Ty::Struct(owner)) = input else { return false };
+        if self.prog.has_param(output) { return false; }
+        let (value, ok, fallible) = if let Ty::Struct(id) = output && self.std_struct_name(id) == "Result"
+            && let [ok, err] = self.prog.structs[id as usize].args.as_slice()
+            && !has_refs(self.prog, *err, 0)
+            && let Expr::Call(ctor, args) = value_tail(body)
+            && matches!(strip_paren(ctor), Expr::Path(None, path) if ident_of(path) == Some("Ok"))
+            && self.lookup("Ok").is_none() && !self.prog.index.contains_key("Ok")
+            && !crate::ast_closure::binds_name(body, "Ok", 0)
+            && let [v] = args.as_slice()
+        {
+            (v, *ok, true)
+        } else {
+            (value_tail(body), output, false)
+        };
+        self.bk_parameter_view(*owner, param, value, ok)
+            && !crate::ast_closure::binds_name(body, param, 0)
+            && !may_exit_except_err(body, 0, true, !fallible, fallible && self.lookup("Err").is_none() && !self.prog.index.contains_key("Err")
+                && !crate::ast_closure::binds_name(body, "Err", 0))
+    }
+
+    fn bk_parameter_view(&self, owner: u32, param: &str, value: &Expr, ty: Ty) -> bool {
+        if !has_refs(self.prog, ty, 0) { return true; }
+        let is_input = |expr| matches!(strip_paren(expr), Expr::Path(None, path) if ident_of(path) == Some(param));
+        match (strip_paren(value), ty) {
+            (v, Ty::Ref(false, Ty::Struct(s))) if *s == owner => is_input(v),
+            (Expr::Ref(false, x), Ty::Ref(false, t))
+                if let Expr::Field(base, field, _) = strip_paren(x) =>
+                is_input(base) && self.prog.structs[owner as usize].fields.iter().any(|(f, a, _)| f == field && a == t),
+            (Expr::Tuple(args), Ty::Struct(id)) if self.prog.is_tuple(id) => {
+                let fields = &self.prog.structs[id as usize].fields;
+                fields.len() == args.len() && fields.iter().zip(args).all(|((_, t, _), arg)|
+                    self.bk_parameter_view(owner, param, arg, *t))
+            }
+            (Expr::Call(ctor, args), Ty::Struct(id)) if self.prog.structs[id as usize].is_enum
+                && let Expr::Path(None, path) = strip_paren(ctor)
+                && path.segs.len() >= 2
+                && let [arg] = args.as_slice() && is_input(arg)
+                && let Some([(_, Ty::Ref(false, Ty::Struct(s)), _)]) = variant_fields(self.prog, id, path) => *s == owner,
+            _ => false,
+        }
     }
 
     /// A tuple of offsets and shared reference fields copied from the sole
