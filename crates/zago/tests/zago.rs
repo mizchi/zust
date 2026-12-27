@@ -735,7 +735,7 @@ fn main() {
 }
 "#;
     project.write(&[
-        ("Cargo.toml", "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleft = { path = \"left\" }\nmiddle = { path = \"middle\" }\nright = { path = \"right\" }\n[workspace]\n"),
+        ("Cargo.toml", "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleft = { path = \"left\" }\nmiddle = { path = \"middle\" }\nright = { path = \"right\" }\n[build-dependencies]\nhelper = { path = \"helper\" }\n[workspace]\n"),
         ("src/main.rs", "fn main() {}\n"),
         ("build.rs", r#"
 fn main() {
@@ -745,6 +745,10 @@ fn main() {
 }
 "#),
         ("left/Cargo.toml", "[package]\nname = \"left\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"left\"\n"),
+        // The consumer would rank first by build dependencies alone.
+        // Its normal dependencies must run before it needs their tags.
+        ("helper/Cargo.toml", "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n"),
+        ("helper/src/lib.rs", ""),
         ("left/src/lib.rs", ""),
         ("left/build.rs", script),
         // With only two slots, completing the middle script must
@@ -756,18 +760,20 @@ fn main() {
         ("right/src/lib.rs", ""),
         ("right/build.rs", script),
     ]);
-    let target = project.0.join("target");
-    let manifest = project.0.join("Cargo.toml");
-    let args = ["build", "--build-script-compiler", "rustc", "-j", "2"];
-    let (ok, _, err) = zago(&args, &manifest, &target);
-    assert!(ok, "{err}");
-    for name in ["left", "right"] {
-        std::fs::remove_file(project.0.join(format!("{name}.ready"))).unwrap();
+    for compiler in ["rustc", "zustc"] {
+        let target = project.0.join(compiler);
+        let manifest = project.0.join("Cargo.toml");
+        let args = ["build", "--build-script-compiler", compiler, "-j", "2"];
+        let (ok, _, err) = zago(&args, &manifest, &target);
+        assert!(ok, "{err}");
+        for name in ["left", "right"] {
+            std::fs::remove_file(project.0.join(format!("{name}.ready"))).unwrap();
+        }
+        let (ok, _, err) = zago(&args, &manifest, &target);
+        assert!(ok, "{err}");
+        assert!(!project.0.join("left.ready").exists());
+        assert!(!project.0.join("right.ready").exists());
     }
-    let (ok, _, err) = zago(&args, &manifest, &target);
-    assert!(ok, "{err}");
-    assert!(!project.0.join("left.ready").exists());
-    assert!(!project.0.join("right.ready").exists());
 }
 
 #[test]
