@@ -26964,6 +26964,30 @@ fn shared_block_argument_does_not_conflate_inner_and_outer_loans() {
 }
 
 #[test]
+fn consuming_a_nested_mutable_capture_releases_its_borrow() {
+    let src = include_str!("acg/nested_parser_capture.rs");
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let during = src.replace("p.parse2(3)?;", "let _ = targets.take(); p.parse2(3)?;");
+    let errors = check(&during);
+    assert!(errors.iter().any(|(_, m)| m.contains("borrowed")), "{errors:?}");
+    let twice = src.replace("p.parse2(3)?;", "p.parse2(3)?; p.parse2(4)?;");
+    let errors = check(&twice);
+    assert!(errors.iter().any(|(_, m)| m.contains("moved")), "{errors:?}");
+
+    let owned = r#"fn main() {
+        let mut n = 0;
+        let mut f = move || { n += 1; n };
+        let mut g = move || f();
+        let mut h = g;
+        println!("{} {}", g(), h());
+    }"#;
+    let errors = check(owned);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn repeat_copy_inference_waits_until_after_method_lookup() {
     let source = r#"use std::marker::PhantomData;
 struct Marker<T>(PhantomData<T>);
