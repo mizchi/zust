@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798389940214,
+  "lastUpdate": 1798389952271,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -649381,6 +649381,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/f5ecf900ba6d154e247f0a67c39e92f04dc7615d"
         },
         "date": 1798388323299,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f9443396bb5afb5a74c0aa0fd1e65b6453cd7e42",
+          "message": "Preserve the receiver type for TryInto and resolve fields through wrapped guards (#3065)",
+          "timestamp": "2026-12-28T01:12:45+09:00",
+          "tree_id": "420e7dfc3b0835efebdd3feecd1dd51d262b8b74",
+          "url": "https://github.com/mizchi/zust/commit/f9443396bb5afb5a74c0aa0fd1e65b6453cd7e42"
+        },
+        "date": 1798389950032,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
