@@ -879,7 +879,7 @@ impl It {
     pub const U8: It = It { bits: 8, signed: false, ptr: false, character: false };
     pub const U32: It = It { bits: 32, signed: false, ptr: false, character: false };
     pub const I32: It = It { bits: 32, signed: true, ptr: false, character: false };
-    const CHAR: It = It { bits: 32, signed: false, ptr: false, character: true };
+    pub(crate) const CHAR: It = It { bits: 32, signed: false, ptr: false, character: true };
     pub fn of_name(n: &str) -> Option<It> {
         let (bits, signed) = match n {
             "u8" => (8, false),
@@ -5599,7 +5599,7 @@ impl Program {
                     && let [receiver, arguments @ ..] = sig.params.as_slice()
                     && (receiver == owner || matches!(receiver, TySyn::Ref(false, ty) if ty.as_ref() == owner))
                     && ps.len() == sig.params.len()
-                    && (matches!(sig.ret, TySyn::Named(_))
+                    && (matches!(sig.ret, TySyn::Named(_) | TySyn::Prim(Ty::Bool))
                         || arguments.is_empty() && matches!(sig.ret, TySyn::Prim(_) | TySyn::Tuple(_)))
                 {
                     p.early_record_methods.insert(n.clone(), EarlyRecordMethodSignature {
@@ -7860,6 +7860,17 @@ impl Program {
                     p.as_ref_text_targets.insert(i as u32, target);
                 }
                 if args.iter().any(|&a| p.has_param(a)) {
+                    // A generic impl may leave a trailing marker at its
+                    // trait default. It still participates in dispatch.
+                    let mut args = args;
+                    if p.has_trait_type_defaults(&tr) && args.len() < p.trait_parameters(&tr).len()
+                        && let Some(receiver) = p.sigs[i].self_ty
+                    {
+                        let n = args.len();
+                        if p.fill_trait_type_defaults(&tr, receiver, &mut args).is_err() {
+                            args.truncate(n);
+                        }
+                    }
                     p.generic_impl_fn_targs.insert(i as u32, args);
                 } else {
                     p.impl_fn_targs.insert(i as u32, args);
@@ -13069,6 +13080,22 @@ impl Program {
             }
             t => self.prim_self_method(t, m),
         }?;
+        // A default method supplied by a blanket impl should not hide
+        // an autoref candidate when every blanket requires a missing
+        // conversion. Keep the target of Into in the obligation.
+        let sig = &self.sigs[id as usize];
+        if self.ref_dispatch.contains_key(m) && sig.impl_trait.is_none()
+            && let Some(tr) = sig.trait_of.as_deref()
+            && let Some(bounds) = self.blanket_bounds.get(tr)
+            && !self.has_param(x) && !self.names_placeholder(x, 0)
+            && !self.implements_concrete(x, tr)
+            && !self.user_traits.contains("Into") && !bounds.is_empty()
+            && bounds.iter().all(|bs| bs.iter().any(|b| {
+                b.split_once('<').is_some_and(|(name, _)| name.trim() == "Into") && !self.implements(x, b)
+            }))
+        {
+            return None;
+        }
         Some(self.recv_code(id))
     }
 
@@ -16078,11 +16105,11 @@ impl Program {
     }
 
     fn const_record_scalar_method(
-        &self, receiver: &crate::parse::Expr, method: &str, depth: u32, at: crate::parse::Pos,
+        &self, receiver: &crate::parse::Expr, method: &str, args: &[crate::parse::Expr], depth: u32, at: crate::parse::Pos,
     ) -> Option<R<(i128, Option<It>)>> {
-        let call = self.early_record_method(receiver, method, 0, depth + 1)?;
+        let call = self.early_record_method(receiver, method, args.len(), depth + 1)?;
         let kind = It::of_ty(call.result).or_else(|| (call.result == Ty::Bool).then_some(It::BOOL))?;
-        Some(self.eval_early_record_method(receiver, &[], call, depth + 1, at, |tail| {
+        Some(self.eval_early_record_method(receiver, args, call, depth + 1, at, |tail| {
             self.eval_t(tail, depth + 1, Some(kind))
         }).map(|(value, _)| (kind.wrap(value), Some(kind))))
     }
@@ -16197,7 +16224,15 @@ impl Program {
             }
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let ci = *self.const_index.get(p.segs[0].name.as_str()).ok_or("unsupported expression in constant")?;
-                let e = crate::parse::parse_expr(&self.consts[ci as usize].expr)?;
+                let definition = &self.consts[ci as usize];
+                let mut e = crate::parse::parse_expr(&definition.expr)?;
+                // The declared length can supply a const generic that is
+                // absent from the arguments of a byte array constructor.
+                if definition.stat.is_none() && matches!(definition.ty, Ty::Array(Ty::U8, _))
+                    && matches!(strip_parens(&e), Expr::Call(..))
+                {
+                    e = crate::ast_consteval::const_array_value(self, &e, definition.ty, depth + 1)?;
+                }
                 Ok((self.const_part(&e, depth + 1, pick)?.0, true))
             }
             x => Ok((pick(x).ok_or("unsupported expression in constant")?, false)),
@@ -19957,13 +19992,13 @@ impl Program {
                     Ok((value, ty)) => self.eval_t(&value, depth + 1, It::of_ty(ty)),
                     Err(error) if error == crate::ast_consteval::UNSUPPORTED_RECORD_VALUE => {
                         // Aggregate emission can fail for a record that the interpreter can evaluate.
-                        self.const_record_scalar_method(recv, method, depth, span.start).unwrap_or(Err(error))
+                        self.const_record_scalar_method(recv, method, args, depth, span.start).unwrap_or(Err(error))
                     }
                     Err(error) => Err(error),
                 }
             }
-            Expr::MethodCall(receiver, method, types, args, span) if types.is_empty() && args.is_empty()
-                && let Some(result) = self.const_record_scalar_method(receiver, method, depth, span.start) =>
+            Expr::MethodCall(receiver, method, types, args, span) if types.is_empty()
+                && let Some(result) = self.const_record_scalar_method(receiver, method, args, depth, span.start) =>
             {
                 result
             }
@@ -23219,6 +23254,29 @@ impl Program {
         Some(self.const_array_size(&constant.name))
     }
 
+    // Most size queries have no early instances. Check only the types
+    // held by value before running a whole-program layout pass.
+    #[cold]
+    fn stale_layout_query(&self, queries: &[TySyn]) -> bool {
+        let mut seen = FxSet::default();
+        let mut todo: Vec<_> = queries.iter().filter_map(|ty| self.resolve_const_ty(ty)).collect();
+        while let Some(ty) = todo.pop() {
+            match ty {
+                Ty::Array(element, _) => todo.push(*element),
+                Ty::Struct(id) if seen.insert(id) => {
+                    let def = &self.structs[id as usize];
+                    if def.base.is_some() && self.known_size_align(ty, 0).is_some_and(|layout| layout != (def.size, def.align)) {
+                        return true;
+                    }
+                    todo.extend(def.fields.iter().map(|f| f.1));
+                    todo.extend(def.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.1)));
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn relayout_instances(&mut self) {
         // An instance reached through a pointer can precede the layout of
         // its argument. In reverse order a size change can propagate just
@@ -23234,6 +23292,7 @@ impl Program {
                     continue;
                 }
                 let b = &self.structs[base as usize];
+                if !b.laid { continue; }
                 if b.is_enum {
                     let mut vs = vec![];
                     for v in &b.variants {
@@ -23268,7 +23327,7 @@ impl Program {
             //  `enum ItemKind { Const(String, Option<Ty>, ..) }` when Option<Ty> was made before Ty)
             for id in 0..self.structs.len() {
                 let b = &self.structs[id];
-                if b.base.is_some() || !b.generics.is_empty() || b.name.starts_with('#') {
+                if !b.laid || b.base.is_some() || !b.generics.is_empty() || b.name.starts_with('#') {
                     continue;
                 }
                 if b.is_enum {
@@ -27600,6 +27659,7 @@ impl Program {
             .collect();
         let mut visited_bases = HashSet::default();
         let mut visited_aliases = HashSet::default();
+        let mut layout_queries = Vec::new();
         while let Some((t, gs, alias_depth)) = todo.pop() {
             match t {
                 // A concrete projection held by value needs its normalized layout
@@ -27701,6 +27761,7 @@ impl Program {
                     if let ArrLen::Const(text) = &len {
                         let mut deps = vec![];
                         self.size_of_deps(text, 0, &mut deps);
+                        layout_queries.extend(deps.iter().cloned());
                         todo.extend(deps.into_iter().map(|d| (d, gs.clone(), alias_depth)));
                     }
                     todo.push((*e, gs, alias_depth))
@@ -27708,10 +27769,18 @@ impl Program {
                 TySyn::ConstExpr(text) => {
                     let mut deps = vec![];
                     self.size_of_deps(&text, 0, &mut deps);
+                    layout_queries.extend(deps.iter().cloned());
                     todo.extend(deps.into_iter().map(|d| (d, gs.clone(), alias_depth)));
                 }
                 _ => {}
             }
+        }
+        // A generic definition can mention a concrete instance before
+        // its base has fields. Once the by-value dependencies are laid
+        // out, refresh such instances and their wrappers before an array
+        // length permanently records the result of size_of or align_of.
+        if !layout_queries.is_empty() && self.stale_layout_query(&layout_queries) {
+            self.relayout_instances();
         }
         let edition = self.edition_of_item(*ii, self.edition);
         let res = |this: &Program, fs: &[(String, TySyn)], variant: Option<&str>| -> R<Vec<(String, Ty)>> {

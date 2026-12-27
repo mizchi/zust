@@ -3016,6 +3016,50 @@ impl TraitDb {
         choice
     }
 
+    /// A blanket conversion can forward its receiver to a callback bound
+    /// on a concrete destination, e.g. O: ConvertFrom<F, Marker>.
+    pub fn forwarded_closure_hint(&self, p: &Program, tr: &str, args: &[Ty], arity: usize) -> Option<(&'static [Ty], Option<Ty>)> {
+        if arity == 0 || args.is_empty() || self.nominal_callable_bounds.is_empty() { return None; }
+        let [outer] = self.clauses.get(tr)?.as_slice() else { return None };
+        let Ty::Param(receiver) = outer.self_ty? else { return None };
+        let head = outer.args.as_ref()?;
+        if !outer.exact || !outer.where_ok || head.len() != args.len() { return None; }
+        let mut known = vec![None; outer.n];
+        let hole = Ty::Param(crate::program::HOLE);
+        if !head.iter().zip(args).all(|(&formal, &ty)| ty == hole || p.match_ty_exact(formal, ty, &mut known)) {
+            return None;
+        }
+        let mut hint = None;
+        for pred in &outer.body {
+            let Some(bounds) = self.nominal_callable_bounds.get(&pred.tr) else { continue };
+            let actual = p.partial_subst(pred.ty, &known);
+            if p.has_param(actual) || p.names_placeholder(actual, 0) { continue; }
+            let supplied = pred.args.as_ref()?;
+            let index = supplied.iter().position(|&ty| ty == Ty::Param(receiver))?;
+            for clause in self.clauses.get(&pred.tr)? {
+                let Some(signatures) = bounds.get(&clause.item) else { continue };
+                let head = clause.args.as_ref()?;
+                if head.len() != supplied.len() { continue; }
+                let Some(&Ty::Param(argument)) = head.get(index) else { continue };
+                let mut sol = vec![None; clause.n];
+                if !p.match_ty_exact(clause.self_ty?, actual, &mut sol) { continue; }
+                if !head.iter().zip(supplied).all(|(&formal, &ty)| {
+                    let ty = p.partial_subst(ty, &known);
+                    p.has_param(ty) || p.match_ty_exact(formal, ty, &mut sol)
+                }) { continue; }
+                for &(slot, sig) in signatures {
+                    if slot != argument || sig.params.len() != arity { continue; }
+                    if !clause.where_ok || !clause.exact || hint.is_some() { return None; }
+                    let Ty::Fn(sig) = p.partial_subst(Ty::Fn(sig), &sol) else { return None };
+                    let concrete = |ty| !p.has_param(ty) && !p.names_placeholder(ty, 0);
+                    if !sig.params.iter().copied().all(concrete) { return None; }
+                    hint = Some((sig.params.as_slice(), concrete(sig.ret).then_some(sig.ret)));
+                }
+            }
+        }
+        hint
+    }
+
     /// A callable impl can fix the inputs while leaving the output to the closure body.
     pub fn closure_type_hint(&self, p: &Program, tr: &str, args: &[Ty]) -> Option<(&'static [Ty], Option<Ty>)> {
         let signature = self.partial_closure_signature(p, tr, args)?;
@@ -4410,10 +4454,19 @@ impl Cx<'_> {
             return Ans::Overflow;
         }
         let written_lifetimes = pred.raw.contains('\'');
-        if !written_lifetimes && matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce") && Some(pred.ty) == clause.self_ty
+        if !written_lifetimes && matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce")
             && pred.args.is_none() && pred.eqs_read && pred.eqs.is_empty()
         {
-            let Some(formal) = self.db.callable_signatures.get(&clause.item) else { return Ans::Overflow };
+            let formal = if Some(pred.ty) == clause.self_ty {
+                self.db.callable_signatures.get(&clause.item).copied()
+            } else {
+                self.db.nominal_callable_bounds.get(trait_name).and_then(|items| items.get(&clause.item)).and_then(|bounds| {
+                    let mut matching = bounds.iter().filter(|(i, _)| pred.ty == Ty::Param(*i));
+                    let (Some((_, signature)), None) = (matching.next(), matching.next()) else { return None };
+                    Some(*signature)
+                })
+            };
+            let Some(formal) = formal else { return Ans::Overflow };
             let inferred;
             let (params, ret) = match subject {
                 Ty::Fn(actual) if actual.implements_call_traits() => (actual.params.as_slice(), actual.ret),
@@ -4701,6 +4754,22 @@ impl Cx<'_> {
                     bound.args = Some(actual.clone());
                     bound.eqs.clear();
                     let result = self.solve_pred(FUEL, &bound);
+                    // A function item or a closure cannot be converted to an unrelated
+                    // local type by the identity From impl. Keep any explicit impl.
+                    if result == Ans::Overflow && pred.tr == "From" && !self.db.user.contains("From")
+                        && let [source] = actual.as_slice()
+                        && matches!(subject, Ty::Struct(sid) if !self.p.is_prelude_struct(sid))
+                        && (matches!(source, Ty::Fn(_)) || matches!(source, Ty::Struct(sid) if self.p.is_closure(self.p.base_of(*sid))))
+                        && subject != *source
+                        && !self.p.impl_targs.get("From").into_iter().flatten().any(|(target, args, n)| {
+                            let mut bindings = vec![None; *n];
+                            self.p.match_ty(*target, subject, &mut bindings)
+                                && args.first().is_none_or(|&input| self.p.match_ty(input, *source, &mut bindings))
+                        })
+                    {
+                        excluded = true;
+                        break;
+                    }
                     if result == Ans::No {
                         excluded = true;
                         break;
@@ -5111,6 +5180,16 @@ impl Cx<'_> {
             _ => weak = true,
         }
         self.infer_projection_parameters(c, &mut sol);
+        // A concrete function pointer can rule out a receiver's Fn
+        // predicate even if another predicate on the impl is unknown.
+        if matches!(t, Ty::Fn(_)) && !weak
+            && self.db.callable_signatures.contains_key(&c.item)
+            && let Some(pred) = c.body.iter().find(|pred| Some(pred.ty) == c.self_ty
+                && matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce"))
+            && self.infer_builtin_bound(tr, c, pred, t, &mut sol) == Ans::No
+        {
+            return Ans::No;
+        }
         if self.norm_depth > 0 && self.search.region_free && args.is_none_or(<[Ty]>::is_empty)
             && self.future_projection_value(t, tr, "Ok").is_some()
         {

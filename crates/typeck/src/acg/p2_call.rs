@@ -16986,7 +16986,7 @@ impl Cx<'_> {
 
     /// A callable blanket impl can supply the closure's expected signature.
     #[cold]
-    fn trait_closure_hint(&self, sig: &FnSig, param: Ty, solution: &mut [Option<Ty>], arity: usize) -> Option<(Vec<Ty>, Option<Ty>)> {
+    fn trait_closure_hint(&self, sig: &FnSig, param: Ty, solution: &mut [Option<Ty>], arity: usize, wildcards: bool) -> Option<(Vec<Ty>, Option<Ty>)> {
         let Ty::Param(index) = param else { return None };
         let (_, bounds) = sig.generics.get(index as usize)?;
         let names: Vec<_> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
@@ -17009,6 +17009,11 @@ impl Cx<'_> {
                 }
                 let hint = self.prog.tdb.closure_type_hint(self.prog, &tr, &args)?;
                 inferred = Some(trial);
+                return Some(hint);
+            }
+            // Only supply an indirect signature for ignored arguments. A
+            // field access on an untyped parameter still needs an annotation.
+            if wildcards && let Some(hint) = self.prog.tdb.forwarded_closure_hint(self.prog, &tr, &args, arity) {
                 return Some(hint);
             }
             if args.iter().any(|&ty| self.prog.has_param(ty) || self.prog.names_placeholder(ty, 0)) { return None; }
@@ -18525,7 +18530,7 @@ impl Cx<'_> {
                 if let Some(Ty::Fn(hint)) = result_hint.and_then(|result| self.projected_callable_hint(&sig0, pt, result)) {
                     // The projection fixes the signature without coercing a capturing closure to a fn pointer.
                     self.closure_hint = Some((hint.params.clone(), Some(hint.ret)));
-                } else if let Some(hint) = self.trait_closure_hint(&sig0, pt, &mut sol, inputs.len()) {
+                } else if let Some(hint) = self.trait_closure_hint(&sig0, pt, &mut sol, inputs.len(), inputs.iter().all(|(pat, _)| matches!(pat, Pat::Wild))) {
                     self.closure_hint = Some(hint);
                 } else if let Some(params) = self.async_fn_bound_inputs(&sig0, pt)
                     && params.len() == inputs.len()
@@ -24429,7 +24434,7 @@ impl Cx<'_> {
     /// more is solved, for a chain of them (`F: Fn() -> G, G: Fn() -> H, H: Fn() -> U`, closures that return closures)
     #[cold]
     #[inline(never)]
-    fn solve_from_fn_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
+    pub(super) fn solve_from_fn_bounds(&self, sig: &FnSig, sol: &mut [Option<Ty>]) {
         self.solve_callable_bounds(sig, sol, None);
     }
 

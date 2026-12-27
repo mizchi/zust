@@ -6665,6 +6665,18 @@ impl Cx<'_> {
         if !generics.is_empty() || self.prog.user_trait_methods(name).iter().any(|(_, by_ref)| by_ref.is_none()) {
             return false;
         }
+        // An inherent method taking a Copy receiver by value may return
+        // references held in the copy. Its result cannot borrow the slot
+        // that was read to call it. Keep those references via confined_as.
+        if keep_held && let Some(id) = self.prog.self_method_of(sid, name)
+            && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            && let sig = &self.prog.sigs[id as usize]
+            && sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none() && !sig.is_generic()
+            && sig.params.len() == args.len() + 1 && sig.params[0] == receiver
+            && is_proven_copy(self.prog, receiver)
+        {
+            return true;
+        }
         // A derived clone carries references held in the captured value,
         // independently of the borrow used to invoke Clone::clone. Keep the
         // captured local as a source via confined_as when it holds references.

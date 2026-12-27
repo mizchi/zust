@@ -1,0 +1,1 @@
+in static `TABLE`: constants of type `fn(u8)` are not supported
