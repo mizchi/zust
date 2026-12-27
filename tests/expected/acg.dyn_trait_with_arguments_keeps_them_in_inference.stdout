@@ -1,0 +1,36 @@
+4 4 9
+N(4) 9
+4 9
+9
+7
+1 9
+2 9
+9 1
+9 2
+16
+d [107, 44]
+0
+1
+0
+1
+0
+push P(1)
+push P(2)
+push P(3)
+pop Some(P(3))
+save P(3)
+pop Some(P(2))
+save P(2)
+pop Some(P(1))
+pop None
+<1><2><3>
+push P(1)
+push P(2)
+push P(3)
+pop Some(P(3))
+save P(3)
+pop Some(P(2))
+save P(2)
+pop Some(P(1))
+pop None
+d1<1>d2<2>d3<3>

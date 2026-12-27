@@ -23164,6 +23164,14 @@ impl Program {
         self.cow_sized_base == Some(self.base_of(sid))
     }
 
+    /// Whether t is std's Cow, in any of the prelude's representations of it
+    pub fn is_cow_type(&self, t: Ty) -> bool {
+        let Ty::Struct(sid) = t else { return false };
+        let base = self.base_of(sid);
+        matches!(self.structs[base as usize].name.as_str(), "Cow" | "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath" | "__CowOsStr")
+            && self.struct_item.get(base as usize).is_some_and(|&i| i >= self.std_items_from)
+    }
+
     /// The standard Cow variants have the same indexes in each representation.
     pub fn specialized_cow_variant(&self, constructor: u32, expected: Option<Ty>) -> Option<u32> {
         let Some(Ty::Struct(target)) = expected else { return None };
@@ -28909,6 +28917,34 @@ impl Program {
         self.index.get(&key).copied().into_iter().chain(self.overloads.get(&key).into_iter().flatten().copied()).filter(text).min()
     }
 
+    /// The declared result of an inherent method of a struct as a generic body writes it, `&R` of `Section<R>`'s
+    /// `reader(&self) -> &R`: the receiver's arguments in the signature's result
+    pub fn declared_inherent_result(&self, declared: Ty, method: &str, arity: usize) -> Option<Ty> {
+        let Ty::Struct(sid) = declared else { return None };
+        let id = self.self_method(sid, method)?;
+        let signature = &self.sigs[id as usize];
+        // (an `impl Trait` result is no type a body writes: its methods are the bounds', `Maker.make(&s).name()` (#144))
+        if !signature.has_self || signature.impl_trait.is_some() || signature.trait_of.is_some() || signature.params.len() != arity + 1
+            || self.opaque.contains(&id)
+        {
+            return None;
+        }
+        let mut args = vec![None; signature.generics.len()];
+        let self_ty = signature.self_ty?;
+        let matched = if self_ty == declared {
+            // An identical struct matches without visiting its arguments. Bind those
+            // arguments so the return type still carries the caller's projections.
+            self.structs[sid as usize].args.iter().all(|&arg| self.match_ty_exact(arg, arg, &mut args))
+        } else {
+            self.match_ty_exact(self_ty, declared, &mut args)
+        };
+        if !matched {
+            return None;
+        }
+        let args = args.into_iter().collect::<Option<Vec<_>>>()?;
+        Some(self.subst(signature.ret, &args))
+    }
+
     /// The method named name a method call on sid's type finds among its impls: one with `self`. An associated
     /// function without it is no method candidate (rustc's probe): `impl Wire for Vec<T> { fn get(r: &[u8]) -> Self }`
     /// does not hide the inherent `Vec::get(&self, i)` from `v.get(i)` (#207). None when every fn of the name lacks it.
@@ -29864,7 +29900,7 @@ impl Program {
         for n in [
             "__exr_fs_read", "__exr_fs_read_to_string", "__exr_fs_write", "__exr_env_args", "__exr_env_var", "__exr_env_set_var", "__exr_env_remove_var",
             "__exr_env_var_os", "__exr_env_split_paths", "__exr_fs_remove_file", "__exr_fs_rename", "__exr_path_new", "__exr_path_is_separator", "__exr_ptr_eq", "__exr_ptr_addr_eq",
-            "__core_ptr_swap",
+            "__core_ptr_swap", "__exr_env_args_os",
         ] {
             stack.extend(self.index.get(n).copied());
         }
@@ -33399,7 +33435,7 @@ impl Program {
                 ("str", "from_encoded_bytes_unchecked") if !self.index.contains_key("str::from_encoded_bytes_unchecked") => Some("__exr_os_from_bytes"),
                 // (`Self::from_encoded_bytes_unchecked(b)` in an impl for OsStr (clap_lex's OsStrExt): no struct's Self)
                 ("Self", "from_encoded_bytes_unchecked") if self_sid.is_none() => Some("__exr_os_from_bytes"),
-                ("env", "args_os") => Some("__exr_env_args"),
+                ("env", "args_os") => Some("__exr_env_args_os"),
                 // (not a program's own `ptr` type's or module's)
                 ("ptr", "addr_eq") if !self.index.contains_key("ptr::addr_eq") => Some("__exr_ptr_addr_eq"),
                 ("ptr", "eq") if !self.index.contains_key("ptr::eq") => Some("__exr_ptr_eq"),

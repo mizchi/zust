@@ -1,0 +1,18 @@
+Ok(Dw { a: Rd([2, 3]), b: Rd([3]) }) Ok(Dw { a: Rd([1, 2]), b: Rd([2]) })
+Dw { a: Rd([1, 2, 3]), b: Rd([2, 3]) } Dw { a: Rd([1, 2]), b: Rd([2]) }
+Ok(Dw { a: Rr { r: Es { s: [2, 3], e: L }, t: Map(1) }, b: Rr { r: Es { s: [3], e: L }, t: Map(1) } })
+Ok(Dw { a: Rr { r: Es { s: [1, 2], e: L }, t: Map(1) }, b: Rr { r: Es { s: [2], e: L }, t: Map(1) } })
+Ok(Dw { a: Rr { r: Es { s: [2, 3, 4], e: L }, t: Map(1) }, b: Rr { r: Es { s: [4], e: L }, t: Map(1) } })
+Some(["l"])
+Ok(None) Ok(Some("l"))
+Some(Dw { a: Rd([1, 2, 3]), b: Rd([8]) })
+Dwarf { a: Rd { r: Slice { s: [2, 3, 4], e: true }, m: [7, 8] }, b: Rd { r: Slice { s: [], e: true }, m: [7, 8] } } 4 64
+Dwarf { a: Rd { r: Slice { s: [3, 4], e: true }, m: [7, 8] }, b: Rd { r: Slice { s: [], e: true }, m: [7, 8] } } 4 64
+Dwarf { a: Rd { r: Slice { s: [2, 3, 4], e: true }, m: [7, 8] }, b: Rd { r: Slice { s: [], e: true }, m: [7, 8] } } 2 64
+true
+Dw { a: Es([]), b: Es([2, 3]) } 3
+Some(Pk { a: Es([]), b: Es([2, 3]), e: Es([]) }) 3
+[[], [2, 3], []] [None, Some([2, 3]), None] [0, 4, 4]
+Frame { f: Some(FnName { name: Es([2]), lang: Some(3) }), loc: None }
+Frame { f: Some(FnName { name: Es([1, 2]), lang: Some(3) }), loc: Some(Loc { file: Some("x"), line: 5 }) }
+Ok(Some(Frame { f: None, loc: Some(Loc { file: None, line: 2 }) }))

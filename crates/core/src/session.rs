@@ -21347,8 +21347,11 @@ impl<'a, 'b> Ambiguity<'a, 'b> {
         let mut out = vec![];
         let mut k = at + 1;
         while k < hi && self.t(k) != b"{" {
-            if matches!(self.t(k), b"(" | b"[" | b";") {
-                return out;
+            match self.t(k) {
+                b";" => return out,
+                // (a parameter's default, `enum File<'d, R = &'d [u8]> { A(R) }`)
+                b"(" | b"[" if self.close[k] != usize::MAX => k = self.close[k],
+                _ => {}
             }
             k += 1;
         }

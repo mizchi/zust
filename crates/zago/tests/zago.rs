@@ -114,6 +114,60 @@ pub fn meta(path: &str) -> String {
 }
 
 #[test]
+fn a_dependencys_width_constant_is_its_modules() {
+    let project = Scratch::new("width-constant");
+    project.write(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"app\", \"lib\"]\nresolver = \"2\"\n"),
+        ("app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nprinter = { path = \"../lib\" }\n"),
+        ("lib/Cargo.toml", "[package]\nname = \"printer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("lib/src/lib.rs", r#"
+#![no_std]
+#[macro_use]
+extern crate std;
+pub mod print {
+    use core::ffi::c_void;
+    use core::fmt;
+    const HEX_WIDTH: usize = 2 + 2 * core::mem::size_of::<usize>();
+    pub struct Frame<'a, 'b> {
+        pub fmt: &'a mut fmt::Formatter<'b>,
+        pub symbol: usize,
+    }
+    impl Frame<'_, '_> {
+        pub fn line(&mut self, ip: *mut c_void) -> fmt::Result {
+            if self.symbol == 0 {
+                write!(self.fmt, "{ip:HEX_WIDTH$?} - ")?;
+            } else {
+                write!(self.fmt, "{:1$}", "", HEX_WIDTH + 3)?;
+            }
+            self.symbol += 1;
+            Ok(())
+        }
+    }
+}
+"#),
+        ("app/src/main.rs", r#"
+use printer::print::Frame;
+struct Trace;
+impl std::fmt::Debug for Trace {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut frame = Frame { fmt, symbol: 0 };
+        frame.line(std::ptr::null_mut())?;
+        frame.line(std::ptr::null_mut())
+    }
+}
+fn main() { println!("{Trace:?}|"); }
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let args = ["run", "-p", "app"];
+    let (ok, expected, err) = cargo(&args, &manifest, &project.0.join("cargo"));
+    assert!(ok, "{err}");
+    let (ok, actual, err) = zago(&args, &manifest, &project.0.join("zust"));
+    assert!(ok, "{err}");
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn tokio_pinned_read_infers_callback_output_with_futures_io_present() {
     let project = Scratch::new("tokio-pinned-read");
     project.write(&[

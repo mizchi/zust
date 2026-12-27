@@ -11738,39 +11738,46 @@ fn rename_module_collisions_pass(
             }
             let lit = tok(k);
             let mut out: Vec<u8> = Vec::with_capacity(lit.len());
-            let (mut i, mut changed) = (0, false);
+            // (inside: between an argument's braces, where a name before a `$` is its width or precision,
+            // `{frame_ip:HEX_WIDTH$?}`)
+            let (mut i, mut changed, mut inside) = (0, false, false);
             while i < lit.len() {
-                if lit[i] == b'{' && lit.get(i + 1) == Some(&b'{') {
+                if !inside && lit[i..].starts_with(b"{{") {
                     out.extend_from_slice(b"{{");
                     i += 2;
                     continue;
                 }
-                if lit[i] == b'{' && lit.get(i + 1).is_some_and(|c| c.is_ascii_uppercase()) {
-                    let st = i + 1;
-                    let mut e = st;
+                if inside && (lit[i].is_ascii_alphabetic() || lit[i] == b'_') {
+                    let mut e = i;
                     while e < lit.len() && is_ident_cont(lit[e]) {
                         e += 1;
                     }
-                    if matches!(lit.get(e), Some(b'}') | Some(b':')) && interest.contains(&name_hash(&lit[st..e]))
-                        && !labels.contains(&&lit[st..e])
-                    {
+                    let name = &lit[i..e];
+                    let capture = match lit.get(e) {
+                        Some(b'}' | b':') => lit[i - 1] == b'{',
+                        end => end == Some(&b'$'),
+                    };
+                    let mut item = None;
+                    if capture && name[0].is_ascii_uppercase() && interest.contains(&name_hash(name)) && !labels.contains(&name) {
                         // (a block's import of the name first, the nearest, as for a name written as a path)
-                        let (sc, name) = (scope_of(k), &lit[st..e]);
+                        let sc = scope_of(k);
                         let local = local_value_block(name, k, sc);
                         let blk = block_imports_of(name).filter(|b| {
                             b.0 < k && k < b.1 && b.2 == name && b.4 == sc && b.5 & NS_VALUE != 0
                                 && local.is_none_or(|start| start < b.0)
                         }).max_by_key(|b| b.0).map(|b| b.3.clone());
-                        let nn = blk.or_else(|| if local.is_none() { names.lookup(sc, name, NS_VALUE) } else { None })
+                        item = blk.or_else(|| if local.is_none() { names.lookup(sc, name, NS_VALUE) } else { None })
                             .filter(|nn| !nn.contains(&b':'));
-                        if let Some(nn) = nn {
-                            out.push(b'{');
-                            out.extend_from_slice(&nn);
-                            changed = true;
-                            i = e;
-                            continue;
-                        }
                     }
+                    changed |= item.is_some();
+                    out.extend_from_slice(item.as_deref().unwrap_or(name));
+                    i = e;
+                    continue;
+                }
+                match lit[i] {
+                    b'{' => inside = true,
+                    b'}' => inside = false,
+                    _ => {}
                 }
                 out.push(lit[i]);
                 i += 1;

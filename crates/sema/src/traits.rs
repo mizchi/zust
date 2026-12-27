@@ -114,6 +114,9 @@ pub struct Clause {
     pub n: usize,
     /// the self type (None: not resolved, any type)
     pub self_ty: Option<Ty>,
+    /// self_ty is None for a Cow whose representation its parameter decides (`impl Tr for Cow<'_, B>`): the impl is for
+    /// a Cow, so for no other type
+    pub cow_self: bool,
     /// the trait's arguments (None: not resolved, any)
     pub args: Option<Vec<Ty>>,
     pub body: Vec<Pred>,
@@ -1141,7 +1144,9 @@ impl TraitDb {
             // is substituted. Do not reject a match using the unresolved head.
             let mut self_ty = self_ty;
             let mut args = args;
+            let mut cow_self = false;
             if self_ty.is_some_and(|t| specializes_representation(p, t, 0)) {
+                cow_self = self_ty.is_some_and(|t| p.is_cow_type(t));
                 self_ty = None;
                 exact = false;
             }
@@ -1175,7 +1180,7 @@ impl TraitDb {
                 }
                 _ => false,
             };
-            let mut clause = Clause { n: gn.len(), self_ty, args, body, item: ii, exact, loose,
+            let mut clause = Clause { n: gn.len(), self_ty, cow_self, args, body, item: ii, exact, loose,
                 where_ok: !future_binding && s.where_types.is_empty(), assocs, alias, head, direct_self_regions, maybe_unsized };
             if let Some(static_parameters) = future_static {
                 // These clauses are used only to normalize the shape of Future::Output.
@@ -1624,7 +1629,7 @@ impl TraitDb {
             return;
         }
         self.projected_subject_traits.insert(tr.to_string());
-        let clause = Clause { n, self_ty: Some(self_ty), args: Some(vec![]), body, item, exact: true, loose: false,
+        let clause = Clause { n, self_ty: Some(self_ty), cow_self: false, args: Some(vec![]), body, item, exact: true, loose: false,
             where_ok: true, assocs: vec![], alias: None, head: None, direct_self_regions: false, maybe_unsized: 0 };
         self.std_impl_wheres.entry(tr.to_string()).or_default().push(clause);
     }
@@ -5769,7 +5774,14 @@ impl Cx<'_> {
         for c in candidates {
             let Some(&(_, v)) = c.assocs.iter().find(|a| a.0 == name).map(|a| a) else { continue };
             let mut sol: Vec<Option<Ty>> = vec![None; c.n];
-            let Some(st) = c.self_ty else { return None };
+            let Some(st) = c.self_ty else {
+                // (an impl for a Cow is not for another type: proptest's `impl Arbitrary for Cow<'static, B>` says
+                // nothing about `<usize as Arbitrary>::Parameters`)
+                if c.cow_self && !self.p.is_cow_type(t) {
+                    continue;
+                }
+                return None;
+            };
             if !mtch(self.p, st, t, &mut sol, false, 0) {
                 continue;
             }

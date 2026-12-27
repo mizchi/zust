@@ -302,7 +302,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             | "SkipWhile" | "PreludeScan" | "Inspect" | "MapWhile" | "IoBytes" | "__IoTake" | "IoLines" | "IoRepeat" | "FlatMap" | "Flatten" | "Cloned" | "Windows" | "Chunks" | "ChunksExact" | "ChunksMut" | "ChunksExactMut" | "RChunks" | "RChunksExact" | "RChunksMut" | "RChunksExactMut" | "Iter" | "IterMut" | "MaybeUninit"
             | "HashSet" | "SetIntoIter" | "BTreeMap" | "BTreeSet" | "__BtE" | "__BtOccupiedE" | "__BtVacantE" | "__BtIntoKeys" | "__BtIntoValues" | "__BtProjection" | "Entry" | "OccupiedEntry" | "VacantEntry" | "BtIter" | "BtIterMut"
             | "BtIntoIter" | "VecDeque" | "DqIter" | "DqIterMut" | "DqIntoIter" | "f64" | "f32" | "ParseFloatError" | "Backtrace" | "ParseBoolError" | "ParseCharError" | "__CharErrorKind" | "TryReserveError" | "__TryReserveErrorKind" | "Location" | "PanicHookInfo" | "i128" | "u128" | "FromUtf8Error" | "FromUtf16Error" | "Utf8Error" | "Utf8Chunks" | "Utf8Chunk" | "Rc" | "Arc" | "__AllocBox" | "__AllocOwner" | "ManuallyDrop" | "Pin" | "NonNull" | "UnsafeCell" | "RefCell" | "Ref" | "RefMut" | "BorrowError" | "BorrowMutError" | "Cell" | "Scope" | "ScopedJoinHandle" | "JoinHandle" | "__Sndr" | "__SyncSndr" | "__Rcvr__" | "__RecvIter" | "AtomicUsize" | "AtomicIsize" | "AtomicU8" | "AtomicU16" | "AtomicU32" | "AtomicU64" | "AtomicI8" | "AtomicI16" | "AtomicI32" | "AtomicI64" | "AtomicBool" | "OnceLock" | "OnceCell" | "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard" | "SystemTime" | "SystemTimeError" | "Bound" | "Arguments" | "RangeFrom" | "TryFromIntError" | "TryFromCharError" | "TryFromSliceError" | "Stdin" | "StdinLock" | "StdinLines" | "__ExrStdinBuffer" | "Stdout" | "StdoutLock" | "Stderr" | "StderrLock"
-            | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__StrError" | "Args" | "DefaultHasher" | "SipHasher" | "BuildHasherDefault" | "VarError"
+            | "BufWriter" | "BufReader" | "Cursor" | "IoError" | "IoSlice" | "IoSliceMut" | "__StrError" | "Args" | "ArgsOs" | "DefaultHasher" | "SipHasher" | "BuildHasherDefault" | "VarError"
             | "PathBuf" | "__PathExt" | "__AsPathStr" | "Command" | "CommandArgs" | "__ExitStatus" | "Cow" | "__CowStr" | "__CowSized"
             | "Ancestors" | "Component" | "Components" | "PrefixComponent" | "__PathIter" | "StripPrefixError" | "JoinPathsError" | "EscapeAscii"
             | "__Stdio" | "__Child" | "__ChildStdin" | "__ChildStdout" | "__ChildStderr" | "__RcWeak" | "__ArcWeak"
@@ -324,7 +324,7 @@ fn prelude_impl_owner<'a>(src: &'a str, idents: &[(u32, u32)]) -> Option<&'a str
             // only with them, not with every program that writes `fmt` or `new`)
             "CommandEnvs" | "DebugList" | "DebugMap" | "DebugSet" | "DropGuard" | "EscapeAscii" | "FromFn" | "FromVecWithNulError"
             | "GetDisjointMutError" | "IntoInnerError" | "IntoStringError" | "JoinPathsError" | "LineWriter" | "NumBuffer"
-            | "TrySendError" | "Vars" | "WriterPanicked" | "__FromBytesWithNulErrorKind" | "__FsTryLockError" | "__IoEmpty" | "ErrorKind"
+            | "TrySendError" | "Vars" | "VarsOs" | "WriterPanicked" | "__FromBytesWithNulErrorKind" | "__FsTryLockError" | "__IoEmpty" | "ErrorKind"
             | "__IterOnceWith" | "__ProcOutput" | "c_void" | "Context" => Some(w),
             // (and their Debug / Display / Error / io impls: not with every program that formats or reads)
             "AllocError" | "__IoChain" | "__DbgPathList" | "__IterRepeatWith" => Some(w),

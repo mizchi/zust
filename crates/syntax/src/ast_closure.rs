@@ -1806,6 +1806,12 @@ pub fn call_arg_uses_only(c: &Expr, n: &str) -> Option<Vec<(String, usize, usize
     (ok && !calls.is_empty()).then_some(calls)
 }
 
+/// Whether closure c's parameters or its body bind n (a variable or an item)
+pub fn closure_binds(c: &Expr, n: &str) -> bool {
+    let Expr::Closure(_, ps, _, body, _) = c else { return true };
+    ps.iter().any(|(p, _)| pat_binds_name(p, n)) || binds_name_or_item(body, n, 0, true)
+}
+
 fn call_arg_walk(e: &Expr, n: &str, ok: &mut bool, calls: &mut Vec<(String, usize, usize)>, d: u32) {
     if !*ok {
         return;
@@ -2064,6 +2070,9 @@ pub enum CaptureBorrow {
     ValueArgument(usize),
     Comparison,
     Callee,
+    /// A nested closure (the expression asked about), whose uses count as the outer closure's own: one the outer
+    /// closure's result cannot hold
+    Nested,
 }
 
 /// A capture is read by value or borrowed by a call that cannot retain the borrow.
@@ -2228,6 +2237,13 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
                     *ok = false;
                 }
             }
+        }
+        // (`|id| id.name().and_then(|name| object.section(name)).unwrap_or(&[])`: the nested closure ends with the
+        // call)
+        Expr::Closure(false, params, _, body, _) if !params.iter().any(|(pat, _)| pat_binds_name(pat, n))
+            && !binds_name(body, n, 0) && !let_ref_of(body, n, fs, 0) && short_borrow(e, CaptureBorrow::Nested) =>
+        {
+            value_walk(body, n, fs, by_value, short_borrow, ok, seen, d + 1);
         }
         Expr::Closure(_, params, _, body, _) if by_value
             && !params.iter().any(|(pat, _)| pat_binds_name(pat, n))

@@ -1,0 +1,1 @@
+5:6: lifetime may not live long enough (`'a` must outlive `'b`)

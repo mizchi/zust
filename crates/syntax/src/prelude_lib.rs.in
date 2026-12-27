@@ -11715,6 +11715,9 @@ impl Iterator for Args {
             None
         }
     }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.v.len() - self.i, Some(self.v.len() - self.i))
+    }
 }
 
 impl Args {
@@ -11723,9 +11726,63 @@ impl Args {
     }
 }
 
-// (std::env::ArgsOs, by its name where a glob import gives it (`use std::env::*;` beside `ArgsOs`, proptest): an
-// OsString is a String here, so `env::args_os()`'s iterator is Args)
-pub type ArgsOs = Args;
+impl DoubleEndedIterator for Args {
+    fn next_back(&mut self) -> Option<String> {
+        if self.i < self.v.len() { self.v.pop() } else { None }
+    }
+}
+
+impl ExactSizeIterator for Args {
+    fn len(&self) -> usize {
+        self.v.len() - self.i
+    }
+}
+
+// (std::env::ArgsOs, what `env::args_os()` gives: a type of its own beside Args (proptest implements a trait for
+// both). An OsString is a String here)
+pub struct ArgsOs {
+    __ao_inner: Args,
+}
+
+impl Iterator for ArgsOs {
+    type Item = String;
+    fn next(&mut self) -> Option<String> {
+        self.__ao_inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.__ao_inner.size_hint()
+    }
+}
+
+impl ArgsOs {
+    pub fn len(&self) -> usize {
+        self.__ao_inner.v.len() - self.__ao_inner.i
+    }
+}
+
+impl DoubleEndedIterator for ArgsOs {
+    fn next_back(&mut self) -> Option<String> {
+        let a = &mut self.__ao_inner;
+        if a.i < a.v.len() { a.v.pop() } else { None }
+    }
+}
+
+impl ExactSizeIterator for ArgsOs {
+    fn len(&self) -> usize {
+        self.__ao_inner.v.len() - self.__ao_inner.i
+    }
+}
+
+impl Debug for ArgsOs {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        let a = &self.__ao_inner;
+        f.debug_struct("\x41rgsOs").field("inner", &&a.v[a.i..]).finish()
+    }
+}
+
+pub fn __exr_env_args_os() -> ArgsOs {
+    ArgsOs { __ao_inner: __exr_env_args() }
+}
 
 pub fn __exr_env_args() -> Args {
     let mut v: Vec<String> = Vec::new();
@@ -14424,7 +14481,7 @@ pub trait __PathExt {
     fn extension(&self) -> Option<&str>;
     fn parent(&self) -> Option<&str>;
     fn ancestors(&self) -> Ancestors<'_>;
-    fn with_extension(&self, e: &str) -> PathBuf;
+    fn with_extension<S: __AsPathStr>(&self, e: S) -> PathBuf;
     fn with_file_name<S: __AsPathStr>(&self, name: S) -> PathBuf;
     fn to_string_lossy(&self) -> Cow<'_, str>;
     fn to_str(&self) -> Option<&str>;
@@ -14503,7 +14560,7 @@ impl __PathExt for str {
     fn ancestors(&self) -> Ancestors<'_> {
         Ancestors { path: Some(self) }
     }
-    fn with_extension(&self, e: &str) -> PathBuf {
+    fn with_extension<S: __AsPathStr>(&self, e: S) -> PathBuf {
         let mut b = PathBuf { s: String::from(self) };
         b.set_extension(e);
         b
@@ -14601,7 +14658,8 @@ impl PathBuf {
         }
         self.push(name.__as_path_str());
     }
-    pub fn set_extension(&mut self, e: &str) -> bool {
+    pub fn set_extension<S: __AsPathStr>(&mut self, e: S) -> bool {
+        let e = e.__as_path_str();
         let Some(stem) = __PathExt::file_stem(self.s.as_str()) else { return false };
         let end = stem.as_ptr() as usize - self.s.as_str().as_ptr() as usize + stem.len();
         self.s.truncate(end);
@@ -14971,7 +15029,26 @@ pub fn __vros<K>(key: K) -> Option<OsString> {
     __exr_env_var_os(key)
 }
 
-pub type VarsOs = IntoIter<(OsString, OsString)>;
+// (std::env::VarsOs: a type of its own, not vec's IntoIter (proptest implements a trait for both))
+pub struct VarsOs {
+    __vs_inner: IntoIter<(OsString, OsString)>,
+}
+
+impl Iterator for VarsOs {
+    type Item = (OsString, OsString);
+    fn next(&mut self) -> Option<(OsString, OsString)> {
+        self.__vs_inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.__vs_inner.size_hint()
+    }
+}
+
+impl Debug for VarsOs {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x56arsOs").field("inner", &self.__vs_inner.as_slice()).finish()
+    }
+}
 
 pub fn __vrsos() -> VarsOs {
     let mut entries: Vec<(OsString, OsString)> = Vec::new();
@@ -14998,7 +15075,7 @@ pub fn __vrsos() -> VarsOs {
         }
     }
     __exr_unlock(lock);
-    entries.into_iter()
+    VarsOs { __vs_inner: entries.into_iter() }
 }
 
 // `env::split_paths(&path)`: `:` で区切った PathBuf の列
@@ -41056,13 +41133,13 @@ impl Iterator for Vars {
 
 impl Debug for Vars {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
-        f.debug_struct("\x56ars").finish_non_exhaustive()
+        f.debug_struct("\x56ars").field("inner", &self.__vs_inner.as_slice()).finish()
     }
 }
 
 // `env::vars()`: the environment's pairs (std panics on one that is not Unicode; the prelude's are as read)
 pub fn __core_vars() -> Vars {
-    Vars { __vs_inner: __vrsos() }
+    Vars { __vs_inner: __vrsos().__vs_inner }
 }
 
 // `env::home_dir()`: $HOME, or else the user's entry in /etc/passwd (std asks getpwuid_r)

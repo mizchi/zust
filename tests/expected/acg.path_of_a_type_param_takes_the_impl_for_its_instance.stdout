@@ -1,0 +1,4 @@
+OptS(9, Just(7))
+OptS(1, OptS(2, Just(7)))
+Just(None)
+OptS(3, Just(7))

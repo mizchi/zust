@@ -6351,12 +6351,19 @@ fn summarize_type_alias(sm: &mut Summary, n: &String, g: &Generics, t: &PTy) -> 
     // `Opts<'static, ()>`, not of an elided region (zip's `type SimpleFileOptions = FileOptions<'static, 'static, ()>`
     // returned by `fn options(&self)`))
     let static_adt = g.params.is_empty() && matches!(t, PTy::Path(..)) && !named.is_empty() && named.iter().all(|l| l == "'static");
-    if (g.params.is_empty() && crate::regions::has_fn_ptr(t, 0)) || (lt_only && crate::regions::has_dyn_or_fn_ptr(t, 0))
-        || owned_object || reference_alias || static_adt
-    {
+    let recorded = (g.params.is_empty() && crate::regions::has_fn_ptr(t, 0)) || (lt_only && crate::regions::has_dyn_or_fn_ptr(t, 0))
+        || owned_object || reference_alias || static_adt;
+    if recorded || lt_only {
         let mut s = crate::regions::Slots::new(g, None, &[]);
         let mut codes = vec![];
         s.slots(t, false, &mut codes);
+        // (and of one that names a lifetime twice, or in another order: a use's lifetimes are not the regions of the
+        // type then (addr2line's `type LoaderReader<'a> = RelocateReader<EndianSlice<'a, _>, &'a
+        // LoaderRelocationMap>`))
+        let as_written = || codes.iter().filter(|&&c| c != crate::types::R_ELIDED_ADT).copied().eq(0..own.len().min(255) as u8);
+        if !recorded && as_written() {
+            return Ok(());
+        }
         let eligible = if owned_object && codes.contains(&crate::types::R_DYN_DEFAULT) {
             // The alias provides a default, but the concrete owner still decides it.
             codes.iter().all(|&c| matches!(c, crate::types::R_DYN_DEFAULT | crate::types::R_ELIDED_ADT))

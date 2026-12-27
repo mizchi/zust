@@ -5,9 +5,10 @@ use crate::penc::{PEnc, PRd};
 
 impl PEnc for Clause {
     fn penc(&self, w: &mut Vec<u8>) {
-        let Clause { n, self_ty, args, body, item, exact, loose, where_ok, assocs, alias, head, direct_self_regions, maybe_unsized } = self;
+        let Clause { n, self_ty, cow_self, args, body, item, exact, loose, where_ok, assocs, alias, head, direct_self_regions, maybe_unsized } = self;
         PEnc::penc(n, w);
         PEnc::penc(self_ty, w);
+        PEnc::penc(cow_self, w);
         PEnc::penc(args, w);
         PEnc::penc(body, w);
         PEnc::penc(item, w);
@@ -21,7 +22,7 @@ impl PEnc for Clause {
         PEnc::penc(maybe_unsized, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(Clause { n: PEnc::pdec(r)?, self_ty: PEnc::pdec(r)?, args: PEnc::pdec(r)?, body: PEnc::pdec(r)?, item: PEnc::pdec(r)?, exact: PEnc::pdec(r)?, loose: PEnc::pdec(r)?, where_ok: PEnc::pdec(r)?, assocs: PEnc::pdec(r)?, alias: PEnc::pdec(r)?, head: PEnc::pdec(r)?, direct_self_regions: PEnc::pdec(r)?, maybe_unsized: PEnc::pdec(r)? })
+        Some(Clause { n: PEnc::pdec(r)?, self_ty: PEnc::pdec(r)?, cow_self: PEnc::pdec(r)?, args: PEnc::pdec(r)?, body: PEnc::pdec(r)?, item: PEnc::pdec(r)?, exact: PEnc::pdec(r)?, loose: PEnc::pdec(r)?, where_ok: PEnc::pdec(r)?, assocs: PEnc::pdec(r)?, alias: PEnc::pdec(r)?, head: PEnc::pdec(r)?, direct_self_regions: PEnc::pdec(r)?, maybe_unsized: PEnc::pdec(r)? })
     }
 }
 

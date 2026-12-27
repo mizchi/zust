@@ -3060,6 +3060,26 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// Whether variable v is an instance, or a reference to one, with an integer literal's variable among its type
+    /// arguments, at most 4 levels in
+    fn holds_int_lit(&mut self, v: u32, depth: u32) -> bool {
+        let r = self.find(v);
+        match self.shape[r as usize] {
+            None => depth > 0 && self.int_lit.get(r as usize).copied().unwrap_or(false),
+            Some(Shape::Ref(_, inner)) if depth < 4 => self.holds_int_lit(inner, depth + 1),
+            Some(Shape::Adt(_, st, len)) if depth < 4 => {
+                for i in st..st + len {
+                    let a = self.adt_args[i as usize];
+                    if self.holds_int_lit(a, depth + 1) {
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     #[cold]
     #[inline(never)]
     fn int_lit_by_impl_cold(&mut self, recv: u32, base: u32, st: u32, len: u32, tr: &str, depth: u32) {
@@ -3254,6 +3274,32 @@ impl<'p> Solver<'p> {
         })
     }
 
+    /// A trait object type `s` with its type parameters in the trait's arguments (dyn_args), with what the variables of
+    /// those became, once each is known
+    #[cold]
+    fn resolve_dyn_args(&mut self, r: u32, s: &'static String) -> Option<Ty> {
+        let (start, n) = (0..self.dyn_args.len()).find_map(|i| {
+            let (object, start, n) = self.dyn_args[i];
+            (self.find(object) == r).then_some((start, n))
+        })?;
+        let (_, args) = crate::ast_summary::bound_args(crate::types::dyn_autos(s).0)?;
+        if args.len() != n as usize {
+            return None;
+        }
+        let mut sol = vec![None; 256];
+        for (j, arg) in args.iter().enumerate() {
+            let pattern = self.prog.resolve_g(arg, &[]).ok()?;
+            if self.prog.has_param(pattern) {
+                let actual = self.resolve(self.adt_args[start as usize + j])?;
+                if self.prog.has_param(actual) || !self.prog.match_ty(pattern, actual, &mut sol) {
+                    return None;
+                }
+            }
+        }
+        let object = self.prog.partial_subst(Ty::Dyn(s), &sol);
+        (!self.prog.has_param(object)).then_some(object)
+    }
+
     fn resolve0(&mut self, v: u32) -> Option<Ty> {
         let r = self.find(v);
         match self.shape[r as usize] {
@@ -3265,6 +3311,7 @@ impl<'p> Solver<'p> {
                 let output = self.prog.dyn_src(ret, "")?;
                 Some(Ty::Dyn(crate::types::intern_str(&format!("{inputs}-> {output}{}", &s[principal.len()..]))))
             }
+            Some(Shape::Known(t @ Ty::Dyn(s))) if !self.dyn_args.is_empty() && self.prog.has_param(t) => Some(self.resolve_dyn_args(r, s).unwrap_or(t)),
             Some(Shape::Known(t)) => Some(t),
             Some(Shape::Ref(m, i)) => Some(Ty::Ref(m, intern(self.resolve(i)?))),
             Some(Shape::Bx(i)) => Some(Ty::Box(intern(self.resolve(i)?))),
@@ -3421,6 +3468,27 @@ impl<'p> Solver<'p> {
         let Some(Ty::Struct(st)) = self.prog.sigs[d as usize].self_ty else { return None };
         self.prog.structs[st as usize].args.iter().position(|&a| a == Ty::Param(i))
     }
+    /// The target of a Deref impl's `deref` (d) that is a struct naming the impl's parameters, for the receiver's type
+    /// arguments vars: `Ctx<'a, W>` of `impl<'a, W> Deref for Guard<'a, '_, W>` (cpp_demangle), also behind a reference
+    /// (`type Target = &'a Unit<R>` of gimli's UnitRef)
+    fn deref_struct_target(&mut self, d: u32, mut target: Ty, vars: &[u32]) -> Option<u32> {
+        while let Ty::Ref(_, inner) = target {
+            target = *inner;
+        }
+        let sig = &self.prog.sigs[d as usize];
+        let (Some(Ty::Struct(st)), Ty::Struct(_)) = (sig.self_ty, target) else { return None };
+        if self.prog.mentions_assoc(target) {
+            return None;
+        }
+        let mut params = vec![None; sig.generics.len()];
+        for (arg, &v) in self.prog.structs[st as usize].args.iter().zip(vars) {
+            if let Ty::Param(i) = arg && let Some(slot) = params.get_mut(*i as usize) {
+                slot.get_or_insert(v);
+            }
+        }
+        Some(self.known_g(target, &mut params))
+    }
+
     /// 自動 deref しながらフィールドの型を引く
     pub(crate) fn field(&mut self, base: u32, name: &str) -> (u32, Option<crate::program::PathNesting>) {
         self.field_at(base, name, 0)
@@ -3451,6 +3519,10 @@ impl<'p> Solver<'p> {
                     let k = vars[self.deref_arg(d, *i).unwrap_or(0)];
                     self.field_at(k, name, depth + 1)
                 }
+                Some((d, Ty::Ref(_, t))) if depth < 128 && *t != Ty::Struct(sid) => match self.deref_struct_target(d, *t, &vars) {
+                    Some(k) => self.field_at(k, name, depth + 1),
+                    None => (self.var(), None),
+                },
                 _ => (self.var(), None),
             },
         }
@@ -3713,8 +3785,9 @@ impl<'p> Solver<'p> {
             }
             Ty::Dyn(s) if self.prog.has_param(t) => {
                 // The receiver can already determine a callback type in
-                // a later call, e.g. Promise<E>::catch(&Callback<dyn FnMut(E)>).
-                if s.contains('(') && pv.iter().any(Option::is_some) {
+                // a later call, e.g. Promise<E>::catch(&Callback<dyn FnMut(E)>), or a
+                // field's object, `Vec<&'a dyn Inner<'a, W>>` read from a `Ctx<'a, String>`.
+                if pv.iter().any(Option::is_some) {
                     let args: Vec<_> = pv.iter().map(|v| v.and_then(|i| self.resolve(i))).collect();
                     let concrete = self.prog.partial_subst(t, &args);
                     if !self.prog.has_param(concrete) {
@@ -3796,7 +3869,20 @@ impl<'p> Solver<'p> {
             else {
                 return;
             };
-            if gtr != otr || oargs.len() != n as usize {
+            if gtr != otr {
+                // (an object coerced to its supertrait's, `&dyn Sub` of `trait Sub: Get<i32>` for a `&dyn Get<T>`: T is
+                // the argument the supertrait is written with)
+                let known = self.prog.object_trait_reference(Ty::Dyn(os), os, &gtr);
+                if let Ok(Some((args, _))) = known && args.len() == n as usize {
+                    for (j, t) in args.into_iter().enumerate().filter(|&(_, t)| !self.prog.has_param(t)) {
+                        let k = self.known(t);
+                        let p = self.adt_args[st as usize + j];
+                        self.unify(p, k);
+                    }
+                }
+                return;
+            }
+            if oargs.len() != n as usize {
                 return;
             }
             for (j, arg) in oargs.iter().enumerate() {
@@ -4224,7 +4310,7 @@ impl<'p> Solver<'p> {
     }
 
     /// x and y are a struct with an array tail and the same struct with a slice tail (`S<[T; N]>` and `S<[T]>`,
-    /// in either order): what a reference or a box to one coerces to one to the other
+    /// in either order), or objects of two traits: what a reference or a box to one coerces to one to the other
     pub fn unsize_pair(&mut self, x: u32, y: u32) -> bool {
         self.unsize_pair_d(x, y, 0)
     }
@@ -4270,7 +4356,13 @@ impl<'p> Solver<'p> {
                         || self.unsize_pair_d(p, q, depth + 1)
                 })
             }
-            _ => false,
+            // (two traits' objects: an object coerced to its supertrait's, `read(view)` of a `view: &dyn NumberView` for
+            // a `&dyn ReadValue<u32>`, leaves view's type)
+            _ => {
+                let principal = |object: &'static String| crate::types::dyn_autos(object).0.split('<').next().map(str::trim_end);
+                matches!((self.shape[x as usize], self.shape[y as usize]), (Some(Shape::Known(Ty::Dyn(a))), Some(Shape::Known(Ty::Dyn(b))))
+                    if a != b && principal(a) != principal(b))
+            }
         }
     }
 
@@ -4396,6 +4488,16 @@ impl<'p> Solver<'p> {
                         pending.push((v, tr, args));
                     }
                 }
+            }
+        }
+        // (a literal in the type that a closure's body gave a parameter after the call: the weights of the union
+        // `prop_flat_map(|x| (Just(x), TupleUnion::new(((1, Arc::new(a)), (1, Arc::new(b))))))` returns for its S:
+        // Strategy (proptest) take the integer type of the impl the type fits, as at a call that knows it
+        // (int_lit_by_bounds), not the i32 default that no impl is for)
+        for k in 0..pending.len() {
+            let (v, tr) = (pending[k].0, pending[k].1);
+            if self.holds_int_lit(v, 0) {
+                self.int_lit_by_impl(v, tr.path_tail().unwrap_or(tr), 0);
             }
         }
         // (until a pass picks none: each pass that picks one drops it, so at most as many passes as bounds)

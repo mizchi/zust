@@ -91,6 +91,9 @@ pub struct Rg {
     /// signature's codes give, `'_` for each region of `-> impl Trait + '_`): each value returned flows to it too
     pub opaque_tree: Option<RT>,
     pub began_late: bool,
+    /// A borrow error of a fn whose region check did not follow all of it, where the check decides what a copy out of
+    /// a type parameter's values holds (BorrowedContents::Parameter): the fn again, checked from its start
+    pub for_copies: bool,
     /// An error of the signature's well-formedness found at the start (rg_adt_bounds): reported at the fn
     pub early_err: Option<String>,
     pub rerun: bool,
@@ -589,6 +592,25 @@ fn holds_closure(prog: &Program, t: Ty, depth: u32) -> bool {
             Ty::Struct(sid) if is_closure(prog, sid) => captures(prog, sid).is_none_or(|(ts, moved)| ts.iter().enumerate().any(|(i, &c)| !moved.get(i).copied().unwrap_or(false) || count(prog, c, 0) != Some(0))),
             Ty::Struct(sid) => prog.structs[sid as usize].args.iter().any(|&a| holds_closure(prog, a, depth + 1)),
             Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Ptr(_, i) => holds_closure(prog, *i, depth + 1),
+            _ => false,
+        }
+}
+
+/// A value of type t may hold a closure: t is one, or a trait object, or has one in its fields or type arguments (one
+/// too deep to see through: as one that does)
+pub(crate) fn may_hold_closure(prog: &Program, t: Ty, depth: u32) -> bool {
+    depth >= 8
+        || match t {
+            Ty::Dyn(_) | Ty::Assoc(_) => true,
+            Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Ptr(_, i) => may_hold_closure(prog, *i, depth + 1),
+            Ty::Struct(sid) if is_closure(prog, sid) || prog.is_placeholder(sid) => true,
+            Ty::Struct(sid) => {
+                let base = &prog.structs[prog.base_of(sid) as usize];
+                prog.structs[sid as usize].args.iter().copied()
+                    .chain(base.fields.iter().map(|field| field.1))
+                    .chain(base.variants.iter().flat_map(|variant| variant.fields.iter().map(|field| field.1)))
+                    .any(|part| may_hold_closure(prog, part, depth + 1))
+            }
             _ => false,
         }
 }
@@ -1455,6 +1477,35 @@ pub(super) fn pinned_result_borrows_receiver(prog: &Program, sig: &crate::progra
     }
 }
 
+/// The regions of a value of type t, tree's first (count's order, taken off it), split into those of its type arguments
+/// u and the rest. Whether it has such an argument; None where a part's regions are not known by position (a closure)
+#[allow(clippy::too_many_arguments)]
+fn split_at(prog: &Program, t: Ty, u: Ty, tree: &mut &[u32], within: bool, inside: &mut Vec<u32>, outside: &mut Vec<u32>, depth: u32) -> Option<bool> {
+    let within = within || t == u;
+    let n = match t {
+        Ty::Ref(..) => 1,
+        Ty::Ptr(..) | Ty::Box(_) | Ty::Array(..) | Ty::Slice(_) => 0,
+        Ty::Struct(sid) if prog.closure_of_struct.contains_key(&prog.base_of(sid)) => return None,
+        Ty::Struct(sid) => lts_of(prog, prog.base_of(sid)),
+        // (a fn pointer's or an object's regions: not told apart)
+        _ => count(prog, t, depth)?,
+    };
+    let (own, rest) = tree.split_at_checked(n)?;
+    *tree = rest;
+    if within { &mut *inside } else { &mut *outside }.extend_from_slice(own);
+    let mut found = within;
+    let mut part = |x: Ty| {
+        found |= split_at(prog, x, u, tree, within, inside, outside, depth + 1)?;
+        Some(())
+    };
+    match t {
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => part(*i)?,
+        Ty::Struct(sid) => prog.structs[sid as usize].args.iter().try_for_each(|&a| part(a))?,
+        _ => {}
+    }
+    Some(found)
+}
+
 pub fn count(prog: &Program, t: Ty, depth: u32) -> Option<usize> {
     if depth > 24 {
         return None;
@@ -1494,6 +1545,22 @@ pub fn count(prog: &Program, t: Ty, depth: u32) -> Option<usize> {
         Ty::Assoc(_) => return None,
         _ => 0,
     })
+}
+
+/// The trait objects count sees in t whose text writes no lifetime (`Box<dyn Error>`)
+pub fn default_dyns(prog: &Program, t: Ty, depth: u32) -> usize {
+    let go = |t: Ty| default_dyns(prog, t, depth + 1);
+    match t {
+        _ if depth > 24 => 0,
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => go(*i),
+        Ty::Struct(sid) => {
+            let (sd, base, _) = adt(prog, sid);
+            if prog.closure_of_struct.contains_key(&base) { 0 } else { sd.args.iter().map(|&a| go(a)).sum() }
+        }
+        Ty::Dyn(n) => usize::from(!n.contains('\'')),
+        Ty::Fn(ft) => go(ft.ret) + ft.params.iter().map(|&p| go(p)).sum::<usize>(),
+        _ => 0,
+    }
 }
 
 /// count's region slots of t, in its order: whether each is of a fn pointer type's signature (its parameters' or its
@@ -2617,20 +2684,57 @@ impl RgSt {
     }
 
     pub fn holders(&self) -> Vec<(usize, Vec<Loc>)> {
+        // (the locals (the first 64) each variable is a region of the type of)
+        let locs: Vec<(Loc, &RT)> = self.locals.iter().map(|(&l, t)| (l, t)).take(64).collect();
+        let mut own = vec![0u64; self.n as usize + 1];
+        for (i, (_, tr)) in locs.iter().enumerate() {
+            for &v in tr.iter() {
+                if v != STATIC && let Some(o) = own.get_mut(v as usize) {
+                    *o |= 1 << i;
+                }
+            }
+        }
+        self.reached(&own).into_iter().map(|(p, m)| (p, (0..locs.len()).filter(|&i| m >> i & 1 == 1).map(|i| locs[i].0).collect())).collect()
+    }
+
+    /// The locals with a type argument u that hold a borrow only through regions of their type outside every such
+    /// argument, with the borrow (as in holders): `'abbrev` of a `Cursor<'abbrev, R>`, or the reference's own region of
+    /// a `&Attribute<R>`, for R's type
+    pub fn holders_outside(&self, prog: &Program, u: Ty, ty: impl Fn(Loc) -> Option<Ty>) -> Vec<(Loc, usize)> {
+        let mut locs: Vec<(Loc, Vec<u32>, Vec<u32>)> = vec![];
+        for (&l, tree) in &self.locals {
+            let (mut inside, mut outside) = (vec![], vec![]);
+            if locs.len() < 32 && let Some(t) = ty(l)
+                && split_at(prog, t, u, &mut tree.as_slice(), false, &mut inside, &mut outside, 0) == Some(true) && !outside.is_empty()
+            {
+                locs.push((l, inside, outside));
+            }
+        }
+        if locs.is_empty() {
+            return vec![];
+        }
+        let mut own = vec![0u64; self.n as usize + 1];
+        for (i, (_, inside, outside)) in locs.iter().enumerate() {
+            for (regions, bit) in [(inside, 2 * i), (outside, 2 * i + 1)] {
+                for &v in regions {
+                    if v != STATIC && let Some(o) = own.get_mut(v as usize) {
+                        *o |= 1 << bit;
+                    }
+                }
+            }
+        }
+        self.reached(&own).into_iter()
+            .flat_map(|(p, m)| locs.iter().enumerate().filter(move |(i, _)| m >> (2 * i) & 3 == 2).map(move |(_, l)| (l.0, p)))
+            .collect()
+    }
+
+    /// For each borrow whose region is known, the union of own over the variables its region outlives: what own gives
+    /// each variable by its number. Those with none left out
+    fn reached(&self, own: &[u64]) -> Vec<(usize, u64)> {
         if (self.reborrows.is_empty() && self.owned_borrows.is_empty()) || self.locals.is_empty() {
             return vec![];
         }
         let n = self.n as usize + 1;
-        // (the locals (the first 64) each variable is a region of the type of)
-        let locs: Vec<(Loc, &RT)> = self.locals.iter().map(|(&l, t)| (l, t)).take(64).collect();
-        let mut own = vec![0u64; n];
-        for (i, (_, tr)) in locs.iter().enumerate() {
-            for &v in tr.iter() {
-                if v != STATIC && (v as usize) < n {
-                    own[v as usize] |= 1 << i;
-                }
-            }
-        }
         // (not through a returned value's constraints, which hold at the return (Rg::forever): a reborrow returned is
         // not held by a parameter whose type names the region it is returned for)
         let keep = self.kept_edges();
@@ -2674,7 +2778,7 @@ impl RgSt {
                 }
             }
             if m != 0 {
-                out.push((p, (0..locs.len()).filter(|&i| m >> i & 1 == 1).map(|i| locs[i].0).collect()));
+                out.push((p, m));
             }
         }
         out
@@ -3750,6 +3854,15 @@ impl Cx<'_> {
                 Some(Stmt::Expr(t, false)) if matches!(strip(t), Expr::Path(..)) => self.rg.calls.get(&(strip(t) as *const Expr as usize)).cloned(),
                 _ => None,
             },
+            // (`x?` of an Option or a Result: the payload's part of x's)
+            Expr::Try(x, ..) => {
+                let (Ty::Struct(sid), tree) = self.rt_expr(x)? else { return None };
+                if !matches!(self.std_struct_name(sid), "Option" | "Result") {
+                    return None;
+                }
+                let (_, args) = self.rg.split_adt(self.prog, sid, &tree)?;
+                Some((*self.prog.structs[sid as usize].args.first()?, args.into_iter().next()??))
+            }
             // (a block's value (an `unsafe` one's too): its tail's, kept while the block's locals were in scope)
             Expr::Block(None, _, b) => match b.stmts.last() {
                 Some(Stmt::Expr(t, false)) => self.rt_expr(t),

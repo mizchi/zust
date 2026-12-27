@@ -1303,7 +1303,7 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "Builder" => (NO, &["Builder"]),
         "LazyCell" => (NO, &["LazyCell"]),
         "LazyLock" => (NO, &["LazyLock"]),
-        "Args" => (NO, &["Args", "ArgsOs"]),
+        "Args" => (NO, &["Args"]),
         "HmIter" => (&["hash_map"], &["Iter"]),
         "HmIterMut" => (&["hash_map"], &["IterMut"]),
         "HmKeys" => (&["hash_map"], &["Keys"]),
@@ -1347,7 +1347,7 @@ fn header_words_are(h: usize, words: &[&str]) -> bool {
 const SHADOWABLE: &[&str] = &[
     "Chain", "Entry", "OccupiedEntry", "VacantEntry", "Enumerate", "Filter", "FilterMap", "Map", "OptIter", "Scan", "Skip", "Take", "TakeWhile", "Zip",
     "Command", "Mutex", "VarError", "Rev", "StepBy", "Peekable", "Cloned", "Flatten", "FlatMap", "Inspect", "SkipWhile", "MapWhile",
-    "PathBuf", "Args", "BufWriter", "BufReader", "Sink", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "ChunksExactMut", "RChunks", "RChunksExact", "RChunksMut", "RChunksExactMut", "Duration", "ExitCode", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
+    "PathBuf", "Args", "ArgsOs", "Vars", "VarsOs", "BufWriter", "BufReader", "Sink", "Pin", "Windows", "Bytes", "MatchIndices", "MutexGuard", "Ref", "RefMut", "BorrowError", "BorrowMutError", "Chunks", "ChunksExactMut", "RChunks", "RChunksExact", "RChunksMut", "RChunksExactMut", "Duration", "ExitCode", "Fuse", "Empty", "RangeTo", "RangeToInclusive", "RangeFull",
     "AtomicPtr", "TryReserveError", "c_void", "Infallible", "Cycle", "Scope", "ScopedJoinHandle", "JoinHandle", "Builder", "AccessError", "SendError", "RecvError", "TryRecvError", "RecvTimeoutError", "Barrier", "BarrierWaitResult", "Chars", "EncodeUtf16", "Poll", "Waker", "RawWaker", "RawWakerVTable", "Context", "Future",
     "Wrapping", "Saturating", "NonZero", "NonZeroU8", "NonZeroU16", "NonZeroU32", "NonZeroU64", "NonZeroU128", "NonZeroUsize",
     "NonZeroI8", "NonZeroI16", "NonZeroI32", "NonZeroI64", "NonZeroI128", "NonZeroIsize",
@@ -5762,6 +5762,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if need.contains("__vrsos") || env_path && sc.has("vars_os") {
         need.insert("__vrsos");
+    }
+    if env_path && sc.has("args_os") {
+        need.extend(["__exr_env_args_os", "ArgsOs"]);
     }
     // A declarative macro can write the path as `std :: env :: set_var`.
     let env_mutation = (env_path || sc.has("env"))

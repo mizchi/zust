@@ -1915,6 +1915,9 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         };
         // (the region check, where the T: 'static of the types is required; run again forced as compile's other
         // instances are)
+        if cx.rg.for_copies && ok {
+            *rerun_out = true;
+        }
         if (recheck_static.is_some() || recheck_env) && ok && e.as_ref().is_none_or(|e| !kept(e)) {
             if cx.rg.rerun && !force_rg {
                 *rerun_out = true;
@@ -7228,7 +7231,7 @@ impl Cx<'_> {
                         self.gen_pending = Some((name.clone(), self.scopes.len(), t));
                     }
                     // (a value that is no type parameter's, `let s = W(x);`, for by_type: never_param)
-                    self.not_param_pending = (!self.env.params.is_empty() && !self.prog.multi_trait_methods.is_empty() && ann_ty.is_none()
+                    self.not_param_pending = (!self.env.params.is_empty() && !(self.prog.multi_trait_methods.is_empty() && self.prog.bound_inherent_methods.is_empty()) && ann_ty.is_none()
                         && init.as_ref().is_some_and(|i| self.never_param(i, false)))
                         .then(|| (name.clone(), self.scopes.len()));
                     // (the annotation as written, where it has holes: Bk::hint_ann_next)

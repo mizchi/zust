@@ -1,0 +1,12 @@
+vec
+3 vec
+3 4 3
+3 4 3
+3
+6 Row { a: 12, end: false }
+6 Row { a: 12, end: true }
+6 Row { a: 9, end: false }
+22
+4 Row { a: 9, end: false }
+4 Row { a: 9, end: true }
+4 Row { a: 9, end: false }

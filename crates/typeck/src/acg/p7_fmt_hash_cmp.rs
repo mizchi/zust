@@ -282,7 +282,8 @@ impl Cx<'_> {
     fn dyn_has_fmt(&self, s: &str, debug: bool) -> bool {
         let want = if debug { "Debug" } else { "Display" };
         let obj = crate::types::dyn_autos(s).0.split('<').next().unwrap_or(s).trim();
-        obj.rsplit("::").next() == Some(want) || self.prog.super_args(obj, &[], want, 0).is_some() || self.dyn_impl_fmt(s, debug).is_some()
+        obj.rsplit("::").next() == Some(want) || self.prog.super_args(obj, &super::p1_expr::dyn_written_args(s), want, 0).is_some()
+            || self.dyn_impl_fmt(s, debug).is_some()
     }
 
     /// Calls the program's impl of Display / Debug for a trait object with dv, the address of a `&dyn ..` pair (its

@@ -3996,7 +3996,9 @@ impl Cx<'_> {
     pub(crate) fn read_no_move(&mut self, e: &Expr) -> R<V> {
         let se = strip_paren(e);
         if is_place_expr(e) && !(matches!(se, Expr::Path(..)) && (self.fn_item(se).is_some() || self.const_of(se).is_some())) {
+            let from = self.bk_mark();
             let p = self.place(e)?;
+            self.bk_deref_field(e, from);
             Ok(self.read(p))
         } else {
             self.expr(e, None)

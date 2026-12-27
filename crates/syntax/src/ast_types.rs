@@ -848,7 +848,6 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("io", "Bytes") => Some("IoBytes"),
             ("iter", "Successors") => Some("__IterSuccessors"),
             ("fs", "TryLockError") => Some("__FsTryLockError"),
-            ("env", "ArgsOs") => Some("Args"),
             ("mpsc", "TryIter") => Some("__RecvIter"),
             ("io", "Empty") => Some("__IoEmpty"),
             // (what the collections' drains and set operations give: IntoIter of the values or of references)

@@ -332,6 +332,52 @@ fn ident(p: &Path) -> Option<&str> {
     }
 }
 
+/// What a fn's body names of its own: its local bindings and its type parameters (never_param)
+pub struct Closed<'a, F> {
+    pub local: F,
+    pub generics: &'a [(String, Vec<String>)],
+}
+
+impl<F: Fn(&str) -> bool> Closed<'_, F> {
+    /// e names no local binding, no type parameter of the fn and no `Self`: it is made of literals, constants, unit
+    /// structs, and calls of items and of their methods
+    pub fn expr(&self, e: &Expr, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let all = |xs: &[Expr]| xs.iter().all(|x| self.expr(x, depth + 1));
+        match e {
+            Expr::Lit(..) => true,
+            Expr::Path(None, p) => self.path(p),
+            Expr::Unary(_, i, _) | Expr::Ref(_, i) | Expr::Paren(i) | Expr::Field(i, ..) | Expr::Try(i) | Expr::Repeat(i, _) => self.expr(i, depth + 1),
+            Expr::Binary(_, a, b, _) | Expr::Index(a, b, _) => self.expr(a, depth + 1) && self.expr(b, depth + 1),
+            Expr::Call(f, args) => self.expr(f, depth + 1) && all(args),
+            Expr::MethodCall(r, _, gargs, args, _) => gargs.is_empty() && self.expr(r, depth + 1) && all(args),
+            Expr::Tuple(xs) | Expr::Array(xs) => all(xs),
+            Expr::Struct(p, fields, rest) => {
+                self.path(p) && fields.iter().all(|f| self.expr(&f.1, depth + 1)) && rest.as_ref().is_none_or(|r| self.expr(r, depth + 1))
+            }
+            Expr::Cast(i, t) => matches!(&**t, PTy::Path(None, p) if self.path(p)) && self.expr(i, depth + 1),
+            _ => false,
+        }
+    }
+
+    /// A path that is no local's name and whose segments and arguments name no type parameter of the fn, nor `Self`
+    pub fn path(&self, p: &Path) -> bool {
+        if let [one] = p.segs.as_slice()
+            && one.args.is_empty()
+            && (self.local)(&one.name)
+        {
+            return false;
+        }
+        p.segs.iter().all(|seg| self.text(if seg.text.is_empty() { &seg.name } else { &seg.text }))
+    }
+
+    pub fn text(&self, text: &str) -> bool {
+        text.split(|c: char| !(c.is_alphanumeric() || c == '_')).all(|w| w != "Self" && w != "self" && !self.generics.iter().any(|g| g.0 == w))
+    }
+}
+
 /// The iterator of a call of Iterator's that gives an `Option` of its item (`i.next()`, `i.next_back()`, `i.last()`,
 /// `i.nth(k)`, `i.find(f)`, `i.max()`), with no generic arguments, and of no trait of the program's
 fn item_call<'e>(prog: &Program, e: &'e Expr) -> Option<&'e Expr> {
@@ -588,6 +634,10 @@ struct Inf<'p> {
     /// Iterator`: `I::Item`), with whether an `enumerate` pairs them with their index: gen_iter_item
     gen_iter_vars: Vec<(u32, (Ty, bool))>,
     closure_param_bounds: crate::fxhash::FxMap<usize, Vec<(u8, u8)>>,
+    /// TextTypes::bound_receivers
+    bound_receivers: BoundReceivers,
+    /// The bindings (their variables) of a `let` whose value is no type parameter's of gen_root's (never_param)
+    not_param_vars: crate::fxhash::FxSet<u32>,
     /// closures whose bodies are being inferred within the fn's: their calls are taken as on types of their own (the
     /// closure's body, inferred on its own with its gen_params_of, is what the code generator runs)
     clo_depth: u32,
@@ -667,6 +717,7 @@ pub struct TextTypes {
     /// At a closure literal, pairs of callback input and the origin of its type in the enclosing fn's type parameters
     /// (an index, one's Item, or a reference to either: Program's closure_origin_ty, with the input's flags)
     pub closure_param_bounds: crate::fxhash::FxMap<usize, Vec<(u8, u8)>>,
+    pub bound_receivers: BoundReceivers,
     /// an error rustc gives at the end of the fn's type check, where no other error is (E0283 of a sum's S nothing
     /// gives: Inf::finish_open_sums): reported once the body's check passes
     pub ambiguity: Option<(crate::parse::Pos, String)>,
@@ -679,6 +730,32 @@ pub struct TextTypes {
     pub marker_origin: Option<(crate::parse::Pos, crate::parse::Pos)>,
     /// Prefer an unannotated local over a partial array annotation in the same inference class.
     pub array_origin: Option<(crate::parse::Pos, crate::parse::Pos)>,
+}
+
+/// Of the calls of a name that a trait of the program's and an inherent method share (Program::bound_inherent_methods),
+/// by the receiver: whether the call takes the method of a type parameter's bound, whose result its type is
+#[derive(Clone, Default)]
+pub struct BoundReceivers {
+    sites: crate::fxhash::FxMap<usize, bool>,
+    /// (by the receiver's text, for one the code generator copied; None where two of the same text differ)
+    texts: crate::fxhash::FxMap<u64, Option<bool>>,
+}
+
+impl BoundReceivers {
+    fn note(&mut self, receiver: &Expr, bound: bool) {
+        let receiver = crate::program::strip_parens(receiver);
+        self.sites.insert(receiver as *const Expr as usize, bound);
+        self.texts.entry(expr_hash(receiver)).and_modify(|known| if *known != Some(bound) { *known = None }).or_insert(Some(bound));
+    }
+
+    /// None where inference did not look the method up (a receiver of a type it did not know)
+    pub fn takes_bound(&self, receiver: &Expr) -> Option<bool> {
+        if self.sites.is_empty() {
+            return None;
+        }
+        let receiver = crate::program::strip_parens(receiver);
+        self.sites.get(&(receiver as *const Expr as usize)).copied().or_else(|| self.texts.get(&expr_hash(receiver)).copied().flatten())
+    }
 }
 
 struct OpaqueReceiver {
@@ -850,9 +927,10 @@ fn infer_block(
     // (#144: the bindings whose types the generic body writes with root's type parameters, the code generator's
     // gen_params_of)
     // (or, for the program's number-named trait methods (#306), a generic fn's lets of its type parameters, `let r =
-    // T::ZERO;`, with no parameter of them)
+    // T::ZERO;`, with no parameter of them; or, for a method a trait and an inherent impl share, any generic fn's
+    // values of its type parameters, also in a closure of it: bound_receiver)
     let gen_root = root
-        .filter(|r| !gen_params.is_empty() || (!prog.num_trait_methods.is_empty() && prog.sigs.get(r.0 as usize).is_some_and(|s| !s.generics.is_empty())))
+        .filter(|r| !gen_params.is_empty() || (!(prog.num_trait_methods.is_empty() && prog.bound_inherent_methods.is_empty()) && prog.sigs.get(r.0 as usize).is_some_and(|s| !s.generics.is_empty())))
         .map(|r| r.0);
     let mut s = Inf {
         whole_captures: vec![],
@@ -937,6 +1015,8 @@ fn infer_block(
         gen_vars: vec![],
         gen_iter_vars: vec![],
         closure_param_bounds: Default::default(),
+        bound_receivers: Default::default(),
+        not_param_vars: Default::default(),
         clo_depth: 0,
         pre_recv: None,
         pred_intos: vec![],
@@ -1411,6 +1491,7 @@ fn infer_block(
         os_string_calls: s.os_texts.map_or_else(Box::default, |hints| hints.calls.into_boxed_slice()),
         opaque_call_types: s.opaque_call_types,
         closure_param_bounds: s.closure_param_bounds,
+        bound_receivers: s.bound_receivers,
         ambiguity: s.ambiguity,
         higher_ranked_origin,
         recursive_closure,
@@ -4189,6 +4270,15 @@ impl Inf<'_> {
                         _ => None,
                     };
                     let bindings_start = self.scopes.last().unwrap().len();
+                    if !self.prog.bound_inherent_methods.is_empty() && self.gen_root.is_some() && written.is_none()
+                        && matches!(pat, Pat::Ident(false, _, _, None))
+                        && match ann_ty {
+                            Some(ty) => self.names_no_param(&format!("{ty:?}")),
+                            None => init.as_ref().is_some_and(|init| self.never_param(init, false)),
+                        }
+                    {
+                        self.not_param_vars.insert(v);
+                    }
                     match pat {
                         // (`let ref x = e;` binds a reference to e's value: as a pattern)
                         Pat::Ident(false, _, n, None) => {
@@ -11221,15 +11311,24 @@ impl Inf<'_> {
             Expr::MethodCall(r, m, generic_args, arguments, _)
                 if matches!((m.as_str(), arguments.len()), ("unwrap" | "unwrap_or_default" | "unwrap_unchecked", 0) | ("expect" | "unwrap_or" | "unwrap_or_else", 1)) && generic_args.is_empty() =>
             {
-                match self.gen_iter_item(item_call(self.prog, r)?, depth + 1)? {
-                    (item, false) => Some(item),
-                    _ => None,
+                match item_call(self.prog, r).and_then(|iterator| self.gen_iter_item(iterator, depth + 1)) {
+                    Some((item, false)) => Some(item),
+                    Some(_) => None,
+                    None if matches!(m.as_str(), "unwrap" | "expect") => self.gen_wrapped_value(r, depth + 1),
+                    None => None,
                 }
             }
-            Expr::Try(r) => match self.gen_iter_item(item_call(self.prog, r)?, depth + 1)? {
-                (item, false) => Some(item),
-                _ => None,
+            Expr::Try(r) => match item_call(self.prog, r).and_then(|iterator| self.gen_iter_item(iterator, depth + 1)) {
+                Some((item, false)) => Some(item),
+                Some(_) => None,
+                None => self.gen_wrapped_value(r, depth + 1),
             },
+            // (an inherent method's declared result, `dwarf.reader()` of a `reader(&self) -> &R`, where the bound's
+            // method and an inherent one share a name: the code generator's follows_declared_types)
+            Expr::MethodCall(r, m, generic_args, arguments, _) if !self.prog.bound_inherent_methods.is_empty() && generic_args.is_empty() => {
+                let receiver = Self::strip_refs_ty(self.gen_ty(r, depth + 1)?);
+                self.prog.declared_inherent_result(receiver, m, arguments.len())
+            }
             Expr::Field(b, f, _) => {
                 let mut t = self.gen_ty(b, depth + 1)?;
                 while let Ty::Ref(_, i) = t {
@@ -11245,7 +11344,10 @@ impl Inf<'_> {
                 let base = &self.prog.structs[sd.base? as usize];
                 let ft = base.fields.iter().find(|x| x.0 == *f)?.1;
                 // (one of std's collections of them, `items: Vec<T>`: with the instance's arguments, as the code
-                // generator's)
+                // generator's; or any type, where it follows the declared types)
+                if sd.args.len() == base.generics.len() && !self.prog.bound_inherent_methods.is_empty() {
+                    return Some(self.prog.subst(ft, &sd.args));
+                }
                 if sd.args.len() == base.generics.len() && matches!(ft, Ty::Struct(field) if self.prog.std_collection_output(field).is_some()) {
                     return Some(self.prog.subst(ft, &sd.args));
                 }
@@ -11278,6 +11380,72 @@ impl Inf<'_> {
             }
             _ => None,
         }
+    }
+
+    /// The value of an Option or a Result whose type the generic body declares, `self.attr(v)?` of an `attr(..) ->
+    /// Result<R>`: its R (where the declared types are followed, bound_inherent_methods)
+    fn gen_wrapped_value(&self, e: &Expr, depth: u32) -> Option<Ty> {
+        let prog = self.prog;
+        if prog.bound_inherent_methods.is_empty() {
+            return None;
+        }
+        let Ty::Struct(sid) = self.gen_ty(crate::program::strip_parens(e), depth)? else { return None };
+        (prog.is_prelude_struct(sid) && matches!(prog.structs[prog.base_of(sid) as usize].name.as_str(), "Option" | "Result"))
+            .then(|| prog.structs[sid as usize].args.first().copied())?
+    }
+
+    /// The type parameter of gen_root's (its index) that the value e of a type in the instance is one of: by its type
+    /// as the generic body writes it (gen_ty), or, where that is not known, the one parameter whose instance the type
+    /// is and whose bounds declare the method, unless e is no parameter's value (never_param)
+    fn bound_receiver(&self, e: &Expr, actual: Option<Ty>, method: &str) -> Option<usize> {
+        let prog = self.prog;
+        if let Some(written) = self.gen_ty(e, 0) {
+            return match Self::strip_refs_ty(written) {
+                Ty::Param(index) => Some(index as usize),
+                _ => None,
+            };
+        }
+        let actual @ Ty::Struct(_) = Self::strip_refs_ty(actual?) else { return None };
+        let generics = &prog.sigs.get(self.gen_root? as usize)?.generics;
+        let mut found = generics.iter().enumerate().filter(|(_, (name, bounds))| {
+            self.env.params.iter().any(|(param, ty)| param == name && *ty == actual)
+                && bounds.iter().any(|bound| {
+                    let tr = bound.split('<').next().unwrap_or(bound).trim();
+                    prog.user_traits.contains(tr) && prog.dyn_methods(tr).into_iter().any(|id| {
+                        prog.sigs[id as usize].has_self && prog.names[id as usize].rsplit("::").next() == Some(method)
+                    })
+                })
+        });
+        let (index, _) = found.next()?;
+        (found.next().is_none() && !self.never_param(e, true)).then_some(index)
+    }
+
+    /// e's value is no type parameter's in the generic body, whatever its type in the instance (the code generator's
+    /// never_param)
+    fn never_param(&self, e: &Expr, receiver: bool) -> bool {
+        match crate::program::strip_parens(e) {
+            Expr::Struct(..) | Expr::Lit(..) | Expr::Tuple(..) | Expr::Array(..) | Expr::Repeat(..) => true,
+            Expr::Ref(_, i) => self.never_param(i, receiver),
+            Expr::Call(f, _) if matches!(crate::program::strip_parens(f), Expr::Path(None, p)
+                if self.fn_by(p).is_none() && (self.variant_by(p).is_some() || self.struct_by(p).is_some())) => true,
+            Expr::Path(None, p) => match ident(p).and_then(|name| self.lookup(name)) {
+                Some(variable) => self.not_param_vars.contains(&variable),
+                None => self.closed().path(p),
+            },
+            e => receiver && self.closed().expr(e, 0),
+        }
+    }
+
+    fn closed(&self) -> Closed<'_, impl Fn(&str) -> bool + '_> {
+        Closed {
+            local: |name: &str| self.lookup(name).is_some(),
+            generics: self.gen_root.and_then(|root| self.prog.sigs.get(root as usize)).map_or(&[][..], |sig| &sig.generics),
+        }
+    }
+
+    /// Whether the text of a type (or its tree's) names no type parameter of gen_root's, nor `Self`
+    fn names_no_param(&self, text: &str) -> bool {
+        self.closed().text(text)
     }
 
     /// The item, as the generic body writes it, of an iterator whose written type is a type parameter bounded by std's
@@ -13441,15 +13609,26 @@ impl Inf<'_> {
         // For a parameter with a written trait bound, its method stays
         // selected even when the concrete type has an inherent namesake.
         // Inference and lowering must agree on the return type.
+        let mut bound_receiver = false;
         let callee = if self.named_trait.is_none() && prog.bound_inherent_methods.contains(n)
             && let Some(id) = callee
             && prog.sigs[id as usize].impl_trait.is_none() && prog.sigs[id as usize].trait_of.is_none()
-            && let Some(Ty::Param(index)) = self.gen_ty(recv, 0).map(Self::strip_refs_ty)
-            && let Some((_, bounds)) = self.gen_root.and_then(|root| prog.sigs[root as usize].generics.get(index as usize))
-            && let Some(concrete) = self.resolve(rv).map(Self::strip_refs_ty)
+            && let actual = self.resolve(rv)
+            && let Some(index) = self.bound_receiver(recv, actual, n)
+            && let Some((_, bounds)) = self.gen_root.and_then(|root| prog.sigs[root as usize].generics.get(index))
+            && let Some(concrete) = actual.map(Self::strip_refs_ty)
         {
-            let mut candidates = bounds.iter().filter_map(|bound| {
-                let tr = bound.split('<').next()?.trim();
+            // (a bound's trait, or a supertrait of one that declares the method)
+            let mut traits: Vec<&str> = bounds.iter().filter_map(|bound| Some(bound.split('<').next()?.trim())).collect();
+            let mut k = 0;
+            while let Some(&tr) = traits.get(k) {
+                for sup in prog.trait_supers.get(tr).into_iter().flatten() {
+                    let sup = sup.split('<').next().unwrap_or(sup).trim();
+                    if !traits.contains(&sup) { traits.push(sup); }
+                }
+                k += 1;
+            }
+            let mut candidates = traits.iter().filter_map(|&tr| {
                 if !prog.user_traits.contains(tr) { return None; }
                 // (or the trait's default method, where the impl leaves it out: `trait Size { fn len(&self) -> u8 {
                 // .. } }` with `impl<T> Size for Vec<T> {}`, whose `c.len()` of a `c: &C`, `C: Size`, is Size's, not
@@ -13462,10 +13641,16 @@ impl Inf<'_> {
                 })
             });
             match (candidates.next(), candidates.next()) {
-                (Some(method), None) => Some(method),
+                (Some(method), None) => {
+                    bound_receiver = true;
+                    Some(method)
+                }
                 _ => callee,
             }
         } else { callee };
+        if prog.bound_inherent_methods.contains(n) {
+            self.bound_receivers.note(recv, bound_receiver);
+        }
         self.turbofish = if tf.is_empty() { None } else { Some(tf as *const Vec<GArg>) };
         if self.gen_root.is_some() && !avs.is_empty() && let Some(id) = callee
             && prog.sigs[id as usize].trait_of.is_some() && avs.iter().any(|&v| !self.known_in_full(v, 0))
