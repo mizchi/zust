@@ -6376,7 +6376,7 @@ impl Inf<'_> {
             Expr::Path(None, p) => match ident(p).and_then(|id| self.lookup(id)) {
                 Some(v) => v,
                 None if let Some(id) = ident(p) && crate::program::const_generic_value(self.env, id).is_some() => {
-                    let ty = self.clo_root.and_then(|(root, _, _)| self.prog.const_generic_type(root, id));
+                    let ty = self.body_root().and_then(|root| self.prog.const_generic_type(root, id));
                     self.known(ty.unwrap_or(Ty::Usize))
                 }
                 // (a unit struct as a value: `T`, or with its arguments written, `Uwu::<N>`: that instance)
