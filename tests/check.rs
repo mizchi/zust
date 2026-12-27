@@ -27621,3 +27621,42 @@ fn main() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_method_of_what_a_mutable_guard_reaches_takes_it_mutably() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (the guard's type reaches the method's Self through a type parameter, a Box or another guard)
+    let errors = check(r#"use std::cell::{RefCell, RefMut};
+use std::sync::{Mutex, MutexGuard, RwLock};
+pub trait Step { fn step(&mut self, n: u32) -> u8; fn twice(&mut self) -> u8 { self.step(1) + self.step(1) } fn at(&self) -> u8; }
+pub trait Sub: Step { fn sub(&mut self); }
+pub trait Has { type A: Step; fn a(&self) -> &RefCell<Self::A>; }
+pub struct S(u32);
+impl Step for S { fn step(&mut self, n: u32) -> u8 { self.0 += n; self.0 as u8 } fn at(&self) -> u8 { self.0 as u8 } }
+pub fn a<T: Step>(x: &RefCell<T>) -> u8 { x.borrow_mut().step(1) + x.borrow_mut().twice() + x.borrow().at() }
+pub fn b<T: Step>(x: &RwLock<T>) -> u8 { x.write().unwrap().step(1) }
+pub fn c<T: Step>(x: &Mutex<T>) -> u8 { x.lock().unwrap().step(1) }
+pub fn d<T: Sub>(x: &RefCell<T>) -> u8 { x.borrow_mut().sub(); x.borrow_mut().step(1) }
+pub fn e<T: Has>(x: &T) -> u8 { x.a().borrow_mut().step(1) }
+pub fn f<T: Step>(x: &RefCell<Box<T>>) -> u8 { x.borrow_mut().step(1) }
+pub fn g(x: &RefCell<Box<S>>) -> u8 { x.borrow_mut().step(1) + x.borrow_mut().at() }
+pub fn h<T: Step>(x: &RefCell<Box<Box<T>>>) -> u8 { x.borrow_mut().step(1) }
+pub fn i<T: Step>(x: &RefCell<Box<&mut T>>) -> u8 { x.borrow_mut().step(1) }
+pub fn j<T: Step>(x: &RefCell<MutexGuard<'_, T>>) -> u8 { x.borrow_mut().step(1) }
+pub fn k<T: Step>(x: &RefCell<RefMut<'_, T>>) -> u8 { x.borrow_mut().step(1) }
+pub fn l<T: Step>(x: &RefCell<T>) -> u8 { let mut g = x.borrow_mut(); g.step(1) }
+pub fn m<I: Iterator<Item = u8>>(x: &RefCell<I>) -> Option<u8> { x.borrow_mut().next() }
+pub fn n(x: &RefCell<Box<Vec<u8>>>) { x.borrow_mut().push(1); x.borrow_mut().iter_mut().for_each(|b| *b += 1); }
+fn main() {}
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (none of a shared guard's)
+    for (source, line) in [
+        ("pub trait Step { fn step(&mut self); }\npub fn a<T: Step>(x: &std::cell::RefCell<T>) { x.borrow().step() }\nfn main() {}\n", 2),
+        ("pub trait Step { fn step(&mut self); }\npub fn a<T: Step>(x: &std::sync::RwLock<T>) { x.read().unwrap().step() }\nfn main() {}\n", 2),
+        ("pub trait Step { fn step(&mut self); }\npub fn a<T: Step>(x: &std::cell::RefCell<Box<T>>) { x.borrow().step() }\nfn main() {}\n", 2),
+    ] {
+        let errors = check(source);
+        assert!(errors.len() == 1 && errors[0].msg.contains("E0596") && errors[0].line == line, "{source}\n{errors:?}");
+    }
+}

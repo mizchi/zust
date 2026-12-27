@@ -365,6 +365,9 @@ pub struct Bk {
     pub store_args: Vec<usize>,
     /// The `index_mut` call acg makes to read an indexed place (its receiver is seen as shared)
     pub shared_recv: usize,
+    /// The `&*g` the lowering makes of a mutable guard g that is the receiver of a method not known to take `&mut self`:
+    /// none the program wrote, which a `&mut self` method could not go through (bk_mut_rvalue)
+    pub shared_derefs: Vec<usize>,
     /// Binding the pattern of an arm with a guard: a binding by value does not move until the guard holds (the next
     /// arm may bind the same place again)
     pub guard_arm: bool,
@@ -4959,6 +4962,9 @@ impl Cx<'_> {
             return;
         }
         let Some(mut at) = self.rvalue_behind(e) else { return };
+        if self.bk.shared_derefs.contains(&(strip_paren(e) as *const Expr as usize)) {
+            return;
+        }
         if let Some(target) = target {
             let Some(mut t) = self.peek(e) else { return };
             while t != target {

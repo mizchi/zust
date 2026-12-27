@@ -4651,7 +4651,7 @@ impl Cx<'_> {
             // `deref_mut`): a method that takes self by value moves out of a reference, an error (E0507) as through
             // any reference)
             if self.prog.self_method(sid, method).is_none() && self.prog.self_default_method(sid, method).is_none() {
-                let mutable = deref_mut && self.takes_mut_self(target, method);
+                let mutable = deref_mut && self.takes_mut_through(target, method);
                 let deref = Box::new(Expr::Unary("*".into(), recv.clone(), msp));
                 let direct = self.bk.direct.len();
                 if method == "drain" && self.bk.direct.contains(&(&**recv as *const Expr as usize)) && self.temp_root(&deref).is_some() {
@@ -4661,13 +4661,18 @@ impl Cx<'_> {
                 let target = Ty::Ref(mutable, intern(target));
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(inner), method.to_string(), gargs.clone(), margs.clone(), msp));
                 // (the new receiver's type, for what looks the method up by it: String's and Vec's builtin methods)
+                let shared_derefs = self.bk.shared_derefs.len();
                 if let Expr::MethodCall(r, ..) = ne {
                     self.lets.insert(&**r as *const Expr as usize, target);
                     if let Expr::Paren(i) = &**r {
                         self.lets.insert(&**i as *const Expr as usize, target);
+                        if deref_mut && !mutable {
+                            self.bk.shared_derefs.push(&**i as *const Expr as usize);
+                        }
                     }
                 }
                 let result = self.expr(ne, expected);
+                self.bk.shared_derefs.truncate(shared_derefs);
                 self.bk.direct.truncate(direct);
                 return result;
             }
@@ -9646,10 +9651,30 @@ impl Cx<'_> {
         self.takes_mut_self(at, m).then_some((refs, target))
     }
 
+    /// takes_mut_self of the method m a call on a value of type t finds, through the derefs of t's that lead to it: a
+    /// Box's, a reference's and those of a DerefMut (`c.borrow_mut().step()` of a `RefCell<Box<Counter>>`)
+    fn takes_mut_through(&self, mut t: Ty, m: &str) -> bool {
+        for _ in 0..8 {
+            if self.takes_mut_self(t, m) { return true; }
+            t = match self.strip_refs(t) {
+                own @ Ty::Box(i) if self.prog.prim_self_method(own, m).is_none() => *i,
+                Ty::Struct(s) if self.prog.self_method(s, m).is_none() && self.prog.self_default_method(s, m).is_none()
+                    && self.placeholder_method(s, m).is_none() && self.prog.method(s, "deref_mut").is_some() =>
+                {
+                    let Some(target) = self.deref_target(s) else { return false };
+                    target
+                }
+                _ => return false,
+            };
+        }
+        false
+    }
+
     pub(crate) fn takes_mut_self(&self, t: Ty, m: &str) -> bool {
         let t = self.strip_refs(t);
         if let Ty::Struct(ts) = t {
-            if let Some(id) = self.prog.self_method_of(ts, m).or_else(|| self.prog.self_default_method(ts, m)) {
+            // (of a type parameter's placeholder, its bounds': `c.borrow_mut().write(b)` of a `RefCell<T>` with `T: Write`)
+            if let Some(id) = self.prog.self_method_of(ts, m).or_else(|| self.prog.self_default_method(ts, m)).or_else(|| self.placeholder_method(ts, m)) {
                 return matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(true, _)));
             }
             // (`drain`, a Vec's or a String's: `__drain(&mut self, ..)` once lowered, so `g.drain(..)` of a RefMut's
