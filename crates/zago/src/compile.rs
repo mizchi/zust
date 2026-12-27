@@ -532,7 +532,7 @@ fn prebuild_workers(
     bs: &mut Runner<'_>, o: &BuildOpts, pms: &[Node], deps: &Store, built: &mut BTreeMap<Node, Artifact>, libraries: &[CrateSpec],
 ) -> R<()> {
     let parent = bs.out.join("proc-macro-workers");
-    if bs.store.is_some() || parent.exists() || o.release {
+    if parent.exists() || o.release {
         return Ok(());
     }
     let mut groups = Vec::new();
@@ -584,10 +584,24 @@ fn prebuild_workers(
     let mut workers = Vec::new();
     let mut all = Vec::new();
     let mut seen = BTreeSet::new();
-    for (index, (dir, pm, spec, inputs)) in groups.into_iter().enumerate() {
+    for (dir, pm, spec, inputs) in groups {
         let (ordered, mut crates): (Vec<_>, Vec<_>) = inputs.into_iter().unzip();
         let configuration = worker_configuration(&opts, &crates, &spec);
-        let source = write_worker_sources(&dir, &opts, &mut crates, spec, false, true)?;
+        // Restore individual workers before assigning shared graph
+        // indices. A hit must not leave a hole in the executable list.
+        let shared = bs.store.as_ref().map(|st| SharedWorker::new(st, &opts, &crates, &spec, &dir));
+        if let Some(cache) = &shared
+            && let Some(artifact) = cache.restore(&dir.join("worker"), &dir.join("worker.inputs"), &dir.join("stub.rs"), configuration)
+        {
+            if o.time {
+                eprintln!("  proc-macro worker {} from the store", spec.name);
+            }
+            built.insert(pm, artifact);
+            continue;
+        }
+        let index = workers.len();
+        let source = write_worker_sources(&dir, &opts, &mut crates, spec, shared.is_some(), true)?;
+        let shared = shared.filter(|_| !source.source_out_dir && source.nested_workers.is_empty());
         let mut inputs = WorkspaceInputs::default();
         inputs.add_source_map(&source.map);
         inputs.env = source.env;
@@ -632,12 +646,18 @@ fn prebuild_workers(
         exe.name = names[&pm.0].clone();
         exe.exe = Some(format!("worker-{index}"));
         all.push(exe);
-        workers.push((pm, name, dir, configuration, inputs, exports));
+        workers.push((pm, name, dir, configuration, inputs, exports, shared));
     }
+    if workers.is_empty() { return Ok(()); }
     let out = parent.join("shared");
     std::fs::create_dir(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut ready = None;
-    if let Err(error) = compile_workers(o, opts.clone(), &all, &out, None, libraries, &bs.out) {
+    let compile = || compile_workers(o, opts.clone(), &all, &out, None, libraries, &bs.out);
+    let track = workers.iter().any(|(.., cache)| cache.is_some());
+    let ((result, env), used_out_dir) = zust_core::cfg::recording_out_dir_read(track, || {
+        if track { zust_core::cfg::recording_env_reads(compile) } else { (compile(), vec![]) }
+    });
+    if let Err(error) = result {
         // Linking follows compilation. One bad macro can leave many
         // complete workers waiting for the linker. Retry the closed
         // subset once, letting the session validate the fingerprints
@@ -669,7 +689,7 @@ fn prebuild_workers(
         eprintln!("  built {count} proc-macro workers together: {:.2} ms", started.elapsed().as_secs_f64() * 1000.0);
     }
     let common_inputs = WorkspaceInputs::from_workspace(&out);
-    for (index, (pm, name, dir, configuration, mut inputs, exports)) in workers.into_iter().enumerate() {
+    for (index, (pm, name, dir, configuration, mut inputs, exports, shared)) in workers.into_iter().enumerate() {
         let exe = format!("worker-{index}");
         if ready.as_ref().is_some_and(|ready| !ready.contains(&exe)) { continue; }
         let worker = dir.join("worker");
@@ -680,13 +700,22 @@ fn prebuild_workers(
             let compiler = Path::new("/proc/self/exe");
             let stub = dir.join("stub.rs");
             inputs.files.extend(common.files.iter().cloned());
-            inputs.env.extend(common.env.iter().cloned());
+            inputs.env.extend(common.env.iter().chain(&env).cloned());
             inputs.files.extend([compiler.to_owned(), worker.clone(), stub.clone()]);
             let mut exempt = generated.clone();
             exempt.extend([compiler, &worker, &stub]);
             if inputs.normalize() && inputs.unchanged_since(loaded_at, &exempt) {
                 let key = inputs.fingerprint(&configuration);
                 inputs.write_stamp(&dir.join("worker.inputs"), format!("{key}\t{exports}"));
+                // Only a complete host build with stable source inputs
+                // can be reused in another target directory. Retain all
+                // host dependencies, but omit generated shims and stubs.
+                if !used_out_dir && ready.is_none() && let Some(cache) = shared {
+                    inputs.files.retain(|p| !exempt.contains(&p.as_path()));
+                    if inputs.files.iter().all(|p| !p.starts_with(&bs.out)) {
+                        cache.put(&worker, inputs, &exports, loaded_at);
+                    }
+                }
             }
         }
         if o.time {
