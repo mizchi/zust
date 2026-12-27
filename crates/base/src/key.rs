@@ -173,9 +173,59 @@ pub fn text_key(b: &[u8]) -> Key {
     k.finish()
 }
 
+/// Exact source comparison for cache validation. musl's scalar memcmp
+/// otherwise visits every byte of an unchanged input at each stage.
+#[inline]
+pub fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if !cfg!(target_env = "musl") {
+        return a == b;
+    }
+    if a.len() != b.len() {
+        return false;
+    }
+    let (left, tail_a) = a.as_chunks::<16>();
+    let (right, tail_b) = b.as_chunks::<16>();
+    for (x, y) in left.iter().zip(right) {
+        if u128::from_ne_bytes(*x) != u128::from_ne_bytes(*y) {
+            return false;
+        }
+    }
+    tail_a == tail_b
+}
+
+/// The rest of a prepared source when the original text is still a prefix.
+#[inline]
+pub fn after_source<'a>(prepared: &'a str, source: &str) -> Option<&'a str> {
+    if !cfg!(target_env = "musl") {
+        return prepared.strip_prefix(source);
+    }
+    let (prefix, rest) = prepared.split_at_checked(source.len())?;
+    same_bytes(prefix.as_bytes(), source.as_bytes()).then_some(rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_comparisons_cover_blocks_tails_and_char_boundaries() {
+        let left = [0x7c; 98];
+        for len in 0..=96 {
+            let a = &left[1..1 + len];
+            let mut b = vec![0x7c; len];
+            assert!(super::same_bytes(a, &b));
+            assert!(!super::same_bytes(a, &left[..len + 1]));
+            for i in 0..len {
+                b[i] ^= 1;
+                assert!(!super::same_bytes(a, &b));
+                b[i] ^= 1;
+            }
+        }
+        let text = "abcあいう";
+        for prefix in ["", "abc", "abcd", "abcい", "abcあい", text, "abcあいうえ"] {
+            assert_eq!(super::after_source(text, prefix), text.strip_prefix(prefix));
+        }
+    }
 
     #[test]
     fn text_keys_keep_the_same_lanes_and_tail() {

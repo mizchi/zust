@@ -4717,7 +4717,7 @@ impl Session {
                 && !maps.iter().enumerate().any(|(j, m)| j != i && m.as_ref().is_some_and(|(_, m)|
                     m.inputs.iter().chain(&m.included).chain(&m.probes).any(|p| *p == c.root)))
                 && out_dir.join(format!("{}.messages", c.name)).is_file()
-                && std::fs::read(&c.root).is_ok_and(|b| b == src.as_bytes())
+                && std::fs::read(&c.root).is_ok_and(|b| crate::key::same_bytes(&b, src.as_bytes()))
         });
         let Some(key) = self.ws_stamp_key(crates, order, out_dir, wasm, &inputs, separate) else { return };
         inputs.write_stamp(&out_dir.join(WS_STAMP), key);

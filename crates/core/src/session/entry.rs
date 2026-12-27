@@ -51,7 +51,7 @@ pub(super) fn record<const RELATIVE: bool>(src: &str, a: &Analysis) -> Option<Ve
     let mut bytes = vec![0; 16];
     bytes.extend_from_slice(&text_key(src.as_bytes()).to_le_bytes());
     bytes.extend_from_slice(&(src.len() as u32).to_le_bytes());
-    let direct = a.src.starts_with(src);
+    let direct = crate::key::after_source(&a.src, src).is_some();
     let mut starts = vec![0];
     if !direct {
         starts.extend(memchr::memchr_iter(b'\n', src.as_bytes()).map(|i| i + 1));
