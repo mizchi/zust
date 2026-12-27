@@ -509,7 +509,7 @@ impl<'a> Runner<'a> {
             exe: None,
             cfgs,
             env,
-            native_archives: vec![],
+            native_archives: output.map_or_else(Vec::new, |output| output.native_archives(&package.m.dir)),
             proc_macro: None,
             proc_macro_key: None, derive_helpers: vec![],
             shared: false,
@@ -547,6 +547,8 @@ impl<'a> Runner<'a> {
                 spec.display = spec.root.display().to_string();
                 spec.deps.clear();
                 spec.aliases.clear();
+                // (what it links is in its own worker)
+                spec.native_archives.clear();
                 spec.proc_macro = Some(artifact);
             }
             crates.push(spec);

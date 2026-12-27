@@ -7891,7 +7891,7 @@ impl Session {
                         for (_, map) in loaded.iter().flatten() {
                             inputs.add_source_map(map);
                         }
-                        inputs.files.extend(crates.iter().flat_map(|c| c.native_archives.iter()).cloned());
+                        inputs.files.extend(crates.iter().flat_map(|c| c.native_archives.iter()).filter(|path| path.is_absolute()).cloned());
                         *result = Some(inputs);
                     }
                     // (the crates' texts and items, as a check's above: not freed here before the error is shown)

@@ -990,6 +990,72 @@ fn main() {
     assert_eq!(out, "47\n");
 }
 
+/// A host library's native archive (psm's, which pest_derive reaches) is linked into what runs on the host: a proc
+/// macro's worker, also when the macro calls it itself, and a build script zustc compiles
+#[test]
+fn native_archives_link_into_proc_macro_workers_and_build_scripts() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let sc = Scratch::new("native-host-archives");
+    let build = |name: &str| format!(r#"
+use std::{{env, path::PathBuf, process::Command}};
+
+fn main() {{
+    let dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let (object, archive) = (dir.join("{name}.o"), dir.join("lib{name}.a"));
+    println!("cargo:rerun-if-changed={name}.c");
+    assert!(Command::new("cc").args(["-c", "{name}.c", "-o"]).arg(&object).status().unwrap().success());
+    assert!(Command::new("ar").arg("crs").arg(&archive).arg(&object).status().unwrap().success());
+    println!("cargo:rustc-link-search=native={{}}", dir.display());
+    println!("cargo:rustc-link-lib=static={name}");
+}}
+"#);
+    let (native_build, macro_build) = (build("native_value"), build("macro_value"));
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nanswer = { path = \"answer\" }\n[build-dependencies]\nnative = { path = \"native\" }\n[workspace]\n"),
+        ("build.rs", "fn main() { println!(\"cargo:rustc-env=BUILT={}\", native::value()); }\n"),
+        ("src/main.rs", "fn main() { println!(\"{} {}\", answer::answer!(), env!(\"BUILT\")); }\n"),
+        ("answer/Cargo.toml", "[package]\nname = \"answer\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n[dependencies]\nnative = { path = \"../native\" }\n"),
+        ("answer/build.rs", &macro_build),
+        ("answer/macro_value.c", "int macro_value(void) { return 2; }\n"),
+        ("answer/src/lib.rs", r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+
+unsafe extern "C" { fn macro_value() -> i32; }
+
+#[proc_macro]
+pub fn answer(_: TokenStream) -> TokenStream {
+    format!("{}i32", native::value() + unsafe { macro_value() }).parse().unwrap()
+}
+"#),
+        ("native/Cargo.toml", "[package]\nname = \"native\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("native/build.rs", &native_build),
+        ("native/native_value.c", "int native_value(void) { return 40; }\n"),
+        ("native/src/lib.rs", "unsafe extern \"C\" { fn native_value() -> i32; }\npub fn value() -> i32 { unsafe { native_value() } }\n"),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo-target"));
+    assert!(ok, "{err}");
+    assert_eq!(expected, "42 40\n");
+    let target = sc.0.join("target");
+    let args = ["run", "--offline", "--time", "--proc-macro-compiler", "zustc", "--build-script-compiler", "zustc"];
+    let (ok, out, err) = zago_no_server(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(out, expected);
+    assert!(err.contains("proc-macro worker answer built by zustc"), "{err}");
+
+    let (ok, out, err) = zago_no_server(&args, &manifest, &target);
+    assert!(ok && err.contains("proc-macro worker answer reused"), "{err}");
+    assert_eq!(out, expected);
+
+    // (an archive built again is linked again)
+    sc.write(&[("native/native_value.c", "int native_value(void) { return 50; }\n")]);
+    let (ok, out, err) = zago_no_server(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert_eq!(out, "52 50\n");
+}
+
 #[test]
 fn wasm_static_archive_resolves_calls_and_exports_forwarders() {
     let sc = Scratch::new("wasm-archives");

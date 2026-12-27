@@ -767,6 +767,8 @@ pub(crate) fn build_proc_macro_worker(
             input.display = input.root.display().to_string();
             input.deps.clear();
             input.aliases.clear();
+            // (what it links is in its own worker)
+            input.native_archives.clear();
             input.proc_macro = Some(artifact);
         }
         // Registry host libraries are immutable. Path dependencies and
