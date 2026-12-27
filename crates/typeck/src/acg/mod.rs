@@ -8595,7 +8595,24 @@ impl Cx<'_> {
                         || matches!(result, Ty::Ref(_, Ty::Slice(_))) && !self.prog.has_param(result))
                         .then_some(result);
                 };
-                let id = self.prog.self_method(sid, name).or_else(|| self.prog.self_default_method(sid, name))?;
+                let Some(id) = self.prog.self_method(sid, name).or_else(|| self.prog.self_default_method(sid, name)) else {
+                    // A method on &str reached through Deref can be the
+                    // receiver of another call. Keep its known result so
+                    // the next probe can follow that result's own Deref.
+                    let base = self.prog.base_of(sid);
+                    if !self.prog.deref_to_seq.contains(&base) {
+                        return None;
+                    }
+                    let key = format!("str::__ref_{name}");
+                    let &id = self.prog.index.get(&key)?;
+                    let sig = &self.prog.sigs[id as usize];
+                    return (sig.has_self && sig.params.len() == args.len() + 1
+                        && matches!(sig.params.first(), Some(Ty::Ref(false, Ty::Str)))
+                        && !self.prog.has_param(sig.ret) && !self.prog.overloads.contains_key(&key)
+                        && self.prog.prim_self_method(Ty::Str, name).is_none()
+                        && self.deref_target(sid) == Some(Ty::Str))
+                        .then_some(sig.ret);
+                };
                 let sig = &self.prog.sigs[id as usize];
                 let mut sol = vec![None; sig.generics.len()];
                 if sig.trait_of.is_some() {
