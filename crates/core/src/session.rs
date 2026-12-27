@@ -14282,9 +14282,10 @@ fn first_env_capture<'a, 't>(
         }
         let mut mine = outer.to_vec();
         locals_of(sig, body, is_value_path, &mut mine);
-        body.stmts.iter().find_map(|st| match st {
-            crate::parse::Stmt::Item(crate::parse::Item { kind: crate::parse::ItemKind::Fn(s2, Some(b2)), .. }) => capture(s2, b2, &mine, items, is_value_path),
-            _ => None,
+        body.stmts.iter().find_map(|st| {
+            let crate::parse::Stmt::Item(item) = st else { return None };
+            let crate::parse::ItemKind::Fn(s2, Some(b2)) = &item.kind else { return None };
+            capture(s2, b2, &mine, items, is_value_path)
         })
     }
     // (where an item starts in the file as written: its first line up to its `{` (a fn's body, which the items
