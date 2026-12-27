@@ -13,10 +13,32 @@ fn statement(line: &str) -> Option<(&str, &str)> {
         return None;
     }
     let text = rest.strip_suffix("\");")?;
-    if text.is_empty() || text.len() > 56 || text.contains(['{', '}', '\\', '"', '\r']) {
+    if text.is_empty() || text.len() > 56 || text.contains(['{', '}', '"', '\r']) {
         return None;
     }
     Some((name, text))
+}
+
+// Keep source offsets and the exact spelling for the edit check.
+// The emitted message record contains the interpreted string instead.
+fn value(raw: &str) -> Option<std::borrow::Cow<'_, str>> {
+    if !raw.contains('\\') {
+        return Some(raw.into());
+    }
+    let mut chars = raw.chars();
+    let mut result = String::with_capacity(raw.len());
+    while let Some(c) = chars.next() {
+        result.push(if c == '\\' {
+            match chars.next()? {
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                '\\' => '\\',
+                _ => return None,
+            }
+        } else { c });
+    }
+    Some(result.into())
 }
 
 pub(super) fn candidates(src: &str) -> FxMap<u32, String> {
@@ -24,7 +46,7 @@ pub(super) fn candidates(src: &str) -> FxMap<u32, String> {
         .enumerate()
         .filter_map(|(i, line)| {
             let (_, text) = statement(line)?;
-            Some((i as u32 + 1, text.to_string()))
+            Some((i as u32 + 1, value(text)?.into_owned()))
         })
         .collect()
 }
@@ -136,6 +158,30 @@ fn direct_calls(src: &str) -> bool {
     true
 }
 
+/// Reconstruct the old expansion offsets for a one-literal edit. The
+/// precise fingerprint still validates the old source, macro contexts
+/// and dependencies. Never discard context changes inside a literal.
+pub(super) fn previous_map<'a>(
+    old: &str, src: &str, map: &'a crate::srcmap::SrcMap,
+) -> std::borrow::Cow<'a, crate::srcmap::SrcMap> {
+    use std::borrow::Cow;
+    let Some(spans) = super::expansion_contexts(map).filter(|_| old.len() != src.len()) else {
+        return Cow::Borrowed(map);
+    };
+    let Some((line, was, now)) = edit(old, src) else { return Cow::Borrowed(map) };
+    let at = now.as_ptr() as usize - src.as_ptr() as usize;
+    let mut prior = spans.clone();
+    prior.splice_edit(at, now.len(), was.len(), at, line, 0);
+    let mut check = prior.clone();
+    check.splice_edit(at, was.len(), now.len(), at, line, 0);
+    if &check != spans {
+        return Cow::Borrowed(map);
+    }
+    let mut result = map.clone();
+    result.macro_spans = Some(prior);
+    Cow::Owned(result)
+}
+
 pub(super) fn update(
     op: &Path,
     src: &str,
@@ -176,8 +222,8 @@ pub(super) fn update(
     if sum != image.checksum(record, &object) {
         return None;
     }
-    let from = acg::message_data(line, a);
-    let to = acg::message_data(line, b);
+    let from = acg::message_data(line, &value(a)?);
+    let to = acg::message_data(line, &value(b)?);
     let data = object.get_mut(at..)?.get_mut(..from.len())?;
     if data != from || data.len() != to.len() || at + data.len() > image.range.end {
         return None;
@@ -221,6 +267,34 @@ mod tests {
         assert_ne!(image.checksum(b"another input", &obj), before);
         assert!(super::Image::new(&[(1, 1000)], &obj).is_none());
         assert!(super::Image::new(&[(1, usize::MAX)], &obj).is_none());
+    }
+
+    #[test]
+    fn message_edits_rebase_only_unaffected_expansion_contexts() {
+        let source = |s: &str| format!("fn main() {{\n    println!(\"{s}\");\n    done();\n}}\n");
+        let spans = |at: usize| {
+            let mut contexts = crate::macro_spans::MacroSpans::new(2021);
+            contexts.append(at, 4, 2018, None);
+            contexts
+        };
+        let old = source(r"short\n");
+        let new = source(r"longer text\n");
+        for (before, after) in [(&old, &new), (&new, &old)] {
+            let mut map = crate::srcmap::SrcMap::default();
+            map.macro_spans = Some(spans(after.find("done").unwrap()));
+            let prior = super::previous_map(before, after, &map);
+            assert_eq!(prior.macro_spans, Some(spans(before.find("done").unwrap())));
+            map.macro_spans = Some(spans(after.find('"').unwrap() + 2));
+            assert!(matches!(super::previous_map(before, after, &map), std::borrow::Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
+    fn message_literals_preserve_spelling_until_encoding() {
+        assert_eq!(super::value(r"a\nb\tc\rd\\e").as_deref(), Some("a\nb\tc\rd\\e"));
+        for s in ["trailing\\", r"\q", r"\x7b", r"\u{41}"] {
+            assert!(super::value(s).is_none(), "{s}");
+        }
     }
 
     #[test]
