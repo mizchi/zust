@@ -25260,3 +25260,94 @@ fn len_of_adapters_held_in_variables() {
         assert!(errors.len() == 1 && errors[0].line == 4, "{bad}\n{errors:?}");
     }
 }
+
+/// A `for` loop over a range value in a function that names nothing of the prelude (std's Iterator of the ranges, which
+/// the selection looks for in an item only when it has a `for` and a `..`): `let r = 0..self.n; for i in r`,
+/// `let r = match k { 0 => 0..3, .. }; for _ in r`, the range of a pair's fields, a loop over `&mut r` and then `r`, and
+/// over an `if`'s range; and of a range of byte or char literals or of one and a variable (`b'a'..=n`, `'a'..=c`,
+/// `b'0'..=b'9'`)
+#[test]
+fn loops_over_ranges_in_items_naming_nothing() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-nameless-loops-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"fn pick(k: u8) -> usize {
+    let r = match k { 0 => 0..3, 1 => 3..5, _ => 5..9 };
+    let mut c = 0;
+    for _ in r { c += 1; }
+    c
+}
+fn main() { println!("{} {} {}", pick(0), pick(1), pick(2)); }
+"#, "3 2 4\n"),
+        (r#"struct S { n: u32 }
+impl S {
+    fn total(&self) -> u32 {
+        let r = 0..self.n;
+        let mut c = 0;
+        for i in r { c += i; }
+        c
+    }
+}
+fn main() { let s = S { n: 5 }; println!("{}", s.total()); }
+"#, "10\n"),
+        (r#"fn f(rs: &[(u8, u8)]) -> u32 {
+    let mut c = 0;
+    for &(a, b) in rs { let r = a..b; for _ in r { c += 1; } }
+    c
+}
+fn main() { println!("{}", f(&[(0, 3), (5, 6)])); }
+"#, "4\n"),
+        (r#"fn f(n: u32) -> u32 { let mut s = 0; let mut r = 0..n; for i in &mut r { s += i; if i > 1 { break; } } for i in r { s += i * 10; } s }
+fn main() {
+    println!("{}", f(5));
+}
+"#, "73\n"),
+        (r#"fn f(n: usize) -> usize { let r = 0..n; let s = r; let mut c = 0; for _ in s { c += 1; } c }
+fn main() {
+    println!("{}", f(3));
+}
+"#, "3\n"),
+        (r#"fn f(n: i64) -> i64 { let (a, b) = (0..n, n..n + 2); let mut s = 0; for i in a { s += i; } for i in b { s += i; } s }
+fn main() {
+    println!("{}", f(3));
+}
+"#, "10\n"),
+        (r#"fn f(k: bool) -> u32 { let mut c = 0; for i in if k { 0..2 } else { 3..9 } { c += i; } c }
+fn main() {
+    println!("{}", f(false));
+}
+"#, "33\n"),
+        (r#"fn f(n: u8) -> u32 { let r = b'a'..=n; let mut c = 0; for _ in r { c += 1; } c }
+fn main() {
+    println!("{}", f(b'e'));
+}
+"#, "5\n"),
+        (r#"fn f(c: char) -> u32 { let r = 'a'..=c; let mut n = 0; for _ in r { n += 1; } n }
+fn main() {
+    println!("{}", f('d'));
+}
+"#, "4\n"),
+        (r#"fn f() -> u32 { let r = b'0'..=b'9'; let mut n = 0; for _ in r { n += 1; } n }
+fn main() {
+    println!("{}", f());
+}
+"#, "10\n"),
+        (r#"fn f(b: u8) -> u32 { let r = b'0'..b; let mut n = 0; for _ in r { n += 1; } n }
+fn main() {
+    println!("{}", f(b'5'));
+}
+"#, "5\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("n{i}.rs")), dir.join(format!("n{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
