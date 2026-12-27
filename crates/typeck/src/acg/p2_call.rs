@@ -5755,6 +5755,22 @@ impl Cx<'_> {
             // (a `&mut self` method of a number: of the place itself, `(&mut x).zeroize()`, not of a copy of its value;
             // and of a `()`, block-buffer's `self.pos.zeroize()` of an `Eager`'s `type Pos = ()`)
             if !own && matches!(bsig.params.first(), Some(Ty::Ref(true, _))) && pt.is_some_and(|t| (scalar(t) || t == Ty::Unit) && holds(t)) {
+                // A cloned function item loses its inferred substitutions.
+                // Borrow the concrete pointer for this callable impl.
+                if let Some(ft @ Ty::Fn(f)) = pt && !f.is_unsafe && !f.foreign_abi && !f.variadic
+                    && self.fn_item(strip_paren(recv)).is_some()
+                    && bsig.impl_trait.as_deref().or(bsig.trait_of.as_deref())
+                        .is_some_and(|tr| prog.tdb.callable_blanket_matches(prog, ft, tr))
+                {
+                    self.fn_item_method_error(bid, ft, method)?;
+                    self.check_unsafe_call(bid, msp.start)?;
+                    let (v, t) = self.expr(recv, Some(ft))?;
+                    let Some(v) = v else { return Ok((None, Ty::Never)); };
+                    let tmp = self.temp(t);
+                    self.b.ins().store(mf(), v, tmp, 0);
+                    let args: Vec<_> = margs.iter().collect();
+                    return self.call_fn(bid, Some((tmp, Ty::Ref(true, intern(t)))), &args, tf, expected, msp.at);
+                }
                 let borrowed = Box::new(Expr::clone(recv));
                 // Autoref rebuilds the receiver. Carry the inferred arguments
                 // of this exact factory call to its clone, even when the same
@@ -5768,18 +5784,6 @@ impl Cx<'_> {
                     calls.push(hint);
                 }
                 let by_mut = paren(Expr::Ref(true, borrowed));
-                // Probing an inserted &mut around a function item loses its
-                // signature. Apply the verified callable impl directly.
-                if let Some(ft @ Ty::Fn(f)) = pt && !f.is_unsafe && !f.foreign_abi && !f.variadic
-                    && self.fn_item(strip_paren(recv)).is_some()
-                    && bsig.impl_trait.as_deref().or(bsig.trait_of.as_deref())
-                        .is_some_and(|tr| prog.tdb.callable_blanket_matches(prog, ft, tr))
-                {
-                    self.fn_item_method_error(bid, ft, method)?;
-                    self.check_unsafe_call(bid, msp.start)?;
-                    let args: Vec<&Expr> = std::iter::once(&by_mut).chain(margs).collect();
-                    return self.call_fn(bid, None, &args, tf, expected, msp.at);
-                }
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(by_mut), method.to_string(), gargs.clone(), margs.clone(), msp));
                 return self.expr(ne, expected);
             }
