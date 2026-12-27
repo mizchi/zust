@@ -2751,22 +2751,25 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
     let (prom, fields, ftys) = sroa(tr, nvals, paddr, nslots, zero);
     let nf = ftys.len();
     // (Add the field reads / writes to the read / write record: keeping instruction order)
-    let mut ev: Vec<(u32, u32, bool)> = Vec::with_capacity(tr.ev.len() + tr.acc.len());
-    {
+    // Only promoted fields add events. Otherwise use the recorded
+    // sequence directly for both liveness passes.
+    let mut merged = Vec::new();
+    let ev = if fields.is_empty() {
+        &tr.ev
+    } else {
+        merged.reserve(tr.ev.len() + tr.acc.len());
         let mut k = 0;
         for &(op, sl, off, _, st) in &tr.acc {
             let Some(&f) = fields.get(&(sl, off)) else { continue };
             while k < tr.ev.len() && tr.ev[k].1 <= op {
-                ev.push(tr.ev[k]);
+                merged.push(tr.ev[k]);
                 k += 1;
             }
-            ev.push((FIELD_BASE + f, op, st));
+            merged.push((FIELD_BASE + f, op, st));
         }
-        while k < tr.ev.len() {
-            ev.push(tr.ev[k]);
-            k += 1;
-        }
-    }
+        merged.extend_from_slice(&tr.ev[k..]);
+        &merged
+    };
     let n = nvals + nvars + nf;
     let idx = |id: u32| -> usize {
         if id >= FIELD_BASE {
@@ -2804,7 +2807,7 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
     let mut multi = vec![false; n];
     let mut uses = vec![0u32; n];
     let mut s = 0;
-    for &(id, op, def) in &ev {
+    for &(id, op, def) in ev {
         let i = idx(id);
         if i >= n {
             continue;
@@ -2825,13 +2828,18 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
     // Things that cross segments (and things read before being written within a segment): look at them with dataflow
     let mut gid = vec![usize::MAX; n];
     let mut globals: Vec<usize> = vec![];
+    let mut order = Vec::with_capacity(n);
     for i in 0..n {
-        if first[i] != NONE && cand(i) && (multi[i] || !first_def[i]) {
+        if first[i] == NONE || !cand(i) {
+            continue;
+        }
+        order.push(i);
+        if multi[i] || !first_def[i] {
             gid[i] = globals.len();
             globals.push(i);
         }
     }
-    let mut lo: Vec<u32> = first.clone();
+    let mut lo = first;
     let mut hi = last;
     if !globals.is_empty() && !segs.is_empty() {
         let g = globals.len();
@@ -2840,7 +2848,7 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
         let mut gens = vec![0u64; ns * words];
         let mut kill = vec![0u64; ns * words];
         let mut s = 0;
-        for &(id, op, def) in &ev {
+        for &(id, op, def) in ev {
             let i = idx(id);
             if i >= n || gid[i] == usize::MAX {
                 continue;
@@ -2926,8 +2934,8 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
     calls.sort_unstable();
     let mut next_call = 0;
     let weight = |i: usize| -> f64 { uses[i] as f64 / (hi[i] - lo[i] + 1) as f64 };
-    let mut order: Vec<usize> = (0..n).filter(|&i| first[i] != NONE && cand(i)).collect();
-    order.sort_by_key(|&i| (lo[i], i));
+    // The stable sort keeps increasing value IDs at equal starts.
+    order.sort_by_key(|&i| lo[i]);
     let mut loc = vec![MEM; n];
     let mut active: Vec<usize> = vec![];
     let mut free_saved: Vec<u8> = vec![4, 3, 2, 1, 0];
