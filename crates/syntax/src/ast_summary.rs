@@ -6145,7 +6145,8 @@ fn summarize_assoc_type(owner: Option<&Owner>, sm: &mut Summary, n: &String, g: 
             // (a value the codes do not follow (`<() as Base>::Out`) keeps the header's outlives all the same:
             // its codes have the mark R_UNKNOWN, so that no tree is made of them)
             if ((s.any || has_object_default) && !v.contains(&crate::types::R_UNKNOWN)) || hdr_outlives {
-                sm.assoc_regions.push((sm.assocs.len() as u64, v));
+                let index = sm.assocs.len() as u64;
+                sm.assoc_regions.push((index, v));
             }
         }
     }

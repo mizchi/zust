@@ -1266,7 +1266,9 @@ pub enum Stmt {
     /// (the last field: where `let` starts)
     Let(Pat, Option<Ty>, Option<Expr>, Option<Block>, Pos),
     Expr(Expr, bool),
-    Item(Item),
+    // Nested items are uncommon. Keep their signatures out of every
+    // statement slot, including expressions and ordinary let bindings.
+    Item(Box<Item>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -4630,7 +4632,7 @@ impl<'src> Parser<'src> {
                 ItemKind::Static(false, n, t, e) => return Ok(Stmt::Let(Pat::Ident(false, false, n, None), Some(t), Some(e), None, spos)),
                 k => it.kind = k,
             }
-            return Ok(Stmt::Item(it));
+            return Ok(Stmt::Item(Box::new(it)));
         }
         if self.is_ident("let") {
             let spos = self.pos();
