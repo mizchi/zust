@@ -1866,6 +1866,15 @@ impl<'p> Solver<'p> {
                 }
                 let qualified = name;
                 let (name, tr) = crate::ast_types::split_trait_assoc(qualified);
+                // A GAT's subject is the tuple of its receiver, trait arguments
+                // and GAT arguments. Only resolve the projection when all of
+                // them are known, using the same impl selection as substitution.
+                if prog.is_tuple(b) && crate::ast_types::gat_name(name).is_some() {
+                    if !self.known_in_full(v, 0) { return None; }
+                    let tuple = self.resolve(v)?;
+                    let result = prog.assoc_of(tuple, qualified)?;
+                    return Some(self.known(result));
+                }
                 if name == "__FlatStorage" && tr.is_none_or(|tr| tr == "__Flat") {
                     // Prelude adapters store themselves even if their closure type is still open.
                     if prog.struct_item.get(b as usize).is_some_and(|&item| item >= prog.prelude_from) {
