@@ -3295,12 +3295,7 @@ impl Session {
             let inherited = hoisted_binding_levels(written, &src, &items[..user_src], &item_cols, &binding_levels);
             // Written scopes delimit the original tokens. Alias expansion and module
             // renaming can move a pattern past a scope boundary on the same line.
-            let lowered = |(line, col): (u32, u32)| {
-                let shift = self.ctx.map.colfix.iter().rev().find_map(|&(row, end, delta)| {
-                    (row == line && i64::from(end) - i64::from(delta) < i64::from(col)).then_some(delta)
-                }).unwrap_or(0);
-                (line, col.saturating_add_signed(shift))
-            };
+            let lowered = scope_lowerer(&self.ctx.map.colfix);
             for (lo, hi, _) in &mut binding_levels {
                 *lo = lowered(*lo);
                 *hi = lowered(*hi);
@@ -5355,12 +5350,7 @@ impl Session {
                 // expansion of a module on one line (hostname's `cfg_if! { if #[cfg(unix)] { mod nix; .. } }`),
                 // the written scopes lowered as binding_levels' are)
                 let colfix = &self.ctx.map.colfix;
-                let lowered = |(line, col): (u32, u32)| {
-                    let shift = colfix.iter().rev().find_map(|&(row, end, delta)| {
-                        (row == line && i64::from(end) - i64::from(delta) < i64::from(col)).then_some(delta)
-                    }).unwrap_or(0);
-                    (line, col.saturating_add_signed(shift))
-                };
+                let lowered = scope_lowerer(colfix);
                 prog.os_string_ext_scopes = if colfix.is_empty() {
                     scopes
                 } else {
@@ -25695,6 +25685,44 @@ fn dep_part(src0: &str, own_lines: usize) -> Option<DepPart<'_>> {
     }
     let lines = own_lines as u32;
     Some(DepPart { at, lines, whole: ScopeInput::new(rest, lines), parts: std::cell::OnceCell::new() })
+}
+
+// Scope endpoints are in the source's original columns. A dependency
+// graph may supply thousands of scopes and renames. Group fixes by row,
+// preserving insertion order within each row for the reverse lookup.
+fn scope_lowerer(fixes: &[(u32, u32, i32)]) -> impl Fn((u32, u32)) -> (u32, u32) + '_ {
+    let sorted = (!fixes.is_sorted_by_key(|f| f.0)).then(|| {
+        let mut rows = fixes.to_vec();
+        rows.sort_by_key(|f| f.0);
+        rows
+    });
+    move |(line, col)| {
+        let rows = sorted.as_deref().unwrap_or(fixes);
+        let end = rows.partition_point(|r| r.0 <= line);
+        let shift = rows[..end].iter().rev().take_while(|r| r.0 == line).find_map(|&(_, end, delta)| {
+            (i64::from(end) - i64::from(delta) < i64::from(col)).then_some(delta)
+        }).unwrap_or(0);
+        (line, col.saturating_add_signed(shift))
+    }
+}
+
+#[test]
+fn lowered_scope_positions_preserve_the_last_applicable_fix() {
+    let mut fixes = vec![(4, 9, -1), (9, 12, 5), (4, 8, 3), (1, 1, -3), (9, u32::MAX, 1), (4, 12, -2)];
+    for sorted in [false, true] {
+        if sorted {
+            fixes.sort_by_key(|f| f.0);
+        }
+        let lower = scope_lowerer(&fixes);
+        for line in 0..=10 {
+            for col in (0..=18).chain([u32::MAX]) {
+                let delta = fixes.iter().rev().find_map(|&(row, end, d)| {
+                    (row == line && i64::from(end) - i64::from(d) < i64::from(col)).then_some(d)
+                }).unwrap_or(0);
+                assert_eq!(lower((line, col)), (line, col.saturating_add_signed(delta)));
+            }
+        }
+    }
 }
 
 type UseScan = fn(&str, Option<&[(u8, usize, usize)]>) -> Vec<crate::lexer::UseScope>;
