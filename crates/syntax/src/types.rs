@@ -995,20 +995,42 @@ pub fn fn_quals_differ(a: &Summary, b: &Summary) -> bool {
 /// Two impls' self types as written are applications of one type whose arguments at some place are two different
 /// named types of neither impl's parameters nor aliases: `impl<K, V> Tr for HashMap<K, V, FixedState>` and `.. for
 /// HashMap<K, V, RandomState>` (foldhash), which the prelude's HashMap, of no hasher parameter, makes one type
-pub fn written_args_differ(a: &Summary, b: &Summary, sums: &[Summary]) -> bool {
+pub fn written_args_differ(a: &Summary, b: &Summary, is_alias: &dyn Fn(&str) -> bool) -> bool {
+    fn last(s: &str) -> &str {
+        s.rsplit("::").next().unwrap_or(s)
+    }
+    fn plain<'a>(t: &'a TySyn, sm: &Summary) -> Option<&'a str> {
+        match t {
+            TySyn::Named(x) | TySyn::App(x, _) if !sm.impl_generics.iter().any(|g| g.0 == *x) => Some(last(x)),
+            _ => None,
+        }
+    }
     let (Some(TySyn::App(n, xs)), Some(TySyn::App(m, ys))) = (&a.impl_self_ty, &b.impl_self_ty) else { return false };
-    let last = |s: &str| s.rsplit("::").next().unwrap_or(s).to_string();
-    if last(n) != last(m) || xs.len() != ys.len() {
+    if xs.len() != ys.len() || last(n) != last(m) {
         return false;
     }
-    let plain = |t: &TySyn, sm: &Summary| match t {
-        TySyn::Named(x) | TySyn::App(x, _) => {
-            let l = last(x);
-            (!sm.impl_generics.iter().any(|g| g.0 == *x) && !sums.iter().any(|s| s.aliases.iter().any(|al| al.0 == l))).then_some(l)
-        }
-        _ => None,
-    };
-    xs.iter().zip(ys).any(|(x, y)| matches!((plain(x, a), plain(y, b)), (Some(p), Some(q)) if p != q))
+    xs.iter().zip(ys).any(|(x, y)| {
+        matches!((plain(x, a), plain(y, b)), (Some(p), Some(q)) if p != q && !is_alias(p) && !is_alias(q))
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn written_type_arguments_only_distinguish_concrete_non_aliases() {
+    fn header(arg: &str) -> Summary {
+        let mut s = Summary::default();
+        s.impl_self_ty = Some(TySyn::App("std::HashMap".into(), vec![TySyn::Named(arg.into())]));
+        s
+    }
+    let a = header("a::Fixed");
+    let b = header("b::Random");
+    assert!(written_args_differ(&a, &b, &|_| false));
+    assert!(!written_args_differ(&a, &b, &|n| n == "Fixed"));
+    assert!(!written_args_differ(&a, &b, &|n| n == "Random"));
+    assert!(!written_args_differ(&a, &header("b::Fixed"), &|_| panic!("equal names need no alias lookup")));
+    let mut generic = header("T");
+    generic.impl_generics.push(("T".into(), vec![]));
+    assert!(!written_args_differ(&generic, &b, &|_| false));
 }
 
 #[path = "types_penc.rs"]
