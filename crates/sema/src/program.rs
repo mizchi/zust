@@ -14845,6 +14845,8 @@ impl Program {
             let sig = &self.sigs[other as usize];
             other != id && sig.impl_trait.as_deref().or(sig.trait_of.as_deref())
                 .is_some_and(|tr| self.tdb.user.contains(tr) && self.struct_trait_named(tr) && !self.struct_trait_hidden(tr))
+                // (named by a `use`: a path `Spanned::span(m)`, or another fn's `use`, does not bring it here)
+                && self.struct_trait_beside_import(id, other)
                 && self.blanket_applies(other, Ty::Struct(sid))
         })
     }
