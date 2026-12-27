@@ -1727,6 +1727,7 @@ impl Cx<'_> {
             temps: t_rest,
             borrow_temps: bk_rest,
             no_value: Some("for"),
+            exp: None,
         });
         let (_, bt) = self.block(fbody, Some(Ty::Unit))?;
         self.loops.pop();

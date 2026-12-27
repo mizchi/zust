@@ -7397,7 +7397,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     && !(name.as_deref() == Some("eq") && need.contains("PathBuf"))
                     // (NonNull's own PartialOrd / Ord, for its `cmp` / `partial_cmp` called by name)
                     && !(matches!(name.as_deref(), Some("cmp" | "partial_cmp")) && need.contains("NonNull"))
-                    && !(name.as_deref() == Some("clone") && need.contains("ManuallyDrop"))
+                    && !(name.as_deref() == Some("clone") && (need.contains("ManuallyDrop") || need.contains("DecodeUtf16")))
                     // (BuildHasherDefault's Default / Clone / PartialEq impls, std's: a bound of them holds of it)
                     && !(matches!(name.as_deref(), Some("clone" | "default" | "eq")) && need.contains("BuildHasherDefault"))
                     && !(name.as_deref() == Some("default") && (default_exc || need.contains("__range_default")))
@@ -7468,7 +7468,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                 let hdr = &items()[h as usize].0;
                 let word = |&(a, b): &(u32, u32)| &PRELUDE[a as usize..b as usize];
                 // (`Clone` as a bound, `I: Iterator + Clone` / `T: Clone`: not a derive's)
-                if hdr.idents.iter().any(|w| matches!(word(w), "IntoIter" | "Iter" | "__IterEmpty")) && !hdr.idents.iter().any(|w| word(w) == "for") && !["+ Clone", ": Clone", "Clone +", "clone::Clone"].iter().any(|p| sc.has(p)) {
+                // (and for a DecodeUtf16 of one cloned, std's derived `impl<I: Clone> Clone`)
+                if hdr.idents.iter().any(|w| matches!(word(w), "IntoIter" | "Iter" | "__IterEmpty")) && !hdr.idents.iter().any(|w| word(w) == "for")
+                    && !["+ Clone", ": Clone", "Clone +", "clone::Clone"].iter().any(|p| sc.has(p)) && !need.contains("DecodeUtf16")
+                {
                     continue;
                 }
             }

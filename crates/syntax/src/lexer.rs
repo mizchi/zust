@@ -9479,6 +9479,12 @@ fn numeric_module_consts(module: &[u8]) -> &'static [&'static str] {
 /// std::error's trait), `Lines` (not str's) and its adapters and readers that Iterator's names, `Take` / `Chain` /
 /// `Empty` / `Repeat` / `Bytes`, and its fns `empty` / `repeat` / `copy`, `use std::io::*;` beside `impl Arbitrary for
 /// Lines<A>` (proptest)
+/// std::env's functions, which a glob of the module brings (session's Program::std_fn_globs)
+pub const STD_ENV_FNS: &[&str] = &[
+    "args", "args_os", "vars", "vars_os", "var", "var_os", "set_var", "remove_var", "current_dir", "set_current_dir",
+    "current_exe", "temp_dir", "home_dir", "join_paths", "split_paths",
+];
+
 fn std_glob_names(module: &[u8]) -> &'static [&'static str] {
     match module {
         b"io" => &["Error", "Lines", "Take", "Chain", "Empty", "Repeat", "Bytes", "empty", "repeat", "copy"],
@@ -9877,6 +9883,11 @@ fn rename_module_collisions_pass(
                         std_names.push(tok(e).to_vec());
                     }
                     e += 1;
+                }
+                // (and the functions `use std::env::*;` brings, which a module's own of the name shadows there, not in
+                //  the module of the glob: proptest's `args` / `vars`)
+                if e == j + 8 && is_id(j + 1, b"std") && is_id(j + 4, b"env") && is_sym(j + 7, b'*') {
+                    std_names.extend(STD_ENV_FNS.iter().map(|f| f.as_bytes().to_vec()));
                 }
                 j = e;
             }
@@ -11206,8 +11217,17 @@ fn rename_module_collisions_pass(
             let math_const = matches!(mpath, [root, module, constants]
                 if matches!(root.as_slice(), b"std" | b"core") && matches!(module.as_slice(), b"f32" | b"f64")
                     && constants == b"consts");
+            // (and one of a name the program's items have, in a module whose glob may bring one of them: proptest's
+            //  `use core::iter::Fuse;` beside `use crate::strategy::*;`, which has its own `struct Fuse`. The import
+            //  shadows the glob, in the namespaces of those items)
+            let glob_shadow = || {
+                if in_block.is_some() || !scopes_of.contains_key(name[0].as_slice()) || !final_globs.iter().any(|g| g.0 == sc) {
+                    return 0;
+                }
+                def_ns.iter().filter(|((_, n), _)| *n == name[0]).fold(0, |ns, (_, &d)| ns | d)
+            };
             let shadow_ns = if local != name[0] { 0 } else if unix_addr { NS_TYPE } else if math_const { NS_VALUE }
-                else { std_shadows(&mpath[mpath.len() - 1], &name[0]) };
+                else { match std_shadows(&mpath[mpath.len() - 1], &name[0]) { 0 => glob_shadow(), ns => ns } };
             let clash = def_ns.get(&(sc, local.clone())).is_some_and(|&d| d & shadow_ns != 0);
             let shadows = shadow_ns != 0 && (!clash || in_block.is_some());
             if std_item && (renames || shadows) && local.as_slice() != b"_" {

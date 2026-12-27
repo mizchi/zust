@@ -153,6 +153,9 @@ pub struct Solver<'p> {
     /// a call's callee and its generics' type variables, whose trait bounds may pick the one impl that fits a type not
     /// known yet (finish_bound_hints)
     pub bound_hints: Vec<(u32, Vec<Option<u32>>)>,
+    /// a call's generics and their type variables, with the parameters (a bit for each) whose bindings on a trait of
+    /// the program's were read while the parameter was not known: read again once it is (finish_open_bindings)
+    pub open_bindings: Vec<(&'p [(String, Vec<String>)], Vec<Option<u32>>, u64)>,
     /// a value coerced to a trait object and the object's bounds, when the value's type is not known in full: the one
     /// impl of the object's trait that fits it decides it (finish_bound_hints), as rustc's `T: Trait` obligation of
     /// the unsizing selects it (`let c: &dyn Bar = &5;` with `impl Bar for u8` only). With the object's variable, for
@@ -238,6 +241,7 @@ impl<'p> Solver<'p> {
             clo_info: Default::default(),
             late: vec![],
             bound_hints: vec![],
+            open_bindings: vec![],
             dyn_hints: vec![],
             dyn_args: vec![],
             dyn_fn_args: vec![],
@@ -2221,14 +2225,72 @@ impl<'p> Solver<'p> {
     }
 
     /// 型パラメータの関連型の制約 (`Self: Iterator<Item = S>`) で単一化する
-    pub fn unify_assoc_bounds(&mut self, generics: &[(String, Vec<String>)], pv: &mut Vec<Option<u32>>) {
-        self.unify_assoc_bounds_for(generics, pv, false);
+    /// The parameters (a bit for each) whose bindings on a trait of the program's are still to read: the caller keeps
+    /// them, with the variables its result adds, for finish_open_bindings (keep_open_bindings)
+    pub fn unify_assoc_bounds(&mut self, generics: &[(String, Vec<String>)], pv: &mut Vec<Option<u32>>) -> u64 {
+        self.unify_assoc_bounds_for(generics, pv, false)
     }
 
-    fn unify_assoc_bounds_for(&mut self, generics: &[(String, Vec<String>)], pv: &mut Vec<Option<u32>>, future_projections_only: bool) {
+    /// The bindings unify_assoc_bounds left open, for finish_open_bindings
+    pub fn keep_open_bindings(&mut self, generics: &'p [(String, Vec<String>)], pv: &[Option<u32>], open: u64) {
+        if open != 0 && self.open_bindings.len() < 4096 {
+            self.open_bindings.push((generics, pv.to_vec(), open));
+        }
+    }
+
+    /// The parameters (a bit for each) whose bindings are still to read, of the ones unify_assoc_bounds_pass left open
+    fn unify_assoc_bounds_for(&mut self, generics: &[(String, Vec<String>)], pv: &mut Vec<Option<u32>>, future_projections_only: bool) -> u64 {
+        let open = self.unify_assoc_bounds_pass(generics, pv, future_projections_only, u64::MAX);
+        if open == 0 { 0 } else { self.reread_open_bindings(generics, pv, future_projections_only, open) }
+    }
+
+    /// The bounds of the parameters in `open` that are known in full now, read again (`A: Arbitrary<Parameters = P>`
+    /// read before `S: Strategy<Value = A>` gave A, from the expected result of proptest's arbitrary_with), while that
+    /// tells another: those still open
+    fn reread_open_bindings(&mut self, generics: &[(String, Vec<String>)], pv: &mut Vec<Option<u32>>, future_projections_only: bool, mut open: u64) -> u64 {
+        for _ in 0..4 {
+            let mut again = 0;
+            for g in 0..generics.len().min(64) {
+                if open >> g & 1 == 1 && pv.get(g).copied().flatten().is_some_and(|v| self.known_in_full(v, 0)) {
+                    again |= 1 << g;
+                }
+            }
+            if again == 0 {
+                break;
+            }
+            open &= !again;
+            open |= self.unify_assoc_bounds_pass(generics, pv, future_projections_only, again) & !again;
+        }
+        open
+    }
+
+    /// The calls' bindings left open (open_bindings), read again for the parameters known by now: the ones the result
+    /// told, `let s: Just<usize> = arbitrary_with(Default::default())`'s S, and so A and P
+    pub fn finish_open_bindings(&mut self) {
+        for (generics, mut pv, open) in std::mem::take(&mut self.open_bindings) {
+            self.reread_open_bindings(generics, &mut pv, false, open);
+        }
+    }
+
+    /// unify_assoc_bounds_for of the parameters in `only` (a bit for each, all of them at u64::MAX), and those of them
+    /// whose bindings on a trait of the program's were read while the parameter was not known in full
+    fn unify_assoc_bounds_pass(&mut self, generics: &[(String, Vec<String>)], pv: &mut Vec<Option<u32>>, future_projections_only: bool, only: u64) -> u64 {
         let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        let mut open = 0u64;
         for (g, (_, bounds)) in generics.iter().enumerate() {
-            let Some(v) = pv.get(g).copied().flatten() else { continue };
+            if only != u64::MAX && (g >= 64 || only >> g & 1 == 0) {
+                continue;
+            }
+            let Some(v) = pv.get(g).copied().flatten() else {
+                // (a parameter with no variable yet, the result's S of `fn arbitrary_with<A, S, P>(args: P) -> S`)
+                if g < 64 && bounds.iter().any(|b| b.contains('=') && {
+                    let tr = b.split('<').next().unwrap_or(b).trim();
+                    self.prog.tdb.user.contains(tr.path_tail().unwrap_or(tr))
+                }) {
+                    open |= 1 << g;
+                }
+                continue;
+            };
             for b in bounds {
                 if future_projections_only && !self.is_future_projection_bound(b) {
                     continue;
@@ -2332,6 +2394,9 @@ impl<'p> Solver<'p> {
                 let tr = b.split('<').next().unwrap_or(b).trim().path_tail().unwrap_or(b);
                 if self.prog.tdb.user.contains(tr) {
                     let complete = self.known_in_full(v, 0);
+                    if !complete && g < 64 {
+                        open |= 1 << g;
+                    }
                     let subject = complete.then(|| self.resolve(v)).flatten().filter(|&ty| {
                         !self.prog.holds_placeholder(ty, 0) && !matches!(ty, Ty::Dyn(_))
                             && (matches!(ty, Ty::Fn(_)) || self.prog.callable_sig(ty).is_none())
@@ -2458,6 +2523,7 @@ impl<'p> Solver<'p> {
                 }
             }
         }
+        open
     }
 
     /// In S: IntoIterator<Item = R>, R: Borrow<E>, the item can still
@@ -3011,13 +3077,38 @@ impl<'p> Solver<'p> {
             return;
         }
         let Some(clauses) = prog.tdb.clauses.get(tr) else { return };
-        let mut of_base = clauses.iter().filter(|c| matches!(c.self_ty, Some(Ty::Struct(s)) if prog.base_of(s) == base));
-        let (first, second) = (of_base.next(), of_base.next());
-        if first.is_none() {
+        let of_base: Vec<&crate::traits::Clause> = clauses.iter().filter(|c| matches!(c.self_ty, Some(Ty::Struct(s)) if prog.base_of(s) == base)).collect();
+        if of_base.is_empty() {
             self.int_lit_by_blanket_impl(recv, clauses);
             return;
         }
-        let (Some(c), None) = (first, second) else { return };
+        // (the one of them whose self type the receiver's fits, of an impl for each length of a tuple among its
+        // arguments (proptest's `TupleUnion<(WA<A>, WA<B>)>` and longer): the literals it puts at an integer type of
+        // its own are of that type, the weights of `TupleUnion::new(((1, Arc::new(a)), (2, Arc::new(b))))` u32 as
+        // `type WA<T> = (u32, Arc<T>)` has them, as rustc selects the impl)
+        let mut fitting = vec![];
+        for &c in &of_base {
+            let Some(pattern) = c.self_ty else { continue };
+            let mut fit = ImplFit { concrete: Some(Default::default()), ..ImplFit::default() };
+            if self.fits_in(recv, pattern, 0, &mut fit) {
+                fitting.push((c, fit.concrete.unwrap_or_default()));
+            }
+        }
+        let c = match (fitting.len(), of_base.as_slice()) {
+            (1, _) => {
+                let (c, concrete) = fitting.pop().unwrap();
+                for (var, ty) in concrete {
+                    let r = self.find(var);
+                    if self.shape[r as usize].is_none() && self.int_lit.get(r as usize).copied().unwrap_or(false) && ty.is_int() {
+                        let k = self.known(ty);
+                        self.unify(r, k);
+                    }
+                }
+                c
+            }
+            (_, &[c]) => c,
+            _ => return,
+        };
         let Some(Ty::Struct(s)) = c.self_ty else { return };
         let args = &prog.structs[s as usize].args;
         if args.len() != vars.len() {
@@ -3930,7 +4021,7 @@ impl<'p> Solver<'p> {
                 let prog = self.prog;
                 self.unify_fn_bounds(&prog.sigs[id as usize].generics, prog.sigs[id as usize].self_ty, &mut pv);
                 self.int_lit_by_preds(id, &pv);
-                self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
+                let open = self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
                 if ret == Ty::Param(crate::program::HOLE)
                     && (self.conversion_callee != Some(id) || self.defer == 0 || !self.opaque_waits_for_literals(id, &pv))
                     && let Some(ty) = self.opaque_call_return(id, &pv)
@@ -3942,6 +4033,7 @@ impl<'p> Solver<'p> {
                     return self.known(ty);
                 }
                 let r = self.known_g(ret, &mut pv);
+                self.keep_open_bindings(&prog.sigs[id as usize].generics, &pv, open);
                 if ret == Ty::Param(crate::program::HOLE) && self.defer != 0 {
                     self.queue_opaque_call(id, r, &mut pv);
                 }

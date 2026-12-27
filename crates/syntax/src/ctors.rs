@@ -778,7 +778,9 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             (t, _) => first_of(t, name).or_else(|| {
                 // (std's enums' one-field variants, `.map(IpAddr::V4)` (ipnet): where the program declares no type of the
                 // name, an enum of unit variants too (`enum Bound { Included, Excluded }`, whose arities are none))
-                matches!((t, name), ("IpAddr" | "SocketAddr", "V4" | "V6") | ("Cow", "Borrowed" | "Owned") | ("Bound", "Included" | "Excluded"))
+                // (and io's SeekFrom and env's VarError, proptest's `static_map(any::<u64>(), SeekFrom::Start)`)
+                matches!((t, name), ("IpAddr" | "SocketAddr", "V4" | "V6") | ("Cow", "Borrowed" | "Owned") | ("Bound", "Included" | "Excluded")
+                    | ("SeekFrom", "Start" | "End" | "Current") | ("VarError", "NotUnicode"))
                     .then_some(1)
                     .filter(|_| {
                         !ar.iter().any(|a| a.0 == t)

@@ -607,11 +607,12 @@ fn std_use_leaves(tree: &str, prefix: &mut Vec<String>, out: &mut Vec<(Vec<Strin
                 Some((o, l)) => (o.trim(), l.trim()),
                 None => (tree, tree),
             };
+            // (a glob: the module's path, under `*`)
+            let mut path = prefix.clone();
             if orig != "*" {
-                let mut path = prefix.clone();
                 path.push(orig.to_string());
-                out.push((path, local.to_string()));
             }
+            out.push((path, local.to_string()));
         }
     }
 }
@@ -5881,6 +5882,13 @@ impl Session {
             let mut leaves = Vec::new();
             std_use_leaves(rest.trim_end().trim_end_matches(';'), &mut Vec::new(), &mut leaves, 0);
             for (path, local) in leaves {
+                // (`use std::env::*;`: env's functions by their bare names, where the program has none of the name)
+                if local == "*" {
+                    if matches!(path.as_slice(), [m] if m == "env") && root.trim() == "std" && !prog.std_fn_globs.contains(&path[0]) {
+                        prog.std_fn_globs.push(path[0].clone());
+                    }
+                    continue;
+                }
                 if matches!(path.as_slice(), [m] if m == "io") && root.trim() == "std" && local != "_" {
                     prog.io_module_imports.push(local);
                     continue;

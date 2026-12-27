@@ -34143,6 +34143,19 @@ pub fn __core_decode_utf16<I: IntoIterator<Item = u16>>(iter: I) -> DecodeUtf16<
     DecodeUtf16 { __du_iter: iter.into_iter(), __du_buf: None }
 }
 
+// (std's derived Clone and Debug: proptest's `arbitrary!(DecodeUtf16<..>, ..)` needs it Debug)
+impl<I: Clone> Clone for DecodeUtf16<I> {
+    fn clone(&self) -> DecodeUtf16<I> {
+        DecodeUtf16 { __du_iter: self.__du_iter.clone(), __du_buf: self.__du_buf }
+    }
+}
+
+impl<I: Debug> Debug for DecodeUtf16<I> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x44ecodeUtf16").field("iter", &self.__du_iter).field("buf", &self.__du_buf).finish()
+    }
+}
+
 impl<I: Iterator<Item = u16>> Iterator for DecodeUtf16<I> {
     type Item = Result<char, DecodeUtf16Error>;
     fn next(&mut self) -> Option<Result<char, DecodeUtf16Error>> {

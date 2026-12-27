@@ -208,6 +208,8 @@ impl Cx<'_> {
             temps: self.temps.len(),
             borrow_temps: self.bk.stmt_temps.len(),
             no_value: None,
+            // (not an unannotated `let`'s, as a loop's)
+            exp: expected.filter(|&t| hint.is_none() && !matches!(t, Ty::Unit | Ty::Never) && !self.prog.has_param(t)),
         });
         if let Some(a) = hint {
             self.loop_hints.push((exit, a));

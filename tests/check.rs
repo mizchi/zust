@@ -9299,14 +9299,17 @@ fn trait_solver_checks_associated_bounds_of_object_type_arguments() {
     assert!(errors.iter().any(|d| d.line == 3 && d.msg.contains("T: Copy")), "{errors:?}");
     assert!(check(&source.replace("call<T>", "call<T: Copy>")).is_empty());
 
-    let source = "trait Accept<T> {}\n\
-        impl Accept<u32> for u16 {}\n\
-        trait Object<T> { type Item: Accept<T>; }\n\
-        fn require<T: ?Sized>() {}\n\
-        fn main() { require::<dyn Object<u32, Item = u16>>(); }\n";
-    assert!(check(source).is_empty());
-    let errors = check(&source.replace("dyn Object<u32", "dyn Object<u8"));
+    // (the bindings' bounds are proven where the parameter asks the object to implement its trait, as rustc has it)
+    let source = |arg: &str, bound: &str| format!("trait Accept<T> {{}}\n\
+        impl Accept<u32> for u16 {{}}\n\
+        trait Object<T> {{ type Item: Accept<T>; }}\n\
+        fn require<T: {bound}?Sized>() {{}}\n\
+        fn main() {{ require::<dyn Object<{arg}, Item = u16>>(); }}\n");
+    assert!(check(&source("u32", "Object<u32> + ")).is_empty());
+    let errors = check(&source("u8", "Object<u8> + "));
     assert!(errors.iter().any(|d| d.line == 5 && d.msg.contains("u16: Accept<u8>")), "{errors:?}");
+    // (not where it asks nothing of it: rustc takes `require::<dyn Object<u8, Item = u16>>()` of `T: ?Sized`)
+    assert!(check(&source("u8", "")).is_empty());
 }
 
 #[test]

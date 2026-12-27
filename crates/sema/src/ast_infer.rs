@@ -1141,6 +1141,7 @@ fn infer_block(
     s.finish_unsize();
     s.finish_pending_methods();
     s.finish_late_bounds();
+    s.finish_open_bindings();
     s.s.finish_bound_hints(s.gen_root);
     s.finish_cow_borrows();
     s.finish_cow_collects();
@@ -2763,7 +2764,7 @@ impl Inf<'_> {
             pv[g] = Some(v);
             v
         });
-        self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
+        let open = self.unify_assoc_bounds(&prog.sigs[id as usize].generics, &mut pv);
         if let Some((g, s)) = sum {
             pv[g] = Some(s);
         }
@@ -2772,6 +2773,7 @@ impl Inf<'_> {
             return self.known(ty);
         }
         let r = self.known_g(ret, &mut pv);
+        self.keep_open_bindings(&prog.sigs[id as usize].generics, &pv, open);
         // (and from the late `Item = S` bound, which finish_late_bounds would unify before the later use gives S: the same
         // variable, the item already)
         if let (Some((g, _)), Some(v)) = (sum, apart) {
@@ -13075,9 +13077,10 @@ impl Inf<'_> {
                     // impl's method (apply_with): `i.map(|x| x + 1)` of `I: Iterator<Item = u8>`, whose `x` is the
                     // bound's u8, and so is the literal, not an i32)
                     self.unify_fn_bounds(&sig.generics, sig.self_ty, &mut pv);
-                    self.unify_assoc_bounds(&sig.generics, &mut pv);
+                    let open = self.unify_assoc_bounds(&sig.generics, &mut pv);
                     let ret = self.prog.partial_subst(ret, &sol);
                     let result = self.known_g(ret, &mut pv);
+                    self.keep_open_bindings(&sig.generics, &pv, open);
                     self.late_bounds(d, pv);
                     // (the collection's elements from the item, as at the other `collect`s: `i.collect::<Vec<_>>()`
                     // of `I: Iterator`, a `Vec<I::Item>`; std's `collect` only, not a method of that name of a trait

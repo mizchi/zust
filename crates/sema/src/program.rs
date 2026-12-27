@@ -1466,6 +1466,9 @@ pub struct Program {
     /// std::fs::{read_link, read_to_string};` gives (read_link, fs, read_link) and (read_to_string, fs, ..), `use
     /// std::env::var as get_var;` (get_var, env, var), so a call of the bare name is the module's fn (iana-time-zone)
     pub std_fn_imports: Vec<(String, String, String)>,
+    /// std's modules whose functions a top-level glob of the program's brings, `use std::env::*;` (proptest's
+    /// `lazy_just!(Args, args)`): a bare name no item of the program's has is the module's fn (fn_by_p)
+    pub std_fn_globs: Vec<String>,
     /// Module names imported by use std::io, including re-exports.
     pub io_module_imports: Vec<String>,
     /// the fmt traits the program's `use` declarations import (fn bodies' too; of the whole program, not each
@@ -3291,7 +3294,17 @@ impl Insts {
             }))
         };
         for (param, ((pn, bounds), &t)) in b.generics.iter().zip(&args).enumerate() {
+            // (only for a parameter a bound of which asks the object to implement its trait, `U: Setup` (or a
+            // supertrait of it): what proves the bindings' bounds, as rustc has it; not `T: ?Sized` alone, nor the
+            // `Arc::clone` of an `Arc<dyn Strategy<Value = T>>` whose `type Value: Debug` T need not meet (proptest's
+            // BoxedStrategy))
             if let Ty::Dyn(object) = t && object.contains('=')
+                && let principal = object.split(['<', '+']).next().unwrap_or(object).trim()
+                && let principal = principal.path_tail().unwrap_or(principal)
+                && bounds.iter().any(|tr| {
+                    let head = tr.split('<').next().unwrap_or(tr).trim();
+                    prog.trait_or_super(principal, head.path_tail().unwrap_or(head))
+                })
                 && let Some(message) = prog.dyn_binding_obligation_failure(t, object)
             {
                 return Err(message);
@@ -5381,6 +5394,7 @@ impl Program {
             use_names: FxSet::default(),
             float_mod_uses: 0,
             std_fn_imports: vec![],
+            std_fn_globs: vec![],
             io_module_imports: vec![],
             fmt_imports: 0,
             fmt_write_scopes: vec![],
@@ -33179,7 +33193,7 @@ impl Program {
                 }
             }
         }
-        let q = self.strip_mods_p(p)?;
+        let Some(q) = self.strip_mods_p(p) else { return self.std_glob_fn(p, self_sid) };
         // (one a module re-exports, `support::poll_fn` of `mod support { pub use std::future::poll_fn; }` (tokio's
         // `join!` / `select!`): the std fn, as for a bare name)
         if n > 1 && q.segs.len() == 1 && !q.global {
@@ -33196,7 +33210,22 @@ impl Program {
                 }
             }
         }
-        self.fn_by_p_inner(&q, self_sid)
+        self.fn_by_p_inner(&q, self_sid).or_else(|| self.std_glob_fn(p, self_sid))
+    }
+
+    /// A bare name a glob of std's module brings (Program::std_fn_globs), `args` after `use std::env::*;`: the
+    /// module's fn, `env::args`, where no item of the program's has the name
+    fn std_glob_fn(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {
+        if p.segs.len() != 1 || p.global || self.std_fn_globs.is_empty() || self.index.contains_key(&p.segs[0].name) {
+            return None;
+        }
+        self.std_fn_globs.iter().find_map(|m| {
+            let mut q = p.clone();
+            q.segs.insert(0, q.segs[0].clone());
+            q.segs[0].name = m.clone();
+            q.segs[0].args = false;
+            self.fn_by_p(&q, self_sid)
+        })
     }
 
     fn fn_by_p_inner(&self, p: &PPath, self_sid: Option<u32>) -> Option<u32> {

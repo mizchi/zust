@@ -1,0 +1,2 @@
+[1, 2] Fuse { inner: 3 } Fuse { inner: "glob" }
+std

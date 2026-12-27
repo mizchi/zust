@@ -3049,7 +3049,7 @@ impl Cx<'_> {
                 // `break` or a `continue` there is not))
                 let label = self.pending_label.take();
                 if label.is_some() {
-                    self.loops.push(Loop { cont: header, brk: exit, breaks: 0, label: label.clone(), val: None, is_block: true, depth: self.scopes.len(), temps: t0, borrow_temps: bk0, no_value: Some("while") });
+                    self.loops.push(Loop { cont: header, brk: exit, breaks: 0, label: label.clone(), val: None, is_block: true, depth: self.scopes.len(), temps: t0, borrow_temps: bk0, no_value: Some("while"), exp: None });
                 }
                 let (c, ct) = self.expr(cond, Some(Ty::Bool))?;
                 if label.is_some() {
@@ -3081,6 +3081,7 @@ impl Cx<'_> {
                     temps: t0,
                     borrow_temps: bk0,
                     no_value: Some("while"),
+                    exp: None,
                 });
                 let bk_t0 = self.bk.stmt_temps.len();
                 let (_, bt) = self.block(wbody, Some(Ty::Unit))?;
@@ -3100,10 +3101,10 @@ impl Cx<'_> {
                 Ok((None, Ty::Unit))
             }
             Expr::Loop(label, lbody) => {
-                let hint = self.bk_take_hint();
+                let taken = self.bk_take_hint();
                 let hint = match expected {
                     Some(t @ Ty::Ref(_, Ty::Slice(_))) if !self.prog.has_param(t) => Some(Some(t)),
-                    _ => hint,
+                    _ => taken,
                 };
                 self.pending_label = label.as_deref().map(label_name);
                 let body = self.b.create_block();
@@ -3122,6 +3123,10 @@ impl Cx<'_> {
                     temps: self.temps.len(),
                     borrow_temps: self.bk.stmt_temps.len(),
                     no_value: None,
+                    // (not an unannotated `let`'s initializer, whose expected type is only what inference found (the
+                    // hint taken): its breaks decide it, `let t = loop { .. break [String::from("Hello")]; .. }` that
+                    // `assert_eq!(t, [""])` compares (for-loop-while/loop-break-value.rs))
+                    exp: expected.filter(|&t| taken.is_none() && !matches!(t, Ty::Unit | Ty::Never) && !self.prog.has_param(t)),
                 });
                 if let Some(a) = hint {
                     self.loop_hints.push((exit, a));
@@ -3201,7 +3206,7 @@ impl Cx<'_> {
                     if let conditional @ Expr::If(..) = strip_paren(e) {
                         self.break_if = (conditional as *const Expr as usize, li);
                     }
-                    let r = self.expr(e, want.or(slice));
+                    let r = self.expr(e, want.or(slice).or(self.loops[li].exp));
                     self.break_if = saved;
                     self.bk.direct.truncate(dr0);
                     let (v, t) = r?;

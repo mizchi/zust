@@ -2842,6 +2842,10 @@ pub struct Loop {
     /// a `while` / `for` loop (and a while's condition): the kind it names in E0571, for a `break` with a value
     /// (None: a `loop` or a labeled block, which `break v` may leave)
     pub no_value: Option<&'static str>,
+    /// the type a `loop` or a labeled block is expected to have, which a `break v` before the first one that gives
+    /// the type is checked against, as a match's arms are: `loop { break Some(Cow::Owned(p)); }` as the
+    /// `Option<Cow<Path>>` a fn returns (proptest)
+    pub exp: Option<Ty>,
 }
 
 /// What a pattern moved out of a place (pat_parts): the parts (offset, type), and the variants (offset, enum,

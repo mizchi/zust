@@ -2932,7 +2932,17 @@ impl Cx<'_> {
         }
         let (_, (derefs, borrow), self_ty, bound) = selected?;
         let self_source = self.prog.dyn_src(self_ty, "")?;
-        let Expr::Path(qualified, mut path) = crate::parse::parse_expr(&format!("<{self_source} as {bound}>::{method}")).ok()? else { return None };
+        // (a bound's associated-type bindings are no arguments of the trait's path (E0229): the path as the bound has
+        // it, without them, for `Range<T>: ExactSizeIterator<Item = T>`'s `self.range.len()` (proptest's RangeSubset))
+        let bound_path = if bound.contains('=') { Some(bound_trait_path(bound)?) } else { None };
+        let written = if bound_path.is_some() { "__Bound" } else { bound.as_str() };
+        let Expr::Path(qualified, mut path) = crate::parse::parse_expr(&format!("<{self_source} as {written}>::{method}")).ok()? else { return None };
+        if let Some(trait_path) = bound_path {
+            let method_segment = path.segs.pop()?;
+            path.global = trait_path.global;
+            path.segs = trait_path.segs;
+            path.segs.push(method_segment);
+        }
         let (method_segment, trait_segments) = path.segs.split_last_mut()?;
         method_segment.args = generics.clone();
         trait_segments.last_mut()?.args.retain(|arg| !matches!(arg, GArg::Bind(..)));
@@ -6139,6 +6149,18 @@ impl Cx<'_> {
                             let args: [&Expr; 1] = [recv];
                             return self.call_fn(id, None, &args, None, Some(t), SP);
                         }
+                    }
+                    // (and into a reference to a str or a primitive, `impl From<StringParam> for &'static str`
+                    // (proptest's): the impl for the reference, of those the receiver fits)
+                    Some(t @ Ty::Ref(_, inner)) if !matches!(inner, Ty::Struct(_)) && rt.is_some_and(|r| r != t)
+                        && let Some(id) = self.prog.prim_method(*inner, "__ref_from").filter(|&id| {
+                            let sig = &self.prog.sigs[id as usize];
+                            sig.impl_trait.is_some() && sig.self_ty.is_some_and(|st| self.prog.match_ty(st, t, &mut vec![None; sig.generics.len()]))
+                        }) =>
+                    {
+                        let args: [&Expr; 1] = [recv];
+                        let id = self.pick_overload(id, None, &args, Some(t));
+                        return self.call_fn(id, None, &args, None, Some(t), SP);
                     }
                     // (into a SIMD vector by the program's impl, `impl From<u32x8> for __m256i` of curve25519-dalek's
                     // packed_simd, where an intrinsic's parameter takes `x.into()`: that `from`, of the impls for the
@@ -10103,8 +10125,10 @@ impl Cx<'_> {
         // (a method `borrow` of the program's that may be the receiver's: of an impl for its type, or a blanket impl's or
         // a trait's default (with a body: a trait's declaration alone is no method). std's Borrow is not in the
         // prelude, so rustc's lookup finds the program's)
+        // (not for a path that names std's Borrow, `Borrow::borrow(stored)` of the prelude's BTreeMap keyed by `&str`:
+        // a program's trait with a method of that name, rand's blanket `SampleBorrow::borrow` (proptest), is not it)
         let prog = self.prog;
-        let own = prog.fns_named("borrow").is_some_and(|fs| {
+        let own = !named && prog.fns_named("borrow").is_some_and(|fs| {
             fs.iter().any(|&c| {
                 let s = &prog.sigs[c as usize];
                 s.has_self
@@ -24815,3 +24839,13 @@ const STD_TRAIT_METHODS: &[(&str, &[&str], &[&str])] = &[
     ("BufRead", &["fill_buf", "consume", "has_data_left", "read_until", "skip_until", "read_line", "split", "lines"], &["Read"]),
     ("Seek", &["seek", "rewind", "stream_len", "stream_position", "seek_relative"], &[]),
 ];
+
+/// A bound's trait path as it is written, `a::Tr<A, Item = T>` (its bindings among the arguments)
+fn bound_trait_path(bound: &str) -> Option<crate::parse::Path> {
+    let file = crate::parse::parse_file(&format!("type __B = dyn {bound};")).ok()?;
+    let Some(crate::parse::ItemKind::Type(_, _, _, Some(crate::parse::Ty::Dyn(bounds)))) = file.items.first().map(|i| &i.kind) else {
+        return None;
+    };
+    let Some(crate::parse::Bound::Trait(_, path)) = bounds.first() else { return None };
+    Some(path.clone())
+}
