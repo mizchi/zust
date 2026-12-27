@@ -3132,8 +3132,8 @@ impl Cx<'_> {
         // (`b.hash(state)` of a `Box<T>`, an `Rc<T>` or an `Arc<T>`: std's `impl<T: ?Sized + Hash> Hash for Box<T>`
         // (Rc's, Arc's) hashes the contents, `(**b).hash(state)`. The prelude's pointers carry no Hash impl, and the
         // autoderef finds only a method of the target's own: none for a struct whose Hash is derived (serde_yaml's
-        // `Value::Tagged(v) => v.hash(state)`, v: `&Box<TaggedValue>`), nor for a tuple, an array, a number or a
-        // reference (ureq's derived Hash of `ClientCert(Arc<(Vec<Certificate>, PrivateKey)>)`). A method `hash` of a
+        // `Value::Tagged(v) => v.hash(state)`, v: `&Box<TaggedValue>`), nor for a tuple, an array, a number, a `()` or
+        // a reference (ureq's derived Hash of `ClientCert(Arc<(Vec<Certificate>, PrivateKey)>)`). A method `hash` of a
         // program's impl for the pointer itself, and a trait other than Hash named, are left to the lookup)
         let pointee = |t: Ty| match t {
             Ty::Box(&inner) => Some(inner),
@@ -3149,7 +3149,7 @@ impl Cx<'_> {
             Ty::Struct(sid) => self.prog.method(sid, "hash").is_none()
                 && (self.prog.derived.get(&self.prog.base_of(sid)).is_some_and(|ds| ds.iter().any(|d| d == "Hash"))
                     || self.prog.is_tuple(sid) || self.prog.hashes_by_fields(sid)),
-            Ty::Box(_) | Ty::Array(..) | Ty::Ref(..) | Ty::Bool | Ty::Char => true,
+            Ty::Box(_) | Ty::Array(..) | Ty::Ref(..) | Ty::Bool | Ty::Char | Ty::Unit => true,
             t => t.is_int() || t.is_float(),
         };
         if method == "hash" && margs.len() == 1 && gargs.is_empty()
@@ -10937,8 +10937,9 @@ impl Cx<'_> {
         let visible = |id| trait_name(id).is_some_and(|tr| enclosing_trait == Some(tr)
             // The standard conversion traits are in the prelude even when
             // their impl for () was declared inside an unrelated function.
-            // (and std::process::Termination, whose impl for () is the prelude's: `().report()`)
-            || (matches!(tr, "AsRef" | "AsMut" | "Termination") && !self.prog.user_traits.contains(tr) && one_impl(tr))
+            // (and std::process::Termination, whose impl for () is the prelude's: `().report()`, and Hash, whose impl
+            // for () writes nothing: `().hash(&mut s)`)
+            || (matches!(tr, "AsRef" | "AsMut" | "Termination" | "Hash") && !self.prog.user_traits.contains(tr) && one_impl(tr))
             || caller_dependency.is_some_and(|caller| dependency(id) == Some(caller))
             // A unit impl can come from a module imported at the call site,
             // including a dependency re-exported by an anonymous import.
@@ -14808,6 +14809,16 @@ impl Cx<'_> {
                         }
                     }
                 }
+            }
+        }
+        // (a result coerced to a trait object, `&mut Vec::new()` to a `&mut dyn Write`: the one impl of the object's
+        // trait for the result's struct, as rustc selects it, `impl Write for Vec<u8>`)
+        if let Some(Ty::Dyn(object)) = ret_hint && sol.contains(&None) && let Ty::Struct(rs) = sig.ret
+            && let Some(owner) = self.prog.object_impl_owner(self.prog.base_of(rs), object)
+        {
+            let mut s2 = sol.clone();
+            if self.prog.match_ty(sig.ret, owner, &mut s2) {
+                sol = s2;
             }
         }
         // (a written argument with a hole, `SmallVec::<[_; 8]>::new()` (parking_lot_core): the hole is what the

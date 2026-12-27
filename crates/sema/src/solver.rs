@@ -4361,6 +4361,13 @@ impl<'p> Solver<'p> {
                 continue;
             }
             if !prog.user_traits.contains(tr) {
+                // (a std trait without arguments, of an ADT not known in full: the one impl that fits it, as rustc
+                // selects it. `Box::new(Vec::new())` to a `Box<dyn Write>` or a `&mut v` of a `let mut v =
+                // Vec::new()` to a `&mut dyn Write`: `impl Write for Vec<u8>` makes it a `Vec<u8>`)
+                let root = self.find(v);
+                if !principal.contains('<') && matches!(self.shape[root as usize], Some(Shape::Adt(..))) {
+                    pending.push((v, tr.path_tail().unwrap_or(tr), None));
+                }
                 continue;
             }
             let root = self.find(v);

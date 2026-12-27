@@ -2239,6 +2239,12 @@ impl Cx<'_> {
             }
             let (v, vt) = self.call_named("Vec::with_capacity", vec![xt], &[(nv, Ty::Usize)], span)?;
             let v = v.unwrap();
+            // (`vec![(); n]`: a `()` has no value to write, and the length is n, as with std; the push loop below
+            // would push nothing)
+            if xv.is_none() && xt == Ty::Unit && let Ty::Struct(vsid) = vt && let Some((_, lo, _)) = self.vec_fields(vsid) {
+                self.store_scalar(Ty::Usize, nv, v, lo as i32);
+                return Ok((Some(v), vt));
+            }
             // Writes straight into the allocation and sets the length to n at the end (no push calls, no capacity checks)
             if let (Some(xv), Ty::Struct(vsid)) = (xv, vt) {
                 if let Some((po, lo, _)) = self.vec_fields(vsid) {
