@@ -8680,6 +8680,8 @@ impl Cx<'_> {
             Expr::Unary(op, x, _) if op == "*" => match self.peek(x)? {
                 Ty::Ref(_, i) => Some(*i),
                 t if self.builtin_string(t) => Some(Ty::Str),
+                // (a copy the lowering made of a deref of an Rc or of a type of the program's)
+                Ty::Struct(sid) => self.deref_target(sid),
                 _ => None,
             },
             Expr::Unary(op, x, _) if op == "await" => match self.peek(x)? {

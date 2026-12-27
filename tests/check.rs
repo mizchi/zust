@@ -26577,3 +26577,1106 @@ fn main() { }
         assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == at && errors[0].msg.starts_with(message), "{bad}\n{errors:?}");
     }
 }
+
+/// A method a parameter's bound gives is the bound's trait's for a value of the parameter, of its associated types and
+/// of what a `for`, a closure or a pattern takes from them, over an inherent method of the name the concrete type has
+/// (`x.len()` of `T: Tag` with `impl Tag for &str { fn len(&self) -> char }`); a receiver the generic body writes with a
+/// concrete type keeps its own
+#[test]
+fn a_method_of_a_bound_is_called_over_the_types_inherent_one() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zustc-bound-methods-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"// closure parameters, for bindings, patterns, tuple parts of T::Assoc with inherent namesakes of several types
+use std::collections::{BTreeMap, HashMap, VecDeque};
+trait Item { fn len(&self) -> String; fn push(&mut self, n: u8); fn trim(&self) -> i32; fn first(&self) -> &'static str; fn abs(&self) -> &'static str; fn pow(&self, x: &str) -> String; }
+macro_rules! imp { ($($t:ty => $n:literal),*) => { $(impl Item for $t {
+    fn len(&self) -> String { concat!($n, ".len").into() }
+    fn push(&mut self, n: u8) { print!("{}.push{} ", $n, n); }
+    fn trim(&self) -> i32 { 1 }
+    fn first(&self) -> &'static str { $n }
+    fn abs(&self) -> &'static str { "abs" }
+    fn pow(&self, x: &str) -> String { format!("{}^{}", $n, x) }
+})* } }
+imp!(String => "String", Vec<u8> => "Vec", &'static str => "str", i64 => "i64", f32 => "f32", VecDeque<i8> => "deque", [u8; 2] => "arr");
+trait Src { type It: Item; fn all(&self) -> Vec<Self::It>; fn one(&self) -> Self::It; fn pair(&self) -> (Self::It, u8); fn opt(&self) -> Option<Self::It>; fn map(&self) -> BTreeMap<u8, Self::It>; }
+struct Of<T>(T);
+impl<T: Item + Clone> Src for Of<T> { type It = T; fn all(&self) -> Vec<T> { vec![self.0.clone(), self.0.clone()] } fn one(&self) -> T { self.0.clone() } fn pair(&self) -> (T, u8) { (self.0.clone(), 3) } fn opt(&self) -> Option<T> { Some(self.0.clone()) } fn map(&self) -> BTreeMap<u8, T> { BTreeMap::from([(1, self.0.clone())]) } }
+fn go<S: Src>(s: &S) {
+    for mut x in s.all() { x.push(1); print!("{} ", x.len()); }
+    for x in s.all().iter() { print!("{} ", x.first()); }
+    for x in s.all().iter_mut() { x.push(2); }
+    for (i, x) in s.all().iter().enumerate() { print!("{i}{} ", x.trim()); }
+    let (a, b) = s.pair(); print!("{} {} ", a.pow("p"), b.pow(2));
+    if let Some(mut o) = s.opt() { o.push(4); print!("{} ", o.abs()); }
+    match s.opt() { Some(ref o) => print!("{} ", o.len()), None => {} }
+    let v: Vec<String> = s.all().iter().map(|x| x.len()).collect(); print!("{v:?} ");
+    let n: i32 = s.all().into_iter().map(|x| x.trim()).sum(); print!("{n} ");
+    let m = s.map(); for (k, x) in &m { print!("{k}{} ", x.first()); }
+    print!("{} ", m[&1].len());
+    print!("{} ", s.all()[0].len());
+    print!("{} ", s.one().len());
+    print!("{:?} ", s.opt().map(|x| x.pow("q")));
+    print!("{:?} ", s.opt().as_ref().map(|x| x.first()));
+    let c = |x: &S::It| x.len(); println!("{}", c(&s.one()));
+}
+fn main() { go(&Of("a".to_string())); go(&Of(vec![1u8])); go(&Of("zz")); go(&Of(5i64)); go(&Of(1.5f32)); go(&Of(VecDeque::from([1i8]))); go(&Of([1u8, 2])); let _: HashMap<u8, u8> = HashMap::new(); }
+"#, "String.push1 String.len String.push1 String.len String String String.push2 String.push2 01 11 String^p 9 String.push4 abs String.len [\"String.len\", \"String.len\"] 2 1String String.len String.len String.len Some(\"String^q\") Some(\"String\") String.len\nVec.push1 Vec.len Vec.push1 Vec.len Vec Vec Vec.push2 Vec.push2 01 11 Vec^p 9 Vec.push4 abs Vec.len [\"Vec.len\", \"Vec.len\"] 2 1Vec Vec.len Vec.len Vec.len Some(\"Vec^q\") Some(\"Vec\") Vec.len\nstr.push1 str.len str.push1 str.len str str str.push2 str.push2 01 11 str^p 9 str.push4 abs str.len [\"str.len\", \"str.len\"] 2 1str str.len str.len str.len Some(\"str^q\") Some(\"str\") str.len\ni64.push1 i64.len i64.push1 i64.len i64 i64 i64.push2 i64.push2 01 11 i64^p 9 i64.push4 abs i64.len [\"i64.len\", \"i64.len\"] 2 1i64 i64.len i64.len i64.len Some(\"i64^q\") Some(\"i64\") i64.len\nf32.push1 f32.len f32.push1 f32.len f32 f32 f32.push2 f32.push2 01 11 f32^p 9 f32.push4 abs f32.len [\"f32.len\", \"f32.len\"] 2 1f32 f32.len f32.len f32.len Some(\"f32^q\") Some(\"f32\") f32.len\ndeque.push1 deque.len deque.push1 deque.len deque deque deque.push2 deque.push2 01 11 deque^p 9 deque.push4 abs deque.len [\"deque.len\", \"deque.len\"] 2 1deque deque.len deque.len deque.len Some(\"deque^q\") Some(\"deque\") deque.len\narr.push1 arr.len arr.push1 arr.len arr arr arr.push2 arr.push2 01 11 arr^p 9 arr.push4 abs arr.len [\"arr.len\", \"arr.len\"] 2 1arr arr.len arr.len arr.len Some(\"arr^q\") Some(\"arr\") arr.len\n"),
+        (r#"// two traits' methods of a name on one type
+trait A { fn name(&self) -> &'static str; fn id(&self) -> u8 { 1 } }
+trait B { fn name(&self) -> String; fn id(&self) -> u16 { 2 } }
+impl A for u8 { fn name(&self) -> &'static str { "A" } }
+impl B for u8 { fn name(&self) -> String { "B".into() } }
+struct S;
+impl A for S { fn name(&self) -> &'static str { "As" } }
+impl B for S { fn name(&self) -> String { "Bs".into() } }
+trait H { type T: B; fn t(&self) -> Vec<Self::T>; }
+impl H for u8 { type T = u8; fn t(&self) -> Vec<u8> { vec![1, 2] } }
+impl H for S { type T = S; fn t(&self) -> Vec<S> { vec![S] } }
+fn fa<T: A>(xs: &[T]) { for x in xs { print!("{} {} ", x.name().len(), x.id()); } println!("{:?}", xs.iter().map(|x| x.name()).collect::<Vec<_>>()); }
+fn fb<T: B>(xs: Vec<T>) { for x in &xs { print!("{} {} ", x.name() + "!", x.id()); } println!("{:?}", xs.iter().map(|x| x.name()).collect::<Vec<_>>()); if let Some(x) = xs.first() { println!("{}", x.name()); } }
+fn fh<T: H>(h: T) { for x in h.t() { println!("{} {}", x.name(), x.id()); } println!("{:?}", h.t().iter().map(|x| x.id()).collect::<Vec<u16>>()); }
+fn main() { fa(&[1u8, 2]); fa(&[S]); fb(vec![1u8]); fb(vec![S]); fh(3u8); fh(S); }
+"#, "1 1 1 1 [\"A\", \"A\"]\n2 1 [\"As\"]\nB! 2 [\"B\"]\nB\nBs! 2 [\"Bs\"]\nBs\nB 2\nB 2\n[2, 2]\nBs 2\n[2]\n"),
+        (r#"// operators' results and method chains
+use std::ops::{Add, Mul, Neg};
+trait Num: Copy { fn pow(self, n: f64) -> f64; fn abs(self) -> &'static str; fn max(self, o: Self) -> u8; }
+impl Num for i32 { fn pow(self, n: f64) -> f64 { n + self as f64 } fn abs(self) -> &'static str { "i32" } fn max(self, _: i32) -> u8 { 1 } }
+impl Num for f64 { fn pow(self, n: f64) -> f64 { n - self } fn abs(self) -> &'static str { "f64" } fn max(self, _: f64) -> u8 { 2 } }
+fn f<T: Copy + Mul>(x: T) -> f64 where T::Output: Num { (x * x).pow(1.5) }
+fn g<T: Num + Add<Output = T>>(x: T) -> (f64, &'static str, u8) { ((x + x).pow(0.5), (x + x).abs(), (x + x).max(x)) }
+fn h<T: Num + Neg<Output = T>>(x: T) -> &'static str { (-x).abs() }
+fn k<T: Copy + Neg>(x: T) -> &'static str where <T as Neg>::Output: Num { let y = -x; y.abs() }
+fn main() { println!("{:?} {:?} {:?} {:?} {} {} {} {}", f(3), f(2.0), g(3), g(2.0), h(1), h(1.0), k(1), k(1.0)); }
+"#, "10.5 -2.5 (6.5, \"i32\", 1) (-3.5, \"f64\", 2) i32 f64 i32 f64\n"),
+        (r#"// receivers that are concrete in the generic body keep their own methods
+trait Len { fn len(&self) -> String; fn pow(&self, x: u32) -> String { format!("t{x}") } }
+impl Len for String { fn len(&self) -> String { "bound".into() } }
+impl Len for i32 { fn len(&self) -> String { "i32".into() } }
+fn f<T: Len>(xs: &[T], s: String, ys: Vec<String>, n: i32) {
+    for x in xs { print!("{} {} ", x.len(), s.len()); }
+    for y in &ys { print!("{} ", y.len() + 1); }
+    print!("{:?} ", ys.iter().map(|y| y.len()).sum::<usize>());
+    let k = n; print!("{} {} ", k.pow(2) + 1, xs[0].pow(3));
+    let z = xs.iter().map(|x| (x.len(), ys.iter().map(|y| y.len() * 2).collect::<Vec<usize>>())).collect::<Vec<_>>(); println!("{z:?}");
+}
+fn main() { f(&["ab".to_string()], "abc".into(), vec!["d".into()], 3); f(&[4], "abc".into(), vec!["d".into()], 3); }
+"#, "bound 3 2 1 10 t3 [(\"bound\", [2])]\ni32 3 2 1 10 t3 [(\"i32\", [2])]\n"),
+        (r#"// smart pointers and references to them
+use std::rc::Rc; use std::cell::RefCell; use std::sync::Arc;
+trait Len { fn len(&self) -> String; fn clear(&mut self) -> u8; }
+impl Len for String { fn len(&self) -> String { "bound".into() } fn clear(&mut self) -> u8 { 9 } }
+fn f<T: Len>(x: Rc<T>) -> String { x.len() }
+fn g<T: Len>(x: Box<T>) -> String { x.len() }
+fn h<T: Len>(x: Rc<RefCell<T>>) -> (String, u8) { let a = x.borrow().len(); let b = x.borrow_mut().clear(); (a, b) }
+fn i<T: Len>(x: &Arc<T>) -> String { x.len() }
+fn j<T: Len>(x: &mut Box<T>) -> u8 { x.clear() }
+fn k<T: Len>(x: Vec<Rc<T>>) -> Vec<String> { x.iter().map(|y| y.len()).collect() }
+fn l<T: Len>(x: Vec<Box<T>>) -> String { let mut s = String::new(); for b in &x { s += &b.len(); } s }
+fn main() { let s = || "ab".to_string(); println!("{} {} {:?} {} {} {:?} {}", f(Rc::new(s())), g(Box::new(s())), h(Rc::new(RefCell::new(s()))), i(&Arc::new(s())), j(&mut Box::new(s())), k(vec![Rc::new(s())]), l(vec![Box::new(s())])); }
+"#, "bound bound (\"bound\", 9) bound 9 [\"bound\"] bound\n"),
+        (r#"// struct fields, generic methods with impl params, default methods of traits, Self
+trait Shape { type Side: Side; fn sides(&self) -> Vec<Self::Side>; fn total(&self) -> String { let mut s = String::new(); for x in self.sides() { s += &x.len(); } s + &self.sides().iter().map(|x| x.len()).collect::<String>() } }
+trait Side { fn len(&self) -> String; }
+impl Side for Vec<u8> { fn len(&self) -> String { format!("<{}>", self.as_slice().len()) } }
+struct Sq;
+impl Shape for Sq { type Side = Vec<u8>; fn sides(&self) -> Vec<Vec<u8>> { vec![vec![1], vec![2, 3]] } }
+struct Hold<T: Shape> { s: T, cache: Option<T::Side>, all: Vec<T::Side> }
+impl<T: Shape> Hold<T> {
+    fn new(s: T) -> Self { let all = s.sides(); Hold { s, cache: None, all } }
+    fn fill(&mut self) -> String { self.cache = self.s.sides().pop(); match &self.cache { Some(c) => c.len(), None => String::new() } }
+    fn each(&self) -> Vec<String> { let mut v = vec![]; for a in &self.all { v.push(a.len()); } v }
+    fn first(&self) -> String { self.all[0].len() }
+    fn cached(&self) -> Option<String> { self.cache.as_ref().map(|c| c.len()) }
+}
+impl<T: Shape> Iterator for Hold<T> { type Item = String; fn next(&mut self) -> Option<String> { self.all.pop().map(|x| x.len()) } }
+fn main() { println!("{}", Sq.total()); let mut h = Hold::new(Sq); println!("{} {:?} {} {:?}", h.fill(), h.each(), h.first(), h.cached()); println!("{:?}", h.next()); }
+"#, "<1><2><1><2>\n<2> [\"<1>\", \"<2>\"] <1> Some(\"<2>\")\nSome(\"<2>\")\n"),
+        (r#"// impl Trait parameters and dyn, blanket traits, iterator items
+trait Tag { fn len(&self) -> char; }
+impl Tag for &str { fn len(&self) -> char { 's' } }
+impl Tag for String { fn len(&self) -> char { 'S' } }
+impl Tag for [u8] { fn len(&self) -> char { 'b' } }
+fn a(xs: impl Iterator<Item = impl Tag>) -> String { let mut s = String::new(); for x in xs { s.push(x.len()); } s }
+fn b(xs: &[impl Tag]) -> String { xs.iter().map(|x| x.len()).collect() }
+fn c<I>(xs: I) -> String where I: IntoIterator, I::Item: Tag { xs.into_iter().map(|x| x.len()).collect() }
+fn d<T: Tag + ?Sized>(xs: &[&T]) -> String { let mut s = String::new(); for x in xs { s.push(x.len()); } s }
+fn e<I: IntoIterator>(xs: I) -> String where I::Item: Tag { let mut it = xs.into_iter(); let mut s = String::new(); while let Some(x) = it.next() { s.push(x.len()); } s }
+fn g<'a, T: Tag + 'a>(it: impl IntoIterator<Item = &'a T>) -> String { let mut s = String::new(); for x in it { s.push(x.len()); } s }
+fn main() { println!("{} {} {} {} {} {}", a(["a", "b"].into_iter()), b(&["x".to_string()]), c(vec!["a"]), d(&[&b"a"[..]]), e(vec!["q".to_string()]), g(&["q".to_string()])); }
+"#, "ss S s b S S\n"),
+        (r#"// by-value consumption and inference of the arguments by the bound's method
+trait Sink { type Out: Default + std::fmt::Debug; fn push(self, x: Vec<u64>) -> Self::Out; fn insert(&mut self, k: &str) -> Option<i8>; }
+impl Sink for Vec<u8> { type Out = usize; fn push(self, x: Vec<u64>) -> usize { self.len() + x.len() } fn insert(&mut self, _: &str) -> Option<i8> { None } }
+impl Sink for String { type Out = String; fn push(self, x: Vec<u64>) -> String { self + &format!("{x:?}") } fn insert(&mut self, _: &str) -> Option<i8> { Some(1) } }
+trait Mk { type S: Sink; fn mk(&self) -> Self::S; fn many(&self) -> Vec<Self::S> { vec![self.mk(), self.mk()] } }
+struct V; struct T;
+impl Mk for V { type S = Vec<u8>; fn mk(&self) -> Vec<u8> { vec![1, 2] } }
+impl Mk for T { type S = String; fn mk(&self) -> String { "t".into() } }
+fn f<M: Mk>(m: M) { let a = m.mk().push(vec![1, 2]); println!("{a:?}"); for mut s in m.many() { println!("{:?}", s.insert("k")); println!("{:?}", s.push(Default::default())); } let r: Vec<_> = m.many().into_iter().map(|s| s.push(vec![7])).collect(); println!("{r:?}"); }
+fn main() { f(V); f(T); }
+"#, "4\nNone\n2\nNone\n2\n[3, 3]\n\"t[1, 2]\"\nSome(1)\n\"t[]\"\nSome(1)\n\"t[]\"\n[\"t[7]\", \"t[7]\"]\n"),
+        (r#"trait Node { type Key: Key; fn key(&self) -> Self::Key; fn keys(&self) -> Vec<Self::Key>; }
+trait Key { fn len(&self) -> String; fn trim(&self) -> usize; }
+impl Key for String { fn len(&self) -> String { format!("len {}", self.as_str().len()) } fn trim(&self) -> usize { 7 } }
+struct N;
+impl Node for N { type Key = String; fn key(&self) -> String { "ab".into() } fn keys(&self) -> Vec<String> { vec!["a".into(), "bcd".into()] } }
+fn show<T: Node>(n: &T) { println!("{} {}", n.key().len(), n.key().trim()); for k in n.keys() { println!("{}", k.len()); } let k = n.key(); println!("{}", k.trim()); let o = Some(n.key()); if let Some(k) = &o { println!("{}", k.len()); } }
+fn main() { show(&N); }
+"#, "len 2 7\nlen 1\nlen 3\n7\nlen 2\n"),
+        (r#"trait Item { fn as_str(self) -> u8; }
+impl Item for String { fn as_str(self) -> u8 { 1 } }
+fn main() { let s = String::from("abc"); println!("{}", s.len()); println!("{}", s); let t = s.to_uppercase(); println!("{}", t);}
+"#, "3\nabc\nABC\n"),
+        (r#"trait Tag { fn len(&self) -> char; }
+impl Tag for &str { fn len(&self) -> char { 's' } }
+impl Tag for String { fn len(&self) -> char { 'S' } }
+fn c<I>(xs: I) -> String where I: IntoIterator, I::Item: Tag { let mut s = String::new(); xs.into_iter().for_each(|x| s.push(x.len())); s }
+fn d<I>(xs: I) -> usize where I: IntoIterator, I::Item: Tag { xs.into_iter().filter(|x| x.len() == 's').count() }
+fn e<I>(xs: I) -> Option<char> where I: IntoIterator, I::Item: Tag { let x = xs.into_iter().next()?; Some(x.len()) }
+fn f<I>(xs: I) -> String where I: IntoIterator, I::Item: Tag { xs.into_iter().fold(String::new(), |mut a, x| { a.push(x.len()); a }) }
+fn main() { println!("{} {} {:?} {}", c(vec!["a"]), d(vec!["a"]), e(vec!["a"]), f(vec!["b"])); }
+"#, "s 1 Some('s') s\n"),
+        (r#"trait Tag { fn len(&self) -> char; }
+impl Tag for &str { fn len(&self) -> char { 's' } }
+impl Tag for String { fn len(&self) -> char { 'S' } }
+fn c<'a, I, T: Tag + 'a>(xs: I) -> String where I: IntoIterator<Item = &'a T> { xs.into_iter().map(|x| x.len()).collect() }
+fn d<T: Tag>(xs: &Option<T>) -> Option<char> { xs.as_ref().map(|x| x.len()) }
+fn e<T: Tag, E>(xs: Result<T, E>) -> Option<char> { xs.ok().map(|x| x.len()) }
+fn f<T: Tag>(xs: Option<T>) -> char { xs.map_or('n', |x| x.len()) }
+fn main() { println!("{} {:?} {:?} {}", c(&["a"]), d(&Some("a")), e(Ok::<_, ()>("a")), f(Some("q"))); }
+"#, "s Some('s') Some('s') s\n"),
+        (r#"// a trait with type arguments, two bounds declaring the method, blanket impls
+use std::fmt::Debug;
+trait Get<A> { fn get(&self, a: A) -> String; }
+impl Get<u8> for Vec<i32> { fn get(&self, a: u8) -> String { format!("u8 {} {}", a, self.len()) } }
+impl Get<char> for Vec<i32> { fn get(&self, a: char) -> String { format!("char {} {}", a, self.len()) } }
+trait Holder { type V; fn v(&self) -> Self::V; }
+struct H; impl Holder for H { type V = Vec<i32>; fn v(&self) -> Vec<i32> { vec![1, 2, 3] } }
+fn a<H: Holder>(h: &H) -> String where H::V: Get<u8> { h.v().get(7) }
+fn b<H: Holder>(h: &H) -> String where H::V: Get<u8> + Get<char> { let v = h.v(); format!("{} {}", v.get(1u8), v.get('c')) }
+trait Size { fn len(&self) -> f32; }
+impl<T: Debug> Size for T { fn len(&self) -> f32 { 0.5 } }
+fn c<T: Size>(xs: &[T]) -> f32 { let mut s = 0.0; for x in xs { s += x.len(); } s + xs[0].len() }
+fn d<T: Debug>(xs: &[T]) -> f32 { let mut s = 0.0; for x in xs { s += x.len(); } s }
+fn main() { println!("{} | {} | {} {} {}", a(&H), b(&H), c(&["a"]), c(&[vec![1]]), d(&["abc".to_string()])); }
+"#, "u8 7 3 | u8 1 3 char c 3 | 1 1 0.5\n"),
+        (r#"// &mut self and self receivers
+trait Stack { type T; fn push(&mut self, x: u8) -> usize; fn pop(&mut self) -> &'static str; fn into_iter(self) -> u32; fn len(&self) -> i64; }
+impl Stack for Vec<u8> { type T = (); fn push(&mut self, x: u8) -> usize { Vec::push(self, x * 2); self.iter().count() } fn pop(&mut self) -> &'static str { Vec::pop(self); "popped" } fn into_iter(self) -> u32 { self.iter().map(|x| *x as u32).sum() } fn len(&self) -> i64 { -1 } }
+struct W<S> { s: S, all: Vec<S> }
+impl<S: Stack> W<S> {
+    fn add(&mut self, x: u8) -> usize { self.s.push(x); let n = self.s.push(1); for s in self.all.iter_mut() { s.push(x); } for s in &mut self.all { let _ = s.pop(); s.push(9); } n }
+    fn last(&mut self) -> &'static str { let s = &mut self.s; s.pop() }
+    fn sum(self) -> u32 { let W { s, all } = self; let mut n = s.into_iter(); for a in all { n += a.into_iter(); } n }
+    fn lens(&self) -> i64 { self.all.iter().map(|a| a.len()).sum::<i64>() + self.s.len() + self.all[0].len() }
+}
+fn t<S: Stack>(mut s: S) -> i64 { let r = &mut s; r.push(3); let q = r.len(); if let Some(x) = Some(&mut s) { x.push(4); x.pop(); } q }
+fn main() { let mut w = W { s: vec![1u8], all: vec![vec![1u8], vec![2]] }; println!("{} {} {}", w.add(5), w.last(), w.lens()); println!("{}", w.sum()); println!("{}", t(vec![])); }
+"#, "3 popped -4\n50\n-1\n"),
+        (r#"// match arms, tuples, Option/Result combinators, nested closures, struct fields
+trait Tag { fn len(&self) -> char; fn is_empty(&self) -> u8; fn trim(&self) -> String; }
+impl Tag for &str { fn len(&self) -> char { 's' } fn is_empty(&self) -> u8 { 3 } fn trim(&self) -> String { format!("<{}>", self) } }
+impl Tag for String { fn len(&self) -> char { 'S' } fn is_empty(&self) -> u8 { 4 } fn trim(&self) -> String { format!("[{}]", self) } }
+enum E<T> { A(T), B { x: T, n: u8 }, C }
+fn a<T: Tag>(e: &E<T>) -> String { match e { E::A(x) => x.trim(), E::B { x, n } if *n > 1 => format!("{}{}", x.len(), n), E::B { x, .. } => x.is_empty().to_string(), E::C => "c".into() } }
+fn b<T: Tag, U: Tag>(p: &(T, U)) -> String { let (x, y) = p; format!("{}{}{}", x.len(), y.trim(), p.0.is_empty()) }
+fn c<T: Tag>(x: Option<T>, y: Result<T, T>) -> String { let n = x.as_ref().map(|v| v.is_empty()).unwrap_or(0); let m = match y { Ok(v) | Err(v) => v.trim() }; if let Some(v) = x { return format!("{n}{m}{}", v.trim()); } m }
+fn d<T: Tag>(xs: &[Vec<T>]) -> String { xs.iter().flat_map(|v| v.iter().map(|x| x.len())).collect::<String>() + &xs.iter().map(|v| v.iter().map(|x| x.is_empty() as u32).sum::<u32>()).sum::<u32>().to_string() }
+fn e<T: Tag>(xs: Vec<T>) -> Vec<(char, String)> { let mut v: Vec<_> = xs.iter().map(|x| (x.len(), x.trim())).collect(); v.sort_by(|a, b| b.1.len().cmp(&a.1.len())); v }
+fn main() {
+    println!("{} {} {} {}", a(&E::A("x")), a(&E::B { x: "y".to_string(), n: 2 }), a(&E::B { x: "y", n: 0 }), a::<&str>(&E::C));
+    println!("{} {}", b(&("a", "b".to_string())), c(Some("q"), Err("w"))); println!("{} {:?}", d(&[vec!["a", "b"], vec!["c"]]), e(vec!["a".to_string(), "bcd".to_string()]));
+}
+"#, "<x> S2 3 c\ns[b]3 3<w><q>\nsss9 [('S', \"[bcd]\"), ('S', \"[a]\")]\n"),
+        (r#"// Box, Rc, RefCell guards and boxed trait objects, method in a trait's default body, an inner fn and a const block
+use std::{cell::RefCell, rc::Rc, collections::HashMap};
+trait Tag { fn len(&self) -> char; fn both(&self, o: &Self) -> String where Self: Sized { format!("{}{}", self.len(), o.len()) } fn all(xs: &[Self]) -> String where Self: Sized { xs.iter().map(|x| x.len()).collect() } }
+impl Tag for &str { fn len(&self) -> char { 's' } }
+impl Tag for String { fn len(&self) -> char { 'S' } }
+impl<T> Tag for Vec<T> { fn len(&self) -> char { 'v' } }
+fn a<T: Tag>(x: Box<T>, y: Rc<T>, z: &RefCell<T>) -> String { let mut s = String::new(); s.push(x.len()); s.push(y.len()); s.push(z.borrow().len()); let g = z.borrow_mut(); s.push(g.len()); s }
+fn b<K: std::hash::Hash + Eq + Ord + Clone, T: Tag>(m: &HashMap<K, T>) -> String { let mut k: Vec<_> = m.iter().map(|(k, v)| (k.clone(), v.len())).collect(); k.sort(); k.into_iter().map(|p| p.1).collect::<String>() + &m.values().map(|v| v.len()).collect::<String>() }
+fn c<T: Tag>(m: &mut HashMap<u8, Vec<T>>, t: T) -> String { let e = m.entry(1).or_default(); e.push(t); let n = e.len(); let l = e.last().unwrap().len(); format!("{n}{l}{}", m[&1][0].len()) }
+fn main() { println!("{} {} {}", a(Box::new("a"), Rc::new("b"), &RefCell::new("c")), "a".both(&"b"), <String as Tag>::all(&["x".to_string(), "y".to_string()])); println!("{}", b(&HashMap::from([(1, "a")]))); println!("{}", c(&mut HashMap::new(), "z")); }
+"#, "ssss ss SS\nss\n1ss\n"),
+        (r#"// impls: iterators over T, a generic struct's Display, operators' results
+use std::{fmt, ops::Mul};
+trait Num: Copy + Mul<Output = Self> { fn abs(self) -> u8; fn pow(self, n: u8) -> i64; fn max(self, o: Self) -> char; fn sqrt(self) -> &'static str { "root" } }
+impl Num for i32 { fn abs(self) -> u8 { 1 } fn pow(self, n: u8) -> i64 { self as i64 * 100 + n as i64 } fn max(self, _: i32) -> char { 'i' } }
+impl Num for f64 { fn abs(self) -> u8 { 2 } fn pow(self, n: u8) -> i64 { n as i64 } fn max(self, _: f64) -> char { 'f' } }
+struct M<T>(Vec<T>);
+impl<T: Num> M<T> { fn norm(&self) -> u32 { self.0.iter().map(|&x| (x * x).abs() as u32).sum() } fn p(&self, i: usize) -> i64 { self.0[i].pow(3) + (self.0[i] * self.0[0]).pow(1) } }
+impl<T: Num> fmt::Display for M<T> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { for x in &self.0 { write!(f, "{}{} ", x.max(*x), x.sqrt())?; } Ok(()) } }
+impl<T: Num> Iterator for M<T> { type Item = (T, char); fn next(&mut self) -> Option<(T, char)> { let x = self.0.pop()?; Some((x, x.max(x))) } }
+fn main() { let m = M(vec![2, 3]); println!("{} {} {}", m.norm(), m.p(1), m); println!("{:?}", m.collect::<Vec<_>>()); let m = M(vec![2.5, 3.0]); println!("{} {} {}", m.norm(), m.p(1), m); }
+"#, "2 904 iroot iroot \n[(3, 'i'), (2, 'i')]\n4 4 froot froot \n"),
+        (r#"// macros, async-free: a macro's x.len() used at two types, shadowed names, let-else, labeled loops, closures kept
+trait Tag { fn len(&self) -> char; fn first(&self) -> bool; }
+impl Tag for &str { fn len(&self) -> char { 's' } fn first(&self) -> bool { true } }
+impl Tag for Vec<u8> { fn len(&self) -> char { 'v' } fn first(&self) -> bool { false } }
+macro_rules! l { ($x:expr) => { $x.len() }; }
+fn a<T: Tag, U: Tag>(x: T, y: U, z: &[u8]) -> String { format!("{}{}{}", l!(x), l!(y), l!(z)) }
+fn b<T: Tag>(x: Option<T>) -> char { let Some(x) = x else { return 'n' }; { let x = &x; let x = &x; x.len() } }
+fn c<T: Tag>(x: T) -> String { let f = |k: &T| k.len(); let g = move || x.first(); format!("{}", g()) + &{ let h = f; let _ = h; String::new() } }
+fn d<T: Tag>(xs: Vec<T>) -> usize { let mut n = 0; 'o: loop { for x in xs.iter() { if x.first() { n += 1; } if x.len() == 's' { break 'o; } } n += 10; break; } n }
+fn e<T: Tag>(xs: Vec<T>) -> (usize, char) { let v = xs; (v.len(), v.first().map(|x| x.len()).unwrap_or('?')) }
+fn f<T: Tag, F: Fn() -> T>(f: F) -> char { f().len() }
+fn g<T: Tag + Default>() -> char { let x = T::default(); let y: T = Default::default(); let _ = y.first(); x.len() }
+fn main() { println!("{} {} {} {} {:?} {} {}", a("a", vec![1], &[1, 2]), b(Some("x")), c("x"), d(vec!["p"]), e(vec!["p", "q"]), f(|| "z"), g::<&str>()); }
+"#, "sv2 s true 1 (2, 's') s s\n"),
+        (r#"pub trait Stream { type Item; fn n(&self); }
+pub struct SelectAll<St> { inner: Vec<St> }
+impl<St: Stream> SelectAll<St> { pub fn new() -> Self { Self { inner: Vec::new() } } pub fn push(&mut self, stream: St) { self.inner.push(stream); } }
+pub fn select_all<I>(streams: I) -> SelectAll<I::Item> where I: IntoIterator, I::Item: Stream {
+    let mut set = SelectAll::new();
+    for stream in streams { set.push(stream); }
+    set
+}
+fn main() {}
+"#, ""),
+        (r#"trait Buf { fn n(&self) -> usize; fn take(self, limit: usize) -> Take<Self> where Self: Sized { Take { inner: self, limit } } }
+struct Take<T> { inner: T, limit: usize }
+impl<T: Buf> Take<T> { fn sum(&self) -> usize { self.inner.n() * 10 + self.limit } }
+impl Buf for &[u8] { fn n(&self) -> usize { self.len() } }
+impl<T: Buf + ?Sized> Buf for &mut T { fn n(&self) -> usize { (**self).n() + 100 } }
+impl Buf for std::vec::IntoIter<u8> { fn n(&self) -> usize { 7 } }
+fn a<T: Buf>(xs: &mut [T]) -> usize { let mut s = 0; for x in xs.iter_mut() { s += x.take(1).sum(); } s }
+fn b<T: Buf>(xs: &mut Vec<T>) -> usize { xs.iter_mut().map(|x| x.take(2).sum()).sum() }
+fn c<T: Buf>(xs: Vec<T>) -> usize { xs.into_iter().map(|x| x.take(3).sum()).sum() }
+fn d<T: Buf>(mut x: Option<T>) -> usize { if let Some(x) = &mut x { return x.take(4).sum(); } 0 }
+fn e<T: Buf>(mut x: (T, u8)) -> usize { let r = &mut x.0; r.take(5).sum() }
+fn main() {
+    let v = [1u8, 2, 3];
+    println!("{} {} {} {} {}", a(&mut [&v[..], &v[1..]]), b(&mut vec![&v[..]]), c(vec![&v[..], &v[..2]]), d(Some(&v[..])), e((&v[..], 1)));
+    let i = || vec![1u8, 2].into_iter();
+    println!("{} {} {} {} {}", a(&mut [i()]), b(&mut vec![i()]), c(vec![i()]), d(Some(i())), e((i(), 1)));
+}
+"#, "2052 1032 56 1034 1035\n1071 1072 73 1074 1075\n"),
+        (r#"trait Make { fn clone(&mut self) -> u8; }
+trait Checked { fn checked_add(&self, x: u8) -> Option<u8>; }
+impl Make for u8 { fn clone(&mut self) -> u8 { 7 } }
+impl Checked for u8 { fn checked_add(&self, _: u8) -> Option<u8> { Some(99) } }
+fn a<T: Clone + Make + Checked>(xs: &mut [T]) -> Vec<Option<u8>> { let mut o = vec![]; for x in xs.iter_mut() { o.push(x.clone().checked_add(1)); } for x in xs.iter() { o.push(x.clone().checked_add(1)); } o }
+fn b<T: Clone + Make + Checked>(xs: &mut Vec<T>) -> Vec<Option<u8>> { let mut o: Vec<_> = xs.iter_mut().map(|x| x.clone().checked_add(1)).collect(); o.extend(xs.iter().map(|x| x.clone().checked_add(1))); o }
+fn c<T: Clone + Make + Checked>(mut x: Option<T>) -> Vec<Option<u8>> { let mut o = vec![]; if let Some(x) = &mut x { o.push(x.clone().checked_add(2)); } if let Some(x) = &x { o.push(x.clone().checked_add(2)); } o }
+fn d<T: Clone + Make + Checked>(mut x: (T, u8)) -> Vec<Option<u8>> { vec![x.0.clone().checked_add(1), (&mut x.0).clone().checked_add(1), (&x.0).clone().checked_add(1)] }
+fn main() { println!("{:?} {:?} {:?} {:?}", a(&mut [1u8, 2]), b(&mut vec![1u8, 2]), c(Some(1u8)), d((1u8, 2))); }
+"#, "[Some(8), Some(8), Some(99), Some(99)] [Some(8), Some(8), Some(99), Some(99)] [Some(9), Some(99)] [Some(99), Some(8), Some(99)]\n"),
+        (r#"use std::rc::Rc;
+trait Foo { fn m(self: Box<Self>) -> u8; }
+trait Rcd { fn m(self: Rc<Self>) -> u8; }
+trait Bar { fn m(&self) -> u8; }
+struct S(u8);
+impl Foo for S { fn m(self: Box<Self>) -> u8 { self.0 } }
+impl Rcd for S { fn m(self: Rc<Self>) -> u8 { self.0 + 50 } }
+impl Bar for S { fn m(&self) -> u8 { self.0 + 100 } }
+fn a<T: Foo + Bar>(xs: Vec<Box<T>>) -> Vec<u8> { let mut o = vec![]; for x in xs { o.push(x.m()); } o }
+fn b<T: Rcd + Bar>(xs: Vec<Rc<T>>) -> Vec<u8> { let mut o: Vec<u8> = xs.iter().map(|x| x.clone().m()).collect(); o.extend(xs.into_iter().map(|x| x.m())); o }
+fn c<T: Rcd + Bar>(x: Option<Box<T>>) -> u8 { x.map(|x| x.m()).unwrap() }
+fn d<T: Foo + Bar>(x: Option<Rc<T>>) -> u8 { x.map(|x| x.m()).unwrap() }
+fn main() { println!("{:?} {:?} {} {}", a(vec![Box::new(S(1)), Box::new(S(2))]), b(vec![Rc::new(S(3))]), c(Some(Box::new(S(4)))), d(Some(Rc::new(S(5))))); }
+"#, "[1, 2] [53, 53] 104 105\n"),
+        (r#"trait Desc<X> { fn get(self) -> X; fn len(&self) -> X; }
+impl Desc<u8> for &str { fn get(self) -> u8 { 1 } fn len(&self) -> u8 { 11 } }
+impl Desc<i64> for &str { fn get(self) -> i64 { 2 } fn len(&self) -> i64 { 22 } }
+fn a<T: Desc<u8>>(xs: Vec<T>) -> Vec<u8> { let mut o = vec![]; for x in xs.iter() { o.push(x.len()); } for x in xs { o.push(x.get()); } o }
+fn b<T: Desc<i64>>(xs: Vec<T>) -> Vec<i64> { let mut o = vec![]; for x in xs.iter() { o.push(x.len()); } for x in xs { o.push(x.get()); } o }
+fn c<T: Desc<i64>>(xs: Vec<T>) -> i64 { let l = xs[0].len(); let m = xs.iter().map(|x| x.len()).sum::<i64>(); let g = xs.into_iter().map(|x| x.get()).sum::<i64>(); l + m + g }
+fn d<X: std::fmt::Debug, T: Desc<X>>(xs: Vec<T>) { for x in &xs { println!("{:?}", x.len()); } let x = xs[0].len(); println!("{x:?}"); }
+fn e<T: Desc<u8>>(x: T) -> (u8, u8) { let n = x.len(); (n, x.get()) }
+fn main() { println!("{:?} {:?} {} {:?}", a(vec!["abc"]), b(vec!["abc"]), c(vec!["abc"]), e("abc")); d::<u8, _>(vec!["q"]); d::<i64, _>(vec!["q"]); }
+"#, "[11, 1] [22, 2] 46 (11, 1)\n11\n11\n22\n22\n"),
+        (r#"trait Simd<'a> { fn get(&mut self) -> &'a str; fn len(&self) -> i8; }
+impl<'a, T: Simd<'a> + ?Sized> Simd<'a> for &mut T { fn get(&mut self) -> &'a str { (**self).get() } fn len(&self) -> i8 { (**self).len() + 1 } }
+impl<'a, T: Simd<'a> + ?Sized> Simd<'a> for Box<T> { fn get(&mut self) -> &'a str { (**self).get() } fn len(&self) -> i8 { (**self).len() + 2 } }
+struct V<'a>(&'a str);
+impl<'a> Simd<'a> for V<'a> { fn get(&mut self) -> &'a str { self.0 } fn len(&self) -> i8 { -1 } }
+fn a<'a, T: Simd<'a>>(xs: &mut [T]) -> Vec<(&'a str, i8)> { let mut o = vec![]; for x in xs.iter_mut() { o.push((x.get(), x.len())); } o }
+fn b<'a, T: Simd<'a>>(xs: Vec<T>) -> Vec<(&'a str, i8)> { xs.into_iter().map(|mut x| (x.get(), x.len())).collect() }
+fn main() {
+    let (mut p, mut q) = (V("p"), V("q"));
+    println!("{:?}", a(&mut [&mut p as &mut dyn Simd, &mut q]));
+    println!("{:?}", b(vec![&mut p as &mut dyn Simd, &mut q]));
+    println!("{:?}", b(vec![Box::new(V("r")) as Box<dyn Simd>]));
+    println!("{:?}", a(&mut [Box::new(V("r")) as Box<dyn Simd>]));
+    println!("{:?}", b(vec![V("s")]));
+}
+"#, "[(\"p\", 1), (\"q\", 1)]\n[(\"p\", 0), (\"q\", 0)]\n[(\"r\", 1)]\n[(\"r\", 2)]\n[(\"s\", -1)]\n"),
+        (r#"trait Desc<X> { fn get(self) -> X; fn len(&self) -> X; }
+impl Desc<u8> for &str { fn get(self) -> u8 { 1 } fn len(&self) -> u8 { 11 } }
+impl Desc<i64> for &str { fn get(self) -> i64 { 2 } fn len(&self) -> i64 { 22 } }
+fn d<X: std::fmt::Debug, T: Desc<X>>(xs: Vec<T>) { for x in &xs { println!("{:?}", x.len()); } let x = xs[0].len(); println!("{x:?}"); }
+fn main() { d::<u8, _>(vec!["q"]); d::<i64, _>(vec!["q"]); }
+"#, "11\n11\n22\n22\n"),
+        (r#"trait Conv<X> { type Out; fn conv(&self, x: X) -> Self::Out; }
+impl Conv<u8> for i32 { type Out = String; fn conv(&self, x: u8) -> String { format!("u8 {self} {x}") } }
+impl Conv<char> for i32 { type Out = bool; fn conv(&self, x: char) -> bool { x == 'a' } }
+trait Other { fn conv(&self) -> u8; }
+impl Other for i32 { fn conv(&self) -> u8 { 0 } }
+fn a<X: Copy, T: Conv<X>>(xs: &[T], k: X) -> Vec<T::Out> { let mut o = vec![]; for x in xs { o.push(x.conv(k)); } o }
+fn b<X: Copy, T: Conv<X>>(xs: Vec<T>, k: X) -> Vec<T::Out> { xs.iter().map(|x| x.conv(k)).collect() }
+fn c<T: Conv<char>>(xs: Vec<T>) -> T::Out { xs[0].conv('b') }
+fn d<I: Iterator>(it: I) -> Vec<<I::Item as Conv<u8>>::Out> where I::Item: Conv<u8> { it.map(|x| x.conv(9)).collect() }
+fn main() { println!("{:?} {:?} {:?} {:?} {:?} {:?}", a(&[1i32], 2u8), a(&[1i32], 'a'), b(vec![1i32], 2u8), b(vec![1i32], 'a'), c(vec![1i32]), d(vec![3i32].into_iter())); }
+"#, "[\"u8 1 2\"] [true] [\"u8 1 2\"] [true] false [\"u8 3 9\"]\n"),
+        (r#"trait Item { fn len(&self) -> char; }
+impl Item for String { fn len(&self) -> char { 's' } }
+impl Item for Vec<u8> { fn len(&self) -> char { 'v' } }
+trait Get<K> { type V: Item; fn get(&self, k: K) -> &Self::V; }
+struct M(String, Vec<u8>);
+impl Get<u8> for M { type V = String; fn get(&self, _: u8) -> &String { &self.0 } }
+impl Get<bool> for M { type V = Vec<u8>; fn get(&self, _: bool) -> &Vec<u8> { &self.1 } }
+fn a<K: Copy, T: Get<K>>(xs: &[T], k: K) -> Vec<char> { let mut o = vec![]; for x in xs { o.push(x.get(k).len()); } o.push(xs[0].get(k).len()); o }
+fn main() { let m = [M("abc".to_string(), vec![1])]; println!("{:?} {:?}", a(&m, 1u8), a(&m, true)); }
+"#, "['s', 's'] ['v', 'v']\n"),
+        (r#"// std's Borrow in the prelude's maps and sets, beside a program's trait and an inherent method of the name
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+mod item { pub trait Item { fn borrow(&self) -> [u8; 3]; } impl<T: ?Sized> Item for T { fn borrow(&self) -> [u8; 3] { [7; 3] } } }
+use item::Item;
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] struct Key(String);
+impl std::borrow::Borrow<str> for Key { fn borrow(&self) -> &str { &self.0 } }
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] struct Own(u8);
+impl Own { fn borrow(&self) -> char { 'o' } }
+fn main() {
+    let mut m = BTreeMap::from([("a".to_string(), 1)]);
+    println!("{:?} {} {:?}", m.get("a"), m.contains_key("b"), "q".borrow());
+    println!("{:?} {:?}", m.remove("a"), m.range("a".to_string()..).next());
+    let s = BTreeSet::from(["x".to_string()]);
+    println!("{} {:?}", s.contains("x"), s.get("y"));
+    let (h, t) = (HashMap::from([("k".to_string(), 2)]), HashSet::from(["q".to_string()]));
+    println!("{:?} {}", h.get("k"), t.contains("q"));
+    let (k, o) = (BTreeMap::from([(Key("z".into()), 3)]), BTreeMap::from([(Own(1), 4)]));
+    println!("{:?} {:?} {:?} {}", k.get("z"), k.get(&Key("w".into())), o.get(&Own(1)), Own(2).borrow());
+}
+"#, "Some(1) false [7, 7, 7]\nSome(1) None\ntrue None\nSome(2) true\nSome(3) None Some(4) o\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("p{i}.rs")), dir.join(format!("p{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    for (bad, at, message) in [
+        (r#"trait Tag { type U; fn len(&self) -> char; fn push(&mut self, x: u8) -> u8; fn into_iter(self) -> i64; fn get(&self, k: &str) -> &'static str; fn first(&self) -> Self::U; }
+impl Tag for Vec<u8> { type U = String; fn len(&self) -> char { 'v' } fn push(&mut self, _: u8) -> u8 { 1 } fn into_iter(self) -> i64 { 2 } fn get(&self, _: &str) -> &'static str { "g" } fn first(&self) -> String { "f".into() } }
+fn f<T: Tag>(xs: &[T]) -> usize { let mut n = 0usize; for x in xs { n += x.len(); } n }
+fn main() { let _ = f(&[vec![1u8]]); }
+"#, (3, 69), "mismatched types: expected `usize`, found `char`"),
+        (r#"trait Tag { type U; fn len(&self) -> char; fn push(&mut self, x: u8) -> u8; fn into_iter(self) -> i64; fn get(&self, k: &str) -> &'static str; fn first(&self) -> Self::U; }
+impl Tag for Vec<u8> { type U = String; fn len(&self) -> char { 'v' } fn push(&mut self, _: u8) -> u8 { 1 } fn into_iter(self) -> i64 { 2 } fn get(&self, _: &str) -> &'static str { "g" } fn first(&self) -> String { "f".into() } }
+fn f<I: IntoIterator>(xs: I) -> Vec<usize> where I::Item: Tag { xs.into_iter().map(|x| x.len()).collect() }
+fn main() { let _ = f(vec![vec![1u8]]); }
+"#, (3, 97), "a value of type `Vec<usize>` cannot be built from an iterator over elements of type `char` (E0277)"),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == at && errors[0].msg.starts_with(message), "{bad}\n{errors:?}");
+    }
+}
+
+/// A place behind a `&` that a call, an `if`, a block or a reference gives is not mutable: an assignment is E0594 and a
+/// `&mut` borrow or a call of a `&mut self` method, std's or the program's, is E0596 (`id(&p).set()`,
+/// `map.get(&k).unwrap().push(1)`, `p.me().v[0] = 1`)
+#[test]
+fn a_mutation_behind_a_shared_reference_that_an_expression_gives_is_an_error() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let own = r#"use std::{rc::Rc, cell::RefCell, collections::*};
+#[derive(Default)] struct P { a: i32, v: Vec<i32>, t: (u8, [u8; 2]) }
+impl P { fn set(&mut self) {} fn me(&self) -> &P { self } fn vs(&self) -> &Vec<i32> { &self.v } fn sl(&self) -> &[i32] { &self.v } fn arr(&self) -> &[u8; 2] { &self.t.1 } fn a(&self) -> &i32 { &self.a } }
+fn id(p: &P) -> &P { p }
+fn a_ref(_: &P) -> &Option<u8> { &None }
+"#;
+    let statements = [
+        ("id(&p).set();", "E0596"),
+        ("p.me().set();", "E0596"),
+        ("p.vs().push(1);", "E0596"),
+        ("*p.a() = 1;", "E0594"),
+        ("p.me().a = 1;", "E0594"),
+        ("p.me().t.0 = 1;", "E0594"),
+        ("let r = &mut p.me().a; *r = 1;", "E0596"),
+        ("p.vs()[0] = 1;", "E0596"),
+        ("p.sl()[0] = 1;", "E0594"),
+        ("p.arr()[0] = 1;", "E0594"),
+        ("p.vs().iter_mut();", "E0596"),
+        ("p.sl().iter_mut();", "E0596"),
+        ("vec![vec![1]].iter().next().unwrap().push(1);", "E0596"),
+        ("let m = HashMap::from([(1, vec![1])]); m.get(&1).unwrap().push(1);", "E0596"),
+        ("let r = Rc::new(P::default()); r.set();", "E0596"),
+        ("let r = Rc::new(RefCell::new(P::default())); r.borrow().set();", "E0596"),
+        ("(&p).set();", "E0596"),
+        ("(&p).a = 1;", "E0594"),
+        ("let o = Some(P::default()); o.as_ref().unwrap().set();", "E0596"),
+        ("let o = Some(P::default()); o.as_ref().unwrap().a = 1;", "E0594"),
+        ("p.me().v.push(1);", "E0596"),
+        ("p.me().v.sort();", "E0596"),
+        ("p.sl().sort();", "E0596"),
+        ("*p.me() = P::default();", "E0594"),
+        ("p.me().a += 1;", "E0594"),
+        ("*p.a() += 1;", "E0594"),
+        ("std::mem::swap(&mut *p.vs(), &mut vec![]);", "E0596"),
+        ("if true { &p } else { &p }.set();", "E0596"),
+        ("(match 1 { _ => &p }).set();", "E0596"),
+        ("{ &p }.set();", "E0596"),
+        ("p.vs().as_mut_slice();", "E0596"),
+        ("p.me().v[0] = 2;", "E0596"),
+        ("p.me().v[0] += 2;", "E0596"),
+        ("for x in &mut p.me().v { *x = 1; }", "E0596"),
+        ("for x in p.me().v.iter_mut() { *x = 1; }", "E0596"),
+        ("let P { a, .. } = &mut *p.me(); *a = 1;", "E0596"),
+        ("(*p.me()).set();", "E0596"),
+        ("(**&p.me()).set();", "E0596"),
+        ("let f = |q: &P| q.me().set(); f(&p);", "E0596"),
+        ("(|| &p)().set();", "E0596"),
+        ("let b: Box<&P> = Box::new(&p); b.set();", "E0596"),
+        ("let t = (&p, 1); t.0.set();", "E0596"),
+        ("let a = [&p]; a[0].set();", "E0596"),
+        ("a_ref(&p).as_mut().unwrap();", "E0596"),
+    ];
+    let mut source = own.to_string();
+    for (k, (statement, _)) in statements.iter().enumerate() {
+        source += &format!("fn f{k}() {{ let p = P::default(); {statement} }}\n");
+    }
+    source += "fn main() {}\n";
+    let errors = check(&source);
+    let first = own.lines().count() + 1;
+    assert_eq!(errors.iter().map(|e| (e.line, if e.msg.contains("assign") { "E0594" } else { "E0596" })).collect::<Vec<_>>(),
+        statements.iter().enumerate().map(|(k, (_, code))| (first + k, *code)).collect::<Vec<_>>(), "{source}\n{errors:?}");
+    // (std's `&mut self` methods, of what a method gives by `&`, of a local of it, and of a `&mut` and a `mut` local)
+    let std = r#"#![allow(unused, dead_code)]
+use std::collections::*;
+struct Q { v: Vec<i32>, s: String, o: Option<i32>, m: HashMap<i32, i32>, b: BTreeMap<i32, i32>, d: VecDeque<i32>, h: HashSet<i32>, bs: BTreeSet<i32>, a: [i32; 3], bh: BinaryHeap<i32>, it: std::ops::Range<i32> }
+impl Q {
+    fn v(&self) -> &Vec<i32> { &self.v }
+    fn sl(&self) -> &[i32] { &self.v }
+    fn a(&self) -> &[i32; 3] { &self.a }
+    fn s(&self) -> &String { &self.s }
+    fn o(&self) -> &Option<i32> { &self.o }
+    fn m(&self) -> &HashMap<i32, i32> { &self.m }
+    fn b(&self) -> &BTreeMap<i32, i32> { &self.b }
+    fn d(&self) -> &VecDeque<i32> { &self.d }
+    fn h(&self) -> &HashSet<i32> { &self.h }
+    fn bs(&self) -> &BTreeSet<i32> { &self.bs }
+    fn bh(&self) -> &BinaryHeap<i32> { &self.bh }
+    fn it(&self) -> &std::ops::Range<i32> { &self.it }
+}
+"#;
+    let methods: [(&str, &[&str]); 12] = [
+        ("sl", &[
+            "iter_mut()", "sort()", "sort_unstable()", "reverse()", "swap(0, 1)", "fill(0)", "chunks_mut(2)",
+            "chunks_exact_mut(2)", "rchunks_mut(2)", "split_at_mut(1)", "first_mut()", "last_mut()",
+            "get_mut(0)", "copy_from_slice(&[1, 2, 3])", "clone_from_slice(&[1, 2, 3])", "rotate_left(1)",
+            "rotate_right(1)", "sort_by(|a, b| a.cmp(b))", "sort_by_key(|a| *a)",
+            "sort_unstable_by(|a, b| a.cmp(b))", "sort_unstable_by_key(|a| *a)", "split_first_mut()",
+            "split_last_mut()", "as_mut_ptr()", "swap_with_slice(&mut [1, 2, 3])", "copy_within(0..1, 1)",
+            "fill_with(|| 1)", "split_mut(|x| *x == 1)", "select_nth_unstable(0)", "get_mut(0..1)",
+            "sort_by_cached_key(|a| *a)", "splitn_mut(1, |x| *x == 1)", "chunk_by_mut(|a, b| a == b)"]),
+        ("a", &[
+            "iter_mut()", "sort()", "sort_unstable()", "reverse()", "swap(0, 1)", "fill(0)", "chunks_mut(2)",
+            "chunks_exact_mut(2)", "rchunks_mut(2)", "split_at_mut(1)", "first_mut()", "last_mut()",
+            "get_mut(0)", "copy_from_slice(&[1, 2, 3])", "clone_from_slice(&[1, 2, 3])", "rotate_left(1)",
+            "rotate_right(1)", "sort_by(|a, b| a.cmp(b))", "sort_by_key(|a| *a)",
+            "sort_unstable_by(|a, b| a.cmp(b))", "sort_unstable_by_key(|a| *a)", "split_first_mut()",
+            "split_last_mut()", "as_mut_ptr()", "swap_with_slice(&mut [1, 2, 3])", "copy_within(0..1, 1)",
+            "fill_with(|| 1)", "split_mut(|x| *x == 1)", "select_nth_unstable(0)", "get_mut(0..1)",
+            "sort_by_cached_key(|a| *a)", "splitn_mut(1, |x| *x == 1)", "chunk_by_mut(|a, b| a == b)"]),
+        ("v", &[
+            "push(1)", "pop()", "clear()", "truncate(1)", "insert(0, 1)", "remove(0)", "extend([1])",
+            "extend_from_slice(&[1])", "append(&mut vec![1])", "retain(|x| *x > 1)", "drain(..)", "dedup()",
+            "resize(1, 1)", "swap_remove(0)", "as_mut_slice()", "reserve(1)", "shrink_to_fit()",
+            "split_off(1)", "dedup_by_key(|x| *x)", "retain_mut(|x| *x > 1)", "splice(0..1, [2])",
+            "resize_with(1, || 1)", "extend_from_within(0..1)", "insert(1, 2)", "reserve_exact(1)",
+            "iter_mut()", "sort()", "sort_unstable()", "reverse()", "swap(0, 1)", "fill(0)", "chunks_mut(2)",
+            "chunks_exact_mut(2)", "rchunks_mut(2)", "split_at_mut(1)", "first_mut()", "last_mut()",
+            "get_mut(0)", "copy_from_slice(&[1, 2, 3])", "clone_from_slice(&[1, 2, 3])", "rotate_left(1)",
+            "rotate_right(1)", "sort_by(|a, b| a.cmp(b))", "sort_by_key(|a| *a)",
+            "sort_unstable_by(|a, b| a.cmp(b))", "sort_unstable_by_key(|a| *a)", "split_first_mut()",
+            "split_last_mut()", "as_mut_ptr()", "swap_with_slice(&mut [1, 2, 3])", "copy_within(0..1, 1)",
+            "fill_with(|| 1)", "split_mut(|x| *x == 1)", "select_nth_unstable(0)", "get_mut(0..1)",
+            "sort_by_cached_key(|a| *a)", "splitn_mut(1, |x| *x == 1)", "chunk_by_mut(|a, b| a == b)"]),
+        ("s", &[
+            "push('a')", r#"push_str("a")"#, "clear()", "pop()", "insert(0, 'a')", r#"insert_str(0, "a")"#,
+            "truncate(0)", "remove(0)", "retain(|c| c == 'a')", "make_ascii_uppercase()", "extend(['a'])",
+            "drain(..)", "as_mut_str()", "make_ascii_lowercase()", "reserve(1)", r#"replace_range(0..1, "b")"#,
+            "split_off(0)"]),
+        ("o", &[
+            "take()", "insert(1)", "replace(1)", "get_or_insert(1)", "get_or_insert_with(|| 1)", "as_mut()",
+            "iter_mut()", "take_if(|x| *x == 1)"]),
+        ("m", &[
+            "insert(1, 1)", "remove(&1)", "entry(1)", "get_mut(&1)", "clear()", "iter_mut()", "values_mut()",
+            "retain(|_, _| true)", "drain()", "extend([(1, 1)])", "remove_entry(&1)", "reserve(1)"]),
+        ("b", &[
+            "insert(1, 1)", "remove(&1)", "entry(1)", "get_mut(&1)", "clear()", "iter_mut()", "values_mut()",
+            "retain(|_, _| true)", "pop_first()", "pop_last()", "range_mut(1..)", "extend([(1, 1)])",
+            "split_off(&1)", "first_entry()"]),
+        ("d", &[
+            "push_back(1)", "push_front(1)", "pop_back()", "pop_front()", "clear()", "iter_mut()",
+            "front_mut()", "back_mut()", "get_mut(0)", "make_contiguous()", "swap(0, 1)", "drain(..)",
+            "extend([1])", "truncate(1)", "retain(|_| true)", "rotate_left(0)", "insert(0, 1)", "remove(0)",
+            "as_mut_slices()", "append(&mut VecDeque::new())"]),
+        ("h", &[
+            "insert(1)", "remove(&1)", "clear()", "retain(|_| true)", "drain()", "extend([1])", "take(&1)",
+            "replace(1)"]),
+        ("bs", &[
+            "insert(1)", "remove(&1)", "clear()", "retain(|_| true)", "pop_first()", "pop_last()",
+            "extend([1])", "split_off(&1)"]),
+        ("bh", &[
+            "push(1)", "pop()", "peek_mut()", "clear()", "drain()", "extend([1])",
+            "append(&mut BinaryHeap::new())"]),
+        ("it", &[
+            "next()", "next_back()", "nth(1)", "by_ref()", "any(|x| x == 1)", "all(|x| x == 1)",
+            "find(|x| *x == 1)", "position(|x| x == 1)", "try_fold(0, |a, b| Some(a + b))"]),
+    ];
+    let first = std.lines().count() + 1;
+    for receiver in ["let _r = q.{r}().{m};", "let r = q.{r}(); let _r = r.{m};"] {
+        let (mut source, mut lines) = (std.to_string(), 0);
+        for (r, names) in methods {
+            for m in names {
+                source += &format!("fn f{lines}(q: &Q) {{ {} }}\n", receiver.replace("{r}", r).replace("{m}", m));
+                lines += 1;
+            }
+        }
+        source += "fn main() {}\n";
+        let errors = check(&source);
+        assert!(errors.iter().map(|e| e.line).eq(first..first + lines), "{source}\n{errors:?}");
+        // (some slice methods of a binding: the type its receiver would need)
+        assert!(errors.iter().all(|e| e.msg.contains("as mutable") || e.msg.ends_with("expected `&mut [i32]`, found `&[i32]`")), "{errors:?}");
+    }
+    let mut source = std.to_string();
+    for (k, (r, m)) in methods.iter().flat_map(|(r, names)| names.iter().map(move |m| (r, m))).enumerate() {
+        let place = if *r == "sl" { "v[..]" } else { r };
+        source += &format!("fn f{k}(q: &mut Q) {{ let r = &mut q.{place}; let _r = r.{m}; }}\n");
+        if *r != "sl" {
+            source += &format!("fn g{k}(q: Q) {{ let mut r = q.{r}; let _r = r.{m}; }}\n");
+        }
+    }
+    source += "fn main() {}\n";
+    let errors = check(&source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// `for` over `v.iter_mut()`, `&mut v`, `v[1..].iter_mut()` and their kind, of a place that is not mutable (a local not
+/// `mut`, or one behind a `&`): E0596
+#[test]
+fn a_for_over_a_mutable_borrow_of_what_is_not_mutable_is_an_error() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let own = r#"use std::collections::*;
+#[derive(Default)] struct S { v: Vec<i32>, a: [i32; 2], m: HashMap<i32, i32>, o: Option<i32> }
+fn id<T: ?Sized>(t: &T) -> &T { t }
+struct L(Vec<i32>);
+impl L { fn iter_mut(&mut self) -> std::slice::IterMut<i32> { self.0.iter_mut() } }
+impl<'a> IntoIterator for &'a mut L { type Item = &'a mut i32; type IntoIter = std::slice::IterMut<'a, i32>; fn into_iter(self) -> Self::IntoIter { self.0.iter_mut() } }
+struct D(Vec<i32>);
+impl std::ops::Deref for D { type Target = Vec<i32>; fn deref(&self) -> &Vec<i32> { &self.0 } }
+impl std::ops::DerefMut for D { fn deref_mut(&mut self) -> &mut Vec<i32> { &mut self.0 } }
+struct E { d: D }
+struct C(std::cell::RefCell<Vec<i32>>);
+impl C { fn iter_mut(&self) -> std::vec::IntoIter<i32> { self.0.borrow().clone().into_iter() } }
+"#;
+    let loops = [
+        "(r: &[i32]) { for x in r.iter_mut() { *x = 1; } }",
+        "(r: &Vec<i32>) { for x in r.iter_mut() { *x = 1; } }",
+        "(r: &[i32; 3]) { for x in r.iter_mut() { *x = 1; } }",
+        "(s: &S) { for x in s.v.iter_mut() { *x = 1; } }",
+        "(s: &S) { for x in s.a.iter_mut() { *x = 1; } }",
+        "(s: &S) { for x in &mut s.a { *x = 1; } }",
+        "(s: &S) { for x in &mut s.v { *x = 1; } }",
+        "(s: &S) { for x in &mut s.v[..] { *x = 1; } }",
+        "(s: &S) { for (_, x) in s.m.iter_mut() { *x = 1; } }",
+        "(s: &S) { for x in s.m.values_mut() { *x = 1; } }",
+        "(s: &S) { for (_, x) in &mut s.m { *x = 1; } }",
+        "(s: &S) { for x in s.o.iter_mut() { *x = 1; } }",
+        "(r: &[i32]) { for x in r.chunks_mut(2) { x[0] = 1; } }",
+        "(r: &[i32]) { for x in r.chunks_exact_mut(2) { x[0] = 1; } }",
+        "(r: &[i32]) { for x in r.iter_mut().enumerate() { *x.1 = 1; } }",
+        "(r: &[i32]) { for x in r.iter_mut().rev() { *x = 1; } }",
+        "(r: &[i32]) { for (x, y) in r.iter_mut().zip([1, 2]) { *x = y; } }",
+        "(v: Vec<i32>) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: [i32; 2]) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: Vec<i32>) { for x in &mut v { *x = 1; } }",
+        "(v: Vec<i32>) { for x in v.iter_mut().rev() { *x = 1; } }",
+        "(v: Vec<i32>) { for x in v.chunks_mut(1) { x[0] = 1; } }",
+        "(v: Vec<Vec<i32>>) { for r in &v { for x in r.iter_mut() { *x = 1; } } }",
+        "(v: Vec<Vec<i32>>) { for r in v.iter() { for x in r.iter_mut() { *x = 1; } } }",
+        "(v: &[S]) { for x in v[0].v.iter_mut() { *x = 1; } }",
+        "(v: &[S]) { for x in id(v)[0].v.iter_mut() { *x = 1; } }",
+        "(v: &[S]) { for x in id(v).iter_mut() { x.o = None; } }",
+        "(v: &[i32]) { for x in v[1..].iter_mut() { *x = 1; } }",
+        "(v: &VecDeque<i32>) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: &LinkedList<i32>) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: &mut &[i32]) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: &&mut [i32]) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: Box<[i32]>) { for x in v.iter_mut() { *x = 1; } }",
+        "(v: std::rc::Rc<Vec<i32>>) { for x in v.iter_mut() { *x = 1; } }",
+        "<T: Default>(v: &[T]) { for x in v.iter_mut() { *x = T::default(); } }",
+        "(l: L) { for x in l.iter_mut() { *x = 1; } }",
+        "(l: L) { for x in &mut l { *x = 1; } }",
+        "(l: &L) { for x in l.iter_mut() { *x = 1; } }",
+        "(l: &L) { for x in &mut *l { *x = 1; } }",
+        "(d: D) { for x in d.iter_mut() { *x = 1; } }",
+        "(d: &D) { for x in d.iter_mut() { *x = 1; } }",
+        "(d: D) { for x in &mut *d { *x = 1; } }",
+        "(d: &D) { for x in &mut **d { *x = 1; } }",
+        "(v: Vec<i32>) { for x in &mut v { *x = 1; } v.push(1); }",
+        "(v: HashMap<i32, i32>) { for x in &mut v { *x.1 = 1; } }",
+        "(v: VecDeque<i32>) { for x in &mut v { *x = 1; } }",
+        "(v: Option<i32>) { for x in &mut v { *x = 1; } }",
+        "(v: Vec<[i32; 2]>) { for x in v[0].iter_mut() { *x = 1; } }",
+        "() { let v = vec![1]; let c = || { for x in v.iter_mut() { *x = 1; } }; }",
+        "() { let v = vec![1]; for x in &mut v[..1] { *x = 1; } }",
+        "() { let t = (vec![1], 1); for x in t.0.iter_mut().enumerate() { *x.1 = 1; } }",
+        "(t: &(Vec<i32>, i32)) { for x in t.0.iter_mut().enumerate() { *x.1 = 1; } }",
+        "(t: &Box<Vec<i32>>) { for x in t.iter_mut() { *x = 1; } }",
+        "(v: Vec<i32>) { for x in v[1..].iter_mut() { *x = 1; } }",
+        "(s: &S) { for x in s.v[1..].iter_mut() { *x = 1; } }",
+        "(d: std::rc::Rc<Vec<i32>>) { for x in &mut *d { *x = 1; } }",
+        "(d: &D) { for x in &mut d[1..] { *x = 1; } }",
+        "(d: D) { for x in d[1..].iter_mut() { *x = 1; } }",
+        "(e: E) { for x in &mut *e.d { *x = 1; } }",
+        "(e: &E) { for x in &mut *e.d { *x = 1; } }",
+        "(e: &E) { for x in e.d[1..].iter_mut() { *x = 1; } }",
+        "(d: D) { for x in (*d).iter_mut() { *x = 1; } }",
+        "(d: D) { for x in &mut (*d)[1..] { *x = 1; } }",
+        "(d: D) { for x in (*d)[1..].iter_mut().rev() { *x = 1; } }",
+    ];
+    let mut source = own.to_string();
+    for (k, f) in loops.iter().enumerate() {
+        source += &format!("fn f{k}{f}\n");
+    }
+    source += "fn main() {}\n";
+    let errors = check(&source);
+    let first = own.lines().count() + 1;
+    assert!(errors.iter().map(|e| e.line).eq(first..first + loops.len()), "{source}\n{errors:?}");
+    assert!(errors.iter().all(|e| e.msg.contains("as mutable")), "{errors:?}");
+    let source = own.to_string() + r#"fn f0(mut l: L, mut d: D, c: C, c2: &C) { for x in l.iter_mut() { *x = 1; } for x in &mut l { *x = 1; } for x in d.iter_mut() { *x = 1; } for x in &mut *d { *x = 1; } for x in c.iter_mut() { drop(x); } for x in c2.iter_mut() { drop(x); } }
+fn f1(v: &mut Vec<i32>, w: &mut [i32], a: &mut [i32; 2], b: &mut Box<[i32]>, mut c: Box<Vec<i32>>, s: &mut S) { for x in v.iter_mut() { *x = 1; } for x in &mut *v { *x = 1; } for x in w.iter_mut().rev() { *x = 1; } for x in a.iter_mut() { *x = 1; } for x in &mut *a { *x = 1; } for x in b.iter_mut() { *x = 1; } for x in c.iter_mut() { *x = 1; } for x in &mut *c { *x = 1; } for x in s.v.iter_mut() { *x = 1; } for x in &mut s.a { *x = 1; } }
+fn f2(v: &mut &mut [i32], w: &mut Vec<Vec<i32>>) { for x in v.iter_mut() { *x = 1; } for r in w.iter_mut() { for x in r.iter_mut() { *x = 1; } for x in &mut *r { *x = 2; } } for r in &mut *w { for x in r { *x = 1; } } }
+fn f3(v: &mut &[i32]) { for x in v.iter() { if *x == 1 { *v = &[]; break; } } let mut o = Some(vec![1]); for x in o.as_mut().unwrap().iter_mut() { *x = 1; } if let Some(v) = &mut o { for x in v.iter_mut() { *x = 2; } } }
+fn f4() { let r = std::cell::RefCell::new(vec![1]); for x in r.borrow_mut().iter_mut() { *x = 1; } let mut g = r.borrow_mut(); for x in g.iter_mut() { *x = 1; } for x in &mut *g { *x = 1; } let m = std::sync::Mutex::new([1]); for x in m.lock().unwrap().iter_mut() { *x = 1; } }
+fn h(v: &mut Vec<i32>) -> &mut Vec<i32> { v } fn f5(v: &mut Vec<i32>, p: *mut [i32]) { for x in h(v).iter_mut() { *x = 1; } for x in h(v) { *x = 1; } for x in &mut *h(v) { *x = 1; } unsafe { for x in (*p).iter_mut() { *x = 1; } for x in &mut *p { *x = 1; } } let c = |w: &mut Vec<i32>| { for x in w.iter_mut() { *x = 1; } }; c(v); for x in [1, 2].iter_mut() { *x = 1; } for x in &mut [1, 2] { *x = 1; } for x in vec![1].iter_mut() { *x = 1; } }
+fn f6(v: &mut Vec<i32>) { let w; w = vec![1]; let mut c = || { for x in v.iter_mut() { *x = 1; } }; c(); let mut w = w; let mut d = move || { for x in w.iter_mut() { *x = 1; } }; d(); let mut a = [[0; 3]; 3]; for r in a.iter_mut() { for x in r.iter_mut() { *x = 1; } } for r in &mut a { for x in r { *x = 2; } } }
+fn g(v: &mut Vec<i32>) {}
+fn f7(v: &mut [i32], w: &mut Vec<i32>, s: &mut S, mut d: D, e: &mut D, mut st: String, vv: &mut [Vec<i32>]) { v[1..].iter_mut(); v[1..].sort(); v[1..].swap(0, 1); for x in v[1..].iter_mut() { *x = 1; } for x in &mut v[1..] { *x = 1; } w[1..].reverse(); for x in w[1..].iter_mut().rev() { *x = 1; } s.v[1..].fill(1); s.a[..].fill(1); for x in s.a[1..].iter_mut() { *x = 1; } g(&mut d); g(&mut *d); g(&mut **e); g(e); d[1..].sort(); e[1..].sort(); for x in &mut *d { *x = 1; } for x in &mut **e { *x = 1; } for x in d[1..].iter_mut() { *x = 1; } for x in e.iter_mut() { *x = 1; } st[1..].make_ascii_uppercase(); vv[0][1..].sort(); for x in vv[0][1..].iter_mut() { *x = 1; } let p = v.as_mut_ptr(); unsafe { for x in std::slice::from_raw_parts_mut(p, 1)[..].iter_mut() { *x = 1; } } }
+fn f8(mut d: D, e: &mut D, mut s: E, t: &mut E) { for x in &mut *s.d { *x = 1; } for x in &mut *t.d { *x = 1; } for x in s.d[1..].iter_mut() { *x = 1; } for x in (*d).iter_mut() { *x = 1; } for x in &mut (*d)[1..] { *x = 1; } for x in (**e)[1..].iter_mut() { *x = 1; } for x in d.iter() { drop(x); } }
+fn main() {}
+"#;
+    let errors = check(&source);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (with nothing else that needs the iterators of std)
+    for source in [
+        r#"struct D(Vec<i32>);
+impl std::ops::Deref for D { type Target = Vec<i32>; fn deref(&self) -> &Vec<i32> { &self.0 } }
+fn f(d: &D) { for x in d.iter() { drop(x); } }
+fn main() {}
+"#,
+        r#"struct D(Vec<i32>);
+impl std::ops::Deref for D { type Target = Vec<i32>; fn deref(&self) -> &Vec<i32> { &self.0 } }
+impl std::ops::DerefMut for D { fn deref_mut(&mut self) -> &mut Vec<i32> { &mut self.0 } }
+fn f(d: &mut D) { for x in d.iter_mut() { *x = 1; } }
+fn main() {}
+"#,
+    ] {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+    }
+}
+
+/// A slice's methods through a program's own `Deref` (to a slice, an array or a Vec), whether they read or write: the
+/// ones that write take `deref_mut`. With them, the reads of `impl Read for &[u8]`, BTreeMap's `range_mut`,
+/// `first_entry` and `last_entry`, the iterators of `splitn_mut` and its kind, and an empty `vec!` in a static
+#[test]
+fn slice_methods_through_a_programs_deref_and_the_mutating_ones_of_std() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zustc-deref-slices-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        // (one fn a method)
+        (r#"#![allow(unused)]
+struct D { v: [i32; 3] }
+impl std::ops::Deref for D { type Target = [i32]; fn deref(&self) -> &[i32] { print!("deref "); &self.v } }
+impl std::ops::DerefMut for D { fn deref_mut(&mut self) -> &mut [i32] { print!("deref_mut "); &mut self.v } }
+fn id<T: ?Sized>(t: &mut T) -> &mut T { t }
+fn f0() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.iter_mut().collect::<Vec<_>>()); println!("{:?}", id(&mut d).iter_mut().map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f1() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort()); } unsafe { println!("{:?}", id(&mut d).sort()); } println!("{:?}", d.v); }
+fn f2() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable()); } unsafe { println!("{:?}", id(&mut d).sort_unstable()); } println!("{:?}", d.v); }
+fn f3() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.reverse()); } unsafe { println!("{:?}", id(&mut d).reverse()); } println!("{:?}", d.v); }
+fn f4() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.swap(0, 1)); } unsafe { println!("{:?}", id(&mut d).swap(0, 1)); } println!("{:?}", d.v); }
+fn f5() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.fill(0)); } unsafe { println!("{:?}", id(&mut d).fill(0)); } println!("{:?}", d.v); }
+fn f6() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.chunks_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f7() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.chunks_exact_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks_exact_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f8() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.rchunks_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rchunks_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f9() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_at_mut(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut(1)); } println!("{:?}", d.v); }
+fn f10() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.first_mut()); } unsafe { println!("{:?}", id(&mut d).first_mut()); } println!("{:?}", d.v); }
+fn f11() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.last_mut()); } unsafe { println!("{:?}", id(&mut d).last_mut()); } println!("{:?}", d.v); }
+fn f12() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.get_mut(0)); } unsafe { println!("{:?}", id(&mut d).get_mut(0)); } println!("{:?}", d.v); }
+fn f13() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.copy_from_slice(&[1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).copy_from_slice(&[1, 2, 3])); } println!("{:?}", d.v); }
+fn f14() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.clone_from_slice(&[1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).clone_from_slice(&[1, 2, 3])); } println!("{:?}", d.v); }
+fn f15() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.rotate_left(1)); } unsafe { println!("{:?}", id(&mut d).rotate_left(1)); } println!("{:?}", d.v); }
+fn f16() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.rotate_right(1)); } unsafe { println!("{:?}", id(&mut d).rotate_right(1)); } println!("{:?}", d.v); }
+fn f17() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_by(|a, b| a.cmp(b))); } unsafe { println!("{:?}", id(&mut d).sort_by(|a, b| a.cmp(b))); } println!("{:?}", d.v); }
+fn f18() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f19() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable_by(|a, b| a.cmp(b))); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by(|a, b| a.cmp(b))); } println!("{:?}", d.v); }
+fn f20() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f21() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_first_mut()); } unsafe { println!("{:?}", id(&mut d).split_first_mut()); } println!("{:?}", d.v); }
+fn f22() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_last_mut()); } unsafe { println!("{:?}", id(&mut d).split_last_mut()); } println!("{:?}", d.v); }
+fn f23() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.swap_with_slice(&mut [1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).swap_with_slice(&mut [1, 2, 3])); } println!("{:?}", d.v); }
+fn f24() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.copy_within(0..1, 1)); } unsafe { println!("{:?}", id(&mut d).copy_within(0..1, 1)); } println!("{:?}", d.v); }
+fn f25() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.fill_with(|| 1)); } unsafe { println!("{:?}", id(&mut d).fill_with(|| 1)); } println!("{:?}", d.v); }
+fn f26() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.split_mut(|x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).split_mut(|x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f27() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.get_mut(0..1)); } unsafe { println!("{:?}", id(&mut d).get_mut(0..1)); } println!("{:?}", d.v); }
+fn f28() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_by_cached_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_by_cached_key(|a| *a)); } println!("{:?}", d.v); }
+fn f29() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.splitn_mut(1, |x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).splitn_mut(1, |x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f30() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.chunk_by_mut(|a, b| a == b).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunk_by_mut(|a, b| a == b).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f31() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.rchunks_exact_mut(1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rchunks_exact_mut(1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f32() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_at_mut_checked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut_checked(1)); } println!("{:?}", d.v); }
+fn f33() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.rsplit_mut(|x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rsplit_mut(|x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f34() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.rsplitn_mut(1, |x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rsplitn_mut(1, |x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f35() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.first_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).first_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f36() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.last_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).last_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f37() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_first_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).split_first_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f38() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f39() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_at_checked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_checked(1)); } println!("{:?}", d.v); }
+fn f40() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.first()); } unsafe { println!("{:?}", id(&mut d).first()); } println!("{:?}", d.v); }
+fn f41() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.iter().collect::<Vec<_>>()); println!("{:?}", id(&mut d).iter().map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f42() { let mut d = D { v: [3, 1, 2] }; println!("{:?}", d.chunks(1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks(1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f43() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.binary_search(&1)); } unsafe { println!("{:?}", id(&mut d).binary_search(&1)); } println!("{:?}", d.v); }
+fn f44() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.partition_point(|x| *x > 1)); } unsafe { println!("{:?}", id(&mut d).partition_point(|x| *x > 1)); } println!("{:?}", d.v); }
+fn f45() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.get_unchecked_mut(1)); } unsafe { println!("{:?}", id(&mut d).get_unchecked_mut(1)); } println!("{:?}", d.v); }
+fn f46() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.split_at_mut_unchecked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut_unchecked(1)); } println!("{:?}", d.v); }
+fn f47() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.get_unchecked(1)); } unsafe { println!("{:?}", id(&mut d).get_unchecked(1)); } println!("{:?}", d.v); }
+fn f48() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.as_chunks_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).as_chunks_mut::<1>()); } println!("{:?}", d.v); }
+fn f49() { let mut d = D { v: [3, 1, 2] }; unsafe { println!("{:?}", d.as_rchunks_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).as_rchunks_mut::<1>()); } println!("{:?}", d.v); }
+fn main() { f0(); f1(); f2(); f3(); f4(); f5(); f6(); f7(); f8(); f9(); f10(); f11(); f12(); f13(); f14(); f15(); f16(); f17(); f18(); f19(); f20(); f21(); f22(); f23(); f24(); f25(); f26(); f27(); f28(); f29(); f30(); f31(); f32(); f33(); f34(); f35(); f36(); f37(); f38(); f39(); f40(); f41(); f42(); f43(); f44(); f45(); f46(); f47(); f48(); f49(); }
+"#, "deref_mut [3, 1, 2]\nderef_mut [\"3\", \"1\", \"2\"]\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[0, 0, 0]\nderef_mut [[3, 1], [2]]\nderef_mut [\"[3, 1]\", \"[2]\"]\n[3, 1, 2]\nderef_mut [[3, 1]]\nderef_mut [\"[3, 1]\"]\n[3, 1, 2]\nderef_mut [[1, 2], [3]]\nderef_mut [\"[1, 2]\", \"[3]\"]\n[3, 1, 2]\nderef_mut ([3], [1, 2])\nderef_mut ([3], [1, 2])\n[3, 1, 2]\nderef_mut Some(3)\nderef_mut Some(3)\n[3, 1, 2]\nderef_mut Some(2)\nderef_mut Some(2)\n[3, 1, 2]\nderef_mut Some(3)\nderef_mut Some(3)\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[2, 3, 1]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut Some((3, [1, 2]))\nderef_mut Some((3, [1, 2]))\n[3, 1, 2]\nderef_mut Some((2, [3, 1]))\nderef_mut Some((2, [3, 1]))\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[3, 3, 2]\nderef_mut ()\nderef_mut ()\n[1, 1, 1]\nderef_mut [[3], [2]]\nderef_mut [\"[3]\", \"[2]\"]\n[3, 1, 2]\nderef_mut Some([3])\nderef_mut Some([3])\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut [[3, 1, 2]]\nderef_mut [\"[3, 1, 2]\"]\n[3, 1, 2]\nderef_mut [[3], [1], [2]]\nderef_mut [\"[3]\", \"[1]\", \"[2]\"]\n[3, 1, 2]\nderef_mut [[2], [1], [3]]\nderef_mut [\"[2]\", \"[1]\", \"[3]\"]\n[3, 1, 2]\nderef_mut Some(([3], [1, 2]))\nderef_mut Some(([3], [1, 2]))\n[3, 1, 2]\nderef_mut [[2], [3]]\nderef_mut [\"[2]\", \"[3]\"]\n[3, 1, 2]\nderef_mut [[3, 1, 2]]\nderef_mut [\"[3, 1, 2]\"]\n[3, 1, 2]\nderef_mut Some([3])\nderef_mut Some([3])\n[3, 1, 2]\nderef_mut Some([2])\nderef_mut Some([2])\n[3, 1, 2]\nderef_mut Some(([3], [1, 2]))\nderef_mut Some(([3], [1, 2]))\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef Some(([3], [1, 2]))\nderef Some(([3], [1, 2]))\n[3, 1, 2]\nderef Some(3)\nderef Some(3)\n[3, 1, 2]\nderef [3, 1, 2]\nderef [\"3\", \"1\", \"2\"]\n[3, 1, 2]\nderef [[3], [1], [2]]\nderef [\"[3]\", \"[1]\", \"[2]\"]\n[3, 1, 2]\nderef Ok(1)\nderef Ok(1)\n[3, 1, 2]\nderef 1\nderef 1\n[3, 1, 2]\nderef_mut 1\nderef_mut 1\n[3, 1, 2]\nderef_mut ([3], [1, 2])\nderef_mut ([3], [1, 2])\n[3, 1, 2]\nderef 1\nderef 1\n[3, 1, 2]\nderef_mut ([[3], [1], [2]], [])\nderef_mut ([[3], [1], [2]], [])\n[3, 1, 2]\nderef_mut ([], [[3], [1], [2]])\nderef_mut ([], [[3], [1], [2]])\n[3, 1, 2]\n"),
+        (r#"#![allow(unused)]
+struct D { v: Vec<i32> }
+impl std::ops::Deref for D { type Target = Vec<i32>; fn deref(&self) -> &Vec<i32> { print!("deref "); &self.v } }
+impl std::ops::DerefMut for D { fn deref_mut(&mut self) -> &mut Vec<i32> { print!("deref_mut "); &mut self.v } }
+fn id<T: ?Sized>(t: &mut T) -> &mut T { t }
+fn f0() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.iter_mut().collect::<Vec<_>>()); println!("{:?}", id(&mut d).iter_mut().map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f1() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort()); } unsafe { println!("{:?}", id(&mut d).sort()); } println!("{:?}", d.v); }
+fn f2() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable()); } unsafe { println!("{:?}", id(&mut d).sort_unstable()); } println!("{:?}", d.v); }
+fn f3() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.reverse()); } unsafe { println!("{:?}", id(&mut d).reverse()); } println!("{:?}", d.v); }
+fn f4() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.swap(0, 1)); } unsafe { println!("{:?}", id(&mut d).swap(0, 1)); } println!("{:?}", d.v); }
+fn f5() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.fill(0)); } unsafe { println!("{:?}", id(&mut d).fill(0)); } println!("{:?}", d.v); }
+fn f6() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.chunks_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f7() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.chunks_exact_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks_exact_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f8() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.rchunks_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rchunks_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f9() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_at_mut(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut(1)); } println!("{:?}", d.v); }
+fn f10() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.first_mut()); } unsafe { println!("{:?}", id(&mut d).first_mut()); } println!("{:?}", d.v); }
+fn f11() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.last_mut()); } unsafe { println!("{:?}", id(&mut d).last_mut()); } println!("{:?}", d.v); }
+fn f12() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.get_mut(0)); } unsafe { println!("{:?}", id(&mut d).get_mut(0)); } println!("{:?}", d.v); }
+fn f13() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.copy_from_slice(&[1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).copy_from_slice(&[1, 2, 3])); } println!("{:?}", d.v); }
+fn f14() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.clone_from_slice(&[1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).clone_from_slice(&[1, 2, 3])); } println!("{:?}", d.v); }
+fn f15() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.rotate_left(1)); } unsafe { println!("{:?}", id(&mut d).rotate_left(1)); } println!("{:?}", d.v); }
+fn f16() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.rotate_right(1)); } unsafe { println!("{:?}", id(&mut d).rotate_right(1)); } println!("{:?}", d.v); }
+fn f17() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_by(|a, b| a.cmp(b))); } unsafe { println!("{:?}", id(&mut d).sort_by(|a, b| a.cmp(b))); } println!("{:?}", d.v); }
+fn f18() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f19() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable_by(|a, b| a.cmp(b))); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by(|a, b| a.cmp(b))); } println!("{:?}", d.v); }
+fn f20() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f21() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_first_mut()); } unsafe { println!("{:?}", id(&mut d).split_first_mut()); } println!("{:?}", d.v); }
+fn f22() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_last_mut()); } unsafe { println!("{:?}", id(&mut d).split_last_mut()); } println!("{:?}", d.v); }
+fn f23() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.swap_with_slice(&mut [1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).swap_with_slice(&mut [1, 2, 3])); } println!("{:?}", d.v); }
+fn f24() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.copy_within(0..1, 1)); } unsafe { println!("{:?}", id(&mut d).copy_within(0..1, 1)); } println!("{:?}", d.v); }
+fn f25() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.fill_with(|| 1)); } unsafe { println!("{:?}", id(&mut d).fill_with(|| 1)); } println!("{:?}", d.v); }
+fn f26() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.split_mut(|x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).split_mut(|x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f27() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.get_mut(0..1)); } unsafe { println!("{:?}", id(&mut d).get_mut(0..1)); } println!("{:?}", d.v); }
+fn f28() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_by_cached_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_by_cached_key(|a| *a)); } println!("{:?}", d.v); }
+fn f29() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.splitn_mut(1, |x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).splitn_mut(1, |x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f30() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.chunk_by_mut(|a, b| a == b).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunk_by_mut(|a, b| a == b).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f31() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.rchunks_exact_mut(1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rchunks_exact_mut(1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f32() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_at_mut_checked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut_checked(1)); } println!("{:?}", d.v); }
+fn f33() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.rsplit_mut(|x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rsplit_mut(|x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f34() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.rsplitn_mut(1, |x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rsplitn_mut(1, |x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f35() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.first_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).first_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f36() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.last_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).last_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f37() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_first_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).split_first_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f38() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.sort_unstable_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f39() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_at_checked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_checked(1)); } println!("{:?}", d.v); }
+fn f40() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.first()); } unsafe { println!("{:?}", id(&mut d).first()); } println!("{:?}", d.v); }
+fn f41() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.iter().collect::<Vec<_>>()); println!("{:?}", id(&mut d).iter().map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f42() { let mut d = D { v: vec![3, 1, 2] }; println!("{:?}", d.chunks(1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks(1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f43() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.binary_search(&1)); } unsafe { println!("{:?}", id(&mut d).binary_search(&1)); } println!("{:?}", d.v); }
+fn f44() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.partition_point(|x| *x > 1)); } unsafe { println!("{:?}", id(&mut d).partition_point(|x| *x > 1)); } println!("{:?}", d.v); }
+fn f45() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.get_unchecked_mut(1)); } unsafe { println!("{:?}", id(&mut d).get_unchecked_mut(1)); } println!("{:?}", d.v); }
+fn f46() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.split_at_mut_unchecked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut_unchecked(1)); } println!("{:?}", d.v); }
+fn f47() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.get_unchecked(1)); } unsafe { println!("{:?}", id(&mut d).get_unchecked(1)); } println!("{:?}", d.v); }
+fn f48() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.as_chunks_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).as_chunks_mut::<1>()); } println!("{:?}", d.v); }
+fn f49() { let mut d = D { v: vec![3, 1, 2] }; unsafe { println!("{:?}", d.as_rchunks_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).as_rchunks_mut::<1>()); } println!("{:?}", d.v); }
+fn main() { f0(); f1(); f2(); f3(); f4(); f5(); f6(); f7(); f8(); f9(); f10(); f11(); f12(); f13(); f14(); f15(); f16(); f17(); f18(); f19(); f20(); f21(); f22(); f23(); f24(); f25(); f26(); f27(); f28(); f29(); f30(); f31(); f32(); f33(); f34(); f35(); f36(); f37(); f38(); f39(); f40(); f41(); f42(); f43(); f44(); f45(); f46(); f47(); f48(); f49(); }
+"#, "deref_mut [3, 1, 2]\nderef_mut [\"3\", \"1\", \"2\"]\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[0, 0, 0]\nderef_mut [[3, 1], [2]]\nderef_mut [\"[3, 1]\", \"[2]\"]\n[3, 1, 2]\nderef_mut [[3, 1]]\nderef_mut [\"[3, 1]\"]\n[3, 1, 2]\nderef_mut [[1, 2], [3]]\nderef_mut [\"[1, 2]\", \"[3]\"]\n[3, 1, 2]\nderef_mut ([3], [1, 2])\nderef_mut ([3], [1, 2])\n[3, 1, 2]\nderef_mut Some(3)\nderef_mut Some(3)\n[3, 1, 2]\nderef_mut Some(2)\nderef_mut Some(2)\n[3, 1, 2]\nderef_mut Some(3)\nderef_mut Some(3)\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[2, 3, 1]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut Some((3, [1, 2]))\nderef_mut Some((3, [1, 2]))\n[3, 1, 2]\nderef_mut Some((2, [3, 1]))\nderef_mut Some((2, [3, 1]))\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[3, 3, 2]\nderef_mut ()\nderef_mut ()\n[1, 1, 1]\nderef_mut [[3], [2]]\nderef_mut [\"[3]\", \"[2]\"]\n[3, 1, 2]\nderef_mut Some([3])\nderef_mut Some([3])\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut [[3, 1, 2]]\nderef_mut [\"[3, 1, 2]\"]\n[3, 1, 2]\nderef_mut [[3], [1], [2]]\nderef_mut [\"[3]\", \"[1]\", \"[2]\"]\n[3, 1, 2]\nderef_mut [[2], [1], [3]]\nderef_mut [\"[2]\", \"[1]\", \"[3]\"]\n[3, 1, 2]\nderef_mut Some(([3], [1, 2]))\nderef_mut Some(([3], [1, 2]))\n[3, 1, 2]\nderef_mut [[2], [3]]\nderef_mut [\"[2]\", \"[3]\"]\n[3, 1, 2]\nderef_mut [[3, 1, 2]]\nderef_mut [\"[3, 1, 2]\"]\n[3, 1, 2]\nderef_mut Some([3])\nderef_mut Some([3])\n[3, 1, 2]\nderef_mut Some([2])\nderef_mut Some([2])\n[3, 1, 2]\nderef_mut Some(([3], [1, 2]))\nderef_mut Some(([3], [1, 2]))\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef Some(([3], [1, 2]))\nderef Some(([3], [1, 2]))\n[3, 1, 2]\nderef Some(3)\nderef Some(3)\n[3, 1, 2]\nderef [3, 1, 2]\nderef [\"3\", \"1\", \"2\"]\n[3, 1, 2]\nderef [[3], [1], [2]]\nderef [\"[3]\", \"[1]\", \"[2]\"]\n[3, 1, 2]\nderef Ok(1)\nderef Ok(1)\n[3, 1, 2]\nderef 1\nderef 1\n[3, 1, 2]\nderef_mut 1\nderef_mut 1\n[3, 1, 2]\nderef_mut ([3], [1, 2])\nderef_mut ([3], [1, 2])\n[3, 1, 2]\nderef 1\nderef 1\n[3, 1, 2]\nderef_mut ([[3], [1], [2]], [])\nderef_mut ([[3], [1], [2]], [])\n[3, 1, 2]\nderef_mut ([], [[3], [1], [2]])\nderef_mut ([], [[3], [1], [2]])\n[3, 1, 2]\n"),
+        (r#"#![allow(unused)]
+struct D { v: Box<[i32; 3]> }
+impl std::ops::Deref for D { type Target = [i32; 3]; fn deref(&self) -> &[i32; 3] { print!("deref "); &*self.v } }
+impl std::ops::DerefMut for D { fn deref_mut(&mut self) -> &mut [i32; 3] { print!("deref_mut "); &mut *self.v } }
+fn id<T: ?Sized>(t: &mut T) -> &mut T { t }
+fn f0() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.iter_mut().collect::<Vec<_>>()); println!("{:?}", id(&mut d).iter_mut().map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f1() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort()); } unsafe { println!("{:?}", id(&mut d).sort()); } println!("{:?}", d.v); }
+fn f2() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_unstable()); } unsafe { println!("{:?}", id(&mut d).sort_unstable()); } println!("{:?}", d.v); }
+fn f3() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.reverse()); } unsafe { println!("{:?}", id(&mut d).reverse()); } println!("{:?}", d.v); }
+fn f4() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.swap(0, 1)); } unsafe { println!("{:?}", id(&mut d).swap(0, 1)); } println!("{:?}", d.v); }
+fn f5() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.fill(0)); } unsafe { println!("{:?}", id(&mut d).fill(0)); } println!("{:?}", d.v); }
+fn f6() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.chunks_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f7() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.chunks_exact_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks_exact_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f8() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.rchunks_mut(2).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rchunks_mut(2).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f9() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_at_mut(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut(1)); } println!("{:?}", d.v); }
+fn f10() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.first_mut()); } unsafe { println!("{:?}", id(&mut d).first_mut()); } println!("{:?}", d.v); }
+fn f11() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.last_mut()); } unsafe { println!("{:?}", id(&mut d).last_mut()); } println!("{:?}", d.v); }
+fn f12() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.get_mut(0)); } unsafe { println!("{:?}", id(&mut d).get_mut(0)); } println!("{:?}", d.v); }
+fn f13() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.copy_from_slice(&[1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).copy_from_slice(&[1, 2, 3])); } println!("{:?}", d.v); }
+fn f14() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.clone_from_slice(&[1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).clone_from_slice(&[1, 2, 3])); } println!("{:?}", d.v); }
+fn f15() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.rotate_left(1)); } unsafe { println!("{:?}", id(&mut d).rotate_left(1)); } println!("{:?}", d.v); }
+fn f16() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.rotate_right(1)); } unsafe { println!("{:?}", id(&mut d).rotate_right(1)); } println!("{:?}", d.v); }
+fn f17() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_by(|a, b| a.cmp(b))); } unsafe { println!("{:?}", id(&mut d).sort_by(|a, b| a.cmp(b))); } println!("{:?}", d.v); }
+fn f18() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f19() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_unstable_by(|a, b| a.cmp(b))); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by(|a, b| a.cmp(b))); } println!("{:?}", d.v); }
+fn f20() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_unstable_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f21() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_first_mut()); } unsafe { println!("{:?}", id(&mut d).split_first_mut()); } println!("{:?}", d.v); }
+fn f22() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_last_mut()); } unsafe { println!("{:?}", id(&mut d).split_last_mut()); } println!("{:?}", d.v); }
+fn f23() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.swap_with_slice(&mut [1, 2, 3])); } unsafe { println!("{:?}", id(&mut d).swap_with_slice(&mut [1, 2, 3])); } println!("{:?}", d.v); }
+fn f24() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.copy_within(0..1, 1)); } unsafe { println!("{:?}", id(&mut d).copy_within(0..1, 1)); } println!("{:?}", d.v); }
+fn f25() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.fill_with(|| 1)); } unsafe { println!("{:?}", id(&mut d).fill_with(|| 1)); } println!("{:?}", d.v); }
+fn f26() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.split_mut(|x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).split_mut(|x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f27() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.get_mut(0..1)); } unsafe { println!("{:?}", id(&mut d).get_mut(0..1)); } println!("{:?}", d.v); }
+fn f28() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_by_cached_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_by_cached_key(|a| *a)); } println!("{:?}", d.v); }
+fn f29() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.splitn_mut(1, |x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).splitn_mut(1, |x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f30() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.chunk_by_mut(|a, b| a == b).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunk_by_mut(|a, b| a == b).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f31() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.rchunks_exact_mut(1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rchunks_exact_mut(1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f32() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_at_mut_checked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut_checked(1)); } println!("{:?}", d.v); }
+fn f33() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.rsplit_mut(|x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rsplit_mut(|x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f34() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.rsplitn_mut(1, |x| *x == 1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).rsplitn_mut(1, |x| *x == 1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f35() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.first_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).first_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f36() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.last_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).last_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f37() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_first_chunk_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).split_first_chunk_mut::<1>()); } println!("{:?}", d.v); }
+fn f38() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.sort_unstable_by_key(|a| *a)); } unsafe { println!("{:?}", id(&mut d).sort_unstable_by_key(|a| *a)); } println!("{:?}", d.v); }
+fn f39() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_at_checked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_checked(1)); } println!("{:?}", d.v); }
+fn f40() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.first()); } unsafe { println!("{:?}", id(&mut d).first()); } println!("{:?}", d.v); }
+fn f41() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.iter().collect::<Vec<_>>()); println!("{:?}", id(&mut d).iter().map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f42() { let mut d = D { v: Box::new([3, 1, 2]) }; println!("{:?}", d.chunks(1).collect::<Vec<_>>()); println!("{:?}", id(&mut d).chunks(1).map(|x| format!("{x:?}")).collect::<Vec<_>>()); println!("{:?}", d.v); }
+fn f43() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.binary_search(&1)); } unsafe { println!("{:?}", id(&mut d).binary_search(&1)); } println!("{:?}", d.v); }
+fn f44() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.partition_point(|x| *x > 1)); } unsafe { println!("{:?}", id(&mut d).partition_point(|x| *x > 1)); } println!("{:?}", d.v); }
+fn f45() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.get_unchecked_mut(1)); } unsafe { println!("{:?}", id(&mut d).get_unchecked_mut(1)); } println!("{:?}", d.v); }
+fn f46() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.split_at_mut_unchecked(1)); } unsafe { println!("{:?}", id(&mut d).split_at_mut_unchecked(1)); } println!("{:?}", d.v); }
+fn f47() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.get_unchecked(1)); } unsafe { println!("{:?}", id(&mut d).get_unchecked(1)); } println!("{:?}", d.v); }
+fn f48() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.as_chunks_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).as_chunks_mut::<1>()); } println!("{:?}", d.v); }
+fn f49() { let mut d = D { v: Box::new([3, 1, 2]) }; unsafe { println!("{:?}", d.as_rchunks_mut::<1>()); } unsafe { println!("{:?}", id(&mut d).as_rchunks_mut::<1>()); } println!("{:?}", d.v); }
+fn main() { f0(); f1(); f2(); f3(); f4(); f5(); f6(); f7(); f8(); f9(); f10(); f11(); f12(); f13(); f14(); f15(); f16(); f17(); f18(); f19(); f20(); f21(); f22(); f23(); f24(); f25(); f26(); f27(); f28(); f29(); f30(); f31(); f32(); f33(); f34(); f35(); f36(); f37(); f38(); f39(); f40(); f41(); f42(); f43(); f44(); f45(); f46(); f47(); f48(); f49(); }
+"#, "deref_mut [3, 1, 2]\nderef_mut [\"3\", \"1\", \"2\"]\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[0, 0, 0]\nderef_mut [[3, 1], [2]]\nderef_mut [\"[3, 1]\", \"[2]\"]\n[3, 1, 2]\nderef_mut [[3, 1]]\nderef_mut [\"[3, 1]\"]\n[3, 1, 2]\nderef_mut [[1, 2], [3]]\nderef_mut [\"[1, 2]\", \"[3]\"]\n[3, 1, 2]\nderef_mut ([3], [1, 2])\nderef_mut ([3], [1, 2])\n[3, 1, 2]\nderef_mut Some(3)\nderef_mut Some(3)\n[3, 1, 2]\nderef_mut Some(2)\nderef_mut Some(2)\n[3, 1, 2]\nderef_mut Some(3)\nderef_mut Some(3)\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[2, 3, 1]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut Some((3, [1, 2]))\nderef_mut Some((3, [1, 2]))\n[3, 1, 2]\nderef_mut Some((2, [3, 1]))\nderef_mut Some((2, [3, 1]))\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut ()\nderef_mut ()\n[3, 3, 2]\nderef_mut ()\nderef_mut ()\n[1, 1, 1]\nderef_mut [[3], [2]]\nderef_mut [\"[3]\", \"[2]\"]\n[3, 1, 2]\nderef_mut Some([3])\nderef_mut Some([3])\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef_mut [[3, 1, 2]]\nderef_mut [\"[3, 1, 2]\"]\n[3, 1, 2]\nderef_mut [[3], [1], [2]]\nderef_mut [\"[3]\", \"[1]\", \"[2]\"]\n[3, 1, 2]\nderef_mut [[2], [1], [3]]\nderef_mut [\"[2]\", \"[1]\", \"[3]\"]\n[3, 1, 2]\nderef_mut Some(([3], [1, 2]))\nderef_mut Some(([3], [1, 2]))\n[3, 1, 2]\nderef_mut [[2], [3]]\nderef_mut [\"[2]\", \"[3]\"]\n[3, 1, 2]\nderef_mut [[3, 1, 2]]\nderef_mut [\"[3, 1, 2]\"]\n[3, 1, 2]\nderef_mut Some([3])\nderef_mut Some([3])\n[3, 1, 2]\nderef_mut Some([2])\nderef_mut Some([2])\n[3, 1, 2]\nderef_mut Some(([3], [1, 2]))\nderef_mut Some(([3], [1, 2]))\n[3, 1, 2]\nderef_mut ()\nderef_mut ()\n[1, 2, 3]\nderef Some(([3], [1, 2]))\nderef Some(([3], [1, 2]))\n[3, 1, 2]\nderef Some(3)\nderef Some(3)\n[3, 1, 2]\nderef [3, 1, 2]\nderef [\"3\", \"1\", \"2\"]\n[3, 1, 2]\nderef [[3], [1], [2]]\nderef [\"[3]\", \"[1]\", \"[2]\"]\n[3, 1, 2]\nderef Ok(1)\nderef Ok(1)\n[3, 1, 2]\nderef 1\nderef 1\n[3, 1, 2]\nderef_mut 1\nderef_mut 1\n[3, 1, 2]\nderef_mut ([3], [1, 2])\nderef_mut ([3], [1, 2])\n[3, 1, 2]\nderef 1\nderef 1\n[3, 1, 2]\nderef_mut ([[3], [1], [2]], [])\nderef_mut ([[3], [1], [2]], [])\n[3, 1, 2]\nderef_mut ([], [[3], [1], [2]])\nderef_mut ([], [[3], [1], [2]])\n[3, 1, 2]\n"),
+        (r#"fn main() {
+    let mut v = vec![3, 1, 2];
+    println!("{:?}", v.splitn_mut(2, |x| *x == 1).collect::<Vec<_>>());
+    println!("{:?}", v.rsplit_mut(|x| *x == 1).collect::<Vec<_>>());
+    println!("{:?}", v.rsplitn_mut(2, |x| *x == 1).collect::<Vec<_>>());
+    println!("{:?}", v.chunk_by_mut(|a, b| a == b).collect::<Vec<_>>());
+    println!("{:?}", v.splitn_mut(2, |x| *x == 1).map(|s| s.len()).sum::<usize>());
+}
+"#, "[[3], [2]]\n[[2], [3]]\n[[2], [3]]\n[[3], [1], [2]]\n2\n"),
+        (r#"fn main() {
+    let mut b = Box::new([3, 1, 2]);
+    b.sort_unstable_by(|a, b| b.cmp(a));
+    b.copy_within(0..1, 1);
+    b.sort_unstable_by_key(|a| *a);
+    b.sort_by_cached_key(|a| *a);
+    b.select_nth_unstable(1);
+    println!("{:?}", b.split_at_mut_checked(1));
+    println!("{:?}", b.chunks_exact_mut(1).count());
+    println!("{:?}", b.rchunks_mut(1).count());
+    println!("{:?}", b.split_first_mut());
+    unsafe { *b.get_unchecked_mut(1) = 5; }
+    println!("{:?}", b.split_mut(|x| *x == 5).count());
+    println!("{:?}", b.first_chunk_mut::<1>());
+    b.swap_with_slice(&mut [7, 8, 9]);
+    println!("{:?}", b);
+}
+"#, "Some(([1], [3, 3]))\n3\n3\nSome((1, [3, 3]))\n2\nSome([1])\n[7, 8, 9]\n"),
+        (r#"fn main() {
+    let v = vec![3, 1, 2];
+    println!("{:?}", v.splitn(2, |x| *x == 1).collect::<Vec<_>>());
+    println!("{:?}", v.rsplitn(2, |x| *x == 1).collect::<Vec<_>>());
+    println!("{:?}", v.rsplit(|x| *x == 1).collect::<Vec<_>>());
+    println!("{:?}", v.chunk_by(|a, b| a == b).collect::<Vec<_>>());
+}
+"#, "[[3], [2]]\n[[2], [3]]\n[[2], [3]]\n[[3], [1], [2]]\n"),
+        (r#"struct D { v: [i32; 3] }
+impl std::ops::Deref for D { type Target = [i32]; fn deref(&self) -> &[i32] { &self.v } }
+impl std::ops::DerefMut for D { fn deref_mut(&mut self) -> &mut [i32] { &mut self.v } }
+fn main() {
+    let mut d = D { v: [3, 1, 2] };
+    d.copy_within(0..1, 1);
+    println!("{:?}", d.v);
+}
+"#, "[3, 3, 2]\n"),
+        (r#"use std::rc::Rc;
+use std::cell::RefCell;
+fn main() {
+    let d = Rc::new(vec![3, 1, 2]);
+    println!("{:?}", d.split_at_checked(1));
+    println!("{:?}", d.get(0..1));
+    unsafe { println!("{:?}", d.get_unchecked(1)); }
+    let c = RefCell::new(vec![3, 1, 2]);
+    println!("{:?}", c.borrow().split_at_checked(1));
+    println!("{:?}", c.borrow_mut().get_mut(0..1));
+    c.borrow_mut().copy_within(0..1, 1);
+    unsafe { println!("{:?}", c.borrow().get_unchecked(1)); *c.borrow_mut().get_unchecked_mut(1) = 8; }
+    println!("{:?}", c);
+}
+"#, "Some(([3], [1, 2]))\nSome([3])\n1\nSome(([3], [1, 2]))\nSome([3])\n3\nRefCell { value: [3, 8, 2] }\n"),
+        (r#"use std::collections::{BTreeMap, VecDeque};
+fn main() {
+    let mut m: BTreeMap<i32, String> = (0..6).map(|x| (x, x.to_string())).collect();
+    for (k, v) in m.range_mut(2..4) { v.push_str(&format!("-{k}")); }
+    for (_, v) in m.range_mut(4..).rev() { v.push('!'); }
+    m.range_mut(..=1).for_each(|(_, v)| v.clear());
+    println!("{m:?}");
+    *m.range_mut(3..).next().unwrap().1 = "x".into();
+    println!("{:?}", m.range_mut(3..).next_back());
+    let mut n: BTreeMap<String, i32> = BTreeMap::from([("a".to_string(), 1), ("b".to_string(), 2)]);
+    for (_, v) in n.range_mut("b".to_string()..) { *v += 1; }
+    if let Some(mut e) = n.first_entry() { *e.get_mut() += 10; println!("{} {}", e.key(), e.get()); }
+    if let Some(e) = n.last_entry() { println!("{:?}", e.remove_entry()); }
+    println!("{n:?}");
+    n.first_entry().unwrap().insert(4);
+    println!("{:?}", n.last_entry().map(|e| e.remove()));
+    println!("{:?} {:?}", n.first_entry().is_none(), n.last_entry().is_none());
+    let mut q = VecDeque::from([1, 2, 3]);
+    q.range_mut(1..).for_each(|x| *x += 1);
+    println!("{q:?}");
+}
+"#, "{0: \"\", 1: \"\", 2: \"2-2\", 3: \"3-3\", 4: \"4!\", 5: \"5!\"}\nSome((5, \"5!\"))\na 11\n(\"b\", 3)\n{\"a\": 11}\nSome(4)\ntrue true\n[1, 3, 4]\n"),
+        (r#"use std::collections::BTreeMap;
+fn main() {
+    let mut m = BTreeMap::new();
+    m.insert(1, 'a');
+    while let Some(e) = m.first_entry() { println!("{:?}", e.remove_entry()); }
+    m.insert(2, 'b');
+    while let Some(e) = m.last_entry() { println!("{:?}", e.remove()); }
+}
+"#, "(1, 'a')\n'b'\n"),
+        (r#"use std::io::Write;
+fn main() {
+    let mut a = [0u8; 4];
+    (&mut a[..]).write(&[1, 2]).unwrap();
+    let mut w = &mut a[2..];
+    w.write_all(&[5]).unwrap();
+    println!("{}", w.len());
+    println!("{a:?}");
+}
+"#, "1\n[1, 2, 5, 0]\n"),
+        (r#"use std::io::Read;
+struct Src<'a> { data: &'a [u8] }
+impl<'a> Src<'a> { fn bytes(&self) -> &'a [u8] { self.data } }
+fn main() {
+    let s = Src { data: b"abc\nd" };
+    let mut buf = [0; 2];
+    s.bytes().read(&mut buf).unwrap();
+    println!("{buf:?}");
+}
+"#, "[97, 98]\n"),
+        (r#"use std::io::Read;
+fn main() {
+    let mut d: &[u8] = b"abc";
+    let mut buf = [0; 2];
+    d.read(&mut buf).unwrap();
+    println!("{buf:?}");
+    let mut buf = [0; 2];
+    (&b"abc"[..]).read_exact(&mut buf).unwrap();
+    println!("{buf:?}");
+}
+"#, "[97, 98]\n[97, 98]\n"),
+        (r#"static V: Vec<i32> = vec![];
+struct S { v: Vec<u8>, n: i32 }
+static T: S = S { v: vec![], n: 2 };
+const C: Vec<String> = vec![];
+fn main() { println!("{} {} {} {}", V.len(), T.v.len(), T.n, C.len()); }
+"#, "0 0 2 0\n"),
+        (r#"use std::cell::RefCell;
+use std::sync::{Mutex, RwLock};
+thread_local! { static R: RefCell<Vec<i32>> = const { RefCell::new(vec![]) }; }
+static L: RwLock<Vec<String>> = RwLock::new(vec![]);
+static O: Mutex<Option<Vec<i32>>> = Mutex::new(Some(vec![]));
+fn main() {
+    R.with(|r| r.borrow_mut().push(3));
+    R.with(|r| println!("{:?}", r.borrow()));
+    L.write().unwrap().push("a".into());
+    println!("{:?} {:?}", L.read().unwrap(), O.lock().unwrap());
+}
+"#, "[3]\n[\"a\"] Some([])\n"),
+        (r#"struct A<T> { v: Vec<T> }
+impl<T> std::ops::Deref for A<T> { type Target = [T]; fn deref(&self) -> &[T] { &self.v } }
+impl<T> std::ops::DerefMut for A<T> { fn deref_mut(&mut self) -> &mut [T] { &mut self.v } }
+struct M<K, V> { b: A<(K, V)>, i: usize }
+impl<T> A<T> {
+    fn f(&mut self, i: usize) -> &mut T { unsafe { self.get_unchecked_mut(i) } }
+    fn g(&mut self, i: usize) -> &mut T { &mut self[i] }
+    fn h(&mut self, i: usize) -> &mut [T] { &mut self[..i] }
+    fn k(&mut self, i: usize) -> &mut [T] { unsafe { self.get_unchecked_mut(i..) } }
+}
+impl<K, V> M<K, V> {
+    fn m(&mut self) -> &mut V { let (_k, v) = unsafe { self.b.get_unchecked_mut(self.i) }; v }
+}
+fn main() {
+    let mut a = A { v: vec![1, 2, 3] };
+    *a.f(0) = 5; *a.g(1) = 6; a.h(1)[0] += 1; a.k(2)[0] += 1;
+    println!("{:?}", a.v);
+    let mut m = M { b: A { v: vec![('a', 'b')] }, i: 0 };
+    *m.m() = 'c';
+    println!("{:?}", m.b.v);
+}
+"#, "[6, 6, 4]\n[('a', 'c')]\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("p{i}.rs")), dir.join(format!("p{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_method_of_what_a_mutable_guard_reaches_takes_it_mutably() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    // (the guard's type reaches the method's Self through a type parameter, a Box or another guard)
+    let errors = check(r#"use std::cell::{RefCell, RefMut};
+use std::sync::{Mutex, MutexGuard, RwLock};
+pub trait Step { fn step(&mut self, n: u32) -> u8; fn twice(&mut self) -> u8 { self.step(1) + self.step(1) } fn at(&self) -> u8; }
+pub trait Sub: Step { fn sub(&mut self); }
+pub trait Has { type A: Step; fn a(&self) -> &RefCell<Self::A>; }
+pub struct S(u32);
+impl Step for S { fn step(&mut self, n: u32) -> u8 { self.0 += n; self.0 as u8 } fn at(&self) -> u8 { self.0 as u8 } }
+pub fn a<T: Step>(x: &RefCell<T>) -> u8 { x.borrow_mut().step(1) + x.borrow_mut().twice() + x.borrow().at() }
+pub fn b<T: Step>(x: &RwLock<T>) -> u8 { x.write().unwrap().step(1) }
+pub fn c<T: Step>(x: &Mutex<T>) -> u8 { x.lock().unwrap().step(1) }
+pub fn d<T: Sub>(x: &RefCell<T>) -> u8 { x.borrow_mut().sub(); x.borrow_mut().step(1) }
+pub fn e<T: Has>(x: &T) -> u8 { x.a().borrow_mut().step(1) }
+pub fn f<T: Step>(x: &RefCell<Box<T>>) -> u8 { x.borrow_mut().step(1) }
+pub fn g(x: &RefCell<Box<S>>) -> u8 { x.borrow_mut().step(1) + x.borrow_mut().at() }
+pub fn h<T: Step>(x: &RefCell<Box<Box<T>>>) -> u8 { x.borrow_mut().step(1) }
+pub fn i<T: Step>(x: &RefCell<Box<&mut T>>) -> u8 { x.borrow_mut().step(1) }
+pub fn j<T: Step>(x: &RefCell<MutexGuard<'_, T>>) -> u8 { x.borrow_mut().step(1) }
+pub fn k<T: Step>(x: &RefCell<RefMut<'_, T>>) -> u8 { x.borrow_mut().step(1) }
+pub fn l<T: Step>(x: &RefCell<T>) -> u8 { let mut g = x.borrow_mut(); g.step(1) }
+pub fn m<I: Iterator<Item = u8>>(x: &RefCell<I>) -> Option<u8> { x.borrow_mut().next() }
+pub fn n(x: &RefCell<Box<Vec<u8>>>) { x.borrow_mut().push(1); x.borrow_mut().iter_mut().for_each(|b| *b += 1); }
+fn main() {}
+"#);
+    assert!(errors.is_empty(), "{errors:?}");
+    // (none of a shared guard's)
+    for (source, line) in [
+        ("pub trait Step { fn step(&mut self); }\npub fn a<T: Step>(x: &std::cell::RefCell<T>) { x.borrow().step() }\nfn main() {}\n", 2),
+        ("pub trait Step { fn step(&mut self); }\npub fn a<T: Step>(x: &std::sync::RwLock<T>) { x.read().unwrap().step() }\nfn main() {}\n", 2),
+        ("pub trait Step { fn step(&mut self); }\npub fn a<T: Step>(x: &std::cell::RefCell<Box<T>>) { x.borrow().step() }\nfn main() {}\n", 2),
+    ] {
+        let errors = check(source);
+        assert!(errors.len() == 1 && errors[0].msg.contains("E0596") && errors[0].line == line, "{source}\n{errors:?}");
+    }
+}

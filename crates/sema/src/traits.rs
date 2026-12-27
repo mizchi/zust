@@ -2243,6 +2243,19 @@ impl TraitDb {
         cx.solve_pred(FUEL, &pr)
     }
 
+    /// Whether an impl of the program's trait tr may be for t, by the outer shape of its self type: where none may,
+    /// holds_rigid is by the bounds of a placeholder alone (a trait of std's: always)
+    pub fn may_hold_rigid(&self, p: &Program, t: Ty, tr: &str) -> bool {
+        if !matches!(t, Ty::Struct(_) | Ty::Ref(..)) || !p.user_traits.contains(tr) { return true; }
+        self.clauses.get(tr).into_iter().flatten().any(|clause| match (clause.self_ty, t) {
+            (Some(Ty::Struct(a)), Ty::Struct(b)) => p.base_of(a) == p.base_of(b),
+            (Some(Ty::Ref(a, _)), Ty::Ref(b, _)) => a == b,
+            (Some(Ty::Ref(..)), Ty::Struct(_)) | (Some(Ty::Struct(_)), Ty::Ref(..)) => false,
+            (Some(own), Ty::Struct(_) | Ty::Ref(..)) => !(own.is_int() || own.is_float() || matches!(own, Ty::Bool | Ty::Char | Ty::Str)),
+            _ => true,
+        })
+    }
+
     /// Whether the complete bounds of this placeholder rule out the requested trait.
     pub fn excludes_rigid(&self, p: &Program, t: Ty, bound: &str) -> bool {
         let Some(predicate) = pred_of(p, t, bound, &[]) else { return false };

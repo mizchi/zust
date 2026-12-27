@@ -984,8 +984,7 @@ impl Cx<'_> {
                     self.explicit_traits.insert((&*call as *const Expr) as usize, "Deref".to_string());
                     Some(Expr::Unary("*".into(), call, Default::default()))
                 } else if self.peek(x).is_some_and(|t| self.builtin_string(t)) {
-                    let method = if self.bk.place_mut { "as_mut_str" } else { "as_str" };
-                    let call = Box::new(mcall(Expr::Paren(x.clone()), method, vec![]));
+                    let call = Box::new(self.string_text(Expr::Paren(x.clone()), self.bk.place_mut));
                     Some(Expr::Unary("*".into(), call, Default::default()))
                 } else if let Some(Ty::Struct(sid)) = self.peek(x)
                     && self.vec_fields(sid).is_some()
@@ -2836,7 +2835,7 @@ impl Cx<'_> {
                 let Some(Ty::Struct(sid)) = self.peek_through_deref(y) else { unreachable!() };
                 let yb = Expr::Paren(Box::new((**y).clone()));
                 let ne = if self.prog.structs[self.prog.base_of(sid) as usize].name == "String" {
-                    mcall(yb, if *m { "as_mut_str" } else { "as_str" }, vec![])
+                    self.string_text(yb, *m)
                 } else {
                     Expr::Ref(*m, Box::new(Expr::Index(Box::new(yb), Box::new(Expr::Range(None, None, false)), crate::parse::Span::default())))
                 };
@@ -4787,7 +4786,7 @@ impl Cx<'_> {
         Some(match want {
             w if *w == target => Expr::Ref(wm, Box::new(inner)),
             Ty::Slice(_) if tname == "Vec" => Expr::Ref(wm, Box::new(Expr::Index(Box::new(inner), Box::new(Expr::Range(None, None, false)), Default::default()))),
-            Ty::Str if tname == "String" => mcall(inner, if wm { "as_mut_str" } else { "as_str" }, vec![]),
+            Ty::Str if tname == "String" => self.string_text(inner, wm),
             _ => return None,
         })
     }

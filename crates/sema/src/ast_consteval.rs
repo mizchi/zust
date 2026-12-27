@@ -2119,6 +2119,16 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 }
                 // A unit struct (`static K: Key = Key;`): no contents
                 Expr::Path(None, _) if !sd.is_enum && sd.fields.is_empty() => Ok(()),
+                // (an empty `vec!` as a field or an argument, `Mutex::new(..)` of one: std's macro gives `Vec::new()`)
+                Expr::Macro(path, tokens, _) if crate::macro_text::strip_delims(tokens).is_some_and(|inner| inner.trim().is_empty())
+                    && matches!(path.segs.as_slice(), [.., seg] if seg.name == "vec")
+                    && prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&item| item >= prog.prelude_from)
+                    && prog.structs[prog.base_of(sid) as usize].name == "Vec" =>
+                {
+                    let seg = |name: &str| crate::parse::Seg { name: name.into(), args: vec![], fn_args: None, text: String::new() };
+                    let new = Path { segs: vec![seg("Vec"), seg("new")], ..path.clone() };
+                    write(prog, &Expr::Call(Box::new(Expr::Path(None, new)), vec![]), ty, v, off, depth + 1)
+                }
                 _ => Err(UNSUPPORTED_RECORD_VALUE.into()),
             }
         }

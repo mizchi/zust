@@ -587,9 +587,11 @@ impl Cx<'_> {
                 if mutable && self.std_struct_name(sid) != "String" {
                     return Ok(None);
                 }
-                let as_str = if mutable { "as_mut_str" } else { "as_str" };
+                if mutable {
+                    self.bk_mut_rvalue(r, Some(Ty::Unit), false, expr_start(r));
+                }
                 let e: Expr = Expr::MethodCall(
-                    Box::new(mcall(Expr::Paren(Box::new(r.clone())), as_str, vec![])),
+                    Box::new(self.string_text(Expr::Paren(Box::new(r.clone())), mutable)),
                     mc_name.clone(),
                     mc_tf.clone(),
                     mc_args.clone(), crate::parse::Span::default()
@@ -698,12 +700,14 @@ impl Cx<'_> {
                     self.bk_builtin_recv(mc, mc_recv, m, flows);
                 }
                 // Chunk, aligned and split views borrow the backing storage from any slice receiver.
-                if !matches!(rt, Ty::Array(..))
+                let view = !matches!(rt, Ty::Array(..))
                     && matches!(f, "__exr_slice_as_chunks" | "__exr_slice_as_chunks_mut" | "__exr_slice_as_rchunks" | "__exr_slice_as_rchunks_mut"
                         | "__exr_slice_align_to" | "__exr_slice_align_to_mut"
-                        | "__exr_slice_last_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut")
-                {
+                        | "__exr_slice_last_chunk" | "__exr_slice_first_chunk_mut" | "__exr_slice_last_chunk_mut" | "__exr_slice_split_first_mut" | "__exr_slice_split_last_mut" | "__exr_slice_split_mut");
+                if view {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
+                } else if m && !matches!(rt, Ty::Array(..)) {
+                    self.bk_mut_builtin_recv(mc_recv);
                 }
                 if !matches!(rt, Ty::Array(..)) && matches!(f, "__exr_slice_strip_prefix" | "__exr_slice_strip_suffix") {
                     self.bk_slice_view(mc, mc_recv, false);
@@ -868,6 +872,8 @@ impl Cx<'_> {
                 // E0506, an iterator of a parameter's array returned as `impl Iterator` before 2024 E0700)
                 if matches!(rt, Ty::Array(..)) {
                     self.bk_builtin_recv(mc, mc_recv, m, true);
+                } else if m {
+                    self.bk_mut_builtin_recv(mc_recv);
                 }
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let fat = self.make_fat_v(base, len);
@@ -1053,6 +1059,7 @@ impl Cx<'_> {
                 Ok(Some((Some(out), ot)))
             }
             "swap" => {
+                self.bk_mut_builtin_recv(mc_recv);
                 let (base, len, elem) = self.indexable(&*mc_recv)?;
                 let [a1, a2] = args[..] else {
                     return err(SP, "swap needs two indices");
@@ -1123,6 +1130,9 @@ impl Cx<'_> {
                 Ok(Some((Some(res), Ty::Bool)))
             }
             "as_ptr" | "as_mut_ptr" => {
+                if name == "as_mut_ptr" {
+                    self.bk_mut_builtin_recv(mc_recv);
+                }
                 let (base, _, elem) = self.indexable(&*mc_recv)?;
                 let data = if matches!(rt, Ty::Ref(_, Ty::Slice(_))) {
                     self.slice_non_null_data(base, elem)
