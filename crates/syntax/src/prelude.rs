@@ -9058,7 +9058,13 @@ fn map_on_array(src: &str) -> bool {
         if i == 0 {
             return false;
         }
-        if b[i - 1] == b']' {
+        // Parenthesized arrays and byte strings can also be copied
+        // out of a reference to call the inherent array map.
+        let mut end = i;
+        while end > 0 && b[end - 1] == b')' {
+            end -= 1;
+        }
+        if end > 0 && matches!(b[end - 1], b']' | b'"') {
             return true;
         }
         let st = b[..i].iter().rposition(|c| !(c.is_ascii_alphanumeric() || *c == b'_')).map_or(0, |p| p + 1);
