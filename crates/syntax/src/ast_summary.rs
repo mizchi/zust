@@ -553,6 +553,12 @@ fn adt_signature_bounds(g: &Generics) -> Vec<(String, String)> {
         let Bound::Trait(false, bp) = b else { return None };
         let seg = bp.segs.last()?;
         let callable = seg.fn_args.is_some() && matches!(seg.name.as_str(), "Fn" | "FnMut" | "FnOnce");
+        if seg.name == "AsRef" && bp.segs.len() == 1
+            && matches!(seg.args.as_slice(), [crate::parse::GArg::Ty(PTy::Path(None, ty))]
+                if ty.segs.len() == 1 && ty.segs[0].name == "str")
+        {
+            return Some("AsRef<str>".into());
+        }
         (callable || !seg.args.is_empty() && bindings_only(bp)).then(|| seg.text.clone())
     };
     let mut v = Vec::new();
