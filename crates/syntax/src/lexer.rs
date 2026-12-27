@@ -9197,6 +9197,10 @@ fn renames_std(src: &str) -> bool {
             if stmt.contains("ParseError") && words().any(|w| w == "string") && words().any(|w| w == "ParseError") {
                 return true;
             }
+            // (and the module, `use std::string;` beside a `string::ParseError`)
+            if stmt.contains("string") && words().any(|w| w == "string") && src.contains("string::ParseError") {
+                return true;
+            }
             if stmt.contains("hash_map") && words().any(|w| w == "hash_map")
                 && words().any(|w| matches!(w, "Keys" | "Values" | "ValuesMut" | "Iter" | "IterMut" | "IntoIter" | "Drain"))
             {
@@ -9231,7 +9235,15 @@ fn renames_std(src: &str) -> bool {
             if words().any(|w| w == "Result" || w == "Error") && words().any(|w| matches!(w, "fmt" | "io" | "thread")) {
                 return true;
             }
-            if words().any(|w| matches!(w, "Take" | "copy" | "repeat")) && words().any(|w| w == "io") {
+            if words().any(|w| matches!(w, "Take" | "Lines" | "Chain" | "Empty" | "Repeat" | "Bytes" | "copy" | "repeat" | "empty"))
+                && words().any(|w| w == "io")
+            {
+                return true;
+            }
+            // (and a glob of io, beside a name of std_glob_names)
+            if stmt.trim_end().ends_with('*') && words().any(|w| w == "io")
+                && std_glob_names(b"io").iter().any(|n| memchr::memmem::find(b, n.as_bytes()).is_some())
+            {
                 return true;
             }
             if words().any(|w| w == "ptr") && src.contains("replace") {
@@ -9396,6 +9408,18 @@ fn numeric_module_consts(module: &[u8]) -> &'static [&'static str] {
     }
 }
 
+/// The items a glob of std's module brings that zustc reads otherwise by their bare names, imported as an explicit
+/// `use` of each is (std_shadows), where the scope neither defines nor imports the name: io's `Error` (not
+/// std::error's trait), `Lines` (not str's) and its adapters and readers that Iterator's names, `Take` / `Chain` /
+/// `Empty` / `Repeat` / `Bytes`, and its fns `empty` / `repeat` / `copy`, `use std::io::*;` beside `impl Arbitrary for
+/// Lines<A>` (proptest)
+fn std_glob_names(module: &[u8]) -> &'static [&'static str] {
+    match module {
+        b"io" => &["Error", "Lines", "Take", "Chain", "Empty", "Repeat", "Bytes", "empty", "repeat", "copy"],
+        _ => &[],
+    }
+}
+
 fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
     if numeric_module_consts(module).iter().any(|c| c.as_bytes() == name) {
         return if name == b"consts" { NS_TYPE } else { NS_VALUE };
@@ -9405,10 +9429,12 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         (b"std" | b"core", b"fmt") => NS_TYPE,
         (b"fmt", b"write") => NS_VALUE,
         (b"fmt" | b"io" | b"thread", b"Result") | (b"io", b"Error") => NS_TYPE,
-        // (`use std::io::Take;`: Read's `take` adapter, the prelude's __IoTake by the path (its own `Take` is Iterator's))
-        (b"io", b"Take") => NS_TYPE,
+        // (`use std::io::Take;`: Read's `take` adapter, the prelude's __IoTake by the path (its own `Take` is
+        // Iterator's); and `use std::io::Lines;`, BufRead's lines, IoLines (its own `Lines` is str's); `Chain` /
+        // `Empty` / `Repeat` / `Bytes`, io's, not Iterator's)
+        (b"io", b"Take" | b"Lines" | b"Chain" | b"Empty" | b"Repeat" | b"Bytes") => NS_TYPE,
         // (`use std::io::{copy, repeat};`: io's functions, not ptr's `copy` nor Iterator's `repeat`)
-        (b"io", b"copy" | b"repeat") => NS_VALUE,
+        (b"io", b"copy" | b"repeat" | b"empty") => NS_VALUE,
         (b"std", b"process") | (b"process", b"ExitCode" | b"ExitStatus" | b"Output" | b"Stdio" | b"Child" | b"ChildStdin" | b"ChildStdout" | b"ChildStderr") => NS_TYPE,
         // (std::os::unix::net, whose `SocketAddr` is another type than std::net's: `net::SocketAddr` through it is
         // written from the root, where prelude::unix_socket_addr finds it)
@@ -10888,7 +10914,7 @@ fn rename_module_collisions_pass(
             if local != b"*" || path.len() != 2 || !matches!(path[0].as_slice(), b"std" | b"core") { continue; }
             let module = path[1].clone();
             let root = path[0].clone();
-            for &name in numeric_module_consts(&module) {
+            for &name in numeric_module_consts(&module).iter().chain(if root == b"std" { std_glob_names(&module) } else { &[] }) {
                 let child = name.as_bytes().to_vec();
                 if !use_names_of.contains(&(sc, child.clone())) && !def_set.contains(&(sc, child.as_slice())) {
                     items.push((vec![root.clone(), module.clone(), child.clone()], child));
@@ -11846,6 +11872,26 @@ fn rename_module_collisions_pass(
             k = j + 1;
             continue;
         }
+        // `string::ParseError` through an import of std's `string` (`use std::string;`, or proptest's facade
+        // re-export of it, `crate::std_facade::string::ParseError` once the import of the facade's `string` is
+        // expanded), where no module of the program's is `string` there: std's path, which ast_types maps. (an import
+        // of a `string` that is no module of the program's, by the module whose `string` the path names, beside the
+        // crate's own `mod string` (proptest's), which a bare `string` would otherwise fall back to)
+        let sn = segs.len();
+        if !leading && sn >= 2 && segs[sn - 2] == b"string" && segs[sn - 1] == b"ParseError"
+            && !matches!(segs[0].as_slice(), b"std" | b"core" | b"alloc")
+            && let Some(m) = if sn == 2 { Some(sc) } else { resolve_path(sc, &segs[..sn - 2], k, &names, false) }
+            && (sn > 2 || !block_imports_of(&segs[0]).any(|b| b.0 < k && k < b.1 && b.2 == segs[0] && b.4 == sc))
+            && if explicit_module_imports.contains(&(m, segs[sn - 2].clone())) {
+                !names.mod_alias.contains_key(&(m, segs[sn - 2].clone()))
+            } else {
+                sn == 2 && resolve_path(sc, &segs[..1], k, &names, false).is_none() && names.child(sc, sc, b"string").is_none()
+            }
+        {
+            repl.push((k, j, b"std::string::ParseError".to_vec()));
+            k = j + 1;
+            continue;
+        }
         // An imported standard module has no source module ID. Honor its lexical
         // binding before falling back to a same-named module at the crate root.
         if !leading && segs.len() == 2 && (matches!(segs[1].as_slice(), b"spin_loop_hint" | b"write" | b"replace")
@@ -12115,10 +12161,22 @@ fn rename_module_collisions_pass(
             //  (two distinct is ambiguous): libc's unix sees `time_t` of linux_like/linux/gnu/b64; a definition is its own)
             // (`::f` / `::E::V` whose first segment names no module: an item of the crate root, as in 2015; in a crate
             //  module (a dependency's), that crate's root, where its items are renamed `dep__E`)
+            // (the head of a path that goes on, which lookup's fallback from the type namespace to any takes, is no
+            //  value-only item: proptest's `hash_map::IntoIter<A, B>`, its `use crate::std_facade::hash_map;` std's
+            //  module beside the `fn hash_map` of a glob, `use crate::collection::*;`)
+            let head_lookup = |m: usize| match names.item_at(m, m, n, NS_TYPE) {
+                GlobHit::Item(nn, _) => Some(nn),
+                GlobHit::None => match names.item_at(m, m, n, NS_ANY) {
+                    GlobHit::Item(nn, ns) if ns != NS_VALUE => Some(nn),
+                    _ => None,
+                },
+                _ => None,
+            };
             let nn = if leading {
                 names.lookup(crate_root(sc), n, w).filter(|_| !(macro_ns[j] && external_std_macro()))
             } else {
-                in_block().or_else(|| if is_def { renamed_in(sc, n) } else if prim { names.lookup_type(sc, n) } else { names.lookup(sc, n, w) })
+                in_block().or_else(|| if is_def { renamed_in(sc, n) } else if prim { names.lookup_type(sc, n) }
+                    else if j > k && w == NS_TYPE { head_lookup(sc) } else { names.lookup(sc, n, w) })
             };
             // (a value's place, a call's argument or an operand, names no type-only item: tokio's `load(Acquire)` with
             //  `use std::sync::atomic::Ordering::*;` beside its `struct Acquire<'a> { .. }` is the glob's variant, which
