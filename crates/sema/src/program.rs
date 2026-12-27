@@ -2919,6 +2919,68 @@ pub const CLOSURE_CAPTURE: u8 = 0x20;
 pub const REF_TO_ORIGIN: u8 = 0x40;
 pub const ITEM_OF_PARAM: u8 = 0x80;
 
+/// Changes of the active formatting imports, sorted by (line, column).
+pub struct FmtImports(Vec<((u32, u32), u16)>);
+
+impl FmtImports {
+    fn new(default: u16, scopes: impl Iterator<Item = ((u32, u32), (u32, u32), u16)>) -> Self {
+        // Process ranges in source order. The last matching entry still wins
+        // when a hoisted impl overlaps a range that started later.
+        let scopes: Vec<_> = scopes.collect();
+        let mut events = Vec::with_capacity(2 * scopes.len());
+        for (i, &(lo, hi, _)) in scopes.iter().enumerate() {
+            if lo > hi { continue; }
+            events.push((lo, Some(i)));
+            if let Some(after) = hi.1.checked_add(1).map(|col| (hi.0, col))
+                .or_else(|| hi.0.checked_add(1).map(|line| (line, 0)))
+            {
+                events.push((after, None));
+            }
+        }
+        events.sort_unstable();
+        let mut changes = vec![((0, 0), default)];
+        let mut active = std::collections::BinaryHeap::<usize>::new();
+        for (pos, start) in events {
+            if let Some(i) = start { active.push(i); }
+            while active.peek().is_some_and(|&i| scopes[i].1 < pos) {
+                active.pop();
+            }
+            let mask = active.peek().map_or(default, |&i| scopes[i].2);
+            let last = changes.last_mut().unwrap();
+            if last.0 == pos {
+                last.1 = mask;
+            } else if last.1 != mask {
+                changes.push((pos, mask));
+            }
+        }
+        Self(changes)
+    }
+
+    pub fn at(&self, pos: (u32, u32)) -> u16 {
+        self.0[self.0.partition_point(|&(p, _)| p <= pos) - 1].1
+    }
+}
+
+#[test]
+fn indexed_format_imports_follow_the_last_covering_scope() {
+    let scopes = [
+        ((1, 0), (5, u32::MAX), 1),
+        ((1, 8), (2, 3), 2),
+        ((2, 2), (3, 0), 4),
+        ((1, 8), (1, u32::MAX), 8),
+        ((4, 0), (4, 0), 0),
+        ((7, 0), (u32::MAX, u32::MAX), 16),
+    ];
+    let idx = FmtImports::new(32, scopes.into_iter());
+    for line in (0..=8).chain([u32::MAX]) {
+        for col in (0..10).chain([u32::MAX]) {
+            let p = (line, col);
+            let expected = scopes.iter().rev().find(|&&(lo, hi, _)| lo <= p && p <= hi);
+            assert_eq!(idx.at(p), expected.map_or(32, |x| x.2), "{p:?}");
+        }
+    }
+}
+
 impl Program {
     /// A `let`'s annotation that writes one of std's collections whose Index the generic body's gen_ty sees through
     /// with a type parameter (`let v: Vec<T>`, `Vec<I::Item>`, `HashMap<K, V>`): the type as written, with the
@@ -4361,11 +4423,19 @@ impl Program {
     /// not bring LowerHex into the scope of another crate's `self.0.fmt(f)`
     pub fn fmt_imports_at(&self, position: (u32, u32)) -> u16 {
         self.fmt_scopes.iter().rev().find_map(|&(lo, hi, bits)| {
-            let exp = if bits & 128 != 0 { self.fmt_imports & (64 | 128) } else { 0 };
-            let pointer = if bits & 4 != 0 { 256 } else { 0 };
-            let bits = (bits & 3) as u16 | pointer | ((bits & 0x78) as u16 >> 1) | exp;
-            (lo <= position && position <= hi).then_some(bits)
+            (lo <= position && position <= hi).then(|| self.fmt_mask(bits))
         }).unwrap_or(self.fmt_imports)
+    }
+
+    fn fmt_mask(&self, bits: u8) -> u16 {
+        let exp = if bits & 128 != 0 { self.fmt_imports & (64 | 128) } else { 0 };
+        let pointer = if bits & 4 != 0 { 256 } else { 0 };
+        (bits & 3) as u16 | pointer | ((bits & 0x78) as u16 >> 1) | exp
+    }
+
+    /// Flatten once when many function keys query the same lexical scopes.
+    pub fn fmt_import_index(&self) -> FmtImports {
+        FmtImports::new(self.fmt_imports, self.fmt_scopes.iter().map(|&(lo, hi, bits)| (lo, hi, self.fmt_mask(bits))))
     }
 
     pub fn os_string_ext_at(&self, root: u32, position: crate::parse::Pos) -> bool {
