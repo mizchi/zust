@@ -4838,7 +4838,8 @@ impl<'p> Solver<'p> {
         let open_callable = prog.tdb.has_nominal_callable_bounds() && self.has_open_callable(root, 0);
         // (an impl whose where clause puts a part of its type under a trait with a callable blanket impl: nom's `impl<I,
         // O, E, A: Parser<I, O, E>, B: Parser<I, O, E>> Alt<I, O, E> for (A, B)`, whose parts are parsers still open)
-        let callable_parts = prog.tdb.has_callable_signatures() && matches!(*st, Ty::Struct(sid) if components || prog.is_tuple(sid));
+        let tuple = matches!(*st, Ty::Struct(sid) if prog.is_tuple(sid));
+        let callable_parts = prog.tdb.has_callable_signatures() && matches!(*st, Ty::Struct(_)) && (components || tuple);
         if (self.deferred_opaque.is_some() || open_callable || callable_parts || open_pointer)
             && let Some((predicates, callables)) = prog.tdb.impl_head_bounds(tr, *st, params, *n)
         {
@@ -4875,11 +4876,15 @@ impl<'p> Solver<'p> {
                 {
                     let arguments = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
                     self.hint_trait_bounded_fn_items(&[(subject, &predicate.tr, Some(arguments))], caller);
-                } else if components && predicate.tr == tr
+                // A tuple can implement a different trait from its elements
+                // (Alt<I, O, E> for two Parser<I, O, E> values). A known
+                // callable can supply missing arguments to its siblings.
+                } else if (components && predicate.tr == tr
+                        || callable_parts && tuple)
                     && let Some(ty) = self.resolve(subject)
                     && (matches!(ty, Ty::Struct(s) if prog.is_closure(prog.base_of(s)))
-                        || matches!(ty, Ty::Fn(_)) && !prog.fnptr_impls.iter().any(|(_, t)| t == tr))
-                    && let Some(actual) = prog.tdb.callable_receiver_trait_args(prog, ty, tr, &vec![None; args.len()])
+                        || matches!(ty, Ty::Fn(_)) && !prog.fnptr_impls.iter().any(|(_, t)| *t == predicate.tr))
+                    && let Some(actual) = prog.tdb.callable_receiver_trait_args(prog, ty, &predicate.tr, &vec![None; args.len()])
                 {
                     for (&arg, ty) in args.iter().zip(actual) {
                         let formal = self.known_g(arg, &mut vars);
