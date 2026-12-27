@@ -76,3 +76,76 @@ fn closure_of_an_impl_for_a_tuple_is_sent_as_a_closure() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), "1002 3004 (5, 6)\n");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Scalar templates must keep callee identities, traps and editable
+/// literal offsets even where a worker only sees the first member.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn repeated_scalar_bodies_match_independent_compilation() {
+    use std::{fs, process::Command};
+    let dir = std::env::temp_dir().join(format!("zust_build_scalar_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("p.rs");
+    let mut code = String::new();
+    let mut sum = Vec::new();
+    for i in 10..34 {
+        code.push_str(&format!(
+            "fn add{i}(x: u32) -> u32 {{ x + {i} }}\n\
+             fn run{i}(x: u32) -> u32 {{\n    let y: u32 = 8;\n    add{i}(x + y) + 60 / x\n}}\n"
+        ));
+        sum.push(format!("run{i}(5)"));
+    }
+    code.push_str(&format!("fn main() {{ println!(\"{{}}\", {}); }}\n// {}\n", sum.join(" + "), "pad ".repeat(17000)));
+    let build = |name: &str, independent: bool, object: bool| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_zustc"));
+        c.current_dir(&dir).env("ZUSTC_BUILD_PAR_MIN", "1").env_remove("ZUSTC_NO_TEMPLATES")
+            .args(["--time", "-j", "4", "p.rs", "-o", name]);
+        if independent {
+            c.env("ZUSTC_NO_TEMPLATES", "1");
+        } else {
+            c.env("ZUSTC_VERIFY_TEMPLATES", "1");
+        }
+        if object {
+            c.args(["--keep-obj", "--no-cache"]);
+        }
+        c.output().unwrap()
+    };
+    let output = |name: &str| Command::new(dir.join(name)).output().unwrap();
+    fs::write(&src, &code).unwrap();
+    let normal = build("normal", true, true);
+    assert!(normal.status.success(), "{}", String::from_utf8_lossy(&normal.stderr));
+    let grouped = build("grouped", false, true);
+    let trace = String::from_utf8_lossy(&grouped.stderr);
+    assert!(grouped.status.success() && trace.contains("23 of "), "{trace}");
+    assert!(fs::read(dir.join("normal.o")).unwrap() == fs::read(dir.join("grouped.o")).unwrap());
+    assert_eq!(output("grouped").stdout, output("normal").stdout);
+    let clean = build("edit", false, false);
+    assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));
+    assert_eq!(output("edit").stdout, b"1116\n");
+    let edited = code.replace("8;\n    add29", "19;\n    add29");
+    fs::write(&src, edited).unwrap();
+    let edit = build("edit", false, false);
+    let trace = String::from_utf8_lossy(&edit.stderr);
+    assert!(edit.status.success() && trace.contains("reused object with integer literals"), "{trace}");
+    assert_eq!(output("edit").stdout, b"1127\n");
+
+    // A runtime trap in a copied function must still point at its own line.
+    fs::write(&src, code.replace("run29(5)", "run29(0)")).unwrap();
+    for (name, independent) in [("normal", true), ("grouped", false)] {
+        assert!(build(name, independent, true).status.success());
+    }
+    let trap = output("grouped");
+    assert!(!trap.status.success());
+    assert_eq!(trap.stderr, output("normal").stderr);
+    assert!(fs::read(dir.join("normal.o")).unwrap() == fs::read(dir.join("grouped.o")).unwrap());
+
+    // The result of a different callee can have another type.
+    let bad = code.replace("add29(x: u32) -> u32 { x + 29 }", "add29(x: u32) -> bool { x > 29 }");
+    fs::write(&src, bad).unwrap();
+    for independent in [true, false] {
+        let rejected = build("bad", independent, true);
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("E0369"), "{}", String::from_utf8_lossy(&rejected.stderr));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
