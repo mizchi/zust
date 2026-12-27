@@ -22369,8 +22369,8 @@ impl Cx<'_> {
         let array_ref = matches!(rt, Ty::Ref(..)) && matches!(self.strip_refs(rt), Ty::Array(..));
         if cands.is_empty() || self.prog.blanket.contains_key(method)
             && !array_ref
-            && !(matches!(rt, Ty::Ref(false, Ty::Str)) && gargs.is_empty() && margs.is_empty()
-                && self.prog.str_callable_default(method).is_some())
+            && !(matches!(rt, Ty::Ref(false, Ty::Str))
+                && self.prog.str_callable_default(method, margs.len()).is_some())
         {
             return None;
         }

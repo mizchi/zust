@@ -29363,17 +29363,18 @@ impl Program {
     /// A trait with a callable blanket impl can also define an adapter
     /// on a string literal. Keep &str as Self for a by-value default
     /// method, so its result carries the trait's arguments.
-    pub fn str_callable_default(&self, method: &str) -> Option<u32> {
+    pub fn str_callable_default(&self, method: &str, args: usize) -> Option<u32> {
         let id = self.blanket_method(method)?;
         let sig = &self.sigs[id as usize];
         let tr = sig.trait_of.as_deref()?;
-        if !sig.has_self || !sig.has_body || sig.params != [Ty::Param(0)]
-            || self.trait_ngen.get(tr) != Some(&sig.generics.len())
+        if !sig.has_self || !sig.has_body || sig.params.first() != Some(&Ty::Param(0))
+            || sig.params.len() != args + 1
             || !self.ref_impl_defaults(method).iter().any(|(ty, name)| name == tr && matches!(ty, Ty::Ref(false, Ty::Str)))
         {
             return None;
         }
-        self.tdb.callable_signature_template(tr, sig.generics.len().checked_sub(1)?)?;
+        // Method generics follow Self and the trait's own arguments.
+        self.tdb.callable_signature_template(tr, self.trait_ngen.get(tr)?.checked_sub(1)?)?;
         Some(id)
     }
 
