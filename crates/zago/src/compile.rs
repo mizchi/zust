@@ -536,6 +536,16 @@ fn compile_workers(
     }
 }
 
+type WorkerPlan = (PathBuf, Node, CrateSpec, Vec<(Node, CrateSpec)>);
+
+fn attach_worker(input: &mut CrateSpec, artifact: Artifact) {
+    input.root = artifact.path().with_file_name("stub.rs");
+    input.display = input.root.display().to_string();
+    input.deps.clear();
+    input.aliases.clear();
+    input.proc_macro = Some(artifact);
+}
+
 /// A single cold target can have many proc macros behind the same
 /// host libraries. Build their executables in the same session so the
 /// compiler only needs each resolved host node (and the bridge) once.
@@ -551,26 +561,60 @@ fn prebuild_workers(
     if started_workers && bs.out.join(".zago-units").exists() {
         return Ok(());
     }
-    let mut groups = Vec::new();
-    let mut nodes = BTreeSet::new();
-    let mut common = false;
-    for &pm in pms {
+    let mut pending = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut todo: Vec<_> = pms.iter().rev().copied().collect();
+    while let Some(pm) = todo.pop() {
+        if !seen.insert(pm) { continue; }
         let mut inputs = bs.proc_macro_worker_specs(pm)?;
         let (_, spec) = inputs.pop().expect("the host graph contains the proc macro");
         let dir = worker_dir(bs, pm, &spec.name);
         if started_workers && dir.exists() {
+            // A build script can have installed a worker required by
+            // one of this wave's host libraries. Validate its normal
+            // input stamp before counting it as available.
+            if dir.join("worker.inputs").is_file() {
+                build_proc_macro_worker(bs, o, pm, built, Some(deps), &[])?;
+            }
             continue;
         }
-        // Leave dependent workers for build_proc_macro_worker. Their
-        // dependencies can still participate in the shared host graph.
-        if inputs.iter().any(|(node, _)| bs.g.pkgs[node.0].m.is_proc_macro()) {
-            continue;
-        }
-        for (node, input) in &mut inputs {
-            input.shared = bs.g.pkgs[node.0].source.as_deref().is_some_and(crate::lock::is_registry);
+        // Include host-only proc macros that are absent from the target graph.
+        todo.extend(inputs.iter().map(|(node, _)| *node).filter(|node| bs.g.pkgs[node.0].m.is_proc_macro()));
+        pending.push((dir, pm, spec, inputs));
+    }
+    // A worker can call only previously installed macros. Release all
+    // locks between waves. A graph without a shared batch, or a failed
+    // dependency, still uses the ordinary recursive worker path.
+    for wave in 0.. {
+        let (groups, rest): (Vec<WorkerPlan>, _) = pending.into_iter().partition(|(_, _, _, inputs)| {
+            inputs.iter().all(|(node, _)| !bs.g.pkgs[node.0].m.is_proc_macro() || built.contains_key(node))
+        });
+        if groups.len() < 2 { break; }
+        let before = built.len();
+        let early = if wave == 0 { libraries } else { &[] };
+        prebuild_worker_wave(bs, o, deps, built, groups, early, wave)?;
+        if built.len() == before || rest.is_empty() { break; }
+        pending = rest;
+    }
+    Ok(())
+}
+
+fn prebuild_worker_wave(
+    bs: &Runner<'_>, o: &BuildOpts, deps: &Store, built: &mut BTreeMap<Node, Artifact>,
+    mut groups: Vec<WorkerPlan>, libraries: &[CrateSpec], wave: usize,
+) -> R<()> {
+    let parent = bs.out.join("proc-macro-workers");
+    let mut nodes = BTreeSet::new();
+    let mut common = false;
+    for (_, _, _, inputs) in &mut groups {
+        for (node, input) in inputs {
+            if let Some(artifact) = built.get(node) {
+                attach_worker(input, artifact.clone());
+            }
+            input.shared = input.proc_macro.is_none()
+                && bs.g.pkgs[node.0].source.as_deref().is_some_and(crate::lock::is_registry);
             common |= !nodes.insert(*node);
         }
-        groups.push((dir, pm, spec, inputs));
     }
     if !common {
         return Ok(());
@@ -578,7 +622,7 @@ fn prebuild_workers(
     // Acquire worker locks in a fixed order. A simultaneous ordinary
     // build may already have created a worker while we ran build scripts.
     groups.sort_by(|a, b| a.0.cmp(&b.0));
-    if groups.windows(2).any(|p| p[0].0 == p[1].0) || !started_workers && std::fs::create_dir(&parent).is_err() {
+    if groups.windows(2).any(|p| p[0].0 == p[1].0) || !parent.exists() && std::fs::create_dir(&parent).is_err() {
         return Ok(());
     }
     // Retain every lock until all the workers and stamps are installed.
@@ -608,7 +652,9 @@ fn prebuild_workers(
         let configuration = worker_configuration(&opts, &crates, &spec);
         // Restore individual workers before assigning shared graph
         // indices. A hit must not leave a hole in the executable list.
-        let shared = bs.store.as_ref().map(|st| SharedWorker::new(st, &opts, &crates, &spec, &dir));
+        // Never restore a worker that executes another macro from the global store.
+        let shared = bs.store.as_ref().filter(|_| crates.iter().all(|c| c.proc_macro.is_none()))
+            .map(|st| SharedWorker::new(st, &opts, &crates, &spec, &dir));
         if let Some(cache) = &shared
             && let Some(artifact) = cache.restore(&dir.join("worker"), &dir.join("worker.inputs"), &dir.join("stub.rs"), configuration)
         {
@@ -623,6 +669,7 @@ fn prebuild_workers(
         let shared = shared.filter(|_| !source.source_out_dir && source.nested_workers.is_empty());
         let mut inputs = WorkspaceInputs::default();
         inputs.add_source_map(&source.map);
+        inputs.files.extend(source.nested_workers);
         inputs.env = source.env;
         let exports = source.entries.iter().map(|e| e.kind.worker_export(&e.name)).collect::<Vec<_>>().join(" ");
         let mut exe = crates.pop().unwrap();
@@ -668,7 +715,7 @@ fn prebuild_workers(
         workers.push((pm, name, dir, configuration, inputs, exports, shared));
     }
     if workers.is_empty() { return Ok(()); }
-    let out = parent.join("shared");
+    let out = if wave == 0 { parent.join("shared") } else { parent.join(format!("shared-{wave}")) };
     std::fs::create_dir(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     let mut ready = None;
     let compile = || compile_workers(o, opts.clone(), &all, &out, None, libraries, &bs.out);
@@ -764,11 +811,7 @@ pub(crate) fn build_proc_macro_worker(
         if package.is_proc_macro() {
             let artifact = build_proc_macro_worker(bs, o, node, built, deps, &[])
                 .map_err(|e| format!("host proc macro `{}`: {e}", package.name))?;
-            input.root = artifact.path().with_file_name("stub.rs");
-            input.display = input.root.display().to_string();
-            input.deps.clear();
-            input.aliases.clear();
-            input.proc_macro = Some(artifact);
+            attach_worker(&mut input, artifact);
         }
         // Registry host libraries are immutable. Path dependencies and
         // nested macro executables retain their own input tracking.
