@@ -69,10 +69,7 @@ pub fn lower_tracking(
             if cl.is_none() && fb.has_simd() {
                 return Err("minclif has no SIMD yet: build with the Cranelift backend (the default) or for wasm32 (issue #30)".into());
             }
-            fb.set_zero(late);
-            let t = fb.traps();
-            let (c, r) = fb.finish_zeroing(late);
-            Ok((c, r, t))
+            Ok(fb.finish_with_traps(late))
         }
     }
 }

@@ -3150,7 +3150,7 @@ impl FunctionBuilder {
     }
 
     /// Decides the allocation and assembles the real run (only once)
-    fn realize(&mut self) {
+    fn realize(&mut self, inline_zero: Option<&[StackSlot]>) {
         if self.real.is_some() {
             return;
         }
@@ -3160,6 +3160,12 @@ impl FunctionBuilder {
         tr.calls.retain(|&c| !matches!(ops.get(c as usize + 1), Some(Op::Trap | Op::TrapCode(_))));
         let pl = if std::env::var_os("MINCLIF_NO_REGALLOC").is_some() { Plan::default() } else { plan(&tr, self.dry.values.len(), self.dry.vars.len(), &self.dry.paddr, self.dry.slots.len(), &self.zero) };
         let mut e = Emitter::new(self.params.clone(), self.rets.clone(), Some(pl));
+        // When the caller supplies the final list up front, replace
+        // the jump to the initializer stub with the stores themselves.
+        // Reserve their exact size before computing any code offsets.
+        if let Some(zero) = inline_zero {
+            e.code.resize(e.entry_jump + 7 * zero.len(), 0);
+        }
         // (Read count per value: if only a brif reads an icmp's value, combine them into cmp + jcc)
         let mut reads = vec![0u32; self.dry.values.len()];
         for &(id, _, def) in &tr.ev {
@@ -3195,21 +3201,44 @@ impl FunctionBuilder {
             replay(&mut e, &ops[i]);
             i += 1;
         }
+        if let Some(zero) = inline_zero {
+            // Use the real run's slot offsets. mov byte [rbp+disp32], 0.
+            for (s, store) in zero.iter().zip(e.code[e.entry_jump..].chunks_exact_mut(7)) {
+                store[..2].copy_from_slice(&[0xc6, 0x85]);
+                store[2..6].copy_from_slice(&e.slots[s.0 as usize].to_le_bytes());
+                store[6] = 0;
+            }
+        }
         self.real = Some(e);
     }
+    /// Finalize the prologue, trap offsets and machine code together.
+    pub fn finish_with_traps(mut self, zero: &[StackSlot]) -> (Vec<u8>, Vec<Reloc>, Vec<(u32, u8)>) {
+        // A previous traps() may already have exposed offsets.
+        if let Some(mut e) = self.real.take() {
+            let traps = std::mem::take(&mut e.traps);
+            let (code, relocs) = e.finish_zeroing(zero);
+            return (code, relocs, traps);
+        }
+        self.set_zero(zero);
+        self.realize(Some(zero));
+        let mut e = self.real.take().unwrap();
+        let traps = std::mem::take(&mut e.traps);
+        let (code, relocs) = e.finish();
+        (code, relocs, traps)
+    }
     pub fn traps(&mut self) -> Vec<(u32, u8)> {
-        self.realize();
+        self.realize(None);
         self.real.as_ref().unwrap().traps()
     }
     pub fn finish(mut self) -> (Vec<u8>, Vec<Reloc>) {
-        self.realize();
+        self.realize(None);
         self.real.take().unwrap().finish()
     }
     pub fn finish_zeroing(mut self, zero: &[StackSlot]) -> (Vec<u8>, Vec<Reloc>) {
         if self.real.is_none() {
             self.set_zero(zero);
         }
-        self.realize();
+        self.realize(None);
         self.real.take().unwrap().finish_zeroing(zero)
     }
     pub fn create_block(&mut self) -> Block {
