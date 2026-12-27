@@ -1227,7 +1227,7 @@ impl Cx<'_> {
         // A generic body's method comes from its declared bounds. Its concrete
         // receiver may implement Fn in addition to the trait used by this call.
         if let Some(bounds) = self.parameter_bounds(r) {
-            return bounds.iter().any(callable);
+            return bounds.iter().any(callable) && !self.bound_user_trait_method(bounds, method);
         }
         if let Expr::Field(base, field, _) = strip_paren(r)
             && matches!(strip_paren(base), Expr::Path(None, path) if ident_of(path) == Some("self"))
@@ -1255,28 +1255,50 @@ impl Cx<'_> {
         match receiver {
             Some(ty @ Ty::Struct(sid)) => {
                 let sd = &self.prog.structs[sid as usize];
-                // (not a closure implementing a program's trait whose method of the name takes `self`, `h.call(req)` of
-                // `impl<F: FnOnce() -> R> Handler for F`: rustc's probe takes that by value before `Fn::call`'s `&self`)
+                // (not a closure implementing a program's trait in scope with a method of the name, `h.call(req)` of
+                // `impl<F: FnOnce() -> R> Handler for F`: rustc's probe skips the unstable `Fn::call` for a stable
+                // method, whether it takes `self`, `&self` or `&mut self`)
                 let closure = self.prog.closure_of_struct.contains_key(&self.prog.base_of(sid));
-                closure && !self.user_trait_by_value_method(ty, method)
+                closure && !self.user_trait_method(ty, method)
                     || sd.placeholder.as_ref().is_some_and(|bs| bs.iter().any(fn_trait))
             }
             // (a fn item's or pointer's likewise: `get(user)`'s `handler.clone().call(req)`)
-            Some(ty @ Ty::Fn(..)) => !self.user_trait_by_value_method(ty, method),
+            Some(ty @ Ty::Fn(..)) => !self.user_trait_method(ty, method),
             _ => false,
         }
     }
 
-    /// A program's trait implemented for ty declares a method named `method` that takes `self` by value
+    /// A program's trait implemented for ty (by its blanket impl for callables, one whose bound ty's signature fits),
+    /// and not surely out of scope here, declares a method named `method` that takes a receiver
     #[cold]
     #[inline(never)]
-    fn user_trait_by_value_method(&self, ty: Ty, method: &str) -> bool {
+    fn user_trait_method(&self, ty: Ty, method: &str) -> bool {
         self.prog.user_traits.iter().any(|tr| {
             self.prog.traits.get(tr).is_some_and(|ids| ids.iter().any(|&id| {
-                let sig = &self.prog.sigs[id as usize];
-                sig.has_self && self.prog.names[id as usize].path_tail() == Some(method)
-                    && sig.params.first().is_some_and(|&p| !matches!(p, Ty::Ref(..)))
-            })) && self.prog.implements(ty, tr)
+                self.prog.sigs[id as usize].has_self && self.prog.names[id as usize].path_tail() == Some(method)
+            })) && self.prog.fits_callable_impl(ty, tr).unwrap_or_else(|| self.prog.implements(ty, tr))
+                && !self.prog.dyn_blanket_trait_hidden(tr)
+        })
+    }
+
+    /// A program's trait in scope with a method named `method` that a type parameter's Fn bound gives it, by the
+    /// trait's blanket impl for callables of a kind the bound implies and a signature the bound's fits (`f.call(1)` of
+    /// `F: Fn(u8) -> u8` with `impl<G: Fn(u8) -> u8> Handler for G`: rustc's probe takes that stable method before the
+    /// unstable `Fn::call`)
+    #[cold]
+    #[inline(never)]
+    fn bound_user_trait_method(&self, bounds: &[String], method: &str) -> bool {
+        let prog = self.prog;
+        bounds.iter().any(|b| {
+            let Some(kind) = b.split(['<', '(']).next().map(str::trim).filter(|k| matches!(*k, "Fn" | "FnMut" | "FnOnce")) else { return false };
+            let Ok((params, ret)) = self.dyn_fn_sig(b) else { return false };
+            let ty = Ty::Fn(crate::types::intern_fn(crate::types::FnTy { variadic: false, static_adt_output: false, foreign_abi: false, is_unsafe: false, params, ret }));
+            prog.user_traits.iter().any(|tr| {
+                prog.traits.get(tr).is_some_and(|ids| ids.iter().any(|&id| {
+                    prog.sigs[id as usize].has_self && prog.names[id as usize].path_tail() == Some(method)
+                })) && prog.tdb.callable_blanket_kind(prog, tr).is_some_and(|k| kind == "Fn" || kind == k || k == "FnOnce")
+                    && prog.fits_callable_impl(ty, tr) == Some(true) && !prog.dyn_blanket_trait_hidden(tr)
+            })
         })
     }
 

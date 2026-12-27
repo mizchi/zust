@@ -2958,14 +2958,28 @@ impl TraitDb {
     /// A function item may use a method through the Fn blanket impl only
     /// if its complete signature matches, even for a trait with no arguments.
     pub fn callable_blanket_matches(&self, p: &Program, receiver: Ty, tr: &str) -> bool {
+        self.callable_blanket_fit(p, receiver, tr) == Some(true)
+    }
+
+    /// The Fn trait (Fn, FnMut, FnOnce) that tr's blanket impl for callables bounds its self type by
+    pub fn callable_blanket_kind(&self, p: &Program, tr: &str) -> Option<&str> {
         let arity = p.trait_ngen.get(tr).copied().unwrap_or(1).saturating_sub(1);
-        let Some(clause) = self.callable_blanket(tr, arity) else { return false };
-        let Some(signature) = self.callable_signatures.get(&clause.item) else { return false };
-        let Some((params, ret)) = p.callable_sig(receiver) else { return false };
+        let clause = self.callable_blanket(tr, arity)?;
+        clause.body.iter().find(|pred| Some(pred.ty) == clause.self_ty && matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce"))
+            .map(|pred| pred.tr.as_str())
+    }
+
+    /// callable_blanket_matches, None where tr has no blanket impl for callables with a signature (or receiver is
+    /// not callable)
+    pub fn callable_blanket_fit(&self, p: &Program, receiver: Ty, tr: &str) -> Option<bool> {
+        let arity = p.trait_ngen.get(tr).copied().unwrap_or(1).saturating_sub(1);
+        let clause = self.callable_blanket(tr, arity)?;
+        let signature = self.callable_signatures.get(&clause.item)?;
+        let (params, ret) = p.callable_sig(receiver)?;
         let mut solution = vec![None; clause.n];
-        params.len() == signature.params.len()
+        Some(params.len() == signature.params.len()
             && signature.params.iter().copied().zip(params).chain([(signature.ret, ret)])
-                .all(|(formal, actual)| p.match_ty_exact(formal, actual, &mut solution))
+                .all(|(formal, actual)| p.match_ty_exact(formal, actual, &mut solution)))
     }
 
     /// Only rule out a default method when its trait has a unique

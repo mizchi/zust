@@ -25770,3 +25770,221 @@ fn main() {}
         }
     }
 }
+
+/// A closure coerced to an object of one of the program's traits with a blanket impl for callables (`impl<F: Fn(u8) ->
+/// u8> Handler for F`): rustc infers its parameters from the coercion (`&|x| x + 1` as a `&dyn Handler` takes a u8),
+/// in a `&dyn`, a `Box<dyn>` (of a Vec, a HashMap, an Option, a struct's field, a fn's result), an `Rc<dyn>` and a
+/// `&mut dyn` of an `FnMut` bound, and for a generic trait's object (`dyn Handler<u16>`). Its result is checked at its
+/// body, as rustc's. One whose bound takes a reference (`F: FnMut(&u32)`) is left as it was
+#[test]
+fn closures_coerced_to_objects_of_a_trait_with_a_blanket_impl() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-dyn-blanket-closures-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) } }
+#[derive(Default)]
+struct Router { routes: Vec<(String, Box<dyn Handler>)>, fallback: Option<Box<dyn Handler>> }
+impl std::fmt::Debug for Router { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "Router({})", self.routes.len()) } }
+fn main() { let mut r = Router::default(); r.routes.push(("a".into(), Box::new(|x| x + 1))); println!("{:?} {} {}", r, r.routes[0].1.call(1), r.fallback.is_none()); }
+"#, "Router(1) 2 true\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+fn run(h: &dyn Handler) -> u8 { h.handle(4) }
+fn take<H: Handler>(h: H) -> u8 { h.handle(5) }
+fn main() { let h = |x| x * 2; println!("{} {} {}", h.handle(1), run(&|x| x + 1), take(|x| x + 3)); let b: Box<dyn Handler> = Box::new(|x| x - 1); println!("{}", b.handle(9)); }
+"#, "2 5 8\n8\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+fn run(h: &dyn Handler) -> u8 { h.handle(4) }
+fn take<H: Handler>(h: H) -> u8 { h.handle(5) }
+fn imp(h: impl Handler) -> u8 { h.handle(6) }
+fn main() { let b: &dyn Handler = &|x| x * 3; println!("{}", b.handle(2)); }
+"#, "6\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+fn main() { let mut v: Vec<Box<dyn Handler>> = Vec::new(); v.push(Box::new(|x| x + 1)); v.push(Box::new(move |x| x * 2)); println!("{}", v.iter().map(|h| h.handle(3) as u32).sum::<u32>()); }
+"#, "10\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+use std::collections::HashMap;
+fn main() { let mut m: HashMap<&str, Box<dyn Handler>> = HashMap::new(); m.insert("inc", Box::new(|x| x + 1)); println!("{}", m["inc"].handle(4)); }
+"#, "5\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+fn pick(b: bool) -> Box<dyn Handler> { if b { Box::new(|x| x + 1) } else { Box::new(|x| x - 1) } }
+fn main() { println!("{} {}", pick(true).handle(5), pick(false).handle(5)); }
+"#, "6 4\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+fn main() { let k = 10u8; let h: Box<dyn Handler> = Box::new(move |x| x + k); let r: &dyn Handler = &|x| x / 2; println!("{} {}", h.handle(1), r.handle(9)); }
+"#, "11 4\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+use std::rc::Rc;
+fn main() { let h: Rc<dyn Handler> = Rc::new(|x| x + 2); let g = h.clone(); println!("{}", g.handle(1)); }
+"#, "3\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+fn main() { let o: Option<Box<dyn Handler>> = Some(Box::new(|x| x << 1)); println!("{}", o.map(|h| h.handle(3)).unwrap_or(0)); }
+"#, "6\n"),
+        (r#"trait Callback { fn call_back(&mut self, n: i32); }
+impl<F: FnMut(i32)> Callback for F { fn call_back(&mut self, n: i32) { self(n) } }
+fn drive(cb: &mut dyn Callback) { for i in 0..3 { cb.call_back(i); } }
+fn drive_g<C: Callback>(mut cb: C) { cb.call_back(10); }
+fn main() { let mut acc = vec![]; drive(&mut |n| acc.push(n)); drive_g(|n| println!("g {}", n)); println!("{:?}", acc); }
+"#, "g 10\n[0, 1, 2]\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+struct Named { name: String, h: Box<dyn Handler> }
+fn main() { let ns = vec![Named { name: "inc".into(), h: Box::new(|x| x + 1) }, Named { name: "dbl".into(), h: Box::new(|x| x * 2) }]; for n in &ns { println!("{} {}", n.name, n.h.handle(5)); } }
+"#, "inc 6\ndbl 10\n"),
+        (r#"trait H { fn h(&self, x: (u8, u8)) -> u8; }
+impl<F: Fn((u8, u8)) -> u8> H for F { fn h(&self, x: (u8, u8)) -> u8 { self(x) } }
+fn main() { let p: Box<dyn H> = Box::new(|(a, b)| a + b); println!("{}", p.h((1, 2))); }
+"#, "3\n"),
+        (r#"trait Handler<T> { fn handle(&self, x: T) -> T; }
+impl<T, F: Fn(T) -> T> Handler<T> for F { fn handle(&self, x: T) -> T { self(x) } }
+fn main() { let h: Box<dyn Handler<u16>> = Box::new(|x| x * 300); println!("{}", h.handle(2)); }
+"#, "600\n"),
+        (r#"trait Job { fn run(&mut self, n: u64) -> u64; }
+impl<F: FnMut(u64) -> u64> Job for F { fn run(&mut self, n: u64) -> u64 { self(n) } }
+fn main() { let mut total = 0; let mut j: Box<dyn Job + Send> = Box::new(move |n| { total += n; total * 1000000000000 }); println!("{} {}", j.run(2), j.run(3)); }
+"#, "2000000000000 5000000000000\n"),
+        (r#"trait Pred { fn test(&self, x: i64, y: i64) -> bool; }
+impl<F: Fn(i64, i64) -> bool> Pred for F { fn test(&self, x: i64, y: i64) -> bool { self(x, y) } }
+fn main() { let ps: [Box<dyn Pred>; 2] = [Box::new(|a, b| a < b), Box::new(|a, b| a * 3000000000 == b)]; println!("{} {}", ps[0].test(1, 2), ps[1].test(1, 3000000000)); }
+"#, "true true\n"),
+        (r#"trait Handler { fn handle(&self, x: u8) -> u8; }
+trait Other { fn o(&self) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }
+impl<F: Fn(u8) -> u8> Other for F { fn o(&self) -> u8 { self(1) } }
+fn main() { let b: Box<dyn Other> = Box::new(|x| x + 250); println!("{}", b.o()); }
+"#, "251\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("o{i}.rs")), dir.join(format!("o{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    // (a result of another type: rustc's error at the body's tail)
+    let bad = "trait Handler { fn handle(&self, x: u8) -> u8; }\nimpl<F: Fn(u8) -> u8> Handler for F { fn handle(&self, x: u8) -> u8 { self(x) } }\nfn main() { let b: Box<dyn Handler> = Box::new(|x| x as i32); println!(\"{}\", b.handle(9)); }\n";
+    let errors = check(bad);
+    assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == (3, 52), "{bad}\n{errors:?}");
+    assert!(errors[0].msg.contains("mismatched types: expected `u8`, found `i32`"), "{bad}\n{errors:?}");
+    // (a bound that takes a reference is for every lifetime, which rustc's inference of the closure's signature does
+    // not give: "implementation of `FnOnce` is not general enough". Still an error)
+    let bad = "trait V { fn v(&mut self, x: &u32); }\nimpl<F: FnMut(&u32)> V for F { fn v(&mut self, x: &u32) { self(x) } }\nfn main() { let mut n = 0; { let p: &mut dyn V = &mut |x| n += 1; p.v(&3); } println!(\"{}\", n); }\n";
+    assert!(!check(bad).is_empty(), "{bad}");
+    // (a body that calls a method of the parameter, or reads its field: rustc needs its type there, before the
+    // coercion gives it, E0282. Still an error)
+    for main in [
+        "fn main() { let b: Box<dyn Handler> = Box::new(|x| x.wrapping_mul(3)); println!(\"{}\", b.handle(1)); }",
+        "fn main() { let h = |x| x.count_ones() as u8; let r: &dyn Handler = &h; println!(\"{}\", r.handle(7)); }",
+        "fn main() { let r: &dyn Handler = &|x| x.pow(2); println!(\"{}\", r.handle(3)); }",
+    ] {
+        let bad = format!("trait Handler {{ fn handle(&self, x: u8) -> u8; }}\nimpl<F: Fn(u8) -> u8> Handler for F {{ fn handle(&self, x: u8) -> u8 {{ self(x) }} }}\n{main}\n");
+        assert!(!check(&bad).is_empty(), "{bad}");
+    }
+}
+
+/// A method of a program's trait named like the Fn traits' (`h.call(1)` of `impl<F: Fn(u8) -> u8> Handler for F`
+/// with `fn call(&self, x: u8)`), on a closure, a fn item or pointer, a `dyn Fn` or a type parameter with an Fn bound
+/// that the trait's blanket impl for callables covers: rustc's probe takes that stable method before the unstable
+/// `Fn::call`, whatever its receiver. Not where the trait is out of scope or its bound's signature is another
+#[test]
+fn program_trait_methods_named_like_the_fn_traits_on_callables() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-callable-call-methods-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) } }
+fn main() { let h = |x: u8| x + 1; println!("{}", h.call(1)); }
+"#, "2\n"),
+        (r#"trait Handler { fn call(&mut self, x: u8) -> u8; }
+impl<F: FnMut(u8) -> u8> Handler for F { fn call(&mut self, x: u8) -> u8 { self(x) } }
+fn main() { let mut n = 0; let mut h = |x: u8| { n += 1; x + n }; println!("{}", h.call(1)); println!("{}", h.call(1)); }
+"#, "2\n3\n"),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) + 10 } }
+fn run(f: &dyn Fn(u8) -> u8) -> u8 { f.call(1) }
+fn main() { let h = |x: u8| x * 2; println!("{} {}", h.call(3), run(&h)); let p: fn(u8) -> u8 = |x| x; println!("{}", p.call(5)); }
+"#, "16 12\n15\n"),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) + 10 } }
+fn twice(x: u8) -> u8 { x * 2 }
+fn main() { let b: Box<dyn Fn(u8) -> u8> = Box::new(|x| x + 1); println!("{} {}", b.call(1), twice.call(4)); let r = &|x: u8| x; println!("{}", r.call(7)); }
+"#, "12 18\n17\n"),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) + 10 } }
+fn run<F: Fn(u8) -> u8>(f: F) -> u8 { f.call(1) }
+fn main() { println!("{}", run(|x| x)); }
+"#, "11\n"),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) + 10 } }
+struct W<F> { f: F }
+impl<F: Fn(u8) -> u8> W<F> { fn go(&self) -> u8 { self.f.call(2) } }
+fn main() { let w = W { f: |x: u8| x * 3 }; println!("{} {}", w.go(), (w.f).call(1)); }
+"#, "16 13\n"),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) + 10 } }
+fn run<F: Handler>(f: F) -> u8 { f.call(1) }
+fn main() { let c = |x: u8| x; println!("{} {}", run(c), c.call(5)); }
+"#, "11 15\n"),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) + 10 } }
+fn run(f: impl Fn(u8) -> u8) -> u8 { f.call(1) }
+fn main() { println!("{}", run(|x| x)); }
+"#, "11\n"),
+        (r#"trait Handler<T> { fn call(&self, x: T) -> T; }
+impl<T, F: Fn(T) -> T> Handler<T> for F { fn call(&self, x: T) -> T { self(x) } }
+fn main() { let h = |x: u8| x + 1; println!("{}", h.call(1)); }
+"#, "2\n"),
+        (r#"trait Run { fn call(self, x: u8) -> u8; }
+impl<G: FnOnce(u8) -> u8> Run for G { fn call(self, x: u8) -> u8 { self(x) + 10 } }
+fn run<F: Fn(u8) -> u8>(f: F) -> u8 { f.call(1) }
+fn main() { println!("{}", run(|x| x)); }
+"#, "11\n"),
+        (r#"trait Handler<T> { fn call(&self, x: T) -> T; }
+impl<T, G: Fn(T) -> T> Handler<T> for G { fn call(&self, x: T) -> T { self(x) } }
+fn run<T: Copy, F: Fn(T) -> T>(f: F, x: T) -> T { f.call(x) }
+fn main() { println!("{}", run(|x: u8| x + 1, 4)); }
+"#, "5\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("c{i}.rs")), dir.join(format!("c{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    // (the trait in a module the call's does not import, and a closure whose signature its blanket impl's bound does
+    // not give: `Fn::call`, E0658, at the method)
+    for (bad, at) in [
+        (r#"mod m { pub trait Handler { fn call(&self, x: u8) -> u8; } impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) } } }
+fn main() { let h = |x: u8| x + 1; println!("{}", h.call(1)); }
+"#, (2, 53)),
+        (r#"trait Handler { fn call(&self, x: u8) -> u8; }
+impl<F: Fn(u8) -> u8> Handler for F { fn call(&self, x: u8) -> u8 { self(x) } }
+fn main() { let h = |x: u16| x + 1; println!("{}", h.call(1)); }
+"#, (3, 54)),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == at, "{bad}\n{errors:?}");
+        assert!(errors[0].msg.contains("use of unstable library feature `fn_traits` (E0658)"), "{bad}\n{errors:?}");
+    }
+}

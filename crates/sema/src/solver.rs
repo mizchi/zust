@@ -148,6 +148,9 @@ pub struct Solver<'p> {
     /// Shape::Clo の st → (クロージャの関数 id, キャプチャの型変数, 注釈のない引数の位置)
     /// (the last: the closure's expression, which lives as long as the inference does)
     pub clo_info: crate::fxhash::FxMap<u32, (u32, Vec<u32>, Vec<usize>, *const crate::parse::Expr)>,
+    /// Shape::Clo の st of the closures whose body calls a method of a parameter with no type written
+    /// (ast_closure::probes_untyped_param): an object of the program's trait for callables does not give its types
+    pub probing_closures: crate::fxhash::FxSet<u32>,
     /// 後でもう一度見る関連型の境界 (呼び先, 型パラメータの型変数)
     pub late: Vec<(u32, Vec<Option<u32>>, bool)>,
     /// a call's callee and its generics' type variables, whose trait bounds may pick the one impl that fits a type not
@@ -238,6 +241,7 @@ impl<'p> Solver<'p> {
             partitions: vec![],
             clo_ctx: None,
             clo_info: Default::default(),
+            probing_closures: Default::default(),
             late: vec![],
             bound_hints: vec![],
             dyn_hints: vec![],
@@ -1286,7 +1290,9 @@ impl<'p> Solver<'p> {
                 if matches!(t, Ty::Dyn(_)) && !self.dyn_fn_args.is_empty() && self.dyn_fn_unify(ka, st, n) {
                     return;
                 }
-                if let Some((ps, r)) = self.closure_sig(t) {
+                // (or an object's of the program's trait for callables, not for a closure that rustc's check of its body
+                // needs the parameter's type for: E0282 there)
+                if let Some((ps, r)) = self.closure_sig(t).or_else(|| (!self.probing_closures.contains(&st)).then(|| self.object_closure_sig(t)).flatten()) {
                     if ps.len() == n as usize {
                         // `dyn Fn` とは同じ型ではない (強制変換されるだけ) ので要素だけ単一化する
                         // (nor a type with holes, `let g: fn(_, _) -> _ = |x, y| y;`: linked, the closure would be
@@ -1342,6 +1348,14 @@ impl<'p> Solver<'p> {
             }
             _ => None,
         }
+    }
+    /// The (parameters, result) types a closure coerced to an object of one of the program's traits takes (from the
+    /// trait's one blanket impl for callables: Program::object_closure_sig)
+    #[cold]
+    #[inline(never)]
+    fn object_closure_sig(&self, t: Ty) -> Option<(Vec<Ty>, Ty)> {
+        let Ty::Dyn(s) = t else { return None };
+        self.prog.object_closure_sig(s, &|a| self.prog.resolve_env(a, self.env).ok())
     }
     /// The (parameters, result) types of an `Fn(A) -> R` bound's texts, here
     fn bound_sig(&self, ps: &[crate::types::TySyn], r: &crate::types::TySyn) -> Option<(Vec<Ty>, Ty)> {

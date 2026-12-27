@@ -9735,6 +9735,9 @@ impl Inf<'_> {
         } else {
             self.closure_body(c, &vs, rv);
         }
+        if self.prog.tdb.has_callable_signatures() && ast_closure::probes_untyped_param(c) {
+            self.probing_closures.insert(st);
+        }
         let v = self.with(Shape::Clo(st, n));
         if captures_registered && self.edition < 2021 && !self.clo_info[&st].1.is_empty()
             && let Expr::Closure(.., pos) = c
