@@ -13191,29 +13191,30 @@ impl Cx<'_> {
     fn impl_args_from_caller_bound(&self, id: u32, sig: &FnSig, sol: &mut [Option<Ty>]) {
         let (Some(it), Some(template)) = (sig.impl_trait.as_deref(), sig.self_ty) else { return };
         let st = self.prog.partial_subst(template, sol);
-        if self.prog.has_param(st) {
-            return;
-        }
+        let open = self.prog.has_param(st);
         let tr = it.split('<').next().unwrap_or(it).trim();
         let tr = tr.rsplit("::").next().unwrap_or(tr);
-        // (the impl's trait arguments, of its own parameters (the method's first ones): of the one impl of the trait
-        // for this self type)
-        let Some(imps) = self.prog.impl_targs.get(tr) else { return };
-        let has_declared_self = imps.iter().any(|(self_ty, _, _)| *self_ty == template);
-        let mut fits = imps.iter().filter_map(|(ist, args, ng)| {
-            if has_declared_self && *ist != template {
-                return None;
+        let method_args = || self.prog.generic_impl_fn_targs.get(&id).map(|args| (args, sol.len()));
+        let for_self = || {
+            let Some(imps) = self.prog.impl_targs.get(tr) else { return None };
+            let has_declared_self = imps.iter().any(|(self_ty, _, _)| *self_ty == template);
+            let mut fits = imps.iter().filter_map(|(ist, args, ng)| {
+                if has_declared_self && *ist != template {
+                    return None;
+                }
+                let mut isol = vec![None; *ng];
+                self.prog.match_ty(*ist, st, &mut isol).then_some((args, *ng))
+            });
+            match (fits.next(), fits.next()) {
+                (Some(pair), None) => Some(pair),
+                // Several impls can have the same Self but different trait arguments.
+                (Some(_), Some(_)) => method_args(),
+                _ => None,
             }
-            let mut isol = vec![None; *ng];
-            self.prog.match_ty(*ist, st, &mut isol).then_some((args, *ng))
-        });
-        let (want, ng) = match (fits.next(), fits.next()) {
-            (Some(pair), None) => pair,
-            // Several impls can have the same Self but different trait arguments.
-            // Match the caller's bound against the selected method's impl.
-            (Some(_), Some(_)) if let Some(patterns) = self.prog.generic_impl_fn_targs.get(&id) => (patterns, sol.len()),
-            _ => return,
         };
+        // Self can contain a projection that needs the missing trait argument.
+        // Only use the selected method's own pattern in that case.
+        let Some((want, ng)) = (if !open { for_self() } else if sig.has_self { method_args() } else { None }) else { return };
         if ng > sol.len() || !want.iter().any(|&w| self.prog.has_param(self.prog.partial_subst(w, sol))) {
             return;
         }
@@ -13249,7 +13250,7 @@ impl Cx<'_> {
             }
         }).filter(|&g| cargs.get(g) == Some(&st));
         for (gi, (_, bs)) in cg.iter().enumerate() {
-            if cargs[gi] != st || own.is_some_and(|g| g != gi) {
+            if open || cargs[gi] != st || own.is_some_and(|g| g != gi) {
                 continue;
             }
             for b in bs {
@@ -13264,7 +13265,7 @@ impl Cx<'_> {
                     continue;
                 }
                 if let Some(args) = ys.iter().map(|arg| {
-                    self.prog.resolve_impl_bound_ty(arg, &cn, cg, None).ok().map(|ty| self.prog.subst(ty, &cargs))
+                    self.caller_bound_input(arg, &cn, cg, &cargs)
                 }).collect::<Option<Vec<Ty>>>() {
                     cands.push(args);
                 }
@@ -13272,8 +13273,22 @@ impl Cx<'_> {
         }
         // (and the caller's where clauses on what is not a parameter, `<I::Item as Pair>::First: IntoDeserializer<'de, E>`
         // of the impl the caller is in: the type each names in this instance (serde's `key.into_deserializer()`))
-        if cands.is_empty() {
+        if !open && cands.is_empty() {
             self.caller_pred_targs(tr, st, want.len(), &cn, &cargs, &mut cands);
+        }
+        if cands.is_empty() && sig.has_self && let Some(r) = recv
+            && let Some(Ty::Assoc(p)) = self.gen_ty(r, 0).map(|t| self.strip_refs(t))
+            && let Some((args, receiver)) = self.projected_impl_args(p, tr, &cn, &cargs)
+            && args.len() == want.len()
+        {
+            let mut next = sol.to_vec();
+            // Check that the substituted impl really belongs to this projection.
+            if want.iter().zip(&args).all(|(&w, &x)| self.prog.match_ty(w, x, &mut next))
+                && self.prog.partial_subst(template, &next) == receiver
+            {
+                sol.copy_from_slice(&next);
+            }
+            return;
         }
         cands.dedup();
         if let [a] = cands.as_slice() {
@@ -13282,6 +13297,46 @@ impl Cx<'_> {
                 sol.copy_from_slice(&s2);
             }
         }
+    }
+
+    fn caller_bound_input(&self, arg: &crate::types::TySyn, names: &[&str], generics: &[(String, Vec<String>)], args: &[Ty]) -> Option<Ty> {
+        use crate::types::TySyn;
+        // Self::Item in Consumer<Self::Item> belongs to the caller.
+        if let TySyn::Assoc(base, _) = arg && matches!(&**base, TySyn::Named(n) if n == "Self") {
+            return self.prog.resolve_env_bound_type(arg, generics, &self.env).ok();
+        }
+        self.prog.resolve_impl_bound_ty(arg, names, generics, None).ok().map(|ty| self.prog.subst(ty, args))
+    }
+
+    /// A projection can inherit a bound that uses its declaring trait's
+    /// arguments. In C: Consumer<U> with type Folder: Folder<T> declared on
+    /// Consumer<T>, the receiver C::Folder implements Folder<U>.
+    fn projected_impl_args(&self, projection: &'static crate::types::AssocTy, tr: &str, names: &[&str], types: &[Ty]) -> Option<(Vec<Ty>, Ty)> {
+        let Ty::Param(index) = projection.base else { return None };
+        let caller = &self.prog.sigs[self.root as usize].generics;
+        let mut candidates = caller.get(index as usize)?.1.iter().filter_map(|bound| {
+            let (head, given) = crate::ast_summary::bound_args(bound)?;
+            let owner = self.prog.assoc_bound_owner(&head, &projection.name)?;
+            let inputs = if head == owner { given } else { self.prog.inherited_bound_args(bound, &head, owner)? };
+            let params = self.prog.trait_parameters(owner);
+            if inputs.len() != params.len() { return None; }
+            let concrete = inputs.iter().map(|arg| {
+                self.caller_bound_input(arg, names, caller, types)
+            }).collect::<Option<Vec<_>>>()?;
+            let base = *types.get(index as usize)?;
+            let receiver = self.prog.unique_assoc_of_targs(base, owner, &concrete, &projection.name)?;
+            let params: Vec<_> = params.iter().map(String::as_str).collect();
+            let mut bounds = self.prog.assoc_bounds_of(owner, &projection.name)?.iter()
+                .filter_map(|b| crate::ast_summary::bound_args(b)).filter(|(name, _)| name == tr);
+            let (_, args) = bounds.next()?;
+            if bounds.next().is_some() { return None; }
+            let args = args.iter().map(|arg| {
+                self.prog.resolve_bound_g(arg, &params, Some(base)).ok().map(|t| self.prog.subst(t, &concrete))
+            }).collect::<Option<Vec<_>>>()?;
+            Some((args, receiver))
+        });
+        let value = candidates.next()?;
+        candidates.all(|v| v == value).then_some(value)
     }
 
     /// A parameter only another one's bound names, `fn layer_has_plf<L, S>(_: &L) where L: Layer<S>` called with the
@@ -20591,11 +20646,20 @@ impl Cx<'_> {
         for b in self.declared_type_bounds(receiver)? {
             let head = b.split('<').next().unwrap_or(b).trim();
             // (only a trait whose associated types have bounds of their own: those choose the methods)
-            if !self.prog.has_assoc_bounds(head) {
+            let direct = self.prog.has_assoc_bounds(head);
+            if !direct && !self.prog.trait_supers.contains_key(head) {
                 continue;
             }
-            let Some((_, methods)) = self.trait_for_assoc_bound(head) else { continue };
-            let Some(d) = methods.iter().copied().find(|&d| self.prog.names[d as usize].path_tail() == Some(m.as_str())) else { continue };
+            let named = |&d: &u32| self.prog.names[d as usize].path_tail() == Some(m.as_str());
+            let direct_method = direct.then(|| self.trait_for_assoc_bound(head)).flatten()
+                .and_then(|(_, methods)| methods.iter().copied().find(named));
+            let Some(d) = direct_method.or_else(|| {
+                if !self.prog.trait_supers.contains_key(head) { return None; }
+                let mut methods = self.prog.dyn_methods(head).into_iter().filter(named);
+                let d = methods.next()?;
+                let owner = self.prog.sigs[d as usize].trait_of.as_deref()?;
+                (methods.next().is_none() && self.prog.has_assoc_bounds(owner)).then_some(d)
+            }) else { continue };
             let ds = &self.prog.sigs[d as usize];
             if ds.generics.first().is_none_or(|g| g.0 != "Self") {
                 continue;
