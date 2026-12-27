@@ -1322,7 +1322,9 @@ impl Cx<'_> {
                 .chain(self.prog.index.get("Box::default").copied())
                 .find(|&id| {
                     let sig = &self.prog.sigs[id as usize];
-                    sig.self_ty == Some(t) && !sig.is_generic() && sig.params.is_empty() && sig.ret == t
+                    // (its impl of Default, not another trait's `default`, `impl Other for Box<dyn Shape>`)
+                    (sig.trait_of.as_deref() == Some("Default") || sig.impl_trait.as_deref() == Some("Default"))
+                        && sig.self_ty == Some(t) && !sig.is_generic() && sig.params.is_empty() && sig.ret == t
                 });
             if let Some(id) = own {
                 let sig = self.prog.sigs[id as usize].clone();

@@ -314,6 +314,22 @@ impl Cx<'_> {
         None
     }
 
+    /// The program's impl of Debug / Display for a Box of its own type or object (`impl Debug for Box<dyn Shape>`):
+    /// its fmt, which takes the Box by reference, as the glue's x is. Selected before the Box's contents are
+    fn box_fmt(&self, ty: Ty, debug: bool) -> Option<u32> {
+        let Ty::Box(_) = ty else { return None };
+        let tr = if debug { "Debug" } else { "Display" };
+        if self.prog.prim_impls.is_empty() || !self.prog.prim_impls.contains(&(ty, tr.to_string())) {
+            return None;
+        }
+        let keys = [format!("Box::<{tr}>::fmt"), "Box::fmt".to_string()];
+        keys.iter().flat_map(|k| self.prog.overloads.get(k).into_iter().flatten().chain(self.prog.index.get(k)).copied()).find(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.self_ty == Some(ty) && !sig.is_generic()
+                && sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr))
+        })
+    }
+
     // A concrete impl for &X receives &&X. Select it before
     // forwarding formatting through the reference to X.
     fn reference_fmt(&self, ty: Ty, debug: bool) -> Option<u32> {
@@ -333,6 +349,7 @@ impl Cx<'_> {
             Ty::Never => true,
             Ty::Unit => debug,
             Ty::Ref(..) if self.reference_fmt(t, debug).is_some() => true,
+            Ty::Box(_) if self.box_fmt(t, debug).is_some() => true,
             Ty::Ref(_, i) | Ty::Box(i) => self.fmt_ok(*i, debug),
             Ty::Array(e, _) | Ty::Slice(e) => debug && self.fmt_ok(*e, debug),
             Ty::Dyn(s) => self.dyn_has_fmt(s, debug) || (debug && self.prog.dyn_any_debug(s)),
@@ -452,6 +469,7 @@ impl Cx<'_> {
             {
                 None
             }
+            Ty::Box(_) if self.box_fmt(t, true).is_some() => None,
             Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.debug_lacking(*i, outer, depth + 1),
             Ty::Struct(sid) => {
                 let p = self.prog;
@@ -1116,7 +1134,9 @@ impl Cx<'_> {
                         dv = self.load_pointer_word(dv, 0);
                         dt = *i;
                     }
-                    if let Ty::Ref(_, Ty::Dyn(s)) | Ty::Box(Ty::Dyn(s)) = dt {
+                    if let Ty::Ref(_, Ty::Dyn(s)) | Ty::Box(Ty::Dyn(s)) = dt
+                        && self.box_fmt(dt, *debug).is_none()
+                    {
                         if *debug && self.prog.dyn_any_debug(s) {
                             let l = self.str_const("Any { .. }");
                             self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
@@ -1468,7 +1488,7 @@ impl Cx<'_> {
         let span = SP;
         let str_ref = Ty::Ref(false, intern(Ty::Str));
         let me = if debug { "__exr_debug" } else { "__exr_display" };
-        if let Some(id) = self.reference_fmt(t, debug) {
+        if let Some(id) = self.reference_fmt(t, debug).or_else(|| self.box_fmt(t, debug)) {
             self.call_dyn_impl_fmt(id, x, f)?;
             self.b.ins().return_(&[]);
             return Ok(());

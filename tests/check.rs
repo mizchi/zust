@@ -25564,6 +25564,48 @@ struct Scene { shapes: Vec<Box<dyn Shape>>, main: Box<dyn Shape>, opt: Option<Bo
 fn main() { let s = Scene { shapes: vec![Box::new(Sq(2.0))], main: Box::new(Sq(1.0)), opt: None }; let c = s.clone(); println!("{} {}", c.shapes[0].area(), c.main.area()); }
 "#, r#"4 1
 "#),
+        (r#"use std::fmt;
+trait T { fn go(&self); }
+impl fmt::Debug for Box<Box<dyn T>> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "bb") } }
+struct A;
+impl T for A { fn go(&self) {} }
+#[derive(Debug)]
+struct S { field: Box<Box<dyn T>> }
+fn main() { let s = S { field: Box::new(Box::new(A)) }; s.field.go(); println!("{:?}", s); }
+"#, "S { field: bb }\n"),
+        (r#"trait T { fn go(&self) -> u8; }
+trait Other { fn default() -> Self; }
+struct A(u8);
+impl T for A { fn go(&self) -> u8 { self.0 } }
+impl Other for Box<dyn T> { fn default() -> Self { Box::new(A(1)) } }
+impl Default for Box<dyn T> { fn default() -> Self { Box::new(A(2)) } }
+#[derive(Default)]
+struct S { t: Box<dyn T> }
+fn main() { println!("{}", S::default().t.go()); }
+"#, "2\n"),
+        (r#"use std::fmt;
+trait Shape { fn area(&self) -> f64; }
+impl fmt::Debug for Box<dyn Shape> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "Shape({})", self.area()) } }
+impl fmt::Display for Box<dyn Shape> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "area {}", self.area()) } }
+struct Sq(f64);
+impl Shape for Sq { fn area(&self) -> f64 { self.0 * self.0 } }
+#[derive(Debug)]
+struct Scene { main: Box<dyn Shape>, all: Vec<Box<dyn Shape>>, opt: Option<Box<dyn Shape>>, deep: Box<Box<dyn Shape>> }
+fn main() {
+    let s = Scene { main: Box::new(Sq(2.0)), all: vec![Box::new(Sq(1.0)), Box::new(Sq(3.0))], opt: None, deep: Box::new(Box::new(Sq(5.0))) };
+    println!("{:?}", s);
+    println!("{} {:?} {:?}", s.main, s.all, Some(&s.main));
+    let b: Box<i32> = Box::new(5); println!("{:?} {}", b, b);
+}
+"#, "Scene { main: Shape(4), all: [Shape(1), Shape(9)], opt: None, deep: Shape(25) }\narea 4 [Shape(1), Shape(9)] Some(Shape(4))\n5 5\n"),
+        (r#"use std::fmt;
+struct Q(u8);
+impl fmt::Debug for Box<Q> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "bq{}", self.0) } }
+impl fmt::Display for Box<Q> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "dq{}", self.0) } }
+#[derive(Debug)]
+struct S { a: Box<Q>, b: Vec<Box<Q>>, c: Box<Box<Q>> }
+fn main() { let s = S { a: Box::new(Q(1)), b: vec![Box::new(Q(2))], c: Box::new(Box::new(Q(3))) }; println!("{:?} {:?} {}", s, s.a, s.a); }
+"#, "S { a: bq1, b: [bq2], c: bq3 } bq1 dq1\n"),
         (r#"#[repr(transparent)]
 pub struct BStr { bytes: [u8] }
 impl BStr {
@@ -25585,6 +25627,7 @@ fn main() {
         let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
         assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
         let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
         assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
     }
     std::fs::remove_dir_all(&dir).ok();
@@ -25695,5 +25738,35 @@ fn main() {}
         let errors = check(bad);
         assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == (line, col), "{bad}\n{errors:?}");
         assert!(errors[0].msg.contains(&format!("cannot move out of a shared reference: `{ty}` does not implement `Copy` (E0507)")), "{bad}\n{errors:?}");
+    }
+    // (a field of a borrowed object, where the program's impl for the object is for the `'static` ones alone: rustc's
+    // borrow check of the derived impl, at the field, 5:23; none where the impl or the object is for any lifetime)
+    let debug = "impl fmt::Debug for dyn T { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"<{}>\", self.go()) } }";
+    let debug_any = "impl<'z> fmt::Debug for dyn T + 'z { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, \"<{}>\", self.go()) } }";
+    let peq = "impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.go() == o.go() } }";
+    let hash = "impl Hash for dyn T { fn hash<H: Hasher>(&self, h: &mut H) { self.go().hash(h) } }";
+    let ord = "impl PartialOrd for dyn T { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { self.go().partial_cmp(&o.go()) } }";
+    for (derive, imp, ty, msg) in [
+        ("Debug", debug.to_string(), "&'a dyn T", "lifetime may not live long enough"),
+        ("Debug", debug.to_string(), "&'a mut dyn T", "lifetime may not live long enough"),
+        ("Debug", debug.to_string(), "Option<&'a dyn T>", "lifetime may not live long enough"),
+        ("Debug", debug.to_string(), "Vec<&'a dyn T>", "lifetime may not live long enough"),
+        ("Debug", debug.to_string(), "Box<dyn T + 'a>", "lifetime may not live long enough"),
+        ("Debug", debug.to_string(), "&'a &'a dyn T", "lifetime may not live long enough"),
+        ("Debug", debug.to_string(), "&'a (dyn T + 'static)", ""),
+        ("Debug", debug_any.to_string(), "&'a dyn T", ""),
+        ("Debug", debug.replace("dyn T {", "dyn T + '_ {"), "&'a dyn T", ""),
+        ("PartialEq", peq.to_string(), "&'a dyn T", "lifetime may not live long enough"),
+        ("PartialEq, PartialOrd", format!("{peq} {ord}"), "&'a dyn T", "lifetime may not live long enough"),
+        ("Hash", hash.to_string(), "&'a dyn T", "borrowed data escapes outside of method (E0521)"),
+    ] {
+        let src = format!("use std::fmt; use std::hash::{{Hash, Hasher}}; use std::cmp::Ordering;\ntrait T {{ fn go(&self) -> u8; }}\n{imp}\n#[derive({derive})]\nstruct S<'a> {{ x: u8, t: {ty} }}\nimpl T for u8 {{ fn go(&self) -> u8 {{ *self }} }}\nfn main() {{}}\n");
+        let errors = check(&src);
+        if msg.is_empty() {
+            assert!(errors.is_empty(), "{src}\n{errors:?}");
+        } else {
+            assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == (5, 23), "{src}\n{errors:?}");
+            assert!(errors[0].msg.contains(msg), "{src}\n{errors:?}");
+        }
     }
 }
