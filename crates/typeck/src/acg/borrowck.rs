@@ -5287,7 +5287,7 @@ impl Cx<'_> {
 
     /// t holds u values, through references too (ty_holds, which does not follow them): a reference to a place that
     /// holds them, `Pin<&mut State>` of `State { error: Option<E> }`
-    fn ty_reaches(&self, t: Ty, u: Ty, depth: u32, seen: &mut [(u32, u32); 32]) -> bool {
+    fn ty_reaches(&self, t: Ty, u: Ty, depth: u32, seen: &mut HashMap<u32, u32>) -> bool {
         if t == u {
             return true;
         }
@@ -5300,11 +5300,11 @@ impl Cx<'_> {
                 // Many fields and variants lead to the same type. Revisiting
                 // it at equal or greater depth can't reveal another path to u.
                 // A shorter path still needs the full remaining depth budget.
-                // A collision only evicts an entry, and the table is local to
-                // this search since a successful walk may return early.
-                let slot = &mut seen[sid as usize % 32];
-                if slot.0 == sid && slot.1 <= depth { return false; }
-                *slot = (sid, depth);
+                // Large enums can have hundreds of reachable node types.
+                // Keep all of them so collisions never evict a visited subtree.
+                let best = seen.entry(sid).or_insert(u32::MAX);
+                if *best <= depth { return false; }
+                *best = depth;
                 let st = &self.prog.structs[sid as usize];
                 if st.args.iter().any(|&a| self.ty_reaches(a, u, depth + 1, seen)) {
                     return true;
@@ -10757,12 +10757,14 @@ impl Cx<'_> {
         }
         // (one mask for each copied type: it depends on the type and the loans only)
         let mut by_ty = Vec::new();
+        let mut seen = HashMap::default();
         for &(c, u, kind) in &bk.copy_out {
             let i = match by_ty.iter().position(|&key| key == (u, kind)) {
                 Some(i) => i,
                 None => {
                     // (by the loan's place type: many loans have one, and the walk of a struct's fields is long;
                     // ty_reaches follows what ty_holds does, and references too)
+                    seen.clear();
                     let mut holds: HashMap<Ty, bool> = HashMap::default();
                     let m: Vec<bool> = bk.loans.iter().map(|lo| {
                         let t = bk.locals.get(lo.place.local as usize).map(|l| l.ty);
@@ -10773,7 +10775,14 @@ impl Cx<'_> {
                             // pointee: `error.take()` of tower's projection `error: &mut Option<BoxError>`, made from
                             // `state.as_mut().project()` with `state: Pin<&mut State>`, holds what state holds)
                             BorrowedContents::Dereference => {
-                                !matches!(u, Ty::Ref(_, p) if *p == t) && *holds.entry(t).or_insert_with(|| self.ty_reaches(t, u, 0, &mut [(0, u32::MAX); 32]))
+                                !matches!(u, Ty::Ref(_, p) if *p == t) && *holds.entry(t).or_insert_with(|| {
+                                    // A miss explored every reachable subtree and
+                                    // can be reused for other roots seeking this u.
+                                    // A hit can leave unfinished paths on the stack.
+                                    let hit = self.ty_reaches(t, u, 0, &mut seen);
+                                    if hit { seen.clear(); }
+                                    hit
+                                })
                             }
                             BorrowedContents::Pin => lo.mutable && t == u,
                         })
