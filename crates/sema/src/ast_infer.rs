@@ -9394,6 +9394,16 @@ impl Inf<'_> {
             if callee.is_none() && n >= 2 && p.segs[n - 2].name == "Box" && avs.len() == 1 {
                 let arg = avs[0];
                 match p.segs[n - 1].name.as_str() {
+                    "clone" if !self.prog.struct_index.contains_key("Box") && p.segs[n - 1].args.is_empty() => {
+                        if let Some((bx, _)) = self.box_parts(arg) {
+                            return bx;
+                        }
+                        let inner = self.var();
+                        let bx = self.with(Shape::Bx(inner));
+                        let want = self.with(Shape::Ref(false, bx));
+                        self.unify(arg, want);
+                        return bx;
+                    }
                     "new" => {
                         // (`Box::<u8>::new(1)`: the turbofish's type is the value's, its literal's too)
                         if let Some(GArg::Ty(t)) = p.segs[n - 2].args.first() {
@@ -10341,19 +10351,17 @@ impl Inf<'_> {
         None
     }
 
-    /// The variable of a `Box<str>` that r is, also behind references
-    fn box_str_of(&mut self, r: u32) -> Option<u32> {
+    /// Keep both variables across method lookup. Autoderef alone
+    /// would infer the inner value for a clone of the box.
+    fn box_parts(&mut self, r: u32) -> Option<(u32, u32)> {
         let mut x = self.find(r);
         for _ in 0..8 {
             match self.shape[x as usize] {
                 Some(Shape::Ref(_, i)) => x = self.find(i),
-                Some(Shape::Bx(i)) => {
-                    let i = self.find(i);
-                    return matches!(self.shape[i as usize], Some(Shape::Known(Ty::Str))).then_some(x);
-                }
+                Some(Shape::Bx(i)) => return Some((x, i)),
                 Some(Shape::Known(t)) => {
-                    let t = Self::strip_refs_ty(t);
-                    return matches!(t, Ty::Box(Ty::Str)).then(|| self.known(t));
+                    let bx @ Ty::Box(inner) = Self::strip_refs_ty(t) else { return None };
+                    return Some((self.known(bx), self.known(*inner)));
                 }
                 _ => return None,
             }
@@ -10361,24 +10369,18 @@ impl Inf<'_> {
         None
     }
 
+    /// The variable of a `Box<str>` that r is, also behind references
+    fn box_str_of(&mut self, r: u32) -> Option<u32> {
+        let (bx, inner) = self.box_parts(r)?;
+        let inner = self.find(inner);
+        matches!(self.shape[inner as usize], Some(Shape::Known(Ty::Str))).then_some(bx)
+    }
+
     /// The `Box<[T]>` that r is, also behind references
     fn box_slice_of(&mut self, r: u32) -> Option<u32> {
-        let mut x = self.find(r);
-        for _ in 0..8 {
-            match self.shape[x as usize] {
-                Some(Shape::Ref(_, i)) => x = self.find(i),
-                Some(Shape::Bx(i)) => {
-                    let i = self.find(i);
-                    return matches!(self.shape[i as usize], Some(Shape::Slc(_)) | Some(Shape::Known(Ty::Slice(_)))).then_some(x);
-                }
-                Some(Shape::Known(t)) => {
-                    let t = Self::strip_refs_ty(t);
-                    return matches!(t, Ty::Box(Ty::Slice(_))).then(|| self.known(t));
-                }
-                _ => return None,
-            }
-        }
-        None
+        let (bx, inner) = self.box_parts(r)?;
+        let inner = self.find(inner);
+        matches!(self.shape[inner as usize], Some(Shape::Slc(_) | Shape::Known(Ty::Slice(_)))).then_some(bx)
     }
 
     /// A method n with `self` of an impl for `Box<dyn tr>` (`impl MyTrait for Box<dyn O>`), where the receiver r is
@@ -12431,9 +12433,16 @@ impl Inf<'_> {
         if n == "into_boxed_bytes" && args.is_empty() && self.box_str_of(r).is_some() {
             return self.known(Ty::Box(intern(Ty::Slice(intern(Ty::U8)))));
         }
-        // (std's `AsRef<T>` / `AsMut<T>` of a `Box<T>`: the str in the box)
-        if args.is_empty() && matches!(n, "as_ref" | "as_mut") && self.box_str_of(r).is_some() {
-            return self.known(Ty::Ref(n == "as_mut", intern(Ty::Str)));
+        if args.is_empty() && tf.is_empty() && self.named_trait.is_none()
+            && matches!(n, "clone" | "as_ref" | "as_mut")
+            && let Some((bx, inner)) = self.box_parts(r)
+        {
+            if n != "clone" {
+                return self.with(Shape::Ref(n == "as_mut", inner));
+            }
+            if !self.not_clone(inner, 0) && !self.resolve(inner).is_some_and(|ty| self.prog.lacks_clone_trait(ty)) {
+                return bx;
+            }
         }
         // (a scalar method's name on a struct without it that derefs (`self.as_bytes()` with `self: &Box<str>` and the
         // program's `impl<T: ?Sized> Deref for Box<T>`, allocator-api2's): the target's, as the deref steps below take

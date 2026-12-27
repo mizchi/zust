@@ -596,6 +596,13 @@ impl Cx<'_> {
             // the method called)
             // (a method: an associated `fn clone() -> S` is not called by `r.clone()`)
             let user_clone = |sid: u32| self.prog.trait_clone_fns && self.prog.default_method(sid, "clone").is_some_and(|d| self.prog.sigs[d as usize].has_self);
+            if let Ty::Box(inner @ Ty::Struct(sid)) = pt
+                && self.prog.lacks_clone_trait(*inner)
+                && self.prog.method(*sid, "clone").is_some()
+                && self.prog.boxed_clone_impl(pt).is_none()
+            {
+                return Ok(None);
+            }
             // A box can use Clone only when its payload supports it. Leave
             // user-defined methods to ordinary trait and autoderef lookup.
             if let Ty::Box(payload) = pt
@@ -821,6 +828,10 @@ impl Cx<'_> {
             return Ok(());
         }
         let explicit = match t {
+            // Cloning a field uses its Clone implementation. An
+            // inherent method of the same name can return another type.
+            Ty::Struct(sid) if self.prog.derived.get(&self.prog.base_of(sid))
+                .is_some_and(|traits| traits.iter().any(|name| name == "Clone")) => None,
             Ty::Struct(sid) => self.prog.method(sid, "clone"),
             Ty::Box(_) => self.prog.boxed_clone_impl(t),
             _ => None,

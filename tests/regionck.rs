@@ -10109,8 +10109,20 @@ fn part99_returned_borrows_through_overloaded_derefs() {
     // rustc 1.97 at lines 10, 13, 16 and 19); through a reference parameter it does not)
     errors_at("use std::ops::Deref;\npub struct W(u8);\nimpl Deref for W {\n    type Target = u8;\n    fn deref(&self) -> &u8 {\n        &self.0\n    }\n}\npub fn a(w: W) -> &'static u8 {\n    &*w\n}\npub fn b(w: W) -> &'static u8 {\n    return &*w;\n}\npub fn c(w: W) -> Option<&'static u8> {\n    Some(&*w)\n}\npub fn d(w: std::rc::Rc<u8>) -> &'static u8 {\n    &*w\n}\npub fn e<'a>(w: &'a W) -> &'a u8 {\n    &**w\n}\npub fn f(w: W) -> &'static u8 {\n    &(*w)\n}\nfn main() {}\n", &[(10, "function parameter `w` (E0515)"), (13, "function parameter `w` (E0515)"), (16, "function parameter `w` (E0515)"), (19, "function parameter `w` (E0515)"), (25, "function parameter `w` (E0515)")], "derefs");
     // (a temporary Box's content reached through its `as_ref`, and a local Vec's element through `first`, are still
-    // the temporary's and the local's (E0515, rustc 1.97 at lines 3 and 8); through a reference parameter it is not)
-    errors_at("pub fn b() -> &'static u8 {\n    let r = &*Box::new(1u8).as_ref();\n    r\n}\npub fn c() -> &'static u8 {\n    let v = vec![1u8];\n    let r = &*v.first().unwrap();\n    r\n}\npub fn d<'a>(v: &'a Vec<u8>) -> &'a u8 {\n    let r = &*v.first().unwrap();\n    r\n}\nfn main() {}\n", &[(3, "cannot return reference to temporary value"), (8, "`v` is dropped")], "owners");
+    // the temporary's and the local's (E0515, rustc 1.101 at lines 3 and 8); through a reference parameter it is not)
+    errors_at("pub fn b() -> &'static u8 {\n    let r = &*Box::new(1u8).as_ref();\n    r\n}\npub fn c() -> &'static u8 {\n    let v = vec![1u8];\n    let r = &*v.first().unwrap();\n    r\n}\npub fn d<'a>(v: &'a Vec<u8>) -> &'a u8 {\n    let r = &*v.first().unwrap();\n    r\n}\nfn main() {}\n", &[(3, "cannot return value referencing temporary value (E0515)"), (8, "`v` is dropped")], "owners");
+}
+
+#[test]
+fn references_to_box_contents_stay_tied_to_the_owner() {
+    let d = check(r#"fn temporary() -> &'static i32 { Box::new(42).as_ref() }
+fn owned(x: Box<u8>) -> &'static u8 { x.as_ref() }
+fn owned_mut(mut x: Box<u8>) -> &'static mut u8 { x.as_mut() }
+fn borrowed(x: &Box<u8>) -> &u8 { x.as_ref() }
+fn borrowed_mut(x: &mut Box<u8>) -> &mut u8 { x.as_mut() }
+fn main() {}"#);
+    assert_eq!(d.iter().map(|(line, _)| *line).collect::<Vec<_>>(), [1, 2, 3], "{d:?}");
+    assert!(d.iter().all(|(_, msg)| msg.contains("E0515")), "{d:?}");
 }
 
 #[test]

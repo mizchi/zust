@@ -5963,14 +5963,25 @@ impl Cx<'_> {
             while let Some(Ty::Ref(_, i)) = t {
                 t = Some(*i);
             }
-            if let Some(Ty::Box(inner)) = t {
+            if let Some(bx @ Ty::Box(inner)) = t {
                 let (v, mut vt) = self.read_no_move(recv)?;
                 let Some(mut v) = v else { return Ok((None, Ty::Never)) };
+                let mutable = method == "as_mut";
+                let result = Ty::Ref(mutable, inner);
+                // The reference borrows the box, even when the receiver
+                // is a temporary that will die at the next semicolon.
+                if vt == bx && !is_place_expr(recv) {
+                    self.bk_builtin_temp_borrow(e, recv, bx);
+                    self.rg_autoref_result(e, recv, bx, result, true);
+                } else {
+                    self.bk_builtin_recv(e, recv, mutable, true);
+                    self.rg_builtin(e, recv, result);
+                }
                 while let Ty::Ref(_, i) = vt {
                     v = if i.is_fat() { v } else { self.load_pointer_word(v, 0) };
                     vt = *i;
                 }
-                return Ok((Some(v), Ty::Ref(method == "as_mut", inner)));
+                return Ok((Some(v), result));
             }
         }
         // prelude の `v.__push_auto(x)` (partition など): x が `&T` で v が `Vec<T>` なら `*x` を push
@@ -23041,8 +23052,26 @@ impl Cx<'_> {
             "to_owned" if rest.is_empty() => "ToOwned",
             _ => return None,
         };
-        if p.global || !self.prog.struct_index.contains_key(ty.name.as_str()) || self.callee(func).is_some() || self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some() {
+        let boxed = ty.name == "Box" && tr == "Clone" && rest.is_empty() && m.args.is_empty()
+            && !self.prog.struct_index.contains_key("Box") && !self.prog.user_traits.contains("Clone")
+            && matches!(self.peek(first), Some(Ty::Ref(_, Ty::Box(inner))) if !self.prog.lacks_clone_trait(**inner));
+        if p.global || !(boxed || self.prog.struct_index.contains_key(ty.name.as_str()))
+            || self.callee(func).is_some() || self.prog.fn_by_p(&PPath::of(p), self.self_sid).is_some()
+        {
             return None;
+        }
+        if boxed {
+            if !ty.args.is_empty() {
+                let owner = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![ty.clone()], pos: p.pos });
+                let Some(Ty::Ref(_, actual)) = self.peek(first) else { return None };
+                if self.parse_ty(&owner).ok() != Some(*actual) { return None; }
+            }
+            // The omitted payload type is that of the argument.
+            let mut path = p.clone();
+            path.segs[0].name = "Clone".to_string();
+            path.segs[0].text = "Clone".to_string();
+            path.segs[0].args.clear();
+            return Some(Expr::Call(Box::new(Expr::Path(None, path)), vec![first.clone()]));
         }
         let q = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![ty.clone()], pos: p.pos });
         // Type::eq does not specify a trait argument. A unique heterogeneous
