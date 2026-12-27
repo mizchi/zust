@@ -27694,3 +27694,27 @@ fn recursive_variance_propagates_through_all_rotated_lifetime_slots() {
     );
     one_error(&source, 3);
 }
+
+#[test]
+fn copied_field_callback_cannot_extend_a_borrow_of_the_field() {
+    let src = r#"
+        #[derive(Clone, Copy)]
+        struct Builder<'a>(&'a u32);
+        struct Node<'a>(&'a u32);
+        impl<'a> Builder<'a> { fn get(&self) -> Node<'a> { Node(self.0) } }
+        struct Parser<'a> { ast: Builder<'a>, index: u32 }
+        impl<'a> Parser<'a> {
+            fn advance(&mut self) { self.index += 1; }
+            fn parse(&mut self) -> u32 {
+                let child = true.then(|| self.ast.get());
+                self.advance();
+                *child.unwrap().0
+            }
+        }
+        fn main() {}
+    "#;
+    assert_eq!(check(src), vec![]);
+    let borrowed = src.replace("-> Node<'a>", "-> Node<'_>");
+    let ds = check(&borrowed);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("borrowed")), "{ds:?}");
+}
