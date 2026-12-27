@@ -13597,7 +13597,7 @@ impl Program {
         }
         // Collect possible alias names once. Lexical resolution below
         // determines whether these are actual imports at the call site.
-        for (i, _) in source.match_indices("as") {
+        for (i, _) in crate::lexer::match_indices_mm(source, "as") {
             let rest = &source[i + 2..];
             if rest.starts_with(char::is_whitespace) {
                 let alias = rest.trim_start().split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
@@ -34696,7 +34696,7 @@ mod subst_tests {
 fn renamed_in(src: &str, word: &str) -> bool {
     let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let b = src.as_bytes();
-    src.match_indices(word).any(|(i, _)| {
+    crate::lexer::match_indices_mm(src, word).any(|(i, _)| {
         if i > 0 && id(b[i - 1]) {
             return false;
         }
@@ -34715,7 +34715,7 @@ fn renamed_in(src: &str, word: &str) -> bool {
 /// invoked (`{ use crate::a::A; $e.foo() }`)
 fn macro_bodies_name(src: &str, word: &str) -> bool {
     let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    src.match_indices("macro_rules!").any(|(at, _)| {
+    crate::lexer::match_indices_mm(src, "macro_rules!").any(|(at, _)| {
         let rest = &src.as_bytes()[at..];
         let Some(open) = rest.iter().position(|&c| matches!(c, b'{' | b'(' | b'[')) else { return false };
         let mut depth = 0i32;

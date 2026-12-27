@@ -5099,7 +5099,7 @@ fn rename_shadowed_macros(text: &str, origins: &mut ExpansionOrigins, original: 
         }
     }
     // (name -> the tokens of its definitions' names, in order; exported: a local definition is `#[macro_export]`)
-    let dependency_start = text.find(DEP_MACROS_MARKER).unwrap_or(text.len());
+    let dependency_start = memchr::memmem::find(text.as_bytes(), DEP_MACROS_MARKER.as_bytes()).unwrap_or(text.len());
     let mut defs: HashMap<&[u8], (Vec<usize>, bool)> = HashMap::default();
     let mut exported_builtin = Vec::new();
     for i in 0..toks.len().saturating_sub(3) {
@@ -6177,7 +6177,7 @@ fn pm_items(
     // (the items before the dependencies' macros, with the scope their uses add (pm::tail_uses): the macros' text,
     // which no round changes, is not read again each round)
     let diagnostic = |offset: usize, message: &str| origins.proc_diagnostic(source, text, offset, message);
-    let tail = text.find(DEP_MACROS_MARKER).and_then(|m| Some((m, crate::pm::tail_uses(&text[m..])?)));
+    let tail = memchr::memmem::find(text.as_bytes(), DEP_MACROS_MARKER.as_bytes()).and_then(|m| Some((m, crate::pm::tail_uses(&text[m..])?)));
     let preps = match &tail {
         Some((m, uses)) => {
             // The dependency marker starts with a newline. Keep complete
@@ -6774,7 +6774,7 @@ fn expand_joined(
     let error_lines = std::cell::OnceCell::new();
     let gated_macros = memchr::memmem::find(src.as_bytes(), b"allow_internal_").is_some();
     let mut text = rename_shadowed_macros(src, &mut origins, None, crate_module).unwrap_or_else(|| src.to_string());
-    if text.contains(EXPORTED_FRAGMENT) && let Some(at) = text.find(DEP_MACROS_MARKER) {
+    if text.contains(EXPORTED_FRAGMENT) && let Some(at) = memchr::memmem::find(text.as_bytes(), DEP_MACROS_MARKER.as_bytes()) {
         let mut dependencies = text.split_off(at);
         if transport_fragments(&mut dependencies, false) {
             OPAQUE_WRITTEN.with(|c| c.set(true));
@@ -6817,7 +6817,7 @@ fn expand_joined(
     let mut exported: Vec<String> = first.iter().filter(|&(_, &at)| at == usize::MAX).map(|(name, _)| name.clone()).collect();
     // (a dependency's macros, after the marker, are in scope from the top: `#[macro_use] extern crate x;` or a
     //  `use` brought them in, and the dependency was checked on its own)
-    if let Some(mpos) = text.find(DEP_MACROS_MARKER) {
+    if let Some(mpos) = memchr::memmem::find(text.as_bytes(), DEP_MACROS_MARKER.as_bytes()) {
         for d in first.values_mut() {
             if *d != usize::MAX && *d > mpos {
                 *d = usize::MAX;
@@ -7979,12 +7979,32 @@ pub enum ReexportedBuiltinMacro {
     Stringify,
 }
 
+// Most dependencies never re-export a built-in. Check for a possible
+// public import before tokenizing the whole dependency and pairing its
+// brackets. Let the token walker handle comments and grouped imports.
+fn may_export_builtin(bytes: &[u8]) -> bool {
+    memchr::memmem::find_iter(bytes, b"pub").any(|at| {
+        let tail = bytes[at + 3..].trim_ascii_start();
+        let Some(tail) = tail.strip_prefix(b"use") else { return tail.starts_with(b"/") };
+        let tail = tail.trim_ascii_start();
+        let tail = tail.strip_prefix(b"::").unwrap_or(tail).trim_ascii_start();
+        let Some(tail) = tail.strip_prefix(b"std").or_else(|| tail.strip_prefix(b"core")) else {
+            return matches!(tail.first(), Some(b'/' | b':'));
+        };
+        let tail = tail.trim_ascii_start();
+        let Some(tail) = tail.strip_prefix(b"::") else { return matches!(tail.first(), Some(b'/' | b':')) };
+        let tail = tail.trim_ascii_start();
+        matches!(tail.first(), Some(b'/' | b'{' | b'r'))
+            || [b"file".as_slice(), b"line", b"module_path", b"concat", b"stringify"].iter().any(|name| tail.starts_with(name))
+    })
+}
+
 /// Direct public imports of supported built-in macros through public modules.
 pub fn exported_builtin_macros(source: &str, crate_name: &str) -> Vec<(Vec<String>, ReexportedBuiltinMacro)> {
-    if !source.contains("use") || !["file", "line", "module_path", "concat", "stringify"].iter().any(|name| source.contains(name)) {
+    let bytes = source.as_bytes();
+    if !may_export_builtin(bytes) {
         return Vec::new();
     }
-    let bytes = source.as_bytes();
     let tokens = crate::lexer::tokenize_shared(bytes);
     let (close, _) = bracket_tables::<false>(bytes, &tokens);
     let token = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &source[a..b]);
@@ -11050,6 +11070,24 @@ fn nested() {
                 assert!(flat.contains(expected) || flat.contains(&format!("{binding}=({value})")), "{expected}: {flat}");
             }
         }
+    }
+
+    #[test]
+    fn builtin_reexports_handle_absolute_paths_groups_and_trivia() {
+        use ReexportedBuiltinMacro::*;
+        for (import, name, which) in [
+            ("pub use core::file;", "file", File),
+            ("pub use ::std::line as here;", "here", Line),
+            ("pub use :: core :: {module_path as path, fmt};", "path", ModulePath),
+            ("pub /* nested /* comment */ */ use std::concat;", "concat", Concat),
+            ("pub use // crate\n core::stringify as show;", "show", Stringify),
+            ("pub use std /* trivia */ :: file as src;", "src", File),
+            ("pub use std:: /* trivia */ line;", "line", Line),
+        ] {
+            let src = format!("pub mod api {{ {import} }}");
+            assert_eq!(exported_builtin_macros(&src, "lib"), vec![(vec!["lib".to_string(), "api".into(), name.into()], which)], "{src}");
+        }
+        assert!(!may_export_builtin(b"use std::file; pub use other::line; pub use core::fmt;"));
     }
 
     #[test]

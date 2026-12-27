@@ -766,7 +766,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                                 && matches!(&s[w[0].1..w[0].2], b"struct" | b"enum" | b"union" | b"fn" | b"const" | b"static" | b"type")
                         })
                         // (nor a `use` of a program path naming it, `use Mode::Reverse;` / `use self::m::Wrapping`)
-                        && !src.match_indices(&format!("::{name}")).any(|(i, _)| {
+                        && !crate::lexer::match_indices_mm(src, &format!("::{name}")).any(|(i, _)| {
                             let head = src[..i].rsplit(|c: char| c == ';' || c == '{' || c == '}').next().unwrap_or("");
                             let path = head.trim_start().strip_prefix("use ").unwrap_or("");
                             !path.is_empty() && !path.contains("num") && !path.contains("cmp")
@@ -985,7 +985,7 @@ fn bounded_type_param(src: &str, name: &str) -> bool {
     }
     let b = src.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    src.match_indices(name).any(|(i, _)| {
+    crate::lexer::match_indices_mm(src, name).any(|(i, _)| {
         let end = i + name.len();
         if i > 0 && word(b[i - 1]) || end < b.len() && word(b[end]) {
             return false;
@@ -1038,7 +1038,7 @@ fn names_own_type(s: &[u8], toks: &[(u8, usize, usize)], name: &str) -> bool {
 
 fn declares_type(src: &str, name: &str) -> bool {
     ["struct ", "enum ", "union "].iter().any(|kw| {
-        src.match_indices(&format!("{kw}{name}")).any(|(i, m)| {
+        crate::lexer::match_indices_mm(src, &format!("{kw}{name}")).any(|(i, m)| {
             let b = src.as_bytes();
             (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
                 && b.get(i + m.len()).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))

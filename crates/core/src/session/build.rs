@@ -7169,7 +7169,7 @@ impl Session {
                     let expanded = expanded.and_then(|expanded| {
                         let own = match expanded {
                             Some(mut result) => {
-                                if let Some(k) = result.find(marker) {
+                                if let Some(k) = memchr::memmem::find(result.as_bytes(), marker.as_bytes()) {
                                     result.truncate(k);
                                 }
                                 result
