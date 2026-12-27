@@ -142,6 +142,32 @@ impl<'a> Runner<'a> {
         Runner { g, r, target, host, out, release, compiler, script_workers: None, jobs, verbose, skip, done: BTreeMap::new(), running: BTreeMap::new(), script_libs: BTreeMap::new(), contents, ids: Default::default(), store: zust_core::store::Store::from_env(), time: false, stored: Default::default() }
     }
 
+    /// Start scripts with build dependencies early on a cold target.
+    /// Compile small host graphs first so scripts can execute while the
+    /// scheduler compiles the largest graph in the last available slot.
+    fn cold_script_order(&self, order: &[Node], jobs: usize) -> Vec<Node> {
+        let mut scripts: Vec<_> = order.iter().copied().filter(|n| self.g.pkgs[n.0].m.build.is_some()).collect();
+        let mut ranked: Vec<_> = scripts.iter().map(|&n| (n, self.host_closure(n).len())).collect();
+        ranked.sort_by_key(|&(_, size)| (size == 0, size));
+        let with_deps = ranked.partition_point(|&(_, size)| size != 0);
+        if with_deps > jobs && ranked[jobs - 1].1 < ranked[with_deps - 1].1 {
+            ranked[jobs - 1..with_deps].rotate_right(1);
+        }
+        // Each dependency inherits its earliest consumer's priority.
+        // Preserve dependency order within a priority so run() never
+        // has to start a later script synchronously to get its metadata.
+        let mut priority: BTreeMap<_, _> = ranked.iter().enumerate().map(|(i, &(n, _))| (n, i)).collect();
+        for &n in order.iter().rev() {
+            if let Some(&rank) = priority.get(&n) {
+                for (_, dep) in self.edges(n, DepKind::Normal) {
+                    priority.entry(dep).and_modify(|r| *r = rank.min(*r)).or_insert(rank);
+                }
+            }
+        }
+        scripts.sort_by_key(|n| priority[n]);
+        scripts
+    }
+
     /// Start independent build scripts while the next script is being
     /// compiled. Recursive requests for normal or host dependencies use
     /// run(), which waits for their metadata before returning.
@@ -150,6 +176,13 @@ impl<'a> Runner<'a> {
             return Ok(());
         }
         let jobs = self.jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)).max(1);
+        let cold;
+        let order = if self.compiler != Compiler::Rustc && !self.out.join("build").exists() {
+            cold = self.cold_script_order(order, jobs);
+            cold.as_slice()
+        } else {
+            order
+        };
         let (completed, ready) = std::sync::mpsc::channel();
         let mut result = (|| {
             for &node in order {
