@@ -265,6 +265,16 @@ policy!(#[policy(deny(rule))] POLICY);
     assert!(check.iter().all(|crate_check| crate_check.errors.is_empty()), "{check:?}");
     session.build_workspace(&crates, &target).unwrap();
     assert_eq!(run(&target.join("app"), &dir, 0).0, "3 #[deny(unused)] true deny\n");
+
+    // Both libraries now have wholly capped dependency graphs. The
+    // same session must still enforce the application's own lint level.
+    let mut crates = crates;
+    crates[0].cap_lints = true;
+    session.build_workspace(&crates, &target).unwrap();
+    assert_eq!(run(&target.join("app"), &dir, 0).0, "3 #[deny(unused)] true deny\n");
+    std::fs::write(dir.join("app.rs"), "#![deny(unused_parens)]\nfn main() { let x = (1); }\n").unwrap();
+    let error = session.build_workspace(&crates, &target).unwrap_err();
+    assert!(error.contains("app.rs:2:") && error.contains("unnecessary parentheses around assigned value"), "{error}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
