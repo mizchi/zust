@@ -16160,6 +16160,9 @@ impl Program {
         }
         match b {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_part(x, depth + 1, pick),
+            Expr::Match(subject, arms) if let Some(selected) = crate::ast_consteval::const_enum_match(self, subject, arms, None, depth + 1) => {
+                self.const_part(&selected?, depth + 1, pick)
+            }
             Expr::If(condition, yes, no) => {
                 if self.eval_t(condition, depth + 1, Some(It::BOOL))?.0 != 0 {
                     self.eval_block_with(yes, &mut vec![], depth + 1, None, false, None, |tail| {
@@ -16423,8 +16426,14 @@ impl Program {
         };
         let Ty::Struct(id) = ty else { return None };
         let definition = &self.structs[id as usize];
-        if definition.is_enum || (!definition.generics.is_empty() && definition.args.is_empty()) || self.has_param(ty) {
+        if (!definition.generics.is_empty() && definition.args.is_empty()) || self.has_param(ty) {
             return None;
+        }
+        // Keep a unit variant as a path. A record-producing const fn
+        // can match on it before its caller stores the record in an array.
+        if definition.is_enum {
+            let (owner, variant) = self.const_unit_variant_value(arg, depth + 1)?;
+            return Some(if owner == id { Ok(variant) } else { Err("mismatched enum argument type in constant call".into()) });
         }
         Some((|| {
             let value = self.const_record_value(arg, depth)?;
