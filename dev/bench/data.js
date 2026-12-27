@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798380373370,
+  "lastUpdate": 1798380384919,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -646784,6 +646784,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/edf94ad9526a6ba65b1d41d885c5852d3cef3951"
         },
         "date": 1798379089499,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "f736a44a73e4c02e0579b9eb9cb6a95d3db98e72",
+          "message": "Refresh dashboard measurements and compare native similarity-rs builds (#3045)",
+          "timestamp": "2026-12-27T22:34:36+09:00",
+          "tree_id": "ed3dd6845dc33c7b11e7cf9651037a17cb84d5ca",
+          "url": "https://github.com/mizchi/zust/commit/f736a44a73e4c02e0579b9eb9cb6a95d3db98e72"
+        },
+        "date": 1798380382984,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
