@@ -222,8 +222,11 @@ pub(crate) fn finish(out: &Path) {
         return;
     }
     let mut paths = input.paths;
-    paths.sort_unstable();
-    paths.dedup();
+    // Deduplicate identical observations by their exact filesystem
+    // spelling. Path::cmp would split shared prefixes into components
+    // for every comparison, and could merge two different spellings.
+    paths.sort_unstable_by(|(a, sa), (b, sb)| a.as_os_str().cmp(b.as_os_str()).then_with(|| sa.cmp(sb)));
+    paths.dedup_by(|(a, sa), (b, sb)| a.as_os_str() == b.as_os_str() && sa == sb);
     // Look at local work before registry inputs so edits miss early.
     let registry = crate::lock::cargo_home().join("registry");
     paths.sort_by_key(|(path, _)| path.starts_with(&registry));
@@ -249,6 +252,18 @@ pub(crate) fn finish(out: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_stamps_keep_distinct_path_spellings() {
+        let mut inputs = WorkspaceInputs::default();
+        let paths = ["dir/file", "dir/./file", "dir/file", "dir/file/", "dir//file"];
+        inputs.files.extend(paths.map(PathBuf::from));
+        assert!(inputs.normalize());
+        let stored = inputs.files.iter().map(|p| p.to_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(stored, ["dir/./file", "dir//file", "dir/file", "dir/file/"]);
+        inputs.env = vec![("FEATURE".into(), Some("a".into())), ("FEATURE".into(), None)];
+        assert!(!inputs.normalize());
+    }
 
     #[test]
     fn recorded_metadata_matches_std() {

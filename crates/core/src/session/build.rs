@@ -4553,8 +4553,10 @@ impl WorkspaceInputs {
     }
 
     pub fn normalize(&mut self) -> bool {
-        self.files.sort();
-        self.files.dedup();
+        // Stamp the exact path bytes. Repeatedly decomposing these
+        // paths into components is expensive in large workspaces.
+        self.files.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+        self.files.dedup_by(|a, b| a.as_os_str() == b.as_os_str());
         self.env.sort();
         self.env.dedup();
         // A variable read with two values changed during loading.
