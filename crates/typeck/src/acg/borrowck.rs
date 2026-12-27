@@ -1003,10 +1003,18 @@ fn copy_kind<const STRICT: bool>(prog: &Program, t: Ty, depth: u32) -> bool {
                 let copy = bs.iter().any(|b| prog.bound_implies(b, &["Copy"], false, 0));
                 return copy || sd.name.starts_with('<') && !prog.assoc_placeholder_closed(sid);
             }
-            if prog.closure_of_struct.contains_key(&prog.base_of(sid)) || prog.is_tuple(sid) {
+            let base = prog.base_of(sid);
+            if prog.closure_of_struct.contains_key(&base) {
+                // A mutable capture is stored as a raw pointer. Unlike a
+                // pointer captured by value, it makes both this closure and
+                // any closure that owns it non-Copy.
+                return sd.fields.iter().enumerate().all(|(i, f)| {
+                    !(matches!(f.1, Ty::Ptr(..)) && prog.ref_capture(sid, i) == Some(true)) && part(f.1)
+                });
+            }
+            if prog.is_tuple(sid) {
                 return sd.fields.iter().all(|f| part(f.1));
             }
-            let base = prog.base_of(sid);
             let has_copy = if STRICT {
                 // Derived Copy constrains every type argument. An explicit Copy impl
                 // may only cover some instances, and a custom Clone can run user code.
