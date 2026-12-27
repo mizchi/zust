@@ -113,6 +113,14 @@ EXTRA_KPIS = {
 }
 
 
+# Dashboard metric names and their columns in bench/kpi_track.py.
+KPI_METRICS = dict(
+    noop_build_M="noop_M", edit_build_M="edit_M", check_M="check_M", cache_KiB="cache_KiB", lsp_session_G="lsp_G",
+    traits_check_M="tr_check_M", traits_edit_M="tr_edit_M", crates_noop_M="cr_noop_M", crates_edit_M="cr_edit_M",
+    patterns_check_M="pt_check_M", patterns_edit_M="pt_edit_M", **{k: k for k in EXTRA_KPIS},
+)
+
+
 def kpi_rows():
     def num(v):
         try:
@@ -132,10 +140,7 @@ def kpi_rows():
             a = max((j for j in known if j < i), default=None)
             b = min((j for j in known if j > i), default=None)
             ts[i] = ts[b] if a is None else ts[a] if b is None else ts[a] + (ts[b] - ts[a]) * ((i - a) / (b - a))
-    cols = dict(noop_build_M="noop_M", edit_build_M="edit_M", check_M="check_M", cache_KiB="cache_KiB", lsp_session_G="lsp_G",
-                traits_check_M="tr_check_M", traits_edit_M="tr_edit_M", crates_noop_M="cr_noop_M", crates_edit_M="cr_edit_M",
-                patterns_check_M="pt_check_M", patterns_edit_M="pt_edit_M", ui_run="run", ui_check="check", ui_build="build", ui_cfail="cfail")
-    cols.update({k: k for k in EXTRA_KPIS})
+    cols = dict(KPI_METRICS, ui_run="run", ui_check="check", ui_build="build", ui_cfail="cfail")
     out = [dict(n=i, time=iso(ts[i]), time_estimated=est[i], commit=r["commit"], change=r["change"],
                 **{k: num(r[v]) for k, v in cols.items()}) for i, r in enumerate(rows)]
     # the log is in the order changes were measured, which parallel sessions make differ from commit time

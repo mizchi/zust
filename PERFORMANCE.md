@@ -107,7 +107,7 @@ cp target/profiled/bin/{zustc,zago,zust-analyzer} "$work/tree/target/release/"
     cd "$work/tree"
     unset CARGO_TARGET_DIR ZAGO
     mkdir -p out
-    python3 bench/rustc_ratio.py measure --reps 3 --out "$work/ratios.json"
+    python3 bench/rustc_ratio.py measure --reps 5 --out "$work/ratios.json"
     python3 bench/kpi_track.py profiled --dry-run \
         --only gen5000,traits,crates,patterns,lsp,line-edits,rw-errors,rw-derive,rw-async,rw-service
 )
@@ -117,19 +117,33 @@ git worktree remove "$work/tree"
 Keep the build variant, CPU allocation and baseline commit with each result.
 Compare instruction counts and disk usage separately from elapsed times.
 
-A local run on 2026-12-26 used Rust 1.101.0 on a Ryzen 7 7700 with the compiler
-sources of `2067440aa` and `--static-cli`. Each of the 147 timed paths beat its
-rustc or Cargo counterpart with three repetitions on four logical CPUs. The
-smallest lead was the service cold build (5.70 s vs 6.60 s, 1.16×), followed by
-the workspace cold build (5.53 s vs 6.66 s, 1.20×). The workspace check took
-18.3 ms vs 73.4 ms. The native crate survey built 300 of 300 with these tools.
+A local run on 2026-12-27 used Rust 1.101.0 on a Ryzen 7 7700 with
+`d08030e48` and `--static-cli`. All 147 timed paths beat their rustc or Cargo
+counterparts with five repetitions on four logical CPUs. The smallest lead was
+the service cold build (6.81 s vs 7.63 s, 1.12×). The workspace cold build took
+5.95 s vs 7.57 s (1.27×), and the workspace check took 19.5 ms vs 98.4 ms.
+The native crate survey built 300 of 300 with these tools.
 
-On the same host, compared with a standard release of `39b8953a0`, the 28
-instruction counts in `kpi_track.py` fell by factors of 5.38× or more. The
-gen5000 cache file shrank from 2015.0 to 282.1 KiB. The counts include the
-loader, so the CLI comparison also reflects the change in linkage. These
-figures describe this profiled build. The default release and CI dashboard
-continue to use the normal Cargo profile.
+The [local dashboard snapshot](site/dashboard/profiled.json) compares this
+build with a standard release of `39b8953a0`. Each of the 28 instruction counts
+fell by at least 5.65×. The gen5000 cache shrank from 2015.0 to 282.1 KiB.
+Counts include process startup and reflect the change in CLI linkage.
+The main CI table and history chart use standard release measurements.
+
+To refresh the local table, run the same `kpi_track.py` command above twice
+in the same benchmark worktree. Use the three standard release binaries from
+the baseline checkout first, then the three optimized binaries. Use the same
+CPU allocation, Cachegrind version and `ZUST_KPI_WORK` path for both runs.
+Save the outputs as `baseline.log` and `optimized.log`. From the repository root,
+supply the measured commits, date and host details. The command below uses
+the metadata from this run.
+
+```sh
+python3 scripts/retro/profiled.py --date 2026-12-27 \
+    --env 'Ryzen 7 7700 · Rust 1.101.0 · Valgrind 3.22.0' \
+    --baseline 39b8953a0 baseline.log --optimized d08030e48 optimized.log \
+    > profiled.json && mv profiled.json site/dashboard/
+```
 
 ## Against rustc, every week (real crates and apps included)
 
