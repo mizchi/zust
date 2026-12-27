@@ -2731,11 +2731,38 @@ pub struct WsReport {
     pub from_stamp: bool,
 }
 
+#[test]
+fn workspace_dependencies_resolve_in_declaration_order() {
+    let path = std::env::temp_dir().join(format!("zust-dependency-index-{}.txt", std::process::id()));
+    let order = |input: &str| {
+        std::fs::write(&path, input).unwrap();
+        let specs = read_workspace(&path).unwrap();
+        topo(&specs, &crate_indices(&specs))
+    };
+    let result = order("bin cli main.rs wrapper\nlib wrapper wrapper.rs extern=dep=tool\nlib tool lib.rs\nbin tool tool.rs tool");
+    assert_eq!(result.unwrap(), [2, 1, 0, 3]);
+    assert_eq!(order("bin cli main.rs missing").unwrap_err(), "crate `cli`: unknown dependency `missing`");
+    assert_eq!(order("lib a a.rs b\nlib b b.rs a").unwrap_err(), "dependency cycle at crate `a`");
+    let duplicate = order("bin one main.rs\nlib one lib.rs\nbin two main.rs one");
+    assert_eq!(duplicate.unwrap_err(), "crate `two`: dependency `one` is not a lib");
+    std::fs::remove_file(path).unwrap();
+}
+
+// Resolve edges once, keeping the first match just as a linear search does.
+// A workspace may contain a binary and a library sharing a package name.
+fn crate_indices(crates: &[CrateSpec]) -> FxMap<&str, usize> {
+    let mut indices = FxMap::default();
+    for (i, c) in crates.iter().enumerate() {
+        indices.entry(c.name.as_str()).or_insert(i);
+    }
+    indices
+}
+
 /// Sorts in dependency order (what is depended on comes first)
-fn topo(crates: &[CrateSpec]) -> R<Vec<usize>> {
+fn topo(crates: &[CrateSpec], indices: &FxMap<&str, usize>) -> R<Vec<usize>> {
     let mut order: Vec<usize> = vec![];
     let mut state = vec![0u8; crates.len()];
-    fn visit(i: usize, crates: &[CrateSpec], state: &mut Vec<u8>, order: &mut Vec<usize>) -> R<()> {
+    fn visit(i: usize, crates: &[CrateSpec], indices: &FxMap<&str, usize>, state: &mut Vec<u8>, order: &mut Vec<usize>) -> R<()> {
         if state[i] == 2 {
             return Ok(());
         }
@@ -2744,11 +2771,11 @@ fn topo(crates: &[CrateSpec]) -> R<Vec<usize>> {
         }
         state[i] = 1;
         for d in &crates[i].deps {
-            let j = crates.iter().position(|c| &c.name == d).ok_or(format!("crate `{}`: unknown dependency `{d}`", crates[i].name))?;
+            let &j = indices.get(d.as_str()).ok_or_else(|| format!("crate `{}`: unknown dependency `{d}`", crates[i].name))?;
             if !crates[j].lib {
                 return Err(format!("crate `{}`: dependency `{d}` is not a lib", crates[i].name));
             }
-            visit(j, crates, state, order)?;
+            visit(j, crates, indices, state, order)?;
         }
         // (an alias names a dependency, and is a name: the flattening of the modules reads `crate:alias=name`)
         let ident = |s: &str| s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && s != "_";
@@ -2762,7 +2789,7 @@ fn topo(crates: &[CrateSpec]) -> R<Vec<usize>> {
         Ok(())
     }
     for i in 0..crates.len() {
-        visit(i, crates, &mut state, &mut order)?;
+        visit(i, crates, indices, &mut state, &mut order)?;
     }
     Ok(order)
 }
@@ -5283,13 +5310,14 @@ impl Session {
             map.macro_spans = None;
         }
         // (the crates visible from dependency crate j: j itself and j's transitive dependencies)
+        let indices = std::cell::OnceCell::new();
         for (k, &j) in deps.iter().enumerate() {
             let mut seen = vec![false; crates.len()];
             let mut st = vec![j];
             seen[j] = true;
             while let Some(x) = st.pop() {
                 for d in &crates[x].deps {
-                    if let Some(y) = crates.iter().position(|c| &c.name == d) {
+                    if let Some(&y) = indices.get_or_init(|| crate_indices(crates)).get(d.as_str()) {
                         if !seen[y] {
                             seen[y] = true;
                             st.push(y);
@@ -5962,7 +5990,8 @@ impl Session {
         } else {
             crates
         };
-        let order = topo(crates)?;
+        let indices = crate_indices(crates);
+        let order = topo(crates, &indices)?;
         mkdir_all(out_dir)?;
         // (a check (check_workspace): a crate whose source cannot be read, or expanded, has that error, and the
         // crates that use it are not checked; the others are)
@@ -5977,7 +6006,7 @@ impl Session {
             let mut st: Vec<usize> = vec![i];
             while let Some(k) = st.pop() {
                 for d in &crates[k].deps {
-                    if let Some(j) = crates.iter().position(|c| &c.name == d) {
+                    if let Some(&j) = indices.get(d.as_str()) {
                         if !seen[j] {
                             seen[j] = true;
                             st.push(j);
