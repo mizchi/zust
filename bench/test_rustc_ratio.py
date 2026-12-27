@@ -1,10 +1,26 @@
-"""Exercise the gen1000 measurement protocol without running a compiler."""
+"""Exercise the rustc comparison without running a compiler."""
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import rustc_ratio
+
+
+class RatioDisplayTest(unittest.TestCase):
+    def test_near_parity(self):
+        for value, text in [(0.03, "0.03x"), (0.99898, "0.9990x"), (0.99999, "<1x"),
+                            (1, "1.00x"), (1.00001, ">1x"), (1.00446, "1.0045x"), (2, "2.00x")]:
+            self.assertEqual(rustc_ratio.format_ratio(value), text)
+        summary = rustc_ratio.summary({"async": 0.99898, "workspace": 1.00446, "other": 1})
+        self.assertIn("ahead on 1 of 3", summary)
+        self.assertIn("async (0.9990x)", summary)
+        self.assertIn("tied on other", summary)
+
+    def test_site_keeps_a_lead_smaller_than_a_tenth_of_a_millisecond(self):
+        head = {"raw": {"realworld": {"app": {"zago": {"cold": 12.01}, "cargo": {"cold": 12.04}}}}}
+        times = rustc_ratio.site_run(head)["times"]["app"]
+        self.assertGreater(times["cargo"]["cold"], times["zust"]["cold"])
 
 
 class Gen1000Test(unittest.TestCase):

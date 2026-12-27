@@ -232,7 +232,14 @@
     };
   })();
   const fmtMs = (ms) => (ms == null || isNaN(ms) ? '—' : ms >= 1000 ? `${d3.format('.3~r')(ms / 1000)} s` : ms < 10 ? `${d3.format('.2~r')(ms)} ms` : `${Math.round(ms)} ms`);
-  const fmtX = (r) => (r == null || isNaN(r) ? '—' : `${r >= 10 ? d3.format('.0f')(r) : r >= 1 ? d3.format('.1f')(r) : d3.format('.2f')(r)}x`);
+  function fmtX(r) {
+    if (r == null || isNaN(r)) return '—';
+    const text = d3.format(r >= 10 ? '.0f' : r >= 1 ? '.1f' : '.2f')(r);
+    if (r === 1 || Number(text) !== 1) return text + 'x';
+    // Keep the side of 1x visible even in the narrowest heatmap cell.
+    const precise = d3.format('.4f')(r);
+    return Number(precise) !== 1 ? precise + 'x' : r < 1 ? '<1x' : '>1x';
+  }
   const legend = (host, keys) => host.replaceChildren(...keys.map((k) => el('span', {}, el('i', {style: `background:${color(k)};border-radius:50%`}), toolName(k))));
   // (an error message without the registry's path and the leading `error: crate`)
   const short = (e) => {
@@ -375,7 +382,7 @@
     const out = [el('div', {className: 'strong'}, `${row.key} · ${col.label}`), el('div', {className: 'mute'}, col.what)];
     if (c.fail) out.push(el('div', {}, `${c.fail.who} fails: ${short(c.fail.msg)}`));
     else {
-      out.push(el('div', {className: 'strong'}, `${fmtX(c.r)}  ${c.r > 1 ? 'zust ahead' : 'zust behind'}`));
+      out.push(el('div', {className: 'strong'}, `${fmtX(c.r)}  ${c.r === 1 ? 'tied' : c.r > 1 ? 'zust ahead' : 'zust behind'}`));
       out.push(el('div', {}, c.z != null ? `${tn} ${fmtMs(c.o)} · zust ${fmtMs(c.z)}${c.floored ? ` (counted as ${MIN_MS} ms)` : ''}`
         : `${tn} / zust (the report gives the ratio)`));
     }
@@ -511,7 +518,7 @@
         const c = r.cells[col.j];
         return [r.key, col.label, c.fail && c.fail.who === 'zust' ? {v: 'fails', cls: 'behind'} : fmtMs(c.z),
           c.fail && c.fail.who !== 'zust' ? 'fails' : c.o != null ? `${fmtMs(c.o)}${c.tool === 'rustc' && M.target.key === 'rustc' ? ' (rustc -C incremental)' : ''}` : '—',
-          c.fail ? '—' : {v: fmtX(c.r), cls: c.r > 1 ? 'ahead' : 'behind'},
+          c.fail ? '—' : {v: fmtX(c.r), cls: c.r === 1 ? '' : c.r > 1 ? 'ahead' : 'behind'},
           {v: c.run.url ? el('a', {href: c.run.url}, `${c.run.date} · ${c.run.source}`) : `${c.run.date} · ${c.run.source}`, cls: 'src'}];
       }))), 2);
   }

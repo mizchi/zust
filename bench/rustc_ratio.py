@@ -203,19 +203,34 @@ def measure(a):
     print("| metric | rustc / zustc |")
     print("|---|---:|")
     for k, v in res["ratios"].items():
-        print(f"| {k} | {v:.2f}x |")
+        print(f"| {k} | {format_ratio(v)} |")
     print()
     print(summary(res["ratios"]))
 
 
-def summary(ratios):
+def format_ratio(value):
+    """Keep a small lead or shortfall visible at the 1x boundary."""
+    text = f"{value:.2f}"
+    if text == "1.00" and value != 1:
+        text = f"{value:.4f}"
+        if text == "1.0000":
+            return "<1x" if value < 1 else ">1x"
+    return text + "x"
+
+
+def summary(ratios, *, details=True):
     """zustc ahead (a ratio above 1) on how many of the time metrics (sizes and memory left out)"""
     times = {k: v for k, v in ratios.items() if not k.endswith((" disk", " peak RSS"))}
     ahead = sum(1 for v in times.values() if v > 1)
-    behind = sorted((v, k) for k, v in times.items() if v <= 1)
+    behind = sorted((v, k) for k, v in times.items() if v < 1)
+    tied = sorted(k for k, v in times.items() if v == 1)
     out = f"zustc ahead on {ahead} of {len(times)} paths"
+    if not details:
+        return out
     if behind:
-        out += "; behind on: " + ", ".join(f"{k} ({v:.2f}x)" for v, k in behind)
+        out += " · behind on " + ", ".join(f"{k} ({format_ratio(v)})" for v, k in behind)
+    if tied:
+        out += " · tied on " + ", ".join(tied)
     return out
 
 
@@ -260,11 +275,11 @@ def check(a):
             continue
         bad = v < floor
         status |= bad
-        print(f"| {k} | {v:.2f}x | {floor:.2f}x | {'**below the floor**' if bad else ''} |")
+        print(f"| {k} | {format_ratio(v)} | {floor:.2f}x | {'**below the floor**' if bad else ''} |")
         if bad:
-            print(f"::error::{k}: rustc / zustc is {v:.2f}, below its floor {floor:.2f} (bench/rustc_ratio.txt)", file=sys.stderr)
+            print(f"::error::{k}: rustc / zustc is {format_ratio(v)}, below its floor {floor:.2f} (bench/rustc_ratio.txt)", file=sys.stderr)
     for k in sorted(set(head["ratios"]) - set(floors)):
-        print(f"| {k} | {head['ratios'][k]:.2f}x | - | no floor yet |")
+        print(f"| {k} | {format_ratio(head['ratios'][k])} | - | no floor yet |")
     return status
 
 
@@ -306,7 +321,8 @@ def site_run(head, sha=None, url=None):
 
     def put(row, tool, values, names=None):
         names = names or {}
-        times.setdefault(row, {})[tool] = {names.get(k, k): round(v, 1) for k, v in values.items()
+        # The page computes the ratios from these times. Round only for display.
+        times.setdefault(row, {})[tool] = {names.get(k, k): v for k, v in values.items()
                                            if k not in ("disk", "peak RSS") and isinstance(v, (int, float))}
 
     if "gen1000" in raw:
@@ -331,7 +347,7 @@ def site_run(head, sha=None, url=None):
                                          f"medians of {reps}" if reps else ""] if x),
         "source": "the weekly rustc ratio workflow (bench/rustc_ratio.py)",
         "url": url or "https://github.com/mizchi/zust/actions/workflows/rustc-ratio.yml",
-        "summary": summary(head.get("ratios", {})).split(";")[0],
+        "summary": summary(head.get("ratios", {}), details=False),
         "notes": {k: v for k, v in SITE_NOTES.items() if k.split()[0] in times},
         "times": times,
     }
