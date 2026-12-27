@@ -4152,6 +4152,7 @@ impl<'p> Solver<'p> {
             }
         };
         match t {
+            Ty::Ref(true, i) if self.prog.implements(*i, "Iterator") => self.prog.assoc_of(*i, "Item"),
             Ty::Ref(_, i) => elem_of(*i).map(|e| Ty::Ref(false, intern(e))),
             Ty::Array(e, _) => Some(Ty::Ref(false, e)),
             t => elem_of(t).or_else(|| self.prog.assoc_of(t, "Item")),

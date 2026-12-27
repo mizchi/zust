@@ -13516,12 +13516,17 @@ impl Inf<'_> {
                     let known_elem = elem.is_some_and(|ev| self.resolve(ev).is_some());
                     if let (Some(ev), Some(at), false) = (elem, self.resolve(avs[0]), known_elem) {
                         if let Some(it) = self.extend_item(at) {
-                            let it = match it {
-                                Ty::Ref(_, i) if !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) => *i,
-                                t => t,
-                            };
-                            let k = self.known(it);
-                            self.unify(ev, k);
+                            let borrowed = matches!(at, Ty::Ref(true, i) if self.prog.implements(*i, "Iterator"));
+                            // An iterator yielding &T can extend either Vec<T> or
+                            // Vec<&T> when T is Copy. Wait for the receiver type.
+                            if !(borrowed && matches!(it, Ty::Ref(false, i) if self.prog.implements(*i, "Copy"))) {
+                                let it = match it {
+                                    Ty::Ref(false, i) if !borrowed && !matches!(i, Ty::Str | Ty::Slice(_) | Ty::Dyn(_)) => *i,
+                                    t => t,
+                                };
+                                let k = self.known(it);
+                                self.unify(ev, k);
+                            }
                         }
                     }
                     // (the other way, the element known and the argument's items a literal's type still: `v.extend(0..3)`

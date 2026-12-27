@@ -3,6 +3,27 @@
 use zustc::{Options, Session};
 
 #[test]
+fn extending_from_a_borrowed_iterator_keeps_only_the_items_loans() {
+    let src = r#"fn main() {
+    let values = vec![1, 2];
+    let mut it = values.iter();
+    let mut refs: Vec<&i32> = Vec::new();
+    refs.extend(it.by_ref());
+    let _ = it.next();
+    println!("{:?}", refs);
+}"#;
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let dangling = src.replace("let _ = it.next();", "drop(values);");
+    let errors = check(&dangling);
+    assert!(!errors.is_empty(), "{dangling}");
+    let temp = check("fn main() { let mut it = vec![1, 2].iter().copied(); let mut v = Vec::new(); v.extend(it.by_ref()); }");
+    assert!(temp.iter().any(|(_, msg)| msg.contains("temporary value dropped while borrowed")), "{temp:?}");
+    let wrong = check("fn main() { let mut values = vec![1i32]; let mut it = values.iter_mut(); let mut v: Vec<i32> = Vec::new(); v.extend(it.by_ref()); }");
+    assert!(wrong.iter().any(|(_, msg)| msg.contains("Extend")), "{wrong:?}");
+}
+
+#[test]
 fn box_borrows_keep_lifetimes_inside_the_pointee() {
     let src = r#"trait Parser: 'static {}
 enum Inner { Custom(Box<dyn Parser>) }
