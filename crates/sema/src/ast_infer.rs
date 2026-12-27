@@ -12445,7 +12445,9 @@ impl Inf<'_> {
         // (a scalar method's name on a struct without it that derefs (`self.as_bytes()` with `self: &Box<str>` and the
         // program's `impl<T: ?Sized> Deref for Box<T>`, allocator-api2's): the target's, as the deref steps below take
         // other methods)
-        if is_builtin_scalar_method(n) {
+        // TryInto is implemented for the original receiver by value via
+        // TryFrom. Its destination can be learned later from the result.
+        if is_builtin_scalar_method(n) && n != "try_into" {
             for _ in 0..4 {
                 let sid = match self.shape[root as usize] {
                     Some(Shape::Known(Ty::Struct(sid))) => sid,

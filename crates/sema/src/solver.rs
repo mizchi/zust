@@ -3356,6 +3356,10 @@ impl<'p> Solver<'p> {
         }
     }
     pub fn deref_var(&mut self, v: u32) -> u32 {
+        self.deref_var_at(v, 0)
+    }
+
+    fn deref_var_at(&mut self, v: u32, depth: u8) -> u32 {
         let r = self.find(v);
         let sid = match self.shape[r as usize] {
             Some(Shape::Ref(_, i)) | Some(Shape::Ptr(_, i)) | Some(Shape::Bx(i)) => return i,
@@ -3412,9 +3416,13 @@ impl<'p> Solver<'p> {
                         if let Some(&var) = self.deref_arg(method, g as u8).and_then(|k| vars.get(k))
                             && bounds.iter().any(|b| b.split('<').next().is_some_and(|tr| tr.trim().path_tail() == Some("Deref"))
                                 && crate::ast_summary::assoc_bindings(b).iter().any(|(n, ty)| n == "Target" && matches!(ty, crate::types::TySyn::Named(t) if t == name)))
-                            && let Some(t) = self.builtin_deref_var(var)
                         {
-                            return t;
+                            if let Some(t) = self.builtin_deref_var(var) {
+                                return t;
+                            }
+                            if depth < 16 && self.find(var) != r {
+                                return self.deref_var_at(var, depth + 1);
+                            }
                         }
                     }
                 }
@@ -3466,9 +3474,10 @@ impl<'p> Solver<'p> {
                     let k = self.known(*t);
                     self.field_at(k, name, depth + 1)
                 }
-                // (a deref to the struct's own parameter, `Ref<T>` → `&T`: the argument's type variable)
-                Some((d, Ty::Ref(_, Ty::Param(i)))) if depth < 128 && self.deref_arg(d, *i).is_some_and(|k| k < vars.len()) => {
-                    let k = vars[self.deref_arg(d, *i).unwrap_or(0)];
+                // The target may come from a bound on another parameter,
+                // as in impl<T, R: Deref<Target = T>> Deref for View<R>.
+                Some((_, Ty::Ref(_, Ty::Param(_)))) if depth < 128 => {
+                    let k = self.deref_var(v);
                     self.field_at(k, name, depth + 1)
                 }
                 _ => (self.var(), None),
