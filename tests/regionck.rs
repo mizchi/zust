@@ -26924,6 +26924,17 @@ fn pass<'a>(v: &'a str) -> Result<Option<&'a str>, String> {
 }
 
 #[test]
+fn type_id_function_item_requires_static() {
+    let src = "use std::any::TypeId;\nfn id<T>() -> fn() -> TypeId { TypeId::of::<T> }\n";
+    let bound = Some((2, "may not live long enough"));
+    part118_cases(&[
+        (src, bound, bound),
+        (&src.replace("id<T>", "id<T: 'static>"), None, None),
+        (&src.replace("id<T>", "id<'a>").replace("::<T>", "::<&'a u8>"), bound, bound),
+    ]);
+}
+
+#[test]
 fn repeat_copy_inference_waits_until_after_method_lookup() {
     let source = r#"use std::marker::PhantomData;
 struct Marker<T>(PhantomData<T>);

@@ -22486,6 +22486,14 @@ pub struct TypeId {
 // program's code)
 fn __type_id_static<T: ?Sized + 'static>() {}
 
+// Taking an intrinsic's address needs a monomorphized body.
+pub fn __exr_type_id_item<T: ?Sized + 'static>() -> TypeId {
+    TypeId::of::<T>()
+}
+pub fn __exr_type_name_item<T: ?Sized>() -> &'static str {
+    core::any::type_name::<T>()
+}
+
 /// `std::ptr::NonNull`
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct NonNull<T> {
