@@ -3854,10 +3854,12 @@ impl Cx<'_> {
                 let sig = &self.prog.sigs[id as usize];
                 let mut sol = vec![None; sig.generics.len()];
                 match sig.self_ty {
-                    Some(st) if self.prog.match_ty(st, t, &mut sol) => match sol.iter().copied().collect::<Option<Vec<Ty>>>() {
-                        Some(v) => v,
-                        None => self.prog.structs[sid as usize].args.clone(),
-                    },
+                    Some(st) if self.prog.match_ty(st, t, &mut sol) => {
+                        if sol.contains(&None) {
+                            self.solve_assoc_bounds(sig, &mut sol);
+                        }
+                        sol.into_iter().collect::<Option<Vec<Ty>>>().unwrap_or_else(|| self.prog.structs[sid as usize].args.clone())
+                    }
                     _ => self.prog.structs[sid as usize].args.clone(),
                 }
             }

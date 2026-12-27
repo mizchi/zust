@@ -1611,6 +1611,9 @@ impl Cx<'_> {
         if !self.prog.match_ty(sig.self_ty?, Ty::Struct(sid), &mut sol) {
             return None;
         }
+        if sol.contains(&None) {
+            self.solve_assoc_bounds(sig, &mut sol);
+        }
         let args = sol.into_iter().collect::<Option<Vec<Ty>>>()?;
         Some(self.prog.subst(*t, &args)).filter(|&x| !self.prog.has_param(x))
     }
