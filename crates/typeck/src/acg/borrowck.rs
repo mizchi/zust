@@ -10360,6 +10360,17 @@ impl Cx<'_> {
                             out.extend_from_slice(sources);
                         } else if (user && self.bk_ret_from(id, i)) || (i == 0 && self.bk_cow_borrows_input(id)) || self.bk_param_flows(id, i) {
                             self.bk_direct(a, out);
+                        } else if user && self.bk_ret_skips_reference_region(id, i)
+                            && matches!(self.prog.sigs[id as usize].params.get(i), Some(Ty::Ref(false, Ty::Ref(..))))
+                            && let Some(rs) = self.prog.sigs[id as usize].regions.as_deref()
+                            && let Some(&inner) = rs.slots.get(i).and_then(|s| s.get(1))
+                            && inner < crate::types::R_STATIC
+                            && rs.slots.last().is_some_and(|ret| ret.contains(&inner))
+                            && let Expr::Ref(false, place) = value_tail(a)
+                        {
+                            // The outer loan in &&'a T ends at the call,
+                            // but a returned &'a T keeps the referent.
+                            self.bk_direct(place, out);
                         }
                     }
                 } else if matches!(&**f, Expr::Path(_, p) if p.segs.last().is_some_and(|s| s.name.starts_with(|c: char| c.is_ascii_uppercase()))) {

@@ -26935,6 +26935,35 @@ fn type_id_function_item_requires_static() {
 }
 
 #[test]
+fn shared_block_argument_does_not_conflate_inner_and_outer_loans() {
+    let ok = r#"fn choose<'a, T>(_: &T, keep: &'a T) -> &'a T { keep }
+    fn view<F: Fn()->u32 + Copy>(f: &F) -> &dyn Fn()->u32 {
+        let tmp = *f;
+        let value = choose({ &tmp }, f);
+        value
+    }
+    fn main() { let n = 9; let f = move || n; println!("{}", view(&f)()); }"#;
+    assert!(check(ok).is_empty(), "{:?}", check(ok));
+    for (src, code) in [
+        (r#"fn inner<'a>(x: &&'a str) -> &'a str { *x }
+        fn escape() -> &'static str {
+            let s = String::from("local");
+            let r = s.as_str();
+            inner({ &r })
+        }
+        fn main() { println!("{}", escape()); }"#, "E0515"),
+        (r#"fn select<'a, T>(a: &'a T, _: &T) -> &'a T { a }
+        fn escape(x: &u32) -> &u32 { let local = 1; select({ &local }, x) }
+        fn main() { println!("{}", escape(&2)); }"#, "E0515"),
+        (r#"fn use_both(x: &i32, y: &mut i32) { *y = *x; }
+        fn main() { let mut value = 5; use_both({ &value }, &mut value); }"#, "E0502"),
+    ] {
+        let errors = check(src);
+        assert!(errors.iter().any(|(_, m)| m.contains(code)), "{errors:?}");
+    }
+}
+
+#[test]
 fn repeat_copy_inference_waits_until_after_method_lookup() {
     let source = r#"use std::marker::PhantomData;
 struct Marker<T>(PhantomData<T>);
