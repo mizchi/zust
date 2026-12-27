@@ -5370,6 +5370,29 @@ impl Cx<'_> {
                 self.prog.match_ty(sig0.ret, f.ret, &mut sol);
             }
         }
+        // A qualified method item may fix the receiver without fixing
+        // every impl parameter. As for a call, its callable bounds can
+        // supply the remaining inputs and output of that receiver.
+        if q.is_some() && sig0.impl_trait.is_some() && sol.contains(&None) {
+            self.solve_from_fn_bounds(&sig0, &mut sol);
+            // Selecting a callable by arity alone cannot override the
+            // trait arguments of <F as Trait<Args, Marker>>::method.
+            if let [.., owner, _] = p.segs.as_slice()
+                && !owner.args.is_empty() && !sol.contains(&None)
+                && let Some(head) = self.prog.generic_impl_fn_targs.get(&id).or_else(|| self.prog.impl_fn_targs.get(&id))
+            {
+                for (&pattern, argument) in head.iter().zip(&owner.args) {
+                    let GArg::Ty(ty) = argument else { break };
+                    let actual = self.parse_ty(ty)?;
+                    let selected = self.prog.partial_subst(pattern, &sol);
+                    if actual != selected && !self.prog.has_param(actual) && !self.prog.has_param(selected)
+                        && !self.prog.names_placeholder(actual, 0)
+                    {
+                        return err(p.pos, "the callable does not implement the specified trait arguments (E0277)");
+                    }
+                }
+            }
+        }
         for (i, g) in sig0.generics.iter().enumerate() {
             if g.0 == "G" && sol[i].is_none() {
                 sol[i] = Some(Ty::Unit);
