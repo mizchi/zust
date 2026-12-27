@@ -15469,8 +15469,14 @@ impl Program {
                         return Ok(Ty::Assoc(intern_assoc(AssocTy { base: tup, name: n.clone() })));
                     }
                 }
-                // (as before the arguments were kept: by the self type alone)
-                let by_self = if std_tr { r(&by_trait()) } else { r(&TySyn::Assoc(Box::new(parts[0].clone()), name.to_string())) };
+                // An unresolved trait argument does not make the projection
+                // unqualified. A blanket impl of another trait can have a
+                // member of the same name for this very same self type.
+                let by_self = if std_tr || self.targ_traits.contains(trn) {
+                    r(&by_trait())
+                } else {
+                    r(&TySyn::Assoc(Box::new(parts[0].clone()), name.to_string()))
+                };
                 // (a self type that is no parameter, of trait arguments that are, which the self type alone does not
                 //  choose an impl by: typenum's `<() as PrivateDiv<N, D, Q, R, I>>::Quotient`. The projection keeps them,
                 //  `#targs:Tr#Assoc` of the tuple (self type, arguments..), which subst normalizes once they are known
