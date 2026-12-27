@@ -6778,7 +6778,7 @@ impl Cx<'_> {
         // `comp.and_then(|p| Some(Self::new(comps.as_bytes())))`))
         if keep_held && let Ty::Ref(_, Ty::Struct(sid)) | Ty::Struct(sid) = &receiver
             && let Expr::MethodCall(_, name, generics, args, _) = call
-            && generics.is_empty() && args.is_empty()
+            && generics.is_empty()
             && (matches!(receiver, Ty::Struct(_)) || self.prog.ref_own_method(receiver, name).is_none())
             && let Some(id) = self.prog.self_method_of(*sid, name)
             && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
@@ -6794,15 +6794,22 @@ impl Cx<'_> {
                     && self.prog.ref_impl_defaults(name).is_empty()
                     && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from),
             }
-            && matches!(sig.params.as_slice(), [Ty::Ref(false, Ty::Struct(s))] if s == sid)
+            // An inherent getter may also take lookup arguments. Its result
+            // must still name only impl lifetimes independent of the autoref.
+            && (args.is_empty() || sig.impl_trait.is_none())
+            && sig.params.len() == args.len() + 1
+            && matches!(sig.params.first(), Some(Ty::Ref(false, Ty::Struct(s))) if s == sid)
             && (matches!(sig.ret, Ty::Ref(false, _))
                 || sig.impl_trait.is_none() && matches!(sig.ret, Ty::Struct(_))
                     && sig.ret_from & crate::types::OPAQUE_FROM == 0)
             && let Some(regions) = sig.regions.as_deref()
-            && let [input, output] = regions.slots.as_slice()
+            && let [input, .., output] = regions.slots.as_slice()
             && input.first() == Some(&crate::types::R_ELIDED)
             && regions.ret_proj.is_empty() && !output.is_empty()
-            && output.iter().all(|&code| code < regions.outer && (sig.impl_trait.is_none() || input[1..].contains(&code)))
+            // Outer wrappers like Option in Option<&'data [u8]> may
+            // omit lifetime arguments only when they declare none.
+            && output.iter().all(|&code| code < regions.outer && (sig.impl_trait.is_none() || input[1..].contains(&code))
+                || code == crate::types::R_ELIDED_ADT && sig.impl_trait.is_none() && self.bk_ret_skips_self_region(id))
         {
             return true;
         }

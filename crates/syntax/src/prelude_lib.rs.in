@@ -14542,7 +14542,8 @@ impl PathBuf {
         }
         self.push(name.__as_path_str());
     }
-    pub fn set_extension(&mut self, e: &str) -> bool {
+    pub fn set_extension<S: __AsPathStr>(&mut self, extension: S) -> bool {
+        let e = extension.__as_path_str();
         let Some(stem) = __PathExt::file_stem(self.s.as_str()) else { return false };
         let end = stem.as_ptr() as usize - self.s.as_str().as_ptr() as usize + stem.len();
         self.s.truncate(end);
