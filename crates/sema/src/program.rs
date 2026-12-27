@@ -24522,9 +24522,9 @@ impl Program {
     }
 
     fn normalize0(&self, t: Ty, tr: &str, name: &str) -> Option<Ty> {
-        // Box's Deref is built in, so there is no associated type declaration to search.
+        // The builtin Deref impls have no associated type declaration to search.
         if name == "Target" && matches!(tr, "Deref" | "DerefMut") && !self.user_traits.contains(tr)
-            && let Ty::Box(target) = t
+            && let Ty::Ref(_, target) | Ty::Box(target) = t
         {
             return Some(*target);
         }
@@ -25730,6 +25730,11 @@ impl Program {
     }
 
     pub fn assoc_of_trait(&self, t: Ty, name: &str, tr: &str) -> Option<Ty> {
+        if name == "Target" && tr == "Deref" && !self.user_traits.contains(tr)
+            && let Ty::Ref(_, target) | Ty::Box(target) = t
+        {
+            return Some(*target);
+        }
         if name == "Owned" && tr == "ToOwned" && !self.user_traits.contains(tr) {
             match t {
                 Ty::Str => return self.struct_index.get("String").copied().map(Ty::Struct),
@@ -28374,7 +28379,7 @@ impl Program {
     /// `<AHC as Allocator<HuffmanCode>>::AllocatedMemory`, of brotli-decompressor's `impl<T> Allocator<T> for
     /// StandardAlloc { type AllocatedMemory = WrapBox<T>; }` (None when nothing changes)
     pub fn qualify_body_projections(&self, t: &TySyn, generics: &[(String, Vec<String>)]) -> Option<TySyn> {
-        if self.targ_traits.is_empty() || generics.is_empty() {
+        if generics.is_empty() {
             return None;
         }
         let mut names = FxSet::default();
@@ -28391,9 +28396,11 @@ impl Program {
             (self.assocs.len(), self.assocs_by_name.len(), self.targ_traits_key, names)
         });
         if *n == self.assocs.len() && *indexed == self.assocs_by_name.len() && *key == self.targ_traits_key {
-            names.retain(|name| targ.contains(name));
+            // A Deref or DerefMut bound owns P::Target even if an
+            // unrelated blanket impl also declares a Target.
+            names.retain(|name| name == "Target" || targ.contains(name));
         } else {
-            names.retain(|name| targ_assoc(name));
+            names.retain(|name| name == "Target" || targ_assoc(name));
         }
         if names.is_empty() {
             return None;
