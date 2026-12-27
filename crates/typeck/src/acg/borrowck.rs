@@ -3565,6 +3565,18 @@ pub(crate) fn pat_binds_ref(p: &Pat) -> bool {
     pat_any(p, &|q| matches!(q, Pat::Ident(true, ..)))
 }
 
+/// A constructor pattern applied to a reference dereferences it and
+/// binds its fields by reference unless the binding switches to a move.
+pub(crate) fn pat_reborrows_fields(p: &Pat) -> bool {
+    match p {
+        Pat::Tuple(..) | Pat::TupleStruct(..) | Pat::Struct(..) | Pat::Slice(..) =>
+            pat_any_outside_ref(p, &|q| matches!(q, Pat::Ident(false, false, ..) | Pat::Ident(true, ..))),
+        Pat::Or(alts, _) => alts.iter().any(pat_reborrows_fields),
+        Pat::Ident(_, _, _, Some(sub)) => pat_reborrows_fields(sub),
+        _ => false,
+    }
+}
+
 /// p binds by `ref` somewhere not under a `&` pattern: a loan of the scrutinee itself, not of what a reference in it
 /// points to (`(&Some(ref c), _)` borrows `*s.0`)
 fn pat_binds_ref_outside_ref(p: &Pat) -> bool {
@@ -3911,14 +3923,29 @@ impl Cx<'_> {
         }
         // (a `ref` binding under a `&` / `&mut` pattern borrows what the scrutinee points to, not the temporary that
         // holds the reference: unless that is `&e` of a temporary itself, which the `let` extends)
-        let of_temp = matches!(strip_paren(e), Expr::Ref(_, i) if !super::is_place_expr(i));
+        let projected_temp = self.bk.level >= 2 && !in_let
+            && matches!(strip_paren(e), Expr::Ref(_, i) if self.temp_root(i).is_some());
+        let of_temp = projected_temp || matches!(strip_paren(e), Expr::Ref(_, i) if !super::is_place_expr(i));
         let binds_ref = |p: &Pat| if of_temp { pat_binds_ref(p) } else { pat_binds_ref_outside_ref(p) };
         let binds_ref_mut = |p: &Pat| if of_temp { pat_binds_ref_mut(p) } else { pat_binds_ref_mut_outside_ref(p) };
         // (nor a reference a call returns (`match hirs[0].kind() { K::Concat(ref xs) => &**xs, .. }`, regex-syntax's
         // lift_common_prefix): the pattern matches through it, and `ref xs` borrows what it points to, which outlives
         // the temporary)
-        let through_ref = !of_temp && matches!(scrut_t, Some(Ty::Ref(..))) && !pats.iter().any(|p| binds_ref_mut(p));
-        if self.bk.level >= 2 && !promoted && !in_let && !through_ref && !super::is_place_expr(e) && pats.iter().any(|p| binds_ref(p)) && (pats.iter().any(|p| binds_ref_mut(p)) || made_temp(self.prog, e)) {
+        // A reference matched by a constructor is dereferenced before its
+        // fields are bound. An explicit ref mut on a field borrows the
+        // pointee, just like the implicit binding in the same position.
+        fn borrows_outer(pat: &Pat) -> bool {
+            match pat {
+                Pat::Ident(true, true, ..) => true,
+                Pat::Ident(_, _, _, Some(sub)) => borrows_outer(sub),
+                Pat::Or(alts, _) => alts.iter().any(borrows_outer),
+                _ => false,
+            }
+        }
+        let through_ref = !of_temp && matches!(scrut_t, Some(Ty::Ref(..))) && !pats.iter().any(|p| borrows_outer(p));
+        let borrows_projected = projected_temp && pats.iter().any(|p| pat_reborrows_fields(p));
+        if self.bk.level >= 2 && !promoted && !in_let && !through_ref && !super::is_place_expr(e)
+            && (borrows_projected || pats.iter().any(|p| binds_ref(p)) && (pats.iter().any(|p| binds_ref_mut(p)) || made_temp(self.prog, e))) {
             let id = self.bk.locals.len() as u32;
             let (ty, refs) = match scrut_t {
                 Some(t) => (t, self.bk_ty(t).1),

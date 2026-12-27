@@ -632,6 +632,7 @@ impl Cx<'_> {
             // borrow needed by another arm's `ref` pattern ends with the temporary.
             if let Some(loan) = bk_storage_loan
                 && !borrowck::pat_binds_ref(pat)
+                && !(matches!(place.ty(), Ty::Ref(..)) && borrowck::pat_reborrows_fields(pat))
             {
                 self.bk.scrut.retain(|source| *source != borrowck::Src::Loan(loan));
             }
