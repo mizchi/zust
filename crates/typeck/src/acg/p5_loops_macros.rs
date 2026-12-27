@@ -5458,12 +5458,13 @@ impl Cx<'_> {
             self.check_alias_self(&sig, alias, p.pos)?;
         }
         // An externally defined C function uses the same aggregate classification for either kind of call.
-        // Wasm can also pass its function table index as an opaque address.
-        let wasm_address = self.prog.target.is_wasm()
-            && matches!(expected, Some(Ty::Ptr(_, pointee)) if !pointee.is_unsized());
+        // Taking an opaque address (a table index on Wasm) does not
+        // lower an indirect call. Keep the ABI check for typed pointers.
+        let address = matches!(expected, Some(Ty::Ptr(_, pointee)) if !pointee.is_unsized())
+            || matches!(expected, Some(Ty::Usize | Ty::Isize));
         if sig.is_extern != sig.foreign_abi
             && !sig.variadic
-            && !wasm_address
+            && !address
             && c_scalar_result(self.prog, &sig).is_none()
             && !super::c_entry(self.prog, &sig)
             && (sig.ret.is_agg() || sig.params.iter().any(|p| p.is_agg()))
