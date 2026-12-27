@@ -9308,7 +9308,7 @@ pub(crate) fn may_have_module_function(src: &str, module: &str, function: &str) 
 
 /// hay.match_indices(pat) of a str pattern, by memmem: the same matches, left to right and none overlapping (an empty
 /// pattern by std's, whose matches are at char boundaries)
-pub(crate) fn match_indices_mm<'a>(hay: &'a str, pat: &'a str) -> impl Iterator<Item = (usize, &'a str)> + 'a {
+pub fn match_indices_mm<'a>(hay: &'a str, pat: &'a str) -> impl Iterator<Item = (usize, &'a str)> + 'a {
     let empty = pat.is_empty();
     let by_std = empty.then(|| hay.match_indices(pat)).into_iter().flatten();
     let by_memmem = (!empty).then(|| memchr::memmem::find_iter(hay.as_bytes(), pat.as_bytes()).map(move |at| (at, &hay[at..at + pat.len()])))

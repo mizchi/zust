@@ -26376,7 +26376,7 @@ fn join_tuple_parts(own: TupleParts, (dfp, dplain, dfirsts, droots): KeptTuplePa
 /// read as one in a lint list
 fn lint_names_inert(src: &str, names: &[&str]) -> bool {
     names.iter().filter(|n| !n.is_empty()).all(|n| {
-        src.match_indices(n).all(|(p, _)| {
+        memchr::memmem::find_iter(src.as_bytes(), n.as_bytes()).all(|p| {
             let line = &src[src[..p].rfind('\n').map_or(0, |i| i + 1)..p];
             if let Some(rest) = line.trim_start().strip_prefix("//")
                 && !rest.contains('"')
