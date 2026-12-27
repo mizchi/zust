@@ -235,6 +235,67 @@ fn main() {
     assert!(ok, "zago run: {err}");
 }
 
+// A library's glob import of one of its own modules, `use crate::other::*`, brings the traits that module has, not a
+// dependency's that no module it reaches names: `r.end().saturating_add(1)` of a `&usize` is usize's own method, not
+// the dependency's `SaturatingAdd::saturating_add(&self, &Self)`, which `ext` imports (proptest's collection.rs, whose
+// library the program writes as `pub mod proptest { .. }`, the `crate::` of its globs)
+#[test]
+fn library_glob_of_its_own_module_brings_only_that_modules_traits() {
+    let project = Scratch::new("library-glob-own-module");
+    project.write(&[
+        ("Cargo.toml", r#"[package]
+name = "glob-lib"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+sat-trait = { path = "sat" }
+[workspace]
+"#),
+        ("sat/Cargo.toml", r#"[package]
+name = "sat-trait"
+version = "0.1.0"
+edition = "2021"
+"#),
+        ("sat/src/lib.rs", r#"
+pub trait SaturatingAdd: Sized {
+    fn saturating_add(&self, v: &Self) -> Self;
+}
+impl SaturatingAdd for usize {
+    fn saturating_add(&self, v: &Self) -> Self {
+        usize::saturating_add(*self, *v)
+    }
+}
+"#),
+        ("src/lib.rs", r#"
+pub mod other;
+pub mod user;
+pub mod ext {
+    pub use sat_trait::SaturatingAdd;
+    pub fn bump(r: &usize) -> usize {
+        r.saturating_add(&2)
+    }
+}
+"#),
+        ("src/other.rs", r#"
+pub fn helper() -> usize {
+    1
+}
+"#),
+        ("src/user.rs", r#"
+use crate::other::*;
+pub fn end(r: core::ops::RangeInclusive<usize>) -> usize {
+    r.end().saturating_add(helper())
+}
+"#),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let target = project.0.join("zust");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &project.0);
+    assert!(ok, "cargo generate-lockfile: {err}");
+    let (ok, _, err) = zago(&["check", "--offline", "--locked"], &manifest, &target);
+    assert!(ok, "zago check: {err}");
+}
+
 #[test]
 fn cast_lints_do_not_apply_to_dependency_bodies() {
     let project = Scratch::new("cast-lints-dependency");

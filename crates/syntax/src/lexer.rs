@@ -8699,7 +8699,7 @@ fn trait_import_scopes(
 /// errs towards in scope (rustc's import resolution is not followed), so a trait whose bit is clear surely is not:
 /// `x.wrapping_sub(1)` of `x: &u64` in a module that never names a dependency's `WrappingSub` is u64's own method
 pub fn trait_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str]) -> Vec<(u32, u32, u64)> {
-    trait_name_scopes_with::<false>(src, tokens, names, false)
+    trait_name_scopes_with::<false>(src, tokens, names, false, None)
         .into_iter().map(|(lo, hi, bits)| (lo.0, hi.0, bits)).collect()
 }
 
@@ -8707,7 +8707,15 @@ pub fn trait_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names
 pub type TraitNameScope = ((u32, u32), (u32, u32), u64);
 
 pub fn trait_name_position_scopes(src: &str, names: &[&str]) -> Vec<TraitNameScope> {
-    trait_name_scopes_with::<true>(src, None, names, false)
+    trait_name_scopes_with::<true>(src, None, names, false, None)
+}
+
+/// trait_name_position_scopes of traits of the program (its own and its dependencies'), not std's: a glob of std's
+/// brings none of them, and one of a module of src what that module has (its names, its globs', to a fixed point).
+/// `use crate::strategy::*` brings no dependency's `SaturatingAdd` that no module it reaches names (proptest).
+/// root: the module of src that is the crate's root, `pub mod proptest { .. }` of a library's, whose `crate::` it is
+pub fn program_trait_name_position_scopes(src: &str, names: &[&str], root: Option<&str>) -> Vec<TraitNameScope> {
+    trait_name_scopes_with::<true>(src, None, names, false, root.or(Some("")))
 }
 
 /// trait_name_scopes, with the names written inside an item's braces at a module's top level (a fn body's `use`)
@@ -8715,7 +8723,7 @@ pub fn trait_name_position_scopes(src: &str, names: &[&str]) -> Vec<TraitNameSco
 /// with the module's bits too. `fn other() { use m::Ext; }` brings Ext into no sibling fn. An item that starts on
 /// the line another ends, and a macro's braces (`m! { .. }`, `macro_rules! m { .. }`), keep the module's
 pub fn trait_name_block_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str]) -> Vec<(u32, u32, u64)> {
-    trait_name_scopes_with::<false>(src, tokens, names, true)
+    trait_name_scopes_with::<false>(src, tokens, names, true, None)
         .into_iter().map(|(lo, hi, bits)| (lo.0, hi.0, bits)).collect()
 }
 
@@ -8751,8 +8759,11 @@ pub fn io_trait_import_scopes(src: &str) -> Vec<UseScope> {
 }
 
 fn trait_name_scopes_with<const COLUMNS: bool>(
-    src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str], blocks: bool,
+    src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str], blocks: bool, root: Option<&str>,
 ) -> Vec<TraitNameScope> {
+    // (program's traits: a glob of a module of src brings what that module has; root, of the crate's root module
+    // (`""` for src's top level))
+    let program = root.is_some();
     let s = src.as_bytes();
     let own;
     let toks = match tokens {
@@ -8811,6 +8822,10 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
     let mut item_line: Option<u32> = None;
     let mut nest = 0i32;
     let mut depth = 0i32;
+    // (program: each scope's module name and parent module, None for the root and an item's braces; the globs, by
+    // their scope, module and path)
+    let mut modules: Vec<Option<(&[u8], usize)>> = vec![None];
+    let mut globs: Vec<(usize, usize, Vec<Vec<u8>>)> = vec![];
     let mut k = 0;
     while k < toks.len() {
         let module = stack.last().map_or(0, |&(sc, _)| sc);
@@ -8824,6 +8839,9 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
             let t = text(k);
             if block.is_none() && t == b"mod" && toks.get(k + 1).is_some_and(|x| x.0 == 0) && is_sym(k + 2, b'{') {
                 out.push((position_of(k + 2), end_of_source, 0));
+                if program {
+                    modules.push(Some((text(k + 1), module)));
+                }
                 depth += 1;
                 stack.push((out.len() - 1, depth));
                 boundary = line_of(k + 2);
@@ -8836,13 +8854,21 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
                 for g in k + 1..end {
                     if toks[g].0 == 0 {
                         out[scope].2 |= name_bit(text(g));
-                    } else if is_sym(g, b'*') {
+                    } else if is_sym(g, b'*') && !program {
                         // (the path segment before the glob's `::`)
                         let seg = (k + 1..g).rev().find(|&p| toks[p].0 == 0).map(text);
                         if !seg.is_some_and(|w| w.first().is_some_and(u8::is_ascii_uppercase)) {
                             out[scope].2 |= 1 << 63;
                         }
                     }
+                }
+                if program && (k + 1..end).any(|g| is_sym(g, b'*')) {
+                    let mut imports = vec![];
+                    use_walk(toks, s, k + 1, end, vec![], &mut imports);
+                    // (not one of a capitalized name: an enum's variants)
+                    globs.extend(imports.into_iter().filter(|(path, binding)| {
+                        binding == b"*" && !path.last().is_some_and(|w| w.first().is_some_and(u8::is_ascii_uppercase))
+                    }).map(|(path, _)| (scope, module, path)));
                 }
                 // Braces in a grouped import belong to this scope.
                 if top && nest == 0 && end < toks.len() {
@@ -8864,6 +8890,9 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
             let macro_body = k > 0 && (is_sym(k - 1, b'!') || (k > 1 && is_sym(k - 2, b'!')));
             if top && nest == 0 && !macro_body && item_line.is_some_and(|line| line > boundary) {
                 out.push(((boundary + 1, 0), end_of_source, 0));
+                if program {
+                    modules.push(None);
+                }
                 parents.push((out.len() - 1, module));
                 block = Some((out.len() - 1, depth));
             }
@@ -8897,6 +8926,38 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
             }
         }
         k += 1;
+    }
+    if !globs.is_empty() {
+        // (the module a path names from module at, None where it leaves the modules of src)
+        let step = |at: usize, segment: &[u8]| match segment {
+            b"self" => Some(at),
+            b"super" => modules[at].map(|(_, parent)| parent),
+            name => (0..modules.len()).find(|&m| modules[m].is_some_and(|(n, parent)| n == name && parent == at)),
+        };
+        // (the crate's root: a library's `pub mod NAME {` wrapping the crate, at src's top level)
+        let crate_root = root.filter(|name| !name.is_empty()).map_or(Some(0), |name| {
+            (1..modules.len()).find(|&m| modules[m].is_some_and(|(n, parent)| n == name.as_bytes() && parent == 0))
+        });
+        // (each glob's scope and module, bit 63 where it is not of src's; none of std's)
+        let targets: Vec<(usize, Option<usize>)> = globs.iter().filter_map(|(scope, module, path)| {
+            let (first, rest) = path.split_first()?;
+            let start = if first.as_slice() == b"crate" { crate_root } else { step(*module, first.as_slice()) };
+            if start.is_none() && matches!(first.as_slice(), b"std" | b"core" | b"alloc") {
+                return None;
+            }
+            Some((*scope, start.and_then(|at| rest.iter().try_fold(at, |at, segment| step(at, segment.as_slice())))))
+        }).collect();
+        loop {
+            let mut changed = false;
+            for &(scope, target) in &targets {
+                let bits = target.map_or(1 << 63, |m| out[m].2);
+                changed |= out[scope].2 | bits != out[scope].2;
+                out[scope].2 |= bits;
+            }
+            if !changed {
+                break;
+            }
+        }
     }
     // (an item's scope has its module's traits too)
     for (sc, parent) in parents {

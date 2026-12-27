@@ -1711,6 +1711,8 @@ pub struct Program {
     /// otherwise), and the last line of it in the lines item_lines counts (the dependency crates' come after)
     pub own_src: String,
     pub own_last_line: u32,
+    /// The module of own_src that is the crate's root: a library's, which own_src writes as `pub mod NAME { .. }`
+    pub own_root_module: Option<String>,
     /// Keep the existing numeric trait lookup when a source disables the implicit prelude.
     /// Numeric paths need disambiguation only if a program trait competes with the prelude's From.
     pub disambiguate_numeric_from: bool,
@@ -1721,15 +1723,16 @@ pub struct Program {
     /// The first columns of the items, for trait_import_origin.
     pub trait_import_item_cols: Vec<u32>,
     /// Made from own_src the first time traits_out_of_scope needs it: the traits of the program whose method a
-    /// primitive also has (prim_named_traits, by their own names), and lexer::trait_name_scopes of them, where each may
-    /// be in scope (bit i for the i-th name)
-    pub prim_trait_scopes: OnceLock<(Vec<String>, Vec<crate::lexer::TraitNameScope>)>,
+    /// primitive also has (prim_named_traits, by their own names), and lexer::program_trait_name_position_scopes of
+    /// each 63 of them, where each may be in scope (bit i for the i-th name of the 63), made the first time one is
+    /// asked
+    pub prim_trait_scopes: OnceLock<(Vec<String>, Vec<OnceLock<Vec<crate::lexer::TraitNameScope>>>)>,
     /// The same of the traits whose impl gives a type a method taking `self` beside an inherent one of the name
     /// (method_named_traits), for self_method_at
     pub method_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
     /// The same of the traits whose impl gives a type a method taking `self: Pin<..>` (pin_named_traits), for
     /// arbitrary_receiver_method
-    pub pin_trait_scopes: OnceLock<(Vec<String>, Vec<crate::lexer::TraitNameScope>)>,
+    pub pin_trait_scopes: OnceLock<(Vec<String>, Vec<OnceLock<Vec<crate::lexer::TraitNameScope>>>)>,
     /// The same of the program's traits implemented for a reference type (ref_impls / ref_impl_pats), whose default
     /// methods take the reference by value (ref_trait_hidden)
     pub ref_trait_scopes: std::sync::OnceLock<(Vec<String>, Vec<(u32, u32, u64)>)>,
@@ -4317,8 +4320,7 @@ impl Program {
     /// (scope_guard): the module there never names them, nor imports a glob (prim_trait_scopes). rustc's probe passes
     /// over a trait not in scope, so a primitive's own method of the name is the call's
     fn traits_out_of_scope(&self, traits: &[(String, Option<bool>)]) -> u64 {
-        let Some((names, bits)) = self.trait_bits_at_item(&self.prim_trait_scopes, || self.prim_named_traits()) else { return 0 };
-        Self::hidden_trait_bits(names, bits, traits.iter().map(|(tr, _)| tr.as_str()))
+        self.traits_hidden_at_item(&self.prim_trait_scopes, || self.prim_named_traits(), traits.iter().map(|(tr, _)| tr.as_str()))
     }
 
     /// Whether the program's trait tr, one a `()` receiver's method call may use (unit_traits), is surely not in scope at
@@ -4717,29 +4719,48 @@ impl Program {
     }
 
     fn pin_trait_hidden(&self, tr: &str) -> bool {
-        let Some((names, bits)) = self.trait_bits_at_item(&self.pin_trait_scopes, || self.pin_named_traits()) else { return false };
-        Self::hidden_trait_bits(names, bits, std::iter::once(tr)) != 0
+        self.traits_hidden_at_item(&self.pin_trait_scopes, || self.pin_named_traits(), std::iter::once(tr)) != 0
     }
 
     // Two modules can end on the same line as a caller outside both.
     // Use the item's position in the same text as the scope boundaries.
-    fn trait_bits_at_item<'a>(
-        &self, table: &'a OnceLock<(Vec<String>, Vec<crate::lexer::TraitNameScope>)>, names: impl FnOnce() -> Vec<String>,
-    ) -> Option<(&'a [String], u64)> {
+    /// Which of traits (bits of their positions, the first 64) are surely not in scope at the item being compiled, by
+    /// table: the names names gives (once, sorted), each 63 of them with scopes of their own, made the first time one
+    /// of them is asked. A program's traits of a name a primitive's method has can be more than 63 (proptest's, of
+    /// num-traits and others), whose last ones a single table of 63 took as in scope everywhere
+    /// (`r.end().saturating_add(1)`)
+    fn traits_hidden_at_item<'a>(
+        &self, table: &OnceLock<(Vec<String>, Vec<OnceLock<Vec<crate::lexer::TraitNameScope>>>)>, names: impl FnOnce() -> Vec<String>,
+        traits: impl Iterator<Item = &'a str>,
+    ) -> u64 {
+        const NAMES_PER_SCOPE: usize = 63;
         let source = self.expanded_struct_trait_source.as_deref().unwrap_or(&self.own_src);
-        let position = SCOPE_ITEM.with(|item| item.get())
-            .and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied()?;
+        let Some(position) = SCOPE_ITEM.with(|item| item.get())
+            .and_then(|item| self.struct_trait_item_positions.get(item as usize)).copied() else { return 0 };
         if source.is_empty() || position.0 == 0 || position.0 > self.own_last_line {
-            return None;
+            return 0;
         }
-        let (names, scopes) = table.get_or_init(|| {
-            let names = names();
-            let refs: Vec<_> = names.iter().take(63).map(String::as_str).collect();
-            let scopes = if refs.is_empty() { vec![] } else { crate::lexer::trait_name_position_scopes(source, &refs) };
-            (names, scopes)
+        let (names, chunks) = table.get_or_init(|| {
+            let mut names = names();
+            names.sort_unstable();
+            names.dedup();
+            let chunks = names.chunks(NAMES_PER_SCOPE).map(|_| OnceLock::new()).collect();
+            (names, chunks)
         });
-        let &(_, _, bits) = scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi)?;
-        Some((names, bits))
+        let mut out = 0u64;
+        for (i, tr) in traits.enumerate().take(64) {
+            let Ok(index) = names.binary_search_by(|name| name.as_str().cmp(trait_short_name(tr))) else { continue };
+            let (chunk, bit) = (index / NAMES_PER_SCOPE, index % NAMES_PER_SCOPE);
+            let scopes = chunks[chunk].get_or_init(|| {
+                let refs: Vec<_> = names[chunk * NAMES_PER_SCOPE..].iter().take(NAMES_PER_SCOPE).map(String::as_str).collect();
+                crate::lexer::program_trait_name_position_scopes(source, &refs, self.own_root_module.as_deref())
+            });
+            let Some(&(_, _, bits)) = scopes.iter().rev().find(|&&(lo, hi, _)| lo <= position && position <= hi) else { continue };
+            if bits & 1 << 63 == 0 && bits & 1 << bit == 0 {
+                out |= 1 << i;
+            }
+        }
+        out
     }
 
     /// The program's traits that declare a method of a name some primitive also has (user_trait_methods), by their own
@@ -5284,6 +5305,7 @@ impl Program {
             hoisted_trait_declarations: FxSet::default(),
             own_src: String::new(),
             own_last_line: 0,
+            own_root_module: None,
             disambiguate_numeric_from: true,
             trait_import_scopes: vec![],
             deferred_trait_imports: None,

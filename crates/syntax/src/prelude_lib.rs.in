@@ -12271,6 +12271,14 @@ impl __CowPath {
             Self::Owned(path) => path,
         }
     }
+
+    // (`cow.clone()`: a Cow, not the `&str` it derefs to: proptest's `Cow::into_owned(source_path.clone())`)
+    pub fn clone(&self) -> __CowPath {
+        match self {
+            Self::Borrowed(path) => Self::Borrowed(*path),
+            Self::Owned(path) => Self::Owned(path.clone()),
+        }
+    }
 }
 
 // (std's `From<..> for String` beside the inherent `String::from(&str)`: a `char` / `Cow<str>` / `Box<str>` argument

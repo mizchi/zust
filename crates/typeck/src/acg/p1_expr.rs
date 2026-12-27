@@ -10740,6 +10740,23 @@ impl Cx<'_> {
         {
             return err(path.pos, format!("no associated function or constant named `{}` found for struct `Vec` (E0599)", method.name));
         }
+        // (`Cow::m(c, ..)` of a `Cow<str>`, `Cow<Path>` or another form the prelude has as a type of its own: that
+        // type's method, as `c.m(..)` takes it, not `Cow<[T]>`'s, which the path names (proptest's
+        // `Cow::into_owned(source_path.clone())` of a `Cow<Path>`)
+        if let Expr::Call(f, args) = c
+            && let Some(first) = args.first()
+            && let Expr::Path(None, path) = strip_paren(f)
+            && let [owner, method] = path.segs.as_slice()
+            && owner.name == "Cow" && method.args.is_empty()
+            && self.prog.struct_index.get("Cow").is_some_and(|&id| self.std_struct_name(id) == "Cow")
+            && let Some(Ty::Struct(form)) = self.peek(first).map(|t| self.strip_refs(t))
+            && matches!(self.std_struct_name(form), "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath" | "__CowOsStr")
+            && self.prog.self_method(form, &method.name).is_some()
+        {
+            let call = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(Box::new(first.clone()))), method.name.clone(), vec![],
+                args[1..].to_vec(), crate::parse::Span { start: path.pos, at: path.pos }));
+            return self.expr(call, expected);
+        }
         // A derived Clone has no written fn signature. Infer the omitted owner
         // arguments of W::clone(&w) from the concrete receiver, as for w.clone().
         if let Expr::Call(f, args) = c

@@ -5364,6 +5364,7 @@ impl Session {
             }
         }
         // (and where a module may import std's Deref that another does not, for std_deref_hidden)
+        prog.own_root_module.clone_from(&self.ctx.lib);
         if scoped_io_methods || (has_mod_word || own_lines != 0) && (src0.contains("trait") || own.contains("Deref")) {
             prog.own_src = own.to_string();
             prog.own_last_line = if own_lines == 0 { u32::MAX } else { own_lines as u32 };

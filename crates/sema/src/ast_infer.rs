@@ -8264,6 +8264,33 @@ impl Inf<'_> {
                 return self.apply(callee, vec![vv], 0);
             }
         }
+        // (`Cow::m(c, ..)` of a `Cow<str>`, a `Cow<Path>` or another form the prelude has as a type of its own: that
+        // type's method, as `c.m(..)` takes it, not `Cow<[T]>`'s, which the path names, as the type checker's call
+        // (proptest's `Cow::into_owned(source_path.clone())` of a `Cow<Path>`, whose PathBuf was a Vec's)
+        if let (Expr::Path(None, p), Some((first, rest))) = (f, args.split_first())
+            && !p.global && let [owner, m] = p.segs.as_slice()
+            && owner.name == "Cow" && m.name != "from" && owner.args.is_empty() && m.args.is_empty()
+            && let Some(&cow) = self.prog.struct_index.get("Cow") && self.prog.is_prelude_cow_slice(cow)
+        {
+            let a = self.expr(first);
+            let mut root = self.find(a);
+            while let Some(Shape::Ref(_, inner)) = self.shape[root as usize] {
+                root = self.find(inner);
+            }
+            let form = match self.shape[root as usize] {
+                Some(Shape::Known(Ty::Struct(id)) | Shape::Adt(id, _, _)) => Some(self.prog.base_of(id)),
+                _ => None,
+            };
+            self.pre_recv = Some((first as *const Expr as usize, a));
+            if let Some(form) = form
+                && matches!(self.prog.structs[form as usize].name.as_str(), "__CowStr" | "__CowSized" | "__CowOwned" | "__CowPath" | "__CowOsStr")
+                && self.prog.self_method(form, &m.name).is_some()
+            {
+                let r = self.method_call(first, &m.name, &vec![], rest, Default::default());
+                self.pre_recv = None;
+                return r;
+            }
+        }
         // (`Cow::from(s)` of a `&str`, a `&String` or a String: std's `Cow<str>`, the prelude's `__CowStr`, as the type
         // checker's call rewrites it. The prelude's `Cow<T>` is `Cow<[T]>`, whose From impls take a slice or a Vec, so a
         // closure returning the call had no type: `.map(|s| Cow::from(s.trim()))`, and `.map(Cow::from)`, which ctors
@@ -10650,8 +10677,18 @@ impl Inf<'_> {
             self.pre_recv = Some((recv as *const Expr as usize, receiver));
             // (in a generic fn's instance, a receiver of the type its one parameter with an `Into<X>` bound is: X, as
             // rustc's body takes the bound before std's `impl<T> Into<T> for T`, `xs.iter().map(|&x| x.into())
-            // .sum::<f64>()` of `T: Into<f64>` with T = f32)
-            if let Some((target, written)) = self.param_into_target(receiver) {
+            // .sum::<f64>()` of `T: Into<f64>` with T = f32). Not of another conversion's result, nor of a value
+            // written of a type that is no parameter: `p.into().into()` of `P: Into<Probability>` with P =
+            // Probability, whose second `into` is Probability's, to the f64 its use takes (proptest's
+            // `option::weighted`)
+            let mut inner = recv;
+            while let Expr::Paren(i) = inner {
+                inner = i;
+            }
+            let converted = matches!(inner, Expr::MethodCall(_, m, g, a, _) if m == "into" && g.is_empty() && a.is_empty());
+            if !converted && self.gen_ty(recv, 0).is_none_or(|g| matches!(Self::strip_refs_ty(g), Ty::Param(_)))
+                && let Some((target, written)) = self.param_into_target(receiver)
+            {
                 let _ = self.method_call_rest(recv, n, tf, args, expected, io_position, named.as_deref());
                 let result = self.known(target);
                 if self.prog.track_os_text() && let Some(kind) = self.prog.os_text_type(&written) {
