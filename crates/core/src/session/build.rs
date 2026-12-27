@@ -7107,12 +7107,12 @@ impl Session {
                         (crate::pm::ItemCache::load(&mut pms, &path, &key_hex(context.finish())), path)
                     });
                     if ahead.is_none() && pms.is_empty()
-                        && queue.start(i, &pkey, &full, &cfg, &crates[i].name, &spans)
+                        && queue.start(i, &pkey, &full, &cfg, crate_module, &spans)
                     {
                         continue;
                     }
                     let (expanded, has_exports) = if let Some(done) = ahead.filter(|x| pms.is_empty() && x.reusable(&pkey)) {
-                        done.finish(&full, &cfg, &crates[i].name, &mut spans, &mut generated_exports)
+                        done.finish(&full, &cfg, &crates[i], &mut spans, &mut generated_exports)
                     } else {
                         let arms = (can_splice && splice_check.is_none() && dd.len() >= 4096
                             && std::env::var_os("ZUSTC_NO_ARM_CACHE").is_none())
