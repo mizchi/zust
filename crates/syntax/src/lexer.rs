@@ -7949,21 +7949,23 @@ pub fn trait_place_positions(src: &str, toks: &[(u8, usize, usize)], places: Vec
 
 /// The (line, column in chars) of each byte offset of src, the lines counted once in offset order
 fn offset_positions(src: &str, offsets: &[usize]) -> Vec<(u32, u32)> {
-    let mut sorted = offsets.to_vec();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let b = src.as_bytes();
-    let (mut at, mut line) = (0, 1u32);
-    let lines: Vec<u32> = sorted.iter().map(|&o| {
-        line += count_newlines(&b[at..o]) as u32;
-        at = o;
-        line
-    }).collect();
-    offsets.iter().map(|&o| {
-        let line = lines[sorted.binary_search(&o).unwrap_or_default()];
-        let start = b[..o].iter().rposition(|&c| c == b'\n').map_or(0, |p| p + 1);
-        (line, src[start..o].chars().count() as u32)
-    }).collect()
+    let mut order: Vec<_> = (0..offsets.len()).collect();
+    order.sort_unstable_by_key(|&i| offsets[i]);
+    let mut out = vec![(0, 0); offsets.len()];
+    let (mut at, mut line, mut col) = (0, 1u32, 0u32);
+    for i in order {
+        let next = offsets[i];
+        let text = &src[at..next];
+        if let Some(last) = text.rfind('\n') {
+            line += count_newlines(text.as_bytes()) as u32;
+            col = text[last + 1..].chars().count() as u32;
+        } else {
+            col += text.chars().count() as u32;
+        }
+        out[i] = (line, col);
+        at = next;
+    }
+    out
 }
 
 /// Places (TraitPlace) of a source of two parts, as bytes: the own part's tokens first (`own` of them, the other
@@ -8796,22 +8798,9 @@ fn trait_import_scopes(
         }
     };
     let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, lo, hi)| &bytes[lo..hi]);
-    let newlines: Vec<usize> = memchr::memchr_iter(b'\n', src.as_bytes()).collect();
-    // (the line and the column in chars of a token; the tokens are asked for in order: the column of the last one
-    // asked for on the same line is counted on from)
-    let last = std::cell::Cell::new((usize::MAX, 0usize, 0u32));
-    let position = |i: usize| {
-        let offset = tokens[i].1;
-        let before = newlines.partition_point(|&at| at < offset);
-        let start = before.checked_sub(1).map_or(0, |last| newlines[last] + 1);
-        let (line, from, col) = last.get();
-        let (from, col) = if line == before && from <= offset { (from, col) } else { (start, 0) };
-        let col = col + bytes[from..offset].iter().filter(|&&c| (c & 0xC0) != 0x80).count() as u32;
-        last.set((before, offset, col));
-        (1 + before as u32, col)
-    };
-    let end_of_source = (1 + newlines.len() as u32, u32::MAX);
-    let mut scopes: Vec<UseScope> = vec![((1, 0), end_of_source, 0)];
+    // Most blocks inherit all imports. Defer line and column work
+    // until we know which scopes a caller will actually look up.
+    let mut scopes = vec![(0usize, src.len(), 0u8)];
     let mut parents = vec![None];
     let mut stack = vec![0usize];
     let mut i = 0;
@@ -8821,11 +8810,11 @@ fn trait_import_scopes(
                 let module = i >= 2 && text(i - 2) == b"mod";
                 parents.push(if module { None } else { stack.last().copied() });
                 stack.push(scopes.len());
-                scopes.push((position(i), end_of_source, 0));
+                scopes.push((tokens[i].1, src.len(), 0));
             }
             b"}" if stack.len() > 1 => {
                 let scope = stack.pop().unwrap();
-                scopes[scope].1 = position(i);
+                scopes[scope].1 = tokens[i].1;
             }
             b"use" if text(i + 1) != b"<" => {
                 let scope = *stack.last().unwrap();
@@ -8841,15 +8830,36 @@ fn trait_import_scopes(
         }
         i += 1;
     }
-    let mut out = vec![];
+    let mut offsets = vec![];
+    let mut masks = vec![];
     for (i, parent) in parents.into_iter().enumerate() {
         let inherited = parent.map_or(0, |parent| scopes[parent].2);
         if parent.is_none() || scopes[i].2 & !inherited != 0 {
-            out.push((scopes[i].0, scopes[i].1, scopes[i].2 | inherited));
+            offsets.extend([scopes[i].0, scopes[i].1]);
+            masks.push(scopes[i].2 | inherited);
         }
         scopes[i].2 |= inherited;
     }
-    out
+    let positions = offset_positions(src, &offsets);
+    masks.into_iter().enumerate().map(|(i, mask)| {
+        let mut end = positions[2 * i + 1];
+        if offsets[2 * i + 1] == src.len() {
+            end.1 = u32::MAX;
+        }
+        (positions[2 * i], end, mask)
+    }).collect()
+}
+
+#[test]
+fn import_positions_use_char_columns_and_keep_open_modules() {
+    let src = "mod m { fn 例() { use std::fmt::Write; { let x = \"é\"; } } }\nmod n {";
+    assert_eq!(fmt_write_scopes(src, None), vec![
+        ((1, 0), (2, u32::MAX), 0),
+        ((1, 6), (1, 57), 0),
+        ((1, 15), (1, 55), 1),
+        ((2, 6), (2, u32::MAX), 0),
+    ]);
+    assert_eq!(fmt_write_scopes("", None), vec![((1, 0), (1, u32::MAX), 0)]);
 }
 
 /// For the traits `names` (by their own names, at most 63), the module scopes of src where each may be in scope for a
