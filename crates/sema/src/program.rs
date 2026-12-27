@@ -24852,8 +24852,8 @@ impl Program {
             return Some(*element);
         }
         let mut found: Option<Ty> = None;
-        for a in &self.assocs {
-            if a.name != name || a.trait_name != tr || a.ngat != 0 {
+        for a in self.assoc_defs_named(name) {
+            if a.trait_name != tr || a.ngat != 0 {
                 continue;
             }
             // A callable blanket impl cannot compete with an adapter's
@@ -25765,8 +25765,8 @@ impl Program {
         let (trait_args, gat_args) = args.split_at(trait_args);
         let tr = tr.map(|name| name.path_tail().unwrap_or(name));
         let mut found = None;
-        for a in &self.assocs {
-            if a.name != member || a.ngat != gat_args.len() || tr.is_some_and(|name| a.trait_name != name) {
+        for a in self.assoc_defs_named(member) {
+            if a.ngat != gat_args.len() || tr.is_some_and(|name| a.trait_name != name) {
                 continue;
             }
             let mut sol = vec![None; a.ngen];
@@ -25855,8 +25855,12 @@ impl Program {
         // (and first one whose self type is the type with no coercion: `impl Tr for &J` before `impl<T> Tr for *const T`)
         // (one that matches only through a coercion last, `impl<T> Tr for *const T` for a `&J`: a blanket impl's before it)
         let blanket = |a: &&AssocDef| matches!(a.self_ty, Ty::Param(_));
-        let exact = self.assocs.iter().filter(|a| !blanket(a)).map(|a| (a, true));
-        let rest = self.assocs.iter().filter(blanket).chain(self.assocs.iter().filter(|a| !blanket(a))).map(|a| (a, false));
+        // The name index preserves declaration order. Keep the exact,
+        // blanket and coercion passes in that order within the bucket.
+        // Before the index is ready assoc_defs_named scans the partial list.
+        let defs = self.assoc_defs_named(name);
+        let exact = defs.clone().filter(|a| !blanket(a)).map(|a| (a, true));
+        let rest = defs.clone().filter(blanket).chain(defs.filter(|a| !blanket(a))).map(|a| (a, false));
         // (an impl that fits the type but whose bounds it does not meet gives a projection with nothing behind it:
         // serde's `impl<A: SeqAccess> SeqAccess for &mut A { type Error = A::Error; }` asked the `Error` of a `&mut
         // Serializer<W, F>`, which is no SeqAccess. Another impl's is the answer then (serde_json's `impl
@@ -25865,7 +25869,7 @@ impl Program {
         for (a, ex) in exact.chain(rest) {
             // (a generic associated type without its arguments (`<() as Outer>::Ty` of a qualified path): its value
             // when that does not use its own parameters)
-            if a.name != name || declared.as_ref().is_some_and(|(_, tr)| a.trait_name != *tr)
+            if declared.as_ref().is_some_and(|(_, tr)| a.trait_name != *tr)
                 || (a.ngat != 0 && self.uses_params_from(a.value, a.ngen as u8))
             {
                 continue;
