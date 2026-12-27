@@ -6070,16 +6070,18 @@ fn spliced_tokens(text: &[u8], toks: &[(u8, usize, usize)], edits: &[(usize, usi
         if a == 0 || e <= a {
             return None;
         }
-        while k < toks.len() && toks[k].1 < a {
-            if toks[k].2 > a {
-                return None;
-            }
-            out.push(moved(toks[k], delta));
-            k += 1;
-        }
-        if toks.get(k).map(|t| t.1) != Some(a) {
+        // Tokens are ordered and disjoint. An exact start at a also
+        // excludes an edit that cuts through the previous token.
+        let start = k + toks[k..].partition_point(|t| t.1 < a);
+        if toks.get(start)?.1 != a {
             return None;
         }
+        if delta == 0 {
+            out.extend_from_slice(&toks[k..start]);
+        } else {
+            out.extend(toks[k..start].iter().map(|&t| moved(t, delta)));
+        }
+        k = start;
         let mut end = a;
         while k < toks.len() && toks[k].1 < e {
             end = toks[k].2;
@@ -7846,7 +7848,8 @@ fn expand_joined(
             }
             if one_pass { edits.push((a, e, r)) } else { text.replace_range(a..e, &r) }
         }
-        next_toks = if one_pass && !full_rounds { spliced_tokens(text.as_bytes(), toks, &edits) } else { None };
+        // Only a subsequent expansion round can consume these tokens.
+        next_toks = if again && one_pass && !full_rounds { spliced_tokens(text.as_bytes(), toks, &edits) } else { None };
         splice_from_back(&mut text, edits);
         if let Some(located) = located {
             located_edits.reverse();
@@ -10001,6 +10004,31 @@ const VALUE: V = include!("value.rs");
         let names = calls.into_iter().filter(|&i| close[i + 2] != usize::MAX)
             .map(|i| &text[tokens[i].1..tokens[i].2]).collect::<Vec<_>>();
         assert_eq!(names, ["outer", "inner", "next"]);
+    }
+
+    #[test]
+    fn splicing_keeps_unchanged_tokens_at_their_new_offsets() {
+        let src = "fn f() { first; /* gap */ foo(42); mid; let word = \"あ\"; tail; }";
+        let tokens = crate::lexer::tokenize(src.as_bytes());
+        // No change in length, growing, shrinking and removing whole ranges.
+        let mut edits = Vec::new();
+        for (old, new) in [("tail", ""), ("mid", "x"), ("foo(42)", "bar(1, 22, 333)"), ("first", "value")] {
+            let at = src.find(old).unwrap();
+            edits.push((at, at + old.len(), new.to_string()));
+        }
+        let spliced = spliced_tokens(src.as_bytes(), &tokens, &edits).unwrap();
+        let mut expanded = src.to_string();
+        splice_from_back(&mut expanded, edits);
+        assert_eq!(spliced, crate::lexer::tokenize(expanded.as_bytes()));
+    }
+
+    #[test]
+    fn splicing_rejects_edits_across_token_boundaries() {
+        let text = b" alpha /* comment */ beta ";
+        let tokens = crate::lexer::tokenize(text);
+        for (a, b) in [(2, 6), (1, 4), (7, 20), (25, 26), (27, 28)] {
+            assert!(spliced_tokens(text, &tokens, &[(a, b, "ok".to_string())]).is_none());
+        }
     }
 
     #[test]
