@@ -3334,7 +3334,8 @@ impl Session {
             h.add(&binding_levels);
             h.finish() as u64
         };
-        let iface_fp = {
+        let cache_program = self.prog_keep.is_some() || self.prog_path.is_some();
+        let (iface_fp, declarations) = {
             let mut h = KeyHasher::new();
             if binding_key != 0 { h.add(&binding_key); }
             // (the items' contexts, which an edit that moves the items leaves as they are; the whole spans' key when
@@ -3351,13 +3352,20 @@ impl Session {
             if !item_editions.is_empty() {
                 h.add(&item_editions);
             }
+            // Optimized check reuse must notice changed inlined bodies.
+            // Program construction only reads declarations, in either
+            // mode. Keep the original check key separate when caching it.
+            let mut bodies = (self.opts.opt && cache_program).then(|| h.clone());
             let mut new_fp: FxMap<Key, u64> = FxMap::default();
             let verify = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
             for (i, it) in items.iter().enumerate() {
                 let is_fn = !sums[i].fns.is_empty() && sums[i].structs.is_empty() && sums[i].enums.is_empty() && matches!(it.kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_));
                 // (a declaration's hash without its doc attributes (def_hash), which a derive's input has where the
                 // source has doc comments, the hash leaving out comments: nothing the build or a body's check reads)
-                if !is_fn || self.opts.opt {
+                if let Some(full) = &mut bodies {
+                    full.add(&it.def_hash);
+                }
+                if !is_fn || (self.opts.opt && !cache_program) {
                     h.add(&it.def_hash);
                     continue;
                 }
@@ -3382,7 +3390,8 @@ impl Session {
                 h.add(&x);
             }
             self.sum_fp = new_fp;
-            h.finish() as u64
+            let decls = h.finish() as u64;
+            (bodies.map_or(decls, |full| full.finish() as u64), decls)
         };
         self.speculation_missed()?;
         tm.lap("summaries", {
@@ -4815,7 +4824,7 @@ impl Session {
             ).collect()
         };
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
-        let prog_fp = (self.prog_keep.is_some() || self.prog_path.is_some()).then(|| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items, &editable, self.opts.target));
+        let prog_fp = cache_program.then(|| prog_fp(declarations, &items, need_main, user, self.edition(), layout_lints, dependency_items, &editable, self.opts.target));
         let kept = match (&self.prog_keep, prog_fp) {
             (Some(ProgKeep { prog: Some((fp, p)), .. }), Some(f)) if *fp == f => Some(p.clone()),
             _ => None,
@@ -18392,13 +18401,13 @@ fn decode_any_program(path: &std::path::Path) -> Option<(Key, Program)> {
     read_program(&b, key).map(|p| (key, p))
 }
 
-/// What Program::build_with_edition reads, as a fingerprint: the declarations (Analysis::iface_fp: each item's hash
+/// What Program::build_with_edition reads, as a fingerprint: the declarations (each item's hash
 /// without its doc attributes, or its summary's for an fn, whose body the build does not read), the items' kinds, and which items are on the same
 /// line (an item's line is read only for an error's place, and to tell impls of a trait on one line apart:
 /// `unbounded_blankets`); and the build's options
-fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool], editable: &[bool], target: crate::target::Target) -> Key {
+fn prog_fp(declarations: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool], editable: &[bool], target: crate::target::Target) -> Key {
     let mut h = KeyHasher::new();
-    h.add(&iface_fp);
+    h.add(&declarations);
     h.add(&items.len());
     h.add(&need_main);
     h.add(&user);
