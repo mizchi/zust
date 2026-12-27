@@ -1035,7 +1035,9 @@ fn spec_prep(
         let member = needs_check && !statement && memo.expanded && crate::prep_spec::reusable_member(r, key, src, spans_in.as_ref(), scope_lines, predicted, crates);
         let argument = needs_check && !statement && !member && memo.expanded
             && crate::prep_spec::reusable_argument(r, key, src, spans_in.as_ref(), scope_lines, predicted, memo.rmeta_from);
-        if needs_check && !statement && !member && !argument && (!memo.expanded || !crate::prep_spec::reusable_docs(r, key, src, spans_in.as_ref(), scope_lines, predicted)) {
+        let literals = needs_check && !statement && !member && !argument && memo.expanded
+            && crate::prep_spec::reusable_literals(r, key, src, spans_in.as_ref(), scope_lines, predicted);
+        if needs_check && !statement && !member && !argument && !literals && (!memo.expanded || !crate::prep_spec::reusable_docs(r, key, src, spans_in.as_ref(), scope_lines, predicted)) {
             return false;
         }
         if ["ZUSTC_PREP_VERIFY", "ZUSTC_PREP_EXPAND_VERIFY", "ZUSTC_PREP_SPLIT_VERIFY", "ZUSTC_PREP_SPEC_MISS",
@@ -1064,6 +1066,7 @@ fn spec_prep(
             if statement { eprintln!("prep: reused statement preparation"); }
             else if member { eprintln!("prep: reused member preparation"); }
             else if argument { eprintln!("prep: reused argument preparation"); }
+            else if literals { eprintln!("prep: reused mapped literals"); }
             else if needs_check { eprintln!("prep: reused doc preparation"); }
             else { eprintln!("prep: reused verified preparation"); }
         }
