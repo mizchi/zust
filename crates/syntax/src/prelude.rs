@@ -75,7 +75,9 @@ fn for_over_place(src: &str) -> bool {
 fn iterator_values_and_direct_slice_loops() {
     for code in ["xs.iter();", "consume(xs.iter_mut())", "let it = xs.iter().enumerate();", "xs . iter ( ) . map(f)",
         "let r = (0..n).rev();", "let r = 0..n; for i in r {}", "let mut r = 0..n; for i in &mut r {}", "let r = 0..n; for i in &r {}",
-        "let r = 0..n; let c = r.clone().count();", "let r = 'a'..='e'; for c in r {}", "let r = 0..n; let s = r.clone(); for i in s {}"] {
+        "let r = 0..n; let c = r.clone().count();", "let r = 'a'..='e'; for c in r {}", "let r = 0..n; let s = r.clone(); for i in s {}",
+        "let r = b'a'..=n; for b in r {}", "let r = 'a'..=c; for c in r {}", "let r = c..='z'; for c in r {}",
+        "let r = b'0'..=b'9'; for b in r {}", "let r = b'0'..self.end; for b in r {}"] {
         assert!(iter_chain(code), "{code}");
     }
     for code in ["let rs = vec![0..2, 3..5];", "let rs = [(0..2), (5..7)];", "let r = if a { 0..3 } else { 5..7 };",
@@ -86,7 +88,8 @@ fn iterator_values_and_direct_slice_loops() {
         "for i in (0..n).rev() {}", "let r = 0..n; let k = r.clone().len(); let s = r.start;", "let r = 0..n; for i in 0..r.end {}",
         "let t = &v[0..2];", "let t = &s.as_bytes()[1..n];", "let p = P { x: 1, ..base };", "match s { [a, ..] => 1, _ => 0 }",
         "match c { 'a'..='z' | 'A'..='Z' => 1, 0..=9 => 2, _ => 0 }", "let ok = matches!(c, b'0'..=b'9');",
-        "let t = f(0..2);", "let t = f(0..2, 3);", "let s = Some(1..3);", "let x = S { r: 0..3 };", "println!(\"{}..{}\", a, b);"] {
+        "let t = f(0..2);", "let t = f(0..2, 3);", "let s = Some(1..3);", "let x = S { r: 0..3 };", "println!(\"{}..{}\", a, b);",
+        "let r = 'a'..=c; let k = r.contains(&x);", "let s = \"a..b\"; for c in s.chars() {}"] {
         assert!(!iter_chain(code), "{code}");
     }
 }
@@ -3658,18 +3661,36 @@ fn range_init(mut init: &str, bound: &[&str]) -> bool {
     top_level_range(init) || char_range(init) || bound.contains(&clone_of)
 }
 
-/// Whether s is a range of char literals, `'a'..'z'` / `'a'..='z'`
+/// Whether s is a range of char or byte literals, `'a'..'z'` / `'a'..='z'` / `b'a'..=b'z'`, or of one and a variable or
+/// a field, `b'a'..=n`, `c..='z'`
 fn char_range(s: &str) -> bool {
-    // (a char literal's length: `'a'`, `'\n'`, `'\u{41}'`, `'é'`)
+    // (a char or byte literal's length: `'a'`, `'\n'`, `'\u{41}'`, `'é'`, `b'a'`)
     let lit = |s: &str| {
+        let (p, s) = match s.strip_prefix('b') {
+            Some(r) if r.starts_with('\'') => (1, r),
+            _ => (0, s),
+        };
         let r = s.strip_prefix('\'')?;
         let n = if r.starts_with('\\') { r.find('\'')? } else { r.chars().next()?.len_utf8() };
-        r[n..].starts_with('\'').then_some(n + 2)
+        r[n..].starts_with('\'').then_some(p + n + 2)
     };
-    let Some(a) = lit(s) else { return false };
-    let Some(r) = s[a..].trim_start().strip_prefix("..") else { return false };
+    let operand = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.');
+    let (start_lit, rest) = match lit(s) {
+        Some(a) => (true, s[a..].trim_start()),
+        None => {
+            let Some(at) = s.find("..") else { return false };
+            if !operand(s[..at].trim_end()) {
+                return false;
+            }
+            (false, &s[at..])
+        }
+    };
+    let Some(r) = rest.strip_prefix("..") else { return false };
     let r = r.strip_prefix('=').unwrap_or(r).trim_start();
-    lit(r) == Some(r.len())
+    if lit(r) == Some(r.len()) {
+        return true;
+    }
+    start_lit && operand(r)
 }
 
 /// Whether src calls a method other than a range's own on a variable a `let` binds to a range (`let mut r = 0..n;
@@ -4275,8 +4296,13 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
             }
         }
     }
-    // An iterator chain appears only inside an item
-    let c = !names.is_empty() && iter_chain(&user_src[it.start..it.end]);
+    // An iterator chain appears only inside an item. In one that names nothing of the prelude, only a `for` loop over
+    // a range value can be one (`let r = 0..n; for i in r {..}`, `let r = match k { 0 => 0..3, .. }; for _ in r {..}`),
+    // so that its text is looked through only where it has both
+    let c = {
+        let src = &user_src[it.start..it.end];
+        (!names.is_empty() || src.contains("for") && src.contains("..")) && iter_chain(src)
+    };
     // A prefix range needs its type even when the source only spells the literal.
     if let Some(finder) = &range_search {
         let source = &user_src[it.start..it.end];
