@@ -6296,7 +6296,8 @@ fn summarize_assoc_fn(item: &Item, owner: Option<&Owner>, sm: &mut Summary, fs: 
             _ => false,
         };
         let const_generic_tuple_constructor = simple_owner && !sig.has_self && sig.ret == ow.self_ty
-            && sig.params.iter().any(|ty| matches!(ty, TySyn::Ref(false, ty) if matches!(&**ty, TySyn::Array(..))));
+            && sig.params.iter().any(|ty| matches!(ty, TySyn::Array(element, _) if matches!(**element, TySyn::Named(_)))
+                || matches!(ty, TySyn::Ref(false, ty) if matches!(&**ty, TySyn::Array(..))));
         // (and a const fn of no parameters whose const parameters, of any integer type, a turbofish gives:
         // curve25519-dalek's `u32x8::splat_const::<0>()` of its avx2 constant tables)
         let turbofish_constructor = sig.is_const && simple_owner && !sig.has_self && sig.ret == ow.self_ty && sig.params.is_empty()
