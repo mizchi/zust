@@ -252,17 +252,21 @@ impl Members {
 }
 
 impl St<'_> {
+    #[cold]
+    #[inline(never)]
     fn line_at(&mut self, pos: usize) -> usize {
         let (p, l) = self.line_cache;
         let l = l + self.s[p..pos].iter().filter(|&&c| c == b'\n').count();
         self.line_cache = (pos, l);
         l
     }
+    #[inline(always)]
     fn tok(&mut self, st: usize, en: usize, kind: u8) {
         self.tok_text(st, en, kind, &[]);
     }
 
     /// tok, the token's text in the hash `text` (when not empty) for what the source writes
+    #[inline(always)]
     fn tok_text(&mut self, st: usize, en: usize, kind: u8, text: &[u8]) {
         if self.cur.is_none() {
             let ln = self.line_at(st);
