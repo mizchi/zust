@@ -8291,18 +8291,10 @@ impl Program {
                 blanket_bounds.entry(tr.clone()).or_default().push((ii, if sm.where_types.is_empty() { bs } else { vec![] }));
                 p.blanket_selfs.insert(sn.clone());
                 p.blanket_traits.insert(tr.clone());
-                // (whether every impl of the trait is a blanket impl that bounds its parameter by 'static, which its
-                // header's regions say: an impl for a reference, a primitive or a fn pointer asks no such thing)
+                // Check the full set of implementations in one pass
+                // once all potentially static blanket traits are known.
                 if !p.static_blankets.contains_key(tr) {
-                    let static_blanket = |o: &Summary| {
-                        o.impl_self.as_ref().is_some_and(|on| {
-                            o.impl_generics.iter().any(|g| g.0 == *on)
-                                && matches!(&o.impl_self_ty, Some(TySyn::Named(n)) if n == on)
-                                && o.hdr_regions.as_ref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == on && *c == crate::types::R_STATIC))
-                        })
-                    };
-                    let all = sums.iter().filter(|o| o.impl_trait.as_deref() == Some(tr.as_str())).all(static_blanket);
-                    p.static_blankets.insert(tr.clone(), all);
+                    p.static_blankets.insert(tr.clone(), true);
                 }
                 // (one list of bounds per impl: `impl<T: A> Tr<u8> for T` and `impl<T: B> Tr<u16> for T` are two)
                 let bs = sm.impl_generics.iter().find(|g| g.0 == *sn).map(|g| g.1.clone()).unwrap_or_default();
@@ -8462,6 +8454,19 @@ impl Program {
         }
         // A derive counts as an impl (Clone / Copy and so on: the content is always a bit copy, so no body is needed)
         for sm in sums {
+            // Every impl must be for a type parameter with a 'static
+            // bound. A concrete or reference impl invalidates this
+            // even when it precedes the blanket impl in source order.
+            if let Some(tr) = &sm.impl_trait
+                && let Some(all) = p.static_blankets.get_mut(tr)
+                && *all
+            {
+                *all = sm.impl_self.as_ref().is_some_and(|on| {
+                    sm.impl_generics.iter().any(|g| g.0 == *on)
+                        && matches!(&sm.impl_self_ty, Some(TySyn::Named(n)) if n == on)
+                        && sm.hdr_regions.as_ref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == on && *c == crate::types::R_STATIC))
+                });
+            }
             for (tn, ds) in &sm.derives {
                 if let Some(&sid) = p.struct_index.get(tn) {
                     for d in ds {
