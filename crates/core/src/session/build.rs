@@ -2758,6 +2758,75 @@ fn crate_indices(crates: &[CrateSpec]) -> FxMap<&str, usize> {
     indices
 }
 
+// A crate's complete set of dependencies is queried for hashing, preparation,
+// compilation and linking. The topological order puts every input before its
+// users, so one pass can union the input sets. Store bit positions in this
+// order, independent of the order of the manifest or a crate's direct edges.
+struct WorkspaceReach {
+    words: usize,
+    bits: Vec<u64>,
+}
+
+impl WorkspaceReach {
+    fn new(crates: &[CrateSpec], indices: &FxMap<&str, usize>, order: &[usize]) -> Self {
+        let words = crates.len().div_ceil(64);
+        let mut bits = vec![0u64; crates.len() * words];
+        let mut ranks = vec![0; crates.len()];
+        for (rank, &i) in order.iter().enumerate() {
+            ranks[i] = rank;
+            let start = i * words;
+            for d in &crates[i].deps {
+                let j = indices[d.as_str()]; // validated by topo
+                let position = ranks[j];
+                bits[start + position / 64] |= 1 << (position % 64);
+                for w in 0..=position / 64 {
+                    bits[start + w] |= bits[j * words + w];
+                }
+            }
+        }
+        Self { words, bits }
+    }
+
+    fn ordered(&self, i: usize, order: &[usize]) -> Vec<usize> {
+        let row = &self.bits[i * self.words..(i + 1) * self.words];
+        let mut out = Vec::with_capacity(row.iter().map(|word| word.count_ones() as usize).sum());
+        for (w, &mask) in row.iter().enumerate() {
+            let mut bits = mask;
+            while bits != 0 {
+                out.push(order[w * 64 + bits.trailing_zeros() as usize]);
+                bits &= bits - 1;
+            }
+        }
+        out
+    }
+}
+
+#[test]
+fn workspace_reach_preserves_order_across_words() {
+    let path = std::env::temp_dir().join(format!("zust-dependency-rows-{}.txt", std::process::id()));
+    // A shared tail spans three words. The binary depends on both ends
+    // directly, and the unrelated library sits between the base and its users.
+    let mut input = "lib base leaf.rs\nlib other other.rs\nbin app main.rs n0 base n64\n".to_owned();
+    for i in 0..130 {
+        let next = if i == 129 { "base".to_owned() } else { format!("n{}", i + 1) };
+        input.push_str(&format!("lib n{i} leaf.rs {next}\n"));
+    }
+    std::fs::write(&path, input).unwrap();
+    let crates = read_workspace(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let indices = crate_indices(&crates);
+    let order = topo(&crates, &indices).unwrap();
+    let reach = WorkspaceReach::new(&crates, &indices, &order);
+    assert!(reach.ordered(0, &order).is_empty());
+    assert!(reach.ordered(1, &order).is_empty());
+    let mut expected = vec![0];
+    for i in (3..crates.len()).rev() {
+        assert_eq!(reach.ordered(i, &order), expected);
+        expected.push(i);
+    }
+    assert_eq!(reach.ordered(2, &order), expected);
+}
+
 /// Sorts in dependency order (what is depended on comes first)
 fn topo(crates: &[CrateSpec], indices: &FxMap<&str, usize>) -> R<Vec<usize>> {
     let mut order: Vec<usize> = vec![];
@@ -6001,7 +6070,25 @@ impl Session {
         let wasm = module_writer.is_some();
         let stamped = !self.opts.no_cache && !checking && self.ws_only.is_none() && self.ws_overlay.is_empty();
         // (transitive dependencies: in dependency order)
+        // Do no work on stamp hits. Bound the index to 2 MiB and retain
+        // the linear-space walk for very large workspaces.
+        let reach = std::cell::OnceCell::new();
         let all_deps = |i: usize| -> Vec<usize> {
+            match crates[i].deps.as_slice() {
+                [] => return Vec::new(),
+                // A single edge to a leaf is already in topological order.
+                // In particular, a library and its binary need no index.
+                [d] => {
+                    let j = indices[d.as_str()];
+                    if crates[j].deps.is_empty() {
+                        return vec![j];
+                    }
+                }
+                _ => {}
+            }
+            if crates.len() <= 4096 {
+                return reach.get_or_init(|| WorkspaceReach::new(crates, &indices, &order)).ordered(i, &order);
+            }
             let mut seen = vec![false; crates.len()];
             let mut st: Vec<usize> = vec![i];
             while let Some(k) = st.pop() {
