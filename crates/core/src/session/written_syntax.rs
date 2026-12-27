@@ -8,9 +8,13 @@ fn denied(src: &str, pos: usize, lint: &str, group: &str) -> bool {
 pub(super) fn level(src: &str, pos: usize, lint: &str, group: &str, initial: u8) -> bool {
     let line = src[..pos].matches('\n').count() as u32 + 1;
     let column = src[..pos].rsplit('\n').next().unwrap_or("").chars().count() as u32;
+    level_at(&super::lint_source_scopes(src, lint, group), (line, column), initial)
+}
+
+pub(super) fn level_at(scopes: &[crate::program::LintScope], pos: (u32, u32), initial: u8) -> bool {
     let mut levels = (initial, false);
-    for (start, end, level, names) in super::lint_source_scopes(src, lint, group) {
-        if start <= (line, column) && (line, column) < end {
+    for &(start, end, level, names) in scopes {
+        if start <= pos && pos < end {
             parens::apply(&mut levels, level, names);
         }
     }

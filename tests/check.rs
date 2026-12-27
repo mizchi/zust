@@ -17366,6 +17366,7 @@ fn enum_layout_and_associated_item_checks() {
         ("#[repr(u16)] enum E { V = -1 } fn main() {}", "cannot apply unary"),
         ("struct W<T>(T); type A = W<S>; struct S(W<A>); fn main() {}", "infinite size"),
         ("#![deny(variant_size_differences)]\nenum E { A(u8), B([u8; 40]) } fn main() {}", "three times larger"),
+        ("#[allow(variant_size_differences)]\nenum E { A(u8), B([u8; 40]) }\n#[deny(variant_size_differences)]\nenum F { X(u8), Y([u8; 40]) }\nfn main() {}", "three times larger"),
         ("enum E { X } trait T { type X; fn f() -> Self::X; } impl T for E { type X=u8; fn f() -> Self::X { 1 } } fn main() {}", "ambiguous associated item"),
         ("fn f() -> Result<u32, !> { Ok(1) } fn main() { let Ok(x) = &f(); }", "refutable pattern"),
     ] {
@@ -17377,6 +17378,7 @@ fn enum_layout_and_associated_item_checks() {
         "enum E { X = (|_: u8| {}, 3).1 } fn main() {}",
         "struct W<T>(T); type A = W<Box<S>>; struct S(W<A>); fn main() {}",
         "#![deny(variant_size_differences)]\nenum E { A(u8), B([u8; 3]) } fn main() {}",
+        "#![deny(variant_size_differences)]\n#[allow(variant_size_differences)]\nenum E { A(u8), B([u8; 40]) }\nenum F { X(u8), Y(u16) }\nfn main() {}",
         "enum E { X } trait T { type X; fn f() -> Self::X; } impl T for E { type X=u8; fn f() -> <Self as T>::X { 1 } } fn main() {}",
     ] {
         let ds = check(src);

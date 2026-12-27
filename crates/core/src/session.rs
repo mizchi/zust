@@ -5744,7 +5744,13 @@ impl Session {
                 }
             }
         }
+        // All lint groups read the same source before preprocessing.
+        // Reuse its item boundaries for this analysis only.
+        let lint_items = LintIndexes::default();
         if attrs_deny && own_src0.contains("variant_size_differences") {
+            // Every candidate refers to the start of a source line. Use
+            // the same scopes and EOF position for the entire analysis.
+            let variant_scopes = std::cell::OnceCell::new();
             for (sid, &idx) in prog.struct_item.iter().enumerate().filter(|(_, idx)| (**idx as usize) < user) {
                 let sd = &prog.structs[sid];
                 if sd.variants.len() < 2 || sd.base.is_some() || !sd.generics.is_empty() || sd.niche.is_some() {
@@ -5764,16 +5770,17 @@ impl Session {
                 if next == 0 || big <= next.saturating_mul(3) { continue; }
                 let item = &items[idx as usize];
                 let text = blank_comments(&src[item.start..item.end]);
-                if let Some((line, col)) = field_pos(&text, true, which, usize::MAX)
-                    && written_syntax::level(src0, src0.split_inclusive('\n').take(item.line + line - 1).map(str::len).sum(), "variant_size_differences", "", 0)
-                {
+                let Some((line, col)) = field_pos(&text, true, which, usize::MAX) else { continue };
+                let (scopes, end) = variant_scopes.get_or_init(|| {
+                    let scopes = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "variant_size_differences", "");
+                    let end = (crate::newlines::count(src0.as_bytes()) as u32 + 1, src0.rsplit('\n').next().unwrap_or("").chars().count() as u32);
+                    (scopes, end)
+                });
+                if written_syntax::level_at(scopes, ((item.line + line) as u32, 0).min(*end), 0) {
                     return Err(format!("{}:{}: enum variant is more than three times larger ({big} bytes) than the next largest", item.line + line, col + 1));
                 }
             }
         }
-        // All lint groups read the same source before preprocessing.
-        // Reuse its item boundaries for this analysis only.
-        let lint_items = LintIndexes::default();
         if attrs_deny && own_src0.contains("let_underscore") {
             prog.unused_drop_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "let_underscore_drop", "let_underscore");
         }
@@ -6819,15 +6826,15 @@ impl Session {
                 }
             }
         }
-        // Reuse only the two checks over impl and trait declarations. The
-        // program key covers item interfaces, the declaration order, owners,
+        // Reuse the checks of impl bounds and overlapping declarations.
+        // The program key covers item interfaces, declaration order, owners,
         // editions, target, compiler and the dependency boundary. In
         // particular it changes if an impl, bound, or associated type changes.
         // A cached layout alone is insufficient: it can come from a build
-        // that failed these obligations. Record success only after both.
+        // that failed these obligations. Record success only after all three.
         let impl_checks = disk_key.filter(|_| !self.ctx.dep_ranges.is_empty() && !prog.tdb.user.is_empty()).map(|program| {
             let mut h = KeyHasher::new();
-            h.add("impl supertraits and associated bounds 1");
+            h.add("impl supertraits, associated bounds and conflicts 1");
             h.add(&program);
             h.finish()
         });
@@ -7363,9 +7370,6 @@ impl Session {
                 }
             }
         }
-        if !reuse_impl_checks && let Some(key) = impl_checks {
-            self.put(key, b"ok".to_vec());
-        }
         if let Some((item, message)) = prog.tdb.invalid_impl_projection(&prog) {
             return Err(format!("{}:1: {message} (E0277)", items[item].line));
         }
@@ -7392,7 +7396,7 @@ impl Session {
         let distinct = |a: usize, b: usize| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| {
             crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &is_alias)
         });
-        if let Some((later, earlier, tr, g)) = prog.tdb.conflict(&prog, &read_all, &distinct) {
+        if !reuse_impl_checks && let Some((later, earlier, tr, g)) = prog.tdb.conflict(&prog, &read_all, &distinct) {
             // (an impl of a std trait that is not in scope, `impl Error for str::Utf8Error` with no import of Error, is
             // not std's trait: rustc's E0405 (resolve/issue-102946))
             if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty()
@@ -7413,6 +7417,9 @@ impl Session {
         }
         // (E0107: an impl giving one of the program's traits the wrong number of generic arguments; only with a trait
         // header and an impl header)
+        if !reuse_impl_checks && let Some(key) = impl_checks {
+            self.put(key, b"ok".to_vec());
+        }
         if items[..user].iter().any(|it| matches!(it.kind, crate::lexer::ItemKind::TraitHeader)) && items[..user].iter().any(|it| matches!(it.kind, crate::lexer::ItemKind::ImplHeader)) {
             if let Some(e) = first_trait_arity_error(&src, src0, &items[..user], &ext_items) {
                 return Err(e);
