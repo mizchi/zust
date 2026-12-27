@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798391989710,
+  "lastUpdate": 1798391999947,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -650123,6 +650123,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/dc8ff27bbe6e3b7b5801d7541d8b4ac185628f76"
         },
         "date": 1798390962948,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b1fa539cea3bef7f27d8214a1cd66ad5f568d22a",
+          "message": "Resolve proc macros through crate import aliases before falling back to names (#3068)\n\n* Resolve proc macros through crate import aliases before falling back to names\n\n* Keep crate imports local to the blocks that contain them\n\n* Index import sites and skip complete groups when locating proc macro scopes",
+          "timestamp": "2026-12-28T02:02:11+09:00",
+          "tree_id": "191e0feec99c4858ad868ced4521794148e4dd26",
+          "url": "https://github.com/mizchi/zust/commit/b1fa539cea3bef7f27d8214a1cd66ad5f568d22a"
+        },
+        "date": 1798391998554,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
