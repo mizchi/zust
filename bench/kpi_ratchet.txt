@@ -17,7 +17,7 @@ crates edit	4.061	0.5	84f278f3
 patterns check	0.407	0.5	e69c2e92
 patterns edit	0.665	0.5	e69c2e92
 rw errors no-op	0.951	2	e69c2e92
-rw errors edit-app	36.622	0.5	e8e8ed58
+rw errors edit-app	36.41	0.5	f9443396
 rw errors edit-type	40.405	0.5	52e064ea
 rw derive no-op	0.963	2	e69c2e92
 rw derive edit-app	191.435	0.5	e69c2e92
