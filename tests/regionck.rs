@@ -26829,6 +26829,23 @@ fn invoke<S: Source>(x: &S::Value) {
 }
 
 #[test]
+fn multiple_paths_to_a_supertrait_do_not_select_an_impl_argument() {
+    let src = r#"
+        trait Consumer<T> { fn width(&self) -> usize; }
+        trait Mid<I>: Consumer<I> {}
+        trait Child<I>: Mid<I> + Consumer<u16> {}
+        struct Sink;
+        impl<T> Consumer<T> for Sink { fn width(&self) -> usize { 0 } }
+        impl<T> Mid<T> for Sink {}
+        impl<T> Child<T> for Sink {}
+        fn report<C: Child<u8>>(arg: C) -> usize { arg.width() }
+        fn main() { let _ = report(Sink); }
+    "#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(_, m)| m.contains("cannot infer") || m.contains("annotations")), "{ds:?}");
+}
+
+#[test]
 fn repeat_copy_inference_waits_until_after_method_lookup() {
     let source = r#"use std::marker::PhantomData;
 struct Marker<T>(PhantomData<T>);

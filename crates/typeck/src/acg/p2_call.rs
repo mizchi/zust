@@ -13254,7 +13254,13 @@ impl Cx<'_> {
             }
             for b in bs {
                 let Some((n, ys)) = crate::ast_summary::bound_args(b) else { continue };
-                if n != tr || ys.len() != want.len() {
+                // A caller can name the bound through a subtrait, e.g.
+                // C: UnindexedConsumer<U::Item> for Consumer::full.
+                let ys = if n == tr { ys } else {
+                    let Some(args) = self.prog.inherited_bound_args(b, &n, tr) else { continue };
+                    args
+                };
+                if ys.len() != want.len() {
                     continue;
                 }
                 if let Some(args) = ys.iter().map(|arg| {

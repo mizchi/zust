@@ -33169,6 +33169,19 @@ impl Program {
         false
     }
 
+    /// The arguments a caller's subtrait bound gives to a method's trait.
+    /// If multiple paths reach it, their arguments can disagree.
+    pub fn inherited_bound_args(&self, bound: &str, name: &str, target: &str) -> Option<Vec<TySyn>> {
+        if !self.trait_supers.contains_key(name) || self.supertrait_repetitions(name).get(target) != Some(&false) {
+            return None;
+        }
+        let written = bound.split_once('<').and_then(|(_, args)| args.trim_end().strip_suffix('>'))
+            .map(written_type_args).unwrap_or_default();
+        let written: Vec<_> = written.into_iter().map(str::to_string).collect();
+        self.super_args(name, &written, target, 0)?.iter()
+            .map(|arg| crate::ast_summary::ty_of_text(arg, Some(&TySyn::Named("Self".into())))).collect()
+    }
+
     /// The type arguments of the supertrait dn of trait tr given args (written as text, by place of tr's type
     /// parameters), through supertraits of supertraits, each one's parameters replaced by the arguments it is given:
     /// `Vec<u8>` of `Get` for `Top<u8>` with `trait Top<C>: Mid<Vec<C>>`, `trait Mid<B>: Sub<B>` and `trait Sub<A>:
