@@ -5973,6 +5973,16 @@ impl Cx<'_> {
             if let Some(r) = self.derived_cmp_method(recv, method, &margs[0], expected, msp.start)? {
                 return Ok(r);
             }
+            // String implements PartialEq for both str and &str. Its
+            // same-type eq method alone would require an &String.
+            if matches!(&*method, "eq" | "ne") && gargs.is_empty()
+                && self.explicit_trait.as_ref().is_none_or(|(_, tr)| tr == "PartialEq")
+                && matches!(self.peek(recv).map(|t| self.strip_refs(t)), Some(Ty::Struct(id)) if self.std_struct_name(id) == "String")
+                && matches!(self.peek(&margs[0]), Some(Ty::Ref(_, Ty::Str | Ty::Ref(false, Ty::Str))))
+                && !user_trait_method(self, method)
+            {
+                return self.cmp_method_as_op(recv, method, &margs[0]);
+            }
             if matches!(&*method, "eq" | "ne") && gargs.is_empty()
                 && matches!(self.peek(recv).map(|t| self.strip_refs(t)), Some(Ty::Struct(id)) if self.std_struct_name(id) == "__CowStr")
                 && matches!(self.peek(&margs[0]), Some(Ty::Ref(_, Ty::Ref(false, Ty::Str))))
@@ -15671,6 +15681,24 @@ impl Cx<'_> {
         }
     }
 
+    /// Select a function item with the inputs of its callable bound.
+    pub(crate) fn callback_overload(&self, path: &Expr, id: u32, inputs: &[Ty], result: Option<Ty>) -> u32 {
+        let selected = self.overload_fitting(id, inputs, result);
+        // OsString shares String's representation. Only the former has
+        // the blanket conversion from &T where T: AsRef<OsStr>.
+        if let [Ty::Ref(false, source)] = inputs
+            && **source != Ty::Str
+            && let Expr::Path(None, p) = path
+            && matches!(p.segs.as_slice(), [.., owner, name] if owner.name == "OsString" && name.name == "from")
+            && let [Ty::Ref(false, Ty::Str)] = self.prog.sigs[selected as usize].params.as_slice()
+            && self.prog.item_of[selected as usize].is_some_and(|i| i >= self.prog.prelude_from)
+            && let Some(helper) = self.prog.index.get("__exr_os_string_from_ref")
+        {
+            return *helper;
+        }
+        selected
+    }
+
     /// Of the fns of id's overload group with id's self type, the one whose parameters the types fit (id when none or
     /// more than one does)
     pub(crate) fn overload_fitting(&self, id: u32, tys: &[Ty], result: Option<Ty>) -> u32 {
@@ -18617,6 +18645,24 @@ impl Cx<'_> {
             {
                 return Err(e);
             }
+            // A provisional fn pointer can come from a different overload
+            // before the receiver determines the callback inputs. Replace
+            // only that inferred argument when a different overload fits,
+            // e.g. map(PathBuf::from) on &&str beside From<Env>.
+            if let (Some((inputs, output)), Ty::Param(g), Some(Ty::Fn(hint)), path @ Expr::Path(..))
+                = (&fb, pt, exp, strip_paren(a))
+                && turbofish.is_none() && inputs.len() == hint.params.len()
+                && inputs.iter().zip(&hint.params).any(|(&t, &p)| self.prog.partial_subst(t, &sol) != p)
+                && let Some(item) = self.fn_item(path)
+            {
+                let args = inputs.iter().map(|&t| self.prog.partial_subst(t, &sol)).collect::<Vec<_>>();
+                if args.iter().all(|&t| !self.prog.has_param(t) && !has_hole(self.prog, t))
+                    && self.callback_overload(path, item, &args, Some(self.prog.partial_subst(*output, &sol))) != item
+                {
+                    exp = None;
+                    sol[g as usize] = None;
+                }
+            }
             // 関数アイテム (`or_insert_with(Vec::new)`) なら、境界を関数ポインタの期待型にして型引数を決める
             if let (Some((bps, bret)), None, Expr::Path(..)) = (&fb, exp, strip_paren(a)) {
                 let ft = crate::types::FnTy {
@@ -19204,7 +19250,7 @@ impl Cx<'_> {
                 // costs the traits KPI)
                 let item = self.fn_item(strip_paren(a)).map(|f| (f, bps.iter().map(|&b| self.prog.partial_subst(b, &sol)).collect::<Vec<Ty>>()));
                 if let Some((f, bs)) = item.filter(|(_, bs)| !matches!(bs.as_slice(), [t] if self.reflexive_from_value(strip_paren(a), *t))) {
-                    let f = if bs.iter().any(|&t| self.prog.has_param(t)) { f } else { self.overload_fitting(f, &bs, Some(self.prog.partial_subst(*output, &sol))) };
+                    let f = if bs.iter().any(|&t| self.prog.has_param(t)) { f } else { self.callback_overload(strip_paren(a), f, &bs, Some(self.prog.partial_subst(*output, &sol))) };
                     let fs = &self.prog.sigs[f as usize];
                     if !fs.is_generic() && fs.params.len() == bps.len() {
                         fn shape_differs(p: &crate::program::Program, a: Ty, b: Ty) -> bool {

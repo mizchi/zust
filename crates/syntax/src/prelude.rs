@@ -5077,6 +5077,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     {
         need.extend(["__push_os", "__AsPathStr", "push_str"]);
     }
+    if need.contains("OsString") && need.contains("from") {
+        need.extend(["__exr_os_string_from_ref", "__AsPathStr"]);
+    }
     // std::path / std::process::Command / env::var_os / split_paths / fs::remove_file
     let into_boxed_path = need.contains("into_boxed_path");
     if into_boxed_path || need.contains("current_exe") || need.contains("canonicalize") || need.contains(UNIX_ADDR) && sc.has("as_pathname")
