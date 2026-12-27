@@ -695,6 +695,8 @@ pub struct Scope<'a> {
     libs: &'a [Lib],
     imported: Vec<String>,
     renames: Vec<(String, String)>,
+    /// Crate imports such as `use older as api;` also rename the first segment of a macro path.
+    roots: Vec<(String, String)>,
     /// (a name brought in, the crate its `use` starts from: `use b::make;` gives ("make", "b"))
     origins: Vec<(String, String)>,
     /// the crates glob imports start from (`use b::*;`): a bare name of theirs, after the names imported by name
@@ -705,7 +707,7 @@ type Toks = [(u8, usize, usize)];
 
 impl<'a> Scope<'a> {
     pub fn new(libs: &'a [Lib], b: &[u8], toks: &Toks) -> Scope<'a> {
-        let mut scope = Scope { libs, imported: vec![], renames: vec![], origins: vec![], globs: vec![] };
+        let mut scope = Scope { libs, imported: vec![], renames: vec![], roots: vec![], origins: vec![], globs: vec![] };
         use_names(b, toks, |_, root, name, alias| scope.add(root, name, alias));
         scope
     }
@@ -721,15 +723,29 @@ impl<'a> Scope<'a> {
         }
         self.imported.push(alias.to_string());
         if name != alias {
+            if root == name || name == "self" {
+                self.roots.push((alias.to_string(), root.to_string()));
+            }
             self.renames.push((name.to_string(), alias.to_string()));
         }
         self.origins.push((alias.to_string(), root.to_string()));
+    }
+
+    fn root<'s>(&'s self, name: &'s str) -> &'s str {
+        // A chain can cross imports. Bound the walk even for invalid cycles.
+        let mut current = name;
+        for _ in 0..self.roots.len() {
+            let Some((_, next)) = self.roots.iter().find(|(alias, _)| alias == current) else { break };
+            current = next;
+        }
+        current
     }
 
     /// Whether a path starts from a proc-macro crate's name, or from a library's that re-exports its macro
     /// (`pm::answer!()`, `re::answer!()`): such a path is the proc macro's even beside a `macro_rules! answer`
     pub fn names_crate(&self, segs: &[&str]) -> bool {
         let (Some(f), Some(last)) = (segs.first().map(|s| plain(s)), segs.last().map(|s| plain(s))) else { return false };
+        let f = self.root(f);
         segs.len() > 1 && self.libs.iter().any(|l| (l.named && l.name == f) || l.via.iter().any(|(c, a, _)| c == f && (a == "*" || a == last)))
     }
 
@@ -773,11 +789,12 @@ impl<'a> Scope<'a> {
         // (then, for a bare name, the crates its globs start from: `use b::*; make!()`)
         let globs: &[String] = if segs.len() == 1 && first.is_none() { &self.globs } else { &[] };
         for f in first.iter().chain(globs) {
+            let f = self.root(f);
             for l in self.libs {
                 // (the names the library gives it, to the macro's own: `pub use pm::make as run;` makes `re::run` pm's
                 // `make`, first, even when pm has a `run` of its own)
                 let own: Vec<&str> = l.via.iter().filter(|(c, a, _)| c == f && a != "*" && names.contains(a)).map(|(_, _, o)| o.as_str()).collect();
-                let direct = (l.named && l.name == *f) || l.via.iter().any(|(c, a, _)| c == f && a == "*");
+                let direct = (l.named && l.name == f) || l.via.iter().any(|(c, a, _)| c == f && a == "*");
                 if direct || !own.is_empty() {
                     let mine = names.iter().map(|n| n.as_str()).filter(|_| direct);
                     if let Some(n) = own.into_iter().chain(mine).find(|n| l.has(n, kind)) {
@@ -1611,6 +1628,32 @@ second"#] struct S;"##,
         assert_eq!(j.get("a").and_then(|a| a.at(1)).and_then(J::num), Some(-25.0));
         assert_eq!(j.get("b").and_then(J::str), Some("q\"\\\n\u{1}é😀"));
         assert_eq!(parse_json("\"\\ud83d\\ude00\"").unwrap(), J::Str("😀".into()));
+    }
+
+    #[test]
+    fn crate_imports_select_the_reexported_derive_even_when_two_versions_are_loaded() {
+        let mut libs = vec![
+            dylib_lib("new_macros", Path::new("new"), vec![("Encode".into(), Kind::Derive)]),
+            dylib_lib("old_macros", Path::new("old"), vec![("Encode".into(), Kind::Derive)]),
+        ];
+        note_reexports(&mut libs, "newer", &pub_uses("pub use new_macros::Encode;"));
+        note_reexports(&mut libs, "older", &pub_uses("pub use old_macros::Encode;"));
+        for imports in ["use older as api;", "use older::{self as api};", "use older as prev; use prev as api;"] {
+            let src = format!("{imports} use newer::Encode;");
+            let b = src.as_bytes();
+            let toks = crate::lexer::tokenize(b);
+            let scope = Scope::new(&libs, b, &toks);
+            assert!(scope.names_crate(&["api", "Encode"]), "{src}");
+            assert_eq!(scope.resolve(&["api", "Encode"], Kind::Derive).unwrap().0.name, "old_macros", "{src}");
+            assert_eq!(scope.resolve(&["Encode"], Kind::Derive).unwrap().0.name, "new_macros", "{src}");
+        }
+        for imports in ["use api::*;", "use api::Encode;"] {
+            let src = format!("{imports} use older as api;");
+            let b = src.as_bytes();
+            let toks = crate::lexer::tokenize(b);
+            let scope = Scope::new(&libs, b, &toks);
+            assert_eq!(scope.resolve(&["Encode"], Kind::Derive).unwrap().0.name, "old_macros", "{src}");
+        }
     }
 
     #[test]
