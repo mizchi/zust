@@ -1812,6 +1812,26 @@ impl<'p> Solver<'p> {
         }
     }
 
+    // A prelude guard has an inherent deref helper and no explicit
+    // associated type declaration. Reuse its element variable, including
+    // when the element will only be determined later.
+    fn builtin_deref_var(&mut self, v: u32) -> Option<u32> {
+        let r = self.find(v);
+        let base = match self.shape[r as usize]? {
+            Shape::Ref(_, target) | Shape::Bx(target) => return Some(target),
+            Shape::Known(Ty::Ref(_, target) | Ty::Box(target)) => return Some(self.known(*target)),
+            Shape::Known(Ty::Struct(id)) => self.prog.base_of(id),
+            Shape::Adt(base, _, 1) => base,
+            _ => return None,
+        };
+        if self.is_guard(base) && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from)
+            && let [target] = self.adt_view(v, base).as_slice()
+        {
+            return Some(*target);
+        }
+        None
+    }
+
     fn assoc_var_at(&mut self, v: u32, name: &str, depth: u8) -> Option<u32> {
         if depth >= 16 {
             return None;
@@ -2379,6 +2399,20 @@ impl<'p> Solver<'p> {
                         let Ok(want) = self.prog.resolve_g(&ts, &names) else { continue };
                         let w = self.known_g(want, pv);
                         self.unify(v, w);
+                    }
+                    continue;
+                }
+                // A forwarding Deref impl can bind its result through
+                // R: Deref<Target = T> instead of an argument of Self.
+                if b.contains("Target") && b.split('<').next().is_some_and(|tr| tr.trim().path_tail() == Some("Deref"))
+                    && !self.prog.user_traits.contains("Deref")
+                    && let Some(target) = self.builtin_deref_var(v)
+                {
+                    for (name, syn) in crate::ast_summary::assoc_bindings(b) {
+                        if name == "Target" && let Ok(want) = self.prog.resolve_g(&syn, &names) {
+                            let w = self.known_g(want, pv);
+                            self.unify(w, target);
+                        }
                     }
                     continue;
                 }
@@ -3340,10 +3374,25 @@ impl<'p> Solver<'p> {
             }
             Some(Ty::Ref(_, Ty::Param(i))) => {
                 let vars = self.adt_view(v, self.prog.base_of(sid));
-                match d.and_then(|d| self.deref_arg(d, *i)).and_then(|k| vars.get(k)) {
-                    Some(&k) => k,
-                    None => self.var(),
+                let method = d.unwrap();
+                if let Some(&var) = self.deref_arg(method, *i).and_then(|k| vars.get(k)) {
+                    return var;
                 }
+                // An explicit *wrapper uses the same associated bound as
+                // the implicit deref in wrapper.clone().
+                let generics = &self.prog.sigs[method as usize].generics;
+                if let Some((name, _)) = generics.get(*i as usize) && !self.prog.user_traits.contains("Deref") {
+                    for (g, (_, bounds)) in generics.iter().enumerate() {
+                        if let Some(&var) = self.deref_arg(method, g as u8).and_then(|k| vars.get(k))
+                            && bounds.iter().any(|b| b.split('<').next().is_some_and(|tr| tr.trim().path_tail() == Some("Deref"))
+                                && crate::ast_summary::assoc_bindings(b).iter().any(|(n, ty)| n == "Target" && matches!(ty, crate::types::TySyn::Named(t) if t == name)))
+                            && let Some(t) = self.builtin_deref_var(var)
+                        {
+                            return t;
+                        }
+                    }
+                }
+                self.var()
             }
             // (String and Vec, whose derefs the compiler knows: `str`, `[T]`)
             None => {
