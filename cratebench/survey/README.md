@@ -42,7 +42,11 @@ The command passes `--proc-macro-compiler zustc` to checks and builds, including
 for Wasm targets. A skipped probe fails the run. The normal survey and its published results stay unchanged.
 The same Wasm consumers run here. Other platform-specific libraries are built as dependencies on Linux
 with their default features. Some have little or no code on this host. This does not test Windows or Apple
-linking or execution. Build scripts keep their normal compiler selection.
+linking or execution. Build scripts keep their normal compiler selection by default.
+
+Use `survey.py native --top 300 --zustc-scripts --work /tmp/zust-native-scripts` to require
+`--build-script-compiler zustc` too, including builds of proc-macro consumers. Use a fresh
+`ZUST_STORE` to measure this without artifacts from previous runs. Cargo still resolves metadata.
 Inspect each package's `check.log` and `build.log` under the work directory's `probes` directory.
 
 ## Crate support ratchet

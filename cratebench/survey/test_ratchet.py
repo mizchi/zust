@@ -386,11 +386,25 @@ class NativeMacroSurveyTests(unittest.TestCase):
             self.assertEqual(flags[flags.index("--proc-macro-compiler") + 1], "zustc")
             self.assertNotIn("rustc", flags)
             self.assertEqual("--target" in flags, target == survey.WASM_TARGET)
+            self.assertNotIn("--build-script-compiler", flags)
+            strict = survey.probe_flags({"native": True, "zustc_scripts": True}, target, 2)
+            self.assertEqual(strict[strict.index("--build-script-compiler") + 1], "zustc")
+            self.assertEqual(strict[strict.index("--proc-macro-compiler") + 1], "zustc")
         self.assertIn("rustc", survey.probe_flags({}, survey.WASM_TARGET, 2))
+
+    def test_build_scripts_in_proc_macro_consumers(self):
+        for strict in (False, True):
+            with self.subTest(strict=strict), TemporaryDirectory() as work:
+                with patch.object(survey, "sh", return_value=(1, "", "error: example", 0)) as run:
+                    survey.probe_macro_consumer(row("sample") | {"zustc_scripts": strict}, Path(work), 1, {}, "sample")
+                command = run.call_args.args[0]
+                self.assertEqual("--build-script-compiler" in command, strict)
+                if strict:
+                    self.assertEqual(command[command.index("--build-script-compiler") + 1], "zustc")
 
     def test_native_counts_skips_as_failures_and_attempts_other_platforms(self):
         rows = [row("windows-sys", kind="other-platform") | dict(downloads=1, category="other")]
-        args = SimpleNamespace(top=1, work=None, parallel=1)
+        args = SimpleNamespace(top=1, work=None, parallel=1, zustc_scripts=True)
         with (TemporaryDirectory() as work, patch.object(survey, "survey_work", return_value=work),
               patch.object(survey, "read_list", return_value=rows),
               patch.object(survey, "probe", return_value=(survey.base(rows[0]), {})) as run,
@@ -398,6 +412,7 @@ class NativeMacroSurveyTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "windows-sys"):
                 survey.cmd_native(args)
             self.assertTrue(run.call_args.args[0]["native"])
+            self.assertTrue(run.call_args.args[0]["zustc_scripts"])
             args.top = 2
             with self.assertRaisesRegex(SystemExit, "distinct probe"):
                 survey.cmd_native(args)
