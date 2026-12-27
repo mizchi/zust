@@ -3177,10 +3177,14 @@ impl Cx<'_> {
 
     /// Track the implicit receiver borrow of a built-in method. Its result holds the loan when `flows` is set.
     pub(crate) fn bk_builtin_recv(&mut self, mc: &Expr, recv: &Expr, m: bool, flows: bool) {
+        self.bk_builtin_recv_as(mc, recv, Ty::Ref(m, intern(Ty::Unit)), flows);
+    }
+
+    pub(crate) fn bk_builtin_recv_as(&mut self, mc: &Expr, recv: &Expr, receiver: Ty, flows: bool) {
         if !self.bk_on() {
             return;
         }
-        let ev = self.bk_recv_ev(recv, Ty::Ref(m, intern(Ty::Unit)), flows);
+        let ev = self.bk_recv_ev(recv, receiver, flows);
         if let (true, Some(super::borrowck::Ev::Acc(_, super::borrowck::Acc::Borrow(ln), _))) = (flows, &ev) {
             self.bk.loan_of.insert(mc as *const Expr as usize, *ln);
         }
