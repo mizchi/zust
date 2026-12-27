@@ -1,9 +1,9 @@
-//! Overlap expansion of independent registry libraries. Only the expansion
+//! Overlap expansion of independent registry libraries and workers. Only the expansion
 //! itself is speculative. The planner reads and writes all the interfaces,
 //! loads proc macros and owns the workspace's cache and environment tracking.
 use super::CrateSpec;
 use crate::{cfg::CfgSet, macro_spans::MacroSpans, macros};
-use std::{collections::HashMap, thread::JoinHandle};
+use std::{collections::HashMap, sync::mpsc, thread::JoinHandle};
 
 const MIN_INPUT: usize = 24 * 1024;
 
@@ -13,6 +13,17 @@ pub(super) struct Queue {
     plan: Vec<Plan>,
     failure: Option<String>,
     pending: Vec<(usize, JoinHandle<Expansion>)>,
+    completed: Option<(mpsc::Sender<usize>, mpsc::Receiver<usize>)>,
+}
+
+// Signal on unwind as well. Joining the worker forwards a panic to
+// the planner, which would otherwise wait forever for that completion.
+struct Completion(usize, mpsc::Sender<usize>);
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        let _ = self.1.send(self.0);
+    }
 }
 
 struct Plan {
@@ -55,12 +66,15 @@ impl Queue {
                 plan[i].rank = rank;
                 let c = &crates[i];
                 proc[i] = c.proc_macro.is_some() || plan[i].deps.iter().any(|&j| proc[j]);
-                if !proc[i] && c.lib && c.shared && !c.test {
+                // A proc-macro worker is a binary with its own main.
+                // Independent registry workers have no proc macros to load.
+                let registry = if c.lib { c.shared } else { c.cap_lints };
+                if registry && !proc[i] && !c.test {
                     plan[i].weight = size(i);
                 }
             }
         }
-        Self { todo, jobs, plan, pending: vec![], failure: None }
+        Self { todo, jobs, plan, pending: vec![], failure: None, completed: None }
     }
 
     pub(super) fn next(&mut self) -> Option<(usize, Option<Expansion>)> {
@@ -88,7 +102,15 @@ impl Queue {
             debug_assert!(self.todo.is_empty());
             return None;
         }
-        let pos = self.pending.iter().position(|(_, h)| h.is_finished()).unwrap_or(0);
+        // A slow first worker must not hold up the dependents of a
+        // quicker one. Ignore completions already joined by failed().
+        let rx = &self.completed.as_ref().unwrap().1;
+        let pos = loop {
+            let done = rx.recv().unwrap();
+            if let Some(pos) = self.pending.iter().position(|&(i, _)| i == done) {
+                break pos;
+            }
+        };
         let (i, task) = self.pending.remove(pos);
         self.plan[i].done = true;
         Some((i, Some(task.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))))
@@ -116,17 +138,19 @@ impl Queue {
     }
 
     pub(super) fn start(
-        &mut self, i: usize, key: &str, input: &str, cfg: &CfgSet, name: &str, spans: &Option<MacroSpans>,
+        &mut self, i: usize, key: &str, input: &str, cfg: &CfgSet, module: Option<&str>, spans: &Option<MacroSpans>,
     ) -> bool {
         if self.plan.is_empty() || self.plan[i].weight < MIN_INPUT {
             return false;
         }
-        let (key, input, cfg, name, mut spans) = (key.to_owned(), input.to_owned(), cfg.clone(), name.to_owned(), spans.clone());
+        let (key, input, cfg, module, mut spans) = (key.to_owned(), input.to_owned(), cfg.clone(), module.map(str::to_owned), spans.clone());
+        let tx = self.completed.get_or_insert_with(mpsc::channel).0.clone();
         let task = std::thread::Builder::new().stack_size(32 * 1024 * 1024).spawn(move || {
+            let _done = Completion(i, tx);
             let mut exports = String::new();
             let ((result, reads), used_out_dir) = crate::cfg::recording_out_dir_read(true, || {
                 crate::cfg::recording_env_reads(|| {
-                    macros::expand_workspace(&input, &cfg, &[], Some(&name), spans.as_mut(), &mut exports)
+                    macros::expand_workspace(&input, &cfg, &[], module.as_deref(), spans.as_mut(), &mut exports)
                 })
             });
             let has_exports = macros::EXPORTED.with(|c| !c.borrow().is_empty());
@@ -156,10 +180,11 @@ impl Expansion {
     }
 
     pub(super) fn finish(
-        self, input: &str, cfg: &CfgSet, name: &str, spans: &mut Option<MacroSpans>, exports: &mut String,
+        self, input: &str, cfg: &CfgSet, spec: &CrateSpec, spans: &mut Option<MacroSpans>, exports: &mut String,
     ) -> (Result<Option<String>, String>, bool) {
         if std::env::var_os("ZUSTC_PAR_EXPAND_VERIFY").is_some() {
-            let expected = macros::expand_workspace(input, cfg, &[], Some(name), spans.as_mut(), exports);
+            let name = spec.name.as_str();
+            let expected = macros::expand_workspace(input, cfg, &[], spec.lib.then_some(name), spans.as_mut(), exports);
             let has_exports = macros::EXPORTED.with(|c| !c.borrow().is_empty());
             assert!(self.result == expected && self.spans == *spans && self.exports == *exports
                 && self.has_exports == has_exports, "different expansion of {name}");
@@ -192,7 +217,7 @@ mod tests {
         let cfg = CfgSet::default();
         assert_eq!(q.next().unwrap().0, 0);
         let input = "macro_rules! n { () => { 42 } } pub fn n() -> u32 { n!() }";
-        assert!(q.start(0, "a", input, &cfg, "a", &None));
+        assert!(q.start(0, "a", input, &cfg, Some("a"), &None));
         assert_eq!(q.next().unwrap().0, 2);
         let (i, result) = q.next().unwrap();
         assert_eq!(i, 0);
@@ -202,10 +227,33 @@ mod tests {
         assert_eq!(q.next().unwrap().0, 1);
         for i in 3..6 {
             assert_eq!(q.next().unwrap().0, i);
-            assert!(!q.start(i, "key", input, &cfg, "later", &None));
+            assert!(!q.start(i, "key", input, &cfg, Some("later"), &None));
         }
         assert!(q.next().is_none());
         q.finish().unwrap();
+    }
+
+    #[test]
+    fn registry_worker_can_finish_before_an_earlier_library() {
+        let mut q = queue("lib a a.rs\nbin worker w.rs cap-lints=allow\nbin local app.rs", &[2, 1, 3]);
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(q.next().unwrap().0, 0);
+        // Hold the library until the planner collects the binary.
+        q.pending.push((0, std::thread::spawn(move || {
+            rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+            Expansion { key: "a".into(), result: Ok(None), has_exports: false,
+                spans: None, exports: String::new(), external: false }
+        })));
+        assert_eq!(q.next().unwrap().0, 1);
+        let cfg = CfgSet::default();
+        assert!(q.start(1, "worker", "fn main() {}", &cfg, None, &None));
+        let (i, result) = q.next().unwrap();
+        assert_eq!(i, 1);
+        assert!(result.unwrap().result.is_ok());
+        tx.send(()).unwrap();
+        let (i, _) = q.next().unwrap();
+        assert_eq!(i, 2);
+        assert!(!q.start(i, "local", "fn main() {}", &cfg, None, &None));
     }
 
     #[test]
@@ -214,7 +262,7 @@ mod tests {
         assert_eq!(q.next().unwrap().0, 2);
         q.failed(2, "third".into());
         assert_eq!(q.next().unwrap().0, 1);
-        assert!(q.start(1, "b", "fn f() {}", &CfgSet::default(), "b", &None));
+        assert!(q.start(1, "b", "fn f() {}", &CfgSet::default(), Some("b"), &None));
         assert_eq!(q.next().unwrap().0, 0);
         q.failed(0, "first".into());
         assert!(q.next().is_none());
