@@ -359,6 +359,9 @@ impl<'a> SharedWorker<'a> {
     }
 }
 
+// Keep release cfg and arithmetic semantics for host tools. The worker
+// runs only during compilation, so prefer fast code generation even when
+// emitting optimized code for the application.
 fn worker_options(o: &BuildOpts, deps: Option<&Store>) -> Options {
     let mut opts = Options {
         backend: native_backend(), prefer_minclif: true, no_cache: o.no_cache, opt: o.release, store: deps.cloned(), ..Options::default()
@@ -1666,7 +1669,7 @@ pub(crate) fn session_opts(o: &BuildOpts, out: &Path) -> R<Options> {
     match o.target.as_deref() {
         None | Some("x86_64-unknown-linux-gnu") => {
             opts.backend = native_backend();
-            opts.prefer_minclif = true;
+            opts.prefer_minclif = !o.release;
         }
         #[cfg(feature = "backends")]
         Some("wasm32-unknown-unknown") => {
@@ -1802,6 +1805,10 @@ fn native_dev_backend_has_its_own_cache_identity() {
     assert_ne!(opts.backend_id(), Options::default().backend_id());
     let release = session_opts(&BuildOpts { release: true, ..BuildOpts::default() }, Path::new("target")).unwrap();
     assert_eq!(release.backend_id(), pure.backend_id());
+    let worker = worker_options(&BuildOpts { release: true, ..BuildOpts::default() }, None);
+    assert!(worker.opt);
+    assert_eq!(worker.backend_id(), opts.backend_id());
+    assert_ne!(worker.backend_id(), release.backend_id());
     let mut other = opts;
     other.target = zust_core::target::Target::Aarch64Linux;
     let arm = other.backend_id();

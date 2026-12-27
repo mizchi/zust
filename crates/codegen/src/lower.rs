@@ -31,7 +31,7 @@ pub fn lower_tracking(
     let late = &late[..];
     match cl {
         // (Cranelift backend: turns the recorded instruction sequence into Cranelift IR and compiles it)
-        Some(cl) if !prefer_minclif || opt || fb.has_simd() => {
+        Some(cl) if !prefer_minclif || fb.has_simd() => {
             if fb.literal_ops.len() != rec.literals.len() {
                 fb.literal_ops.clear();
             }
