@@ -7254,6 +7254,14 @@ impl Inf<'_> {
         if matches!(name, "concat" | "stringify") {
             return self.known(Ty::Ref(false, intern(Ty::Str)));
         }
+        // An unset variable leaves option_env! unexpanded. Preserve
+        // its payload type for patterns and chained method calls.
+        if name == "option_env"
+            && let Some(&option) = self.prog.struct_index.get("Option")
+            && let Ok(sid) = self.prog.instantiate(option, vec![Ty::Ref(false, intern(Ty::Str))])
+        {
+            return self.known(Ty::Struct(sid));
+        }
         if name == "format" && self.prog.struct_index.contains_key("String") {
             self.fmt_width_vars(p, g);
             let ss = self.prog.struct_index["String"];
