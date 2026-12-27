@@ -94,8 +94,9 @@ fn main() {
     // (`check --workspace`: the input is a workspace file, as `zustc build` takes)
     let mut workspace = false;
     // (Backend: Cranelift by default. minclif with ZUSTC_BACKEND=minclif / --backend=minclif)
-    let mut backend = std::env::var("ZUSTC_BACKEND").unwrap_or_else(|_| "cranelift".to_string());
-    let mut target = String::from(zustc::target::Target::X86_64Linux.triple());
+    let env_backend = std::env::var("ZUSTC_BACKEND").ok();
+    let mut backend = env_backend.as_deref().unwrap_or("cranelift");
+    let mut target = zustc::target::Target::X86_64Linux.triple();
     match args.peek().copied() {
         Some("check") => {
             mode = "check";
@@ -131,9 +132,9 @@ fn main() {
             }
             s if s.starts_with("--edition=") => o.edition = edition(&s["--edition=".len()..]),
             "--edition" => o.edition = edition(args.next().unwrap_or_else(|| usage())),
-            s if s.starts_with("--backend=") => backend = s["--backend=".len()..].to_string(),
-            "--target" => target = args.next().unwrap_or_else(|| usage()).to_owned(),
-            s if s.starts_with("--target=") => target = s["--target=".len()..].to_string(),
+            s if s.starts_with("--backend=") => backend = &s["--backend=".len()..],
+            "--target" => target = args.next().unwrap_or_else(|| usage()),
+            s if s.starts_with("--target=") => target = &s["--target=".len()..],
             s if s.starts_with("--linker=") => o.linker = Some(s["--linker=".len()..].into()),
             // `--cfg name` / `--cfg name="value"` (rustc's form)
             "--cfg" => o.cfgs.push(cfg_arg(args.next().unwrap_or_else(|| usage()))),
@@ -149,16 +150,16 @@ fn main() {
     if input.as_os_str().is_empty() {
         usage();
     }
-    o.target = zustc::target::Target::by_triple(&target).unwrap_or_else(|| {
+    o.target = zustc::target::Target::by_triple(target).unwrap_or_else(|| {
         eprintln!("error: unknown target `{target}` ({})", zustc::target::Target::known());
         std::process::exit(2);
     });
     // (a wasm module: its own backend and writer, no linker)
     if o.target.is_wasm() {
-        backend = "wasm".to_string();
+        backend = "wasm";
         o.module_writer = Some(zustc::wasm_backend::write_module);
     }
-    match backend.as_str() {
+    match backend {
         // (the wasm lowerer only with the wasm writer: `--target wasm32-unknown-unknown`, never alone)
         "wasm" if o.module_writer.is_some() => o.backend = Some(zustc::wasm_backend::compile),
         // (AArch64: Cranelift's AArch64 backend; minclif writes x86-64 alone)

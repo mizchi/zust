@@ -12,7 +12,7 @@ pub fn slot(args: &[String]) -> Option<(PathBuf, PathBuf, KeyHasher)> {
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".cache")))?;
-    if !home.is_absolute() || home.to_str().is_none() {
+    if !home.is_absolute() {
         return None;
     }
     let mut h = KeyHasher::new();
@@ -21,9 +21,22 @@ pub fn slot(args: &[String]) -> Option<(PathBuf, PathBuf, KeyHasher)> {
     h.add(std::env::current_dir().ok()?.as_os_str());
     h.add(args);
     let slot = h.finish() as u8;
-    let cache = home.join(format!("zust/check/{slot:02x}.cache"));
-    let witness = home.join(format!("zust/check-stamps/{slot:02x}.cache"));
+    let (cache, witness) = slot_paths(&home, slot)?;
     Some((cache, witness, h))
+}
+
+// Share the fixed-width file name and allocate each path only once.
+fn slot_paths(home: &Path, slot: u8) -> Option<(PathBuf, PathBuf)> {
+    let home = home.to_str()?;
+    let home = home.strip_suffix('/').unwrap_or(home);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut file = *b"00.cache";
+    file[0] = HEX[usize::from(slot >> 4)];
+    file[1] = HEX[usize::from(slot & 15)];
+    let name = std::str::from_utf8(&file).ok()?;
+    let cache = PathBuf::from([home, "/zust/check/", name].concat());
+    let witness = PathBuf::from([home, "/zust/check-stamps/", name].concat());
+    Some((cache, witness))
 }
 
 /// The loader has already validated cfg syntax and expanded the source.
@@ -106,6 +119,24 @@ impl Witness {
         let Ok(mut file) = std::fs::File::create_new(&tmp) else { return };
         if file.write_all(&key).is_err() || std::fs::rename(&tmp, &self.path).is_err() {
             let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_paths_match_the_existing_cache_layout() {
+        for home in ["/", "/tmp/cache", "/tmp/cache/", "/tmp/測定"] {
+            let home = Path::new(home);
+            for slot in 0..=u8::MAX {
+                let (cache, witness) = slot_paths(home, slot).unwrap();
+                let name = format!("{slot:02x}.cache");
+                assert_eq!(cache.as_os_str(), home.join("zust/check").join(&name).as_os_str());
+                assert_eq!(witness.as_os_str(), home.join("zust/check-stamps").join(&name).as_os_str());
+            }
         }
     }
 }
