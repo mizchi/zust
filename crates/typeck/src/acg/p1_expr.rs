@@ -6491,6 +6491,19 @@ impl Cx<'_> {
                                     self.bk_confine_capture(c as *const Expr as usize, Some(ln), lo.place.local, sid);
                                     continue;
                                 }
+                                // Reborrowing a parser through &mut self to produce
+                                // an item with its input lifetime keeps the input
+                                // alive, but ends the receiver loan at the call.
+                                if lo.mutable && matches!(l.ty, Ty::Ref(true, Ty::Struct(_)))
+                                    && matches!(lo.place.proj.as_slice(), [borrowck::Proj::Deref(_)])
+                                    && crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
+                                        matches!(mode, crate::ast_closure::CaptureBorrow::Receiver) && self.bk_mut_receiver_result_apart(call)
+                                    })
+                                {
+                                    self.bk.confined.insert(ln, sid);
+                                    self.bk.confined_as.insert(ln, lo.place.local);
+                                    continue;
+                                }
                                 if place.is_some_and(|place| crate::ast_closure::capture_discarded_calls_only(c, &name, &fs, &|call| self.bk_receiver_apart(call, place, fs.len()))) {
                                     self.bk.confined.insert(ln, sid);
                                     continue;

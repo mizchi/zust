@@ -907,6 +907,32 @@ fn check(src: &str) -> Vec<(usize, String)> {
 }
 
 #[test]
+fn callback_result_keeps_the_parsers_input_lifetime_separate_from_its_receiver() {
+    let src = r#"
+        struct Parser<'a> { input: &'a u32, value: u32 }
+        struct Item<'a>(&'a u32);
+        impl<'a> Parser<'a> {
+            fn next(&mut self) -> Item<'a> { self.value += 1; Item(self.input) }
+            fn parse(&mut self) -> Item<'a> {
+                let item = true.then(|| self.next());
+                self.value += 1;
+                item.unwrap()
+            }
+        }
+    "#;
+    let valid = "fn main() { let n=42; let item; { let mut p=Parser {input:&n,value:0}; item=p.parse(); } println!(\"{}\",item.0); }";
+    let ds = check(&format!("{src}{valid}"));
+    assert!(ds.is_empty(), "{ds:?}");
+    let local = "fn main() { let item; { let n=42; let mut p=Parser {input:&n,value:0}; item=p.parse(); } println!(\"{}\",item.0); }";
+    let ds = check(&format!("{src}{local}"));
+    assert!(ds.iter().any(|(_, msg)| msg.contains("does not live long enough")), "{ds:?}");
+
+    let receiver = src.replace("-> Item<'a>", "-> Item<'_>").replace("Item(self.input)", "Item(&self.value)");
+    let ds = check(&format!("{receiver}fn main() {{}}"));
+    assert!(ds.iter().any(|(_, msg)| msg.contains("borrowed")), "{ds:?}");
+}
+
+#[test]
 fn const_constructor_moves_associated_value_into_its_result() {
     let defs = "trait Inner { type Outer; } struct Wrap<T: Inner> { outer: T::Outer }";
     let ds = check(&format!("{defs} impl<T: Inner> Wrap<T> {{

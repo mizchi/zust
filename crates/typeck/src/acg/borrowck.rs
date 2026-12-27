@@ -7139,11 +7139,15 @@ impl Cx<'_> {
     /// of a `VecDeque<&T>` (bindgen's `iter.next().or_else(|| constified_variants.pop_front())`)
     pub(crate) fn bk_mut_receiver_result_apart(&self, call: &Expr) -> bool {
         let Expr::MethodCall(receiver, name, generics, args, _) = call else { return false };
-        let Some(Ty::Struct(sid)) = self.peek(receiver) else { return false };
+        let (sid, reborrow) = match self.peek(receiver) {
+            Some(Ty::Struct(sid)) => (sid, false),
+            Some(Ty::Ref(true, Ty::Struct(sid))) => (*sid, true),
+            _ => return false,
+        };
         // (or one whose result and arguments, as the call has them, hold no reference at all: it has nowhere to keep
         // the receiver's borrow, a generic method's too (ttf-parser's `|| match s.read::<Option<Offset16>>()? { .. }`
         // of a `s: Stream<'a>`, whose `fn read<T: FromData>(&mut self) -> Option<T>`))
-        if self.peek(call).is_some_and(|t| !has_refs(self.prog, t, 0))
+        if !reborrow && self.peek(call).is_some_and(|t| !has_refs(self.prog, t, 0))
             && args.iter().all(|a| self.peek(a).is_some_and(|t| !has_refs(self.prog, t, 0)))
         {
             return true;
@@ -7158,6 +7162,16 @@ impl Cx<'_> {
         let Some(id) = self.prog.self_method_of(sid, name) else { return false };
         let sig = &self.prog.sigs[id as usize];
         let base = self.prog.base_of(sid);
+        // A reborrow of *self can end only when the result carries
+        // lifetimes from the impl, independent of the receiver borrow.
+        if reborrow && !sig.regions.as_deref().is_some_and(|r| {
+            r.slots.first().and_then(|s| s.first()) == Some(&crate::types::R_ELIDED)
+                && r.ret_proj.is_empty() && r.slots.get(sig.params.len()).is_some_and(|out| {
+                    !out.is_empty() && out.iter().all(|&code| code < r.outer)
+                })
+        }) {
+            return false;
+        }
         sig.params.len() == args.len() + 1 && !sig.is_extern && !sig.is_unsafe && sig.impl_trait.is_none() && sig.trait_of.is_none()
             && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
             && sig.generics.len() == self.prog.structs[base as usize].generics.len()
