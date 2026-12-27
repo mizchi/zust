@@ -666,6 +666,19 @@ fn direct_temps_in(prog: &Program, e: &Expr, in_let: bool, out: &mut Vec<usize>)
             if made_temp(prog, r) || method == "drain" {
                 out.push(&**r as *const Expr as usize);
             }
+            // Adapters consume their iterator, but do not extend the
+            // temporary it borrows, e.g. `vec![1].iter().copied()`.
+            if in_let {
+                let mut parent = strip(r);
+                while let Expr::MethodCall(source, name, ..) = parent {
+                    if matches!(name.as_str(), "iter" | "iter_mut" | "as_slice" | "as_mut_slice")
+                        && made_temp(prog, source)
+                    {
+                        out.push(&**source as *const Expr as usize);
+                    }
+                    parent = strip(source);
+                }
+            }
             a
         }
         _ => return,

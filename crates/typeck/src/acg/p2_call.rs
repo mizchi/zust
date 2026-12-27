@@ -9302,8 +9302,9 @@ impl Cx<'_> {
                 && matches!(self.std_struct_name(sid), "HashMap" | "BTreeMap" | "Vec" | "BinaryHeap" | "HashSet" | "BTreeSet" | "VecDeque" | "LinkedList")
                 && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.std_items_from)
                 && let [arg] = margs.as_slice()
-                && let Some((place, Some(Ty::Struct(iter)))) = self.bk_place(arg)
+                && let Some((place, Some(iter))) = self.bk_place(arg)
                 && place.proj.is_empty()
+                && let Ty::Struct(iter) = self.strip_refs(iter)
                 && let Some(&item) = self.prog.structs[sid as usize].args.first()
             {
                 for src in &mut srcs {

@@ -71,10 +71,12 @@ impl Cx<'_> {
         let arg = &margs[0];
         let at = self.peek(arg);
         let move_array = matches!(at, Some(Ty::Array(e, _)) if self.needs_drop(*e) || !self.prog.implements(*e, "Copy"));
+        let iterator = |cx: &Self, t| cx.is_iterator_ty(t)
+            || matches!(t, Ty::Ref(true, inner) if cx.is_iterator_ty(*inner));
         let paren = |e: &Expr| Expr::Paren(Box::new(e.clone()));
         let iter_e: Option<Expr> = match at {
             None => None,
-            Some(t) if self.is_iterator_ty(t) => None,
+            Some(t) if iterator(self, t) => None,
             Some(Ty::Ref(_, Ty::Array(..))) if matches!(strip_paren(arg), Expr::Ref(..)) => {
                 Some(mcall(path_expr("__exr_arr"), "iter", vec![]))
             }
@@ -129,7 +131,7 @@ impl Cx<'_> {
         }
         // (an argument whose type the inference did not know, syn's `self.messages.extend(another.messages)`: once
         // lowered, a collection's `into_iter()` (a reference's `iter()`), as for a known one)
-        if at.is_none() && iter_e.is_none() && !self.is_iterator_ty(t) && matches!(t, Ty::Struct(_) | Ty::Ref(..)) {
+        if at.is_none() && iter_e.is_none() && !iterator(self, t) && matches!(t, Ty::Struct(_) | Ty::Ref(..)) {
             self.bind("__exr_ext0".into(), t, v);
             let m = if matches!(t, Ty::Ref(..)) { "iter" } else { "into_iter" };
             let e: &Expr = self.keep_expr(mcall(path_expr("__exr_ext0"), m, vec![]));
@@ -138,7 +140,15 @@ impl Cx<'_> {
             t = t2;
         }
         let item = self.prog.assoc_of(t, "Item");
-        let by_ref = accepts_refs && matches!(item, Some(Ty::Ref(_, i)) if *i == elem);
+        // Extend matches the iterator's item type. Only Extend<&T>
+        // copies items, and it needs T: Copy.
+        let by_ref = accepts_refs && matches!(item, Some(Ty::Ref(false, i)) if *i == elem);
+        if accepts_refs && matches!(t, Ty::Ref(true, _)) && let Some(actual) = item
+            && actual != elem && !(by_ref && self.prog.implements(elem, "Copy"))
+            && [elem, actual].into_iter().all(|a| !self.prog.has_param(a) && !has_hole(self.prog, a) && !self.prog.names_placeholder(a, 0))
+        {
+            return err(SP, format!("the trait bound `{}: Extend<{}>` is not satisfied (E0277)", self.prog.tn(rt), self.prog.tn(actual)));
+        }
         // (a map's key and value: its first two arguments, before a HashMap's hasher)
         let pair_refs = matches!(bname.as_str(), "HashMap" | "BTreeMap") && matches!(item, Some(Ty::Struct(pair))
             if self.prog.is_tuple(pair) && matches!(self.prog.structs[pair as usize].args.as_slice(), [Ty::Ref(false, k), Ty::Ref(false, v)]
