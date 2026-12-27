@@ -5733,6 +5733,7 @@ impl<'a> MacroAliases<'a> {
         // scope. They must not become exports of the module.
         let mut local_prior = HashMap::default();
         let mut module_imports: HashMap<String, Vec<ModuleImport<'_>>> = HashMap::default();
+        let mut follow_modules = !self_aliases.is_empty();
         for pass in 0..=imports.len() {
             let mut next: HashMap<usize, HashMap<String, (Option<&'a str>, bool)>> = HashMap::default();
             let mut next_module_imports: HashMap<String, Vec<ModuleImport<'_>>> = HashMap::default();
@@ -5752,10 +5753,12 @@ impl<'a> MacroAliases<'a> {
                 let mut path = path;
                 let self_alias = path.first().filter(|name| self_aliases.contains(&name.as_str())
                     && (import.absolute || !modules.contains_key(&(start, name.as_str()))));
-                let shadow = self_alias.filter(|name| !import.absolute && **name != import.alias)
+                // A crate alias can also be the root of a second import.
+                let shadow = path.first().filter(|name| follow_modules && !import.absolute && **name != import.alias)
                     .and_then(|name| module_imports.get(name))
                     .into_iter().flatten()
-                    .filter(|entry| entry.owner == import.module && entry.start <= import.start && import.start < entry.end)
+                    .filter(|entry| entry.owner == import.module && entry.start <= import.start && import.start < entry.end
+                        && (self_alias.is_some() || matches!(entry.target, ImportedMacroModule::Dependency { .. })))
                     .max_by_key(|entry| entry.start).map(|entry| &entry.target);
                 let through_self_alias = self_alias.is_some() && shadow.is_none();
                 if let Some(ImportedMacroModule::Local(module)) = shadow {
@@ -5793,7 +5796,7 @@ impl<'a> MacroAliases<'a> {
                         None => None,
                     }
                 };
-                if (pass == 0 || !self_aliases.is_empty()) && !glob {
+                if (pass == 0 || follow_modules) && !glob {
                     let local = from.and_then(|from| modules.get(&(from, name))).copied().map(ImportedMacroModule::Local);
                     let target = local.or_else(|| {
                         if from.is_some() && import.path.len() > 1 {
@@ -5806,6 +5809,7 @@ impl<'a> MacroAliases<'a> {
                         has_exports.then_some(ImportedMacroModule::Dependency { modules, path })
                     });
                     if let Some(target) = target {
+                        follow_modules |= matches!(target, ImportedMacroModule::Dependency { .. });
                         next_module_imports.entry(import.alias.clone()).or_default().push(ModuleImport {
                             start: import.start, end: import.end, owner: import.module, target,
                         });
@@ -5861,9 +5865,9 @@ impl<'a> MacroAliases<'a> {
             let next = next.into_iter().map(|(m, es)| {
                 (m, es.into_iter().filter_map(|(alias, (t, _))| t.map(|t| (alias, t))).collect())
             }).collect();
-            // A module import can shadow a crate self alias in another import's path.
-            let modules_stable = self_aliases.is_empty() || next_module_imports == module_imports;
-            if pass == 0 || !self_aliases.is_empty() {
+            // A module import can supply or shadow the root of another import.
+            let modules_stable = !follow_modules || next_module_imports == module_imports;
+            if pass == 0 || follow_modules {
                 module_imports = next_module_imports;
             }
             if next == prior && modules_stable && local_prior == local_next {
@@ -7040,10 +7044,8 @@ fn expand_joined(
             let choice = arms::Choice::default();
             let arm_cache = arms.filter(|_| usage.is_none());
             let call_edition = if arm_cache.is_some() { origin_at(&origins, toks[i + 2].2).0 } else { edition };
-            let direct_rules = |target: &str| {
-                let set = macros.0.get(target)?;
-                Some(choice.select(set, arm_cache, || (&text[toks[i + 2].2..toks[close[i + 2]].1], call_edition)))
-            };
+            let arm_input = || (&text[toks[i + 2].2..toks[close[i + 2]].1], call_edition);
+            let direct_rules = |target: &str| Some(choice.select(macros.0.get(target)?, arm_cache, arm_input));
             let lookup = |key: &str| if key.starts_with('\0') { local_macros.get(key) } else { direct_rules(key) };
             let mut rules = if let Some(target) = module_target {
                 lookup(target)
@@ -7067,7 +7069,7 @@ fn expand_joined(
                     {
                         return None;
                     }
-                    let direct = direct_rules(key)?;
+                    let direct = macros.0.get(key)?;
                     // A generated local macro can be defined at several sites. Its
                     // literal references belong to the definition visible here.
                     if !qualified
@@ -7077,17 +7079,28 @@ fn expand_joined(
                     {
                         return local_macros.get(target);
                     }
+                    // The unqualified entry can belong to a transitive
+                    // dependency. A visible import selects the definition
+                    // even when it keeps the original name. A textual
+                    // macro above still wins over that import.
+                    if direct.0.later.is_some() && dependency_routes.is_some()
+                        && let Some((target, _)) = imported()
+                        && target != key
+                        && let Some(selected) = lookup(target)
+                    {
+                        return Some(selected);
+                    }
                     // The workspace appends exports of transitive dependencies as well, for
                     // qualified calls in expansions. They do not shadow a prelude macro.
                     if !qualified && matches!(key, "println" | "print" | "eprintln" | "eprint" | "write" | "writeln"
                         | "format" | "format_args" | "vec" | "dbg" | "panic" | "assert" | "assert_eq" | "assert_ne"
                         | "debug_assert" | "debug_assert_eq" | "debug_assert_ne" | "matches" | "unreachable" | "todo" | "unimplemented")
-                        && macros.0.get(key).is_some_and(|r| r.0.later.is_some())
+                        && direct.0.later.is_some()
                         && imported().is_none() && !has_macro_use_extern
                     {
                         return None;
                     }
-                    Some(direct)
+                    Some(choice.select(direct, arm_cache, arm_input))
                 })
             }.or_else(|| lookup(imported()?.0));
             if is_stringify

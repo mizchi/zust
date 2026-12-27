@@ -3952,6 +3952,47 @@ fn main() {
 }
 
 #[test]
+fn imported_macros_prefer_the_direct_dependency_over_transitive_exports() {
+    let (got, want) = zustc_and_rustc(
+        "direct_macro_import",
+        &[
+            ("older.rs", r#"
+#[macro_export]
+macro_rules! read { () => { $crate::get() } }
+pub fn get() -> u32 { 21 }
+pub fn value() -> u32 { 23 }
+"#),
+            ("newer.rs", r#"
+#[macro_export]
+macro_rules! read { () => { $crate::get() } }
+pub fn get() -> u32 { 31 }
+"#),
+            ("mid.rs", "pub fn value() -> u32 { newer::get() }"),
+            ("app.rs", r#"
+use api::{value, read};
+mod glob {
+    use api::*;
+    pub fn run() -> u32 { read!() }
+}
+mod renamed {
+    use api as local;
+    use local::read;
+    pub fn run() -> u32 { read!() }
+}
+fn main() {
+    let before = read!();
+    macro_rules! read { () => { 41 } }
+    println!("{} {} {} {} {} {} {}", value(), mid::value(), before, glob::run(), renamed::run(), read!(), api::read!());
+}
+"#),
+            ("ws.txt", "lib older older.rs\nlib newer newer.rs\nlib mid mid.rs newer\nbin app app.rs mid extern=api=older\n"),
+        ],
+    );
+    assert_eq!(want, "23 31 21 21 21 41 21\n");
+    assert_eq!(got, want);
+}
+
+#[test]
 fn dependency_macro_reexports_keep_their_defining_crate() {
     let (got, want) = zustc_and_rustc(
         "dependency_macro_reexports",
