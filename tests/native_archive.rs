@@ -191,6 +191,17 @@ typedef struct { double a, b; } Pair;
 typedef struct { int64_t a; double b; } Mixed;
 typedef struct { float x, y, z; } F3;
 typedef struct { int64_t a, b; } Two;
+typedef struct { uint32_t value; } Word;
+typedef struct { uint32_t a, b; } Words;
+typedef struct { float a, b; } Floats;
+int visit_words(Words (*f)(Word, Word, uint32_t)) {
+  Words r = f((Word){10}, (Word){44}, 7);
+  return r.a + 2 * r.b;
+}
+float visit_floats(Floats (*f)(Word)) {
+  Floats r = f((Word){12});
+  return r.a + 2 * r.b;
+}
 typedef int (*Visitor)(Cursor c, Cursor parent, void *data);
 int visit(int n, Visitor v, void *data) {
   int r = 0;
@@ -226,8 +237,18 @@ double floats(double (*f)(double, double, double, double, double, double, double
 #[repr(C)] #[derive(Copy, Clone)] pub struct Mixed { a: i64, b: f64 }
 #[repr(C)] #[derive(Copy, Clone)] pub struct F3 { x: f32, y: f32, z: f32 }
 #[repr(C)] #[derive(Copy, Clone)] pub struct Two { a: i64, b: i64 }
+#[repr(transparent)] #[derive(Copy, Clone)] pub struct Word(u32);
+#[repr(C)] pub struct Return<T> { empty: (), a: T, b: T, marker: () }
+extern "C" fn on_words(a: Word, b: Word, _: (), x: u32) -> Return<u32> {
+    Return { empty: (), a: a.0 + x, b: b.0 - x, marker: () }
+}
+extern "C" fn return_floats(x: Word) -> Return<f32> {
+    Return { empty: (), a: x.0 as f32 + 0.5, b: 2.25, marker: () }
+}
 #[link(name = "cb")]
 unsafe extern "C" {
+    fn visit_words(f: extern "C" fn(Word, Word, (), u32) -> Return<u32>) -> c_int;
+    fn visit_floats(f: extern "C" fn(Word) -> Return<f32>) -> f32;
     fn visit(n: c_int, v: extern "C" fn(Cursor, Cursor, *mut c_void) -> c_int, data: *mut c_void) -> c_int;
     fn regs(f: extern "C" fn(Pair, Mixed, F3, c_int) -> f64, k: c_int) -> f64;
     fn spill(f: extern "C" fn(i64, i64, i64, i64, i64, Two, i64, Cursor, f64, i64) -> i64) -> i64;
@@ -252,6 +273,12 @@ fn walk<V: FnMut(Cursor) -> c_int>(n: c_int, mut visitor: V) -> c_int {
 }
 fn main() {
     let mut seen = vec![];
+    assert!(!(on_words as *const ()).is_null());
+    let f: extern "C" fn(Word, Word, (), u32) -> Return<u32> = on_words;
+    assert_eq!(f(Word(3), Word(45), (), 2).b, 43);
+    assert_eq!(on_words(Word(3), Word(45), (), 2).a, 5);
+    assert_eq!(unsafe { visit_words(on_words) }, 91);
+    assert_eq!(unsafe { visit_floats(return_floats) }, 17.0);
     let r = walk(3, |c| { seen.push((c.kind, c.xdata, c.data[2] as usize)); c.kind + 1 });
     println!("{} {:?}", r, seen);
     println!("{}", unsafe { regs(on_regs, 3) });
