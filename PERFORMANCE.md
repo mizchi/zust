@@ -143,38 +143,36 @@ of the development loop on real code, zago against cargo:
 - `bench/realworld.py`: apps on crates.io (errors, derive, async, service, and the service as a workspace with a library
   and a proc-macro crate of its own).
 
-The edits: the body of a plain or a generic function, a new public function, a comment, a function's signature with its
-calls, a struct's field, the app's `main`, a type error and the build that fixes it, `check` and `test` after an edit;
-on the apps also a function in another module (built, checked, and with a type error), `check` after a build, a rename
-across files, a derive added, a dependency's feature turned on and off, build and test after each other with a
-dev-dependency's feature, the workspace's own proc-macro, and its library built alone.
-The workflow's summary counts the paths where zustc is ahead.
+The [live dashboard](https://mizchi.github.io/zust/compare/) shows the most recent measurements.
+The [run on 2026-12-27](https://github.com/mizchi/zust/actions/runs/52040704844) measured the standard release of
+[`829c239b`](https://github.com/mizchi/zust/commit/829c239b) against rustc 1.101.0.
+The runner had four logical CPUs on an AMD EPYC 9V74. Each result is the median of three runs.
 
-Measured 2026-12-10 in a 4-core container (rustc 1.100.1, ld.lld; medians of 3). **zustc is ahead on 45 of 100
-paths.** cargo / zago, above 1 zustc is ahead:
+**zustc and zago were faster on all 147 timed paths in this run.** Each ratio divides rustc or Cargo
+time by zustc or zago time. The narrowest margin was the workspace cold build, 7,673.3 ms for zago
+and 7,788.0 ms for Cargo (1.015×). Shared runner variation can exceed this margin.
 
-| | cold | no-op | body | generic | sig | field | app | error | fix | check | test |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| base64 (8k lines) | 3.4x | 1.8x | 2.5x | 2.8x | 2.7x | 3.1x | 1.9x | 2.0x | 5.0x | 1.6x | 2.3x |
-| hashbrown (23k lines) | 1.4x | 1.9x | 1.1x | 1.3x | 1.5x | 1.5x | **0.70x** | **0.91x** | 2.9x | **0.30x** | 1.1x |
-| rand (10k lines) | **0.89x** | 2.2x | **0.87x** | **0.96x** | **0.99x** | **0.86x** | **0.50x** | **0.42x** | 2.1x | **0.13x** | **0.86x** |
-| syn (50k lines) | **0.89x** | 2.7x | **0.43x** | **0.45x** | **0.50x** | **0.58x** | **0.44x** | **0.21x** | **0.62x** | **0.20x** | **0.56x** |
-| errors (4 crates) | **0.85x** | 2.1x | | | | 2.0x | 2.2x | 1.2x | 14x | **0.71x** | **0.76x** |
-| derive (serde) | **0.63x** | 3.4x | | | | **0.56x** | **0.51x** | **0.23x** | 7.9x | **0.04x** | **0.28x** |
-| async (tokio) | **0.36x** | 2.6x | | | | **0.21x** | **0.09x** | **0.04x** | **0.61x** | **0.01x** | **0.06x** |
-| service (26 crates) | **0.24x** | 2.4x | | | | **0.17x** | **0.06x** | **0.03x** | **0.79x** | **0.01x** | **0.06x** |
+| Scenario | Paths | Cold | No-op | Edit app | Enable feature | Disable feature | Check | Test |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| gen1000 | 3 | 5.71× | 184.12× | — | — | — | — | — |
+| deps | 5 | 1.76× | 22.50× | 4.83× | — | — | — | — |
+| base64 | 14 | 2.95× | 10.47× | 5.04× | — | — | 5.67× | 7.53× |
+| hashbrown | 14 | 1.90× | 10.69× | 10.10× | — | — | 3.95× | 4.86× |
+| rand | 14 | 1.11× | 12.00× | 5.74× | — | — | 3.78× | 5.17× |
+| syn | 14 | 1.24× | 9.94× | 4.57× | — | — | 4.57× | 7.59× |
+| async | 11 | 1.07× | 13.00× | 10.48× | — | — | 9.29× | 1.45× |
+| derive | 16 | 1.06× | 11.00× | 19.32× | 4.04× | 4.17× | 38.58× | 3.00× |
+| errors | 11 | 1.19× | 11.06× | 14.19× | — | — | 16.12× | 5.25× |
+| service | 21 | 1.05× | 12.83× | 9.16× | 3.17× | 3.16× | 11.36× | 2.97× |
+| workspace | 24 | 1.01× | 12.20× | 7.28× | 2.83× | 2.80× | 5.27× | 2.42× |
 
-Generated code: gen1000 (one file, rustc `-Cincremental`) cold 4.1x, no-op 23x, edit 9.5x; 56 crates, 50 of them
-generated (`bench/deps_bench.py`) cold 2.2x, no-op 5.2x, an edit 2.1-14x.
+The path count includes all measured operations in each scenario. The table shows selected operations.
+A dash means the scenario does not exercise that operation. The [published data](site/compare/data/rustc_ratio.json)
+also covers generic and non-generic body changes, signature and field edits, type errors and fixes, renames,
+derive additions, build and test transitions, and changes to the workspace's own proc macro.
 
-Where zustc is behind ([the report](docs/reports/2026-12-10-01-dev-loop-bench.md)):
-
-- `zago check` checks every crate again: its cache lives only in a Session's memory.
-- A build with a type error costs nearly what an edit build does; cargo stops at the crate with the error.
-- An edit of an app re-reads each library it depends on to hash its interface (`interface_hash`: lexing, flattening
-  modules, expanding macros), which is most of that build.
-
-The floors keep these from falling further while they are worked on.
+The [December 10 development-loop report](docs/reports/2026-12-10-01-dev-loop-bench.md) documents the earlier
+100-path suite and the bottlenecks it exposed.
 
 ## Against rustc, relax and rust-analyzer (snapshots)
 
