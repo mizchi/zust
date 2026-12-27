@@ -1587,6 +1587,69 @@ pub fn value(_: TokenStream) -> TokenStream {{
 }
 
 #[test]
+fn nested_workers_share_ready_dependencies_and_track_inner_edits() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) { return; }
+    let sc = Scratch::new("nested-worker-waves");
+    let worker = |name, deps| format!(r#"[package]
+name = "{name}"
+version = "0.1.0"
+edition = "2024"
+[lib]
+proc-macro = true
+[dependencies]
+{deps}
+"#);
+    let code = |expr| format!(r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn value(_: TokenStream) -> TokenStream {{
+    let n: u32 = {expr};
+    format!("{{n}}u32").parse().unwrap()
+}}
+"#);
+    let shared = "base = { path = \"../base\" }";
+    let nested = "left = { path = \"../left\" }\nright = { path = \"../right\" }";
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+first = { path = "first" }
+second = { path = "second" }
+[workspace]
+"#),
+        ("src/main.rs", r#"fn main() { println!("{} {}", first::value!(), second::value!()); }"#),
+        ("base/Cargo.toml", "[package]\nname = \"base\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("base/src/lib.rs", "pub fn number() -> u32 { 7 }"),
+        ("left/Cargo.toml", &worker("left", shared)),
+        ("left/src/lib.rs", &code("base::number()")),
+        ("right/Cargo.toml", &worker("right", shared)),
+        ("right/src/lib.rs", &code("base::number() + 1")),
+        ("first/Cargo.toml", &worker("first", nested)),
+        ("first/src/lib.rs", &code("left::value!() + right::value!()")),
+        ("second/Cargo.toml", &worker("second", nested)),
+        ("second/src/lib.rs", &code("left::value!() * right::value!()")),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let args = ["run", "--offline", "-j", "2", "--time", "--proc-macro-compiler", "zustc"];
+    let target = sc.0.join("target");
+    let run = || zago_no_server(&args, &manifest, &target);
+    let (ok, got, log) = run();
+    assert!(ok, "{log}");
+    assert_eq!(got, "15 56\n");
+    assert_eq!(log.matches("shared host graph").count(), 4, "{log}");
+    assert_eq!(log.matches("built 2 proc-macro workers together").count(), 2, "{log}");
+    let (ok, got, log) = run();
+    assert!(ok && !log.contains("built by zustc"), "{log}");
+    assert_eq!(got, "15 56\n");
+    sc.write(&[("left/src/lib.rs", &code("base::number() + 2"))]);
+    let (ok, got, log) = run();
+    assert!(ok, "{log}");
+    assert_eq!(got, "17 72\n", "{log}");
+}
+
+#[test]
 fn shared_workers_restore_individually_across_targets() {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) { return; }
     let sc = Scratch::new("shared-worker-store");
