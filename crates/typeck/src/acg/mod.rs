@@ -8400,7 +8400,12 @@ impl Cx<'_> {
             Expr::Path(None, p) if p.segs.len() >= 2 && self.static_of(e).is_some() => Some(self.prog.consts[self.static_of(e)? as usize].ty),
             // (and a module's, `io::ErrorKind::Interrupted`, which a macro's argument re-read from its text has no
             // inference record of: an overload of `io::Error::from` is picked by it)
-            Expr::Path(None, p) if p.segs.len() >= 2 => self.prog.variant_by_p(&PPath::of(p), self.self_sid).map(|v| Ty::Struct(v.0)),
+            Expr::Path(None, p) if p.segs.len() >= 2 => {
+                // A qualified constant can also pick the overload, e.g.
+                // String::from(std::path::MAIN_SEPARATOR) inside a push.
+                self.prog.std_const(p).map(|ci| self.prog.consts[ci as usize].ty)
+                    .or_else(|| self.prog.variant_by_p(&PPath::of(p), self.self_sid).map(|v| Ty::Struct(v.0)))
+            }
             // タプル構造体の構築 `V(1, 2)` (ジェネリックでないもの)
             Expr::Call(f, _)
                 if matches!(&**f, Expr::Path(None, p) if p.segs.len() == 1

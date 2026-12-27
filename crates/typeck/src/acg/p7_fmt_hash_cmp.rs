@@ -330,6 +330,7 @@ impl Cx<'_> {
     pub(crate) fn fmt_ok(&self, t: Ty, debug: bool) -> bool {
         match t {
             t if t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str) => true,
+            Ty::Never => true,
             Ty::Unit => debug,
             Ty::Ref(..) if self.reference_fmt(t, debug).is_some() => true,
             Ty::Ref(_, i) | Ty::Box(i) => self.fmt_ok(*i, debug),
@@ -1546,6 +1547,9 @@ impl Cx<'_> {
                 let h = if debug { "__exr_fmt_char_debug" } else { "__exr_fmt_char" };
                 self.call_named(h, vec![Ty::Unit], &[(f, fref), (v, Ty::Char)], span)?;
             }
+            // Formatting ! is unreachable, including the Err payload
+            // of an Ok value after map_err(|e| panic!("{}", e)).
+            Ty::Never => {}
             Ty::Unit => {
                 let l = self.str_const("()");
                 self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;

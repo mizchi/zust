@@ -2352,7 +2352,12 @@ impl Inf<'_> {
             self.unify(a, k);
         }
         self.unify_fn_bounds(&sig.generics, sig.self_ty, &mut pv);
-        self.known_g(ret, &mut pv)
+        // A lowered helper still has its declared return type. In
+        // particular, to_os_string returns an OsString whose push
+        // takes another OsStr, unlike String::push(char).
+        let result = self.known_g(ret, &mut pv);
+        self.record_os_text_result(id, result);
+        result
     }
 
     fn array_into_iter_type(&mut self, element: u32, len: u32) -> u32 {
@@ -9276,6 +9281,28 @@ impl Inf<'_> {
             }
         } else { None };
         let avs = self.argument_vars(args, callee, None, generics, callable, expected);
+        // An untyped closure can be called later. With several From
+        // impls, the first one in the index does not determine the
+        // closure input. Retain the known target until the caller
+        // supplies the source (e.g. PathBuf::from beside From<Env>).
+        if self.clo_depth != 0
+            && let (Some(id), Expr::Path(None, path), [source]) = (callee, f, avs.as_slice())
+            && matches!(path.segs.as_slice(), [.., _, method] if method.name == "from")
+            && let root = self.find(*source) as usize
+            && self.shape[root].is_none() && !self.int_lit[root] && !self.float_lit[root]
+        {
+            let prog = self.prog;
+            let sig = &prog.sigs[id as usize];
+            let name = prog.names[id as usize].split('#').next().unwrap();
+            if sig.impl_trait.as_deref() == Some("From") && !prog.has_param(sig.ret)
+                && prog.overloads.get(name).is_some_and(|group| group.iter().any(|&candidate| {
+                    let other = &prog.sigs[candidate as usize];
+                    other.impl_trait.as_deref() == Some("From") && other.ret == sig.ret && other.params != sig.params
+                }))
+            {
+                return self.known(sig.ret);
+            }
+        }
         if let (Some(id), [source]) = (callee, avs.as_slice())
             && self.prog.sigs[id as usize].impl_trait.as_deref() == Some("From")
         {
