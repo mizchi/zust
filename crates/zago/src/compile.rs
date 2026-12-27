@@ -132,18 +132,24 @@ fn prepare_workspace(units: &Path, seed: &[CrateSpec]) {
     // the whole-workspace stamp or binaries.
     let Some((_, previous)) = caches.iter().take(3).find(|(_, p)| p.join("zust-ws.stamp").is_file()) else { return };
     for c in seed {
-        let link = |ext: &str| {
-            let file = format!("{}.{ext}", c.name);
-            std::fs::hard_link(previous.join(&file), units.join(file))
-        };
-        // BodyRecord validates each dependency's interface and replaces the
-        // file on write. Seed it alongside the functions compiled with it.
-        for ext in ["cache", "prep", "load", "bodies"] {
-            let _ = link(ext);
-        }
-        if link("o").is_ok() && link("fp").is_ok() {
-            let _ = link("fp2");
-        }
+        seed_library(previous, units, &c.name);
+    }
+}
+
+/// Seed only replace-on-write, fingerprinted per-crate files. Never
+/// copy the workspace stamp, executable or build script output.
+pub(crate) fn seed_library(previous: &Path, units: &Path, name: &str) {
+    let link = |ext: &str| {
+        let file = format!("{name}.{ext}");
+        std::fs::hard_link(previous.join(&file), units.join(file))
+    };
+    // BodyRecord validates each dependency's interface and replaces the
+    // file on write. Seed it alongside the functions compiled with it.
+    for ext in ["cache", "prep", "load", "bodies"] {
+        let _ = link(ext);
+    }
+    if link("o").is_ok() && link("fp").is_ok() {
+        let _ = link("fp2");
     }
 }
 

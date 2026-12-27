@@ -119,6 +119,8 @@ pub struct Runner<'a> {
     skip: PathBuf,
     done: BTreeMap<Node, Option<Output>>,
     running: BTreeMap<Node, std::thread::JoinHandle<R<Output>>>,
+    /// A successful script workspace for each build dependency in this run.
+    script_libs: BTreeMap<Node, PathBuf>,
     /// the files of OUT_DIRs by content
     contents: std::cell::RefCell<Contents>,
     /// rustc's host libraries: what each was built from (`host_libs_rustc`), which its dependents' names hash
@@ -135,7 +137,7 @@ impl<'a> Runner<'a> {
     pub fn new(g: &'a Graph, r: &'a Resolved, target: &'a Target, host: &'a Target, out: PathBuf, release: bool, compiler: Compiler, jobs: Option<usize>, verbose: bool) -> Self {
         let skip = crate::compile::target_dir(g);
         let contents = std::cell::RefCell::new(Contents::new(out.join("build").join("content-hashes")));
-        Runner { g, r, target, host, out, release, compiler, jobs, verbose, skip, done: BTreeMap::new(), running: BTreeMap::new(), contents, ids: Default::default(), store: zust_core::store::Store::from_env(), time: false, stored: Default::default() }
+        Runner { g, r, target, host, out, release, compiler, jobs, verbose, skip, done: BTreeMap::new(), running: BTreeMap::new(), script_libs: BTreeMap::new(), contents, ids: Default::default(), store: zust_core::store::Store::from_env(), time: false, stored: Default::default() }
     }
 
     /// Start independent build scripts while the next script is being
@@ -464,7 +466,7 @@ impl<'a> Runner<'a> {
         })
     }
 
-    fn compile_zustc(&self, n: Node, script: &Path, dir: &Path, closure: &[Node], outs: &BTreeMap<Node, Option<Output>>) -> R<PathBuf> {
+    fn compile_zustc(&mut self, n: Node, script: &Path, dir: &Path, closure: &[Node], outs: &BTreeMap<Node, Option<Output>>) -> R<PathBuf> {
         let mut crates: Vec<CrateSpec> = vec![];
         for &m in closure {
             let p = &self.g.pkgs[m.0].m;
@@ -507,9 +509,22 @@ impl<'a> Runner<'a> {
         if let Some(j) = self.jobs {
             opts.jobs = j.saturating_sub(self.running.len()).max(1);
         }
+        // The same host library (for example cc) can be used by many
+        // scripts. A new script workspace can start with its sibling's
+        // objects. Session still verifies every fingerprint as usual.
+        if !self.script_libs.is_empty() && !zd.exists() && std::fs::create_dir(&zd).is_ok() {
+            for (node, spec) in closure.iter().zip(&crates) {
+                if let Some(previous) = self.script_libs.get(node) {
+                    crate::compile::seed_library(previous, &zd, &spec.name);
+                }
+            }
+        }
         crate::fresh::workspace(&zd, &crates);
         if !Session::new(opts).build_workspace(&crates, &zd)?.from_stamp {
             crate::fresh::stop();
+        }
+        for &node in closure {
+            self.script_libs.entry(node).or_insert_with(|| zd.clone());
         }
         Ok(zd.join("build-script-build"))
     }

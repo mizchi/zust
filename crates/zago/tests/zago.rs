@@ -766,6 +766,44 @@ fn main() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn script_workspaces_reuse_only_valid_host_library_files() {
+    use std::os::unix::fs::MetadataExt;
+
+    let project = Scratch::new("script-host-cache");
+    let package = |name| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[build-dependencies]\ngen = {{ path = \"../gen\" }}\n");
+    let script = r#"fn main() { println!("cargo:rustc-env=VALUE={}", gen::value()); }"#;
+    let library = r#"pub fn value() -> &'static str { env!("VALUE") }"#;
+    project.write(&[
+        ("Cargo.toml", "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleft = { path = \"left\" }\nright = { path = \"right\" }\n[workspace]\n"),
+        ("src/main.rs", r#"fn main() { println!("{} {}", left::value(), right::value()); }"#),
+        ("gen/Cargo.toml", "[package]\nname = \"gen\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("gen/src/lib.rs", "pub fn value() -> u32 { 42 }"),
+        ("left/Cargo.toml", &package("left")),
+        ("left/src/lib.rs", library),
+        ("left/build.rs", script),
+        ("right/Cargo.toml", &package("right")),
+        ("right/src/lib.rs", library),
+        ("right/build.rs", script),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let target = project.0.join("target");
+    let build = |expected| {
+        let (ok, actual, log) = zago(&["run", "--offline", "--build-script-compiler", "zustc", "-j", "2"], &manifest, &target);
+        assert!(ok, "{log}");
+        assert_eq!(actual, expected, "{log}");
+    };
+    build("42 42\n");
+    let files: Vec<_> = std::fs::read_dir(target.join("zust/debug/build")).unwrap()
+        .filter_map(|e| e.unwrap().path().join("zust/gen.o").metadata().ok())
+        .collect();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].ino(), files[1].ino());
+    project.write(&[("gen/src/lib.rs", "pub fn value() -> u32 { 170 }")]);
+    build("170 170\n");
+}
+
+#[test]
 fn build_scripts_match_cargo() {
     let sc = Scratch::new("build-script");
     copy_dir(&fixture("build-script"), &sc.0);
