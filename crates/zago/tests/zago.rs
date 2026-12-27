@@ -735,7 +735,7 @@ fn main() {
 }
 "#;
     project.write(&[
-        ("Cargo.toml", "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleft = { path = \"left\" }\nmiddle = { path = \"middle\" }\nright = { path = \"right\" }\n[workspace]\n"),
+        ("Cargo.toml", "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleft = { path = \"left\" }\nmiddle = { path = \"middle\" }\nright = { path = \"right\" }\n[build-dependencies]\nhelper = { path = \"helper\" }\n[workspace]\n"),
         ("src/main.rs", "fn main() {}\n"),
         ("build.rs", r#"
 fn main() {
@@ -745,6 +745,10 @@ fn main() {
 }
 "#),
         ("left/Cargo.toml", "[package]\nname = \"left\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"left\"\n"),
+        // The consumer would rank first by build dependencies alone.
+        // Its normal dependencies must run before it needs their tags.
+        ("helper/Cargo.toml", "[package]\nname='helper'\nversion='0.1.0'\nedition='2021'\n"),
+        ("helper/src/lib.rs", ""),
         ("left/src/lib.rs", ""),
         ("left/build.rs", script),
         // With only two slots, completing the middle script must
@@ -756,18 +760,20 @@ fn main() {
         ("right/src/lib.rs", ""),
         ("right/build.rs", script),
     ]);
-    let target = project.0.join("target");
-    let manifest = project.0.join("Cargo.toml");
-    let args = ["build", "--build-script-compiler", "rustc", "-j", "2"];
-    let (ok, _, err) = zago(&args, &manifest, &target);
-    assert!(ok, "{err}");
-    for name in ["left", "right"] {
-        std::fs::remove_file(project.0.join(format!("{name}.ready"))).unwrap();
+    for compiler in ["rustc", "zustc"] {
+        let target = project.0.join(compiler);
+        let manifest = project.0.join("Cargo.toml");
+        let args = ["build", "--build-script-compiler", compiler, "-j", "2"];
+        let (ok, _, err) = zago(&args, &manifest, &target);
+        assert!(ok, "{err}");
+        for name in ["left", "right"] {
+            std::fs::remove_file(project.0.join(format!("{name}.ready"))).unwrap();
+        }
+        let (ok, _, err) = zago(&args, &manifest, &target);
+        assert!(ok, "{err}");
+        assert!(!project.0.join("left.ready").exists());
+        assert!(!project.0.join("right.ready").exists());
     }
-    let (ok, _, err) = zago(&args, &manifest, &target);
-    assert!(ok, "{err}");
-    assert!(!project.0.join("left.ready").exists());
-    assert!(!project.0.join("right.ready").exists());
 }
 
 #[test]
@@ -3673,6 +3679,46 @@ fn workspace_cache_keeps_build_and_check_predictions_separate() {
     p.write(&[("src/main.rs", "fn main() {\n    let x: u32 = false;\n}\n")]);
     let (ok, _, err) = zago(&["check", "--offline"], &manifest, &target);
     assert!(!ok && err.contains("mismatched types"), "{err}");
+}
+
+#[test]
+fn workspace_cache_reuses_recent_sources_with_the_same_context() {
+    let p = Scratch::new("recent-sources");
+    let target = p.0.join("target");
+    p.write(&[
+        ("Cargo.toml", "[workspace]\nmembers=['dep']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n"),
+        ("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n"),
+        ("dep/src/lib.rs", "pub const OFFSET: i32 = 10;\n"),
+    ]);
+    let build = |n: i32, expected: i32, reused: bool, cached: bool| {
+        let src = format!("fn main() {{ let n = {n}; println!(\"{{}}\", dep::OFFSET + n); }}\n");
+        p.write(&[("src/main.rs", &src)]);
+        let mut args = vec!["build", "--offline", "--time"];
+        if !cached { args.push("--no-cache"); }
+        let (ok, _, err) = zago(&args, &p.0.join("Cargo.toml"), &target);
+        assert!(ok, "{err}");
+        assert_eq!(err.contains("fresh (previous source)"), reused, "{err}");
+        let (ok, out, err) = run(&mut Command::new(target.join("zust/debug/app")));
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), expected.to_string());
+    };
+    build(1, 11, false, true);
+    build(2, 12, false, true);
+    build(3, 13, false, true);
+    build(1, 11, true, true);
+    build(3, 13, true, true);
+
+    // Corrupt the saved bytes without touching the fingerprint.
+    let saved = files_with(&target, "app.prev-obj").pop().unwrap();
+    let mut bytes = std::fs::read(&saved).unwrap();
+    bytes[64] ^= 1;
+    std::fs::write(saved, bytes).unwrap();
+    build(1, 11, false, true);
+    // Even a complete object for source 3 cannot supply an outdated constant.
+    p.write(&[("dep/src/lib.rs", "pub const OFFSET: i32 = 40;\n")]);
+    build(3, 43, false, true);
+    build(4, 44, false, true);
+    build(3, 43, false, false);
 }
 
 #[test]

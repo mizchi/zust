@@ -22049,6 +22049,11 @@ impl Program {
         self.surely_not_clone_impl(t, depth, false)
     }
 
+    /// An inherent method named clone cannot satisfy a wrapper's T: Clone.
+    pub fn lacks_clone_trait(&self, t: Ty) -> bool {
+        self.surely_not_clone_impl(t, 0, true)
+    }
+
     fn surely_not_clone_impl(&self, t: Ty, depth: u32, trait_only: bool) -> bool {
         // (`&mut T` is not Clone: `Option<&mut T>` neither; an array or a Box is Clone when its element is)
         let sid = match t {

@@ -3,6 +3,65 @@
 use zustc::{Options, Session};
 
 #[test]
+fn extending_from_a_borrowed_iterator_keeps_only_the_items_loans() {
+    let src = r#"fn main() {
+    let values = vec![1, 2];
+    let mut it = values.iter();
+    let mut refs: Vec<&i32> = Vec::new();
+    refs.extend(it.by_ref());
+    let _ = it.next();
+    println!("{:?}", refs);
+}"#;
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let dangling = src.replace("let _ = it.next();", "drop(values);");
+    let errors = check(&dangling);
+    assert!(!errors.is_empty(), "{dangling}");
+    let temp = check("fn main() { let mut it = vec![1, 2].iter().copied(); let mut v = Vec::new(); v.extend(it.by_ref()); }");
+    assert!(temp.iter().any(|(_, msg)| msg.contains("temporary value dropped while borrowed")), "{temp:?}");
+    let wrong = check("fn main() { let mut values = vec![1i32]; let mut it = values.iter_mut(); let mut v: Vec<i32> = Vec::new(); v.extend(it.by_ref()); }");
+    assert!(wrong.iter().any(|(_, msg)| msg.contains("Extend")), "{wrong:?}");
+}
+
+#[test]
+fn box_borrows_keep_lifetimes_inside_the_pointee() {
+    let src = r#"trait Parser: 'static {}
+enum Inner { Custom(Box<dyn Parser>) }
+struct Value(Inner);
+impl Value {
+    fn parser(&self) -> &dyn Parser {
+        match &self.0 { Inner::Custom(p) => p.as_ref() }
+    }
+}
+// An unrelated alias disables guessing that every omitted lifetime is elided.
+type Fixed = &'static str;
+trait View {}
+trait Get { fn get(&self) -> &(dyn View + 'static); }
+impl Get for Box<dyn View + Send> {
+    fn get(&self) -> &(dyn View + 'static) { self.as_ref() }
+}
+trait Lend { fn lend(&self) -> &dyn View; }
+impl<'a> Lend for Box<dyn View + 'a> {
+    fn lend(&self) -> &dyn View { self.as_ref() }
+}
+fn stored<'a, 'b>(p: &'a Box<&'b u8>) -> &'b u8 { *p.as_ref() }
+fn stored_mut<'a, 'b>(p: &'a mut Box<&'b u8>) -> &'b u8 { *p.as_mut() }
+fn main() {}
+"#;
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    for bad in [
+        "trait View {} fn bad<'a>(p: &'a Box<dyn View + 'a>) -> &'a (dyn View + 'static) { p.as_ref() }",
+        "fn bad<'a>(p: Box<u8>) -> &'a u8 { p.as_ref() }",
+        "fn bad<'a>(mut p: Box<u8>) -> &'a mut u8 { p.as_mut() }",
+        "fn bad<'a, 'b>(p: &'a Box<&'b u8>) -> &'b &'b u8 { p.as_ref() }",
+    ] {
+        let errors = check(&format!("{bad}\nfn main() {{}}\n"));
+        assert!(errors.iter().any(|(_, msg)| msg.contains("cannot return") || msg.contains("lifetime may not live long enough")), "{bad}: {errors:?}");
+    }
+}
+
+#[test]
 fn a_named_splice_keeps_the_mutable_vector_loan() {
     let src = include_str!("acg/named_vec_splice.rs");
     let errors = check(src);
@@ -10109,8 +10168,20 @@ fn part99_returned_borrows_through_overloaded_derefs() {
     // rustc 1.97 at lines 10, 13, 16 and 19); through a reference parameter it does not)
     errors_at("use std::ops::Deref;\npub struct W(u8);\nimpl Deref for W {\n    type Target = u8;\n    fn deref(&self) -> &u8 {\n        &self.0\n    }\n}\npub fn a(w: W) -> &'static u8 {\n    &*w\n}\npub fn b(w: W) -> &'static u8 {\n    return &*w;\n}\npub fn c(w: W) -> Option<&'static u8> {\n    Some(&*w)\n}\npub fn d(w: std::rc::Rc<u8>) -> &'static u8 {\n    &*w\n}\npub fn e<'a>(w: &'a W) -> &'a u8 {\n    &**w\n}\npub fn f(w: W) -> &'static u8 {\n    &(*w)\n}\nfn main() {}\n", &[(10, "function parameter `w` (E0515)"), (13, "function parameter `w` (E0515)"), (16, "function parameter `w` (E0515)"), (19, "function parameter `w` (E0515)"), (25, "function parameter `w` (E0515)")], "derefs");
     // (a temporary Box's content reached through its `as_ref`, and a local Vec's element through `first`, are still
-    // the temporary's and the local's (E0515, rustc 1.97 at lines 3 and 8); through a reference parameter it is not)
-    errors_at("pub fn b() -> &'static u8 {\n    let r = &*Box::new(1u8).as_ref();\n    r\n}\npub fn c() -> &'static u8 {\n    let v = vec![1u8];\n    let r = &*v.first().unwrap();\n    r\n}\npub fn d<'a>(v: &'a Vec<u8>) -> &'a u8 {\n    let r = &*v.first().unwrap();\n    r\n}\nfn main() {}\n", &[(3, "cannot return reference to temporary value"), (8, "`v` is dropped")], "owners");
+    // the temporary's and the local's (E0515, rustc 1.101 at lines 3 and 8); through a reference parameter it is not)
+    errors_at("pub fn b() -> &'static u8 {\n    let r = &*Box::new(1u8).as_ref();\n    r\n}\npub fn c() -> &'static u8 {\n    let v = vec![1u8];\n    let r = &*v.first().unwrap();\n    r\n}\npub fn d<'a>(v: &'a Vec<u8>) -> &'a u8 {\n    let r = &*v.first().unwrap();\n    r\n}\nfn main() {}\n", &[(3, "cannot return value referencing temporary value (E0515)"), (8, "`v` is dropped")], "owners");
+}
+
+#[test]
+fn references_to_box_contents_stay_tied_to_the_owner() {
+    let d = check(r#"fn temporary() -> &'static i32 { Box::new(42).as_ref() }
+fn owned(x: Box<u8>) -> &'static u8 { x.as_ref() }
+fn owned_mut(mut x: Box<u8>) -> &'static mut u8 { x.as_mut() }
+fn borrowed(x: &Box<u8>) -> &u8 { x.as_ref() }
+fn borrowed_mut(x: &mut Box<u8>) -> &mut u8 { x.as_mut() }
+fn main() {}"#);
+    assert_eq!(d.iter().map(|(line, _)| *line).collect::<Vec<_>>(), [1, 2, 3], "{d:?}");
+    assert!(d.iter().all(|(_, msg)| msg.contains("E0515")), "{d:?}");
 }
 
 #[test]
