@@ -11378,8 +11378,14 @@ impl Inf<'_> {
                 && let Expr::MethodCall(sequence, iter, generics, arguments, _) = crate::program::strip_parens(receiver)
                 && iter == "iter" && generics.is_empty() && arguments.is_empty()
                 && prog.user_trait_methods(iter).is_empty() && prog.user_trait_methods(name).is_empty()
-                && let Ty::Array(element, _) | Ty::Slice(element) = Self::strip_refs_ty(self.written_iterator_receiver(sequence, 0)?)
-                && let Ty::Param(parameter) = *element
+                // (or std's Vec or VecDeque of them, `self.v.iter().copied()` of a `v: Vec<B>`)
+                && let Some(Ty::Param(parameter)) = match Self::strip_refs_ty(self.written_iterator_receiver(sequence, 0)?) {
+                    Ty::Array(element, _) | Ty::Slice(element) => Some(*element),
+                    Ty::Struct(sid) if matches!(prog.structs[prog.base_of(sid) as usize].name.as_str(), "Vec" | "VecDeque") => {
+                        prog.std_collection_output(sid)
+                    }
+                    _ => None,
+                }
             {
                 return Some(parameter);
             }
@@ -12678,6 +12684,17 @@ impl Inf<'_> {
                     _ => false,
                 }
             };
+        // (a callback of std's Iterator's whose input is the item, as the generic body writes it, before the callback's
+        // body is inferred: `n.count_ones()` of `blocks().fold(0, |acc, n| ..)` with `B: BitBlock` is the bound's)
+        if self.gen_root.is_some()
+            && !args.is_empty()
+            && let Some(id) = callee
+            && self.prog.sigs[id as usize].trait_of.as_deref() == Some("Iterator")
+            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
+        {
+            let prog = self.prog;
+            self.note_iterator_callback_bounds(recv, &prog.sigs[id as usize], args);
+        }
         let mut avs = if unknown_key {
             let _ = self.expr(&args[0]);
             vec![self.var()]
@@ -12708,15 +12725,6 @@ impl Inf<'_> {
         {
             self.unify(avs[0], rv);
             return rv;
-        }
-        if self.gen_root.is_some()
-            && !args.is_empty()
-            && let Some(id) = callee
-            && self.prog.sigs[id as usize].trait_of.as_deref() == Some("Iterator")
-            && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
-        {
-            let prog = self.prog;
-            self.note_iterator_callback_bounds(recv, &prog.sigs[id as usize], args);
         }
         if self.prog.track_path_values
             && let ([argument], [callback]) = (args, avs.as_slice())
@@ -13175,6 +13183,30 @@ impl Inf<'_> {
                 // (a raw pointer's own method before a trait's of the name that a blanket impl gives every type:
                 // `(*ptr).as_mut_ptr().write(value)` beside tokio's `impl<W: AsyncWrite + ?Sized> AsyncWriteExt for W`)
                 let ptr_own = matches!(t, Ty::Ptr(..)) && raw_ptr_method(n);
+                // (a value of a type parameter whose bound's trait has the method, bound_trait's above: that trait's
+                // impl for the number, not another's of the name, `n.count_ones()` of bit-set's `B: BitBlock` with
+                // B = u32, BitBlock's usize, not num-traits' PrimInt's u32)
+                let bound_fn = || -> Option<u32> {
+                    if !self.prog.num_trait_methods.contains(n) {
+                        return None;
+                    }
+                    let mut g = self.gen_ty(recv, 0)?;
+                    while let Ty::Ref(_, i) = g {
+                        g = *i;
+                    }
+                    let Ty::Param(i) = g else { return None };
+                    let gens = &self.prog.sigs.get(self.gen_root? as usize)?.generics;
+                    let mut fns = gens.get(i as usize)?.1.iter().filter_map(|b| {
+                        let tr = b.split('<').next().unwrap_or(b).trim();
+                        if !self.prog.user_traits.contains(tr) { return None; }
+                        self.prog.trait_fn_for(tr, n, t)
+                    });
+                    let f = fns.next()?;
+                    fns.next().is_none().then_some(f)
+                };
+                if !prim_own && let Some(id) = bound_fn() {
+                    return self.apply_recv_overloaded(id, avs, rv);
+                }
                 if let Some(id) = self.prog.prim_method(t, n).filter(|&id| !prim_own && !ptr_own && !self.prog.std_inherent_first(t, n, || mut_recv, || Some(id))) {
                     // (of the impls of one trait for the number that the trait's arguments tell apart, `impl Scale<i32>
                     // for i32` beside `impl Scale<f32> for i32`: the one the arguments take, as of a struct's. The first
