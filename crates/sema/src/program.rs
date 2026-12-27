@@ -15040,6 +15040,14 @@ impl Program {
     ) -> R<Ty> {
         let qualified = self.qualify_parameter_bound_type(ty, generics, self_ty);
         let ty = qualified.as_ref().unwrap_or(ty);
+        // In a predicate such as I: Compare<Self>, Self is the type of
+        // the enclosing impl, even when I is another type parameter.
+        let resolve = |ty| self.resolve_with(ty, &|n| {
+            if n == "Self" && let Some(this) = self_ty {
+                return self.resolve_g(this, names).ok();
+            }
+            names.iter().position(|g| *g == n).map(|i| Ty::Param(i as u8))
+        });
         // A blanket impl can redeclare the same associated name as the bound
         // on its parameter. Looking up the member by Self alone would then
         // try to prove this impl again while evaluating its own predicate.
@@ -15049,10 +15057,10 @@ impl Program {
             && matches!(args.first(), Some(TySyn::Named(base)) if names.contains(&base.as_str()))
             && self.assoc_bounds.keys().any(|(tr, item)| item == member && tr != owner)
         {
-            let base = self.resolve_g(parts, names)?;
+            let base = resolve(parts.as_ref())?;
             return Ok(Ty::Assoc(intern_assoc(AssocTy { base, name: name.clone() })));
         }
-        self.resolve_g(ty, names)
+        resolve(ty)
     }
 
     /// The nominal type whose Future layout clause receives these predicates.
