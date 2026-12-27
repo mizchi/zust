@@ -3609,6 +3609,22 @@ impl Insts {
                     let n = tr.split('<').next().unwrap_or(tr).split('(').next().unwrap_or(tr).trim();
                     let n = n.path_tail().unwrap_or(n);
                     let inst_tr = || {
+                        if matches!(n, "Fn" | "FnMut" | "FnOnce") && tr.contains("::")
+                            && matches!(t, Ty::Ref(_, Ty::Dyn(_)) | Ty::Box(Ty::Dyn(_)) | Ty::Dyn(_))
+                            && let Some((kind, inputs, output)) = parse_fn_bound(tr)
+                        {
+                            // Fn trait objects have a concrete signature. Resolve an associated
+                            // type such as Self::Item through the selected trait before comparing it.
+                            let resolve = |input: &TySyn| {
+                                let ty = prog.signature_projection(b, input, &gn, &args).or_else(|| {
+                                    let ty = prog.resolve_bound_g(input, &gn, b.self_ty).ok()?;
+                                    Some(prog.subst(ty, &args))
+                                })?;
+                                (!prog.has_param(ty) && !prog.mentions_assoc(ty) && !prog.names_placeholder(ty, 0)).then(|| prog.tn(ty))
+                            };
+                            let inputs = inputs.iter().map(resolve).collect::<Option<Vec<_>>>()?;
+                            return Some(format!("{kind}({}) -> {}", inputs.join(", "), resolve(&output)?));
+                        }
                         if (n == "From" || n == "Extend" && tr.contains("::"))
                             && let Some(input) = prog.projection_bound_input(b, tr, &gn, &args)
                         {
