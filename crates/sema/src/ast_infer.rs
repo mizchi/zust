@@ -1934,6 +1934,18 @@ impl Inf<'_> {
     fn fn_path_value(&mut self, p: &Path) -> u32 {
         // (`mem::transmute`, an intrinsic: no fn pointer type of its own (Solver::intrinsic_vals))
         let id = self.fn_by(p).or_else(|| self.prog.box_fn_value(p, self.clo_root.map(|r| r.0)));
+        // (a trait's provided fn without self through a type's path, `.map(Vec::<u8>::twice)`, also of a generic type
+        // written without its arguments whose one impl's instance is its Self, `.map(Vec::twice)` of `impl ByteVec for
+        // Vec<u8>` (Program::sole_impl_owner): its pointer type, where its signature does not name Self)
+        if id.is_none() && !self.prog.user_traits.is_empty()
+            && let Some(id) = self.provided_by_type_path(p)
+            && let s = &self.prog.sigs[id as usize]
+            && s.generics.len() == 1 && !s.has_self
+            && s.params.iter().chain([&s.ret]).all(|&ty| !self.prog.has_param(ty))
+        {
+            let f = FnTy { variadic: s.variadic, static_adt_output: s.static_adt_output(), foreign_abi: s.foreign_abi, is_unsafe: s.pointer_is_unsafe(), params: s.pointer_params().to_vec(), ret: s.ret };
+            return self.known(Ty::Fn(intern_fn(f)));
+        }
         if id.is_some_and(|id| self.prog.names[id as usize] == "__core_transmute") {
             let v = self.var();
             self.intrinsic_vals.push(v);
@@ -2121,7 +2133,10 @@ impl Inf<'_> {
         if !method.args.is_empty() {
             return None;
         }
-        let Some(Ty::Struct(sid)) = self.prog.path_self(p, self.env).filter(|&ty| !self.prog.has_param(ty)) else { return None };
+        // (or the one instance of a generic type written without its arguments that the trait's impls are for, bstr's
+        // `Vec::from_path_lossy(path)` of `impl ByteVec for Vec<u8>` (Program::sole_impl_owner))
+        let owner = self.prog.path_self(p, self.env).filter(|&ty| !self.prog.has_param(ty)).or_else(|| self.prog.sole_impl_owner(p, self.env));
+        let Some(Ty::Struct(sid)) = owner else { return None };
         let id = self.prog.default_method(sid, &method.name)?;
         let sig = &self.prog.sigs[id as usize];
         (sig.trait_of.as_ref().is_some_and(|tr| self.prog.user_traits.contains(tr.as_str())) && sig.has_body).then_some(id)
@@ -9170,7 +9185,11 @@ impl Inf<'_> {
                     // (or the tuple a qualified path names, `<(SectionKind, Vec<u8>)>::pem_slice_iter(pem)`)
                     Expr::Path(Some(q), p) if p.segs.len() == 1 && matches!(&**q, crate::parse::Ty::Tuple(_)) => self.parse_ty(q),
                     _ => None,
-                }.filter(|&ty| matches!(ty, Ty::Struct(_)) && !self.prog.has_param(ty))
+                }.filter(|&ty| matches!(ty, Ty::Struct(_)) && !self.prog.has_param(ty)).or_else(|| match f {
+                    // (or the one instance a bare generic type's impls give, `Vec::from_path_lossy(path)`)
+                    Expr::Path(None, p) => self.prog.sole_impl_owner(p, self.env),
+                    _ => None,
+                })
             {
                 let owner = self.known(owner);
                 self.pre_pv.push((0, owner));

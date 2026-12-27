@@ -5019,7 +5019,7 @@ impl Cx<'_> {
                 *self.prog.index.get(helper)?
             }
             // (`S::f` where f is a default fn of a trait S implements)
-            None => match self.path_self_ty(p)? {
+            None => match self.path_self_ty_or_impl(p)? {
                 Ty::Struct(sid) => self.prog.default_method(sid, &p.segs[1].name)?,
                 t => self.prog.prim_method(t, &p.segs[1].name)?,
             },
@@ -5342,7 +5342,9 @@ impl Cx<'_> {
         // A trait's default function item takes Self from the qualified type.
         if alias_owner.is_none() && sig0.trait_of.is_some() && sol.first() == Some(&None) {
             let written_owner = || q.as_deref().and_then(|ty| self.parse_ty(ty).ok());
-            if let Some(t) = owner.or_else(written_owner).or_else(|| self.path_owner_ty(p)).filter(|&t| !self.prog.has_param(t)) {
+            // (or the one instance a bare generic type's impls give, `let f: fn(u8) -> Vec<u8> = Vec::twice;`)
+            let path_owner = || self.path_owner_ty(p).or_else(|| self.path_self_ty_or_impl(p));
+            if let Some(t) = owner.or_else(written_owner).or_else(path_owner).filter(|&t| !self.prog.has_param(t)) {
                 sol[0] = Some(t);
             }
         }

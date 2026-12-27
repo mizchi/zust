@@ -13253,7 +13253,7 @@ impl Cx<'_> {
                 self.seg_self = match q {
                     Some(q) => self.parse_ty(q).ok(),
                     None if by_defaults() => None,
-                    None => self.path_self_ty(p),
+                    None => self.path_self_ty_or_impl(p),
                 }
                 .filter(|&t| !self.prog.has_param(t));
             }

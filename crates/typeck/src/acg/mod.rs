@@ -9060,7 +9060,7 @@ impl Cx<'_> {
             Some(i) => self.prog.fn_of_path_self(i, p, &self.env),
             // (`S::f()` where f is a default fn of a trait S implements)
             None => {
-                let i = self.path_self_ty(p).and_then(|t| by_ty(t, &p.segs[1].name))
+                let i = self.path_self_ty_or_impl(p).and_then(|t| by_ty(t, &p.segs[1].name))
                     .or_else(|| self.prog.inferred_default_constructor(p).map(|(_, id)| id))?;
                 self.prog.sigs[i as usize].trait_of.as_ref()?;
                 i
@@ -9207,6 +9207,18 @@ impl Cx<'_> {
         }
         let ty = crate::parse::Ty::Path(None, Path { call_origin: None, global: false, segs: vec![seg], pos: Default::default() });
         self.parse_ty(&ty).ok().filter(|t| !matches!(t, Ty::Param(_)))
+    }
+
+    /// path_self_ty, or of a generic type written without its arguments, the one instance of it that impls of the
+    /// traits with a fn of the path's last name are for (Program::sole_impl_owner: bstr's `Vec::from_path_lossy(path)`)
+    pub fn path_self_ty_or_impl(&self, p: &Path) -> Option<Ty> {
+        self.path_self_ty(p).or_else(|| {
+            let owner = &p.segs.first()?.name;
+            if self.lookup(owner).is_some() {
+                return None;
+            }
+            self.prog.sole_impl_owner(p, &self.env)
+        })
     }
 
     /// The type of a path's segments before its last, `m::D::<u8>` of `m::D::<u8>::pos` (path_self_ty, and a module's

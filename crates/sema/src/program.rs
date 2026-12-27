@@ -14719,6 +14719,34 @@ impl Program {
         Some((base, decl, candidates))
     }
 
+    /// The owner of a path `S::f` whose generic type S is written without its arguments: the one instance of it that
+    /// the impls of the traits with a fn f are for, as rustc infers S's arguments (bstr's `Vec::from_path_lossy(path)`,
+    /// a provided fn of ByteVec, whose one impl is `impl ByteVec for Vec<u8>`), or None
+    pub fn sole_impl_owner(&self, path: &crate::parse::Path, env: &TyEnv) -> Option<Ty> {
+        let [owner, method] = path.segs.as_slice() else { return None };
+        if path.global || !owner.args.is_empty() || env.params.iter().any(|(name, _)| *name == owner.name) {
+            return None;
+        }
+        let &base = self.struct_index.get(&owner.name)?;
+        if self.structs[base as usize].generics.is_empty() {
+            return None;
+        }
+        let has_fn = |tr: &str| self.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| self.names[d as usize].path_tail() == Some(method.name.as_str())));
+        let mut found = None;
+        for ((sid, tr), selfs) in &self.impl_selfs {
+            if *sid != base || !has_fn(tr) {
+                continue;
+            }
+            for &(ty, _, _) in selfs {
+                if self.has_param(ty) || found.is_some_and(|f| f != ty) {
+                    return None;
+                }
+                found = Some(ty);
+            }
+        }
+        found
+    }
+
     /// A trait's default constructor through an owner whose generic arguments are inferred.
     pub fn inferred_default_constructor(&self, path: &crate::parse::Path) -> Option<(u32, u32)> {
         let [owner, method] = path.segs.as_slice() else { return None };
