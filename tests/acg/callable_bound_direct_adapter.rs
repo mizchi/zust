@@ -32,6 +32,11 @@ impl Stream for &[u8] {
         b""
     }
 }
+impl<I: Stream, E> Parser<I, Self, E> for u8 {
+    fn parse_next(&mut self, _: &mut I) -> Result<Self, E> {
+        Ok(*self)
+    }
+}
 fn eof<I: Stream, E>(_: &mut I) -> Result<I::Slice, E> {
     Ok(I::empty())
 }
@@ -62,7 +67,11 @@ impl Output for u32 {
 fn signature<T: Output>(first: T, input: &mut &[u8]) -> Result<T, ()> {
     T::structure(first, input, eof.void())
 }
+fn finish<T: Output>(first: T, input: &mut &[u8]) -> Result<T, ()> {
+    T::structure(first, input, b')'.void())
+}
 fn main() {
+    println!("{:?}", finish(19u32, &mut &b")"[..]));
     println!("{:?}", body(b""));
     println!(
         "{:?} {:?}",

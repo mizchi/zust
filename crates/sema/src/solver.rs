@@ -4710,16 +4710,18 @@ impl<'p> Solver<'p> {
         }
         // (a closure's type, its body inferred by now, is known with its captures: nom's `many0(|i| self.string(i))`
         // of `F: Parser<I, O, E>`)
-        // Tuples and borrowed strings, slices and arrays have no call
-        // impl. An adapter with an open callable can also be the
-        // argument itself, as in take_parser(eof.void()). Its impl
-        // bounds link the inner input to the outer parser's input.
+        let known_subject = !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..) | Shape::Ref(..)))
+            || self.known_in_full_m::<true>(root, 0, &mut Default::default()));
+        // A parser adapter can be the argument itself. Use its impl
+        // bounds to relate it to the inner parser, whether the inner
+        // callable is still open (eof.void()) or only the adapter's
+        // input and error parameters are open (a byte's .void()).
         let components = match self.shape[root as usize] {
             Some(Shape::Adt(base, ..)) => self.prog.is_tuple(base)
                 || !self.prog.is_closure(base)
                     && self.prog.structs[base as usize].placeholder.is_none()
                     && self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
-                    && (depth > 0 || self.prog.tdb.has_callable_signatures() && self.has_open_callable(root, 0)),
+                    && (depth > 0 || !known_subject || self.prog.tdb.has_callable_signatures() && self.has_open_callable(root, 0)),
             Some(Shape::Known(Ty::Char)) => depth > 0,
             Some(Shape::Ref(..)) => matches!(self.resolve(root), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_) | Ty::Array(..)))),
             _ => false,
@@ -4729,9 +4731,7 @@ impl<'p> Solver<'p> {
                 let r = self.find(arg);
                 matches!(self.shape[r as usize], Some(Shape::Fnp(..))) && !self.known_in_full(r, 0)
             });
-        if !literal && (!matches!(self.shape[root as usize], Some(Shape::Adt(..) | Shape::Ptr(..) | Shape::Ref(..)))
-            || self.known_in_full_m::<true>(root, 0, &mut Default::default()))
-        {
+        if known_subject {
             let inferred = self.hint_known_subject_args(root, tr, args, caller);
             if inferred || !open_pointer && !components {
                 return inferred;
@@ -4880,7 +4880,7 @@ impl<'p> Solver<'p> {
                     && prog.tdb.callable_signature_template(&predicate.tr, args.len()).is_some()
                     && let root = self.find(subject)
                     && (matches!(self.shape[root as usize], Some(Shape::Clo(..) | Shape::Fnp(..) | Shape::Adt(..)))
-                        || components && matches!(self.shape[root as usize], Some(Shape::Ref(..) | Shape::Known(Ty::Char))))
+                        || components && matches!(self.shape[root as usize], Some(Shape::Ref(..) | Shape::Known(_))))
                 {
                     let arguments: Vec<_> = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
                     self.hint_impl_args(subject, &predicate.tr, &arguments, caller, depth + 1);

@@ -3581,6 +3581,15 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                     editions.marks.push((out.len(), OriginMark::Definition(editions.template)));
                 }
                 tt_text(t, out);
+                // stringify! prints the separate tokens of a template.
+                // Joint punctuation in proc_macro2 can cross the boundary
+                // between a path separator and a generic argument list.
+                if hygiene.in_stringify && !out.ends_with(' ')
+                    && (punct(k, '>') && punct(k + 1, ':') && punct(k + 2, ':')
+                        || k > 0 && punct(k - 1, ':') && punct(k, ':') && punct(k + 1, '<'))
+                {
+                    out.push(' ');
+                }
             }
             Pt::Group(d, inner, _) => {
                 // A generated macro resolves `$crate` when its own rules are expanded.
@@ -3798,9 +3807,30 @@ fn transcribe(body: &[Pt], binds: &Binds, out: &mut String, hygiene: Hygiene<'_>
                         }
                         OPAQUE_WRITTEN.with(|c| c.set(true));
                     }
-                    let preserve_spacing = hygiene.in_stringify && (*ty || *origin == FragmentOrigin::PathOrIdent);
+                    let preserve_spacing = hygiene.in_stringify && (*ty || matches!(*origin, FragmentOrigin::PathOrIdent | FragmentOrigin::Parsed));
+                    let path = !opaque && !preserve_spacing && *origin == FragmentOrigin::PathOrIdent;
+                    let inner;
+                    let ts = if path && let [t @ TokenTree::Group(g)] = ts.as_slice() && is_opaque(t) && !is_opaque_ty(t) {
+                        inner = g.stream().into_iter().collect::<Vec<_>>();
+                        &inner
+                    } else { ts };
                     let mut previous_end = None;
+                    let mut after_args = 0;
                     for (i, t) in ts.iter().enumerate() {
+                        // A path accepts type syntax. Qualify its generic
+                        // arguments before an associated item or a call.
+                        // A trailing bound like T: $p stays in type syntax.
+                        if path && i >= after_args && punct_at(ts, i, '<')
+                            && let Some(end) = angle_end(ts, i)
+                        {
+                            after_args = end;
+                            if i > 0 && matches!(ts[i - 1], TokenTree::Ident(_))
+                                && (pair_at(ts, end, ':', ':')
+                                    || end == ts.len() && matches!(body.get(k + 1), Some(Pt::Group(Delimiter::Parenthesis, ..))))
+                            {
+                                out.push_str("::");
+                            }
+                        }
                         if preserve_spacing {
                             preserve_fragment_spacing(out, &mut previous_end, t);
                         }
