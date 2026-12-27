@@ -148,16 +148,21 @@ impl<'a> Runner<'a> {
             return Ok(());
         }
         let jobs = self.jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)).max(1);
+        let (completed, ready) = std::sync::mpsc::channel();
         let mut result = (|| {
             for &node in order {
                 if self.g.pkgs[node.0].m.build.is_none() || self.done.contains_key(&node) {
                     continue;
                 }
-                if self.running.len() >= jobs {
-                    let ready = self.running.iter().find(|(_, task)| task.is_finished()).map(|(&n, _)| n);
-                    self.run(ready.unwrap_or_else(|| *self.running.keys().next().unwrap()))?;
+                // Refill a slot as soon as any script finishes. A
+                // dependency may have already joined a reported task.
+                while self.running.len() >= jobs {
+                    let n = ready.recv().map_err(|_| "build script channel closed")?;
+                    if self.running.contains_key(&n) {
+                        self.run(n)?;
+                    }
                 }
-                self.run_inner(node, true)?;
+                self.run_inner(node, Some(&completed))?;
             }
             Ok(())
         })();
@@ -171,10 +176,10 @@ impl<'a> Runner<'a> {
 
     /// The output of the build script of node n (None: the package has none). Its dependencies' scripts run first
     pub fn run(&mut self, n: Node) -> R<Option<Output>> {
-        self.run_inner(n, false)
+        self.run_inner(n, None)
     }
 
-    fn run_inner(&mut self, n: Node, defer: bool) -> R<Option<Output>> {
+    fn run_inner(&mut self, n: Node, completed: Option<&std::sync::mpsc::Sender<Node>>) -> R<Option<Output>> {
         if let Some(task) = self.running.remove(&n) {
             let output = task.join().map_err(|_| "build script worker panicked")??;
             self.done.insert(n, Some(output.clone()));
@@ -308,8 +313,20 @@ impl<'a> Runner<'a> {
             }
             Ok(o)
         };
-        if defer {
-            let task = std::thread::Builder::new().spawn(execute).map_err(|e| format!("starting build script: {e}"))?;
+        if let Some(completed) = completed {
+            // Wake the scheduler on a panic too. Joining the task
+            // reports the script's result or the panic as usual.
+            struct Completion(std::sync::mpsc::Sender<Node>, Node);
+            impl Drop for Completion {
+                fn drop(&mut self) {
+                    let _ = self.0.send(self.1);
+                }
+            }
+            let notify = Completion(completed.clone(), n);
+            let task = std::thread::Builder::new().spawn(move || {
+                let _notify = notify;
+                execute()
+            }).map_err(|e| format!("starting build script: {e}"))?;
             self.running.insert(n, task);
             return Ok(None);
         }

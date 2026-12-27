@@ -735,7 +735,7 @@ fn main() {
 }
 "#;
     project.write(&[
-        ("Cargo.toml", "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleft = { path = \"left\" }\nright = { path = \"right\" }\n[workspace]\n"),
+        ("Cargo.toml", "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleft = { path = \"left\" }\nmiddle = { path = \"middle\" }\nright = { path = \"right\" }\n[workspace]\n"),
         ("src/main.rs", "fn main() {}\n"),
         ("build.rs", r#"
 fn main() {
@@ -747,6 +747,11 @@ fn main() {
         ("left/Cargo.toml", "[package]\nname = \"left\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"left\"\n"),
         ("left/src/lib.rs", ""),
         ("left/build.rs", script),
+        // With only two slots, completing the middle script must
+        // unblock the right one even while the left one waits.
+        ("middle/Cargo.toml", "[package]\nname = \"middle\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("middle/src/lib.rs", ""),
+        ("middle/build.rs", "fn main() { std::thread::sleep(std::time::Duration::from_millis(80)); }"),
         ("right/Cargo.toml", "[package]\nname = \"right\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"right\"\n"),
         ("right/src/lib.rs", ""),
         ("right/build.rs", script),
