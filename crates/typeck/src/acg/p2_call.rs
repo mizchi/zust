@@ -16440,6 +16440,10 @@ impl Cx<'_> {
 
     pub(crate) fn placeholder_static(&self, s: u32) -> bool {
         let Some((id, k)) = self.prog.placeholder_of(s) else { return true };
+        self.parameter_static(id, k)
+    }
+
+    pub(crate) fn parameter_static(&self, id: u32, k: u32) -> bool {
         let sig = &self.prog.sigs[id as usize];
         let Some((name, bounds)) = sig.generics.get(k as usize) else { return true };
         // (`T: 'a` with `'a` reaching 'static through the outlives bounds (`'a: 'static`))

@@ -4119,6 +4119,28 @@ impl Cx<'_> {
         }
     }
 
+    fn check_type_id_static(&mut self, p: &Path) -> R<()> {
+        if self.user_code && self.prog.index.contains_key("__type_id_static")
+            && let Some(last) = p.segs.last() && !last.args.is_empty()
+        {
+            // Check the written type parameter as well. A concrete
+            // instantiation can hide a missing bound on its declaration.
+            if let [GArg::Ty(crate::parse::Ty::Path(None, path))] = last.args.as_slice()
+                && let Some(name) = ident_of(path)
+                && let Some(k) = self.prog.sigs[self.root as usize].generics.iter().position(|g| g.0 == name)
+                && !self.parameter_static(self.root, k as u32)
+            {
+                return Err(self.at(p.pos, format!("the parameter type `{name}` may not live long enough (it must outlive `'static`) (E0310)")));
+            }
+            let mut f = path_of("__type_id_static");
+            f.pos = p.pos;
+            f.segs[0].args = last.args.clone();
+            let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, f)), vec![]));
+            self.expr(call, None)?;
+        }
+        Ok(())
+    }
+
     /// Functions the compiler handles itself: `size_of::<T>()` / `align_of::<T>()` / `ptr::null::<T>()` / `null_mut`
     pub(crate) fn intrinsic_call(&mut self, c: &Expr, expected: Option<Ty>) -> R<Option<V>> {
         let Expr::Call(func, cargs) = c else {
@@ -4276,12 +4298,8 @@ impl Cx<'_> {
             if let (Some(GArg::Ty(t)), true) = (p.segs[n - 1].args.first(), cargs.is_empty()) {
                 // (`TypeId::of` requires `T: 'static` (E0310, and of the lifetimes in T): the prelude's
                 // `__type_id_static::<T>()`, called where the program calls it)
-                if name == "of" && self.user_code && self.prog.index.contains_key("__type_id_static") {
-                    let mut f = path_of("__type_id_static");
-                    f.pos = p.pos;
-                    f.segs[0].args = p.segs[n - 1].args.clone();
-                    let call = self.keep_expr(Expr::Call(Box::new(Expr::Path(None, f)), vec![]));
-                    self.expr(call, None)?;
+                if name == "of" {
+                    self.check_type_id_static(p)?;
                 }
                 let t = self.parse_ty(t)?;
                 let e = if name == "type_name" {
@@ -5011,6 +5029,19 @@ impl Cx<'_> {
         }
         let mut id = match self.prog.fn_by_p(&PPath::of(p), self.self_sid) {
             Some(id) => self.prog.fn_of_path_self(id, p, &self.env),
+            None if p.segs.last()?.name == "type_name"
+                && (p.segs.len() == 1 || matches!(p.segs.as_slice(), [root, module, _]
+                    if matches!(root.name.as_str(), "std" | "core") && module.name == "any")) =>
+            {
+                *self.prog.index.get("__exr_type_name_item")?
+            }
+            None if p.segs.last()?.name == "of"
+                && (matches!(p.segs.as_slice(), [ty, _] if ty.name == "TypeId")
+                    || matches!(p.segs.as_slice(), [root, module, ty, _]
+                        if matches!(root.name.as_str(), "std" | "core") && module.name == "any" && ty.name == "TypeId")) =>
+            {
+                *self.prog.index.get("__exr_type_id_item")?
+            }
             // Layout queries are intrinsics at direct calls. Only a use
             // as a function item needs the address of a monomorphized body.
             None if matches!(p.segs.last()?.name.as_str(), "size_of" | "align_of")
@@ -5243,6 +5274,9 @@ impl Cx<'_> {
     }
 
     pub(crate) fn fn_value(&mut self, e: &Expr, id: u32, expected: Option<Ty>) -> R<V> {
+        if self.prog.names[id as usize] == "__exr_type_id_item" && let Expr::Path(None, p) = e {
+            self.check_type_id_static(p)?;
+        }
         if let Some(Ty::Struct(sid)) = expected
             && self.prog.sigs[id as usize].ret == Ty::Struct(sid)
             && self.prog.structs[sid as usize].name.strip_prefix("#fn_item:") == Some(self.prog.names[id as usize].as_str())

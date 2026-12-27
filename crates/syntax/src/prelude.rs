@@ -5195,7 +5195,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // (`TypeId::of::<T>()`'s requirement of T, which acg calls)
     if sc.has("TypeId") {
         need.insert("__type_id_static");
+        if sc.has("of") { need.insert("__exr_type_id_item"); }
     }
+    if sc.has("type_name") { need.insert("__exr_type_name_item"); }
     // (a raw or fn pointer's `hash`, its own or a derived Hash's of its field, where the program writes one's type or a
     // NonNull: the helpers that write its address to the hasher)
     if (need.contains("hash") || sc.has("Hash")) && (sc.has("*const") || sc.has("*mut") || sc.has("fn(") || need.contains("NonNull")) {
