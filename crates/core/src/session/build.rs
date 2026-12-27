@@ -6072,10 +6072,19 @@ impl Session {
         // (transitive dependencies: in dependency order)
         // Do no work on stamp hits. Bound the index to 2 MiB and retain
         // the linear-space walk for very large workspaces.
-        let reach = std::sync::OnceLock::new();
+        let reach = std::cell::OnceCell::new();
         let all_deps = |i: usize| -> Vec<usize> {
-            if crates[i].deps.is_empty() {
-                return Vec::new();
+            match crates[i].deps.as_slice() {
+                [] => return Vec::new(),
+                // A single edge to a leaf is already in topological order.
+                // In particular, a library and its binary need no index.
+                [d] => {
+                    let j = indices[d.as_str()];
+                    if crates[j].deps.is_empty() {
+                        return vec![j];
+                    }
+                }
+                _ => {}
             }
             if crates.len() <= 4096 {
                 return reach.get_or_init(|| WorkspaceReach::new(crates, &indices, &order)).ordered(i, &order);
