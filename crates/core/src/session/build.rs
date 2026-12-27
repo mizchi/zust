@@ -3657,6 +3657,19 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             can_name[t] |= own_bit;
         }
     }
+    // Inherent methods can be called on a value returned through
+    // several layers of dependencies, even when its defining crate
+    // is not directly in scope. Include all such callers, but avoid
+    // pulling methods in for a word from an unrelated crate.
+    let mut can_call = can_name.clone();
+    for via in 0..n {
+        let callers = can_call[via];
+        for mask in &mut can_call {
+            if *mask & (1 << via) != 0 {
+                *mask |= callers;
+            }
+        }
+    }
     // (a member's name, `x.nn()`, names its trait only where the trait is in scope: in a crate that can name the
     //  trait's, and in own where own imports it (then own writes its name) or a dependency's names with a glob)
     let own_glob = words.glob;
@@ -3684,9 +3697,11 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
         .flat_map(|it| it.names.iter().map(String::as_str)).collect()).collect();
     let defined_any: FxSet<&str> = defined.iter().flatten().copied().collect();
     // (a type alias's targets among the crates' types, `pub type AnsiString<'a> = AnsiGenericString<'a, str>;`: an impl
-    //  for the alias is one for them, reached by their names too, as a value of the type names no alias)
-    let mut alias_targets: FxMap<&str, Vec<&str>> = FxMap::default();
-    for it in (0..n).flat_map(|p| items(p).iter()) {
+    //  for the alias is one for them, reached by their names too, as a value of the type names no alias.
+    //  Only use aliases from the impl crate's dependency graph. An unrelated
+    //  crate may have an entirely different type with the same name.)
+    let mut alias_targets: FxMap<&str, Vec<(&str, u128)>> = FxMap::default();
+    for (owner, it) in (0..n).flat_map(|p| items(p).iter().map(move |it| (p, it))) {
         let [name] = it.names.as_slice() else { continue };
         if it.is_impl || it.is_use || it.keys.is_some() || it.parent.is_some()
             || it.idents.iter().position(|w| w == name).is_none_or(|q| q == 0 || it.idents[q - 1] != "type")
@@ -3694,7 +3709,7 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             continue;
         }
         let targets = it.idents.iter().map(String::as_str).filter(|w| *w != name && defined_any.contains(w));
-        alias_targets.entry(name.as_str()).or_default().extend(targets);
+        alias_targets.entry(name.as_str()).or_default().extend(targets.map(|t| (t, can_call[owner])));
     }
     // (an item by its keys: scoped ones are reached by a word of a crate that can name the item's, the others by
     //  any; gated ones are impls that wait for their trait)
@@ -3746,7 +3761,8 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                     }
                     for w in keys {
                         by_name.entry(w.as_str()).or_default().push((p, k, Via::Gated(defined[p].contains(w.as_str()))));
-                        for &t in alias_targets.get(w.as_str()).map_or(&[][..], Vec::as_slice) {
+                        for &(t, scope) in alias_targets.get(w.as_str()).map_or(&[][..], Vec::as_slice) {
+                            if scope & (1 << p) == 0 { continue; }
                             by_name.entry(t).or_default().push((p, k, Via::Gated(defined[p].contains(t))));
                         }
                     }
@@ -3882,11 +3898,11 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
             }
         }
         // (a member of a reached impl, by its name: its impl's members are looked at when the impl is reached. A pub
-        //  one by a word of any crate: a crate calls the methods of a value whose type's crate it cannot name,
+        //  one by a word of any transitive dependent: a crate calls the methods of a value whose type's crate it cannot name,
         //  `spin::lock_api::new(7u8).get()` lock_api's)
         for &(p, k) in by_method.get(w).map_or(&[][..], Vec::as_slice) {
             let call = read_call.get(w).copied().unwrap_or(0);
-            let visible = call & if items(p)[k].is_pub { !0 } else { 1 << p } != 0;
+            let visible = call & if items(p)[k].is_pub { can_call[p] } else { 1 << p } != 0;
             if visible && items(p)[k].parent.is_some_and(|i| seen_item.contains(&(p, i))) && !seen_item.contains(&(p, k)) {
                 hit.push((p, k));
             }
@@ -3972,7 +3988,8 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
                 }
                 let reads = if trait_item { &read_in } else { &read_call };
                 let read = x.names.first().and_then(|name| reads.get(name.as_str())).copied().unwrap_or(0);
-                if read & if x.is_pub { !0 } else { 1 << p } != 0 {
+                let scope = if trait_item { !0 } else { can_call[p] };
+                if read & if x.is_pub { scope } else { 1 << p } != 0 {
                     hit.push((p, m));
                 }
             }
@@ -4187,6 +4204,32 @@ impl Reach {
     fn excludes(&self, name: &str) -> bool {
         !self.watch.is_empty() && !self.watch.contains(&format!("\t{name}\t"))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reach_uses_transitive_callers_and_excludes_unrelated_aliases() {
+    let file = std::env::temp_dir().join(format!("zust-reach-callers-{}.txt", std::process::id()));
+    std::fs::write(&file, "lib left left.rs\nlib mid mid.rs left\nlib right right.rs\nbin app main.rs mid right\n").unwrap();
+    let crates = read_workspace(&file).unwrap();
+    std::fs::remove_file(file).unwrap();
+    let deps = [0, 1, 2];
+    let items = [
+        Some(crate::stub::items("pub struct A; impl A { pub fn run(&self) {} pub fn touch(&self) {} } impl Clone for A { fn clone(&self) -> A { A } }")),
+        Some(crate::stub::items("pub fn get() -> left::A { loop {} }")),
+        Some(crate::stub::items("pub struct B; pub type A = B; impl Clone for A { fn clone(&self) -> B { B } } impl B { pub fn touch(&self) {} } pub fn call(x: B) { x.touch() }")),
+    ];
+    let has = |src: &str, dep: usize, name: &str| {
+        let words = ReachWords::of(&crates[3], src, &deps, &crates);
+        reach_by_name(&crates[3], &words, &deps, &crates, &items, None, false, None)
+            .into_iter().any(|(p, k)| p == dep && items[p].as_ref().unwrap()[k].names.first().is_some_and(|w| w == name))
+    };
+    let both = "fn main() { mid::get().run(); right::call(right::B); }";
+    assert!(has(both, 0, "run"));
+    assert!(has(both, 2, "touch"));
+    assert!(!has(both, 0, "touch"));
+    assert!(has("fn main() { right::B.clone(); }", 2, "Clone"));
+    assert!(!has("fn main() { right::B.clone(); }", 0, "Clone"));
 }
 
 #[cfg(test)]

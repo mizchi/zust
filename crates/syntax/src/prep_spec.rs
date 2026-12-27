@@ -678,6 +678,16 @@ fn mapped_literals(rec: &PrepRecord, src: &str, spans: Option<&MacroSpans>) -> O
             return false;
         }
         let text = &s[lo..hi];
+        // std_renames_edits decides whether to inspect paths and
+        // imports using substring probes, including inside literals.
+        // The quotes bound the search. Even a false positive could
+        // change which scopes it consults, so fall back on either side.
+        let affects_renames = |s: &[u8]| {
+            let has = |word: &str| memchr::memmem::find(s, word.as_bytes()).is_some();
+            ["mod", "as", "use ", "std", "core", "alloc"].into_iter().any(has)
+                || crate::lexer::STD_RENAMES.iter().any(|&(module, name, _)| has(module) || has(name))
+        };
+        if affects_renames(text) || affects_renames(value) { return false; }
         let last = hi - lo - common_suffix(text, value);
         last > 1 && text[1..last].iter().all(|b| b.is_ascii_alphabetic() || *b == b' ')
             && value[1..last].iter().all(|b| b.is_ascii_alphabetic() || *b == b' ') && text[0] == value[0]
@@ -2365,6 +2375,7 @@ mod tests {
             src.replace("Count", "Result"), src.replace("{0}", "{1}"), src.replace("| | 0", "| | a"),
             src.replace("input(0)", "input(20)"), src.replace("{ 0 }", "{ 4 }"), src.replace("Count", "Val\\n"),
             src.replace("ui::input", "ui::other"), src.replace("let id", "let ix"),
+            src.replace("Count", "Write"), src.replace("Count", "use x"), src.replace("Count", "a fmt"),
         ] {
             assert!(mapped_literals(&rec, &input, Some(&spans)).is_none(), "{input}");
         }

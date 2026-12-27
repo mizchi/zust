@@ -1050,12 +1050,14 @@ fn spec_prep(
             // predict_renamed preserved every recorded substitution.
             // An isolated statement adds no import, binding or std rename
             // target. A member suffix edit cannot change one either.
+            // Mapped literals preserve token boundaries and also
+            // exclude the textual probes in std_renames_edits.
             // Documentation and argument edits still need the independent check.
             let verify = std::env::var_os("ZUSTC_PREP_DOC_VERIFY").is_some();
-            if let Some(raw) = raw && (verify || !(statement || member))
+            if let Some(raw) = raw && (verify || !(statement || member || literals))
                 && std_renames(raw).as_deref().unwrap_or(raw) != src
             {
-                assert!(!(verify && (statement || member)), "internal: reused std renames differ from full preparation");
+                assert!(!(verify && (statement || member || literals)), "internal: reused std renames differ from full preparation");
                 return false;
             }
             if verify {
