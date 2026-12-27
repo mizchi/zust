@@ -553,8 +553,8 @@ impl Cx<'_> {
             },
             None if newline || dest.is_some() => String::new(),
             // (`write!(f, concat!(stringify!($Rng), " {{ ... }}"))`: a format string made by concat! / stringify!)
-            Some(Expr::Macro(mp, g, _)) if mp.segs.len() == 1 && matches!(mp.segs[0].name.as_str(), "concat" | "stringify") => {
-                crate::acg::p5_loops_macros::lit_macro_text(&mp.segs[0].name, g).or_else(|e| err(SP, e))?
+            Some(Expr::Macro(mp, g, _)) if let Some(name) = mp.literal_macro_name() => {
+                crate::acg::p5_loops_macros::lit_macro_text(name, g).or_else(|e| err(SP, e))?
             }
             // (`format_args!(a!())` with no macro `a`: that is the error, before the format string's)
             Some(Expr::Macro(mp, _, _)) if mp.segs.len() == 1 && !crate::lexer::is_std_macro(&mp.segs[0].name) => {
