@@ -3145,7 +3145,10 @@ impl Inf<'_> {
 
     /// Equate the element types when the inferred result is a boxed slice.
     fn finish_vec_into_conversions(&mut self) {
-        for (receiver, result) in std::mem::take(&mut self.vec_into_conversions) {
+        // A later conversion into Box<[Box<[T]>]> supplies the element
+        // type of earlier rows pushed with row.into(). Propagate the
+        // result type back toward those producers first.
+        for (receiver, result) in std::mem::take(&mut self.vec_into_conversions).into_iter().rev() {
             let root = self.find(receiver);
             let Some(Shape::Adt(base, start, 1)) = self.shape[root as usize] else { continue };
             let element = self.adt_args[start as usize];
