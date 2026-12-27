@@ -27458,8 +27458,42 @@ fn stricter_impl_where(src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bo
         let self_map = [("Self".to_string(), subst_names(self_ty, &[]))];
         let downs = fn_generics(dh, name);
         let of_downs = |x: &str| downs.iter().any(|o| word_in(x, o));
-        let mut facts: Vec<(String, String)> =
-            where_bounds(dh).into_iter().filter(|(a, b)| !of_downs(a) && !of_downs(b)).chain(tbounds.iter().cloned()).map(|(a, b)| (subst_names(&a, &map), subst_names(&b, &map))).collect();
+        let mut facts = Vec::new();
+        for (a, b) in where_bounds(dh).into_iter().filter(|(a, b)| !of_downs(a) && !of_downs(b)).chain(tbounds.iter().cloned()) {
+            let bound = subst_names(&b, &map);
+            facts.push((subst_names(&a, &map), bound.clone()));
+            // A trait may bound Self::Item and the method repeat that
+            // bound on T when this impl defines Item = T. Only a direct
+            // alias gives that fact. For W::Item keep the projection intact.
+            if !a.contains("::") { continue; }
+            let subject = subst_names(&a, &[]);
+            let Some(member) = subject.strip_prefix("Self::").or_else(|| {
+                subject.strip_prefix("<Self as ")?.strip_prefix(tname)?.strip_prefix(">::")
+            }) else { continue };
+            for (_, summary) in items.iter().zip(sums).skip(h as usize + 1).take_while(|(item, _)| item.kind == K::ImplMember(h)) {
+                use crate::types::TySyn;
+                let Some(assoc) = summary.assocs.iter().find(|assoc| assoc.name == member) else { continue };
+                let target = match &assoc.value {
+                    TySyn::Named(param) if impl_names.contains(param) => param.clone(),
+                    TySyn::Assoc(base, name) => {
+                        let TySyn::Named(param) = &**base else { break };
+                        if !impl_names.contains(param) { break; }
+                        format!("{param}::{name}")
+                    }
+                    _ => break,
+                };
+                // A matching lifetime alone does not cover an extra
+                // trait requirement on the projection in the impl.
+                let extra = where_preds(mh).into_iter().flatten().any(|(s, bs)| {
+                    subst_names(&s, &self_map) == target && bs.iter().any(|b| !b.starts_with('\'')
+                        && !where_preds(dh).into_iter().flatten().any(|(ts, trait_bounds)| {
+                            subst_names(&ts, &[]) == subject && trait_bounds.contains(b)
+                        }))
+                });
+                if !extra { facts.push((target, bound)); }
+                break;
+            }
+        }
         facts.extend(impl_bounds.iter().map(|(a, b)| (subst_names(a, &self_map), b.clone())));
         facts.extend(where_bounds(head).into_iter().map(|(a, b)| (subst_names(&a, &self_map), b)));
         // (a type outlives a lifetime where each of its parts does (RFC 1214): `[U]: 'a`, `&'b U: 'a`, `Bar<'b, T>:
