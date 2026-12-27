@@ -4260,24 +4260,52 @@ fn elided_target_anonymous(sig: &PSig) -> bool {
 
 /// Whether a type holds an `impl Trait` (an argument's: a type parameter of its own)
 pub fn has_impl(t: &PTy, depth: u32) -> bool {
+    any_impl_bounds(t, depth, &mut |bs| bs.is_some())
+}
+
+/// Test the bounds of each opaque type in a signature. At the traversal
+/// limit the caller decides how to handle unknown bounds.
+fn any_impl_bounds(t: &PTy, depth: u32, test: &mut impl FnMut(Option<&[Bound]>) -> bool) -> bool {
     use crate::parse::GArg;
     if depth > 16 {
-        return false;
+        return test(None);
     }
     match t {
-        PTy::Impl(_) => true,
-        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => has_impl(i, depth + 1),
-        PTy::Tuple(ts) => ts.iter().any(|t| has_impl(t, depth + 1)),
+        PTy::Impl(bs) => test(Some(bs)),
+        PTy::Ref(_, _, i) | PTy::Ptr(_, i) | PTy::Slice(i) | PTy::Array(i, _) => any_impl_bounds(i, depth + 1, test),
+        PTy::Tuple(ts) => ts.iter().any(|t| any_impl_bounds(t, depth + 1, test)),
         PTy::Path(q, p) => {
-            q.as_deref().is_some_and(|q| has_impl(q, depth + 1))
+            q.as_deref().is_some_and(|q| any_impl_bounds(q, depth + 1, test))
                 || p.segs.iter().any(|s| {
-                    s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if has_impl(t, depth + 1)))
-                        || s.fn_args.as_ref().is_some_and(|(ins, o)| ins.iter().chain(o.as_deref()).any(|t| has_impl(t, depth + 1)))
+                    s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if any_impl_bounds(t, depth + 1, test)))
+                        || s.fn_args.as_ref().is_some_and(|(ins, o)| ins.iter().chain(o.as_deref()).any(|t| any_impl_bounds(t, depth + 1, test)))
                 })
         }
-        PTy::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if has_impl(&PTy::Path(None, p.clone()), depth + 1))),
+        PTy::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if any_impl_bounds(&PTy::Path(None, p.clone()), depth + 1, test))),
         _ => false,
     }
+}
+
+/// The method resolver caches one opaque placeholder per function.
+/// If the signature has several possible hidden types, keep the
+/// candidate instead of assigning one set of bounds to all of them.
+pub fn nested_opaque_dispatch_bounds(t: &PTy) -> Option<Vec<String>> {
+    if matches!(t, PTy::Impl(_)) { return None; }
+    let mut result = None;
+    let ambiguous = any_impl_bounds(t, 0, &mut |bs| {
+        if result.is_some() { return true; }
+        result = bs.and_then(opaque_dispatch_bounds);
+        result.is_none()
+    });
+    if ambiguous { None } else { result }
+}
+
+/// Bounds usable to exclude method candidates. Auto traits can be
+/// exposed by the hidden type even when the signature omits them.
+pub fn opaque_dispatch_bounds(bs: &[Bound]) -> Option<Vec<String>> {
+    let mut bounds = bound_names(bs).ok()?;
+    bounds.extend(["Sized", "Send", "Sync", "Unpin", "UnwindSafe", "RefUnwindSafe"].map(String::from));
+    Some(bounds)
 }
 
 /// Whether a type names `Self` (`<Self as Tr>::Assoc`, `Vec<Self>`)
@@ -4914,6 +4942,23 @@ fn read_assoc_bindings(s: &str) -> Vec<(String, TySyn)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+#[test]
+fn nested_opaque_bounds_must_be_unambiguous() {
+    let bounds = |ret| {
+        let file = parse_file(&format!("fn make() -> {ret} {{ loop {{}} }}")).unwrap();
+        let ItemKind::Fn(sig, _) = &file.items[0].kind else { unreachable!() };
+        nested_opaque_dispatch_bounds(sig.ret.as_ref().unwrap())
+    };
+    let found = bounds("Result<Guard<impl FnMut()>, ()>").unwrap();
+    assert!(found.iter().any(|b| b.starts_with("FnMut")));
+    assert!(found.iter().any(|b| b == "Send"));
+    assert!(bounds("Option<u8>").is_none());
+    assert!(bounds("impl Copy").is_none());
+    assert!(bounds("(impl FnMut(), impl Copy)").is_none());
+    assert!(bounds("(impl Copy, impl FnMut())").is_none());
 }
 
 #[cfg(test)]

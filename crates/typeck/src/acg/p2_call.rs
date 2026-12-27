@@ -21736,7 +21736,19 @@ impl Cx<'_> {
         self.prog.opaque.iter().any(|&id| {
             let r = self.prog.sigs[id as usize].ret;
             (self.prog.has_param(r) || holds(self.prog, r, t, 0))
-                && self.prog.opaque_return_bounds.get(&id).is_none_or(|bounds| {
+                && {
+                    // A generic factory can return a container with an opaque
+                    // element. Its unresolved result alone does not mean the
+                    // element can dispatch a method of an unrelated trait.
+                    let nested;
+                    let bounds = if let Some(bounds) = self.prog.opaque_return_bounds.get(&id) {
+                        bounds
+                    } else {
+                        let Some(ret) = self.prog.opaque_generic.get(&id).and_then(|body| body.3.as_ref()) else { return true };
+                        let Some(bounds) = crate::ast_summary::nested_opaque_dispatch_bounds(ret) else { return true };
+                        nested = bounds;
+                        &nested
+                    };
                     // A top-level opaque result whose body ends in a closure
                     // has a closure type in every instantiation.
                     if matches!(t, Ty::Ref(..)) && self.prog.opaque_generic.get(&id).is_some_and(|body| {
@@ -21747,7 +21759,7 @@ impl Cx<'_> {
                     }
                     let exposed = Ty::Struct(self.prog.placeholder(id, OPAQUE as u32, "impl Trait", bounds));
                     !self.prog.tdb.excludes_rigid(self.prog, exposed, method_trait)
-                })
+                }
         })
     }
 
