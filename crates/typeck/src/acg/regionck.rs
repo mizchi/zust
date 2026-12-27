@@ -233,7 +233,7 @@ pub struct RgSt {
     /// The function's own lifetime parameters (in `RSigSyn::lts` order)
     pub lts: Vec<u32>,
     pub lt_names: Vec<String>,
-    variance: VarianceCache,
+    pub(super) variance: VarianceCache,
     /// Borrows of what the function owns (a local, not through a reference): (region, the place's text, where)
     pub loans: Vec<(u32, String, Sp)>,
     /// Instantiating a type written in a body (`let` annotation, cast): a trait object's default lifetime is inferred
@@ -3103,7 +3103,9 @@ impl Cx<'_> {
     pub(crate) fn rg_begin(&mut self, regions: Option<&RSigSyn>, params: &[(Loc, Ty)], self_elides: bool, force: bool) {
         let prog = self.prog;
         if !self.rg.imp_taken {
-            self.rg.imp_cache = std::mem::take(&mut self.insts.lock().unwrap().imp_cache);
+            let mut insts = self.insts.lock().unwrap();
+            self.rg.imp_cache = std::mem::take(&mut insts.imp_cache);
+            self.rg.variance = std::mem::take(&mut insts.variances);
             self.rg.imp_taken = true;
         }
         let rs = regions;
