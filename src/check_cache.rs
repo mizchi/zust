@@ -55,10 +55,10 @@ pub fn fingerprint(args: &[String], vars: &Vars, src: &str, map: &zustc::srcmap:
 
 fn context(args: &[String], vars: &Vars) -> Option<KeyHasher> {
     let mut h = KeyHasher::new();
-    h.add("standalone-check-1");
+    h.add("standalone-check-2");
     h.add(args);
     h.add(&std::env::current_dir().ok()?);
-    h.add(vars);
+    h.add(&vars.digest);
     Some(h)
 }
 
@@ -73,7 +73,7 @@ pub struct Witness {
 
 impl Witness {
     pub fn start(mut context: KeyHasher, vars: &Vars, input: &Path, path: PathBuf) -> Option<Self> {
-        if crate::stamp::disabled(vars) {
+        if vars.disabled {
             return None;
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as i128;
@@ -83,8 +83,8 @@ impl Witness {
         if input[2] == 0 || input[5] & 0o170000 != 0o100000 || !stable(&input, now) {
             return None;
         }
-        context.add("check-stamp-3");
-        crate::stamp::hash_vars(&mut context, vars);
+        context.add("check-stamp-4");
+        context.add(&vars.digest);
         context.add(&input);
         context.add(&stamp(&std::env::current_exe().ok()?)?);
         Some(Self { path, input, context })
