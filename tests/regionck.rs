@@ -9306,6 +9306,29 @@ fn part80_static_from_supertraits_and_trait_object_arguments() {
 }
 
 #[test]
+fn static_blankets_account_for_all_impls_in_either_order() {
+    let source = r#"
+        trait Only {}
+        impl<T: 'static> Only for T {}
+        trait Early<A> {}
+        impl Early<u16> for u32 {}
+        impl<T: 'static> Early<u8> for T {}
+        trait Late<A> {}
+        impl<T: 'static> Late<u8> for T {}
+        impl<'a> Late<u16> for &'a u32 {}
+        trait Mixed<A> {}
+        impl<T: 'static> Mixed<u8> for T {}
+        impl<T> Mixed<u16> for T {}
+        fn main() {}
+    "#;
+    let a = Session::new(Options { jobs: 1, ..Options::default() }).analyze(source).unwrap();
+    assert_eq!(a.prog.static_blankets.get("Only"), Some(&true));
+    for name in ["Early", "Late", "Mixed"] {
+        assert_eq!(a.prog.static_blankets.get(name), Some(&false), "{name}");
+    }
+}
+
+#[test]
 fn part80_projections_in_fields_of_blanket_impls_that_ask_outlives() {
     // (a field whose type is a projection of a type parameter, through a trait whose one impl is a blanket impl that
     // asks `T: 'a` (rfcs/rfc-2093-infer-outlives/regions-enum-not-wf.rs): E0309 / E0310 unless the definition bounds T
