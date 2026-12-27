@@ -25,6 +25,14 @@
 @media (min-width: 580px) {
   #kpi-tiles { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
+.kpi-pair { margin-top: 18px; }
+.kpi-pair summary { color: var(--fg); font-weight: 500; }
+.kpi-pair .table td.l { white-space: normal; }
+.kpi-pair .table td { font-variant-numeric: tabular-nums; }
+@media (max-width: 560px) {
+  .kpi-pair .table { font-size: 12px; }
+  .kpi-pair .table th, .kpi-pair .table td { padding: 6px 3px; }
+}
 /* the std API section */
 .std-scroll { max-height: 420px; overflow-y: auto; }
 .std-scroll.std-list { max-height: 640px; }
@@ -202,6 +210,29 @@
       decimal initializer in gen5000 and a plain print literal in each crate app. Rows whose commit was rebased away are placed between their neighbours.</p>
     <div class="chart tall" id="c-kpi"></div>
     <div class="tiles small" id="kpi-tiles"></div>
+    <details class="fold kpi-pair" id="kpi-ci" hidden>
+      <summary></summary>
+      <p class="note" id="kpi-ci-source"></p>
+      <p class="note">Each factor divides the baseline by the latest value. Lower counts and smaller caches are better.
+        M and G denote millions and billions of instructions. A dash means a measurement is missing.
+        See <a href="../compare/">the rustc comparison</a> for elapsed times.</p>
+      <div class="tablewrap"><table class="table" aria-label="Standard release measurements on main">
+        <thead><tr><th class="l">Workload</th><th>Baseline</th><th>Latest</th><th>Factor</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </details>
+    <details class="fold kpi-pair" id="kpi-profiled" hidden>
+      <summary></summary>
+      <p class="note" id="kpi-profiled-source"></p>
+      <p class="note">Both runs used the same host and benchmark suite. The optimized build uses a static musl
+        compiler and profile-guided optimization for zago and the language server. Counts include startup.
+        M and G denote millions and billions of instructions. The factor divides the baseline by the optimized value.
+        <a href="profiled.json">Raw data</a> · <a href="https://github.com/mizchi/zust/blob/main/PERFORMANCE.md#building-with-profile-guided-optimization">Reproduce this run</a></p>
+      <div class="tablewrap"><table class="table" aria-label="Local comparison of standard and optimized builds">
+        <thead><tr><th class="l">Workload</th><th>Baseline</th><th>Optimized</th><th>Factor</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </details>
   </section>
 
   <section class="sec" id="code">
@@ -467,6 +498,67 @@
     });
   }
 
+  // Compare only paired main CI snapshots. Individual log entries can be
+  // partial measurements from other machines or builds.
+  function renderCI(rows, columns) {
+    const pair = /\(KPI run (\d+) and KPI realworld run (\d+)\)/;
+    const snapshots = rows.filter((r) => pair.test(r.change))
+      .sort((a, b) => a.n - b.n);
+    if (snapshots.length < 2) return;
+    const base = snapshots[0], current = snapshots.at(-1);
+    const panel = document.getElementById('kpi-ci');
+    const source = document.getElementById('kpi-ci-source');
+    const github = 'https://github.com/mizchi/zust/';
+    for (const [label, row] of [['Baseline ', base], [' and latest ', current]]) {
+      const [, kpi, apps] = row.change.match(pair);
+      source.append(label, el('a', {href: github + 'commit/' + row.commit}, row.commit), ' (',
+        el('a', {href: github + 'actions/runs/' + kpi}, 'KPI'), ', ',
+        el('a', {href: github + 'actions/runs/' + apps}, 'apps'), ')');
+    }
+    source.append(' use standard release builds.');
+    renderPair(panel, 'Main CI', base, current, columns);
+  }
+
+  function renderProfiled({date, env, base, current}, columns) {
+    const panel = document.getElementById('kpi-profiled');
+    const link = (r) => el('a', {href: 'https://github.com/mizchi/zust/commit/' + r.commit}, r.commit.slice(0, 9));
+    panel.querySelector('#kpi-profiled-source').append('Local snapshot on ', date, ' · ', env,
+      '. Standard release ', link(base), ' and optimized build ', link(current), '.');
+    renderPair(panel, 'Local optimized build', base, current, columns);
+  }
+
+  function renderPair(panel, label, base, current, columns) {
+    const metrics = [
+      ['noop_build_M', 'gen5000 no-op'], ...KPIS, ['cache_KiB', 'gen5000 cache'],
+      ['traits_edit_M', 'traits edit'], ['crates_noop_M', 'crates no-op'], ['patterns_edit_M', 'patterns edit'],
+    ];
+    for (const [k, field] of Object.entries(columns)) {
+      if (/^(rw|ln)_/.test(k)) metrics.push([k, field.description.split(',')[0]]);
+    }
+    const value = (k, v) => v == null ? '—' : k === 'cache_KiB' ? v.toFixed(1) + ' KiB' : kpiCount(k, v);
+    const data = metrics.map(([k, name]) => ({
+      k, name, ratio: base[k] > 0 && current[k] > 0 ? base[k] / current[k] : null,
+    })).filter(({k}) => base[k] != null || current[k] != null);
+    const compared = data.filter((d) => d.ratio != null);
+    const met = compared.filter((d) => d.ratio >= 5).length;
+    panel.querySelector('summary').textContent =
+      label + ' · ' + data.length + ' metrics · ' + met + ' of ' + compared.length + ' comparable metrics reached 5×';
+    const body = panel.querySelector('tbody');
+    data.sort((a, b) => (a.ratio ?? Infinity) - (b.ratio ?? Infinity));
+    for (const {k, name, ratio} of data) {
+      const row = el('tr');
+      row.append(el('td', {className: 'l'}, name), el('td', {}, value(k, base[k])), el('td', {}, value(k, current[k])),
+        el('td', {className: ratio >= 5 ? 'good' : ratio != null && ratio < 1 ? 'bad' : ''},
+          ratio == null ? '—' : ratio.toFixed(3) + '×'));
+      body.append(row);
+    }
+    panel.hidden = false;
+    if (location.hash === '#' + panel.id) {
+      panel.open = true;
+      panel.scrollIntoView();
+    }
+  }
+
   // ---- KPI drift ----
   function renderKPI(D) {
     const node = document.getElementById('c-kpi');
@@ -611,7 +703,11 @@
       M = man;
       return Promise.all(NAMES.map((n) => getJSON(man.datasets[n].file)));
     })
-    .then((arr) => { D = Object.fromEntries(NAMES.map((n, i) => [n, arr[i]])); render(); })
+    .then((arr) => { D = Object.fromEntries(NAMES.map((n, i) => [n, arr[i]])); render(); renderCI(D.kpi, M.datasets.kpi.columns); })
+    .then(() => fetch('profiled.json')
+      .then((r) => { if (!r.ok) throw new Error('profiled.json: ' + r.status); return r.json(); })
+      .then((data) => renderProfiled(data, M.datasets.kpi.columns))
+      .catch((e) => console.warn('Local KPI snapshot unavailable', e)))
     .catch((e) => { document.getElementById('lede').textContent = `The data did not load (${e.message}). Run scripts/retro/extract.py --out site/dashboard/data.`; });
   let rt; window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(render, 150); });
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);

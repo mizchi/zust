@@ -2968,6 +2968,21 @@ impl TraitDb {
                 .all(|(formal, actual)| p.match_ty_exact(formal, actual, &mut solution))
     }
 
+    /// Only rule out a default method when its trait has a unique
+    /// callable blanket impl and a concrete input contradicts it.
+    pub fn callable_inputs_mismatch(&self, p: &Program, receiver: Ty, tr: &str) -> bool {
+        let arity = p.trait_ngen.get(tr).copied().unwrap_or(1).saturating_sub(1);
+        let Some(clause) = self.callable_blanket(tr, arity) else { return false };
+        let Some(signature) = self.callable_signatures.get(&clause.item) else { return false };
+        let Some((params, _)) = p.callable_sig(receiver) else { return false };
+        let mut solution = vec![None; clause.n];
+        params.len() != signature.params.len()
+            || signature.params.iter().copied().zip(params).any(|(formal, actual)| {
+                !matches!(formal, Ty::Assoc(_)) && ground(p, actual, 0)
+                    && !p.holds_placeholder(actual, 0) && !p.match_ty_exact(formal, actual, &mut solution)
+            })
+    }
+
     /// Recover arguments of a callable blanket impl from the concrete closure's signature.
     #[cold]
     pub fn callable_receiver_trait_args(&self, p: &Program, receiver: Ty, tr: &str, known: &[Option<Ty>]) -> Option<Vec<Ty>> {

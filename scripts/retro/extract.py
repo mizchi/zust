@@ -102,6 +102,25 @@ def ui_rates():
     return rows
 
 
+# The log uses these names directly for the application and one-line
+# edit measurements. Earlier rows have no observations for these fields.
+EXTRA_KPIS = {
+    **{f"rw_{app}_{key}_M": f"{app} {label}"
+       for app in ("errors", "derive", "async", "service")
+       for key, label in (("noop", "no-op"), ("edit", "edit app"), ("type", "edit type"))},
+    **{f"ln_{program}_{step}_M": f"{program} {step} after adding one line"
+       for program in ("gen5000", "traits", "patterns") for step in ("check", "build")},
+}
+
+
+# Dashboard metric names and their columns in bench/kpi_track.py.
+KPI_METRICS = dict(
+    noop_build_M="noop_M", edit_build_M="edit_M", check_M="check_M", cache_KiB="cache_KiB", lsp_session_G="lsp_G",
+    traits_check_M="tr_check_M", traits_edit_M="tr_edit_M", crates_noop_M="cr_noop_M", crates_edit_M="cr_edit_M",
+    patterns_check_M="pt_check_M", patterns_edit_M="pt_edit_M", **{k: k for k in EXTRA_KPIS},
+)
+
+
 def kpi_rows():
     def num(v):
         try:
@@ -121,9 +140,7 @@ def kpi_rows():
             a = max((j for j in known if j < i), default=None)
             b = min((j for j in known if j > i), default=None)
             ts[i] = ts[b] if a is None else ts[a] if b is None else ts[a] + (ts[b] - ts[a]) * ((i - a) / (b - a))
-    cols = dict(noop_build_M="noop_M", edit_build_M="edit_M", check_M="check_M", cache_KiB="cache_KiB", lsp_session_G="lsp_G",
-                traits_check_M="tr_check_M", traits_edit_M="tr_edit_M", crates_noop_M="cr_noop_M", crates_edit_M="cr_edit_M",
-                patterns_check_M="pt_check_M", patterns_edit_M="pt_edit_M", ui_run="run", ui_check="check", ui_build="build", ui_cfail="cfail")
+    cols = dict(KPI_METRICS, ui_run="run", ui_check="check", ui_build="build", ui_cfail="cfail")
     out = [dict(n=i, time=iso(ts[i]), time_estimated=est[i], commit=r["commit"], change=r["change"],
                 **{k: num(r[v]) for k, v in cols.items()}) for i, r in enumerate(rows)]
     # the log is in the order changes were measured, which parallel sessions make differ from commit time
@@ -338,6 +355,7 @@ def datasets_spec():
                     traits_edit_M="bench/gen_traits.py 50, edit build", crates_noop_M="cratebench crates, no-op build (sum)",
                     crates_edit_M="cratebench crates, edit build (sum)", patterns_check_M="bench/gen_patterns.py mix 4, check",
                     patterns_edit_M="bench/gen_patterns.py mix 4, edit build")
+    kpi_cols.update(EXTRA_KPIS)
     return {
         "hourly": dict(title="Commits per hour", grain="one UTC hour", provenance="derived",
                        source="git log --no-merges, without github-actions[bot]",

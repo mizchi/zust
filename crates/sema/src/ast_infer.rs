@@ -1932,12 +1932,15 @@ impl Inf<'_> {
             let ret = self.prog.subst(sig.ret, &types);
             return self.known(Ty::Fn(intern_fn(FnTy { variadic: sig.variadic, static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params, ret })));
         }
-        if let Some(id) = id
-            && let Some(mut variables) = self.alias_owner_parameters(id, p, &[])
+        if !self.env.params.is_empty() && p.segs.len() == 2
+            && let Some(callback) = self.bound_fn_value(None, p)
         {
-            let sig = &self.prog.sigs[id as usize];
-            let pointer = intern_fn(FnTy { variadic: sig.variadic, static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.pointer_params().to_vec(), ret: sig.ret });
-            return self.known_g(Ty::Fn(pointer), &mut variables);
+            return callback;
+        }
+        if let Some(id) = id
+            && let Some(variables) = self.alias_owner_parameters(id, p, &[])
+        {
+            return self.fn_value_with_args(id, variables);
         }
         // (`T::from` as a value, a From impl's fn: which impl, or std's reflexive `From<T> for T`, is the one its
         // argument fits, `.map(String::from)` of Strings or of `&str`s. A `fn(?) -> T` whose parameter the call
@@ -2242,16 +2245,52 @@ impl Inf<'_> {
     /// An associated function supplied by a parameter's bound may have no method
     /// entry on its concrete type because the impl uses the trait's default.
     fn bound_static_fn(&self, path: &Path) -> Option<(u32, Ty, Vec<Ty>)> {
-        let [owner, member] = path.segs.as_slice() else { return None };
-        if path.global || !owner.args.is_empty() || !member.args.is_empty() {
+        self.bound_static_path(None, path)
+    }
+
+    // A trait bound supplies the parameter and return types of a callback
+    // like T::array even when the owner is a primitive type. Leave a
+    // method's own generic parameters to ordinary function item inference.
+    fn bound_fn_value(&mut self, q: Option<&PTy>, p: &Path) -> Option<u32> {
+        let (id, owner, args) = self.bound_static_path(q, p)?;
+        let sig = &self.prog.sigs[id as usize];
+        if sig.generics.len() != args.len() + 1 || self.rpitit_on_type(id, owner) {
             return None;
         }
+        let vars = std::iter::once(owner).chain(args).map(|ty| Some(self.known(ty))).collect();
+        Some(self.fn_value_with_args(id, vars))
+    }
+
+    fn fn_value_with_args(&mut self, id: u32, mut vars: Vec<Option<u32>>) -> u32 {
+        let sig = &self.prog.sigs[id as usize];
+        let pointer = intern_fn(FnTy {
+            variadic: sig.variadic,
+            static_adt_output: sig.static_adt_output(),
+            foreign_abi: sig.foreign_abi,
+            is_unsafe: sig.pointer_is_unsafe(),
+            params: sig.pointer_params().to_vec(),
+            ret: sig.ret,
+        });
+        self.known_g(Ty::Fn(pointer), &mut vars)
+    }
+
+    fn bound_static_path(&self, q: Option<&PTy>, path: &Path) -> Option<(u32, Ty, Vec<Ty>)> {
+        let [head, member] = path.segs.as_slice() else { return None };
+        if path.global || !head.args.is_empty() || !member.args.is_empty() {
+            return None;
+        }
+        let owner = match q {
+            None => head,
+            Some(PTy::Path(None, p)) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => &p.segs[0],
+            _ => return None,
+        };
         let ty = self.env.params.iter().find(|(name, _)| *name == owner.name)?.1;
         let root = self.gen_root.or_else(|| self.clo_root.map(|root| root.0))
             .or_else(|| self.clo_ctx.as_ref().map(|(root, _)| *root))?;
         let (_, bounds) = self.prog.sigs[root as usize].generics.iter().find(|(name, _)| *name == owner.name)?;
         let mut candidates = bounds.iter().filter_map(|bound| {
             let (name, arguments) = crate::ast_summary::bound_args(bound)?;
+            if q.is_some() && (head.name != name || !arguments.is_empty()) { return None; }
             let matches = |&id: &u32| {
                 let sig = &self.prog.sigs[id as usize];
                 !sig.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(&member.name)
@@ -6406,6 +6445,7 @@ impl Inf<'_> {
             // (a trait's associated constant through a qualified path, `<() as Foo<'static>>::C`, as a value or a
             // pattern: the type its impls give it, when they all give one with no parameters)
             Expr::Path(Some(_), p) if let Some(t) = self.qualified_const_ty(p) => self.known(t),
+            Expr::Path(Some(q), p) if !self.env.params.is_empty() && let Some(v) = self.bound_fn_value(Some(q), p) => v,
             Expr::Path(None, p) => match ident(p).and_then(|id| self.lookup(id)) {
                 Some(v) => v,
                 None if let Some(id) = ident(p) && crate::program::const_generic_value(self.env, id).is_some() => {
@@ -12255,6 +12295,17 @@ impl Inf<'_> {
             return self.adt(vec, vec![item]);
         }
         let mut rv = self.deref_expr(r);
+        if r != rv && named_trait.is_none()
+            && let referent = self.find(rv)
+            && matches!(self.shape[referent as usize], Some(Shape::Arr(..) | Shape::Known(Ty::Array(..))))
+            && let Some(t @ Ty::Ref(_, Ty::Array(..))) = self.resolve(r)
+            && !self.prog.ref_impl_defaults(n).is_empty()
+            && let Ok(Some(id)) = self.prog.ref_self_default(t, n, None, |tr| !self.prog.ref_trait_hidden(tr))
+            && self.prog.sigs[id as usize].params.first() == Some(&Ty::Param(0))
+        {
+            let avs = self.argument_vars(args, Some(id), Some(r), tf, None, expected);
+            return self.apply_recv(Some(id), avs, r);
+        }
         if r != rv && args.is_empty() && tf.is_empty() && named_trait.is_none()
             && let referent = self.find(rv)
             && matches!(self.shape[referent as usize], Some(Shape::Known(Ty::Str)))

@@ -1456,8 +1456,32 @@ impl Cx<'_> {
                 return self.expr(none, Some(ret)).map(Some);
             }
         }
-        let prefix = format!("{}::<{tr}<", self.prog.structs[self.prog.base_of(sid) as usize].name);
         let m = if tr == "PartialEq" { "eq" } else { "partial_cmp" };
+        // Find the first receiver with comparison methods before
+        // selecting its RHS. A wrapper's own impl wins even when its
+        // RHS does not match. A qualified call keeps its written Self.
+        let mut owner = sid;
+        let mut prefix = format!("{}::<{tr}<", self.prog.structs[self.prog.base_of(owner) as usize].name);
+        if self.prog.has_deref(sid) && !self.explicit_traits.contains_key(&(e as *const Expr as usize)) {
+            for _ in 0..8 {
+                if let Some(id) = self.prog.method(owner, method)
+                    && !self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(comparison_trait)
+                {
+                    return Ok(None);
+                }
+                if self.prog.method(owner, m).is_some_and(|id| self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(comparison_trait))
+                    || self.prog.derived.get(&self.prog.base_of(owner)).is_some_and(|ds| ds.iter().any(|d| d == tr))
+                    || fs.iter().any(|&id| self.prog.names[id as usize].starts_with(&prefix))
+                {
+                    break;
+                }
+                let Some(Ty::Struct(target)) = self.deref_target(owner) else { return Ok(None) };
+                if self.prog.has_param(Ty::Struct(target)) { return Ok(None); }
+                owner = target;
+                prefix = format!("{}::<{tr}<", self.prog.structs[self.prog.base_of(owner) as usize].name);
+            }
+        }
+        let st = Ty::Struct(owner);
         let concrete = |f: &&u32| !self.prog.sigs[**f as usize].is_generic();
         let pick = fs.iter().filter(concrete).chain(fs.iter().filter(|f| !concrete(f))).copied().find_map(|f| {
             let n = &self.prog.names[f as usize];
@@ -1484,6 +1508,12 @@ impl Cx<'_> {
         let r = if matches!(rt0, Ty::Ref(..)) { &**recv } else { self.keep_expr(Expr::Ref(false, recv.clone())) };
         let (la, _) = self.expr(r, None)?;
         let Some(la) = la else { return Ok(Some((None, Ty::Never))) };
+        let la = if owner == sid {
+            la
+        } else {
+            self.deref_coerce_user(la, sid, st, false, expr_start(recv))?
+                .ok_or_else(|| self.at(expr_start(recv), "cannot dereference comparison receiver".to_string()))?
+        };
         let (av, _) = self.expr(&margs[0], Some(Ty::Ref(false, rhs)))?;
         let Some(av) = av else { return Ok(Some((None, Ty::Never))) };
         let (v, t) = self.call_named(custom_ne.as_deref().unwrap_or(&name), targs, &[(la, Ty::Ref(false, intern(st))), (av, Ty::Ref(false, rhs))], SP)?;
@@ -5725,6 +5755,22 @@ impl Cx<'_> {
             // (a `&mut self` method of a number: of the place itself, `(&mut x).zeroize()`, not of a copy of its value;
             // and of a `()`, block-buffer's `self.pos.zeroize()` of an `Eager`'s `type Pos = ()`)
             if !own && matches!(bsig.params.first(), Some(Ty::Ref(true, _))) && pt.is_some_and(|t| (scalar(t) || t == Ty::Unit) && holds(t)) {
+                // A cloned function item loses its inferred substitutions.
+                // Borrow the concrete pointer for this callable impl.
+                if let Some(ft @ Ty::Fn(f)) = pt && !f.is_unsafe && !f.foreign_abi && !f.variadic
+                    && self.fn_item(strip_paren(recv)).is_some()
+                    && bsig.impl_trait.as_deref().or(bsig.trait_of.as_deref())
+                        .is_some_and(|tr| prog.tdb.callable_blanket_matches(prog, ft, tr))
+                {
+                    self.fn_item_method_error(bid, ft, method)?;
+                    self.check_unsafe_call(bid, msp.start)?;
+                    let (v, t) = self.expr(recv, Some(ft))?;
+                    let Some(v) = v else { return Ok((None, Ty::Never)); };
+                    let tmp = self.temp(t);
+                    self.b.ins().store(mf(), v, tmp, 0);
+                    let args: Vec<_> = margs.iter().collect();
+                    return self.call_fn(bid, Some((tmp, Ty::Ref(true, intern(t)))), &args, tf, expected, msp.at);
+                }
                 let borrowed = Box::new(Expr::clone(recv));
                 // Autoref rebuilds the receiver. Carry the inferred arguments
                 // of this exact factory call to its clone, even when the same
@@ -5738,18 +5784,6 @@ impl Cx<'_> {
                     calls.push(hint);
                 }
                 let by_mut = paren(Expr::Ref(true, borrowed));
-                // Probing an inserted &mut around a function item loses its
-                // signature. Apply the verified callable impl directly.
-                if let Some(ft @ Ty::Fn(f)) = pt && !f.is_unsafe && !f.foreign_abi && !f.variadic
-                    && self.fn_item(strip_paren(recv)).is_some()
-                    && bsig.impl_trait.as_deref().or(bsig.trait_of.as_deref())
-                        .is_some_and(|tr| prog.tdb.callable_blanket_matches(prog, ft, tr))
-                {
-                    self.fn_item_method_error(bid, ft, method)?;
-                    self.check_unsafe_call(bid, msp.start)?;
-                    let args: Vec<&Expr> = std::iter::once(&by_mut).chain(margs).collect();
-                    return self.call_fn(bid, None, &args, tf, expected, msp.at);
-                }
                 let ne: &Expr = self.keep_expr(Expr::MethodCall(Box::new(by_mut), method.to_string(), gargs.clone(), margs.clone(), msp));
                 return self.expr(ne, expected);
             }
@@ -7893,6 +7927,13 @@ impl Cx<'_> {
                     }
                     if !sig.has_self || !fits_pin(id, sid) || !allowed(id) || self.struct_trait_out_of_scope(id, sid, &name)
                         || !prog.blanket_applies(id, receiver)
+                    {
+                        return false;
+                    }
+                    // A default method's own signature may have no callable
+                    // bounds. Its blanket impl still constrains the closure.
+                    if let Some(tr) = sig.trait_of.as_deref()
+                        && prog.tdb.callable_inputs_mismatch(prog, receiver, tr)
                     {
                         return false;
                     }
@@ -11622,6 +11663,7 @@ impl Cx<'_> {
                     && let Ty::Array(element, _) = *inner
                     && !mutable
                     && !has_array_method(*inner)
+                    && !(method == "map" && self.prog.index.contains_key("__exr_array_map"))
                     && !Program::std_inherent(Ty::Slice(element), method)
                 {
                     receiver_ty = Ty::Ref(false, intern(Ty::Slice(element)));
@@ -15021,6 +15063,24 @@ impl Cx<'_> {
             }
         }
         self.solve_assoc_bounds(&sig, &mut sol);
+        // A trait argument that repeats a borrowed array impl's Self
+        // carries its actual length, even if another argument is open.
+        if let (Some(tr), Some(Some(st @ Ty::Ref(_, Ty::Array(..))))) = (sig.trait_of.as_deref(), sol.first().copied())
+            && let Some(imps) = self.prog.impl_targs.get(tr)
+        {
+            let mut fits = imps.iter().filter(|(owner,_,n)| matches!(owner, Ty::Ref(_, Ty::Array(..)))
+                && self.prog.match_ty(*owner, st, &mut vec![None; *n]));
+            if let (Some((owner, params, _)), None) = (fits.next(), fits.next()) {
+                for (slot, param) in sol.iter_mut().skip(1).zip(params) {
+                    if param == owner {
+                        if let Some(got) = *slot && got != st && !self.prog.has_param(got) && !has_hole(self.prog, got) {
+                            return err(span, format!("mismatched types: expected `{}`, found `{}`", self.prog.tn(st), self.prog.tn(got)));
+                        }
+                        *slot = Some(st);
+                    }
+                }
+            }
+        }
         self.trait_args_from_receiver(&sig, &mut sol);
         if sol.iter().any(|s| s.is_none()) && sig.impl_trait.is_some() && sig.self_ty.is_some() {
             self.impl_args_from_caller_bound(id, &sig, &mut sol);
@@ -22110,7 +22170,9 @@ impl Cx<'_> {
     #[inline(never)]
     fn ref_impl_default_call(&self, recv: &Expr, rt: Ty, method: &str, gargs: &[GArg], margs: &[Expr]) -> Option<Expr> {
         let cands = self.prog.ref_impl_defaults(method);
+        let array_ref = matches!(rt, Ty::Ref(..)) && matches!(self.strip_refs(rt), Ty::Array(..));
         if cands.is_empty() || self.prog.blanket.contains_key(method)
+            && !array_ref
             && !(matches!(rt, Ty::Ref(false, Ty::Str)) && gargs.is_empty() && margs.is_empty()
                 && self.prog.str_callable_default(method).is_some())
         {
@@ -22126,6 +22188,7 @@ impl Cx<'_> {
             Ty::Struct(s) if !self.prog.is_placeholder(s) => self.ty_key(x),
             Ty::Dyn(_) => format!("__dyn_{}", Self::dyn_ref_principal(x)?),
             Ty::Slice(_) if matches!(rt, Ty::Ref(_, Ty::Ref(..))) => "__slice".into(),
+            Ty::Array(..) if array_ref => "__array".into(),
             _ => return None,
         };
         let slice = matches!(x, Ty::Slice(_));
@@ -22146,7 +22209,17 @@ impl Cx<'_> {
         let fits = cands.iter().filter_map(|(pattern, tr)| {
             let Ty::Ref(mutable, _) = *pattern else { return None };
             let receiver = Ty::Ref(mutable, intern(x));
-            let matched = if same(*pattern, receiver) {
+            let matched = if array_ref {
+                // A reference to an array is a distinct receiver from
+                // a slice reference reached by unsizing. Check each
+                // level before consuming the array or reborrowing it.
+                if !matches!(self.strip_refs(*pattern), Ty::Array(..)) {
+                    return None;
+                }
+                levels.clone().take_while(|t| matches!(t, Ty::Ref(..)))
+                    .flat_map(|t| [t, Ty::Ref(false, intern(t))])
+                    .find(|&level| same(*pattern, level) || self.prog.ref_impl_pat_holds(level, tr))?
+            } else if same(*pattern, receiver) {
                 *pattern
             } else if matches!(pattern, Ty::Ref(_, Ty::Ref(..))) && self.prog.has_param(*pattern) {
                 // Bind T at the receiver level satisfying the impl, before
