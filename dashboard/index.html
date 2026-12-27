@@ -203,13 +203,24 @@
   </section>
 
   <section class="sec" id="kpi">
-    <h2>Speed KPIs against the first measurement</h2>
+    <h2>Speed KPIs</h2>
     <p class="note">The latest entry in <a href="https://github.com/mizchi/zust/blob/main/bench/kpi_log.md">the KPI log</a> is
       <a id="kpi-asof">—</a>. Each point counts instructions executed. Lower is better.
       The no-op build fell from <span id="noop-a">—</span>M to <span id="noop-b">—</span>M instructions and is omitted from the chart. Checks take the best of three runs and can reuse cached body summaries. The edit workloads change a
       decimal initializer in gen5000 and a plain print literal in each crate app. Rows whose commit was rebased away are placed between their neighbours.</p>
     <div class="chart tall" id="c-kpi"></div>
     <div class="tiles small" id="kpi-tiles"></div>
+    <details class="fold kpi-pair" id="kpi-rustc" hidden>
+      <summary></summary>
+      <p class="note" id="kpi-rustc-source"></p>
+      <p class="note">Each row shows the operation with the lowest speedup in that workload.
+        The factor divides the rustc or Cargo time by the zust time. A tie counts toward the 1× target.
+        See <a href="../compare/">all timings</a> or <a href="../compare/data/rustc_ratio.json">the raw data</a>.</p>
+      <div class="tablewrap"><table class="table" aria-label="Elapsed times against rustc and Cargo">
+        <thead><tr><th class="l">Workload</th><th>At least 1×</th><th class="l">Operation</th><th>Factor</th></tr></thead>
+        <tbody></tbody>
+      </table></div>
+    </details>
     <details class="fold kpi-pair" id="kpi-ci" hidden>
       <summary></summary>
       <p class="note" id="kpi-ci-source"></p>
@@ -519,6 +530,44 @@
     renderPair(panel, 'Main CI', base, current, columns);
   }
 
+  function renderRustc({times, commit, date, url}) {
+    const panel = document.getElementById('kpi-rustc');
+    let total = 0, met = 0;
+    const groups = [];
+    for (const [name, {zust, rustc, cargo}] of Object.entries(times)) {
+      const baseline = rustc || cargo;
+      const rows = [];
+      for (const [op, ms] of Object.entries(zust)) {
+        const ref = baseline[op];
+        if (Number.isFinite(ms) && ms > 0 && Number.isFinite(ref) && ref > 0) {
+          rows.push({op, ratio: ref / ms});
+        }
+      }
+      if (!rows.length) continue;
+      const count = rows.filter((r) => r.ratio >= 1).length;
+      total += rows.length;
+      met += count;
+      const lowest = rows.reduce((a, b) => a.ratio <= b.ratio ? a : b);
+      groups.push({name, count, n: rows.length, ...lowest});
+    }
+    if (!total) return;
+    panel.querySelector('summary').textContent = `rustc and Cargo · ${met} of ${total} timed paths reached 1×`;
+    panel.querySelector('#kpi-rustc-source').append(
+      el('a', {href: 'https://github.com/mizchi/zust/commit/' + commit}, commit), ' · ',
+      el('a', {href: url}, date));
+    const body = panel.querySelector('tbody');
+    for (const {name, count, n, op, ratio} of groups.sort((a, b) => a.ratio - b.ratio)) {
+      // Never round a small lead or deficit into a tie.
+      const text = Number(ratio.toFixed(4)) !== 1 ? ratio.toFixed(4) + '×'
+        : ratio === 1 ? '1×' : ratio < 1 ? '<1×' : '>1×';
+      const row = el('tr');
+      row.append(el('td', {className: 'l'}, name), el('td', {}, count + ' / ' + n),
+        el('td', {className: 'l'}, op), el('td', {className: ratio >= 1 ? 'good' : 'bad'}, text));
+      body.append(row);
+    }
+    showPanel(panel);
+  }
+
   function renderProfiled({date, env, base, current}, columns) {
     const panel = document.getElementById('kpi-profiled');
     const link = (r) => el('a', {href: 'https://github.com/mizchi/zust/commit/' + r.commit}, r.commit.slice(0, 9));
@@ -552,6 +601,10 @@
           ratio == null ? '—' : ratio.toFixed(3) + '×'));
       body.append(row);
     }
+    showPanel(panel);
+  }
+
+  function showPanel(panel) {
     panel.hidden = false;
     if (location.hash === '#' + panel.id) {
       panel.open = true;
@@ -694,7 +747,8 @@
     renderText(D, S); renderCommits(D); renderUI(D); renderProgress(D, M); renderKPI(D); renderCode(D); renderDaily(D);
   }
   // The data directory follows the repo-retrospective/v1 contract: read the manifest, then the files it names.
-  const getJSON = (f) => fetch(`data/${f}`).then((r) => { if (!r.ok) throw new Error(`${f}: ${r.status}`); return r.json(); });
+  const fetchJSON = (f) => fetch(f).then((r) => { if (!r.ok) throw new Error(`${f}: ${r.status}`); return r.json(); });
+  const getJSON = (f) => fetchJSON(`data/${f}`);
   getJSON('manifest.json')
     .then((man) => {
       if (man.contract !== 'repo-retrospective/v1') throw new Error(`unsupported contract ${man.contract}`);
@@ -704,10 +758,14 @@
       return Promise.all(NAMES.map((n) => getJSON(man.datasets[n].file)));
     })
     .then((arr) => { D = Object.fromEntries(NAMES.map((n, i) => [n, arr[i]])); render(); renderCI(D.kpi, M.datasets.kpi.columns); })
-    .then(() => fetch('profiled.json')
-      .then((r) => { if (!r.ok) throw new Error('profiled.json: ' + r.status); return r.json(); })
-      .then((data) => renderProfiled(data, M.datasets.kpi.columns))
-      .catch((e) => console.warn('Local KPI snapshot unavailable', e)))
+    .then(() => {
+      fetchJSON('profiled.json')
+        .then((data) => renderProfiled(data, M.datasets.kpi.columns))
+        .catch((e) => console.warn('Local KPI snapshot unavailable', e));
+      fetchJSON('../compare/data/rustc_ratio.json')
+        .then(renderRustc)
+        .catch((e) => console.warn('rustc timing comparison unavailable', e));
+    })
     .catch((e) => { document.getElementById('lede').textContent = `The data did not load (${e.message}). Run scripts/retro/extract.py --out site/dashboard/data.`; });
   let rt; window.addEventListener('resize', () => { clearTimeout(rt); rt = setTimeout(render, 150); });
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
