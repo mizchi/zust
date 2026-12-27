@@ -757,6 +757,40 @@ fn main() {
 }
 
 #[test]
+fn a_renamed_trait_reexport_is_visible_only_at_its_imports() {
+    use zustc::session::{read_workspace, Options, Session};
+    let dir = std::env::temp_dir().join(format!("zustc_trait_reexport_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ws = dir.join("ws.txt");
+    std::fs::write(&ws, "lib detail detail.rs edition=2021\nlib facade facade.rs detail edition=2021\nbin app app.rs facade edition=2021\n").unwrap();
+    std::fs::write(dir.join("detail.rs"), r#"
+pub trait Explain<T> { fn explain(self, msg: &str) -> T; }
+impl<T> Explain<T> for Option<T> {
+    fn explain(self, msg: &str) -> T { self.expect(msg) }
+}
+"#).unwrap();
+    std::fs::write(dir.join("facade.rs"), r#"
+mod api { pub use detail::{Explain as Hint}; }
+pub use api::*;
+"#).unwrap();
+    let mut session = Session::new(Options { jobs: 1, ..Default::default() });
+    let out = dir.join("target");
+    let mut build = |import: &str| {
+        let main = r#"fn main() { println!("{}", Some(42u32).explain("number")); }"#;
+        std::fs::write(dir.join("app.rs"), format!("{import}\n{main}\n")).unwrap();
+        session.build_workspace(&read_workspace(&ws).unwrap(), &out)
+    };
+    build("use facade::Hint;").unwrap();
+    assert_eq!(run(&out.join("app"), &dir, 0).0, "42\n");
+    let error = build("mod other { use facade::Hint; }").unwrap_err();
+    assert!(error.contains("no method named `explain`"), "{error}");
+    build("use facade::Hint as _;").unwrap();
+    assert_eq!(run(&out.join("app"), &dir, 0).0, "42\n");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn same_named_reference_traits_resolve_in_library_scope() {
     let (actual, expected) = zustc_and_rustc(
         "reference_trait_scope",

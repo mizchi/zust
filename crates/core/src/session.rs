@@ -5281,6 +5281,43 @@ impl Session {
                 .filter(|(ty, name)| *ty == Ty::Unit && prog.user_traits.contains(name))
                 .map(|(_, name)| name.strip_prefix("__u_").unwrap_or(name)));
         }
+        let mut reexported_trait_methods = FxMap::default();
+        // A dependency can re-export a trait under a different name. The
+        // caller's source then contains only its alias. Resolve these through
+        // the same lexical import graph as scalar extension methods.
+        if own_lines != 0 && !prog.user_traits.is_empty() {
+            // Only inspect the public use trees. Check token boundaries
+            // so that strings and comments cannot nominate a trait.
+            let text = src0.as_bytes();
+            let start = dep_part_of().map_or(0, |dep| dep.at);
+            let mut aliases = FxSet::default();
+            for at in memchr::memmem::find_iter(&text[start..], b"use") {
+                let at = at + start;
+                if text.get(at + 3).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') { continue; }
+                let tokens = src0_all_toks();
+                let k = tokens.partition_point(|token| token.1 < at);
+                if k == 0 || tokens.get(k) != Some(&(0, at, at + 3)) { continue; }
+                let (_, a, b) = tokens[k - 1];
+                if &text[a..b] != b"pub" { continue; }
+                for pair in tokens[k + 1..].windows(2) {
+                    let (_, a, b) = pair[0];
+                    let (_, lo, hi) = pair[1];
+                    if &text[a..b] == b";" { break; }
+                    if &text[lo..hi] == b"as" { aliases.insert(&text[a..b]); }
+                }
+            }
+            if !aliases.is_empty() {
+                for tr in &prog.user_traits {
+                    if aliases.contains(crate::program::trait_short_name(tr).as_bytes())
+                        && let Some(decls) = prog.traits.get(tr)
+                    {
+                        let methods = decls.iter().filter_map(|&id| prog.names[id as usize].path_tail().map(str::to_owned)).collect();
+                        reexported_trait_methods.insert(tr.clone(), methods);
+                        imported_traits.push(tr);
+                    }
+                }
+            }
+        }
         if disambiguate_numeric_from {
             imported_traits.extend(competing_traits);
         }
@@ -5316,6 +5353,7 @@ impl Session {
                 let traits = imported_traits.into_iter().map(str::to_owned).collect();
                 prog.defer_trait_imports(src0, self.ctx.lib.as_deref(), &crates, traits);
             }
+            prog.reexported_trait_methods = reexported_trait_methods;
             if deferred_trait_import_key.is_some() || !prog.trait_import_scopes.is_empty() {
                 prog.trait_import_hoists.clone_from(&marks);
                 if prog.has_scoped_scalar_methods() {
@@ -24668,6 +24706,9 @@ impl Session {
                 let source = &a.src[a.items[item].start..a.items[item].end];
                 if a.cache_numeric_from_scopes && source.contains("from")
                     || scalar_scopes && a.prog.may_call_scoped_scalar_method(source)
+                    || !a.prog.reexported_trait_methods.is_empty()
+                        && a.prog.struct_trait_item_positions.get(item).is_some_and(|pos| pos.0 <= a.prog.own_last_line)
+                        && a.prog.reexported_trait_methods.values().flatten().any(|method| source.contains(method.as_str()))
                     || io_scopes && a.prog.may_call_scoped_io_method(source)
                     || borrow_scopes && source.contains("borrow")
                     || !a.prog.any_import_scopes.is_empty() && source.contains("type_id")
