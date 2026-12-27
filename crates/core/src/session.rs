@@ -41476,6 +41476,13 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
             Ty::Dyn(bounds) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug")
                 && ["Fn", "FnMut", "FnOnce"].into_iter().all(|name| !p.tdb.user.contains(name))
                 && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(bounds).0).is_some() => Some((t, None)),
+            // (an object of a trait of the program's has a derivable trait as its trait's supertraits and the program's
+            // impls for it give it (`trait Shape: Debug`, `impl Debug for dyn Shape`): a `Box<dyn Shape>` of a `trait
+            // Shape { .. }` is no Debug, Eq or Hash. No object is Clone or Default, which ask a sized type)
+            Ty::Dyn(_) if matches!(tr, "Clone" | "Default")
+                || p.own_object(t) && matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug") && !p.implements(t, tr) => {
+                Some((t, None))
+            }
             _ => None,
         }
     }
@@ -41493,6 +41500,36 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
             _ => None,
         }
     }
+    /// Whether t holds a trait object
+    fn has_object(p: &Program, t: Ty, depth: u32) -> bool {
+        match t {
+            _ if depth > 8 => false,
+            Ty::Dyn(_) => true,
+            Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => has_object(p, *i, depth + 1),
+            Ty::Struct(s) => p.structs[s as usize].args.iter().any(|&a| has_object(p, a, depth + 1)),
+            _ => false,
+        }
+    }
+    /// Whether the program's impl of derivable trait d for the objects of its trait name is for the `'static` ones alone
+    /// (`impl Debug for dyn Shape`, not `impl Debug for dyn Shape + '_`)
+    fn static_object_impl(p: &Program, name: &str, d: &str) -> bool {
+        let m = match d {
+            "Debug" => "fmt",
+            "PartialEq" => "eq",
+            "PartialOrd" => "partial_cmp",
+            "Ord" => "cmp",
+            _ => "hash",
+        };
+        let keys = [format!("__dyn_{name}::{m}"), format!("__dyn_{name}::<{d}>::{m}")];
+        let mut ids: Vec<u32> = keys.iter().flat_map(|k| p.overloads.get(k).into_iter().flatten().chain(p.index.get(k)).copied())
+            .filter(|&id| p.sigs[id as usize].impl_trait.as_deref().is_some_and(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() == Some(d)))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        !ids.is_empty() && ids.iter().all(|&id| {
+            p.sigs[id as usize].regions.as_deref().and_then(|r| r.self_slots.first()) == Some(&crate::types::R_STATIC)
+        })
+    }
     /// Type argument a of a std type whose impl of derive d asks trait r of it: the type that lacks r (a float for
     /// Eq / Ord / Hash, through Box and the types missing_in_field follows, a `String` for Copy), with r where it is not d
     fn std_arg_missing(p: &Program, a: Ty, r: &str, d: &str, user: usize, cmp: &[CmpImpl], depth: u32) -> Option<(Ty, Option<&'static str>)> {
@@ -41506,6 +41543,10 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
         }
         match a {
             Ty::F32 | Ty::F64 if matches!(r, "Eq" | "Ord" | "Hash") => Some((a, other)),
+            // (a Box by the program's impl for the Box itself, at each level (`impl Debug for Box<Box<dyn Shape>>`), and
+            // a Box of an object by that or the object's: `impl Clone for Box<dyn Shape>`)
+            Ty::Box(_) if !p.prim_impls.is_empty() && p.prim_impls.contains(&(a, r.to_string())) => None,
+            Ty::Box(Ty::Dyn(_)) if p.implements(a, r) => None,
             Ty::Box(e) => std_arg_missing(p, *e, r, d, user, cmp, depth + 1),
             Ty::Fn(_) if r == "Default" => Some((a, other)),
             Ty::Struct(_) | Ty::Array(..) | Ty::Dyn(_) => missing_in_field(p, a, r, user, cmp, depth).map(|(ty, lacks)| (ty, lacks.or(other))),
@@ -41591,6 +41632,33 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                 }
                 for d in derives {
                     let d = d.as_str();
+                    // (a field of a borrowed object, `t: &'a dyn Shape`, where the program's impl of the derive's trait
+                    // for the object is for the `'static` ones alone (`impl Debug for dyn Shape`): the derived impl's
+                    // borrow check, as rustc's)
+                    // (not under a where clause, which may bound the lifetime)
+                    if matches!(d, "Debug" | "PartialEq" | "PartialOrd" | "Ord" | "Hash") && !has_where && has_object(prog, *ft, 0)
+                        && let Some(ty) = field_ty_text(&text(), sd.is_enum, vi, fi, !fs[fi].0.bytes().all(|c| c.is_ascii_digit()))
+                        && borrowed_objects(ty).into_iter().any(|name| static_object_impl(prog, name, d))
+                    {
+                        let msg = if d == "Hash" { "borrowed data escapes outside of method (E0521)" } else { "lifetime may not live long enough" };
+                        bad = Some((vi, fi, msg.to_string()));
+                        break 'fields;
+                    }
+                    // (a struct's derived PartialEq compares a `Box<dyn Shape>` field, or an Rc or Arc of an object, by
+                    // `self.t == other.t`, which moves it where the object compares (`impl PartialEq for dyn Shape`):
+                    // rustc's E0507 at the field. An enum's derive compares the fields it binds by reference)
+                    if d == "PartialEq" && !sd.is_enum && !has_where
+                        && match *ft {
+                            Ty::Box(Ty::Dyn(_)) => true,
+                            Ty::Struct(s) => prog.is_prelude_rc(prog.base_of(s)) && matches!(prog.structs[s as usize].args.first(), Some(Ty::Dyn(_))),
+                            _ => false,
+                        }
+                        && prog.implements(*ft, "PartialEq")
+                    {
+                        let ty = std_shown(&prog.tn(*ft)).replace("__u_", "");
+                        bad = Some((vi, fi, format!("cannot move out of a shared reference: `{ty}` does not implement `Copy` (E0507)")));
+                        break 'fields;
+                    }
                     let float = if matches!(d, "Eq" | "Ord" | "Hash") { float_in(prog, *ft, 0) } else { None };
                     let field = (matches!(d, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Clone" | "Debug") || d == "Default" && !sd.is_enum)
                         .then(|| missing_in_field(prog, *ft, d, items.len(), &cmp, 0)).flatten();
@@ -42045,6 +42113,103 @@ fn field_pos(text: &str, is_enum: bool, vi: usize, fi: usize) -> Option<(usize, 
     }
     let (starts, _) = items_of(b, k);
     starts.get(fi).map(|&s| pos(s))
+}
+
+/// The type field fi of variant vi has as text: past its name and `:` where it is named, to the `,` or bracket that
+/// ends it
+fn field_ty_text(text: &str, is_enum: bool, vi: usize, fi: usize, named: bool) -> Option<&str> {
+    let (l, c) = field_pos(text, is_enum, vi, fi)?;
+    let line = if l == 0 { 0 } else { text.match_indices('\n').nth(l - 1)?.0 + 1 };
+    let b = text.as_bytes();
+    let mut i = line + c;
+    if named {
+        while i < b.len() && !(b[i] == b':' && b.get(i + 1) != Some(&b':') && (i == 0 || b[i - 1] != b':')) {
+            i += 1;
+        }
+        i += 1;
+    }
+    let start = i.min(b.len());
+    let mut depth = 0i32;
+    while i < b.len() {
+        match b[i] {
+            b'(' | b'[' | b'{' | b'<' => depth += 1,
+            b'>' if i > 0 && b[i - 1] == b'-' => {}
+            b')' | b']' | b'}' | b'>' => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    text.get(start..i).map(str::trim)
+}
+
+/// The traits of the trait objects in type text ty that are of a lifetime other than 'static: `dyn Shape` behind a
+/// `&'a` (or `&'a mut`) by its default, or one bounded by `'a` (`Box<dyn Shape + 'a>`)
+fn borrowed_objects(ty: &str) -> Vec<&str> {
+    let b = ty.as_bytes();
+    let mut out = vec![];
+    let mut from = 0;
+    while let Some(k) = ty[from..].find("dyn").map(|k| from + k) {
+        from = k + 3;
+        if k > 0 && (b[k - 1].is_ascii_alphanumeric() || b[k - 1] == b'_') || !b.get(k + 3).is_some_and(|c| c.is_ascii_whitespace() || *c == b'(') {
+            continue;
+        }
+        // (its bounds: to the `,` or bracket that ends the object)
+        let mut j = k + 3;
+        let mut depth = 0i32;
+        while j < b.len() {
+            match b[j] {
+                b'(' | b'[' | b'<' => depth += 1,
+                b'>' if b[j - 1] == b'-' => {}
+                b')' | b']' | b'>' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                }
+                b',' if depth == 0 => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        let bounds = &ty[k + 3..j];
+        let mut parts = vec![];
+        let (mut d, mut s0) = (0i32, 0);
+        for (q, c) in bounds.char_indices() {
+            match c {
+                '(' | '[' | '<' => d += 1,
+                ')' | ']' | '>' => d -= 1,
+                '+' if d == 0 => {
+                    parts.push(bounds[s0..q].trim());
+                    s0 = q + 1;
+                }
+                _ => {}
+            }
+        }
+        parts.push(bounds[s0..].trim());
+        let Some(principal) = parts.iter().find(|p| !p.starts_with('\'') && !p.is_empty()) else { continue };
+        let name = principal.split('<').next().unwrap_or(principal).rsplit("::").next().unwrap_or(principal).trim();
+        let lts: Vec<&&str> = parts.iter().filter(|p| p.starts_with('\'')).collect();
+        let borrowed = if lts.is_empty() {
+            // (the default: the reference's lifetime it is behind, through a `(` and a `mut`)
+            let mut before = ty[..k].trim_end();
+            before = before.strip_suffix('(').unwrap_or(before).trim_end();
+            before = before.strip_suffix("mut").filter(|r| r.ends_with(char::is_whitespace)).unwrap_or(before).trim_end();
+            let lt_start = before.rfind('\'');
+            lt_start.is_some_and(|q| ty[..q].trim_end().ends_with('&') && before[q..].chars().skip(1).all(|c| c.is_alphanumeric() || c == '_') && &before[q..] != "'static")
+        } else {
+            lts.iter().all(|l| **l != "'static")
+        };
+        if borrowed {
+            out.push(name);
+        }
+    }
+    out
 }
 
 /// `#![deny(deprecated)]`: the first path of the program's through `std::intrinsics` / `core::intrinsics` to an

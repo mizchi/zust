@@ -314,6 +314,22 @@ impl Cx<'_> {
         None
     }
 
+    /// The program's impl of Debug / Display for a Box of its own type or object (`impl Debug for Box<dyn Shape>`):
+    /// its fmt, which takes the Box by reference, as the glue's x is. Selected before the Box's contents are
+    fn box_fmt(&self, ty: Ty, debug: bool) -> Option<u32> {
+        let Ty::Box(_) = ty else { return None };
+        let tr = if debug { "Debug" } else { "Display" };
+        if self.prog.prim_impls.is_empty() || !self.prog.prim_impls.contains(&(ty, tr.to_string())) {
+            return None;
+        }
+        let keys = [format!("Box::<{tr}>::fmt"), "Box::fmt".to_string()];
+        keys.iter().flat_map(|k| self.prog.overloads.get(k).into_iter().flatten().chain(self.prog.index.get(k)).copied()).find(|&id| {
+            let sig = &self.prog.sigs[id as usize];
+            sig.self_ty == Some(ty) && !sig.is_generic()
+                && sig.impl_trait.as_deref().is_some_and(|t| t.split('<').next().unwrap_or(t).trim().rsplit("::").next() == Some(tr))
+        })
+    }
+
     // A concrete impl for &X receives &&X. Select it before
     // forwarding formatting through the reference to X.
     fn reference_fmt(&self, ty: Ty, debug: bool) -> Option<u32> {
@@ -333,6 +349,7 @@ impl Cx<'_> {
             Ty::Never => true,
             Ty::Unit => debug,
             Ty::Ref(..) if self.reference_fmt(t, debug).is_some() => true,
+            Ty::Box(_) if self.box_fmt(t, debug).is_some() => true,
             Ty::Ref(_, i) | Ty::Box(i) => self.fmt_ok(*i, debug),
             Ty::Array(e, _) | Ty::Slice(e) => debug && self.fmt_ok(*e, debug),
             Ty::Dyn(s) => self.dyn_has_fmt(s, debug) || (debug && self.prog.dyn_any_debug(s)),
@@ -452,6 +469,7 @@ impl Cx<'_> {
             {
                 None
             }
+            Ty::Box(_) if self.box_fmt(t, true).is_some() => None,
             Ty::Ref(_, i) | Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => self.debug_lacking(*i, outer, depth + 1),
             Ty::Struct(sid) => {
                 let p = self.prog;
@@ -1116,7 +1134,9 @@ impl Cx<'_> {
                         dv = self.load_pointer_word(dv, 0);
                         dt = *i;
                     }
-                    if let Ty::Ref(_, Ty::Dyn(s)) | Ty::Box(Ty::Dyn(s)) = dt {
+                    if let Ty::Ref(_, Ty::Dyn(s)) | Ty::Box(Ty::Dyn(s)) = dt
+                        && self.box_fmt(dt, *debug).is_none()
+                    {
                         if *debug && self.prog.dyn_any_debug(s) {
                             let l = self.str_const("Any { .. }");
                             self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
@@ -1468,7 +1488,7 @@ impl Cx<'_> {
         let span = SP;
         let str_ref = Ty::Ref(false, intern(Ty::Str));
         let me = if debug { "__exr_debug" } else { "__exr_display" };
-        if let Some(id) = self.reference_fmt(t, debug) {
+        if let Some(id) = self.reference_fmt(t, debug).or_else(|| self.box_fmt(t, debug)) {
             self.call_dyn_impl_fmt(id, x, f)?;
             self.b.ins().return_(&[]);
             return Ok(());
@@ -1586,11 +1606,10 @@ impl Cx<'_> {
                 let l = self.str_const("Any { .. }");
                 self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
             }
-            Ty::Dyn(s) if self.dyn_impl_fmt(s, debug).is_some() => {
-                let (id, need_static) = self.dyn_impl_fmt(s, debug).unwrap();
-                if need_static {
-                    return err(SP, "the formatter requires a `'static` trait object");
-                }
+            // (the program's impl for the object, `impl Debug for dyn Shape`. One for the `'static` objects alone is
+            // called too: the glue does not see the object's lifetime, which the format site checks where it writes
+            // the object itself (`{:?}` of a `&'a dyn Shape`), and a field's `Box<dyn Shape>` is `'static`)
+            Ty::Dyn(s) if let Some((id, _)) = self.dyn_impl_fmt(s, debug) => {
                 self.call_dyn_impl_fmt(id, x, f)?;
             }
             Ty::Dyn(s) if self.dyn_has_fmt(s, debug) => {
@@ -1986,6 +2005,13 @@ impl Cx<'_> {
                 let v = self.load_pointer_word(x, 0);
                 let z = self.b.ins().iconst(types::I64, 0);
                 self.mix(z, v)
+            }
+            // (an object by the program's impl for it, `impl Hash for dyn Shape`, as std's `impl<T: ?Sized + Hash> Hash
+            // for Box<T>` and `&T`'s hash what they point to; a Box first by the program's impl for the Box itself. x is
+            // the address of the (data, vtable) pair, a `&Box<dyn Shape>` and a `&dyn Shape`'s value alike)
+            Ty::Ref(_, object @ Ty::Dyn(_)) | Ty::Box(object @ Ty::Dyn(_)) if self.prog.index.contains_key("__exr_hash_with_trait") => {
+                let target = if matches!(t, Ty::Box(_)) && self.prog.prim_impls.contains(&(t, "Hash".to_string())) { t } else { *object };
+                self.call_named("__exr_hash_with_trait", vec![target], &[(x, Ty::Ref(false, intern(target)))], span)?.0.unwrap()
             }
             t => return Err(format!("`{}` cannot be used as a hash key", self.prog.tn(t))),
         })

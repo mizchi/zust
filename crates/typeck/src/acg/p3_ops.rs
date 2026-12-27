@@ -2264,6 +2264,39 @@ impl Cx<'_> {
                 };
                 self.agg_or_scalar_eq(x, y, *inner, span)
             }
+            // (an object by the program's impl for it, `impl PartialEq for dyn Shape`, as std's `impl<T: ?Sized +
+            // PartialEq> PartialEq for Box<T>` and `&A`'s compare what they point to; a Box first by the program's impl
+            // for the Box itself, `impl PartialEq for Box<dyn Shape>`. a and b are the addresses of the (data, vtable)
+            // pairs, as a `&dyn Shape`'s value is)
+            Ty::Ref(_, object @ Ty::Dyn(d)) | Ty::Box(object @ Ty::Dyn(d)) => {
+                // (the impl's `eq`, by the name of its self type, `__dyn_Shape::eq` / `Box::eq`, or one of PartialEq's
+                // with an argument (peq): of `fn eq(&self, other: &X)` for x itself)
+                let of = |this: &Self, owner: &str, x: Ty| -> Vec<u32> {
+                    let keys = [format!("{owner}::eq"), format!("{owner}::<PartialEq>::eq")];
+                    let named = keys.iter().flat_map(|k| this.prog.overloads.get(k).into_iter().flatten().chain(this.prog.index.get(k)).copied());
+                    let mut ids: Vec<u32> = named.chain(this.prog.peq.iter().copied()).filter(|&id| {
+                        let sig = &this.prog.sigs[id as usize];
+                        !sig.is_generic() && sig.ret == Ty::Bool
+                            && sig.impl_trait.as_deref().is_some_and(|tr| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next() == Some("PartialEq"))
+                            && matches!(sig.params.as_slice(), [Ty::Ref(_, s), Ty::Ref(_, o)] if **s == x && **o == x)
+                    }).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    ids
+                };
+                let principal = crate::types::dyn_autos(d).0.split('<').next().unwrap_or(d).trim();
+                let principal = principal.rsplit("::").next().unwrap_or(principal);
+                let boxed = if matches!(t, Ty::Box(_)) { of(self, "Box", t) } else { vec![] };
+                let (cands, view) = if boxed.is_empty() {
+                    (of(self, &format!("__dyn_{principal}"), *object), Ty::Ref(false, intern(*object)))
+                } else {
+                    (boxed, t)
+                };
+                if let Some((Some(v), _)) = self.trait_bin(&cands, a, view, b, view, span)? {
+                    return Ok(v);
+                }
+                err(span, format!("`==` is not supported for `{}`", self.prog.tn(t)))
+            }
             Ty::Array(e, n) => {
                 let (es, _) = self.prog.size_align(*e);
                 let mut acc = one(self);

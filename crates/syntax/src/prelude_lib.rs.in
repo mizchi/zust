@@ -27613,7 +27613,7 @@ fn __exr_hash<T>(x: &T) -> u64 {
     0
 }
 
-fn __exr_hash_with_trait<T: Hash>(x: &T) -> u64 {
+fn __exr_hash_with_trait<T: Hash + ?Sized>(x: &T) -> u64 {
     let mut state = DefaultHasher::new();
     Hash::hash(x, &mut state);
     state.finish()

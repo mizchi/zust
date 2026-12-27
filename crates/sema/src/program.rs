@@ -10749,7 +10749,7 @@ impl Program {
 
     /// A trait object of a trait of the program's (`dyn SelfPipeWrite`): std's traits it has are those its trait's
     /// supertraits give, the auto traits written in it and the program's impls for it, which implements_concrete reads
-    fn own_object(&self, t: Ty) -> bool {
+    pub fn own_object(&self, t: Ty) -> bool {
         let Ty::Dyn(d) = t else { return false };
         let first = dyn_first(d);
         self.user_traits.contains(first.split('<').next().unwrap_or(&first))
@@ -11257,8 +11257,10 @@ impl Program {
                 (Ty::Slice(_), "Default") => return true,
                 _ => {}
             }
+            // (or by the program's impl for that Box, which a Box of its own type or object may have: `impl PartialEq
+            // for Box<dyn Shape>`)
             if matches!(tr, "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Debug" | "Display" | "Hash" | "Default") {
-                return self.implements(*i, tr);
+                return self.prim_has(t, tr) || self.implements(*i, tr);
             }
         }
         // (`#[derive(Clone)] struct S<T>(PhantomData<T>)`: a derived impl of the program's requires the trait of each
