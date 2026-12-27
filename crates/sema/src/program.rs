@@ -15572,7 +15572,7 @@ impl Program {
                 };
                 if self.has_param(bt) {
                     if std_impls && tr == Some("IntoIterator") && !self.user_traits.contains("IntoIterator")
-                        && let Some(ty) = self.hash_map_iter_assoc(bt, n)
+                        && let Some(ty) = self.hash_collection_iter_assoc(bt, n)
                     {
                         return Ok(ty);
                     }
@@ -25974,7 +25974,7 @@ impl Program {
             return self.assoc_of_gat(t, member, tr, count);
         }
         if std_impls && tr == Some("IntoIterator") && !self.user_traits.contains("IntoIterator")
-            && let Some(ty) = self.hash_map_iter_assoc(t, name)
+            && let Some(ty) = self.hash_collection_iter_assoc(t, name)
         {
             return Some(ty);
         }
@@ -26759,20 +26759,35 @@ impl Program {
             })
     }
 
-    /// Resolve HashMap iterator projections before the prelude's collection methods are available.
-    fn hash_map_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
+    /// Resolve hash collection iterator projections before the prelude's collection methods are available.
+    fn hash_collection_iter_assoc(&self, t: Ty, name: &str) -> Option<Ty> {
         let (sid, borrow) = match t {
             Ty::Struct(sid) => (sid, None),
             Ty::Ref(mutable, Ty::Struct(sid)) => (*sid, Some(mutable)),
             _ => return None,
         };
         let base = self.base_of(sid);
-        if self.structs[base as usize].name != "HashMap"
-            || !self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from)
-        {
+        if !self.struct_item.get(base as usize).is_some_and(|&item| item >= self.std_items_from) {
             return None;
         }
-        let &[key, value, ..] = self.structs[sid as usize].args.as_slice() else { return None };
+        let args = self.structs[sid as usize].args.as_slice();
+        let collection = self.structs[base as usize].name.as_str();
+        if collection == "HashSet" {
+            // A shared set yields shared keys. There is no IntoIterator
+            // for &mut HashSet, and the hasher is not an iterator argument.
+            let &key = args.first()?;
+            let borrowed = match borrow { Some(true) => return None, Some(false) => true, None => false };
+            return match name {
+                "Item" => Some(if borrowed { Ty::Ref(false, intern(key)) } else { key }),
+                "IntoIter" => {
+                    let &iter = self.struct_index.get(if borrowed { "HmSetIter" } else { "SetIntoIter" })?;
+                    self.instantiate(iter, vec![key]).ok().map(Ty::Struct)
+                }
+                _ => None,
+            };
+        }
+        if collection != "HashMap" { return None; }
+        let &[key, value, ..] = args else { return None };
         let (base, args) = match name {
             "IntoIter" => {
                 let iter = match borrow {
