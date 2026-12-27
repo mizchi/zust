@@ -13601,6 +13601,24 @@ impl Cx<'_> {
                 }
             }
         }
+        // In T::try_from(&boxed) the bound T: TryFrom<&Value> fixes the
+        // parameter type before the argument coerces from &Box<Value>.
+        // Two parameters can share a concrete type but have different bounds.
+        if !kept && explicit_impl.is_none() && alias_inherent.is_none()
+            && let Some(cands) = group
+            && let Expr::Path(q, p) = &**func
+            && let Some(name) = match (q.as_deref(), p.segs.as_slice()) {
+                (Some(crate::parse::Ty::Path(None, path)), [_]) => ident_of(path),
+                (None, [owner, _]) => Some(&owner.name[..]),
+                _ => None,
+            }
+            && let Some((_, ty)) = self.env.params.iter().find(|(n, _)| n == name)
+        {
+            explicit_impl = self.overload_by_param_bound(cands, *ty, Some(name), &|c, at| {
+                let sig = &self.prog.sigs[c as usize];
+                !sig.has_self && sig.self_ty == Some(at)
+            });
+        }
         if let Some(one) = alias_inherent.or(explicit_impl) {
             // Resolve the selected impl before literals are lowered.
             chosen = one;

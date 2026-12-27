@@ -16022,10 +16022,12 @@ impl Cx<'_> {
     /// Of impls of one trait with different arguments that a receiver fits, the one whose arguments are those of a
     /// bound of the fn checked on the receiver's type (a parameter's, or a where clause's): None when no bound, or
     /// none or more than one impl, tells
-    fn overload_by_param_bound(&self, cands: &[u32], at: Ty, fits: &dyn Fn(u32, Ty) -> bool) -> Option<u32> {
+    pub(super) fn overload_by_param_bound(&self, cands: &[u32], at: Ty, owner: Option<&str>, fits: &dyn Fn(u32, Ty) -> bool) -> Option<u32> {
         let mut bare = at;
-        while let Ty::Ref(_, inner) = bare {
-            bare = *inner;
+        if owner.is_none() {
+            while let Ty::Ref(_, inner) = bare {
+                bare = *inner;
+            }
         }
         let base = |c: u32| {
             let t = self.prog.sigs[c as usize].impl_trait.as_deref()?;
@@ -16042,12 +16044,15 @@ impl Cx<'_> {
         let types: Vec<Ty> = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<_>>()?;
         // (the bounds on the receiver's type: of the parameters it is, and of the where clauses whose subject it is)
         let mut bounds: Vec<&str> = Vec::new();
-        for ((_, bs), &t) in sig.generics.iter().zip(&types) {
-            if t == bare {
+        for ((name, bs), &t) in sig.generics.iter().zip(&types) {
+            if t == bare && owner.is_none_or(|o| o == name) {
                 bounds.extend(bs.iter().map(String::as_str));
             }
         }
         for (subject, qualifier, bs) in self.prog.fn_preds.get(&self.root).into_iter().flatten() {
+            if owner.is_some_and(|o| !matches!(subject, crate::types::TySyn::Named(n) if n == o)) {
+                continue;
+            }
             if self.prog.pred_subject(subject, qualifier, sig, &names, &types) == Some(bare) {
                 bounds.extend(bs.iter().map(String::as_str));
             }
@@ -16374,7 +16379,7 @@ impl Cx<'_> {
         // checked: the arguments of the trait its bound names, as rustc's method lookup through the bound, whatever
         // result is expected: `B: RangeBounds<i64>` with B = `RangeInclusive<&i64>` (clap's `.range(r.start()..=
         // r.end())`) is the impl for `RangeInclusive<&T>`, not the one for `RangeInclusive<T>`, whose argument is `&i64`)
-        if recv.is_some() && let Some(c) = self.overload_by_param_bound(cands, at, &fits) {
+        if recv.is_some() && let Some(c) = self.overload_by_param_bound(cands, at, None, &fits) {
             return c;
         }
         if let Some(receiver) = recv
