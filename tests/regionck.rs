@@ -28092,3 +28092,15 @@ fn callback_reborrowing_a_parser_requires_an_output_independent_of_the_receiver(
     assert_ne!(src, bad);
     assert!(!check(&bad).is_empty());
 }
+
+#[test]
+fn nested_option_callback_keeps_the_data_borrow_independent_of_the_getter() {
+    let src = include_str!("acg/capture_section_data.rs");
+    assert_eq!(check(src), vec![]);
+    let reborrow = src.replace("-> Option<&'data [u8]>", "-> Option<&[u8]>");
+    let local = src.replace("let object = Object(bytes);", "let local = vec![0, 1]; let object = Object(&local);");
+    for bad in [reborrow, local] {
+        assert_ne!(src, bad);
+        assert!(!check(&bad).is_empty());
+    }
+}

@@ -2064,6 +2064,7 @@ pub enum CaptureBorrow {
     MutableArgument(usize),
     ValueArgument(usize),
     Comparison,
+    EagerCallback,
     Callee,
 }
 
@@ -2204,6 +2205,20 @@ fn value_walk(e: &Expr, n: &str, fs: &[String], by_value: bool, short_borrow: &d
             for operand in [left, right] {
                 if !is_path(operand, n, fs) { value_walk(operand, n, fs, by_value, short_borrow, ok, seen, d + 1); }
             }
+        }
+        // A nested callback may escape with its captures. Only walk a
+        // callback consumed by a known eager adapter, keeping the same
+        // checks on which borrows its body can return.
+        Expr::MethodCall(receiver, method, _, args, _) if matches!(method.as_str(), "map" | "and_then")
+            && let [Expr::Closure(_, params, _, body, _)] = args.as_slice()
+            && !params.iter().any(|(pat, _)| pat_binds_name(pat, n))
+            && !binds_name(body, n, 0) && !let_ref_of(body, n, fs, 0)
+            && short_borrow(e, CaptureBorrow::EagerCallback) =>
+        {
+            value_walk(receiver, n, fs, by_value, short_borrow, ok, seen, d + 1);
+            value_walk(body, n, fs, false, &|call, mode| {
+                matches!(mode, CaptureBorrow::Receiver) && short_borrow(call, mode)
+            }, ok, seen, d + 1);
         }
         // A comparison closure may itself escape. Only look through a
         // call known to consume it and yield a boolean.
