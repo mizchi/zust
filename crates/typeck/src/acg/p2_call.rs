@@ -14024,7 +14024,11 @@ impl Cx<'_> {
                     continue;
                 }
                 let names = names.get_or_init(|| sig.generics.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>());
-                let Some(formals) = arguments.iter().map(|a| self.prog.resolve_g(a, names).ok()).collect::<Option<Vec<_>>>() else { continue };
+                let Some(mut formals) = arguments.iter().map(|a| self.prog.resolve_g(a, names).ok()).collect::<Option<Vec<_>>>() else { continue };
+                // Compare complete bounds. In R: Handler<M>
+                // with a defaulted second type parameter, the omitted
+                // argument constrains the choice of M too.
+                if self.prog.fill_trait_type_defaults(&tr, ty, &mut formals).is_err() { continue; }
                 let partial: Vec<_> = sol.iter().map(|s| s.unwrap_or(Ty::Param(crate::program::HOLE))).collect();
                 let actual: Vec<_> = formals.iter().map(|&t| self.prog.subst(t, &partial)).collect();
                 if !actual.iter().any(|&t| has_hole(self.prog, t)) {
