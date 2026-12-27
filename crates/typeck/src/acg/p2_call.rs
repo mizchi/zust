@@ -1321,6 +1321,28 @@ impl Cx<'_> {
         self.prog.overloads.get(&self.prog.names[id as usize]).is_none_or(|g| !g.iter().any(|&c| fits(c)))
     }
 
+    /// Whether id, a trait impl's method, is one of other instances of sid's type only, none of its impls of the name
+    /// fitting sid, a type with no Deref to look on through (`impl L for W<u8>` and `impl L for W<u16>` of a `W<i64>`)
+    fn trait_impl_for_other_instances_only(&self, id: u32, sid: u32) -> bool {
+        let sg = &self.prog.sigs[id as usize];
+        let Some(Ty::Struct(ss)) = sg.self_ty else { return false };
+        if sg.impl_trait.is_none() || !sg.has_self || ss == sid || self.prog.structs[sid as usize].base.is_none() {
+            return false;
+        }
+        let t = Ty::Struct(sid);
+        // (nor where an argument may be a literal's i32 or f64, `vec![1]` with `impl M for Vec<u8>` and `.. for
+        // Vec<u16>`: rustc's probe finds the method of `Vec<{integer}>`, and the error is its E0277)
+        if self.prog.has_deref(sid) || self.prog.has_param(t) || has_hole(self.prog, t) || literal_default_in(self.prog, t) {
+            return false;
+        }
+        let fits = |c: u32| {
+            let sg = &self.prog.sigs[c as usize];
+            sg.self_ty.is_none_or(|st| self.prog.match_ty(st, t, &mut vec![None; sg.generics.len().max(1)]))
+        };
+        let group = self.prog.names[id as usize].split('#').next().unwrap_or("");
+        !fits(id) && self.prog.overloads.get(group).is_none_or(|g| !g.iter().any(|&c| fits(c)))
+    }
+
     fn other_instances_only(&self, id: u32, sid: u32) -> bool {
         let t = Ty::Struct(sid);
         let sg = &self.prog.sigs[id as usize];
@@ -7894,6 +7916,14 @@ impl Cx<'_> {
             // the type derefs to (aho-corasick's `self.patterns.match_kind()`))
             let found = found.filter(|&id| !self.trait_impl_of_other_instance(id, sid, expected))
                 .map(|id| prog.inherent_overload_for(id, receiver));
+            // (a trait's method implemented only for other instances of a type with no Deref to look on through, `impl L
+            // for W<u8>` and `impl L for W<u16>` on a `W<i64>`, `(0..5i64).len()`: no method of this receiver's, rustc's
+            // E0599, not a mismatch of its self argument)
+            if self.user_code && !explicit && let Some(id) = found && self.trait_impl_for_other_instances_only(id, sid) {
+                let b = self.prog.base_of(sid);
+                let what = if self.prog.structs[b as usize].is_enum { "enum" } else { "struct" };
+                return err(SP, format!("no method named `{name}` found for {what} `{}` in the current scope (E0599)", self.prog.tn(Ty::Struct(sid))));
+            }
             // (kept for the call where the lookup passed over another impl's method of the name, whose bounds fail of
             // this instance (impl_bounds_surely_fail): pick_overload would take that one again, `impl<T: Clone> W<T>`'s
             // `get` beside `impl<T> Tr for W<T>`'s of a `W<N>`)
@@ -24981,3 +25011,13 @@ const STD_TRAIT_METHODS: &[(&str, &[&str], &[&str])] = &[
     ("BufRead", &["fill_buf", "consume", "has_data_left", "read_until", "skip_until", "read_line", "split", "lines"], &["Read"]),
     ("Seek", &["seek", "rewind", "stream_len", "stream_position", "seek_relative"], &[]),
 ];
+
+/// Whether t has an i32 or an f64 in it, the types an integer and a float literal take when nothing else decides them
+fn literal_default_in(prog: &crate::program::Program, t: Ty) -> bool {
+    match t {
+        Ty::I32 | Ty::F64 => true,
+        Ty::Ref(_, i) | Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => literal_default_in(prog, *i),
+        Ty::Struct(sid) => prog.structs[sid as usize].args.iter().any(|&a| literal_default_in(prog, a)),
+        _ => false,
+    }
+}

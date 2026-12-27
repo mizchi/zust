@@ -157,7 +157,9 @@ fn iter_chain(src: &str) -> bool {
         None
     };
     let mut i = 0;
+    let mut ranges = false;
     while let Some(k) = dots(i) {
+        ranges = true;
         let mut j = i + k + 2;
         // (`(0..v.len())`: calls inside the range's end are skipped over)
         let mut depth = 0u32;
@@ -174,6 +176,11 @@ fn iter_chain(src: &str) -> bool {
             found.push((j + 1, false));
         }
         i += k + 2;
+    }
+    // (or a method of an iterator called on a variable a `let` binds to a range, `let mut r = 0..n; r.next()`, which no
+    // `for` lowers: `for x in r.rev()` too)
+    if ranges && let_range_calls(src) {
+        return true;
     }
     for (mut j, slice_method) in found {
         // Walk the chain of `.name(..)`
@@ -3442,6 +3449,167 @@ fn range_field(src: &str) -> bool {
     })
 }
 
+/// Whether s has a `..` at its top level, outside the brackets in it, as a range has: `0..n`, `a..=b` (not `v[1..]`,
+/// `f(a..b)` or `S { ..d }`; nor one after a quote, which may be in a string)
+fn top_level_range(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut depth = 0i32;
+    for k in 0..b.len().saturating_sub(1) {
+        match b[k] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b'"' | b'\'' => return false,
+            b'.' if depth == 0 && b[k + 1] == b'.' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the text calls `len` of a range written in parentheses, `(0..n).len()`, or of a variable a `let` binds to
+/// one, `let r = 0..n; r.len()` (adapters: of an adapter of one instead, `(0..n).map(f).len()`), as std's
+/// ExactSizeIterator of the integer ranges gives it
+fn range_len_call(src: &str, adapters: bool) -> bool {
+    let b = src.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let bound = let_range_names(src);
+    crate::lexer::match_indices_mm(src, ".len()").any(|(i, _)| {
+        let mut end = i;
+        let mut chained = false;
+        // (back along the receiver's method calls, to what the first is called on)
+        for _ in 0..8 {
+            while end > 0 && b[end - 1].is_ascii_whitespace() {
+                end -= 1;
+            }
+            if end == 0 {
+                return false;
+            }
+            if ident(b[end - 1]) {
+                // (a variable: one a `let` binds to a range, not a field, `self.r`)
+                let n = src[..end].bytes().rev().take_while(|&c| ident(c)).count();
+                return chained == adapters && (end == n || b[end - n - 1] != b'.') && bound.contains(&&src[end - n..end]);
+            }
+            if b[end - 1] != b')' {
+                return false;
+            }
+            let Some(open) = open_paren_of(b, end - 1) else { return false };
+            let n = src[..open].bytes().rev().take_while(|&c| ident(c)).count();
+            if n == 0 {
+                return chained == adapters && top_level_range(&src[open + 1..end - 1]);
+            }
+            // (a method's call: on to its receiver; not a function's, `f(a..b)`)
+            let mut dot = open - n;
+            while dot > 0 && b[dot - 1].is_ascii_whitespace() {
+                dot -= 1;
+            }
+            if dot == 0 || b[dot - 1] != b'.' {
+                return false;
+            }
+            end = dot - 1;
+            chained = true;
+        }
+        false
+    })
+}
+
+/// The names a `let` binds to a range in src: `let r = 0..n;`, `let mut r = a..=b;`, `let r: Range<u8> = (1..4);`
+fn let_range_names(src: &str) -> Vec<&str> {
+    let b = src.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let mut bound: Vec<&str> = vec![];
+    for (i, _) in crate::lexer::match_indices_mm(src, "let ") {
+        if i > 0 && ident(b[i - 1]) {
+            continue;
+        }
+        let r = src[i + 4..].trim_start();
+        let r = r.strip_prefix("mut ").map_or(r, str::trim_start);
+        let n = r.bytes().take_while(|&c| ident(c)).count();
+        let (name, rest) = r.split_at(n);
+        let statement = rest.split(';').next().unwrap_or(rest);
+        // (past a type written with it, one with no `=` of its own)
+        let rest = match statement.trim_start().strip_prefix(':') {
+            Some(ty) => ty.find('=').map_or("", |e| &ty[e..]),
+            None => statement.trim_start(),
+        };
+        let Some(mut init) = rest.strip_prefix('=').filter(|init| n > 0 && !init.starts_with(['=', '>'])).map(str::trim) else {
+            continue;
+        };
+        // (a range in parentheses, `(0..n)`)
+        while init.starts_with('(') && init.ends_with(')') && open_paren_of(init.as_bytes(), init.len() - 1) == Some(0) {
+            init = init[1..init.len() - 1].trim();
+        }
+        if top_level_range(init) {
+            bound.push(name);
+        }
+    }
+    bound
+}
+
+/// Whether src calls a method other than a range's own on a variable a `let` binds to a range (`let mut r = 0..n;
+/// r.next()`), one of Iterator's
+fn let_range_calls(src: &str) -> bool {
+    let b = src.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let_range_names(src).into_iter().any(|name| {
+        crate::lexer::match_indices_mm(src, name).any(|(at, _)| {
+            let end = at + name.len();
+            if at > 0 && (ident(b[at - 1]) || b[at - 1] == b'.') || b.get(end).is_some_and(|&c| ident(c)) {
+                return false;
+            }
+            let Some(m) = src[end..].trim_start().strip_prefix('.').map(str::trim_start) else { return false };
+            let m = &m[..m.bytes().take_while(|&c| ident(c)).count()];
+            !m.is_empty() && !m.starts_with(|c: char| c.is_ascii_digit())
+                && !matches!(m, "start" | "end" | "contains" | "is_empty" | "len" | "clone" | "start_bound" | "end_bound")
+        })
+    })
+}
+
+/// The adapters and slice iterators with std's ExactSizeIterator whose `len()` adapter_len_call looks for
+const ADAPTER_LEN: [&str; 15] = [
+    "map", "cloned", "copied", "rev", "take", "enumerate", "fuse", "inspect", "skip", "step_by", "chunks", "chunks_exact",
+    "chunks_mut", "windows", "rchunks",
+];
+
+/// Whether src takes the `len()` of what one of ADAPTER_LEN makes, `v.iter().skip(1).len()`, `v.chunks(2).len()` (with
+/// skip: of Skip, StepBy, Inspect or Fuse, `__more_esi`'s)
+fn adapter_len_call(src: &str, more: bool) -> bool {
+    let b = src.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    crate::lexer::match_indices_mm(src, ".len()").any(|(i, _)| {
+        let end = src[..i].trim_end().len();
+        if end == 0 || b[end - 1] != b')' {
+            return false;
+        }
+        let Some(open) = open_paren_of(b, end - 1) else { return false };
+        let head = src[..open].trim_end();
+        let n = head.bytes().rev().take_while(|&c| ident(c)).count();
+        let name = &head[head.len() - n..];
+        head[..head.len() - n].trim_end().ends_with('.')
+            && if more { matches!(name, "skip" | "step_by" | "inspect" | "fuse") } else { ADAPTER_LEN.contains(&name) }
+    })
+}
+
+/// The `(` that the `)` at close closes, within 4096 bytes back
+fn open_paren_of(b: &[u8], close: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let low = close.saturating_sub(4096);
+    let mut k = close + 1;
+    while k > low {
+        k -= 1;
+        match b[k] {
+            b')' => depth += 1,
+            b'(' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Whether the program names an Rc / Arc of text or a slice, including the Path and OsStr aliases of str.
 fn rc_of_unsized(sc: &mut PreludeScan, src: &str) -> bool {
     if ["Rc<str", "Rc<[", "Arc<str", "Arc<[", "Rc::<str", "Rc::<[", "Arc::<str", "Arc::<["].iter().any(|p| sc.has(p)) {
@@ -5842,15 +6010,23 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("len") && sc.has(".len()") {
         if sc.has("Range<") || ["escape_debug", "escape_default", "escape_unicode"].iter().any(|n| need.contains(n)) {
             need.insert("ExactSizeIterator");
-        } else if sc.any_pre("range_field", &[".start", ".end"], &range_field) {
+        } else if sc.any_pre("range_adapter_len", &[".len()"], &|s: &str| range_len_call(s, true)) {
+            // (of an adapter of a range written in parentheses, `(0..n).map(f).len()`: the adapter's too)
+            need.insert("ExactSizeIterator");
+        } else if sc.any_pre("range_field", &[".start", ".end"], &range_field)
+            || sc.any_pre("range_len_call", &[".len()"], &|s: &str| range_len_call(s, false))
+        {
             // (of a range the program never writes the type of, `let (bounds, ..) = (1..n, ..);` then `bounds.len()`
-            // (uuid): its fields read, `bounds.start`, are the sign of one held in a variable. The ranges' impls alone)
+            // (uuid): its fields read, `bounds.start`, are the sign of one held in a variable; or one written in
+            // parentheses, `(0..n).len()`, or that a `let` binds, `let r = 0..n; r.len()`. The ranges' impls alone)
             need.insert("__range_len");
             range_len = true;
         }
     }
     // Select the trait for implicit `len` calls on iterator adapters without also selecting range impls.
-    let adapter_len = need.contains("len") && ["zip", "Zip", "peekable", "Peekable"].iter().any(|n| need.contains(n));
+    // (and of another adapter's or a slice's chunks', `v.iter().map(f).len()`, `v.chunks(2).len()`)
+    let adapter_len = need.contains("len") && (["zip", "Zip", "peekable", "Peekable"].iter().any(|n| need.contains(n))
+        || ADAPTER_LEN.iter().any(|n| need.contains(n)) && sc.any_pre("adapter_len_call", &[".len()"], &|s: &str| adapter_len_call(s, false)));
     let adapter_len_only = (btree_into_len || adapter_len) && !need.contains("ExactSizeIterator");
     if adapter_len_only {
         need.insert("ExactSizeIterator");
@@ -6458,7 +6634,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if adapter_back {
         need.insert("__adapter_back");
     }
-    if sc.has("ExactSizeIterator") && sc.crate_may_have("ExactSizeIterator") || ESI_LEN.iter().any(|t| sc.has_crate(t)) || adapter_back {
+    if sc.has("ExactSizeIterator") && sc.crate_may_have("ExactSizeIterator") || ESI_LEN.iter().any(|t| sc.has_crate(t)) || adapter_back
+        || need.contains("len") && ["skip", "step_by", "inspect", "fuse"].iter().any(|n| need.contains(n))
+            && sc.any_pre("adapter_more_len_call", &[".len()"], &|s: &str| adapter_len_call(s, true))
+    {
         need.insert("__more_esi");
     }
     // (an io::ErrorKind's Display, `__errorkind_display`: for a program whose own text names ErrorKind or an error's kind)

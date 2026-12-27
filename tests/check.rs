@@ -24964,3 +24964,50 @@ fn main() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), "2 103 3 2 2 2 2 [0, 97, 98] [97, 98] 12\n");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A range's iterator methods called on a variable a `let` binds it to (`let r = 0..5; r.collect()`, `r.next()`), the
+/// `len()` of a range in parentheses and of the adapters and slice iterators std gives ExactSizeIterator
+/// (`v.iter().skip(1).len()`, `v.chunks(2).len()`), in a program with no other iterator to bring the impls: each is
+/// checked alone, as the prelude is selected for it. A trait's method of other instances only (`(0..5i64).len()`, of
+/// the integer ranges' ExactSizeIterator; `impl L for W<u8>` on a `W<i64>`) is rustc's E0599, not a mismatch
+#[test]
+fn range_and_adapter_methods_without_other_iterators() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-range-methods-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (body, out)) in [
+        ("let r = 0..5; let v: Vec<i32> = r.collect(); println!(\"{:?}\", v);", "[0, 1, 2, 3, 4]"),
+        ("let mut r = 2..9usize; r.next(); println!(\"{} {}\", r.len(), r.sum::<usize>());", "6 33"),
+        ("let r = 1..=4; println!(\"{}\", r.product::<i32>());", "24"),
+        ("let r = 0..4; let mut s = 0; for (i, x) in r.enumerate() { s += i as i32 * x; } println!(\"{}\", s);", "14"),
+        ("println!(\"{} {}\", (0..5).len(), (0..5isize).step_by(2).len());", "5 3"),
+        ("let v = vec![1, 2, 3]; println!(\"{} {} {} {}\", v.iter().skip(1).len(), v.iter().map(|x| x + 1).len(), v.chunks(2).len(), v.iter().take(2).len());", "2 3 2 2"),
+        ("let s = \"abc\"; println!(\"{}\", s.bytes().skip(1).len());", "2"),
+        ("let r = (0..4); println!(\"{}\", r.len());", "4"),
+    ].into_iter().enumerate() {
+        let source = format!("fn main() {{\n    {body}\n}}\n");
+        let errors = check(&source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("m{i}.rs")), dir.join(format!("m{i}")));
+        std::fs::write(&src, &source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), format!("{out}\n"), "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    for (bad, line, method) in [("fn main() {\n    let n = (0..5i64).len();\n    println!(\"{}\", n);\n}\n", 2, "len"), (r#"struct W<T>(T);
+trait L { fn l(&self) -> usize; }
+impl L for W<u8> { fn l(&self) -> usize { 1 } }
+impl L for W<u16> { fn l(&self) -> usize { 2 } }
+fn main() {
+    let w = W(5i64);
+    let n = w.l();
+    println!("{}", n);
+}
+"#, 7, "l")] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line && errors[0].msg.contains(&format!("no method named `{method}`")), "{bad}\n{errors:?}");
+    }
+}

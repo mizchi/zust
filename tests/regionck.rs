@@ -25024,7 +25024,7 @@ fn part228_method_calls_that_no_impl_or_inherent_method_fits() {
         // (g1 p13)
         ("trait M { fn m(&self) -> u32; }\nimpl M for [u8] { fn m(&self) -> u32 { 1 } }\nfn run() { let a = [1u32, 2]; println!(\"{}\", a.m()); }\n", Some((3, "mismatched types: expected `&[u8]`, found `&[u32]`")), Some((3, "mismatched types: expected `&[u8]`, found `&[u32]`"))),
         // (g1 p14)
-        ("trait M { fn m(&self) -> u32; }\nimpl M for Option<u8> { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", Some(1u32).m()); }\n", Some((3, "mismatched types: expected `&Option<u8>`, found `&Option<u32>`")), Some((3, "mismatched types: expected `&Option<u8>`, found `&Option<u32>`"))),
+        ("trait M { fn m(&self) -> u32; }\nimpl M for Option<u8> { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", Some(1u32).m()); }\n", Some((3, "no method named `m` found for enum `Option<u32>`")), Some((3, "no method named `m` found for enum `Option<u32>`"))),
         // (g1 p15)
         ("trait M { fn m(&self) -> u32; }\nimpl M for u8 { fn m(&self) -> u32 { 1 } }\nfn run() { println!(\"{}\", 3i64.m()); }\n", Some((3, "no method `m` on type `i64`")), Some((3, "no method `m` on type `i64`"))),
         // (g1 p16)
