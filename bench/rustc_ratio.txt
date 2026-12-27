@@ -4,153 +4,153 @@
 # goes down. Lower one only on purpose, in a pull request that says why. The floors hold in the `env` they were
 # measured in: in another one nothing is checked, and the next run on main sets them anew.
 # metric	floor (rustc / zustc)	commit measured
-env	rustc 1.101.0 (4fe83d837 2026-12-22) | 4 CPUs INTEL(R) XEON(R) PLATINUM 8573C
-base64 add-fn	4.89	26990e63
-base64 app	3.07	26990e63
-base64 body	6.11	26990e63
-base64 check	3.88	26990e63
-base64 cold	2.25	26990e63
-base64 comment	7.50	26990e63
-base64 error	3.85	26990e63
-base64 field	4.07	26990e63
-base64 fix	24.85	26990e63
-base64 generic	4.58	26990e63
-base64 no-op	1.27	26990e63
-base64 revert	3.67	26990e63
-base64 sig	5.22	26990e63
-base64 test	5.62	26990e63
-deps app-body	4.23	26990e63
-deps cold	1.32	26990e63
-deps low-body	26.30	26990e63
-deps low-sig	7.86	26990e63
-deps noop	3.20	26990e63
-gen1000 cold	8.25	26990e63
-gen1000 disk	35.30	26990e63
-gen1000 edit	25.80	26990e63
-gen1000 no-op	12.10	26990e63
-gen1000 peak RSS	3.96	26990e63
-hashbrown add-fn	3.05	26990e63
-hashbrown app	7.20	26990e63
-hashbrown body	4.28	26990e63
-hashbrown check	2.70	26990e63
-hashbrown cold	1.32	26990e63
-hashbrown comment	4.52	26990e63
-hashbrown error	2.78	26990e63
-hashbrown field	4.33	26990e63
-hashbrown fix	16.93	26990e63
-hashbrown generic	2.87	26990e63
-hashbrown no-op	1.35	26990e63
-hashbrown revert	2.45	26990e63
-hashbrown sig	2.46	26990e63
-hashbrown test	3.58	26990e63
-rand add-fn	2.78	26990e63
-rand app	4.27	26990e63
-rand body	3.87	26990e63
-rand check	2.84	26990e63
-rand cold	0.86	26990e63
-rand comment	4.65	26990e63
-rand error	2.77	26990e63
-rand field	3.41	26990e63
-rand fix	17.06	26990e63
-rand generic	2.62	26990e63
-rand no-op	1.54	26990e63
-rand revert	2.54	26990e63
-rand sig	2.34	26990e63
-rand test	3.89	26990e63
-rw async check	6.11	26990e63
-rw async check-build	8.94	26990e63
-rw async check-field	1.94	26990e63
-rw async cold	0.81	26990e63
-rw async edit-app	7.48	26990e63
-rw async edit-field	2.14	26990e63
-rw async edit-type	12.90	26990e63
-rw async error	4.36	26990e63
-rw async fix	26.21	26990e63
-rw async no-op	1.83	26990e63
-rw async test	1.10	26990e63
-rw derive build-after-test	1.59	26990e63
-rw derive check	28.99	26990e63
-rw derive check-build	28.56	26990e63
-rw derive check-field	2.85	26990e63
-rw derive cold	0.83	26990e63
-rw derive derive-add	1.16	26990e63
-rw derive edit-app	13.53	26990e63
-rw derive edit-field	3.19	26990e63
-rw derive edit-type	22.35	26990e63
-rw derive error	19.77	26990e63
-rw derive feature-off	1.56	26990e63
-rw derive feature-on	1.61	26990e63
-rw derive fix	78.20	26990e63
-rw derive no-op	1.57	26990e63
-rw derive test	2.48	26990e63
-rw derive test-after-build	1.68	26990e63
-rw errors check	7.18	26990e63
-rw errors check-build	7.30	26990e63
-rw errors check-field	1.31	26990e63
-rw errors cold	1.00	26990e63
-rw errors edit-app	11.09	26990e63
-rw errors edit-field	3.18	26990e63
-rw errors edit-type	11.48	26990e63
-rw errors error	7.44	26990e63
-rw errors fix	21.84	26990e63
-rw errors no-op	1.50	26990e63
-rw errors test	3.80	26990e63
-rw service build-after-test	2.47	26990e63
-rw service check	7.63	26990e63
-rw service check-build	17.19	26990e63
-rw service check-field	1.27	26990e63
-rw service check-mod	7.52	26990e63
-rw service cold	0.77	26990e63
-rw service derive-add	1.17	26990e63
-rw service edit-app	2.19	26990e63
-rw service edit-field	1.37	26990e63
-rw service edit-mod	1.21	26990e63
-rw service edit-type	7.19	26990e63
-rw service error	5.57	26990e63
-rw service error-mod	5.69	26990e63
-rw service feature-off	2.58	26990e63
-rw service feature-on	2.57	26990e63
-rw service fix	21.42	26990e63
-rw service fix-mod	21.86	26990e63
-rw service no-op	2.49	26990e63
-rw service rename	1.29	26990e63
-rw service test	2.41	26990e63
-rw service test-after-build	2.36	26990e63
-rw workspace build-after-test	2.48	26990e63
-rw workspace build-all	1.74	26990e63
-rw workspace build-lib	1.93	26990e63
-rw workspace check	3.55	26990e63
-rw workspace check-build	8.00	26990e63
-rw workspace check-field	1.12	26990e63
-rw workspace check-mod	8.08	26990e63
-rw workspace cold	0.84	26990e63
-rw workspace derive-add	1.68	26990e63
-rw workspace edit-app	1.96	26990e63
-rw workspace edit-field	1.17	26990e63
-rw workspace edit-mod	2.54	26990e63
-rw workspace edit-pm	4.34	26990e63
-rw workspace edit-type	1.94	26990e63
-rw workspace error	2.66	26990e63
-rw workspace error-mod	1.65	26990e63
-rw workspace feature-off	2.45	26990e63
-rw workspace feature-on	2.47	26990e63
-rw workspace fix	16.85	26990e63
-rw workspace fix-mod	13.45	26990e63
-rw workspace no-op	2.52	26990e63
-rw workspace rename	1.12	26990e63
-rw workspace test	1.97	26990e63
-rw workspace test-after-build	2.25	26990e63
-syn add-fn	4.04	26990e63
-syn app	3.25	26990e63
-syn body	5.62	26990e63
-syn check	3.24	26990e63
-syn cold	1.00	26990e63
-syn comment	5.79	26990e63
-syn error	3.52	26990e63
-syn field	5.65	26990e63
-syn fix	45.94	26990e63
-syn generic	4.24	26990e63
-syn no-op	1.45	26990e63
-syn revert	3.51	26990e63
-syn sig	3.58	26990e63
-syn test	5.46	26990e63
+env	rustc 1.101.0 (4fe83d837 2026-12-22) | 4 CPUs AMD EPYC 9V45 96-Core Processor
+base64 add-fn	5.92	0b414734
+base64 app	3.64	0b414734
+base64 body	6.67	0b414734
+base64 check	4.35	0b414734
+base64 cold	2.33	0b414734
+base64 comment	7.77	0b414734
+base64 error	4.04	0b414734
+base64 field	4.31	0b414734
+base64 fix	18.41	0b414734
+base64 generic	5.21	0b414734
+base64 no-op	1.08	0b414734
+base64 revert	4.28	0b414734
+base64 sig	5.67	0b414734
+base64 test	5.53	0b414734
+deps app-body	4.04	0b414734
+deps cold	1.41	0b414734
+deps low-body	22.71	0b414734
+deps low-sig	7.54	0b414734
+deps noop	2.88	0b414734
+gen1000 cold	8.09	0b414734
+gen1000 disk	35.30	0b414734
+gen1000 edit	19.83	0b414734
+gen1000 no-op	9.61	0b414734
+gen1000 peak RSS	3.96	0b414734
+hashbrown add-fn	3.42	0b414734
+hashbrown app	6.96	0b414734
+hashbrown body	4.81	0b414734
+hashbrown check	3.27	0b414734
+hashbrown cold	1.45	0b414734
+hashbrown comment	5.49	0b414734
+hashbrown error	3.22	0b414734
+hashbrown field	4.95	0b414734
+hashbrown fix	19.11	0b414734
+hashbrown generic	3.50	0b414734
+hashbrown no-op	1.17	0b414734
+hashbrown revert	2.90	0b414734
+hashbrown sig	2.42	0b414734
+hashbrown test	4.08	0b414734
+rand add-fn	3.29	0b414734
+rand app	4.43	0b414734
+rand body	4.82	0b414734
+rand check	3.28	0b414734
+rand cold	0.97	0b414734
+rand comment	5.67	0b414734
+rand error	3.39	0b414734
+rand field	3.97	0b414734
+rand fix	17.84	0b414734
+rand generic	2.95	0b414734
+rand no-op	1.24	0b414734
+rand revert	2.88	0b414734
+rand sig	2.55	0b414734
+rand test	4.54	0b414734
+rw async check	6.91	0b414734
+rw async check-build	7.14	0b414734
+rw async check-field	2.35	0b414734
+rw async cold	1.00	0b414734
+rw async edit-app	8.69	0b414734
+rw async edit-field	2.35	0b414734
+rw async edit-type	14.43	0b414734
+rw async error	5.01	0b414734
+rw async fix	27.16	0b414734
+rw async no-op	1.60	0b414734
+rw async test	1.19	0b414734
+rw derive build-after-test	1.45	0b414734
+rw derive check	21.31	0b414734
+rw derive check-build	21.18	0b414734
+rw derive check-field	3.59	0b414734
+rw derive cold	0.92	0b414734
+rw derive derive-add	1.27	0b414734
+rw derive edit-app	14.93	0b414734
+rw derive edit-field	3.18	0b414734
+rw derive edit-type	23.32	0b414734
+rw derive error	21.60	0b414734
+rw derive feature-off	1.42	0b414734
+rw derive feature-on	1.43	0b414734
+rw derive fix	57.48	0b414734
+rw derive no-op	1.43	0b414734
+rw derive test	2.50	0b414734
+rw derive test-after-build	1.54	0b414734
+rw errors check	5.73	0b414734
+rw errors check-build	5.51	0b414734
+rw errors check-field	1.48	0b414734
+rw errors cold	1.12	0b414734
+rw errors edit-app	10.36	0b414734
+rw errors edit-field	3.47	0b414734
+rw errors edit-type	10.80	0b414734
+rw errors error	5.98	0b414734
+rw errors fix	16.99	0b414734
+rw errors no-op	1.29	0b414734
+rw errors test	3.83	0b414734
+rw service build-after-test	2.00	0b414734
+rw service check	8.27	0b414734
+rw service check-build	12.97	0b414734
+rw service check-field	1.60	0b414734
+rw service check-mod	15.46	0b414734
+rw service cold	0.86	0b414734
+rw service derive-add	1.26	0b414734
+rw service edit-app	7.52	0b414734
+rw service edit-field	1.60	0b414734
+rw service edit-mod	1.54	0b414734
+rw service edit-type	8.15	0b414734
+rw service error	6.64	0b414734
+rw service error-mod	6.47	0b414734
+rw service feature-off	2.04	0b414734
+rw service feature-on	2.08	0b414734
+rw service fix	22.38	0b414734
+rw service fix-mod	22.89	0b414734
+rw service no-op	2.15	0b414734
+rw service rename	1.39	0b414734
+rw service test	2.49	0b414734
+rw service test-after-build	2.03	0b414734
+rw workspace build-after-test	2.13	0b414734
+rw workspace build-all	2.08	0b414734
+rw workspace build-lib	2.24	0b414734
+rw workspace check	3.87	0b414734
+rw workspace check-build	6.48	0b414734
+rw workspace check-field	0.96	0b414734
+rw workspace check-mod	8.57	0b414734
+rw workspace cold	0.87	0b414734
+rw workspace derive-add	2.04	0b414734
+rw workspace edit-app	5.83	0b414734
+rw workspace edit-field	1.25	0b414734
+rw workspace edit-mod	3.04	0b414734
+rw workspace edit-pm	2.79	0b414734
+rw workspace edit-type	2.08	0b414734
+rw workspace error	3.18	0b414734
+rw workspace error-mod	1.98	0b414734
+rw workspace feature-off	2.12	0b414734
+rw workspace feature-on	2.11	0b414734
+rw workspace fix	16.48	0b414734
+rw workspace fix-mod	17.31	0b414734
+rw workspace no-op	1.99	0b414734
+rw workspace rename	1.27	0b414734
+rw workspace test	2.08	0b414734
+rw workspace test-after-build	1.96	0b414734
+syn add-fn	4.87	0b414734
+syn app	3.27	0b414734
+syn body	6.61	0b414734
+syn check	4.22	0b414734
+syn cold	1.12	0b414734
+syn comment	7.06	0b414734
+syn error	4.33	0b414734
+syn field	6.71	0b414734
+syn fix	59.76	0b414734
+syn generic	4.83	0b414734
+syn no-op	1.24	0b414734
+syn revert	4.09	0b414734
+syn sig	4.26	0b414734
+syn test	6.67	0b414734
