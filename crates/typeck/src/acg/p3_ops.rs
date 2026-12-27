@@ -2929,10 +2929,16 @@ impl Cx<'_> {
         // (raw pointers to one type, `*mut T` in one arm and `*const T` in another: both `*const T`, as rustc's
         // coercion to the arms' common type (allocator-api2's `if .. { begin.cast::<u8>().wrapping_add(n).cast() } else
         // { begin.add(n) as *const T }`). The same pointer value either way)
+        // (and references, `&mut T` in one arm and `&T` in another, in either order: both `&T`, the `&mut` ones
+        // reborrowed as shared (rav1e's `if .. { ac_q(..) } else { [].as_slice() }` of a `&mut [i16]` and a `&[i16]`))
         let t = match (*result_ty, t) {
             (Some(Ty::Ptr(rm, ri)), Ty::Ptr(m, i)) if ri == i && rm != m => {
                 *result_ty = Some(Ty::Ptr(false, ri));
                 Ty::Ptr(false, i)
+            }
+            (Some(Ty::Ref(rm, ri)), Ty::Ref(m, i)) if ri == i && rm != m => {
+                *result_ty = Some(Ty::Ref(false, ri));
+                Ty::Ref(false, i)
             }
             (Some(Ty::Fn(previous)), Ty::Fn(current)) if previous.coerces_to(current) => {
                 *result_ty = Some(t);

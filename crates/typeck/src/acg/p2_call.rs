@@ -5262,8 +5262,16 @@ impl Cx<'_> {
             let of_vec = if method == "as_mut" && !array { self.as_mut_of_vec(recv, expected) } else { None };
             if array || matches!(of_vec, Some((true, _))) {
                 let ix = Expr::Index(Box::new(paren(recv.clone())), Box::new(full_range()), crate::parse::Span::default());
-                let e = Expr::Ref(method != "as_slice", Box::new(ix));
-                return self.expr(&e, expected);
+                let e = self.keep_expr(Expr::Ref(method != "as_slice", Box::new(ix)));
+                // (with what inference recorded of the receiver: the empty array of `[].as_slice()`, its element the
+                // other arm's of an `if`)
+                if let Expr::Ref(_, ix) = e
+                    && let Expr::Index(r, _, _) = &**ix
+                    && let Expr::Paren(r) = &**r
+                {
+                    self.copy_lets(recv, r);
+                }
+                return self.expr(e, expected);
             }
             if of_vec.is_some() {
                 // (`&mut *v` through the receiver's references: `&mut **r` of an `r: &mut Vec<T>`)

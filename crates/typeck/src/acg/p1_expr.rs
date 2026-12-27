@@ -4911,7 +4911,14 @@ impl Cx<'_> {
         if let (Expr::Index(b, ix, _), Some(Ty::Ref(_, Ty::Slice(_)))) = (strip_paren(rexpr), expected) {
             if matches!(strip_paren(b), Expr::Array(xs) if xs.is_empty()) && matches!(&**ix, Expr::Range(None, None, false)) {
                 let ne: &Expr = self.keep_expr(Expr::Ref(m, b.clone()));
-                return self.expr(ne, expected);
+                // (a slice, as the index gives, not the array's reference that the expected slice coerces: of a shared
+                // `&[][..]` where a `&mut [T]` is expected too, rav1e's `if .. { luma_ac(..) } else { [].as_slice() }`
+                // with the `&mut [i16]` arm first, which the arms' join makes a `&[i16]`)
+                let (v, t) = self.expr(ne, expected)?;
+                if let (Some(v), Ty::Ref(r, Ty::Array(el, n))) = (v, t) {
+                    return Ok((Some(self.make_fat(v, *n as i64)), Ty::Ref(r, intern(Ty::Slice(*el)))));
+                }
+                return Ok((v, t));
             }
         }
         // `&a[lo..hi]` → slice (fat pointer)
