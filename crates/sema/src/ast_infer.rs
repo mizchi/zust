@@ -4155,7 +4155,7 @@ impl Inf<'_> {
                             call = Some(x);
                         }
                         if matches!(call, Some(Expr::MethodCall(_, m, tf, _, _))
-                            if m == "collect" && (ann.is_some() || !tf.is_empty()))
+                            if matches!(m.as_str(), "collect" | "unzip") && (ann.is_some() || !tf.is_empty()))
                         {
                             self.s.ready_collects();
                         }
@@ -13269,7 +13269,9 @@ impl Inf<'_> {
                     // (the collection's elements from the item, as at the other `collect`s: `i.collect::<Vec<_>>()`
                     // of `I: Iterator`, a `Vec<I::Item>`; std's `collect` only, not a method of that name of a trait
                     // of the program's, whose result need not hold the receiver's items)
-                    if n == "collect" && self.prog.item_of[d as usize].is_none_or(|item| item >= self.prog.prelude_from) {
+                    if (n == "collect" || (n == "unzip" && self.prog.names[d as usize] == "Iterator::unzip"))
+                        && self.prog.item_of[d as usize].is_none_or(|item| item >= self.prog.prelude_from)
+                    {
                         self.s.queue_collect(rv, result, !tf.is_empty());
                     }
                     return result;
@@ -13650,26 +13652,13 @@ impl Inf<'_> {
         // An Iterator override still collects Self::Item. Bind it before
         // a later coercion (for example passing &String to &str) can
         // change the inferred element type of collect::<Vec<_>>().
-        if n == "collect"
+        // An unzip into (X, Y) gives each collection the corresponding
+        // half of the item, as collect::<(X, Y)>() does.
+        if (n == "collect" || (n == "unzip" && callee.is_some_and(|id| self.prog.names[id as usize] == "Iterator::unzip")))
             && callee.is_none_or(|id| self.prog.item_of[id as usize].is_none_or(|item| item >= self.prog.prelude_from)
                 || self.prog.sigs[id as usize].impl_trait.as_deref() == Some("Iterator") && !self.prog.user_traits.contains("Iterator"))
         {
             self.s.queue_collect(rv, r, !tf.is_empty());
-        }
-        // (`it.unzip()`: the two Vecs of the halves of its Item, `(usize, &str)` into `(Vec<usize>, Vec<&str>)`, as
-        // rustc's `Extend` impls give them; the prelude's `unzip<A, B>` does not say so, and a use that coerces an
-        // element (`classify(g)` of a `&&str` as a `&str`) then decided it (convert_case's split))
-        if n == "unzip" && args.is_empty() && self.prog.struct_index.contains_key("Vec") {
-            if let Some(item) = self.assoc_var(rv, "Item") {
-                let (a, b) = (self.var(), self.var());
-                let tb = self.prog.tuple_base(2);
-                let pair = self.adt(tb, vec![a, b]);
-                self.unify(item, pair);
-                let vb = self.prog.struct_index["Vec"];
-                let (va, vb2) = (self.adt(vb, vec![a]), self.adt(vb, vec![b]));
-                let res = self.adt(tb, vec![va, vb2]);
-                self.unify(r, res);
-            }
         }
         // (`it.partition(f)`: the prelude's `(Vec<__VecElem>, Vec<__VecElem>)`, whose element the item gives as std's
         // Extend impls do, at the `let` of the call or at the end (Solver::partition_into))
