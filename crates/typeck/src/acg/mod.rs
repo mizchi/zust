@@ -2277,6 +2277,15 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         }
         Some((aggregate, sret))
     } else { None };
+    // We need the entry checkpoint before lowering any body or inlined
+    // code, but only know at the end if it could have linked a cleanup.
+    if let Some(head) = cx.cleanup_head
+        && let Some(push) = prog.index.get("__exr_cleanup_push")
+        && !cx.frefs.contains_key(push)
+    {
+        let restore = prog.index.get("__exr_cleanup_restore").and_then(|id| cx.frefs.get(id)).copied();
+        cx.b.remove_empty_cleanup_scope(head, restore);
+    }
     let b = cx.b;
     Ok((Compiled { naked: None, va_start, rec: b.m, late, datas, data_relocs, data_syms, vtables, infos, loc_used, loc_trap, line_base }, requested))
 }
@@ -10086,6 +10095,34 @@ fn dyn_call_result(prog: &crate::program::Program, t: Ty, bindings: &[(&str, &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unused_cleanup_checkpoint_preserves_other_calls_and_edit_sites() {
+        use crate::ir::Op;
+        let mut b = clif::FunctionBuilder::new(&Signature::default());
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        let save = b.import_function("head", vec![PTR]);
+        let restore = b.import_function("restore", vec![]);
+        let ins = b.ins().call(save, &[]);
+        let head = b.inst_results(ins)[0];
+        let ins = b.ins().call(save, &[]);
+        let nested = b.inst_results(ins)[0];
+        b.ins().call(restore, &[nested]);
+        b.ins().call(restore, &[head]);
+        let site = b.m.ops.len();
+        let literal = b.ins().iconst(PTR, 17);
+        b.m.literals.push((site, 4, 5));
+        b.m.literals.push((usize::MAX, 7, 8));
+        b.remove_empty_cleanup_scope(head, Some(restore));
+
+        assert_eq!(b.m.ops.len(), b.m.res.len());
+        assert_eq!(b.m.ops.iter().filter(|op| matches!(op, Op::Call(..))).count(), 2);
+        assert!(b.m.ops.iter().any(|op| matches!(op, Op::Call(_, args, _) if args.as_slice() == [nested])));
+        assert_eq!(b.m.literals, [(site - 1, 4, 5), (usize::MAX, 7, 8)]);
+        assert!(matches!(b.m.ops[site - 1], Op::Iconst(_, 17)));
+        assert_eq!(b.m.res[site - 1], [literal.0]);
+    }
 
     #[test]
     fn reloc_kinds_are_the_table() {

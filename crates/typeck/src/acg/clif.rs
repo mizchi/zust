@@ -221,6 +221,42 @@ impl FunctionBuilder {
         self.funcs.push((r, name.to_string(), rets));
         FuncRef(self.funcs.len() as u32 - 1)
     }
+    /// Without a push the thread's cleanup list is already balanced on
+    /// every normal return. Preserve value numbers for all backends, and
+    /// remove only restores using the function's own entry checkpoint.
+    pub(super) fn remove_empty_cleanup_scope(&mut self, head: Value, restore: Option<FuncRef>) {
+        use crate::ir::Op;
+        let restore = restore.map(|f| self.funcs[f.0 as usize].0);
+        let m = &mut self.m;
+        let mut removed = Vec::new();
+        let mut next = 0;
+        for i in 0..m.ops.len() {
+            if let Op::Call(f, args, _) = &m.ops[i] {
+                if Some(*f) == restore && args.as_slice() == [head] {
+                    debug_assert!(m.res[i].is_empty());
+                    if !m.literals.is_empty() { removed.push(i); }
+                    continue;
+                }
+                if m.res[i].as_slice() == [head.0] {
+                    m.ops[i] = Op::Iconst(super::PTR, 0);
+                }
+            }
+            if i != next {
+                m.ops.swap(i, next);
+                m.res.swap(i, next);
+            }
+            next += 1;
+        }
+        m.ops.truncate(next);
+        m.res.truncate(next);
+        // Integer edit sites are indexed by operation, not result.
+        for (op, _, _) in &mut m.literals {
+            if *op != usize::MAX {
+                *op -= removed.partition_point(|&i| i < *op);
+            }
+        }
+    }
+
     pub fn import_signature(&mut self, s: Signature) -> SigRef {
         self.sigs.push(s.returns.iter().map(|p| p.value_type).collect());
         SigRef(self.sigs.len() as u32 - 1)
