@@ -5599,7 +5599,7 @@ impl Program {
                     && let [receiver, arguments @ ..] = sig.params.as_slice()
                     && (receiver == owner || matches!(receiver, TySyn::Ref(false, ty) if ty.as_ref() == owner))
                     && ps.len() == sig.params.len()
-                    && (matches!(sig.ret, TySyn::Named(_))
+                    && (matches!(sig.ret, TySyn::Named(_) | TySyn::Prim(Ty::Bool))
                         || arguments.is_empty() && matches!(sig.ret, TySyn::Prim(_) | TySyn::Tuple(_)))
                 {
                     p.early_record_methods.insert(n.clone(), EarlyRecordMethodSignature {
@@ -10201,6 +10201,23 @@ impl Program {
             found = Some(*e);
         }
         found
+    }
+
+    /// The self type of the one impl of a trait object's trait for the instances of a struct, where that has no
+    /// parameters: what rustc's selection makes a value of the struct's that is coerced to the object (`&mut
+    /// Vec::new()` to a `&mut dyn Write`: `impl Write for Vec<u8>`). Not of a trait with arguments, nor of one with a
+    /// blanket impl of the program's
+    pub fn object_impl_owner(&self, base: u32, object: &str) -> Option<Ty> {
+        let principal = crate::types::dyn_autos(object).0;
+        if principal.contains('<') {
+            return None;
+        }
+        let tr = principal.path_tail().unwrap_or(principal);
+        if self.has_user_blanket_impl(tr) {
+            return None;
+        }
+        let [(owner, _, _)] = self.impl_selfs.get(&(base, tr.to_string()))?.as_slice() else { return None };
+        (!self.has_param(*owner) && !self.holds_placeholder(*owner, 0)).then_some(*owner)
     }
 
     /// The primitive t implements tr by an impl of the program's (prim_impls), not one for a reference to t only
@@ -16061,11 +16078,11 @@ impl Program {
     }
 
     fn const_record_scalar_method(
-        &self, receiver: &crate::parse::Expr, method: &str, depth: u32, at: crate::parse::Pos,
+        &self, receiver: &crate::parse::Expr, method: &str, args: &[crate::parse::Expr], depth: u32, at: crate::parse::Pos,
     ) -> Option<R<(i128, Option<It>)>> {
-        let call = self.early_record_method(receiver, method, 0, depth + 1)?;
+        let call = self.early_record_method(receiver, method, args.len(), depth + 1)?;
         let kind = It::of_ty(call.result).or_else(|| (call.result == Ty::Bool).then_some(It::BOOL))?;
-        Some(self.eval_early_record_method(receiver, &[], call, depth + 1, at, |tail| {
+        Some(self.eval_early_record_method(receiver, args, call, depth + 1, at, |tail| {
             self.eval_t(tail, depth + 1, Some(kind))
         }).map(|(value, _)| (kind.wrap(value), Some(kind))))
     }
@@ -19416,6 +19433,12 @@ impl Program {
                 let r = eval(&part, depth + 1, want.or(et));
                 if other { r.map_err(unplaced) } else { r }
             }
+            // (`r.start` / `r.end` of a `Range` a const fn's parameter was given: its bound)
+            Expr::Field(b, f, _) if matches!(f.as_str(), "start" | "end")
+                && let Expr::Range(Some(lo), Some(hi), false) = strip_parens(b) =>
+            {
+                eval(if f == "start" { lo } else { hi }, depth + 1, want)
+            }
             Expr::Field(b, f, span) => {
                 let (part, other) = self.const_field(b, f, depth).map_err(|error| {
                     if !self.unions.is_empty() && !const_eval_err(&error) && env.is_none()
@@ -19460,6 +19483,15 @@ impl Program {
                 }
             }
             Expr::Unary(op, x, sp) => {
+                // (`*r.start()` / `*r.end()` of the range a const fn's parameter was given: its bound (aws-lc-rs's
+                // `RsaParameters::new(&digest::SHA256, .., 2048..=8192)`, whose `min_modulus_bits: *range.start()`))
+                if op == "*"
+                    && let Expr::MethodCall(receiver, method, types, args, _) = strip_parens(x)
+                    && types.is_empty() && args.is_empty() && matches!(method.as_str(), "start" | "end")
+                    && let Expr::Range(Some(lo), Some(hi), true) = strip_parens(receiver)
+                {
+                    return eval(if method == "start" { lo } else { hi }, depth + 1, want);
+                }
                 if op == "*"
                     && let Expr::MethodCall(receiver, method, types, args, span) = strip_parens(x)
                     && types.is_empty() && args.is_empty()
@@ -19867,8 +19899,12 @@ impl Program {
                         Expr::Unary(op, operand, _) if op == "*" && matches!(strip_parens(operand), Expr::Lit(..)) => operand,
                         _ => recv,
                     }, depth + 1)
-                    // A trait method on a byte array can take precedence over the slice method.
-                    && kind != crate::ast_consteval::ConstStringKind::ByteArray =>
+                    // A trait method on a byte array can take precedence over the slice method (and with none, a
+                    // `b"******".len()` is the slice's: bytes' `Bytes::from_static(b"..")`, `len: bytes.len()`)
+                    && (kind != crate::ast_consteval::ConstStringKind::ByteArray
+                        || u32::try_from(contents.len()).is_ok_and(|n| {
+                            self.prim_self_method(Ty::Array(crate::types::intern(Ty::U8), n), name).is_none()
+                        })) =>
             {
                 if name == "len" {
                     Ok((contents.len() as i128, It::of_ty(Ty::Usize)))
@@ -19921,13 +19957,13 @@ impl Program {
                     Ok((value, ty)) => self.eval_t(&value, depth + 1, It::of_ty(ty)),
                     Err(error) if error == crate::ast_consteval::UNSUPPORTED_RECORD_VALUE => {
                         // Aggregate emission can fail for a record that the interpreter can evaluate.
-                        self.const_record_scalar_method(recv, method, depth, span.start).unwrap_or(Err(error))
+                        self.const_record_scalar_method(recv, method, args, depth, span.start).unwrap_or(Err(error))
                     }
                     Err(error) => Err(error),
                 }
             }
-            Expr::MethodCall(receiver, method, types, args, span) if types.is_empty() && args.is_empty()
-                && let Some(result) = self.const_record_scalar_method(receiver, method, depth, span.start) =>
+            Expr::MethodCall(receiver, method, types, args, span) if types.is_empty()
+                && let Some(result) = self.const_record_scalar_method(receiver, method, args, depth, span.start) =>
             {
                 result
             }

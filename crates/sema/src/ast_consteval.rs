@@ -1720,7 +1720,7 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                 // miniz_oxide's `static REVERSED_BITS_LOOKUP: [u16; 512] = { let mut table = [0; 512]; .. table }`)
                 // (and an inline `const { .. }` block of that form, utf_types' `table: const { let mut table = [0u8;
                 // 384]; .. table }`)
-                Expr::Block(None, _, b) | Expr::Const(b) if matches!(et, Ty::Array(..)) => {
+                Expr::Block(None, _, b) | Expr::Const(b) if matches!(et, Ty::Array(..) | Ty::Struct(_)) => {
                     let env = crate::program::TyEnv::default();
                     let locals = crate::ast_infer::const_fn_locals(prog, &env, b, &[], ty);
                     match run_array_const_block(prog, &b.stmts, &mut Vec::new(), None, Some(&locals))? {
@@ -3069,6 +3069,22 @@ pub(crate) fn const_tuple_constructor(prog: &Program, path: &Path, arguments: &[
     let mut solved = vec![None; signature.generics.len()];
     let mut values = Vec::with_capacity(parameters.len());
     for ((parameter, &template), value) in parameters.iter().zip(&signature.params).zip(arguments) {
+        if let Ty::Array(element @ Ty::Struct(sid), _) = template
+            && prog.structs[*sid as usize].is_enum
+        {
+            let count = match strip_parens(value) {
+                Expr::Array(items) => u32::try_from(items.len()).ok()?,
+                Expr::Repeat(_, len) => u32::try_from(prog.eval_const(len, depth + 1).ok()?).ok()?,
+                _ => return None,
+            };
+            let array = Ty::Array(element, count);
+            if !prog.match_ty_exact(template, array, &mut solved) {
+                return None;
+            }
+            let value = nested_array_value(prog, value, array, depth + 1);
+            values.push((parameter.clone(), value.map(|value| CVal::NestedArray(value, array))));
+            continue;
+        }
         let Ty::Ref(false, Ty::Array(element, _)) = template else { return None };
         let (array, array_ty) = match strip_parens(value) {
             Expr::Ref(false, array) => {
@@ -3875,6 +3891,17 @@ fn nested_array_value(prog: &Program, expr: &Expr, ty: Ty, depth: u32) -> R<Expr
         let value = prog.eval_const_as(expr, ty)?;
         return Ok(Expr::Lit(bool_from_bits(value).to_string(), crate::parse::expr_pos(expr)));
     }
+    if let Ty::Struct(sid) = ty {
+        if prog.structs[sid as usize].is_enum {
+            eval_at(prog, expr, ty, depth + 1)?;
+            return Ok(expr.clone());
+        }
+        let value = prog.const_record_value(expr, depth + 1)?;
+        if prog.const_ty_of(&value) != Some(ty) {
+            return Err("mismatched record element type in constant array".into());
+        }
+        return Ok(value);
+    }
     let kind = It::of_ty(ty).ok_or("unsupported nested array element in a constant")?;
     let value = prog.eval_const_as(expr, ty)?;
     Ok(crate::program::typed_lit(value, Some(kind), crate::parse::expr_pos(expr)))
@@ -4104,6 +4131,7 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                 && let Some(length) = env.iter().rev().find(|(n, _)| n == name).and_then(|(_, value)| match value {
                     CVal::Arr(items, ..) => Some(items.len()),
                     CVal::Bytes(contents) => Some(contents.len()),
+                    CVal::NestedArray(_, Ty::Array(_, len)) => Some(*len as usize),
                     _ => None,
                 }) =>
             {
@@ -4353,6 +4381,21 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                 }
             }
             return Err("no matching arm in array constant".to_string());
+        }
+        // A record can be inspected by guards without converting it to a discriminant.
+        if arms.iter().all(|arm| matches!(arm.pat, Pat::Wild))
+            && let Expr::Path(None, p) = strip_parens(scrutinee)
+            && let Some((_, CVal::Record(_))) = ident(p).and_then(|n| env.iter().rev().find(|(key, _)| key == n))
+        {
+            for arm in arms {
+                if match &arm.guard {
+                    Some(guard) => bool_from_bits(prog.eval_const(&put(prog, guard, env)?, 0)?),
+                    None => true,
+                } {
+                    return Ok(arm);
+                }
+            }
+            return Err("no matching arm in array constant".into());
         }
         let want = arms.iter().find_map(|arm| pattern_int_type(prog, &arm.pat));
         let (value, ty) = eval(prog, scrutinee, env, want)?;
@@ -4613,7 +4656,17 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                     // (without a written type, the type a later assignment gives it, as rustc infers it: `let x =
                     // (!0 >> 4) & 255; t[0] = x;` is a u8 (15) of a `[u8; N]`)
                     // A returned payload can constrain an unannotated array's width before any write to it.
-                    let inferred = locals.and_then(|types| types.get(&crate::ast_infer::stmt_key(st))).copied();
+                    // Scalar tables can also use a local array of records to compute indices.
+                    let inferred = locals.and_then(|types| types.get(&crate::ast_infer::stmt_key(st))).copied().or_else(|| {
+                        if let Some(ty @ crate::parse::Ty::Array(..)) = ty {
+                            let array = prog.resolve(&crate::ast_types::tysyn(ty, None).ok()?).ok()?;
+                            return matches!(array, Ty::Array(Ty::Struct(_), _)).then_some(array);
+                        }
+                        let Expr::Index(..) = strip_parens(init) else { return None };
+                        let (slot, _) = nested_array_local(init, env)?;
+                        let CVal::NestedArray(_, Ty::Array(element @ Ty::Struct(_), _)) = env[slot].1 else { return None };
+                        Some(*element)
+                    });
                     let inferred_element = match inferred {
                         Some(Ty::Array(element, _)) => Some(*element),
                         other => other,
@@ -4632,12 +4685,6 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                         }
                     }
                     let v = match init {
-                        Expr::Repeat(..) | Expr::Array(_)
-                            if let Some(ty @ Ty::Array(Ty::Array(..), _)) = inferred =>
-                        {
-                            let value = nested_array_value(prog, &put(prog, init, env)?, ty, 0)?;
-                            CVal::NestedArray(value, ty)
-                        }
                         Expr::Repeat(item, len) if let Some(element) = inferred.and_then(|ty| int_tuple_array(prog, ty)) => {
                             let item = const_int_tuple(prog, &put(prog, item, env)?, element)?;
                             let len = prog.eval_const(&put(prog, len, env)?, 0)?;
@@ -4646,10 +4693,23 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                         Expr::Array(items) if let Some(element) = inferred.and_then(|ty| int_tuple_array(prog, ty)) => {
                             CVal::Record(Expr::Array(items.iter().map(|item| const_int_tuple(prog, &put(prog, item, env)?, element)).collect::<R<_>>()?))
                         }
+                        // Preserve the typed tuple path above. Records and fieldless variants
+                        // need their constructors when a later statement reads the element.
+                        Expr::Repeat(..) | Expr::Array(_)
+                            if let Some(ty @ Ty::Array(Ty::Array(..) | Ty::Struct(_), _)) = inferred =>
+                        {
+                            let value = nested_array_value(prog, &put(prog, init, env)?, ty, 0)?;
+                            CVal::NestedArray(value, ty)
+                        }
                         Expr::MethodCall(..) if let Some(ty @ Ty::Array(..)) = inferred => {
                             array_view_value(prog, &put(prog, init, env)?, ty, 0)?
                         }
-                        x if matches!(prog.const_ty_of(x), Some(Ty::Struct(_))) => {
+                        x if let Some(Ty::Struct(sid)) = inferred && prog.structs[sid as usize].is_enum => {
+                            CVal::Record(put(prog, x, env)?)
+                        }
+                        x if matches!(inferred, Some(Ty::Struct(id)) if !prog.is_tuple(id))
+                            || matches!(prog.const_ty_of(x), Some(Ty::Struct(_))) =>
+                        {
                             CVal::Record(prog.const_record_value(&put(prog, x, env)?, 0)?)
                         }
                         Expr::Repeat(x, len) => {
@@ -4805,6 +4865,13 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                                     CVal::Int(x, t.or(xt))
                                 }
                                 Some((_, CVal::Bool(_))) => CVal::Bool(bool_from_bits(prog.eval_const(&put(prog, &rhs, env)?, 0)?)),
+                                Some((_, CVal::Record(old))) if matches!(old, Expr::Struct(..)) => {
+                                    let value = prog.const_record_value(&put(prog, &rhs, env)?, 0)?;
+                                    if prog.const_ty_of(old) != prog.const_ty_of(&value) {
+                                        return Err("mismatched assignment type in constant".into());
+                                    }
+                                    CVal::Record(value)
+                                }
                                 _ => return Err(bad()),
                             };
                             if let Some((_, v)) = env.iter_mut().rev().find(|(n, _)| *n == p.segs[0].name) {

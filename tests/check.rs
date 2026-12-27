@@ -24606,3 +24606,265 @@ fn main() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), "[1] [2] []\n[5] [3] []\n");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Part 322: a static of a const fn whose parameter is a range, `*r.start()` / `*r.end()` of a `RangeInclusive` and
+/// `r.start` of a `Range` (aws-lc-rs's `RsaParameters::new(&digest::SHA256, .., 2048..=8192)`, which rustls's
+/// `SUPPORTED_SIG_ALGS` reaches); and `b"..".len()` of a byte string a const fn's slice parameter was given, as the
+/// slice's (bytes' `Bytes::from_static(bytes)` of http's `HeaderValue::from_static("******")`, ureq's
+/// `REDACTED_LOCATION`). A panic of the const fn's loop, and a `len` of the program's for the array, still fail
+#[test]
+fn a_range_and_a_byte_string_through_a_const_fn_in_a_static() {
+    let source = r#"use std::ops::{Range, RangeInclusive};
+use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
+#[derive(Debug)]
+struct P { min: u32, max: u32, d: &'static u8 }
+static D: u8 = 7;
+impl P {
+    const fn new(d: &'static u8, r: RangeInclusive<u32>) -> Self { Self { min: *r.start(), max: *r.end(), d } }
+    const fn half(r: Range<u32>) -> Self { P { min: r.start, max: r.end, d: &D } }
+}
+static A: P = P::new(&D, 2048..=8192);
+const B: P = P::new(&D, 3072..=(4096 * 2));
+static C: P = P::half(1..5);
+pub struct Vtable { pub clone: unsafe fn(&AtomicPtr<()>, *const u8, usize) -> usize }
+pub struct Bytes { ptr: *const u8, len: usize, data: AtomicPtr<()>, vtable: &'static Vtable }
+unsafe impl Sync for Bytes {}
+unsafe fn static_clone(_: &AtomicPtr<()>, _ptr: *const u8, len: usize) -> usize { len }
+const STATIC_VTABLE: Vtable = Vtable { clone: static_clone };
+impl Bytes {
+    pub const fn from_static(bytes: &'static [u8]) -> Self {
+        Bytes { ptr: bytes.as_ptr(), len: bytes.len(), data: AtomicPtr::new(ptr::null_mut()), vtable: &STATIC_VTABLE }
+    }
+    pub fn as_slice(&self) -> &[u8] { unsafe { std::slice::from_raw_parts(self.ptr, self.len) } }
+}
+const fn is_valid_ascii(b: u8) -> bool { b >= 32 && b < 127 || b == b'\t' }
+pub struct HeaderValue { inner: Bytes, is_sensitive: bool }
+impl HeaderValue {
+    pub const fn from_static(src: &'static str) -> HeaderValue {
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if !is_valid_ascii(bytes[i]) { panic!("HeaderValue::from_static with invalid bytes") }
+            i += 1;
+        }
+        HeaderValue { inner: Bytes::from_static(bytes), is_sensitive: false }
+    }
+}
+fn redacted() -> &'static HeaderValue {
+    static REDACTED: HeaderValue = HeaderValue::from_static("******");
+    &REDACTED
+}
+static E: Bytes = Bytes::from_static(b"abcd");
+static F: (usize, usize) = (b"abcde".len(), "xyz".len());
+fn main() {
+    println!("{:?} {:?} {:?}", A, B, C);
+    let h = redacted();
+    println!("{:?} {} {}", std::str::from_utf8(h.inner.as_slice()), h.is_sensitive, unsafe { (h.inner.vtable.clone)(&h.inner.data, h.inner.ptr, h.inner.len) });
+    println!("{} {:?} {:?}", h.inner.data.load(Ordering::Relaxed).is_null(), E.as_slice(), F);
+}
+"#;
+    let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let dir = std::env::temp_dir().join(format!("zust-const-range-bytes-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let build = |src: &str| {
+        std::fs::write(dir.join("main.rs"), src).unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(dir.join("main")).output().unwrap()
+    };
+    let b = build(source);
+    assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+    let run = std::process::Command::new(dir.join("main")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "P { min: 2048, max: 8192, d: 7 } P { min: 3072, max: 8192, d: 7 } P { min: 1, max: 5, d: 7 }\nOk(\"******\") false 6\ntrue [97, 98, 99, 100] (5, 3)\n");
+    // (rustc's E0080 of the panic, and E0015 of the trait's `len`, which is no const fn)
+    for (bad, message) in [(r#"use std::ptr;
+use std::sync::atomic::{AtomicPtr, Ordering};
+pub struct Vtable { pub clone: unsafe fn(&AtomicPtr<()>, *const u8, usize) -> usize, pub drop: unsafe fn(*mut (), *const u8, usize) }
+pub struct Bytes { ptr: *const u8, len: usize, data: AtomicPtr<()>, vtable: &'static Vtable }
+unsafe impl Sync for Bytes {}
+unsafe fn static_clone(_: &AtomicPtr<()>, _ptr: *const u8, len: usize) -> usize { len }
+unsafe fn static_drop(_: *mut (), _: *const u8, _: usize) {}
+const STATIC_VTABLE: Vtable = Vtable { clone: static_clone, drop: static_drop };
+impl Bytes {
+    pub const fn from_static(bytes: &'static [u8]) -> Self {
+        Bytes { ptr: bytes.as_ptr(), len: bytes.len(), data: AtomicPtr::new(ptr::null_mut()), vtable: &STATIC_VTABLE }
+    }
+    pub fn as_slice(&self) -> &[u8] { unsafe { std::slice::from_raw_parts(self.ptr, self.len) } }
+}
+const fn is_valid_ascii(b: u8) -> bool { b >= 32 && b < 127 || b == b'\t' }
+pub struct HeaderValue { inner: Bytes, is_sensitive: bool }
+impl HeaderValue {
+    pub const fn from_static(src: &'static str) -> HeaderValue {
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if !is_valid_ascii(bytes[i]) { panic!("HeaderValue::from_static with invalid bytes") }
+            i += 1;
+        }
+        HeaderValue { inner: Bytes::from_static(bytes), is_sensitive: false }
+    }
+}
+fn f() -> &'static HeaderValue {
+    static REDACTED: HeaderValue = HeaderValue::from_static("**\n**");
+    &REDACTED
+}
+fn main() {
+    let h = f();
+    println!("{:?} {} {}", std::str::from_utf8(h.inner.as_slice()), h.is_sensitive, unsafe { (h.inner.vtable.clone)(&h.inner.data, h.inner.ptr, h.inner.len) });
+    println!("{}", h.inner.data.load(Ordering::Relaxed).is_null());
+}
+"#, "panicked (E0080)"), (r#"trait L { fn len(&self) -> usize; }
+impl L for [u8; 4] { fn len(&self) -> usize { 40 } }
+struct S { n: usize }
+static D: S = S { n: b"abcd".len() };
+fn main() { println!("{}", D.n); }
+"#, "in static `D`")] {
+        let b = build(bad);
+        assert!(!b.status.success() && String::from_utf8_lossy(&b.stderr).contains(message), "{}", String::from_utf8_lossy(&b.stderr));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Part 323: std's `impl Hash for ()`, which writes nothing: `().hash(&mut s)`, an `Arc<()>`'s, a `(u8, ())`'s and a
+/// derived Hash of a `()` field, and `()` as a HashSet's or a HashMap's key; and `vec![(); n]`, whose length is n
+/// (before, the Vec was empty)
+#[test]
+fn the_hash_of_a_unit_and_a_vec_of_units() {
+    let source = r#"use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
+use std::rc::Rc;
+use std::sync::Arc;
+#[derive(Hash, PartialEq, Eq)]
+struct Tag(u8, ());
+#[derive(Hash)]
+struct Wrap<T> { v: T, p: PhantomData<T> }
+fn h<T: Hash + ?Sized>(t: &T) -> u64 {
+    let mut s = DefaultHasher::new();
+    t.hash(&mut s);
+    s.finish()
+}
+thread_local! { static N: Cell<u32> = Cell::new(0); }
+fn f() { N.with(|n| n.set(n.get() + 1)); }
+fn main() {
+    let mut s = DefaultHasher::new();
+    ().hash(&mut s);
+    let a: Arc<()> = Arc::new(());
+    a.hash(&mut s);
+    let r: Rc<()> = Rc::new(());
+    r.hash(&mut s);
+    let b: Box<()> = Box::new(());
+    b.hash(&mut s);
+    (&()).hash(&mut s);
+    (1u8, ()).hash(&mut s);
+    Some(()).hash(&mut s);
+    Hash::hash(&(), &mut s);
+    <() as Hash>::hash(&(), &mut s);
+    println!("{} {}", s.finish(), h(&1u8) == h(&(1u8, ())));
+    println!("{} {} {}", h(&()), h(&Tag(3, ())), h(&Wrap { v: (), p: PhantomData }));
+    let mut set = HashSet::new();
+    set.insert(());
+    set.insert(());
+    let mut m: HashMap<(), u8> = HashMap::new();
+    m.insert((), 1);
+    *m.entry(()).or_insert(0) += 2;
+    println!("{} {:?}", set.len(), m.get(&()));
+    let v = vec![f(); 3];
+    let k = 0;
+    let e: Vec<()> = vec![(); k];
+    let big = vec![(); 1 << 40];
+    let mut d = vec![(); 2];
+    d.push(());
+    d.extend(vec![(); 4]);
+    println!("{} {} {} {} {} {}", v.len(), e.len(), big.len(), d.len(), N.with(|n| n.get()), h(&v) == h(&[(), (), ()][..]));
+    println!("{:?}", vec![(); 2]);
+}
+"#;
+    let errors = Session::new(Options { jobs: 1, ..Options::default() }).check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let dir = std::env::temp_dir().join(format!("zust-unit-hash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(dir.join("main")).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(dir.join("main")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "8412808445172076253 true\n15130871412783076140 5218271218080536521 15130871412783076140\n1 Some(3)\n3 0 1099511627776 7 1 true\n[(), ()]\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Part 323: a value of a generic struct whose arguments nothing else gives, coerced to a trait object, takes them
+/// from the one impl of the object's trait for the struct, as rustc's selection does: `Box::new(Vec::new())` to a
+/// `Box<dyn Write>`, `&mut Vec::new()` to a `&mut dyn Write`, a `&mut v` of a `let mut v = Vec::new()` passed to a
+/// `&mut dyn Write`, and a program's `&W::new()` to a `&dyn Sink` with `impl Sink for W<u16>`. A trait with no such
+/// impl, or with two, still gives the error (rustc's E0282, E0283 and E0277)
+#[test]
+fn a_new_vec_coerced_to_a_trait_object_takes_the_one_impl() {
+    let source = r#"use std::collections::VecDeque;
+use std::io::Write;
+trait Sink { fn n(&self) -> usize; }
+struct W<T>(Vec<T>);
+impl<T> W<T> { fn new() -> Self { W(Vec::new()) } }
+impl Sink for W<u16> { fn n(&self) -> usize { 16 } }
+fn put(w: &mut dyn Write) { w.write_all(b"hi").unwrap(); }
+fn out(stdout: bool) -> Box<dyn Write> {
+    if stdout { Box::new(std::io::stdout()) } else { Box::new(Vec::new()) }
+}
+fn main() {
+    let mut b: Box<dyn Write> = Box::new(Vec::new());
+    b.write_all(b"x").unwrap();
+    let mut v = Vec::new();
+    put(&mut v);
+    let w: &mut dyn Write = &mut Vec::new();
+    w.write_all(b"y").unwrap();
+    let mut d: Box<dyn Write + Send> = Box::new(VecDeque::new());
+    d.write_all(b"zz").unwrap();
+    let mut o = out(false);
+    o.write_all(b"x").unwrap();
+    let mut ws: Vec<Box<dyn Write>> = Vec::new();
+    ws.push(Box::new(Vec::new()));
+    let s: Box<dyn Sink> = Box::new(W::new());
+    let r: &dyn Sink = &W::new();
+    println!("{:?} {} {} {}", v, ws.len(), s.n(), r.n());
+}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    for (bad, line) in [(r#"use std::fmt::Debug;
+fn main() {
+    let b: Box<dyn Debug> = Box::new(Vec::new());
+    println!("{:?}", b);
+}
+"#, 3), (r#"trait Sink { fn n(&self) -> usize; }
+struct W<T>(Vec<T>);
+impl<T> W<T> { fn new() -> Self { W(Vec::new()) } }
+impl Sink for W<u16> { fn n(&self) -> usize { 16 } }
+impl Sink for W<u8> { fn n(&self) -> usize { 8 } }
+fn main() {
+    let r: &dyn Sink = &W::new();
+    println!("{}", r.n());
+}
+"#, 7), (r#"use std::io::Read;
+fn main() {
+    let mut b: Box<dyn Read> = Box::new(Vec::new());
+    let mut s = String::new();
+    b.read_to_string(&mut s).unwrap();
+}
+"#, 3)] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line, "{bad}\n{errors:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("zust-object-one-impl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(dir.join("main")).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(dir.join("main")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "[104, 105] 1 16 16\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
