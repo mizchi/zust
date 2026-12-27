@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798414311774,
+  "lastUpdate": 1798414330998,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -655688,6 +655688,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/de7b2128c220e5152c0b6a196b6d1a1640bb83c3"
         },
         "date": 1798413237073,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a32f5a067068dfcb4a97cffd9ae9b88990e5cd1f",
+          "message": "Keep intermediate namespace segments out of inherent method reach (#3117)\n\n* Keep intermediate namespace segments out of inherent method reach\n\n* Track inherent-only names separately for small workspace edits",
+          "timestamp": "2026-12-28T08:13:15+09:00",
+          "tree_id": "87efa0ac5fb3cd78f49cdfc06cdccc1c8c9e0670",
+          "url": "https://github.com/mizchi/zust/commit/a32f5a067068dfcb4a97cffd9ae9b88990e5cd1f"
+        },
+        "date": 1798414320301,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
