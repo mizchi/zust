@@ -1087,7 +1087,7 @@ fn infer_block(
     let callable_hint = opaque.and_then(crate::ast_summary::opaque_callable_hint)
         .and_then(|ty| s.parse_ty(&ty));
     let expected = callable_hint.map(|ty| s.known(ty))
-        .or_else(|| ret.filter(|_| ordered_arguments || matches!(body.stmts.last(),
+        .or_else(|| ret.filter(|ty| ordered_arguments || matches!(ty, Ty::Box(Ty::Dyn(_))) || matches!(body.stmts.last(),
             Some(Stmt::Expr(expr, false)) if s.opaque_method_syntax(expr)
         )).map(|_| s.ret));
     let tail = s.block_expected(body, expected);
@@ -9362,7 +9362,13 @@ impl Inf<'_> {
                                 self.unify(arg, written);
                             }
                         }
-                        return self.with(Shape::Bx(arg));
+                        let result = self.with(Shape::Bx(arg));
+                        // Constrain each allocation independently. Once the arms
+                        // meet, only one of them receives the outer expectation.
+                        if let Some(target) = expected {
+                            self.boxed_trait_arm(result, target);
+                        }
+                        return result;
                     }
                     // (`Box::<str>::from(s)`: the turbofish's Box, by whichever of std's `From` impls (the code
                     // generator's `Box::from`), also where nothing expects a Box of the argument (`SmallStr::from(..)`
