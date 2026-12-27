@@ -48,7 +48,11 @@ suite, benchmark or CI gate, and the first commit of each dated report under `do
   `c155863e`, the commit that made rustc's tests/ui the spec suite.
 - tests/ui: pass rates as `bench/rust_ui.py --bench-json` reported them on each CI run.
 - KPIs: `bench/kpi_log.tsv` as written; rows whose commit was rebased away get a time between their neighbours
-  (`time_estimated`).
+  (`time_estimated`). The comparison of standard builds uses the first and latest CI measurements.
+  The optional [profiled build](../../site/dashboard/profiled.json) uses a separate pair of local runs.
+- The [rustc and Cargo comparison](../../site/compare/data/rustc_ratio.json) uses elapsed times from the same
+  run as `/compare/`. For each workload, the dashboard counts the operations where zust matches or beats
+  the reference time and shows the smallest ratio. The count uses the unrounded timings and includes ties.
 - Code size: `.rs` lines on one first-parent commit per 3 hours. Tests are `tests/`, `crates/*/tests/` and each
   source file from its first `#[cfg(test)]` to its end; `crates/zustscript` is counted on its own and left out of both.
 - Sessions: commits grouped by their `Claude-Session` trailer.
