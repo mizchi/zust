@@ -8959,7 +8959,8 @@ impl Cx<'_> {
                 let multi = self.prog.overloads.contains_key(&key);
                 // (and among impls of the trait with other arguments, `<Z0 as ToInt<i16>>::to_int` beside `ToInt<i8>`'s:
                 // the one whose trait arguments the path writes)
-                let targs: Option<Vec<Ty>> = (multi && !self.prog.fn_targs.is_empty() && !p.segs[p.segs.len() - 2].args.is_empty())
+                let blanket = self.prog.blanket_traits.contains(tr.as_str());
+                let targs: Option<Vec<Ty>> = ((blanket || multi && !self.prog.fn_targs.is_empty()) && !p.segs[p.segs.len() - 2].args.is_empty())
                     .then(|| p.segs[p.segs.len() - 2].args.iter().map(|a| match a {
                         crate::parse::GArg::Ty(x) => self.parse_ty(x).ok(),
                         _ => None,
@@ -8982,7 +8983,14 @@ impl Cx<'_> {
                     multi.then(|| self.trait_candidate_where(&key, tr, own)).flatten()
                         .or_else(|| if matches!(t, Ty::Array(..)) { self.trait_candidate_where(&key, tr, |c| self.self_fits(c, t)) } else { self.trait_candidate(&key, tr) })
                 };
-                if let Some(i) = candidate {
+                // A blanket impl lives under another key. Even the only entry
+                // for `Result::m` can be for different Self or trait arguments.
+                if let Some(i) = candidate
+                    && (!blanket || self.self_fits(i, t) && targs.as_ref().is_none_or(|a| {
+                        let args: Vec<_> = std::iter::once(t).chain(a.iter().copied()).collect();
+                        !self.impl_targs_differ(i, &args)
+                    }))
+                {
                     return Some((i, &self.prog.sigs[i as usize]));
                 }
                 // (the trait's default, where no impl's fn is found below: not before the fns of an impl for the
