@@ -2222,9 +2222,10 @@ impl<'p> Solver<'p> {
             _ => None,
         };
         let item = match self.shape[r] {
-            Some(Shape::Ref(_, i)) => {
-                let i = self.find(i) as usize;
-                elems_of(self, i)
+            Some(Shape::Ref(m, i)) => {
+                let i = self.find(i);
+                // (`m.extend(&mut pairs)` of an iterator: its own items)
+                elems_of(self, i as usize).or_else(|| if m { self.assoc_var(i, "Item") } else { None })
             }
             Some(Shape::Adt(..)) => elems_of(self, r).or_else(|| self.assoc_var(av, "Item")),
             Some(Shape::Arr(..)) => elems_of(self, r),

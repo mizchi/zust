@@ -559,6 +559,9 @@ struct Inf<'p> {
     array_receivers: Vec<(u32, String)>,
     diverging_arguments: Vec<u32>,
     extend_map_items: Vec<(u32, u32)>,
+    /// The key or the value of a map not known at an `extend` with another's entries by reference, and what the
+    /// reference is to: that type where nothing else gives it
+    extend_copies: Vec<(u32, Ty)>,
     /// A Result's operand error and the surrounding function's error.
     try_errs: Vec<(u32, u32)>,
     /// A closure's result error and the operand error of a `?` met while that result's error was not known yet
@@ -930,6 +933,7 @@ fn infer_block(
         array_receivers: vec![],
         diverging_arguments: vec![],
         extend_map_items: vec![],
+        extend_copies: vec![],
         try_errs: vec![],
         try_ret_defaults: vec![],
         try_outputs: vec![],
@@ -1164,6 +1168,13 @@ fn infer_block(
     s.finish_pending_methods();
     for (item, element) in std::mem::take(&mut s.extend_map_items) {
         s.extend_map_item(item, element);
+    }
+    for (var, ty) in std::mem::take(&mut s.extend_copies) {
+        let root = s.find(var) as usize;
+        if s.shape[root].is_none() {
+            let known = s.known(ty);
+            s.unify(var, known);
+        }
     }
     for (pv, xv) in std::mem::take(&mut s.ptr_casts) {
         let p = s.find(pv);
@@ -4513,6 +4524,23 @@ impl Inf<'_> {
         *self.user_seq_impls.get_or_insert_with(|| {
             p.slice_impl_pats.iter().map(|x| &x.1).chain(p.ref_impl_pats.iter().map(|x| &x.1)).any(|tr| p.user_traits.contains(tr.as_str()))
         })
+    }
+
+    /// K and V where what iterates a value of type t gives `(&K, &V)`: a `&HashMap<K, V>`, or its `iter()`
+    fn borrowed_entries(&self, t: Ty) -> Option<(Ty, Ty)> {
+        if let Ty::Ref(_, &Ty::Struct(map)) = t
+            && self.prog.is_prelude_ty(Ty::Struct(self.prog.base_of(map)))
+            && matches!(self.prog.structs[self.prog.base_of(map) as usize].name.as_str(), "HashMap" | "BTreeMap")
+            && let [k, v, ..] = self.prog.structs[map as usize].args.as_slice()
+        {
+            // (a `&mut` map's values are given as `&mut V`)
+            return matches!(t, Ty::Ref(false, _)).then_some((*k, *v));
+        }
+        let Some(Ty::Struct(pair)) = self.extend_item(t) else { return None };
+        match self.prog.structs[pair as usize].args.as_slice() {
+            [Ty::Ref(false, k), Ty::Ref(false, v)] if self.prog.is_tuple(pair) => Some((**k, **v)),
+            _ => None,
+        }
     }
 
     /// Whether id is a method of a trait of the program's that the module surely does not have in scope
@@ -13714,6 +13742,24 @@ impl Inf<'_> {
                     };
                     if let Some(ev) = elem {
                         self.extend_literal_items(avs[0], ev);
+                    }
+                    // (a map takes the entries of another by reference too, `Extend<(&K, &V)>` for K and V that are
+                    // Copy: `m.extend(&sizes)` does not make m's key the `&K`. What else gives m's types tells which)
+                    if bn.ends_with("Map") && let [key, value, ..] = args[..]
+                        && let Some((k, v)) = self.resolve(avs[0]).and_then(|at| self.borrowed_entries(at))
+                        && self.prog.implements(k, "Copy") && self.prog.implements(v, "Copy")
+                    {
+                        let known = (self.resolve(key), self.resolve(value));
+                        if known.0 == Some(k) || known.1 == Some(v) {
+                            let (k, v) = (self.known(k), self.known(v));
+                            self.unify(key, k);
+                            self.unify(value, v);
+                            return self.known(Ty::Unit);
+                        }
+                        if known == (None, None) {
+                            self.extend_copies.extend([(key, k), (value, v)]);
+                            return self.known(Ty::Unit);
+                        }
                     }
                 }
             }
