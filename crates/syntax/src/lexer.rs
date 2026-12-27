@@ -6228,7 +6228,7 @@ pub(crate) fn hoist_member_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<b
                 }
             }
             let block = j < k && toks[j].0 == 0 && matches!(tok(j), b"impl" | b"trait");
-            let angle = (start..k).fold(0i32, |d, j| {
+            if block && (start..k).fold(0i32, |d, j| {
                 if toks[j].0 != 1 || (j >= 1 && matches!(tok(j - 1), b"-" | b"=")) {
                     d
                 } else if tok(j) == b"<" {
@@ -6238,8 +6238,7 @@ pub(crate) fn hoist_member_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<b
                 } else {
                     d
                 }
-            });
-            if block && angle > 0 {
+            }) > 0 {
                 stack.push(2);
                 continue;
             }
@@ -6251,7 +6250,7 @@ pub(crate) fn hoist_member_decls(s: &[u8], toks: &[(u8, usize, usize)]) -> Vec<b
             }
         } else if toks[k].0 == 1 && t == b";" && stack.last() != Some(&2) {
             start = k + 1;
-        } else if toks[k].0 == 0 && k >= 1 && matches!(tok(k - 1), b"fn" | b"const" | b"type") && stack.last() == Some(&1) {
+        } else if toks[k].0 == 0 && k >= 1 && stack.last() == Some(&1) && matches!(tok(k - 1), b"fn" | b"const" | b"type") {
             m[k] = true;
         }
     }
