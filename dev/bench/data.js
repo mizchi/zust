@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798371681418,
+  "lastUpdate": 1798371693039,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -644187,6 +644187,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/52e064ea35457307c3dea1e4cfcdb785993c6bbc"
         },
         "date": 1798370396022,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "84037363e1d7f0246eeac5dc19e37a7100f6f64b",
+          "message": "Resolve by-value adapters on borrowed arrays before slice coercion (#3032)",
+          "timestamp": "2026-12-27T20:09:22+09:00",
+          "tree_id": "fe1509f537ce61e56f2d0f1141c4ab3dc40d5fec",
+          "url": "https://github.com/mizchi/zust/commit/84037363e1d7f0246eeac5dc19e37a7100f6f64b"
+        },
+        "date": 1798371691061,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
