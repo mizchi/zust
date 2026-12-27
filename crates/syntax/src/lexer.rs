@@ -7802,6 +7802,16 @@ pub fn selected_trait_scopes(
 /// closes it: the last token's place)
 pub type TraitPlace = (Option<usize>, usize, Vec<String>);
 
+// Raw names are three adjacent tokens. In particular, the `use` in
+// `stringify!(r#use)` does not start an import extending to the next
+// semicolon. Skipping those tokens could hide a closing module brace.
+fn trait_scope_word(s: &[u8], toks: &[(u8, usize, usize)], k: usize) -> bool {
+    let (kind, a, z) = toks[k];
+    kind == 0 && matches!(&s[a..z], b"mod" | b"trait" | b"struct" | b"enum" | b"union" | b"type" | b"use")
+        && !(k >= 2 && toks[k - 1].0 == 1 && toks[k - 1].2 == a && s[toks[k - 1].1] == b'#'
+            && toks[k - 2].0 == 0 && toks[k - 2].2 == toks[k - 1].1 && &s[toks[k - 2].1..toks[k - 2].2] == b"r")
+}
+
 /// What resolve_trait_scopes reads of a source's tokens (its skeleton): each `{` and `}`, and each word it looks at
 /// (`mod`, `trait`, `struct`, `enum`, `union`, `type`, `use`) with what it reads around one: whether a `pub` is
 /// before it, the two tokens after it and, after a `use`, the tokens to its `;`. The other tokens it passes over.
@@ -7823,7 +7833,7 @@ pub fn trait_scope_skeleton(src: &str, toks: &[(u8, usize, usize)]) -> (Vec<u8>,
             at.push(k as u32);
             continue;
         }
-        if kind != 0 || !matches!(&s[a..z], b"mod" | b"trait" | b"struct" | b"enum" | b"union" | b"type" | b"use") {
+        if !trait_scope_word(s, toks, k) {
             continue;
         }
         out.push(b'w');
@@ -8115,12 +8125,10 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     // (the tokens the two walks below stop at, the braces and the words of trait_scope_skeleton: a few of a source's,
     // found once, by their first byte first. The walks pass over the others)
     let mut stops: Vec<usize> = Vec::with_capacity(toks.len() / 8);
-    for (k, &(kind, a, z)) in toks.iter().enumerate() {
+    for (k, &(kind, a, _)) in toks.iter().enumerate() {
         let stop = match s[a] {
             b'{' | b'}' => kind == 1,
-            b'm' | b't' | b's' | b'e' | b'u' => {
-                kind == 0 && matches!(&s[a..z], b"mod" | b"trait" | b"struct" | b"enum" | b"union" | b"type" | b"use")
-            }
+            b'm' | b't' | b's' | b'e' | b'u' => trait_scope_word(s, toks, k),
             _ => false,
         };
         if stop {
@@ -13963,6 +13971,21 @@ mod raw_mod_tests {
             let flat = super::flatten_modules_in(&src, &[]).unwrap();
             assert!(flat.contains("records__Unit { n: values__Unit }"), "{flat}");
         }
+    }
+
+    #[test]
+    fn raw_use_does_not_swallow_a_following_module_import() {
+        let src = "pub mod app { fn label() -> &'static str { stringify!(r#use) } }\n\
+                   pub mod dep { mod ext { pub trait T {} }\n\
+                   mod caller { use crate::ext::T; fn run() {} } }";
+        let tokens = super::tokenize(src.as_bytes());
+        let names = &["dep__ext__T"];
+        let crates = &["app".to_owned(), "dep".to_owned()];
+        let scopes = super::selected_trait_scopes(src, Some(&tokens), Some("app"), crates, names);
+        assert!(scopes.iter().any(|(start, _, traits)| start.0 == 3 && traits == names), "{scopes:?}");
+        let skeleton = |s: &str| super::trait_scope_skeleton(s, &super::tokenize(s.as_bytes())).0;
+        assert_eq!(skeleton(src), skeleton(&src.replace("r#use", "tag")));
+        assert_ne!(skeleton(src), skeleton(&src.replace("r#use", "use")));
     }
 
     /// `mod r#ref` and the paths through it name the module `__rmod_ref` (#374)
