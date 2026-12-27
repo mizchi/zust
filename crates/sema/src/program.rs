@@ -2274,7 +2274,23 @@ fn own_assoc_syn(t: &TySyn, self_ty: &TySyn, own: &[(String, Vec<String>, TySyn)
                     let v = subst_names_syn(v, g, &args, 0);
                     own_assoc_syn(&v, self_ty, own, depth + 1)
                 }
-                None => t.clone(),
+                None => {
+                    // An inherited projection carries Self and the declaring
+                    // trait's arguments. Append the GAT arguments after them,
+                    // as for an explicit <Self as Storage<T>>::Out<S>.
+                    use crate::ast_types::{TARGS_PREFIX, TRAIT_ASSOC};
+                    let inherited = own.iter().find_map(|(m, g, value)| {
+                        if m != name || !g.is_empty() { return None; }
+                        let TySyn::Assoc(base, key) = value else { return None };
+                        let (owner, member) = key.strip_prefix(TARGS_PREFIX)?.split_once('#')?;
+                        let TySyn::Tuple(args) = &**base else { return None };
+                        if member != name || args.first() != Some(self_ty) { return None; }
+                        let count = args.len() - 1;
+                        let fields = args.iter().cloned().chain(parts[1..].iter().map(r)).collect();
+                        Some(TySyn::Assoc(Box::new(TySyn::Tuple(fields)), format!("{TRAIT_ASSOC}{owner}:{n}:{count}")))
+                    });
+                    inherited.unwrap_or_else(|| t.clone())
+                }
             }
         }
         // Forwarding impls often bind an object to Self::Output where the
