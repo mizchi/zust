@@ -3065,40 +3065,59 @@ fn parse_hex(s: &str) -> Option<u128> {
     Some(v)
 }
 
-/// Keep one other object for a binary whose own source has not changed.
-/// Undoing a dependency edit (or returning to the same line layout) can
-/// then skip the binary's entire front end. The complete build fingerprint
-/// must match, including line numbers. The linker still sees the new objects.
-fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str) -> R<Option<bool>> {
-    let path = op.with_extension("prev-obj");
-    // Checksum both the key and the bytes. Saving the current object is
-    // optional and must not invalidate a hit we already read.
-    let previous = std::fs::read(&path).ok();
-    let hit = previous.as_deref().and_then(|data| {
+/// Invalidate both fingerprints before replacing an object. If a build
+/// stops here, the next edit must not save the new bytes under the old
+/// key (or restore the old bytes under the new one).
+fn replace_workspace_object(op: &std::path::Path, object: &[u8]) -> R<()> {
+    for file in [op.with_extension("fp2"), op.with_extension("fp")] {
+        if let Err(e) = std::fs::remove_file(&file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("{}: {e}", file.display()));
+        }
+    }
+    crate::fsw::replace(op.with_extension("obj-tmp"), op, object).map_err(|e| format!("{}: {e}", op.display()))
+}
+
+/// A binary can return to its previous dependency interface, or to
+/// either of its two most recent sources after a short series of edits.
+/// Keep the complete fingerprint with each object. The linker still
+/// sees the current dependency objects, including body-only changes.
+fn previous_binary_object(op: &std::path::Path, old: &str, fp: &str, edit: bool) -> R<Option<bool>> {
+    fn lookup<'a>(data: &'a [u8], fp: &str) -> Option<&'a [u8]> {
         let (payload, checksum) = data.split_at(data.len().checked_sub(16)?);
         let object = payload.strip_prefix(fp.as_bytes())?;
-        (checksum == crate::key::text_key(payload).to_le_bytes()).then_some(object)
-    });
+        (!object.is_empty() && checksum == crate::key::text_key(payload).to_le_bytes()).then_some(object)
+    }
+
+    let path = op.with_extension("prev-obj");
+    let older = op.with_extension("older-obj");
+    let previous = std::fs::read(&path).ok();
+    let mut hit = previous.as_deref().and_then(|data| lookup(data, fp));
+    let second;
+    if edit && hit.is_none() {
+        second = std::fs::read(&older).ok();
+        hit = second.as_deref().and_then(|data| lookup(data, fp));
+    }
     let Ok(current) = std::fs::read(op) else { return Ok(None) };
     let changed = hit.is_some_and(|obj| obj != current.as_slice());
-    let mut record = Vec::with_capacity(old.len() + 16 + current.len());
-    record.extend_from_slice(old.as_bytes());
-    record.extend_from_slice(&current);
-    record.extend_from_slice(&crate::key::text_key(&record).to_le_bytes());
-    let _ = crate::fsw::replace(path.with_extension("prev-tmp"), &path, record);
+    // A failed compile leaves the same primary object in place.
+    // Retrying it should not evict the other saved revision.
+    if previous.as_deref().and_then(|data| lookup(data, old)).is_none() {
+        if edit && previous.as_deref().is_some_and(|data| !data.starts_with(fp.as_bytes())) {
+            let _ = std::fs::remove_file(&older);
+            let _ = std::fs::rename(&path, &older);
+        }
+        let mut record = Vec::with_capacity(old.len() + 16 + current.len());
+        record.extend_from_slice(old.as_bytes());
+        record.extend_from_slice(&current);
+        record.extend_from_slice(&crate::key::text_key(&record).to_le_bytes());
+        let _ = crate::fsw::replace(path.with_extension("prev-tmp"), &path, record);
+    }
     let Some(object) = hit else { return Ok(None) };
     let primary = op.with_extension("fp");
     if changed {
-        // Neither fingerprint may vouch for the replacement after an
-        // interrupted build. A subsequent build can compute .fp2 again.
-        for file in [op.with_extension("fp2"), primary.clone()] {
-            if let Err(e) = std::fs::remove_file(&file)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(format!("{}: {e}", file.display()));
-            }
-        }
-        crate::fsw::replace(op.with_extension("obj-tmp"), op, object).map_err(|e| format!("{}: {e}", op.display()))?;
+        replace_workspace_object(op, object)?;
     }
     crate::fsw::write(&primary, fp).map_err(|e| format!("{}: {e}", primary.display()))?;
     Ok(Some(changed))
@@ -5743,14 +5762,7 @@ impl Session {
                     if let Some((table, gap)) = rebuilt.docs && let Some((own, own_map)) = &loaded[i] {
                         docs::save_at(&op, own, own_map, &obj, table, Some(gap));
                     }
-                    // Don't leave a previous fingerprint pointing at a
-                    // different object if either write is interrupted.
-                    for old in [&fp_path, &op.with_extension("fp2")] {
-                        if let Err(e) = std::fs::remove_file(old) && e.kind() != std::io::ErrorKind::NotFound {
-                            return Err(format!("{}: {e}", old.display()));
-                        }
-                    }
-                    crate::fsw::write(&op, &obj).map_err(|e| format!("{}: {e}", op.display()))?;
+                    replace_workspace_object(&op, &obj)?;
                     crate::fsw::write(&fp_path, fp).map_err(|e| format!("{}: {e}", fp_path.display()))?;
                     self.drop_ctx();
                     self.finish_writes();
@@ -5847,7 +5859,6 @@ impl Session {
         r.object_bytes = obj.len();
         if !self.opts.no_cache {
             self.save_cache_keep(cp.as_path())?;
-            crate::fsw::write(fp_path.as_path(), fp).map_err(|e| format!("{}: {e}", fp_path.display()))?;
             if let (Some(mut rec), Some(old)) = (self.ctx.body_record.take(), &record) {
                 rec.settle(old, &needed);
                 rec.write(bp.as_path());
@@ -5858,10 +5869,12 @@ impl Session {
             let _ = std::fs::remove_file(fp_path.as_path());
             let _ = std::fs::remove_file(out_dir.join(format!("{}.fp2", c.name).as_str()));
         }
-        let mut changed = false;
-        if !std::fs::read(op.as_path()).is_ok_and(|old| old == obj) {
-            crate::fsw::write(op.as_path(), &obj).map_err(|e| format!("{}: {e}", op.display()))?;
-            changed = true;
+        let changed = !std::fs::read(&op).is_ok_and(|old| old == obj);
+        if changed {
+            replace_workspace_object(&op, &obj)?;
+        }
+        if !self.opts.no_cache {
+            crate::fsw::write(&fp_path, fp).map_err(|e| format!("{}: {e}", fp_path.display()))?;
         }
         self.drop_ctx();
         self.finish_writes();
@@ -6499,12 +6512,21 @@ impl Session {
                 rep.crates.push((c.name.clone(), BuildReport::default()));
                 continue;
             }
+            // Reuse saved revisions only within the same build context.
+            // If the context changed, consider only the same source.
             if alternate && let Some(old) = prior
-                && old.len() == fp.len() && old.ends_with(&key_hex(text_keys[i]))
-                && let Some(written) = previous_binary_object(&op, &old, &fp)?
+                && old.len() == fp.len()
+                && let edit = old.starts_with(&fp[..32])
+                && (if edit {
+                    !self.opts.opt && !self.opts.test && !c.test && loaded[i].as_ref().is_some_and(|(_, map)| !map.volatile)
+                } else {
+                    old.ends_with(&fp[32..])
+                })
+                && let Some(written) = previous_binary_object(&op, &old, &fp, edit)?
             {
                 if self.opts.time {
-                    eprintln!("  {:<12} fresh (previous dependency interface)", c.name);
+                    let why = if edit { "source" } else { "dependency interface" };
+                    eprintln!("  {:<12} fresh (previous {why})", c.name);
                 }
                 changed[i] = written;
                 if written {

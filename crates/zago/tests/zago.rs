@@ -3676,6 +3676,46 @@ fn workspace_cache_keeps_build_and_check_predictions_separate() {
 }
 
 #[test]
+fn workspace_cache_reuses_recent_sources_with_the_same_context() {
+    let p = Scratch::new("recent-sources");
+    let target = p.0.join("target");
+    p.write(&[
+        ("Cargo.toml", "[workspace]\nmembers=['dep']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n"),
+        ("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n"),
+        ("dep/src/lib.rs", "pub const OFFSET: i32 = 10;\n"),
+    ]);
+    let build = |n: i32, expected: i32, reused: bool, cached: bool| {
+        let src = format!("fn main() {{ let n = {n}; println!(\"{{}}\", dep::OFFSET + n); }}\n");
+        p.write(&[("src/main.rs", &src)]);
+        let mut args = vec!["build", "--offline", "--time"];
+        if !cached { args.push("--no-cache"); }
+        let (ok, _, err) = zago(&args, &p.0.join("Cargo.toml"), &target);
+        assert!(ok, "{err}");
+        assert_eq!(err.contains("fresh (previous source)"), reused, "{err}");
+        let (ok, out, err) = run(&mut Command::new(target.join("zust/debug/app")));
+        assert!(ok, "{err}");
+        assert_eq!(out.trim(), expected.to_string());
+    };
+    build(1, 11, false, true);
+    build(2, 12, false, true);
+    build(3, 13, false, true);
+    build(1, 11, true, true);
+    build(3, 13, true, true);
+
+    // Corrupt the saved bytes without touching the fingerprint.
+    let saved = files_with(&target, "app.prev-obj").pop().unwrap();
+    let mut bytes = std::fs::read(&saved).unwrap();
+    bytes[64] ^= 1;
+    std::fs::write(saved, bytes).unwrap();
+    build(1, 11, false, true);
+    // Even a complete object for source 3 cannot supply an outdated constant.
+    p.write(&[("dep/src/lib.rs", "pub const OFFSET: i32 = 40;\n")]);
+    build(3, 43, false, true);
+    build(4, 44, false, true);
+    build(3, 43, false, false);
+}
+
+#[test]
 fn workspace_cache_tracks_lines_in_generic_dependency_panics() {
     let p = Scratch::new("dependency-lines");
     let target = p.0.join("target");
