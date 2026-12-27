@@ -22,7 +22,7 @@ use zust_syntax::key::{Key, text_key};
 use crate::symbols::{SymKind, Symbol, LineIndex};
 
 mod library_cache;
-pub use library_cache::LibraryCache;
+pub use library_cache::{LibraryCache, WorkspaceCache};
 
 /// A definition (a symbol flattened, with its owner and module attached)
 #[derive(Clone, Debug)]
