@@ -4546,7 +4546,7 @@ impl Cx<'_> {
         // initialized prefix as separate temporaries in reverse order.
         let mut last_exit = None;
         let mut prefix = vec![];
-        let mut vals = vec![];
+        let mut layout = None;
         // (an element type the context gives: each element is coerced to it by deref, as at a coercion site
         // (`[&x]` with x: `&[u8]` where `[&[u8]; 1]` is expected))
         let given = !soft && matches!(elem, Some(Ty::Ref(..)));
@@ -4584,13 +4584,25 @@ impl Cx<'_> {
                     prefix.push(index);
                 }
             }
-            vals.push(v);
+            // The first element fixes the layout, even for a soft hint.
+            // Store each element now so the backend doesn't have to keep
+            // the entire array live in registers. Until the array is
+            // complete the prefix temporaries still own the values.
+            let (base, _, stride, element) = *layout.get_or_insert_with(|| {
+                let element = elem.unwrap();
+                let array = Ty::Array(intern(element), elems.len() as u32);
+                (self.temp(array), array, self.prog.size_align(element).0, element)
+            });
+            self.write(Place::Mem(base, (k as u32 * stride) as i32, element), v);
         }
         // On success the array takes ownership. Preserve unrelated temporaries.
         self.finish_prefix(prefix);
+        if let Some((base, array, _, _)) = layout {
+            return Ok((Some(base), array));
+        }
         // (an empty array nothing around it types: what inference gave it, from a bound that picks one impl (either's
         // `Left(io::Cursor::new([]))` read as a Read: a `[u8; 0]`))
-        if elem.is_none() && elems.is_empty() {
+        if elem.is_none() {
             if let Some(&Ty::Array(t, 0)) = self.lets.get(&(e as *const Expr as usize)) {
                 if !has_hole(self.prog, *t) && !self.prog.has_param(*t) {
                     elem = Some(*t);
@@ -4600,13 +4612,8 @@ impl Cx<'_> {
         let Some(elem) = elem else {
             return err(SP, "type annotations needed for an empty array");
         };
-        let t = Ty::Array(intern(elem), vals.len() as u32);
-        let base = self.temp(t);
-        let (size, _) = self.prog.size_align(elem);
-        for (i, v) in vals.into_iter().enumerate() {
-            self.write(Place::Mem(base, (i as u32 * size) as i32, elem), v);
-        }
-        Ok((Some(base), t))
+        let t = Ty::Array(intern(elem), 0);
+        Ok((Some(self.temp(t)), t))
     }
 
     /// An array's length (a literal or a const)

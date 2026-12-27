@@ -2092,6 +2092,8 @@ pub struct Program {
     /// array (prim_impls, slice_impls), or by a blanket impl, declare, with a mask of them (name_bit), made the first
     /// time prim_trait_method_named asks: most method calls name none
     pub prim_trait_names: std::sync::OnceLock<(FxSet<String>, u64)>,
+    /// Workspace traits a dependency may expose under a different name.
+    pub reexported_trait_methods: FxMap<String, Vec<String>>,
 }
 
 /// A definition's member names in the order its text writes them (SrcItem::shape's): a struct's or union's fields;
@@ -4673,6 +4675,13 @@ impl Program {
         } else {
             self.struct_trait_scope_bits(source, short).is_some_and(|(bits, bit)| bits & ((1 << 63) | (1 << bit)) == 0)
         };
+        if hidden && self.reexported_trait_methods.contains_key(tr)
+            && let Some(&pos) = SCOPE_ITEM.with(|item| item.get()).and_then(|id| self.struct_trait_item_positions.get(id as usize))
+            && pos.0 != 0 && pos.0 <= self.own_last_line
+            && self.traits_imported_at(pos).is_some_and(|visible| visible.iter().any(|name| name == tr))
+        {
+            return false;
+        }
         hidden && !self.trait_renamed_or_in_macro(source, short)
     }
 
@@ -5621,6 +5630,7 @@ impl Program {
             opaque_shown: Default::default(),
             iterator_item_from_self: Default::default(),
             prim_trait_names: Default::default(),
+            reexported_trait_methods: FxMap::default(),
             fn_where_hr: Default::default(),
             fn_ref_eq_hr: Default::default(),
             peq: vec![],
@@ -24522,9 +24532,9 @@ impl Program {
     }
 
     fn normalize0(&self, t: Ty, tr: &str, name: &str) -> Option<Ty> {
-        // Box's Deref is built in, so there is no associated type declaration to search.
+        // The builtin Deref impls have no associated type declaration to search.
         if name == "Target" && matches!(tr, "Deref" | "DerefMut") && !self.user_traits.contains(tr)
-            && let Ty::Box(target) = t
+            && let Ty::Ref(_, target) | Ty::Box(target) = t
         {
             return Some(*target);
         }
@@ -25730,6 +25740,11 @@ impl Program {
     }
 
     pub fn assoc_of_trait(&self, t: Ty, name: &str, tr: &str) -> Option<Ty> {
+        if name == "Target" && tr == "Deref" && !self.user_traits.contains(tr)
+            && let Ty::Ref(_, target) | Ty::Box(target) = t
+        {
+            return Some(*target);
+        }
         if name == "Owned" && tr == "ToOwned" && !self.user_traits.contains(tr) {
             match t {
                 Ty::Str => return self.struct_index.get("String").copied().map(Ty::Struct),
@@ -28374,7 +28389,7 @@ impl Program {
     /// `<AHC as Allocator<HuffmanCode>>::AllocatedMemory`, of brotli-decompressor's `impl<T> Allocator<T> for
     /// StandardAlloc { type AllocatedMemory = WrapBox<T>; }` (None when nothing changes)
     pub fn qualify_body_projections(&self, t: &TySyn, generics: &[(String, Vec<String>)]) -> Option<TySyn> {
-        if self.targ_traits.is_empty() || generics.is_empty() {
+        if generics.is_empty() {
             return None;
         }
         let mut names = FxSet::default();
@@ -28391,9 +28406,11 @@ impl Program {
             (self.assocs.len(), self.assocs_by_name.len(), self.targ_traits_key, names)
         });
         if *n == self.assocs.len() && *indexed == self.assocs_by_name.len() && *key == self.targ_traits_key {
-            names.retain(|name| targ.contains(name));
+            // A Deref or DerefMut bound owns P::Target even if an
+            // unrelated blanket impl also declares a Target.
+            names.retain(|name| name == "Target" || targ.contains(name));
         } else {
-            names.retain(|name| targ_assoc(name));
+            names.retain(|name| name == "Target" || targ_assoc(name));
         }
         if names.is_empty() {
             return None;
@@ -28686,11 +28703,65 @@ impl Program {
     }
 
     pub fn const_impl_matches(&self, c: u32, t: Option<Ty>, tr: Option<&str>, args: Option<&[Ty]>) -> bool {
+        // In dyn Fn(&T) the argument's elided lifetime is bound by the
+        // call. A parameter A in impl<A> Trait for dyn Fn(A) cannot capture
+        // that lifetime. Keep this distinction before matching erased types.
+        fn bound_references(text: &str) -> Option<Vec<Vec<usize>>> {
+            use crate::parse::{Bound, GArg, ItemKind, Ty as PTy};
+            // A type parameter may also hide a reference inside a tuple,
+            // a generic argument or another reference. Record only the
+            // positions of references bound by this call. A nested fn
+            // pointer introduces its own binder.
+            fn collect(ty: &PTy, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+                if matches!(ty, PTy::Ref(lt, _, _) if lt.as_deref().is_none_or(|s| s == "'_" || s == "_")) {
+                    out.push(path.clone());
+                }
+                let mut child = |i, ty: &PTy| {
+                    path.push(i);
+                    collect(ty, path, out);
+                    path.pop();
+                };
+                match ty {
+                    PTy::Ref(_, _, t) | PTy::Ptr(_, t) | PTy::Slice(t) | PTy::Array(t, _) => child(0, t),
+                    PTy::Tuple(ts) => {
+                        for (i, t) in ts.iter().enumerate() { child(i, t); }
+                    }
+                    PTy::Path(_, p) => {
+                        for (i, arg) in p.segs.iter().flat_map(|s| &s.args).enumerate() {
+                            if let GArg::Ty(t) | GArg::Bind(_, t) = arg { child(i, t); }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let file = crate::parse::parse_file(&format!("type __B = dyn {text};")).ok()?;
+            let ItemKind::Type(_, _, _, Some(PTy::Dyn(bounds))) = &file.items.first()?.kind else { return None };
+            let Some(Bound::Trait(_, path)) = bounds.first() else { return None };
+            let segment = path.segs.last()?;
+            if !matches!(segment.name.as_str(), "Fn" | "FnMut" | "FnOnce") { return None; }
+            let (args, _) = segment.fn_args.as_ref()?;
+            let mut out = Vec::new();
+            for (i, arg) in args.iter().enumerate() { collect(arg, &mut vec![i], &mut out); }
+            Some(out)
+        }
+
         let tr = tr.map(|tr| tr.path_tail().unwrap_or(tr));
         let Some(im) = self.const_impls.get(&c) else { return false };
         let mut sol = vec![None; im.ngen];
         if let Some(t) = t {
-            if !im.self_ty.is_some_and(|st| crate::traits::mtch(self, st, t, &mut sol, false, 0))
+            let Some(st) = im.self_ty else { return false };
+            let fits = if let (Ty::Dyn(pat), Ty::Dyn(actual)) = (st, t)
+                && pat != actual && (pat.contains('&') || actual.contains('&'))
+                && let (Some(formal), Some(given)) = (bound_references(pat), bound_references(actual))
+            {
+                // Exact matching compares argument and return types and
+                // auto traits. A fixed reference (e.g. &'static T) can
+                // instantiate a type parameter, unlike a bound reference.
+                formal == given && self.match_ty_exact(st, t, &mut sol)
+            } else {
+                crate::traits::mtch(self, st, t, &mut sol, false, 0)
+            };
+            if !fits
                 || sol.iter().enumerate().any(|(i, arg)| arg.is_some_and(Ty::is_unsized) && !im.maybe_unsized.contains(&i))
             {
                 return false;

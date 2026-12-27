@@ -85,6 +85,32 @@ fn misc() -> (String, Vec<u8>, Vec<zustc::minclif::Reloc>, bool) {
     ("mc_misc".into(), c, r, true)
 }
 
+#[test]
+fn initializers_preserve_trap_and_relocation_offsets() {
+    for n in 0..=2 {
+        for observe_first in [false, true] {
+            let mut b = FunctionBuilder::new(vec![], vec![]);
+            let slots = [b.create_stack_slot(1, 1), b.create_stack_slot(16, 16)];
+            let zero = &slots[..n];
+            let hook = b.import_function("before_trap");
+            b.call(hook, &[], &[]);
+            b.trap_code(7);
+            let before = observe_first.then(|| {
+                b.set_zero(zero);
+                b.traps()
+            });
+            let (code, relocs, traps) = b.finish_with_traps(zero);
+            if let Some(before) = before { assert_eq!(traps, before); }
+            assert_eq!(relocs.len(), 1);
+            assert_eq!(code[relocs[0].offset as usize - 1], 0xe8); // call
+            assert_eq!(traps.len(), 1);
+            let (at, kind) = traps[0];
+            assert_eq!(kind, 7);
+            assert_eq!(&code[at as usize..][..2], &[0x0f, 0x0b]); // ud2
+        }
+    }
+}
+
 /// main: prints the results with printf (external fn calls; strings are passed from the calling C)
 #[test]
 fn link_and_run() {

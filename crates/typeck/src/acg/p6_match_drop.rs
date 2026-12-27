@@ -3662,7 +3662,10 @@ impl Cx<'_> {
             Some(slot) => self.b.ins().stack_addr(PTR, slot, 0),
             None => self.b.ins().iconst(PTR, 0),
         };
-        self.b.ins().call(push, &[node, active, data, destroy, next]);
+        // Outside a checkpointed function (e.g. generated drop glue)
+        // keep the runtime lookup, as for an active but empty list.
+        let head = self.cleanup_head.unwrap_or_else(|| self.b.ins().iconst(PTR, 0));
+        self.b.ins().call(push, &[node, active, data, destroy, next, head]);
     }
 
     /// 今のスコープのローカル変数として所有する

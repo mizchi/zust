@@ -4584,9 +4584,7 @@ impl String {
         unsafe { &mut *(self.vec.as_mut_slice() as *mut [u8] as *mut str) }
     }
     pub fn clone(&self) -> String {
-        String {
-            vec: self.vec.clone(),
-        }
+        String::from(self.as_str())
     }
     /// `ToOwned` of a String (its `Clone`): `lib.to_owned()` with `lib: &String`
     pub fn to_owned(&self) -> String {
@@ -27344,13 +27342,18 @@ fn __exr_cleanup_allocation<T>(p: *mut u8) {
     unsafe { __exr_free(p); }
 }
 
+// A checkpoint belongs to one invocation. A nested catch runs its
+// callback in a separate scope and restores the caller's frame before
+// returning. Use an unaligned sentinel for "no catch" so it is distinct
+// from the null cleanup list of an active catch. Never link this marker.
 fn __exr_cleanup_head() -> *mut __ExrCleanup {
     let frame = __exr_current_catch();
-    if frame.is_null() { return 0usize as *mut __ExrCleanup; }
+    if frame.is_null() { return 1usize as *mut __ExrCleanup; }
     unsafe { (*frame).cleanups }
 }
 
 fn __exr_cleanup_restore(head: *mut __ExrCleanup) {
+    if head as usize == 1 { return; }
     let frame = __exr_current_catch();
     if !frame.is_null() { unsafe { (*frame).cleanups = head; } }
 }
@@ -27379,7 +27382,8 @@ fn __exr_cleanup_prefix(newest: *mut u8, oldest: *mut u8) {
     }
 }
 
-fn __exr_cleanup_push(item: *mut __ExrCleanup, flag: *mut u8, data: *mut u8, destroy: fn(*mut u8), before: *mut u8) {
+fn __exr_cleanup_push(item: *mut __ExrCleanup, flag: *mut u8, data: *mut u8, destroy: fn(*mut u8), before: *mut u8, head: *mut __ExrCleanup) {
+    if head as usize == 1 { return; }
     let frame = __exr_current_catch();
     if frame.is_null() { return; }
     unsafe {

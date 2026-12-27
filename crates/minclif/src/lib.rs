@@ -150,6 +150,45 @@ fn mov_rr(dst: u8, src: u8) -> [u8; 3] {
     [0x48 | ((src >> 3) << 2) | (dst >> 3), 0x89, 0xC0 | ((src & 7) << 3) | (dst & 7)]
 }
 
+const ARG_REG: [u8; 6] = [7, 6, 2, 1, 8, 9];
+
+/// Copy incoming arguments to their allocated registers in parallel.
+/// Each source and destination occurs at most once. If only cycles
+/// remain, break one using rax (never an argument or allocation).
+fn entry_moves(mut moves: &mut [(u8, u8)], mut emit: impl FnMut(u8, u8)) {
+    while !moves.is_empty() {
+        if let Some(i) = moves.iter().position(|&(dst, _)| !moves.iter().any(|&(_, src)| src == dst)) {
+            let (dst, src) = moves[i];
+            emit(dst, src);
+            let last = moves.len() - 1;
+            moves[i] = moves[last];
+            moves = &mut moves[..last];
+        } else {
+            emit(0, moves[0].1);
+            moves[0].1 = 0;
+        }
+    }
+}
+
+#[test]
+fn parallel_entry_moves_cover_argument_permutations() {
+    fn check(i: usize, destinations: &mut [u8; 6]) {
+        // Include prefixes (open chains) as well as full permutations.
+        let mut regs = std::array::from_fn::<_, 16, _>(|r| r as u8);
+        let mut moves = (0..i).map(|k| (destinations[k], ARG_REG[k])).filter(|&(dst, src)| dst != src).collect::<Vec<_>>();
+        entry_moves(&mut moves, |dst, src| regs[dst as usize] = regs[src as usize]);
+        for k in 0..i {
+            assert_eq!(regs[destinations[k] as usize], ARG_REG[k]);
+        }
+        for j in i..destinations.len() {
+            destinations.swap(i, j);
+            check(i + 1, destinations);
+            destinations.swap(i, j);
+        }
+    }
+    check(0, &mut ARG_REG.clone());
+}
+
 /// movaps xmm_dst, xmm_src
 fn movaps(dst: u8, src: u8) -> Vec<u8> {
     let mut o = vec![];
@@ -221,8 +260,11 @@ impl Emitter {
                 b.code.extend_from_slice(&mov_mr(ALLOC_REGS[i], d, false));
             }
         }
-        // Arguments into slots
-        const ARG_STORE: [[u8; 3]; 6] = [[0x48, 0x89, 0xBD], [0x48, 0x89, 0xB5], [0x48, 0x89, 0x95], [0x48, 0x89, 0x8D], [0x4C, 0x89, 0x85], [0x4C, 0x89, 0x8D]];
+        // Spill memory arguments before any register moves. Defer
+        // stack argument reloads until all incoming registers are free.
+        let mut moves = [(0, 0); ARG_REG.len()];
+        let mut n_moves = 0;
+        let mut first_stack = params.len();
         let (mut ni, mut nf) = (0usize, 0u8);
         let mut ns = 0i32;
         for (_, &t) in params.iter().enumerate() {
@@ -241,12 +283,20 @@ impl Emitter {
             // (An i128 takes 2 registers (low, high). If 2 are not left, the whole goes on the stack)
             let parts = if t.bytes() == 16 { 2 } else { 1 };
             if ni + parts <= 6 {
-                for k in 0..parts {
-                    b.code.extend_from_slice(&ARG_STORE[ni + k]);
-                    b.code.extend_from_slice(&(off + 8 * k as i32).to_le_bytes());
+                let dst = b.loc(v);
+                if parts == 1 && dst != MEM {
+                    if dst != ARG_REG[ni] {
+                        moves[n_moves] = (dst, ARG_REG[ni]);
+                        n_moves += 1;
+                    }
+                } else {
+                    for k in 0..parts {
+                        b.code.extend_from_slice(&mov_mr(ARG_REG[ni + k], off + 8 * k as i32, false));
+                    }
                 }
                 ni += parts;
             } else {
+                first_stack = first_stack.min(b.entry_params.len());
                 ni = 6;
                 for k in 0..parts {
                     // Passed on the stack: [rbp + 16 + 8*n]
@@ -258,15 +308,15 @@ impl Emitter {
                 }
             }
             b.entry_params.push(v);
-            // (Integer arguments can be kept in registers: treated as written at the entry (instruction 0), and in the real run loaded into the register below)
+            // Integer arguments are defined at entry (instruction 0).
             if t.bytes() == 16 {
                 b.force_mem(v);
             } else {
                 b.ev_def(v.0);
             }
         }
-        // (If there are slots to zero at the entry, finish_zeroing jumps from here: normally this just jumps to the next instruction)
-        for k in 0..b.entry_params.len() {
+        entry_moves(&mut moves[..n_moves], |dst, src| b.code.extend_from_slice(&mov_rr(dst, src)));
+        for k in first_stack..b.entry_params.len() {
             let v = b.entry_params[k];
             let r = b.loc(v);
             if r != MEM {
@@ -274,6 +324,7 @@ impl Emitter {
                 b.code.extend_from_slice(&mov_mr(r, o, true));
             }
         }
+        // If there are slots to zero at entry, finish_zeroing jumps from here.
         b.entry_jump = b.code.len();
         b.code.extend_from_slice(&[0xE9, 0, 0, 0, 0]);
         b
@@ -1243,7 +1294,6 @@ impl Emitter {
             self.load_rax_at(o);
             self.emit(&[0x50]);
         }
-        const ARG_REG: [u8; 6] = [7, 6, 2, 1, 8, 9];
         // (If an argument's value is in an argument register, writing them in order breaks it with an earlier write: then go through the stack)
         let clash = regs.iter().any(|&(v, hi)| !hi && self.value_type(v).bytes() != 16 && ARG_REG.contains(&self.loc(v)));
         if clash {
@@ -3100,7 +3150,7 @@ impl FunctionBuilder {
     }
 
     /// Decides the allocation and assembles the real run (only once)
-    fn realize(&mut self) {
+    fn realize(&mut self, inline_zero: Option<&[StackSlot]>) {
         if self.real.is_some() {
             return;
         }
@@ -3110,6 +3160,12 @@ impl FunctionBuilder {
         tr.calls.retain(|&c| !matches!(ops.get(c as usize + 1), Some(Op::Trap | Op::TrapCode(_))));
         let pl = if std::env::var_os("MINCLIF_NO_REGALLOC").is_some() { Plan::default() } else { plan(&tr, self.dry.values.len(), self.dry.vars.len(), &self.dry.paddr, self.dry.slots.len(), &self.zero) };
         let mut e = Emitter::new(self.params.clone(), self.rets.clone(), Some(pl));
+        // When the caller supplies the final list up front, replace
+        // the jump to the initializer stub with the stores themselves.
+        // Reserve their exact size before computing any code offsets.
+        if let Some(zero) = inline_zero {
+            e.code.resize(e.entry_jump + 7 * zero.len(), 0);
+        }
         // (Read count per value: if only a brif reads an icmp's value, combine them into cmp + jcc)
         let mut reads = vec![0u32; self.dry.values.len()];
         for &(id, _, def) in &tr.ev {
@@ -3145,21 +3201,44 @@ impl FunctionBuilder {
             replay(&mut e, &ops[i]);
             i += 1;
         }
+        if let Some(zero) = inline_zero {
+            // Use the real run's slot offsets. mov byte [rbp+disp32], 0.
+            for (s, store) in zero.iter().zip(e.code[e.entry_jump..].chunks_exact_mut(7)) {
+                store[..2].copy_from_slice(&[0xc6, 0x85]);
+                store[2..6].copy_from_slice(&e.slots[s.0 as usize].to_le_bytes());
+                store[6] = 0;
+            }
+        }
         self.real = Some(e);
     }
+    /// Finalize the prologue, trap offsets and machine code together.
+    pub fn finish_with_traps(mut self, zero: &[StackSlot]) -> (Vec<u8>, Vec<Reloc>, Vec<(u32, u8)>) {
+        // A previous traps() may already have exposed offsets.
+        if let Some(mut e) = self.real.take() {
+            let traps = std::mem::take(&mut e.traps);
+            let (code, relocs) = e.finish_zeroing(zero);
+            return (code, relocs, traps);
+        }
+        self.set_zero(zero);
+        self.realize(Some(zero));
+        let mut e = self.real.take().unwrap();
+        let traps = std::mem::take(&mut e.traps);
+        let (code, relocs) = e.finish();
+        (code, relocs, traps)
+    }
     pub fn traps(&mut self) -> Vec<(u32, u8)> {
-        self.realize();
+        self.realize(None);
         self.real.as_ref().unwrap().traps()
     }
     pub fn finish(mut self) -> (Vec<u8>, Vec<Reloc>) {
-        self.realize();
+        self.realize(None);
         self.real.take().unwrap().finish()
     }
     pub fn finish_zeroing(mut self, zero: &[StackSlot]) -> (Vec<u8>, Vec<Reloc>) {
         if self.real.is_none() {
             self.set_zero(zero);
         }
-        self.realize();
+        self.realize(None);
         self.real.take().unwrap().finish_zeroing(zero)
     }
     pub fn create_block(&mut self) -> Block {

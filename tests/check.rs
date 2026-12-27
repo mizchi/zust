@@ -633,6 +633,25 @@ fn main() {
 }
 
 #[test]
+fn callable_const_parameters_cannot_capture_late_bound_references() {
+    let source = r#"
+#![allow(coherence_leak_check)]
+trait Describe { const KIND: u32; }
+impl<A> Describe for dyn Fn(A) { const KIND: u32 = 1; }
+impl<A> Describe for dyn Fn(&A) { const KIND: u32 = 2; }
+fn kind<T: Describe + ?Sized>() -> u32 { T::KIND }
+fn main() { let _ = kind::<dyn Fn(&&'static i32)>(); }
+"#;
+    let check = |text: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(text);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for arg in ["&&i32", "&'static &i32", "&mut i32"] {
+        let diagnostics = check(&source.replace("&&'static i32", arg));
+        assert!(!diagnostics.is_empty(), "{arg}");
+    }
+}
+
+#[test]
 fn static_trait_methods_resolve_for_concrete_callable_objects() {
     let source = r#"
 trait Describe { fn describe() -> u32; }

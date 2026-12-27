@@ -6,6 +6,7 @@
 //! zustc itself cannot compile it (it uses cranelift), so it is not part of the self-host.
 
 use minclif::{FMap, FSet};
+use std::borrow::Cow;
 
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::condcodes::{FloatCC as CFloatCC, IntCC as CIntCC};
@@ -225,6 +226,36 @@ fn call_results(b: &mut CBuilder<'_>, call: ir::Inst, wide_result: Option<ir::Va
     }
 }
 
+/// Assign external symbols dense IDs in first-use order. Most functions
+/// need only a few. Large literal arrays can have thousands of distinct
+/// symbols, so switch to indexed lookup once linear search becomes costly.
+#[derive(Default)]
+struct ExternalNames<'a> {
+    entries: Vec<Cow<'a, str>>,
+    ids: FMap<Cow<'a, str>, u32>,
+}
+
+impl<'a> ExternalNames<'a> {
+    fn intern(&mut self, name: Cow<'a, str>) -> u32 {
+        let id = self.entries.len() as u32;
+        if id < 32 {
+            if let Some(i) = self.entries.iter().position(|n| n == &name) {
+                return i as u32;
+            }
+        } else {
+            if self.ids.is_empty() {
+                self.ids.extend(self.entries.iter().cloned().enumerate().map(|(i, n)| (n, i as u32)));
+            }
+            if let Some(&i) = self.ids.get(&name) {
+                return i;
+            }
+            self.ids.insert(name.clone(), id);
+        }
+        self.entries.push(name);
+        id
+    }
+}
+
 fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn cranelift_codegen::isa::TargetIsa) -> Result<(Vec<u8>, Vec<Reloc>, Vec<(u32, u8)>), String> {
     let sig = call_signature(fb.params.iter().flat_map(|&t| ctys(t)), &fb.rets);
     // (FMA instructions: the target's (cranelift_native's) flag; every AArch64 core has them)
@@ -234,7 +265,7 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
     let (mut ctx, mut fctx) = CTXS.with(|c| c.borrow_mut().take()).unwrap_or_else(|| (Context::new(), FunctionBuilderContext::new()));
     let mut b = CBuilder::new(&mut func, &mut fctx);
     // (Name table: relocation number → name)
-    let mut names: Vec<String> = vec![];
+    let mut names = ExternalNames::default();
     let mut vals: FMap<u32, ir::Value> = FMap::default();
     // (a vector held in several parts: its parts after the first, which is in vals; its variables)
     let mut more: FMap<u32, Vec<ir::Value>> = FMap::default();
@@ -244,9 +275,9 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
     let mut vars: FMap<u32, Variable> = FMap::default();
     let mut slots: FMap<u32, ir::StackSlot> = FMap::default();
     // (minclif fn number → name. A Cranelift FuncRef is made per signature used at a call)
-    let mut fnames: FMap<u32, String> = FMap::default();
-    let mut frefs: FMap<(String, Vec<ir::Type>, Vec<ir::Type>, bool), ir::FuncRef> = FMap::default();
-    let mut gvs: FMap<String, ir::GlobalValue> = FMap::default();
+    let mut fnames: FMap<u32, &str> = FMap::default();
+    let mut frefs: FMap<(&str, Vec<ir::Type>, Vec<ir::Type>, bool), ir::FuncRef> = FMap::default();
+    let mut gvs: FMap<&str, ir::GlobalValue> = FMap::default();
     // Entry: the argument values (minclif values 0..) and the slots to zero. Jumps to the first block
     let entry = b.create_block();
     b.append_block_params_for_function_params(entry);
@@ -453,15 +484,6 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
             out
         }};
     }
-    let name_of = |n: &str, names: &mut Vec<String>| -> u32 {
-        match names.iter().position(|x| x == n) {
-            Some(i) => i as u32,
-            None => {
-                names.push(n.to_string());
-                names.len() as u32 - 1
-            }
-        }
-    };
     let mut literals = fb.literal_ops.iter().enumerate().peekable();
     for (i, op) in fb.ops.iter().enumerate() {
         let res = &fb.res[i];
@@ -549,7 +571,7 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                 slots.insert(res[0], ss);
             }
             Op::ImportFunction(n) => {
-                fnames.insert(res[0], n.clone());
+                fnames.insert(res[0], n);
             }
             Op::Iconst(t, x) => {
                 let x = if let Some(&(index, &(at, line, _))) = literals.peek() && at == i
@@ -856,9 +878,9 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
             Op::Call(f, args, rets) => {
                 let mut av: Vec<ir::Value> = vsf!(args);
                 let pt: Vec<ir::Type> = av.iter().map(|&x| b.func.dfg.value_type(x)).collect();
-                let n = fnames.get(&f.0).cloned().unwrap_or_default();
+                let n = fnames.get(&f.0).copied().unwrap_or_default();
                 let rt: Vec<ir::Type> = rets.iter().flat_map(|&t| ctys(t)).collect();
-                let key = (n.clone(), pt.clone(), rt, wide_vector_return(rets));
+                let key = (n, pt.clone(), rt, wide_vector_return(rets));
                 let fr = match frefs.get(&key) {
                     Some(&fr) => fr,
                     None => {
@@ -871,7 +893,7 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                         // fn of the program, or to a PLT entry for one of a shared library (libc). Not a load of the
                         // address from the GOT and an indirect call, which each call of the program paid: fib 1.3x, a
                         // matmul's inner calls 1.7x slower)
-                        let idx = name_of(&n, &mut names);
+                        let idx = names.intern(Cow::Borrowed(n));
                         let nm = b.func.declare_imported_user_function(UserExternalName::new(0, idx));
                         let fr = b.import_function(ExtFuncData { name: ExternalName::user(nm), signature: sr, colocated: true, patchable: false });
                         frefs.insert(key, fr);
@@ -928,7 +950,7 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                             minclif::VOp::X86FloatToHalf(mode) => format!("\u{3}f16c:{width}:{mode}"),
                             _ => unreachable!(),
                         };
-                        let idx = name_of(&name, &mut names);
+                        let idx = names.intern(Cow::Owned(name));
                         let nm = b.func.declare_imported_user_function(UserExternalName::new(0, idx));
                         let sig = b.import_signature(call_signature([types::I64, types::I64].into_iter(), &[]));
                         let func = b.import_function(ExtFuncData { name: ExternalName::user(nm), signature: sig, colocated: true, patchable: false });
@@ -948,10 +970,10 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                 setp(&mut vals, &mut more, res[0], &ps);
             }
             Op::SymbolAddr(n) => {
-                let gv = match gvs.get(n) {
+                let gv = match gvs.get(n.as_str()) {
                     Some(&g) => g,
                     None => {
-                        let idx = name_of(n, &mut names);
+                        let idx = names.intern(Cow::Borrowed(n));
                         let nm = b.func.declare_imported_user_function(UserExternalName::new(0, idx));
                         let g = b.create_global_value(ir::GlobalValueData::Symbol {
                             name: ExternalName::user(nm),
@@ -959,7 +981,7 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                             colocated: false,
                             tls: false,
                         });
-                        gvs.insert(n.clone(), g);
+                        gvs.insert(n, g);
                         g
                     }
                 };
@@ -1106,7 +1128,7 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                 s.params = vec![AbiParam::new(types::I128), AbiParam::new(types::I128)];
                 s.returns = vec![AbiParam::new(types::I128)];
                 let sr = b.import_signature(s);
-                let idx = name_of(n, &mut names);
+                let idx = names.intern(Cow::Borrowed(n));
                 let nm = b.func.declare_imported_user_function(UserExternalName::new(0, idx));
                 let fr = b.import_function(ExtFuncData { name: ExternalName::user(nm), signature: sr, colocated: false, patchable: false });
                 let (xv, yv) = (v!(x), v!(y));
@@ -1291,7 +1313,7 @@ fn build(arch: Arch, fb: &FunctionBuilder, zero: &[StackSlot], isa: &dyn craneli
                     relocs.push(Reloc { offset: r.offset, name: String::new(), kind: minclif::LITERAL_OFFSET, addend: n.index as i64 });
                     continue;
                 }
-                names.get(n.index as usize).cloned().unwrap_or_default()
+                names.entries.get(n.index as usize).map(|s| s.to_string()).unwrap_or_default()
             }
             ref t => return Err(format!("cranelift: unsupported reloc target {t:?}")),
         };
@@ -1384,6 +1406,21 @@ fn x86_f16c_thunk(name: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn external_names_keep_first_use_ids_across_the_index_threshold() {
+        let mut names = ExternalNames::default();
+        assert_eq!(names.intern(Cow::Borrowed("first")), 0);
+        for n in 1..96 {
+            assert_eq!(names.intern(Cow::Owned(format!("sym{n}"))), n);
+            assert_eq!(names.intern(Cow::Owned("first".to_string())), 0);
+        }
+        for (n, name) in [(1, "sym1"), (31, "sym31"), (32, "sym32"), (95, "sym95")] {
+            assert_eq!(names.intern(Cow::Borrowed(name)), n);
+            assert_eq!(names.entries[n as usize], name);
+        }
+        assert_eq!(names.entries.len(), 96);
+    }
 
     #[test]
     fn editable_immediates_leave_no_symbol_and_do_not_leak_between_stencils() {

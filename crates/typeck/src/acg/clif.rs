@@ -76,8 +76,9 @@ pub struct FunctionBuilder {
     sigs: Vec<Vec<Type>>,
     results: Vec<Vec<Value>>,
     gvs: Vec<String>,
-    /// Values made by iconst and their constants
-    consts: crate::fxhash::FxMap<u32, i64>,
+    /// Recorded in increasing value order, so rollback only needs to
+    /// discard the suffix produced after the mark.
+    consts: Vec<(u32, i64)>,
     /// The values of f32const / f64const that are a NaN (a pattern may not be one)
     nans: Vec<u32>,
     /// Jumps between blocks (the borrow checker's CFG)
@@ -139,13 +140,18 @@ impl FunctionBuilder {
         self.edges.truncate(mk.edges);
         self.falls = mk.falls;
         self.dead = mk.dead;
-        self.consts.retain(|&v, _| v < nv);
+        while self.consts.last().is_some_and(|&(v, _)| v >= nv) {
+            self.consts.pop();
+        }
+        while self.nans.last().is_some_and(|&v| v >= nv) {
+            self.nans.pop();
+        }
     }
 
     pub fn new(sig: &Signature) -> FunctionBuilder {
         let ps = sig.params.iter().map(|p| p.value_type).collect();
         let rs = sig.returns.iter().map(|p| p.value_type).collect();
-        FunctionBuilder { m: M::new(ps, rs), funcs: vec![], sigs: vec![], results: vec![], gvs: vec![], consts: crate::fxhash::FxMap::default(), nans: vec![], edges: vec![], dead: false, falls: vec![] }
+        FunctionBuilder { m: M::new(ps, rs), funcs: vec![], sigs: vec![], results: vec![], gvs: vec![], consts: vec![], nans: vec![], edges: vec![], dead: false, falls: vec![] }
     }
     pub fn ins(&mut self) -> Ins<'_> {
         Ins(self)
@@ -270,12 +276,14 @@ impl FunctionBuilder {
     }
     /// A relocatable operand must never suppress an arithmetic check.
     pub fn editable_operand(&mut self, v: Value) {
-        self.consts.remove(&v.0);
+        if let Ok(i) = self.consts.binary_search_by_key(&v.0, |&(id, _)| id) {
+            self.consts.remove(i);
+        }
     }
 
     /// The constant, if the value is the result of an iconst
     pub fn iconst_value(&self, v: Value) -> Option<i64> {
-        self.consts.get(&v.0).copied()
+        self.consts.binary_search_by_key(&v.0, |&(id, _)| id).ok().map(|i| self.consts[i].1)
     }
     /// Whether the value is an f32const / f64const of a NaN
     pub fn is_nan_const(&self, v: Value) -> bool {
@@ -327,7 +335,7 @@ impl Ins<'_> {
             _ => x,
         };
         let v = m.iconst(t, x);
-        self.0.consts.insert(v.0, x);
+        self.0.consts.push((v.0, x));
         v
     }
     pub fn f64const(mut self, x: f64) -> Value {
@@ -408,8 +416,7 @@ impl Ins<'_> {
         self.0.m.symbol_addr(&n)
     }
     pub fn func_addr(self, _: Type, f: FuncRef) -> Value {
-        let n = self.0.funcs[f.0 as usize].1.clone();
-        self.0.m.symbol_addr(&n)
+        self.0.m.symbol_addr(&self.0.funcs[f.0 as usize].1)
     }
 
     // --- Integers ---------------------------------------------------------
@@ -830,5 +837,34 @@ impl Ins<'_> {
     }
     pub fn fcvt_to_uint_sat(mut self, t: Type, a: Value) -> Value {
         self.m().fcvt_to_uint_sat(t, a)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_discards_only_new_constants_even_when_value_numbers_are_reused() {
+        let mut b = FunctionBuilder::new(&Signature::default());
+        let first = b.ins().iconst(Type::I64, -1);
+        let literal = b.ins().iconst(Type::I32, 42);
+        b.editable_operand(literal);
+        let before = b.mark();
+        let temp = b.ins().iconst(Type::I32, 7);
+        let nested = b.mark();
+        let nan = b.ins().f64const(f64::NAN);
+        assert!(b.is_nan_const(nan));
+        b.rollback(nested);
+        let finite = b.ins().f64const(2.0);
+        assert_eq!(nan.0, finite.0);
+        assert!(!b.is_nan_const(finite));
+        assert_eq!(b.iconst_value(temp), Some(7));
+        b.rollback(before);
+        let replacement = b.ins().f32const(1.0);
+        assert_eq!(temp.0, replacement.0);
+        assert_eq!(b.iconst_value(replacement), None);
+        assert_eq!(b.iconst_value(literal), None);
+        assert_eq!(b.iconst_value(first), Some(-1));
     }
 }
