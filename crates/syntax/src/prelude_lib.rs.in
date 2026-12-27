@@ -4584,9 +4584,7 @@ impl String {
         unsafe { &mut *(self.vec.as_mut_slice() as *mut [u8] as *mut str) }
     }
     pub fn clone(&self) -> String {
-        String {
-            vec: self.vec.clone(),
-        }
+        String::from(self.as_str())
     }
     /// `ToOwned` of a String (its `Clone`): `lib.to_owned()` with `lib: &String`
     pub fn to_owned(&self) -> String {
