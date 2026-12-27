@@ -12130,6 +12130,9 @@ impl Cx<'_> {
             && !self.prog.user_traits.contains("From")
             && let Some(ty) = self.peek(x)
         {
+            if matches!(ty, Ty::Struct(_)) && let Some(id) = self.os_string_from(p, ty) {
+                return self.call_fn(id, None, &[x], None, expected, p.pos);
+            }
             let owner = crate::parse::Ty::Path(None, crate::parse::Path {
                 segs: owner.to_vec(), call_origin: None, global: p.global, pos: p.pos,
             });

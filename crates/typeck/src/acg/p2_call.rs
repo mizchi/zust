@@ -15916,20 +15916,33 @@ impl Cx<'_> {
         }
     }
 
+    // OsString shares String's representation. Resolve these conversions
+    // from their written owner so String::from does not gain them as well.
+    pub(super) fn os_string_from(&self, p: &crate::parse::Path, source: Ty) -> Option<u32> {
+        let [owner @ .., method] = p.segs.as_slice() else { return None };
+        if method.name != "from" || !method.args.is_empty() { return None; }
+        let path = match source {
+            Ty::Struct(s) if self.is_path_buf(source) => Some(s),
+            Ty::Ref(false, inner) if *inner != Ty::Str => None,
+            _ => return None,
+        };
+        if !self.prog.os_string_owner(owner) { return None; }
+        match path {
+            Some(s) => self.prog.method(s, "into_os_string"),
+            None => self.prog.index.get("__exr_os_string_from_ref").copied(),
+        }
+    }
+
     /// Select a function item with the inputs of its callable bound.
     pub(crate) fn callback_overload(&self, path: &Expr, id: u32, inputs: &[Ty], result: Option<Ty>) -> u32 {
         let selected = self.overload_fitting(id, inputs, result);
-        // OsString shares String's representation. Only the former has
-        // the blanket conversion from &T where T: AsRef<OsStr>.
-        if let [Ty::Ref(false, source)] = inputs
-            && **source != Ty::Str
+        if let [source] = inputs
             && let Expr::Path(None, p) = path
-            && matches!(p.segs.as_slice(), [.., owner, name] if owner.name == "OsString" && name.name == "from")
             && let [Ty::Ref(false, Ty::Str)] = self.prog.sigs[selected as usize].params.as_slice()
             && self.prog.item_of[selected as usize].is_some_and(|i| i >= self.prog.prelude_from)
-            && let Some(helper) = self.prog.index.get("__exr_os_string_from_ref")
+            && let Some(helper) = self.os_string_from(p, *source)
         {
-            return *helper;
+            return helper;
         }
         selected
     }

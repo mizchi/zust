@@ -9386,9 +9386,12 @@ impl Program {
         p.path_to_owned = p.index.get("str::to_path_buf").copied();
         p.os_string_push = p.index.get("String::__push_os").copied();
         p.os_string_into_vec = p.index.get("__exr_os_string_into_vec").copied();
-        if p.track_os_text() || p.aliases.contains_key("OsStr") && sums.iter().take(user).any(|s| {
+        let track_os_methods = p.track_os_text() || p.aliases.contains_key("OsStr") && sums.iter().take(user).any(|s| {
             matches!(&s.impl_self_ty, Some(TySyn::Named(n)) if n == "OsStr" || n == "std::ffi::OsStr")
-        }) {
+        });
+        // Constructor calls can need the written alias even without any
+        // receiver methods that require OS text tracking.
+        if track_os_methods || p.index.contains_key("__exr_os_string_from_ref") {
             p.std_os_string_alias = true;
             p.std_os_str_alias = true;
             for (name, _, _) in sums.iter().take(user).flat_map(|sm| &sm.aliases) {
@@ -9398,6 +9401,8 @@ impl Program {
                     _ => {}
                 }
             }
+        }
+        if track_os_methods {
             // Initial function IDs follow each item's functions and closures in summary order.
             let signatures = sums.iter().enumerate().take(items.len()).flat_map(|(item, summary)| {
                 summary.fns.iter().map(move |(_, sig)| (item, sig))
@@ -10698,6 +10703,14 @@ impl Program {
             ty = target;
         }
         false
+    }
+
+    pub fn os_string_owner(&self, owner: &[crate::parse::Seg]) -> bool {
+        match owner {
+            [name] => self.os_text_type(&TySyn::Named(name.name.clone())) == Some(OsText::Owned),
+            [std, ffi, name] => std.name == "std" && ffi.name == "ffi" && name.name == "OsString",
+            _ => false,
+        }
     }
 
     pub fn os_text_type<'a>(&'a self, mut ty: &'a TySyn) -> Option<OsText> {
