@@ -1,0 +1,4 @@
+["abc", "-j"] ["input"]
+true true true
+core 2 2
+core_test 2 0

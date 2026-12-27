@@ -6085,7 +6085,14 @@ impl Inf<'_> {
                 let el = expected.unwrap_or_else(|| self.var());
                 for x in xs {
                     let v = if self.ordered_arguments { self.expr_expected_var(x, Some(el)) } else { self.expr(x) };
-                    self.unify(el, v);
+                    // Keep the first tuple as the coercion target. In
+                    // [(name, xs), (&owned, &[])], later fields can
+                    // coerce to &str and &[T] without changing the target.
+                    if matches!(x, Expr::Tuple(_)) {
+                        self.unify(v, el);
+                    } else {
+                        self.unify(el, v);
+                    }
                 }
                 self.with(Shape::Arr(el, xs.len() as u32))
             }
