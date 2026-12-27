@@ -33777,6 +33777,13 @@ impl Program {
                 }
                 ("env", "__vrsos") => Some("__vrsos"),
                 ("env", "split_paths") => Some("__exr_env_split_paths"),
+                // A free function with the same last segment does not
+                // shadow the module imported with `use std::env`.
+                ("env", "current_dir" | "set_current_dir" | "current_exe" | "home_dir" | "join_paths")
+                    if n == 3 && name(0) == "std" || n == 2 && !self.index.contains_key(&format!("env::{}", name(1))) =>
+                {
+                    return self.index.get(&format!("__core_{}", name(n - 1))).copied();
+                }
                 ("fs", "remove_file") => Some("__exr_fs_remove_file"),
                 ("fs", "rename") => Some("__exr_fs_rename"),
                 ("fs", "hard_link" | "soft_link" | "canonicalize") if n == 3 && name(0) == "std"
