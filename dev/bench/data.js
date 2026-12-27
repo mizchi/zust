@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798411997517,
+  "lastUpdate": 1798412009816,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -654946,6 +654946,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/90a5244a3995b6eff00df26cdaec40263a39cf9f"
         },
         "date": 1798410411583,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "26990e6316f03261bc781b62b6ee5600d4f72b1b",
+          "message": "Limit dependency scans for workspace methods, type aliases and expanded literals (#3113)\n\n* Limit dependency scans for workspace methods, type aliases and expanded literals\n\n* Compare complete unchanged source blocks before scanning a message edit",
+          "timestamp": "2026-12-28T07:19:54+09:00",
+          "tree_id": "c1ead6ad05a66e9a71628ec075d1ec3b78baca00",
+          "url": "https://github.com/mizchi/zust/commit/26990e6316f03261bc781b62b6ee5600d4f72b1b"
+        },
+        "date": 1798412007399,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
