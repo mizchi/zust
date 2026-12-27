@@ -841,18 +841,25 @@ fn use_names(b: &[u8], toks: &Toks, close: &[usize], mut f: impl FnMut(bool, &st
     // generate another derive inside a block with the same crate alias
     // as one used for a different version in a sibling module.
     let mut blocks: Vec<std::ops::Range<usize>> = vec![];
-    for k in 0..n {
-        if let Some(&end) = close.get(k) {
-            if blocks.last().is_some_and(|block| block.end == k) {
-                blocks.pop();
+    let mut scanned = 0;
+    // Imports are sparse in generated source. Locate candidate words
+    // in the bytes, then require a whole identifier token at that offset.
+    let word_at = |at: usize, len: usize| {
+        let k = toks.partition_point(|t| t.1 < at);
+        (toks.get(k) == Some(&(0, at, at + len))).then_some(k)
+    };
+    let mut stringify = memchr::memmem::find_iter(b, b"stringify").peekable();
+    for at in memchr::memmem::find_iter(b, b"use") {
+        let Some(k) = word_at(at, 3) else { continue };
+        // `impl Sized + use<'a>` is a capture list.
+        if k < inert || tk(k + 1) == b"<" { continue; }
+        while let Some(pos) = stringify.next_if(|&p| p < at) {
+            let Some(call) = word_at(pos, 9) else { continue };
+            if call < inert || tk(call + 1) != b"!" || !matches!(tk(call + 2), b"(" | b"[" | b"{") {
+                continue;
             }
-            if end != usize::MAX && tk(k) == b"{" {
-                blocks.push(k + 1..end);
-            }
-        }
-        if toks[k].0 == 0 && tk(k) == b"stringify" && tk(k + 1) == b"!" && matches!(tk(k + 2), b"(" | b"[" | b"{") {
             let mut d = 0usize;
-            let mut j = k + 2;
+            let mut j = call + 2;
             while j < n {
                 match tk(j) {
                     b"(" | b"[" | b"{" => d += 1,
@@ -868,9 +875,24 @@ fn use_names(b: &[u8], toks: &Toks, close: &[usize], mut f: impl FnMut(bool, &st
             }
             inert = inert.max(j);
         }
-        // (not `impl Sized + use<'a>`)
-        if k < inert || !(toks[k].0 == 0 && tk(k) == b"use") || tk(k + 1) == b"<" {
-            continue;
+        if k < inert { continue; }
+        // Visit scope boundaries only up to an actual import. Skip
+        // whole groups between imports using the existing close table.
+        if !close.is_empty() {
+            while blocks.last().is_some_and(|block| block.end < k) {
+                blocks.pop();
+            }
+            while scanned < k {
+                let end = close[scanned];
+                if end < k {
+                    scanned = end + 1;
+                    continue;
+                }
+                if end != usize::MAX && tk(scanned) == b"{" {
+                    blocks.push(scanned + 1..end);
+                }
+                scanned += 1;
+            }
         }
         let block = blocks.last().cloned().unwrap_or(0..usize::MAX);
         let is_pub = k >= 1 && tk(k - 1) == b"pub";
