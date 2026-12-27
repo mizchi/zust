@@ -15,7 +15,7 @@ zust-ide = { path = "../ide" }
 [dependencies]
 zust-core = { path = "../core" }
 # (the plan of a Cargo workspace for crate-level diagnostics; without Cranelift: build scripts build with minclif)
-zago = { path = "../zago", default-features = false }
+zago = { path = "../zago", default-features = false, features = ["cli-allocator"] }
 zust-ide = { path = "../ide" }
 itoa = "1"
 memchr = "2"
@@ -24,6 +24,3 @@ serde_json = "1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-
-[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
-mimalloc = { version = "0.1", default-features = false, features = ["v2"] }
