@@ -655,7 +655,9 @@ fn adt_field_bounds<'a>(g: &Generics, mut fields: impl Iterator<Item = &'a TySyn
     fn has_projection(ty: &TySyn) -> bool {
         match ty {
             TySyn::Assoc(base, member) => {
-                matches!(&**base, TySyn::Named(_)) && !member.contains(['#', ':']) || has_projection(base)
+                matches!(&**base, TySyn::Named(_)) && !member.contains(['#', ':'])
+                    || matches!(crate::ast_types::gat_name(member), Some((_, 0)))
+                    || has_projection(base)
             }
             TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => {
                 has_projection(inner)
