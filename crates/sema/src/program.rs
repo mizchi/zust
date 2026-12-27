@@ -7860,6 +7860,17 @@ impl Program {
                     p.as_ref_text_targets.insert(i as u32, target);
                 }
                 if args.iter().any(|&a| p.has_param(a)) {
+                    // A generic impl may leave a trailing marker at its
+                    // trait default. It still participates in dispatch.
+                    let mut args = args;
+                    if p.has_trait_type_defaults(&tr) && args.len() < p.trait_parameters(&tr).len()
+                        && let Some(receiver) = p.sigs[i].self_ty
+                    {
+                        let n = args.len();
+                        if p.fill_trait_type_defaults(&tr, receiver, &mut args).is_err() {
+                            args.truncate(n);
+                        }
+                    }
                     p.generic_impl_fn_targs.insert(i as u32, args);
                 } else {
                     p.impl_fn_targs.insert(i as u32, args);

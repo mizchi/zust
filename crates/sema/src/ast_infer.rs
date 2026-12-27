@@ -9007,11 +9007,18 @@ impl Inf<'_> {
                         let fixed = self.known(ty);
                         self.unify(v, fixed);
                     }
-                    // (`SomeEnum::SomeVariant::<&u32>(&c)`: the instance the turbofish writes)
+                    // Both an explicit turbofish and a concrete type alias
+                    // name the full instance, even for fields absent from
+                    // this variant (e.g. the error type of Element::Ok).
                     if p.segs.iter().any(|s| !s.args.is_empty()) {
                         if let Some(t) = self.variant_turbofish(p, sid) {
                             self.unify_written(v, t);
                         }
+                    } else if p.segs.len() >= 2
+                        && let Some((ty @ Ty::Struct(alias), _)) = self.concrete_alias_owner(p)
+                        && self.prog.base_of(alias) == self.prog.base_of(sid)
+                    {
+                        self.unify_written(v, ty);
                     }
                     return v;
                 }
