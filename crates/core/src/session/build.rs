@@ -6518,7 +6518,12 @@ impl Session {
                 && old.len() == fp.len()
                 && let edit = old.starts_with(&fp[..32])
                 && (if edit {
-                    !self.opts.opt && !self.opts.test && !c.test && loaded[i].as_ref().is_some_and(|(_, map)| !map.volatile)
+                    !self.opts.opt && !self.opts.test && !c.test
+                        && loaded[i].as_ref().is_some_and(|(_, map)| !map.volatile)
+                        // A workspace image already keeps compiled code for
+                        // small edits. Avoid copying and hashing another
+                        // entire object on those incremental paths.
+                        && !op.with_extension("wimage").is_file()
                 } else {
                     old.ends_with(&fp[32..])
                 })
