@@ -526,6 +526,9 @@ pub(crate) fn reusable(
     {
         return false;
     }
+    if rec.input == src {
+        return rec.text == prediction.text && rec.scope == prediction.scope;
+    }
     // A compact module may have a separate source for resolving
     // scopes. Only accept a verbatim copy with the original offsets.
     match (&rec.scope, &prediction.scope) {
@@ -535,9 +538,6 @@ pub(crate) fn reusable(
     }
     let (a, b) = (rec.input.as_bytes(), src.as_bytes());
     let p = common_prefix(a, b);
-    if p == a.len() {
-        return rec.text == prediction.text;
-    }
     let q = a.len() - common_suffix(a, b);
     if !b[p..q].iter().all(u8::is_ascii_digit) {
         return false;
@@ -623,6 +623,104 @@ pub(crate) fn reusable_member(
     }
 }
 
+pub(crate) fn reusable_literals(
+    rec: &PrepRecord, key: u64, src: &str, spans: Option<&MacroSpans>, scope_lines: Option<usize>, predicted: &Predicted,
+) -> bool {
+    rec.key == key && rec.pure_lines == scope_lines && mapped_literals(rec, src, spans).is_some_and(|r| r == *predicted)
+}
+
+/// Equal-width literals in already expanded code. A compact module
+/// has a map from prepared positions back to the source before path
+/// rewriting. Use it in both directions to require the exact same
+/// literal, at a unique location, with the same syntactic role.
+fn mapped_literals(rec: &PrepRecord, src: &str, spans: Option<&MacroSpans>) -> Option<Predicted> {
+    let scope = rec.scope.as_deref()?;
+    let lines = rec.pure_lines.filter(|&n| n != usize::MAX && n != 0)?;
+    let (old, new) = (rec.input.as_bytes(), src.as_bytes());
+    if old.len() != new.len() || rec.spans_in.as_ref() != spans {
+        return None;
+    }
+    let end = line_offset(old, lines)?;
+    if old[end..] != new[end..] || scope.source.as_bytes().get(..end)? != &old[..end] {
+        return None;
+    }
+    // The expanded token stream can contain built-in formatting
+    // invocations. Allow plain words before the first format field,
+    // never the field itself or escapes. A decimal must be an ordinary
+    // expression, not a field index, suffix, identifier or attribute.
+    type Token = (u8, usize, usize);
+    fn literal(s: &[u8], tokens: &[Token], i: usize, value: &[u8]) -> bool {
+        let (kind, lo, hi) = tokens[i];
+        let word = |j: usize| tokens.get(j).map_or(&[][..], |&(_, a, b)| &s[a..b]);
+        if i < 3 { return false; }
+        // Only a body expression, outside macro inputs and attributes.
+        let mut frames = Vec::new();
+        for j in 0..i {
+            match word(j) {
+                b"{" | b"[" | b"(" => frames.push(j),
+                b"}" | b"]" | b")" => { frames.pop(); }
+                _ => {}
+            }
+        }
+        if !frames.iter().any(|&j| word(j) == b"{")
+            || frames.iter().any(|&j| j > 0 && (word(j - 1) == b"#" || word(j - 1) == b"!" && !(kind == 2 && j == i - 1)))
+        {
+            return false;
+        }
+        if kind == 1 && s[lo].is_ascii_digit() && value[0].is_ascii_digit() {
+            return matches!(word(i - 1), b"(" | b"," | b"=" | b"return" | b"|")
+                && matches!(word(i + 1), b")" | b"," | b";" | b"}")
+                && (word(i - 1) != b"|" || word(i - 2) == b"|");
+        }
+        if kind != 2 || s[lo] != b'"' || s[hi - 1] != b'"' || word(i - 1) != b"(" || word(i - 2) != b"!"
+            || !matches!(word(i - 3), b"format" | b"format_args" | b"print" | b"println" | b"eprint" | b"eprintln")
+        {
+            return false;
+        }
+        let text = &s[lo..hi];
+        let last = hi - lo - common_suffix(text, value);
+        last > 1 && text[1..last].iter().all(|b| b.is_ascii_alphabetic() || *b == b' ')
+            && value[1..last].iter().all(|b| b.is_ascii_alphabetic() || *b == b' ') && text[0] == value[0]
+    }
+    let input = crate::lexer::tokenize(&old[..end]);
+    let mut edits = Vec::new();
+    let mut start = 0;
+    for (i, &(_, lo, hi)) in input.iter().enumerate() {
+        if old[lo..hi] == new[lo..hi] { continue; }
+        // Bound the number of token-prefix walks on unrelated edits.
+        if edits.len() >= 8 || old[start..lo] != new[start..lo] || !literal(old, &input, i, &new[lo..hi]) { return None; }
+        edits.push((lo, hi));
+        start = hi;
+    }
+    if edits.is_empty() || old[start..end] != new[start..end] { return None; }
+
+    let output = rec.text.as_bytes();
+    let prepared = crate::lexer::tokenize(&output[..line_offset(output, lines)?]);
+    let mut matched = Vec::new();
+    for (i, &(kind, a, b)) in prepared.iter().enumerate() {
+        if !(kind == 2 || kind == 1 && output[a].is_ascii_digit()) { continue; }
+        let lo = scope.original_offset(a);
+        if let Ok(j) = edits.binary_search_by_key(&lo, |e| e.0) {
+            let hi = edits[j].1;
+            if matched.len() != j || scope.original_offset(b - 1) != hi - 1
+                || output[a..b] != old[lo..hi] || !literal(output, &prepared, i, &new[lo..hi])
+            {
+                return None;
+            }
+            matched.push((a, b));
+        }
+    }
+    if matched.len() != edits.len() { return None; }
+    let mut text = rec.text.clone();
+    let mut scope = Box::new(scope.clone());
+    for ((lo, hi), (a, b)) in edits.into_iter().zip(matched) {
+        let replacement = src.get(lo..hi)?;
+        text.replace_range(a..b, replacement);
+        scope.source.replace_range(lo..hi, replacement);
+    }
+    Some(Predicted { text, fix: rec.fix.clone(), spans: rec.spans_out.clone(), scope: Some(scope) })
+}
+
 /// The prediction for input `src` (and the spans it is given) from the last build's record, when the edit is one it can
 /// take as written: the old lines it changes are as the record's text has them, no column shift, hoisted item or
 /// macro context is on them, and the new lines are plain (plain_lines)
@@ -630,7 +728,7 @@ pub(crate) fn predict(rec: &PrepRecord, key: u64, src: &str, spans_in: Option<&M
     let made = Made { text: &rec.text, fix: &rec.fix, spans: rec.spans_out.as_ref(), scope: rec.scope.as_deref() };
     let r = predict_why(rec, made, key, src, spans_in, false).or_else(|why| {
         if key != rec.key || rec.pure_lines.is_none() { return Err(why); }
-        predict_method(rec, src, spans_in).ok_or(why)
+        predict_method(rec, src, spans_in).or_else(|| mapped_literals(rec, src, spans_in)).ok_or(why)
     });
     if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
         eprintln!("prep: prediction: {}", r.as_ref().map_or_else(|why| *why, |_| "made"));
@@ -2238,6 +2336,39 @@ mod tests {
             assert!(!at_item(before, head), "{before:?}");
         }
         assert!(!at_item("", "# [derive (Clone ) ] # [attr ( [x] "));
+    }
+
+    #[test]
+    fn mapped_body_literals_match_a_fresh_preparation() {
+        let src = concat!(
+            "mod ui { pub fn input(n: i32) -> i32 { n } }\n",
+            "fn app() { let id = ui::input(0); let value = init(| | 0); println!(\"Count: {0}\", value); }\n",
+            "pub mod dep { pub fn id() -> i32 { 0 } }\n",
+        );
+        let mut memo = crate::prep::PrepMemo::default();
+        memo.spec_keep = true;
+        memo.expanded = true;
+        memo.rmeta_from = 2;
+        let crates = vec!["dep".to_string()];
+        let spans = MacroSpans::new(0);
+        crate::prep::prep_with_spans(src, &crates, &mut Vec::new(), None, &mut memo, Some(&mut spans.clone())).unwrap();
+        let rec = memo.spec_new.unwrap();
+        let identical = predict(&rec, rec.key, src, Some(&spans)).unwrap();
+        assert!(reusable(&rec, rec.key, src, Some(&spans), Some(2), &identical));
+        let label = src.replace("Count", "Value");
+        for input in [label.clone(), label.replace("| | 0", "| | 7"), src.replace("input(0)", "input(9)")] {
+            let predicted = mapped_literals(&rec, &input, Some(&spans)).unwrap();
+            assert_eq!(predict(&rec, rec.key, &input, Some(&spans)).unwrap(), predicted);
+            verify_docs(&input, &crates, None, Some(spans.clone()), Some(2), &predicted);
+        }
+        for input in [
+            src.replace("Count", "Result"), src.replace("{0}", "{1}"), src.replace("| | 0", "| | a"),
+            src.replace("input(0)", "input(20)"), src.replace("{ 0 }", "{ 4 }"), src.replace("Count", "Val\\n"),
+            src.replace("ui::input", "ui::other"), src.replace("let id", "let ix"),
+        ] {
+            assert!(mapped_literals(&rec, &input, Some(&spans)).is_none(), "{input}");
+        }
+        assert!(mapped_literals(&rec, &label, None).is_none());
     }
 
     #[test]
