@@ -5182,7 +5182,7 @@ impl Cx<'_> {
         self.infer_projection_parameters(c, &mut sol);
         // A concrete function pointer can rule out a receiver's Fn
         // predicate even if another predicate on the impl is unknown.
-        if matches!(t, Ty::Fn(_)) && !weak && !sol.contains(&None)
+        if matches!(t, Ty::Fn(_)) && !weak
             && self.db.callable_signatures.contains_key(&c.item)
             && let Some(pred) = c.body.iter().find(|pred| Some(pred.ty) == c.self_ty
                 && matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce"))
