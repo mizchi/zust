@@ -4207,8 +4207,11 @@ fn bracket_tables<const DEPTH: bool>(s: &[u8], toks: &[(u8, usize, usize)]) -> (
 fn indexed_brackets<const DEPTH: bool, const IMPORTS: bool, const CALLS: bool>(
     s: &[u8], toks: &[(u8, usize, usize)],
 ) -> (Vec<usize>, Vec<u32>, Vec<usize>, Vec<usize>) {
-    let mut close = vec![usize::MAX; toks.len()];
-    let mut depth = if DEPTH { vec![0u32; toks.len()] } else { vec![] };
+    // Keep the delimiter tables local to the token we are visiting.
+    // Whole-crate expansion can walk millions of tokens over several
+    // rounds. Pre-filling both tables writes the same pages twice.
+    let mut close = Vec::with_capacity(toks.len());
+    let mut depth = if DEPTH { Vec::with_capacity(toks.len()) } else { vec![] };
     let mut st: Vec<usize> = vec![];
     let mut sites = vec![];
     let mut calls = vec![];
@@ -4232,7 +4235,8 @@ fn indexed_brackets<const DEPTH: bool, const IMPORTS: bool, const CALLS: bool>(
     // Only this prefix of the current stack has already been emitted.
     let mut emitted = 0;
     for (k, t) in toks.iter().enumerate() {
-        if DEPTH { depth[k] = st.len() as u32; }
+        close.push(usize::MAX);
+        if DEPTH { depth.push(st.len() as u32); }
         match KIND[s[t.1] as usize] {
             IMPORT if IMPORTS && t.0 == 0 && matches!(&s[t.1..t.2], b"use" | b"extern") => {
                 sites.extend_from_slice(&st[emitted..]);
@@ -6141,7 +6145,7 @@ fn spliced_tokens(text: &[u8], toks: &[(u8, usize, usize)], edits: &[(usize, usi
             return None;
         }
         let at = (a as isize + delta) as usize;
-        out.extend(crate::lexer::tokenize(r).into_iter().map(|(kind, s, t)| (kind, s + at, t + at)));
+        crate::lexer::append_tokens(r, at, &mut out);
         delta += r.len() as isize - (e - a) as isize;
     }
     out.extend(toks[k..].iter().map(|&t| moved(t, delta)));
