@@ -18711,9 +18711,20 @@ impl Cx<'_> {
                 }
             }
             let ref_self = hold_ref_self && i == 0;
+            let block_reference = if self.bk_on() && !ref_self && matches!(pt, Ty::Ref(false, _))
+                && let Expr::Block(None, false, block) = strip_paren(a)
+                && let [Stmt::Expr(tail, false)] = block.stmts.as_slice()
+                && let Expr::Ref(false, place) = strip_paren(tail)
+                && let Expr::Path(None, path) = strip_paren(place)
+                && let Some(local) = ident_of(path).and_then(|name| self.bk_local_of(name))
+            {
+                Some((block as *const crate::parse::Block as usize, local))
+            } else { None };
             let pointee = if self.bk_on() {
                 let actual = strip_paren(a);
-                match if ref_self { tail_only(actual) } else { actual } {
+                // A shared reference in an otherwise empty block has the
+                // same source and lifetime as the unwrapped argument.
+                match if ref_self || block_reference.is_some() { tail_only(actual) } else { actual } {
                     Expr::Ref(_, place) => Some(&**place),
                     Expr::RawRef(_, place) if matches!(pt, Ty::Ptr(..)) => Some(&**place),
                     _ => None,
@@ -19070,6 +19081,18 @@ impl Cx<'_> {
                     }
                 });
                 for &s in &srcs {
+                    // A block with just &x gives its loan to a temporary.
+                    // When the signature excludes that loan, keep only
+                    // what x holds. The original temporary is still live
+                    // through argument evaluation and the call below.
+                    if !flows && let Some((block, local)) = block_reference
+                        && matches!(s, borrowck::Src::Local(l) if self.bk.block_val.get(&block) == Some(&l))
+                    {
+                        if self.bk.locals[local as usize].refs {
+                            self.bk.src(borrowck::Src::Local(local));
+                        }
+                        continue;
+                    }
                     if matches!(s, borrowck::Src::Loan(loan) if address_local == Some(self.bk.loans[loan as usize].place.local)) {
                         continue;
                     }
