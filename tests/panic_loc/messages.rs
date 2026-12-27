@@ -26,6 +26,11 @@ fn main() {
         11 => s.extend_from_within((Bound::Excluded(3), Bound::Excluded(3))),
         12 => vec![1u8, 2, 3].extend_from_within(..=3),
         13 => vec![1u8, 2, 3].extend_from_within(2..1),
+        // (`Vec::splice`'s)
+        14 => drop(vec![1u8, 2, 3].splice(9.., [5])),
+        15 => drop(vec![1u8, 2, 3].splice(2..1, [5])),
+        16 => drop(vec![1u8, 2, 3].splice(..9, [5])),
+        17 => drop(vec![1u8, 2, 3].splice(..=usize::MAX, [5])),
         _ => {
             s.extend_from_within(1..=2);
             s.extend_from_within(6..=5);

@@ -1868,25 +1868,7 @@ impl<T> Vec<T> {
     // std's (the elements are taken out now: the Vec is borrowed while the iterator lives, so nothing sees it)
     // (any range of usize, `v.splice(..0, it)` too, as std's `R: RangeBounds<usize>`)
     pub fn splice<R: RangeBounds<usize>, I: IntoIterator<Item = T>>(&mut self, r: R, replace_with: I) -> __VecSplice<'_, T, <I as IntoIterator>::IntoIter> {
-        let n = self.len;
-        let lo = match r.start_bound() {
-            Bound::Included(s) => *s,
-            Bound::Excluded(s) if *s == usize::MAX => panic!("range start index {} out of range for slice of length {}", *s, n),
-            Bound::Excluded(s) => *s + 1,
-            Bound::Unbounded => 0,
-        };
-        let hi = match r.end_bound() {
-            Bound::Included(e) if *e == usize::MAX => panic!("range end index {} out of range for slice of length {}", *e, n),
-            Bound::Included(e) => *e + 1,
-            Bound::Excluded(e) => *e,
-            Bound::Unbounded => n,
-        };
-        if lo > hi {
-            panic!("slice index starts at {} but ends at {}", lo, hi);
-        }
-        if hi > n {
-            panic!("range end index {} out of range for slice of length {}", hi, n);
-        }
+        let (lo, hi) = __std_slice_range(&r, self.len);
         let mut removed = self.split_off(lo);
         let tail = removed.split_off(hi - lo);
         __VecSplice { vec: self, removed: removed.into_iter(), replace: Some(replace_with.into_iter()), tail: Some(tail) }

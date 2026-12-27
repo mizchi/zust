@@ -161,7 +161,7 @@ fn std_panic_messages_like_rustc() {
     let d = dir.join("d");
     zustc::session::build(&src, &d, false, None).unwrap();
     let mut bad = vec![];
-    for k in 0..15 {
+    for k in 0..19 {
         let a = std::process::Command::new(&r).arg(k.to_string()).output().unwrap();
         let b = std::process::Command::new(&d).arg(k.to_string()).output().unwrap();
         let (ma, mb) = (message(&a.stderr), message(&b.stderr));
