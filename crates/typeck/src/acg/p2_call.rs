@@ -13846,9 +13846,14 @@ impl Cx<'_> {
             || matches!(st, Ty::Struct(id) if self.prog.is_closure(self.prog.base_of(id))))
             && let Some(&count) = self.prog.trait_ngen.get(tr)
             && count > 1
-            && let Some(args) = self.prog.tdb.callable_receiver_trait_args(self.prog, st, tr, &vec![None; count - 1])
         {
-            candidates.push(args);
+            if let Some(args) = self.prog.tdb.callable_receiver_trait_args(self.prog, st, tr, &vec![None; count - 1]) {
+                candidates.push(args);
+            } else if let Some(args) = self.prog.tdb.infer_bound_args(self.prog, st, tr, &vec![Ty::Param(crate::program::HOLE); count - 1]) {
+                // Matching just the impl head can pick a concrete marker for
+                // the wrong arity. The solver also checked the Fn predicates.
+                return vec![args];
+            }
         }
         for (receiver, args, generics) in self.prog.impl_targs.get(tr).into_iter().flatten() {
             let mut solution = vec![None; *generics];
