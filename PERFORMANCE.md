@@ -118,11 +118,14 @@ Keep the build variant, CPU allocation and baseline commit with each result.
 Compare instruction counts and disk usage separately from elapsed times.
 
 A local run on 2026-12-27 used Rust 1.101.0 on a Ryzen 7 7700 with
-`d08030e48` and `--static-cli`. All 147 timed paths beat their rustc or Cargo
-counterparts with five repetitions on four logical CPUs. The smallest lead was
-the service cold build (6.81 s vs 7.63 s, 1.12×). The workspace cold build took
-5.95 s vs 7.57 s (1.27×), and the workspace check took 19.5 ms vs 98.4 ms.
-The native crate survey built 300 of 300 with these tools.
+`15fc684dd` and `--static-cli`. With four logical CPUs and `--reps 5`,
+all 147 timed paths beat their rustc or Cargo counterparts. The smallest
+lead was the workspace rename (344 ms vs 383 ms, 1.11×). The workspace
+cold build took 5.67 s vs 7.54 s and the service cold build took 5.28 s vs
+6.11 s. Each application has one cold build per tool. An earlier run with
+competing builds reached 144 of 147. The dashboard's rustc comparison
+uses the dedicated CI run. The local native crate survey built 300 of 300
+with the profiled tools.
 
 The [local dashboard snapshot](site/dashboard/profiled.json) compares this
 build with a standard release of `39b8953a0`. Each of the 28 instruction counts
@@ -141,9 +144,39 @@ the metadata from this run.
 ```sh
 python3 scripts/retro/profiled.py --date 2026-12-27 \
     --env 'Ryzen 7 7700 · Rust 1.101.0 · Valgrind 3.22.0' \
-    --baseline 39b8953a0 baseline.log --optimized d08030e48 optimized.log \
+    --baseline 39b8953a0 baseline.log --optimized 15fc684dd optimized.log \
     > profiled.json && mv profiled.json site/dashboard/
 ```
+
+### Building similarity-rs
+
+The [application snapshot](site/dashboard/similarity.json) compares Cargo with
+a profiled zago on the same host. Each round builds the
+[pinned CLI](https://github.com/mizchi/similarity/commit/8fa7879ac88e80f2c98c00e331f8ad19aa1a33bc)
+offline from fresh source, target and tool cache directories. The registry
+and OS page cache stay warm. The harness alternates which tool runs first.
+It checks all 25 build scripts and 8 proc macros for native compilation,
+checks for unexpected rebuilds and compares the CLI output after each edit.
+
+Use a local checkout of `mizchi/similarity` containing the pinned revision.
+Fetch its locked dependencies there before timing. From the zust worktree
+used to build the profiled tools, run the following commands on Linux.
+Set the environment description to match the host and build you used.
+
+```sh
+taskset -c 0-3,8-11 python3 bench/similarity_bench.py /path/to/similarity \
+    --jobs 4 --reps 6 --zago target/profiled/bin/zago --json samples.json
+jq --arg commit "$(git rev-parse HEAD)" --arg date "$(date -u +%F)" \
+    --arg env 'Ryzen 7 7700 · Rust 1.101.0 · PGO zago' \
+    '{date: $date, commit: $commit, env: $env} + .' samples.json \
+    > similarity.json && mv similarity.json site/dashboard/
+```
+
+Each value is the median over six valid pairs. The no-change value for each
+pair is itself the median of three builds. On this WSL host we waited for
+backward clock jumps to settle outside the timers. We repeated two pairs
+where Cargo recompiled on the no-change step. All six completed pairs are
+included in the snapshot.
 
 ## Against rustc, every week (real crates and apps included)
 
