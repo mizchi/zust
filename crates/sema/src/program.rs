@@ -28696,11 +28696,65 @@ impl Program {
     }
 
     pub fn const_impl_matches(&self, c: u32, t: Option<Ty>, tr: Option<&str>, args: Option<&[Ty]>) -> bool {
+        // In dyn Fn(&T) the argument's elided lifetime is bound by the
+        // call. A parameter A in impl<A> Trait for dyn Fn(A) cannot capture
+        // that lifetime. Keep this distinction before matching erased types.
+        fn bound_references(text: &str) -> Option<Vec<Vec<usize>>> {
+            use crate::parse::{Bound, GArg, ItemKind, Ty as PTy};
+            // A type parameter may also hide a reference inside a tuple,
+            // a generic argument or another reference. Record only the
+            // positions of references bound by this call. A nested fn
+            // pointer introduces its own binder.
+            fn collect(ty: &PTy, path: &mut Vec<usize>, out: &mut Vec<Vec<usize>>) {
+                if matches!(ty, PTy::Ref(lt, _, _) if lt.as_deref().is_none_or(|s| s == "'_" || s == "_")) {
+                    out.push(path.clone());
+                }
+                let mut child = |i, ty: &PTy| {
+                    path.push(i);
+                    collect(ty, path, out);
+                    path.pop();
+                };
+                match ty {
+                    PTy::Ref(_, _, t) | PTy::Ptr(_, t) | PTy::Slice(t) | PTy::Array(t, _) => child(0, t),
+                    PTy::Tuple(ts) => {
+                        for (i, t) in ts.iter().enumerate() { child(i, t); }
+                    }
+                    PTy::Path(_, p) => {
+                        for (i, arg) in p.segs.iter().flat_map(|s| &s.args).enumerate() {
+                            if let GArg::Ty(t) | GArg::Bind(_, t) = arg { child(i, t); }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let file = crate::parse::parse_file(&format!("type __B = dyn {text};")).ok()?;
+            let ItemKind::Type(_, _, _, Some(PTy::Dyn(bounds))) = &file.items.first()?.kind else { return None };
+            let Some(Bound::Trait(_, path)) = bounds.first() else { return None };
+            let segment = path.segs.last()?;
+            if !matches!(segment.name.as_str(), "Fn" | "FnMut" | "FnOnce") { return None; }
+            let (args, _) = segment.fn_args.as_ref()?;
+            let mut out = Vec::new();
+            for (i, arg) in args.iter().enumerate() { collect(arg, &mut vec![i], &mut out); }
+            Some(out)
+        }
+
         let tr = tr.map(|tr| tr.path_tail().unwrap_or(tr));
         let Some(im) = self.const_impls.get(&c) else { return false };
         let mut sol = vec![None; im.ngen];
         if let Some(t) = t {
-            if !im.self_ty.is_some_and(|st| crate::traits::mtch(self, st, t, &mut sol, false, 0))
+            let Some(st) = im.self_ty else { return false };
+            let fits = if let (Ty::Dyn(pat), Ty::Dyn(actual)) = (st, t)
+                && pat != actual && (pat.contains('&') || actual.contains('&'))
+                && let (Some(formal), Some(given)) = (bound_references(pat), bound_references(actual))
+            {
+                // Exact matching compares argument and return types and
+                // auto traits. A fixed reference (e.g. &'static T) can
+                // instantiate a type parameter, unlike a bound reference.
+                formal == given && self.match_ty_exact(st, t, &mut sol)
+            } else {
+                crate::traits::mtch(self, st, t, &mut sol, false, 0)
+            };
+            if !fits
                 || sol.iter().enumerate().any(|(i, arg)| arg.is_some_and(Ty::is_unsized) && !im.maybe_unsized.contains(&i))
             {
                 return false;
