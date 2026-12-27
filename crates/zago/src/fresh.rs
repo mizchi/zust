@@ -160,6 +160,10 @@ pub unsafe fn try_build(manifest: &Path, opts: &BuildOpts) -> bool {
     false
 }
 
+pub(crate) fn recording() -> bool {
+    INPUTS.get().is_some_and(|state| state.lock().unwrap().is_some())
+}
+
 pub(crate) fn stop() {
     if let Some(state) = INPUTS.get() {
         *state.lock().unwrap() = None;
@@ -193,7 +197,7 @@ pub(crate) fn sources(inputs: &WorkspaceInputs) {
 }
 
 pub(crate) fn workspace(dir: &Path, crates: &[CrateSpec]) {
-    if INPUTS.get().is_none_or(|state| state.lock().unwrap().is_none()) {
+    if !recording() {
         return;
     }
     observe(dir.join("zust-ws.stamp"));

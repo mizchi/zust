@@ -153,17 +153,20 @@ pub(crate) fn seed_library(previous: &Path, units: &Path, name: &str) {
     }
 }
 
+#[cfg(unix)]
+fn already_published(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let a = std::fs::metadata(src)?;
+    Ok(std::fs::symlink_metadata(dst).is_ok_and(|b| (a.dev(), a.ino()) == (b.dev(), b.ino())))
+}
+
 /// Publish the selected binary at its usual path, including on a cache hit.
 /// The profile lock covers the temporary name and replacement. Never copy
 /// over the previous binary in place: it may still belong to another build.
 fn publish_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let a = std::fs::metadata(src)?;
-        if let Ok(b) = std::fs::symlink_metadata(dst) && (a.dev(), a.ino()) == (b.dev(), b.ino()) {
-            return Ok(());
-        }
+    if already_published(src, dst)? {
+        return Ok(());
     }
     let tmp = dst.parent().unwrap().join(".zago-units/publish.tmp");
     let _ = std::fs::remove_file(&tmp);
@@ -1719,6 +1722,15 @@ pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
     let units = workspace_dir(&out, &crates);
     prepare_workspace(&units, if o.no_cache { &[] } else { &crates });
     if crates.iter().any(|c| !c.native_archives.is_empty()) {
+        crate::fresh::stop();
+    }
+    // Switching features can select an already built unit but replace
+    // the public executable. Its pre-publication observations would
+    // fail revalidation, so avoid collecting them in the first place.
+    #[cfg(target_os = "linux")]
+    if crate::fresh::recording() && crates.iter().filter_map(|c| c.exe.as_ref())
+        .any(|name| !already_published(&units.join(name), &out.join(name)).unwrap_or(false))
+    {
         crate::fresh::stop();
     }
     crate::fresh::workspace(&units, &crates);
