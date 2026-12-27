@@ -408,8 +408,7 @@ impl Ins<'_> {
         self.0.m.symbol_addr(&n)
     }
     pub fn func_addr(self, _: Type, f: FuncRef) -> Value {
-        let n = self.0.funcs[f.0 as usize].1.clone();
-        self.0.m.symbol_addr(&n)
+        self.0.m.symbol_addr(&self.0.funcs[f.0 as usize].1)
     }
 
     // --- Integers ---------------------------------------------------------
