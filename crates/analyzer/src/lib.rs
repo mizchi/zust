@@ -167,8 +167,12 @@ struct PendingIndex<'a> {
 }
 
 impl PendingIndex<'_> {
-    fn build(self) -> Option<(PathBuf, Box<WsFile>)> {
-        let mut idx = FileIndex::workspace(self.source, self.module, self.features, self.slim);
+    fn build(self, cache: Option<&navigate::WorkspaceCache>) -> Option<(PathBuf, Box<WsFile>)> {
+        let mut idx = match (&self.target, cache) {
+            (IndexTarget::Disk(path, _), Some(cache)) if self.slim =>
+                cache.index(path, self.source, self.module, self.features),
+            _ => FileIndex::workspace(self.source, self.module, self.features, self.slim),
+        };
         idx.in_src = self.in_src;
         idx.krate = self.krate;
         match self.target {
@@ -188,13 +192,14 @@ fn index_batch(batch: &mut Vec<PendingIndex<'_>>, bytes: usize, keep: &mut HashM
     if batch.is_empty() {
         return;
     }
+    let cache = batch.iter().any(|job| job.slim).then(workspace_cache).flatten();
     let n = if batch.len() > 1 && bytes >= 512 << 10 {
         std::thread::available_parallelism().map_or(1, |n| n.get().min(batch.len()).min(4))
     } else {
         1
     };
     if n == 1 {
-        keep.extend(batch.drain(..).filter_map(PendingIndex::build));
+        keep.extend(batch.drain(..).filter_map(|job| job.build(cache.as_ref())));
         return;
     }
     // Start the largest files first. The calling thread also takes work,
@@ -207,7 +212,7 @@ fn index_batch(batch: &mut Vec<PendingIndex<'_>>, bytes: usize, keep: &mut HashM
             loop {
                 let job = queue.lock().unwrap().pop();
                 let Some(job) = job else { break };
-                files.extend(job.build());
+                files.extend(job.build(cache.as_ref()));
             }
             files
         };
@@ -820,6 +825,7 @@ impl Server {
     }
 
     /// Refreshes the indexes of the documents and workspace files and returns the list of (uri, index) (open ones first)
+    #[cfg(test)]
     fn workspace(&mut self, with_lib: bool) -> Vec<(&str, &FileIndex)> {
         self.refresh(with_lib);
         self.view(with_lib)
@@ -1052,7 +1058,6 @@ impl Server {
         }
     }
 
-    /// workspace/symbol: the symbols whose names match the query (SymbolInformation). Up to 256, best matches first
     /// workspace/symbol: by the same rules as rust-analyzer
     /// - those whose names contain the query's characters in order (gaps allowed). A query with uppercase letters is case-sensitive
     /// - types only first (struct / enum / union / trait / type, and crate names). If there are none, everything (except fields, impls, and
@@ -1061,21 +1066,31 @@ impl Server {
     /// - up to 128, in order of name (lowercased)
     fn workspace_symbols(&mut self, q: &str) -> Value {
         // (std is not included: only the workspace, same as rust-analyzer's default)
-        let ws = self.workspace(false);
+        self.refresh(false);
+        let ws = self.view(false);
         let case = q.chars().any(|c| c.is_uppercase());
+        let ascii = q.is_ascii();
         let matches = |name: &str| -> bool {
+            if ascii && (case || name.is_ascii()) {
+                let mut it = name.bytes();
+                return q.bytes().all(|c| it.any(|x| if case { x == c } else { x.eq_ignore_ascii_case(&c) }));
+            }
             let mut it = name.chars();
             q.chars().all(|c| it.any(|x| if case { x == c } else { x.to_lowercase().eq(c.to_lowercase()) }))
         };
         let is_type = |k: u32| matches!(k, 23 | 10 | 11 | 26 | 4);
         // (candidates: (name, kind, uri, range, container))
-        let mut hits: Vec<(String, u32, String, [u32; 4], String)> = vec![];
-        // (name → kind: for the kind of use aliases / re-exports)
-        let mut kind_of: HashMap<&str, u32> = HashMap::default();
-        for (_, f) in &ws {
-            for d in &f.defs {
-                if d.owner.is_empty() {
-                    kind_of.entry(d.name.as_str()).or_insert(d.kind.lsp());
+        let mut hits: Vec<(&str, u32, &str, [u32; 4], &str)> = vec![];
+        // Only matching aliases and re-exports need a kind lookup. Keep
+        // the first definition in workspace order for duplicate names.
+        let mut kind_of: HashMap<&str, Option<u32>> = ws.iter().flat_map(|(_, f)| &f.use_syms)
+            .filter(|(name, ..)| matches(name)).map(|(name, ..)| (name.as_str(), None)).collect();
+        if !kind_of.is_empty() {
+            for (_, f) in &ws {
+                for d in &f.defs {
+                    if d.owner.is_empty() && let Some(slot) = kind_of.get_mut(d.name.as_str()) {
+                        slot.get_or_insert(d.kind.lsp());
+                    }
                 }
             }
         }
@@ -1084,25 +1099,31 @@ impl Server {
                 if matches!(d.kind, symbols::SymKind::Impl | symbols::SymKind::Field) || (d.container.starts_with("impl") && d.container.contains(" for ")) || !matches(&d.name) {
                     continue;
                 }
-                let ((l0, c0), (l1, c1)) = ends(f, d.start, d.end);
-                let c = if d.container.starts_with("impl") { d.owner.clone() } else { d.container.to_string() };
-                hits.push((d.name.clone(), d.kind.lsp(), (*uri).to_owned(), [l0, c0, l1, c1], c));
+                let range = if f.slim {
+                    // The definition already has both UTF-16 positions.
+                    d.pos
+                } else {
+                    let ((l0, c0), (l1, c1)) = ends(f, d.start, d.end);
+                    [l0, c0, l1, c1]
+                };
+                let c = if d.container.starts_with("impl") { d.owner.as_str() } else { &*d.container };
+                hits.push((&d.name, d.kind.lsp(), uri, range, c));
             }
             for (name, l, c, n) in &f.use_syms {
-                if matches(name) {
-                    hits.push((name.clone(), kind_of.get(name.as_str()).copied().unwrap_or(13), (*uri).to_owned(), [*l, *c, *l, c + n], String::new()));
+                if let Some(kind) = kind_of.get(name.as_str()) {
+                    hits.push((name, kind.unwrap_or(13), uri, [*l, *c, *l, c + n], ""));
                 }
             }
         }
         for (name, uri) in &self.crates {
             if matches(name) {
-                hits.push((name.clone(), 4, uri.clone(), [0, 0, 0, 0], String::new()));
+                hits.push((name, 4, uri, [0, 0, 0, 0], ""));
             }
         }
         if hits.iter().any(|h| is_type(h.1)) {
             hits.retain(|h| is_type(h.1));
         }
-        hits.sort_by(|a, b| (a.0.to_lowercase(), &a.0, &a.2, a.3).cmp(&(b.0.to_lowercase(), &b.0, &b.2, b.3)));
+        hits.sort_by_cached_key(|h| (h.0.to_lowercase(), h.0, h.2, h.3));
         hits.truncate(128);
         json!(hits
             .into_iter()
@@ -1309,12 +1330,22 @@ fn in_src(root: Option<&Path>, p: &Path) -> bool {
     rel.components().any(|c| c.as_os_str() == "src")
 }
 
+fn cache_root() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")))
+}
+
+fn workspace_cache() -> Option<navigate::WorkspaceCache> {
+    if std::env::var_os("ZUST_ANALYZER_NO_WORKSPACE_CACHE").is_some() {
+        return None;
+    }
+    navigate::WorkspaceCache::new(cache_root()?.join("zust/workspace-index"))
+}
+
 /// Only index libraries on disk. Workspace documents and unsaved
 /// text never enter this cache.
 fn library_cache() -> navigate::LibraryCache {
-    let dir = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cache")));
-    navigate::LibraryCache::new(dir.filter(|_| std::env::var_os("ZUST_ANALYZER_NO_LIBRARY_CACHE").is_none())
+    navigate::LibraryCache::new(cache_root().filter(|_| std::env::var_os("ZUST_ANALYZER_NO_LIBRARY_CACHE").is_none())
         .map(|d| d.join("zust/library-index")))
 }
 
@@ -1704,6 +1735,7 @@ fn cargo_files(root: &Path, sources: &mut ModuleSources, prefetch: bool) -> Opti
     // Reuse one bounded batch of source text across discovery and indexing.
     // The map lives only for this refresh. A changed stamp requires a reread.
     let mut remaining = 32 << 20;
+    let mut cache = None;
     for pkg in pkgs {
         let toml = std::fs::read_to_string(pkg.join("Cargo.toml")).unwrap_or_default();
         if let Some(r) = ["src/lib.rs", "src/main.rs"].iter().map(|f| pkg.join(f)).find(|p| p.exists()) {
@@ -1771,8 +1803,16 @@ fn cargo_files(root: &Path, sources: &mut ModuleSources, prefetch: bool) -> Opti
                 let cached = sources.remove(&f).filter(|s| Some(s.stamp) == stamp);
                 let source = cached.unwrap_or_else(|| {
                     let mut text = IndexSource::from(std::fs::read_to_string(&f).unwrap_or_default());
-                    let modules = mod_decls(&mut text);
-                    let includes = includes(text.text());
+                    let scan = |source: &mut IndexSource| (mod_decls(source), includes(source.text()));
+                    // Avoid keeping the tokens of a large file in the layout
+                    // budget just to rediscover a handful of declarations.
+                    let (modules, includes) = if text.text().len() >= 64 << 10
+                        && let Some(cache) = cache.get_or_insert_with(workspace_cache).as_ref()
+                    {
+                        cache.layout(&f, &mut text, scan)
+                    } else {
+                        scan(&mut text)
+                    };
                     ModuleSource { text, modules, includes, stamp: stamp.unwrap_or_default() }
                 });
                 // (where child files are: the same directory for the root and mod.rs, under a/ for a.rs)
@@ -2017,6 +2057,23 @@ mod tests {
     }
 
     #[test]
+    fn open_documents_do_not_write_a_workspace_index() {
+        use super::{IndexTarget, PendingIndex};
+        let dir = std::env::temp_dir().join(format!("zust-open-doc-{}", std::process::id()));
+        let cache = super::navigate::WorkspaceCache::new(dir.clone()).unwrap();
+        let mut slot = None;
+        let job = PendingIndex {
+            target: IndexTarget::Open(&mut slot),
+            module: vec![], krate: 1, in_src: true, features: None,
+            source: "struct Unsaved;".to_string().into(), slim: false,
+        };
+        assert!(job.build(Some(&cache)).is_none());
+        assert_eq!(slot.unwrap().defs[0].name, "Unsaved");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn workspace_batch_keeps_each_files_features_and_retention() {
         use super::{HashMap, IndexTarget, PendingIndex, index_batch, path_uri};
         use std::path::PathBuf;
@@ -2096,6 +2153,21 @@ mod tests {
             mod_decls(&mut super::IndexSource::from("mod outer { #[path = \"source.rs\"] pub mod /* gap */inner/* gap */; }".to_string())),
             vec![(vec!["outer".to_string()], "inner".to_string(), Some("source.rs".to_string()))]
         );
+    }
+
+    #[test]
+    fn workspace_symbols_preserve_unicode_matching_and_stable_order() {
+        let mut srv = super::Server::new();
+        srv.layout = Some(vec![]);
+        let uri = "file:///main.rs";
+        srv.crates = ["Kite", "kit", "Kelvin", "漢字"].into_iter()
+            .map(|name| (name.to_string(), uri.to_string())).collect();
+        let names = |v: serde_json::Value| v.as_array().unwrap().iter()
+            .map(|x| x["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(srv.workspace_symbols("k")), ["Kelvin", "kit", "Kite"]);
+        assert_eq!(names(srv.workspace_symbols("K")), ["Kite"]);
+        assert_eq!(names(srv.workspace_symbols("字")), ["漢字"]);
+        assert_eq!(names(srv.workspace_symbols("kt")), ["kit", "Kite"]);
     }
 
     #[test]

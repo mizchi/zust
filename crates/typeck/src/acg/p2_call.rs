@@ -1633,6 +1633,9 @@ impl Cx<'_> {
         if !self.prog.match_ty(sig.self_ty?, Ty::Struct(sid), &mut sol) {
             return None;
         }
+        if sol.contains(&None) {
+            self.solve_assoc_bounds(sig, &mut sol);
+        }
         let args = sol.into_iter().collect::<Option<Vec<Ty>>>()?;
         Some(self.prog.subst(*t, &args)).filter(|&x| !self.prog.has_param(x))
     }
@@ -3767,6 +3770,21 @@ impl Cx<'_> {
                     return self.call_fn(id, None, &args, (!gargs.is_empty()).then_some(gargs.as_slice()), expected, msp.at);
                 }
             }
+        }
+        // The callback's result is a type parameter. Preserve its trait
+        // arguments even after specializing the closure which captures it.
+        if self.explicit_trait.is_none() && let Expr::Call(f, args) = strip_paren(recv)
+            && let Some(Ty::Struct(sid)) = receiver_type
+            && self.prog.blanket.contains_key(method)
+            && let Some(Ty::Param(index)) = self.gen_ty(f, 0)
+            && let Some(root) = self.prog.sigs.get(self.root as usize)
+            && let Some(k) = crate::ast_summary::callable_result_param(&root.generics, index, args.len())
+            && let Some(old) = self.prog.self_method(sid, method)
+            && let Some(id) = self.prog.bound_impl_override(&root.generics, &self.env, k, method, old)
+            && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Param(_)))
+        {
+            let args = std::iter::once(recv.as_ref()).chain(margs.iter()).collect::<Vec<_>>();
+            return self.call_fn(id, None, &args, (!gargs.is_empty()).then_some(gargs.as_slice()), expected, msp.at);
         }
         // A reader's blanket extension may be implemented once per
         // integer width. Resolve it before primitive probing fixes a width
@@ -6958,12 +6976,18 @@ impl Cx<'_> {
             let m = self.keep_expr(Expr::Match(Box::new(recv.clone()), vec![arm]));
             return self.expr(m, expected);
         }
-        // Calling an inherent mutable method on an explicit dereference borrows
-        // the target through DerefMut, before the arguments are evaluated.
+        // An inherent mutable method borrows through DerefMut before evaluating
+        // the arguments. This also applies to a field reached by auto-deref:
+        // the shared and mutable dereferences can even return different places.
         if !self.prog.deref_mut_of.is_empty()
             && recv_is_place && self.explicit_trait.is_none()
-            && matches!(strip_paren(recv), Expr::Unary(op, x, _) if op == "*"
-                && matches!(self.peek(x), Some(Ty::Struct(s)) if self.prog.deref_mut_of.contains(&self.prog.base_of(s))))
+            && match strip_paren(recv) {
+                Expr::Unary(op, x, _) if op == "*" => matches!(self.peek(x), Some(Ty::Struct(s))
+                    if self.prog.deref_mut_of.contains(&self.prog.base_of(s))),
+                Expr::Field(base, name, _) => matches!(self.peek(base).map(|t| self.strip_refs(t)), Some(Ty::Struct(s))
+                    if self.prog.deref_mut_of.contains(&self.prog.base_of(s)) && self.prog.field(s, name).is_none()),
+                _ => false,
+            }
             && let Some(target @ (Ty::Struct(_) | Ty::Box(Ty::Struct(_)))) = self.peek(recv)
             && let Ty::Struct(s) = match target { Ty::Box(i) => *i, _ => target }
             && let Some(id) = self.prog.self_method_of(s, method)
@@ -13260,7 +13284,13 @@ impl Cx<'_> {
             }
             for b in bs {
                 let Some((n, ys)) = crate::ast_summary::bound_args(b) else { continue };
-                if n != tr || ys.len() != want.len() {
+                // A caller can name the bound through a subtrait, e.g.
+                // C: UnindexedConsumer<U::Item> for Consumer::full.
+                let ys = if n == tr { ys } else {
+                    let Some(args) = self.prog.inherited_bound_args(b, &n, tr) else { continue };
+                    args
+                };
+                if ys.len() != want.len() {
                     continue;
                 }
                 if let Some(args) = ys.iter().map(|arg| {
@@ -17512,12 +17542,15 @@ impl Cx<'_> {
             // alone and every other argument that mentions the parameter is of that type, as rustc's coercion of an
             // argument to the input the expected result gives (args_reach_by_deref); otherwise the arguments' own types
             // decide it)
-            let ptr_or_param = match (hint, sig0.ret) {
+            // A borrowed slice result can also supply the element
+            // type for a matching borrowed input, e.g. slice::from_ref.
+            let infer_from_result = match (hint, sig0.ret) {
                 (Ty::Ptr(m, _), Ty::Ptr(n, Ty::Param(_))) => m == n,
+                (Ty::Ref(m, Ty::Slice(_)), Ty::Ref(n, Ty::Slice(Ty::Param(_)))) => m == n,
                 (_, Ty::Param(_)) => true,
                 _ => false,
             };
-            if ptr_or_param && !self.prog.has_param(hint) && !has_hole(self.prog, hint) {
+            if infer_from_result && !self.prog.has_param(hint) && !has_hole(self.prog, hint) {
                 let mut by_ret = sol.clone();
                 let solved = self.prog.match_ty_exact(sig0.ret, hint, &mut by_ret)
                     && by_ret.iter().enumerate().all(|(i, x)| {

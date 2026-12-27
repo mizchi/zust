@@ -3490,7 +3490,18 @@ impl Cx<'_> {
                             }
                         }
                     }
-                    let (v, t) = self.expr(x, Some(to))?;
+                    // A cast of a borrowed slice checks the element type
+                    // inferred from &T. It cannot cause a deref coercion at
+                    // the argument of this call. Retain the hint for array
+                    // unsizing and for calls with no such input.
+                    let infer_slice = matches!(to, Ty::Ref(_, Ty::Slice(_))) && match strip_paren(x) {
+                        Expr::Call(f, _) => self.callee(f).is_some_and(|(_, sig)| {
+                            matches!(sig.ret, Ty::Ref(_, Ty::Slice(Ty::Param(k)))
+                                if sig.params.iter().any(|t| matches!(t, Ty::Ref(_, Ty::Param(i)) if i == k)))
+                        }),
+                        _ => false,
+                    };
+                    let (v, t) = self.expr(x, (!infer_slice).then_some(to))?;
                     // (a trait object under a binder of its own, as one of its instances: `&dyn for<'a> Tr<&'a ()>` as
                     // `&dyn Tr<&'static ()>`, its text naming the binder's lifetime, none of the fn's
                     // (traits/trait-upcasting/multiple-supertraits-modulo-binder.rs))
@@ -6491,6 +6502,33 @@ impl Cx<'_> {
                                     self.bk_confine_capture(c as *const Expr as usize, Some(ln), lo.place.local, sid);
                                     continue;
                                 }
+                                // Reborrowing a parser through &mut self to produce
+                                // an item with its input lifetime keeps the input
+                                // alive, but ends the receiver loan at the call.
+                                if lo.mutable && matches!(l.ty, Ty::Ref(true, Ty::Struct(_)))
+                                    && matches!(lo.place.proj.as_slice(), [borrowck::Proj::Deref(_)])
+                                    && crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
+                                        matches!(mode, crate::ast_closure::CaptureBorrow::Receiver) && self.bk_mut_receiver_result_apart(call)
+                                    })
+                                {
+                                    self.bk.confined.insert(ln, sid);
+                                    self.bk.confined_as.insert(ln, lo.place.local);
+                                    continue;
+                                }
+                                // A method on a copied field may give back references
+                                // from that field without borrowing the field's slot.
+                                if !lo.mutable && !fs.is_empty() && matches!(l.ty, Ty::Ref(..))
+                                    && let Some(ty) = place
+                                    && borrowck::is_proven_copy(self.prog, ty)
+                                    && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| {
+                                        matches!(mode, crate::ast_closure::CaptureBorrow::Receiver)
+                                            && self.bk_short_shared_receiver(call, ty, true)
+                                    })
+                                {
+                                    self.bk.confined.insert(ln, sid);
+                                    self.bk.confined_as.insert(ln, lo.place.local);
+                                    continue;
+                                }
                                 if place.is_some_and(|place| crate::ast_closure::capture_discarded_calls_only(c, &name, &fs, &|call| self.bk_receiver_apart(call, place, fs.len()))) {
                                     self.bk.confined.insert(ln, sid);
                                     continue;
@@ -9451,7 +9489,19 @@ impl Cx<'_> {
                         }
                         // (`I: IntoIterator<Item = A>` with a Vec or a HashMap: the prelude's collections have an `into_iter`
                         // method, not an IntoIterator impl; the Item is that of the iterator it returns)
-                        let actual = self.prog.assoc_of(gt, &name).or_else(|| {
+                        // A prelude guard exposes Deref::Target through its
+                        // method. Resolve it before an unrelated blanket impl's
+                        // associated type of the same name.
+                        let deref = if name == "Target" && matches!(tr, "Deref" | "DerefMut")
+                            && !self.prog.user_traits.contains(tr)
+                            && let Ty::Struct(sid) = gt
+                            && self.prog.is_prelude_struct(sid)
+                        {
+                            self.deref_target(sid)
+                        } else {
+                            None
+                        };
+                        let actual = deref.or_else(|| self.prog.assoc_of(gt, &name)).or_else(|| {
                             if name != "Item" || !b.trim_start().starts_with("IntoIterator") {
                                 return None;
                             }

@@ -1218,10 +1218,46 @@ pub(crate) fn expand_items_spanned(
 /// Source text on one line, its comments gone (doc comments as `#[doc = ..]`)
 fn one_line(s: &str) -> Result<String, String> {
     let ts = TokenStream::from_str(s).map_err(|e| format!("cannot be read as tokens: {e}"))?;
-    // (the tokens as the server would give them back: through FlatTree and back)
-    let v = 6;
-    let ft = parse_json(&flat(ts, v))?;
-    unflat(&ft, v)
+    // This copy stays in the crate. Render the same spacing and literal
+    // spelling as the worker without serializing it to JSON and back.
+    let mut out = String::with_capacity(s.len());
+    let mut stack = vec![(ts.into_iter(), "")];
+    while let Some((tokens, close)) = stack.last_mut() {
+        match tokens.next() {
+            Some(TokenTree::Group(g)) => {
+                let (open, close) = match g.delimiter() {
+                    Delimiter::Parenthesis => ("(", ") "),
+                    Delimiter::Brace => ("{", "} "),
+                    Delimiter::Bracket => ("[", "] "),
+                    Delimiter::None => ("", " "),
+                };
+                out.push_str(open);
+                stack.push((g.stream().into_iter(), close));
+            }
+            Some(TokenTree::Punct(p)) => {
+                out.push(p.as_char());
+                if p.spacing() != Spacing::Joint {
+                    out.push(' ');
+                }
+            }
+            Some(TokenTree::Ident(id)) => {
+                out.push_str(&id.to_string());
+                out.push(' ');
+            }
+            Some(TokenTree::Literal(lit)) => {
+                let text = lit.to_string();
+                let (kind, a, b, suffix) = split_lit(&text);
+                lit_text(&mut out, kind as u8, (kind >> 8) as usize, &text[a..b], &text[suffix..]);
+                out.push(' ');
+            }
+            None => {
+                out.push_str(close);
+                stack.pop();
+            }
+        }
+    }
+    out.truncate(out.trim_end().len());
+    Ok(out)
 }
 
 /// The last token of the item that starts at token s (after its attributes), or None when it is not an item
@@ -1550,6 +1586,23 @@ mod tests {
             );
             assert!(!back.contains('\n'));
         }
+    }
+
+    #[test]
+    fn retained_items_match_the_worker_spelling() {
+        for src in [
+            "",
+            "/// doc\n#[a(b = \"c\")] pub struct r#type<'a> { x: &'a [u8; 5usize] }",
+            "/* a */ a::b => [1.3e-2f64, (0xff_u8, 'x', b'c', 1..=2)]",
+            r##"#[doc = r#"first
+second"#] struct S;"##,
+            "const B: &[u8] = b\"one\ntwo\"; // trailing",
+            "macro_rules! m { ($t:ty) => { <$t>::default() } }",
+        ] {
+            let ft = parse_json(&flat(TokenStream::from_str(src).unwrap(), 6)).unwrap();
+            assert_eq!(one_line(src).unwrap(), unflat(&ft, 6).unwrap(), "{src}");
+        }
+        assert!(one_line("struct X {").is_err());
     }
 
     #[test]

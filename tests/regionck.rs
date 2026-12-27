@@ -907,6 +907,32 @@ fn check(src: &str) -> Vec<(usize, String)> {
 }
 
 #[test]
+fn callback_result_keeps_the_parsers_input_lifetime_separate_from_its_receiver() {
+    let src = r#"
+        struct Parser<'a> { input: &'a u32, value: u32 }
+        struct Item<'a>(&'a u32);
+        impl<'a> Parser<'a> {
+            fn next(&mut self) -> Item<'a> { self.value += 1; Item(self.input) }
+            fn parse(&mut self) -> Item<'a> {
+                let item = true.then(|| self.next());
+                self.value += 1;
+                item.unwrap()
+            }
+        }
+    "#;
+    let valid = "fn main() { let n=42; let item; { let mut p=Parser {input:&n,value:0}; item=p.parse(); } println!(\"{}\",item.0); }";
+    let ds = check(&format!("{src}{valid}"));
+    assert!(ds.is_empty(), "{ds:?}");
+    let local = "fn main() { let item; { let n=42; let mut p=Parser {input:&n,value:0}; item=p.parse(); } println!(\"{}\",item.0); }";
+    let ds = check(&format!("{src}{local}"));
+    assert!(ds.iter().any(|(_, msg)| msg.contains("does not live long enough")), "{ds:?}");
+
+    let receiver = src.replace("-> Item<'a>", "-> Item<'_>").replace("Item(self.input)", "Item(&self.value)");
+    let ds = check(&format!("{receiver}fn main() {{}}"));
+    assert!(ds.iter().any(|(_, msg)| msg.contains("borrowed")), "{ds:?}");
+}
+
+#[test]
 fn const_constructor_moves_associated_value_into_its_result() {
     let defs = "trait Inner { type Outer; } struct Wrap<T: Inner> { outer: T::Outer }";
     let ds = check(&format!("{defs} impl<T: Inner> Wrap<T> {{
@@ -26803,6 +26829,23 @@ fn invoke<S: Source>(x: &S::Value) {
 }
 
 #[test]
+fn multiple_paths_to_a_supertrait_do_not_select_an_impl_argument() {
+    let src = r#"
+        trait Consumer<T> { fn width(&self) -> usize; }
+        trait Mid<I>: Consumer<I> {}
+        trait Child<I>: Mid<I> + Consumer<u16> {}
+        struct Sink;
+        impl<T> Consumer<T> for Sink { fn width(&self) -> usize { 0 } }
+        impl<T> Mid<T> for Sink {}
+        impl<T> Child<T> for Sink {}
+        fn report<C: Child<u8>>(arg: C) -> usize { arg.width() }
+        fn main() { let _ = report(Sink); }
+    "#;
+    let ds = check(src);
+    assert!(ds.iter().any(|(_, m)| m.contains("cannot infer") || m.contains("annotations")), "{ds:?}");
+}
+
+#[test]
 fn repeat_copy_inference_waits_until_after_method_lookup() {
     let source = r#"use std::marker::PhantomData;
 struct Marker<T>(PhantomData<T>);
@@ -27667,4 +27710,81 @@ fn recursive_variance_propagates_through_all_rotated_lifetime_slots() {
         names.join(","), shifted.join(","), input.join(","), vec!["'x"; names.len()].join(",")
     );
     one_error(&source, 3);
+}
+
+#[test]
+fn copied_field_callback_cannot_extend_a_borrow_of_the_field() {
+    let src = r#"
+        #[derive(Clone, Copy)]
+        struct Builder<'a>(&'a u32);
+        struct Node<'a>(&'a u32);
+        impl<'a> Builder<'a> { fn get(&self) -> Node<'a> { Node(self.0) } }
+        struct Parser<'a> { ast: Builder<'a>, index: u32 }
+        impl<'a> Parser<'a> {
+            fn advance(&mut self) { self.index += 1; }
+            fn parse(&mut self) -> u32 {
+                let child = true.then(|| self.ast.get());
+                self.advance();
+                *child.unwrap().0
+            }
+        }
+        fn main() {}
+    "#;
+    assert_eq!(check(src), vec![]);
+    let borrowed = src.replace("-> Node<'a>", "-> Node<'_>");
+    let ds = check(&borrowed);
+    assert!(ds.iter().any(|(_, msg)| msg.contains("borrowed")), "{ds:?}");
+}
+
+#[test]
+fn direct_associated_type_alias_can_repeat_the_trait_method_lifetime_bound() {
+    let src = r#"
+        trait Readable {
+            type Target;
+            fn read(&self) where Self::Target: 'static;
+        }
+        struct Signal<T, U>(T, U);
+        impl<T, U> Readable for Signal<T, U> {
+            type Target = T;
+            fn read(&self) where T: 'static {}
+        }
+        fn main() {}
+    "#;
+    assert_eq!(check(src), vec![]);
+    assert_eq!(check(&src.replace("Self::Target", "<Self as Readable>::Target")), vec![]);
+    for ty in ["U", "Option<T>", "(T, U)"] {
+        let d = check(&src.replace("type Target = T;", &format!("type Target = {ty};")));
+        assert!(d.len() == 1 && d[0].1.contains("E0276"), "{ty}: {d:?}");
+    }
+}
+
+#[test]
+fn forwarding_an_associated_lifetime_bound_keeps_its_projection() {
+    let src = r#"
+        trait Source { type Target; type Other; }
+        trait Reader {
+            type Target;
+            fn read(&self) where Self::Target: 'static;
+        }
+        struct Wrapper<W>(W);
+        impl<W: Source> Reader for Wrapper<W> {
+            type Target = W::Target;
+            fn read(&self) where W::Target: 'static {}
+        }
+        fn main() {}
+    "#;
+    assert_eq!(check(src), vec![]);
+    for bound in ["W::Other: 'static", "W: 'static", "W::Target: 'static + Clone"] {
+        let d = check(&src.replace("W::Target: 'static", bound));
+        assert!(d.len() == 1 && d[0].1.contains("E0276"), "{bound}: {d:?}");
+    }
+}
+
+#[test]
+fn callback_reborrowing_a_parser_requires_an_output_independent_of_the_receiver() {
+    let src = include_str!("acg/callback_method_output.rs");
+    assert_eq!(check(src), vec![]);
+    let bad = src.replace("-> Node<'a>", "-> Node<'_>").replace("Node(self.input)", "Node(&self.n)");
+    assert_ne!(src, bad);
+    assert!(!check(&bad).is_empty());
 }

@@ -6650,7 +6650,9 @@ impl Cx<'_> {
                     && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from),
             }
             && matches!(sig.params.as_slice(), [Ty::Ref(false, Ty::Struct(s))] if s == sid)
-            && matches!(sig.ret, Ty::Ref(false, _))
+            && (matches!(sig.ret, Ty::Ref(false, _))
+                || sig.impl_trait.is_none() && matches!(sig.ret, Ty::Struct(_))
+                    && sig.ret_from & crate::types::OPAQUE_FROM == 0)
             && let Some(regions) = sig.regions.as_deref()
             && let [input, output] = regions.slots.as_slice()
             && input.first() == Some(&crate::types::R_ELIDED)
@@ -6662,7 +6664,7 @@ impl Cx<'_> {
         let (Expr::MethodCall(_, name, generics, args, _), Ty::Struct(sid)) = (call, receiver) else { return false };
         // (a trait's method of the name that takes `&self` / `&mut self` comes after an inherent `&self` one, which the
         // receiver's type must have (below): bitflags' `Flags::contains` beside its types' own `contains`)
-        if !generics.is_empty() || self.prog.user_trait_methods(name).iter().any(|(_, by_ref)| by_ref.is_none()) {
+        if self.prog.user_trait_methods(name).iter().any(|(_, by_ref)| by_ref.is_none()) {
             return false;
         }
         // An inherent method taking a Copy receiver by value may return
@@ -6671,12 +6673,14 @@ impl Cx<'_> {
         if keep_held && let Some(id) = self.prog.self_method_of(sid, name)
             && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
             && let sig = &self.prog.sigs[id as usize]
-            && sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none() && !sig.is_generic()
+            && sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none()
+            && (generics.is_empty() && !sig.is_generic() || args.is_empty() && sig.is_generic())
             && sig.params.len() == args.len() + 1 && sig.params[0] == receiver
             && is_proven_copy(self.prog, receiver)
         {
             return true;
         }
+        if !generics.is_empty() { return false; }
         // A derived clone carries references held in the captured value,
         // independently of the borrow used to invoke Clone::clone. Keep the
         // captured local as a source via confined_as when it holds references.
@@ -7139,11 +7143,15 @@ impl Cx<'_> {
     /// of a `VecDeque<&T>` (bindgen's `iter.next().or_else(|| constified_variants.pop_front())`)
     pub(crate) fn bk_mut_receiver_result_apart(&self, call: &Expr) -> bool {
         let Expr::MethodCall(receiver, name, generics, args, _) = call else { return false };
-        let Some(Ty::Struct(sid)) = self.peek(receiver) else { return false };
+        let (sid, reborrow) = match self.peek(receiver) {
+            Some(Ty::Struct(sid)) => (sid, false),
+            Some(Ty::Ref(true, Ty::Struct(sid))) => (*sid, true),
+            _ => return false,
+        };
         // (or one whose result and arguments, as the call has them, hold no reference at all: it has nowhere to keep
         // the receiver's borrow, a generic method's too (ttf-parser's `|| match s.read::<Option<Offset16>>()? { .. }`
         // of a `s: Stream<'a>`, whose `fn read<T: FromData>(&mut self) -> Option<T>`))
-        if self.peek(call).is_some_and(|t| !has_refs(self.prog, t, 0))
+        if !reborrow && self.peek(call).is_some_and(|t| !has_refs(self.prog, t, 0))
             && args.iter().all(|a| self.peek(a).is_some_and(|t| !has_refs(self.prog, t, 0)))
         {
             return true;
@@ -7158,10 +7166,46 @@ impl Cx<'_> {
         let Some(id) = self.prog.self_method_of(sid, name) else { return false };
         let sig = &self.prog.sigs[id as usize];
         let base = self.prog.base_of(sid);
-        sig.params.len() == args.len() + 1 && !sig.is_extern && !sig.is_unsafe && sig.impl_trait.is_none() && sig.trait_of.is_none()
-            && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
+        if sig.params.len() != args.len() + 1 || sig.is_extern || sig.is_unsafe || sig.impl_trait.is_some() || sig.trait_of.is_some()
+            || self.prog.overloads.contains_key(&self.prog.names[id as usize])
+            || !matches!(sig.params.first(), Some(Ty::Ref(true, Ty::Struct(s))) if self.prog.base_of(*s) == base)
+        {
+            return false;
+        }
+        // A reborrow of *self can end when every lifetime of the
+        // result comes from the impl, independently of the reborrow.
+        let from_impl = |method: &crate::program::FnSig| method.regions.as_deref().is_some_and(|r| {
+            r.slots.first().and_then(|s| s.first()) == Some(&crate::types::R_ELIDED)
+                && r.ret_proj.is_empty() && r.slots.get(method.params.len()).is_some_and(|out| {
+                    !out.is_empty() && out.iter().all(|&code| code < r.outer)
+                })
+        });
+        // A context helper may return a callback's output parameter:
+        // fn run<F: FnOnce(&mut Self) -> T, T>(&mut self, f: F) -> T.
+        // Check the actual method item that supplies T in that case.
+        if reborrow && let Ty::Param(out) = sig.ret
+            && let [plain @ .., Ty::Param(fun)] = &sig.params[1..] && *fun != out
+            && plain.iter().all(|&t| !self.prog.has_param(t) && !has_refs(self.prog, t, 0))
+            && sig.regions.as_deref().is_some_and(|r| r.slots.first().and_then(|s| s.first()) == Some(&crate::types::R_ELIDED))
+            && let Some((result, _)) = sig.generics.get(out as usize)
+            && let Some((_, bounds)) = sig.generics.get(*fun as usize)
+            && bounds.iter().any(|bound| {
+                use crate::types::TySyn;
+                matches!(crate::ast_summary::parse_fn_bound(bound), Some((_, inputs, TySyn::Named(output)))
+                    if output == *result && matches!(inputs.as_slice(), [TySyn::Ref(true, item)] if matches!(&**item, TySyn::Named(n) if n == "Self")))
+            })
+            && let Some(f) = args.last() && matches!(strip_paren(f), Expr::Path(..))
+            && let Some((cb, target)) = self.callee(f)
+            && target.has_self && target.impl_trait.is_none() && target.trait_of.is_none()
+            && !self.prog.overloads.contains_key(&self.prog.names[cb as usize])
+            && matches!(target.params.as_slice(), [Ty::Ref(true, Ty::Struct(s))] if self.prog.base_of(*s) == base)
+            && !target.is_unsafe && !target.is_extern && target.ret_from & crate::types::OPAQUE_FROM == 0
+            && from_impl(target)
+        {
+            return true;
+        }
+        (!reborrow || from_impl(sig))
             && sig.generics.len() == self.prog.structs[base as usize].generics.len()
-            && matches!(sig.params.first(), Some(Ty::Ref(true, Ty::Struct(s))) if self.prog.base_of(*s) == base)
             && sig.params[1..].iter().all(|&p| !self.prog.has_param(p) && !has_refs(self.prog, p, 0))
             && sig.ret_from & crate::types::OPAQUE_FROM == 0
             && !self.bk_ret_from(id, 0)
