@@ -27471,17 +27471,43 @@ fn stricter_impl_where(src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bo
             let Some(member) = subject.strip_prefix("Self::").or_else(|| {
                 subject.strip_prefix("<Self as ")?.strip_prefix(tname)?.strip_prefix(">::")
             }) else { continue };
-            for (_, summary) in items.iter().zip(sums).skip(h as usize + 1).take_while(|(item, _)| item.kind == K::ImplMember(h)) {
+            let alias = |index: u32| {
+                items.iter().zip(sums).skip(index as usize + 1)
+                    .take_while(|(item, _)| item.kind == K::ImplMember(index))
+                    .find_map(|(_, sm)| sm.assocs.iter().find(|a| a.name == member))
+            };
+            // Self::Target may be declared by a direct supertrait. Only
+            // follow a unique impl for the very same generic self type,
+            // with no supertrait arguments that would need substitution.
+            let inherited = || {
+                if !subject.starts_with("Self::") { return None; }
+                let head = sums.get(h as usize)?;
+                let self_ty = head.impl_self_ty.as_ref()?;
+                let (_, parents) = sums.get(*th as usize)?.trait_generics.iter().find(|(k, _)| k == "#supers")?;
+                let mut matches = sums.iter().enumerate().filter_map(|(i, sm)| {
+                    let parent = sm.impl_trait.as_ref()?;
+                    if !parents.contains(parent) || !sm.impl_trait_args.is_empty()
+                        || sm.impl_self_ty.as_ref() != Some(self_ty)
+                        || !sm.impl_generics.iter().map(|p| &p.0).eq(head.impl_generics.iter().map(|p| &p.0))
+                        || !traits.iter().any(|t| t.0 == *parent && t.2.is_empty())
+                    {
+                        return None;
+                    }
+                    alias(i as u32)
+                });
+                let result = matches.next()?;
+                matches.next().is_none().then_some(result)
+            };
+            if let Some(assoc) = alias(h).or_else(inherited) {
                 use crate::types::TySyn;
-                let Some(assoc) = summary.assocs.iter().find(|assoc| assoc.name == member) else { continue };
                 let target = match &assoc.value {
                     TySyn::Named(param) if impl_names.contains(param) => param.clone(),
                     TySyn::Assoc(base, name) => {
-                        let TySyn::Named(param) = &**base else { break };
-                        if !impl_names.contains(param) { break; }
+                        let TySyn::Named(param) = &**base else { continue };
+                        if !impl_names.contains(param) { continue; }
                         format!("{param}::{name}")
                     }
-                    _ => break,
+                    _ => continue,
                 };
                 // A matching lifetime alone does not cover an extra
                 // trait requirement on the projection in the impl.
@@ -27492,7 +27518,6 @@ fn stricter_impl_where(src: &str, items: &[SrcItem], sums: &[Summary], ext: &[bo
                         }))
                 });
                 if !extra { facts.push((target, bound)); }
-                break;
             }
         }
         facts.extend(impl_bounds.iter().map(|(a, b)| (subst_names(a, &self_map), b.clone())));
