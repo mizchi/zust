@@ -4501,9 +4501,11 @@ impl Session {
         // dependencies', after its own lines), where the lint is denied; an early lint, reported before the others.
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the
         // source as written)
-        // A workspace input includes all dependency interfaces. Scan
-        // attributes once and retain only the slices that can raise a lint.
-        let denials = if has_attrs { denying_attrs(own_src0).collect::<Option<Vec<_>>>() } else { Some(vec![]) };
+        // Keep the two parts separate: a literal containing "#[" in the crate
+        // must never search all appended interfaces for a closing bracket.
+        let (own0, deps0) = lint_source_parts(own_src0, own_lines);
+        let denials = if has_attrs { indexed_denials(own0, deps0) } else { Some(vec![]) };
+        let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
         let attrs_deny = denials.as_ref().is_none_or(|attrs| !attrs.is_empty());
         let denies_any = |relevant: &dyn Fn(&str) -> bool| {
             denials.as_ref().is_none_or(|attrs| attrs.iter().any(|attr| relevant(attr)))
@@ -4517,8 +4519,6 @@ impl Session {
         }
         if attrs_deny {
             let ol = own_lines;
-            let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
-            let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
             scoped_dead_code = self.ctx.lib.is_none() && !deny_dead_code
                 && memchr::memmem::find(own0.as_bytes(), b"dead_code").is_some()
                 // A literal containing an unmatched "#[" can make the
@@ -4621,7 +4621,7 @@ impl Session {
             }
         }
         // (deprecated: a path through `std::intrinsics` to what is stable elsewhere (`std::mem::transmute`))
-        if attrs_deny && own_src0.contains("unnameable_types") && let Some(e) = dead::unnameable_impl_type(own_src0) {
+        if attrs_deny && own0.contains("unnameable_types") && let Some(e) = dead::unnameable_impl_type(own0) {
             return Err(e);
         }
         if deny_deprecated {
@@ -4662,8 +4662,6 @@ impl Session {
         // something and the source names one of them or their group)
         if attrs_deny && lifetimes::named(src0) {
             let ol = self.ctx.own_lines as usize;
-            let own0 = if ol == 0 { own_src0 } else { own_src0.match_indices('\n').nth(ol - 1).map_or(own_src0, |(k, _)| &own_src0[..k]) };
-            let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
             if let Some(e) = lifetimes::first(&src, src0, own0, src0.len() - own_src0.len(), &items[..user_src], ol, self.edition(), macro_spans.as_ref()) {
                 return Err(e);
             }
@@ -13990,6 +13988,20 @@ fn has_deny_level(src: &str) -> bool {
 
 fn attr_denies_matching(src: &str, relevant: impl Fn(&str) -> bool) -> bool {
     denying_attrs(src).any(|attr| attr.is_none_or(&relevant))
+}
+
+fn lint_source_parts(src: &str, lines: usize) -> (&str, &str) {
+    if lines > 0 && let Some(at) = crate::newlines::after_nth(src.as_bytes(), lines) {
+        (&src[..at - 1], &src[at..])
+    } else {
+        (src, "")
+    }
+}
+
+fn indexed_denials<'a>(own: &'a str, deps: &'a str) -> Option<Vec<&'a str>> {
+    // Keep dependency levels for the scope tables. Without either keyword
+    // even an unmatched bracket cannot introduce a denial in this part.
+    [own, deps].into_iter().filter(|part| has_deny_level(part)).flat_map(denying_attrs).collect()
 }
 
 // A malformed attribute may affect any lint. Keep that conservative
@@ -44273,6 +44285,20 @@ fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Su
             prog.type_name_owners.push((name.clone(), owner));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn workspace_denials_keep_scopes_separate_at_the_crate_boundary() {
+    let own = "const PREFIX: &str = \"#[\";\nfn main() {}";
+    let deps = "pub mod dep {\n#![deny(unused)]\n}";
+    let src = format!("{own}\n{deps}");
+    assert_eq!(lint_source_parts(&src, 2), (own, deps));
+    assert_eq!(lint_source_parts(&src, 0), (src.as_str(), ""));
+    assert_eq!(lint_source_parts(&src, 99), (src.as_str(), ""));
+    assert_eq!(indexed_denials(own, deps).unwrap(), ["deny(unused)"]);
+    assert_eq!(indexed_denials("#![deny(warnings)]", deps).unwrap(), ["deny(warnings)", "deny(unused)"]);
+    assert!(indexed_denials("#[forbid(warnings)", "]").is_none());
 }
 
 #[cfg(test)]
