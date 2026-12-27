@@ -21,6 +21,54 @@ fn cli(dir: &std::path::Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn optimized_format_updates_only_its_own_fixed_width_prefix() {
+    let dir = scratch("format-prefix");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 1;").unwrap();
+    let build = |fmt: &str, extra: &str, hit: bool, expected: &str| {
+        let source = format!(r#"fn main() {{
+    let label = std::format!("{fmt}", dep::N);
+    println!("{{}}", label);
+    {extra}
+}}
+"#);
+        fs::write(dir.join("app.rs"), source).unwrap();
+        let result = cli(&dir, &["build", "ws.txt", "-O", "-o", "out", "--time", "-j", "1"]);
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert!(result.status.success(), "{trace}");
+        assert_eq!(trace.contains("updated message data"), hit, "{fmt}\n{trace}");
+        assert!(!trace.contains("updated message data before expansion"), "{trace}");
+        let output = Command::new(dir.join("out/app")).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+    };
+    build("Count: {}", "", false, "Count: 1\n");
+    build("Value: {}", "", true, "Value: 1\n");
+    build("Count: {}", "", true, "Count: 1\n");
+    fs::write(dir.join("out/app.messages"), "bad").unwrap();
+    build("Label: {}", "", false, "Label: 1\n");
+    build("Value: {}", "", true, "Value: 1\n");
+    let obj = dir.join("out/app.o");
+    let mut data = fs::read(&obj).unwrap();
+    data.push(0);
+    fs::write(obj, data).unwrap();
+    build("Title: {}", "", false, "Title: 1\n");
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 2;").unwrap();
+    build("Label: {}", "", false, "Label: 2\n");
+    build("Value: {:02}", "", false, "Value: 02\n");
+    build("Longer: {:02}", "", false, "Longer: 02\n");
+    build("Longer: {:03}", "", false, "Longer: 002\n");
+    // The same bytes in a separate literal must stay untouched.
+    let again = r#"println!("{}", "Count: ");"#;
+    build("Count: {}", again, false, "Count: 2\nCount: \n");
+    build("Value: {}", again, false, "Value: 2\nCount: \n");
+    let escaped = r#"println!("{}", "\x43ount: ");"#;
+    build("Count: {}", escaped, false, "Count: 2\nCount: \n");
+    build("Value: {}", escaped, false, "Value: 2\nCount: \n");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn standalone_backend_override_is_checked_before_cache_lookup() {
     let dir = scratch("backend-override");
     fs::write(dir.join("main.rs"), "fn main() {}").unwrap();

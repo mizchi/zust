@@ -1459,7 +1459,7 @@ fn emit_object(a: &Analysis, ctx: &CrateCtx, insts: &Insts, user_live: &[u32], b
                 // the pool even if another constant has the same bytes.
                 if !messages.is_empty() && let Some(&(line, _, _)) = messages.iter().find(|&&(_, f, index)| f == uid && index == k)
                     && let Some(text) = a.inl.messages.get(&line)
-                    && *d == acg::message_data(line, text)
+                    && (if prog.opt { d == text.as_bytes() } else { *d == acg::message_data(line, text) })
                     && blob.relocs.iter().filter(|r| matches!(r.target, Target::Data(i) if i as usize == k)).count() == 1
                     && !blob.data_relocs.iter().any(|r| r.2 as usize == k)
                 {
@@ -5968,7 +5968,12 @@ impl Session {
         }
         if !self.opts.no_cache && !a.inl.messages.is_empty() {
             let slots = a.inl.message_offsets.lock().unwrap();
-            messages::save(&op, fp, &loaded[i].as_ref().unwrap().0, message_input, &slots, &obj);
+            let own = &loaded[i].as_ref().unwrap().0;
+            if self.opts.opt {
+                messages::save_formats(&op, fp, own, &a.inl.messages, &slots, &obj);
+            } else {
+                messages::save(&op, fp, own, message_input, &slots, &obj);
+            }
         }
         self.drop_later(a);
         r.object_bytes = obj.len();
@@ -7662,8 +7667,9 @@ impl Session {
                     rep.crates.push((crates[i].name.clone(), BuildReport::default()));
                     continue;
                 }
-                if !self.opts.no_cache && !checking && !self.opts.opt && !wasm && !crates[i].lib
-                    && !crates[i].shared && !own_map.volatile && own.len() <= 256 * 1024 && own.contains("print")
+                if !self.opts.no_cache && !checking && !wasm && !crates[i].lib
+                    && !crates[i].shared && !own_map.volatile && own.len() <= 256 * 1024
+                    && own.contains(if self.opts.opt { "format" } else { "print" })
                     && messages::update(&op, own, &fp, Some(&fp2), |old| {
                         let prior = messages::previous_map(old, own, own_map);
                         self.precise_fp(&crates[i], old, &prior, &deps, crates, &loaded, &dep_v, &reach.full, paths[i], out_s)

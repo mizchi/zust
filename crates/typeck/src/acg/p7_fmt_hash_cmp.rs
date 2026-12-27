@@ -695,7 +695,7 @@ impl Cx<'_> {
             return Err(self.at(at, message.to_owned()));
         }
         let mut slot = None;
-        if !self.inl.messages.is_empty() && matches!(name, "print" | "println" | "eprint" | "eprintln")
+        if !self.prog.opt && !self.inl.messages.is_empty() && matches!(name, "print" | "println" | "eprint" | "eprintln")
             && let [FmtPiece::Lit(text)] = &pieces[..] {
             let line = self.origin.diagnostic_pos(self.mbase).0;
             if self.inl.messages.get(&line) == Some(text) {
@@ -916,6 +916,21 @@ impl Cx<'_> {
                             self.inl.emitted_messages.lock().unwrap().push((line, self.root, index));
                         }
                         self.make_fat_v(data, len)
+                    } else if self.prog.opt && index == 0 && name == "format" && !self.inl.messages.is_empty()
+                        // Match the written literal too. An escaped or raw string
+                        // in another invocation can produce the same text.
+                        && let Some(Expr::Lit(raw, _)) = fmt_arg
+                        && raw.strip_prefix('"').and_then(|x| x.strip_prefix(s.as_str())).is_some_and(|x| x.starts_with('{'))
+                        && let Some((&at, _)) = self.inl.messages.iter().find(|(_, text)| *text == s)
+                    {
+                        // Release builds keep the same constant and its static length.
+                        // Only a new, independently emitted data item is eligible.
+                        let index = self.datas.len();
+                        let value = self.str_const(s);
+                        if self.datas.len() == index + 1 {
+                            self.inl.emitted_messages.lock().unwrap().push((at, self.root, index));
+                        }
+                        value
                     } else {
                         self.str_const(s)
                     };

@@ -7647,16 +7647,18 @@ impl Session {
         });
         let mut a = Analysis { #[cfg(feature = "build")] doc_table: std::sync::OnceLock::new(), archive, late_err, item_region_errors, iface_fp, src, hoist_marks: marks, macro_spans, macro_spans_key, items, item_cols, prog, trait_import_scope_key, trait_scope_item_base, blanket_scope_cache, trait_scope_names: std::sync::OnceLock::new(), fmt_by_position: Default::default(), cache_numeric_from_scopes: has_competing_numeric_from, os_string_ext_scope_key, must_use_key, imported_variant_keys, refs, scoped_associated: std::sync::OnceLock::new(), group_keys: std::sync::OnceLock::new(), scoped_group_keys: Mutex::new(FxMap::default()), srefs, crefs, n_parsed, ext_items, inl: acg::Inline::default(), cl: self.opts.backend, backend_id: self.opts.backend_id(), target: self.opts.target, wasm_exports, prelude_line0, dep_ranges: self.ctx.dep_ranges.clone(), asts: Mutex::new(FxMap::default()), #[cfg(feature = "build")] lowerings: Default::default(), encl: Mutex::new(FxMap::default()), sig_keys: Mutex::new(Vec::new()), aliases_key: std::sync::OnceLock::new(), reflection_key: std::sync::OnceLock::new(), assoc_keys: (0, vec![]) };
         a.assoc_keys = a.assoc_keys(&sums);
-        #[cfg(feature = "build")]
-        if !self.opts.opt && !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
-            && self.ctx.own_lines > 0 && !self.ctx.deps.is_empty() {
-            let end = crate::newlines::after_nth(src0.as_bytes(), self.ctx.own_lines as usize).unwrap_or(src0.len());
-            if end <= 256 * 1024 && src0[..end].contains("print") {
-                a.inl.messages = messages::candidates(&src0[..end]);
-            }
-        }
         if self.opts.opt && std::env::var_os("ZUSTC_NO_INLINE").is_none() {
             a.inl = inline_bodies(&a);
+        }
+        #[cfg(feature = "build")]
+        if !self.checking && self.opts.module_writer.is_none() && self.ctx.lib.is_none()
+            && self.ctx.own_lines > 0 && !self.ctx.deps.is_empty() {
+            let end = crate::newlines::after_nth(src0.as_bytes(), self.ctx.own_lines as usize).unwrap_or(src0.len());
+            if self.opts.opt && !self.opts.no_cache && end <= 256 * 1024 && src0[..end].contains("format") {
+                a.inl.messages = messages::format_candidates(&src0[..end], &a.src);
+            } else if !self.opts.opt && end <= 256 * 1024 && src0[..end].contains("print") {
+                a.inl.messages = messages::candidates(&src0[..end]);
+            }
         }
         // (a check's: its codegen only checks, making no machine code (ZUSTC_CHECK_CODEGEN=1: it makes it too), and an
         // editor's records the types it finds (record_types). Set here, as its bodies are checked beside the full
