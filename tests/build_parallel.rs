@@ -117,6 +117,7 @@ fn repeated_scalar_bodies_match_independent_compilation() {
     let grouped = build("grouped", false, true);
     let trace = String::from_utf8_lossy(&grouped.stderr);
     assert!(grouped.status.success() && trace.contains("23 of "), "{trace}");
+    assert!(trace.contains("verified shared signature for run"), "{trace}");
     assert!(fs::read(dir.join("normal.o")).unwrap() == fs::read(dir.join("grouped.o")).unwrap());
     assert_eq!(output("grouped").stdout, output("normal").stdout);
     let clean = build("edit", false, false);
@@ -128,6 +129,15 @@ fn repeated_scalar_bodies_match_independent_compilation() {
     let trace = String::from_utf8_lossy(&edit.stderr);
     assert!(edit.status.success() && trace.contains("reused object with integer literals"), "{trace}");
     assert_eq!(output("edit").stdout, b"1127\n");
+
+    // A different numeric suffix can name a missing function. Sharing
+    // the signature must not reuse the original callee's identity.
+    fs::write(&src, code.replace("add29(x + y)", "add99(x + y)")).unwrap();
+    for (name, independent) in [("normal", true), ("grouped", false)] {
+        let bad = build(name, independent, true);
+        let trace = String::from_utf8_lossy(&bad.stderr);
+        assert!(!bad.status.success() && trace.contains("add99"), "{trace}");
+    }
 
     // A runtime trap in a copied function must still point at its own line.
     fs::write(&src, code.replace("run29(5)", "run29(0)")).unwrap();
