@@ -1456,8 +1456,32 @@ impl Cx<'_> {
                 return self.expr(none, Some(ret)).map(Some);
             }
         }
-        let prefix = format!("{}::<{tr}<", self.prog.structs[self.prog.base_of(sid) as usize].name);
         let m = if tr == "PartialEq" { "eq" } else { "partial_cmp" };
+        // Find the first receiver with comparison methods before
+        // selecting its RHS. A wrapper's own impl wins even when its
+        // RHS does not match. A qualified call keeps its written Self.
+        let mut owner = sid;
+        let mut prefix = format!("{}::<{tr}<", self.prog.structs[self.prog.base_of(owner) as usize].name);
+        if self.prog.has_deref(sid) && !self.explicit_traits.contains_key(&(e as *const Expr as usize)) {
+            for _ in 0..8 {
+                if let Some(id) = self.prog.method(owner, method)
+                    && !self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(comparison_trait)
+                {
+                    return Ok(None);
+                }
+                if self.prog.method(owner, m).is_some_and(|id| self.prog.sigs[id as usize].impl_trait.as_deref().is_some_and(comparison_trait))
+                    || self.prog.derived.get(&self.prog.base_of(owner)).is_some_and(|ds| ds.iter().any(|d| d == tr))
+                    || fs.iter().any(|&id| self.prog.names[id as usize].starts_with(&prefix))
+                {
+                    break;
+                }
+                let Some(Ty::Struct(target)) = self.deref_target(owner) else { return Ok(None) };
+                if self.prog.has_param(Ty::Struct(target)) { return Ok(None); }
+                owner = target;
+                prefix = format!("{}::<{tr}<", self.prog.structs[self.prog.base_of(owner) as usize].name);
+            }
+        }
+        let st = Ty::Struct(owner);
         let concrete = |f: &&u32| !self.prog.sigs[**f as usize].is_generic();
         let pick = fs.iter().filter(concrete).chain(fs.iter().filter(|f| !concrete(f))).copied().find_map(|f| {
             let n = &self.prog.names[f as usize];
@@ -1484,6 +1508,12 @@ impl Cx<'_> {
         let r = if matches!(rt0, Ty::Ref(..)) { &**recv } else { self.keep_expr(Expr::Ref(false, recv.clone())) };
         let (la, _) = self.expr(r, None)?;
         let Some(la) = la else { return Ok(Some((None, Ty::Never))) };
+        let la = if owner == sid {
+            la
+        } else {
+            self.deref_coerce_user(la, sid, st, false, expr_start(recv))?
+                .ok_or_else(|| self.at(expr_start(recv), "cannot dereference comparison receiver".to_string()))?
+        };
         let (av, _) = self.expr(&margs[0], Some(Ty::Ref(false, rhs)))?;
         let Some(av) = av else { return Ok(Some((None, Ty::Never))) };
         let (v, t) = self.call_named(custom_ne.as_deref().unwrap_or(&name), targs, &[(la, Ty::Ref(false, intern(st))), (av, Ty::Ref(false, rhs))], SP)?;
