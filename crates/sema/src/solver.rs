@@ -4696,14 +4696,15 @@ impl<'p> Solver<'p> {
         // (a closure's type, its body inferred by now, is known with its captures: nom's `many0(|i| self.string(i))`
         // of `F: Parser<I, O, E>`)
         // Tuples and borrowed strings, slices and arrays have no call
-        // impl. When visiting their components, propagate arguments
-        // through ordinary adapter types too. Their impl bounds link
-        // the inner and outer inputs even if their outputs differ.
+        // impl. An adapter with an open callable can also be the
+        // argument itself, as in take_parser(eof.void()). Its impl
+        // bounds link the inner input to the outer parser's input.
         let components = match self.shape[root as usize] {
             Some(Shape::Adt(base, ..)) => self.prog.is_tuple(base)
-                || depth > 0 && !self.prog.is_closure(base)
+                || !self.prog.is_closure(base)
                     && self.prog.structs[base as usize].placeholder.is_none()
-                    && self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from),
+                    && self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
+                    && (depth > 0 || self.prog.tdb.has_callable_signatures() && self.has_open_callable(root, 0)),
             Some(Shape::Known(Ty::Char)) => depth > 0,
             Some(Shape::Ref(..)) => matches!(self.resolve(root), Some(Ty::Ref(_, Ty::Str | Ty::Slice(_) | Ty::Array(..)))),
             _ => false,

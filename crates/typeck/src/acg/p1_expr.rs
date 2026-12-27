@@ -11698,9 +11698,9 @@ impl Cx<'_> {
             };
             if let Some(ne) = parameterized.or_else(|| self.bound_path_call(func, cargs)) {
                 let ne: &Expr = self.keep_expr(ne);
-                if let Some(t) = self.lets.get(&(c as *const Expr as usize)).copied() {
-                    self.lets.insert(ne as *const Expr as usize, t);
-                }
+                // Qualifying T::f as <T as Trait>::f clones the arguments.
+                // Keep the inferred types of nested receivers as well.
+                self.copy_lets(c, ne);
                 return if matches!(ne, Expr::Call(..)) { self.call(ne, expected) } else { self.expr(ne, expected) };
             }
         }
