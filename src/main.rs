@@ -93,14 +93,7 @@ fn main() {
     let mut mode = "build";
     // (`check --workspace`: the input is a workspace file, as `zustc build` takes)
     let mut workspace = false;
-    // (Backend: Cranelift by default. minclif with ZUSTC_BACKEND=minclif / --backend=minclif)
-    // SAFETY: the CLI has not started any threads or changed the environment.
-    let vars = unsafe { stamp::startup_vars() };
-    // Skip another scan of the Unix environment when no override was
-    // supplied. Keep the native lookup for duplicate keys and Windows.
-    let env_backend = (!cfg!(unix) || vars.iter().any(|(name, _)| name == "ZUSTC_BACKEND"))
-        .then(|| std::env::var("ZUSTC_BACKEND").ok()).flatten();
-    let mut backend = env_backend.as_deref().unwrap_or("cranelift");
+    let mut backend_flag = None;
     let mut target = zustc::target::Target::X86_64Linux.triple();
     match args.peek().copied() {
         Some("check") => {
@@ -137,7 +130,7 @@ fn main() {
             }
             s if s.starts_with("--edition=") => o.edition = edition(&s["--edition=".len()..]),
             "--edition" => o.edition = edition(args.next().unwrap_or_else(|| usage())),
-            s if s.starts_with("--backend=") => backend = &s["--backend=".len()..],
+            s if s.starts_with("--backend=") => backend_flag = Some(&s["--backend=".len()..]),
             "--target" => target = args.next().unwrap_or_else(|| usage()),
             s if s.starts_with("--target=") => target = &s["--target=".len()..],
             s if s.starts_with("--linker=") => o.linker = Some(s["--linker=".len()..].into()),
@@ -159,6 +152,14 @@ fn main() {
         eprintln!("error: unknown target `{target}` ({})", zustc::target::Target::known());
         std::process::exit(2);
     });
+    // Workspace builds track the environment in their own input log.
+    // SAFETY: argument parsing has not started threads or mutated the environment.
+    let vars = (mode != "workspace" && !(mode == "check" && workspace))
+        .then(|| unsafe { stamp::startup_vars() });
+    // Keep native lookup semantics for duplicate keys and Windows.
+    let env_backend = (backend_flag.is_none() && vars.as_ref().is_none_or(|v| v.backend))
+        .then(|| std::env::var("ZUSTC_BACKEND").ok()).flatten();
+    let mut backend = backend_flag.or(env_backend.as_deref()).unwrap_or("cranelift");
     // (a wasm module: its own backend and writer, no linker)
     if o.target.is_wasm() {
         backend = "wasm";
@@ -215,6 +216,7 @@ fn main() {
             Err(e) => die(e),
         }
     }
+    let vars = vars.expect("standalone command");
     // rustc infers a standalone crate name from the file stem unless
     // the source supplies its own. Only read the file here on error.
     if let Some(stem) = input.file_stem().and_then(|s| s.to_str())
@@ -337,8 +339,8 @@ fn main() {
     let mut sp = output.as_os_str().to_owned();
     sp.push(".stamp");
     let sp = PathBuf::from(sp);
-    let key = stamp::key(&argv, &vars);
-    if !o.no_cache && !stamp::disabled(&vars) {
+    let key = stamp::key(&argv, vars.digest);
+    if !o.no_cache && !vars.disabled {
         if stamp::fresh(&sp, &key) {
             if o.time {
                 eprintln!("  fresh (no stamp moved)");
@@ -352,13 +354,7 @@ fn main() {
     let mut cp = output.as_os_str().to_owned();
     cp.push(".cache");
     let cp = PathBuf::from(cp);
-    // A forced stamp miss changes freshness only. It must not change
-    // the compiler or environment identity of a newly written object.
-    let context = if stamp::disabled(&vars) {
-        let mut vars = vars.clone();
-        vars.retain(|(name, _)| name != "ZUSTC_NO_STAMP");
-        stamp::key(&argv, &vars)
-    } else { key.clone() };
+    let context = if vars.disabled { stamp::key(&argv, vars.build_context) } else { key.clone() };
     match s.build_path_cached(&input, "src/main.rs", &output, Some((&cp, &context))) {
         Ok((_, reused)) => {
             if !reused && let Err(e) = s.finish_standalone_build(&cp) {

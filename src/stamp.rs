@@ -48,7 +48,14 @@ fn write_stamp(out: &mut String, stamp: Option<[i128; 6]>) {
 
 /// Only copy variables the compiler reads. In particular, do not allocate
 /// a name and a value for each unrelated variable just to filter them out.
-pub(super) type Vars = Vec<(std::ffi::OsString, std::ffi::OsString)>;
+/// Snapshot only the information used by the command. No pointer into
+/// the environment escapes startup, even for a long PATH.
+pub(super) struct Vars {
+    pub digest: zustc::key::Key,
+    pub build_context: zustc::key::Key,
+    pub disabled: bool,
+    pub backend: bool,
+}
 
 /// # Safety
 /// Called once at CLI startup, before any other threads or environment
@@ -74,36 +81,50 @@ pub(super) unsafe fn startup_vars() -> Vars {
                 // ignore long unrelated variables without calling strlen.
                 let entry = *entries;
                 entries = entries.add(1);
-                if !matches!(*entry as u8, b'P' | b'R' | b'Z' | b'A' | b'M') {
+                // A nonzero first byte guarantees at least one more
+                // byte in this C string, possibly the terminating NUL.
+                let second = match *entry as u8 {
+                    b'P' => b'A', b'R' | b'Z' => b'U', b'A' => b'C', b'M' => b'I',
+                    _ => continue,
+                };
+                if *entry.add(1) as u8 != second {
                     continue;
                 }
                 let bytes = CStr::from_ptr(entry).to_bytes();
                 if let Some(i) = bytes.iter().position(|b| *b == b'=') && relevant(&bytes[..i]) {
-                    vars.push((OsStr::from_bytes(&bytes[..i]).to_owned(), OsStr::from_bytes(&bytes[i + 1..]).to_owned()));
+                    vars.push((OsStr::from_bytes(&bytes[..i]), OsStr::from_bytes(&bytes[i + 1..])));
                 }
             }
         }
         vars
     };
     #[cfg(not(target_os = "linux"))]
-    let mut vars: Vars = std::env::vars_os().filter(|(name, _)| relevant(name.as_encoded_bytes())).collect();
-    vars.sort();
-    vars
-}
-
-/// This variable is already part of the startup snapshot on Unix.
-/// On Windows the environment lookup can also match other casings.
-pub(super) fn disabled(vars: &Vars) -> bool {
-    if cfg!(unix) {
-        vars.iter().any(|(key, _)| key == "ZUSTC_NO_STAMP")
+    let owned: Vec<_> = std::env::vars_os().filter(|(name, _)| relevant(name.as_encoded_bytes())).collect();
+    #[cfg(not(target_os = "linux"))]
+    let mut vars: Vec<_> = owned.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())).collect();
+    vars.sort_unstable();
+    let digest = digest_vars(&vars);
+    let backend = !cfg!(unix) || vars.iter().any(|(k, _)| *k == "ZUSTC_BACKEND");
+    let disabled = if cfg!(unix) {
+        vars.iter().any(|(k, _)| *k == "ZUSTC_NO_STAMP")
     } else {
         std::env::var_os("ZUSTC_NO_STAMP").is_some()
-    }
+    };
+    // Forcing a stamp miss changes freshness only. Keep the compiler
+    // and environment identity of a newly written object unchanged.
+    let build_context = if disabled {
+        vars.retain(|(k, _)| *k != "ZUSTC_NO_STAMP");
+        digest_vars(&vars)
+    } else {
+        digest
+    };
+    Vars { digest, build_context, disabled, backend }
 }
 
 /// Preserve the name and the length of each value. PATH can be several
 /// KiB on a developer machine. Use the bulk byte hasher for long values.
-pub(super) fn hash_vars(key: &mut zustc::key::KeyHasher, vars: &Vars) {
+fn digest_vars(vars: &[(&std::ffi::OsStr, &std::ffi::OsStr)]) -> zustc::key::Key {
+    let mut key = zustc::key::KeyHasher::new();
     key.add(&vars.len());
     for (name, value) in vars {
         key.add(name);
@@ -115,19 +136,20 @@ pub(super) fn hash_vars(key: &mut zustc::key::KeyHasher, vars: &Vars) {
             key.add(value);
         }
     }
+    key.finish()
 }
 
 /// what else decides the output: the command line, the working directory, the environment zustc reads, the binary
-pub fn key(args: &[String], vars: &Vars) -> String {
+pub fn key(args: &[String], vars: zustc::key::Key) -> String {
     // Hash the exact bytes with field boundaries, even for non-UTF-8
     // paths or values. --time only reports.
     let mut key = zustc::key::KeyHasher::new();
-    key.add("standalone-build-3");
+    key.add("standalone-build-4");
     for arg in args.iter().filter(|a| *a != "--time") {
         key.add(arg);
     }
     key.add(&std::env::current_dir().ok().map(PathBuf::into_os_string));
-    hash_vars(&mut key, vars);
+    key.add(&vars);
     key.add(&std::env::current_exe().ok().as_deref().and_then(stamp));
     format!("{:032x}", key.finish())
 }
