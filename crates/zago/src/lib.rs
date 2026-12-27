@@ -32,6 +32,8 @@ pub mod fresh {
 }
 pub mod json;
 pub mod lock;
+#[cfg(all(feature = "cli-allocator", target_os = "linux", target_env = "gnu"))]
+pub mod allocator;
 pub mod manifest;
 pub mod metadata;
 pub mod platform;
