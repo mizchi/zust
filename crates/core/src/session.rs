@@ -1331,8 +1331,8 @@ pub struct Options {
     pub time: bool,
     /// minclif の代わりのバックエンド (Cranelift: crate::clif_backend::compile)
     pub backend: Option<Backend>,
-    /// Prefer minclif on x86-64 development builds, with the supplied
-    /// backend for functions that require SIMD.
+    /// Prefer minclif on x86-64 for development builds or host tools,
+    /// with the supplied backend for functions that require SIMD.
     pub prefer_minclif: bool,
     /// `#[cfg(feature = "..")]` で真になる feature (1 つのクレートのビルド。ワークスペースはクレートごとに CrateSpec が持つ)
     pub features: Vec<String>,
@@ -1385,14 +1385,14 @@ impl Options {
     }
 
     /// Cache identities for the pure native backends (bit 0, target above it),
-    /// mixed x86-64 development code (MIXED_X86), and wasm (2 / 3).
+    /// mixed x86-64 code (MIXED_X86), and wasm (2 / 3).
     pub fn backend_id(&self) -> u8 {
         // (wasm: the address checks are part of the code, so a build without them (ZUSTC_WASM_NO_ADDR_CHECK, for
         // measuring) has its own cache entries)
         if self.module_writer.is_some() {
             return if std::env::var_os("ZUSTC_WASM_NO_ADDR_CHECK").is_some() { 3 } else { 2 };
         }
-        if self.prefer_minclif && !self.opt && self.backend.is_some() && self.target == crate::target::Target::X86_64Linux {
+        if self.prefer_minclif && self.backend.is_some() && self.target == crate::target::Target::X86_64Linux {
             return MIXED_X86;
         }
         self.backend.is_some() as u8 | self.target.id() << 2
