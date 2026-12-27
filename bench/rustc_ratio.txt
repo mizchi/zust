@@ -14,22 +14,22 @@ base64 comment	8.47	89fd018d
 base64 error	4.27	89fd018d
 base64 field	3.89	89fd018d
 base64 fix	26.11	89fd018d
-base64 generic	4.40	89fd018d
+base64 generic	4.72	c5641d58
 base64 no-op	1.47	89fd018d
-base64 revert	3.80	89fd018d
+base64 revert	3.90	c5641d58
 base64 sig	5.64	89fd018d
 base64 test	5.91	89fd018d
 deps app-body	3.91	89fd018d
 deps cold	1.43	89fd018d
-deps low-body	26.29	89fd018d
+deps low-body	26.87	c5641d58
 deps low-sig	7.73	89fd018d
-deps noop	4.00	89fd018d
-gen1000 cold	8.93	89fd018d
+deps noop	4.16	c5641d58
+gen1000 cold	8.94	c5641d58
 gen1000 disk	35.30	89fd018d
 gen1000 edit	29.15	89fd018d
-gen1000 no-op	13.48	89fd018d
+gen1000 no-op	13.54	c5641d58
 gen1000 peak RSS	3.93	89fd018d
-hashbrown add-fn	3.48	89fd018d
+hashbrown add-fn	3.49	c5641d58
 hashbrown app	7.85	89fd018d
 hashbrown body	5.04	89fd018d
 hashbrown check	3.22	89fd018d
@@ -40,24 +40,24 @@ hashbrown field	5.23	89fd018d
 hashbrown fix	19.71	89fd018d
 hashbrown generic	3.35	89fd018d
 hashbrown no-op	1.58	89fd018d
-hashbrown revert	2.63	89fd018d
+hashbrown revert	2.67	c5641d58
 hashbrown sig	2.78	89fd018d
 hashbrown test	4.05	89fd018d
 rand add-fn	3.01	89fd018d
 rand app	4.76	89fd018d
 rand body	4.50	89fd018d
-rand check	2.97	89fd018d
+rand check	3.16	c5641d58
 rand cold	0.90	89fd018d
 rand comment	4.94	89fd018d
 rand error	3.07	89fd018d
 rand field	3.76	89fd018d
-rand fix	17.57	89fd018d
+rand fix	17.71	c5641d58
 rand generic	2.79	89fd018d
 rand no-op	1.75	89fd018d
 rand revert	2.73	89fd018d
 rand sig	2.50	89fd018d
 rand test	4.26	89fd018d
-rw async check	6.95	89fd018d
+rw async check	7.00	c5641d58
 rw async check-build	7.95	89fd018d
 rw async check-field	2.43	89fd018d
 rw async cold	0.86	89fd018d
@@ -73,44 +73,44 @@ rw derive check	30.12	89fd018d
 rw derive check-build	31.77	89fd018d
 rw derive check-field	3.21	89fd018d
 rw derive cold	0.84	89fd018d
-rw derive derive-add	1.17	89fd018d
+rw derive derive-add	1.18	c5641d58
 rw derive edit-app	16.22	89fd018d
-rw derive edit-field	3.34	89fd018d
+rw derive edit-field	3.41	c5641d58
 rw derive edit-type	23.81	89fd018d
 rw derive error	23.64	89fd018d
 rw derive feature-off	1.92	89fd018d
 rw derive feature-on	1.93	89fd018d
 rw derive fix	90.87	89fd018d
 rw derive no-op	1.91	89fd018d
-rw derive test	2.32	89fd018d
+rw derive test	2.39	c5641d58
 rw derive test-after-build	2.07	89fd018d
 rw errors check	7.94	89fd018d
 rw errors check-build	7.98	89fd018d
 rw errors check-field	1.31	89fd018d
 rw errors cold	0.99	89fd018d
-rw errors edit-app	11.02	89fd018d
+rw errors edit-app	11.10	c5641d58
 rw errors edit-field	3.40	89fd018d
-rw errors edit-type	9.77	89fd018d
+rw errors edit-type	10.83	c5641d58
 rw errors error	8.30	89fd018d
 rw errors fix	25.08	89fd018d
 rw errors no-op	1.72	89fd018d
-rw errors test	3.96	89fd018d
+rw errors test	4.01	c5641d58
 rw service build-after-test	3.05	89fd018d
-rw service check	8.33	89fd018d
+rw service check	8.73	c5641d58
 rw service check-build	9.32	89fd018d
 rw service check-field	1.34	89fd018d
 rw service check-mod	8.43	89fd018d
-rw service cold	0.81	89fd018d
+rw service cold	0.87	c5641d58
 rw service derive-add	1.34	89fd018d
 rw service edit-app	6.80	89fd018d
-rw service edit-field	1.41	89fd018d
+rw service edit-field	1.53	c5641d58
 rw service edit-mod	1.39	89fd018d
-rw service edit-type	7.00	89fd018d
-rw service error	6.14	89fd018d
+rw service edit-type	7.24	c5641d58
+rw service error	6.41	c5641d58
 rw service error-mod	6.52	89fd018d
 rw service feature-off	3.01	89fd018d
 rw service feature-on	2.64	89fd018d
-rw service fix	21.30	89fd018d
+rw service fix	21.78	c5641d58
 rw service fix-mod	22.40	89fd018d
 rw service no-op	2.93	89fd018d
 rw service rename	1.50	89fd018d
@@ -120,7 +120,7 @@ rw workspace build-after-test	3.05	89fd018d
 rw workspace build-all	2.24	89fd018d
 rw workspace build-lib	2.27	89fd018d
 rw workspace check	4.45	89fd018d
-rw workspace check-build	4.14	89fd018d
+rw workspace check-build	4.33	c5641d58
 rw workspace check-field	1.00	89fd018d
 rw workspace check-mod	9.46	89fd018d
 rw workspace cold	0.88	89fd018d
@@ -132,19 +132,19 @@ rw workspace edit-pm	4.57	89fd018d
 rw workspace edit-type	2.35	89fd018d
 rw workspace error	3.44	89fd018d
 rw workspace error-mod	1.82	89fd018d
-rw workspace feature-off	2.19	89fd018d
-rw workspace feature-on	2.20	89fd018d
+rw workspace feature-off	2.22	c5641d58
+rw workspace feature-on	2.23	c5641d58
 rw workspace fix	18.08	89fd018d
 rw workspace fix-mod	13.93	89fd018d
 rw workspace no-op	3.19	89fd018d
-rw workspace rename	1.21	89fd018d
-rw workspace test	1.87	89fd018d
-rw workspace test-after-build	2.05	89fd018d
-syn add-fn	4.59	89fd018d
+rw workspace rename	1.23	c5641d58
+rw workspace test	1.97	c5641d58
+rw workspace test-after-build	2.21	c5641d58
+syn add-fn	4.66	c5641d58
 syn app	3.63	89fd018d
 syn body	6.61	89fd018d
 syn check	3.94	89fd018d
-syn cold	0.98	89fd018d
+syn cold	0.99	c5641d58
 syn comment	6.64	89fd018d
 syn error	4.08	89fd018d
 syn field	6.61	89fd018d
@@ -152,5 +152,5 @@ syn fix	53.49	89fd018d
 syn generic	4.89	89fd018d
 syn no-op	1.62	89fd018d
 syn revert	3.95	89fd018d
-syn sig	4.14	89fd018d
-syn test	5.93	89fd018d
+syn sig	4.18	c5641d58
+syn test	6.27	c5641d58
