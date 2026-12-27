@@ -873,7 +873,7 @@ pub(crate) fn tail_uses(text: &str) -> Option<std::rc::Rc<Vec<(String, String, S
         return hit;
     }
     let b = text.as_bytes();
-    let toks = crate::lexer::tokenize(b);
+    let toks = crate::lexer::tokenize_shared(b);
     let n = toks.len();
     let (close, _) = crate::macros::brackets_of(b, &toks);
     let tk = |k: usize| -> &[u8] { toks.get(k).map_or(&[][..], |t| &b[t.1..t.2]) };
@@ -919,7 +919,7 @@ pub fn pub_uses(text: &str) -> Vec<(String, String, String)> {
         return v;
     }
     let b = text.as_bytes();
-    let toks = crate::lexer::tokenize(b);
+    let toks = crate::lexer::tokenize_shared(b);
     use_names(b, &toks, |p, root, name, alias| {
         if p {
             v.push((root.to_string(), name.to_string(), alias.to_string()));
@@ -942,7 +942,7 @@ pub fn note_reexports(libs: &mut [Lib], lib: &str, uses: &[(String, String, Stri
 /// The attribute and derive uses in a text (the outermost of each item: what an expansion gives is read again later),
 /// expanded: (start, end, output) for each, in order. The arguments of macro calls are not read (their expansion is)
 pub fn expand_items(text: &str, libs: &[Lib], env: &[(String, String)]) -> Result<Vec<(usize, usize, String)>, String> {
-    expand_items_spanned(text, libs, env, None, |offset, message| diagnostic_at(text, offset, message))
+    expand_items_spanned(text, libs, env, None, None, |offset, message| diagnostic_at(text, offset, message))
         .map(|items| items.into_iter().map(|item| (item.start, item.end, item.text)).collect())
 }
 
@@ -955,17 +955,27 @@ pub(crate) struct ItemExpansion {
 
 /// `tail`: the uses of the text's part after it (tail_uses), when text is a text's part before the dependencies' macros
 pub(crate) fn expand_items_spanned(
-    text: &str, libs: &[Lib], env: &[(String, String)], tail: Option<&[(String, String, String)]>, diagnostic: impl Fn(usize, &str) -> String,
+    text: &str, libs: &[Lib], env: &[(String, String)], tail: Option<&[(String, String, String)]>,
+    tokens: Option<&Toks>, diagnostic: impl Fn(usize, &str) -> String,
 ) -> Result<Vec<ItemExpansion>, String> {
     let mut reps = vec![];
     if libs.is_empty() || !text.contains("#") {
         return Ok(reps);
     }
     let b = text.as_bytes();
-    let toks = crate::lexer::tokenize(b);
+    let shared;
+    let toks = if let Some(tokens) = tokens {
+        if std::env::var_os("ZUSTC_MACRO_TOKENS_VERIFY").is_some() {
+            assert_eq!(tokens, crate::lexer::tokenize(b));
+        }
+        tokens
+    } else {
+        shared = crate::lexer::tokenize_shared(b);
+        shared.as_slice()
+    };
     let n = toks.len();
-    let (close, depth) = crate::macros::brackets_of(b, &toks);
-    let mut scope = Scope::new(libs, b, &toks);
+    let (close, depth) = crate::macros::brackets_of(b, toks);
+    let mut scope = Scope::new(libs, b, toks);
     for (root, name, alias) in tail.unwrap_or(&[]) {
         scope.add(root, name, alias);
     }

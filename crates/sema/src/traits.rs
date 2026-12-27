@@ -5180,6 +5180,16 @@ impl Cx<'_> {
             _ => weak = true,
         }
         self.infer_projection_parameters(c, &mut sol);
+        // A concrete function pointer can rule out a receiver's Fn
+        // predicate even if another predicate on the impl is unknown.
+        if matches!(t, Ty::Fn(_)) && !weak && !sol.contains(&None)
+            && self.db.callable_signatures.contains_key(&c.item)
+            && let Some(pred) = c.body.iter().find(|pred| Some(pred.ty) == c.self_ty
+                && matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce"))
+            && self.infer_builtin_bound(tr, c, pred, t, &mut sol) == Ans::No
+        {
+            return Ans::No;
+        }
         if self.norm_depth > 0 && self.search.region_free && args.is_none_or(<[Ty]>::is_empty)
             && self.future_projection_value(t, tr, "Ok").is_some()
         {

@@ -3145,7 +3145,10 @@ impl Inf<'_> {
 
     /// Equate the element types when the inferred result is a boxed slice.
     fn finish_vec_into_conversions(&mut self) {
-        for (receiver, result) in std::mem::take(&mut self.vec_into_conversions) {
+        // A later conversion into Box<[Box<[T]>]> supplies the element
+        // type of earlier rows pushed with row.into(). Propagate the
+        // result type back toward those producers first.
+        for (receiver, result) in std::mem::take(&mut self.vec_into_conversions).into_iter().rev() {
             let root = self.find(receiver);
             let Some(Shape::Adt(base, start, 1)) = self.shape[root as usize] else { continue };
             let element = self.adt_args[start as usize];
@@ -9007,11 +9010,18 @@ impl Inf<'_> {
                         let fixed = self.known(ty);
                         self.unify(v, fixed);
                     }
-                    // (`SomeEnum::SomeVariant::<&u32>(&c)`: the instance the turbofish writes)
+                    // Both an explicit turbofish and a concrete type alias
+                    // name the full instance, even for fields absent from
+                    // this variant (e.g. the error type of Element::Ok).
                     if p.segs.iter().any(|s| !s.args.is_empty()) {
                         if let Some(t) = self.variant_turbofish(p, sid) {
                             self.unify_written(v, t);
                         }
+                    } else if p.segs.len() >= 2
+                        && let Some((ty @ Ty::Struct(alias), _)) = self.concrete_alias_owner(p)
+                        && self.prog.base_of(alias) == self.prog.base_of(sid)
+                    {
+                        self.unify_written(v, ty);
                     }
                     return v;
                 }
