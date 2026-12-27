@@ -21,6 +21,31 @@ fn cli(dir: &std::path::Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn standalone_backend_override_is_checked_before_cache_lookup() {
+    let dir = scratch("backend-override");
+    fs::write(dir.join("main.rs"), "fn main() {}").unwrap();
+    let check = |backend: &std::ffi::OsStr, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_BACKEND", backend)
+            .arg("check").args(args).arg("main.rs")
+            .output().unwrap()
+    };
+    assert!(check("cranelift".as_ref(), &[]).status.success());
+    let invalid = check("unknown".as_ref(), &[]);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("unknown backend"));
+    assert!(check("unknown".as_ref(), &["--backend=minclif"]).status.success());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(check(std::ffi::OsStr::from_bytes(&[0xff]), &[]).status.success());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn standalone_check_revalidates_bodies_signatures_and_options() {
     let dir = scratch("single-check");
     let ok = "fn value() -> u32 { 42 }\nfn main() { let x: u32 = value(); }\n";

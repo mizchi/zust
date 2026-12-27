@@ -94,7 +94,12 @@ fn main() {
     // (`check --workspace`: the input is a workspace file, as `zustc build` takes)
     let mut workspace = false;
     // (Backend: Cranelift by default. minclif with ZUSTC_BACKEND=minclif / --backend=minclif)
-    let env_backend = std::env::var("ZUSTC_BACKEND").ok();
+    // SAFETY: the CLI has not started any threads or changed the environment.
+    let vars = unsafe { stamp::startup_vars() };
+    // Skip another scan of the Unix environment when no override was
+    // supplied. Keep the native lookup for duplicate keys and Windows.
+    let env_backend = (!cfg!(unix) || vars.iter().any(|(name, _)| name == "ZUSTC_BACKEND"))
+        .then(|| std::env::var("ZUSTC_BACKEND").ok()).flatten();
     let mut backend = env_backend.as_deref().unwrap_or("cranelift");
     let mut target = zustc::target::Target::X86_64Linux.triple();
     match args.peek().copied() {
@@ -210,8 +215,6 @@ fn main() {
             Err(e) => die(e),
         }
     }
-    // SAFETY: the CLI has not started any threads or changed the environment.
-    let vars = unsafe { stamp::startup_vars() };
     // rustc infers a standalone crate name from the file stem unless
     // the source supplies its own. Only read the file here on error.
     if let Some(stem) = input.file_stem().and_then(|s| s.to_str())
