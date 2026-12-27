@@ -2832,6 +2832,17 @@ fn main() {}
     }
 
     #[test]
+    fn distinguish_match_arms_and_generic_record_expressions() {
+        let record = |src: &[u8]| {
+            let toks = tokenize(src);
+            let open = toks.iter().rposition(|&(_, a, b)| &src[a..b] == b"{").unwrap();
+            record_expression_open(&toks, src, open, true)
+        };
+        assert!(!record(b"match x { Some(y) => { f(y); } }"));
+        assert!(record(b"let item = Item::<fn() -> u8> { callback: f };"));
+    }
+
+    #[test]
     fn qualified_function_argument_and_record_share_a_reexport() {
         let src = "mod d {
     pub mod tokens { pub struct Ident { pub n: i32 } }
@@ -9646,6 +9657,11 @@ fn record_expression_open(toks: &[(u8, usize, usize)], s: &[u8], open: usize, mo
         if !module_glob || !is_sym(end, b'>') {
             return (toks[end].0 == 0).then_some(end);
         }
+        // A match arm opens a block. Looking for a matching '<'
+        // for its '=>' can scan back to the beginning of the crate.
+        if end > 0 && is_sym(end - 1, b'=') && toks[end - 1].2 == toks[end].1 {
+            return None;
+        }
         // The type's `<...>` follows `::`. Ignore the `>` of arrows inside a function type argument.
         let mut depth = 0;
         for i in (0..=end).rev() {
@@ -12095,9 +12111,7 @@ fn rename_module_collisions_pass(
             for cut in (1..segs.len()).rev() {
                 // (a module by its path, or through modules that globs bring in: `facade::api::T` with facade's
                 //  `pub use crate::pkg::*;`)
-                let m = resolve_mod_at(sc, &segs[..cut], k, &names, leading)
-                    .or_else(|| resolve_path(sc, &segs[..cut], k, &names, leading).filter(|&m| m != usize::MAX || segs[0].as_slice() == b"crate"));
-                if let Some(m) = m {
+                if let Some(m) = resolve_path(sc, &segs[..cut], k, &names, leading) {
                     if m == usize::MAX && !(segs[0].as_slice() == b"crate") {
                         continue;
                     }
