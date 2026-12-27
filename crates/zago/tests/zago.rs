@@ -4152,6 +4152,7 @@ fn check_reports_every_error() {
     // (the check before the build found no error in them: they are fresh from it, not from the objects)
     let (ok, _, err) = zago(&["check", "--time"], &m, &t);
     assert!(ok && err.matches(" fresh (checked)").count() == 3 && err.matches(" fresh").count() == 3, "{err}");
+    assert!(err.contains("check inputs from workspace stamp"), "{err}");
     // (without what the checks kept, <name>.chk and <name>.chk2: checked again)
     for p in files_with(&t, ".chk").into_iter().chain(files_with(&t, ".chk2")) {
         std::fs::remove_file(p).unwrap();
