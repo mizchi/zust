@@ -7285,6 +7285,28 @@ impl Cx<'_> {
         self.rg.calls.insert(c as *const Expr as usize, (t, tree));
     }
 
+    /// The type and tree of a trait object's receiver, one reference to the object: through the references to that one
+    /// (`r.name()` with `r: &&'static dyn Tr`) it is a reborrow, as deref has it
+    fn rg_object_receiver(&mut self, recv: &Expr) -> Option<(Ty, Vec<u32>)> {
+        let (mut ty, mut tree) = self.rt_expr(recv)?;
+        let mut through = vec![];
+        while let Ty::Ref(mutable, inner @ Ty::Ref(..)) = ty {
+            if tree.is_empty() { return None; }
+            deref(&mut through, tree.remove(0), mutable);
+            ty = *inner;
+        }
+        if let (false, Ty::Ref(mutable, _), Some(first)) = (through.is_empty(), ty, tree.first_mut()) {
+            deref(&mut through, *first, mutable);
+            if through.len() > 1 {
+                *first = self.rg.var();
+                for region in through {
+                    self.rg.edge(region, *first, super::borrowck::pos(recv));
+                }
+            }
+        }
+        Some((ty, tree))
+    }
+
     /// A call of a trait's method through a trait object (decl: the trait's declaration; sol: its type arguments,
     /// params: the instance's parameters but the receiver): as a call of the declaration with Self the object
     #[allow(clippy::too_many_arguments)]
@@ -7293,7 +7315,7 @@ impl Cx<'_> {
             return;
         }
         let Expr::MethodCall(recv, _, _, margs, _) = mc else { return };
-        let Some((rty, mut rtr)) = self.rt_expr(recv) else { return };
+        let Some((rty, mut rtr)) = self.rg_object_receiver(recv) else { return };
         let selft = match rty {
             Ty::Ref(_, i) | Ty::Box(i) => *i,
             t => self.prog.pinned_reference(t).map_or(t, |(_, target)| target),
@@ -7408,7 +7430,7 @@ impl Cx<'_> {
             return;
         }
         let Expr::MethodCall(recv, ..) = mc else { return };
-        let Some((rty, mut rtr)) = self.rt_expr(recv) else { return };
+        let Some((rty, mut rtr)) = self.rg_object_receiver(recv) else { return };
         if matches!(rty, Ty::Box(_) | Ty::Dyn(_)) {
             let r = self.rg_autoref(recv, rty);
             rtr.insert(0, r);

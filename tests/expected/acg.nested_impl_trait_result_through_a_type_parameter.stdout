@@ -1,0 +1,5 @@
+4 Ok(4) (4, "plain") | 4 Ok(4) (4, "plain")
+5 Ok([4]) [(4, "plain")] | 5 Ok([4]) [(4, "plain")]
+4 Ok(4) (4, "plain") | 4 Ok(4) (4, "plain")
+5 Ok([4]) [(4, "plain")]
+Err("large")

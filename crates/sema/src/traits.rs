@@ -5045,7 +5045,10 @@ impl Cx<'_> {
             if let Ty::Ref(_, inner) = t {
                 r = r.or(self.solve(fuel - 1, *inner, tr, raw, args));
             }
-            if r != Ans::Yes {
+            // (std has no AsRef impl for a struct of the program's: its own impls are all there are)
+            let ours = matches!(t, Ty::Struct(sid)
+                if self.p.struct_item.get(self.p.base_of(sid) as usize).is_some_and(|&item| item < self.p.prelude_from));
+            if r != Ans::Yes && !ours {
                 r = r.or(self.std_goal(t, tr, raw));
             }
         }

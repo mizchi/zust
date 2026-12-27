@@ -4581,6 +4581,8 @@ impl Cx<'_> {
         if p.segs.len() >= 2 && {
             let q = p.segs[p.segs.len() - 2].name.as_str();
             q == "Self" || q != "MaybeUninit" && (self.prog.struct_index.contains_key(q) || self.prog.aliases.contains_key(q))
+                // (or through a type parameter, `To::null::<'a>()`)
+                || self.env.params.iter().any(|(name, _)| name == q)
         } {
             return Ok(None);
         }

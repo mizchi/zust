@@ -14777,6 +14777,13 @@ impl Deref for PathBuf {
     }
 }
 
+// (std's, a PathBuf given where a `&mut Path` is wanted: only for a program that writes one (prelude::select))
+impl DerefMut for PathBuf {
+    fn deref_mut(&mut self) -> &mut str {
+        self.s.as_mut_str()
+    }
+}
+
 impl __FromIter for PathBuf {
     fn __from_iter<I: Iterator>(mut iter: I) -> Self {
         let mut result = PathBuf::new();
@@ -18262,6 +18269,13 @@ impl From<String> for Rc<str> {
     }
 }
 
+// (and of a PathBuf, for an `Rc<Path>`, a str's here)
+impl From<PathBuf> for Rc<str> {
+    fn from(path: PathBuf) -> Rc<str> {
+        Rc { p: __rc_str(&path.s) }
+    }
+}
+
 impl<T: Clone> From<&[T]> for Rc<[T]> {
     fn from(s: &[T]) -> Rc<[T]> {
         Rc { p: __rc_slice_clone(s) }
@@ -18294,6 +18308,12 @@ impl From<&str> for Arc<str> {
 impl From<String> for Arc<str> {
     fn from(s: String) -> Arc<str> {
         Arc { p: __rc_str(&s) }
+    }
+}
+
+impl From<PathBuf> for Arc<str> {
+    fn from(path: PathBuf) -> Arc<str> {
+        Arc { p: __rc_str(&path.s) }
     }
 }
 

@@ -6429,6 +6429,11 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         if need.contains("BTreeMap") || need.contains("BTreeSet") {
             need.insert("as_path");
         }
+        // (and DerefMut, which a program that writes `&mut Path` coerces one by, camino's `Utf8Path::..(&mut self.0)`)
+        if sc.has("mut Path") && sc.any("mut Path", &|src| names_word(src, "mut Path")) {
+            op_impls.push("DerefMut");
+            need.extend(["DerefMut", "deref_mut", "as_mut_str", "__pathbuf_deref_mut"]);
+        }
     }
     // (std::net's addresses impl From: `Ipv4Addr::from([a, b, c, d])`, `IpAddr::from(v4)`)
     if ["Ipv4Addr", "Ipv6Addr", "IpAddr"].iter().any(|n| need.contains(*n)) {
@@ -6555,6 +6560,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     {
         op_impls.push("From");
         need.insert("__rc_from");
+        // (of a PathBuf too, `Arc::<Path>::from(buf)`)
+        if need.contains("PathBuf") {
+            need.insert("__rc_from_path");
+        }
     }
     // (and their Default, `let e: Rc<str> = Default::default()`, a derive(Default) of a struct with an `Arc<[T]>`)
     if (need.contains("Rc") || need.contains("Arc")) && rc_unsized_of(&mut sc) {

@@ -1703,6 +1703,21 @@ impl Cx<'_> {
             && self.bind_impl_targs(id, patterns, actual, &mut solution)
     }
 
+    /// A bound of the impl of method id, with its arguments (`T: AsRef<Str>`), surely fails of what its type parameters
+    /// are for the receiver and the trait's arguments
+    #[cold]
+    fn generic_impl_bounds_fail(&self, id: u32, receiver: Ty, actual: &[Ty]) -> bool {
+        let sig = &self.prog.sigs[id as usize];
+        let mut solution = vec![None; sig.generics.len()];
+        if !sig.self_ty.is_some_and(|template| self.prog.match_ty_exact(template, receiver, &mut solution)) {
+            return false;
+        }
+        if let Some(patterns) = self.prog.generic_impl_fn_targs.get(&id) {
+            self.bind_impl_targs(id, patterns, actual, &mut solution);
+        }
+        self.prog.solved_bounds_fail(sig, &solution)
+    }
+
     fn bind_impl_targs(&self, id: u32, patterns: &[Ty], actual: &[Ty], solution: &mut [Option<Ty>]) -> bool {
         // A bound can spell a trailing argument that the impl leaves at
         // its default. Compare that default in the impl's parameter space.
@@ -2592,6 +2607,23 @@ impl Cx<'_> {
         let targets = self.conversion_bound_targets(recv, t, trait_name)?;
         let &first = targets.first()?;
         targets.iter().all(|&u| u == first).then_some(first)
+    }
+
+    /// `&X` for the `as_ref()` of a value the generic body has of a type parameter, or of an associated type of one, that
+    /// is bounded by `AsRef<X>`, where the instance has a type of the program's: rustc takes the bound before the type's
+    /// impls, which may be for more targets (jni's `class.as_ref()` of `class: C::Output`, with `C: Desc<JClass>` of a
+    /// `trait Desc<T> { type Output: AsRef<T>; .. }`, at an `Auto<JClass>`, AsRef for whatever JClass is)
+    #[cold]
+    #[inline(never)]
+    fn bound_as_ref_result(&self, recv: &Expr) -> Option<Ty> {
+        let ty = self.peek(recv)?;
+        let Ty::Struct(sid) = self.strip_refs(ty) else { return None };
+        if self.prog.is_placeholder(sid) || self.prog.is_prelude_struct(self.prog.base_of(sid)) || self.explicit_trait.is_some()
+            || !matches!(self.gen_ty(recv, 0), Some(Ty::Param(_) | Ty::Assoc(_)))
+        {
+            return None;
+        }
+        self.conversion_bound_target(recv, ty, "AsRef").map(|target| Ty::Ref(false, intern(target)))
     }
 
     /// Whether one of the bounds `T: Into<U>` on recv's type gives target as its U: with an expected type, two
@@ -4261,7 +4293,7 @@ impl Cx<'_> {
                 if !self.env.params.is_empty() && matches!(receiver_ty, Ty::Ref(..)) && self.explicit_trait.is_none()
                     && let Some(call) = self.bound_method_call(recv, method, gargs, margs, true)
                 {
-                    return self.lower_bound_method_call(call, expected);
+                    return self.lower_bound_method_call(e, call, expected);
                 }
                 // A trait method on a reference to the wrapper may match before Deref's target is reached.
                 if matches!(receiver_ty, Ty::Ref(..)) && let Some(result) = self.prim_trait_method(e, expected)? {
@@ -4407,7 +4439,7 @@ impl Cx<'_> {
             }
         }
         if let Some(ne) = self.bound_method_call(recv, method, gargs, margs, false) {
-            return self.lower_bound_method_call(ne, expected);
+            return self.lower_bound_method_call(e, ne, expected);
         }
         // An inferred callback input can still be a type parameter. Its
         // concrete instance's inherent numeric method is not a candidate.
@@ -5105,6 +5137,11 @@ impl Cx<'_> {
             let rewritten = self.keep_expr(rewritten);
             return self.lower_borrow(rewritten, e, Some(target));
         }
+        let expected = if method == "as_ref" && margs.is_empty() && gargs.is_empty() && expected.is_none() && !self.env.params.is_empty() {
+            self.bound_as_ref_result(recv)
+        } else {
+            expected
+        };
         // `x.as_ref()` (AsRef: 文字列・Vec・配列・スライス): 先を期待型か、関数の境界 `T: AsRef<X>` で決める
         if method == "as_ref" && margs.is_empty() {
             // (`bar().as_ref()` of a `bar() -> impl AsRef<str>` where a `&[u8]` is expected: E0308. Not for a target
@@ -8226,6 +8263,13 @@ impl Cx<'_> {
                 self.scopes.pop();
                 return result;
             }
+            // (the prelude's fs functions take a path's text as bytes: a program's type's by its `AsRef<Path>`,
+            // `fs::metadata(self)` with `impl AsRef<Path> for Utf8Path` (camino), as `__as_path_str` finds it)
+            if name == "__as_bytes" && prog.path_str_as_ref(sid).is_some() {
+                let text = Expr::MethodCall(Box::new(recv.clone()), "__as_path_str".to_string(), vec![], vec![], msp);
+                let bytes = self.keep_expr(Expr::MethodCall(Box::new(text), "as_bytes".to_string(), vec![], vec![], msp));
+                return self.expr(bytes, expected);
+            }
             if let Some((receiver, tr)) = missing_bound.filter(|&(receiver, _)| !self.bounds_may_give(receiver, &name)) {
                 let receiver = crate::traits::display_ty(prog, receiver);
                 return err(SP, format!("the method `{name}` exists for `{receiver}`, but its trait bounds were not satisfied: `{receiver}: {tr}` {}", super::RIGID_METHOD_BOUND));
@@ -8765,17 +8809,7 @@ impl Cx<'_> {
                 let c = self.bk_copy_out_srcs(srcs, *u);
                 self.bk.frames[at].push(borrowck::Src::Local(c));
             }
-            // (a receiver reached through the shared reference its local points to (bk_recv_ev): its read holds what
-            // that reference holds, not the outer reference's loan)
-            if let (Some((l, c)), Some(at)) = (self.bk.recv_through_shared.take(), recv_mark.0.checked_sub(1)) {
-                if let Some(frame) = self.bk.frames.get_mut(at).filter(|f| f.len() >= recv_mark.1) {
-                    for s in &mut frame[recv_mark.1..] {
-                        if *s == borrowck::Src::Local(l) {
-                            *s = borrowck::Src::Local(c);
-                        }
-                    }
-                }
-            }
+            self.bk_receiver_through_shared(recv_mark);
             if flows && let Some(borrowck::Ev::Acc(_, borrowck::Acc::Borrow(loan), _)) = &ev {
                 let fields = self.bk_tuple_fields_free_of_receiver(id);
                 if !fields.is_empty() {
@@ -14004,10 +14038,14 @@ impl Cx<'_> {
         let short = |bound: &str| {
             bound.split('<').next().unwrap_or(bound).trim().rsplit("::").next().unwrap_or("").to_string()
         };
+        // (the trait's own parameters first, as the bound of its owner writes them: `type Output: AsRef<T>` of `trait
+        // Desc<T>`, for a `C: Desc<Class>`)
+        let mut params = self.assoc_owner_params(projection).unwrap_or_default();
+        params.extend(self.env.params.iter().cloned());
         let environment = TyEnv {
             self_ty: Some(owner),
             self_sid: match owner { Ty::Struct(sid) => Some(sid), _ => None },
-            params: self.env.params.clone(),
+            params,
         };
         let mut candidates = bounds.iter().filter_map(|bound| {
             let name = short(bound);
@@ -15233,6 +15271,11 @@ impl Cx<'_> {
                 if bl.len() > 1 && known {
                     bl.retain(|c| (prog.impl_fn_targs.contains_key(c) || prog.generic_impl_fn_targs.contains_key(c))
                         && !self.impl_targs_differ(*c, &args));
+                    // (and among headers of the same arguments, by their bounds: `impl<T: AsRef<A>> Desc<B> for T` beside
+                    // `impl<T: AsRef<T>> Desc<T> for T`, for `Desc::<B>::look(b)`)
+                    if bl.len() > 1 && !has_hole(prog, args[0]) {
+                        bl.retain(|&c| !self.generic_impl_bounds_fail(c, args[0], &args[1..]));
+                    }
                 }
                 // (one only: otherwise two blanket impls are told apart by the trait's arguments, which are not kept for
                 // each method)
@@ -15465,25 +15508,7 @@ impl Cx<'_> {
         // binary_op_in(op)` with a visitor of a type that holds a reference, the trait's own declaration))
         let r = s.regions.as_deref();
         let n = s.params.len();
-        // (an argument of a type parameter the self type does not name, whose bounds name no lifetime: what it borrows
-        // cannot be stored in self, as no field can hold a value of that type (ipnet's `self.read_atomically(|p: &mut
-        // Parser| pf(p))` with `F: FnOnce(&mut Parser) -> Option<T>`))
-        let own_param = |t: Ty| match t {
-            Ty::Param(k) => s.self_ty.is_some_and(|st| !self.prog.has_param(st)) && s.generics.get(k as usize).is_some_and(|(name, bs)| {
-                // A method-local lifetime in Into<Text<'t>> does not tie
-                // the converted argument to the impl's receiver lifetime.
-                let named_lt = |b: &String| super::named_lifetimes(b).any(|(_, lt)| {
-                    !matches!(lt, "'_" | "'static") && !r.is_some_and(|r| {
-                        r.lts.iter().position(|l| l == lt).is_some_and(|index| {
-                            index >= r.outer as usize && !r.outlives.iter().any(|&(x, y)| x as usize == index || y as usize == index)
-                        })
-                    })
-                });
-                !bs.iter().any(named_lt) && !r.is_some_and(|r| r.ty_outlives.iter().any(|(x, c)| x == name && *c != R_STATIC))
-            }),
-            _ => false,
-        };
-        if n < 2 || r.is_some_and(|r| r.slots.len() < n) || s.params[1..].iter().any(|&t| self.prog.has_param(t) && !own_param(t)) {
+        if n < 2 || r.is_some_and(|r| r.slots.len() < n) || s.params[1..].iter().any(|&t| self.prog.has_param(t) && !self.param_kept_out_of_self(s, t)) {
             return false;
         }
         let Some(r) = r else { return true };
@@ -15498,6 +15523,26 @@ impl Cx<'_> {
         r.slots[1..n].iter().flatten().all(|&a| fine(a))
     }
 
+    /// Whether t is a type parameter of sig, a method's, that the self type does not name, whose bounds name no lifetime:
+    /// what an argument of it borrows cannot be stored in self, as no field can hold a value of that type (ipnet's
+    /// `self.read_atomically(|p: &mut Parser| pf(p))` with `F: FnOnce(&mut Parser) -> Option<T>`)
+    fn param_kept_out_of_self(&self, sig: &FnSig, t: Ty) -> bool {
+        let Ty::Param(k) = t else { return false };
+        let regions = sig.regions.as_deref();
+        sig.self_ty.is_some_and(|st| !self.prog.has_param(st)) && sig.generics.get(k as usize).is_some_and(|(name, bs)| {
+            // A method-local lifetime in Into<Text<'t>> does not tie
+            // the converted argument to the impl's receiver lifetime.
+            let named_lt = |b: &String| super::named_lifetimes(b).any(|(_, lt)| {
+                !matches!(lt, "'_" | "'static") && !regions.is_some_and(|r| {
+                    r.lts.iter().position(|l| l == lt).is_some_and(|index| {
+                        index >= r.outer as usize && !r.outlives.iter().any(|&(x, y)| x as usize == index || y as usize == index)
+                    })
+                })
+            });
+            !bs.iter().any(named_lt) && !regions.is_some_and(|r| r.ty_outlives.iter().any(|(x, c)| x == name && *c != crate::types::R_STATIC))
+        })
+    }
+
     /// A short outer borrow of an argument cannot be stored in the receiver.
     /// Keep the loans already held inside the argument, which may share the receiver's lifetimes.
     fn retain_receiver_sources(&self, id: u32, args: &[&Expr], srcs: &mut Vec<borrowck::Src>) {
@@ -15509,6 +15554,7 @@ impl Cx<'_> {
         if sig.self_ty.is_none_or(|ty| self.prog.has_param(ty)) || self.prog.overloads.contains_key(group) {
             return;
         }
+        self.retain_bounded_sources(id, args, srcs);
         let receiver_regions = regions.slots.first().and_then(|slots| slots.get(1..)).unwrap_or(&[]);
         for (i, arg) in args.iter().enumerate() {
             let Expr::Ref(_, place) = strip_paren(arg) else { continue };
@@ -15522,6 +15568,30 @@ impl Cx<'_> {
                 srcs.retain(|src| *src != borrowck::Src::Loan(loan));
             }
         }
+    }
+
+    /// Beside an argument that may be stored in self (`field: F` with `F: Desc<'local, JFieldID>` of an `Env<'local>`'s
+    /// method), one of a type parameter that may not (`obj: O` with `O: AsRef<JObject<'other>>` (jni)): its sources are
+    /// none of self's, unless a bound of another parameter names its type
+    fn retain_bounded_sources(&self, id: u32, args: &[&Expr], srcs: &mut Vec<borrowck::Src>) {
+        let sig = &self.prog.sigs[id as usize];
+        if srcs.is_empty() || sig.params.len() != args.len() + 1 || self.prog.fn_preds.contains_key(&id) {
+            return;
+        }
+        let apart: Vec<bool> = sig.params[1..].iter().map(|&t| {
+            let Ty::Param(k) = t else { return false };
+            self.param_kept_out_of_self(sig, t) && sig.generics.iter().enumerate().all(|(other, (_, bs))| {
+                other == k as usize || !bs.iter().any(|b| crate::program::names_word(b, &sig.generics[k as usize].0))
+            })
+        }).collect();
+        if !apart.contains(&true) {
+            return;
+        }
+        let (mut out, mut kept) = (Vec::new(), Vec::new());
+        for (arg, apart) in args.iter().zip(apart) {
+            self.bk_direct_pub(arg, if apart { &mut out } else { &mut kept });
+        }
+        srcs.retain(|src| !out.contains(src) || kept.contains(src));
     }
 
     /// Of the fns of id's overload group with id's self type, the one whose parameters the types fit (id when none or
@@ -15635,12 +15705,18 @@ impl Cx<'_> {
             return None;
         }
         let by_method = |wanted: &[Ty]| {
-            let mut selected = fit.iter().copied().filter(|id| {
+            let selected: Vec<u32> = fit.iter().copied().filter(|id| {
                 self.prog.impl_fn_targs.get(id).is_some_and(|args| args == wanted)
                     || self.prog.generic_impl_fn_targs.get(id).is_some_and(|patterns| self.generic_impl_targs_match(*id, bare, patterns, wanted))
-            });
-            let id = selected.next()?;
-            selected.next().is_none().then_some(id)
+            }).collect();
+            if let [] | [_] = selected[..] {
+                return selected.first().copied();
+            }
+            // (blanket impls whose arguments both match, `impl<T: AsRef<Str>> Desc<Class> for T` beside `impl<T:
+            // AsRef<T>> Desc<T> for T` (jni): the one whose bounds do not fail of the receiver)
+            let mut held = selected.into_iter().filter(|&id| !self.generic_impl_bounds_fail(id, bare, wanted));
+            let id = held.next()?;
+            held.next().is_none().then_some(id)
         };
         if wanted.is_empty() && !self.prog.trait_super_args.is_empty() {
             // A concrete instantiation uses the trait arguments inherited from
@@ -15970,9 +16046,17 @@ impl Cx<'_> {
                     let mut sol = vec![None; sig.generics.len()];
                     sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol)) && self.prog.match_ty(sig.ret, want, &mut sol)
                 };
+                // (not one whose bounds surely fail of the receiver, which the result expected here may have been read
+                // from: `C::look(c).0` of a `C: Desc<B>` at `B`, with `impl<T: AsRef<A>> Desc<B> for T` the first of the
+                // name)
+                let fails = |c: u32| {
+                    let sig = &self.prog.sigs[c as usize];
+                    let mut sol = vec![None; sig.generics.len()];
+                    sig.params.first().is_some_and(|&pt| self.prog.match_ty(pt, at, &mut sol)) && self.prog.solved_bounds_fail(sig, &sol)
+                };
                 let by_ret: Vec<u32> = fit.iter().copied().filter(|&c| ret_fits(c)).collect();
-                if by_ret.len() == 1 {
-                    return by_ret[0];
+                if let [one] = by_ret[..] && !fails(one) {
+                    return one;
                 }
             }
         }
@@ -16028,7 +16112,7 @@ impl Cx<'_> {
                     self.prog.implements(*a, b) && self.prog.bindings_fit(*a, b, &names, &args)
                 }),
                 _ => true,
-            }) && (!prove_preds || self.prog.fn_preds.get(&c).is_none_or(|preds| {
+            }) && !self.prog.solved_bounds_fail(sig, &sol) && (!prove_preds || self.prog.fn_preds.get(&c).is_none_or(|preds| {
                 preds.iter().all(|(ty, tr, bounds)| {
                     self.prog.pred_subject(ty, tr, sig, &names, &args).is_some_and(|subject| {
                         bounds.iter().all(|bound| {
@@ -20496,6 +20580,49 @@ impl Cx<'_> {
         None
     }
 
+    /// The result of a method of the one bound of a type parameter that declares it, over the trait's parameters: `&S` of
+    /// `obj.as_ref()` with `O: AsRef<S>` (jni's `obj: O` of `O: AsRef<JObject<'o>>`)
+    #[cold]
+    fn gen_bound_result(&self, receiver: &Expr, method: &str, depth: u32) -> Option<Ty> {
+        let owner @ Ty::Param(index) = self.strip_refs(self.gen_ty(receiver, depth + 1)?) else { return None };
+        let generics = &self.prog.sigs.get(self.root as usize)?.generics;
+        let names: Vec<&str> = generics.iter().map(|(name, _)| name.as_str()).collect();
+        let mut results = generics.get(index as usize)?.1.iter().filter_map(|bound| {
+            let (name, written) = crate::ast_summary::bound_args(bound)?;
+            let id = self.prog.traits.get(&name)?.iter().copied()
+                .find(|&id| self.prog.names[id as usize].path_tail() == Some(method))?;
+            Some((id, written))
+        });
+        let (id, written) = results.next()?;
+        if results.next().is_some() {
+            return None;
+        }
+        let sig = &self.prog.sigs[id as usize];
+        if !sig.has_self || written.is_empty() || sig.generics.len() != written.len() + 1 || self.prog.mentions_assoc(sig.ret) {
+            return None;
+        }
+        let mut arguments = vec![owner];
+        for argument in &written {
+            arguments.push(self.prog.resolve_g(argument, &names).ok()?);
+        }
+        Some(self.prog.subst(sig.ret, &arguments))
+    }
+
+    /// The type parameters of the trait whose associated type a projection is, with what the bound of its base that names
+    /// the trait gives them in this instance
+    fn assoc_owner_params(&self, projection: &'static crate::types::AssocTy) -> Option<Vec<(String, Ty)>> {
+        let (name, owner) = crate::ast_types::split_trait_assoc(&projection.name);
+        let short = |head: &str| head.rsplit("::").next().unwrap_or(head).to_string();
+        self.declared_type_bounds(projection.base)?.iter().find_map(|bound| {
+            if !bound.contains('<') { return None; }
+            let (head, args) = crate::ast_summary::bound_args(bound)?;
+            if owner.is_some_and(|owner| short(owner) != short(&head)) { return None; }
+            let declaring = [head.clone(), short(&head)].into_iter().find(|tr| self.prog.assoc_bounds.contains_key(&(tr.clone(), name.to_string())))?;
+            let params = self.prog.trait_parameters(&declaring);
+            (params.len() == args.len()).then(|| params.iter().zip(&args).map(|(param, arg)| Some((param.clone(), self.resolve_body_ty(arg).ok()?))).collect())?
+        })
+    }
+
     fn declared_type_bounds(&self, ty: Ty) -> Option<&[String]> {
         match ty {
             Ty::Param(index) => Some(&self.prog.sigs.get(self.root as usize)?.generics.get(index as usize)?.1),
@@ -20847,6 +20974,33 @@ impl Cx<'_> {
                 // (`self.attr_string(v)?` of a method declared `-> Result<R>`: its R)
                 let Ty::Struct(sid) = self.gen_ty(x, depth + 1)? else { return None };
                 matches!(self.std_struct_name(sid), "Option" | "Result").then(|| self.prog.structs[sid as usize].args.first().copied())?
+            }).or_else(|| match strip_paren(x) {
+                // (`if p.is_null() { Err(..) } else { Ok(p) }?`, a macro's check (jni's null_check!): p's)
+                Expr::If(_, then, Some(els)) if !self.prog.ref_dispatch.is_empty()
+                    && matches!(self.peek(x), Some(Ty::Struct(sid)) if self.std_struct_name(sid) == "Result") =>
+                {
+                    let then = match then.stmts.as_slice() {
+                        [Stmt::Expr(tail, false)] => tail,
+                        _ => return None,
+                    };
+                    let kept = [strip_paren(then), strip_paren(els)].map(|arm| match arm {
+                        Expr::Block(None, false, b) => match b.stmts.as_slice() {
+                            [Stmt::Expr(tail, false)] => strip_paren(tail),
+                            _ => arm,
+                        },
+                        _ => arm,
+                    });
+                    fn payload(arm: &Expr) -> Option<(&str, &Expr)> {
+                        let Expr::Call(f, args) = arm else { return None };
+                        let (Expr::Path(None, p), [value]) = (&**f, args.as_slice()) else { return None };
+                        p.segs.last().map(|last| (last.name.as_str(), value))
+                    }
+                    match kept.map(payload) {
+                        [Some(("Err", _)), Some(("Ok", value))] | [Some(("Ok", value)), Some(("Err", _))] => self.gen_ty(value, depth + 1),
+                        _ => None,
+                    }
+                }
+                _ => None,
             }),
             // (a block of its tail alone, as a macro's expansion is (`tri!(..)`))
             Expr::Block(None, false, b) if b.stmts.len() == 1 => match &b.stmts[0] {
@@ -20921,6 +21075,11 @@ impl Cx<'_> {
                 // `s.serialize_map()` of `S: Serializer`: `S::SerializeMap`, whose own bounds choose its methods)
                 if let Some(t) = self.gen_bound_assoc_ret(e, false, depth) {
                     return Some(t);
+                }
+                if generic_args.is_empty() && !self.prog.ref_dispatch.is_empty()
+                    && let Some(result) = self.gen_bound_result(r, m, depth)
+                {
+                    return Some(result);
                 }
                 if generic_args.is_empty() && self.follows_declared_types()
                     && let Some(result) = self.declared_inherent_result(r, m, arguments.len(), depth)
@@ -21194,6 +21353,9 @@ impl Cx<'_> {
         let gens = self.prog.sigs.get(self.root as usize).map(|s| s.generics.as_slice()).unwrap_or(&[]);
         let named = self.explicit_trait.as_ref().filter(|(m, _)| m == method).map(|(_, t)| t.as_str());
         let r = self.prog.ref_impl_walk(all, rt, method, param, k, gens, named, &|x| self.own_method(x, method));
+        if k == 0 && let (Some((f, ..)), Some(p)) = (r, param) && self.prog.ref_pick_of_other_targs(f, rt, p, gens, &self.env) {
+            return None;
+        }
         // An impl for references can follow from the type parameter's written bounds.
         match (r, param) {
             (None, Some(p)) if self.user_code && p < gens.len() => self.prog.ref_impl_walk_with_bounds(all, rt, method, p, k, gens, named),
@@ -22023,8 +22185,16 @@ impl Cx<'_> {
 
     /// Keep the method receiver's implicit mutable borrow two-phase when the
     /// selected bound is lowered to a qualified call.
-    fn lower_bound_method_call(&mut self, call: Expr, expected: Option<Ty>) -> R<V> {
+    fn lower_bound_method_call(&mut self, method_call: &Expr, call: Expr, expected: Option<Ty>) -> R<V> {
         let call: &Expr = self.keep_expr(call);
+        // (its type is the method call's, which inference took from the bound: a peek at the path call would take the
+        // result of the first of the trait's impls that the receiver fits, jni's `class.lookup(self)?` of `T:
+        // Desc<JClass>` with `impl<T: AsRef<JNIStr>> Desc<JClass> for T` before `impl<T: AsRef<T>> Desc<T> for T`)
+        if expected.is_none() && let Some(&ty) = self.lets.get(&(method_call as *const Expr as usize))
+            && !self.prog.has_param(ty) && !has_hole(self.prog, ty)
+        {
+            self.lets.insert(call as *const Expr as usize, ty);
+        }
         let auto = match call {
             Expr::Call(_, args) if args.len() > 1 => match args.first() {
                 Some(Expr::Ref(true, receiver)) => Some(&**receiver as *const Expr as usize),
@@ -23765,6 +23935,33 @@ impl Cx<'_> {
             && !names_param(self.prog, sig.ret, k, 0)
     }
 
+    /// Whether the result of id holds no borrow whatever its type parameters are: it names no region, and each type
+    /// parameter in it only through an associated type its trait bounds by `'static` (`fn new_global_ref<'a, O>(&self,
+    /// obj: O) -> Result<Global<O::GlobalKind>>` with `O: AsRef<JObject<'a>>` and `type GlobalKind: Reference + 'static`)
+    #[cold]
+    fn result_outlives_static(&self, id: u32, sig: &FnSig) -> bool {
+        fn projected(cx: &Cx, sig: &FnSig, t: Ty, depth: u32) -> bool {
+            if depth >= 8 { return false; }
+            match t {
+                Ty::Box(i) | Ty::Slice(i) | Ty::Array(i, _) => projected(cx, sig, *i, depth + 1),
+                Ty::Struct(s) => cx.prog.structs[s as usize].args.iter().all(|&a| projected(cx, sig, a, depth + 1)),
+                Ty::Assoc(a) => {
+                    let (name, owner) = crate::ast_types::split_trait_assoc(&a.name);
+                    let declared = owner.and_then(|owner| cx.prog.assoc_bounds_of(owner, name)).or_else(|| {
+                        let Ty::Param(k) = a.base else { return None };
+                        sig.generics.get(k as usize)?.1.iter().find_map(|bound| {
+                            let head = bound.split('<').next().unwrap_or(bound).trim();
+                            cx.prog.assoc_bounds_of(head, name).or_else(|| cx.prog.assoc_bounds_of(head.rsplit_once("::")?.1, name))
+                        })
+                    });
+                    declared.is_some_and(|bounds| bounds.iter().any(|b| b == "'static"))
+                }
+                t => !cx.prog.has_param(t) && !borrowck::has_refs(cx.prog, t, 0),
+            }
+        }
+        self.ret_names_no_region(id) && projected(self, sig, sig.ret, 0)
+    }
+
     /// A borrow passed inside a concrete aggregate can end at the call when
     /// every region it holds is elided and the result's regions are explicit.
     pub(crate) fn elided_argument_apart(&self, id: u32, sig: &FnSig, index: usize, param: Ty) -> bool {
@@ -23793,7 +23990,8 @@ impl Cx<'_> {
             && !(index == 0 && sig.has_self)
             && sig.ret_from >> 63 == 1 && sig.ret_from & crate::types::OPAQUE_FROM == 0
             && let Some((name, bounds)) = sig.generics.get(k as usize)
-            && !bounds.iter().any(|b| b.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).any(|w| w == "Self" || (w.starts_with('\'') && w != "'static")))
+            && !bounds.iter().any(|b| b.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '\'')).any(|w| w == "Self"
+                || w.starts_with('\'') && w != "'static" && !self.result_outlives_static(id, sig)))
             && !sig.regions.as_deref().is_some_and(|r| r.ty_outlives.iter().any(|(n, _)| n == name))
             && !self.prog.ret_names_param(id, k)
         {

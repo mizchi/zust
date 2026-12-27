@@ -4793,6 +4793,11 @@ pub fn fn_bound_ret_from(s: &str) -> Vec<usize> {
         .collect()
 }
 
+/// The result a callable bound writes, with its lifetimes (parse_fn_bound leaves them out)
+pub fn fn_bound_written_result(s: &str) -> Option<PTy> {
+    callable_bound_parts(s)?.1.map(|ty| *ty)
+}
+
 fn callable_bound_parts(s: &str) -> Option<(Vec<PTy>, Option<Box<PTy>>)> {
     if !["FnOnce", "FnMut", "Fn"].into_iter().any(|k| s.starts_with(k) && s[k.len()..].trim_start().starts_with('(')) {
         return None;

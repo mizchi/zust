@@ -1,0 +1,1 @@
+33:10: cannot move out of `b` because it is borrowed (at 31:14)

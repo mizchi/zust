@@ -2151,9 +2151,10 @@ impl Cx<'_> {
                 // (and a ManuallyDrop's to its value, `&` or `&mut` (it has both): allocator-api2's `fn allocator(&self)
                 // -> &A { &self.alloc }` with `alloc: ManuallyDrop<A>`)
                 || (self.prog.structs[base as usize].name == "ManuallyDrop" && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
-                // PathBuf and Cow<Path> can dereference to a shared Path when that type is already expected.
-                || (!m2 && !self.trait_pick && *wi == Ty::Str
-                    && matches!(self.prog.structs[base as usize].name.as_str(), "PathBuf" | "__CowPath")
+                // PathBuf and Cow<Path> can dereference to a shared Path when that type is already expected (and a
+                // PathBuf to a mutable one).
+                || (!self.trait_pick && *wi == Ty::Str
+                    && matches!((self.prog.structs[base as usize].name.as_str(), m2), ("PathBuf", _) | ("__CowPath", false))
                     && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from));
             if user && (m1 || !m2) && !matches!(wi, Ty::Dyn(_)) && *wi != Ty::Struct(*sid0) && !self.prog.has_param(*wi) && (self.prog.method(*sid0, "deref").is_some() || self.prog.method(*sid0, "as_c_str").is_some()) {
                 if let Some(r) = self.deref_coerce_user(v0, *sid0, *wi, m2, expr_start(e))? {
@@ -5330,7 +5331,16 @@ impl Cx<'_> {
             self.check_record_name(path)?;
             self.rg_written_on(path);
         }
+        let mark = (self.user_code && self.bk_on()).then(|| self.bk.frames.last().map_or(0, Vec::len));
         let r = self.struct_lit_inner(e, expected);
+        // (`Error { cause }` with `cause: Option<Global<Obj<'static>>>`)
+        if let (Some(mark), &Ok((_, t))) = (mark, &r)
+            && self.bk.frames.last().is_some_and(|frame| frame.len() > mark)
+            && borrowck::literal_holds_no_loan(self.prog, t)
+            && let Some(frame) = self.bk.frames.last_mut()
+        {
+            frame.truncate(mark);
+        }
         // (E0277: an argument of a parameter bounded by Copy that is not (`union U<T: Copy>` as `U<Rc<u32>>`))
         if let (Ok((_, Ty::Struct(sid))), true) = (&r, self.user_code && !self.prog.copy_params.is_empty()) {
             let (sid, prog) = (*sid, self.prog);
@@ -6481,6 +6491,12 @@ impl Cx<'_> {
                             self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
                             continue;
                         }
+                        // (a reborrow through a parameter `env: &mut Env<'a>`, whose own lifetime is elided, of a closure
+                        // that writes the regions of its result, `|| -> Result<Obj<'a>> { .. }` (jni's jni_try!))
+                        if self.written_result_apart(c, rt, &self.bk.loans[ln as usize].place) {
+                            self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
+                            continue;
+                        }
                         // (one used only as the receiver of calls whose value goes nowhere, with arguments that cannot be
                         // given a borrow: the closure's value is made of none of it, also through a reference (`this.used`
                         // of `this: &mut G`, captured as `(*this).used`))
@@ -6494,6 +6510,15 @@ impl Cx<'_> {
                                     _ => None,
                                 }).collect();
                                 let (name, place) = (l.name.clone(), self.place_ty(l.ty, &lo.place.proj));
+                                // (a `&mut` reference passed only where the fn's callable parameter takes an elided
+                                // one, `|| f(env)` with `F: FnOnce(&mut Env) -> Result<T, E>` (jni): edition 2021
+                                // captures `*env`, and the call's result holds nothing of it, whatever T is)
+                                if matches!((l.ty, lo.place.proj.as_slice()), (Ty::Ref(true, _), [borrowck::Proj::Deref(_)]))
+                                    && self.passed_to_callable_params_only(c, &name)
+                                {
+                                    self.bk_confine_capture(c as *const Expr as usize, Some(ln), lo.place.local, sid);
+                                    continue;
+                                }
                                 // Nested closures reborrow a captured Vec through
                                 // the outer closure environment. Reading its length
                                 // or filling it through a short call cannot pass
@@ -6579,11 +6604,7 @@ impl Cx<'_> {
                         // (a reference passed only where the fn's callable parameter takes an elided reference,
                         // `|| f(core, context)` with `F: FnOnce(Box<Core>, &Context) -> (Box<Core>, R)`: the call's
                         // result holds nothing of it)
-                        if fs.is_empty() && matches!(lt, Ty::Ref(..)) && !mutable
-                            && crate::ast_closure::call_arg_uses_only(c, &name).is_some_and(|calls| calls.iter().all(|(callee, i, n)| {
-                                self.callable_param_independent_inputs_of(callee, *n).contains(i)
-                            }))
-                        {
+                        if fs.is_empty() && matches!(lt, Ty::Ref(..)) && !mutable && self.passed_to_callable_params_only(c, &name) {
                             self.bk_confine_capture(c as *const Expr as usize, Some(ln), local, sid);
                             continue;
                         }
@@ -6785,13 +6806,11 @@ impl Cx<'_> {
                         }
                         if let Some(future) = self.pinned_future(lt, true).filter(|_| crate::ast_closure::pin_poll_uses_only(c, &name)) {
                             self.bk_confine_pin(c as *const Expr as usize, None, local, future, sid);
-                        } else if matches!(lt, Ty::Ref(false, _))
-                            && (crate::ast_closure::call_arg_uses_only(c, &name).is_some_and(|calls| calls.iter().all(|(callee, i, n)| {
-                                self.callable_param_independent_inputs_of(callee, *n).contains(i)
-                            })) || crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
+                        } else if matches!(lt, Ty::Ref(..)) && self.passed_to_callable_params_only(c, &name)
+                            || matches!(lt, Ty::Ref(false, _)) && crate::ast_closure::capture_uses_only(c, &name, &[], false, &|call, mode| {
                                 matches!(mode, crate::ast_closure::CaptureBorrow::ValueArgument(i) if self.bk_lookup_argument(call, i, lt))
                                     || matches!(mode, crate::ast_closure::CaptureBorrow::Comparison) && self.bk_key_comparison(call, lt)
-                            }))
+                            })
                         {
                             self.bk_confine_capture(c as *const Expr as usize, None, local, sid);
                         } else if let Ty::Ref(false, inner) = lt && self.bk_passed_short(c, &name) {
@@ -8488,8 +8507,12 @@ impl Cx<'_> {
     /// `&mut self` method through a shared reference (E0596), the receiver's borrow for the borrow check, its tree for
     /// the region check. late: the callee requires 'static, so the region check starts here; need_static: the impl
     /// is for `dyn Tr + 'static`, which the receiver's object must outlive
+    /// recv_mark: where the sources of the evaluated receiver start (the bk frames and the last one's length)
     #[allow(clippy::too_many_arguments)]
-    fn dyn_impl_call(&mut self, id: u32, m: bool, st: Ty, mc: &Expr, recv_ty: Option<Ty>, fat: Value, late: bool, need_static: bool, expected: Option<Ty>) -> R<V> {
+    fn dyn_impl_call(
+        &mut self, id: u32, m: bool, st: Ty, mc: &Expr, recv_ty: Option<Ty>, fat: Value, late: bool, need_static: bool, expected: Option<Ty>,
+        recv_mark: Option<(usize, usize)>,
+    ) -> R<V> {
         let Expr::MethodCall(recv, _, tf, margs, _) = mc else { return err(SP, "internal: expected a method call") };
         self.check_unsafe_call(id, super::borrowck::pos(mc))?;
         if let (Some(rt), true, true) = (recv_ty, self.user_code, m) {
@@ -8507,6 +8530,9 @@ impl Cx<'_> {
             let flows = self.bk_ret_from(id, 0);
             let ev = self.bk_recv_ev(recv, Ty::Ref(m, intern(Ty::Unit)), flows);
             self.bk_push(ev);
+            if let Some(mark) = recv_mark {
+                self.bk_receiver_through_shared(mark);
+            }
         }
         let args: Vec<&Expr> = margs.iter().collect();
         let tf = (!tf.is_empty()).then_some(tf.as_slice());
@@ -8638,7 +8664,7 @@ impl Cx<'_> {
                     // `dyn ObjectTrait<u8>` for `impl<T> MyTrait<T> for dyn ObjectTrait<T>`)
                     let st = Ty::Ref(m, intern(Ty::Dyn(crate::types::intern_str(tr_full))));
                     let late = s.regions.as_deref().is_some_and(Self::callee_needs_static);
-                    return self.dyn_impl_call(id, m, st, mc, recv_ty, fat, late, false, expected);
+                    return self.dyn_impl_call(id, m, st, mc, recv_ty, fat, late, false, expected, recv_mark);
                 }
             }
             // (a default method of a trait the object implements, `impl MyTrait for dyn Tr {}`: with Self the object.
@@ -8667,7 +8693,7 @@ impl Cx<'_> {
             if let Some((t2, d)) = dflts.pop() {
                 let Some(&Ty::Ref(m, _)) = self.prog.sigs[d as usize].params.first() else { return err(SP, "internal: a default method's receiver") };
                 let need_static = !self.prog.dyn_impl_writes_lt(&t2, tr_full);
-                return self.dyn_impl_call(d, m, Ty::Ref(m, intern(obj)), mc, recv_ty, fat, need_static, need_static, expected);
+                return self.dyn_impl_call(d, m, Ty::Ref(m, intern(obj)), mc, recv_ty, fat, need_static, need_static, expected, recv_mark);
             }
             return err(SP, format!("no method named `{name}` found for `dyn {tr}`"));
         };
@@ -8981,6 +9007,9 @@ impl Cx<'_> {
                         _ => None,
                     };
                     self.bk_push(ev);
+                    if let Some(mark) = recv_mark {
+                        self.bk_receiver_through_shared(mark);
+                    }
                     if let Some(l) = held {
                         hold = Some(self.bk.call_temps.len());
                         self.bk_call_temp(&[borrowck::Src::Loan(l)], true);
@@ -9988,14 +10017,71 @@ impl Cx<'_> {
         b
     }
 
+    /// Whether the result of closure c, of type ret, holds no borrow of place: c writes its type with every region
+    /// named (`|| -> Result<Obj<'a>, E>`), and place is behind a parameter of the fn that is a reference of an elided
+    /// lifetime (`env: &mut Env<'a>`), which no lifetime of the fn is known to be outlived by
+    fn written_result_apart(&self, c: &Expr, ret: Ty, place: &borrowck::BPlace) -> bool {
+        use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};
+        let Expr::Closure(_, _, Some(written), ..) = c else { return false };
+        if !matches!(place.proj.first(), Some(borrowck::Proj::Deref(_) | borrowck::Proj::Shr)) {
+            return false;
+        }
+        let Some(slot) = self.bk.params.iter().position(|&l| l == place.local) else { return false };
+        // (the parameter itself, not a closure's capture of it)
+        let name = &self.bk.locals[place.local as usize].name;
+        if self.scopes.iter().rposition(|scope| scope.iter().any(|binding| binding.0 == *name)) != Some(0) {
+            return false;
+        }
+        let Some(sig) = self.prog.sigs.get(self.root as usize) else { return false };
+        let Some(regions) = sig.regions.as_deref().filter(|_| sig.params.len() == self.bk.params.len()) else { return false };
+        if regions.slots.get(slot).and_then(|slots| slots.first()) != Some(&R_ELIDED) {
+            return false;
+        }
+        let mut slots = crate::regions::Slots {
+            lts: regions.lts.clone(), tparams: sig.generics.iter().map(|g| g.0.as_str()).collect(), self_slots: &regions.self_slots,
+            self_paths: &[], any: false, in_fn: 0, derived: None, bound: vec![],
+        };
+        let mut codes = vec![];
+        slots.slots(written, false, &mut codes);
+        // (a path written with no lifetime is a mark that stands for no region when its type has none)
+        codes.retain(|&code| code != R_ELIDED_ADT);
+        codes.iter().all(|&code| code <= R_STATIC) && super::regionck::count(self.prog, ret, 0) == Some(codes.len())
+    }
+
     fn callable_param_independent_inputs(&self, func: &Expr, nargs: usize) -> (Vec<usize>, Vec<usize>) {
         let Expr::Path(None, path) = strip_paren(func) else { return Default::default() };
         let Some(name) = ident_of(path) else { return Default::default() };
         self.callable_param_input_loans(name, nargs)
     }
 
-    pub(crate) fn callable_param_independent_inputs_of(&self, name: &str, nargs: usize) -> Vec<usize> {
-        self.callable_param_input_loans(name, nargs).0
+    /// Whether closure c uses its capture `name` only as an argument of the enclosing fn's callable parameters whose
+    /// results hold nothing of it (callable_param_input_loans), `|| f(env)`
+    fn passed_to_callable_params_only(&self, c: &Expr, name: &str) -> bool {
+        crate::ast_closure::call_arg_uses_only(c, name).is_some_and(|calls| calls.iter().all(|(callee, index, count)| {
+            self.callable_param_input_loans(callee, *count).0.contains(index)
+        }))
+    }
+
+    /// Whether a type written in sig's bounds has no elided lifetime: made of sig's type parameters, their projections
+    /// with every lifetime named (`T::Kind<'new_local>`), and Option / Result / Box of such
+    fn names_its_regions(&self, sig: &FnSig, ty: &crate::parse::Ty) -> bool {
+        use crate::parse::Ty as PTy;
+        let PTy::Path(None, path) = ty else { return false };
+        let Some((last, owner)) = path.segs.split_last() else { return false };
+        let named = |arg: &GArg| match arg {
+            GArg::Ty(ty) => self.names_its_regions(sig, ty),
+            GArg::Lifetime(name) => name != "'_",
+            _ => false,
+        };
+        let holder = match owner {
+            [parameter] if sig.generics.iter().any(|(name, _)| *name == parameter.name) => parameter.args.is_empty(),
+            [] if sig.generics.iter().any(|(name, _)| *name == last.name) => true,
+            _ => matches!(last.name.as_str(), "Option" | "Result" | "Box")
+                && (owner.is_empty() || matches!(owner[0].name.as_str(), "std" | "core" | "alloc"))
+                && !self.prog.aliases.contains_key(&last.name)
+                && self.prog.struct_index.get(&last.name).is_none_or(|&id| self.prog.is_prelude_struct(id)),
+        };
+        holder && last.fn_args.is_none() && last.args.iter().all(named)
     }
 
     fn callable_param_input_loans(&self, name: &str, nargs: usize) -> (Vec<usize>, Vec<usize>) {
@@ -10041,7 +10127,8 @@ impl Cx<'_> {
                 if parameters.len() != nargs {
                     return None;
                 }
-                let outer_only = directly_passed && independent(self.prog, sig, &result, false);
+                let outer_only = directly_passed && (independent(self.prog, sig, &result, false)
+                    || crate::ast_summary::fn_bound_written_result(bound).is_some_and(|ty| self.names_its_regions(sig, &ty)));
                 (outer_only || independent(self.prog, sig, &result, true)).then_some((bound, parameters, outer_only))
             })?;
             if !parameters.iter().any(|ty| matches!(ty, crate::types::TySyn::Ref(..))) {
@@ -10843,6 +10930,17 @@ impl Cx<'_> {
         {
             let call = self.keep_expr(Expr::MethodCall(Box::new(Expr::Paren(Box::new(first.clone()))), method.name.clone(), vec![],
                 args[1..].to_vec(), crate::parse::Span { start: path.pos, at: path.pos }));
+            return self.expr(call, expected);
+        }
+        // (`Box::<dyn Any>::downcast::<T>(payload)`: the object's method, as `payload.downcast::<T>()`)
+        if let Expr::Call(f, args) = c
+            && let [payload] = args.as_slice()
+            && let Some((_, targets)) = crate::ast_closure::boxed_any_downcast(strip_paren(f))
+            && !self.prog.struct_index.contains_key("Box")
+        {
+            let at = borrowck::pos(c);
+            let call = self.keep_expr(Expr::MethodCall(Box::new(payload.clone()), "downcast".to_string(), targets.to_vec(), vec![],
+                crate::parse::Span { start: at, at }));
             return self.expr(call, expected);
         }
         // A derived Clone has no written fn signature. Infer the omitted owner

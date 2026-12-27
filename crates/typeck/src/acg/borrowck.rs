@@ -1252,6 +1252,8 @@ pub(super) fn holds_no_closure(prog: &Program, mut ty: Ty) -> bool {
             }
             // A type parameter belongs to the caller and cannot name a closure made here.
             Ty::Struct(_) | Ty::Param(_) | Ty::Str | Ty::Bool | Ty::Char | Ty::Unit | Ty::F32 | Ty::F64 => {}
+            // (a `'static` object is none that borrows: the payload of `catch_unwind(..)`'s result)
+            Ty::Dyn(text) if static_dyn_text(text) => {}
             ty if ty.is_int() => {}
             _ => return false,
         }
@@ -1418,6 +1420,32 @@ pub fn has_refs_with(prog: &Program, t: Ty, elided_dyn: bool) -> bool {
     } else {
         go::<false>(prog, t, &mut vec![], &mut vec![], false)
     }
+}
+
+/// Whether a struct literal of type t holds no loan, whatever its fields are made of: t names no lifetime, and no plain
+/// reference or trait object is in it. What a `Global<Obj<'static>>` field holds is 'static, which the region check
+/// asks of it. It does not ask it of a local's borrow put in a `&'static str`: there the loan stays, for the error
+pub(crate) fn literal_holds_no_loan(prog: &Program, t: Ty) -> bool {
+    fn plain(prog: &Program, t: Ty, seen: &mut Vec<u32>) -> bool {
+        match t {
+            Ty::Ref(..) | Ty::Dyn(_) | Ty::Param(_) => true,
+            Ty::Box(i) | Ty::Array(i, _) | Ty::Slice(i) => plain(prog, *i, seen),
+            Ty::Struct(sid) => {
+                let def = &prog.structs[sid as usize];
+                if seen.contains(&sid) || prog.structs[prog.base_of(sid) as usize].name == "PhantomData" {
+                    return false;
+                }
+                if seen.len() > 64 {
+                    return true;
+                }
+                seen.push(sid);
+                let mut fields = def.fields.iter().chain(def.variants.iter().flat_map(|v| &v.fields));
+                def.args.iter().any(|&a| plain(prog, a, seen)) || fields.any(|f| plain(prog, f.1, seen))
+            }
+            _ => false,
+        }
+    }
+    !has_refs(prog, t, 0) && !plain(prog, t, &mut vec![])
 }
 
 fn at(origin: super::ItemOrigin, sp: Sp) -> String {
@@ -9470,6 +9498,18 @@ impl Cx<'_> {
         self.bk_callback_copies_referent(input, c)
     }
 
+    /// After a receiver reached through the shared reference its local points to (bk_recv_ev), whose sources start at
+    /// mark: its read holds what that reference holds, not the outer reference's loan (`let r = &v[0]; r.name()` of
+    /// `v: Vec<&'static dyn Tr>`)
+    pub(crate) fn bk_receiver_through_shared(&mut self, mark: (usize, usize)) {
+        let (Some((l, c)), Some(at)) = (self.bk.recv_through_shared.take(), mark.0.checked_sub(1)) else { return };
+        for s in self.bk.frames.get_mut(at).and_then(|f| f.get_mut(mark.1..)).unwrap_or_default() {
+            if *s == Src::Local(l) {
+                *s = Src::Local(c);
+            }
+        }
+    }
+
     /// After the sources of a place receiver of type receiver (an `Option` / `Result` of references) were kept apart
     /// from a call's result that copies out of what they point to (bk_clo_copies_referent, recv_apart_begin): what the
     /// receiver's local holds, read through those references (bk_copy_out_of of each type they point to), not their
@@ -10735,6 +10775,10 @@ impl Cx<'_> {
                     Some(Ty::Struct(sid)) => Some(sid),
                     _ => None,
                 };
+                // (as Cx::struct_lit)
+                if self.user_code && sid.is_some_and(|sid| literal_holds_no_loan(self.prog, Ty::Struct(sid))) {
+                    return;
+                }
                 for (f, x) in fs {
                     self.bk_direct_part(x, sid.and_then(|s| self.prog.field(s, f)).map(|f| f.0), out);
                 }

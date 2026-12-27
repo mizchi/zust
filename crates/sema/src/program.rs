@@ -5041,6 +5041,34 @@ impl Program {
         Some(ReferenceImplAlias { written_owner: written_owner.to_string(), owner, self_ty, added_refs, blanket })
     }
 
+    /// The program's trait impls for std's `Box<Path>`, `impl From<&Utf8Path> for Box<Path>` (camino): the prelude has it
+    /// as its struct `__BoxPath` (boxed_path_base), whose methods the impls' are, not a Box's
+    fn boxed_path_impls(&mut self, items: &[SrcItem], sums: &[Summary], found: &mut FxMap<usize, ReferenceImplAlias>) {
+        let (own, prelude) = sums.split_at(items.len());
+        let named = |sums: &[Summary], name: &str| {
+            sums.iter().any(|sm| sm.structs.iter().any(|s| s.0 == name) || sm.enums.iter().any(|e| e.0 == name))
+        };
+        let mut boxed_path = None;
+        for (ii, (item, sm)) in items.iter().zip(own).enumerate() {
+            if item.kind != ItemKind::ImplHeader || sm.impl_self.as_deref() != Some("Box") {
+                continue;
+            }
+            let Some(self_ty @ TySyn::App(name, args)) = &sm.impl_self_ty else { continue };
+            let [pointee] = args.as_slice() else { continue };
+            // (asked once, of a program with an impl for a Box: neither name is its own)
+            if !*boxed_path.get_or_insert_with(|| named(prelude, "__BoxPath") && !named(own, "Box") && !named(own, "Path")) {
+                return;
+            }
+            self.boxed_path_alias_shadowed = own.iter().any(|sm| sm.aliases.iter().any(|(name, _, _)| name == "Path"));
+            let parameter = |name: &str| sm.impl_generics.iter().any(|g| g.0 == name).then_some(Ty::Unit);
+            if name == "Box" && self.std_boxed_path_pointee(pointee, &parameter) {
+                found.insert(ii, ReferenceImplAlias {
+                    written_owner: "Box".to_string(), owner: "__BoxPath".to_string(), self_ty: self_ty.clone(), added_refs: 0, blanket: false,
+                });
+            }
+        }
+    }
+
     pub fn build(items: &[SrcItem], sums: &mut [Summary]) -> R<Program> {
         Program::build_with(items, sums, true, items.len())
     }
@@ -5733,6 +5761,9 @@ impl Program {
                     alias_owner.insert(owner.clone(), base);
                 }
             }
+        }
+        if p.aliases.contains_key("Path") {
+            p.boxed_path_impls(&items[..user.min(items.len())], sums, &mut reference_aliases);
         }
         if !alias_owner.is_empty() || !reference_aliases.is_empty() {
             for (ii, (item, sm)) in items.iter().zip(sums_mut.iter_mut()).enumerate() {
@@ -14692,6 +14723,10 @@ impl Program {
                 // The summary marker records that Clone may be implied.
                 // Its actual Clone or Copy requirement is stored separately.
                 .filter(|bound| bound.as_str() != "#Clone")
+                // (std's `Into<U>` / `TryInto<U>`, kept by name only: it holds through std's blanket impl by U's `From`,
+                // which the name alone does not find. The impl's own bounds, below, say so (jni's `impl<'l, T:
+                // Into<JObject<'l>>> IntoAuto<'l> for T`))
+                .filter(|bound| !matches!(bound.as_str(), "Into" | "TryInto") || self.tdb.user.contains(bound.as_str()))
                 .chain(self.trait_marker_supers.get(tr).into_iter().flatten())
                 .all(|bound| self.implements(receiver, bound))
             && self.impl_bounds_hold(id, receiver)
@@ -27863,6 +27898,90 @@ impl Program {
         });
         let since = (*made).min(self.names.len()) as u32..self.names.len() as u32;
         by.get(m).into_iter().flatten().copied().chain(since)
+    }
+
+    /// Whether a bound of sig that names a trait's arguments (`T: AsRef<Str>`) surely fails of the type its parameter is
+    /// solved to
+    pub fn solved_bounds_fail(&self, sig: &FnSig, solution: &[Option<Ty>]) -> bool {
+        if !sig.generics.iter().any(|(_, bs)| bs.iter().any(|b| b.contains('<'))) {
+            return false;
+        }
+        let names: Vec<&str> = sig.generics.iter().map(|(name, _)| name.as_str()).collect();
+        let args: Vec<Ty> = solution.iter().enumerate().map(|(k, s)| s.unwrap_or(Ty::Param(k as u8))).collect();
+        sig.generics.iter().zip(solution).any(|((_, bs), solved)| {
+            solved.filter(|&ty| !self.has_param(ty)).is_some_and(|ty| bs.iter().any(|b| {
+                b.contains('<') && self.tdb.holds_in(self, ty, b, &names, &args) == crate::traits::Ans::No
+            }))
+        })
+    }
+
+    /// The trait arguments a bound (`Desc<Class>`) of a generic fn writes, with the fn's parameters `names` as `types`:
+    /// None where one is not known
+    #[cold]
+    pub fn bound_targs(&self, bound: &str, names: &[&str], types: &[Ty]) -> Option<Vec<Ty>> {
+        let (_, syntax) = crate::ast_summary::bound_args(bound)?;
+        syntax.iter().map(|t| {
+            let ty = self.subst(self.resolve_g(t, names).ok()?, types);
+            (!self.has_param(ty) && !self.mentions_assoc(ty)).then_some(ty)
+        }).collect()
+    }
+
+    /// Whether c, a method of an impl of a generic trait, is of one for owner with these trait arguments: its header's
+    /// self type and arguments are those, and its bounds do not fail of them. None where its header does not tell
+    #[cold]
+    pub fn impl_fn_has_targs(&self, c: u32, owner: Ty, targs: &[Ty]) -> Option<bool> {
+        let sig = &self.sigs[c as usize];
+        let st = sig.self_ty?;
+        let patterns = self.generic_impl_fn_targs.get(&c).or_else(|| self.impl_fn_targs.get(&c))?;
+        let mut sol = vec![None; sig.generics.len()];
+        Some(patterns.len() == targs.len() && self.match_ty_exact(st, owner, &mut sol)
+            && patterns.iter().zip(targs).all(|(&pattern, &ty)| self.match_ty_exact(pattern, ty, &mut sol))
+            && !self.solved_bounds_fail(sig, &sol))
+    }
+
+    /// Whether f, the method of an impl for references (`impl<T: AsRef<T>> Desc<T> for &T`) that ref_impl_walk took for a
+    /// value of the type parameter `param` of `generics`, whose type here is `owner`, is of an impl with other trait
+    /// arguments than the parameter's bound writes: `Desc<Class>` with `&Str` as the parameter is not that impl's, which
+    /// gives `&Str` a `Desc<Str>`, but `impl<T: AsRef<Str>> Desc<Class> for T`'s (jni)
+    #[cold]
+    pub fn ref_pick_of_other_targs(&self, f: u32, owner: Ty, param: usize, generics: &[(String, Vec<String>)], env: &TyEnv) -> bool {
+        let short = |tr: &str| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next().unwrap_or(tr).to_string();
+        let Some(tr) = self.sigs[f as usize].impl_trait.as_deref().map(short) else { return false };
+        let Some((_, bounds)) = generics.get(param) else { return false };
+        let mut written = bounds.iter().filter(|b| b.contains('<') && short(b) == tr).peekable();
+        if written.peek().is_none() {
+            return false;
+        }
+        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        let Some(types) = names.iter().map(|name| env.params.iter().rev().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<Vec<Ty>>>() else {
+            return false;
+        };
+        written.all(|bound| self.bound_targs(bound, &names, &types)
+            .is_some_and(|targs| !targs.is_empty() && self.impl_fn_has_targs(f, owner, &targs) == Some(false)))
+    }
+
+    /// The fn m of an impl whose self type is the reference type t (`&u8`, `&&str`), `impl<T: Tr + ?Sized> Tr for &T { fn
+    /// m() }` (named `T::__ref_m`), of trait tr when one is named
+    #[cold]
+    pub fn reference_impl_fn(&self, t: Ty, m: &str, tr: Option<&str>) -> Option<u32> {
+        if !matches!(t, Ty::Ref(..)) {
+            return None;
+        }
+        // (also one for the reference to a type the prelude names otherwise, `impl Tr for &Cow<'_, str>` (`Cow::__ref_m`,
+        // whose self type is the prelude's `&__CowStr`): by its self type, an impl for the type itself first)
+        let suffix = format!("::__ref_{m}");
+        let fits = |i: u32, blanket: bool| {
+            let n = self.names[i as usize].as_str();
+            let sig = &self.sigs[i as usize];
+            n.split('#').next().is_some_and(|b| b.ends_with(&suffix))
+                && matches!(sig.self_ty, Some(Ty::Ref(_, Ty::Param(_)))) == blanket
+                && tr.is_none_or(|tr| sig.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim() == tr))
+                && sig.self_ty.is_some_and(|st| self.match_ty_exact(st, t, &mut vec![None; sig.generics.len()]))
+                && (!blanket || self.impl_bounds_hold(i, t))
+        };
+        // (the fns of that name only, by the program's index of them)
+        let fns: Vec<u32> = self.ref_fn_candidates(m).collect();
+        fns.iter().copied().find(|&i| fits(i, false)).or_else(|| fns.iter().copied().find(|&i| fits(i, true)))
     }
 
     pub fn resolve_env_edition(&self, t: &TySyn, env: &TyEnv, edition: u16) -> R<Ty> {

@@ -2186,7 +2186,13 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
     }
     // (and of those, one of a type with no placeholder in it (`n.nope()` of `n: u8`) is the same in each instance, unless
     // a where clause of the fn's gives it the method)
-    let unfound_ground = |e: &str| opaque_unknown && !where_bound && unfound(e) && !e.contains('#');
+    // (nor a path through one of the parameters that zustc does not read, `<T as Tr>::f` of a trait's `fn f() ->
+    // Result<impl Deref, E>;`, whose type the declaration does not tell (jni's `To::lookup_class(env, loader)`))
+    let param_path = |e: &str| e.ends_with("(unsupported path)") && e.split_once("cannot find value `").is_some_and(|(_, path)| {
+        let owner = path.trim_start_matches('<');
+        cx.env.params.iter().any(|(g, _)| owner.strip_prefix(g.as_str()).is_some_and(|rest| rest.starts_with([' ', ':', '>'])))
+    });
+    let unfound_ground = |e: &str| opaque_unknown && !where_bound && unfound(e) && !e.contains('#') && !param_path(e);
     // (the program's own types named by one letter, `struct H;`, none of the fn's parameters so named)
     let letters: Vec<&str> = if placeholder && r.is_err() {
         prog.struct_index.iter().filter(|&(n, &sid)| n.len() == 1 && prog.struct_item.get(prog.base_of(sid) as usize).is_some_and(|&i| i < prog.prelude_from) && !sig.generics.iter().any(|(g, _)| g == n)).map(|(n, _)| n.as_str()).collect()
@@ -8730,24 +8736,7 @@ impl Cx<'_> {
     #[cold]
     #[inline(never)]
     pub(crate) fn ref_blanket_fn(&self, t: Ty, m: &str, tr: Option<&str>) -> Option<u32> {
-        if !matches!(t, Ty::Ref(..)) {
-            return None;
-        }
-        // (also one for the reference to a type the prelude names otherwise, `impl Tr for &Cow<'_, str>` (`Cow::__ref_m`,
-        // whose self type is the prelude's `&__CowStr`): by its self type, an impl for the type itself first)
-        let suffix = format!("::__ref_{m}");
-        let fits = |i: u32, blanket: bool| {
-            let n = self.prog.names[i as usize].as_str();
-            let sig = &self.prog.sigs[i as usize];
-            n.split('#').next().is_some_and(|b| b.ends_with(&suffix))
-                && matches!(sig.self_ty, Some(Ty::Ref(_, Ty::Param(_)))) == blanket
-                && tr.is_none_or(|tr| sig.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim() == tr))
-                && sig.self_ty.is_some_and(|st| self.prog.match_ty_exact(st, t, &mut vec![None; sig.generics.len()]))
-                && (!blanket || self.prog.impl_bounds_hold(i, t))
-        };
-        // (the fns of that name only, by the program's index of them)
-        let fns: Vec<u32> = self.prog.ref_fn_candidates(m).collect();
-        fns.iter().copied().find(|&i| fits(i, false)).or_else(|| fns.iter().copied().find(|&i| fits(i, true)))
+        self.prog.reference_impl_fn(t, m, tr)
     }
 
     /// A type with a rigid parameter in it, `A<P>`, that a where clause of the fn being checked bounds by a

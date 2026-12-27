@@ -2147,12 +2147,31 @@ impl Inf<'_> {
 
     /// Explicit type arguments on an inherent associated call constrain its impl parameters.
     fn constrain_written_owner(&mut self, id: u32, path: &Path) {
-        let Some(types) = self.written_owner_parameters(id, path) else { return };
+        let Some(types) = self.written_owner_parameters(id, path) else { return self.written_trait_arguments(id, path) };
         for (index, ty) in types.into_iter().enumerate() {
             if let Some(ty) = ty {
                 // A later use can solve a hole in the written owner.
                 let value = if self.prog.has_param(ty) { self.s.known_g(ty, &mut vec![]) } else { self.known(ty) };
                 self.pre_pv.push((index, value));
+            }
+        }
+    }
+
+    /// The arguments written after a trait's name in the path of its method, `AsRef::<Path>::as_ref(x)`, whose result
+    /// is then a `&Path` whatever x's other impls of the trait give: the declaration's parameters after Self (camino)
+    fn written_trait_arguments(&mut self, id: u32, path: &Path) {
+        let prog = self.prog;
+        let Some(trait_name) = &prog.sigs[id as usize].trait_of else { return };
+        let [.., owner, _] = path.segs.as_slice() else { return };
+        let parameters = prog.trait_parameters(trait_name);
+        let arguments = owner.args.iter().filter(|argument| !matches!(argument, GArg::Lifetime(_) | GArg::Bind(..)));
+        if parameters.is_empty() || arguments.clone().count() != parameters.len() {
+            return;
+        }
+        for (index, argument) in arguments.enumerate() {
+            if let GArg::Ty(ty) = argument && crate::ast_types::bool_arg(ty).is_none() {
+                let value = self.ty_var(ty);
+                self.pre_pv.push((index + 1, value));
             }
         }
     }
@@ -2239,7 +2258,13 @@ impl Inf<'_> {
         if p.global || !owner.args.is_empty() {
             return None;
         }
-        let ty @ Ty::Struct(sid) = self.env.params.iter().find(|(g, _)| *g == owner.name)?.1 else { return None };
+        let ty = self.env.params.iter().find(|(g, _)| *g == owner.name)?.1;
+        // (an impl for a reference, `impl<T: Tr> Tr for &T`: where the trait's declaration does not tell the result)
+        if let Ty::Ref(..) = ty {
+            let (decl, ..) = self.bound_static_fn(p).filter(|&(decl, ..)| self.rpitit_on_type(decl, ty))?;
+            return self.prog.reference_impl_fn(ty, &member.name, self.prog.names[decl as usize].rsplit_once("::").map(|(tr, _)| tr));
+        }
+        let Ty::Struct(sid) = ty else { return None };
         if self.prog.is_placeholder(sid) {
             return None;
         }
@@ -2272,10 +2297,18 @@ impl Inf<'_> {
     /// or a placeholder: the result is that type's impl's
     fn rpitit_on_type(&self, id: u32, owner: Ty) -> bool {
         let sig = &self.prog.sigs[id as usize];
-        !sig.has_body
-            && sig.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) == crate::types::OPAQUE_FROM
-            && matches!(owner, Ty::Struct(sid) if !self.prog.is_placeholder(sid))
-            && !self.prog.has_param(owner)
+        let declared = sig.ret_from & (crate::types::OPAQUE_FROM | 1 << 63) == crate::types::OPAQUE_FROM;
+        // (`-> Result<impl Tr, E>;`: the declaration's type stands as `()`, unlike the impl's method's)
+        if sig.has_body || !declared && sig.ret != Ty::Unit || self.prog.has_param(owner) || self.prog.holds_placeholder(owner, 0) {
+            return false;
+        }
+        let Some((tr, name)) = self.prog.names[id as usize].rsplit_once("::") else { return false };
+        let opaque = |method: u32| self.prog.opaque_generic.contains_key(&method) || self.prog.sigs[method as usize].ret != Ty::Unit;
+        match owner {
+            Ty::Struct(sid) => declared || self.prog.method(sid, name).is_some_and(opaque),
+            Ty::Ref(..) => self.prog.reference_impl_fn(owner, name, Some(tr)).is_some_and(|method| declared || opaque(method)),
+            _ => false,
+        }
     }
 
     /// An associated function supplied by a parameter's bound may have no method
@@ -9211,6 +9244,21 @@ impl Inf<'_> {
             Some(Some(Ok(id))) => Some(id),
             _ => callee,
         };
+        if let [payload] = avs[..]
+            && let Some((object, targets)) = crate::ast_closure::boxed_any_downcast(f)
+            && !self.prog.struct_index.contains_key("Box")
+            && let Some(&result) = self.prog.struct_index.get("Result")
+        {
+            let object = self.ty_var(object);
+            let boxed = self.with(Shape::Bx(object));
+            self.unify(payload, boxed);
+            let target = match targets.first() {
+                Some(GArg::Ty(target)) => self.ty_var(target),
+                _ => self.var(),
+            };
+            let found = self.with(Shape::Bx(target));
+            return self.adt(result, vec![found, boxed]);
+        }
         if let Expr::Path(None, p) = f {
             let n = p.segs.len();
             if callee.is_none() && n >= 2 && p.segs[n - 2].name == "Box" && avs.len() == 1 {
@@ -9289,7 +9337,10 @@ impl Inf<'_> {
                             self.constrain_written_owner(id, p);
                         }
                     }
-                } else if !owner.args.is_empty() {
+                } else if !owner.args.is_empty()
+                    // (`T::lookup(env)` of an instance with T = `Arr<J>`, `impl<U: Tr> Tr for Arr<U>`'s: U is J)
+                    || self.prog.sigs[id as usize].is_generic() && self.env.params.iter().any(|(name, _)| *name == owner.name)
+                {
                     self.constrain_written_owner(id, p);
                 }
             }
@@ -11085,7 +11136,8 @@ impl Inf<'_> {
 
     /// Of the impls of the trait of id, a method of an impl of a generic trait, the one whose self type and trait arguments
     /// are the receiver's and those the bound of its type parameter (gen_ty) writes, where id's header does not give them
-    /// and one other's does
+    /// (or its bounds fail of them, `impl<T: AsRef<Str>> Desc<Class> for T` beside `impl<T: AsRef<T>> Desc<T> for T` for
+    /// Class itself (jni)) and one other's does
     #[cold]
     #[inline(never)]
     fn bound_targs_pick(&self, recv: &Expr, n: &str, id: u32) -> Option<u32> {
@@ -11105,21 +11157,11 @@ impl Inf<'_> {
         if written.next().is_some() {
             return None;
         }
-        let (_, syntax) = crate::ast_summary::bound_args(bound)?;
-        let targs = syntax.iter().map(|t| {
-            let ty = prog.subst(prog.resolve_g(t, &names).ok()?, &types);
-            (!prog.has_param(ty) && !prog.mentions_assoc(ty)).then_some(ty)
-        }).collect::<Option<Vec<Ty>>>()?;
+        let targs = prog.bound_targs(bound, &names, &types)?;
         if targs.is_empty() {
             return None;
         }
-        let fits = |c: u32| {
-            let sig = &prog.sigs[c as usize];
-            let (Some(st), Some(patterns)) = (sig.self_ty, prog.generic_impl_fn_targs.get(&c).or_else(|| prog.impl_fn_targs.get(&c))) else { return false };
-            let mut sol = vec![None; sig.generics.len()];
-            patterns.len() == targs.len() && prog.match_ty_exact(st, owner, &mut sol)
-                && patterns.iter().zip(&targs).all(|(&pattern, &ty)| prog.match_ty_exact(pattern, ty, &mut sol))
-        };
+        let fits = |c: u32| prog.impl_fn_has_targs(c, owner, &targs) == Some(true);
         if fits(id) {
             return None;
         }
@@ -11170,6 +11212,9 @@ impl Inf<'_> {
         }
         let gens = self.gen_root.and_then(|r| prog.sigs.get(r as usize)).map(|s| s.generics.as_slice()).unwrap_or(&[]);
         let (f, derefs, autoref) = prog.ref_impl_walk(all, t, n, param, k, gens, named, &|x| prog.ref_own_method(x, n))?;
+        if k == 0 && let Some(p) = param && prog.ref_pick_of_other_targs(f, t, p, gens, self.env) {
+            return None;
+        }
         self.apply_pick(t, f, derefs, autoref, tf, args, expected)
     }
 

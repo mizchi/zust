@@ -522,6 +522,8 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         // (an Rc's / Arc's From of a Box, `Arc<dyn Error + Send + Sync>` from a boxed error: only for a program that
         // names Box beside them with a conversion)
         ["impl", "T", "Sized", "From", "Box", "T", "for", "Rc" | "Arc", "T"] => Some("__rc_from_boxed"),
+        // (and of a PathBuf, only for a program that has one beside them)
+        ["impl", "From", "PathBuf", "for", "Rc" | "Arc", "str"] => Some("__rc_from_path"),
         _ if matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && words.contains(&"From") => Some("__rc_from"),
         _ if matches!(words.iter().skip_while(|w| **w != "for").nth(1), Some(&"Rc" | &"Arc")) && words.contains(&"AsRef") => Some("__rc_asref"),
         ["impl", "AsRef", "str", "for", "String"] => Some("__string_asref"),
@@ -592,6 +594,8 @@ fn prelude_impl_gate<'a>(src: &'a str, idents: &[(u32, u32)], words: &mut Vec<&'
         ["impl", "__BoxPath"]
         | ["impl", "Deref" | "DerefMut" | "__AsPathStr" | "Debug" | "AsRef" | "From", .., "for", "__BoxPath"]
         | ["impl", "From", "__BoxPath", "for", "PathBuf"] => Some("__BoxPath"),
+        // (a PathBuf's DerefMut: only for a program that writes a `&mut Path` (prelude::select))
+        ["impl", "DerefMut", "for", "PathBuf"] => Some("__pathbuf_deref_mut"),
         ["impl", "__FromIter", "for", "PathBuf"] => Some("__pathbuf_from_iter"),
         ["impl", "C", "__FromIter", "for", "Option", "C"] => Some("__option_from_iter"),
         ["impl", "C", "E", "__FromIter", "for", "Result", "C", "E"] => Some("__result_from_iter"),
