@@ -809,6 +809,41 @@ fn script_workspaces_reuse_only_valid_host_library_files() {
 }
 
 #[test]
+fn proc_macro_in_build_script_and_host_library() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return;
+    }
+    let project = Scratch::new("script-worker");
+    let inner = |value| format!(r#"extern crate proc_macro;
+#[proc_macro]
+pub fn number(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{
+    "{value}u32".parse().unwrap()
+}}
+"#);
+    project.write(&[
+        ("Cargo.toml", "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[build-dependencies]\nhelper = { path = \"helper\" }\nversion = { package = \"generator\", path = \"generator\" }\n[workspace]\n"),
+        ("build.rs", r#"fn main() { println!("cargo:rustc-env=ANSWER={}", version::number!() + helper::number()); }"#),
+        ("src/main.rs", r#"fn main() { println!("{}", env!("ANSWER")); }"#),
+        ("helper/Cargo.toml", "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ngenerator = { path = \"../generator\" }\n"),
+        ("helper/src/lib.rs", "pub fn number() -> u32 { generator::number!() }"),
+        ("generator/Cargo.toml", "[package]\nname = \"generator\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[lib]\nproc-macro = true\n"),
+        ("generator/src/lib.rs", &inner(21)),
+    ]);
+    let manifest = project.0.join("Cargo.toml");
+    let target = project.0.join("target");
+    let build = |expected| {
+        let args = ["run", "--offline", "--proc-macro-compiler", "zustc", "--build-script-compiler", "zustc"];
+        let (ok, actual, log) = zago_no_server(&args, &manifest, &target);
+        assert!(ok, "{log}");
+        assert_eq!(actual, expected, "{log}");
+    };
+    build("42\n");
+    build("42\n");
+    project.write(&[("generator/src/lib.rs", &inner(31))]);
+    build("62\n");
+}
+
+#[test]
 fn build_scripts_match_cargo() {
     let sc = Scratch::new("build-script");
     copy_dir(&fixture("build-script"), &sc.0);

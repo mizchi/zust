@@ -733,7 +733,7 @@ fn prebuild_workers(
 }
 
 
-fn build_proc_macro_worker(
+pub(crate) fn build_proc_macro_worker(
     bs: &mut Runner<'_>, o: &BuildOpts, pm: Node, built: &mut BTreeMap<Node, Artifact>, deps: Option<&Store>, libraries: &[CrateSpec],
 ) -> R<Artifact> {
     if let Some(artifact) = built.get(&pm) {
@@ -1018,6 +1018,7 @@ fn plan_keeping(g: &Graph, o: &BuildOpts, mut errs: Option<&mut Vec<(String, Str
     // (build scripts, dependencies first)
     let mut bs = Runner::new(g, &r, &target, &host, out_dir(g, o), o.release, o.bs_compiler, o.jobs, o.verbose);
     bs.time = o.time;
+    bs.script_workers = native_pms.then_some(o);
     // Keep collecting independent errors per crate for workspace checks.
     if errs.is_none() {
         bs.prebuild_scripts(&order)?;
