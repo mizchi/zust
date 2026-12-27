@@ -13080,6 +13080,22 @@ impl Program {
             }
             t => self.prim_self_method(t, m),
         }?;
+        // A default method supplied by a blanket impl should not hide
+        // an autoref candidate when every blanket requires a missing
+        // conversion. Keep the target of Into in the obligation.
+        let sig = &self.sigs[id as usize];
+        if self.ref_dispatch.contains_key(m) && sig.impl_trait.is_none()
+            && let Some(tr) = sig.trait_of.as_deref()
+            && let Some(bounds) = self.blanket_bounds.get(tr)
+            && !self.has_param(x) && !self.names_placeholder(x, 0)
+            && !self.implements_concrete(x, tr)
+            && !self.user_traits.contains("Into") && !bounds.is_empty()
+            && bounds.iter().all(|bs| bs.iter().any(|b| {
+                b.split_once('<').is_some_and(|(name, _)| name.trim() == "Into") && !self.implements(x, b)
+            }))
+        {
+            return None;
+        }
         Some(self.recv_code(id))
     }
 
