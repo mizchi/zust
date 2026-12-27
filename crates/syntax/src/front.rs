@@ -663,7 +663,7 @@ fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<(Prepared, bool)> {
     let decoded = crate::cache_codec::unpack(bytes, MAX_FLAT)?;
     let (text, encoded) = decoded.split_at_checked(full)?;
     let (old, extra) = text.split_at_checked(len)?;
-    let same = old == src.as_bytes();
+    let same = crate::key::same_bytes(old, src.as_bytes());
     let mut items = decode_items::<true>(encoded, 0, 0, 0)?;
     let mut lines = lines;
     if !same {
@@ -674,7 +674,7 @@ fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<(Prepared, bool)> {
         } else {
             let start = old[..at].iter().rposition(|b| *b == b'\n')? + 1;
             let end = start.checked_add(src.len().checked_sub(len)?)?;
-            if old[start..] != src.as_bytes()[end..] {
+            if !crate::key::same_bytes(&old[start..], &src.as_bytes()[end..]) {
                 return None;
             }
             let i = items.get(..user)?.iter().find(|it| it.start < start && it.end > start)?;
@@ -734,7 +734,7 @@ fn read_flat(bytes: &[u8], key: u128, src: &str) -> Option<(Prepared, bool)> {
 
 fn write_flat(key: u128, src: &str, result: &Prepared, associated_trait: bool) -> Option<Vec<u8>> {
     let (text, items, user, lines) = result;
-    if !text.starts_with(src)
+    if crate::key::after_source(text, src).is_none()
         || (*lines == 0 && text.len() != src.len())
         || (*lines > 0
             && (*lines != crate::newlines::count(src.as_bytes()) + 1 || text.as_bytes().get(src.len()) != Some(&b'\n')))

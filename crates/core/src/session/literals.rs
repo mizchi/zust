@@ -255,7 +255,7 @@ impl Cache {
             && map.inputs.len() == 1
             && map.inputs[0] == root
             && map.probes.is_empty()
-            && std::fs::read(root).is_ok_and(|b| b == src.as_bytes())
+            && std::fs::read(root).is_ok_and(|b| crate::key::same_bytes(&b, src.as_bytes()))
     }
 
     pub(super) fn save(

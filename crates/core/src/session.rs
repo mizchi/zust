@@ -2923,7 +2923,7 @@ impl Session {
         let item_edition = |i: usize| item_editions.get(i).copied().unwrap_or(edition);
         let projections = crate::ast_summary::concrete_impl_projections(&src, &items[..user_src]);
         let signatures = (user_src >= 32 && item_editions.is_empty() && projections.is_empty()
-            && self.ctx.lib.is_none() && !self.opts.test && src.starts_with(src0)
+            && self.ctx.lib.is_none() && !self.opts.test && crate::key::after_source(&src, src0).is_some()
             && std::env::var_os("ZUSTC_NO_TEMPLATES").is_none())
             .then(|| std::cell::RefCell::new(signatures::Signatures::default()));
         let summarize = |i: usize, owner: Option<&crate::types::Owner>| {

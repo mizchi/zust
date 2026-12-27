@@ -225,7 +225,7 @@ impl Session {
         }
         // Restrict sharing to flat, unexpanded modules with no imports,
         // user types, impls, macros, attributes, or scoped lints.
-        let ok = a.src.starts_with(src)
+        let ok = crate::key::after_source(&a.src, src).is_some()
             && !self.opts.test
             && self.ctx.lib.is_none()
             && a.items[..a.prog.prelude_from as usize].iter().all(|it| {
