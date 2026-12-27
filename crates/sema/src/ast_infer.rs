@@ -1152,7 +1152,7 @@ fn infer_block(
     s.finish_sums();
     s.finish_assocs();
     if s.deferred_opaque.is_some() {
-        s.finish_deferred_opaque();
+        s.finish_deferred_opaque(false);
     }
     if s.waiting_opaque.is_some() {
         s.finish_waiting_opaque();
@@ -1216,7 +1216,7 @@ fn infer_block(
     }
     s.finish_try_errs();
     if s.deferred_opaque.is_some() {
-        s.finish_deferred_opaque();
+        s.finish_deferred_opaque(true);
     }
     s.finish_gen_fns();
     s.finish_open_sums();
@@ -4690,7 +4690,7 @@ impl Inf<'_> {
     }
 
     #[cold]
-    fn finish_deferred_opaque(&mut self) {
+    fn finish_deferred_opaque(&mut self, final_pass: bool) {
         let Some(mut pending) = self.deferred_opaque.take() else { return };
         loop {
             let before = pending.len();
@@ -4709,6 +4709,15 @@ impl Inf<'_> {
             }
             self.finish_assocs();
         }
+        // Resolving the error of a question-mark expression can complete
+        // a factory returning an opaque trait too, including a component
+        // of a parser tuple. Keep the same inference variables until then.
+        if !final_pass {
+            if !pending.is_empty() {
+                self.deferred_opaque = Some(pending);
+            }
+            return;
+        }
         // A callback tuple can need the stream type to resolve one
         // of its function items. Keep arguments already fixed by the
         // surrounding calls even when the opaque result is still open.
@@ -4723,12 +4732,6 @@ impl Inf<'_> {
         if !partial.is_empty() {
             let calls = self.opaque_call_types.get_or_insert_with(|| Box::new(Vec::new()));
             calls.splice(..0, partial);
-        }
-        // (an `impl Fn` result's whose type arguments a later step gives: the error of `take(2u8)(i)?`, which
-        // finish_try_errs makes the fn's own. Kept for the pass after it)
-        pending.retain(|call| call.callable);
-        if !pending.is_empty() {
-            self.deferred_opaque = Some(pending);
         }
     }
 
