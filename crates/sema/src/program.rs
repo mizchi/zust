@@ -21876,7 +21876,8 @@ impl Program {
             }
             found
         };
-        let (given, item);
+        let given;
+        let item;
         let (b, decl) = match bound {
             Some(b) => {
                 given = b.to_string();
