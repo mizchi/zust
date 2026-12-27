@@ -9464,16 +9464,19 @@ impl Cx<'_> {
                         }
                         // (`I: IntoIterator<Item = A>` with a Vec or a HashMap: the prelude's collections have an `into_iter`
                         // method, not an IntoIterator impl; the Item is that of the iterator it returns)
-                        let actual = self.prog.assoc_of(gt, &name).or_else(|| {
-                            // Prelude guards expose deref as a method, without
-                            // an associated-type entry for Deref::Target.
-                            if name == "Target" && matches!(tr, "Deref" | "DerefMut")
-                                && !self.prog.user_traits.contains(tr)
-                                && let Ty::Struct(sid) = gt
-                                && self.prog.is_prelude_struct(sid)
-                            {
-                                return self.deref_target(sid);
-                            }
+                        // A prelude guard exposes Deref::Target through its
+                        // method. Resolve it before an unrelated blanket impl's
+                        // associated type of the same name.
+                        let deref = if name == "Target" && matches!(tr, "Deref" | "DerefMut")
+                            && !self.prog.user_traits.contains(tr)
+                            && let Ty::Struct(sid) = gt
+                            && self.prog.is_prelude_struct(sid)
+                        {
+                            self.deref_target(sid)
+                        } else {
+                            None
+                        };
+                        let actual = deref.or_else(|| self.prog.assoc_of(gt, &name)).or_else(|| {
                             if name != "Item" || !b.trim_start().starts_with("IntoIterator") {
                                 return None;
                             }
