@@ -12148,7 +12148,7 @@ fn std_not_copy(prog: &Program, t: Ty, depth: u32) -> Option<Ty> {
                 "String" | "Vec" | "VecDeque" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet" | "BinaryHeap" | "LinkedList" | "Box" | "Rc"
                 | "Arc" | "Cell" | "RefCell" | "Mutex" | "RwLock" | "Range" | "RangeFrom" | "RangeInclusive" => Some(t),
                 "Option" | "Result" => args(sid),
-                _ if prog.method(base, "next").is_some() => Some(t),
+                _ if prog.iter_next(base).is_some() => Some(t),
                 _ => None,
             }
         }
@@ -13098,7 +13098,7 @@ fn opaque_bound_error(prog: &Program, src: &str, items: &[SrcItem], ext: &[bool]
                 && plain_item(prog, want, true, 0)
                 && let Some(got) = match t {
                     // (an iterator's own, as the `Iterator` binding's above)
-                    Ty::Struct(sid) if prog.method(sid, "next").is_some() => {
+                    Ty::Struct(sid) if prog.iter_next(sid).is_some() => {
                         prog.assoc_of_trait(t, "Item", "Iterator").or_else(|| prog.assoc_of(t, "Item"))
                     }
                     _ => prog.std_into_iter_assoc(t, "Item"),

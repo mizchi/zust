@@ -13055,11 +13055,14 @@ impl Cx<'_> {
                     }
                 }
                 // (`Foo::tag(&s)`: the trait's method, not an inherent `tag` of the receiver's type; also std's
-                // `Deref::deref(&w)` / `DerefMut::deref_mut(&mut w)` of a type with an inherent one of that name)
+                // `Deref::deref(&w)` / `DerefMut::deref_mut(&mut w)` of a type with an inherent one of that name, and
+                // `Iterator::next(&mut it)` of one with another trait's)
                 let deref = matches!((p.segs[0].name.as_str(), p.segs[1].name.as_str()), ("Deref", "deref") | ("DerefMut", "deref_mut"))
                     && !self.prog.user_traits.iter().any(|t| t.rsplit("::").next() == Some(p.segs[0].name.as_str()));
                 if user || deref || p.segs[0].name == "Hash" && p.segs[1].name == "hash"
                     || p.segs[0].name == "IntoIterator" && p.segs[1].name == "into_iter"
+                    || p.segs[0].name == "Iterator" && p.segs[1].name == "next"
+                        && matches!(self.peek(first).map(|t| self.strip_refs(t)), Some(Ty::Struct(s)) if self.prog.iter_next_has_rival(s))
                 {
                     self.explicit_traits.insert(m as *const Expr as usize, p.segs[0].name.clone());
                 }
@@ -13566,7 +13569,14 @@ impl Cx<'_> {
             _ => None,
         });
         if let (Some(st), Expr::Path(None, _)) = (seg_self, &**func) {
-            if one_for(st) {
+            // (`Q::next(&mut q)` of a `Q: Queue` that is an iterator too)
+            if self.prog.names[id as usize].split('#').next().is_some_and(|n| n.ends_with("::next"))
+                && self.prog.sigs[id as usize].has_self && let Some(one) = self.next_of_bound(id, st)
+            {
+                chosen = one;
+                self.keep_overload.set(Some(one));
+                kept = true;
+            } else if one_for(st) {
                 self.keep_overload.set(Some(id));
                 kept = true;
             } else if let Some(one) = by_bounds(st) {

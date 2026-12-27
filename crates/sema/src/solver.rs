@@ -1775,7 +1775,7 @@ impl<'p> Solver<'p> {
         let receiver = Ty::Struct(prog.instantiate(base, parameters).ok()?);
         let iter = prog.std_into_iter_assoc(receiver, "IntoIter")?;
         if iter == receiver {
-            let next = &prog.sigs[prog.method(base, "next")? as usize];
+            let next = &prog.sigs[prog.iter_next(base)? as usize];
             let blanket_iterator = next.impl_trait.as_deref() == Some("Iterator")
                 && !prog.user_traits.contains("Iterator")
                 && next.self_ty.is_some_and(|ty| {

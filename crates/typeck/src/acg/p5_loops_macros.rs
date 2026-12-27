@@ -1259,7 +1259,7 @@ impl Cx<'_> {
             // has not)
             let struct_has_next = |cx: &Self, t: Option<Ty>| match t {
                 Some(Ty::Struct(s)) => {
-                    cx.prog.method(s, "next").is_some()
+                    cx.prog.iter_next(s).is_some()
                         || cx.prog.structs[s as usize].placeholder.as_ref().is_some_and(|bs| bs.iter().any(|b| cx.prog.bound_implies(b, &["Iterator"], false, 0)))
                 }
                 _ => true,
@@ -1279,7 +1279,7 @@ impl Cx<'_> {
             // is rustc's E0277 at the expression)
             if let Some(Ty::Struct(s)) = bt {
                 let user = self.prog.struct_item.get(s as usize).is_some_and(|&i| i < self.prog.prelude_from);
-                if user && has_next && !user_into && !matches!(strip_paren(fexpr), Expr::MethodCall(..)) && !self.prog.implements(Ty::Struct(s), "Iterator") {
+                if user && self.prog.method(s, "next").is_some() && !user_into && !matches!(strip_paren(fexpr), Expr::MethodCall(..)) && !self.prog.implements(Ty::Struct(s), "Iterator") {
                     let n = self.prog.tn(Ty::Struct(s)).replace('#', "");
                     return Err(self.at(fbody.spos.for_header().map_or_else(|| expr_start(fexpr), |(_, pos)| pos), format!("`{n}` is not an iterator (E0277)")));
                 }
@@ -1288,7 +1288,7 @@ impl Cx<'_> {
             // being for `&mut I` (E0277 at the expression))
             if let (Expr::Ref(false, inner), Some(Ty::Struct(s))) = (strip_paren(fexpr), bt)
                 && borrowed_iter.is_none()
-                && self.prog.method(s, "next").is_some()
+                && self.prog.iter_next(s).is_some()
                 && self.prog.method(s, "into_iter").is_none()
                 && let Some(it @ Ty::Ref(..)) = self.peek(inner).map(|t| Ty::Ref(false, intern(t)))
                 && self.strip_refs(it) == Ty::Struct(s)
@@ -1369,10 +1369,12 @@ impl Cx<'_> {
                 p.pos = fbody.spos.for_header().map_or_else(|| expr_start(fexpr), |(pattern, _)| pattern);
             }
             let call: &Expr = self.keep_expr(mcall(iter, "next", vec![]));
-            // (the loop takes Iterator's `next`, not an inherent one of the iterator's type beside it: object's
-            // `for node in &mut self.node_iter` with `NodeIterator::next(&mut self) -> Result<Option<..>>`)
+            // (the loop takes Iterator's `next`, not an inherent one of the iterator's type beside it, nor another
+            // trait's: object's `for node in &mut self.node_iter` with `NodeIterator::next(&mut self) ->
+            // Result<Option<..>>`)
             if let Ty::Struct(s) | Ty::Ref(true, &Ty::Struct(s)) = t
-                && self.prog.self_method(s, "next").is_some_and(|id| self.prog.sigs[id as usize].impl_trait.is_none())
+                && (self.prog.iter_next_has_rival(s)
+                    || self.prog.self_method(s, "next").is_some_and(|id| self.prog.sigs[id as usize].impl_trait.is_none()))
                 && self.prog.implements(Ty::Struct(s), "Iterator")
             {
                 self.explicit_traits.insert(call as *const Expr as usize, "Iterator".to_string());
