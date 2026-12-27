@@ -5536,6 +5536,58 @@ fn main() { println!("{}", value(data::get())); }
 }
 
 #[test]
+fn check_after_build_revalidates_previous_checks_and_live_inputs() {
+    use zustc::session::{Options, Session, read_workspace};
+    let dir = std::env::temp_dir().join(format!("zustc_check_inputs_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("target");
+    let ws = dir.join("workspace.txt");
+    let dep = dir.join("dep.rs");
+    let app = dir.join("app.rs");
+    let input = out.join("zust-ws.check-inputs");
+    std::fs::write(&ws, "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    let crates = read_workspace(&ws).unwrap();
+    let session = || Session::new(Options { edition: 2021, ..Options::default() });
+    let check = || session().check_workspace(&crates, &out, vec![]).unwrap();
+    let write_app = |n| std::fs::write(&app, format!("fn main() {{\n    let _ = dep::use_it({n}u8);\n}}\n")).unwrap();
+    std::fs::write(&dep, "pub fn use_it(x: u8) -> u8 { x }").unwrap();
+    write_app(14);
+    session().build_workspace(&crates, &out).unwrap();
+    assert!(!input.exists());
+    assert!(check().iter().all(|c| c.errors.is_empty()));
+    let old = std::fs::read(out.join("app.chk")).unwrap();
+
+    write_app(15);
+    session().build_workspace(&crates, &out).unwrap();
+    assert!(input.exists());
+    assert_eq!(std::fs::read(out.join("app.chk")).unwrap(), old);
+    assert!(check().iter().all(|c| c.errors.is_empty()));
+    assert_ne!(std::fs::read(out.join("app.chk")).unwrap(), old);
+
+    let failed = vec![("dep".to_string(), "plan failed".to_string())];
+    let reports = session().check_workspace(&crates, &out, failed).unwrap();
+    assert_eq!(reports[0].errors, ["plan failed"]);
+    assert!(reports[1].blocked_by.is_some());
+    let overlay = [(app.clone(), "fn main() { let _: u32 = false; }".to_string())];
+    let reports = session().check_workspace_with(&crates, &out, vec![], None, &overlay).unwrap();
+    assert!(!reports[1].errors.is_empty());
+
+    // A build alone cannot replace missing check results, and an
+    // incomplete hint must never be necessary to check a workspace.
+    std::fs::remove_file(out.join("dep.chk")).unwrap();
+    assert!(check().iter().all(|c| c.errors.is_empty()));
+    assert!(out.join("dep.chk").exists());
+    std::fs::write(&input, b"incomplete").unwrap();
+    assert!(check().iter().all(|c| c.errors.is_empty()));
+    write_app(16);
+    session().build_workspace(&crates, &out).unwrap();
+    std::fs::write(dep, "pub fn use_it(x: bool) -> bool { x }").unwrap();
+    let reports = check();
+    assert!(!reports[1].errors.is_empty(), "{reports:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn discarded_integer_checks_require_success_and_matching_dependencies() {
     use zustc::session::{Options, Session, read_workspace};
     let dir = std::env::temp_dir().join(format!("zustc_discarded_args_{}", std::process::id()));

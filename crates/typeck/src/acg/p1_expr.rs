@@ -13306,7 +13306,18 @@ impl Cx<'_> {
                     _ => None,
                 }).collect();
                 if !written.is_empty() {
-                    if let Some(wa) = written.into_iter().collect::<Option<Vec<_>>>()
+                    let written = written.into_iter().collect::<Option<Vec<_>>>();
+                    if let Some(wa) = written.as_ref()
+                        && wa.iter().any(|&ty| has_hole(self.prog, ty))
+                        && wa.iter().any(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty))
+                        && let Some(st) = self.seg_self
+                        && let Some(patterns) = self.prog.generic_impl_fn_targs.get(&id)
+                        && self.generic_impl_targs_match(id, st, patterns, wa)
+                    {
+                        // A placeholder in one argument doesn't erase the other
+                        // constraints on the selected generic implementation.
+                        self.seg_targs = written;
+                    } else if let Some(wa) = written
                         && wa.iter().all(|&ty| !self.prog.has_param(ty) && !has_hole(self.prog, ty))
                     {
                         if let Some(subject) = qs {

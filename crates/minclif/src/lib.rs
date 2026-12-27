@@ -63,6 +63,7 @@ pub struct Emitter {
     /// Trap locations (ud2 offsets) and codes (corresponding to Cranelift's TrapCode::user)
     traps: Vec<(u32, u8)>,
     entry_jump: usize,
+    frame_at: usize,
     /// Whether the current block ended with a terminator (jump / brif / return / trap)
     terminated: bool,
     /// If the previous instruction is "write rax to value v's slot", (v, the code position after it).
@@ -215,6 +216,10 @@ struct BlockData {
 
 impl Emitter {
     pub fn new(params: Vec<Type>, rets: Vec<Type>, plan: Option<Plan>) -> Emitter {
+        Self::with_entry(params, rets, plan, &[])
+    }
+
+    fn with_entry(params: Vec<Type>, rets: Vec<Type>, plan: Option<Plan>, entry: &[u8]) -> Emitter {
         let track = if plan.is_none() {
             // (The segment before the entry: continues to the first block)
             let mut t = Track::default();
@@ -240,6 +245,7 @@ impl Emitter {
             entry_params: vec![],
             traps: vec![],
             entry_jump: 0,
+            frame_at: entry.len() + 7,
             terminated: false,
             rax_holds: None,
             op: 0,
@@ -250,6 +256,7 @@ impl Emitter {
             var_paddr: vec![],
             kval: vec![],
         };
+        b.code.extend_from_slice(entry);
         // Prologue: push rbp; mov rbp, rsp; sub rsp, <frame> (frame is written at the end)
         b.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC, 0, 0, 0, 0]);
         // (Saving the allocated registers)
@@ -1403,7 +1410,7 @@ impl Emitter {
     pub fn finish(mut self) -> (Vec<u8>, Vec<Reloc>) {
         // Frame size (16-byte boundary)
         let frame = (self.frame + 15) / 16 * 16;
-        self.code[7..11].copy_from_slice(&frame.to_le_bytes());
+        self.code[self.frame_at..self.frame_at + 4].copy_from_slice(&frame.to_le_bytes());
         for &(at, b) in &self.fixups {
             let target = self.blocks[b.0 as usize].offset.expect("jump to a block that was never switched to") as i32;
             let rel = target - (at as i32 + 4);
@@ -3149,6 +3156,32 @@ impl FunctionBuilder {
         self.zero = z.iter().map(|s| s.0).collect();
     }
 
+    /// Hoist an initial "if argument == constant { return }" before
+    /// the stack frame. Require direct parameter bindings and no other
+    /// operations before the branch. The normal path remains intact.
+    fn early_return(&self) -> Option<[u8; 7]> {
+        use Op::*;
+        let n = self.params.len();
+        if !self.rets.is_empty() || n == 0 || n > ARG_REG.len() || !self.literal_ops.is_empty() { return None; }
+        let [CreateBlock, SwitchToBlock(Block(0)), ops @ ..] = self.ops.as_slice() else { return None };
+        let [UseVar(var), Iconst(Type::I64, k), Icmp(cc, a, b), CreateBlock, CreateBlock, CreateBlock,
+            Brif(cond, yes, args, _, _), SwitchToBlock(block), Return_(values), ..] = ops.get(2 * n..)? else { return None };
+        if yes != block || !args.is_empty() || !values.is_empty() || a.0 != n as u32
+            || b.0 != a.0 + 1 || cond.0 != b.0 + 1 || var.0 as usize >= n { return None; }
+        for (i, pair) in ops[..2*n].chunks_exact(2).enumerate() {
+            let [DeclareVar(Type::I64), DefVar(v, arg)] = pair else { return None };
+            if self.params[i] != Type::I64 || v.0 as usize != i || arg.0 as usize != i { return None; }
+        }
+        let skip = match cc {
+            IntCC::Equal => 0x75,
+            IntCC::NotEqual => 0x74,
+            _ => return None,
+        };
+        let r = ARG_REG[var.0 as usize];
+        // cmp r64, sign-extended imm8 / jcc +1 / ret
+        Some([0x48 | (r >> 3), 0x83, 0xf8 | (r & 7), i8::try_from(*k).ok()? as u8, skip, 1, 0xc3])
+    }
+
     /// Decides the allocation and assembles the real run (only once)
     fn realize(&mut self, inline_zero: Option<&[StackSlot]>) {
         if self.real.is_some() {
@@ -3159,7 +3192,8 @@ impl FunctionBuilder {
         let ops = &self.ops;
         tr.calls.retain(|&c| !matches!(ops.get(c as usize + 1), Some(Op::Trap | Op::TrapCode(_))));
         let pl = if std::env::var_os("MINCLIF_NO_REGALLOC").is_some() { Plan::default() } else { plan(&tr, self.dry.values.len(), self.dry.vars.len(), &self.dry.paddr, self.dry.slots.len(), &self.zero) };
-        let mut e = Emitter::new(self.params.clone(), self.rets.clone(), Some(pl));
+        let entry = self.early_return();
+        let mut e = Emitter::with_entry(self.params.clone(), self.rets.clone(), Some(pl), entry.as_ref().map_or(&[], |bytes| bytes.as_slice()));
         // When the caller supplies the final list up front, replace
         // the jump to the initializer stub with the stores themselves.
         // Reserve their exact size before computing any code offsets.

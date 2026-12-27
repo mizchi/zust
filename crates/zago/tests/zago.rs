@@ -1486,6 +1486,31 @@ pub fn answer(_: TokenStream) -> TokenStream {
     compile("20 31\n", false);
     sc.write(&[("first/src/lib.rs", "pub fn base() -> u32 { 33 }")]);
     compile("42 31\n", false);
+
+    // A build dependency has already created the worker directory.
+    // The two target macros must still share their release host graph.
+    let mut app = std::fs::read_to_string(&manifest).unwrap();
+    app.push_str("\n[build-dependencies]\nbootstrap = { path = \"bootstrap\" }\n");
+    sc.write(&[
+        ("Cargo.toml", &app),
+        ("build.rs", "fn main() { assert_eq!(bootstrap::number!(), 7u32); }"),
+        ("bootstrap/Cargo.toml", "[package]\nname = \"bootstrap\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("bootstrap/src/lib.rs", r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn number(_: TokenStream) -> TokenStream { "7u32".parse().unwrap() }
+"#),
+    ]);
+    for cold in [true, false] {
+        let (ok, got, log) = zago_no_server(
+            &["run", "--release", "--offline", "--time", "--proc-macro-compiler", "zustc", "--build-script-compiler", "zustc"],
+            &manifest, &sc.0.join("zust"),
+        );
+        assert!(ok, "{log}");
+        assert_eq!(got, "42 31\n", "{log}");
+        assert_eq!(log.matches("shared host graph").count(), if cold { 2 } else { 0 }, "{log}");
+        assert_eq!(log.matches("built by zustc").count(), if cold { 3 } else { 0 }, "{log}");
+    }
 }
 
 #[test]
@@ -4152,6 +4177,7 @@ fn check_reports_every_error() {
     // (the check before the build found no error in them: they are fresh from it, not from the objects)
     let (ok, _, err) = zago(&["check", "--time"], &m, &t);
     assert!(ok && err.matches(" fresh (checked)").count() == 3 && err.matches(" fresh").count() == 3, "{err}");
+    assert!(err.contains("check inputs from workspace stamp"), "{err}");
     // (without what the checks kept, <name>.chk and <name>.chk2: checked again)
     for p in files_with(&t, ".chk").into_iter().chain(files_with(&t, ".chk2")) {
         std::fs::remove_file(p).unwrap();

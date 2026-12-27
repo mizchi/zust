@@ -2239,6 +2239,24 @@ fn main() { assert_eq!(Vec::length(b"abc"), 3); }
 }
 
 #[test]
+fn placeholder_preserves_concrete_arguments_of_a_generic_impl() {
+    let source = r#"struct Register;
+struct Mark<T>(T);
+trait FromFn<F, Output> { fn new(f: F) -> Self; }
+impl<F: FnOnce() -> T, T> FromFn<F, Mark<T>> for Register {
+    fn new(_: F) -> Self { Register }
+}
+fn main() { let _ = <Register as FromFn<_, Mark<RETURN>>>::new(|| true); }"#;
+    let check = |ty| Session::new(Options::default()).check(&source.replace("RETURN", ty));
+    for ty in ["bool", "_"] {
+        let errors = check(ty);
+        assert!(errors.is_empty(), "{ty}: {errors:?}");
+    }
+    let errors = check("u16");
+    assert!(errors.iter().any(|e| e.msg.contains("expected `u16`, found `bool`")), "{errors:?}");
+}
+
+#[test]
 fn default_method_requires_an_impl_for_its_inferred_trait_arguments() {
     let source = r#"trait Choose<T> { fn choose<M>(&self, value: T, _marker: M) -> T { value } }
 struct Choice;
@@ -17348,6 +17366,7 @@ fn enum_layout_and_associated_item_checks() {
         ("#[repr(u16)] enum E { V = -1 } fn main() {}", "cannot apply unary"),
         ("struct W<T>(T); type A = W<S>; struct S(W<A>); fn main() {}", "infinite size"),
         ("#![deny(variant_size_differences)]\nenum E { A(u8), B([u8; 40]) } fn main() {}", "three times larger"),
+        ("#[allow(variant_size_differences)]\nenum E { A(u8), B([u8; 40]) }\n#[deny(variant_size_differences)]\nenum F { X(u8), Y([u8; 40]) }\nfn main() {}", "three times larger"),
         ("enum E { X } trait T { type X; fn f() -> Self::X; } impl T for E { type X=u8; fn f() -> Self::X { 1 } } fn main() {}", "ambiguous associated item"),
         ("fn f() -> Result<u32, !> { Ok(1) } fn main() { let Ok(x) = &f(); }", "refutable pattern"),
     ] {
@@ -17359,6 +17378,7 @@ fn enum_layout_and_associated_item_checks() {
         "enum E { X = (|_: u8| {}, 3).1 } fn main() {}",
         "struct W<T>(T); type A = W<Box<S>>; struct S(W<A>); fn main() {}",
         "#![deny(variant_size_differences)]\nenum E { A(u8), B([u8; 3]) } fn main() {}",
+        "#![deny(variant_size_differences)]\n#[allow(variant_size_differences)]\nenum E { A(u8), B([u8; 40]) }\nenum F { X(u8), Y(u16) }\nfn main() {}",
         "enum E { X } trait T { type X; fn f() -> Self::X; } impl T for E { type X=u8; fn f() -> <Self as T>::X { 1 } } fn main() {}",
     ] {
         let ds = check(src);

@@ -1331,8 +1331,8 @@ pub struct Options {
     pub time: bool,
     /// minclif の代わりのバックエンド (Cranelift: crate::clif_backend::compile)
     pub backend: Option<Backend>,
-    /// Prefer minclif on x86-64 development builds, with the supplied
-    /// backend for functions that require SIMD.
+    /// Prefer minclif on x86-64 for development builds or host tools,
+    /// with the supplied backend for functions that require SIMD.
     pub prefer_minclif: bool,
     /// `#[cfg(feature = "..")]` で真になる feature (1 つのクレートのビルド。ワークスペースはクレートごとに CrateSpec が持つ)
     pub features: Vec<String>,
@@ -1385,14 +1385,14 @@ impl Options {
     }
 
     /// Cache identities for the pure native backends (bit 0, target above it),
-    /// mixed x86-64 development code (MIXED_X86), and wasm (2 / 3).
+    /// mixed x86-64 code (MIXED_X86), and wasm (2 / 3).
     pub fn backend_id(&self) -> u8 {
         // (wasm: the address checks are part of the code, so a build without them (ZUSTC_WASM_NO_ADDR_CHECK, for
         // measuring) has its own cache entries)
         if self.module_writer.is_some() {
             return if std::env::var_os("ZUSTC_WASM_NO_ADDR_CHECK").is_some() { 3 } else { 2 };
         }
-        if self.prefer_minclif && !self.opt && self.backend.is_some() && self.target == crate::target::Target::X86_64Linux {
+        if self.prefer_minclif && self.backend.is_some() && self.target == crate::target::Target::X86_64Linux {
             return MIXED_X86;
         }
         self.backend.is_some() as u8 | self.target.id() << 2
@@ -3334,7 +3334,8 @@ impl Session {
             h.add(&binding_levels);
             h.finish() as u64
         };
-        let iface_fp = {
+        let cache_program = self.prog_keep.is_some() || self.prog_path.is_some();
+        let (iface_fp, declarations) = {
             let mut h = KeyHasher::new();
             if binding_key != 0 { h.add(&binding_key); }
             // (the items' contexts, which an edit that moves the items leaves as they are; the whole spans' key when
@@ -3351,13 +3352,20 @@ impl Session {
             if !item_editions.is_empty() {
                 h.add(&item_editions);
             }
+            // Optimized check reuse must notice changed inlined bodies.
+            // Program construction only reads declarations, in either
+            // mode. Keep the original check key separate when caching it.
+            let mut bodies = (self.opts.opt && cache_program).then(|| h.clone());
             let mut new_fp: FxMap<Key, u64> = FxMap::default();
             let verify = std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_some();
             for (i, it) in items.iter().enumerate() {
                 let is_fn = !sums[i].fns.is_empty() && sums[i].structs.is_empty() && sums[i].enums.is_empty() && matches!(it.kind, ItemKind::Normal | ItemKind::ImplMember(_) | ItemKind::TraitMember(_));
                 // (a declaration's hash without its doc attributes (def_hash), which a derive's input has where the
                 // source has doc comments, the hash leaving out comments: nothing the build or a body's check reads)
-                if !is_fn || self.opts.opt {
+                if let Some(full) = &mut bodies {
+                    full.add(&it.def_hash);
+                }
+                if !is_fn || (self.opts.opt && !cache_program) {
                     h.add(&it.def_hash);
                     continue;
                 }
@@ -3382,7 +3390,8 @@ impl Session {
                 h.add(&x);
             }
             self.sum_fp = new_fp;
-            h.finish() as u64
+            let decls = h.finish() as u64;
+            (bodies.map_or(decls, |full| full.finish() as u64), decls)
         };
         self.speculation_missed()?;
         tm.lap("summaries", {
@@ -4815,7 +4824,7 @@ impl Session {
             ).collect()
         };
         // (keep_for_edits: a build that reads the same as one kept builds the same program; the copy is the kept one's)
-        let prog_fp = (self.prog_keep.is_some() || self.prog_path.is_some()).then(|| prog_fp(iface_fp, &items, need_main, user, self.edition(), layout_lints, dependency_items, &editable, self.opts.target));
+        let prog_fp = cache_program.then(|| prog_fp(declarations, &items, need_main, user, self.edition(), layout_lints, dependency_items, &editable, self.opts.target));
         let kept = match (&self.prog_keep, prog_fp) {
             (Some(ProgKeep { prog: Some((fp, p)), .. }), Some(f)) if *fp == f => Some(p.clone()),
             _ => None,
@@ -5744,7 +5753,13 @@ impl Session {
                 }
             }
         }
+        // All lint groups read the same source before preprocessing.
+        // Reuse its item boundaries for this analysis only.
+        let lint_items = LintIndexes::default();
         if attrs_deny && own_src0.contains("variant_size_differences") {
+            // Every candidate refers to the start of a source line. Use
+            // the same scopes and EOF position for the entire analysis.
+            let variant_scopes = std::cell::OnceCell::new();
             for (sid, &idx) in prog.struct_item.iter().enumerate().filter(|(_, idx)| (**idx as usize) < user) {
                 let sd = &prog.structs[sid];
                 if sd.variants.len() < 2 || sd.base.is_some() || !sd.generics.is_empty() || sd.niche.is_some() {
@@ -5764,16 +5779,17 @@ impl Session {
                 if next == 0 || big <= next.saturating_mul(3) { continue; }
                 let item = &items[idx as usize];
                 let text = blank_comments(&src[item.start..item.end]);
-                if let Some((line, col)) = field_pos(&text, true, which, usize::MAX)
-                    && written_syntax::level(src0, src0.split_inclusive('\n').take(item.line + line - 1).map(str::len).sum(), "variant_size_differences", "", 0)
-                {
+                let Some((line, col)) = field_pos(&text, true, which, usize::MAX) else { continue };
+                let (scopes, end) = variant_scopes.get_or_init(|| {
+                    let scopes = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "variant_size_differences", "");
+                    let end = (crate::newlines::count(src0.as_bytes()) as u32 + 1, src0.rsplit('\n').next().unwrap_or("").chars().count() as u32);
+                    (scopes, end)
+                });
+                if written_syntax::level_at(scopes, ((item.line + line) as u32, 0).min(*end), 0) {
                     return Err(format!("{}:{}: enum variant is more than three times larger ({big} bytes) than the next largest", item.line + line, col + 1));
                 }
             }
         }
-        // All lint groups read the same source before preprocessing.
-        // Reuse its item boundaries for this analysis only.
-        let lint_items = LintIndexes::default();
         if attrs_deny && own_src0.contains("let_underscore") {
             prog.unused_drop_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "let_underscore_drop", "let_underscore");
         }
@@ -6819,15 +6835,15 @@ impl Session {
                 }
             }
         }
-        // Reuse only the two checks over impl and trait declarations. The
-        // program key covers item interfaces, the declaration order, owners,
+        // Reuse the checks of impl bounds and overlapping declarations.
+        // The program key covers item interfaces, declaration order, owners,
         // editions, target, compiler and the dependency boundary. In
         // particular it changes if an impl, bound, or associated type changes.
         // A cached layout alone is insufficient: it can come from a build
-        // that failed these obligations. Record success only after both.
+        // that failed these obligations. Record success only after all three.
         let impl_checks = disk_key.filter(|_| !self.ctx.dep_ranges.is_empty() && !prog.tdb.user.is_empty()).map(|program| {
             let mut h = KeyHasher::new();
-            h.add("impl supertraits and associated bounds 1");
+            h.add("impl supertraits, associated bounds and conflicts 1");
             h.add(&program);
             h.finish()
         });
@@ -7363,9 +7379,6 @@ impl Session {
                 }
             }
         }
-        if !reuse_impl_checks && let Some(key) = impl_checks {
-            self.put(key, b"ok".to_vec());
-        }
         if let Some((item, message)) = prog.tdb.invalid_impl_projection(&prog) {
             return Err(format!("{}:1: {message} (E0277)", items[item].line));
         }
@@ -7392,7 +7405,7 @@ impl Session {
         let distinct = |a: usize, b: usize| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| {
             crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &is_alias)
         });
-        if let Some((later, earlier, tr, g)) = prog.tdb.conflict(&prog, &read_all, &distinct) {
+        if !reuse_impl_checks && let Some((later, earlier, tr, g)) = prog.tdb.conflict(&prog, &read_all, &distinct) {
             // (an impl of a std trait that is not in scope, `impl Error for str::Utf8Error` with no import of Error, is
             // not std's trait: rustc's E0405 (resolve/issue-102946))
             if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty()
@@ -7413,6 +7426,9 @@ impl Session {
         }
         // (E0107: an impl giving one of the program's traits the wrong number of generic arguments; only with a trait
         // header and an impl header)
+        if !reuse_impl_checks && let Some(key) = impl_checks {
+            self.put(key, b"ok".to_vec());
+        }
         if items[..user].iter().any(|it| matches!(it.kind, crate::lexer::ItemKind::TraitHeader)) && items[..user].iter().any(|it| matches!(it.kind, crate::lexer::ItemKind::ImplHeader)) {
             if let Some(e) = first_trait_arity_error(&src, src0, &items[..user], &ext_items) {
                 return Err(e);
@@ -18392,13 +18408,13 @@ fn decode_any_program(path: &std::path::Path) -> Option<(Key, Program)> {
     read_program(&b, key).map(|p| (key, p))
 }
 
-/// What Program::build_with_edition reads, as a fingerprint: the declarations (Analysis::iface_fp: each item's hash
+/// What Program::build_with_edition reads, as a fingerprint: the declarations (each item's hash
 /// without its doc attributes, or its summary's for an fn, whose body the build does not read), the items' kinds, and which items are on the same
 /// line (an item's line is read only for an error's place, and to tell impls of a trait on one line apart:
 /// `unbounded_blankets`); and the build's options
-fn prog_fp(iface_fp: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool], editable: &[bool], target: crate::target::Target) -> Key {
+fn prog_fp(declarations: u64, items: &[SrcItem], need_main: bool, user: usize, edition: u16, (deny_bare, allow_overflowing_literals): (bool, bool), ext_items: &[bool], editable: &[bool], target: crate::target::Target) -> Key {
     let mut h = KeyHasher::new();
-    h.add(&iface_fp);
+    h.add(&declarations);
     h.add(&items.len());
     h.add(&need_main);
     h.add(&user);
@@ -25246,8 +25262,39 @@ impl Session {
                     }
                     h.finish()
                 };
-                let ik = of(k);
-                (ik, if kc == k { ik } else { of(kc) })
+                // Inlining a closure passed to a generic function embeds
+                // its body in that instance. The type hash identifies the
+                // closure by name and captures, which survive a body edit.
+                let mut ik = of(k);
+                let check_key = if kc == k { ik } else { of(kc) };
+                if self.opts.opt && !a.inl.user_origins.is_empty() && !a.prog.closure_of_struct.is_empty() {
+                    let mut stack = inst.args.clone();
+                    let mut seen = FxSet::default();
+                    while let Some(ty) = stack.pop() {
+                        match ty {
+                            Ty::Ref(_, t) | Ty::Ptr(_, t) | Ty::Array(t, _) | Ty::Slice(t) | Ty::Box(t) => stack.push(*t),
+                            Ty::Struct(sid) if seen.insert(sid) => {
+                                stack.extend(a.prog.structs[sid as usize].args.iter().copied());
+                                if let Some(&id) = a.prog.closure_of_struct.get(&a.prog.base_of(sid))
+                                    && let Some(origin) = a.inl.user_origins.get(&id)
+                                {
+                                    let body = id as usize;
+                                    let prefix = memo.entry((body, None)).or_insert_with(|| self.fn_key_r(a, body, None, check));
+                                    let mut h = KeyHasher::new();
+                                    h.add(&(ik, prefix.0, origin.line_base, origin.first_col));
+                                    ik = h.finish();
+                                }
+                            }
+                            Ty::Fn(f) => {
+                                stack.extend(f.params.iter().copied());
+                                stack.push(f.ret);
+                            }
+                            Ty::Assoc(assoc) => stack.push(assoc.base),
+                            _ => {}
+                        }
+                    }
+                }
+                (ik, check_key)
             }
         }
     }

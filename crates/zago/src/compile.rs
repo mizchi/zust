@@ -153,17 +153,20 @@ pub(crate) fn seed_library(previous: &Path, units: &Path, name: &str) {
     }
 }
 
+#[cfg(unix)]
+fn already_published(src: &Path, dst: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let a = std::fs::metadata(src)?;
+    Ok(std::fs::symlink_metadata(dst).is_ok_and(|b| (a.dev(), a.ino()) == (b.dev(), b.ino())))
+}
+
 /// Publish the selected binary at its usual path, including on a cache hit.
 /// The profile lock covers the temporary name and replacement. Never copy
 /// over the previous binary in place: it may still belong to another build.
 fn publish_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let a = std::fs::metadata(src)?;
-        if let Ok(b) = std::fs::symlink_metadata(dst) && (a.dev(), a.ino()) == (b.dev(), b.ino()) {
-            return Ok(());
-        }
+    if already_published(src, dst)? {
+        return Ok(());
     }
     let tmp = dst.parent().unwrap().join(".zago-units/publish.tmp");
     let _ = std::fs::remove_file(&tmp);
@@ -356,6 +359,9 @@ impl<'a> SharedWorker<'a> {
     }
 }
 
+// Keep release cfg and arithmetic semantics for host tools. The worker
+// runs only during compilation, so prefer fast code generation even when
+// emitting optimized code for the application.
 fn worker_options(o: &BuildOpts, deps: Option<&Store>) -> Options {
     let mut opts = Options {
         backend: native_backend(), prefer_minclif: true, no_cache: o.no_cache, opt: o.release, store: deps.cloned(), ..Options::default()
@@ -509,7 +515,7 @@ fn compile_workers(
     o: &BuildOpts, opts: Options, all: &[CrateSpec], out: &Path,
     failed: Option<&mut Option<WorkspaceInputs>>, libraries: &[CrateSpec], profile: &Path,
 ) -> R<zust_core::session::WsReport> {
-    if opts.jobs >= 4 && !o.no_cache && !o.release && !libraries.is_empty() && !profile.join(".zago-units").exists()
+    if opts.jobs >= 4 && !o.no_cache && !libraries.is_empty() && !profile.join(".zago-units").exists()
         && let Ok(mut target) = session_opts(o, profile)
         && target.module_writer.is_none()
         && let early = independent_libraries(libraries)
@@ -538,7 +544,11 @@ fn prebuild_workers(
     bs: &mut Runner<'_>, o: &BuildOpts, pms: &[Node], deps: &Store, built: &mut BTreeMap<Node, Artifact>, libraries: &[CrateSpec],
 ) -> R<()> {
     let parent = bs.out.join("proc-macro-workers");
-    if parent.exists() || o.release {
+    // A build script may already have built its own proc macros before
+    // we reach the target graph. Only skip those individual workers on
+    // a fresh target. Existing targets use the normal per-worker stamps.
+    let started_workers = parent.exists();
+    if started_workers && bs.out.join(".zago-units").exists() {
         return Ok(());
     }
     let mut groups = Vec::new();
@@ -547,6 +557,10 @@ fn prebuild_workers(
     for &pm in pms {
         let mut inputs = bs.proc_macro_worker_specs(pm)?;
         let (_, spec) = inputs.pop().expect("the host graph contains the proc macro");
+        let dir = worker_dir(bs, pm, &spec.name);
+        if started_workers && dir.exists() {
+            continue;
+        }
         // Leave dependent workers for build_proc_macro_worker. Their
         // dependencies can still participate in the shared host graph.
         if inputs.iter().any(|(node, _)| bs.g.pkgs[node.0].m.is_proc_macro()) {
@@ -556,7 +570,6 @@ fn prebuild_workers(
             input.shared = bs.g.pkgs[node.0].source.as_deref().is_some_and(crate::lock::is_registry);
             common |= !nodes.insert(*node);
         }
-        let dir = worker_dir(bs, pm, &spec.name);
         groups.push((dir, pm, spec, inputs));
     }
     if !common {
@@ -565,7 +578,7 @@ fn prebuild_workers(
     // Acquire worker locks in a fixed order. A simultaneous ordinary
     // build may already have created a worker while we ran build scripts.
     groups.sort_by(|a, b| a.0.cmp(&b.0));
-    if groups.windows(2).any(|p| p[0].0 == p[1].0) || std::fs::create_dir(&parent).is_err() {
+    if groups.windows(2).any(|p| p[0].0 == p[1].0) || !started_workers && std::fs::create_dir(&parent).is_err() {
         return Ok(());
     }
     // Retain every lock until all the workers and stamps are installed.
@@ -1663,7 +1676,7 @@ pub(crate) fn session_opts(o: &BuildOpts, out: &Path) -> R<Options> {
     match o.target.as_deref() {
         None | Some("x86_64-unknown-linux-gnu") => {
             opts.backend = native_backend();
-            opts.prefer_minclif = true;
+            opts.prefer_minclif = !o.release;
         }
         #[cfg(feature = "backends")]
         Some("wasm32-unknown-unknown") => {
@@ -1719,6 +1732,15 @@ pub fn build(g: &Graph, o: &BuildOpts) -> R<Built> {
     let units = workspace_dir(&out, &crates);
     prepare_workspace(&units, if o.no_cache { &[] } else { &crates });
     if crates.iter().any(|c| !c.native_archives.is_empty()) {
+        crate::fresh::stop();
+    }
+    // Switching features can select an already built unit but replace
+    // the public executable. Its pre-publication observations would
+    // fail revalidation, so avoid collecting them in the first place.
+    #[cfg(target_os = "linux")]
+    if crate::fresh::recording() && crates.iter().filter_map(|c| c.exe.as_ref())
+        .any(|name| !already_published(&units.join(name), &out.join(name)).unwrap_or(false))
+    {
         crate::fresh::stop();
     }
     crate::fresh::workspace(&units, &crates);
@@ -1790,6 +1812,10 @@ fn native_dev_backend_has_its_own_cache_identity() {
     assert_ne!(opts.backend_id(), Options::default().backend_id());
     let release = session_opts(&BuildOpts { release: true, ..BuildOpts::default() }, Path::new("target")).unwrap();
     assert_eq!(release.backend_id(), pure.backend_id());
+    let worker = worker_options(&BuildOpts { release: true, ..BuildOpts::default() }, None);
+    assert!(worker.opt);
+    assert_eq!(worker.backend_id(), opts.backend_id());
+    assert_ne!(worker.backend_id(), release.backend_id());
     let mut other = opts;
     other.target = zust_core::target::Target::Aarch64Linux;
     let arm = other.backend_id();
