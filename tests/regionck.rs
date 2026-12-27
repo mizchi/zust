@@ -27989,6 +27989,15 @@ fn recursive_variance_propagates_through_all_rotated_lifetime_slots() {
 }
 
 #[test]
+fn updating_from_a_shared_argument_keeps_explicit_lifetime_constraints() {
+    let src = include_str!("acg/callback_update_argument.rs");
+    assert_eq!(check(src), vec![]);
+    let tied = src.replace("other: &Dwarf<'a>", "other: &'a Dwarf<'a>");
+    assert_ne!(src, tied);
+    assert!(!check(&tied).is_empty());
+}
+
+#[test]
 fn copied_field_callback_cannot_extend_a_borrow_of_the_field() {
     let src = r#"
         #[derive(Clone, Copy)]
