@@ -116,12 +116,12 @@ fn save_record(op: &Path, fp: &str, src: &str, direct: bool, slots: &[(u32, usiz
 /// Compare the whole file, including the line endings. Only the bytes
 /// between the two quotes of one recorded literal may differ.
 fn edit<'a>(old: &'a str, new: &'a str) -> Option<(u32, &'a str, &'a str)> {
-    let before = old
-        .as_bytes()
-        .iter()
-        .zip(new.as_bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
+    // A message can follow a long unchanged prefix. Compare complete
+    // blocks first, then locate the exact byte within the first mismatch.
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let blocks = a.as_chunks::<64>().0.iter().zip(b.as_chunks::<64>().0);
+    let common = blocks.take_while(|(x, y)| x == y).count() * 64;
+    let before = common + a[common..].iter().zip(&b[common..]).take_while(|(x, y)| x == y).count();
     let start = old.as_bytes()[..before].iter().rposition(|&c| c == b'\n')? + 1;
     let line = crate::newlines::count(&old.as_bytes()[..start]) as u32 + 1;
     let (old_name, a) = statement(old[start..].lines().next()?)?;
@@ -286,6 +286,19 @@ mod tests {
             assert_eq!(prior.macro_spans, Some(spans(before.find("done").unwrap())));
             map.macro_spans = Some(spans(after.find('"').unwrap() + 2));
             assert!(matches!(super::previous_map(before, after, &map), std::borrow::Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
+    fn find_message_edits_across_block_boundaries() {
+        for n in 0..=130 {
+            let src = |msg: &str| format!("[{}]\nprintln!(\"{msg}\");\nend\n", " ".repeat(n));
+            let old = src("ab");
+            let new = src("abc");
+            assert_eq!(super::edit(&old, &new), Some((2, "ab", "abc")));
+            assert_eq!(super::edit(&new, &old), Some((2, "abc", "ab")));
+            assert!(super::edit(&old, &new.replace('[', "(")).is_none());
+            assert!(super::edit(&old, &new.replace("end", "other")).is_none());
         }
     }
 
