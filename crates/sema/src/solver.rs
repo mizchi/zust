@@ -2884,7 +2884,16 @@ impl<'p> Solver<'p> {
                 let ir = self.find(inner);
                 if self.shape[ir as usize].is_none() && self.int_lit.get(ir as usize).copied().unwrap_or(false) {
                     self.int_by_traits(inner, bounds, Some(m));
+                } else if let Some(Shape::Arr(element, len)) = self.shape[ir as usize] {
+                    self.int_array_by_traits(element, len, bounds, Some(m));
                 }
+                continue;
+            }
+            // (or an array of them, `f([1, 2])` / `f(&[1, 2, 3])` with `fn f(x: impl AsSendBody)` and `impl<const N:
+            // usize> AsSendBody for [u8; N]` and `.. for &[u8; N]` only: the integer type whose array (or a reference to
+            // it) implements them, as rustc selects `[{integer}; 2]: AsSendBody`)
+            if let Some(Shape::Arr(element, len)) = self.shape[root as usize] {
+                self.int_array_by_traits(element, len, bounds, None);
                 continue;
             }
             // (or an instance of an ADT with one among its arguments, `indirect(vec![10, 20])` with `fn indirect<T:
@@ -2905,9 +2914,27 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// int_by_traits for the integer literals of an array of length len (or a reference to it)
+    #[cold]
+    #[inline(never)]
+    fn int_array_by_traits(&mut self, element: u32, len: u32, bounds: &[String], by_ref: Option<bool>) {
+        let root = self.find(element);
+        if self.shape[root as usize].is_some() || !self.int_lit.get(root as usize).copied().unwrap_or(false)
+            || len >= crate::types::CONST_LEN_BASE
+        {
+            return;
+        }
+        self.int_by_traits_of(element, bounds, by_ref, &|t| Ty::Array(intern(t), len));
+    }
+
     #[cold]
     #[inline(never)]
     fn int_by_traits(&mut self, v: u32, bounds: &[String], by_ref: Option<bool>) {
+        self.int_by_traits_of(v, bounds, by_ref, &|t| t);
+    }
+
+    /// The one integer type t whose `of(t)` (or a reference to it) meets bounds of traits of the program's
+    fn int_by_traits_of(&mut self, v: u32, bounds: &[String], by_ref: Option<bool>, of: &dyn Fn(Ty) -> Ty) {
         use crate::traits::Ans;
         let prog = self.prog;
         let mut own = vec![];
@@ -2924,7 +2951,7 @@ impl<'p> Solver<'p> {
         }
         let mut hit = None;
         for t in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128, Ty::Isize, Ty::U8, Ty::U16, Ty::U32, Ty::U64, Ty::U128, Ty::Usize] {
-            let ty = by_ref.map_or(t, |m| Ty::Ref(m, intern(t)));
+            let ty = by_ref.map_or(of(t), |m| Ty::Ref(m, intern(of(t))));
             let mut answer = Ans::Yes;
             for b in &own {
                 answer = answer.and(prog.tdb.holds_exact(prog, ty, b));
@@ -3008,20 +3035,32 @@ impl<'p> Solver<'p> {
             return;
         }
         let Some(clauses) = prog.tdb.clauses.get(tr) else { return };
-        let mut of_base = clauses.iter().filter(|c| matches!(c.self_ty, Some(Ty::Struct(s)) if prog.base_of(s) == base));
-        let (first, second) = (of_base.next(), of_base.next());
-        if first.is_none() {
+        let of_base: Vec<_> = clauses.iter().filter(|c| matches!(c.self_ty, Some(Ty::Struct(s)) if prog.base_of(s) == base)).collect();
+        if of_base.is_empty() {
             self.int_lit_by_blanket_impl(recv, clauses);
             return;
         }
-        let (Some(c), None) = (first, second) else { return };
+        // (of the impls for the type, those the receiver fits: a literal is no `String`, so `impl Sink for W<String>`
+        // leaves `impl Sink for W<u16>` the one for `W(3)`)
+        let mut fitting = of_base.into_iter().filter(|c| c.self_ty.is_some_and(|t| self.fits(recv, t, 0)));
+        let (Some(c), None) = (fitting.next(), fitting.next()) else { return };
         let Some(Ty::Struct(s)) = c.self_ty else { return };
         let args = &prog.structs[s as usize].args;
         if args.len() != vars.len() {
             return;
         }
+        let blanket = clauses.iter().any(|c| matches!(c.self_ty, None | Some(Ty::Param(_))));
         for (&a, v) in args.iter().zip(vars) {
-            let Ty::Param(_) = a else { continue };
+            let Ty::Param(_) = a else {
+                // (a type without parameters the impl writes, `impl Sink for W<u16>` or `.. for W<Option<u16>>`: an
+                // argument with a literal in it is that type, as rustc selects the one impl for `W<{integer}>`, not
+                // the i32 default)
+                if !blanket && !prog.has_param(a) && self.open_int_literal(v, 0) {
+                    let t = self.known(a);
+                    self.unify(v, t);
+                }
+                continue;
+            };
             let bounds: Vec<&crate::traits::Pred> = c.body.iter().filter(|p| p.ty == a).collect();
             if bounds.is_empty() {
                 continue;
@@ -4365,8 +4404,22 @@ impl<'p> Solver<'p> {
                 // selects it. `Box::new(Vec::new())` to a `Box<dyn Write>` or a `&mut v` of a `let mut v =
                 // Vec::new()` to a `&mut dyn Write`: `impl Write for Vec<u8>` makes it a `Vec<u8>`)
                 let root = self.find(v);
-                if !principal.contains('<') && matches!(self.shape[root as usize], Some(Shape::Adt(..))) {
-                    pending.push((v, tr.path_tail().unwrap_or(tr), None));
+                if !principal.contains('<') && let Some(Shape::Adt(_, st, len)) = self.shape[root as usize] {
+                    let tr = tr.path_tail().unwrap_or(tr);
+                    // (or one whose integer literal among its arguments the impl's type decides, `let mut v =
+                    // Vec::new(); v.push(1)` to a `&mut dyn Write`: `Vec<u8>`; not where an impl for any type could
+                    // be the one)
+                    let open_literal = self.adt_vars_of(st, len).into_iter().any(|a| self.open_int_literal(a, 0));
+                    if open_literal {
+                        let blanket = prog.sigs.iter().any(|sig| sig.impl_trait.as_deref()
+                            .is_some_and(|it| it.split('<').next().unwrap_or(it).trim() == tr)
+                            && matches!(sig.self_ty, Some(Ty::Param(_))));
+                        if !blanket {
+                            self.hint_impl_of(v, tr, 0);
+                        }
+                    } else {
+                        pending.push((v, tr, None));
+                    }
                 }
                 continue;
             }
@@ -4380,6 +4433,8 @@ impl<'p> Solver<'p> {
                 if literal {
                     self.int_by_traits(v, &[principal.to_string()], None);
                 } else {
+                    // (an integer literal among the ADT's arguments, `&W(3)` to a `&dyn Sink`: the one impl's)
+                    self.int_lit_by_impl(v, tr.path_tail().unwrap_or(tr), 0);
                     pending.push((v, tr, None));
                 }
                 continue;
@@ -4802,6 +4857,23 @@ impl<'p> Solver<'p> {
         if depth > 4 || self.resolve(v).is_some() {
             return false;
         }
+        self.hint_impl_of(v, tr, depth)
+    }
+
+    /// Whether an integer literal of no known type yet is v or among its parts (`Cursor<Vec<{integer}>>`)
+    fn open_int_literal(&mut self, v: u32, depth: u32) -> bool {
+        let r = self.find(v);
+        match self.shape[r as usize] {
+            None => self.int_lit[r as usize],
+            _ if depth > 4 => false,
+            Some(Shape::Ref(_, i) | Shape::Bx(i) | Shape::Arr(i, _) | Shape::Slc(i)) => self.open_int_literal(i, depth + 1),
+            Some(Shape::Adt(_, st, len)) => self.adt_vars_of(st, len).into_iter().any(|a| self.open_int_literal(a, depth + 1)),
+            _ => false,
+        }
+    }
+
+    /// hint_impl of a value whose type is not known yet, or of an ADT with an integer literal among its arguments
+    fn hint_impl_of(&mut self, v: u32, tr: &str, depth: u32) -> bool {
         let r = self.find(v);
         let prog = self.prog;
         // An impl `impl<T: Bound> Adapter for T` forwards the same

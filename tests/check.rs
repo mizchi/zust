@@ -24868,3 +24868,88 @@ fn main() {
     assert_eq!(String::from_utf8_lossy(&run.stdout), "[104, 105] 1 16 16\n");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Part 324: an integer literal whose type only the one impl that fits decides takes it, as rustc selects that impl
+/// and not the i32 default: the elements of an array literal passed for a bound (`f([1, 2])` with `impl<const N: usize>
+/// AsSendBody for [u8; N]`, `g(&a)` of a `let a = [1, 2]` with `impl Num for &[u8; 2]`), and a literal among the
+/// arguments of a struct coerced to a trait object or passed for a bound (`&q` of a `let q = W(3)` to a `&dyn Sink`
+/// with `impl Sink for W<u16>` beside `impl Sink for W<String>`, `&W(Some(6))` with `impl Sink for W<Option<u8>>`), of
+/// a std trait too (a Vec and a `Cursor<Vec<_>>` of literals to a `dyn Write`). Two impls that fit, a length no impl
+/// has, or a literal out of the impl's range still give the error (rustc's E0277 and the overflowing literal lint)
+#[test]
+fn an_integer_literal_takes_the_type_of_the_one_impl_that_fits() {
+    let source = r#"use std::io::Write;
+trait AsSendBody { fn n(&self) -> usize; }
+impl<const N: usize> AsSendBody for [u8; N] { fn n(&self) -> usize { N } }
+impl<const N: usize> AsSendBody for &[u8; N] { fn n(&self) -> usize { N + 100 } }
+fn f(x: impl AsSendBody) -> usize { x.n() }
+trait Num { fn n(&self) -> u32; }
+impl Num for &[u8; 2] { fn n(&self) -> u32 { self[0] as u32 + self[1] as u32 } }
+fn g<T: Num>(t: T) -> u32 { t.n() }
+trait Sink { fn n(&self) -> usize; }
+struct W<T>(T);
+impl Sink for W<u16> { fn n(&self) -> usize { std::mem::size_of::<Self>() } }
+impl Sink for W<String> { fn n(&self) -> usize { 99 } }
+impl Sink for W<Option<u8>> { fn n(&self) -> usize { std::mem::size_of::<Self>() + 10 } }
+fn total<T: Sink>(x: &T) -> usize { x.n() }
+fn put(w: &mut dyn Write) { w.write_all(b"ab").unwrap(); }
+fn main() {
+    let a = [1, 2];
+    let q = W(3);
+    let rq: &dyn Sink = &q;
+    let b: Box<dyn Sink> = Box::new(W(4));
+    let mut o: Box<dyn Write> = Box::new(vec![1, 2]);
+    o.write_all(b"x").unwrap();
+    let mut v = vec![0];
+    put(&mut v);
+    let mut c = std::io::Cursor::new(vec![9]);
+    put(&mut c);
+    let o: &dyn Sink = &W(Some(6));
+    println!("{} {} {} {} {} {} {} {:?} {:?} {}", f([1, 2]), f(&[1, 2, 3]), g(&a), rq.n(), b.n(), total(&W(5)), a.len(), v, c.into_inner(), o.n());
+}
+"#;
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let errors = check(source);
+    assert!(errors.is_empty(), "{errors:?}");
+    for (bad, line) in [(r#"trait Num { fn n(&self) -> u32; }
+impl Num for [u8; 3] { fn n(&self) -> u32 { 8 } }
+fn g<T: Num>(t: T) -> u32 { t.n() }
+fn main() {
+    println!("{}", g([1, 2]));
+}
+"#, 5), (r#"trait Num { fn n(&self) -> u32; }
+impl Num for [u8; 2] { fn n(&self) -> u32 { 8 } }
+fn g<T: Num>(t: T) -> u32 { t.n() }
+fn main() {
+    println!("{}", g([1, 300]));
+}
+"#, 5), (r#"trait Sink { fn n(&self) -> usize; }
+struct W<T>(T);
+impl Sink for W<u16> { fn n(&self) -> usize { 16 } }
+impl Sink for W<u32> { fn n(&self) -> usize { 32 } }
+fn main() {
+    let q = W(3);
+    let rq: &dyn Sink = &q;
+    println!("{}", rq.n());
+}
+"#, 7), (r#"use std::io::Write;
+fn main() {
+    let mut v = Vec::new();
+    v.push(300);
+    let w: &mut dyn Write = &mut v;
+    w.write_all(b"x").unwrap();
+}
+"#, 4)] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line, "{bad}\n{errors:?}");
+    }
+    let dir = std::env::temp_dir().join(format!("zust-literal-one-impl-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.rs"), source).unwrap();
+    let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(dir.join("main.rs")).arg("-o").arg(dir.join("main")).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let run = std::process::Command::new(dir.join("main")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "2 103 3 2 2 2 2 [0, 97, 98] [97, 98] 12\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
