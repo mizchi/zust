@@ -16449,7 +16449,13 @@ impl Cx<'_> {
         // (`T: 'a` with `'a` reaching 'static through the outlives bounds (`'a: 'static`))
         let by_outlives = sig.regions.as_deref().is_some_and(|r| {
             r.ty_outlives.iter().any(|(t, c)| {
-                if t != name {
+                // Self: 'static on an impl method also bounds a direct
+                // type argument of Self, as in PhantomData<T>. An
+                // unrelated method parameter gets no such bound.
+                if t != name && !(t == "Self" && sig.self_ty.is_some_and(|ty| {
+                    let param = Ty::Param(k as u8);
+                    ty == param || matches!(ty, Ty::Struct(s) if self.prog.structs[s as usize].args.contains(&param))
+                })) {
                     return false;
                 }
                 let mut seen = vec![*c];
