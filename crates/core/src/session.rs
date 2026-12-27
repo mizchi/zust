@@ -25621,7 +25621,7 @@ struct ScopeInput<'s> {
     lines: u32,
     key: Key,
     lint: LintItems,
-    tokens: std::cell::OnceCell<Vec<(u8, usize, usize)>>,
+    tokens: std::cell::OnceCell<std::sync::Arc<Vec<(u8, usize, usize)>>>,
 }
 
 impl<'s> ScopeInput<'s> {
@@ -26122,7 +26122,7 @@ impl Session {
         };
         for input in inputs {
             let rows = self.dep_rows(input, what, &[], |t| {
-                let tokens = input.tokens.get_or_init(|| crate::lexer::tokenize(t.as_bytes()));
+                let tokens = input.tokens.get_or_init(|| crate::lexer::tokenize_shared(t.as_bytes()));
                 Some(scan(t, Some(tokens)))
             }).unwrap_or_default();
             let Some(&root) = rows.first() else { return scan(src0, toks) };
@@ -29804,7 +29804,7 @@ fn export_beside_std_reexport<'a>(
     let collides = |dst: &[&[u8]]| matches!(dst, [b"", b"", name] if exported.iter().any(|n| n.as_bytes() == *name));
     for (unit, text) in std::iter::once((consumer, src)).chain(interfaces.iter().copied()) {
         let b = text.as_bytes();
-        let toks = lexer::tokenize(b);
+        let toks = lexer::tokenize_shared(b);
         let t = |k: usize| toks.get(k).map_or(&b""[..], |&(_, a, e)| &b[a..e]);
         let close = delimiter_ends(b, &toks);
         let mut module = vec![&b""[..], unit];

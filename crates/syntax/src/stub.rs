@@ -101,7 +101,7 @@ fn gap_kind(s: &[u8], from: usize, to: usize, skip: &[(usize, usize)], mut sk: u
 /// keeps its column unless one of these is before it on its line. Unchanged if there is nothing to take out
 pub fn compact_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> String {
     let s = src.as_bytes();
-    let toks = crate::lexer::tokenize(s);
+    let toks = crate::lexer::tokenize_shared(s);
     let n = toks.len();
     let sym = |k: usize, c: u8| k < n && toks[k].0 == 1 && s[toks[k].1] == c;
     let word = |k: usize, w: &[u8]| k < n && toks[k].0 == 0 && &s[toks[k].1..toks[k].2] == w;
@@ -208,7 +208,7 @@ pub fn compact_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> String {
 
 pub fn interface_text_with_spans(src: &str, spans: Option<&mut MacroSpans>) -> String {
     let s = src.as_bytes();
-    let toks = crate::lexer::tokenize(s);
+    let toks = crate::lexer::tokenize_shared(s);
     let close = matching(s, &toks);
     let n = toks.len();
     let t = |k: usize| -> &[u8] {
@@ -712,7 +712,7 @@ fn std_aliases<'s>(s: &'s [u8], toks: &[Tok], own_std: u16) -> Vec<&'s [u8]> {
 
 pub fn items(src: &str) -> Vec<StubItem> {
     let s = src.as_bytes();
-    let toks = crate::lexer::tokenize(s);
+    let toks = crate::lexer::tokenize_shared(s);
     let close = matching(s, &toks);
     let n = toks.len();
     let t = |k: usize| -> &[u8] {

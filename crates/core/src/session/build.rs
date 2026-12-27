@@ -2783,7 +2783,7 @@ pub fn interface_hash(text: &str) -> Key {
         _ => text,
     };
     let s = body.as_bytes();
-    let toks = lexer::tokenize(s);
+    let toks = lexer::tokenize_shared(s);
     let sym = |k: usize, c: u8| toks.get(k).is_some_and(|t| t.0 == 1 && t.2 == t.1 + 1 && s[t.1] == c);
     let word = |k: usize, w: &[u8]| toks.get(k).is_some_and(|t| t.0 == 0 && &s[t.1..t.2] == w);
     // (the token closing the bracket at k)
@@ -3380,7 +3380,7 @@ impl ReachWords {
     /// own's words (c's own text, its dependencies deps)
     fn of(c: &CrateSpec, own: &str, deps: &[usize], crates: &[CrateSpec]) -> ReachWords {
         let b = own.as_bytes();
-        let own_toks = lexer::tokenize(b);
+        let own_toks = lexer::tokenize_shared(b);
         let mut words: FxMap<String, u8> = FxMap::default();
         for (q, t) in own_toks.iter().enumerate() {
             // (not a lifetime's name)

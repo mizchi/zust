@@ -3746,7 +3746,7 @@ fn grouped_io_type_import(src: &str) -> bool {
         return false;
     }
     let bytes = src.as_bytes();
-    let toks = crate::lexer::tokenize(bytes);
+    let toks = crate::lexer::tokenize_shared(bytes);
     let is = |i: usize, kind, text: &[u8]| toks.get(i).is_some_and(|&(k, a, b)| k == kind && &bytes[a..b] == text);
     let (mut std_io, mut from_io) = (false, false);
     let mut i = 0;
