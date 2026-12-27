@@ -2788,19 +2788,13 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
         }
     };
     let segs = &tr.segs;
-    // Instruction number → segment (segments are in order of start)
-    let seg_of = |op: u32| -> usize {
-        let mut lo = 0usize;
-        let mut hi = segs.len();
-        while lo + 1 < hi {
-            let m = (lo + hi) / 2;
-            if segs[m].start <= op {
-                lo = m;
-            } else {
-                hi = m;
-            }
+    // Both passes visit events in instruction order. Advance past all
+    // segments starting at this instruction, including empty segments.
+    let advance = |k: &mut usize, op: u32| {
+        while *k + 1 < segs.len() && segs[*k + 1].start <= op {
+            *k += 1;
         }
-        lo
+        debug_assert!(*k == 0 || segs[*k].start <= op);
     };
     const NONE: u32 = u32::MAX;
     let mut first = vec![NONE; n];
@@ -2808,12 +2802,15 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
     let mut first_def = vec![false; n];
     let mut seg1 = vec![usize::MAX; n];
     let mut multi = vec![false; n];
+    let mut uses = vec![0u32; n];
+    let mut s = 0;
     for &(id, op, def) in &ev {
         let i = idx(id);
         if i >= n {
             continue;
         }
-        let s = seg_of(op);
+        advance(&mut s, op);
+        uses[i] += 1;
         if first[i] == NONE {
             first[i] = op;
             first_def[i] = def;
@@ -2835,19 +2832,20 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
         }
     }
     let mut lo: Vec<u32> = first.clone();
-    let mut hi: Vec<u32> = last.clone();
+    let mut hi = last;
     if !globals.is_empty() && !segs.is_empty() {
         let g = globals.len();
         let words = (g + 63) / 64;
         let ns = segs.len();
         let mut gens = vec![0u64; ns * words];
         let mut kill = vec![0u64; ns * words];
+        let mut s = 0;
         for &(id, op, def) in &ev {
             let i = idx(id);
             if i >= n || gid[i] == usize::MAX {
                 continue;
             }
-            let s = seg_of(op);
+            advance(&mut s, op);
             let (w, bit) = (gid[i] / 64, 1u64 << (gid[i] % 64));
             if def {
                 kill[s * words + w] |= bit;
@@ -2897,42 +2895,36 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
                 break;
             }
         }
-        for (gi, &i) in globals.iter().enumerate() {
-            let (w, bit) = (gi / 64, 1u64 << (gi % 64));
+        // Only the first live-in and last live-out can extend a
+        // range. Visit each set bit once in the corresponding direction.
+        for w in 0..words {
+            let mut seen = 0u64;
             for k in 0..ns {
-                if lin[k * words + w] & bit != 0 && segs[k].start < lo[i] {
-                    lo[i] = segs[k].start;
+                let mut live = lin[k * words + w] & !seen;
+                seen |= live;
+                while live != 0 {
+                    let i = globals[w * 64 + live.trailing_zeros() as usize];
+                    lo[i] = lo[i].min(segs[k].start);
+                    live &= live - 1;
                 }
-                if lout[k * words + w] & bit != 0 && segs[k].end > hi[i] {
-                    hi[i] = segs[k].end;
+            }
+            let mut seen = 0u64;
+            for k in (0..ns).rev() {
+                let mut live = lout[k * words + w] & !seen;
+                seen |= live;
+                while live != 0 {
+                    let i = globals[w * 64 + live.trailing_zeros() as usize];
+                    hi[i] = hi[i].max(segs[k].end);
+                    live &= live - 1;
                 }
             }
         }
     }
     // Linear scan: in order of start, into a free register. A range containing a call gets only callee-saved registers.
     // If there is none, the one with the smallest "uses / length" (the current one, or one holding a register of the same kind) goes to a slot
-    let mut uses = vec![0u32; n];
-    for &(id, _, _) in &ev {
-        let i = idx(id);
-        if i < n {
-            uses[i] += 1;
-        }
-    }
     let mut calls = tr.calls.clone();
     calls.sort_unstable();
-    let has_call = |a: u32, b: u32| -> bool {
-        // (The first call at or after a: binary search)
-        let (mut l, mut h) = (0usize, calls.len());
-        while l < h {
-            let m = (l + h) / 2;
-            if calls[m] < a {
-                l = m + 1;
-            } else {
-                h = m;
-            }
-        }
-        l < calls.len() && calls[l] <= b
-    };
+    let mut next_call = 0;
     let weight = |i: usize| -> f64 { uses[i] as f64 / (hi[i] - lo[i] + 1) as f64 };
     let mut order: Vec<usize> = (0..n).filter(|&i| first[i] != NONE && cand(i)).collect();
     order.sort_by_key(|&i| (lo[i], i));
@@ -2970,7 +2962,12 @@ pub fn plan(tr: &Track, nvals: usize, nvars: usize, paddr: &[Option<(u32, i32)>]
                 k += 1;
             }
         }
-        let crosses = has_call(lo[i], hi[i]);
+        // Ranges are sorted by start. A call before this range cannot
+        // intersect any later one either.
+        while next_call < calls.len() && calls[next_call] < lo[i] {
+            next_call += 1;
+        }
+        let crosses = next_call < calls.len() && calls[next_call] <= hi[i];
         if is_float(i) {
             if !crosses {
                 if let Some(r) = free_xmm.pop() {

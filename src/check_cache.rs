@@ -69,6 +69,12 @@ pub struct Witness {
     path: PathBuf,
     input: [i128; 6],
     context: KeyHasher,
+    source_key: Option<zustc::key::Key>,
+}
+
+pub enum Probe {
+    Fresh,
+    Read(String),
 }
 
 impl Witness {
@@ -83,34 +89,71 @@ impl Witness {
         if input[2] == 0 || input[5] & 0o170000 != 0o100000 || !stable(&input, now) {
             return None;
         }
-        context.add("check-stamp-4");
+        context.add("check-stamp-5");
         context.add(&vars.digest);
-        context.add(&input);
         context.add(&stamp(&std::env::current_exe().ok()?)?);
-        Some(Self { path, input, context })
+        Some(Self { path, input, context, source_key: None })
     }
 
-    fn digest(&self, cache: &Path) -> Option<[u8; 16]> {
+    fn cache_context(&self, cache: &Path) -> Option<KeyHasher> {
         let mut h = self.context.clone();
         h.add(&stamp(cache)?);
-        Some(h.finish().to_le_bytes())
+        Some(h)
     }
 
-    pub fn fresh(&self, cache: &Path) -> bool {
+    fn metadata(&self, mut ctx: KeyHasher, content: &[u8; 16]) -> [u8; 16] {
+        ctx.add(&self.input);
+        ctx.add(content);
+        ctx.finish().to_le_bytes()
+    }
+
+    fn content(&self, mut ctx: KeyHasher) -> Option<[u8; 16]> {
+        ctx.add(&self.source_key?);
+        Some(ctx.finish().to_le_bytes())
+    }
+
+    fn read(&self) -> Option<([u8; 16], [u8; 16])> {
         use std::io::Read;
-        let Some(key) = self.digest(cache) else { return false };
-        let Ok(mut file) = std::fs::File::open(&self.path) else { return false };
-        // Reject both a truncated stamp and extra data. A corrupt file
-        // must not require an allocation proportional to its size.
-        let mut bytes = [0; 16];
-        file.read_exact(&mut bytes).is_ok() && bytes == key && matches!(file.read(&mut [0]), Ok(0))
+        let mut file = std::fs::File::open(&self.path).ok()?;
+        let mut buf = [0; 32];
+        file.read_exact(&mut buf).ok()?;
+        if file.read(&mut [0]).ok()? != 0 { return None; }
+        let [metadata, content] = buf.as_chunks::<16>().0 else { return None };
+        Some((*metadata, *content))
+    }
+
+    /// Editors and generators can replace a file with identical bytes.
+    /// A metadata miss can still reuse a self-contained check if the
+    /// complete raw input, compiler, environment and cache all match.
+    pub fn probe(&mut self, input: &Path, cache: &Path) -> Option<Probe> {
+        let saved = self.cache_context(cache).zip(self.read());
+        if let Some((ctx, (metadata, content))) = &saved
+            && self.metadata(ctx.clone(), content) == *metadata
+        {
+            return Some(Probe::Fresh);
+        }
+        let source = std::fs::read_to_string(input).ok()?;
+        self.source_key = Some(zustc::key::text_key(source.as_bytes()));
+        if let Some((ctx, (_, content))) = saved
+            && self.content(ctx) == Some(content)
+            && stamp(input) == Some(self.input)
+        {
+            self.save(input, cache);
+            return Some(Probe::Fresh);
+        }
+        Some(Probe::Read(source))
     }
 
     pub fn save(&self, input: &Path, cache: &Path) {
         if stamp(input) != Some(self.input) {
             return;
         }
-        let (Some(key), Some(dir)) = (self.digest(cache), self.path.parent()) else { return };
+        let (Some(ctx), Some(dir)) = (self.cache_context(cache), self.path.parent()) else { return };
+        let Some(content) = self.content(ctx.clone()) else { return };
+        let metadata = self.metadata(ctx, &content);
+        let mut key = [0; 32];
+        key[..16].copy_from_slice(&metadata);
+        key[16..].copy_from_slice(&content);
         if std::fs::create_dir_all(dir).is_err() {
             return;
         }

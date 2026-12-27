@@ -8089,7 +8089,7 @@ fn resolve_trait_scopes<const LEXICAL: bool>(
     let toks: &[(u8, usize, usize)] = match src_toks {
         Some(t) => t,
         None => {
-            own = tokenize(src.as_bytes());
+            own = tokenize_shared(src.as_bytes());
             &own
         }
     };
@@ -8105,7 +8105,7 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     let toks: &[(u8, usize, usize)] = match src_toks {
         Some(t) => t,
         None => {
-            own = tokenize(s);
+            own = tokenize_shared(s);
             &own
         }
     };
@@ -8783,7 +8783,7 @@ fn trait_import_scopes(
     let tokens = match tokens {
         Some(tokens) => tokens,
         None => {
-            own = tokenize(bytes);
+            own = tokenize_shared(bytes);
             &own
         }
     };
@@ -8910,7 +8910,7 @@ fn trait_name_scopes_with<const COLUMNS: bool>(
     let toks = match tokens {
         Some(t) => t,
         None => {
-            own = tokenize(s);
+            own = tokenize_shared(s);
             &own
         }
     };

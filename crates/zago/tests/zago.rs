@@ -718,6 +718,54 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 #[test]
+fn independent_build_scripts_overlap_before_their_consumer() {
+    let project = Scratch::new("script-jobs");
+    let script = r#"
+fn main() {
+    let name = env!("CARGO_PKG_NAME");
+    let peer = if name == "left" { "right" } else { "left" };
+    println!("cargo:rerun-if-changed=build.rs");
+    std::fs::write(format!("../{name}.ready"), "").unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !std::path::Path::new(&format!("../{peer}.ready")).exists() {
+        assert!(std::time::Instant::now() < until, "peer did not start");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    println!("cargo:tag={name}");
+}
+"#;
+    project.write(&[
+        ("Cargo.toml", "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleft = { path = \"left\" }\nright = { path = \"right\" }\n[workspace]\n"),
+        ("src/main.rs", "fn main() {}\n"),
+        ("build.rs", r#"
+fn main() {
+    assert_eq!(std::env::var("DEP_LEFT_TAG").unwrap(), "left");
+    assert_eq!(std::env::var("DEP_RIGHT_TAG").unwrap(), "right");
+    println!("cargo:rerun-if-changed=build.rs");
+}
+"#),
+        ("left/Cargo.toml", "[package]\nname = \"left\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"left\"\n"),
+        ("left/src/lib.rs", ""),
+        ("left/build.rs", script),
+        ("right/Cargo.toml", "[package]\nname = \"right\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"right\"\n"),
+        ("right/src/lib.rs", ""),
+        ("right/build.rs", script),
+    ]);
+    let target = project.0.join("target");
+    let manifest = project.0.join("Cargo.toml");
+    let args = ["build", "--build-script-compiler", "rustc", "-j", "2"];
+    let (ok, _, err) = zago(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    for name in ["left", "right"] {
+        std::fs::remove_file(project.0.join(format!("{name}.ready"))).unwrap();
+    }
+    let (ok, _, err) = zago(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert!(!project.0.join("left.ready").exists());
+    assert!(!project.0.join("right.ready").exists());
+}
+
+#[test]
 fn build_scripts_match_cargo() {
     let sc = Scratch::new("build-script");
     copy_dir(&fixture("build-script"), &sc.0);
@@ -1403,6 +1451,67 @@ pub fn value(_: TokenStream) -> TokenStream {{
     assert!(ok, "{log}");
     assert_eq!(got, "17 18 19\n");
     assert!(log.contains("proc-macro worker left reused"), "{log}");
+}
+
+#[test]
+fn shared_workers_restore_individually_across_targets() {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) { return; }
+    let sc = Scratch::new("shared-worker-store");
+    let worker = |name| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n[dependencies]\nshared = {{ path = \"../shared\" }}\n");
+    let code = |offset| format!(r#"extern crate proc_macro;
+use proc_macro::TokenStream;
+#[proc_macro]
+pub fn value(_: TokenStream) -> TokenStream {{
+    let n = shared::base() + {offset};
+    format!("{{n}}u32").parse().unwrap()
+}}
+"#);
+    sc.write(&[
+        ("Cargo.toml", r#"[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+left = { path = "left" }
+right = { path = "right" }
+[workspace]
+"#),
+        ("src/main.rs", r#"fn main() { println!("{} {}", left::value!(), right::value!()); }"#),
+        ("shared/Cargo.toml", "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2024\"\n"),
+        ("shared/src/lib.rs", "pub fn base() -> u32 { 7 }"),
+        ("left/Cargo.toml", &worker("left")),
+        ("left/src/lib.rs", &code(0)),
+        ("right/Cargo.toml", &worker("right")),
+        ("right/src/lib.rs", &code(1)),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, _, err) = cargo(&["generate-lockfile", "--offline"], &manifest, &tdir("shared-worker-store"));
+    assert!(ok, "{err}");
+    let build = |target: &str, expected: &str, restored: usize| {
+        let (ok, out, err) = run(Command::new(ZAGO)
+            .args(["run", "-j", "4", "--time", "--offline", "--locked", "--proc-macro-compiler", "zustc", "--manifest-path"])
+            .arg(&manifest).env("CARGO_TARGET_DIR", sc.0.join(target)).env("ZUST_STORE", sc.0.join("store"))
+            .env("ZUSTC_PROC_MACRO_SRV", ""));
+        assert!(ok, "{target}: {err}");
+        assert_eq!(out, expected, "{target}: {err}");
+        assert_eq!(err.matches("from the store").count(), restored, "{target}: {err}");
+        assert_eq!(err.matches("shared host graph").count(), 2 - restored, "{target}: {err}");
+    };
+    build("cold", "7 8\n", 0);
+    build("restored", "7 8\n", 2);
+    // A hit before the missing worker must not displace its executable.
+    sc.write(&[("right/src/lib.rs", &code(3))]);
+    build("mixed", "7 10\n", 1);
+    sc.write(&[("shared/src/lib.rs", "pub fn base() -> u32 { 9 }")]);
+    build("edited", "9 12\n", 0);
+    sc.write(&[
+        ("shared/build.rs", "fn main() {}"),
+        ("shared/src/lib.rs", r#"pub fn base() -> u32 {
+            if env!("OUT_DIR").contains("first-dir") { 3 } else { 5 }
+        }"#),
+    ]);
+    build("first-dir", "3 6\n", 0);
+    build("second-dir", "5 8\n", 0);
 }
 
 #[test]

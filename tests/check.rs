@@ -5099,6 +5099,33 @@ fn constant_cycles() {
     assert_eq!(d.iter().map(|d| d.line).collect::<Vec<_>>(), vec![1, 2, 3], "{d:?}");
 }
 
+#[test]
+fn dyn_methods_follow_alias_arguments_and_defaults_after_an_edit() {
+    let mut session = Session::new(Options { jobs: 1, edition: 2021, ..Options::default() });
+    let src = r#"
+        type Inner<T: Read, O = <T as Read>::Item> = (T::Item, O);
+        type View<'a, T: Read> = (&'a T::Item, Inner<T>);
+        trait Read {
+            type Item;
+            fn read(&self) -> Option<View<'_, Self>>;
+            fn put(&self, view: View<'_, Self>);
+        }
+        fn inspect(_: &dyn Read<Item = i32>) {}
+        fn main() {}
+    "#;
+    let bad_default = src.replace("O = <T as Read>::Item", "O = Box<T>");
+    let overridden = bad_default.replace("Inner<T>", "Inner<T, i32>");
+    let bad_input = src.replace("&'a T::Item", "&'a T");
+    for (text, ok) in [(src, true), (&bad_default, false), (&overridden, true), (&bad_input, false), (src, true)] {
+        let ds = session.check(text);
+        if ok {
+            assert!(ds.is_empty(), "{ds:?}");
+        } else {
+            assert!(ds.iter().any(|d| d.msg.contains("(E0038)")), "{ds:?}");
+        }
+    }
+}
+
 /// E0038 for `dyn Tr` in a signature when Tr is not dyn compatible (a method without `self` nor `where Self: Sized`),
 /// called or not; not when that method is `where Self: Sized`
 #[test]

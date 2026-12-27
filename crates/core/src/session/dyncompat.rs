@@ -17,33 +17,79 @@ use std::collections::HashMap;
 const STD_INCOMPATIBLE: &[&str] = &["Sized", "Clone", "Copy", "Default", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "From", "Into", "FromStr"];
 
 /// Whether a path names `Self` itself (`Self`, `Bar<Self>`), not a projection of it (`Self::Item`)
-fn path_names_self(p: &Path) -> bool {
-    (p.segs.len() == 1 && p.segs[0].name == "Self")
-        || p.segs.iter().any(|s| {
-            s.args.iter().any(|a| match a {
-                GArg::Ty(t) | GArg::Bind(_, t) => ty_names_self(t),
-                _ => false,
-            })
-                || s.fn_args.as_ref().is_some_and(|(xs, r)| xs.iter().any(ty_names_self) || r.as_deref().is_some_and(ty_names_self))
+// A type alias used in a method signature can hide a projection.
+// For instance, View<Self> with View<T> = T::Item exposes only the
+// associated type. Track which alias parameters denote Self, including
+// omitted defaults, without constructing a substituted syntax tree.
+type Aliases = HashMap<String, Option<(Generics, Ty)>>;
+
+#[derive(Clone, Copy)]
+struct SelfUse<'a> {
+    names: &'a [&'a str],
+    aliases: Option<&'a Aliases>,
+    owner: &'a str,
+    supers: &'a [String],
+    depth: u8,
+}
+
+const DIRECT: SelfUse<'static> = SelfUse { names: &["Self"], aliases: None, owner: "", supers: &[], depth: 0 };
+
+impl SelfUse<'_> {
+    fn path(self, p: &Path) -> bool {
+        if p.segs.len() == 1 && self.names.contains(&last(p)) {
+            return true;
+        }
+        p.segs.iter().enumerate().any(|(i, s)| {
+            if s.fn_args.as_ref().is_some_and(|(xs, r)| xs.iter().any(|t| self.ty(t)) || r.as_deref().is_some_and(|t| self.ty(t))) {
+                return true;
+            }
+            if s.args.is_empty() { return false; }
+            if i + 1 == p.segs.len() && self.depth < 12
+                && let Some(Some((g, rhs))) = self.aliases.and_then(|a| a.get(&s.name))
+            {
+                let mut names = vec![];
+                let mut args = s.args.iter().filter(|a| !matches!(a, GArg::Lifetime(_)));
+                for param in &g.params {
+                    if matches!(param, GParam::Lifetime(_)) { continue; }
+                    let arg = args.next();
+                    let GParam::Ty(n, _, default) = param else { continue };
+                    let used = match arg {
+                        Some(GArg::Ty(t)) => self.ty(t),
+                        None => default.as_ref().is_some_and(|t| SelfUse { names: &names, depth: self.depth + 1, ..self }.ty(t)),
+                        _ => false,
+                    };
+                    if used { names.push(n.as_str()); }
+                }
+                return !names.is_empty() && SelfUse { names: &names, depth: self.depth + 1, ..self }.ty(rhs);
+            }
+            s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if self.ty(t)))
         })
+    }
+
+    fn ty(self, t: &Ty) -> bool {
+        match t {
+            Ty::Path(Some(subject), p) => {
+                // A projection of Self through an unrelated trait still
+                // requires a concrete implementing type.
+                let foreign = self.depth != 0 && p.segs.len() >= 2 && {
+                    let tr = &p.segs[p.segs.len() - 2].name;
+                    tr != self.owner && !self.supers.contains(tr)
+                };
+                (foreign && self.ty(subject)) || p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if self.ty(t))))
+            }
+            Ty::Path(None, p) => self.path(p),
+            Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => self.ty(i),
+            Ty::Tuple(ts) => ts.iter().any(|t| self.ty(t)),
+            Ty::Fn(ps, r, _) => ps.iter().any(|t| self.ty(t)) || self.ty(r),
+            Ty::Impl(bs) | Ty::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if self.path(p))),
+            _ => false,
+        }
+    }
 }
 
 /// Whether a bound's trait arguments name `Self` (`Q<Self>`, `Fn(Self)`), its bindings' values aside
 fn trait_args_name_self(p: &Path) -> bool {
-    p.segs.last().is_some_and(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) if ty_names_self(t))) || s.fn_args.as_ref().is_some_and(|(xs, _)| xs.iter().any(ty_names_self)))
-}
-
-fn ty_names_self(t: &Ty) -> bool {
-    match t {
-        // (`<Self as Tr>::Item` is a projection: only its own arguments count)
-        Ty::Path(Some(_), p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if ty_names_self(t)))),
-        Ty::Path(None, p) => path_names_self(p),
-        Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => ty_names_self(i),
-        Ty::Tuple(ts) => ts.iter().any(ty_names_self),
-        Ty::Fn(ps, r, _) => ps.iter().any(ty_names_self) || ty_names_self(r),
-        Ty::Impl(bs) | Ty::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if path_names_self(p))),
-        _ => false,
-    }
+    p.segs.last().is_some_and(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) if DIRECT.ty(t))) || s.fn_args.as_ref().is_some_and(|(xs, _)| xs.iter().any(|t| DIRECT.ty(t))))
 }
 
 fn last(p: &Path) -> &str {
@@ -59,7 +105,7 @@ fn self_sized(g: &Generics, sized: &[String]) -> bool {
 }
 
 /// Whether a trait's own definition makes it dyn incompatible, and the supertraits of the program's it names
-fn own_reason(g: &Generics, supers: &[Bound], members: &[crate::parse::Item], sized: &[String]) -> (bool, Vec<String>) {
+fn own_reason<'a>(owner: &str, aliases: &impl Fn() -> &'a Aliases, g: &Generics, supers: &[Bound], members: &[crate::parse::Item], sized: &[String]) -> (bool, Vec<String>) {
     let mut named = vec![];
     if self_sized(g, sized) {
         return (true, named);
@@ -81,7 +127,7 @@ fn own_reason(g: &Generics, supers: &[Bound], members: &[crate::parse::Item], si
             GArg::Ty(Ty::Path(None, path)) => path.segs.first().is_some_and(|seg| seg.name == "Self"),
             _ => false,
         }));
-        if STD_INCOMPATIBLE.contains(&n) && !rhs || path_names_self(p) || projected_self {
+        if STD_INCOMPATIBLE.contains(&n) && !rhs || DIRECT.path(p) || projected_self {
             return (true, named);
         }
         named.push(n.to_string());
@@ -91,11 +137,12 @@ fn own_reason(g: &Generics, supers: &[Bound], members: &[crate::parse::Item], si
     if g.preds.iter().any(|(_, bs)| bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if trait_args_name_self(p)))) {
         return (true, named);
     }
+    let exposes_self = |t: &Ty| DIRECT.ty(t) && SelfUse { aliases: Some(aliases()), owner, supers: &named, ..DIRECT }.ty(t);
     for m in members {
         match &m.kind {
             ItemKind::Const(..) => return (true, named),
             ItemKind::Type(_, tg, bs, _) => {
-                if !self_sized(tg, sized) && (!tg.params.is_empty() || bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if path_names_self(p)))) {
+                if !self_sized(tg, sized) && (!tg.params.is_empty() || bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if DIRECT.path(p)))) {
                     return (true, named);
                 }
             }
@@ -109,8 +156,8 @@ fn own_reason(g: &Generics, supers: &[Bound], members: &[crate::parse::Item], si
                     || generic
                     || sig.quals.iter().any(|q| q == "async")
                     || impl_ret
-                    || sig.params.iter().any(|(_, t)| ty_names_self(t))
-                    || sig.ret.as_ref().is_some_and(ty_names_self)
+                    || sig.params.iter().any(|(_, t)| exposes_self(t))
+                    || sig.ret.as_ref().is_some_and(exposes_self)
                 {
                     return (true, named);
                 }
@@ -152,7 +199,16 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], external: &[bool
     }
     // (each trait whole: its header, its members, and the closing brace. Each header's last member, in one pass)
     let mut last_end: crate::fxhash::FxMap<u32, usize> = crate::fxhash::FxMap::default();
+    // Include free alias definitions in the memo key. Only parse them
+    // if a method signature would otherwise expose Self.
+    let mut definitions = vec![];
     for m in items {
+        if m.kind == K::Normal && m.idents.iter().find_map(|&(a, b)| {
+            let w = src.get(a as usize..b as usize)?;
+            matches!(w, "type" | "fn" | "struct" | "enum" | "const" | "static" | "mod" | "union").then_some(w)
+        }) == Some("type") {
+            definitions.push(m);
+        }
         if let K::TraitMember(h) = m.kind {
             let e = last_end.entry(h).or_insert(m.end);
             *e = (*e).max(m.end);
@@ -197,8 +253,19 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], external: &[bool
     }
     // (the traits that require `Sized` of their own: `Self:` one of them exempts a method as `Self: Sized` does)
     let sized: Vec<String> = heads.iter().filter(|h| h.2).map(|h| h.1.clone()).collect();
+    let parsed_aliases = std::cell::OnceCell::new();
+    let aliases = || parsed_aliases.get_or_init(|| {
+        let mut map = Aliases::new();
+        for m in &definitions {
+            if let Some(ItemKind::Type(n, g, _, Some(rhs))) = src.get(m.start..m.end).and_then(parse).map(|i| i.kind) {
+                map.entry(n).and_modify(|a| *a = None).or_insert(Some((g, rhs)));
+            }
+        }
+        map
+    });
     let sized_key = {
         let mut kh = crate::key::KeyHasher::new();
+        for m in &definitions { kh.add(&m.hash); }
         for n in &sized {
             kh.add(n.as_bytes());
             kh.add(&0u8);
@@ -217,7 +284,7 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], external: &[bool
                 };
                 let Some(item) = item else { continue };
                 let ItemKind::Trait(_, g, supers, members) = &item.kind else { continue };
-                own_reason(g, supers, members, &sized)
+                own_reason(n, &aliases, g, supers, members, &sized)
             }
         };
         reason.insert((*k, sized_key), r.clone());

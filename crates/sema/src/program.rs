@@ -2274,7 +2274,23 @@ fn own_assoc_syn(t: &TySyn, self_ty: &TySyn, own: &[(String, Vec<String>, TySyn)
                     let v = subst_names_syn(v, g, &args, 0);
                     own_assoc_syn(&v, self_ty, own, depth + 1)
                 }
-                None => t.clone(),
+                None => {
+                    // An inherited projection carries Self and the declaring
+                    // trait's arguments. Append the GAT arguments after them,
+                    // as for an explicit <Self as Storage<T>>::Out<S>.
+                    use crate::ast_types::{TARGS_PREFIX, TRAIT_ASSOC};
+                    let inherited = own.iter().find_map(|(m, g, value)| {
+                        if m != name || !g.is_empty() { return None; }
+                        let TySyn::Assoc(base, key) = value else { return None };
+                        let (owner, member) = key.strip_prefix(TARGS_PREFIX)?.split_once('#')?;
+                        let TySyn::Tuple(args) = &**base else { return None };
+                        if member != name || args.first() != Some(self_ty) { return None; }
+                        let count = args.len() - 1;
+                        let fields = args.iter().cloned().chain(parts[1..].iter().map(r)).collect();
+                        Some(TySyn::Assoc(Box::new(TySyn::Tuple(fields)), format!("{TRAIT_ASSOC}{owner}:{n}:{count}")))
+                    });
+                    inherited.unwrap_or_else(|| t.clone())
+                }
             }
         }
         // Forwarding impls often bind an object to Self::Output where the
@@ -16144,6 +16160,9 @@ impl Program {
         }
         match b {
             Expr::Paren(x) | Expr::Ref(_, x) => self.const_part(x, depth + 1, pick),
+            Expr::Match(subject, arms) if let Some(selected) = crate::ast_consteval::const_enum_match(self, subject, arms, None, depth + 1) => {
+                self.const_part(&selected?, depth + 1, pick)
+            }
             Expr::If(condition, yes, no) => {
                 if self.eval_t(condition, depth + 1, Some(It::BOOL))?.0 != 0 {
                     self.eval_block_with(yes, &mut vec![], depth + 1, None, false, None, |tail| {
@@ -16407,8 +16426,14 @@ impl Program {
         };
         let Ty::Struct(id) = ty else { return None };
         let definition = &self.structs[id as usize];
-        if definition.is_enum || (!definition.generics.is_empty() && definition.args.is_empty()) || self.has_param(ty) {
+        if (!definition.generics.is_empty() && definition.args.is_empty()) || self.has_param(ty) {
             return None;
+        }
+        // Keep a unit variant as a path. A record-producing const fn
+        // can match on it before its caller stores the record in an array.
+        if definition.is_enum {
+            let (owner, variant) = self.const_unit_variant_value(arg, depth + 1)?;
+            return Some(if owner == id { Ok(variant) } else { Err("mismatched enum argument type in constant call".into()) });
         }
         Some((|| {
             let value = self.const_record_value(arg, depth)?;
@@ -33167,6 +33192,19 @@ impl Program {
             todo.extend(self.trait_supers.get(t).into_iter().flatten().filter(|x| !x.starts_with('#')).map(String::as_str));
         }
         false
+    }
+
+    /// Find the declaration of an associated type through a single
+    /// supertrait path. The declaring trait supplies the parameter names.
+    pub fn assoc_bound_owner<'a>(&'a self, head: &'a str, item: &str) -> Option<&'a str> {
+        let paths = self.supertrait_repetitions(head);
+        let mut declarations = paths.iter().filter(|(owner, _)| {
+            self.assoc_bounds.contains_key(&(owner.to_string(), item.to_string()))
+        });
+        match (declarations.next(), declarations.next()) {
+            (Some((&name, false)), None) => Some(name),
+            _ => None,
+        }
     }
 
     /// The arguments a caller's subtrait bound gives to a method's trait.

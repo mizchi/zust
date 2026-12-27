@@ -27759,6 +27759,34 @@ fn direct_associated_type_alias_can_repeat_the_trait_method_lifetime_bound() {
 }
 
 #[test]
+fn inherited_associated_lifetime_bounds_require_a_matching_projection() {
+    let src = r#"
+        trait Source { type Target; }
+        trait Reader { type Target; }
+        trait Writer: Reader {
+            fn write(&self) where Self::Target: 'static;
+        }
+        struct Wrapper<W>(W);
+        struct Other<W>(W);
+        impl<W: Source> Reader for Other<W> { type Target = W::Target; }
+        impl<W: Source> Reader for Wrapper<W> { type Target = W::Target; }
+        impl<W: Source> Writer for Wrapper<W> {
+            fn write(&self) where W::Target: 'static {}
+        }
+        fn main() {}
+    "#;
+    assert_eq!(check(src), vec![]);
+    for invalid in [
+        src.replace("Wrapper<W> { type Target = W::Target;", "Wrapper<W> { type Target = u32;"),
+        src.replace("where W::Target: 'static", "where W::Target: 'static + Clone"),
+        src.replace("where W::Target: 'static", "where W: 'static"),
+    ] {
+        let d = check(&invalid);
+        assert!(d.len() == 1 && d[0].1.contains("E0276"), "{d:?}");
+    }
+}
+
+#[test]
 fn forwarding_an_associated_lifetime_bound_keeps_its_projection() {
     let src = r#"
         trait Source { type Target; type Other; }

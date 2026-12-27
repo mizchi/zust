@@ -2633,7 +2633,7 @@ fn const_byte_first_chunk(prog: &Program, expression: &Expr, depth: u32) -> Opti
 }
 
 /// Select a simple enum arm while evaluating all of the scrutinee's fields.
-fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm], expected: Option<Ty>, depth: u32) -> Option<R<Expr>> {
+pub(crate) fn const_enum_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm], expected: Option<Ty>, depth: u32) -> Option<R<Expr>> {
     if let Some(result) = const_byte_match(prog, scrutinee, arms, depth) {
         return Some(result);
     }

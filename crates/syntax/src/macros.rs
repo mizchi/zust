@@ -4396,7 +4396,7 @@ pub fn macro_defs(src: &str) -> String {
         return out;
     }
     let b = src.as_bytes();
-    let toks = crate::lexer::tokenize(b);
+    let toks = crate::lexer::tokenize_shared(b);
     let (close, _) = bracket_tables::<false>(b, &toks);
     let tk = |k: usize| -> &[u8] { &b[toks[k].1..toks[k].2] };
     let sym = |k: usize, c: u8| k < toks.len() && toks[k].0 == 1 && b[toks[k].1] == c;
@@ -7945,7 +7945,7 @@ pub fn exported_builtin_macros(source: &str, crate_name: &str) -> Vec<(Vec<Strin
         return Vec::new();
     }
     let bytes = source.as_bytes();
-    let tokens = crate::lexer::tokenize(bytes);
+    let tokens = crate::lexer::tokenize_shared(bytes);
     let (close, _) = bracket_tables::<false>(bytes, &tokens);
     let token = |i: usize| tokens.get(i).map_or("", |&(_, a, b)| &source[a..b]);
     let mut exported = Vec::new();

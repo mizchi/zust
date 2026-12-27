@@ -234,23 +234,31 @@ fn main() {
             argv.drain(i..i + 2);
         }
         let slot = if o.no_cache { None } else { check_cache::slot(&argv) };
-        let (cache, witness) = match slot {
+        let (cache, mut witness) = match slot {
             Some((path, stamp, key)) => {
                 let witness = check_cache::Witness::start(key, &vars, &input, stamp);
                 (Some(path), witness)
             }
             None => (None, None),
         };
-        if let (Some(path), Some(w)) = (&cache, &witness) && w.fresh(path) {
-            if o.time {
-                eprintln!("  fresh (unchanged check input)");
+        let source = match cache.as_deref().zip(witness.as_mut()).and_then(|(p, w)| w.probe(&input, p)) {
+            Some(check_cache::Probe::Fresh) => {
+                if o.time {
+                    eprintln!("  fresh (unchanged check input)");
+                }
+                return;
             }
-            return;
-        }
+            Some(check_cache::Probe::Read(source)) => Some(source),
+            None => None,
+        };
         // (Files of `mod x;` are read too. Diagnostic lines are those of the combined source: as is for a single file)
         // Keep the CLI spelling in loader diagnostics, including module cycles.
         let root = input.to_string_lossy();
-        let (src, mut map) = zustc::srcmap::load_crate_keeping_externs(&input, &root, &o.cfg_with(&o.features)).unwrap_or_else(|e| die(e));
+        let cfg = o.cfg_with(&o.features);
+        let (src, mut map) = match source {
+            Some(text) => zustc::srcmap::load_check_source(&input, &root, &cfg, text),
+            None => zustc::srcmap::load_crate_keeping_externs(&input, &root, &cfg),
+        }.unwrap_or_else(|e| die(e));
         // (`--test`: checked with the harness, as it is built: a crate of tests needs no `main` of its own)
         let src = if o.test {
             let cfg = o.cfg_with(&o.features);
