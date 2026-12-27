@@ -10118,7 +10118,7 @@ impl Program {
             (Ty::Struct(sid), "ExactSizeIterator")
                 if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
                     && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
-                    && self.method(sid, "next").is_some()
+                    && self.iter_next(sid).is_some()
                     && self.method(sid, "len").is_some() =>
             {
                 Some(true)
@@ -10129,7 +10129,7 @@ impl Program {
             (Ty::Struct(sid), "DoubleEndedIterator")
                 if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
                     && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
-                    && self.method(sid, "next").is_some()
+                    && self.iter_next(sid).is_some()
                     && self.method(sid, "next_back").is_some() =>
             {
                 Some(true)
@@ -10142,7 +10142,7 @@ impl Program {
             (Ty::Struct(sid), "FusedIterator")
                 if self.struct_item.get(self.base_of(sid) as usize).is_some_and(|&i| i >= self.prelude_from)
                     && !self.impls.contains(&(self.base_of(sid), tr.to_string()))
-                    && (self.method(sid, "next").is_some() || self.implements(t, "Iterator")) =>
+                    && (self.iter_next(sid).is_some() || self.implements(t, "Iterator")) =>
             {
                 const LEAVES: &[&str] = &[
                     "IntoIter", "Iter", "IterMut", "Drain", "Chars", "CharIndices", "Bytes", "Keys", "Values", "ValuesMut",
@@ -24777,7 +24777,7 @@ impl Program {
                     (tr == "IntoIterator" && a.name == "Item" && !self.tdb.user.contains(tr))
                         .then(|| self.std_into_iter_assoc(base, &a.name).or_else(|| {
                             let Ty::Struct(sid) = base else { return None };
-                            self.method(sid, "next")?;
+                            self.iter_next(sid)?;
                             self.normalize(base, "Iterator", "Item").or_else(|| self.assoc_of(base, "Item"))
                                 .filter(|&v| !self.has_param(v) && !self.mentions_assoc(v))
                         })).flatten()
@@ -25539,7 +25539,7 @@ impl Program {
         // the iterator `for x in &c` goes through. No program implements IntoIterator for those)
         if let Ty::Ref(_, Ty::Struct(sid)) = source
             && self.struct_item.get(self.base_of(*sid) as usize).is_some_and(|&item| item >= self.std_items_from)
-            && self.method(*sid, "next").is_none()
+            && self.iter_next(*sid).is_none()
         {
             return self.std_into_iter_assoc(source, "IntoIter").filter(|&iter| iter != source);
         }
@@ -26763,7 +26763,7 @@ impl Program {
         if name == "Item" && let Ty::Array(element, _) = t {
             return Some(*element);
         }
-        let is_iter = |t: Ty| matches!(t, Ty::Struct(sid) if self.method(sid, "next").is_some());
+        let is_iter = |t: Ty| matches!(t, Ty::Struct(sid) if self.iter_next(sid).is_some());
         // (a method's result for the receiver type `recv`: the impl's parameters solved from its self type)
         let ret_of = |sid: u32, m: &str, recv: Ty| -> Option<Ty> {
             let id = self.method(sid, m)?;
@@ -29415,6 +29415,32 @@ impl Program {
             .or_else(|| if name == "__as_path_str" { self.path_str_as_ref(sid) } else { None })
     }
 
+    /// sid's type's `next` as an iterator: that of its Iterator impl, or a prelude iterator's own. Not the `next` of
+    /// another trait of the program's, nor an inherent one of a program's type that is no iterator: bindgen's `trait
+    /// TraversalQueue { fn next(&mut self) -> Option<ItemId>; }` for `Vec<ItemId>` makes no Vec its own IntoIter
+    pub fn iter_next(&self, sid: u32) -> Option<u32> {
+        let id = self.method(sid, "next")?;
+        let of_iterator = |id: u32| self.sigs[id as usize].impl_trait.as_deref() == Some("Iterator");
+        if of_iterator(id) {
+            return Some(id);
+        }
+        let base = self.base_of(sid);
+        let user_type = self.struct_item.get(base as usize).is_some_and(|&i| i < self.prelude_from);
+        if self.sigs[id as usize].impl_trait.is_none() && (!user_type || self.structs[sid as usize].placeholder.is_some()) {
+            return Some(id);
+        }
+        let key = format!("{}::next", self.structs[base as usize].name);
+        self.overloads.get(&key).into_iter().flatten().copied().find(|&id| of_iterator(id))
+    }
+
+    /// Whether sid's type has a `next` beside its Iterator impl's, inherent or of another trait: a call of Iterator's
+    /// names the trait then
+    pub fn iter_next_has_rival(&self, sid: u32) -> bool {
+        let group = self.overloads.get(&format!("{}::next", self.structs[self.base_of(sid) as usize].name));
+        let of_iterator = |&c: &u32| self.sigs[c as usize].impl_trait.as_deref() == Some("Iterator");
+        group.is_some_and(|g| g.iter().any(of_iterator) && !g.iter().all(of_iterator))
+    }
+
     /// Of a program's type's `as_ref`s, the one that gives its text as a path (`impl AsRef<OsStr>` / `AsRef<Path>` /
     /// `AsRef<str>`, all `&str` here, the prelude's Path and OsStr being str): the first the program declares, as
     /// clap_builder's OsStr has `AsRef<OsStr>` before `AsRef<Path>`, whose `Path::new(self)` goes through the first.
@@ -29539,10 +29565,14 @@ impl Program {
         } else {
             None
         };
-        let rank = |c: u32| -> (u8, bool) {
+        // (and at one step, `next` of Iterator, which is in scope everywhere, before that of a trait of the program's:
+        // where the call finds both, it is one the program does not write (`iter.next()` of `Vec::extend`'s own body
+        // for a `vec::IntoIter<u32>` with an `impl Queue for vec::IntoIter<u32>`) or rustc's E0034)
+        let after_std = |c: u32| name == "next" && self.user_trait_of(c).is_some();
+        let rank = |c: u32| -> (u8, bool, bool) {
             let sig = &self.sigs[c as usize];
             if inherent_self && (std_op(c) || out_of_scope(c)) || imported.is_some() && self.blanket_trait_head(c) != imported {
-                return (9, true);
+                return (9, true, true);
             }
             let step = match (sig.params.first(), wrap) {
                 (Some(Ty::Ref(false, _)), Some(false)) | (Some(Ty::Ref(true, _)), Some(true)) => 0,
@@ -29552,7 +29582,7 @@ impl Program {
                 _ => 3,
             };
             let later = if user_rival && self.deref_target_inherent(c) { 4 } else { 0 };
-            (step + later, sig.impl_trait.is_some())
+            (step + later, sig.impl_trait.is_some(), after_std(c))
         };
         let t = Ty::Struct(sid);
         let fits = |c: u32| {

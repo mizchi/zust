@@ -1987,10 +1987,8 @@ impl Cx<'_> {
     /// placeholder. Not a struct the body names itself (`D.text()` there is E0599)
     #[cold]
     fn bound_names_trait(&self, tr: &str, receiver: Ty) -> bool {
-        use crate::program::trait_short_name;
         let prog = self.prog;
         let Some(sig) = prog.sigs.get(self.root as usize) else { return false };
-        let short = trait_short_name(tr);
         sig.generics.iter().any(|(param, bounds)| {
             let given = self.env.params.iter().find(|(name, _)| name == param).map(|&(_, t)| self.strip_refs(t));
             if given != Some(receiver)
@@ -1998,24 +1996,31 @@ impl Cx<'_> {
             {
                 return false;
             }
-            let mut todo: Vec<&str> = bounds.iter().map(|b| trait_short_name(b)).collect();
-            let mut seen: Vec<&str> = vec![];
-            while let Some(bound) = todo.pop() {
-                if bound == short {
-                    return true;
-                }
-                if seen.contains(&bound) || seen.len() > 32 {
-                    continue;
-                }
-                seen.push(bound);
-                for (name, supers) in &prog.trait_supers {
-                    if trait_short_name(name) == bound {
-                        todo.extend(supers.iter().map(|s| trait_short_name(s)));
-                    }
+            self.bounds_name_trait(bounds.iter().map(String::as_str), tr)
+        })
+    }
+
+    /// Whether one of the bounds is of the trait tr, or of a trait whose supertraits are
+    fn bounds_name_trait<'b>(&'b self, bounds: impl Iterator<Item = &'b str>, tr: &str) -> bool {
+        use crate::program::trait_short_name;
+        let short = trait_short_name(tr);
+        let mut todo: Vec<&str> = bounds.map(trait_short_name).collect();
+        let mut seen: Vec<&str> = vec![];
+        while let Some(bound) = todo.pop() {
+            if bound == short {
+                return true;
+            }
+            if seen.contains(&bound) || seen.len() > 32 {
+                continue;
+            }
+            seen.push(bound);
+            for (name, supers) in &self.prog.trait_supers {
+                if trait_short_name(name) == bound {
+                    todo.extend(supers.iter().map(|s| trait_short_name(s)));
                 }
             }
-            false
-        })
+        }
+        false
     }
 
     fn reference_before_unsized_deref(&self, sid: u32, method: &str) -> Option<(u32, bool)> {
@@ -7038,7 +7043,7 @@ impl Cx<'_> {
                 // takes it by value, `IntoIterator::into_iter(item)` of the `&Option<T>` a flatten goes through)
                 let by_value = match self.prog.method(sid, "into_iter") {
                     Some(id) => !matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))),
-                    None => prelude && self.prog.method(sid, "next").is_none() && self.prog.method(sid, if mt { "iter_mut" } else { "iter" }).is_some(),
+                    None => prelude && self.prog.iter_next(sid).is_none() && self.prog.method(sid, if mt { "iter_mut" } else { "iter" }).is_some(),
                 };
                 if by_value && (!mt || prelude) {
                     // (`&mut Vec<T>`: its iter_mut, as std's `impl IntoIterator for &mut Vec<T>`)
@@ -7071,7 +7076,7 @@ impl Cx<'_> {
                 _ => None,
             };
             if let Some(sid) = it {
-                if self.prog.method(sid, "into_iter").is_none() && self.prog.method(sid, "next").is_some() {
+                if self.prog.method(sid, "into_iter").is_none() && self.prog.iter_next(sid).is_some() {
                     return self.expr(recv, expected);
                 }
             }
@@ -7958,7 +7963,7 @@ impl Cx<'_> {
                     None => {
                         // (or Iterator's, which the type implements with its own `next`: `a.eq(b)` in the type's
                         // `impl PartialEq`, whose `self` comes before the impl's `&self` (typed-path's UnixComponents))
-                        let iterator = tr == "Iterator" && self.prog.method(sid, "next").is_some();
+                        let iterator = tr == "Iterator" && self.prog.iter_next(sid).is_some();
                         if let Some(d) = self.trait_default(tr, &name, Ty::Struct(sid)).filter(|&d| (user(d) || iterator) && fits_pin(d, sid)) {
                             break (a, o, sid, d);
                         }
@@ -8034,7 +8039,7 @@ impl Cx<'_> {
                     && matches!(name.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "partial_cmp")
                     && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..)))
                     && matches!(self.prog.sigs[id as usize].impl_trait.as_deref(), Some("PartialEq" | "PartialOrd" | "Ord"))
-                    && self.prog.method(sid, "next").is_some()
+                    && self.prog.iter_next(sid).is_some()
                     && self.prog.implements(Ty::Struct(sid), "Iterator") =>
                 {
                     self.trait_default("Iterator", &name, Ty::Struct(sid)).filter(|&d| fits_pin(d, sid)).or(Some(id))
@@ -8338,7 +8343,7 @@ impl Cx<'_> {
                 continue;
             }
             // (`(0..3).into_iter()`: an iterator is its own IntoIterator; a copy of it, when nothing in it needs drop)
-            if name == "into_iter" && margs.is_empty() && derefs == 0 && self.prog.method(sid, "next").is_some() && !self.needs_drop(Ty::Struct(sid)) {
+            if name == "into_iter" && margs.is_empty() && derefs == 0 && self.prog.iter_next(sid).is_some() && !self.needs_drop(Ty::Struct(sid)) {
                 let t = Ty::Struct(sid);
                 let tmp = self.temp_fresh(t);
                 let src = self.addr_plus(a, o);
@@ -8562,7 +8567,7 @@ impl Cx<'_> {
             let default = sg.has_body && sg.impl_trait.is_none() && sg.trait_of.as_deref() == Some("Iterator") && matches!(sg.params.first(), Some(Ty::Param(0)));
             // (also a type parameter's placeholder, whose `next` is its bound's: `$v.count()` of `v: &mut L` written by a
             // macro (either's `wrap_either!(&mut self.inner => .all(f))`))
-            if default && (self.prog.method(sid, "next").is_some() || self.prog.is_placeholder(sid)) && self.prog.implements(st, "Iterator") {
+            if default && (self.prog.iter_next(sid).is_some() || self.prog.is_placeholder(sid)) && self.prog.implements(st, "Iterator") {
                 self.check_unsafe_call(id, msp.start)?;
                 // (not an adapter's type expected of it (`let t = r.take(2)`): the type inference's is of I's own
                 // method, `Take<I>`, whose Self is no `&mut I`; the receiver and the arguments give the adapter's)
@@ -9241,7 +9246,7 @@ impl Cx<'_> {
                 && self.rg_on()
                 && matches!(recv_ty, Ty::Ref(..))
                 && self.prog.adt_regions.get(&self.prog.base_of(sid)).is_none_or(|r| r.lts.is_empty())
-                && self.prog.method(sid, "next").is_none()
+                && self.prog.iter_next(sid).is_none()
                 && !self.prog.names.get(id as usize).is_some_and(|n| n.ends_with("NonNull::as_ref") || n.ends_with("NonNull::as_mut"));
             self.rg_recv(recv, recv_ty, recv_sid, (user || exact).then_some(e), exact);
         }
@@ -16019,6 +16024,62 @@ impl Cx<'_> {
         })
     }
 
+    /// The type parameters of the fn checked, what they are in this instance, and the bounds it writes on the type `bare`:
+    /// of the parameters it is, and of the where clauses whose subject it is
+    fn param_bounds(&self, bare: Ty) -> Option<(Vec<&str>, Vec<Ty>, Vec<&str>)> {
+        let sig = &self.prog.sigs[self.root as usize];
+        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
+        let types: Vec<Ty> = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<_>>()?;
+        let mut bounds: Vec<&str> = Vec::new();
+        for ((_, bs), &t) in sig.generics.iter().zip(&types) {
+            if t == bare {
+                bounds.extend(bs.iter().map(String::as_str));
+            }
+        }
+        for (subject, qualifier, bs) in self.prog.fn_preds.get(&self.root).into_iter().flatten() {
+            if self.prog.pred_subject(subject, qualifier, sig, &names, &types) == Some(bare) {
+                bounds.extend(bs.iter().map(String::as_str));
+            }
+        }
+        Some((names, types, bounds))
+    }
+
+    /// For the call `it.next()`, lowered to a trait's `next` id, on a type that has Iterator's and one of a trait of the
+    /// program's (`impl Queue for vec::IntoIter<u32>`): the trait's that the bounds of the receiver's type parameter name
+    /// (`q: Q` with `Q: Queue`), or that the default method the call is in declares, else Iterator's, which is in scope
+    /// everywhere: std's own `self.iter.next()` in `Vec::extend`, `i.next()` of an `I: Iterator`
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn next_of_bound(&self, id: u32, receiver: Ty) -> Option<u32> {
+        let prog = self.prog;
+        let bare = self.strip_refs(receiver);
+        let Ty::Struct(sid) = bare else { return None };
+        if prog.sigs[id as usize].impl_trait.is_none() || !prog.iter_next_has_rival(sid) {
+            return None;
+        }
+        let trait_of = |c: u32| {
+            let t = prog.sigs[c as usize].impl_trait.as_deref()?;
+            Some(t.split('<').next().unwrap_or(t).trim())
+        };
+        let group = prog.overloads.get(prog.names[id as usize].split('#').next()?)?;
+        let fit: Vec<u32> = group.iter().copied().filter(|&c| self.self_fits(c, bare)).collect();
+        let iterator = fit.iter().copied().find(|&c| trait_of(c) == Some("Iterator"))?;
+        let (names, types, bounds) = self.param_bounds(bare).unwrap_or_default();
+        let bound = |tr: &str| self.bounds_name_trait(bounds.iter().copied(), tr);
+        if bound("Iterator") {
+            return Some(iterator);
+        }
+        // (a default method's Self is a parameter without a bound)
+        let root = &prog.sigs[self.root as usize];
+        let default_of = root.trait_of.as_deref().filter(|_| root.impl_trait.is_none() && names.iter().zip(&types).any(|(&n, &t)| n == "Self" && t == bare));
+        let mut own = fit.iter().copied().filter(|&c| trait_of(c).is_some_and(|tr| tr != "Iterator" && (bound(tr) || self.bounds_name_trait(default_of.into_iter(), tr))));
+        match (own.next(), own.next()) {
+            (None, _) => Some(iterator),
+            (one, None) => one,
+            _ => None,
+        }
+    }
+
     /// Of impls of one trait with different arguments that a receiver fits, the one whose arguments are those of a
     /// bound of the fn checked on the receiver's type (a parameter's, or a where clause's): None when no bound, or
     /// none or more than one impl, tells
@@ -16037,21 +16098,7 @@ impl Cx<'_> {
         if fit.len() < 2 || !fit.iter().all(|&c| base(c) == Some(tr)) {
             return None;
         }
-        let sig = &self.prog.sigs[self.root as usize];
-        let names: Vec<&str> = sig.generics.iter().map(|g| g.0.as_str()).collect();
-        let types: Vec<Ty> = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<_>>()?;
-        // (the bounds on the receiver's type: of the parameters it is, and of the where clauses whose subject it is)
-        let mut bounds: Vec<&str> = Vec::new();
-        for ((_, bs), &t) in sig.generics.iter().zip(&types) {
-            if t == bare {
-                bounds.extend(bs.iter().map(String::as_str));
-            }
-        }
-        for (subject, qualifier, bs) in self.prog.fn_preds.get(&self.root).into_iter().flatten() {
-            if self.prog.pred_subject(subject, qualifier, sig, &names, &types) == Some(bare) {
-                bounds.extend(bs.iter().map(String::as_str));
-            }
-        }
+        let (names, types, bounds) = self.param_bounds(bare)?;
         let standard_borrow = matches!(tr, "Borrow" | "BorrowMut")
             && !self.prog.tdb.user.contains("Borrow") && !self.prog.tdb.user.contains("BorrowMut");
         let mut wanted: Vec<Vec<Ty>> = bounds
@@ -16142,6 +16189,11 @@ impl Cx<'_> {
         let Some(cands) = self.prog.overloads.get(gname).or_else(|| self.prog.overloads.get(gname.split('#').next().unwrap_or(gname))) else {
             return id;
         };
+        if let Some(receiver) = recv && self.explicit_trait.is_none() && gname.split('#').next().is_some_and(|n| n.ends_with("::next"))
+            && let Some(next) = self.next_of_bound(id, receiver)
+        {
+            return next;
+        }
         // String::from_iter also accepts a local element through a
         // library impl. Its prelude helper only handles standard pieces.
         let collection_impls;
@@ -17542,7 +17594,7 @@ impl Cx<'_> {
         }
         // (an iterator's own Item; the receiver's, or that of the iterator a `&mut` receiver is to)
         let own = |t: Ty| match t {
-            Ty::Struct(sid) if prog.method(sid, "next").is_some() => prog.assoc_of_trait(t, "Item", "Iterator").or_else(|| prog.assoc_of(t, "Item")),
+            Ty::Struct(sid) if prog.iter_next(sid).is_some() => prog.assoc_of_trait(t, "Item", "Iterator").or_else(|| prog.assoc_of(t, "Item")),
             _ => None,
         };
         let want = own(self.strip_refs(recv))?;
@@ -22894,6 +22946,12 @@ impl Cx<'_> {
                 let trs = supers_of(tr);
                 let Some((id, tr)) = trs.iter().find_map(|tr| {
                     if want.is_some_and(|w| declares(tr) != Some(w)) {
+                        return None;
+                    }
+                    // (`Iterator::next(&mut q)` of `Q: Queue + Iterator`: the trait the call names)
+                    if self.explicit_trait.as_ref().is_some_and(|(name, named)| name == method
+                        && crate::program::trait_short_name(named) != crate::program::trait_short_name(tr))
+                    {
                         return None;
                     }
                     // (the impl for this reference: of `impl Tr for &S<u8>` and `.. for &S<u16>`, the receiver's)

@@ -397,7 +397,7 @@ pub fn flatten_item_name(prog: &Program, t: Ty) -> Option<String> {
     let Ty::Struct(sid) = t else { return None };
     let base = prog.base_of(sid);
     let user = prog.struct_item.get(base as usize).is_some_and(|&i| i < prog.prelude_from);
-    if !user || !prog.structs[base as usize].generics.is_empty() || prog.method(sid, "next").is_some() {
+    if !user || !prog.structs[base as usize].generics.is_empty() || prog.iter_next(sid).is_some() {
         return None;
     }
     let id = prog.method(sid, "into_iter")?;
@@ -2604,7 +2604,7 @@ impl Inf<'_> {
         if prog.struct_item.get(base as usize).is_some_and(|&item| item < prog.prelude_from) {
             return None;
         }
-        if prog.method(base, "next").is_some() {
+        if prog.iter_next(base).is_some() {
             return self.assoc_var(var, "Item");
         }
         let id = prog.method(base, "into_iter")?;
@@ -7896,7 +7896,7 @@ impl Inf<'_> {
                         Some(t @ Ty::Ref(mutable, Ty::Struct(sid))) => self.prog.trait_fn_for("IntoIterator", "into_iter", t)
                             .map(|id| (id, fv))
                             .or_else(|| by_ref.and_then(|_| self.prog.method(*sid, if mutable { "iter_mut" } else { "iter" })).map(|id| (id, owner))),
-                        Some(Ty::Struct(sid)) if self.prog.method(sid, "next").is_none() => self.prog.method(sid, "into_iter").map(|id| (id, fv)),
+                        Some(Ty::Struct(sid)) if self.prog.iter_next(sid).is_none() => self.prog.method(sid, "into_iter").map(|id| (id, fv)),
                         _ => None,
                     };
                     if let Some((id, recv)) = user_into {
@@ -12263,7 +12263,7 @@ impl Inf<'_> {
                     Some(Shape::Adt(b, _, _)) => Some(b),
                     _ => None,
                 };
-                if sid.is_some_and(|sid| self.prog.method(sid, "next").is_some() && self.prog.method(sid, "into_iter").is_none()) {
+                if sid.is_some_and(|sid| self.prog.iter_next(sid).is_some() && self.prog.method(sid, "into_iter").is_none()) {
                     return r;
                 }
             }
@@ -13097,7 +13097,7 @@ impl Inf<'_> {
                         sg.has_self
                             && (is_ref || !matches!(sg.params.first(), Some(Ty::Ref(..))))
                             && self.prog.item_of.get(f as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)
-                    }) && self.prog.self_method(s, "next").is_none()
+                    }) && self.prog.iter_next(s).is_none()
                 }
                 _ => false,
             };
