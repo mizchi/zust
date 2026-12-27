@@ -216,6 +216,52 @@ pub fn item_head(s: &[u8], toks: &[Tok], mut i: usize) -> usize {
     i
 }
 
+/// A disabled generic parameter ends at its comma or just before the
+/// list's closing angle. In particular, a final parameter on an impl
+/// must not take the impl body with it.
+fn disabled_param_end(s: &[u8], toks: &[Tok], at: usize, first: usize) -> Option<usize> {
+    let t = |k: usize| -> &[u8] { toks.get(k).map_or(b"", |&(_, a, b)| &s[a..b]) };
+    if !matches!(t(at.checked_sub(1)?), b"<" | b",") {
+        return None;
+    }
+    // Confirm the enclosing declaration. Commas in arguments, fields
+    // and matches can also precede an attribute.
+    let (mut groups, mut angles) = (0usize, 0usize);
+    let open = (0..at).rev().find(|&k| {
+        if toks[k].0 != 1 { return false; }
+        match t(k) {
+            b")" | b"]" | b"}" => groups += 1,
+            b"(" | b"[" | b"{" if groups == 0 => return true,
+            b"(" | b"[" | b"{" => groups -= 1,
+            _ if groups > 0 => {}
+            b";" => return true,
+            b">" if k == 0 || t(k - 1) != b"-" => angles += 1,
+            b"<" if angles == 0 => return true,
+            b"<" => angles -= 1,
+            _ => {}
+        }
+        false
+    })?;
+    if t(open) != b"<" || !(open >= 1 && t(open - 1) == b"impl"
+        || open >= 2 && toks[open - 1].0 == 0 && matches!(t(open - 2), b"fn" | b"struct" | b"enum" | b"union" | b"trait" | b"type"))
+    {
+        return None;
+    }
+    let mut k = first;
+    while k < toks.len() {
+        match t(k) {
+            b"," => return Some(k),
+            b">" if k > first && t(k - 1) != b"-" => return Some(k - 1),
+            b"<" => k = angle_close(s, toks, k)?,
+            b"(" | b"[" | b"{" => k = matching(s, toks, k),
+            b";" | b")" | b"]" | b"}" => return None,
+            _ => {}
+        }
+        k += 1;
+    }
+    None
+}
+
 /// The end of the "thing" after an attribute (the position of its last token). i is the first token of the target
 pub(crate) fn thing_end(s: &[u8], toks: &[Tok], i: usize, j: usize) -> usize {
     let t = |k: usize| -> &[u8] { toks.get(k).map_or(b"", |&(_, a, b)| &s[a..b]) };
@@ -813,8 +859,9 @@ fn may_configure(src: &str) -> bool {
     })
 }
 
-/// The first outer attribute of the attributes just before the one at i (`#[a] #[b] #[cfg(x)]`: `#[a]`'s byte offset)
-fn attrs_start(s: &[u8], toks: &[Tok], i: usize) -> usize {
+/// The byte offset including outer docs and the token index of the
+/// first consecutive outer attribute up to and including token i.
+fn attrs_start(s: &[u8], toks: &[Tok], i: usize) -> (usize, usize) {
     let t = |k: usize| -> &[u8] { &s[toks[k].1..toks[k].2] };
     let mut j = i;
     while j >= 3 && toks[j - 1].0 == 1 && t(j - 1) == b"]" {
@@ -839,7 +886,7 @@ fn attrs_start(s: &[u8], toks: &[Tok], i: usize) -> usize {
         }
         j = o - 1;
     }
-    outer_docs_start(s, if j > 0 { toks[j - 1].2 } else { 0 }, toks[j].1)
+    (outer_docs_start(s, if j > 0 { toks[j - 1].2 } else { 0 }, toks[j].1), j)
 }
 
 /// Before the byte p (an item or its first attribute), the outer doc comments (`///`, `/** */`) between it and the
@@ -1115,7 +1162,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                 if let Some(record) = disabled.as_deref_mut() {
                     record(toks[rb + 1].1, toks[e].2);
                 }
-                blank(&mut out, attrs_start(s, toks, i), toks[e].2);
+                blank(&mut out, attrs_start(s, toks, i).0, toks[e].2);
                 changed = true;
                 i = e + 1;
                 continue;
@@ -1196,6 +1243,12 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
             } else {
                 // (with the attributes before it: `#[derive(Debug)] #[cfg(x)] struct A;` would leave the derive on the
                 // next item)
+                let (start, at) = attrs_start(s, toks, i);
+                if let Some(end) = disabled_param_end(s, toks, at, rb + 1) {
+                    blank(&mut out, start, toks[end].2);
+                    i = end + 1;
+                    continue;
+                }
                 let head = item_head(s, toks, rb + 1);
                 let e = thing_end(s, toks, rb + 1, head);
                 if let Some(record) = disabled.as_deref_mut() {
@@ -1220,7 +1273,7 @@ fn strip_toks<const TRACK_TEST_ITEMS: bool>(src: &str, c: &CfgSet, select: &mut 
                     let close = matching(s, toks, i - 1);
                     if close < toks.len() && close > e { tuple_tails.push((e + 1, close)); }
                 }
-                blank(&mut out, attrs_start(s, toks, i), toks[e.max(rb)].2);
+                blank(&mut out, start, toks[e.max(rb)].2);
                 i = e.max(rb) + 1;
             }
             continue;
