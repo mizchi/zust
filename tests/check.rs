@@ -1604,6 +1604,24 @@ fn callable_object_arguments_preserve_the_whole_signature() {
 }
 
 #[test]
+fn iterator_callbacks_check_projected_object_signatures() {
+    let source = r#"
+struct Entry(u32);
+fn visit(items: &[Entry], f: &mut dyn FnMut(&Entry)) {
+    items.iter().for_each(f);
+}
+fn main() {}
+"#;
+    let check = |s: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(s);
+    let diagnostics = check(source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    for wrong in ["&dyn FnMut(&Entry)", "&mut dyn FnMut(&u8)", "&mut dyn FnMut(&Entry) -> bool"] {
+        let invalid = source.replace("&mut dyn FnMut(&Entry)", wrong);
+        assert!(!check(&invalid).is_empty(), "accepted {wrong}");
+    }
+}
+
+#[test]
 fn callable_blankets_require_unique_applicable_impl() {
     let source = include_str!("acg/callable_blanket_methods.rs")
         .replace("Fut: Future", "Fut: ToString");
