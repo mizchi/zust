@@ -735,6 +735,11 @@ fn load_file_in(path: &Path, display: &str, mod_dir: &Path, disp_dir: &str, star
     if !include_lines.segs.is_empty() {
         map.pending_includes.push((fi, include_lines));
     }
+    // Without a module declaration, neither blanking nor hoisting
+    // can change the file. Keep the loader's allocation in this case.
+    if memchr::memmem::find(src.as_bytes(), b"mod").is_none() {
+        return Ok(changed.unwrap_or(raw));
+    }
     let (blanked, kids) = blank_mod_decls(src, cfg).map_err(|e| {
         if e.split_once(':').is_some_and(|(line, _)| line.parse::<u32>().is_ok()) {
             format!("{display}:{e}")
@@ -1300,9 +1305,6 @@ fn enclosing_macro(src: &[u8], tokens: &[(u8, usize, usize)]) -> Option<usize> {
 
 #[inline(never)]
 fn blank_mod_decls(src: &str, cfg: &crate::cfg::CfgSet) -> Result<(String, Vec<ModuleFile>), String> {
-    if memchr::memmem::find(src.as_bytes(), b"mod").is_none() {
-        return Ok((src.to_string(), vec![]));
-    }
     // (the branches of `cfg_if!` calls not taken: their `mod x;` is blanked and not read)
     let not_taken = crate::cfg::cfg_if_not_taken(src, cfg);
     let s = src.as_bytes();
