@@ -1,0 +1,9 @@
+3 abc abc 1 abc 3 (1, 99, 0, 0, 67) 100
+StaticIdent("Py_tp_richcompare") StaticIdent("richcmpfunc") Fixed([Object, CompareOp]) Object NotImplemented none 0
+StaticIdent("Py_tp_richcompare") StaticIdent("richcmpfunc") Fixed([Object, CompareOp]) Object NotImplemented none 0
+StaticIdent("Py_tp_richcompare") StaticIdent("richcmpfunc") Fixed([Object, CompareOp]) Object NotImplemented none 0
+StaticIdent("Py_tp_new") StaticIdent("newfunc") TpNew Object Raise none 0
+StaticIdent("Py_tp_hash") StaticIdent("hashfunc") Fixed([]) Int Raise 42 0
+StaticIdent("Py_tp_iter") StaticIdent("hashfunc") Fixed([]) Int Raise StaticIdent("a")StaticIdent("b") 1
+StaticIdent("inp") StaticIdent("hashfunc") Fixed([]) Int NotImplemented self 0
+other

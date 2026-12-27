@@ -2526,7 +2526,7 @@ fn const_builder_record(prog: &Program, e: &Expr, depth: u32) -> Option<R<Expr>>
     if prog.structs[sid as usize].is_enum {
         return None;
     }
-    let method = prog.self_method_of(sid, name)?;
+    let method = prog.const_method_of(sid, name)?;
     let signature = &prog.sigs[method as usize];
     if !signature.generics.is_empty() || signature.impl_trait.is_some() || signature.is_unsafe
         || signature.params.first() != Some(&owner) || signature.ret != owner || signature.params.len() != args.len() + 1
@@ -2579,7 +2579,7 @@ fn const_builder_ty(prog: &Program, e: &Expr, depth: u32) -> Option<Ty> {
     match strip_parens(e) {
         Expr::MethodCall(receiver, name, generics, _, _) if generics.is_empty() => {
             let owner @ Ty::Struct(sid) = const_builder_ty(prog, receiver, depth + 1)? else { return None };
-            let method = prog.self_method_of(sid, name)?;
+            let method = prog.const_method_of(sid, name)?;
             (prog.sigs[method as usize].ret == owner).then_some(owner)
         }
         e => prog.const_ty_of(e),
@@ -2710,30 +2710,104 @@ fn fold_const_fields(prog: &Program, e: &Expr, depth: u32) -> Expr {
     }
 }
 
-/// Select the first matching literal byte-string arm.
-#[cold]
-fn const_byte_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm], depth: u32) -> Option<R<Expr>> {
+/// Whether an arm of a match compares its value with a byte string literal
+pub(crate) fn matches_text(arms: &[crate::parse::Arm]) -> bool {
     use crate::parse::Pat;
+    fn text(pat: &Pat) -> bool {
+        match pat {
+            Pat::Lit(e) => matches!(&**e, Expr::Lit(t, _) if t.starts_with('b') && !t.starts_with("b'")),
+            Pat::Or(pats, _) => pats.iter().any(text),
+            Pat::Ident(_, _, _, Some(sub)) => text(sub),
+            _ => false,
+        }
+    }
+    arms.iter().any(|arm| text(&arm.pat))
+}
+
+/// Select the arm of a match on a byte string, `match name.as_bytes() { b"newfunc" => .. }`: its body with
+/// the pattern's bindings put in. None where the value is no known string.
+#[cold]
+pub(crate) fn const_byte_match(prog: &Program, scrutinee: &Expr, arms: &[crate::parse::Arm], depth: u32) -> Option<R<Expr>> {
     let (kind, bytes) = const_string_bytes(prog, scrutinee, depth + 1)?;
+    // (a `&str` is not matched in a constant, E0658)
     if kind == ConstStringKind::Str {
         return None;
     }
     Some((|| {
         for arm in arms {
-            let matched = match &arm.pat {
-                Pat::Wild => true,
-                Pat::Lit(pattern) => match const_string_bytes(prog, pattern, depth + 1) {
-                    Some((ConstStringKind::ByteArray, pattern)) => pattern == bytes,
-                    _ => return Err("expected a byte string pattern in a constant match".into()),
-                },
-                _ => return Err("unsupported byte string pattern in a constant match".into()),
-            };
-            if matched && arm.guard.as_ref().map_or(Ok(true), |guard| const_enum_if_condition(prog, guard, depth + 1))? {
-                return Ok(arm.body.clone());
+            let mut bindings = vec![];
+            if !match_const_bytes(prog, &arm.pat, scrutinee, &bytes, &mut bindings, depth)? {
+                continue;
+            }
+            let put = |e: &Expr| if bindings.is_empty() { Ok(e.clone()) } else { subst(prog, e, &bindings) };
+            if arm.guard.as_ref().map_or(Ok(true), |guard| const_enum_if_condition(prog, &put(guard)?, depth + 1))? {
+                return put(&arm.body);
             }
         }
         Err("no matching arm in constant".into())
     })())
+}
+
+/// Whether the pattern matches a byte string, and what it binds
+fn match_const_bytes(
+    prog: &Program, pat: &crate::parse::Pat, value: &Expr, bytes: &[u8], bindings: &mut Vec<(String, Expr)>, depth: u32,
+) -> R<bool> {
+    use crate::parse::Pat;
+    const UNSUPPORTED: &str = "unsupported byte string pattern in a constant match";
+    let byte = |b: u8| crate::program::typed_lit(i128::from(b), Some(It::U8), Default::default());
+    match pat {
+        Pat::Wild => Ok(true),
+        Pat::Ident(false, false, name, sub) if !prog.const_index.contains_key(name) => {
+            bindings.push((name.clone(), Expr::Paren(Box::new(value.clone()))));
+            sub.as_ref().map_or(Ok(true), |sub| match_const_bytes(prog, sub, value, bytes, bindings, depth))
+        }
+        Pat::Lit(pattern) => match const_string_bytes(prog, pattern, depth + 1) {
+            Some((ConstStringKind::ByteArray, pattern)) => Ok(pattern == bytes),
+            _ => Err("expected a byte string pattern in a constant match".into()),
+        },
+        Pat::Or(pats, _) => {
+            for pat in pats {
+                if match_const_bytes(prog, pat, value, bytes, bindings, depth)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Pat::Slice(pats) => {
+            let rest = pats.iter().position(|p| matches!(p, Pat::Rest)
+                || matches!(p, Pat::Ident(_, _, _, Some(s)) if matches!(&**s, Pat::Rest)));
+            let fixed = pats.len() - usize::from(rest.is_some());
+            if bytes.len() < fixed || rest.is_none() && bytes.len() != fixed {
+                return Ok(false);
+            }
+            for (i, pat) in pats.iter().enumerate() {
+                let at = match rest {
+                    Some(r) if i == r => {
+                        if let Pat::Ident(_, _, name, _) = pat {
+                            let part = bytes[r..r + (bytes.len() - fixed)].iter().map(|&b| byte(b)).collect();
+                            bindings.push((name.clone(), Expr::Ref(false, Box::new(Expr::Array(part)))));
+                        }
+                        continue;
+                    }
+                    Some(r) if i > r => bytes.len() - (pats.len() - i),
+                    _ => i,
+                };
+                match pat {
+                    Pat::Ident(_, false, name, None) if !prog.const_index.contains_key(name) => {
+                        bindings.push((name.clone(), Expr::Ref(false, Box::new(byte(bytes[at])))));
+                    }
+                    pat if scalar_const_pattern(pat) => {
+                        if !matches_scalar_pattern(prog, pat, i128::from(bytes[at]), Some(It::U8), depth + 1)? {
+                            return Ok(false);
+                        }
+                    }
+                    _ => return Err(UNSUPPORTED.into()),
+                }
+            }
+            Ok(true)
+        }
+        _ => Err(UNSUPPORTED.into()),
+    }
 }
 
 fn const_byte_first_chunk(prog: &Program, expression: &Expr, depth: u32) -> Option<(Ty, Expr)> {
@@ -3082,7 +3156,7 @@ pub(crate) fn expand_const_view(prog: &Program, receiver: &Expr, method: &str, d
         let Expr::Path(None, path) = strip_parens(receiver) else { return None };
         prog.const_unit_variant(path).map(|(id, _)| Ty::Struct(id))
     })? else { return None };
-    let method = prog.self_method_of(id, method)?;
+    let method = prog.const_method_of(id, method)?;
     let signature = &prog.sigs[method as usize];
     let [parameter] = signature.params.as_slice() else { return None };
     let (template, owned) = match parameter {
@@ -3640,6 +3714,24 @@ fn inline_const_stmts(prog: &Program, stmts: &[crate::parse::Stmt], mut env: Vec
                 }
                 env.push((name.clone(), Expr::Paren(Box::new(x))));
             }
+            // (`let (a, b) = ..;` of a tuple it names the parts of)
+            Stmt::Let(Pat::Tuple(parts), None, Some(init), None, _) if i + 1 < n && !PROMOTING_REFERENCE.get()
+                && parts.iter().all(|p| matches!(p, Pat::Wild | Pat::Ident(false, _, _, None))) =>
+            {
+                let value = subst(prog, init, &env)?;
+                if kept_const_failure(prog, strip_parens(&value)) {
+                    return Ok(strip_parens(&value).clone());
+                }
+                let Expr::Tuple(values) = strip_parens(&value) else { return Err("unsupported const fn body in a constant".into()) };
+                if values.len() != parts.len() || nested_const_panic(prog, &value, 0) {
+                    return Err("unsupported const fn body in a constant".into());
+                }
+                for (part, value) in parts.iter().zip(values) {
+                    if let Pat::Ident(_, _, name, _) = part {
+                        env.push((name.clone(), Expr::Paren(Box::new(value.clone()))));
+                    }
+                }
+            }
             Stmt::Let(pat, None, Some(init), None, _) if let Some(len) = unit_array_pattern_len(pat) => {
                 check_const_unit_array(prog, len, init, &env)?;
             }
@@ -3853,6 +3945,9 @@ fn subst(prog: &Program, e: &Expr, env: &[(String, Expr)]) -> R<Expr> {
                 subst(prog, no, env)?
             }
         }
+        // (on a string that is known: the arm it picks, `match func_ty.as_bytes() { b"newfunc" => .. }`)
+        Expr::Match(scrutinee, arms) if matches_text(arms)
+            && let Some(selected) = const_byte_match(prog, &subst(prog, scrutinee, env)?, arms, 0) => subst(prog, &selected?, env)?,
         Expr::Match(scrutinee, arms) if arms.first().is_some_and(|a| matches!(a.pat, crate::parse::Pat::Slice(_))) => {
             let value = subst(prog, scrutinee, env)?;
             for arm in arms {

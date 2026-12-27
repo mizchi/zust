@@ -1693,6 +1693,11 @@ impl Cx<'_> {
         }
         let want = if has_hole(prog, t) { hint.filter(|&h| !has_hole(prog, h)) } else { Some(t) };
         self.const_depth += 1;
+        let _scope = prog.const_scope_guard(ci);
+        let saved_scope_line = self.origin.scope_line_base;
+        if let Some(&line) = prog.item_lines.get(c.item as usize) {
+            self.origin.scope_line_base = line.saturating_sub(1);
+        }
         let saved_cast_lints = std::mem::replace(&mut self.cast_lints, prog.cast_lints_of_item(c.item));
         let r = match ce {
             Expr::Block(_, _, body) if infer_locals => {
@@ -1713,6 +1718,7 @@ impl Cx<'_> {
             _ => self.expr(ce, want),
         }.map_err(|e| format!("{}:1: in constant `{}`: {e}", SP.line, c.name));
         self.const_depth -= 1;
+        self.origin.scope_line_base = saved_scope_line;
         self.cast_lints = saved_cast_lints;
         self.self_sid = saved.0;
         self.env.self_ty = saved.1;

@@ -4339,6 +4339,19 @@ impl Program {
         Some(ScopeGuard(SCOPE_ITEM.with(|c| c.replace(ii))))
     }
 
+    /// scope_guard of a constant's initializer, lowered where the constant is used: what it names is in scope, and
+    /// private methods and fields are reached, at the item that defines it
+    pub fn const_scope_guard(&self, constant: u32) -> ScopeGuard {
+        ScopeGuard(SCOPE_ITEM.with(|c| c.replace(Some(self.consts[constant as usize].item))))
+    }
+
+    /// self_method_of for the constant evaluator, which reads a constant's initializer where the constant is used: a
+    /// method private to the module that defines it is found too (it is checked where it is written)
+    pub fn const_method_of(&self, sid: u32, name: &str) -> Option<u32> {
+        let _scope = ScopeGuard(SCOPE_ITEM.with(|c| c.take()));
+        self.self_method_of(sid, name)
+    }
+
     pub fn set_hoisted_trait_scopes(&mut self, src: &str, items: &[SrcItem]) {
         self.hoisted_traits.clear();
         for (start, end, traits) in crate::prep::hoisted_trait_scopes(src) {
@@ -16498,6 +16511,21 @@ impl Program {
         }))
     }
 
+    /// A string or a byte string given to a const fn, `D::new("richcmpfunc")`: the literal of its value
+    fn const_text_argument(&self, argument: &crate::parse::Expr, depth: u32) -> Option<crate::parse::Expr> {
+        use crate::ast_consteval::ConstStringKind;
+        use crate::parse::Expr;
+        if !matches!(strip_parens(argument), Expr::Lit(..) | Expr::Path(..) | Expr::MethodCall(..) | Expr::Macro(..)) {
+            return None;
+        }
+        let (kind, bytes) = crate::ast_consteval::const_string_bytes(self, argument, depth)?;
+        let text = match kind {
+            ConstStringKind::Str => format!("{:?}", String::from_utf8(bytes).ok()?),
+            _ => format!("b\"{}\"", bytes.escape_ascii()),
+        };
+        Some(Expr::Lit(text, crate::parse::expr_pos(argument)))
+    }
+
     /// The part `pick` takes from the value of the constant expression b (through `&`, `*`, parentheses and other
     /// consts), and whether it is another constant's (parsed from that constant's text)
     fn const_part<T>(&self, b: &crate::parse::Expr, depth: u32, pick: &dyn Fn(&crate::parse::Expr) -> Option<T>) -> R<(T, bool)> {
@@ -16559,6 +16587,10 @@ impl Program {
                     }
                     if want.is_none() && self.const_sequence_argument(arg, depth + 1) {
                         env.push((parameter.clone(), 0, None, Some(arg.clone())));
+                        continue;
+                    }
+                    if want.is_none() && let Some(text) = self.const_text_argument(arg, depth + 1) {
+                        env.push((parameter.clone(), 0, None, Some(text)));
                         continue;
                     }
                     let (value, ty) = self.eval_t(arg, depth + 1, want)?;
@@ -16909,6 +16941,10 @@ impl Program {
                         return Err("mismatched constant record field".into());
                     }
                     typed_lit(value, Some(kind), crate::parse::expr_pos(field))
+                }
+                // (a string, `slot: &'static str`: its literal)
+                Ty::Ref(false, Ty::Str | Ty::Slice(Ty::U8)) => {
+                    self.const_text_argument(field, depth + 1).ok_or("unsupported constant record field")?
                 }
                 _ => {
                     let ty = It::of_ty(ty).ok_or("unsupported constant record field")?;
@@ -19523,6 +19559,12 @@ impl Program {
                 // (both arms are one type: `if true { !0 } else { 1u8 }` is a u8's !0; the other arm is not evaluated)
                 if c != 0 { eval(&x, depth, want) } else { eval(els, depth, want) }
             }
+            Expr::Match(scrutinee, arms) if crate::ast_consteval::matches_text(arms)
+                && let Some(selected) = crate::ast_consteval::const_byte_match(self, scrutinee, arms, depth + 1) =>
+            {
+                let want = want.or_else(|| arms.iter().find_map(|arm| self.static_ty(&arm.body)));
+                eval(&selected?, depth + 1, want)
+            }
             Expr::Match(scrutinee, arms) if arms.iter().all(|arm| arm.guard.is_none() && const_scalar_pattern(&arm.pat)) => {
                 let variant = match strip_parens(scrutinee) {
                     Expr::Path(None, path) => self.const_unit_variant(path),
@@ -19786,6 +19828,10 @@ impl Program {
                     }
                     if pt.is_none() && self.const_sequence_argument(a, depth + 1) {
                         env.push((n.clone(), 0, None, Some(a.clone())));
+                        continue;
+                    }
+                    if pt.is_none() && let Some(text) = self.const_text_argument(a, depth + 1) {
+                        env.push((n.clone(), 0, None, Some(text)));
                         continue;
                     }
                     let (v, t) = eval(a, depth + 1, pt)?;
@@ -34646,6 +34692,18 @@ fn subst_consts(e: &crate::parse::Expr, env: &[(String, i128, Option<It>, Option
                 }
             }
             Expr::If(r(c), t, els.as_ref().map(|x| r(x)))
+        }
+        // (on a byte string: an arm's own bindings hide the names put in)
+        Expr::Match(scrutinee, arms) if crate::ast_consteval::matches_text(arms) => {
+            let mut arms = arms.clone();
+            for arm in &mut arms {
+                let mut bound = vec![];
+                crate::ast_closure::pat_idents(&arm.pat, &mut bound);
+                let env: Vec<_> = env.iter().filter(|x| !bound.contains(&x.0)).cloned().collect();
+                arm.body = subst_consts(&arm.body, &env);
+                arm.guard = arm.guard.as_ref().map(|guard| subst_consts(guard, &env));
+            }
+            Expr::Match(r(scrutinee), arms)
         }
         Expr::Match(scrutinee, arms) if arms.iter().all(|arm| arm.guard.is_none() && const_scalar_pattern(&arm.pat)) => {
             let mut arms = arms.clone();
