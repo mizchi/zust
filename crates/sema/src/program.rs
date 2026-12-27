@@ -2242,7 +2242,7 @@ fn object_assoc_text(value: &TySyn, depth: usize) -> Option<String> {
             let TySyn::Named(param) = base.as_ref() else { return None };
             let (assoc, owner) = crate::ast_types::split_trait_assoc(assoc);
             let assoc = assoc.trim_start_matches(crate::ast_types::NO_STD_ASSOC);
-            if assoc.contains([':', '#']) || param == "Self" { return None; }
+            if assoc.contains([':', '#']) || param == "Self" && owner.is_none() { return None; }
             Some(match owner {
                 Some(tr) if !tr.contains(['<', ':', '#']) => format!("<{param} as {tr}>::{assoc}"),
                 Some(_) => return None,
@@ -2333,13 +2333,24 @@ fn has_bound_projection(ty: &TySyn, names: &FxSet<String>) -> bool {
     }
 }
 
-fn collect_self_projections<'a>(ty: &'a TySyn, self_ty: &TySyn, include: &impl Fn(&str) -> bool, found: &mut Vec<&'a String>) {
+fn collect_self_projections(ty: &TySyn, self_ty: &TySyn, include: &impl Fn(&str) -> bool, found: &mut Vec<String>) {
     let mut collect = |ty| collect_self_projections(ty, self_ty, include, found);
     match ty {
         TySyn::Assoc(base, name) if &**base == self_ty => {
-            if include(name) && !found.contains(&name) {
-                found.push(name);
+            if include(name) && !found.contains(name) {
+                found.push(name.clone());
             }
+        }
+        // Object bounds are stored as source. Retain the declaring trait
+        // of Self::Target in a default method returning dyn Fn() -> Self::Target,
+        // even if the implementor has a different trait's Target as well.
+        TySyn::Dyn(bounds) => {
+            crate::ast_types::rewrite_object_self_projections(bounds, |name| {
+                if include(name) && !found.iter().any(|n| n == name) {
+                    found.push(name.to_owned());
+                }
+                None
+            });
         }
         TySyn::Assoc(inner, _) | TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => collect(inner),
         TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => args.iter().for_each(collect),
@@ -7288,7 +7299,7 @@ impl Program {
                                         .filter(|(param, _)| !param.starts_with('#')).map(|(param, _)| param.as_str()).collect();
                                     if params.is_empty() { trait_name.clone() } else { format!("{trait_name}<{}>", params.join(", ")) }
                                 });
-                                if let Some(projection) = inherited_trait_projection(&p, trait_name, bound, &trait_self, name) {
+                                if let Some(projection) = inherited_trait_projection(&p, trait_name, bound, &trait_self, &name) {
                                     own.push((name.clone(), vec![], projection));
                                 }
                             }
@@ -28056,8 +28067,8 @@ impl Program {
             None => trait_name.to_owned(),
         };
         let own: Vec<_> = names.into_iter().filter_map(|name| {
-            let projection = inherited_trait_projection(self, trait_name, &bound, &self_ty, name)?;
-            Some((name.clone(), vec![], projection))
+            let projection = inherited_trait_projection(self, trait_name, &bound, &self_ty, &name)?;
+            Some((name, vec![], projection))
         }).collect();
         (!own.is_empty()).then(|| own_assoc_syn(ty, &self_ty, &own, 0))
     }
