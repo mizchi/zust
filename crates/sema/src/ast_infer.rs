@@ -11162,55 +11162,18 @@ impl Inf<'_> {
     #[inline(never)]
     fn bound_targs_pick(&self, recv: &Expr, n: &str, id: u32) -> Option<u32> {
         let prog = self.prog;
-        let Ty::Param(k) = self.gen_ty(recv, 0)? else { return None };
         let generics = &prog.sigs.get(self.gen_root? as usize)?.generics;
-        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
-        let types = names.iter().map(|name| self.env.params.iter().rev().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<Vec<Ty>>>()?;
-        let owner = *types.get(k as usize)?;
-        if prog.has_param(owner) || prog.names_placeholder(owner, 0) {
-            return None;
-        }
-        let short = |tr: &str| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next().unwrap_or(tr).to_string();
-        let tr = short(prog.sigs[id as usize].impl_trait.as_deref()?);
-        let mut written = generics.get(k as usize)?.1.iter().filter(|b| short(b) == tr && b.contains('<'));
-        let bound = written.next()?;
-        if written.next().is_some() {
-            return None;
-        }
-        let (_, syntax) = crate::ast_summary::bound_args(bound)?;
-        let targs = syntax.iter().map(|t| {
-            let ty = prog.subst(prog.resolve_g(t, &names).ok()?, &types);
-            (!prog.has_param(ty) && !prog.mentions_assoc(ty)).then_some(ty)
-        }).collect::<Option<Vec<Ty>>>()?;
-        if targs.is_empty() {
-            return None;
-        }
-        let fits = |c: u32| {
-            let sig = &prog.sigs[c as usize];
-            let (Some(st), Some(patterns)) = (sig.self_ty, prog.generic_impl_fn_targs.get(&c).or_else(|| prog.impl_fn_targs.get(&c))) else { return false };
-            let mut sol = vec![None; sig.generics.len()];
-            patterns.len() == targs.len() && prog.match_ty_exact(st, owner, &mut sol)
-                && patterns.iter().zip(&targs).all(|(&pattern, &ty)| prog.match_ty_exact(pattern, ty, &mut sol))
+        let k = if let Expr::Call(callee, args) = recv
+            && let Some(Ty::Param(f)) = self.gen_ty(callee, 0)
+            && let Some(k) = crate::ast_summary::callable_result_param(generics, f, args.len())
+        {
+            k
+        } else {
+            if self.clo_depth != 0 { return None; }
+            let Ty::Param(k) = self.gen_ty(recv, 0)? else { return None };
+            k as usize
         };
-        if fits(id) {
-            return None;
-        }
-        let name = &prog.names[id as usize];
-        let mut picks: Vec<u32> = prog.overloads.get(name).into_iter().flatten().copied()
-            .chain(prog.fns_named(n).into_iter().flatten().copied())
-            .filter(|&c| c != id && prog.sigs[c as usize].has_self
-                && prog.sigs[c as usize].impl_trait.as_deref().map(short).as_deref() == Some(tr.as_str())
-                && fits(c))
-            .collect();
-        picks.dedup();
-        // (of several, those whose bounds hold of the receiver)
-        if picks.len() > 1 {
-            picks.retain(|&c| prog.impl_bounds_hold(c, owner));
-        }
-        match picks.as_slice() {
-            [pick] => Some(*pick),
-            _ => None,
-        }
+        prog.bound_impl_override(generics, &self.env, k, n, id)
     }
 
     /// method_call's for a method in Program::ref_dispatch: the probe's walk (Program::ref_impl_walk) of the receiver's
@@ -12579,7 +12542,8 @@ impl Inf<'_> {
         // (and of the impls of that trait, the one whose header gives the trait's arguments the bound writes: of `C:
         // Desc<'local, JClass<'o>>` at a `JNIString`, `impl<T: AsRef<JNIStr>> Desc<JClass> for T`'s `lookup`, not `impl<T:
         // AsRef<T>> Desc<T> for T`'s, which the instance's lookup takes first (jni))
-        if let Some(id) = callee && self.named_trait.is_none() && self.clo_depth == 0 && self.gen_root.is_some()
+        if let Some(id) = callee && self.named_trait.is_none() && self.gen_root.is_some()
+            && (self.clo_depth == 0 || matches!(recv, Expr::Call(..)))
             && prog.sigs[id as usize].impl_trait.is_some() && !prog.generic_impl_fn_targs.is_empty()
             && let Some(pick) = self.bound_targs_pick(recv, n, id)
         {
@@ -14682,4 +14646,61 @@ pub fn cell_from_mut_arg(e: &Expr) -> Option<&Expr> {
     let Expr::Path(None, p) = &**f else { return None };
     let n = p.segs.len();
     (n >= 2 && p.segs[n - 1].name == "from_mut" && p.segs[n - 2].name == "Cell" && args.len() == 1).then(|| &args[0])
+}
+
+impl Program {
+    /// Prefer a unique impl whose receiver and trait arguments match the
+    /// declared bound when the method picked on the concrete receiver does not.
+    #[cold]
+    #[inline(never)]
+    pub fn bound_impl_override(&self, generics: &[(String, Vec<String>)], env: &TyEnv, k: usize, n: &str, id: u32) -> Option<u32> {
+        let prog = self;
+        let names: Vec<&str> = generics.iter().map(|g| g.0.as_str()).collect();
+        let types = names.iter().map(|name| env.params.iter().rev().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<Vec<Ty>>>()?;
+        let owner = *types.get(k)?;
+        if prog.has_param(owner) || prog.names_placeholder(owner, 0) {
+            return None;
+        }
+        let short = |tr: &str| tr.split('<').next().unwrap_or(tr).trim().rsplit("::").next().unwrap_or(tr).to_string();
+        let tr = short(prog.sigs[id as usize].impl_trait.as_deref()?);
+        let mut written = generics.get(k)?.1.iter().filter(|b| short(b) == tr && b.contains('<'));
+        let bound = written.next()?;
+        if written.next().is_some() {
+            return None;
+        }
+        let (_, syntax) = crate::ast_summary::bound_args(bound)?;
+        let targs = syntax.iter().map(|t| {
+            let ty = prog.subst(prog.resolve_g(t, &names).ok()?, &types);
+            (!prog.has_param(ty) && !prog.mentions_assoc(ty)).then_some(ty)
+        }).collect::<Option<Vec<Ty>>>()?;
+        if targs.is_empty() {
+            return None;
+        }
+        let fits = |c: u32| {
+            let sig = &prog.sigs[c as usize];
+            let (Some(st), Some(patterns)) = (sig.self_ty, prog.generic_impl_fn_targs.get(&c).or_else(|| prog.impl_fn_targs.get(&c))) else { return false };
+            let mut sol = vec![None; sig.generics.len()];
+            patterns.len() == targs.len() && prog.match_ty_exact(st, owner, &mut sol)
+                && patterns.iter().zip(&targs).all(|(&pattern, &ty)| prog.match_ty_exact(pattern, ty, &mut sol))
+        };
+        if fits(id) {
+            return None;
+        }
+        let name = &prog.names[id as usize];
+        let mut picks: Vec<u32> = prog.overloads.get(name).into_iter().flatten().copied()
+            .chain(prog.fns_named(n).into_iter().flatten().copied())
+            .filter(|&c| c != id && prog.sigs[c as usize].has_self
+                && prog.sigs[c as usize].impl_trait.as_deref().map(short).as_deref() == Some(tr.as_str())
+                && fits(c))
+            .collect();
+        picks.dedup();
+        // (of several, those whose bounds hold of the receiver)
+        if picks.len() > 1 {
+            picks.retain(|&c| prog.impl_bounds_hold(c, owner));
+        }
+        match picks.as_slice() {
+            [pick] => Some(*pick),
+            _ => None,
+        }
+    }
 }

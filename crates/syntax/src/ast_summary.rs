@@ -4699,6 +4699,18 @@ pub fn opaque_callable_hint(ty: &PTy) -> Option<PTy> {
     })
 }
 
+/// The parameter R returned by a call of F: FnMut(A) -> R. Its trait
+/// bounds constrain method calls even in a closure capturing F.
+pub fn callable_result_param(generics: &[(String, Vec<String>)], f: u8, arity: usize) -> Option<usize> {
+    let mut outputs = generics.get(f as usize)?.1.iter().filter_map(|bound| {
+        let (_, inputs, TySyn::Named(name)) = parse_fn_bound(bound)? else { return None };
+        if inputs.len() != arity { return None; }
+        generics.iter().position(|g| g.0 == name)
+    });
+    let index = outputs.next()?;
+    outputs.all(|other| other == index).then_some(index)
+}
+
 /// (kind, arguments, return value) if it is a bound of the form `Fn(A, B) -> R`
 pub fn parse_fn_bound(s: &str) -> Option<(String, Vec<TySyn>, TySyn)> {
     // (one that is no Fn bound is told by its first word, before the cache)
