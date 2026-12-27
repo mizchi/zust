@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798330414252,
+  "lastUpdate": 1798330424332,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -633428,6 +633428,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/fd7521595444f81a8fea37e594c970481ca9d026"
         },
         "date": 1798329222524,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b3acdd15ff7fae44c2cf4877c17c2ce7184a74d6",
+          "message": "Evaluate indexed writes to a tuple struct returned by a const function (#2918)",
+          "timestamp": "2026-12-27T08:52:31+09:00",
+          "tree_id": "f37eca5c78bc7bec99e056c7a0efac46858e7a2b",
+          "url": "https://github.com/mizchi/zust/commit/b3acdd15ff7fae44c2cf4877c17c2ce7184a74d6"
+        },
+        "date": 1798330422988,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
