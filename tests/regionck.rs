@@ -27737,6 +27737,34 @@ fn main() { Worker { sizes: Size(1) }.run(&[1]); }"#;
 }
 
 #[test]
+fn a_collected_result_keeps_returned_captures_and_input_loans() {
+    for source in [
+        r#"fn bad(data: &[String]) -> Result<Vec<&String>, ()> {
+            let key = &String::from("key");
+            let out = data.iter().map(|x| {
+                if x.len() > key.len() { return Err(()); }
+                Ok(key)
+            }).collect::<Result<Vec<_>, ()>>()?;
+            Ok(out)
+        }
+        fn main() { let _ = bad(&[String::from("one")]); }"#,
+        r#"fn bad() -> Result<Vec<&'static String>, ()> {
+            let data = [String::from("item")];
+            let key = &String::from("key");
+            let out = data.iter().map(|x| {
+                if x.len() > key.len() { return Err(()); }
+                Ok(x)
+            }).collect::<Result<Vec<_>, ()>>()?;
+            Ok(out)
+        }
+        fn main() { let _ = bad(); }"#,
+    ] {
+        let errors = check(source);
+        assert!(errors.iter().any(|(_, m)| m.contains("E0515") || m.contains("E0597")), "{errors:?}");
+    }
+}
+
+#[test]
 fn variance_after_a_concrete_cycle_and_tuple_fields() {
     let src = "struct Link(*const Link);\nstruct Pair<'a>((Link, u32), &'a u32);\nfn narrow<'a, 'b: 'a>(p: Pair<'b>) -> Pair<'a> {\n    p\n}\nfn main() {}\n";
     assert_eq!(check(src), vec![]);
