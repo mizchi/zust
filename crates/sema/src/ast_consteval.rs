@@ -2103,6 +2103,20 @@ fn write(prog: &Program, e: &Expr, ty: Ty, v: &mut DataVal, off: u32, depth: u32
                     write_tag(v, vi);
                     Ok(())
                 }
+                // A static initializer may build an array in a loop and
+                // return it in a struct directly, just like a const fn.
+                Expr::Block(None, _, block) | Expr::Const(block) if !sd.is_enum
+                    && sd.fields.iter().any(|(_, ty, _)| matches!(ty, Ty::Array(..)))
+                    && let Some(crate::parse::Stmt::Expr(tail, false)) = block.stmts.last()
+                    && let Some(path) = match strip_parens(tail) {
+                        Expr::Struct(path, _, None) => Some(path),
+                        Expr::Call(f, _) if let Expr::Path(None, path) = strip_parens(f) => Some(path),
+                        _ => None,
+                    }
+                    && prog.struct_by_p(&crate::program::PPath::of(path), None) == Some(prog.base_of(sid)) =>
+                {
+                    write_const_struct_block(prog, block, sid, v, off, depth + 1)
+                }
                 // A unit struct (`static K: Key = Key;`): no contents
                 Expr::Path(None, _) if !sd.is_enum && sd.fields.is_empty() => Ok(()),
                 _ => Err(UNSUPPORTED_RECORD_VALUE.into()),
@@ -3136,7 +3150,7 @@ fn const_array_function(prog: &Program, path: &Path, arguments: &[Expr], result:
     let id = prog.fn_by_p(&crate::program::PPath::of(path), None)?;
     let signature = &prog.sigs[id as usize];
     if signature.has_self || !signature.is_const || signature.params.len() != arguments.len()
-        || !signature.params.iter().any(|ty| matches!(ty, Ty::Array(..) | Ty::Ref(false, Ty::Slice(_))))
+        || !signature.params.iter().any(|ty| matches!(ty, Ty::Array(..) | Ty::Ref(false, Ty::Slice(_)) | Ty::Char))
     {
         return None;
     }
@@ -3148,7 +3162,7 @@ fn const_array_function(prog: &Program, path: &Path, arguments: &[Expr], result:
     let is_primitive = |ty: Ty| ty.is_int() || ty == Ty::Bool;
     if !parameter_types.iter().all(|(_, ty)| match ty {
         Ty::Array(element, _) | Ty::Ref(false, Ty::Slice(element)) => is_primitive(**element),
-        ty => is_primitive(*ty),
+        ty => is_primitive(*ty) || *ty == Ty::Char,
     }) {
         return None;
     }
@@ -3165,7 +3179,7 @@ fn const_array_function(prog: &Program, path: &Path, arguments: &[Expr], result:
                 Ty::Array(element, count) => const_array_argument(prog, value, *element, count, depth + 1)?,
                 Ty::Ref(false, Ty::Slice(element)) => const_slice_argument(prog, value, **element, depth + 1)?,
                 ty => {
-                    let kind = scalar_argument_kind(ty)?;
+                    let kind = if ty == Ty::Char { It::CHAR } else { scalar_argument_kind(ty)? };
                     let value = prog.typed_const_argument(value, kind, depth + 1, "mismatched constant argument type (E0308)", None)?;
                     if ty == Ty::Bool { CVal::Bool(bool_from_bits(value)) } else { CVal::Int(value, Some(kind)) }
                 }
@@ -3769,6 +3783,15 @@ pub(crate) fn matches_scalar_pattern(prog: &Program, pat: &crate::parse::Pat, va
     Ok(match pat {
         Pat::Wild => true,
         Pat::Lit(expr) => value == bound(expr)?,
+        Pat::Ident(false, false, name, None) if prog.const_index.get(name).is_some_and(|&id| prog.consts[id as usize].stat.is_none()) => {
+            value == bound(&crate::parse::parse_expr(name)?)?
+        }
+        Pat::Path(path) => {
+            if ident(path).and_then(|name| prog.const_index.get(name)).is_some_and(|&id| prog.consts[id as usize].stat.is_some()) {
+                return Err("static used in constant pattern".into());
+            }
+            value == bound(&Expr::Path(None, path.clone()))?
+        }
         Pat::Range(lo, hi, inclusive) => {
             let lo = lo.as_deref().map(bound).transpose()?;
             let hi = hi.as_deref().map(bound).transpose()?;
@@ -4017,6 +4040,13 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
             None => false,
         }
     }
+    fn char_local(expr: &Expr, env: &[(String, CVal)]) -> Option<char> {
+        let Expr::Path(None, path) = strip_parens(expr) else { return None };
+        let name = ident(path)?;
+        let (_, CVal::Int(value, Some(kind))) = env.iter().rev().find(|(key, _)| key == name)? else { return None };
+        if *kind != It::CHAR { return None; }
+        char::from_u32(u32::try_from(*value).ok()?)
+    }
     // (the expression with the locals put in: an integer local's value, an array element's by its index)
     fn put(prog: &Program, e: &Expr, env: &[(String, CVal)]) -> R<Expr> {
         let r = |x: &Expr| put(prog, x, env).map(Box::new);
@@ -4125,6 +4155,8 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                     expr
                 }
             }
+            Expr::MethodCall(x, m, g, args, _) if m == "len_utf8" && g.is_empty() && args.is_empty()
+                && let Some(ch) = char_local(x, env) => lit(ch.len_utf8() as i128, It::of_ty(Ty::Usize)),
             Expr::MethodCall(x, m, g, args, _) if matches!(m.as_str(), "len" | "is_empty") && g.is_empty() && args.is_empty()
                 && let Expr::Path(None, p) = &**x
                 && let Some(name) = ident(p)
@@ -4824,6 +4856,28 @@ fn run_array_const_block(prog: &Program, stmts: &[crate::parse::Stmt], env: &mut
                 Stmt::Expr(Expr::Break(None, None, _), _) => return Ok(ArrayFlow::Break),
                 Stmt::Expr(Expr::Break(None, Some(value), _), _) => return Ok(ArrayFlow::BreakValue(Box::new(put(prog, value, env)?))),
                 Stmt::Expr(Expr::Continue(None, _), _) => return Ok(ArrayFlow::Continue),
+                Stmt::Expr(Expr::MethodCall(receiver, method, types, args, _), true)
+                    if method == "encode_utf8" && types.is_empty()
+                        && let [Expr::Ref(true, destination)] = args.as_slice()
+                        && let Expr::Path(None, path) = strip_parens(destination)
+                        && let Some(name) = ident(path)
+                        && let Some(ch) = char_local(receiver, env) =>
+                {
+                    // Mutate only a byte buffer declared mutable in this block.
+                    let binding = stmts[..k].iter().rev().find_map(|statement| match statement {
+                        Stmt::Let(Pat::Ident(false, mutable, local, None), ..) if local == name => Some(*mutable),
+                        _ => None,
+                    });
+                    if binding != Some(true) { return Err(format!("cannot borrow `{name}` as mutable (E0596)")); }
+                    let Some((_, CVal::Arr(bytes, Some(kind), false))) = env.iter_mut().rev().find(|(key, _)| key == name) else {
+                        return Err("expected a byte array in encode_utf8".into());
+                    };
+                    if *kind != It::U8 { return Err("expected u8 elements in encode_utf8 (E0308)".into()); }
+                    if bytes.len() < ch.len_utf8() { return Err("buffer too small for encode_utf8 (E0080)".into()); }
+                    for (byte, &value) in bytes.iter_mut().zip(ch.encode_utf8(&mut [0; 4]).as_bytes()) {
+                        *byte = i128::from(value);
+                    }
+                }
                 Stmt::Expr(e @ Expr::Macro(..), _) if let Some(result) = prog.const_assert_statement(e, |condition| eval(prog, condition, env, None)) => {
                     result?;
                 }

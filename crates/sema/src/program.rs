@@ -879,7 +879,7 @@ impl It {
     pub const U8: It = It { bits: 8, signed: false, ptr: false, character: false };
     pub const U32: It = It { bits: 32, signed: false, ptr: false, character: false };
     pub const I32: It = It { bits: 32, signed: true, ptr: false, character: false };
-    const CHAR: It = It { bits: 32, signed: false, ptr: false, character: true };
+    pub(crate) const CHAR: It = It { bits: 32, signed: false, ptr: false, character: true };
     pub fn of_name(n: &str) -> Option<It> {
         let (bits, signed) = match n {
             "u8" => (8, false),
@@ -16197,7 +16197,15 @@ impl Program {
             }
             Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => {
                 let ci = *self.const_index.get(p.segs[0].name.as_str()).ok_or("unsupported expression in constant")?;
-                let e = crate::parse::parse_expr(&self.consts[ci as usize].expr)?;
+                let definition = &self.consts[ci as usize];
+                let mut e = crate::parse::parse_expr(&definition.expr)?;
+                // The declared length can supply a const generic that is
+                // absent from the arguments of a byte array constructor.
+                if definition.stat.is_none() && matches!(definition.ty, Ty::Array(Ty::U8, _))
+                    && matches!(strip_parens(&e), Expr::Call(..))
+                {
+                    e = crate::ast_consteval::const_array_value(self, &e, definition.ty, depth + 1)?;
+                }
                 Ok((self.const_part(&e, depth + 1, pick)?.0, true))
             }
             x => Ok((pick(x).ok_or("unsupported expression in constant")?, false)),
