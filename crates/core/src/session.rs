@@ -19657,6 +19657,8 @@ fn private_path(
                     b"&" | b"&&" | b"mut" | b"*" | b"const" => j = j.wrapping_sub(1),
                     p if p.len() > 1 && p[0] == b'\'' && p[p.len() - 1] != b'\'' => j = j.wrapping_sub(1),
                     _ if t(j.wrapping_sub(1)) == b"'" => j = j.wrapping_sub(2),
+                    // (the tokens leave a lifetime's `'` out: its name alone, right after one)
+                    _ if is_id(j) && toks[j].1.checked_sub(1).is_some_and(|at| b[at] == b'\'') => j = j.wrapping_sub(1),
                     _ => break,
                 }
             }
