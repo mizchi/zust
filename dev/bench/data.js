@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798341290047,
+  "lastUpdate": 1798341302061,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -636396,6 +636396,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/61e3dea1f479449ff855ca76363999b5734588a8"
         },
         "date": 1798339433953,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "e69c2e928488eb91c97ec508fb8912c2652b2b2b",
+          "message": "Resolve missing impl arguments for generic Deref guards (#2947)",
+          "timestamp": "2026-12-27T11:39:58+09:00",
+          "tree_id": "51a78bcea8ba79a8fafcc3e1098ce6457efb4383",
+          "url": "https://github.com/mizchi/zust/commit/e69c2e928488eb91c97ec508fb8912c2652b2b2b"
+        },
+        "date": 1798341299942,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
