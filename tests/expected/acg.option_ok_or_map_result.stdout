@@ -1,0 +1,5 @@
+Ok("base")
+Ok("owned")
+Err(9)
+Ok("other")
+Err(4)

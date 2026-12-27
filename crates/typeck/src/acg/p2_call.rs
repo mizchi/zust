@@ -3030,6 +3030,15 @@ impl Cx<'_> {
         self.option_map_result_hint(recv, self.prog.base_of(result), **item)
     }
 
+    /// Both conversions from Option preserve the mapped value as
+    /// Result's success type, even when the error comes from a closure.
+    fn option_ok_or_map_hint(&self, recv: &Expr, expected: Option<Ty>) -> Option<Ty> {
+        let Ty::Struct(result) = expected? else { return None };
+        if self.std_struct_name(result) != "Result" { return None; }
+        let [item, _] = self.prog.structs[result as usize].args.as_slice() else { return None };
+        self.option_map_result_hint(recv, *self.prog.struct_index.get("Option")?, *item)
+    }
+
     /// The fallback to Option::unwrap_or also constrains the preceding map's callback result.
     fn option_unwrap_or_map_hint(&self, recv: &Expr, fallback: &Expr) -> Option<Ty> {
         let &option = self.prog.struct_index.get("Option")?;
@@ -7068,6 +7077,7 @@ impl Cx<'_> {
             let map_hint = if self.explicit_trait.is_none() && gargs.is_empty() {
                 match (method, margs.as_slice()) {
                     ("as_ref", []) => self.option_as_ref_receiver_hint(recv, expected),
+                    ("ok_or" | "ok_or_else", [_]) => self.option_ok_or_map_hint(recv, expected),
                     ("unwrap_or", [fallback]) => self.option_unwrap_or_map_hint(recv, fallback),
                     _ => None,
                 }
