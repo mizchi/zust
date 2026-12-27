@@ -1846,6 +1846,29 @@ impl Cx<'_> {
         })
     }
 
+    fn reference_before_unsized_deref(&self, sid: u32, method: &str) -> Option<(u32, bool)> {
+        let prog = self.prog;
+        let key = format!("{}::__ref_{method}", prog.structs[prog.base_of(sid) as usize].name);
+        let first = *prog.index.get(&key)?;
+        let explicit = self.explicit_trait.as_ref().filter(|(m, _)| m == method);
+        for mutable in [false, true] {
+            let rt = Ty::Ref(mutable, intern(Ty::Struct(sid)));
+            let mut fits = std::iter::once(first).chain(prog.overloads.get(&key).into_iter().flatten().copied()).filter(|&id| {
+                let sig = &prog.sigs[id as usize];
+                let Some(tr) = sig.impl_trait.as_deref() else { return false };
+                let tr = tr.split('<').next().unwrap_or(tr).trim();
+                sig.has_self && sig.params.first().copied() == sig.self_ty
+                    && explicit.map_or_else(|| !prog.ref_trait_hidden(tr), |(_, name)| name == tr)
+                    && sig.self_ty.is_some_and(|t| prog.match_ty_exact(t, rt, &mut vec![None; sig.generics.len()]))
+                    && (!prog.tdb.user.contains(tr) || prog.tdb.select_by_self(prog, rt, tr).is_some())
+            });
+            if let Some(id) = fits.next() {
+                return fits.next().is_none().then_some((id, mutable));
+            }
+        }
+        None
+    }
+
     pub(crate) fn self_fits(&self, i: u32, t: Ty) -> bool {
         let sg = &self.prog.sigs[i as usize];
         sg.self_ty.is_none_or(|st| self.prog.match_ty(st, t, &mut vec![None; sg.generics.len().max(1)]) && self.prog.refs_agree(st, t, 0))
@@ -11344,6 +11367,15 @@ impl Cx<'_> {
         if let Ty::Struct(vs) = self.strip_refs(t)
             && self.prog.structs[self.prog.base_of(vs) as usize].name == "Vec"
         {
+            // An autoref to the vector itself precedes deref to a slice.
+            // Keep the original place so the borrow checker sees the loan.
+            if matches!(t, Ty::Struct(_)) && self.vec_fields(vs).is_some()
+                && self.prog.self_method(vs, method).is_none()
+                && self.prog.self_default_method(vs, method).is_none()
+                && let Some((id, mutable)) = self.reference_before_unsized_deref(vs, method)
+            {
+                return self.ref_impl_call(recv, id, 0, Some(mutable), gargs, margs, expected, *msp).map(Some);
+            }
             // A Vec can borrow its slice to call a method on `&[T]`.
             if gargs.is_empty() && self.prog.method(vs, method).is_none() {
                 let name = format!("__slice::__ref_{method}");
