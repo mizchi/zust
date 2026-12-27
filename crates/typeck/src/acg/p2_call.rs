@@ -18602,6 +18602,25 @@ impl Cx<'_> {
                     exp = Some(Ty::Ref(mutable, intern(ty)));
                 }
             }
+            // F: Trait<Arg = A> can fix A before checking an &A argument.
+            // Give a wrapper's shared reference that coercion target before
+            // inferring A from the wrapper itself.
+            if exp.is_none() && let Ty::Ref(false, Ty::Param(parameter)) = pt
+                && sol.get(*parameter as usize).is_some_and(Option::is_none)
+                && sig0.generics.iter().zip(&sol).any(|((_, bs), ty)| ty.is_some() && bs.iter().any(|b| b.contains('=')))
+                && let Some(Ty::Ref(_, Ty::Struct(owner))) = self.peek(a)
+                && self.prog.has_deref(*owner)
+            {
+                let mut inferred = sol.clone();
+                self.solve_assoc_bounds(&sig0, &mut inferred);
+                if let Some(target) = inferred[*parameter as usize]
+                    && !self.prog.has_param(target) && !has_hole(self.prog, target)
+                    && self.deref_target(*owner) == Some(target)
+                {
+                    sol[*parameter as usize] = Some(target);
+                    exp = Some(Ty::Ref(false, intern(target)));
+                }
+            }
             if exp.is_none() && let Ty::Param(parameter) = pt
                 && let Some(ty) = self.nominal_argument_type_from_bounds(a, &sig0, &sol, parameter, result_hint)
             {
