@@ -153,11 +153,33 @@ fn write_delta(out: &mut Vec<u8>, old: &[u8], new: &[u8]) {
     out[mark] = runs + 1;
 }
 
+// The scalar memcmp in musl walks long runs of identical instructions
+// byte by byte. Compare full blocks for equality first, keeping the same
+// lexicographic order within the first differing block and the tail.
+fn compare_payloads(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let length = a.len().cmp(&b.len());
+    if !length.is_eq() {
+        return length;
+    }
+    if cfg!(target_env = "musl") {
+        let (left, tail_a) = a.as_chunks::<16>();
+        let (right, tail_b) = b.as_chunks::<16>();
+        for (x, y) in left.iter().zip(right) {
+            if x != y {
+                return x.cmp(y);
+            }
+        }
+        tail_a.cmp(tail_b)
+    } else {
+        a.cmp(b)
+    }
+}
+
 fn pack(entries: &mut [(Key, &[u8])], size: usize) -> Vec<u8> {
     // A delta is relative to the preceding entry. Group equal-sized
     // blobs by common prefix too, so interleaved instantiations of the
     // same length do not pay for an unrelated body at every step.
-    entries.sort_unstable_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| a.1.cmp(b.1)));
+    entries.sort_unstable_by(|a, b| compare_payloads(a.1, b.1));
     let mut out = Vec::with_capacity(size / 4);
     out.extend_from_slice(PACKED);
     out.extend_from_slice(&(size as u64).to_le_bytes());
@@ -876,7 +898,7 @@ fn decode_blob_with(d: &[u8], prog: &Program, insts: &Mutex<Insts>, get: impl Fn
 
 #[cfg(test)]
 mod save_tests {
-    use super::{BuildCache, FxMap, Key, PACKED, Rd, put_uv, unpack};
+    use super::{BuildCache, FxMap, Key, PACKED, Rd, compare_payloads, put_uv, unpack};
 
     #[test]
     fn runtime_names_and_literal_names_round_trip() {
@@ -948,6 +970,24 @@ mod save_tests {
             assert_eq!(BuildCache::open(&path).len(), 0);
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn payload_order_matches_length_then_bytes() {
+        for len in [0, 1, 15, 16, 17, 31, 32, 33, 128, 319] {
+            let a = vec![127; len];
+            let mut b = a.clone();
+            assert!(compare_payloads(&a, &b).is_eq());
+            for i in 0..len {
+                b[i] = if i % 2 == 0 { 0 } else { 255 };
+                assert_eq!(compare_payloads(&a, &b), a.cmp(&b));
+                b[i] = a[i];
+            }
+            b.push(0);
+            b[0] = 0;
+            assert!(compare_payloads(&a, &b).is_lt());
+            assert!(compare_payloads(&b, &a).is_gt());
+        }
     }
 
     #[test]
