@@ -1458,6 +1458,9 @@ pub struct CrateCtx {
     pub env: Vec<(String, String)>,
     /// Whether this workspace crate is built as a test harness.
     pub test_harness: bool,
+    /// The current crate and every dependency contributing source to
+    /// this analysis have --cap-lints allow.
+    all_lints_capped: bool,
     /// The crate's own text as written (as loaded: its `cfg`s evaluated, a library's in its `pub mod name { .. }`),
     /// where the expansion of its dependencies' macros, done before its analysis, changed it: the text checks of the
     /// lints rustc runs on the code as written (unused_parens, unused_imports) read it, not what an expansion made,
@@ -4504,7 +4507,14 @@ impl Session {
         // Keep the two parts separate: a literal containing "#[" in the crate
         // must never search all appended interfaces for a closing bracket.
         let (own0, deps0) = lint_source_parts(own_src0, own_lines);
-        let denials = if has_attrs { indexed_denials(own0, deps0) } else { Some(vec![]) };
+        // In a wholly capped graph even a deny in a doc example or an
+        // unmatched "#[" in a literal cannot enable a lint. In a mixed
+        // graph keep the scope tables for uncapped dependencies.
+        let denials = if has_attrs && !self.ctx.all_lints_capped {
+            indexed_denials(own0, deps0)
+        } else {
+            Some(vec![])
+        };
         let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
         let attrs_deny = denials.as_ref().is_none_or(|attrs| !attrs.is_empty());
         let denies_any = |relevant: &dyn Fn(&str) -> bool| {

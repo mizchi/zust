@@ -5445,6 +5445,7 @@ impl Session {
             cfgs: c.cfgs.clone(),
             env: c.env.clone(),
             test_harness: c.test,
+            all_lints_capped: c.cap_lints && deps.iter().all(|&j| crates[j].cap_lints),
             // (only on the lines of the expanded text: an expansion keeps a call's lines)
             written: self.ws_written.get(i).cloned().flatten().filter(|w| n_lines(w) == own_lines - 1),
             editable_deps: deps.iter().enumerate().filter_map(|(k, &j)| {
@@ -7287,7 +7288,9 @@ impl Session {
             for i in (0..crates.len()).filter(|&i| compiled[i]) {
                 let Some((own, _)) = own_v[i].as_mut() else { continue };
                 if crates[i].cap_lints {
-                    if let Some(capped) = super::cap_lint_levels(own) {
+                    // Keep the rewritten source for an uncapped downstream
+                    // crate, but avoid walking every byte without a lint level.
+                    if may_deny_lint(own) && let Some(capped) = super::cap_lint_levels(own) {
                         *own = capped;
                     }
                 } else if let Some((text, _)) = &loaded[i]
