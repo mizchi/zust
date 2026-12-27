@@ -25011,3 +25011,101 @@ fn main() {
         assert!(errors.len() == 1 && errors[0].line == line && errors[0].msg.contains(&format!("no method named `{method}`")), "{bad}\n{errors:?}");
     }
 }
+
+/// A loop over a range that is no literal of the `for` (`let r = 0..3; for i in r`, `for i in &mut r`, `for i in
+/// r.clone()`, a parameter's `r: Range<i32>`, a field's, a function's result, `'a'..='e'`, `(0..n).rev()` bound
+/// first) and `r.clone().count()`: the loop goes by the range's next, std's Iterator, which the prelude has only with
+/// the iterators; so do a clone of a map or a VecDeque, `for (k, v) in m.clone()`. A loop over `&r` is rustc's E0277
+#[test]
+fn loops_over_range_values() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-range-loops-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"fn main() {
+    let r = 0..3;
+    for i in r { print!("{} ", i); }
+    println!();
+}
+"#, "0 1 2 \n"),
+        (r#"fn main() {
+    let r = 0..3; let n = r.clone().count(); for i in r { print!("{}", i); } println!(" {}", n);
+}
+"#, "012 3\n"),
+        (r#"fn main() {
+    let mut r = 0..6;
+    for i in &mut r { if i == 2 { break; } print!("{} ", i); }
+    println!("{:?}", r);
+}
+"#, "0 1 3..6\n"),
+        (r#"fn main() {
+    let r = 1..=4;
+    let mut s = 0;
+    for i in r.clone() { s += i; }
+    println!("{} {:?}", s, r);
+}
+"#, "10 1..=4\n"),
+        (r#"fn main() {
+    let r = 2..5u8;
+    let c = r.clone().count();
+    let m = r.clone().max();
+    for (k, i) in r.enumerate() { print!("{}:{} ", k, i); }
+    println!("{} {:?}", c, m);
+}
+"#, "0:2 1:3 2:4 3 Some(4)\n"),
+        (r#"use std::ops::Range;
+fn sum(r: Range<i32>) -> i32 { let mut s = 0; for i in r { s += i; } s }
+fn main() { println!("{}", sum(1..4)); }
+"#, "6\n"),
+        (r#"struct S { r: std::ops::Range<usize> }
+fn main() { let s = S { r: 0..3 }; for i in s.r { print!("{}", i); } println!(); }
+"#, "012\n"),
+        (r#"fn main() { let n = 5; let r = (0..n).rev(); for i in r { print!("{}", i); } println!(); }
+"#, "43210\n"),
+        (r#"fn main() { let r = 'a'..='e'; for c in r { print!("{}", c); } println!(); }
+"#, "abcde\n"),
+        (r#"fn main() { let r = 0..3; let t = r.clone(); for i in t { print!("{}", i); } println!(" {:?}", r); }
+"#, "012 0..3\n"),
+        (r#"use std::collections::HashMap;
+fn main() { let mut m = HashMap::new(); m.insert(1, 2); let mut s = 0; for (k, v) in m.clone() { s += k + v; } println!("{} {}", s, m.len()); }
+"#, "3 1\n"),
+        (r#"use std::collections::VecDeque;
+fn main() { let mut d = VecDeque::new(); d.push_back(3); for x in d.clone() { print!("{}", x); } println!(" {}", d.len()); }
+"#, "3 1\n"),
+        (r#"struct S { r: std::ops::RangeInclusive<u8> }
+fn main() { let s = S { r: 1..=3 }; for i in s.r.clone() { print!("{}", i); } println!(" {:?}", s.r); }
+"#, "123 1..=3\n"),
+        (r#"use std::ops::Range;
+fn f(r: &mut Range<usize>) -> usize { let mut s = 0; for i in r { if i > 2 { break; } s += i; } s }
+fn main() { let mut r = 0..10; println!("{} {:?}", f(&mut r), r); }
+"#, "3 4..10\n"),
+        (r#"use std::ops::Range;
+fn rng() -> Range<usize> { 0..3 }
+fn main() { for i in rng() { print!("{}", i); } println!(); }
+"#, "012\n"),
+        (r#"use std::ops::RangeInclusive;
+fn total(r: RangeInclusive<u32>) -> u32 { r.sum() }
+fn main() { println!("{}", total(1..=4)); }
+"#, "10\n"),
+        (r#"fn main() { let r = 0..3; let s = r; for i in s { print!("{}", i); } println!(); }
+"#, "012\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("l{i}.rs")), dir.join(format!("l{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    for (bad, line, msg) in [
+        ("fn main() {\n    let r = 0..3;\n    for i in &r { print!(\"{}\", i); }\n}\n", 3, "`&Range<i32>` is not an iterator"),
+        ("fn main() {\n    let r = 0..3;\n    for i in r { print!(\"{}\", i); }\n    for i in r { print!(\"{}\", i); }\n}\n", 4, "use of moved value: `r`"),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == line && errors[0].msg.contains(msg), "{bad}\n{errors:?}");
+    }
+}

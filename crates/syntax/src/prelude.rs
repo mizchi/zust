@@ -44,12 +44,14 @@ fn items() -> &'static [(PItem, Option<&'static str>, bool)] {
 }
 
 /// Whether a `for` loop iterates a place by value, `for (k, v) in dict {` / `for x in self.items {`: an expression
-/// of identifiers and fields only (not a call, a reference, a range or a block). By each `{` (a memchr) and the text
-/// before it, read backwards: a search for `for ` would read the whole source
+/// of identifiers and fields only (not a call, a reference, a range or a block), or its clone, `for x in d.clone() {`.
+/// By each `{` (a memchr) and the text before it, read backwards: a search for `for ` would read the whole source
 fn for_over_place(src: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
     for (brace, _) in src.match_indices('{') {
         let before = src[..brace].trim_end();
+        let before = before.strip_suffix("()").map(str::trim_end).and_then(|b| b.strip_suffix("clone")).map(str::trim_end)
+            .and_then(|b| b.strip_suffix('.')).map_or(before, str::trim_end);
         // (by bytes, a non-ASCII one as part of a word (`café`): the place then starts after an ASCII byte, on a
         // char boundary, also after a comment's `// café`)
         let at = before.bytes().rposition(|c| !(c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c >= 0x80)).map_or(0, |p| p + 1);
@@ -71,16 +73,21 @@ fn for_over_place(src: &str) -> bool {
 
 #[test]
 fn iterator_values_and_direct_slice_loops() {
-    for code in ["xs.iter();", "consume(xs.iter_mut())", "let it = xs.iter().enumerate();", "xs . iter ( ) . map(f)"] {
+    for code in ["xs.iter();", "consume(xs.iter_mut())", "let it = xs.iter().enumerate();", "xs . iter ( ) . map(f)",
+        "let r = (0..n).rev();", "let r = 0..n; for i in r {}", "let mut r = 0..n; for i in &mut r {}", "let r = 0..n; for i in &r {}",
+        "let r = 0..n; let c = r.clone().count();", "let r = 'a'..='e'; for c in r {}", "let r = 0..n; let s = r.clone(); for i in s {}"] {
         assert!(iter_chain(code), "{code}");
     }
-    for code in ["for x in xs.iter() {}", "for (i, x) in xs.iter_mut().enumerate() {}", "let r = (0..n);", "writer();"] {
+    for code in ["for x in xs.iter() {}", "for (i, x) in xs.iter_mut().enumerate() {}", "let r = (0..n);", "writer();",
+        "for i in (0..n).rev() {}", "let r = 0..n; let k = r.clone().len(); let s = r.start;", "let r = 0..n; for i in 0..r.end {}"] {
         assert!(!iter_chain(code), "{code}");
     }
 }
 
 /// Whether a call that makes an iterator (`.iter()` / `.into_iter()` / `(a..b)`) is followed by a method
-/// other than `rev` / `enumerate` / `copied` / `cloned` (which `for` handles directly), as in `v.iter().map(..)`
+/// other than `rev` / `enumerate` / `copied` / `cloned` (which `for` handles directly), as in `v.iter().map(..)`, or
+/// one of those is outside a `for` head (`let r = (0..n).rev();`); or a variable bound to a range is used as an
+/// iterator (let_range_calls)
 fn iter_chain(src: &str) -> bool {
     let b = src.as_bytes();
     let mut found = vec![];
@@ -184,12 +191,14 @@ fn iter_chain(src: &str) -> bool {
     }
     for (mut j, slice_method) in found {
         // Walk the chain of `.name(..)`
+        // (a range's adapter outside a `for` head is a value, `let r = (0..n).rev();`, which no loop lowers)
+        let mut adapted = false;
         loop {
             while j < b.len() && b[j].is_ascii_whitespace() {
                 j += 1;
             }
             if j >= b.len() || b[j] != b'.' {
-                if slice_method && b.get(j) != Some(&b'{') {
+                if (slice_method || adapted) && b.get(j) != Some(&b'{') {
                     return true;
                 }
                 break;
@@ -206,6 +215,7 @@ fn iter_chain(src: &str) -> bool {
             if !matches!(name, "rev" | "enumerate" | "copied" | "cloned") {
                 return !name.is_empty();
             }
+            adapted = true;
             // Skip the argument parentheses
             j = e;
             while j < b.len() && b[j].is_ascii_whitespace() {
@@ -3538,15 +3548,32 @@ fn let_range_names(src: &str) -> Vec<&str> {
         while init.starts_with('(') && init.ends_with(')') && open_paren_of(init.as_bytes(), init.len() - 1) == Some(0) {
             init = init[1..init.len() - 1].trim();
         }
-        if top_level_range(init) {
+        // (or of chars, `'a'..='z'`, or one bound before or its clone, `let s = r;`, `let t = r.clone();`)
+        let clone_of = init.strip_suffix("()").map(str::trim_end).and_then(|x| x.strip_suffix("clone")).map(str::trim_end)
+            .and_then(|x| x.strip_suffix('.')).map_or(init, str::trim_end);
+        if top_level_range(init) || char_range(init) || bound.contains(&clone_of) {
             bound.push(name);
         }
     }
     bound
 }
 
+/// Whether s is a range of char literals, `'a'..'z'` / `'a'..='z'`
+fn char_range(s: &str) -> bool {
+    // (a char literal's length: `'a'`, `'\n'`, `'\u{41}'`, `'é'`)
+    let lit = |s: &str| {
+        let r = s.strip_prefix('\'')?;
+        let n = if r.starts_with('\\') { r.find('\'')? } else { r.chars().next()?.len_utf8() };
+        r[n..].starts_with('\'').then_some(n + 2)
+    };
+    let Some(a) = lit(s) else { return false };
+    let Some(r) = s[a..].trim_start().strip_prefix("..") else { return false };
+    let r = r.strip_prefix('=').unwrap_or(r).trim_start();
+    lit(r) == Some(r.len())
+}
+
 /// Whether src calls a method other than a range's own on a variable a `let` binds to a range (`let mut r = 0..n;
-/// r.next()`), one of Iterator's
+/// r.next()`, `r.clone().count()`), one of Iterator's, or loops over one (`for i in r`, `for i in &mut r`)
 fn let_range_calls(src: &str) -> bool {
     let b = src.as_bytes();
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
@@ -3556,10 +3583,27 @@ fn let_range_calls(src: &str) -> bool {
             if at > 0 && (ident(b[at - 1]) || b[at - 1] == b'.') || b.get(end).is_some_and(|&c| ident(c)) {
                 return false;
             }
-            let Some(m) = src[end..].trim_start().strip_prefix('.').map(str::trim_start) else { return false };
-            let m = &m[..m.bytes().take_while(|&c| ident(c)).count()];
-            !m.is_empty() && !m.starts_with(|c: char| c.is_ascii_digit())
-                && !matches!(m, "start" | "end" | "contains" | "is_empty" | "len" | "clone" | "start_bound" | "end_bound")
+            // (a for loop's: `in r`, `in &mut r`, by the range's next; or `in &r`, which is none, rustc's E0277)
+            let before = src[..at].trim_end();
+            let before = before.strip_suffix("mut").filter(|p| p.ends_with(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+                .map_or(before, str::trim_end);
+            let before = before.strip_suffix('&').map_or(before, str::trim_end);
+            if before.strip_suffix("in").is_some_and(|p| !p.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')) {
+                return true;
+            }
+            let mut rest = &src[end..];
+            loop {
+                let Some(m) = rest.trim_start().strip_prefix('.').map(str::trim_start) else { return false };
+                let n = m.bytes().take_while(|&c| ident(c)).count();
+                let (m, after) = m.split_at(n);
+                // (past a clone, `r.clone().count()`)
+                if m == "clone" && let Some(after) = after.trim_start().strip_prefix("()") {
+                    rest = after;
+                    continue;
+                }
+                return !m.is_empty() && !m.starts_with(|c: char| c.is_ascii_digit())
+                    && !matches!(m, "start" | "end" | "contains" | "is_empty" | "len" | "clone" | "start_bound" | "end_bound");
+            }
         })
     })
 }
@@ -6335,6 +6379,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         }
         if need.contains("HashMap") || need.contains("BTreeMap") { need.insert("__extend_pair_refs"); }
     }
+    // (`for i in r` of a parameter, a field or a function's result whose type `Range<..>` the program writes, `fn f(r:
+    // Range<usize>)`, or of its clone: the loop goes by the range's next, std's Iterator, as a literal's `for i in 0..n`
+    // does not)
+    let chain = chain || (written.contains("Range") || written.contains("RangeInclusive")) && sc.has("for");
     // (with an adapter chain, the next of its source (Range and so on) is needed too)
     if chain {
         need.insert("next");
@@ -6432,7 +6480,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         // (a slice iterator's type named: `xs: &mut std::slice::Iter<'a, T>`, iterated with no `iter()` of its own)
         || ["Iter", "IterMut"].iter().any(|n| need.contains(n))
         // (or another iterator's, with an adapter called on it: `fn f(it: &mut IntoIter<u8>) { it.take_while(..) }`)
-        || (["IntoIter", "Chars", "CharIndices", "Peekable"].iter().any(|n| need.contains(n)) || sc.has_text("Range<"))
+        || (["IntoIter", "Chars", "CharIndices", "Peekable"].iter().any(|n| need.contains(n)) || sc.has_text("Range<") || sc.has_text("RangeInclusive<"))
             && ITER_NAMES.iter().any(|n| *n != "Iterator" && need.contains(n))
         // (and that one, whose `iter.into_iter()` of a `&[T]` is the slice's Iter; or `I::IntoIter: ExactSizeIterator`)
         || into_iter_bound
