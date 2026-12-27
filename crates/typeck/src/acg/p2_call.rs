@@ -7896,6 +7896,13 @@ impl Cx<'_> {
                     {
                         return false;
                     }
+                    // A default method's own signature may have no callable
+                    // bounds. Its blanket impl still constrains the closure.
+                    if let Some(tr) = sig.trait_of.as_deref()
+                        && prog.tdb.callable_inputs_mismatch(prog, receiver, tr)
+                    {
+                        return false;
+                    }
                     let Some(Ty::Param(g)) = sig.self_ty else { return true };
                     let mut sol = vec![None; sig.generics.len()];
                     sol[g as usize] = Some(receiver);
