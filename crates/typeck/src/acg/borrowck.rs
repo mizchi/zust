@@ -6650,7 +6650,9 @@ impl Cx<'_> {
                     && self.prog.item_of.get(id as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from),
             }
             && matches!(sig.params.as_slice(), [Ty::Ref(false, Ty::Struct(s))] if s == sid)
-            && matches!(sig.ret, Ty::Ref(false, _))
+            && (matches!(sig.ret, Ty::Ref(false, _))
+                || sig.impl_trait.is_none() && matches!(sig.ret, Ty::Struct(_))
+                    && sig.ret_from & crate::types::OPAQUE_FROM == 0)
             && let Some(regions) = sig.regions.as_deref()
             && let [input, output] = regions.slots.as_slice()
             && input.first() == Some(&crate::types::R_ELIDED)
@@ -6662,7 +6664,7 @@ impl Cx<'_> {
         let (Expr::MethodCall(_, name, generics, args, _), Ty::Struct(sid)) = (call, receiver) else { return false };
         // (a trait's method of the name that takes `&self` / `&mut self` comes after an inherent `&self` one, which the
         // receiver's type must have (below): bitflags' `Flags::contains` beside its types' own `contains`)
-        if !generics.is_empty() || self.prog.user_trait_methods(name).iter().any(|(_, by_ref)| by_ref.is_none()) {
+        if self.prog.user_trait_methods(name).iter().any(|(_, by_ref)| by_ref.is_none()) {
             return false;
         }
         // An inherent method taking a Copy receiver by value may return
@@ -6671,12 +6673,14 @@ impl Cx<'_> {
         if keep_held && let Some(id) = self.prog.self_method_of(sid, name)
             && !self.prog.overloads.contains_key(&self.prog.names[id as usize])
             && let sig = &self.prog.sigs[id as usize]
-            && sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none() && !sig.is_generic()
+            && sig.has_self && sig.impl_trait.is_none() && sig.trait_of.is_none()
+            && (generics.is_empty() && !sig.is_generic() || args.is_empty() && sig.is_generic())
             && sig.params.len() == args.len() + 1 && sig.params[0] == receiver
             && is_proven_copy(self.prog, receiver)
         {
             return true;
         }
+        if !generics.is_empty() { return false; }
         // A derived clone carries references held in the captured value,
         // independently of the borrow used to invoke Clone::clone. Keep the
         // captured local as a source via confined_as when it holds references.

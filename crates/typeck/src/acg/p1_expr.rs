@@ -6515,6 +6515,20 @@ impl Cx<'_> {
                                     self.bk.confined_as.insert(ln, lo.place.local);
                                     continue;
                                 }
+                                // A method on a copied field may give back references
+                                // from that field without borrowing the field's slot.
+                                if !lo.mutable && !fs.is_empty() && matches!(l.ty, Ty::Ref(..))
+                                    && let Some(ty) = place
+                                    && borrowck::is_proven_copy(self.prog, ty)
+                                    && crate::ast_closure::capture_uses_only(c, &name, &fs, false, &|call, mode| {
+                                        matches!(mode, crate::ast_closure::CaptureBorrow::Receiver)
+                                            && self.bk_short_shared_receiver(call, ty, true)
+                                    })
+                                {
+                                    self.bk.confined.insert(ln, sid);
+                                    self.bk.confined_as.insert(ln, lo.place.local);
+                                    continue;
+                                }
                                 if place.is_some_and(|place| crate::ast_closure::capture_discarded_calls_only(c, &name, &fs, &|call| self.bk_receiver_apart(call, place, fs.len()))) {
                                     self.bk.confined.insert(ln, sid);
                                     continue;
