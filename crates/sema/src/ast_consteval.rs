@@ -200,10 +200,11 @@ fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) ->
         _ => return None,
     };
     let signature = &prog.sigs[id as usize];
-    if (!signature.is_generic() && !callback) || !signature.has_body || signature.is_extern || signature.is_unsafe
+    if (!signature.is_generic() && !callback) || !signature.has_body || signature.is_extern
+        || (signature.pointer_is_unsafe() && !expected.is_unsafe)
+        || signature.foreign_abi != expected.foreign_abi || expected.variadic
         || signature.variadic || signature.trait_of.is_some()
         || signature.params.len() != expected.params.len()
-        || signature.generics.iter().any(|(_, bounds)| bounds.iter().any(|bound| bound != "?Sized"))
         || signature.regions.as_deref().is_some_and(|regions| !regions.ty_outlives.is_empty())
     {
         return None;
@@ -222,7 +223,13 @@ fn function_instance(prog: &Program, e: &Expr, expected: &crate::types::FnTy) ->
         return None;
     }
     let arguments: Vec<_> = substitutions.into_iter().collect::<Option<_>>()?;
+    // A static table can select a generic function from the expected
+    // pointer type. Check its bounds on the resulting concrete arguments.
     if arguments.iter().any(|&arg| prog.has_param(arg))
+        || signature.generics.iter().zip(&arguments).any(|((_, bounds), &arg)| {
+            bounds.iter().any(|bound| bound != "?Sized" && (!prog.user_traits.contains(bound.as_str())
+                || prog.tdb.holds_exact(prog, arg, bound) != crate::traits::Ans::Yes))
+        })
         || !signature.params.iter().zip(&expected.params).all(|(&a, &b)| prog.subst(a, &arguments) == b)
         || prog.subst(signature.ret, &arguments) != expected.ret
     {
