@@ -5579,6 +5579,23 @@ impl<'p> Solver<'p> {
         self.collect_item_into(item, r)
     }
 
+    /// Element expected by a standard collection, also inside Option/Result.
+    /// A map takes a (key, value) pair. Its hasher is not part of the element.
+    fn collected_element(&mut self, base: u32, args: &[u32]) -> Option<u32> {
+        let name = self.prog.structs[base as usize].name.as_str();
+        if !self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from) {
+            return None;
+        }
+        match (crate::prelude::unrenamed(name), args.len()) {
+            ("BTreeMap" | "HashMap", 2) | ("HashMap", 3) => {
+                Some(self.adt(self.prog.tuple_base(2), args[..2].to_vec()))
+            }
+            ("Rc" | "Arc", 1) => self.slice_element_var(args[0]),
+            ("Vec" | "HashSet" | "BTreeSet" | "BinaryHeap" | "VecDeque" | "LinkedList", 1) | ("HashSet", 2) => Some(args[0]),
+            _ => None,
+        }
+    }
+
     /// collect_into with the item's variable
     fn collect_item_into(&mut self, item: u32, r: u32) -> bool {
         let root = self.find(r);
@@ -5648,8 +5665,8 @@ impl<'p> Solver<'p> {
             _ => return false,
         };
         let name = self.prog.structs[b as usize].name.clone();
-        if matches!(name.as_str(), "Vec" | "BinaryHeap") && vars.len() == 1 {
-            self.unify(item, vars[0]);
+        if let Some(element) = self.collected_element(b, &vars) {
+            self.unify(item, element);
         } else if matches!(name.as_str(), "Option" | "Result") && !vars.is_empty() {
             // Option and Result wrap the element of the inner collection,
             // including a boxed slice collected by a fallible iterator.
@@ -5657,11 +5674,14 @@ impl<'p> Solver<'p> {
             let inner = match self.shape[r0 as usize] {
                 Some(Shape::Bx(slice)) => self.slice_element_var(slice),
                 Some(Shape::Known(Ty::Box(Ty::Slice(element)))) => Some(self.known(**element)),
-                Some(Shape::Adt(ib, st, l)) if self.prog.structs[ib as usize].name == "Vec" => {
-                    self.adt_vars_of(st, l).first().copied()
+                Some(Shape::Adt(ib, st, l)) => {
+                    let args = self.adt_vars_of(st, l);
+                    self.collected_element(ib, &args)
                 }
-                Some(Shape::Known(Ty::Struct(s))) if self.prog.structs[self.prog.base_of(s) as usize].name == "Vec" => {
-                    self.prog.structs[s as usize].args.first().copied().map(|a| self.known(a))
+                Some(Shape::Known(Ty::Struct(s))) => {
+                    let args = self.prog.structs[s as usize].args.clone();
+                    let vars = args.into_iter().map(|a| self.known(a)).collect::<Vec<_>>();
+                    self.collected_element(self.prog.base_of(s), &vars)
                 }
                 _ => None,
             };
@@ -5670,28 +5690,9 @@ impl<'p> Solver<'p> {
             a.extend(vars[1..].iter().copied());
             let it = self.adt(b, a);
             self.unify(item, it);
-        // (a map's or a set's hasher, the S after its keys and values, is not the item's)
-        } else if name == "HashMap" && matches!(vars.len(), 2 | 3) {
-            let tb = self.prog.tuple_base(2);
-            let t = self.adt(tb, vec![vars[0], vars[1]]);
-            self.unify(item, t);
         } else if self.prog.struct_item.get(b as usize).is_some_and(|&i| i >= self.prog.prelude_from) {
-            // (std's other collections, whose `FromIterator` is of their own element as well: a literal in the
-            // iterator is of the element's type, `(1..4).collect::<BTreeSet<u8>>()`. Not a program's type of the name,
-            // whose impls are its own)
-            match (crate::prelude::unrenamed(&name), vars.len()) {
-                ("HashSet" | "BTreeSet" | "VecDeque" | "LinkedList", 1) | ("HashSet", 2) => self.unify(item, vars[0]),
-                ("Rc" | "Arc", 1) => {
-                    let Some(element) = self.slice_element_var(vars[0]) else { return false };
-                    self.unify(item, element);
-                }
-                ("BTreeMap", 2) => {
-                    let tb = self.prog.tuple_base(2);
-                    let t = self.adt(tb, vec![vars[0], vars[1]]);
-                    self.unify(item, t);
-                }
-                _ => {}
-            }
+            // Leave unsupported standard collections to the remaining obligations.
+            return !matches!(crate::prelude::unrenamed(&name), "Rc" | "Arc");
         } else if !self.known_in_full(r, 0) && let Some(impls) = self.prog.impl_targs.get("FromIterator") {
             // A single impl like FromIterator<T> for Container<T> links
             // the element even when neither side has a concrete type yet.
