@@ -29,8 +29,17 @@ impl<Q: Eq + ?Sized, K: Borrow<Q> + ?Sized> Equivalent<K> for Q {
 fn contains<Q: Equivalent<String> + ?Sized>(key: &Q, value: &String) -> bool {
     key.equivalent(value)
 }
+fn compare<'a, Q: Equivalent<String> + ?Sized>(
+    key: &'a Q,
+    values: &'a [String],
+) -> impl Fn(usize) -> bool + 'a {
+    move |index| Q::equivalent(key, &values[index])
+}
 fn main() {
     let name = String::from("abc");
     let key: &dyn Key = &name;
     println!("{}", contains(key, &name));
+    let items = [String::from("other"), name.clone()];
+    let matches = compare(key, &items);
+    println!("{} {}", matches(0), matches(1));
 }
