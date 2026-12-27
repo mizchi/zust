@@ -5025,7 +5025,9 @@ impl Session {
         if memchr::memmem::find(src0.as_bytes(), b"type_name").is_some() {
             let stem = self.ctx.map.inputs.first().and_then(|path| path.file_stem()).and_then(|name| name.to_str());
             reflection_paths(&mut prog, &src, &items[..user], &sums[..user], &marks);
-            prog.type_name_crate = Some(crate::macros::crate_name_attribute(src0).map(str::to_owned)
+            // A dependency can have its own #![crate_name]. Its appended
+            // interface must not rename the local types or their cache keys.
+            prog.type_name_crate = Some(crate::macros::crate_name_attribute(own0).map(str::to_owned)
                 .unwrap_or_else(|| stem.unwrap_or("rust_out").replace('-', "_")));
         }
         if prog.panic_handler.is_some() && !self.ctx.map.files.is_empty() {
