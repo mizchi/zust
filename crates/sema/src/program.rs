@@ -2088,6 +2088,10 @@ pub struct Program {
     /// Methods yielding an opaque iterator whose item borrows from a
     /// lifetime of the receiver type, independent of the call's autoref.
     pub iterator_item_from_self: crate::fxhash::FxSet<u32>,
+    /// The names of the methods taking self that the program's traits implemented for a number, a str, a slice or an
+    /// array (prim_impls, slice_impls), or by a blanket impl, declare, with a mask of them (name_bit), made the first
+    /// time prim_trait_method_named asks: most method calls name none
+    pub prim_trait_names: std::sync::OnceLock<(FxSet<String>, u64)>,
 }
 
 /// A definition's member names in the order its text writes them (SrcItem::shape's): a struct's or union's fields;
@@ -4715,7 +4719,12 @@ impl Program {
         const NAMES_PER_SCOPE: usize = 63;
         let (names, chunks) = self.struct_trait_scopes.get_or_init(|| {
             let declared: FxSet<&str> = self.user_traits.iter().map(|tr| trait_short_name(tr)).collect();
+            // (and those implemented for a primitive, a str or a slice, or by a blanket impl, for
+            // prim_trait_out_of_scope's call on a number, a str or a slice)
             let mut names: Vec<String> = self.impls.iter().map(|(_, tr)| trait_short_name(tr))
+                .chain(self.prim_impls.iter().map(|(_, tr)| trait_short_name(tr)))
+                .chain(self.slice_impls.iter().map(|s| trait_short_name(&s.1)))
+                .chain(self.blanket_traits.iter().map(|tr| trait_short_name(tr)))
                 .filter(|tr| declared.contains(tr)).map(str::to_string).collect();
             names.sort_unstable();
             names.dedup();
@@ -5611,6 +5620,7 @@ impl Program {
             opaque_ref_captures: Default::default(),
             opaque_shown: Default::default(),
             iterator_item_from_self: Default::default(),
+            prim_trait_names: Default::default(),
             fn_where_hr: Default::default(),
             fn_ref_eq_hr: Default::default(),
             peq: vec![],
@@ -13380,7 +13390,7 @@ impl Program {
     }
 
     /// Whether some primitive has a method m of its own (builtin_static) or of the prelude's inherent impls
-    fn builtin_named(&self, m: &str) -> bool {
+    pub fn builtin_named(&self, m: &str) -> bool {
         if m == "try_into" && self.edition < 2021 && !self.use_names.contains("TryInto") {
             return true;
         }
@@ -14605,6 +14615,27 @@ impl Program {
             return None;
         }
         self.earlier_step_default_of(sid, name, inherent, wrap, names)
+    }
+
+    /// Whether a trait of the program's implemented for a number, a str, a slice or an array, or by a blanket impl,
+    /// declares a method of the name taking self (prim_trait_names), for the method calls whose receiver is one of those
+    /// that the trait may not be in scope at (Cx::prim_trait_out_of_scope)
+    pub fn prim_trait_method_named(&self, name: &str) -> bool {
+        let (names, mask) = self.prim_trait_names.get_or_init(|| {
+            let traits: FxSet<&str> = self.prim_impls.iter().map(|(_, tr)| tr.as_str())
+                .chain(self.slice_impls.iter().map(|s| s.1.as_str()))
+                .chain(self.blanket_traits.iter().map(String::as_str))
+                .map(|tr| tr.split('<').next().unwrap_or(tr).trim())
+                .filter(|tr| self.tdb.user.contains(*tr))
+                .collect();
+            let names: FxSet<String> = traits.iter().filter_map(|tr| self.traits.get(*tr)).flatten().copied()
+                .filter(|&d| self.sigs[d as usize].has_self)
+                .filter_map(|d| self.names[d as usize].path_tail().map(|n| n.split('#').next().unwrap_or(n).to_string()))
+                .collect();
+            let mask = names.iter().fold(0, |m, n| m | Self::name_bit(n));
+            (names, mask)
+        });
+        mask & Self::name_bit(name) != 0 && names.contains(name)
     }
 
     /// A bit of a method's name by its length and first byte, for a mask of names (user_default_names)

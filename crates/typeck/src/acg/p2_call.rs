@@ -1879,6 +1879,108 @@ impl Cx<'_> {
             .any(|c| prog.sigs[c as usize].impl_trait.is_none() && prog.sigs[c as usize].trait_of.is_none())
     }
 
+    /// The E0599 of `recv.m(..)` whose receiver, of type receiver, is a number, a bool, a char, a str, a slice or an
+    /// array under its references (or a String, a Vec or a Box of one, which derefs to it), where the method the
+    /// program gives the type is of a trait of the program's that the module of the item being compiled surely does
+    /// not have in scope (struct_trait_hidden), and no other trait declares a method of the name: rustc's probe passes
+    /// over the trait (`3u8.hello()` in a module that imports no `Hello`; an unsuffixed literal's is E0689). Not for a
+    /// name a primitive has a method of (prim_probe's), nor inside an impl or a default method of the trait or of one
+    /// that has it as a supertrait, nor where a bound of the fn names it
+    #[cold]
+    #[inline(never)]
+    fn prim_trait_out_of_scope(&self, recv: &Expr, receiver: Ty, method: &str) -> Option<String> {
+        use crate::program::trait_short_name;
+        let prog = self.prog;
+        let prim = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Slice(_) | Ty::Array(..));
+        // (a String, a Vec or a Box with no method of the name of its own: what it derefs to, the probe's next step)
+        let outer = self.strip_refs(receiver);
+        let base = match outer {
+            Ty::Struct(sid) if prog.is_prelude_struct(sid) && prog.self_method(sid, method).is_none()
+                && prog.self_default_method(sid, method).is_none() =>
+            {
+                match (self.std_struct_name(sid), prog.structs[sid as usize].args.as_slice()) {
+                    ("String", []) => Ty::Str,
+                    ("Vec", [element]) => Ty::Slice(intern(*element)),
+                    _ => return None,
+                }
+            }
+            Ty::Box(inner) if prog.prim_method(outer, method).is_none() => *inner,
+            t => t,
+        };
+        if !prim(base) {
+            return None;
+        }
+        // (the impl's method for the type, or for the slice an array unsizes to, or a blanket impl's that applies to it)
+        let found = prog.prim_method(base, method)
+            .or_else(|| match base {
+                Ty::Array(element, _) => prog.prim_method(Ty::Slice(element), method),
+                _ => None,
+            })
+            .filter(|&id| prog.sigs[id as usize].has_self)
+            .or_else(|| prog.blanket_method(method).filter(|&id| prog.blanket_applies(id, base)))?;
+        let sig = &prog.sigs[found as usize];
+        let tr = sig.impl_trait.as_deref().or(sig.trait_of.as_deref())?;
+        let tr = tr.split('<').next().unwrap_or(tr).trim();
+        // (nor a name of a std trait's method, which the type may have (`3u8.clone()` beside the program's hidden
+        // `MyClone::clone`), or of an operator's)
+        if !prog.tdb.user.contains(tr) || prog.builtin_named(method) || std_method_name(method) {
+            return None;
+        }
+        // (the trait is in scope in its own impls and default methods, and in those of a trait it is a supertrait of)
+        let short = trait_short_name(tr);
+        let owner = &prog.sigs[self.root as usize];
+        if let Some(own) = owner.impl_trait.as_deref().or(owner.trait_of.as_deref()) {
+            let mut todo = vec![trait_short_name(own)];
+            let mut seen: Vec<&str> = vec![];
+            while let Some(t) = todo.pop() {
+                if t == short {
+                    return None;
+                }
+                if seen.contains(&t) || seen.len() > 32 {
+                    continue;
+                }
+                seen.push(t);
+                for (name, supers) in &prog.trait_supers {
+                    if trait_short_name(name) == t {
+                        todo.extend(supers.iter().map(|s| trait_short_name(s)));
+                    }
+                }
+            }
+        }
+        if !prog.struct_trait_hidden(tr) || self.bound_names_trait(tr, base) {
+            return None;
+        }
+        // (no other trait, std's or one of the program's that may be in scope, declares a method of the name)
+        let declares = |ds: &[u32]| ds.iter().any(|&d| {
+            prog.sigs[d as usize].has_self && prog.names[d as usize].path_tail().and_then(|n| n.split('#').next()) == Some(method)
+        });
+        if prog.traits.iter().any(|(t, ds)| {
+            let t = t.split('<').next().unwrap_or(t).trim();
+            t != tr && declares(ds) && !(prog.tdb.user.contains(t) && prog.struct_trait_hidden(t))
+        }) {
+            return None;
+        }
+        let literal = match strip_paren(recv) {
+            Expr::Lit(t, _) => match lit::lit(t) {
+                Some(Lit::Int(i)) if i.suffix().is_empty() => Some("{integer}"),
+                Some(Lit::Float(f)) if f.suffix().is_empty() => Some("{float}"),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(numeric) = literal {
+            return Some(format!("can't call method `{method}` on ambiguous numeric type `{numeric}` (E0689)"));
+        }
+        let kind = match receiver {
+            Ty::Ref(..) => "reference",
+            Ty::Slice(_) => "slice",
+            Ty::Array(..) => "array",
+            Ty::Struct(_) | Ty::Box(_) => "struct",
+            _ => "type",
+        };
+        Some(format!("no method named `{method}` found for {kind} `{}` in the current scope (E0599)", prog.tn(receiver)))
+    }
+
     /// Whether the struct sid is what the instance gives a type parameter of the fn (its impl's too) that a bound names
     /// the trait tr of, or a trait whose supertraits do: the method is the bound's, in scope wherever the bound is
     /// written (`d.text()` of `d: X` with `X: de::Deserializer` in a module that does not import the trait), as for the
@@ -3965,6 +4067,17 @@ impl Cx<'_> {
                 Err(()) => return err(msp.at, format!("multiple applicable items in scope for `{method}` (E0034)")),
                 _ => {}
             }
+        }
+        // (a method of the program's trait for a number, a str or a slice, where the module surely does not have the
+        // trait in scope: rustc's probe passes over it, E0599)
+        if self.user_code && self.explicit_trait.is_none()
+            && (!self.prog.own_src.is_empty() || self.prog.expanded_struct_trait_source.is_some())
+            && msp.at.line != 0
+            && self.prog.prim_trait_method_named(method)
+            && let Some(receiver) = receiver_type
+            && let Some(message) = self.prim_trait_out_of_scope(recv, receiver, method)
+        {
+            return err(msp.at, message);
         }
         let scoped_traits = !self.prog.trait_scopes.is_empty();
         if self.user_code && !self.prog.user_trait_methods(method).is_empty() && !of_param() {
@@ -25313,6 +25426,16 @@ pub fn bounds_surely_lack(prog: &crate::program::Program, bounds: &[String], nam
     // (not where the program or a dependency declares a trait of one of those std names, which the bound may be
     // (`core2::io::Read`'s methods are not std's))
     std_named.is_empty() || !prog.user_traits.iter().any(|t| std_named.iter().any(|s| t.rsplit("::").next() == Some(s.as_str())))
+}
+
+/// Whether m is a method of one of std's traits a number, a str or a slice may have (STD_TRAIT_METHODS, its
+/// blanket impls', the operators'), for prim_trait_out_of_scope
+fn std_method_name(m: &str) -> bool {
+    matches!(m, "into" | "try_into" | "borrow" | "borrow_mut" | "type_id" | "index" | "index_mut" | "deref" | "deref_mut"
+        | "drop" | "to_socket_addrs" | "add" | "sub" | "mul" | "div" | "rem" | "neg" | "not" | "shl" | "shr" | "bitand"
+        | "bitor" | "bitxor" | "add_assign" | "sub_assign" | "mul_assign" | "div_assign" | "rem_assign" | "shl_assign"
+        | "shr_assign" | "bitand_assign" | "bitor_assign" | "bitxor_assign")
+        || STD_TRAIT_METHODS.iter().any(|(_, methods, _)| methods.contains(&m))
 }
 
 /// std's traits whose stable methods (those called on a value) are known, with the methods std's blanket impls give

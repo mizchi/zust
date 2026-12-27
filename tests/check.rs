@@ -25988,3 +25988,187 @@ fn main() { let h = |x: u16| x + 1; println!("{}", h.call(1)); }
         assert!(errors[0].msg.contains("use of unstable library feature `fn_traits` (E0658)"), "{bad}\n{errors:?}");
     }
 }
+
+/// A method of the program's trait implemented for a number, a str, a slice or an array (or by a blanket impl) is the
+/// call's only where the trait is in scope: imported by name, renamed, `as _`, through a glob, in a block, as a bound,
+/// or in the trait's own impls and default methods (and those of a trait it is a supertrait of). Elsewhere rustc's
+/// probe passes over it: E0599 at the method (also through a String, a Vec or a Box), E0689 at an unsuffixed literal's
+#[test]
+fn program_trait_methods_on_numbers_strs_and_slices_out_of_scope() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-prim-trait-scope-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+use m::Hello;
+fn main() { println!("{}", 3u8.hello()); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+use m::*;
+fn main() { println!("{}", 3u8.hello()); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+use m::Hello as _;
+fn main() { println!("{}", 3u8.hello()); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn main() { use m::Hello; println!("{}", 3u8.hello()); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn f<T: m::Hello>(x: T) -> String { x.hello() }
+fn main() { println!("{}", f(3u8)); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+mod o { pub trait Other: crate::m::Hello { fn twice(&self) -> String { self.hello() + &self.hello() } } impl Other for u8 {} }
+fn main() { use o::Other; println!("{}", 3u8.twice()); }
+"#, "hihi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } }
+pub mod inner { use super::Hello; pub fn f() -> String { 3u8.hello() } } }
+fn main() { println!("{}", m::inner::f()); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+macro_rules! hi { ($e:expr) => {{ use $crate::m::Hello; $e.hello() }} }
+fn main() { println!("{}", hi!(3u8)); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Ext { fn shout(&self) -> String; } impl Ext for str { fn shout(&self) -> String { self.to_uppercase() } } }
+use crate::m::Ext;
+fn main() { let s = String::from("ab"); println!("{} {}", "a".shout(), s.shout()); }
+"#, "A AB\n"),
+        (r#"mod m { pub trait Ext { fn first2(&self) -> Option<u8>; } impl Ext for [u8] { fn first2(&self) -> Option<u8> { self.first().copied() } } }
+use self::m::Ext;
+fn main() { let v = vec![1u8, 2]; println!("{:?} {:?}", v[..].first2(), v.first2()); }
+"#, "Some(1) Some(1)\n"),
+        (r#"mod m { pub trait MyClone { fn clone(&self) -> u8; } impl MyClone for u8 { fn clone(&self) -> u8 { 9 } } }
+fn main() { println!("{}", 3u8.clone()); }
+"#, "3\n"),
+        (r#"mod a { pub trait X { fn go(&self) -> u8; } impl X for u8 { fn go(&self) -> u8 { 1 } } }
+mod b { pub trait Y { fn go(&self) -> u8; } impl Y for u8 { fn go(&self) -> u8 { 2 } } }
+use b::Y;
+fn main() { println!("{}", 3u8.go()); }
+"#, "2\n"),
+        (r#"mod m { pub trait Ext { fn ext(&self) -> String; } impl<T: std::fmt::Display> Ext for T { fn ext(&self) -> String { format!("<{}>", self) } } }
+use m::Ext;
+fn main() { println!("{} {}", 5.ext(), "a".ext()); }
+"#, "<5> <a>\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn f<T>(x: T) -> String where T: m::Hello { x.hello() }
+fn main() { println!("{}", f(3u8)); }
+"#, "hi\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl<T: Copy> Hello for T { fn hello(&self) -> String { "hi".into() } } }
+use m::Hello;
+#[derive(Clone, Copy)] struct S;
+fn main() { println!("{} {}", S.hello(), 1u8.hello()); }
+"#, "hi hi\n"),
+        (r#"mod m { pub trait Ext { fn ext(&self) -> usize; } impl<T: AsRef<str> + ?Sized> Ext for T { fn ext(&self) -> usize { self.as_ref().len() } } }
+use m::Ext;
+fn main() { println!("{} {}", "ab".ext(), String::from("xyz").ext()); }
+"#, "2 3\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; fn twice(&self) -> String { self.hello() + &self.hello() } } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn main() { use m::Hello; println!("{}", 3u8.twice()); }
+"#, "hihi\n"),
+        (r#"mod m { pub trait Len2 { fn len2(&self) -> usize; } impl<T> Len2 for [T] { fn len2(&self) -> usize { self.len() * 2 } } }
+use m::Len2;
+fn main() { let v = vec![1, 2]; let a = [1u8; 3]; println!("{} {} {}", v.len2(), a[..].len2(), (&v[..]).len2()); }
+"#, "4 6 4\n"),
+        (r#"mod a { pub trait Ext { fn first2(&self) -> u8; } impl Ext for Vec<u8> { fn first2(&self) -> u8 { 7 } } }
+mod b { pub trait Ext2 { fn first2(&self) -> Option<u8>; } impl Ext2 for [u8] { fn first2(&self) -> Option<u8> { self.first().copied() } } }
+use a::Ext;
+fn main() { let v = vec![1u8, 2]; println!("{}", v.first2()); }
+"#, "7\n"),
+        (r#"mod a { pub trait Ext { fn shout(&self) -> String; } impl Ext for String { fn shout(&self) -> String { "S".into() } } }
+mod b { pub trait Ext2 { fn shout(&self) -> String; } impl Ext2 for str { fn shout(&self) -> String { self.to_uppercase() } } }
+use a::Ext;
+fn main() { let s = String::from("a"); println!("{}", s.shout()); }
+"#, "S\n"),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+use m::Hello;
+fn main() { let b = Box::new(3u8); let a = [1u8, 2]; println!("{} {}", b.hello(), a[0].hello()); }
+"#, "hi hi\n"),
+        (r#"mod m { pub trait Ext { fn first2(&self) -> Option<u8>; } impl Ext for [u8] { fn first2(&self) -> Option<u8> { self.first().copied() } } }
+use m::Ext;
+fn main() { let a = [1u8, 2]; let mut v = vec![3u8]; let r = &mut v; println!("{:?} {:?}", a.first2(), r.first2()); }
+"#, "Some(1) Some(3)\n"),
+        (r#"mod m { pub trait Ext { fn shout(&self) -> String; } impl Ext for str { fn shout(&self) -> String { self.to_uppercase() } } }
+use m::Ext;
+fn main() { let s = String::from("ab"); let r = &s; println!("{} {}", r.shout(), Box::new(String::from("c")).shout()); }
+"#, "AB C\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("p{i}.rs")), dir.join(format!("p{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert!(run.status.success(), "{source}\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    for (bad, at, code) in [
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn main() { println!("{}", 3u8.hello()); }
+"#, (2, 32), Some("E0599")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String { "hi".into() } } impl Hello for u8 {} }
+fn main() { let x: u8 = 3; println!("{}", x.hello()); }
+"#, (2, 45), Some("E0599")),
+        (r#"trait Hello { fn hello(&self) -> String; }
+impl Hello for u8 { fn hello(&self) -> String { "hi".into() } }
+mod m { pub fn f() -> String { 3u8.hello() } }
+fn main() { println!("{}", m::f()); }
+"#, (3, 36), Some("E0599")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl<T: Copy> Hello for T { fn hello(&self) -> String { "hi".into() } } }
+fn main() { println!("{}", 3u8.hello()); }
+"#, (2, 32), Some("E0599")),
+        (r#"mod m { pub trait Ext { fn shout(&self) -> String; } impl Ext for str { fn shout(&self) -> String { self.to_uppercase() } } }
+fn main() { println!("{}", "a".shout()); }
+"#, (2, 32), Some("E0599")),
+        (r#"mod m { pub trait Ext { fn first2(&self) -> Option<u8>; } impl Ext for [u8] { fn first2(&self) -> Option<u8> { self.first().copied() } } }
+fn main() { let v = [1u8, 2]; println!("{:?}", v[..].first2()); }
+"#, (2, 54), Some("E0599")),
+        (r#"mod m { pub trait Ext { fn neg2(self) -> Self; } impl Ext for i32 { fn neg2(self) -> i32 { -self } } }
+use m::Ext;
+mod n { pub fn f() -> i32 { 3.neg2() } }
+fn main() { println!("{} {}", 1.neg2(), n::f()); }
+"#, (3, 31), Some("E0689")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn main() { println!("{}", (&3u8).hello()); }
+"#, (2, 35), Some("E0599")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+mod n { use crate::m::Hello; pub mod k { pub fn f() -> String { 3u8.hello() } } }
+fn main() { println!("{}", n::k::f()); }
+"#, (2, 69), Some("E0599")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl<T: Copy> Hello for T { fn hello(&self) -> String { "hi".into() } } }
+#[derive(Clone, Copy)] struct S;
+fn main() { println!("{}", S.hello()); }
+"#, (3, 30), None),
+        (r#"mod m { pub trait Ext<T> { fn ext(&self, t: T) -> T; } impl Ext<u8> for u8 { fn ext(&self, t: u8) -> u8 { self + t } } }
+fn main() { println!("{}", 3u8.ext(4)); }
+"#, (2, 32), Some("E0599")),
+        (r#"mod m { pub trait Ext { fn shout(&self) -> String; } impl<T: AsRef<str>> Ext for T { fn shout(&self) -> String { self.as_ref().to_uppercase() } } }
+fn main() { let s = String::from("ab"); println!("{}", s.shout()); }
+"#, (2, 58), None),
+        (r#"mod m { pub trait Ext { fn first2(&self) -> Option<u8>; } impl Ext for [u8] { fn first2(&self) -> Option<u8> { self.first().copied() } } }
+fn main() { let a = [1u8, 2]; println!("{:?}", a.first2()); }
+"#, (2, 50), Some("E0599")),
+        (r#"mod m { pub trait Ext { fn first2(&self) -> Option<u8>; } impl Ext for [u8] { fn first2(&self) -> Option<u8> { self.first().copied() } } }
+fn main() { let v = vec![1u8, 2]; println!("{:?}", v.first2()); }
+"#, (2, 54), Some("E0599")),
+        (r#"mod m { pub trait Ext { fn shout(&self) -> String; } impl Ext for str { fn shout(&self) -> String { self.to_uppercase() } } }
+fn main() { let s = String::from("a"); println!("{}", s.shout()); }
+"#, (2, 57), Some("E0599")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn main() { let v: Vec<u8> = vec![1]; println!("{}", v[0].hello()); }
+"#, (2, 59), Some("E0599")),
+        (r#"mod m { pub trait Hello { fn hello(&self) -> String; } impl Hello for u8 { fn hello(&self) -> String { "hi".into() } } }
+fn main() { let b = Box::new(3u8); println!("{}", b.hello()); }
+"#, (2, 53), Some("E0599")),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == at, "{bad}\n{errors:?}");
+        match code {
+            Some(code) => assert!(errors[0].msg.ends_with(&format!("({code})")), "{bad}\n{errors:?}"),
+            None => assert!(errors[0].msg.starts_with("no method named `"), "{bad}\n{errors:?}"),
+        }
+    }
+}
