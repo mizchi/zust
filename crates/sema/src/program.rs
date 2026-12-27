@@ -2092,6 +2092,8 @@ pub struct Program {
     /// array (prim_impls, slice_impls), or by a blanket impl, declare, with a mask of them (name_bit), made the first
     /// time prim_trait_method_named asks: most method calls name none
     pub prim_trait_names: std::sync::OnceLock<(FxSet<String>, u64)>,
+    /// Workspace traits a dependency may expose under a different name.
+    pub reexported_trait_methods: FxMap<String, Vec<String>>,
 }
 
 /// A definition's member names in the order its text writes them (SrcItem::shape's): a struct's or union's fields;
@@ -4673,6 +4675,13 @@ impl Program {
         } else {
             self.struct_trait_scope_bits(source, short).is_some_and(|(bits, bit)| bits & ((1 << 63) | (1 << bit)) == 0)
         };
+        if hidden && self.reexported_trait_methods.contains_key(tr)
+            && let Some(&pos) = SCOPE_ITEM.with(|item| item.get()).and_then(|id| self.struct_trait_item_positions.get(id as usize))
+            && pos.0 != 0 && pos.0 <= self.own_last_line
+            && self.traits_imported_at(pos).is_some_and(|visible| visible.iter().any(|name| name == tr))
+        {
+            return false;
+        }
         hidden && !self.trait_renamed_or_in_macro(source, short)
     }
 
@@ -5621,6 +5630,7 @@ impl Program {
             opaque_shown: Default::default(),
             iterator_item_from_self: Default::default(),
             prim_trait_names: Default::default(),
+            reexported_trait_methods: FxMap::default(),
             fn_where_hr: Default::default(),
             fn_ref_eq_hr: Default::default(),
             peq: vec![],
