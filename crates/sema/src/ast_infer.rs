@@ -10516,12 +10516,7 @@ impl Inf<'_> {
             return;
         }
         let prog = self.prog;
-        let os_string = match owner {
-            [owner] => prog.os_text_type(&crate::types::TySyn::Named(owner.name.clone())) == Some(OsText::Owned),
-            [std, ffi, owner] => std.name == "std" && ffi.name == "ffi" && owner.name == "OsString",
-            _ => false,
-        };
-        if os_string {
+        if prog.os_string_owner(owner) {
             self.set_os_text(result, OsText::Owned);
         } else if let Some(hints) = self.os_texts.as_deref_mut()
             && hints.values.get(&result) == Some(&OsText::Owned)
