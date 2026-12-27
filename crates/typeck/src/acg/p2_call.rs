@@ -3746,6 +3746,21 @@ impl Cx<'_> {
                 }
             }
         }
+        // The callback's result is a type parameter. Preserve its trait
+        // arguments even after specializing the closure which captures it.
+        if self.explicit_trait.is_none() && let Expr::Call(f, args) = strip_paren(recv)
+            && let Some(Ty::Struct(sid)) = receiver_type
+            && self.prog.blanket.contains_key(method)
+            && let Some(Ty::Param(index)) = self.gen_ty(f, 0)
+            && let Some(root) = self.prog.sigs.get(self.root as usize)
+            && let Some(k) = crate::ast_summary::callable_result_param(&root.generics, index, args.len())
+            && let Some(old) = self.prog.self_method(sid, method)
+            && let Some(id) = self.prog.bound_impl_override(&root.generics, &self.env, k, method, old)
+            && matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Param(_)))
+        {
+            let args = std::iter::once(recv.as_ref()).chain(margs.iter()).collect::<Vec<_>>();
+            return self.call_fn(id, None, &args, (!gargs.is_empty()).then_some(gargs.as_slice()), expected, msp.at);
+        }
         // A reader's blanket extension may be implemented once per
         // integer width. Resolve it before primitive probing fixes a width
         // based only on the receiver.
