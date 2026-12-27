@@ -130,7 +130,7 @@ fn prepare_workspace(units: &Path, seed: &[CrateSpec]) {
     // Start with a successful build's per-crate cache. These files are replaced,
     // never modified in place. Session checks their keys as usual. Never inherit
     // the whole-workspace stamp or binaries.
-    let Some((_, previous)) = caches.iter().take(3).find(|(_, p)| p.join("zust-ws.stamp").is_file()) else { return };
+    let Some((_, previous)) = caches.iter().take(3).find(|(_, p)| WorkspaceInputs::can_seed_libraries(p)) else { return };
     for c in seed {
         seed_library(previous, units, &c.name);
     }

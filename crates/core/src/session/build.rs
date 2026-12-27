@@ -4467,6 +4467,7 @@ fn file_stat(p: &std::path::Path) -> Option<(u64, u128)> {
 /// What a workspace build's no-op stamp (out_dir/zust-ws.stamp) records, besides its key: the files the loading read
 /// or looked for (`mod x;`'s places, absent ones too) and the variables of the process's environment `env!` read
 const WS_STAMP: &str = "zust-ws.stamp";
+const WS_SEED: &str = "zust-ws.seed";
 
 /// Files and process environment read when preparing a workspace or generated source.
 #[derive(Default)]
@@ -4493,6 +4494,12 @@ impl WorkspaceInputs {
             }
         }
         Some((key, inputs))
+    }
+
+    /// Per-library outputs from a completed build may be used as a
+    /// starting point. Only the workspace stamp can vouch for all inputs.
+    pub fn can_seed_libraries(out_dir: &std::path::Path) -> bool {
+        out_dir.join(WS_STAMP).is_file() || out_dir.join(WS_SEED).is_file()
     }
 
     pub fn from_workspace(out_dir: &std::path::Path) -> Option<Self> {
@@ -5981,6 +5988,12 @@ impl Session {
             let mut seed = Session::new(options);
             let result = seed.build_workspace(libraries, seed_dir);
             seed.finish();
+            // Even a successful build can lack a stamp if a source file
+            // appears newer than the start of the build. Keep the completed
+            // libraries available for individual fingerprint checks.
+            if result.is_ok() && !seed_dir.join(WS_STAMP).is_file() {
+                let _ = std::fs::write(seed_dir.join(WS_SEED), []);
+            }
             // SAFETY: as in build_workspace's own workers, do not run
             // destructors for the calling process or release its locks.
             unsafe { c_exit(if result.is_ok() { 0 } else { 1 }) }
