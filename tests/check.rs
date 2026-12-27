@@ -2,6 +2,17 @@
 use zustc::{Options, Session};
 
 #[test]
+fn borrowed_slice_result_allows_argument_coercion_but_a_cast_keeps_the_source_element_type() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let source = include_str!("acg/borrowed_slice_result.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    let cast = source.replace("show(single(&x));", "show(single(&x) as &[Node]);");
+    let ds = check(&cast);
+    assert!(ds.iter().any(|d| d.msg.contains("&[Node]") && d.msg.contains("&[Wrap]")), "{ds:?}");
+}
+
+#[test]
 fn iterator_borrow_bounds_preserve_distinct_query_types() {
     let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
     let source = include_str!("acg/borrowed_series.rs");
