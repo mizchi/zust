@@ -292,7 +292,7 @@ impl PEnc for FieldPriv {
 
 impl PEnc for FnSig {
     fn penc(&self, w: &mut Vec<u8>) {
-        let FnSig { params, ret, symbol, is_extern, extern_rust, foreign_abi, target_features, naked_win64, async_no_suspend, variadic, is_main, impl_of, has_self, generics, trait_of, has_body, impl_trait, self_ty, export, panic_handler, is_unsafe, is_const, ret_from, regions } = self;
+        let FnSig { params, ret, symbol, is_extern, extern_rust, foreign_abi, target_features, naked_win64, async_no_suspend, variadic, is_main, impl_of, has_self, generics, trait_of, has_body, impl_trait, self_ty, export, panic_handler, is_unsafe, is_const, ret_from, option_tuple_refs, regions } = self;
         PEnc::penc(params, w);
         PEnc::penc(ret, w);
         PEnc::penc(symbol, w);
@@ -316,10 +316,11 @@ impl PEnc for FnSig {
         PEnc::penc(is_unsafe, w);
         PEnc::penc(is_const, w);
         PEnc::penc(ret_from, w);
+        PEnc::penc(option_tuple_refs, w);
         PEnc::penc(regions, w);
     }
     fn pdec(r: &mut PRd) -> Option<Self> {
-        Some(FnSig { params: PEnc::pdec(r)?, ret: PEnc::pdec(r)?, symbol: PEnc::pdec(r)?, is_extern: PEnc::pdec(r)?, extern_rust: PEnc::pdec(r)?, foreign_abi: PEnc::pdec(r)?, target_features: PEnc::pdec(r)?, naked_win64: PEnc::pdec(r)?, async_no_suspend: PEnc::pdec(r)?, variadic: PEnc::pdec(r)?, is_main: PEnc::pdec(r)?, impl_of: PEnc::pdec(r)?, has_self: PEnc::pdec(r)?, generics: PEnc::pdec(r)?, trait_of: PEnc::pdec(r)?, has_body: PEnc::pdec(r)?, impl_trait: PEnc::pdec(r)?, self_ty: PEnc::pdec(r)?, export: PEnc::pdec(r)?, panic_handler: PEnc::pdec(r)?, is_unsafe: PEnc::pdec(r)?, is_const: PEnc::pdec(r)?, ret_from: PEnc::pdec(r)?, regions: PEnc::pdec(r)? })
+        Some(FnSig { params: PEnc::pdec(r)?, ret: PEnc::pdec(r)?, symbol: PEnc::pdec(r)?, is_extern: PEnc::pdec(r)?, extern_rust: PEnc::pdec(r)?, foreign_abi: PEnc::pdec(r)?, target_features: PEnc::pdec(r)?, naked_win64: PEnc::pdec(r)?, async_no_suspend: PEnc::pdec(r)?, variadic: PEnc::pdec(r)?, is_main: PEnc::pdec(r)?, impl_of: PEnc::pdec(r)?, has_self: PEnc::pdec(r)?, generics: PEnc::pdec(r)?, trait_of: PEnc::pdec(r)?, has_body: PEnc::pdec(r)?, impl_trait: PEnc::pdec(r)?, self_ty: PEnc::pdec(r)?, export: PEnc::pdec(r)?, panic_handler: PEnc::pdec(r)?, is_unsafe: PEnc::pdec(r)?, is_const: PEnc::pdec(r)?, ret_from: PEnc::pdec(r)?, option_tuple_refs: PEnc::pdec(r)?, regions: PEnc::pdec(r)? })
     }
 }
 

@@ -6525,6 +6525,11 @@ impl Cx<'_> {
         }
         let sig = &self.prog.sigs[id as usize];
         let (Some(Ty::Ref(_, _)), Ty::Struct(tuple)) = (sig.params.first(), sig.ret) else { return vec![] };
+        let wrapped = sig.option_tuple_refs != 0 && self.std_struct_name(tuple) == "Option";
+        let tuple = if wrapped {
+            let [Ty::Struct(inner)] = self.prog.structs[tuple as usize].args.as_slice() else { return vec![] };
+            *inner
+        } else { tuple };
         if !self.prog.is_tuple(tuple) || self.prog.overloads.contains_key(&self.prog.names[id as usize]) || sig.trait_of.is_some() {
             return vec![];
         }
@@ -6535,7 +6540,7 @@ impl Cx<'_> {
         }
         // (a type alias with lifetimes may be the written result (`type Pair<'a, 'b> = (&'b u8, &'a u8)`) or in it
         // (`&'a Byte<'d>` with `type Byte<'d> = u8`): its written regions are not the fields' in order)
-        if !self.prog.alias_lts.is_empty() || !self.prog.alias_rcodes.is_empty() {
+        if !wrapped && (!self.prog.alias_lts.is_empty() || !self.prog.alias_rcodes.is_empty()) {
             return vec![];
         }
         let fields = &self.prog.structs[tuple as usize].args;
@@ -6548,15 +6553,18 @@ impl Cx<'_> {
                 t => scalar(t),
             }
         };
-        let free = |code: Option<&u8>| code.is_some_and(|&c| c < R_STATIC && !receiver.contains(&c));
+        // The outer Option can have a placeholder in the written slots.
+        let result = if wrapped { result.strip_prefix(&[crate::types::R_ELIDED_ADT]).unwrap_or(result) } else { result };
+        let free = |code: Option<&u8>| code.is_some_and(|&c| c < R_STATIC && !receiver.contains(&c)
+            && (!wrapped || (c >= regions.outer && !regions.self_slots.contains(&c))));
         let mut out = vec![];
         if let (Some(Ty::Ref(_, i)), true) = (fields.first(), fields.len() >= 2) {
-            if plain(**i) && free(result.first()) {
+            if (!wrapped || sig.option_tuple_refs & 1 != 0) && plain(**i) && free(result.first()) {
                 out.push(0);
             }
         }
         if let (Some(Ty::Ref(_, i)), true) = (fields.last(), fields.len() >= 2) {
-            if plain(**i) && free(result.last()) {
+            if (!wrapped || sig.option_tuple_refs & 2 != 0) && plain(**i) && free(result.last()) {
                 out.push(fields.len() - 1);
             }
         }

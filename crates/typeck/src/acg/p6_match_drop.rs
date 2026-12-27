@@ -1084,7 +1084,13 @@ impl Cx<'_> {
         self.bk_bind_begin();
         let pv0 = (self.pat_moved.len(), self.pat_vars.len());
         let next_item = self.next_item(lpat, lexpr);
+        self.bk.tuple_first_receiver = self.bk.tuple_call_receiver.take()
+            .filter(|(at, ..)| *at == strip_paren(lexpr) as *const Expr as usize
+                && matches!(&**lpat, Pat::TupleStruct(p, fields)
+                    if p.segs.last().is_some_and(|s| s.name == "Some") && matches!(fields.as_slice(), [Pat::Tuple(_)])))
+            .map(|(_, loan, fields)| (loan, fields));
         let r = self.pat_bind(lpat, place, BindMode::Move);
+        self.bk.tuple_first_receiver = None;
         self.bk_bind_end();
         r?;
         self.bk_bind_option_call_fields(lpat, lexpr);
