@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798391979702,
+  "lastUpdate": 1798391989710,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -538347,6 +538347,85 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/dc8ff27bbe6e3b7b5801d7541d8b4ac185628f76"
         },
         "date": 1798390952466,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "parity documentSymbol (名前の一致)",
+            "value": 99.927,
+            "unit": "%"
+          },
+          {
+            "name": "parity workspace/symbol (上位 20 の一致)",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "parity definition (行き先の一致)",
+            "value": 81.481,
+            "unit": "%"
+          },
+          {
+            "name": "parity hover (名前を含む)",
+            "value": 80,
+            "unit": "%"
+          },
+          {
+            "name": "parity references (数の一致)",
+            "value": 75.758,
+            "unit": "%"
+          },
+          {
+            "name": "parity documentHighlight (数の一致)",
+            "value": 75.862,
+            "unit": "%"
+          },
+          {
+            "name": "parity rename (書き換えの一致)",
+            "value": 88.235,
+            "unit": "%"
+          },
+          {
+            "name": "parity signatureHelp (名前・引数の数・今の引数の一致)",
+            "value": 85,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `x.\\|` (書いてある名前を含む)",
+            "value": 95,
+            "unit": "%"
+          },
+          {
+            "name": "parity completion `na\\|me` (同)",
+            "value": 78.947,
+            "unit": "%"
+          },
+          {
+            "name": "parity 一致の平均",
+            "value": 86.021,
+            "unit": "%"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b1fa539cea3bef7f27d8214a1cd66ad5f568d22a",
+          "message": "Resolve proc macros through crate import aliases before falling back to names (#3068)\n\n* Resolve proc macros through crate import aliases before falling back to names\n\n* Keep crate imports local to the blocks that contain them\n\n* Index import sites and skip complete groups when locating proc macro scopes",
+          "timestamp": "2026-12-28T02:02:11+09:00",
+          "tree_id": "191e0feec99c4858ad868ced4521794148e4dd26",
+          "url": "https://github.com/mizchi/zust/commit/b1fa539cea3bef7f27d8214a1cd66ad5f568d22a"
+        },
+        "date": 1798391988398,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
