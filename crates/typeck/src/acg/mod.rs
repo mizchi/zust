@@ -1212,6 +1212,7 @@ impl<'p> Cx<'p> {
             frefs: HashMap::default(),
             lets: Default::default(),
             temp_lets: vec![],
+            copied_margs: Default::default(),
             addr_taken: Default::default(),
             caps: vec![],
             once_env: false,
@@ -3043,6 +3044,8 @@ pub struct Cx<'p> {
     /// call_fn_inner): removed once the call is lowered (call_fn_mode). The copies are freed then, and another
     /// expression made later may take one's address, whose type the entry would be
     pub(crate) temp_lets: Vec<usize>,
+    /// Where a macro's arguments are in a kept copy of a loop's body -> where they are in the original, margs' key
+    pub(crate) copied_margs: crate::fxhash::FxMap<usize, usize>,
     pub addr_taken: HashSet<String>,
     pub env: TyEnv,
     pub insts: &'p Mutex<Insts>,
@@ -4463,7 +4466,8 @@ impl Cx<'_> {
 
     /// マクロの引数。型推論が読んだものがあればその構文木 (型の記録がある)、なければ読み直す
     pub fn macro_args_of(&self, g: &str) -> Option<Vec<&'static Expr>> {
-        if let Some(v) = self.margs.get(&(g.as_ptr() as usize)) {
+        let key = g.as_ptr() as usize;
+        if let Some(v) = self.margs.get(self.copied_margs.get(&key).unwrap_or(&key)) {
             // SAFETY: margs の中身は Cx が生きている間動かない
             return Some(v.iter().map(|e| unsafe { &*(e as *const Expr) }).collect());
         }

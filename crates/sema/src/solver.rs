@@ -2187,13 +2187,23 @@ impl<'p> Solver<'p> {
         vars[component as usize]
     }
 
-    /// The output of the standard iterator's `map` adapter, even before its type is known.
+    /// What the standard iterator's `map` adapter gives, even before its type is known: also through a `chain` with
+    /// such a part, and the element of a standard Option.
     pub fn map_item(&mut self, adapter: u32) -> Option<u32> {
         let root = self.find(adapter);
-        let Some(Shape::Adt(base, ..)) = self.shape[root as usize] else { return None };
-        (crate::prelude::unrenamed(&self.prog.structs[base as usize].name) == "Map"
-            && self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from))
-            .then(|| self.assoc_var(adapter, "Item")).flatten()
+        let Some(Shape::Adt(base, start, len)) = self.shape[root as usize] else { return None };
+        if !self.prog.struct_item.get(base as usize).is_some_and(|&i| i >= self.prog.prelude_from) {
+            return None;
+        }
+        match crate::prelude::unrenamed(&self.prog.structs[base as usize].name) {
+            "Map" => self.assoc_var(adapter, "Item"),
+            "Option" | "OptIter" => self.adt_vars_of(start, len).first().copied(),
+            "Chain" => {
+                let parts = self.adt_vars_of(start, len).to_vec();
+                parts.into_iter().any(|part| self.map_item(part).is_some()).then(|| self.assoc_var(adapter, "Item")).flatten()
+            }
+            _ => None,
+        }
     }
 
     /// A known `extend` element also constrains a `map` callback's output.
@@ -2492,7 +2502,16 @@ impl<'p> Solver<'p> {
                                 Some(Shape::Known(Ty::Struct(sid))) => self.is_vec(self.prog.base_of(sid)),
                                 _ => false,
                             };
-                            if by_value { self.elem_of(v) } else { None }
+                            // (and an Option whose element is open, `Vec::from_iter(b.then(|| make()))`)
+                            let open_option = match self.shape[r as usize] {
+                                Some(Shape::Adt(bs, start, 1)) if self.prog.structs[bs as usize].name == "Option"
+                                    && self.prog.struct_item.get(bs as usize).is_some_and(|&item| item >= self.prog.std_items_from) =>
+                                {
+                                    self.adt_vars_of(start, 1).first().copied()
+                                }
+                                _ => None,
+                            };
+                            if by_value { self.elem_of(v) } else { open_option }
                         }
                         None => None,
                     };

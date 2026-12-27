@@ -962,7 +962,7 @@ impl Cx<'_> {
                     expr_type_keys(init, &mut copied);
                     block_type_keys(fbody, &mut original);
                     block_type_keys(body, &mut copied);
-                    copy_types(&mut self.lets, original, copied);
+                    self.copy_kept_types(original, copied);
                 }
                 return self.expr(blk, None);
             }

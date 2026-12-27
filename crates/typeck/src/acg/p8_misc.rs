@@ -73,7 +73,6 @@ impl Cx<'_> {
         let move_array = matches!(at, Some(Ty::Array(e, _)) if self.needs_drop(*e) || !self.prog.implements(*e, "Copy"));
         let iterator = |cx: &Self, t| cx.is_iterator_ty(t)
             || matches!(t, Ty::Ref(true, inner) if cx.is_iterator_ty(*inner));
-        let paren = |e: &Expr| Expr::Paren(Box::new(e.clone()));
         let iter_e: Option<Expr> = match at {
             None => None,
             Some(t) if iterator(self, t) => None,
@@ -81,8 +80,8 @@ impl Cx<'_> {
                 Some(mcall(path_expr("__exr_arr"), "iter", vec![]))
             }
             Some(Ty::Ref(_, _)) => match strip_paren(arg) {
-                Expr::Ref(_, inner) => Some(mcall(paren(inner), "iter", vec![])),
-                _ => Some(mcall(paren(arg), "iter", vec![])),
+                Expr::Ref(_, inner) => Some(mcall(self.typed_copy(inner), "iter", vec![])),
+                _ => Some(mcall(self.typed_copy(arg), "iter", vec![])),
             },
             // (values that need drop: moved into a Vec, whose into_iter yields them, as std's array IntoIter)
             // (the array itself evaluated first, below: a copy of it would lose what the type inference gave its
@@ -92,7 +91,7 @@ impl Cx<'_> {
                 Some(mcall(path_expr("__exr_arr"), "into_iter", vec![]))
             }
             Some(Ty::Array(..)) => Some(mcall(path_expr("__exr_arr"), "iter", vec![])),
-            Some(_) => Some(mcall(paren(arg), "into_iter", vec![])),
+            Some(_) => Some(mcall(self.typed_copy(arg), "into_iter", vec![])),
         };
         let iter_e: Option<&'static Expr> = iter_e.map(|e| self.keep_expr(e));
         self.scopes.push(vec![]);

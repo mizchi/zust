@@ -18280,7 +18280,7 @@ impl Cx<'_> {
                 }
                 // (型の記録がない配列リテラル `[(&a, &b)]` も配列として)
                 if self.peek(a).is_none() && matches!(strip_paren(a), Expr::Array(_) | Expr::Repeat(..)) {
-                    return Some(mcall(paren((*a).clone()), "into_iter", vec![]));
+                    return Some(mcall(self.typed_copy(a), "into_iter", vec![]));
                 }
                 let t = self.peek(a)?;
                 if self.is_iterator_ty(t) {
@@ -18312,7 +18312,7 @@ impl Cx<'_> {
                             && self.prog.item_of.get(f as usize).copied().flatten().is_some_and(|i| i < self.prog.prelude_from)
                     });
                     if own {
-                        return Some(mcall(paren((*a).clone()), "into_iter", vec![]));
+                        return Some(mcall(self.typed_copy(a), "into_iter", vec![]));
                     }
                 }
                 let is_vec = matches!(base, Ty::Struct(sid) if self.vec_fields(sid).is_some());
@@ -18339,20 +18339,13 @@ impl Cx<'_> {
                         // The synthetic .iter() receiver still needs inferred types from
                         // the argument, e.g. the empty array in chain(if b { &[][..] } else { xs }).
                         let src = if let Expr::Ref(_, inner) = expr { &**inner } else { *a };
-                        let receiver = paren(src.clone());
-                        if let Expr::Paren(copy) = &receiver {
-                            let (mut original, mut copied) = (Vec::new(), Vec::new());
-                            crate::acg::p3_ops::expr_type_keys(src, &mut original);
-                            crate::acg::p3_ops::expr_type_keys(copy, &mut copied);
-                            self.temp_lets.extend_from_slice(&copied);
-                            crate::acg::p3_ops::copy_types(&mut self.lets, original, copied);
-                        }
-                        mcall(receiver, it, vec![])
+                        mcall(self.typed_copy(src), it, vec![])
                     }
                     _ => {
                         // (the copy given the argument's own type, which a literal in it takes: `it.chain(Some(4))` of
-                        // a u8 iterator, Option<u8>, where the copy alone would be an Option<i32>)
-                        let receiver = paren((*a).clone());
+                        // a u8 iterator, Option<u8>, where the copy alone would be an Option<i32>; and its parts theirs,
+                        // `it.chain(b.then(|| make()))` whose closure's result only the chain gives)
+                        let receiver = self.typed_copy(a);
                         if is_opt && !self.prog.has_param(t) && let Expr::Paren(copy) = &receiver {
                             let key = &**copy as *const Expr as usize;
                             self.lets.insert(key, t);

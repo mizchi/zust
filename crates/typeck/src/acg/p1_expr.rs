@@ -3069,7 +3069,7 @@ impl Cx<'_> {
                     }
                 }
                 if chain(cond) {
-                    use super::p3_ops::{expr_type_keys, copy_types};
+                    use super::p3_ops::expr_type_keys;
                     let at = crate::parse::expr_pos(cond);
                     let branch = Expr::If(cond.clone(), wbody.clone(), Some(Box::new(Expr::Break(None, None, at))));
                     let body = crate::parse::Block { stmts: vec![crate::parse::Stmt::Expr(branch, true)], spos: Default::default() };
@@ -3081,7 +3081,7 @@ impl Cx<'_> {
                     expr_type_keys(test, &mut after);
                     super::p3_ops::block_type_keys(wbody, &mut before);
                     super::p3_ops::block_type_keys(yes, &mut after);
-                    copy_types(&mut self.lets, before, after);
+                    self.copy_kept_types(before, after);
                     return self.expr(lowered, expected);
                 }
                 self.pending_label = label.as_deref().map(label_name);

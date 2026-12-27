@@ -55,6 +55,8 @@ pub(crate) fn expr_type_keys(expr: &Expr, keys: &mut Vec<usize>) {
             keys.extend(params.iter().map(|(pattern, _)| pattern as *const Pat as usize));
             expr_type_keys(body, keys);
         }
+        // (its arguments' tree is found by where their text is (Cx::macro_args_of))
+        Expr::Macro(_, arguments, _) => keys.push(arguments.as_ptr() as usize),
         _ => crate::ast_closure::each_child_pub(expr, &mut |child| expr_type_keys(child, keys)),
     }
 }
@@ -86,6 +88,30 @@ fn unsuffixed_integer_expression(expression: &Expr, depth: u8) -> bool {
 pub(super) const NON_CONST_REF_EQ: &str = "cannot call non-const comparison operator in constant functions (E0015)";
 
 impl Cx<'_> {
+    /// copy_types to a copy that lives as long as the code generation (keep_expr) and is lowered in the original's
+    /// place: its macros' arguments are the trees inference read for the original's, with the types recorded in them
+    pub(crate) fn copy_kept_types(&mut self, original: Vec<usize>, copied: Vec<usize>) {
+        debug_assert_eq!(original.len(), copied.len());
+        for (&from, &to) in original.iter().zip(&copied) {
+            let from = self.copied_margs.get(&from).copied().unwrap_or(from);
+            if from != to && self.margs.contains_key(&from) {
+                self.copied_margs.insert(to, from);
+            }
+        }
+        copy_types(&mut self.lets, original, copied);
+    }
+
+    /// `(e)`, a copy of the expression to lower in another form, with the types inference recorded in e's parts
+    pub(crate) fn typed_copy(&mut self, e: &Expr) -> Expr {
+        let copy = Box::new(e.clone());
+        let (mut original, mut copied) = (Vec::new(), Vec::new());
+        expr_type_keys(e, &mut original);
+        expr_type_keys(&copy, &mut copied);
+        self.temp_lets.extend_from_slice(&copied);
+        copy_types(&mut self.lets, original, copied);
+        Expr::Paren(copy)
+    }
+
     /// The place an operator's error is reported at: the binary expression's start
     fn op_pos(&self, e: &Expr) -> Sp {
         // (E0369 at the operator, as rustc (`x = ()` then `*y` on the next line); E0368 at the whole `a += b`)

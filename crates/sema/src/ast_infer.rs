@@ -1792,8 +1792,9 @@ impl Inf<'_> {
     }
 
     /// The type of `T::C`, a non-generic type's associated const (`StateID::ZERO`), where it is a struct's of the
-    /// program's and names no parameter, or a number, bool or char (`State::BIT_BUF_SIZE: u8`, whose
-    /// `.div_ceil(8)` is u8's, not an integer literal's i32 (zlib-rs))
+    /// program's, an array or a reference (`Context::REGISTERS.iter()` (ark-ff-asm)), and names no parameter, or a
+    /// number, bool or char (`State::BIT_BUF_SIZE: u8`, whose `.div_ceil(8)` is u8's, not an integer literal's i32
+    /// (zlib-rs))
     fn assoc_const_ty(&self, segs: &[&str]) -> Option<Ty> {
         let [.., owner, member] = segs else { return None };
         if owner.is_empty() || !self.prog.const_by_last.contains_key(*member) && !member.contains('#') {
@@ -1801,7 +1802,7 @@ impl Inf<'_> {
         }
         let ci = self.assoc_const_index(segs)?;
         let t = self.prog.consts[ci as usize].ty;
-        (matches!(t, Ty::Struct(_) | Ty::Bool | Ty::Char) || t.is_int() || t.is_float()).then_some(t).filter(|&t| !self.prog.has_param(t))
+        (matches!(t, Ty::Struct(_) | Ty::Array(..) | Ty::Ref(..) | Ty::Bool | Ty::Char) || t.is_int() || t.is_float()).then_some(t).filter(|&t| !self.prog.has_param(t))
     }
 
     /// The const `T::C` names: the type's own, or else the default of the one trait among its impls that has a const of
@@ -2694,6 +2695,31 @@ impl Inf<'_> {
         self.receiver_args(id, var, &mut pv);
         let iter = self.known_g(ret, &mut pv);
         self.assoc_var(iter, "Item")
+    }
+
+    /// The iterator std's IntoIterator makes of an Option (`option`), an array or a Vec by value, given to `zip` or
+    /// `chain`: over the argument's own item variable, so that `Item = Self::Item` gives the argument its type
+    /// (`.chain(None)`, `.chain(Some(4))`, `.chain([7])`, `.chain(vec![7])`). A copy of the argument inferred again
+    /// would leave the argument's own `None` with an open item, "type annotations needed", and its own `7` an i32
+    fn owned_iterator(&mut self, argument: u32, option: bool) -> Option<u32> {
+        let root = self.find(argument);
+        let prog = self.prog;
+        match self.shape[root as usize]? {
+            Shape::Arr(element, len) if prog.struct_index.contains_key("__ArrayIntoIter") => Some(self.array_into_iter_type(element, len)),
+            Shape::Adt(id, start, 1) => {
+                let named = |name: &str| prog.struct_index.get(name).copied();
+                let iterator = if Some(id) == named("Vec") {
+                    named("IntoIter")?
+                } else if option && Some(id) == named("Option") && prog.struct_item.get(id as usize).is_some_and(|&item| item >= prog.std_items_from) {
+                    named("OptIter").filter(|&id| prog.struct_item.get(id as usize).is_some_and(|&item| item >= prog.prelude_from))?
+                } else {
+                    return None;
+                };
+                let element = self.adt_vars_of(start, 1)[0];
+                Some(self.adt(iterator, vec![element]))
+            }
+            _ => None,
+        }
     }
 
     fn apply(&mut self, callee: Option<u32>, args: Vec<u32>, skip: usize) -> u32 {
@@ -12533,7 +12559,13 @@ impl Inf<'_> {
             && let Some(id) = self.prog.boxed_dyn_iterator_method(t, n)
             && (boxed == r || matches!(self.prog.sigs[id as usize].params.first(), Some(Ty::Ref(..))))
         {
-            let avs = self.argument_vars(args, Some(id), Some(boxed), tf, None, expected);
+            let mut avs = self.argument_vars(args, Some(id), Some(boxed), tf, None, expected);
+            // (`it.chain(b.then(|| make()))`, whose item only `Item = Self::Item` gives)
+            if matches!(n, "zip" | "chain") && let [argument] = avs.as_mut_slice() && self.resolve(*argument).is_none()
+                && let Some(iterator) = self.owned_iterator(*argument, true)
+            {
+                *argument = iterator;
+            }
             self.turbofish = (!tf.is_empty()).then_some(tf as *const Vec<GArg>);
             let result = self.apply_recv(Some(id), avs, boxed);
             self.turbofish = None;
@@ -13294,42 +13326,14 @@ impl Inf<'_> {
                 }
                 _ => false,
             };
-            // (an Option whose item is open, `.chain(None)` or `.chain(Some(4))`: its iterator over that same item, the
-            // argument's own variable, so that Item = Self::Item gives the argument its type. A copy of the argument
-            // inferred again would leave the argument's own `None` with an open item, "type annotations needed")
-            let open_item = match self.shape[argument as usize] {
-                // (also an integer literal's, `Some(4)`, which resolve already reads as an i32)
-                Some(Shape::Adt(id, start, 1)) if open_option || Some(id) == opt_id && callee.is_some_and(|id| {
-                    self.prog.sigs[id as usize].trait_of.as_deref() == Some("Iterator")
-                        && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
-                }) && self.prog.struct_item.get(id as usize).is_some_and(|&item| item >= self.prog.std_items_from) => {
-                    self.adt_vars_of(start, 1).first().copied()
-                }
-                _ => None,
-            };
-            let opt_iter = self.prog.struct_index.get("OptIter").copied().filter(|&id| {
-                self.prog.struct_item.get(id as usize).is_some_and(|&item| item >= self.prog.prelude_from)
+            let of_iterator = callee.is_some_and(|id| {
+                self.prog.sigs[id as usize].trait_of.as_deref() == Some("Iterator")
+                    && self.prog.item_of[id as usize].is_some_and(|item| item >= self.prog.prelude_from)
             });
-            if let (Some(item), Some(opt_iter)) = (open_item, opt_iter) {
-                avs[0] = self.adt(opt_iter, vec![item]);
+            if let Some(iterator) = (!own).then(|| self.owned_iterator(avs[0], of_iterator)).flatten() {
+                avs[0] = iterator;
             } else if own {
                 avs[0] = self.expr_kept(mcall(args[0].clone(), "into_iter", vec![]), false);
-            } else if !is_ref
-                && self.prog.struct_index.contains_key("__ArrayIntoIter")
-                && let Some(Shape::Arr(element, len)) = self.shape[argument as usize]
-            {
-                // (an array by value, `.chain([7])`: its owning iterator over the argument's own element, so that
-                //  `Item = Self::Item` gives the literal the chain's type, as the Option's above. A copy of the argument
-                //  inferred again would leave the argument's own `7` an i32)
-                avs[0] = self.array_into_iter_type(element, len);
-            } else if !is_ref
-                && let Some(Shape::Adt(id, start, 1)) = self.shape[argument as usize]
-                && Some(id) == vec_id
-                && let Some(&into_iter) = self.prog.struct_index.get("IntoIter")
-            {
-                // (and a Vec by value, `.chain(vec![7])`: its IntoIter over the argument's own element)
-                let element = self.adt_vars_of(start, 1)[0];
-                avs[0] = self.adt(into_iter, vec![element]);
             } else if seq || syntactic_array {
                 let a = &args[0];
                 let it = if is_mut { "iter_mut" } else { "iter" };
