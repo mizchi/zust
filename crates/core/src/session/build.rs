@@ -3463,7 +3463,7 @@ fn key_hex(k: Key) -> String {
 }
 
 /// The words a crate's reach (reach_by_name) is found from: each of own's identifiers with how it is read (bits: 1 as a
-/// member, crate::stub::member_position; 2 as a path; 4 after a dot, crate::stub::after_dot), and whether own imports a dependency's
+/// member, crate::stub::member_position; 2 as a path; 4 as a possible inherent member use, including after a dot), and whether own imports a dependency's
 /// names with a glob. A kept reach (<name>.reach) is found from the words of the builds since its dependencies'
 /// interfaces last changed, put together, so that it only grows: an edit and its revert, whose words differ, get the
 /// same dependencies' part of the source, which the preparation predicted from the last build's (prep_spec) needs
@@ -3501,7 +3501,17 @@ impl ReachWords {
         for (q, t) in own_toks.iter().enumerate() {
             // (not a lifetime's name)
             if t.0 == 0 && !(t.1 > 0 && b[t.1 - 1] == b'\'') && let Ok(w) = std::str::from_utf8(&b[t.1..t.2]) {
-                let m = if crate::stub::member_position(b, &own_toks, q) { 1 } else { 2 } | if crate::stub::after_dot(b, &own_toks, q) { 4 } else { 0 };
+                // In `std::hint::black_box`, `hint` can name a module or type, but cannot call
+                // an inherent method. Keep the call bit for `Type::hint::<T>` and `x.hint()`.
+                let m = if crate::stub::member_position(b, &own_toks, q) {
+                    if crate::stub::after_dot(b, &own_toks, q) { 1 | 4 } else { 1 }
+                } else if q >= 2 && q + 3 < own_toks.len() && own_toks[q + 3].0 == 0
+                    && [q - 2, q - 1, q + 1, q + 2].iter().all(|&i| b[own_toks[i].1] == b':')
+                {
+                    2
+                } else {
+                    2 | 4
+                };
                 match words.get_mut(w) {
                     Some(x) => *x |= m,
                     None => {
@@ -3833,7 +3843,7 @@ fn reach_by_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], crates: &[Cr
 
     let mut work: Vec<(&str, usize, bool)> = vec![];
     for (w, m) in words.sorted() {
-        if m & 6 != 0 {
+        if m & 4 != 0 {
             *read_call.entry(w).or_default() |= own_bit;
         }
         for path in [false, true] {
@@ -4159,7 +4169,7 @@ fn reach_by_any_name(c: &CrateSpec, words: &ReachWords, deps: &[usize], dep_item
 fn reach_key(cid: &impl std::hash::Hash, deps: &[usize], crates: &[CrateSpec], item_keys: &[Option<String>], bodies: Option<&[u8]>, trait_fns: bool, stable: bool) -> String {
     let mut h = KeyHasher::new();
     h.add(cid);
-    h.add("reach by name 7");
+    h.add("reach by name 8");
     h.add(&stable);
     h.add(&std::env::var_os("ZUSTC_REACH_OR").is_some());
     h.add(&trait_fns);
@@ -4215,9 +4225,9 @@ fn reach_uses_transitive_callers_and_excludes_unrelated_aliases() {
     std::fs::remove_file(file).unwrap();
     let deps = [0, 1, 2];
     let items = [
-        Some(crate::stub::items("pub struct A; impl A { pub fn run(&self) {} pub fn touch(&self) {} } impl Clone for A { fn clone(&self) -> A { A } }")),
+        Some(crate::stub::items("pub struct A; impl A { pub fn run(&self) {} pub fn hint(&self) {} pub fn touch(&self) {} } impl Clone for A { fn clone(&self) -> A { A } }")),
         Some(crate::stub::items("pub fn get() -> left::A { loop {} }")),
-        Some(crate::stub::items("pub struct B; pub type A = B; impl Clone for A { fn clone(&self) -> B { B } } impl B { pub fn touch(&self) {} } pub fn call(x: B) { x.touch() }")),
+        Some(crate::stub::items("pub struct B; pub type A = B; impl Clone for A { fn clone(&self) -> B { B } } impl B { pub fn touch(&self) {} pub fn new<T>() -> B { B } } pub fn call(x: B) { x.touch() }")),
     ];
     let has = |src: &str, dep: usize, name: &str| {
         let words = ReachWords::of(&crates[3], src, &deps, &crates);
@@ -4226,6 +4236,19 @@ fn reach_uses_transitive_callers_and_excludes_unrelated_aliases() {
     };
     let both = "fn main() { mid::get().run(); right::call(right::B); }";
     assert!(has(both, 0, "run"));
+    let path = "fn main() { std::hint::black_box(mid::get()); }";
+    let call = "fn main() { mid::get().hint(); }";
+    assert!(!has(path, 0, "hint"));
+    assert!(has(call, 0, "hint"));
+    assert!(has("fn main() { right::B::new::<i32>(); }", 2, "new"));
+    assert!(has("fn main() { let _ = right::B::touch; }", 2, "touch"));
+    let words = |s| ReachWords::of(&crates[3], s, &deps, &crates);
+    let kept = words(path);
+    assert_eq!(ReachWords::decode(&kept.encode()), Some(kept.clone()));
+    // Promoting the very same name to a call must invalidate the cached reach.
+    assert!(!kept.covers(&words("hint")));
+    assert!(!kept.covers(&words("std::hint::<i32>")));
+    assert!(!kept.covers(&words(call)));
     assert!(has(both, 2, "touch"));
     assert!(!has(both, 0, "touch"));
     assert!(has("fn main() { right::B.clone(); }", 2, "Clone"));
