@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798332721802,
+  "lastUpdate": 1798332731750,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -634170,6 +634170,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/24d07d0cfe103c143a48a0122d31822c1a5f0b0c"
         },
         "date": 1798331528647,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "cfb6c8a211c9f919def1886d70d9c747f83e4ae7",
+          "message": "Use naturally aligned mimalloc calls for the GNU Linux CLI tools (#2925)",
+          "timestamp": "2026-12-27T09:30:28+09:00",
+          "tree_id": "ffcf04db0cc60522184748b2378c7b11cf8e5c56",
+          "url": "https://github.com/mizchi/zust/commit/cfb6c8a211c9f919def1886d70d9c747f83e4ae7"
+        },
+        "date": 1798332730479,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
