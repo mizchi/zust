@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798413227976,
+  "lastUpdate": 1798413239053,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -655317,6 +655317,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/26990e6316f03261bc781b62b6ee5600d4f72b1b"
         },
         "date": 1798412007399,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "de7b2128c220e5152c0b6a196b6d1a1640bb83c3",
+          "message": "Index crate aliases and reduce source scans during workspace analysis (#3116)\n\n* Index crate aliases and reduce source scans during workspace analysis\n\n* Use ordered name ids for reexported module bindings",
+          "timestamp": "2026-12-28T07:50:09+09:00",
+          "tree_id": "635c86e29824761f7bcfa5cc5741db0130aa2e9d",
+          "url": "https://github.com/mizchi/zust/commit/de7b2128c220e5152c0b6a196b6d1a1640bb83c3"
+        },
+        "date": 1798413237073,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
