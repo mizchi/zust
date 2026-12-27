@@ -18,13 +18,18 @@ const STD_INCOMPATIBLE: &[&str] = &["Sized", "Clone", "Copy", "Default", "Partia
 
 /// Whether a path names `Self` itself (`Self`, `Bar<Self>`), not a projection of it (`Self::Item`)
 fn path_names_self(p: &Path) -> bool {
-    (p.segs.len() == 1 && p.segs[0].name == "Self")
+    path_names(p, "Self")
+}
+
+/// Whether a path names the type `n` itself (`n`, `Bar<n>`), not a projection of it (`n::Item`)
+fn path_names(p: &Path, n: &str) -> bool {
+    (p.segs.len() == 1 && p.segs[0].name == n)
         || p.segs.iter().any(|s| {
             s.args.iter().any(|a| match a {
-                GArg::Ty(t) | GArg::Bind(_, t) => ty_names_self(t),
+                GArg::Ty(t) | GArg::Bind(_, t) => ty_names(t, n),
                 _ => false,
             })
-                || s.fn_args.as_ref().is_some_and(|(xs, r)| xs.iter().any(ty_names_self) || r.as_deref().is_some_and(ty_names_self))
+                || s.fn_args.as_ref().is_some_and(|(xs, r)| xs.iter().any(|t| ty_names(t, n)) || r.as_deref().is_some_and(|t| ty_names(t, n)))
         })
 }
 
@@ -34,13 +39,68 @@ fn trait_args_name_self(p: &Path) -> bool {
 }
 
 fn ty_names_self(t: &Ty) -> bool {
+    ty_names(t, "Self")
+}
+
+fn ty_names(t: &Ty, n: &str) -> bool {
     match t {
         // (`<Self as Tr>::Item` is a projection: only its own arguments count)
-        Ty::Path(Some(_), p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if ty_names_self(t)))),
-        Ty::Path(None, p) => path_names_self(p),
-        Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => ty_names_self(i),
-        Ty::Tuple(ts) => ts.iter().any(ty_names_self),
-        Ty::Fn(ps, r, _) => ps.iter().any(ty_names_self) || ty_names_self(r),
+        Ty::Path(Some(_), p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if ty_names(t, n)))),
+        Ty::Path(None, p) => path_names(p, n),
+        Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => ty_names(i, n),
+        Ty::Tuple(ts) => ts.iter().any(|t| ty_names(t, n)),
+        Ty::Fn(ps, r, _) => ps.iter().any(|t| ty_names(t, n)) || ty_names(r, n),
+        Ty::Impl(bs) | Ty::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if path_names(p, n))),
+        _ => false,
+    }
+}
+
+/// A type alias of the program's: its type parameters, in order, and the type it stands for
+type Alias = (Vec<String>, Ty);
+
+/// Whether a type that names `Self` (ty_names_self) still does once each type alias of the program's in it is read as
+/// what it stands for, as rustc reads it: `NewTree<Self>` of proptest's `type NewTree<S> = Result<<S as
+/// Strategy>::Tree, Reason>` names only a projection of `Self`. `alias` gives the alias of a name, when the program has
+/// exactly one
+fn names_self_past_aliases(t: &Ty, alias: &dyn Fn(&str) -> Option<Alias>) -> bool {
+    let past = |t: &Ty| ty_names_self(t) && names_self_past_aliases(t, alias);
+    match t {
+        Ty::Path(Some(_), p) => p.segs.iter().any(|s| s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if past(t)))),
+        Ty::Path(None, p) => {
+            let Some((l, head)) = p.segs.split_last() else { return false };
+            if p.segs.len() == 1 && l.name == "Self" {
+                return true;
+            }
+            let seg_names = |s: &crate::parse::Seg| {
+                s.fn_args.as_ref().is_some_and(|(xs, r)| xs.iter().any(ty_names_self) || r.as_deref().is_some_and(ty_names_self))
+            };
+            if head.iter().any(|s| seg_names(s) || s.args.iter().any(|a| matches!(a, GArg::Ty(t) | GArg::Bind(_, t) if past(t)))) {
+                return true;
+            }
+            if seg_names(l) {
+                return true;
+            }
+            // (an alias's argument that is `Self` itself names it only where the alias names that parameter itself,
+            // not a projection of it; any other argument that names it is read through the aliases in it)
+            let a = alias(&l.name);
+            let is_self = |t: &Ty| matches!(t, Ty::Path(None, q) if q.segs.len() == 1 && q.segs[0].name == "Self" && q.segs[0].args.is_empty());
+            let mut k = 0;
+            l.args.iter().any(|g| match g {
+                GArg::Ty(t) => {
+                    let param = a.as_ref().and_then(|a| a.0.get(k).map(|n| (n, &a.1)));
+                    k += 1;
+                    match param {
+                        Some((n, body)) if is_self(t) => ty_names(body, n),
+                        _ => past(t),
+                    }
+                }
+                GArg::Bind(_, t) => past(t),
+                _ => false,
+            })
+        }
+        Ty::Ref(_, _, i) | Ty::Ptr(_, i) | Ty::Slice(i) | Ty::Array(i, _) => past(i),
+        Ty::Tuple(ts) => ts.iter().any(past),
+        Ty::Fn(ps, r, _) => ps.iter().any(past) || past(r),
         Ty::Impl(bs) | Ty::Dyn(bs) => bs.iter().any(|b| matches!(b, Bound::Trait(_, p) if path_names_self(p))),
         _ => false,
     }
@@ -59,7 +119,7 @@ fn self_sized(g: &Generics, sized: &[String]) -> bool {
 }
 
 /// Whether a trait's own definition makes it dyn incompatible, and the supertraits of the program's it names
-fn own_reason(g: &Generics, supers: &[Bound], members: &[crate::parse::Item], sized: &[String]) -> (bool, Vec<String>) {
+fn own_reason(g: &Generics, supers: &[Bound], members: &[crate::parse::Item], sized: &[String], alias: &dyn Fn(&str) -> Option<Alias>) -> (bool, Vec<String>) {
     let mut named = vec![];
     if self_sized(g, sized) {
         return (true, named);
@@ -105,12 +165,13 @@ fn own_reason(g: &Generics, supers: &[Bound], members: &[crate::parse::Item], si
                 }
                 let generic = sig.generics.params.iter().any(|p| !matches!(p, GParam::Lifetime(_)));
                 let impl_ret = sig.ret.as_ref().is_some_and(|r| matches!(r, Ty::Impl(_)));
+                let names_self = |t: &Ty| ty_names_self(t) && names_self_past_aliases(t, alias);
                 if sig.recv.is_none()
                     || generic
                     || sig.quals.iter().any(|q| q == "async")
                     || impl_ret
-                    || sig.params.iter().any(|(_, t)| ty_names_self(t))
-                    || sig.ret.as_ref().is_some_and(ty_names_self)
+                    || sig.params.iter().any(|(_, t)| names_self(t))
+                    || sig.ret.as_ref().is_some_and(names_self)
                 {
                     return (true, named);
                 }
@@ -207,6 +268,27 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], external: &[bool
     };
     let mut reason: crate::fxhash::FxMap<(crate::key::Key, crate::key::Key), (bool, Vec<String>)> = crate::fxhash::FxMap::default();
     let mut reasons: Vec<(String, (bool, Vec<String>))> = vec![];
+    // (the program's type alias of a name, when it has one alone: read for a method's signature that names `Self` in
+    // an alias's arguments. A reason that read one is not kept for the next check, whose alias may be another)
+    let read_alias = std::cell::Cell::new(false);
+    let alias = |name: &str| -> Option<Alias> {
+        read_alias.set(true);
+        let mut found = None;
+        for it in items.iter().filter(|it| it.kind == K::Normal) {
+            let mut ids = it.idents.iter().filter_map(|&(a, b)| src.get(a as usize..b as usize));
+            let kw = |w: &&str| matches!(*w, "type" | "fn" | "impl" | "mod" | "const" | "static" | "use" | "macro_rules" | "extern" | "struct" | "enum" | "trait" | "union");
+            if ids.find(kw) != Some("type") || ids.next() != Some(name) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            let item = parse(src.get(it.start..it.end)?)?;
+            let ItemKind::Type(_, g, _, Some(t)) = item.kind else { return None };
+            found = Some((g.params.iter().filter_map(|p| if let GParam::Ty(n, ..) = p { Some(n.clone()) } else { None }).collect(), t));
+        }
+        found
+    };
     for (k, n, _) in &heads {
         let r = match memo.reason.get(&(*k, sized_key)).or_else(|| reason.get(&(*k, sized_key))) {
             Some(r) => r.clone(),
@@ -217,7 +299,13 @@ pub(super) fn check(src: &str, items: &[crate::lexer::SrcItem], external: &[bool
                 };
                 let Some(item) = item else { continue };
                 let ItemKind::Trait(_, g, supers, members) = &item.kind else { continue };
-                own_reason(g, supers, members, &sized)
+                read_alias.set(false);
+                let r = own_reason(g, supers, members, &sized, &alias);
+                if read_alias.get() {
+                    reasons.push((n.clone(), r));
+                    continue;
+                }
+                r
             }
         };
         reason.insert((*k, sized_key), r.clone());

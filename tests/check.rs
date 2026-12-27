@@ -8204,6 +8204,10 @@ fn dyn_compatibility() {
     assert_eq!(first("trait Super {\n    type G<T>;\n}\ntrait Child: Super {}\nfn f(_: &dyn Child) {}\nfn main() {}\n"), e(5, 14, "Super"), "through a supertrait");
     // (a method that requires `Self: Sized`, and a projection of `Self`, keep it dyn compatible)
     assert_eq!(first("trait A {\n    fn new() -> Self where Self: Sized;\n    type T;\n    fn get(&self) -> Self::T;\n}\nfn f(_: &dyn A<T = u8>) {}\nfn main() {}\n"), None, "exempt");
+    // (a type alias read as what it stands for: one of a projection of `Self` keeps it dyn compatible (proptest's
+    // `fn new_tree(&self, ..) -> NewTree<Self>`), one of `Self` itself does not)
+    assert_eq!(first("trait A {\n    type T;\n    fn get(&self) -> Proj<Self>;\n}\ntype Proj<S> = Option<<S as A>::T>;\nfn f(_: &dyn A<T = u8>) {}\nfn main() {}\n"), None, "alias of a projection");
+    assert_eq!(first("trait A {\n    fn all(&self) -> Own<Self>;\n}\ntype Own<S> = Vec<S>;\nfn f(_: &dyn A) {}\nfn main() {}\n"), e(5, 10, "A"), "alias of Self");
 }
 
 #[test]
