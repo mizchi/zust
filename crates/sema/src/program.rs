@@ -29195,7 +29195,7 @@ impl Program {
         {
             let mut map: FxMap<String, Vec<(Ty, String)>> = FxMap::default();
             let patterns = self.ref_impl_pats.iter().filter_map(|(receiver, tr, _, _)| {
-                matches!(receiver, Ty::Ref(_, Ty::Slice(_) | Ty::Ref(..))).then_some((receiver, tr))
+                matches!(receiver, Ty::Ref(_, Ty::Slice(_) | Ty::Array(..) | Ty::Ref(..))).then_some((receiver, tr))
             });
             for (r, tr) in self.ref_impls.iter().chain(&self.dyn_ref_impls).map(|(r, tr)| (r, tr)).chain(patterns) {
                 if !self.user_traits.contains(tr) {

@@ -12255,6 +12255,17 @@ impl Inf<'_> {
             return self.adt(vec, vec![item]);
         }
         let mut rv = self.deref_expr(r);
+        if r != rv && named_trait.is_none()
+            && let referent = self.find(rv)
+            && matches!(self.shape[referent as usize], Some(Shape::Arr(..) | Shape::Known(Ty::Array(..))))
+            && let Some(t @ Ty::Ref(_, Ty::Array(..))) = self.resolve(r)
+            && !self.prog.ref_impl_defaults(n).is_empty()
+            && let Ok(Some(id)) = self.prog.ref_self_default(t, n, None, |tr| !self.prog.ref_trait_hidden(tr))
+            && self.prog.sigs[id as usize].params.first() == Some(&Ty::Param(0))
+        {
+            let avs = self.argument_vars(args, Some(id), Some(r), tf, None, expected);
+            return self.apply_recv(Some(id), avs, r);
+        }
         if r != rv && args.is_empty() && tf.is_empty() && named_trait.is_none()
             && let referent = self.find(rv)
             && matches!(self.shape[referent as usize], Some(Shape::Known(Ty::Str)))

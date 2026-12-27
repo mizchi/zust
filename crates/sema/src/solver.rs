@@ -4800,7 +4800,8 @@ impl<'p> Solver<'p> {
             // An output such as (A, B) or I::Slice can contain
             // variables that only the impl's predicates will decide.
             for (&arg, &param) in args.iter().zip(params) {
-                let formal = self.known_g(param, &mut vars);
+                // Reuse Self, including the instantiated array length.
+                let formal = if param == *st { root } else { self.known_g(param, &mut vars) };
                 self.unify(formal, arg);
             }
         }
