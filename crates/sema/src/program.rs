@@ -15581,7 +15581,7 @@ impl Program {
         // (a slice's iterators by their own: `&T` / `&mut T`, also before the impls are registered, a field's
         // `Flatten<Iter<'a, Vec<T>>>` (clap_builder's ValuesRef) the FlattenRef `iter().flatten()` makes)
         let std_named = |n: &str| self.struct_index.get(n).copied().filter(|&s| self.struct_item.get(s as usize).is_some_and(|&i| i >= self.std_items_from));
-        let slice_item = |i: Ty| match i {
+        let builtin_item = |i: Ty| match i {
             Ty::Struct(s) => {
                 let b = self.base_of(s);
                 let arg = || self.structs[s as usize].args.first().copied();
@@ -15589,6 +15589,10 @@ impl Program {
                     Some(Ty::Ref(false, intern(arg()?)))
                 } else if Some(b) == std_named("IterMut") {
                     Some(Ty::Ref(true, intern(arg()?)))
+                } else if Some(b) == std_named("IntoIter") {
+                    // The prelude's owned iterator yields T by value. A field
+                    // can be read before its Iterator impl is registered.
+                    arg()
                 } else {
                     None
                 }
@@ -15597,7 +15601,7 @@ impl Program {
         };
         let item = |i: Ty| match i {
             Ty::Param(_) | Ty::Assoc(_) => proj(i, "Item"),
-            _ => slice_item(i)
+            _ => builtin_item(i)
                 .or_else(|| self.assoc_of_trait(i, "Item", "Iterator"))
                 .or_else(|| self.assoc_of(i, "Item"))
                 .unwrap_or_else(|| proj(i, "Item")),
