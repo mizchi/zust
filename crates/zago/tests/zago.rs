@@ -718,6 +718,54 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 #[test]
+fn independent_build_scripts_overlap_before_their_consumer() {
+    let project = Scratch::new("script-jobs");
+    let script = r#"
+fn main() {
+    let name = env!("CARGO_PKG_NAME");
+    let peer = if name == "left" { "right" } else { "left" };
+    println!("cargo:rerun-if-changed=build.rs");
+    std::fs::write(format!("../{name}.ready"), "").unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !std::path::Path::new(&format!("../{peer}.ready")).exists() {
+        assert!(std::time::Instant::now() < until, "peer did not start");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    println!("cargo:tag={name}");
+}
+"#;
+    project.write(&[
+        ("Cargo.toml", "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nleft = { path = \"left\" }\nright = { path = \"right\" }\n[workspace]\n"),
+        ("src/main.rs", "fn main() {}\n"),
+        ("build.rs", r#"
+fn main() {
+    assert_eq!(std::env::var("DEP_LEFT_TAG").unwrap(), "left");
+    assert_eq!(std::env::var("DEP_RIGHT_TAG").unwrap(), "right");
+    println!("cargo:rerun-if-changed=build.rs");
+}
+"#),
+        ("left/Cargo.toml", "[package]\nname = \"left\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"left\"\n"),
+        ("left/src/lib.rs", ""),
+        ("left/build.rs", script),
+        ("right/Cargo.toml", "[package]\nname = \"right\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlinks = \"right\"\n"),
+        ("right/src/lib.rs", ""),
+        ("right/build.rs", script),
+    ]);
+    let target = project.0.join("target");
+    let manifest = project.0.join("Cargo.toml");
+    let args = ["build", "--build-script-compiler", "rustc", "-j", "2"];
+    let (ok, _, err) = zago(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    for name in ["left", "right"] {
+        std::fs::remove_file(project.0.join(format!("{name}.ready"))).unwrap();
+    }
+    let (ok, _, err) = zago(&args, &manifest, &target);
+    assert!(ok, "{err}");
+    assert!(!project.0.join("left.ready").exists());
+    assert!(!project.0.join("right.ready").exists());
+}
+
+#[test]
 fn build_scripts_match_cargo() {
     let sc = Scratch::new("build-script");
     copy_dir(&fixture("build-script"), &sc.0);
