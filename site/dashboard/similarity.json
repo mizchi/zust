@@ -1,0 +1,194 @@
+{
+  "date": "2026-12-27",
+  "commit": "15fc684dd8013f091d2b89d5f5b546f117a43b82",
+  "env": "Ryzen 7 7700 · Rust 1.101.0 · PGO zago",
+  "revision": "8fa7879ac88e80f2c98c00e331f8ad19aa1a33bc",
+  "jobs": 4,
+  "unit": "ms",
+  "runs": [
+    {
+      "tool": "cargo",
+      "cold": 16029.681819,
+      "noop_samples": [
+        82.334001,
+        83.403472,
+        81.210855
+      ],
+      "noop": 82.334001,
+      "message": 562.933286,
+      "threshold": 565.134879,
+      "undo": 566.708178
+    },
+    {
+      "tool": "zago",
+      "cold": 18020.662308,
+      "build_scripts": 25,
+      "proc_macros": 8,
+      "noop_samples": [
+        23.300172,
+        22.997592,
+        22.960818
+      ],
+      "noop": 22.997592,
+      "message": 113.236972,
+      "threshold": 744.186075,
+      "undo": 88.260692
+    },
+    {
+      "tool": "zago",
+      "cold": 17020.714258,
+      "build_scripts": 25,
+      "proc_macros": 8,
+      "noop_samples": [
+        23.387036,
+        22.597398,
+        22.879255
+      ],
+      "noop": 22.879255,
+      "message": 106.519421,
+      "threshold": 677.327557,
+      "undo": 92.560611
+    },
+    {
+      "tool": "cargo",
+      "cold": 16340.998021,
+      "noop_samples": [
+        89.245362,
+        89.039853,
+        89.940118
+      ],
+      "noop": 89.245362,
+      "message": 618.235142,
+      "threshold": 603.353856,
+      "undo": 593.912952
+    },
+    {
+      "tool": "cargo",
+      "cold": 16153.920543,
+      "noop_samples": [
+        82.879011,
+        83.568842,
+        82.587099
+      ],
+      "noop": 82.879011,
+      "message": 578.099177,
+      "threshold": 610.611185,
+      "undo": 567.33388
+    },
+    {
+      "tool": "zago",
+      "cold": 16948.939488,
+      "build_scripts": 25,
+      "proc_macros": 8,
+      "noop_samples": [
+        22.335593,
+        21.14701,
+        22.118887
+      ],
+      "noop": 22.118887,
+      "message": 119.908026,
+      "threshold": 649.697105,
+      "undo": 134.946286
+    },
+    {
+      "tool": "zago",
+      "cold": 16133.789784,
+      "build_scripts": 25,
+      "proc_macros": 8,
+      "noop_samples": [
+        21.868912,
+        22.351091,
+        21.670619
+      ],
+      "noop": 21.868912,
+      "message": 102.79856,
+      "threshold": 580.290814,
+      "undo": 85.258528
+    },
+    {
+      "tool": "cargo",
+      "cold": 17228.677379,
+      "noop_samples": [
+        93.803519,
+        91.998631,
+        107.645379
+      ],
+      "noop": 93.803519,
+      "message": 584.061784,
+      "threshold": 569.175501,
+      "undo": 571.799283
+    },
+    {
+      "tool": "cargo",
+      "cold": 16320.988578,
+      "noop_samples": [
+        80.274029,
+        83.953334,
+        84.684273
+      ],
+      "noop": 83.953334,
+      "message": 595.538893,
+      "threshold": 571.531297,
+      "undo": 567.89755
+    },
+    {
+      "tool": "zago",
+      "cold": 17148.927213,
+      "build_scripts": 25,
+      "proc_macros": 8,
+      "noop_samples": [
+        21.397679,
+        21.283644,
+        21.954623
+      ],
+      "noop": 21.397679,
+      "message": 105.565684,
+      "threshold": 553.791482,
+      "undo": 86.383562
+    },
+    {
+      "tool": "zago",
+      "cold": 17072.84575,
+      "build_scripts": 25,
+      "proc_macros": 8,
+      "noop_samples": [
+        23.509146,
+        22.09157,
+        22.281894
+      ],
+      "noop": 22.281894,
+      "message": 107.938495,
+      "threshold": 564.072929,
+      "undo": 88.912257
+    },
+    {
+      "tool": "cargo",
+      "cold": 17121.076164,
+      "noop_samples": [
+        91.016432,
+        83.683082,
+        81.308043
+      ],
+      "noop": 83.683082,
+      "message": 580.857147,
+      "threshold": 558.761486,
+      "undo": 574.759977
+    }
+  ],
+  "medians": {
+    "cargo": {
+      "cold": 16330.9932995,
+      "noop": 83.818208,
+      "message": 582.4594655000001,
+      "threshold": 570.3533990000001,
+      "undo": 569.8484165
+    },
+    "zago": {
+      "cold": 17046.780004,
+      "noop": 22.2003905,
+      "message": 107.228958,
+      "threshold": 614.9939595,
+      "undo": 88.58647450000001
+    }
+  }
+}
