@@ -14165,6 +14165,9 @@ fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], ma
     });
     let marks = if hoisted { marks } else { &[] };
     let mut previous = (0, 0, 0);
+    let mut written_at = None;
+    let mut written = "";
+    let mut columns = FxMap::default();
     items.iter().map(|it| {
         if let Some(line) = crate::prep::hoisted_at(marks, it.line) {
             let text = &src[it.start..it.end];
@@ -14174,10 +14177,17 @@ fn item_columns(src: &str, original_lines: &LazyLines<'_>, items: &[SrcItem], ma
             if head.trim().is_empty() {
                 return 0;
             }
-            // (the head's first place in the line it was written on: memmem, as a long expanded line is searched for each
-            // item hoisted from it)
-            let written = original_lines.get(line.wrapping_sub(1)).unwrap_or("");
-            return memchr::memmem::find(written.as_bytes(), head.as_bytes()).map_or(0, |at| written[..at].chars().count() as u32);
+            // One expanded line can produce thousands of hoisted items.
+            // Keep the line and the first column of each distinct prefix
+            // only while items refer to that same original line.
+            if written_at != Some(line) {
+                written_at = Some(line);
+                written = original_lines.get(line.wrapping_sub(1)).unwrap_or("");
+                columns.clear();
+            }
+            let column = || memchr::memmem::find(written.as_bytes(), head.as_bytes())
+                .map_or(0, |at| written[..at].chars().count() as u32);
+            return if written.len() < 1024 { column() } else { *columns.entry(head).or_insert_with(column) };
         }
         // (most items start their line: no counting)
         let col = if it.start == 0 || src.as_bytes().get(it.start - 1) == Some(&b'\n') {
@@ -44386,6 +44396,24 @@ fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Su
             prog.type_name_owners.push((name.clone(), owner));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn hoisted_columns_reuse_only_the_first_match_on_the_same_line() {
+    let padding = " ".repeat(2048);
+    let original = format!("λ fn tick() {{}} fn tick() {{}}{padding}\n{padding}fn tick() {{}}\n  fn tick() {{}}");
+    let source = concat!(
+        "/*zust:line=1*/fn tick() {}\n",
+        "/*zust:line=1*/fn tick() {}\n",
+        "/*zust:line=1*/fn missing() {}\n",
+        "/*zust:line=2*/fn tick() {}\n",
+        "/*zust:line=3*/fn tick() {}\n",
+        "/*zust:line=1*/fn tick() {}\n",
+    );
+    let items = crate::lexer::split(source).unwrap();
+    let marks = crate::prep::hoist_marks(source);
+    assert_eq!(item_columns(source, &LazyLines::new(&original), &items, &marks), [2, 2, 0, 2048, 2, 2]);
 }
 
 #[cfg(test)]
