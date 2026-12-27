@@ -3030,6 +3030,15 @@ impl Cx<'_> {
         self.option_map_result_hint(recv, self.prog.base_of(result), **item)
     }
 
+    /// Both conversions from Option preserve the mapped value as
+    /// Result's success type, even when the error comes from a closure.
+    fn option_ok_or_map_hint(&self, recv: &Expr, expected: Option<Ty>) -> Option<Ty> {
+        let Ty::Struct(result) = expected? else { return None };
+        if self.std_struct_name(result) != "Result" { return None; }
+        let [item, _] = self.prog.structs[result as usize].args.as_slice() else { return None };
+        self.option_map_result_hint(recv, *self.prog.struct_index.get("Option")?, *item)
+    }
+
     /// The fallback to Option::unwrap_or also constrains the preceding map's callback result.
     fn option_unwrap_or_map_hint(&self, recv: &Expr, fallback: &Expr) -> Option<Ty> {
         let &option = self.prog.struct_index.get("Option")?;
@@ -7068,6 +7077,7 @@ impl Cx<'_> {
             let map_hint = if self.explicit_trait.is_none() && gargs.is_empty() {
                 match (method, margs.as_slice()) {
                     ("as_ref", []) => self.option_as_ref_receiver_hint(recv, expected),
+                    ("ok_or" | "ok_or_else", [_]) => self.option_ok_or_map_hint(recv, expected),
                     ("unwrap_or", [fallback]) => self.option_unwrap_or_map_hint(recv, fallback),
                     _ => None,
                 }
@@ -16430,12 +16440,22 @@ impl Cx<'_> {
 
     pub(crate) fn placeholder_static(&self, s: u32) -> bool {
         let Some((id, k)) = self.prog.placeholder_of(s) else { return true };
+        self.parameter_static(id, k)
+    }
+
+    pub(crate) fn parameter_static(&self, id: u32, k: u32) -> bool {
         let sig = &self.prog.sigs[id as usize];
         let Some((name, bounds)) = sig.generics.get(k as usize) else { return true };
         // (`T: 'a` with `'a` reaching 'static through the outlives bounds (`'a: 'static`))
         let by_outlives = sig.regions.as_deref().is_some_and(|r| {
             r.ty_outlives.iter().any(|(t, c)| {
-                if t != name {
+                // Self: 'static on an impl method also bounds a direct
+                // type argument of Self, as in PhantomData<T>. An
+                // unrelated method parameter gets no such bound.
+                if t != name && !(t == "Self" && sig.self_ty.is_some_and(|ty| {
+                    let param = Ty::Param(k as u8);
+                    ty == param || matches!(ty, Ty::Struct(s) if self.prog.structs[s as usize].args.contains(&param))
+                })) {
                     return false;
                 }
                 let mut seen = vec![*c];
@@ -24011,6 +24031,23 @@ impl Cx<'_> {
 
     /// A borrow passed inside a concrete aggregate can end at the call when
     /// every region it holds is elided and the result's regions are explicit.
+    // A returned T (also inside Option or Result) can carry the
+    // references in a by-value T argument. An independent elided
+    // reference cannot supply one of those lifetimes.
+    fn by_value_result(&self, id: u32, sig: &FnSig) -> bool {
+        fn plain(cx: &Cx<'_>, t: Ty, depth: u8) -> bool {
+            if depth > 12 { return false; }
+            match t {
+                Ty::Param(_) => true,
+                Ty::Struct(s) if matches!(cx.std_struct_name(s), "Option" | "Result") =>
+                    cx.prog.structs[s as usize].args.iter().all(|&a| plain(cx, a, depth + 1)),
+                _ => !cx.prog.has_param(t) && !borrowck::has_refs(cx.prog, t, 0),
+            }
+        }
+        self.prog.has_param(sig.ret) && plain(self, sig.ret, 0)
+            && (0..sig.params.len()).any(|i| self.bk_param_flows(id, i))
+    }
+
     pub(crate) fn elided_argument_apart(&self, id: u32, sig: &FnSig, index: usize, param: Ty) -> bool {
         // (a reference of an elided lifetime to what holds no reference, where elision gives the result's elided
         // regions to another argument (`fn get(&mut self, key: &str) -> &mut V`): its region is a fresh one that
@@ -24024,8 +24061,9 @@ impl Cx<'_> {
                 Some(r) => r.slots.len() == sig.params.len() + 1 && r.slots.get(index).is_some_and(|s| *s == [crate::types::R_ELIDED]),
             };
             if !(index == 0 && sig.has_self) && index < 62 && sig.ret_from & (KNOWN | crate::types::OPAQUE_FROM) == KNOWN
-                && from != 0 && from >> index & 1 == 0 && elided_input
+                && from >> index & 1 == 0 && elided_input
                 && !self.prog.has_param(param) && !borrowck::has_refs(self.prog, *pointee, 0)
+                && (from != 0 || self.by_value_result(id, sig))
             {
                 return true;
             }

@@ -13121,6 +13121,18 @@ fn boxed_callable_forwarding_preserves_the_inner_signature() {
 }
 
 #[test]
+fn dyn_callable_result_uses_the_declaring_supertrait() {
+    let mut session = Session::new(Options { jobs: 1, ..Options::default() });
+    let source = include_str!("acg/dyn_callable_supertrait.rs");
+    let ok = session.check(source);
+    assert!(ok.is_empty(), "{ok:?}");
+    let wrong = source.replace("type Target = dyn Fn() -> u32;", "type Target = dyn Fn() -> i32;");
+    let errors = session.check(&wrong);
+    assert!(errors.iter().any(|d| d.msg.contains("mismatched types") &&
+        d.msg.contains("Fn() -> i32") && d.msg.contains("Fn() -> u32")), "{errors:?}");
+}
+
+#[test]
 fn dyn_callable_reference_requires_the_right_kind_and_signature() {
     let source = r#"
 fn require_fn<F: Fn(u8) -> u8>(_: F) {}

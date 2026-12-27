@@ -119,6 +119,8 @@ pub struct Runner<'a> {
     skip: PathBuf,
     done: BTreeMap<Node, Option<Output>>,
     running: BTreeMap<Node, std::thread::JoinHandle<R<Output>>>,
+    /// A successful script workspace for each build dependency in this run.
+    script_libs: BTreeMap<Node, PathBuf>,
     /// the files of OUT_DIRs by content
     contents: std::cell::RefCell<Contents>,
     /// rustc's host libraries: what each was built from (`host_libs_rustc`), which its dependents' names hash
@@ -135,7 +137,7 @@ impl<'a> Runner<'a> {
     pub fn new(g: &'a Graph, r: &'a Resolved, target: &'a Target, host: &'a Target, out: PathBuf, release: bool, compiler: Compiler, jobs: Option<usize>, verbose: bool) -> Self {
         let skip = crate::compile::target_dir(g);
         let contents = std::cell::RefCell::new(Contents::new(out.join("build").join("content-hashes")));
-        Runner { g, r, target, host, out, release, compiler, jobs, verbose, skip, done: BTreeMap::new(), running: BTreeMap::new(), contents, ids: Default::default(), store: zust_core::store::Store::from_env(), time: false, stored: Default::default() }
+        Runner { g, r, target, host, out, release, compiler, jobs, verbose, skip, done: BTreeMap::new(), running: BTreeMap::new(), script_libs: BTreeMap::new(), contents, ids: Default::default(), store: zust_core::store::Store::from_env(), time: false, stored: Default::default() }
     }
 
     /// Start independent build scripts while the next script is being
@@ -146,16 +148,21 @@ impl<'a> Runner<'a> {
             return Ok(());
         }
         let jobs = self.jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)).max(1);
+        let (completed, ready) = std::sync::mpsc::channel();
         let mut result = (|| {
             for &node in order {
                 if self.g.pkgs[node.0].m.build.is_none() || self.done.contains_key(&node) {
                     continue;
                 }
-                if self.running.len() >= jobs {
-                    let ready = self.running.iter().find(|(_, task)| task.is_finished()).map(|(&n, _)| n);
-                    self.run(ready.unwrap_or_else(|| *self.running.keys().next().unwrap()))?;
+                // Refill a slot as soon as any script finishes. A
+                // dependency may have already joined a reported task.
+                while self.running.len() >= jobs {
+                    let n = ready.recv().map_err(|_| "build script channel closed")?;
+                    if self.running.contains_key(&n) {
+                        self.run(n)?;
+                    }
                 }
-                self.run_inner(node, true)?;
+                self.run_inner(node, Some(&completed))?;
             }
             Ok(())
         })();
@@ -169,10 +176,10 @@ impl<'a> Runner<'a> {
 
     /// The output of the build script of node n (None: the package has none). Its dependencies' scripts run first
     pub fn run(&mut self, n: Node) -> R<Option<Output>> {
-        self.run_inner(n, false)
+        self.run_inner(n, None)
     }
 
-    fn run_inner(&mut self, n: Node, defer: bool) -> R<Option<Output>> {
+    fn run_inner(&mut self, n: Node, completed: Option<&std::sync::mpsc::Sender<Node>>) -> R<Option<Output>> {
         if let Some(task) = self.running.remove(&n) {
             let output = task.join().map_err(|_| "build script worker panicked")??;
             self.done.insert(n, Some(output.clone()));
@@ -306,8 +313,20 @@ impl<'a> Runner<'a> {
             }
             Ok(o)
         };
-        if defer {
-            let task = std::thread::Builder::new().spawn(execute).map_err(|e| format!("starting build script: {e}"))?;
+        if let Some(completed) = completed {
+            // Wake the scheduler on a panic too. Joining the task
+            // reports the script's result or the panic as usual.
+            struct Completion(std::sync::mpsc::Sender<Node>, Node);
+            impl Drop for Completion {
+                fn drop(&mut self) {
+                    let _ = self.0.send(self.1);
+                }
+            }
+            let notify = Completion(completed.clone(), n);
+            let task = std::thread::Builder::new().spawn(move || {
+                let _notify = notify;
+                execute()
+            }).map_err(|e| format!("starting build script: {e}"))?;
             self.running.insert(n, task);
             return Ok(None);
         }
@@ -464,7 +483,7 @@ impl<'a> Runner<'a> {
         })
     }
 
-    fn compile_zustc(&self, n: Node, script: &Path, dir: &Path, closure: &[Node], outs: &BTreeMap<Node, Option<Output>>) -> R<PathBuf> {
+    fn compile_zustc(&mut self, n: Node, script: &Path, dir: &Path, closure: &[Node], outs: &BTreeMap<Node, Option<Output>>) -> R<PathBuf> {
         let mut crates: Vec<CrateSpec> = vec![];
         for &m in closure {
             let p = &self.g.pkgs[m.0].m;
@@ -507,9 +526,22 @@ impl<'a> Runner<'a> {
         if let Some(j) = self.jobs {
             opts.jobs = j.saturating_sub(self.running.len()).max(1);
         }
+        // The same host library (for example cc) can be used by many
+        // scripts. A new script workspace can start with its sibling's
+        // objects. Session still verifies every fingerprint as usual.
+        if !self.script_libs.is_empty() && !zd.exists() && std::fs::create_dir(&zd).is_ok() {
+            for (node, spec) in closure.iter().zip(&crates) {
+                if let Some(previous) = self.script_libs.get(node) {
+                    crate::compile::seed_library(previous, &zd, &spec.name);
+                }
+            }
+        }
         crate::fresh::workspace(&zd, &crates);
         if !Session::new(opts).build_workspace(&crates, &zd)?.from_stamp {
             crate::fresh::stop();
+        }
+        for &node in closure {
+            self.script_libs.entry(node).or_insert_with(|| zd.clone());
         }
         Ok(zd.join("build-script-build"))
     }

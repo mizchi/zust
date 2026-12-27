@@ -6805,8 +6805,32 @@ impl Cx<'_> {
                 }).collect();
                 let mut from = vec![];
                 borrowck::closure_ret_params(body, &names, &mut from, 0);
+                let mut retains = !cd.captures.is_empty() && borrowck::closure_value_uses(body, &cd.captures, 0);
+                // For a direct forwarding call, use the same argument
+                // separation as a call outside the closure. A capture
+                // used as a diagnostic label is held by the closure,
+                // but a returned generic payload comes from the caller.
+                if retains && let Expr::Call(f, args) = strip_paren(body)
+                    && let Expr::Path(None, path) = strip_paren(f)
+                    && !names.iter().any(|(name, _)| path.segs.len() == 1 && path.segs[0].name == *name)
+                    && let Some(id) = self.fn_item(f)
+                    && self.prog.item_of[id as usize].is_some_and(|i| i < self.prog.prelude_from)
+                    && let sig = &self.prog.sigs[id as usize]
+                    && sig.params.len() == args.len() && !sig.has_self
+                    && args.iter().all(|arg| matches!(strip_paren(arg), Expr::Path(None, _)))
+                {
+                    retains = false;
+                    for (i, (arg, &param)) in args.iter().zip(&sig.params).enumerate() {
+                        if !self.bk_ret_from(id, i) && !self.bk_param_flows(id, i)
+                            && (self.bk_arg_apart(id, i) || self.elided_argument_apart(id, sig, i, param)) {
+                            continue;
+                        }
+                        borrowck::closure_ret_params(arg, &names, &mut from, 0);
+                        retains |= borrowck::closure_value_uses(arg, &cd.captures, 0);
+                    }
+                }
                 self.clo_ret_from.push((cd.sid, from));
-                if !cd.captures.is_empty() && !borrowck::closure_value_uses(body, &cd.captures, 0) {
+                if !cd.captures.is_empty() && !retains {
                     self.clo_ret_no_caps.push(cd.sid);
                 }
             }

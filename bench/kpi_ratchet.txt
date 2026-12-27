@@ -28,9 +28,9 @@ rw async edit-type	119.06	0.5	98f81451
 rw service no-op	1.011	2	98f81451
 rw service edit-app	339.214	0.5	98f81451
 rw service edit-type	291.602	0.5	98f81451
-gen5000 +line check	18.35	0.5	e69c2e92
-gen5000 +line build	62.494	0.5	e69c2e92
-traits +line check	6.474	0.5	e69c2e92
+gen5000 +line check	17.659	0.5	c27543d6
+gen5000 +line build	61.202	0.5	c27543d6
+traits +line check	6.365	0.5	c27543d6
 traits +line build	45.388	0.5	e69c2e92
 patterns +line check	11.597	0.5	e69c2e92
 patterns +line build	42.664	0.5	e69c2e92

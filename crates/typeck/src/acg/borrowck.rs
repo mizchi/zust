@@ -5287,7 +5287,7 @@ impl Cx<'_> {
 
     /// t holds u values, through references too (ty_holds, which does not follow them): a reference to a place that
     /// holds them, `Pin<&mut State>` of `State { error: Option<E> }`
-    fn ty_reaches(&self, t: Ty, u: Ty, depth: u32, seen: &mut [(u32, u32); 32]) -> bool {
+    fn ty_reaches(&self, t: Ty, u: Ty, depth: u32, seen: &mut HashMap<u32, u32>) -> bool {
         if t == u {
             return true;
         }
@@ -5300,11 +5300,11 @@ impl Cx<'_> {
                 // Many fields and variants lead to the same type. Revisiting
                 // it at equal or greater depth can't reveal another path to u.
                 // A shorter path still needs the full remaining depth budget.
-                // A collision only evicts an entry, and the table is local to
-                // this search since a successful walk may return early.
-                let slot = &mut seen[sid as usize % 32];
-                if slot.0 == sid && slot.1 <= depth { return false; }
-                *slot = (sid, depth);
+                // Large enums can have hundreds of reachable node types.
+                // Keep all of them so collisions never evict a visited subtree.
+                let best = seen.entry(sid).or_insert(u32::MAX);
+                if *best <= depth { return false; }
+                *best = depth;
                 let st = &self.prog.structs[sid as usize];
                 if st.args.iter().any(|&a| self.ty_reaches(a, u, depth + 1, seen)) {
                     return true;
@@ -6525,6 +6525,11 @@ impl Cx<'_> {
         }
         let sig = &self.prog.sigs[id as usize];
         let (Some(Ty::Ref(_, _)), Ty::Struct(tuple)) = (sig.params.first(), sig.ret) else { return vec![] };
+        let wrapped = sig.option_tuple_refs != 0 && self.std_struct_name(tuple) == "Option";
+        let tuple = if wrapped {
+            let [Ty::Struct(inner)] = self.prog.structs[tuple as usize].args.as_slice() else { return vec![] };
+            *inner
+        } else { tuple };
         if !self.prog.is_tuple(tuple) || self.prog.overloads.contains_key(&self.prog.names[id as usize]) || sig.trait_of.is_some() {
             return vec![];
         }
@@ -6535,7 +6540,7 @@ impl Cx<'_> {
         }
         // (a type alias with lifetimes may be the written result (`type Pair<'a, 'b> = (&'b u8, &'a u8)`) or in it
         // (`&'a Byte<'d>` with `type Byte<'d> = u8`): its written regions are not the fields' in order)
-        if !self.prog.alias_lts.is_empty() || !self.prog.alias_rcodes.is_empty() {
+        if !wrapped && (!self.prog.alias_lts.is_empty() || !self.prog.alias_rcodes.is_empty()) {
             return vec![];
         }
         let fields = &self.prog.structs[tuple as usize].args;
@@ -6548,15 +6553,18 @@ impl Cx<'_> {
                 t => scalar(t),
             }
         };
-        let free = |code: Option<&u8>| code.is_some_and(|&c| c < R_STATIC && !receiver.contains(&c));
+        // The outer Option can have a placeholder in the written slots.
+        let result = if wrapped { result.strip_prefix(&[crate::types::R_ELIDED_ADT]).unwrap_or(result) } else { result };
+        let free = |code: Option<&u8>| code.is_some_and(|&c| c < R_STATIC && !receiver.contains(&c)
+            && (!wrapped || (c >= regions.outer && !regions.self_slots.contains(&c))));
         let mut out = vec![];
         if let (Some(Ty::Ref(_, i)), true) = (fields.first(), fields.len() >= 2) {
-            if plain(**i) && free(result.first()) {
+            if (!wrapped || sig.option_tuple_refs & 1 != 0) && plain(**i) && free(result.first()) {
                 out.push(0);
             }
         }
         if let (Some(Ty::Ref(_, i)), true) = (fields.last(), fields.len() >= 2) {
-            if plain(**i) && free(result.last()) {
+            if (!wrapped || sig.option_tuple_refs & 2 != 0) && plain(**i) && free(result.last()) {
                 out.push(fields.len() - 1);
             }
         }
@@ -10757,12 +10765,14 @@ impl Cx<'_> {
         }
         // (one mask for each copied type: it depends on the type and the loans only)
         let mut by_ty = Vec::new();
+        let mut seen = HashMap::default();
         for &(c, u, kind) in &bk.copy_out {
             let i = match by_ty.iter().position(|&key| key == (u, kind)) {
                 Some(i) => i,
                 None => {
                     // (by the loan's place type: many loans have one, and the walk of a struct's fields is long;
                     // ty_reaches follows what ty_holds does, and references too)
+                    seen.clear();
                     let mut holds: HashMap<Ty, bool> = HashMap::default();
                     let m: Vec<bool> = bk.loans.iter().map(|lo| {
                         let t = bk.locals.get(lo.place.local as usize).map(|l| l.ty);
@@ -10773,7 +10783,14 @@ impl Cx<'_> {
                             // pointee: `error.take()` of tower's projection `error: &mut Option<BoxError>`, made from
                             // `state.as_mut().project()` with `state: Pin<&mut State>`, holds what state holds)
                             BorrowedContents::Dereference => {
-                                !matches!(u, Ty::Ref(_, p) if *p == t) && *holds.entry(t).or_insert_with(|| self.ty_reaches(t, u, 0, &mut [(0, u32::MAX); 32]))
+                                !matches!(u, Ty::Ref(_, p) if *p == t) && *holds.entry(t).or_insert_with(|| {
+                                    // A miss explored every reachable subtree and
+                                    // can be reused for other roots seeking this u.
+                                    // A hit can leave unfinished paths on the stack.
+                                    let hit = self.ty_reaches(t, u, 0, &mut seen);
+                                    if hit { seen.clear(); }
+                                    hit
+                                })
                             }
                             BorrowedContents::Pin => lo.mutable && t == u,
                         })

@@ -9306,6 +9306,29 @@ fn part80_static_from_supertraits_and_trait_object_arguments() {
 }
 
 #[test]
+fn static_blankets_account_for_all_impls_in_either_order() {
+    let source = r#"
+        trait Only {}
+        impl<T: 'static> Only for T {}
+        trait Early<A> {}
+        impl Early<u16> for u32 {}
+        impl<T: 'static> Early<u8> for T {}
+        trait Late<A> {}
+        impl<T: 'static> Late<u8> for T {}
+        impl<'a> Late<u16> for &'a u32 {}
+        trait Mixed<A> {}
+        impl<T: 'static> Mixed<u8> for T {}
+        impl<T> Mixed<u16> for T {}
+        fn main() {}
+    "#;
+    let a = Session::new(Options { jobs: 1, ..Options::default() }).analyze(source).unwrap();
+    assert_eq!(a.prog.static_blankets.get("Only"), Some(&true));
+    for name in ["Early", "Late", "Mixed"] {
+        assert_eq!(a.prog.static_blankets.get(name), Some(&false), "{name}");
+    }
+}
+
+#[test]
 fn part80_projections_in_fields_of_blanket_impls_that_ask_outlives() {
     // (a field whose type is a projection of a type parameter, through a trait whose one impl is a blanket impl that
     // asks `T: 'a` (rfcs/rfc-2093-infer-outlives/regions-enum-not-wf.rs): E0309 / E0310 unless the definition bounds T
@@ -26813,6 +26836,38 @@ where
 }
 
 #[test]
+fn option_tuple_keeps_disjoint_input_lifetimes_through_if_let() {
+    let source = r#"struct Reader { byte:u8 }
+impl Reader {
+ fn split<'d>(&mut self,data:&'d [u8])->Option<(Result<&u8,&u8>, &'d [u8])>{
+     Some((Ok(&self.byte),data))
+ }
+}
+fn get(tail:&[u8])->usize{
+ let mut input=tail;
+ if let Some(mut r)= Some(Reader{byte:5}){
+     if let Some((result,rest))=r.split(input) {
+         input=rest;
+         if let Ok(b)=result { println!("{}",b); }
+     }
+ }
+ input.len()
+}
+"#;
+    let local = Some((10, "does not live long enough"));
+    let escapes = Some((12, "cannot return a reference to a local variable"));
+    part118_cases(&[
+        (source, None, None),
+        (&source.replace("Result<&u8,&u8>, &'d [u8]", "&'d [u8], Result<&u8,&u8>")
+            .replace("Ok(&self.byte),data", "data,Ok(&self.byte)").replace("(result,rest)", "(rest,result)"), None, None),
+        (&source.replace("&mut self", "&'d mut self"), local, local),
+        (&source.replace(", &'d [u8])>", ", &[u8])>")
+            .replace(",data))", ",std::slice::from_ref(&self.byte)))"), local, local),
+        (&source.replace("->usize", "->&u8").replace("println!(\"{}\",b);", "return b;").replace("input.len()", "&tail[0]"), escapes, escapes),
+    ]);
+}
+
+#[test]
 fn method_cannot_infer_trait_input_from_associated_output() {
     let source = r#"trait Source { type Value; }
 trait Consume<S: Source> { fn consume(&self, x: &S::Value); }
@@ -26843,6 +26898,40 @@ fn multiple_paths_to_a_supertrait_do_not_select_an_impl_argument() {
     "#;
     let ds = check(src);
     assert!(ds.iter().any(|(_, m)| m.contains("cannot infer") || m.contains("annotations")), "{ds:?}");
+}
+
+#[test]
+fn forwarding_closure_separates_a_label_from_a_generic_result() {
+    let source = r#"fn select<T>(name: &str, value: Option<T>) -> Result<Option<T>, String> {
+    if value.is_some() { Ok(value) } else { Err(format!("{name} missing")) }
+}
+fn pass<'a>(v: &'a str) -> Result<Option<&'a str>, String> {
+    let s = String::from("name");
+    let n = s.as_str();
+    let f = |val| select(n, val);
+    f(Some(v))
+}
+"#;
+    let escape = Some((8, "cannot return a reference to a local variable"));
+    let captured = Some((9, "cannot return a reference to a local variable"));
+    part118_cases(&[
+        (source, None, None),
+        (&source.replace("f(Some(v))", "f(Some(n))"), escape, escape),
+        (&source.replace("let f = |val| select(n, val);", "let val = Some(n);\n    let f = |name| select(name, val);")
+            .replace("f(Some(v))", "f(v)"), captured, captured),
+        (&source.replace("let f =", "let select = |x, _y: Option<&str>| Ok(Some(x)); let f ="), escape, escape),
+    ]);
+}
+
+#[test]
+fn type_id_function_item_requires_static() {
+    let src = "use std::any::TypeId;\nfn id<T>() -> fn() -> TypeId { TypeId::of::<T> }\n";
+    let bound = Some((2, "may not live long enough"));
+    part118_cases(&[
+        (src, bound, bound),
+        (&src.replace("id<T>", "id<T: 'static>"), None, None),
+        (&src.replace("id<T>", "id<'a>").replace("::<T>", "::<&'a u8>"), bound, bound),
+    ]);
 }
 
 #[test]

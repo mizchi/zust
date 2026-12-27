@@ -404,7 +404,11 @@ fn parallel_codegen_keeps_editable_message_slots() {
     for i in 0..40 {
         src.push_str(&format!("assert_eq!(f{i}(), {});\n", i + 1));
     }
-    for (message, hit) in [("before", false), ("after", true)] {
+    for (message, expected, hit) in [
+        ("before", "before", false), ("after", "after", true),
+        (r"first\n", "first\n", true), (r"next\trow\\end", "next\trow\\end", true),
+        (r"value\x21", "value!", false),
+    ] {
         fs::write(dir.join("app.rs"), format!("{src}    status();\n}}\n").replace("TEXT", message)).unwrap();
         let result = Command::new(env!("CARGO_BIN_EXE_zustc"))
             .args(["build", "ws.txt", "-o", "out", "--time", "-j", "4"])
@@ -420,7 +424,7 @@ fn parallel_codegen_keeps_editable_message_slots() {
         assert!(dir.join("out/app.fp2").exists());
         let output = Command::new(dir.join("out/app")).output().unwrap();
         assert!(output.status.success());
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{message}\n"));
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{expected}\n"));
     }
     fs::remove_dir_all(dir).unwrap();
 }

@@ -118,8 +118,25 @@ pub struct FnSig {
     pub is_const: bool,
     /// SigSyn::ret_from (which reference arguments the return value may borrow from)
     pub ret_from: u64,
+    /// Edge fields written as plain references in an Option of a tuple.
+    /// An alias may change the order or number of lifetime arguments.
+    pub option_tuple_refs: u8,
     /// SigSyn::regions
     pub regions: Option<std::sync::Arc<crate::types::RSigSyn>>,
+}
+
+fn option_tuple_refs(ret: &TySyn) -> u8 {
+    let TySyn::App(path, args) = ret else { return 0 };
+    if path != "Option" { return 0; }
+    let [TySyn::Tuple(fields)] = args.as_slice() else { return 0 };
+    let plain = |ty: &TySyn| {
+        let TySyn::Ref(_, inner) = ty else { return false };
+        match &**inner {
+            TySyn::Slice(elem) | TySyn::Array(elem, _) => matches!(&**elem, TySyn::Prim(_)),
+            t => matches!(t, TySyn::Prim(_) | TySyn::Str),
+        }
+    };
+    u8::from(fields.first().is_some_and(plain)) | (u8::from(fields.last().is_some_and(plain)) << 1)
 }
 
 impl FnSig {
@@ -2242,7 +2259,7 @@ fn object_assoc_text(value: &TySyn, depth: usize) -> Option<String> {
             let TySyn::Named(param) = base.as_ref() else { return None };
             let (assoc, owner) = crate::ast_types::split_trait_assoc(assoc);
             let assoc = assoc.trim_start_matches(crate::ast_types::NO_STD_ASSOC);
-            if assoc.contains([':', '#']) || param == "Self" { return None; }
+            if assoc.contains([':', '#']) || param == "Self" && owner.is_none() { return None; }
             Some(match owner {
                 Some(tr) if !tr.contains(['<', ':', '#']) => format!("<{param} as {tr}>::{assoc}"),
                 Some(_) => return None,
@@ -2333,13 +2350,24 @@ fn has_bound_projection(ty: &TySyn, names: &FxSet<String>) -> bool {
     }
 }
 
-fn collect_self_projections<'a>(ty: &'a TySyn, self_ty: &TySyn, include: &impl Fn(&str) -> bool, found: &mut Vec<&'a String>) {
+fn collect_self_projections(ty: &TySyn, self_ty: &TySyn, include: &impl Fn(&str) -> bool, found: &mut Vec<String>) {
     let mut collect = |ty| collect_self_projections(ty, self_ty, include, found);
     match ty {
         TySyn::Assoc(base, name) if &**base == self_ty => {
-            if include(name) && !found.contains(&name) {
-                found.push(name);
+            if include(name) && !found.contains(name) {
+                found.push(name.clone());
             }
+        }
+        // Object bounds are stored as source. Retain the declaring trait
+        // of Self::Target in a default method returning dyn Fn() -> Self::Target,
+        // even if the implementor has a different trait's Target as well.
+        TySyn::Dyn(bounds) => {
+            crate::ast_types::rewrite_object_self_projections(bounds, |name| {
+                if include(name) && !found.iter().any(|n| n == name) {
+                    found.push(name.to_owned());
+                }
+                None
+            });
         }
         TySyn::Assoc(inner, _) | TySyn::Ref(_, inner) | TySyn::Ptr(_, inner) | TySyn::Slice(inner) | TySyn::Array(inner, _) => collect(inner),
         TySyn::App(_, args) | TySyn::Tuple(args) | TySyn::FnPtr(args, _) => args.iter().for_each(collect),
@@ -3848,6 +3876,7 @@ impl Insts {
             export: false,
             panic_handler: false,
             ret_from: b.ret_from,
+            option_tuple_refs: b.option_tuple_refs,
             is_unsafe: b.is_unsafe,
             is_const: b.is_const,
             // (of the generic signature: its slots leave out the type parameters' own)
@@ -7288,7 +7317,7 @@ impl Program {
                                         .filter(|(param, _)| !param.starts_with('#')).map(|(param, _)| param.as_str()).collect();
                                     if params.is_empty() { trait_name.clone() } else { format!("{trait_name}<{}>", params.join(", ")) }
                                 });
-                                if let Some(projection) = inherited_trait_projection(&p, trait_name, bound, &trait_self, name) {
+                                if let Some(projection) = inherited_trait_projection(&p, trait_name, bound, &trait_self, &name) {
                                     own.push((name.clone(), vec![], projection));
                                 }
                             }
@@ -7598,6 +7627,7 @@ impl Program {
                     export: ss.export,
                     panic_handler: ss.panic_handler,
                     ret_from: ss.ret_from,
+                    option_tuple_refs: if ss.has_self { option_tuple_refs(&ss.ret) } else { 0 },
                     is_unsafe: ss.is_unsafe,
                     is_const: ss.is_const,
                     regions: (!own_region_codes.is_empty()).then(|| p.signature_regions(written_signature, &own_region_codes)).flatten()
@@ -8291,18 +8321,10 @@ impl Program {
                 blanket_bounds.entry(tr.clone()).or_default().push((ii, if sm.where_types.is_empty() { bs } else { vec![] }));
                 p.blanket_selfs.insert(sn.clone());
                 p.blanket_traits.insert(tr.clone());
-                // (whether every impl of the trait is a blanket impl that bounds its parameter by 'static, which its
-                // header's regions say: an impl for a reference, a primitive or a fn pointer asks no such thing)
+                // Check the full set of implementations in one pass
+                // once all potentially static blanket traits are known.
                 if !p.static_blankets.contains_key(tr) {
-                    let static_blanket = |o: &Summary| {
-                        o.impl_self.as_ref().is_some_and(|on| {
-                            o.impl_generics.iter().any(|g| g.0 == *on)
-                                && matches!(&o.impl_self_ty, Some(TySyn::Named(n)) if n == on)
-                                && o.hdr_regions.as_ref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == on && *c == crate::types::R_STATIC))
-                        })
-                    };
-                    let all = sums.iter().filter(|o| o.impl_trait.as_deref() == Some(tr.as_str())).all(static_blanket);
-                    p.static_blankets.insert(tr.clone(), all);
+                    p.static_blankets.insert(tr.clone(), true);
                 }
                 // (one list of bounds per impl: `impl<T: A> Tr<u8> for T` and `impl<T: B> Tr<u16> for T` are two)
                 let bs = sm.impl_generics.iter().find(|g| g.0 == *sn).map(|g| g.1.clone()).unwrap_or_default();
@@ -8462,6 +8484,19 @@ impl Program {
         }
         // A derive counts as an impl (Clone / Copy and so on: the content is always a bit copy, so no body is needed)
         for sm in sums {
+            // Every impl must be for a type parameter with a 'static
+            // bound. A concrete or reference impl invalidates this
+            // even when it precedes the blanket impl in source order.
+            if let Some(tr) = &sm.impl_trait
+                && let Some(all) = p.static_blankets.get_mut(tr)
+                && *all
+            {
+                *all = sm.impl_self.as_ref().is_some_and(|on| {
+                    sm.impl_generics.iter().any(|g| g.0 == *on)
+                        && matches!(&sm.impl_self_ty, Some(TySyn::Named(n)) if n == on)
+                        && sm.hdr_regions.as_ref().is_some_and(|r| r.ty_outlives.iter().any(|(g, c)| g == on && *c == crate::types::R_STATIC))
+                });
+            }
             for (tn, ds) in &sm.derives {
                 if let Some(&sid) = p.struct_index.get(tn) {
                     for d in ds {
@@ -28056,8 +28091,8 @@ impl Program {
             None => trait_name.to_owned(),
         };
         let own: Vec<_> = names.into_iter().filter_map(|name| {
-            let projection = inherited_trait_projection(self, trait_name, &bound, &self_ty, name)?;
-            Some((name.clone(), vec![], projection))
+            let projection = inherited_trait_projection(self, trait_name, &bound, &self_ty, &name)?;
+            Some((name, vec![], projection))
         }).collect();
         (!own.is_empty()).then(|| own_assoc_syn(ty, &self_ty, &own, 0))
     }
@@ -29896,6 +29931,9 @@ impl Program {
         }
         if s.foreign_abi {
             h.add(&("foreign_abi", true));
+        }
+        if s.option_tuple_refs != 0 {
+            h.add(&("option_tuple_refs", s.option_tuple_refs));
         }
         // Fields empty for most fns go in only when non-empty (a no-op build hashes every fn)
         if !self.path_returns.is_empty() && self.path_returns.contains(&id) {
