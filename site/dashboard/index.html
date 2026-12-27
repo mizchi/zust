@@ -196,9 +196,9 @@
 
   <section class="sec" id="kpi">
     <h2>Speed KPIs against the first measurement</h2>
-    <p class="note">bench/kpi_log.tsv, one row per change, in instructions executed (lower is faster). The no-op build is
-      left out: a stat-stamp short-circuit took it from <span id="noop-a">—</span>M to <span id="noop-b">—</span>M
-      instructions. Checks take the best of three runs and can reuse cached body summaries. The edit workloads change a
+    <p class="note">The latest entry in <a href="https://github.com/mizchi/zust/blob/main/bench/kpi_log.md">the KPI log</a> is
+      <a id="kpi-asof">—</a>. Each point counts instructions executed. Lower is better.
+      The no-op build fell from <span id="noop-a">—</span>M to <span id="noop-b">—</span>M instructions and is omitted from the chart. Checks take the best of three runs and can reuse cached body summaries. The edit workloads change a
       decimal initializer in gen5000 and a plain print literal in each crate app. Rows whose commit was rebased away are placed between their neighbours.</p>
     <div class="chart tall" id="c-kpi"></div>
     <div class="tiles small" id="kpi-tiles"></div>
@@ -261,6 +261,9 @@
                 ['crates_edit_M', 'crates edit build'], ['patterns_check_M', 'patterns check'], ['lsp_session_G', 'LSP session']];
   const fmt = d3.format(','), si = d3.format('.3~s');
   const pct = (v, d = 1) => (v > 0 ? '+' : v < 0 ? '−' : '±') + Math.abs(v).toFixed(d) + '%';
+  // Close to a 100% reduction, rounding to one decimal hides the remaining work.
+  const kpiPct = (v) => pct(v, v < -99 ? 3 : 1);
+  const kpiCount = (key, value) => key.endsWith('_G') ? value.toFixed(4) + 'G' : value.toFixed(3) + 'M';
   const pt = (v) => (v == null || Number.isNaN(v) ? '—' : (v > 0 ? '+' : v < 0 ? '−' : '±') + Math.abs(v).toFixed(1) + ' pt');
   // (a measurement may be null (the benchmark did not run that kind): a missing one is shown as —)
   const f1 = (v) => (v == null ? '—' : v.toFixed(1));
@@ -331,8 +334,12 @@
       `over the tests zustc can be asked to handle.`;
     const asof = `${S.u1.commit}, ${d3.utcFormat('%Y-%m-%d')(new Date(S.u1.time))}`;
     document.getElementById('asof').textContent = asof; document.getElementById('foot-asof').textContent = asof;
+    const measured = D.kpi[D.kpi.length - 1];
+    const asOfKpi = document.getElementById('kpi-asof');
+    asOfKpi.textContent = `${measured.commit}, ${measured.time.slice(0, 10)}`;
+    if (!measured.time_estimated) asOfKpi.href = `https://github.com/mizchi/zust/commit/${measured.commit.replace(/\+$/, '')}`;
     const [na, nb] = S.kpiFL('noop_build_M');
-    document.getElementById('noop-a').textContent = na.toFixed(1); document.getElementById('noop-b').textContent = nb.toFixed(1);
+    document.getElementById('noop-a').textContent = na.toFixed(3); document.getElementById('noop-b').textContent = nb.toFixed(3);
     document.getElementById('zs').textContent = fmt(S.l1.zustscript_lines);
 
     const good = (v) => (Math.abs(v) < 0.05 ? '' : v < 0 ? 'good' : 'bad');
@@ -347,10 +354,8 @@
     );
     document.getElementById('kpi-tiles').replaceChildren(...KPIS.map(([k, n]) => {
       const [first, latest] = S.kpiFL(k);
-      const unit = k.endsWith('_G') ? 'G' : 'M';
-      const count = (x) => x.toFixed(unit === 'G' ? 3 : 1) + unit;
       const v = S.drift(k);
-      return tile(n, pct(v), count(first) + ' → ' + count(latest) + ' instructions', good(v));
+      return tile(n, kpiPct(v), kpiCount(k, first) + ' → ' + kpiCount(k, latest) + ' instructions', good(v));
     }));
   }
 
@@ -496,7 +501,7 @@
         const r = rows[bis(rows, x.invert(d3.pointer(ev)[0]))];
         focus.attr('x1', x(r.t)).attr('x2', x(r.t)).style('display', null);
         showTip(ev, [[`#${r.n + 1} · ${r.commit}${r.time_estimated ? ' (time estimated)' : ''}`, 'mute'], [r.change, 'strong'],
-          ...ser.filter((s) => r[s.k] != null).map((s) => [`${s.n}: ${pct((r[s.k] / s.base - 1) * 100)}`])]);
+          ...ser.filter((s) => r[s.k] != null).map((s) => [`${s.n}: ${kpiCount(s.k, r[s.k])} (${kpiPct((r[s.k] / s.base - 1) * 100)})`])]);
       })
       .on('pointerleave', () => { hideTip(); focus.style('display', 'none'); });
   }

@@ -132,7 +132,7 @@ fn snapshot(src: &str, a: &Analysis, insts: &Insts, live: &[u32], blobs: &FxMap<
     // input before we decode any items. Keep only the appended prelude.
     // An empty source field is the compact form. A valid edit always
     // has a non-empty source with at least one function.
-    if !workspace && let Some(extra) = a.src.strip_prefix(src) {
+    if !workspace && let Some(extra) = crate::key::after_source(&a.src, src) {
         put(&mut out, b"");
         put(&mut out, extra.as_bytes());
     } else {

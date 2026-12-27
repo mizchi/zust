@@ -28,6 +28,39 @@ fn numbered(name: &str) -> usize {
     name.bytes().rev().take_while(u8::is_ascii_digit).count()
 }
 
+// A byte table checks the ASCII restriction and unsupported punctuation
+// in one pass. Reusing machine code has stricter rules than reusing
+// only the parser's summary. In either case comments must stay opaque.
+pub(super) fn shareable_text<const CODE: bool>(text: &str) -> bool {
+    const fn needs_check(code: bool) -> [bool; 256] {
+        let mut table = [false; 256];
+        let mut i = 0;
+        while i < 256 {
+            table[i] = match i as u8 {
+                0 | b'|' | b'"' | b'\'' | b'!' | b'#' | b'$' | b'/' | 128..=255 => true,
+                1 | b'.' | b'&' | b'[' | b']' | b'?' | b'@' | b':' => code,
+                _ => false,
+            };
+            i += 1;
+        }
+        table
+    }
+    const SUMMARY: [bool; 256] = needs_check(false);
+    const MACHINE_CODE: [bool; 256] = needs_check(true);
+    let check = if CODE { &MACHINE_CODE } else { &SUMMARY };
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if check[b as usize] {
+            match b {
+                b'/' if !matches!(bytes.get(i + 1), Some(b'/' | b'*')) => {}
+                b':' if bytes.get(i + 1) != Some(&b':') => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 impl Signatures {
     pub(super) fn summarize(&mut self, src: &str, it: &SrcItem) -> Option<R<Summary>> {
         if it.kind != ItemKind::Normal || it.end - it.start > 2048 {
@@ -42,10 +75,7 @@ impl Signatures {
         let digits = numbered(name);
         if digits == 0
             || name.starts_with("__")
-            || !text.is_ascii()
-            || text.contains(['\0', '|', '"', '\'', '!', '#', '$'])
-            || text.contains("//")
-            || text.contains("/*")
+            || !shareable_text::<false>(text)
         {
             return None;
         }
@@ -101,5 +131,23 @@ impl Signatures {
             self.by_text.insert(key, sig.clone());
         }
         Some(result)
+    }
+}
+
+#[test]
+fn shareable_text_checks_each_byte_and_pair() {
+    for a in (0..=127).map(char::from).chain(['é', '漢']) {
+        for b in (0..=127).map(char::from) {
+            let text = format!("{a}{b}");
+            let summary = text.is_ascii()
+                && !text.contains(['\0', '|', '"', '\'', '!', '#', '$'])
+                && !text.contains("//")
+                && !text.contains("/*");
+            let code = summary
+                && !text.contains(['\u{1}', '.', '&', '[', ']', '?', '@'])
+                && !text.contains("::");
+            assert_eq!(shareable_text::<false>(&text), summary, "{text:?}");
+            assert_eq!(shareable_text::<true>(&text), code, "{text:?}");
+        }
     }
 }

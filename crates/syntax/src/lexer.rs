@@ -3975,7 +3975,7 @@ pub fn tokenize_shared(s: &[u8]) -> Arc<Vec<(u8, usize, usize)>> {
     }
     let hit = TOKENIZED.with(|m| {
         let mut m = m.borrow_mut();
-        let i = m.iter().position(|e| &*e.0 == s)?;
+        let i = m.iter().position(|e| crate::key::same_bytes(&e.0, s))?;
         let mut e = m.remove(i);
         let toks = e.1.tokens(&e.0);
         m.push(e);
@@ -4401,7 +4401,7 @@ pub(crate) fn kept_tokens(s: &[u8]) -> Option<Arc<Vec<(u8, usize, usize)>>> {
     if s.len() < TOKENIZED_MIN {
         return None;
     }
-    TOKENIZED.with(|m| m.borrow_mut().iter_mut().find(|e| &*e.0 == s).map(|(text, kept)| kept.tokens(text)))
+    TOKENIZED.with(|m| m.borrow_mut().iter_mut().find(|e| crate::key::same_bytes(&e.0, s)).map(|(text, kept)| kept.tokens(text)))
 }
 
 /// Keeps another thread's tokens of s (kept_tokens) for this thread's tokenize. In debug builds, checked
@@ -4420,7 +4420,7 @@ fn keep_tokens(s: &[u8], toks: Arc<Vec<(u8, usize, usize)>>) {
 fn keep(s: &[u8], kept: Kept) {
     TOKENIZED.with(|m| {
         let mut m = m.borrow_mut();
-        if let Some(i) = m.iter().position(|e| &*e.0 == s) {
+        if let Some(i) = m.iter().position(|e| crate::key::same_bytes(&e.0, s)) {
             m.remove(i);
         }
         if m.len() >= TOKENIZED_KEEP {

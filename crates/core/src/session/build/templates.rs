@@ -71,15 +71,7 @@ fn shape(a: &Analysis, id: u32) -> Option<(Shape<'_>, Instance)> {
         .copied()
         .unwrap_or(0);
     let text = &a.src[it.start..it.end];
-    if text.len() > 8192
-        || !text.is_ascii()
-        || text.contains([
-            '\0', '\u{1}', '#', '"', '\'', '.', '!', '|', '&', '[', ']', '?', '@', '$',
-        ])
-        || text.contains("::")
-        || text.contains("//")
-        || text.contains("/*")
-    {
+    if text.len() > 8192 || !crate::session::signatures::shareable_text::<true>(text) {
         return None;
     }
     // Compare full bytes and the resolved primitive signatures. A
@@ -225,7 +217,7 @@ impl Session {
         }
         // Restrict sharing to flat, unexpanded modules with no imports,
         // user types, impls, macros, attributes, or scoped lints.
-        let ok = a.src.starts_with(src)
+        let ok = crate::key::after_source(&a.src, src).is_some()
             && !self.opts.test
             && self.ctx.lib.is_none()
             && a.items[..a.prog.prelude_from as usize].iter().all(|it| {

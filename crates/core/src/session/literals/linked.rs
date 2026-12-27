@@ -121,12 +121,12 @@ fn unique_text(code: &[u8], linked: &[u8], fixups: &[(usize, usize)]) -> Option<
     let candidate = linked.get(at..at + code.len())?;
     let mut cursor = 0;
     for &(a, b) in fixups {
-        if code[cursor..a] != candidate[cursor..a] {
+        if !crate::key::same_bytes(&code[cursor..a], &candidate[cursor..a]) {
             return None;
         }
         cursor = b;
     }
-    (code[cursor..] == candidate[cursor..]).then_some(at)
+    crate::key::same_bytes(&code[cursor..], &candidate[cursor..]).then_some(at)
 }
 
 #[cfg(unix)]
