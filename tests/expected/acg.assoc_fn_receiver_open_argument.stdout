@@ -1,0 +1,12 @@
+p1 (A([Meta(1), Meta(3)]), ["Meta(-2)"]) (A([]), ["long"])
+p2 2 -1
+p3 (A([Meta(1), Meta(3)]), ["Meta(-2)"]) (A([]), [])
+p4 A([Meta(1), Meta(-2), Meta(3)]) A([])
+p7 Ok([Lit(100), Lit(-200), Lit(300)]) Err("long")
+p8 Ok(100) Err("long")
+q1 (Ok([Lit(100), Lit(-200), Lit(300)]), Ok([Meta(1), Meta(-2), Meta(3)])) (Err("long"), Err("long"))
+q2 Ok([Lit(100), Lit(-200), Lit(300)]) Err("long")
+q3 Ok(6) Err("long")
+q4 Ok([1, -2, 3]) Err("long")
+q5 Ok(2) Err("long")
+q6 Ok(2) Ok(2)

@@ -2100,6 +2100,33 @@ impl Inf<'_> {
         Some(parameters)
     }
 
+    /// The type arguments of the generic fn id that the path p names as a method's receiver, those written on its owner
+    /// (`Punctuated::<_, Comma>::parse_terminated.parse2(tokens)`), the others open. None where they are written in
+    /// full (fn_path_value knows its type), or are not read
+    fn receiver_fn_arguments(&mut self, id: u32, path: &Path) -> Option<Vec<Option<u32>>> {
+        let sig = &self.prog.sigs[id as usize];
+        let open = vec![None; sig.generics.len()];
+        if sig.impl_of.is_none() {
+            return path.segs.iter().all(|s| s.args.is_empty()).then_some(open);
+        }
+        let [.., owner, _] = path.segs.as_slice() else { return None };
+        if sig.has_self {
+            return None;
+        }
+        if owner.args.is_empty() {
+            return self.prog.bare_alias_default_base(&owner.name).is_none().then_some(open);
+        }
+        let types = self.written_owner_parameters(id, path)?;
+        if types.iter().all(|ty| ty.is_some_and(|ty| !self.prog.has_param(ty))) {
+            return None;
+        }
+        Some(types.into_iter().map(|ty| {
+            let ty = ty?;
+            // (a hole, `_`, in it: open)
+            Some(if self.prog.has_param(ty) { self.s.known_g(ty, &mut vec![]) } else { self.known(ty) })
+        }).collect())
+    }
+
     /// The type a non-generic alias of a generic type's instance names, as the owner of an associated fn called
     /// through it: typed-path's `type Utf8WindowsPath = Utf8Path<Utf8WindowsEncoding>`, whose `Utf8WindowsPath::new(s)`
     /// gives the impl's `T`
@@ -10924,15 +10951,15 @@ impl Inf<'_> {
         // parameter, which the method's impl (`impl<I, O, E, F: FnMut(I) -> IResult<I, O, E>> Parser<I, O, E> for F`)
         // and the calls after it decide, as a call through the value would (gen_fn_value))
         if let Expr::Path(None, p) = crate::program::strip_parens(recv)
-            && p.segs.iter().all(|s| s.args.is_empty())
+            && p.segs.last().is_some_and(|s| s.args.is_empty())
             && ident(p).is_none_or(|id| self.lookup(id).is_none() && !self.prog.const_index.contains_key(id))
             && let Some(id) = self.fn_by(p)
             && let sig = &self.prog.sigs[id as usize]
-            && sig.is_generic() && sig.trait_of.is_none() && sig.impl_of.is_none() && sig.impl_trait.is_none()
+            && sig.is_generic() && sig.trait_of.is_none() && sig.impl_trait.is_none()
             && !sig.is_extern
+            && let Some(mut variables) = self.receiver_fn_arguments(id, p)
         {
             let pointer = intern_fn(FnTy { variadic: sig.variadic, static_adt_output: sig.static_adt_output(), foreign_abi: sig.foreign_abi, is_unsafe: sig.pointer_is_unsafe(), params: sig.pointer_params().to_vec(), ret: sig.ret });
-            let mut variables = vec![None; sig.generics.len()];
             let receiver = self.expr(recv);
             let shaped = self.known_g(Ty::Fn(pointer), &mut variables);
             self.unify(receiver, shaped);
