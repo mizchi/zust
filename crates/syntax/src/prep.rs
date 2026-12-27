@@ -1033,7 +1033,9 @@ fn spec_prep(
         let needs_check = !crate::prep_spec::reusable(r, key, src, spans_in.as_ref(), scope_lines, predicted);
         let statement = needs_check && memo.expanded && crate::prep_spec::reusable_statement(r, key, src, spans_in.as_ref(), scope_lines, predicted, crates, memo.rmeta_from);
         let member = needs_check && !statement && memo.expanded && crate::prep_spec::reusable_member(r, key, src, spans_in.as_ref(), scope_lines, predicted, crates);
-        if needs_check && !statement && !member && (!memo.expanded || !crate::prep_spec::reusable_docs(r, key, src, spans_in.as_ref(), scope_lines, predicted)) {
+        let argument = needs_check && !statement && !member && memo.expanded
+            && crate::prep_spec::reusable_argument(r, key, src, spans_in.as_ref(), scope_lines, predicted, memo.rmeta_from);
+        if needs_check && !statement && !member && !argument && (!memo.expanded || !crate::prep_spec::reusable_docs(r, key, src, spans_in.as_ref(), scope_lines, predicted)) {
             return false;
         }
         if ["ZUSTC_PREP_VERIFY", "ZUSTC_PREP_EXPAND_VERIFY", "ZUSTC_PREP_SPLIT_VERIFY", "ZUSTC_PREP_SPEC_MISS",
@@ -1046,7 +1048,7 @@ fn spec_prep(
             // predict_renamed preserved every recorded substitution.
             // An isolated statement adds no import, binding or std rename
             // target. A member suffix edit cannot change one either.
-            // Documentation still needs the full independent check.
+            // Documentation and argument edits still need the independent check.
             let verify = std::env::var_os("ZUSTC_PREP_DOC_VERIFY").is_some();
             if let Some(raw) = raw && (verify || !(statement || member))
                 && std_renames(raw).as_deref().unwrap_or(raw) != src
@@ -1061,6 +1063,7 @@ fn spec_prep(
         if std::env::var_os("ZUSTC_PREP_SPEC_LOG").is_some() {
             if statement { eprintln!("prep: reused statement preparation"); }
             else if member { eprintln!("prep: reused member preparation"); }
+            else if argument { eprintln!("prep: reused argument preparation"); }
             else if needs_check { eprintln!("prep: reused doc preparation"); }
             else { eprintln!("prep: reused verified preparation"); }
         }

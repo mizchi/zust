@@ -1556,6 +1556,106 @@ pub(crate) fn reusable_statement(
     predict_lines(rec, made, src, spans, false).is_ok_and(|r| r == *predicted)
 }
 
+/// A plain field read replaced by a decimal in a call argument cannot
+/// introduce a name, binding, item, macro or new scope. Require the old
+/// line to have survived preparation verbatim, outside any hoisted item.
+/// The normal analysis still type-checks and compiles the changed body.
+pub(crate) fn reusable_argument(
+    rec: &PrepRecord, key: u64, src: &str, spans: Option<&MacroSpans>, scope_lines: Option<usize>,
+    predicted: &Predicted, own: usize,
+) -> bool {
+    if own == 0 || scope_lines.is_some_and(|n| n != own) || rec.key != key
+        || rec.pure_lines != Some(scope_lines.unwrap_or(usize::MAX)) || rec.scope.is_some()
+        || rec.input.len().abs_diff(src.len()) > 256
+    {
+        return false;
+    }
+    let (a, b) = (rec.input.as_bytes(), src.as_bytes());
+    let p = common_prefix(a, b);
+    if p == a.len().min(b.len()) { return false; }
+    let line = |s: &[u8], at: usize| {
+        let end = at + memchr::memchr(b'\n', &s[at..])?;
+        let start = memchr::memrchr(b'\n', &s[..at]).map_or(0, |i| i + 1);
+        (end - start <= 512).then_some((start, end))
+    };
+    let (Some((mut start, mut stop)), Some((mut from, mut to))) = (line(a, p), line(b, p)) else { return false };
+    // A previous message-only rebuild can have patched the object without
+    // touching the preparation record. Accept only a change of plain text
+    // inside one standalone print invocation, then inspect the next edit.
+    let mut message = None;
+    if a[stop..] != b[to..] {
+        let (old, new) = (&rec.input[start..stop], &src[from..to]);
+        let Some((prefix, _)) = old.split_once('"') else { return false };
+        if !matches!(prefix.trim_start(), "print!(" | "println!(" | "eprint!(" | "eprintln!(")
+            || !new.starts_with(prefix) || p <= start + prefix.len()
+        {
+            return false;
+        }
+        let plain = |s: &str| s.strip_prefix(prefix).and_then(|s| s.strip_prefix('"'))
+            .and_then(|s| s.strip_suffix("\");")).is_some_and(|s| {
+                let mut bytes = s.bytes();
+                while let Some(c) = bytes.next() {
+                    match c {
+                        b'\\' if matches!(bytes.next(), Some(b'n' | b't' | b'r')) => {}
+                        b'"' | b'\\' | b'{' | b'}' => return false,
+                        _ if !c.is_ascii() => return false,
+                        _ => {}
+                    }
+                }
+                true
+            });
+        if !plain(old) || !plain(new) { return false; }
+        message = Some(start + old.len() - old.trim_start().len());
+        let next = common_prefix(&a[stop..], &b[to..]);
+        if next == (a.len() - stop).min(b.len() - to) { return false; }
+        let (Some(older), Some(newer)) = (line(a, stop + next), line(b, to + next)) else { return false };
+        (start, stop) = older;
+        (from, to) = newer;
+    }
+    let (old, new) = (&rec.input[start..stop], &src[from..to]);
+    let Some(number) = new.trim().strip_suffix(',') else { return false };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !number.split_once('.').map_or_else(|| digits(number), |(x, y)| digits(x) && digits(y)) { return false; }
+    let Some((base, field)) = old.trim().strip_suffix(',').and_then(|s| s.split_once('.')) else { return false };
+    let name = |s: &str| s.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && !crate::lexer::is_keyword(s.as_bytes()) && !s.contains("__")
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if !name(base) || !name(field) || a[stop..] != b[to..] { return false; }
+
+    // Inspect the tokens, not just the line. A lookalike in a string,
+    // comment, pattern, attribute or macro input is not a call argument.
+    let Some(end) = line_offset(a, own) else { return false };
+    if stop >= end { return false; }
+    let tokens = crate::lexer::tokenize_text(&a[..end]);
+    if let Some(at) = message && !tokens.iter().any(|&(kind, lo, _)| kind == 0 && lo == at) { return false; }
+    let word = |k: usize| tokens.get(k).map_or(&[][..], |&(_, x, y)| &a[x..y]);
+    let at = start + old.len() - old.trim_start().len();
+    let k = tokens.partition_point(|&(_, x, _)| x < at);
+    if k < 2 || tokens.get(k) != Some(&(0, at, at + base.len())) || !matches!(word(k - 1), b"(" | b",")
+        || word(k + 1) != b"." || word(k + 2) != field.as_bytes() || word(k + 3) != b"," { return false; }
+    let mut stack = vec![];
+    for t in 0..k {
+        match word(t) {
+            b"(" | b"[" | b"{" => stack.push(t),
+            b")" | b"]" | b"}" => { if stack.pop().is_none() { return false; } }
+            _ => {}
+        }
+    }
+    let Some(call) = stack.pop() else { return false };
+    let Some(&body) = stack.first() else { return false };
+    let mut header = (0..body).rev().take_while(|&t| !matches!(word(t), b";" | b"{" | b"}"));
+    if call == 0 || word(call) != b"(" || tokens[call - 1].0 != 0 || crate::lexer::is_keyword(word(call - 1))
+        || stack.iter().any(|&t| word(t) != b"{"
+            || t > 0 && word(t - 1) == b"!" || t > 1 && word(t - 2) == b"!")
+        || !header.any(|t| word(t) == b"fn")
+        || !(body..call).any(|t| word(t) == b"let" && word(t + 1) == base.as_bytes() && word(t + 2) == b"=")
+    {
+        return false;
+    }
+    let made = Made { text: &rec.text, fix: &rec.fix, spans: rec.spans_out.as_ref(), scope: None };
+    predict_lines(rec, made, src, spans, false).is_ok_and(|r| r == *predicted)
+}
+
 pub(crate) fn verify_docs(
     src: &str, crates: &[String], cfg: Option<&crate::cfg::CfgSet>, mut spans: Option<MacroSpans>, scope_lines: Option<usize>, prediction: &Predicted,
 ) {
@@ -2138,6 +2238,41 @@ mod tests {
             assert!(!at_item(before, head), "{before:?}");
         }
         assert!(!at_item("", "# [derive (Clone ) ] # [attr ( [x] "));
+    }
+
+    #[test]
+    fn literal_call_argument_reuse_matches_full_preparation() {
+        let crates = vec!["dep".to_string()];
+        for (call, ok) in [("call", true), ("m::call", true), ("call!", false), ("x + ", false)] {
+            let src = format!("fn run() {{\n    let a = make();\n    println!(\"first message\");\n    {call}(1,\n        a.limit,\n    );\n}}\npub mod dep {{\n    pub fn f() {{ fn nested() {{}} nested(); }}\n}}\n");
+            let mut memo = crate::prep::PrepMemo::default();
+            memo.expanded = true;
+            memo.spec_keep = true;
+            memo.rmeta_from = 7;
+            memo.spec_compiler = 7;
+            crate::prep::prep(&src, &crates, &mut vec![], None, &mut memo).unwrap();
+            let rec = memo.spec_new.unwrap();
+            for (value, plain) in [("1.5", true), ("42", true), ("a.next", false), ("f()", false), ("1.0, 2", false)] {
+                let changed = src.replace("a.limit", value);
+                let prediction = predict(&rec, rec.key, &changed, None).unwrap();
+                let reuse = |key, own| reusable_argument(&rec, key, &changed, None, None, &prediction, own);
+                assert_eq!(reuse(rec.key, 7), ok && plain, "{changed}");
+                if ok && plain {
+                    verify_docs(&changed, &crates, None, None, None, &prediction);
+                    assert!(!reuse(rec.key + 1, 7));
+                    assert!(!reuse(rec.key, 4));
+                    for (earlier, valid) in [("another message", true), ("{}", false), ("a\\\\0", false)] {
+                        let updated = changed.replace("first message", earlier);
+                        if let Some(next) = predict(&rec, rec.key, &updated, None) {
+                            assert_eq!(reusable_argument(&rec, rec.key, &updated, None, None, &next, 7), valid);
+                            if valid { verify_docs(&updated, &crates, None, None, None, &next); }
+                        } else {
+                            assert!(!valid);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
