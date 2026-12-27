@@ -515,7 +515,7 @@ fn compile_workers(
     o: &BuildOpts, opts: Options, all: &[CrateSpec], out: &Path,
     failed: Option<&mut Option<WorkspaceInputs>>, libraries: &[CrateSpec], profile: &Path,
 ) -> R<zust_core::session::WsReport> {
-    if opts.jobs >= 4 && !o.no_cache && !o.release && !libraries.is_empty() && !profile.join(".zago-units").exists()
+    if opts.jobs >= 4 && !o.no_cache && !libraries.is_empty() && !profile.join(".zago-units").exists()
         && let Ok(mut target) = session_opts(o, profile)
         && target.module_writer.is_none()
         && let early = independent_libraries(libraries)
@@ -544,7 +544,11 @@ fn prebuild_workers(
     bs: &mut Runner<'_>, o: &BuildOpts, pms: &[Node], deps: &Store, built: &mut BTreeMap<Node, Artifact>, libraries: &[CrateSpec],
 ) -> R<()> {
     let parent = bs.out.join("proc-macro-workers");
-    if parent.exists() || o.release {
+    // A build script may already have built its own proc macros before
+    // we reach the target graph. Only skip those individual workers on
+    // a fresh target. Existing targets use the normal per-worker stamps.
+    let started_workers = parent.exists();
+    if started_workers && bs.out.join(".zago-units").exists() {
         return Ok(());
     }
     let mut groups = Vec::new();
@@ -553,6 +557,10 @@ fn prebuild_workers(
     for &pm in pms {
         let mut inputs = bs.proc_macro_worker_specs(pm)?;
         let (_, spec) = inputs.pop().expect("the host graph contains the proc macro");
+        let dir = worker_dir(bs, pm, &spec.name);
+        if started_workers && dir.exists() {
+            continue;
+        }
         // Leave dependent workers for build_proc_macro_worker. Their
         // dependencies can still participate in the shared host graph.
         if inputs.iter().any(|(node, _)| bs.g.pkgs[node.0].m.is_proc_macro()) {
@@ -562,7 +570,6 @@ fn prebuild_workers(
             input.shared = bs.g.pkgs[node.0].source.as_deref().is_some_and(crate::lock::is_registry);
             common |= !nodes.insert(*node);
         }
-        let dir = worker_dir(bs, pm, &spec.name);
         groups.push((dir, pm, spec, inputs));
     }
     if !common {
@@ -571,7 +578,7 @@ fn prebuild_workers(
     // Acquire worker locks in a fixed order. A simultaneous ordinary
     // build may already have created a worker while we ran build scripts.
     groups.sort_by(|a, b| a.0.cmp(&b.0));
-    if groups.windows(2).any(|p| p[0].0 == p[1].0) || std::fs::create_dir(&parent).is_err() {
+    if groups.windows(2).any(|p| p[0].0 == p[1].0) || !started_workers && std::fs::create_dir(&parent).is_err() {
         return Ok(());
     }
     // Retain every lock until all the workers and stamps are installed.
