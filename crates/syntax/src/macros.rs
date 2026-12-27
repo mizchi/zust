@@ -6125,14 +6125,26 @@ fn splice_from_back(text: &mut String, edits: Vec<(usize, usize, String)>) {
 
 /// The outermost attribute and derive uses of the text, expanded (crate::pm::expand_items) and put in its place with
 /// as many lines as they had; the definitions' places (textual scope) move with the text. Whether one ran
-fn pm_items(text: &mut String, source: &str, pms: &[crate::pm::Lib], env: &[(String, String)], cfg: Option<&crate::cfg::CfgSet>, first: &mut HashMap<String, usize>, origins: &mut ExpansionOrigins) -> Result<bool, String> {
+fn pm_items(
+    text: &mut String, source: &str, pms: &[crate::pm::Lib], env: &[(String, String)], cfg: Option<&crate::cfg::CfgSet>,
+    first: &mut HashMap<String, usize>, origins: &mut ExpansionOrigins, tokens: Option<&[(u8, usize, usize)]>,
+) -> Result<bool, String> {
     // (the items before the dependencies' macros, with the scope their uses add (pm::tail_uses): the macros' text,
     // which no round changes, is not read again each round)
     let diagnostic = |offset: usize, message: &str| origins.proc_diagnostic(source, text, offset, message);
     let tail = text.find(DEP_MACROS_MARKER).and_then(|m| Some((m, crate::pm::tail_uses(&text[m..])?)));
     let preps = match &tail {
-        Some((m, uses)) => crate::pm::expand_items_spanned(&text[..*m], pms, env, Some(uses), diagnostic)?,
-        None => crate::pm::expand_items_spanned(text, pms, env, None, diagnostic)?,
+        Some((m, uses)) => {
+            // The dependency marker starts with a newline. Keep complete
+            // tokens before it unless a literal straddles the boundary.
+            let prefix = tokens.and_then(|all| {
+                let end = all.partition_point(|t| t.1 < *m);
+                let prefix = &all[..end];
+                prefix.last().is_none_or(|t| t.2 <= *m).then_some(prefix)
+            });
+            crate::pm::expand_items_spanned(&text[..*m], pms, env, Some(uses), prefix, diagnostic)?
+        }
+        None => crate::pm::expand_items_spanned(text, pms, env, None, tokens, diagnostic)?,
     };
     if preps.is_empty() {
         return Ok(false);
@@ -6737,7 +6749,7 @@ fn expand_joined(
     // (each pass runs the outermost of an item's attributes: again while one runs, `#[a] #[pm::rules] fn ..`)
     if !pms.is_empty() {
         for _ in 0..64 {
-            if !pm_items(&mut text, src, pms, env, cfg, &mut first, &mut origins)? {
+            if !pm_items(&mut text, src, pms, env, cfg, &mut first, &mut origins, None)? {
                 break;
             }
             initial_item_expansion = true;
@@ -6849,7 +6861,9 @@ fn expand_joined(
         }
         // (proc macros: the outermost attribute and derive uses. What they give is read again next round; the
         // `macro_rules!` they give are definitions now, not calls to run: `pm::fail!()` in an unused one does not run)
-        let mut pm_done = !pms.is_empty() && pm_items(&mut text, src, pms, env, cfg, &mut first, &mut origins)?;
+        // Item attributes inspect the same text as the macro call scan.
+        // Both can read the previous round's tokens until an edit occurs.
+        let mut pm_done = !pms.is_empty() && pm_items(&mut text, src, pms, env, cfg, &mut first, &mut origins, next_toks.as_deref())?;
         recheck_local_imports |= pm_done;
         if pm_done && !may_have_std_aliases {
             may_have_std_aliases = may_use_std_macro_alias(&text);
