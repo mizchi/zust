@@ -2806,7 +2806,15 @@ impl RgSt {
                     self.imp_cache.insert(key, pairs);
                 }
             }
-            Ty::Dyn(_) => *k += 1,
+            Ty::Dyn(_) => {
+                // The object must live as long as each enclosing borrow.
+                // For `&'a Box<dyn Trait + 'b>` this implies `'b: 'a`.
+                let Some(&r) = tree.get(*k) else { return };
+                for &o in outer.iter() {
+                    self.imp_rel(r, o);
+                }
+                *k += 1;
+            }
             // (a fn pointer's types imply nothing)
             // (a fn pointer type: rustc's well-formedness walks into its parameters' and result's types, so the regions
             // it does not bind outlive the references around them (`&'a fn(&'d ())` implies 'd: 'a, nested in a
@@ -7285,7 +7293,14 @@ impl Cx<'_> {
         } else {
             self.rg_autoref(recv, receiver)
         };
-        self.rg.calls.insert(e as *const Expr as usize, (result, vec![region]));
+        let mut tree = vec![region];
+        if let (Ty::Box(inner), Ty::Ref(_, item)) = (receiver, result)
+            && inner == item && count(self.prog, *inner, 0).is_some_and(|n| n > 0)
+            && let Some((t, tr)) = self.rt_expr(recv) && t == receiver
+        {
+            tree.extend(tr);
+        }
+        self.rg.calls.insert(e as *const Expr as usize, (result, tree));
     }
 
     /// The tree of the receiver of a call through a trait object to a method of `impl dyn Tr` (rg.recv): a
@@ -8202,6 +8217,13 @@ impl Cx<'_> {
             if tree.len() != n {
                 return;
             }
+            tree
+        } else if let (Ty::Box(inner), Ty::Ref(_, item)) = (lt, t)
+            && inner == item && rtr.len() - k + 1 == n
+        {
+            // Borrowing the box does not shorten lifetimes inside its contents.
+            let mut tree = vec![r];
+            tree.extend_from_slice(&rtr[k..]);
             tree
         } else if let Ty::Slice(elem) | Ty::Array(elem, _) = lt
             && rtr.len() > k

@@ -5974,8 +5974,12 @@ impl Cx<'_> {
                     self.bk_builtin_temp_borrow(e, recv, bx);
                     self.rg_autoref_result(e, recv, bx, result, true);
                 } else {
-                    self.bk_builtin_recv(e, recv, mutable, true);
-                    self.rg_builtin(e, recv, result);
+                    self.bk_builtin_recv_as(e, recv, result, true);
+                    if vt == bx {
+                        self.rg_autoref_result(e, recv, bx, result, false);
+                    } else {
+                        self.rg_builtin(e, recv, result);
+                    }
                 }
                 while let Ty::Ref(_, i) = vt {
                     v = if i.is_fat() { v } else { self.load_pointer_word(v, 0) };

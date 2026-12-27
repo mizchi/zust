@@ -1541,7 +1541,11 @@ pub fn hdr_regions(g: &Generics, self_ty: Option<&PTy>) -> Option<Box<RImplSyn>>
         t
     });
     let self_ty = named.as_ref().or(self_ty);
-    if !generics_name_lt(g) && !self_ty.is_some_and(names_lt) {
+    // A boxed trait object in Self has its own default lifetime. Keep
+    // that slot when expanding Self in a method's receiver, just as we
+    // do for an owned trait object written in the result.
+    let has_object_default = self_ty.is_some_and(|t| dyn_default_owned(t, 0));
+    if !generics_name_lt(g) && !has_object_default && !self_ty.is_some_and(names_lt) {
         return None;
     }
     let mut s = Slots::new(g, None, &[]);
@@ -1552,7 +1556,7 @@ pub fn hdr_regions(g: &Generics, self_ty: Option<&PTy>) -> Option<Box<RImplSyn>>
     }
     let (mut outlives, mut ty_outlives) = (vec![], vec![]);
     s.bounds(g, &mut outlives, &mut ty_outlives);
-    if !s.any && outlives.is_empty() && ty_outlives.is_empty() {
+    if !s.any && !has_object_default && outlives.is_empty() && ty_outlives.is_empty() {
         return None;
     }
     let mut self_paths = vec![];

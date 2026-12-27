@@ -3,6 +3,44 @@
 use zustc::{Options, Session};
 
 #[test]
+fn box_borrows_keep_lifetimes_inside_the_pointee() {
+    let src = r#"trait Parser: 'static {}
+enum Inner { Custom(Box<dyn Parser>) }
+struct Value(Inner);
+impl Value {
+    fn parser(&self) -> &dyn Parser {
+        match &self.0 { Inner::Custom(p) => p.as_ref() }
+    }
+}
+// An unrelated alias disables guessing that every omitted lifetime is elided.
+type Fixed = &'static str;
+trait View {}
+trait Get { fn get(&self) -> &(dyn View + 'static); }
+impl Get for Box<dyn View + Send> {
+    fn get(&self) -> &(dyn View + 'static) { self.as_ref() }
+}
+trait Lend { fn lend(&self) -> &dyn View; }
+impl<'a> Lend for Box<dyn View + 'a> {
+    fn lend(&self) -> &dyn View { self.as_ref() }
+}
+fn stored<'a, 'b>(p: &'a Box<&'b u8>) -> &'b u8 { *p.as_ref() }
+fn stored_mut<'a, 'b>(p: &'a mut Box<&'b u8>) -> &'b u8 { *p.as_mut() }
+fn main() {}
+"#;
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    for bad in [
+        "trait View {} fn bad<'a>(p: &'a Box<dyn View + 'a>) -> &'a (dyn View + 'static) { p.as_ref() }",
+        "fn bad<'a>(p: Box<u8>) -> &'a u8 { p.as_ref() }",
+        "fn bad<'a>(mut p: Box<u8>) -> &'a mut u8 { p.as_mut() }",
+        "fn bad<'a, 'b>(p: &'a Box<&'b u8>) -> &'b &'b u8 { p.as_ref() }",
+    ] {
+        let errors = check(&format!("{bad}\nfn main() {{}}\n"));
+        assert!(errors.iter().any(|(_, msg)| msg.contains("cannot return") || msg.contains("lifetime may not live long enough")), "{bad}: {errors:?}");
+    }
+}
+
+#[test]
 fn a_named_splice_keeps_the_mutable_vector_loan() {
     let src = include_str!("acg/named_vec_splice.rs");
     let errors = check(src);
