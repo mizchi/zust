@@ -7312,6 +7312,14 @@ impl Cx<'_> {
 
     /// The index of anonymous data of these bytes, which points to nothing (a new one if there is none)
     fn data_index(&mut self, bytes: Vec<u8>) -> u32 {
+        // An optimized format prefix may be updated in place. Do not
+        // coalesce a later equal string with its private data slot.
+        if self.prog.opt && !self.inl.messages.is_empty()
+            && self.inl.messages.values().any(|text| text.as_bytes() == bytes)
+        {
+            self.datas.push(bytes);
+            return self.datas.len() as u32 - 1;
+        }
         let start = self.data_start(&bytes);
         let (rels, syms) = (&self.data_relocs, &self.data_syms);
         let plain = |k: usize| (rels.is_empty() || !rels.iter().any(|r| r.0 == k as u32)) && (syms.is_empty() || !syms.iter().any(|r| r.0 == k as u32));
