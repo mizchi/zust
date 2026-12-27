@@ -41476,6 +41476,13 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
             Ty::Dyn(bounds) if matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug")
                 && ["Fn", "FnMut", "FnOnce"].into_iter().all(|name| !p.tdb.user.contains(name))
                 && crate::ast_summary::parse_fn_bound(crate::types::dyn_autos(bounds).0).is_some() => Some((t, None)),
+            // (an object of a trait of the program's has a derivable trait as its trait's supertraits and the program's
+            // impls for it give it (`trait Shape: Debug`, `impl Debug for dyn Shape`): a `Box<dyn Shape>` of a `trait
+            // Shape { .. }` is no Debug, Eq or Hash. No object is Clone or Default, which ask a sized type)
+            Ty::Dyn(_) if matches!(tr, "Clone" | "Default")
+                || p.own_object(t) && matches!(tr, "PartialEq" | "PartialOrd" | "Eq" | "Ord" | "Hash" | "Debug") && !p.implements(t, tr) => {
+                Some((t, None))
+            }
             _ => None,
         }
     }
@@ -41506,6 +41513,8 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
         }
         match a {
             Ty::F32 | Ty::F64 if matches!(r, "Eq" | "Ord" | "Hash") => Some((a, other)),
+            // (a Box of an object by the program's impl for the Box, or for the object: `impl Clone for Box<dyn Shape>`)
+            Ty::Box(Ty::Dyn(_)) if p.implements(a, r) => None,
             Ty::Box(e) => std_arg_missing(p, *e, r, d, user, cmp, depth + 1),
             Ty::Fn(_) if r == "Default" => Some((a, other)),
             Ty::Struct(_) | Ty::Array(..) | Ty::Dyn(_) => missing_in_field(p, a, r, user, cmp, depth).map(|(ty, lacks)| (ty, lacks.or(other))),
@@ -41591,6 +41600,21 @@ fn derive_field_error(prog: &Program, src: &str, items: &[SrcItem], sums: &[Summ
                 }
                 for d in derives {
                     let d = d.as_str();
+                    // (a struct's derived PartialEq compares a `Box<dyn Shape>` field, or an Rc or Arc of an object, by
+                    // `self.t == other.t`, which moves it where the object compares (`impl PartialEq for dyn Shape`):
+                    // rustc's E0507 at the field. An enum's derive compares the fields it binds by reference)
+                    if d == "PartialEq" && !sd.is_enum && !has_where
+                        && match *ft {
+                            Ty::Box(Ty::Dyn(_)) => true,
+                            Ty::Struct(s) => prog.is_prelude_rc(prog.base_of(s)) && matches!(prog.structs[s as usize].args.first(), Some(Ty::Dyn(_))),
+                            _ => false,
+                        }
+                        && prog.implements(*ft, "PartialEq")
+                    {
+                        let ty = std_shown(&prog.tn(*ft)).replace("__u_", "");
+                        bad = Some((vi, fi, format!("cannot move out of a shared reference: `{ty}` does not implement `Copy` (E0507)")));
+                        break 'fields;
+                    }
                     let float = if matches!(d, "Eq" | "Ord" | "Hash") { float_in(prog, *ft, 0) } else { None };
                     let field = (matches!(d, "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash" | "Clone" | "Debug") || d == "Default" && !sd.is_enum)
                         .then(|| missing_in_field(prog, *ft, d, items.len(), &cmp, 0)).flatten();

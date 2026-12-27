@@ -1586,11 +1586,10 @@ impl Cx<'_> {
                 let l = self.str_const("Any { .. }");
                 self.call_named("__exr_fmt_lit", vec![Ty::Unit], &[(f, fref), (l, str_ref)], span)?;
             }
-            Ty::Dyn(s) if self.dyn_impl_fmt(s, debug).is_some() => {
-                let (id, need_static) = self.dyn_impl_fmt(s, debug).unwrap();
-                if need_static {
-                    return err(SP, "the formatter requires a `'static` trait object");
-                }
+            // (the program's impl for the object, `impl Debug for dyn Shape`. One for the `'static` objects alone is
+            // called too: the glue does not see the object's lifetime, which the format site checks where it writes
+            // the object itself (`{:?}` of a `&'a dyn Shape`), and a field's `Box<dyn Shape>` is `'static`)
+            Ty::Dyn(s) if let Some((id, _)) = self.dyn_impl_fmt(s, debug) => {
                 self.call_dyn_impl_fmt(id, x, f)?;
             }
             Ty::Dyn(s) if self.dyn_has_fmt(s, debug) => {
@@ -1986,6 +1985,13 @@ impl Cx<'_> {
                 let v = self.load_pointer_word(x, 0);
                 let z = self.b.ins().iconst(types::I64, 0);
                 self.mix(z, v)
+            }
+            // (an object by the program's impl for it, `impl Hash for dyn Shape`, as std's `impl<T: ?Sized + Hash> Hash
+            // for Box<T>` and `&T`'s hash what they point to; a Box first by the program's impl for the Box itself. x is
+            // the address of the (data, vtable) pair, a `&Box<dyn Shape>` and a `&dyn Shape`'s value alike)
+            Ty::Ref(_, object @ Ty::Dyn(_)) | Ty::Box(object @ Ty::Dyn(_)) if self.prog.index.contains_key("__exr_hash_with_trait") => {
+                let target = if matches!(t, Ty::Box(_)) && self.prog.prim_impls.contains(&(t, "Hash".to_string())) { t } else { *object };
+                self.call_named("__exr_hash_with_trait", vec![target], &[(x, Ty::Ref(false, intern(target)))], span)?.0.unwrap()
             }
             t => return Err(format!("`{}` cannot be used as a hash key", self.prog.tn(t))),
         })

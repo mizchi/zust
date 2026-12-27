@@ -1315,6 +1315,34 @@ impl Cx<'_> {
                 return Ok(());
             }
         }
+        // (the program's impl for a Box of its own object or type, `impl Default for Box<dyn Shape>`: its `default`, not
+        // a Box of the contents' default)
+        if let Ty::Box(_) = t {
+            let own = self.prog.overloads.get("Box::default").cloned().unwrap_or_default().into_iter()
+                .chain(self.prog.index.get("Box::default").copied())
+                .find(|&id| {
+                    let sig = &self.prog.sigs[id as usize];
+                    sig.self_ty == Some(t) && !sig.is_generic() && sig.params.is_empty() && sig.ret == t
+                });
+            if let Some(id) = own {
+                let sig = self.prog.sigs[id as usize].clone();
+                let f = self.fref(id, &sig);
+                if is_sret(&sig) {
+                    self.call_abi(f, &sig, &[dst]);
+                } else {
+                    let call = self.call_abi(f, &sig, &[]);
+                    let results = self.b.inst_results(call).to_vec();
+                    match results.as_slice() {
+                        [v] => {
+                            self.b.ins().store(mf(), *v, dst, 0);
+                        }
+                        [data, meta] => self.store_fat_parts(dst, *data, *meta),
+                        _ => {}
+                    }
+                }
+                return Ok(());
+            }
+        }
         // Otherwise fill with 0 and walk the fields (and the contents of Boxes)
         let (size, _) = self.prog.size_align(t);
         if size > 0 {

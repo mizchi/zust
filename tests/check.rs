@@ -25406,3 +25406,294 @@ fn default_of_arrays_beyond_core_impls() {
         assert!(errors[0].msg.contains(&format!("the trait bound `{ty}: Default` is not satisfied (E0277)")), "{bad}\n{errors:?}");
     }
 }
+
+/// std's derivable traits of a trait object of the program's (`dyn Shape`): a derive (Debug, Clone, Default, PartialEq,
+/// Eq, PartialOrd, Ord, Hash) of a struct with a field holding one (in a Box, a Vec, an Option, an Rc, an Arc, a
+/// reference or a tuple) is rustc's E0277 or E0369 unless the trait's supertraits or the program's impls for the object
+/// or its Box give it, and no object is Clone or Default (`dyn Fn()` neither). The program's `impl Debug for dyn
+/// Shape`, `impl PartialEq for dyn Shape` or `for Box<dyn Shape>`, `impl Hash for dyn Shape` and `impl Default for
+/// Box<dyn Shape>` are called by the derives, by `==` and by a HashSet. A struct's derived PartialEq of a field that
+/// is directly a `Box<dyn Shape>` or an `Rc<dyn Shape>` of an object that compares is rustc's E0507. An empty Box of a
+/// struct with an unsized tail at `Box<[u8]>`'s dangling address (bstr's `Box<BStr>`) is dropped without a free
+#[test]
+fn trait_objects_and_std_derivable_traits() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-dyn-derives-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"use std::fmt;
+trait T { fn name(&self) -> String; }
+impl fmt::Debug for dyn T { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "<{}>", self.name()) } }
+struct A;
+impl T for A { fn name(&self) -> String { "a".into() } }
+#[derive(Debug)]
+struct S { t: Box<dyn T>, v: Vec<Box<dyn T>> }
+fn main() { println!("{:?}", S { t: Box::new(A), v: vec![Box::new(A)] }); }
+"#, r#"S { t: <a>, v: [<a>] }
+"#),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+struct A(u32);
+impl T for A { fn id(&self) -> u32 { self.0 } }
+#[derive(PartialEq)]
+struct S { v: Vec<Box<dyn T>>, o: Option<Box<dyn T>> }
+fn main() { let a = S { v: vec![Box::new(A(1))], o: None }; let b = S { v: vec![Box::new(A(1))], o: None }; println!("{}", a == b); }
+"#, r#"true
+"#),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for Box<dyn T> { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+struct A(u32);
+impl T for A { fn id(&self) -> u32 { self.0 } }
+#[derive(PartialEq)]
+struct S { v: Vec<Box<dyn T>>, o: Option<Box<dyn T>> }
+fn main() { let a = S { v: vec![Box::new(A(1))], o: None }; let b = S { v: vec![Box::new(A(2))], o: None }; println!("{}", a == b); }
+"#, r#"false
+"#),
+        (r#"use std::hash::{Hash, Hasher};
+trait T { fn key(&self) -> u64; }
+impl Hash for dyn T { fn hash<H: Hasher>(&self, h: &mut H) { self.key().hash(h) } }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.key() == o.key() } }
+impl Eq for dyn T {}
+impl T for u64 { fn key(&self) -> u64 { *self } }
+#[derive(Hash, PartialEq, Eq)]
+struct S { v: Vec<Box<dyn T>> }
+fn main() { let mut set = std::collections::HashSet::new(); set.insert(S { v: vec![Box::new(1u64)] }); set.insert(S { v: vec![Box::new(1u64)] }); println!("{}", set.len()); }
+"#, r#"1
+"#),
+        (r#"trait T { fn go(&self) -> u8; }
+struct Z;
+impl T for Z { fn go(&self) -> u8 { 0 } }
+impl Default for Box<dyn T> { fn default() -> Self { Box::new(Z) } }
+#[derive(Default)]
+struct S { t: Box<dyn T>, o: Option<Box<dyn T>>, v: Vec<Box<dyn T>> }
+fn main() { let s = S::default(); println!("{} {} {}", s.t.go(), s.o.is_none(), s.v.len()); }
+"#, r#"0 true 0
+"#),
+        (r#"use std::fmt;
+trait T { fn n(&self) -> u8; }
+impl fmt::Debug for dyn T + Send { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "T({})", self.n()) } }
+impl T for u8 { fn n(&self) -> u8 { *self } }
+#[derive(Debug)]
+struct S { t: Box<dyn T + Send> }
+fn main() { println!("{:?}", S { t: Box::new(9u8) }); }
+"#, r#"S { t: T(9) }
+"#),
+        (r#"use std::fmt;
+trait Conv<X> { fn conv(&self, x: X) -> X; }
+impl fmt::Debug for dyn Conv<u8> { fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { write!(f, "conv {}", self.conv(1)) } }
+struct D;
+impl Conv<u8> for D { fn conv(&self, x: u8) -> u8 { x * 2 } }
+#[derive(Debug)]
+struct S { c: Box<dyn Conv<u8>> }
+fn main() { println!("{:?}", S { c: Box::new(D) }); }
+"#, r#"S { c: conv 2 }
+"#),
+        (r#"use std::hash::{Hash, Hasher};
+use std::collections::{HashMap, HashSet};
+trait T { fn key(&self) -> u64; }
+impl Hash for Box<dyn T> { fn hash<H: Hasher>(&self, h: &mut H) { self.key().hash(h) } }
+impl PartialEq for Box<dyn T> { fn eq(&self, o: &Self) -> bool { self.key() == o.key() } }
+impl Eq for Box<dyn T> {}
+impl T for u64 { fn key(&self) -> u64 { *self } }
+fn main() {
+    let mut s: HashSet<Box<dyn T>> = HashSet::new(); s.insert(Box::new(1u64)); s.insert(Box::new(1u64)); s.insert(Box::new(2u64));
+    let mut m: HashMap<Box<dyn T>, &str> = HashMap::new(); m.insert(Box::new(5u64), "five");
+    println!("{} {:?}", s.len(), m.get(&(Box::new(5u64) as Box<dyn T>)));
+}
+"#, r#"2 Some("five")
+"#),
+        (r#"use std::hash::{Hash, Hasher};
+use std::collections::HashSet;
+trait T { fn key(&self) -> u64; }
+impl Hash for dyn T { fn hash<H: Hasher>(&self, h: &mut H) { self.key().hash(h) } }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.key() == o.key() } }
+impl Eq for dyn T {}
+impl T for u64 { fn key(&self) -> u64 { *self } }
+fn main() {
+    let a = 1u64; let b = 1u64; let c = 3u64;
+    let mut s: HashSet<&dyn T> = HashSet::new(); s.insert(&a); s.insert(&b); s.insert(&c);
+    let mut t: HashSet<Box<dyn T>> = HashSet::new(); t.insert(Box::new(4u64)); t.insert(Box::new(4u64));
+    println!("{} {}", s.len(), t.len());
+}
+"#, r#"2 1
+"#),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+struct A(u32);
+impl T for A { fn id(&self) -> u32 { self.0 } }
+fn main() {
+    let a: Box<dyn T> = Box::new(A(1)); let b: Box<dyn T> = Box::new(A(1));
+    println!("{}", a == b);
+    let x: &dyn T = &A(2); let y: &dyn T = &A(3); println!("{}", x == y);
+    let v: Vec<Box<dyn T>> = vec![Box::new(A(1))]; let w: Vec<Box<dyn T>> = vec![Box::new(A(1))]; println!("{}", v == w);
+}
+"#, r#"true
+false
+true
+"#),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for Box<dyn T> { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+struct A(u32);
+impl T for A { fn id(&self) -> u32 { self.0 } }
+fn main() {
+    let a: Box<dyn T> = Box::new(A(1)); let b: Box<dyn T> = Box::new(A(1));
+    println!("{}", a == b);
+    let v: Vec<Box<dyn T>> = vec![Box::new(A(1))]; let w: Vec<Box<dyn T>> = vec![Box::new(A(2))]; println!("{}", v == w);
+    let o: Option<Box<dyn T>> = Some(Box::new(A(3))); println!("{}", o == None);
+}
+"#, r#"true
+false
+false
+"#),
+        (r#"use std::fmt::Debug;
+trait T: Debug { fn go(&self) -> u8; }
+#[derive(Debug)] struct A(u8);
+impl T for A { fn go(&self) -> u8 { self.0 } }
+#[derive(Debug)]
+struct S { t: Box<dyn T>, v: Vec<Box<dyn T>>, r: std::rc::Rc<dyn T>, o: Option<Box<dyn T>> }
+fn main() { let s = S { t: Box::new(A(1)), v: vec![Box::new(A(2))], r: std::rc::Rc::new(A(3)), o: None }; println!("{:?} {}", s, s.t.go() + s.v[0].go() + s.r.go()); }
+"#, r#"S { t: A(1), v: [A(2)], r: A(3), o: None } 6
+"#),
+        (r#"trait Shape { fn area(&self) -> f64; fn box_clone(&self) -> Box<dyn Shape>; }
+impl Clone for Box<dyn Shape> { fn clone(&self) -> Self { self.box_clone() } }
+#[derive(Clone)] struct Sq(f64);
+impl Shape for Sq { fn area(&self) -> f64 { self.0 * self.0 } fn box_clone(&self) -> Box<dyn Shape> { Box::new(self.clone()) } }
+#[derive(Clone)]
+struct Scene { shapes: Vec<Box<dyn Shape>>, main: Box<dyn Shape>, opt: Option<Box<dyn Shape>> }
+fn main() { let s = Scene { shapes: vec![Box::new(Sq(2.0))], main: Box::new(Sq(1.0)), opt: None }; let c = s.clone(); println!("{} {}", c.shapes[0].area(), c.main.area()); }
+"#, r#"4 1
+"#),
+        (r#"#[repr(transparent)]
+pub struct BStr { bytes: [u8] }
+impl BStr {
+    fn from_boxed_bytes(slice: Box<[u8]>) -> Box<BStr> { unsafe { Box::from_raw(Box::into_raw(slice) as _) } }
+    fn len(&self) -> usize { self.bytes.len() }
+}
+fn main() {
+    let b: Box<BStr> = BStr::from_boxed_bytes(Box::default());
+    println!("{}", b.len());
+    let e: Box<BStr> = BStr::from_boxed_bytes(vec![1u8, 2].into_boxed_slice());
+    println!("{}", e.len());
+}
+"#, "0\n2\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("o{i}.rs")), dir.join(format!("o{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    // (each derive of a struct with a field of each type: the error is at the field's type, 3:23, or none)
+    for (derive, ty, msg) in [
+        ("Debug", "Box<dyn T>", "`dyn T` doesn't implement `Debug` (E0277)"),
+        ("Debug", "Vec<Box<dyn T>>", "`dyn T` doesn't implement `Debug` (E0277)"),
+        ("Debug", "Option<Box<dyn T>>", "`dyn T` doesn't implement `Debug` (E0277)"),
+        ("Debug", "std::rc::Rc<dyn T>", "`dyn T` doesn't implement `Debug` (E0277)"),
+        ("Debug", "&'a dyn T", "`dyn T` doesn't implement `Debug` (E0277)"),
+        ("Debug", "std::sync::Arc<dyn T + Send + Sync>", "`dyn T + Send + Sync` doesn't implement `Debug` (E0277)"),
+        ("Debug", "(u8, Box<dyn T>)", "`dyn T` doesn't implement `Debug` (E0277)"),
+        ("Debug", "Box<dyn Fn()>", "`dyn Fn()` doesn't implement `Debug` (E0277)"),
+        ("Clone", "Box<dyn T>", "the trait bound `dyn T: Clone` is not satisfied (E0277)"),
+        ("Clone", "Vec<Box<dyn T>>", "the trait bound `dyn T: Clone` is not satisfied (E0277)"),
+        ("Clone", "Option<Box<dyn T>>", "the trait bound `dyn T: Clone` is not satisfied (E0277)"),
+        ("Clone", "std::rc::Rc<dyn T>", ""),
+        ("Clone", "&'a dyn T", ""),
+        ("Clone", "std::sync::Arc<dyn T + Send + Sync>", ""),
+        ("Clone", "(u8, Box<dyn T>)", "the trait bound `dyn T: Clone` is not satisfied (E0277)"),
+        ("Clone", "Box<dyn Fn()>", "the trait bound `dyn Fn(): Clone` is not satisfied (E0277)"),
+        ("Default", "Box<dyn T>", "the trait bound `dyn T: Default` is not satisfied (E0277)"),
+        ("Default", "Vec<Box<dyn T>>", ""),
+        ("Default", "Option<Box<dyn T>>", ""),
+        ("Default", "std::rc::Rc<dyn T>", "the trait bound `dyn T: Default` is not satisfied (E0277)"),
+        ("Default", "&'a dyn T", "the trait bound `&dyn T: Default` is not satisfied (E0277)"),
+        ("Default", "std::sync::Arc<dyn T + Send + Sync>", "the trait bound `dyn T + Send + Sync: Default` is not satisfied (E0277)"),
+        ("Default", "(u8, Box<dyn T>)", "the trait bound `dyn T: Default` is not satisfied (E0277)"),
+        ("Default", "Box<dyn Fn()>", "the trait bound `dyn Fn(): Default` is not satisfied (E0277)"),
+        ("PartialEq", "Box<dyn T>", "binary operation `==` cannot be applied to type `Box<dyn T>` (E0369)"),
+        ("PartialEq", "Vec<Box<dyn T>>", "binary operation `==` cannot be applied to type `Vec<Box<dyn T>>` (E0369)"),
+        ("PartialEq", "Option<Box<dyn T>>", "binary operation `==` cannot be applied to type `Option<Box<dyn T>>` (E0369)"),
+        ("PartialEq", "std::rc::Rc<dyn T>", "binary operation `==` cannot be applied to type `Rc<dyn T>` (E0369)"),
+        ("PartialEq", "&'a dyn T", "binary operation `==` cannot be applied to type `&dyn T` (E0369)"),
+        ("PartialEq", "std::sync::Arc<dyn T + Send + Sync>", "binary operation `==` cannot be applied to type `Arc<dyn T + Send + Sync>` (E0369)"),
+        ("PartialEq", "(u8, Box<dyn T>)", "binary operation `==` cannot be applied to type `(u8, Box<dyn T>)` (E0369)"),
+        ("PartialEq", "Box<dyn Fn()>", "binary operation `==` cannot be applied to type `Box<dyn Fn()>` (E0369)"),
+        ("Eq", "Box<dyn T>", "the trait bound `dyn T: Eq` is not satisfied (E0277)"),
+        ("Eq", "Vec<Box<dyn T>>", "the trait bound `dyn T: Eq` is not satisfied (E0277)"),
+        ("Eq", "Option<Box<dyn T>>", "the trait bound `dyn T: Eq` is not satisfied (E0277)"),
+        ("Eq", "std::rc::Rc<dyn T>", "the trait bound `dyn T: Eq` is not satisfied (E0277)"),
+        ("Eq", "&'a dyn T", "the trait bound `dyn T: Eq` is not satisfied (E0277)"),
+        ("Eq", "std::sync::Arc<dyn T + Send + Sync>", "the trait bound `dyn T + Send + Sync: Eq` is not satisfied (E0277)"),
+        ("Eq", "(u8, Box<dyn T>)", "the trait bound `dyn T: Eq` is not satisfied (E0277)"),
+        ("Eq", "Box<dyn Fn()>", "the trait bound `dyn Fn(): Eq` is not satisfied (E0277)"),
+        ("PartialOrd", "Box<dyn T>", "can't compare `Box<dyn T>` with `Box<dyn T>` (E0277)"),
+        ("PartialOrd", "Vec<Box<dyn T>>", "can't compare `Vec<Box<dyn T>>` with `Vec<Box<dyn T>>` (E0277)"),
+        ("PartialOrd", "Option<Box<dyn T>>", "can't compare `Option<Box<dyn T>>` with `Option<Box<dyn T>>` (E0277)"),
+        ("PartialOrd", "std::rc::Rc<dyn T>", "can't compare `Rc<dyn T>` with `Rc<dyn T>` (E0277)"),
+        ("PartialOrd", "&'a dyn T", "can't compare `&dyn T` with `&dyn T` (E0277)"),
+        ("PartialOrd", "std::sync::Arc<dyn T + Send + Sync>", "can't compare `Arc<dyn T + Send + Sync>` with `Arc<dyn T + Send + Sync>` (E0277)"),
+        ("PartialOrd", "(u8, Box<dyn T>)", "can't compare `(u8, Box<dyn T>)` with `(u8, Box<dyn T>)` (E0277)"),
+        ("PartialOrd", "Box<dyn Fn()>", "can't compare `Box<dyn Fn()>` with `Box<dyn Fn()>` (E0277)"),
+        ("Ord", "Box<dyn T>", "the trait bound `dyn T: Ord` is not satisfied (E0277)"),
+        ("Ord", "Vec<Box<dyn T>>", "the trait bound `dyn T: Ord` is not satisfied (E0277)"),
+        ("Ord", "Option<Box<dyn T>>", "the trait bound `dyn T: Ord` is not satisfied (E0277)"),
+        ("Ord", "std::rc::Rc<dyn T>", "the trait bound `dyn T: Ord` is not satisfied (E0277)"),
+        ("Ord", "&'a dyn T", "the trait bound `dyn T: Ord` is not satisfied (E0277)"),
+        ("Ord", "std::sync::Arc<dyn T + Send + Sync>", "the trait bound `dyn T + Send + Sync: Ord` is not satisfied (E0277)"),
+        ("Ord", "(u8, Box<dyn T>)", "the trait bound `dyn T: Ord` is not satisfied (E0277)"),
+        ("Ord", "Box<dyn Fn()>", "the trait bound `dyn Fn(): Ord` is not satisfied (E0277)"),
+        ("Hash", "Box<dyn T>", "the trait bound `dyn T: Hash` is not satisfied (E0277)"),
+        ("Hash", "Vec<Box<dyn T>>", "the trait bound `dyn T: Hash` is not satisfied (E0277)"),
+        ("Hash", "Option<Box<dyn T>>", "the trait bound `dyn T: Hash` is not satisfied (E0277)"),
+        ("Hash", "std::rc::Rc<dyn T>", "the trait bound `dyn T: Hash` is not satisfied (E0277)"),
+        ("Hash", "&'a dyn T", "the trait bound `dyn T: Hash` is not satisfied (E0277)"),
+        ("Hash", "std::sync::Arc<dyn T + Send + Sync>", "the trait bound `dyn T + Send + Sync: Hash` is not satisfied (E0277)"),
+        ("Hash", "(u8, Box<dyn T>)", "the trait bound `dyn T: Hash` is not satisfied (E0277)"),
+        ("Hash", "Box<dyn Fn()>", "the trait bound `dyn Fn(): Hash` is not satisfied (E0277)"),
+    ] {
+        let bad = format!("trait T {{ fn go(&self); }}\n#[derive({derive})]\nstruct S<'a> {{ x: u8, t: {ty}, p: std::marker::PhantomData<&'a ()> }}\n\nfn main() {{}}\n");
+        let errors = check(&bad);
+        if msg.is_empty() {
+            assert!(errors.is_empty(), "{bad}\n{errors:?}");
+        } else {
+            assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == (3, 23), "{bad}\n{errors:?}");
+            assert!(errors[0].msg.contains(msg), "{bad}\n{errors:?}");
+        }
+    }
+    for (bad, line, col, ty) in [
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+#[derive(PartialEq)]
+struct S { t: Box<dyn T>, v: Vec<Box<dyn T>> }
+fn main() {}
+"#, 4, 12, "Box<dyn T>"),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for Box<dyn T> { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+#[derive(PartialEq)]
+struct S { n: u8, t: Box<dyn T> }
+fn main() {}
+"#, 4, 19, "Box<dyn T>"),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+impl PartialEq for dyn T + Send { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+#[derive(PartialEq)]
+struct S<'a> { t: std::rc::Rc<dyn T>, p: std::marker::PhantomData<&'a ()> }
+fn main() {}
+"#, 5, 16, "Rc<dyn T>"),
+        (r#"trait T { fn id(&self) -> u32; }
+impl PartialEq for dyn T { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+impl PartialEq for dyn T + Send { fn eq(&self, o: &Self) -> bool { self.id() == o.id() } }
+#[derive(PartialEq)]
+struct S<'a> { t: Box<dyn T + Send>, p: std::marker::PhantomData<&'a ()> }
+fn main() {}
+"#, 5, 16, "Box<dyn T + Send>"),
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && (errors[0].line, errors[0].col) == (line, col), "{bad}\n{errors:?}");
+        assert!(errors[0].msg.contains(&format!("cannot move out of a shared reference: `{ty}` does not implement `Copy` (E0507)")), "{bad}\n{errors:?}");
+    }
+}

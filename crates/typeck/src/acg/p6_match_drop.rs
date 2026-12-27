@@ -5703,6 +5703,15 @@ impl Cx<'_> {
                 let guard = self.guard_allocation(ptr, *inner, Some(meta));
                 self.drop_dst_struct(ptr, meta, *inner)?;
                 if let Some(head) = guard { self.restore_cleanup_head(head); }
+                // (an empty one at the aligned dangling pointer of `Box<[T]>`'s Default owns no allocation: bstr's
+                // `Box<BStr>` of `Box::default()`)
+                let (size, align) = self.unsized_size_align(meta, *inner);
+                let empty = self.b.ins().icmp_imm(IntCC::Equal, size, 0);
+                let dangling = self.b.ins().icmp(IntCC::Equal, ptr, align);
+                let unallocated = self.b.ins().band(empty, dangling);
+                let release = self.b.create_block();
+                self.b.ins().brif(unallocated, out, &[], release, &[]);
+                self.b.switch_to_block(release);
                 self.free(ptr, *inner, Some(meta));
                 self.b.ins().jump(out, &[]);
                 self.b.switch_to_block(out);
