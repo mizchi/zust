@@ -567,14 +567,16 @@ fn c_scalar_result(prog: &Program, sig: &FnSig) -> Option<Type> {
     if prog.target.is_wasm() {
         return wasm_c_aggregate_result(prog, sig);
     }
-    if sig.params.iter().any(|t| t.is_agg()) {
+    // An entry with by-value parameters uses c_entry_layout. Only
+    // accept a register result when those arguments can also be lowered.
+    if sig.params.iter().any(|t| t.is_agg()) && !c_entry_of_foreign(prog, sig) {
         return None;
     }
     native_c_result_scalar(prog, sig.ret)
 }
 
-/// On System V x86-64 a record with one integer or floating-point
-/// field occupying the entire record returns in that field's register.
+/// On System V x86-64 a record fitting one register can return in
+/// the register class of the corresponding C argument.
 fn native_c_result_scalar(prog: &Program, ty: Ty) -> Option<Type> {
     let Ty::Struct(id) = ty else { return None };
     let sd = &prog.structs[id as usize];
@@ -590,7 +592,18 @@ fn native_c_result_scalar(prog: &Program, ty: Ty) -> Option<Type> {
     // register, but the record must still match the scalar's full layout.
     let mut fields = sd.fields.iter().filter(|(_, ty, _)| prog.size_align(*ty).0 != 0);
     let (_, field, 0) = fields.next()? else { return None };
-    if fields.next().is_some() {
+    if let Some((_, second, offset)) = fields.next() {
+        // An eight-byte repr(C) record can consist of multiple scalars.
+        // Use the same register class as the caller and load exactly the
+        // size of the record, including for a pair of u32s.
+        if prog.target == crate::target::Target::X86_64Linux && sd.size == 8 && sd.align <= 8
+            && *offset == 4 && fields.next().is_none()
+            && [field, second].iter().all(|ty| matches!(ty, Ty::I32 | Ty::U32 | Ty::F32))
+            && prog.repr_c.contains(&prog.structs[prog.base_of(id) as usize].name)
+            && let [class] = c_classes_x86(prog, ty)?.as_slice()
+        {
+            return Some(*class);
+        }
         return None;
     }
     if !matches!(field, Ty::I8 | Ty::U8 | Ty::I16 | Ty::U16 | Ty::I32 | Ty::U32 | Ty::I64 | Ty::U64 | Ty::F32 | Ty::F64)
@@ -647,6 +660,7 @@ pub(crate) fn has_fat(s: &FnSig) -> bool {
 /// enum other than a repr(C) one on System V x86-64, a fat pointer, an i128)
 pub(crate) fn c_leaves_of(prog: &Program, t: Ty, off: u32, out: &mut Vec<(u32, bool, u32)>) -> Option<()> {
     match t {
+        Ty::Unit => {}
         Ty::Struct(sid) => {
             let sd = &prog.structs[sid as usize];
             if sd.nullable_fn_pointer {
@@ -715,8 +729,8 @@ pub(crate) fn c_classes_x86(prog: &Program, t: Ty) -> Option<Vec<Type>> {
 
 /// A fn of the program's with the C calling convention that takes a C struct by value, on System V x86-64: its
 /// machine parameters are C's (c_entry_layout), as a pointer to it is called from C (clang's `clang_visitChildren`
-/// with bindgen's `visit_children::<Visitor>`), and its calls go through Cx::c_call. Not one returning a struct
-/// (the first test in line: clif_sig asks it of every signature, and few are C's)
+/// with bindgen's `visit_children::<Visitor>`), and its calls go through Cx::c_call. An aggregate result must
+/// fit one register. Test foreign_abi inline since clif_sig asks this of every signature.
 #[inline]
 pub(crate) fn c_entry(prog: &Program, s: &FnSig) -> bool {
     s.foreign_abi && c_entry_of_foreign(prog, s)
@@ -726,7 +740,7 @@ pub(crate) fn c_entry(prog: &Program, s: &FnSig) -> bool {
 fn c_entry_of_foreign(prog: &Program, s: &FnSig) -> bool {
     !s.is_extern && !s.extern_rust && !s.is_main && !s.variadic
         && !prog.target.is_wasm() && !prog.target.is_aarch64()
-        && !s.ret.is_agg() && !s.ret.is_fat()
+        && !s.ret.is_fat() && (!s.ret.is_agg() || native_c_result_scalar(prog, s.ret).is_some())
         && s.params.iter().any(|p| p.is_agg())
         && s.params.iter().all(|&p| if p.is_agg() {
             let (size, align) = prog.size_align(p);
@@ -4699,7 +4713,12 @@ impl Cx<'_> {
     fn c_entry_params(&mut self, sig: &FnSig) -> Vec<Value> {
         let layout = c_entry_layout(self.prog, sig);
         let values = self.b.func_params();
-        let mut out = Vec::with_capacity(sig.params.len());
+        let mut out = Vec::with_capacity(sig.params.len() + 1);
+        // Internally the body writes an aggregate into a place. The
+        // caller supplies no such argument for a register result.
+        if is_sret(sig) {
+            out.push(self.temp(sig.ret));
+        }
         for (i, &pt) in sig.params.iter().enumerate() {
             if !pt.is_agg() && clif_ty(pt).is_none() {
                 continue;
