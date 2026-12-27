@@ -27765,6 +27765,15 @@ fn a_collected_result_keeps_returned_captures_and_input_loans() {
 }
 
 #[test]
+fn borrowed_table_len_checks_the_elements() {
+    let src = include_str!("acg/const_tuple_slice_len.rs");
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let invalid = src.replace("Feature(0)", "Feature(1 / 0)");
+    assert!(!check(&invalid).is_empty());
+}
+
+#[test]
 fn variance_after_a_concrete_cycle_and_tuple_fields() {
     let src = "struct Link(*const Link);\nstruct Pair<'a>((Link, u32), &'a u32);\nfn narrow<'a, 'b: 'a>(p: Pair<'b>) -> Pair<'a> {\n    p\n}\nfn main() {}\n";
     assert_eq!(check(src), vec![]);

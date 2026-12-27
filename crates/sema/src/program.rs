@@ -16501,6 +16501,14 @@ impl Program {
                 .is_some_and(|name| crate::macro_text::lit_macro_text(name, group).is_ok()) => true,
             Expr::Unary(op, operand, _) if op == "-" && matches!(strip_parens(operand), Expr::Lit(..)) => true,
             Expr::Tuple(parts) | Expr::Array(parts) => parts.iter().all(|part| self.const_element_runs(part, depth)),
+            Expr::Ref(false, value) => self.const_element_runs(value, depth),
+            Expr::Call(constructor, fields)
+                if let Expr::Path(None, path) = strip_parens(constructor)
+                    && let Some(id) = self.struct_by_p(&PPath::of(path), None)
+                    && !self.structs[id as usize].is_enum =>
+            {
+                fields.iter().all(|field| self.const_element_runs(field, depth))
+            }
             Expr::Struct(_, fields, None) => fields.iter().all(|(_, field)| self.const_element_runs(field, depth)),
             computed => self.eval_t(computed, depth, None).is_ok(),
         }
@@ -20444,12 +20452,25 @@ impl Program {
         if let Ty::Array(_, len) = ty {
             return (len < CONST_LEN_BASE).then_some(u64::from(len));
         }
-        let mut declared = self.early_syn.get(&index)?;
-        while let TySyn::Ref(_, inner) = declared {
-            declared = inner;
+        let mut declared = self.early_syn.get(&index);
+        while let Some(TySyn::Ref(_, inner)) = declared {
+            declared = Some(inner);
         }
-        let TySyn::Array(_, ArrLen::Lit(len)) = declared else { return None };
-        (*len < u64::from(CONST_LEN_BASE)).then_some(*len)
+        if let Some(TySyn::Array(_, ArrLen::Lit(len))) = declared {
+            return (*len < u64::from(CONST_LEN_BASE)).then_some(*len);
+        }
+        // A borrowed slice loses the array length at coercion. Its literal
+        // initializer still gives the length before component layout is ready.
+        let constant = &self.consts[index as usize];
+        if constant.stat.is_some() || !(matches!(ty, Ty::Slice(_)) || matches!(declared, Some(TySyn::Slice(_)))) {
+            return None;
+        }
+        let initializer = self.const_initializer(&constant.name, &constant.expr).ok()?;
+        let crate::parse::Expr::Ref(false, value) = strip_parens(&initializer) else { return None };
+        match strip_parens(value) {
+            array @ (crate::parse::Expr::Array(_) | crate::parse::Expr::Repeat(..)) => self.const_array_len(array, depth + 1),
+            _ => None,
+        }
     }
 
     /// The declared type of the constant e names (through parentheses and `&`)
