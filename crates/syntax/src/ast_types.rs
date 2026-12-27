@@ -805,7 +805,9 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("iter", "Once") => Some("__IterOnce"),
             ("ascii", "EscapeDefault") => Some("AsciiEscape"),
             // (char's escapes, a path that the text's renames (prep's std_renames_edits) left as it is: the prelude's CharEscape)
-            ("char", "EscapeDebug" | "EscapeDefault" | "EscapeUnicode") => Some("CharEscape"),
+            ("char", "EscapeDebug") => Some("__ChEscDbg_"),
+            ("char", "EscapeDefault") => Some("__ChEscDefalt"),
+            ("char", "EscapeUnicode") => Some("__ChEscUnicod"),
             ("result", "Iter") => Some("__ResultIter"),
             // (and its IntoIter, `r.into_iter()`'s, a type of its own beside option's (prelude's with_result_into_iter))
             ("result", "IntoIter") => Some("__ResultIntoIter"),

@@ -3686,8 +3686,9 @@ fn allocator_static<'a>(src: &'a str, items: &[SrcItem]) -> Option<&'a str> {
 
 /// The prelude of a program that names std's result::IntoIter, or a list's, a BTreeSet's or a BinaryHeap's: the
 /// collection's `into_iter()` gives it, a type of its own (__ResultIntoIter, ...), not the OptIter, DqIntoIter or
-/// Vec IntoIter it holds (proptest implements a trait for each of std's). Out of the cache, as an allocator's
-/// prelude is: its text is not the picked items'
+/// Vec IntoIter it holds (proptest implements a trait for each of std's); and of one that names two of char's
+/// escapes, each its own type (__ChEscDbgW, ...), not CharEscape. Out of the cache, as an allocator's prelude is:
+/// its text is not the picked items'
 #[cold]
 fn with_std_into_iters(mut out: String, need: &crate::fxhash::FxSet<&str>) -> String {
     const EDITS: &[(&str, &str, &str)] = &[
@@ -3700,6 +3701,20 @@ fn with_std_into_iters(mut out: String, need: &crate::fxhash::FxSet<&str>) -> St
              fn __vec_into_iter(self) -> IntoIter<T> {\n        let mut s = self;"),
         ("__HeapIntoIter", "pub fn into_iter(self) -> IntoIter<T> {\n        self.into_vec().into_iter()",
             "pub fn into_iter(self) -> __HeapIntoIter<T> {\n        __HeapIntoIter { inner: self.into_vec().into_iter() }"),
+        // (char's escapes: the aliases, and what char's methods give; the prelude's own uses keep CharEscape)
+        ("__ChEscDbgW", "pub type __ChEscDbg_ = CharEscape;", "pub type __ChEscDbg_ = __ChEscDbgW;"),
+        ("__ChEscDbgW", "pub type __ChEscDefalt = CharEscape;", "pub type __ChEscDefalt = __ChEscDefaltW;"),
+        ("__ChEscDbgW", "pub type __ChEscUnicod = CharEscape;", "pub type __ChEscUnicod = __ChEscUnicodW;"),
+        ("__ChEscDbgW", "fn __exr_char_escape_debug<G>(c: char) -> CharEscape {\n    __exr_escape_debug_at::<()>(c, 1)",
+            "fn __exr_char_escape_debug<G>(c: char) -> __ChEscDbgW {\n    __ChEscDbgW { e: __exr_escape_debug_at::<()>(c, 1) }"),
+        ("__ChEscDbgW", "fn __exr_char_escape_unicode<G>(c: char) -> CharEscape {",
+            "fn __exr_char_escape_unicode<G>(c: char) -> __ChEscUnicodW {\n    __ChEscUnicodW { e: __exr_char_esc_unicode::<()>(c) }\n}\n\n\
+             fn __exr_char_esc_unicode<G>(c: char) -> CharEscape {"),
+        ("__ChEscDbgW", "let mut escape = __exr_char_escape_unicode::<()>(c);", "let mut escape = __exr_char_esc_unicode::<()>(c);"),
+        ("__ChEscDbgW", "fn __exr_char_escape_default<G>(c: char) -> CharEscape {",
+            "fn __exr_char_escape_default<G>(c: char) -> __ChEscDefaltW {\n    __ChEscDefaltW { e: __exr_char_esc_default::<()>(c) }\n}\n\n\
+             fn __exr_char_esc_default<G>(c: char) -> CharEscape {"),
+        ("__ChEscDbgW", "self.escaped = __exr_char_escape_default::<()>(c);", "self.escaped = __exr_char_esc_default::<()>(c);"),
     ];
     for &(ty, from, to) in EDITS {
         if need.contains(ty) {
@@ -5788,10 +5803,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     // (char's, `char::EscapeUnicode` written as a type: the prelude's CharEscape, by its STD_RENAMES alias, or the
     // path as written (ast_types), whose text is looked for only where the program has one of the names)
-    if ["__ChEscDbg_", "__ChEscDefalt", "__ChEscUnicod"].iter().any(|w| written.contains(w))
-        || ["EscapeDebug", "EscapeDefault", "EscapeUnicode"].iter().any(|w| written.contains(w)) && sc.has("char::Escape")
-    {
-        need.extend(["CharEscape", "Iterator", "next"]);
+    let escapes = [("__ChEscDbg_", "EscapeDebug"), ("__ChEscDefalt", "EscapeDefault"), ("__ChEscUnicod", "EscapeUnicode")];
+    let named = escapes.iter().filter(|(a, n)| written.contains(a) || written.contains(n) && sc.has("char::Escape")).count();
+    if named > 0 {
+        need.extend(["CharEscape", "Iterator", "next", "__ChEscDbg_", "__ChEscDefalt", "__ChEscUnicod"]);
+    }
+    // (two of them, which may each have an impl of one trait (proptest's): each its own type (with_std_into_iters))
+    if named > 1 {
+        need.extend(["__ChEscDbgW", "__ChEscDefaltW", "__ChEscUnicodW"]);
     }
     // (the len of a Take of iter::repeat, std's ExactSizeIterator: for a program that takes from one and asks a len)
     if written.contains("repeat") && written.contains("take") && written.contains("len") {
@@ -7806,7 +7825,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         out.push_str(include_str!("va_list.rs.in"));
     }
     let into_iters =
-        ["__ResultIntoIter", "__LinkedListIntoIter", "__BtSetIntoIter", "__HeapIntoIter"].iter().any(|t| need.contains(t));
+        ["__ResultIntoIter", "__LinkedListIntoIter", "__BtSetIntoIter", "__HeapIntoIter", "__ChEscDbgW"].iter().any(|t| need.contains(t));
     if custom_allocator && let Some(name) = allocator_static(user_src, user_items) {
         let out = with_global_allocator(out, name);
         return if into_iters { with_std_into_iters(out, &need) } else { out };

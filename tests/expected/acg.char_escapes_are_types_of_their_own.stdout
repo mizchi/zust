@@ -1,0 +1,5 @@
+debug \n 2 \n
+default \u{7f} 6 \u{7f}
+unicode \u{e9} 6 \u{e9}
+Some('\\') 1 EscapeDefault(EscapeIterInner('"'))
+EscapeUnicode(EscapeIterInner('\u{61}')) a\tb

@@ -33704,6 +33704,111 @@ pub type __ChEscDbg_ = CharEscape;
 pub type __ChEscDefalt = CharEscape;
 pub type __ChEscUnicod = CharEscape;
 
+// (char's three escapes as types of their own, for a program that names two of them (proptest implements a trait for
+// each): what the aliases above and char's escape methods give then (the prelude's with_std_into_iters); every other
+// program has CharEscape for all three)
+#[derive(Clone)]
+pub struct __ChEscDbgW {
+    e: CharEscape,
+}
+
+impl Iterator for __ChEscDbgW {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        self.e.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.e.n - self.e.i;
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for __ChEscDbgW {
+    fn len(&self) -> usize {
+        self.e.n - self.e.i
+    }
+}
+
+impl Display for __ChEscDbgW {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Display::fmt(&self.e, f)
+    }
+}
+
+impl Debug for __ChEscDbgW {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Debug::fmt(&self.e, f)
+    }
+}
+
+#[derive(Clone)]
+pub struct __ChEscDefaltW {
+    e: CharEscape,
+}
+
+impl Iterator for __ChEscDefaltW {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        self.e.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.e.n - self.e.i;
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for __ChEscDefaltW {
+    fn len(&self) -> usize {
+        self.e.n - self.e.i
+    }
+}
+
+impl Display for __ChEscDefaltW {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Display::fmt(&self.e, f)
+    }
+}
+
+impl Debug for __ChEscDefaltW {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Debug::fmt(&self.e, f)
+    }
+}
+
+#[derive(Clone)]
+pub struct __ChEscUnicodW {
+    e: CharEscape,
+}
+
+impl Iterator for __ChEscUnicodW {
+    type Item = char;
+    fn next(&mut self) -> Option<char> {
+        self.e.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.e.n - self.e.i;
+        (n, Some(n))
+    }
+}
+
+impl ExactSizeIterator for __ChEscUnicodW {
+    fn len(&self) -> usize {
+        self.e.n - self.e.i
+    }
+}
+
+impl Display for __ChEscUnicodW {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Display::fmt(&self.e, f)
+    }
+}
+
+impl Debug for __ChEscUnicodW {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        Debug::fmt(&self.e, f)
+    }
+}
+
 fn __exr_char_esc_of<G>(s: &str, kind: u8) -> CharEscape {
     let mut e = CharEscape { kind, buf: ['\0'; 10], n: 0, i: 0 };
     for c in s.chars() {
