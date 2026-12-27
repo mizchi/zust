@@ -7181,6 +7181,31 @@ impl Cx<'_> {
             })
     }
 
+    /// An inherent update such as fn merge(&mut self, source: &Self).
+    /// The fresh lifetime of source cannot be stored in the receiver.
+    pub(crate) fn bk_input_update(&self, call: &Expr, param: &str, input: Ty) -> bool {
+        let Ty::Struct(sid) = input else { return false };
+        let Expr::MethodCall(receiver, method, generics, actual, _) = call else { return false };
+        if !generics.is_empty() || actual.len() != 1
+            || !matches!(strip_paren(receiver), Expr::Path(None, p) if ident_of(p) == Some(param))
+            || self.prog.is_placeholder(sid) || self.prog.has_deref(sid)
+            || self.prog.blanket_method(method).is_some() || self.prog.ref_dispatch.contains_key(method)
+            || !self.prog.user_trait_methods(method).is_empty() || !self.prog.ref_impl_defaults(method).is_empty()
+        {
+            return false;
+        }
+        let Some(id) = self.prog.self_method_of(sid, method) else { return false };
+        let sig = &self.prog.sigs[id as usize];
+        !sig.is_extern && !sig.is_unsafe && sig.impl_trait.is_none() && sig.trait_of.is_none()
+            && !self.prog.overloads.contains_key(&self.prog.names[id as usize]) && sig.ret == Ty::Unit
+            && matches!(sig.params.as_slice(), [Ty::Ref(true, Ty::Struct(a)), Ty::Ref(false, Ty::Struct(b))]
+                if a == b && self.prog.base_of(*a) == self.prog.base_of(sid))
+            && sig.has_self && match sig.regions.as_deref() {
+                Some(r) => r.slots.get(1).and_then(|s| s.first()) == Some(&crate::types::R_ELIDED),
+                None => self.prog.adt_regions.get(&self.prog.base_of(sid)).is_none_or(|r| r.lts.is_empty()),
+            }
+    }
+
     /// Whether a call's shared argument borrow is separate from what the call can retain.
     pub(crate) fn bk_short_shared_arg(&self, call: &Expr, arg: usize, contents: bool) -> bool {
         use crate::types::{R_ELIDED, R_ELIDED_ADT, R_STATIC};

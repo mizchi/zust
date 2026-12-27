@@ -11852,19 +11852,30 @@ fn rename_module_collisions_pass(
             let lit = tok(k);
             let mut out: Vec<u8> = Vec::with_capacity(lit.len());
             let (mut i, mut changed) = (0, false);
+            let (mut field, mut spec) = (false, false);
             while i < lit.len() {
                 if lit[i] == b'{' && lit.get(i + 1) == Some(&b'{') {
                     out.extend_from_slice(b"{{");
                     i += 2;
                     continue;
                 }
-                if lit[i] == b'{' && lit.get(i + 1).is_some_and(|c| c.is_ascii_uppercase()) {
-                    let st = i + 1;
+                // A width or precision like {x:>WIDTH$.PREC$} is also
+                // a capture. Outside a format specifier, leave WIDTH$ alone.
+                match lit[i] {
+                    b'{' => field = true,
+                    b':' if field => spec = true,
+                    b'}' => (field, spec) = (false, false),
+                    _ => {}
+                }
+                let argument = lit[i] == b'{';
+                let st = i + usize::from(argument);
+                if (argument || spec && !is_ident_cont(lit[i - 1])) && lit.get(st).is_some_and(|c| c.is_ascii_uppercase()) {
                     let mut e = st;
                     while e < lit.len() && is_ident_cont(lit[e]) {
                         e += 1;
                     }
-                    if matches!(lit.get(e), Some(b'}') | Some(b':')) && interest.contains(&name_hash(&lit[st..e]))
+                    let capture = if argument { matches!(lit.get(e), Some(b'}') | Some(b':')) } else { lit.get(e) == Some(&b'$') };
+                    if capture && interest.contains(&name_hash(&lit[st..e]))
                         && !labels.contains(&&lit[st..e])
                     {
                         // (a block's import of the name first, the nearest, as for a name written as a path)
@@ -11877,7 +11888,7 @@ fn rename_module_collisions_pass(
                         let nn = blk.or_else(|| if local.is_none() { names.lookup(sc, name, NS_VALUE) } else { None })
                             .filter(|nn| !nn.contains(&b':'));
                         if let Some(nn) = nn {
-                            out.push(b'{');
+                            if argument { out.push(b'{'); }
                             out.extend_from_slice(&nn);
                             changed = true;
                             i = e;

@@ -6812,6 +6812,13 @@ impl Cx<'_> {
                                         && matches!(strip_paren(recv), Expr::Path(None, path) if ident_of(path) == Some(param.as_str()))
                                         && !crate::ast_closure::binds_name(body, param, 0)
                                         && self.prog.user_trait_methods(method).is_empty() => true,
+                                // A method called on a callback's own input can copy data from
+                                // a short shared argument without retaining the argument's borrow.
+                                crate::ast_closure::CaptureBorrow::Argument(0)
+                                    if let [(0, slot)] = pslots.as_slice()
+                                        && let [(Pat::Ident(false, _, param, None), _)] = inputs.as_slice()
+                                        && !crate::ast_closure::binds_name(body, param, 0)
+                                        && self.bk_input_update(call, param, args[*slot]) => true,
                                 crate::ast_closure::CaptureBorrow::Argument(i) => self.bk_short_shared_arg(call, i, false),
                                 crate::ast_closure::CaptureBorrow::MutableArgument(_) | crate::ast_closure::CaptureBorrow::ValueArgument(_) | crate::ast_closure::CaptureBorrow::Callee | crate::ast_closure::CaptureBorrow::Comparison => false,
                             }
