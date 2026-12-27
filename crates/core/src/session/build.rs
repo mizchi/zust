@@ -7377,7 +7377,8 @@ impl Session {
                 if !self.opts.no_cache && !checking && !self.opts.opt && !wasm && !crates[i].lib
                     && !crates[i].shared && !own_map.volatile && own.len() <= 256 * 1024 && own.contains("print")
                     && messages::update(&op, own, &fp, Some(&fp2), |old| {
-                        self.precise_fp(&crates[i], old, own_map, &deps, crates, &loaded, &dep_v, &reach.full, paths[i], out_s)
+                        let prior = messages::previous_map(old, own, own_map);
+                        self.precise_fp(&crates[i], old, &prior, &deps, crates, &loaded, &dep_v, &reach.full, paths[i], out_s)
                     }).is_some()
                 {
                     if self.opts.time {
