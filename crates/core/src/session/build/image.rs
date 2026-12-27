@@ -232,7 +232,7 @@ fn analysis(r: &mut PRd<'_>, opts: &Options, edit: &Change<'_>, original: Option
         lowerings: Default::default(),
         doc_table: Default::default(), archive: false, late_err: None, item_region_errors: vec![], iface_fp: 0, src, hoist_marks: vec![],
         macro_spans, macro_spans_key: 0, items, item_cols, prog, trait_import_scope_key: None,
-        trait_scope_item_base: None, blanket_scope_cache: None, trait_scope_names: Default::default(),
+        trait_scope_item_base: None, blanket_scope_cache: None, trait_scope_names: Default::default(), fmt_by_position: Default::default(),
         cache_numeric_from_scopes: false, os_string_ext_scope_key: None, must_use_key: None,
         imported_variant_keys: Default::default(), refs: vec![], scoped_associated: Default::default(),
         group_keys: Default::default(), scoped_group_keys: Default::default(), srefs: vec![], crefs: vec![],

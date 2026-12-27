@@ -73,14 +73,15 @@ impl DepMemo {
         let Some(at) = crate::newlines::after_nth(src.as_bytes(), own_lines) else { return false };
         let rest = src[at..].trim_start();
         let at = src.len() - rest.len();
-        if !rest.starts_with("pub mod ") || !src[..at].is_ascii() || !lexer::starts_token(src.as_bytes(), at) {
+        let ascii_ident = |(kind, a, b): (u8, usize, usize)| kind != 0 || src.as_bytes()[a..b].is_ascii();
+        if !rest.starts_with("pub mod ") || !lexer::starts_token_after(src.as_bytes(), at, ascii_ident) {
             return false;
         }
         let mut h = crate::key::KeyHasher::new();
         h.add("front: ASCII identifiers in dependency interfaces");
         h.add(&crate::key::text_key(rest.as_bytes()));
         let ascii = || lexer::tokenize_shared(src.as_bytes()).iter()
-            .all(|&(kind, a, b)| kind != 0 || src[a..b].is_ascii());
+            .copied().all(ascii_ident);
         let result = self.get_or(h.finish(), || Some(vec![ascii() as u8]));
         let hit = result.as_deref() == Some(&[1][..]);
         if std::env::var_os("ZUSTC_FRONT_PART_VERIFY").is_some() {
@@ -1078,13 +1079,19 @@ mod tests {
     fn unicode_in_dependencies_is_classified_in_context() {
         let mut deps = super::DepMemo { on: true, ..Default::default() };
         let tail = "pub mod x { /* 猫 */ const S: &str = \"猫\"; }\n";
-        for own in ["fn f() {}", "fn g() { let n = 1; }"] {
+        for own in [
+            "fn f() {}", "fn g() { let n = 1; }", "// a × b",
+            r#"fn f() { let _ = "猫"; let _ = '猫'; }"#, "/* 猫 */",
+        ] {
             assert!(deps.ascii_identifiers(&format!("{own}\n{tail}"), 1));
         }
         assert_eq!(deps.kept.len(), 1);
         // A comment beginning in the edited prefix changes tokenization.
         assert!(!deps.ascii_identifiers(&format!("/*\n{tail}"), 1));
         assert!(!deps.ascii_identifiers(&format!("fn 猫() {{}}\n{tail}"), 1));
+        assert!(!deps.ascii_identifiers(&format!("fn r#猫() {{}}\n{tail}"), 1));
+        assert!(!deps.ascii_identifiers(&format!("/* 猫\n{tail}"), 1));
+        assert!(!deps.ascii_identifiers(&format!("let s = r#\"猫\n{tail}"), 1));
         assert!(!deps.ascii_identifiers("fn f() {}\npub mod x { pub fn 猫() {} }", 1));
     }
 
