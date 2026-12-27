@@ -2532,6 +2532,33 @@ pub fn each_child_pub(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     each_child(e, f)
 }
 
+/// Whether the body of the closure c calls a method of, or reads a field of, one of its parameters that is a plain
+/// binding with no type written (`|x| x.count_ones()`, `|v| v.0`): rustc needs that parameter's type when it checks
+/// the body, so one that only a later coercion gives it (to an object of a trait the program implements for
+/// callables) is rustc's E0282
+pub fn probes_untyped_param(c: &Expr) -> bool {
+    fn probes(e: &Expr, names: &[&str]) -> bool {
+        if let Expr::MethodCall(r, ..) | Expr::Field(r, ..) = e {
+            let mut r = r.as_ref();
+            while let Expr::Paren(x) = r {
+                r = x;
+            }
+            if let Expr::Path(None, p) = r && let [seg] = p.segs.as_slice() && names.contains(&seg.name.as_str()) {
+                return true;
+            }
+        }
+        let mut found = false;
+        each_child(e, &mut |x| found = found || probes(x, names));
+        found
+    }
+    let Expr::Closure(_, params, _, body, _) = c else { return false };
+    let names: Vec<&str> = params.iter().filter_map(|(p, t)| match p {
+        Pat::Ident(_, _, name, None) if t.is_none() => Some(name.as_str()),
+        _ => None,
+    }).collect();
+    !names.is_empty() && probes(body, &names)
+}
+
 fn assign_base(e: &Expr) -> Option<String> {
     match e {
         Expr::Path(None, p) if !p.global && p.segs.len() == 1 && p.segs[0].args.is_empty() => Some(p.segs[0].name.clone()),

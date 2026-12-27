@@ -10755,6 +10755,50 @@ impl Program {
         self.user_traits.contains(first.split('<').next().unwrap_or(&first))
     }
 
+    /// The (parameters, result) types a closure coerced to `dyn {object}` of one of the program's traits takes: those
+    /// of the trait's one blanket impl for callables (`impl<F: Fn(u8) -> u8> Handler for F`: the closure of `&|x| x + 1`
+    /// as a `&dyn Handler` takes a u8, as rustc infers it from the coercion's `closure: Handler`), the trait's
+    /// arguments resolved by resolve. Not one with a reference among its inputs (`F: Fn(&str) -> bool`): that bound is
+    /// for every lifetime, and the closure's signature rustc infers after its body is for one, so rustc's
+    /// "implementation of `FnOnce` is not general enough" (or E0631) is left as it was
+    /// Whether the callable ty (a closure, a fn item or pointer) fits the signature of the program's trait tr's one
+    /// blanket impl for callables (`impl<F: Fn(u8) -> u8> Handler for F`: `|x: u16| x + 1` does not); None for a trait
+    /// without such an impl
+    #[cold]
+    #[inline(never)]
+    pub fn fits_callable_impl(&self, ty: Ty, tr: &str) -> Option<bool> {
+        if !self.tdb.has_callable_signatures() { return None; }
+        self.tdb.callable_blanket_fit(self, ty, tr)
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn object_closure_sig(&self, object: &str, resolve: &dyn Fn(&TySyn) -> Option<Ty>) -> Option<(Vec<Ty>, Ty)> {
+        if !self.tdb.has_callable_signatures() {
+            return None;
+        }
+        let (tr, args) = crate::ast_summary::bound_args(dyn_autos(object).0)?;
+        let args = args.iter().map(resolve).collect::<Option<Vec<Ty>>>()?;
+        let Ty::Fn(f) = self.tdb.closure_signature(self, &tr, &args)? else { return None };
+        if f.params.iter().any(|&p| self.names_region(p, 0)) {
+            return None;
+        }
+        Some((f.params.clone(), f.ret))
+    }
+
+    /// Whether t has a reference in it, or a type that may carry a lifetime of its own (a fn pointer, an object, a
+    /// struct with lifetime parameters)
+    fn names_region(&self, t: Ty, depth: u32) -> bool {
+        match t {
+            Ty::Ref(..) | Ty::Fn(_) | Ty::Dyn(_) => true,
+            _ if depth > 8 => true,
+            Ty::Ptr(_, i) | Ty::Array(i, _) | Ty::Slice(i) | Ty::Box(i) => self.names_region(*i, depth + 1),
+            Ty::Struct(sid) => self.adt_regions.get(&self.base_of(sid)).is_some_and(|r| !r.lts.is_empty())
+                || self.structs[sid as usize].args.iter().any(|&a| self.names_region(a, depth + 1)),
+            _ => false,
+        }
+    }
+
     /// No value of type t can be called, whatever its parameters turn out to be: not a fn pointer, closure, parameter or
     /// placeholder, nor a reference to or Box of one, nor a trait object of a Fn trait (or of a trait with one as a
     /// supertrait), nor std's `AssertUnwindSafe` of one

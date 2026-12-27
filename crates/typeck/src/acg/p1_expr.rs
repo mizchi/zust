@@ -5992,7 +5992,11 @@ impl Cx<'_> {
                 Some(Ty::Ref(_, Ty::Dyn(s))) => *s,
                 _ => return None,
             };
+            // (or of one of the program's traits with a blanket impl for callables, `&|x| x + 1` for a `&dyn Handler`:
+            // its result is checked at the body, as rustc's. Not for a body that calls a method of a parameter with no
+            // type written, rustc's E0282)
             self.dyn_fn_sig(s).ok().map(|(ps, r)| (ps, Some(r)))
+                .or_else(|| (!crate::ast_closure::probes_untyped_param(c)).then(|| prog.object_closure_sig(s, &|a| self.resolve_body_ty(a).ok())).flatten().map(|(ps, r)| (ps, Some(r))))
         });
         // (a closure whose kind nothing expected decides, returning a mutable borrow of what it captures by
         // reference: it is `FnMut`, and the borrow is through the `&mut self` of a call)
