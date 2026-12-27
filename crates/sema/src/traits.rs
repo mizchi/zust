@@ -4480,11 +4480,21 @@ impl Cx<'_> {
         Some(inferred)
     }
 
+    fn cannot_be_future(t: Ty) -> bool {
+        let plain = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Unit);
+        plain(t) || matches!(t, Ty::Ref(_, i) if plain(*i))
+    }
+
     /// Use signatures and built-in projections to solve parameters used only in impl predicates.
     #[cold]
     fn infer_builtin_bound(&self, trait_name: &str, clause: &Clause, pred: &Pred, subject: Ty, sol: &mut [Option<Ty>]) -> Ans {
         if pred.hr.is_some() || self.db.user.contains(&pred.tr) {
             return Ans::Overflow;
+        }
+        // Even when the output equality cannot be normalized, a
+        // scalar or unit subject cannot implement std::future::Future.
+        if pred.tr == "Future" && Self::cannot_be_future(subject) {
+            return Ans::No;
         }
         let written_lifetimes = pred.raw.contains('\'');
         if !written_lifetimes && matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce")
@@ -4771,7 +4781,8 @@ impl Cx<'_> {
                 let partial: Vec<_> = sol.iter().zip(&shapes)
                     .map(|(value, shape)| value.or(*shape).unwrap_or(Ty::Param(crate::program::HOLE)))
                     .collect();
-                let actual: Vec<_> = formals.iter().map(|&t| self.p.subst(t, &partial)).collect();
+                let mut actual: Vec<_> = formals.iter().map(|&t| self.p.subst(t, &partial)).collect();
+                self.p.fill_trait_type_defaults(&pred.tr, subject, &mut actual).map_err(|_| ())?;
                 if pred.eqs_read && pred.eqs.is_empty() && pred.hr.is_none() {
                     if let Some((given_subject, given_trait, given_args)) = assumed_trait
                         && given_subject == subject && given_trait == pred.tr
@@ -6613,8 +6624,7 @@ impl Cx<'_> {
             {
                 return Ans::Yes;
             }
-            let plain = |t: Ty| t.is_int() || t.is_float() || matches!(t, Ty::Bool | Ty::Char | Ty::Str | Ty::Unit);
-            if plain(t) || matches!(t, Ty::Ref(_, i) if plain(*i)) {
+            if Self::cannot_be_future(t) {
                 return Ans::No;
             }
         }

@@ -13402,6 +13402,10 @@ impl Cx<'_> {
                                 id = d;
                             }
                         }
+                        let mut wa = wa;
+                        if let Some(st) = self.seg_self {
+                            self.prog.fill_trait_type_defaults(tr, st, &mut wa)?;
+                        }
                         self.seg_targs = Some(wa);
                     }
                 }
