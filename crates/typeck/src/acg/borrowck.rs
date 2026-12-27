@@ -145,6 +145,10 @@ pub enum Ev {
     /// A by-value arm binding is only borrowed during its guard. At guard success
     /// the scrutinee moves into it, invalidating loans of the old storage.
     GuardMove(u32, Sp),
+    /// What a value no local holds (a call's result ..) reaches through a `&` is written or borrowed mutably (Behind)
+    MutShared(String, Sp),
+    /// A built-in method takes a `&mut` of the loan's place, which no access records: only whether it may (check_mut)
+    MutUse(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +178,15 @@ pub struct Loan {
     pub quiet: bool,
     /// A closure's borrow of what it captures by reference
     pub capture: bool,
+}
+
+/// What the place of a value no local holds is reached through (Cx::rvalue_behind)
+#[derive(Default)]
+struct Behind {
+    /// The last shared reference on the way, as rustc shows it (`a `&` reference`). None: what it reaches is mutable
+    shared: Option<String>,
+    /// A `&mut` of what that reference points to is taken on the way (by a DerefMut or an IndexMut)
+    borrowed: bool,
 }
 
 /// What the checker found, ordered by source position.
@@ -2064,6 +2077,11 @@ impl Bk {
                     }
                 }
                 Ev::Ret(..) | Ev::Escape(..) => need_loans |= self.level >= 2,
+                Ev::MutShared(msg, sp) => errs.push(BkError { binding: None, sp: *sp, msg: msg.clone() }),
+                Ev::MutUse(ln) => {
+                    let lo = &self.loans[*ln as usize];
+                    self.check_mut(&State::default(), &lo.place, Acc::Borrow(*ln), lo.sp, &mut errs);
+                }
                 _ => {}
             }
         }
@@ -2975,7 +2993,7 @@ impl Bk {
                         self.check_loans(&live, &BPlace { local: *id, proj: vec![] }, Acc::Move, *sp, errs);
                     }
                 }
-                Ev::Guard(_) | Ev::ConstValue(..) | Ev::ConstExit => {}
+                Ev::Guard(_) | Ev::ConstValue(..) | Ev::ConstExit | Ev::MutShared(..) | Ev::MutUse(_) => {}
                 Ev::HoldThrough(l, srcs) => {
                     let ls = self.resolve(srcs, st);
                     let targets: Vec<u32> = st.held(*l).iter().map(|&ln| &self.loans[ln as usize].place).filter(|p| p.owned_len() == p.proj.len()).map(|p| p.local).collect();
@@ -3401,7 +3419,7 @@ mod props;
 // Recording, from acg
 // ---------------------------------------------------------------------------
 
-use super::{err_pos, ident_of, strip_paren, Cx};
+use super::{err_pos, expr_start, ident_of, strip_paren, Cx};
 use crate::parse::{Expr, Pat};
 
 /// The position of an expression for a message (`&x` has none of its own: use x's)
@@ -4866,6 +4884,172 @@ impl Cx<'_> {
         }
     }
 
+    /// What e, a place rooted at a value no local holds (a call's result, an `if`'s value ..), is reached through. None
+    /// when it is rooted at a name (bk_place follows a local's), or a type on the way is not known
+    fn rvalue_behind(&self, e: &Expr) -> Option<Behind> {
+        match e {
+            Expr::Paren(x) => self.rvalue_behind(x),
+            Expr::Path(..) => None,
+            Expr::Field(b, name, _) => {
+                let mut at = self.rvalue_behind(b)?;
+                let mut t = self.peek(b)?;
+                while !matches!(t, Ty::Struct(sid) if self.prog.field(sid, name).is_some()) {
+                    t = self.deref_behind(t, &mut at)?;
+                }
+                Some(at)
+            }
+            Expr::Unary(op, x, _) if op == "*" => {
+                let mut at = self.rvalue_behind(x)?;
+                self.deref_behind(self.peek(x)?, &mut at)?;
+                Some(at)
+            }
+            Expr::Index(b, _, _) => {
+                let mut at = self.rvalue_behind(b)?;
+                let mut t = self.peek(b)?;
+                loop {
+                    match t {
+                        Ty::Array(..) | Ty::Slice(_) => break,
+                        // (its IndexMut takes a `&mut` of it)
+                        Ty::Struct(sid) if self.vec_fields(sid).is_some() || self.prog.method(sid, "index").is_some() => {
+                            at.borrowed = true;
+                            break;
+                        }
+                        _ => t = self.deref_behind(t, &mut at)?,
+                    }
+                }
+                Some(at)
+            }
+            _ => Some(Behind::default()),
+        }
+    }
+
+    /// One deref of a value of type t on the way to a place (rvalue_behind): what it reaches
+    fn deref_behind(&self, t: Ty, at: &mut Behind) -> Option<Ty> {
+        match t {
+            Ty::Ref(true, i) | Ty::Box(i) => Some(*i),
+            Ty::Ref(false, i) => {
+                *at = Behind { shared: Some("a `&` reference".to_string()), borrowed: false };
+                Some(*i)
+            }
+            Ty::Ptr(m, i) => {
+                *at = Behind { shared: (!m).then(|| "a `*const` pointer".to_string()), borrowed: false };
+                Some(*i)
+            }
+            Ty::Struct(sid) => {
+                // (its DerefMut takes a `&mut` of it)
+                match self.shared_deref(sid) {
+                    Some(n) if matches!(n.as_str(), "Rc" | "Arc") => *at = Behind { shared: Some(format!("an `{n}`")), borrowed: false },
+                    Some(n) => *at = Behind { shared: Some(format!("dereference of `{n}`")), borrowed: false },
+                    None => at.borrowed = true,
+                }
+                if let Some((_, _, elem)) = self.vec_fields(sid) {
+                    return Some(Ty::Slice(super::intern(elem)));
+                }
+                self.deref_target(sid)
+            }
+            _ => None,
+        }
+    }
+
+    /// The place e, rooted at a value no local holds, is written (assign) or borrowed mutably, as target when a method
+    /// takes it as its receiver (derefs follow e): an error when it is reached through a `&` (`id(&p).set()`,
+    /// `map.get(&k).unwrap().push(1)`, `*p.x() = 1`)
+    pub(crate) fn bk_mut_rvalue(&mut self, e: &Expr, target: Option<Ty>, assign: bool, sp: Sp) {
+        if !self.bk_on() {
+            return;
+        }
+        let Some(mut at) = self.rvalue_behind(e) else { return };
+        if let Some(target) = target {
+            let Some(mut t) = self.peek(e) else { return };
+            while t != target {
+                // (a built-in method's receiver, whose type the caller does not say: through its references)
+                if target == Ty::Unit && !matches!(t, Ty::Ref(..) | Ty::Box(_)) {
+                    if matches!(t, Ty::Ptr(..)) {
+                        return;
+                    }
+                    break;
+                }
+                let Some(i) = self.deref_behind(t, &mut at) else { return };
+                t = i;
+            }
+        }
+        if let Some(shared) = at.shared {
+            // (a block's start is not kept: its first statement's)
+            fn start(e: &Expr) -> Sp {
+                match (expr_start(e), e) {
+                    (at, _) if at.line != 0 => at,
+                    (_, Expr::Paren(x) | Expr::Field(x, _, _) | Expr::Index(x, _, _) | Expr::MethodCall(x, ..) | Expr::Unary(_, x, _) | Expr::Ref(_, x)) => start(x),
+                    (_, Expr::Block(_, _, b)) if let Some(crate::parse::Stmt::Expr(x, _)) = b.stmts.first() => start(x),
+                    (at, _) => at,
+                }
+            }
+            let sp = if sp.line == 0 { start(e) } else { sp };
+            let msg = if assign && !at.borrowed { format!("cannot assign to data in {shared} (E0594)") } else { format!("cannot borrow data in {shared} as mutable (E0596)") };
+            self.bk_ev(Ev::MutShared(msg, sp));
+        }
+    }
+
+    /// The receiver of a built-in `&mut self` method whose borrow is not recorded (`r.iter_mut()`, `v.split_at_mut(1)`):
+    /// an error when it is reached through a `&`, or is a part of a local not `mut`
+    pub(crate) fn bk_mut_builtin_recv(&mut self, recv: &Expr) {
+        if !self.bk_on() {
+            return;
+        }
+        let Some((mut p, mut t)) = self.bk_place(recv) else {
+            if let Some(ln) = self.bk_deref_mut_loan(recv) {
+                return self.bk_ev(Ev::MutUse(ln));
+            }
+            return self.bk_mut_rvalue(recv, Some(Ty::Unit), false, expr_start(recv));
+        };
+        while let Some(i) = match t {
+            Some(Ty::Ref(m, i)) => {
+                p.proj.push(ref_deref(m));
+                Some(*i)
+            }
+            Some(Ty::Box(i)) => {
+                p.proj.push(Proj::Deref(true));
+                Some(*i)
+            }
+            _ => None,
+        } {
+            t = Some(i);
+        }
+        // (`p.as_mut_ptr()` of a `*mut [T]`: by value)
+        if matches!(t, Some(Ty::Ptr(..))) {
+            return;
+        }
+        let sp = expr_start(recv);
+        let ln = self.bk.loans.len() as u32;
+        self.bk.loans.push(Loan { place: p, mutable: true, sp, at: sp, quiet: true, capture: false });
+        self.bk_ev(Ev::MutUse(ln));
+    }
+
+    /// A `&mut` loan of what the overloaded `DerefMut` e goes through takes (`d` of `*d` and `(*s.d)[1..]`): None when e,
+    /// a place, goes through none
+    fn bk_deref_mut_loan(&mut self, e: &Expr) -> Option<u32> {
+        let mut x = strip_paren(e);
+        let p = loop {
+            x = match x {
+                Expr::Field(b, _, _) | Expr::Index(b, _, _) => strip_paren(b),
+                Expr::Unary(op, b, _) if op == "*" => strip_paren(b),
+                _ => return None,
+            };
+            if let Some((mut p, Some(mut t))) = self.bk_place(x) {
+                while let Ty::Ref(_, i) | Ty::Box(i) = t {
+                    p.proj.push(if let Ty::Ref(m, _) = t { ref_deref(m) } else { Proj::Deref(true) });
+                    t = *i;
+                }
+                let Ty::Struct(sid) = t else { return None };
+                self.prog.method(sid, "deref_mut")?;
+                break p;
+            }
+        };
+        let sp = expr_start(e);
+        let ln = self.bk.loans.len() as u32;
+        self.bk.loans.push(Loan { place: p, mutable: true, sp, at: sp, quiet: true, capture: false });
+        Some(ln)
+    }
+
     /// sid is the prelude's Vec
     fn prelude_vec(&self, sid: u32) -> bool {
         let b = self.prog.base_of(sid);
@@ -4877,7 +5061,12 @@ impl Cx<'_> {
         if !self.bk_on() {
             return;
         }
-        let Some((p, t)) = self.bk_place(e) else { return };
+        let Some((p, t)) = self.bk_place(e) else {
+            if matches!(a, Acc::Write | Acc::Modify) {
+                self.bk_mut_rvalue(e, None, true, expr_start(e));
+            }
+            return;
+        };
         let l = p.local;
         // (a read through a `&'static` field of what a parameter points to (`let a = m.a;`) holds nothing of the
         // parameter: Bk::static_field_place)
@@ -4932,7 +5121,12 @@ impl Cx<'_> {
             return;
         }
         let quiet = std::mem::take(&mut self.bk.no_loan_src);
-        let Some((p, t)) = self.bk_place(e) else { return };
+        let Some((p, t)) = self.bk_place(e) else {
+            if m {
+                self.bk_mut_rvalue(e, None, false, sp);
+            }
+            return;
+        };
         let ln = self.bk.loans.len() as u32;
         // (`&*w` with `w: Rc<u8>` or a type of the program: its deref borrows w itself (`Deref::deref(&w)`), which
         // returning it from the function that owns w cannot outlive (E0515))
@@ -6009,7 +6203,7 @@ impl Cx<'_> {
     /// The event for the receiver (a `&mut self` borrow is two-phase: the caller records it after the arguments)
     pub(crate) fn bk_recv_ev(&mut self, recv: &Expr, recv_ty: Ty, flows: bool) -> Option<Ev> {
         self.bk.recv_through_shared = None;
-        let (mut p, t) = self.bk_place(recv).or_else(|| {
+        let found = self.bk_place(recv).or_else(|| {
             // Accessing a target field through DerefMut borrows the whole
             // wrapper. The field is not a disjoint projection of it.
             let Expr::Field(base, name, _) = strip_paren(recv) else { return None };
@@ -6020,7 +6214,13 @@ impl Cx<'_> {
                 return None;
             }
             Some((place, ty))
-        })?;
+        });
+        let Some((mut p, t)) = found else {
+            if let Ty::Ref(true, target) = recv_ty {
+                self.bk_mut_rvalue(recv, Some(*target), false, expr_start(recv));
+            }
+            return None;
+        };
         let sp = err_pos(recv);
         match recv_ty {
             Ty::Ref(m, target) => {
@@ -8491,13 +8691,22 @@ impl Cx<'_> {
     }
 
     pub(crate) fn bk_loan_only(&mut self, e: &Expr, m: bool) -> Option<u32> {
-        let (mut p, _) = self.bk_place(e)?;
+        let Some((mut p, _)) = self.bk_place(e) else {
+            if m {
+                self.bk_mut_rvalue(e, self.bk.recv_deref.then_some(Ty::Unit), false, expr_start(e));
+            }
+            return None;
+        };
         // (a method's receiver that is a reference (`v.iter_mut()` with `v: &mut [T]`): it is auto-dereferenced, so
         // the loan is of `*v`, a reborrow, not of the local v)
-        if let Some(Ty::Ref(rm, _)) = self.peek(e) {
-            if self.bk.recv_deref {
-                p.proj.push(ref_deref(rm));
-            }
+        let mut t = self.peek(e);
+        while self.bk.recv_deref && let Some(Ty::Ref(rm, i)) = t {
+            p.proj.push(ref_deref(rm));
+            t = Some(*i);
+        }
+        while self.bk.recv_deref && m && let Some(Ty::Box(i)) = t {
+            p.proj.push(Proj::Deref(true));
+            t = Some(*i);
         }
         let sp = err_pos(e);
         // (unused_mut: `for x in v.iter_mut()` / `&mut v` takes a `&mut` of v, which no access records)
@@ -8506,6 +8715,31 @@ impl Cx<'_> {
         }
         let ln = self.bk.loans.len() as u32;
         self.bk.loans.push(Loan { place: p, mutable: m, sp, at: sp, quiet: true, capture: false });
+        Some(ln)
+    }
+
+    /// bk_loan_only of what a `for` iterates mutably, `v.iter_mut()` or `&mut v`. Where no method's call records the
+    /// borrow (an array, a slice or a Vec), whether it may be: v is `mut`, and not behind a `&`
+    pub(crate) fn bk_for_loan(&mut self, e: &Expr, m: bool) -> Option<u32> {
+        let Some(ln) = self.bk_loan_only(e, m) else {
+            if m && let Some(ln) = self.bk_deref_mut_loan(e) {
+                self.bk_ev(Ev::MutUse(ln));
+            }
+            return None;
+        };
+        if m {
+            let mut t = self.peek(e);
+            while self.bk.recv_deref && let Some(Ty::Ref(_, i) | Ty::Box(i)) = t {
+                t = Some(*i);
+            }
+            if match t {
+                Some(Ty::Array(..) | Ty::Slice(_)) => true,
+                Some(Ty::Struct(sid)) => self.prelude_vec(sid),
+                _ => false,
+            } {
+                self.bk_ev(Ev::MutUse(ln));
+            }
+        }
         Some(ln)
     }
 
@@ -9258,7 +9492,10 @@ impl Cx<'_> {
         {
             self.bk_ev(Ev::Flow(place.local, srcs.to_vec()));
         }
-        let Some((p, pt)) = self.bk_place(strip_paren(left)) else { return };
+        let Some((p, pt)) = self.bk_place(strip_paren(left)) else {
+            self.bk_mut_rvalue(left, None, true, expr_start(left));
+            return;
+        };
         let l = p.local;
         let whole = p.proj.is_empty();
         if whole {

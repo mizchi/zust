@@ -2640,6 +2640,14 @@ pub fn expr_hash(e: &Expr) -> u64 {
     h.h
 }
 
+/// The hash of a block, as expr_hash's of an expression
+pub fn block_hash(b: &Block) -> u64 {
+    let mut h = EHash { h: 0xcbf2_9ce4_8422_2325, memo: false };
+    let mut m = crate::fxhash::FxMap::default();
+    h.block(b, &mut m);
+    h.h
+}
+
 /// The same hash, memoizing subexpression hashes by address (use only while the expression is alive)
 pub fn expr_hash_memo(e: &Expr, memo: &mut crate::fxhash::FxMap<usize, u64>) -> u64 {
     let mut h = EHash { h: 0xcbf2_9ce4_8422_2325, memo: true };

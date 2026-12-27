@@ -28986,6 +28986,10 @@ impl<K, V> BTreeMap<K, V> {
         };
         BtIter { ks: self.ks.ptr as *const K, vs: self.vs.ptr as *const V, i: start, len: end }
     }
+    pub fn range_mut<Q: ?Sized + Ord, R: RangeBounds<Q>>(&mut self, range: R) -> __BtRMut<'_, K, V> where K: Borrow<Q> {
+        let it = self.range(range);
+        __BtRMut { inner: BtIterMut { ks: it.ks, vs: it.vs as *mut V, i: it.i, len: it.len } }
+    }
     pub fn iter_mut(&mut self) -> BtIterMut<K, V> {
         BtIterMut { ks: self.ks.ptr as *const K, vs: self.vs.ptr, i: 0, len: self.ks.len }
     }
@@ -29040,6 +29044,13 @@ impl<K, V> BTreeMap<K, V> {
             Some(k) => Some((k, self.vs.pop().unwrap())),
             None => None,
         }
+    }
+    pub fn first_entry(&mut self) -> Option<__BtOccupiedE<'_, K, V>> {
+        if self.ks.len == 0 { None } else { Some(__BtOccupiedE { map: self, idx: 0 }) }
+    }
+    pub fn last_entry(&mut self) -> Option<__BtOccupiedE<'_, K, V>> {
+        let n = self.ks.len;
+        if n == 0 { None } else { Some(__BtOccupiedE { map: self, idx: n - 1 }) }
     }
     pub fn entry(&mut self, k: K) -> __BtE<'_, K, V> {
         let (i, found) = self.bt_find(&k);
@@ -29276,6 +29287,10 @@ pub struct __BtRMut<'a, K, V> {
 impl<'a, K, V> Iterator for __BtRMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
     fn next(&mut self) -> Option<(&'a K, &'a mut V)> { self.inner.next() }
+}
+
+impl<'a, K, V> __BtRMut<'a, K, V> {
+    pub fn next_back(&mut self) -> Option<(&'a K, &'a mut V)> { self.inner.next_back() }
 }
 
 pub struct BtIterMut<'a, K, V> {

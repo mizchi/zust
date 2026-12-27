@@ -4323,8 +4323,8 @@ impl Cx<'_> {
             let borrowed = if matches!(ty, Ty::Ref(..)) { ty } else { Ty::Ref(m, intern(ty)) };
             Some(self.deref_coerce(Some(v), borrowed, sref))
         } else if is_string {
-            let method = if m { "as_mut_str" } else { "as_str" };
-            let ne = self.keep_expr(mcall(paren(base), method, vec![]));
+            let text = self.string_text(paren(base), m);
+            let ne = self.keep_expr(text);
             // (inference keys are addresses: a block's locals keep their types in the copy, `&({ let t = f(); t })[..]`
             // inside the block of another such range)
             if !is_place_expr(base)

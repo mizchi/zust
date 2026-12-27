@@ -5620,6 +5620,10 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if need.contains("rsplitn") {
         need.extend(["__exr_str_rsplitn", "__RSplitNStr", "__exr_str_rsplit", "RSplitStr", "Iterator", "next"]);
     }
+    // (a slice's other splits collect their pieces: a Vec's IntoIter)
+    if ["chunk_by", "chunk_by_mut", "rsplit_mut", "splitn_mut", "rsplitn_mut", "split_inclusive_mut"].iter().any(|n| need.contains(n)) {
+        need.extend(["IntoIter", "into_iter", "Iterator", "next"]);
+    }
     if str_matches {
         need.extend(["Matches", "__exr_str_match_indices", "MatchIndices", "__exr_str_matches_fn", "__MatchesFn", "__MatchIndicesFn", "__exr_str_match_indices_fn", "Iterator", "next"]);
     }
@@ -6010,6 +6014,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     // function (expanding it in place never stops)
     if (need.contains("Box") || need.contains("Rc") || need.contains("Arc") || sc.has("&'")) && sc.has("PartialEq") {
         need.insert("__exr_eq");
+    }
+    if need.contains("range_mut") && need.contains("BTreeMap") {
+        need.extend(["range", "RangeBounds", "Bound", "start_bound", "end_bound", "__BtRMut", "BtIterMut", "Iterator", "next"]);
     }
     if (need.contains("BTreeMap") || need.contains("BTreeSet")) && (sc.has(".range(") || sc.has(".range::<")) {
         need.extend(["range", "RangeBounds", "Bound", "start_bound", "end_bound"]);
@@ -6673,7 +6680,7 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         || into_iter_bound
         || need.contains("ExactSizeIterator")
         // Through user Deref, even the direct loop needs the slice iterator.
-        || (need.contains("iter") || need.contains("iter_mut")) && sc.has_text("Target = [");
+        || (need.contains("iter") || need.contains("iter_mut")) && sc.has("Deref") && sc.has("Target");
     // Ordering: `<` is no identifier, so names that suggest comparison (Ord / sort / cmp and so on) add the glue
     // (an iterator's max / min use `>=` inside too)
     const ORD_NAMES: &[&str] = &[
@@ -8067,7 +8074,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
                     // entry its key. `entry(k).or_insert(v)` calls none of them)
                     let kind = matches!(o, "OccupiedEntry" | "VacantEntry" | "__BtOccupiedE" | "__BtVacantE");
                     if kind || (matches!(o, "Entry" | "__BtE") && name.as_deref() == Some("key")) {
-                        let named = kind && *entry_text[0].get_or_insert_with(|| sc.has("Occupied") || sc.has("Vacant"));
+                        let named = kind && *entry_text[0].get_or_insert_with(|| sc.has("Occupied") || sc.has("Vacant")
+                            // (`map.first_entry()` gives an occupied one without its name)
+                            || need.contains("first_entry") || need.contains("last_entry"));
                         if !named && !(name.as_deref() == Some("key") && *entry_text[1].get_or_insert_with(|| {
                             sc.has("key(") || sc.has("key (") || sc.has("::key") || sc.has(":: key")
                                 || sc.any_pre("entry_key_use", &["key"], &entry_key_use)

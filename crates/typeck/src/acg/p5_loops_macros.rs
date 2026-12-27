@@ -986,7 +986,7 @@ impl Cx<'_> {
             if let (true, Some((inner, m))) = (self.bk_on(), by_iter.filter(|x| is_place_expr(x.0) && !user_deref(self, x.0))) {
                 let t0 = self.bk.call_temps.len();
                 self.bk.recv_deref = true;
-                let lo = self.bk_loan_only(inner, m);
+                let lo = self.bk_for_loan(inner, m);
                 self.bk.recv_deref = false;
                 if let Some(ln) = lo {
                     self.bk_call_temp(&[borrowck::Src::Loan(ln)], true);
@@ -1000,6 +1000,11 @@ impl Cx<'_> {
                     temp = Some(t0);
                 }
             }
+            // (of a subslice, `v[1..].iter_mut()`, or of a value no local holds, `self.items().iter_mut()`: only whether
+            // it may be borrowed mutably)
+            if let Some((inner, true)) = by_iter.filter(|x| !is_place_expr(x.0)) {
+                self.bk_mut_builtin_recv(inner);
+            }
             // for_inner lowers a borrowed map to iter_mut(). The iterator
             // already holds the exclusive loan of the map through the loop.
             if let (true, Expr::Ref(m, inner)) = (self.bk_on(), strip_paren(fexpr))
@@ -1008,7 +1013,7 @@ impl Cx<'_> {
             {
                 // A subslice's bounds and address are evaluated before the loop holds its loan.
                 let t0 = self.bk.call_temps.len();
-                if let Some(ln) = self.bk_loan_only(inner, *m) {
+                if let Some(ln) = self.bk_for_loan(inner, *m) {
                     if matches!(strip_paren(inner), Expr::Index(_, bounds, _) if matches!(&**bounds, Expr::Range(..))) {
                         subslice_loan = Some(ln);
                     } else {
