@@ -853,6 +853,10 @@ fn main() {
     check(&wrong_super, false, false);
     check(&wrong_super.replace("dep::N + 1", "dep::N - 1"), false, false);
     check(&original.replace("Value = Good", "Value = Other"), false, false);
+    // A failure after checking the impl bounds must not record success.
+    let overlap = original.replace("struct Other;", "struct Other; impl Marker for Good {}");
+    check(&overlap, false, false);
+    check(&overlap.replace("dep::N + 1", "dep::N + 2"), false, false);
     fs::remove_dir_all(dir).unwrap();
 }
 
