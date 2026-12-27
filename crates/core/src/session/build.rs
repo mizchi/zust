@@ -1,6 +1,7 @@
 //! The build part of session (feature `build`): turning fns into machine code (lower), fork parallelism, objects, linking, workspaces.
 //! Analysis and check (LSP) live in the parent session and do not depend on the backend
 
+mod templates;
 mod discarded;
 mod docs;
 mod expansion;
@@ -442,7 +443,7 @@ impl Session {
                     }
                 }
             }
-            let compiled = self.compile_many(a, &insts, &misses)?;
+            let compiled = self.compile_grouped(a, &insts, &misses, src)?;
             rep.fns_compiled += misses.len();
             // (the first error in the wave's order is the build's; the fns compiled before and beside it are kept in the
             // cache, which a build that fails saves too (build_one): the next build of the same text compiles none of

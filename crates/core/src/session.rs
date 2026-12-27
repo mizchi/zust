@@ -3295,12 +3295,7 @@ impl Session {
             let inherited = hoisted_binding_levels(written, &src, &items[..user_src], &item_cols, &binding_levels);
             // Written scopes delimit the original tokens. Alias expansion and module
             // renaming can move a pattern past a scope boundary on the same line.
-            let lowered = |(line, col): (u32, u32)| {
-                let shift = self.ctx.map.colfix.iter().rev().find_map(|&(row, end, delta)| {
-                    (row == line && i64::from(end) - i64::from(delta) < i64::from(col)).then_some(delta)
-                }).unwrap_or(0);
-                (line, col.saturating_add_signed(shift))
-            };
+            let lowered = scope_lowerer(&self.ctx.map.colfix);
             for (lo, hi, _) in &mut binding_levels {
                 *lo = lowered(*lo);
                 *hi = lowered(*hi);
@@ -5355,12 +5350,7 @@ impl Session {
                 // expansion of a module on one line (hostname's `cfg_if! { if #[cfg(unix)] { mod nix; .. } }`),
                 // the written scopes lowered as binding_levels' are)
                 let colfix = &self.ctx.map.colfix;
-                let lowered = |(line, col): (u32, u32)| {
-                    let shift = colfix.iter().rev().find_map(|&(row, end, delta)| {
-                        (row == line && i64::from(end) - i64::from(delta) < i64::from(col)).then_some(delta)
-                    }).unwrap_or(0);
-                    (line, col.saturating_add_signed(shift))
-                };
+                let lowered = scope_lowerer(colfix);
                 prog.os_string_ext_scopes = if colfix.is_empty() {
                     scopes
                 } else {
@@ -6771,10 +6761,27 @@ impl Session {
                 }
             }
         }
+        // Reuse only the two checks over impl and trait declarations. The
+        // program key covers item interfaces, the declaration order, owners,
+        // editions, target, compiler and the dependency boundary. In
+        // particular it changes if an impl, bound, or associated type changes.
+        // A cached layout alone is insufficient: it can come from a build
+        // that failed these obligations. Record success only after both.
+        let impl_checks = disk_key.filter(|_| !self.ctx.dep_ranges.is_empty() && !prog.tdb.user.is_empty()).map(|program| {
+            let mut h = KeyHasher::new();
+            h.add("impl supertraits and associated bounds 1");
+            h.add(&program);
+            h.finish()
+        });
+        let reuse_impl_checks = !built && impl_checks.is_some_and(|k| self.get_bytes(k) == Some(b"ok"))
+            && std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_none();
+        if reuse_impl_checks && std::env::var_os("ZUSTC_PROG_CACHE_LOG").is_some() {
+            eprintln!("program: reused impl bounds");
+        }
         // (E0277: an impl of a trait of the program's needs its supertraits, all the way up, of its self type, with the
         // impl's parameters as placeholders whose bounds are all the impl assumes (`impl<T> Complete for T` with `trait
         // Complete: Partial` and `trait Partial: Copy` needs `T: Copy`))
-        if !prog.tdb.user.is_empty() {
+        if !reuse_impl_checks && !prog.tdb.user.is_empty() {
             // (the program's trait declarations, for the supertraits written with arguments below: a scan of all the
             // items for each impl and supertrait is dear in a program of many impls)
             let trait_decls: Vec<(usize, &str)> = sums.iter().enumerate().take(user.min(items.len()))
@@ -7209,7 +7216,7 @@ impl Session {
         // (E0271 / E0277: the bounds a trait of the program's puts on its associated types (`type Sibling: Bar2<Ok =
         // Self::Ok>`) hold of each impl's definitions, with the impl's parameters as placeholders: reported at the
         // definition)
-        if !prog.tdb.user.is_empty() && !prog.assoc_bounds.is_empty() {
+        if !reuse_impl_checks && !prog.tdb.user.is_empty() && !prog.assoc_bounds.is_empty() {
             let mut checks: Vec<(usize, String, String, Ty)> = vec![];
             for cs in prog.tdb.clauses.values() {
                 for c in cs {
@@ -7297,6 +7304,9 @@ impl Session {
                     }
                 }
             }
+        }
+        if !reuse_impl_checks && let Some(key) = impl_checks {
+            self.put(key, b"ok".to_vec());
         }
         if let Some((item, message)) = prog.tdb.invalid_impl_projection(&prog) {
             return Err(format!("{}:1: {message} (E0277)", items[item].line));
@@ -25695,6 +25705,44 @@ fn dep_part(src0: &str, own_lines: usize) -> Option<DepPart<'_>> {
     }
     let lines = own_lines as u32;
     Some(DepPart { at, lines, whole: ScopeInput::new(rest, lines), parts: std::cell::OnceCell::new() })
+}
+
+// Scope endpoints are in the source's original columns. A dependency
+// graph may supply thousands of scopes and renames. Group fixes by row,
+// preserving insertion order within each row for the reverse lookup.
+fn scope_lowerer(fixes: &[(u32, u32, i32)]) -> impl Fn((u32, u32)) -> (u32, u32) + '_ {
+    let sorted = (!fixes.is_sorted_by_key(|f| f.0)).then(|| {
+        let mut rows = fixes.to_vec();
+        rows.sort_by_key(|f| f.0);
+        rows
+    });
+    move |(line, col)| {
+        let rows = sorted.as_deref().unwrap_or(fixes);
+        let end = rows.partition_point(|r| r.0 <= line);
+        let shift = rows[..end].iter().rev().take_while(|r| r.0 == line).find_map(|&(_, end, delta)| {
+            (i64::from(end) - i64::from(delta) < i64::from(col)).then_some(delta)
+        }).unwrap_or(0);
+        (line, col.saturating_add_signed(shift))
+    }
+}
+
+#[test]
+fn lowered_scope_positions_preserve_the_last_applicable_fix() {
+    let mut fixes = vec![(4, 9, -1), (9, 12, 5), (4, 8, 3), (1, 1, -3), (9, u32::MAX, 1), (4, 12, -2)];
+    for sorted in [false, true] {
+        if sorted {
+            fixes.sort_by_key(|f| f.0);
+        }
+        let lower = scope_lowerer(&fixes);
+        for line in 0..=10 {
+            for col in (0..=18).chain([u32::MAX]) {
+                let delta = fixes.iter().rev().find_map(|&(row, end, d)| {
+                    (row == line && i64::from(end) - i64::from(d) < i64::from(col)).then_some(d)
+                }).unwrap_or(0);
+                assert_eq!(lower((line, col)), (line, col.saturating_add_signed(delta)));
+            }
+        }
+    }
 }
 
 type UseScan = fn(&str, Option<&[(u8, usize, usize)]>) -> Vec<crate::lexer::UseScope>;

@@ -1856,6 +1856,11 @@ fn compile_once(prog: &Program, insts: &Mutex<Insts>, id: u32, f: &ItemFn, origi
         if g.imp_cache.len() < ic.len() {
             g.imp_cache = ic;
         }
+        // Return only function-independent variance results. Another
+        // body may already have returned a larger cache meanwhile.
+        if cx.rg.variance.shareable_entries() > g.variances.shareable_entries() {
+            g.variances = std::mem::take(&mut cx.rg.variance);
+        }
     }
     // (an instance with placeholders for type parameters (zustc check of a generic fn nothing calls) whose typeck
     // fails, as a placeholder cannot do all its bounds allow (a trait's method, a coercion to `dyn`): not checked

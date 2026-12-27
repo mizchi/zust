@@ -2845,6 +2845,8 @@ pub struct Insts {
     /// The region check's implied relations of struct types, by position (typeck's Rg::imp_cache): kept between
     /// the functions of a build
     pub imp_cache: HashMap<(u32, u32, bool), Option<Vec<(u32, u32)>>>,
+    /// Fixed points of ADT variances independent of region placeholders.
+    pub variances: VarianceCache,
     /// zustc check's last round: the instances with placeholders for type parameters (Program::placeholder), and
     /// what they request. A typeck error of one is not reported (acg::compile)
     pub lenient: bool,
@@ -3197,6 +3199,7 @@ impl Insts {
             path_captures: FxMap::default(),
             closure_param_bounds: HashMap::default(),
             imp_cache: HashMap::default(),
+            variances: VarianceCache::default(),
             lenient: false,
             recheck: FxSet::default(),
             recheck_static: FxMap::default(),
@@ -6409,6 +6412,9 @@ impl Program {
             let self_ty = TySyn::App(owner.clone(), generics.iter().cloned().map(TySyn::Named).collect());
             let mut qualify = |(_, ty): &mut (String, TySyn)| {
                 fn_bound_outputs(ty, &bounds.params, 0);
+                if !p.gat_declared.is_empty() {
+                    p.qualify_field_gats(ty, &bounds.params);
+                }
                 let mut names = FxSet::default();
                 param_projection_names(ty, &mut names);
                 if !names.is_empty() {
@@ -16498,6 +16504,14 @@ impl Program {
                 .is_some_and(|name| crate::macro_text::lit_macro_text(name, group).is_ok()) => true,
             Expr::Unary(op, operand, _) if op == "-" && matches!(strip_parens(operand), Expr::Lit(..)) => true,
             Expr::Tuple(parts) | Expr::Array(parts) => parts.iter().all(|part| self.const_element_runs(part, depth)),
+            Expr::Ref(false, value) => self.const_element_runs(value, depth),
+            Expr::Call(constructor, fields)
+                if let Expr::Path(None, path) = strip_parens(constructor)
+                    && let Some(id) = self.struct_by_p(&PPath::of(path), None)
+                    && !self.structs[id as usize].is_enum =>
+            {
+                fields.iter().all(|field| self.const_element_runs(field, depth))
+            }
             Expr::Struct(_, fields, None) => fields.iter().all(|(_, field)| self.const_element_runs(field, depth)),
             computed => self.eval_t(computed, depth, None).is_ok(),
         }
@@ -20441,12 +20455,25 @@ impl Program {
         if let Ty::Array(_, len) = ty {
             return (len < CONST_LEN_BASE).then_some(u64::from(len));
         }
-        let mut declared = self.early_syn.get(&index)?;
-        while let TySyn::Ref(_, inner) = declared {
-            declared = inner;
+        let mut declared = self.early_syn.get(&index);
+        while let Some(TySyn::Ref(_, inner)) = declared {
+            declared = Some(inner);
         }
-        let TySyn::Array(_, ArrLen::Lit(len)) = declared else { return None };
-        (*len < u64::from(CONST_LEN_BASE)).then_some(*len)
+        if let Some(TySyn::Array(_, ArrLen::Lit(len))) = declared {
+            return (*len < u64::from(CONST_LEN_BASE)).then_some(*len);
+        }
+        // A borrowed slice loses the array length at coercion. Its literal
+        // initializer still gives the length before component layout is ready.
+        let constant = &self.consts[index as usize];
+        if constant.stat.is_some() || !(matches!(ty, Ty::Slice(_)) || matches!(declared, Some(TySyn::Slice(_)))) {
+            return None;
+        }
+        let initializer = self.const_initializer(&constant.name, &constant.expr).ok()?;
+        let crate::parse::Expr::Ref(false, value) = strip_parens(&initializer) else { return None };
+        match strip_parens(value) {
+            array @ (crate::parse::Expr::Array(_) | crate::parse::Expr::Repeat(..)) => self.const_array_len(array, depth + 1),
+            _ => None,
+        }
     }
 
     /// The declared type of the constant e names (through parentheses and `&`)
@@ -21803,6 +21830,33 @@ impl Program {
         let tr = b.split('<').next().unwrap_or(b).trim();
         let tr = tr.path_tail().unwrap_or(tr);
         self.gat_declared.contains(&(tr.to_string(), crate::ast_types::split_trait_assoc(name).0.to_string()))
+    }
+
+    // S::View<M> can depend on a parameter of the trait, as in
+    // S: Storage<T>. Keep T alongside S and M so that field layout can
+    // select the same impl as <S as Storage<T>>::View<M> after substitution.
+    fn qualify_field_gats(&self, ty: &mut TySyn, bounds: &[(String, Vec<String>)]) {
+        use crate::ast_types::{TRAIT_ASSOC, gat_name};
+        match ty {
+            TySyn::Assoc(base, name) => {
+                self.qualify_field_gats(base, bounds);
+                let Some((member, 0)) = gat_name(name) else { return };
+                let TySyn::Tuple(parts) = base.as_mut() else { return };
+                let Some(TySyn::Named(owner)) = parts.first() else { return };
+                let mut providers = bounds.iter().filter(|(p, _)| p == owner).flat_map(|(_, bs)| bs)
+                    .filter(|b| self.gat_declared_of(b, member));
+                let Some(bound) = providers.next() else { return };
+                if providers.next().is_some() { return; }
+                let Some((tr, args)) = crate::ast_summary::bound_args(bound) else { return };
+                if args.is_empty() { return; }
+                *name = format!("{TRAIT_ASSOC}{tr}:{name}:{}", args.len());
+                parts.splice(1..1, args);
+            }
+            TySyn::Tuple(parts) | TySyn::App(_, parts) | TySyn::FnPtr(parts, _) =>
+                parts.iter_mut().for_each(|t| self.qualify_field_gats(t, bounds)),
+            TySyn::Ref(_, v) | TySyn::Ptr(_, v) | TySyn::Slice(v) | TySyn::Array(v, _) => self.qualify_field_gats(v, bounds),
+            _ => {}
+        }
     }
 
     /// The closed placeholder (assoc_placeholder_closed) of a projection by the name an error shows it with,
@@ -24849,8 +24903,8 @@ impl Program {
             return Some(*element);
         }
         let mut found: Option<Ty> = None;
-        for a in &self.assocs {
-            if a.name != name || a.trait_name != tr || a.ngat != 0 {
+        for a in self.assoc_defs_named(name) {
+            if a.trait_name != tr || a.ngat != 0 {
                 continue;
             }
             // A callable blanket impl cannot compete with an adapter's
@@ -25762,8 +25816,8 @@ impl Program {
         let (trait_args, gat_args) = args.split_at(trait_args);
         let tr = tr.map(|name| name.path_tail().unwrap_or(name));
         let mut found = None;
-        for a in &self.assocs {
-            if a.name != member || a.ngat != gat_args.len() || tr.is_some_and(|name| a.trait_name != name) {
+        for a in self.assoc_defs_named(member) {
+            if a.ngat != gat_args.len() || tr.is_some_and(|name| a.trait_name != name) {
                 continue;
             }
             let mut sol = vec![None; a.ngen];
@@ -25852,8 +25906,12 @@ impl Program {
         // (and first one whose self type is the type with no coercion: `impl Tr for &J` before `impl<T> Tr for *const T`)
         // (one that matches only through a coercion last, `impl<T> Tr for *const T` for a `&J`: a blanket impl's before it)
         let blanket = |a: &&AssocDef| matches!(a.self_ty, Ty::Param(_));
-        let exact = self.assocs.iter().filter(|a| !blanket(a)).map(|a| (a, true));
-        let rest = self.assocs.iter().filter(blanket).chain(self.assocs.iter().filter(|a| !blanket(a))).map(|a| (a, false));
+        // The name index preserves declaration order. Keep the exact,
+        // blanket and coercion passes in that order within the bucket.
+        // Before the index is ready assoc_defs_named scans the partial list.
+        let defs = self.assoc_defs_named(name);
+        let exact = defs.clone().filter(|a| !blanket(a)).map(|a| (a, true));
+        let rest = defs.clone().filter(blanket).chain(defs.filter(|a| !blanket(a))).map(|a| (a, false));
         // (an impl that fits the type but whose bounds it does not meet gives a projection with nothing behind it:
         // serde's `impl<A: SeqAccess> SeqAccess for &mut A { type Error = A::Error; }` asked the `Error` of a `&mut
         // Serializer<W, F>`, which is no SeqAccess. Another impl's is the answer then (serde_json's `impl
@@ -25862,7 +25920,7 @@ impl Program {
         for (a, ex) in exact.chain(rest) {
             // (a generic associated type without its arguments (`<() as Outer>::Ty` of a qualified path): its value
             // when that does not use its own parameters)
-            if a.name != name || declared.as_ref().is_some_and(|(_, tr)| a.trait_name != *tr)
+            if declared.as_ref().is_some_and(|(_, tr)| a.trait_name != *tr)
                 || (a.ngat != 0 && self.uses_params_from(a.value, a.ngen as u8))
             {
                 continue;
@@ -31570,10 +31628,21 @@ pub struct VarianceCache {
     variance: FxMap<u32, std::sync::Arc<[Var]>>,
     var_open: Vec<u32>,
     var_cycle: bool,
+    saw_placeholder: bool,
     var_log: Vec<u32>,
 }
 
 impl VarianceCache {
+    /// Even an ordinary struct can depend transitively on a placeholder.
+    /// Only share a completed cache if no lookup in it consulted the
+    /// function's list of placeholders.
+    pub fn shareable_entries(&self) -> usize {
+        if self.saw_placeholder || !self.var_open.is_empty() || self.var_cycle {
+            return 0;
+        }
+        self.variance.len()
+    }
+
     // During Program::build the driver has not yet recorded the prelude boundary.
     fn before_driver_setup(prelude_from: u32) -> Self {
         Self { prelude_from: Some(prelude_from), ..Self::default() }
@@ -31603,6 +31672,7 @@ impl VarianceCache {
         // of the function's (`T: for<'z> Trait<'z>`): its region is the trait's lifetime argument the projection writes
         // (rg_hr_proj_ann), in which a projection is invariant)
         if sd.placeholder.is_some() {
+            self.saw_placeholder = true;
             let inv = !placeholders.iter().any(|x| x.0 == base) && prog.assoc_placeholder_of(base).is_some();
             let v: std::sync::Arc<[Var]> = vec![if inv { Var::Inv } else { Var::Co }; nl + ng].into();
             self.variance.insert(base, v.clone());

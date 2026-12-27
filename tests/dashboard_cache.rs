@@ -776,6 +776,53 @@ fn direct_object_reuse_requires_unmodified_single_file_input() {
 }
 
 #[test]
+fn workspace_impl_bounds_revalidate_declarations_and_changed_bodies() {
+    let dir = scratch("workspace-impl-bounds");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 9;\n").unwrap();
+    let original = r#"trait Marker {}
+trait Need: Marker {
+    type Value: Marker;
+}
+struct Good;
+struct Other;
+impl Marker for Good {}
+impl Need for Good {
+    type Value = Good;
+}
+fn main() {
+    let x: u32 = dep::N + 1;
+    println!("{}", x);
+}
+"#;
+    let check = |source: &str, success: bool, reuse: bool| {
+        fs::write(dir.join("app.rs"), source).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "ws.txt", "-o", "out", "-j", "1"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_PROG_CACHE_LOG", "1")
+            .env_remove("ZUSTC_DEP_PART_VERIFY")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.success(), success, "{trace}");
+        assert_eq!(trace.contains("program: reused impl bounds"), reuse, "{trace}");
+        let fresh = cli(&dir, &["build", "ws.txt", "-o", "fresh", "-j", "1", "--no-cache"]);
+        assert_eq!(result.status, fresh.status, "{trace}");
+        assert!(trace.ends_with(&String::from_utf8(fresh.stderr).unwrap()), "{trace}");
+    };
+    check(original, true, false);
+    check(&original.replace("dep::N + 1", "dep::N - 1"), true, true);
+    check(&original.replace("dep::N + 1", "false"), false, true);
+    let wrong_super = original.replace("Need for Good", "Need for Other");
+    check(&wrong_super, false, false);
+    check(&wrong_super.replace("dep::N + 1", "dep::N - 1"), false, false);
+    check(&original.replace("Value = Good", "Value = Other"), false, false);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_repeated_literal_error_preserves_the_fresh_diagnostic() {
     let dir = scratch("literal-mismatch");
     fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();

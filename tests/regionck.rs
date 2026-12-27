@@ -26935,6 +26935,59 @@ fn type_id_function_item_requires_static() {
 }
 
 #[test]
+fn shared_block_argument_does_not_conflate_inner_and_outer_loans() {
+    let ok = r#"fn choose<'a, T>(_: &T, keep: &'a T) -> &'a T { keep }
+    fn view<F: Fn()->u32 + Copy>(f: &F) -> &dyn Fn()->u32 {
+        let tmp = *f;
+        let value = choose({ &tmp }, f);
+        value
+    }
+    fn main() { let n = 9; let f = move || n; println!("{}", view(&f)()); }"#;
+    assert!(check(ok).is_empty(), "{:?}", check(ok));
+    for (src, code) in [
+        (r#"fn inner<'a>(x: &&'a str) -> &'a str { *x }
+        fn escape() -> &'static str {
+            let s = String::from("local");
+            let r = s.as_str();
+            inner({ &r })
+        }
+        fn main() { println!("{}", escape()); }"#, "E0515"),
+        (r#"fn select<'a, T>(a: &'a T, _: &T) -> &'a T { a }
+        fn escape(x: &u32) -> &u32 { let local = 1; select({ &local }, x) }
+        fn main() { println!("{}", escape(&2)); }"#, "E0515"),
+        (r#"fn use_both(x: &i32, y: &mut i32) { *y = *x; }
+        fn main() { let mut value = 5; use_both({ &value }, &mut value); }"#, "E0502"),
+    ] {
+        let errors = check(src);
+        assert!(errors.iter().any(|(_, m)| m.contains(code)), "{errors:?}");
+    }
+}
+
+#[test]
+fn consuming_a_nested_mutable_capture_releases_its_borrow() {
+    let src = include_str!("acg/nested_parser_capture.rs");
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let during = src.replace("p.parse2(3)?;", "let _ = targets.take(); p.parse2(3)?;");
+    let errors = check(&during);
+    assert!(errors.iter().any(|(_, m)| m.contains("borrowed")), "{errors:?}");
+    let twice = src.replace("p.parse2(3)?;", "p.parse2(3)?; p.parse2(4)?;");
+    let errors = check(&twice);
+    assert!(errors.iter().any(|(_, m)| m.contains("moved")), "{errors:?}");
+
+    let owned = r#"fn main() {
+        let mut n = 0;
+        let mut f = move || { n += 1; n };
+        let mut g = move || f();
+        let mut h = g;
+        println!("{} {}", g(), h());
+    }"#;
+    let errors = check(owned);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
 fn repeat_copy_inference_waits_until_after_method_lookup() {
     let source = r#"use std::marker::PhantomData;
 struct Marker<T>(PhantomData<T>);
@@ -27705,6 +27758,43 @@ impl Worker {
 }
 fn main() { Worker { sizes: Size(1) }.run(&[1]); }"#;
     errors_at(src, &[(13, "E0502")], "an explicit receiver lifetime keeps the getter borrowed");
+}
+
+#[test]
+fn a_collected_result_keeps_returned_captures_and_input_loans() {
+    for source in [
+        r#"fn bad(data: &[String]) -> Result<Vec<&String>, ()> {
+            let key = &String::from("key");
+            let out = data.iter().map(|x| {
+                if x.len() > key.len() { return Err(()); }
+                Ok(key)
+            }).collect::<Result<Vec<_>, ()>>()?;
+            Ok(out)
+        }
+        fn main() { let _ = bad(&[String::from("one")]); }"#,
+        r#"fn bad() -> Result<Vec<&'static String>, ()> {
+            let data = [String::from("item")];
+            let key = &String::from("key");
+            let out = data.iter().map(|x| {
+                if x.len() > key.len() { return Err(()); }
+                Ok(x)
+            }).collect::<Result<Vec<_>, ()>>()?;
+            Ok(out)
+        }
+        fn main() { let _ = bad(); }"#,
+    ] {
+        let errors = check(source);
+        assert!(errors.iter().any(|(_, m)| m.contains("E0515") || m.contains("E0597")), "{errors:?}");
+    }
+}
+
+#[test]
+fn borrowed_table_len_checks_the_elements() {
+    let src = include_str!("acg/const_tuple_slice_len.rs");
+    let errors = check(src);
+    assert!(errors.is_empty(), "{errors:?}");
+    let invalid = src.replace("Feature(0)", "Feature(1 / 0)");
+    assert!(!check(&invalid).is_empty());
 }
 
 #[test]

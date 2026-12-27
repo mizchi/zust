@@ -670,11 +670,15 @@ def probe(r, work, jobs, tests):
         out["seconds"] = round(time.time() - t0, 1)
     return out, packages
 
+def build_script_flags(row):
+    return ["--build-script-compiler", "zustc"] if row.get("zustc_scripts") else []
+
+
 def probe_macro_consumer(r, d, jobs, out, worker):
     """Build and run a consumer, returning the full diagnostic if the compiler panics."""
     target_dir = d / "target"
     code, _, err, _ = sh([ZAGO, "build", "--offline", "--locked", "--time", "--proc-macro-compiler", "zustc",
-                          "-j", str(jobs)], cwd=d, env={"CARGO_TARGET_DIR": str(target_dir)},
+                          *build_script_flags(r), "-j", str(jobs)], cwd=d, env={"CARGO_TARGET_DIR": str(target_dir)},
                          timeout=r.get("limit", TIMEOUT))
     (d / "build.log").write_text(err)
     if panic := panic_of(code, err):
@@ -705,7 +709,7 @@ def probe_flags(row, target, jobs):
     if target == WASM_TARGET:
         flags += ["--offline", "--locked", "--target", target]
     if row.get("native"):
-        flags += ["--proc-macro-compiler", "zustc", "--time"]
+        flags += ["--proc-macro-compiler", "zustc", "--time", *build_script_flags(row)]
     elif target == WASM_TARGET:
         flags += ["--proc-macro-compiler", "rustc"]
     return flags
@@ -923,14 +927,16 @@ def verify_wasm_consumer(rows, work, name):
 
 def cmd_native(a):
     """Check every rank, including host builds of platform-specific libraries."""
-    rows = [r | {"native": True} for r in read_list() if r["rank"] <= a.top]
+    native = {"native": True, "zustc_scripts": a.zustc_scripts}
+    rows = [r | native for r in read_list() if r["rank"] <= a.top]
     if (not 0 < a.top <= n_top() or sorted(r["rank"] for r in rows) != list(range(1, a.top + 1))
             or len({dir_of(r) for r in rows}) != a.top):
         sys.exit("Expected one distinct probe per requested rank")
     work = survey_work(a.work)
     crates, _, _ = run_probes(rows, work, a.parallel, False)
     failures = [r["id"] for r in rows if crates.get(r["id"], {}).get("status") != "builds"]
-    print(f"Native proc macros: {a.top - len(failures)}/{a.top} builds. Logs in {work}/probes")
+    mode = "Native proc macros and build scripts" if a.zustc_scripts else "Native proc macros"
+    print(f"{mode}: {a.top - len(failures)}/{a.top} builds. Logs in {work}/probes")
     if failures:
         sys.exit("Failed or skipped: " + ", ".join(failures))
 
@@ -1760,6 +1766,7 @@ def main():
     p.add_argument("--commit")
     p.add_argument("--history", action="store_true")
     p = sub.add_parser("native", help="build every rank with zustc proc macros and no skipped probes")
+    p.add_argument("--zustc-scripts", action="store_true", help="also require --build-script-compiler zustc")
     p.add_argument("--top", type=int, default=300)
     p.add_argument("-j", "--parallel", type=int, default=max(1, (os.cpu_count() or 2) // 2))
     p.add_argument("--work")
