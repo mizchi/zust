@@ -4467,6 +4467,8 @@ fn file_stat(p: &std::path::Path) -> Option<(u64, u128)> {
 /// What a workspace build's no-op stamp (out_dir/zust-ws.stamp) records, besides its key: the files the loading read
 /// or looked for (`mod x;`'s places, absent ones too) and the variables of the process's environment `env!` read
 const WS_STAMP: &str = "zust-ws.stamp";
+const WS_CHECK_INPUTS: &str = "zust-ws.check-inputs";
+
 const WS_SEED: &str = "zust-ws.seed";
 
 /// Files and process environment read when preparing a workspace or generated source.
@@ -4580,6 +4582,55 @@ impl WorkspaceInputs {
 }
 
 impl Session {
+    /// Recover the check fingerprints computed during a build. A matching
+    /// build stamp identifies the inputs, but is never proof of a successful
+    /// check: each crate must still match a previous successful check.
+    fn checked_workspace(
+        &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path,
+    ) -> Option<Vec<CrateCheck>> {
+        let encoded = std::fs::read_to_string(out_dir.join(WS_CHECK_INPUTS)).ok()?;
+        let (sum, data) = encoded.split_once('\n')?;
+        if key_hex(crate::key::text_key(data.as_bytes())) != sum { return None; }
+        let mut lines = data.lines();
+        let binding = lines.next()?;
+        let (prior, inputs) = WorkspaceInputs::read_stamp(&out_dir.join(WS_STAMP))?;
+        if binding != prior { return None; }
+        let separate = if prior.len() == 64 { Some(self.message_root(crates, order, false)?) } else { None };
+        if self.ws_stamp_key(crates, order, out_dir, false, &inputs, separate)? != prior { return None; }
+        let mut checks = Vec::with_capacity(order.len());
+        let mut updates = vec![];
+        for &i in order {
+            let name = &crates[i].name;
+            let line = lines.next()?;
+            let (fp, discarded) = line.split_at_checked(32)?;
+            let path = out_dir.join(format!("{name}.chk"));
+            let old = std::fs::read_to_string(&path).ok()?;
+            if old != fp {
+                // Never replace cached diagnostics. As on the slow path, a
+                // previously checked discarded integer can refresh the key.
+                if old.len() != 32 || parse_hex(&old).is_none() || discarded.len() != 32
+                    || std::env::var_os("ZUSTC_NO_DISCARDED_CACHE").is_some()
+                    || std::fs::read(out_dir.join(format!("{name}.check-discarded"))).ok()? != parse_hex(discarded)?.to_le_bytes()
+                {
+                    return None;
+                }
+                updates.push((path, fp));
+            }
+            checks.push(CrateCheck { name: name.clone(), errors: vec![], blocked_by: None });
+        }
+        if lines.next().is_some() { return None; }
+        for (path, fp) in updates {
+            let _ = crate::fsw::write(path, fp);
+        }
+        if self.opts.time {
+            for check in &checks {
+                eprintln!("  {:<12} fresh (checked)", check.name);
+            }
+            eprintln!("  (check inputs from workspace stamp)");
+        }
+        Some(checks)
+    }
+
     /// The key of the workspace stamp: the compiler and the settings, each crate as specified and configured, its
     /// fingerprint and object, each executable and what it was linked from, and the state of every file and variable
     /// the loading read (`env`: the values, as the loading saw them or as they are now). None if an object, a
@@ -4725,6 +4776,7 @@ impl Session {
     fn write_ws_stamp(
         &self, crates: &[CrateSpec], order: &[usize], out_dir: &std::path::Path, wasm: bool,
         maps: &[Option<(String, crate::srcmap::SrcMap)>], env: &[(String, Option<String>)], loaded_at: std::time::SystemTime,
+        check_inputs: Option<(&[String], &[Option<Key>])>,
     ) {
         let mut inputs = WorkspaceInputs { files: vec![], env: env.to_vec() };
         for (_, m) in maps.iter().flatten() {
@@ -4748,6 +4800,16 @@ impl Session {
                 && std::fs::read(&c.root).is_ok_and(|b| crate::key::same_bytes(&b, src.as_bytes()))
         });
         let Some(key) = self.ws_stamp_key(crates, order, out_dir, wasm, &inputs, separate) else { return };
+        if let Some((fps, discarded)) = check_inputs {
+            let mut data = key.clone();
+            for &i in order {
+                data.push('\n');
+                data.push_str(&fps[i]);
+                if let Some(k) = discarded[i] { data.push_str(&key_hex(k)); }
+            }
+            let sum = key_hex(crate::key::text_key(data.as_bytes()));
+            let _ = crate::fsw::write(out_dir.join(WS_CHECK_INPUTS), format!("{sum}\n{data}"));
+        }
         inputs.write_stamp(&out_dir.join(WS_STAMP), key);
     }
 }
@@ -6098,6 +6160,17 @@ impl Session {
         // after a build that ended well, and not for a check or an editor's unsaved texts)
         let wasm = module_writer.is_some();
         let stamped = !self.opts.no_cache && !checking && self.ws_only.is_none() && self.ws_overlay.is_empty();
+        let checked_before = checking && !self.opts.no_cache && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty();
+        if checked_before && !wasm && self.ws_diags.as_ref().is_some_and(Vec::is_empty)
+            && let Some(checks) = self.checked_workspace(crates, &order, out_dir)
+        {
+            self.ws_diags = Some(checks);
+            return Ok(WsReport::default());
+        }
+        // Only write the extra keys for workspaces with an existing check.
+        let keep_check_inputs = stamped && !wasm && !self.record_types && order.first().is_some_and(|&i|
+            out_dir.join(format!("{}.chk", crates[i].name)).is_file());
+        let mut check_fps = keep_check_inputs.then(|| vec![String::new(); crates.len()]);
         // (transitive dependencies: in dependency order)
         // Do no work on stamp hits. Bound the index to 2 MiB and retain
         // the linear-space walk for very large workspaces.
@@ -6376,8 +6449,7 @@ impl Session {
         // Stale crates: (index, fingerprint)
         let mut stale: Vec<(usize, String)> = vec![];
         let mut replayed = FxMap::default();
-        let checked_before = checking && !self.opts.no_cache && !self.record_types && self.ws_only.is_none() && self.ws_overlay.is_empty();
-        let mut check_context = vec![None; if checked_before { crates.len() } else { 0 }];
+        let mut check_context = vec![None; if checked_before || keep_check_inputs { crates.len() } else { 0 }];
         let mut discarded_keys = vec![None; check_context.len()];
         for &i in &order {
             let c = &crates[i];
@@ -6451,8 +6523,9 @@ impl Session {
                 h.add(&text_key);
                 key_hex(h.finish())
             };
-            if checked_before && !c.shared && !c.test && c.proc_macro.is_none()
+            if (checked_before || keep_check_inputs) && !c.shared && !c.test && c.proc_macro.is_none()
                 && std::env::var_os("ZUSTC_NO_DISCARDED_CACHE").is_none()
+                && (checking || out_dir.join(format!("{}.check-discarded", c.name)).is_file())
             {
                 let mut ctx = h.clone();
                 ctx.add(&self.opts.target.id());
@@ -6465,6 +6538,15 @@ impl Session {
                 check_context[i] = Some(ctx.finish());
             }
             let fp = fingerprint(text_keys[i]);
+            if let Some(fps) = &mut check_fps {
+                fps[i] = if alternate {
+                    let mut h = h.clone();
+                    h.add(&text_keys[i]);
+                    key_hex(h.finish())
+                } else {
+                    fp.clone()
+                };
+            }
             let fp_path = out_dir.join(format!("{}.fp", c.name).as_str());
             let op = out_dir.join(format!("{}.o", c.name).as_str());
             // Editors need type records and must still run the check.
@@ -7312,7 +7394,7 @@ impl Session {
             // An explicitly typed integer in a discarded runtime call cannot
             // affect checking. Match the complete loaded and expanded source
             // around the changed digits, including the dependency context.
-            if checked_before {
+            if checked_before || keep_check_inputs {
                 stale.retain(|(i, fp)| {
                     let i = *i;
                     let (Some(context), Some((src, raw)), Some((expanded, map))) =
@@ -7331,6 +7413,7 @@ impl Session {
                     }
                     let Some(key) = discarded::key(h.finish(), src, expanded) else { return true };
                     discarded_keys[i] = Some(key);
+                    if !checking { return true; }
                     let name = &crates[i].name;
                     if std::fs::read(out_dir.join(format!("{name}.check-discarded"))).is_ok_and(|b| b == key.to_le_bytes()) {
                         let _ = crate::fsw::write(out_dir.join(format!("{name}.chk")), fp);
@@ -7941,7 +8024,8 @@ impl Session {
             }
         }
         if stamped {
-            self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at);
+            let check_inputs = check_fps.as_deref().map(|fps| (fps, discarded_keys.as_slice()));
+            self.write_ws_stamp(crates, &order, out_dir, wasm, &loaded, &env_reads, loaded_at, check_inputs);
         }
         self.drop_ctx();
         self.finish_writes();
