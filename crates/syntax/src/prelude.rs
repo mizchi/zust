@@ -1262,6 +1262,10 @@ fn std_debug_names(owner: &str) -> Option<(&'static [&'static str], &'static [&'
         "Copied" => (ITER, &["Copied"]),
         "Cloned" => (ITER, &["Cloned"]),
         "Iter" | "__ResultIter" => (NO, &["Iter"]),
+        "__ResultIntoIter" => (&["result::"], &["IntoIter"]),
+        "__LinkedListIntoIter" => (&["linked_list"], &["IntoIter"]),
+        "__BtSetIntoIter" => (&["btree_set"], &["IntoIter"]),
+        "__HeapIntoIter" => (&["binary_heap"], &["IntoIter"]),
         "IterMut" => (NO, &["IterMut"]),
         "Chars" => (NO, &["Chars"]),
         "CharIndices" => (NO, &["CharIndices"]),
@@ -3680,6 +3684,31 @@ fn allocator_static<'a>(src: &'a str, items: &[SrcItem]) -> Option<&'a str> {
     None
 }
 
+/// The prelude of a program that names std's result::IntoIter, or a list's, a BTreeSet's or a BinaryHeap's: the
+/// collection's `into_iter()` gives it, a type of its own (__ResultIntoIter, ...), not the OptIter, DqIntoIter or
+/// Vec IntoIter it holds (proptest implements a trait for each of std's). Out of the cache, as an allocator's
+/// prelude is: its text is not the picked items'
+#[cold]
+fn with_std_into_iters(mut out: String, need: &crate::fxhash::FxSet<&str>) -> String {
+    const EDITS: &[(&str, &str, &str)] = &[
+        ("__ResultIntoIter", "pub fn into_iter(self) -> OptIter<T> {\n        OptIter { v: self.ok() }",
+            "pub fn into_iter(self) -> __ResultIntoIter<T> {\n        __ResultIntoIter { inner: OptIter { v: self.ok() } }"),
+        ("__LinkedListIntoIter", "pub fn into_iter(self) -> DqIntoIter<T> {\n        DqIntoIter { d: self.d }",
+            "pub fn into_iter(self) -> __LinkedListIntoIter<T> {\n        __LinkedListIntoIter { inner: DqIntoIter { d: self.d } }"),
+        ("__BtSetIntoIter", "pub fn into_iter(self) -> IntoIter<T> {\n        let mut s = self;",
+            "pub fn into_iter(self) -> __BtSetIntoIter<T> {\n        __BtSetIntoIter { inner: self.__vec_into_iter() }\n    }\n    \
+             fn __vec_into_iter(self) -> IntoIter<T> {\n        let mut s = self;"),
+        ("__HeapIntoIter", "pub fn into_iter(self) -> IntoIter<T> {\n        self.into_vec().into_iter()",
+            "pub fn into_iter(self) -> __HeapIntoIter<T> {\n        __HeapIntoIter { inner: self.into_vec().into_iter() }"),
+    ];
+    for &(ty, from, to) in EDITS {
+        if need.contains(ty) {
+            out = out.replacen(from, to, 1);
+        }
+    }
+    out
+}
+
 #[cold]
 fn with_global_allocator(mut out: String, name: &str) -> String {
     if !out.contains("pub struct Vec<T>") { return out; }
@@ -4561,6 +4590,23 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     }
     if need.contains("Iter") && sc.has("result::Iter") {
         need.extend(["__ResultIter", "Iterator", "next"]);
+    }
+    // (`result::IntoIter<T>` as a type: the prelude's __ResultIntoIter, what Result's `into_iter()` then gives
+    // (with_result_into_iter))
+    if sc.has("result::IntoIter") {
+        need.extend(["__ResultIntoIter", "OptIter", "Result", "Iterator", "next", "into_iter", "__optiter_ext"]);
+    }
+    // (and a list's, a BTreeSet's and a BinaryHeap's, however the path is written: proptest's `$module::IntoIter<A>`)
+    if sc.has("IntoIter") {
+        for (m, ty, coll) in [
+            ("linked_list", "__LinkedListIntoIter", "LinkedList"),
+            ("btree_set", "__BtSetIntoIter", "BTreeSet"),
+            ("binary_heap", "__HeapIntoIter", "BinaryHeap"),
+        ] {
+            if sc.has(m) {
+                need.extend([ty, coll, "Iterator", "next", "into_iter"]);
+            }
+        }
     }
     if sc.has("Box") && sc.has("new_uninit") {
         need.extend(["__exr_box_new_uninit", "MaybeUninit", "uninit"]);
@@ -7759,8 +7805,14 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if va_list {
         out.push_str(include_str!("va_list.rs.in"));
     }
+    let into_iters =
+        ["__ResultIntoIter", "__LinkedListIntoIter", "__BtSetIntoIter", "__HeapIntoIter"].iter().any(|t| need.contains(t));
     if custom_allocator && let Some(name) = allocator_static(user_src, user_items) {
-        return with_global_allocator(out, name);
+        let out = with_global_allocator(out, name);
+        return if into_iters { with_std_into_iters(out, &need) } else { out };
+    }
+    if into_iters {
+        return with_std_into_iters(out, &need);
     }
     if whole && !va_list && !out.is_empty() {
         cache.items = Some(picked);

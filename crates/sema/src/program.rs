@@ -9917,7 +9917,8 @@ impl Program {
                     "__SliceRSplit", "SliceSplitN", "Matches", "MatchIndices", "ChunksMut", "ChunksExact", "ChunksExactMut",
                     "RChunks", "RChunksMut", "RChunksExact", "RChunksExactMut", "EscapeDefault", "EscapeDebug",
                     "EncodeUtf16", "Utf8Chunks", "__IterEmpty", "__IterOnce", "__IterRepeat", "__IterSuccessors",
-                    "RepeatN", "__ResultIter", "__PathIter", "Components", "Ancestors", "BoxedArrayIntoIter", "Incoming",
+                    "RepeatN", "__ResultIter", "__ResultIntoIter", "__LinkedListIntoIter",
+                    "__BtSetIntoIter", "__HeapIntoIter", "__PathIter", "Components", "Ancestors", "BoxedArrayIntoIter", "Incoming",
                     "EscapeAscii", "__IterOnceWith", "__IterRepeatWith", "AsciiEscape",
                 ];
                 const ADAPTERS: &[&str] = &[

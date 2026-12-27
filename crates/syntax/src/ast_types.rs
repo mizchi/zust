@@ -807,6 +807,8 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             // (char's escapes, a path that the text's renames (prep's std_renames_edits) left as it is: the prelude's CharEscape)
             ("char", "EscapeDebug" | "EscapeDefault" | "EscapeUnicode") => Some("CharEscape"),
             ("result", "Iter") => Some("__ResultIter"),
+            // (and its IntoIter, `r.into_iter()`'s, a type of its own beside option's (prelude's with_result_into_iter))
+            ("result", "IntoIter") => Some("__ResultIntoIter"),
             ("hash_map", "Iter") => Some("HmIter"),
             ("hash_map", "IterMut") => Some("HmIterMut"),
             ("hash_map", "IntoIter") => Some("HmIntoIter"),
@@ -825,6 +827,11 @@ fn path_ty(p: &Path, self_ty: Option<&TySyn>) -> R<TySyn> {
             ("vec_deque", "Iter") => Some("DqIter"),
             ("vec_deque", "IterMut") => Some("DqIterMut"),
             ("linked_list", "Iter") => Some("__LinkedListIter"),
+            // (a list's, a BTreeSet's and a BinaryHeap's IntoIter, types of their own beside VecDeque's and Vec's (the
+            // prelude's with_std_into_iters))
+            ("linked_list", "IntoIter") => Some("__LinkedListIntoIter"),
+            ("btree_set", "IntoIter") => Some("__BtSetIntoIter"),
+            ("binary_heap", "IntoIter") => Some("__HeapIntoIter"),
             ("vec_deque", "IntoIter") => Some("DqIntoIter"),
             ("future", "Ready") => Some("__FutReady"),
             ("future", "Pending") => Some("__FutPending"),

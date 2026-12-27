@@ -1,0 +1,7 @@
+result IntoIter { inner: Some(3) } (1, Some(1)) 1
+Some(3) None
+option 1
+vec [5, 6]
+[]
+[9, 1]
+for 7

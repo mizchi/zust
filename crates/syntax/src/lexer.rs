@@ -9184,6 +9184,11 @@ fn renames_std(src: &str) -> bool {
             {
                 return true;
             }
+            if stmt.contains("IntoIter") && words().any(|w| matches!(w, "result" | "linked_list" | "btree_set" | "binary_heap"))
+                && words().any(|w| w == "IntoIter")
+            {
+                return true;
+            }
             if stmt.contains("array") && (stmt.contains("IntoIter") || src.contains("array::IntoIter"))
                 && words().any(|w| w == "array")
             {
@@ -9440,6 +9445,7 @@ fn std_shadows(module: &[u8], name: &[u8]) -> u8 {
         // written from the root, where prelude::unix_socket_addr finds it)
         (b"std", b"os") | (b"unix", b"net") => NS_TYPE,
         (b"linked_list" | b"result" | b"path", b"Iter") => NS_TYPE,
+        (b"result" | b"linked_list" | b"btree_set" | b"binary_heap", b"IntoIter") => NS_TYPE,
         (b"process", b"abort") => NS_VALUE,
         (b"future", b"Ready" | b"Pending") => NS_TYPE,
         (b"hint", b"assert_unchecked" | b"unreachable_unchecked") => NS_VALUE,

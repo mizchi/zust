@@ -940,6 +940,53 @@ impl<'a, T> ExactSizeIterator for __ResultIter<'a, T> {
 
 impl<'a, T> FusedIterator for __ResultIter<'a, T> {}
 
+// (std's result::IntoIter, a type of its own beside option's IntoIter, OptIter (proptest implements a trait for both):
+// what `r.into_iter()` gives only in a program that names the type, whose Result::into_iter the prelude's
+// with_result_into_iter rewrites; every other program keeps OptIter)
+pub struct __ResultIntoIter<T> {
+    inner: OptIter<T>,
+}
+
+impl<T> __ResultIntoIter<T> {
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn next_back(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+    pub fn clone(&self) -> __ResultIntoIter<T>
+    where
+        T: Clone,
+    {
+        __ResultIntoIter { inner: self.inner.clone() }
+    }
+}
+
+impl<T> Iterator for __ResultIntoIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.inner.len();
+        (len, Some(len))
+    }
+}
+
+impl<T> DoubleEndedIterator for __ResultIntoIter<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+}
+
+impl<T> ExactSizeIterator for __ResultIntoIter<T> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<T> FusedIterator for __ResultIntoIter<T> {}
+
 impl<T, E> Result<T, E> {
     // (`for x in r`: the value of Ok, or none)
     pub fn iter(&self) -> __ResultIter<'_, T> {
@@ -30739,6 +30786,132 @@ impl<'a, T> ExactSizeIterator for __LinkedListIter<'a, T> {
 
 impl<'a, T> FusedIterator for __LinkedListIter<'a, T> {}
 
+// (std's linked_list, btree_set and binary_heap IntoIter, types of their own beside VecDeque's DqIntoIter and Vec's
+// IntoIter, which they hold (proptest implements a trait for each): what `into_iter()` gives only in a program that
+// names them, whose collections' into_iter the prelude's with_std_into_iters rewrites; every other program keeps those)
+pub struct __LinkedListIntoIter<T> {
+    inner: DqIntoIter<T>,
+}
+
+impl<T> __LinkedListIntoIter<T> {
+    pub fn len(&self) -> usize {
+        self.inner.d.len()
+    }
+    pub fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+    pub fn clone(&self) -> __LinkedListIntoIter<T>
+    where
+        T: Clone,
+    {
+        __LinkedListIntoIter { inner: DqIntoIter { d: self.inner.d.clone() } }
+    }
+}
+
+impl<T> Iterator for __LinkedListIntoIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<T> DoubleEndedIterator for __LinkedListIntoIter<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+}
+
+impl<T> ExactSizeIterator for __LinkedListIntoIter<T> {
+    fn len(&self) -> usize {
+        self.inner.d.len()
+    }
+}
+
+impl<T> FusedIterator for __LinkedListIntoIter<T> {}
+
+pub struct __BtSetIntoIter<T> {
+    inner: IntoIter<T>,
+}
+
+impl<T> __BtSetIntoIter<T> {
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+}
+
+impl<T> Iterator for __BtSetIntoIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<T> DoubleEndedIterator for __BtSetIntoIter<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+}
+
+impl<T> ExactSizeIterator for __BtSetIntoIter<T> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<T> FusedIterator for __BtSetIntoIter<T> {}
+
+pub struct __HeapIntoIter<T> {
+    inner: IntoIter<T>,
+}
+
+impl<T> __HeapIntoIter<T> {
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    pub fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+    pub fn clone(&self) -> __HeapIntoIter<T>
+    where
+        T: Clone,
+    {
+        __HeapIntoIter { inner: self.inner.clone() }
+    }
+}
+
+impl<T> Iterator for __HeapIntoIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Option<T> {
+        self.inner.next()
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.inner.size_hint()
+    }
+}
+
+impl<T> DoubleEndedIterator for __HeapIntoIter<T> {
+    fn next_back(&mut self) -> Option<T> {
+        self.inner.next_back()
+    }
+}
+
+impl<T> ExactSizeIterator for __HeapIntoIter<T> {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+impl<T> FusedIterator for __HeapIntoIter<T> {}
+
 impl<T> __FromIter for LinkedList<T> {
     fn __from_iter<I: Iterator>(it: I) -> LinkedList<T> {
         LinkedList { d: VecDeque::__from_iter(it) }
@@ -42065,6 +42238,11 @@ impl<'a, T: Debug> Debug for __ResultIter<'a, T> {
         f.debug_struct("\x49ter").field("inner", &self.inner.v).finish()
     }
 }
+impl<T: Debug> Debug for __ResultIntoIter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x49ntoIter").field("inner", &self.inner.v).finish()
+    }
+}
 impl<T: Debug> Debug for __FutReady<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         f.debug_tuple("\x52eady").field(&self.v).finish()
@@ -42800,6 +42978,22 @@ impl<'a, T: Debug, const HEAP: bool> Debug for __SetHeapIter<'a, T, HEAP> {
 impl<T: Debug> Debug for DqIntoIter<T> {
     fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
         f.debug_tuple("\x49ntoIter").field(&self.d).finish()
+    }
+}
+// (std's: the list's, and the heap's, elements not taken yet; the set's, them as a field)
+impl<T: Debug> Debug for __LinkedListIntoIter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x49ntoIter").field(&self.inner.d).finish()
+    }
+}
+impl<T: Debug> Debug for __BtSetIntoIter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_struct("\x49ntoIter").field("iter", &self.inner.as_slice()).finish()
+    }
+}
+impl<T: Debug> Debug for __HeapIntoIter<T> {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), __FmtError> {
+        f.debug_tuple("\x49ntoIter").field(&self.inner.as_slice()).finish()
     }
 }
 impl<'a, T: Debug> Debug for __LinkedListIter<'a, T> {
