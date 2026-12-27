@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798353750760,
+  "lastUpdate": 1798353760365,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -639364,6 +639364,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/441d7c6d6ff4f8a58249613d06e9767cef8c269a"
         },
         "date": 1798352314045,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "31981aa554c3c74b0057d2dd60933e426ccbdc76",
+          "message": "Resolve Self projections in trait object bounds through the declaring supertrait (#2986)",
+          "timestamp": "2026-12-27T15:16:27+09:00",
+          "tree_id": "b40ca5e4574d1566284a5ab5a966935703416a69",
+          "url": "https://github.com/mizchi/zust/commit/31981aa554c3c74b0057d2dd60933e426ccbdc76"
+        },
+        "date": 1798353759096,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
