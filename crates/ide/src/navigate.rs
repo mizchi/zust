@@ -572,12 +572,14 @@ impl FileIndex {
         let mut imports = Vec::new();
         let mut derives = Vec::new();
         let mut cfg_sites = Vec::new();
+        let mut macro_sites = Vec::new();
         let syms = crate::symbols::scan_with(&text, &toks, |i, a, b| {
             if LIBRARY && !matches!(b - a, 3 | 6) { return; }
             let name = &text[a..b];
             match name {
                 "use" => imports.push(i),
                 "derive" => derives.push(i as u32),
+                "macro_rules" if !LIBRARY => macro_sites.push(i),
                 "cfg" | "cfg_attr" if !LIBRARY => cfg_sites.push(i as u32),
                 _ => {}
             }
@@ -692,7 +694,7 @@ impl FileIndex {
         if LIBRARY {
             f.uses = public.into_iter().map(|(a, b, _)| (a, b)).collect();
         }
-        if !LIBRARY { f.macros = f.macro_bodies(); }
+        if !LIBRARY { f.macros = f.macro_bodies(macro_sites); }
         f.index_names();
         f.derives = f.collect_derives(&derives);
         f.impls = f.collect_impls();
@@ -1399,12 +1401,13 @@ impl FileIndex {
         None
     }
 
-    /// `use a::b::{C, D as E, f::*};` into a list of (name, path)
-    fn macro_bodies(&self) -> Vec<(usize, usize)> {
+    /// Start at the macro_rules identifiers collected during the symbol
+    /// scan, including those inside function bodies and incomplete items.
+    fn macro_bodies(&self, sites: Vec<usize>) -> Vec<(usize, usize)> {
         let mut out = vec![];
         let n = self.toks.len();
-        for k in 0..n {
-            if self.tok(k) == "macro_rules" && self.sym(k + 1, b'!') && self.ident(k + 2) && (self.sym(k + 3, b'{') || self.sym(k + 3, b'(')) {
+        for k in sites {
+            if self.sym(k + 1, b'!') && self.ident(k + 2) && (self.sym(k + 3, b'{') || self.sym(k + 3, b'(')) {
                 let mut d = 0i32;
                 let mut j = k + 3;
                 while j < n {
@@ -5613,6 +5616,20 @@ mod tests {
         for k in (0..n).chain((0..n).rev()).chain((0..n * 3).map(|i| i * 43 % n)) {
             assert_eq!(file.live(k), expected[k], "token {k}: {}", file.tok(k));
         }
+    }
+
+    #[test]
+    fn macro_ranges_include_local_and_unfinished_definitions() {
+        let src = r#"fn f() {
+            let macro_rules = "macro_rules! skipped {}";
+            macro_rules! first { () => { [inner] } }
+            macro_rules! second ( () => { more } );
+            macro_rules! last { () => { tail"#;
+        let f = FileIndex::new(src.into(), vec![]);
+        let ranges: Vec<_> = f.macros.iter().map(|&(a, b)| &src[a..b]).collect();
+        assert_eq!(ranges, ["{ () => { [inner] } }", "( () => { more } )", "{ () => { tail"]);
+        let slim = FileIndex::workspace(src.to_string().into(), vec![], None, true);
+        assert_eq!(slim.reload(src.into()).macros, f.macros);
     }
 
     #[test]
