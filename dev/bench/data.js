@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798364135041,
+  "lastUpdate": 1798364145855,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -642332,6 +642332,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/276abea3e94c596e979344c5e662d536e724fa4b"
         },
         "date": 1798362831825,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "03557ac8cf89aca375f0de5bd0aec3d05bccf82d",
+          "message": "Distinguish specialized impl heads from blanket impls during opaque method lookup (#3014)",
+          "timestamp": "2026-12-27T18:10:54+09:00",
+          "tree_id": "73e164685f0dd4d457bf7d27487c8b4a4d37c39c",
+          "url": "https://github.com/mizchi/zust/commit/03557ac8cf89aca375f0de5bd0aec3d05bccf82d"
+        },
+        "date": 1798364144144,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
