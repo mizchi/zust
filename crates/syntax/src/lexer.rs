@@ -6710,10 +6710,13 @@ fn hoist_parts_at(src: &str, redo: u32, owner_names: Option<&LSet<&[u8]>>, crate
                             None => {
                                 if init_item == Some(depth) && !outer {
                                     let mut start = if k > 0 && tok(k - 1) == b"unsafe" { k - 1 } else { k };
+                                    // Initializer blocks also occur as arguments of const calls and
+                                    // as array elements. Later passes visit any nested items moved out.
+                                    let element = nest > 0 && start > 0 && matches!(tok(start - 1), b"(" | b"[" | b",");
                                     while start > 0 && is_sym(start - 1, b"(") {
                                         start -= 1;
                                     }
-                                    if eq || eq_at(start) {
+                                    if eq || eq_at(start) || element {
                                         fn_bodies.push((depth, k));
                                     }
                                 }
