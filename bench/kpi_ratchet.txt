@@ -13,7 +13,7 @@ LSP session	0.7722	1	a8d2fa2a
 traits check	0.407	0.5	e69c2e92
 traits edit	0.763	0.5	e69c2e92
 crates no-op	3.014	2	e88ccfc8
-crates edit	4.203	0.5	e69c2e92
+crates edit	4.061	0.5	84f278f3
 patterns check	0.407	0.5	e69c2e92
 patterns edit	0.665	0.5	e69c2e92
 rw errors no-op	0.951	2	e69c2e92
