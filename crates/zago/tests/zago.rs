@@ -1224,6 +1224,30 @@ fn main() {
     assert_eq!(got, want);
 }
 
+// Exercise the same wire format at sizes that do not fit in a real
+// macro fixture, including the longest possible decimal span record.
+#[allow(dead_code)]
+mod worker_encoding {
+    include!("../src/proc_macro_worker.rs.in");
+
+    #[test]
+    fn span_records_and_hex_input() {
+        let mut records = String::new();
+        let mut expected = String::new();
+        for attr in [false, true] {
+            let source = if attr { "a" } else { "b" };
+            for (offset, start, end) in [(0, 9, 10), (100, 0, 99), (usize::MAX, usize::MAX, usize::MAX)] {
+                __zpm_span(&mut records, offset, Span { request: 1, attr, start, end });
+                expected.push_str(&format!("{offset}:{source}:{start}:{end};"));
+            }
+        }
+        assert_eq!(records, expected);
+        assert_eq!(__zpm_decode("6142c39FE697a5E69CACe8aa9e"), "aBß日本語");
+        assert_eq!(__zpm_decode(""), "");
+        assert_eq!(__zpm_decode("000A09"), "\0\n\t");
+    }
+}
+
 #[test]
 fn zustc_proc_macro_worker_matches_cargo() {
     let sc = Scratch::new("proc-macro-worker");
