@@ -820,6 +820,7 @@ impl Server {
     }
 
     /// Refreshes the indexes of the documents and workspace files and returns the list of (uri, index) (open ones first)
+    #[cfg(test)]
     fn workspace(&mut self, with_lib: bool) -> Vec<(&str, &FileIndex)> {
         self.refresh(with_lib);
         self.view(with_lib)
@@ -1052,7 +1053,6 @@ impl Server {
         }
     }
 
-    /// workspace/symbol: the symbols whose names match the query (SymbolInformation). Up to 256, best matches first
     /// workspace/symbol: by the same rules as rust-analyzer
     /// - those whose names contain the query's characters in order (gaps allowed). A query with uppercase letters is case-sensitive
     /// - types only first (struct / enum / union / trait / type, and crate names). If there are none, everything (except fields, impls, and
@@ -1061,21 +1061,31 @@ impl Server {
     /// - up to 128, in order of name (lowercased)
     fn workspace_symbols(&mut self, q: &str) -> Value {
         // (std is not included: only the workspace, same as rust-analyzer's default)
-        let ws = self.workspace(false);
+        self.refresh(false);
+        let ws = self.view(false);
         let case = q.chars().any(|c| c.is_uppercase());
+        let ascii = q.is_ascii();
         let matches = |name: &str| -> bool {
+            if ascii && (case || name.is_ascii()) {
+                let mut it = name.bytes();
+                return q.bytes().all(|c| it.any(|x| if case { x == c } else { x.eq_ignore_ascii_case(&c) }));
+            }
             let mut it = name.chars();
             q.chars().all(|c| it.any(|x| if case { x == c } else { x.to_lowercase().eq(c.to_lowercase()) }))
         };
         let is_type = |k: u32| matches!(k, 23 | 10 | 11 | 26 | 4);
         // (candidates: (name, kind, uri, range, container))
-        let mut hits: Vec<(String, u32, String, [u32; 4], String)> = vec![];
-        // (name → kind: for the kind of use aliases / re-exports)
-        let mut kind_of: HashMap<&str, u32> = HashMap::default();
-        for (_, f) in &ws {
-            for d in &f.defs {
-                if d.owner.is_empty() {
-                    kind_of.entry(d.name.as_str()).or_insert(d.kind.lsp());
+        let mut hits: Vec<(&str, u32, &str, [u32; 4], &str)> = vec![];
+        // Only matching aliases and re-exports need a kind lookup. Keep
+        // the first definition in workspace order for duplicate names.
+        let mut kind_of: HashMap<&str, Option<u32>> = ws.iter().flat_map(|(_, f)| &f.use_syms)
+            .filter(|(name, ..)| matches(name)).map(|(name, ..)| (name.as_str(), None)).collect();
+        if !kind_of.is_empty() {
+            for (_, f) in &ws {
+                for d in &f.defs {
+                    if d.owner.is_empty() && let Some(slot) = kind_of.get_mut(d.name.as_str()) {
+                        slot.get_or_insert(d.kind.lsp());
+                    }
                 }
             }
         }
@@ -1084,25 +1094,31 @@ impl Server {
                 if matches!(d.kind, symbols::SymKind::Impl | symbols::SymKind::Field) || (d.container.starts_with("impl") && d.container.contains(" for ")) || !matches(&d.name) {
                     continue;
                 }
-                let ((l0, c0), (l1, c1)) = ends(f, d.start, d.end);
-                let c = if d.container.starts_with("impl") { d.owner.clone() } else { d.container.to_string() };
-                hits.push((d.name.clone(), d.kind.lsp(), (*uri).to_owned(), [l0, c0, l1, c1], c));
+                let range = if f.slim {
+                    // The definition already has both UTF-16 positions.
+                    d.pos
+                } else {
+                    let ((l0, c0), (l1, c1)) = ends(f, d.start, d.end);
+                    [l0, c0, l1, c1]
+                };
+                let c = if d.container.starts_with("impl") { d.owner.as_str() } else { &*d.container };
+                hits.push((&d.name, d.kind.lsp(), uri, range, c));
             }
             for (name, l, c, n) in &f.use_syms {
-                if matches(name) {
-                    hits.push((name.clone(), kind_of.get(name.as_str()).copied().unwrap_or(13), (*uri).to_owned(), [*l, *c, *l, c + n], String::new()));
+                if let Some(kind) = kind_of.get(name.as_str()) {
+                    hits.push((name, kind.unwrap_or(13), uri, [*l, *c, *l, c + n], ""));
                 }
             }
         }
         for (name, uri) in &self.crates {
             if matches(name) {
-                hits.push((name.clone(), 4, uri.clone(), [0, 0, 0, 0], String::new()));
+                hits.push((name, 4, uri, [0, 0, 0, 0], ""));
             }
         }
         if hits.iter().any(|h| is_type(h.1)) {
             hits.retain(|h| is_type(h.1));
         }
-        hits.sort_by(|a, b| (a.0.to_lowercase(), &a.0, &a.2, a.3).cmp(&(b.0.to_lowercase(), &b.0, &b.2, b.3)));
+        hits.sort_by_cached_key(|h| (h.0.to_lowercase(), h.0, h.2, h.3));
         hits.truncate(128);
         json!(hits
             .into_iter()
@@ -2096,6 +2112,21 @@ mod tests {
             mod_decls(&mut super::IndexSource::from("mod outer { #[path = \"source.rs\"] pub mod /* gap */inner/* gap */; }".to_string())),
             vec![(vec!["outer".to_string()], "inner".to_string(), Some("source.rs".to_string()))]
         );
+    }
+
+    #[test]
+    fn workspace_symbols_preserve_unicode_matching_and_stable_order() {
+        let mut srv = super::Server::new();
+        srv.layout = Some(vec![]);
+        let uri = "file:///main.rs";
+        srv.crates = ["Kite", "kit", "Kelvin", "漢字"].into_iter()
+            .map(|name| (name.to_string(), uri.to_string())).collect();
+        let names = |v: serde_json::Value| v.as_array().unwrap().iter()
+            .map(|x| x["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(srv.workspace_symbols("k")), ["Kelvin", "kit", "Kite"]);
+        assert_eq!(names(srv.workspace_symbols("K")), ["Kite"]);
+        assert_eq!(names(srv.workspace_symbols("字")), ["漢字"]);
+        assert_eq!(names(srv.workspace_symbols("kt")), ["kit", "Kite"]);
     }
 
     #[test]
