@@ -1600,21 +1600,26 @@ right = { path = "right" }
 
 #[test]
 fn cold_workers_can_overlap_a_closed_set_of_target_libraries() {
-    check_target_overlap("worker-target-libraries", &["left", "right"]);
+    check_target_overlap("worker-target-libraries", &["left", "right"], false);
 }
 
 #[test]
 fn cold_single_worker_can_overlap_independent_target_libraries() {
-    check_target_overlap("single-worker-target-libraries", &["left"]);
+    check_target_overlap("single-worker-target-libraries", &["left"], false);
 }
 
 #[test]
 fn cold_target_outnumbers_slots_with_worker_stubs() {
     // Four worker stubs and the application share four target jobs.
-    check_target_overlap("worker-stub-refill", &["first", "second", "third", "fourth"]);
+    check_target_overlap("worker-stub-refill", &["first", "second", "third", "fourth"], false);
 }
 
-fn check_target_overlap(name: &str, workers: &[&str]) {
+#[test]
+fn prebuilt_libraries_survive_a_source_newer_than_the_build() {
+    check_target_overlap("worker-target-clock-skew", &["left", "right"], true);
+}
+
+fn check_target_overlap(name: &str, workers: &[&str], newer_source: bool) {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) { return; }
     let project = Scratch::new(name);
     let mut lock = String::from("version = 4\n");
@@ -1685,8 +1690,21 @@ edition = "2024"
         assert_eq!(out, format!("{}\n", 12 + workers.len() * 5), "{log}");
         log
     };
+    if newer_source {
+        let file = project.0.join("home/registry/src/index.crates.io-1949cf8c6b5b557f/extra-1.0.0/src/lib.rs");
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::open(file).unwrap().set_modified(future).unwrap();
+    }
     let log = build("4");
     assert!(log.contains("3 independent libraries with 2 jobs alongside 2 host jobs"), "{log}");
+    if newer_source {
+        // No workspace stamp can be trusted here. The ordinary build still
+        // validates the object produced in parallel with the host graph.
+        let units = project.0.join("4/zust/debug/.zago-units");
+        assert!(std::fs::read_dir(units).unwrap().all(|p| !p.unwrap().path().join("zust-ws.stamp").exists()));
+        assert!(log.lines().any(|line| line.split_whitespace().eq(["total", "fresh"])), "{log}");
+        return;
+    }
     let units = project.0.join("4/zust/debug/.zago-units");
     let seeds = std::fs::read_dir(units).unwrap().map(|e| e.unwrap().path())
         .filter(|p| !p.join("app").exists() && p.join("zust-ws.stamp").is_file()).collect::<Vec<_>>();

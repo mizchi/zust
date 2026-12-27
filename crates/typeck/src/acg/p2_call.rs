@@ -15916,20 +15916,33 @@ impl Cx<'_> {
         }
     }
 
+    // OsString shares String's representation. Resolve these conversions
+    // from their written owner so String::from does not gain them as well.
+    pub(super) fn os_string_from(&self, p: &crate::parse::Path, source: Ty) -> Option<u32> {
+        let [owner @ .., method] = p.segs.as_slice() else { return None };
+        if method.name != "from" || !method.args.is_empty() { return None; }
+        let path = match source {
+            Ty::Struct(s) if self.is_path_buf(source) => Some(s),
+            Ty::Ref(false, inner) if *inner != Ty::Str => None,
+            _ => return None,
+        };
+        if !self.prog.os_string_owner(owner) { return None; }
+        match path {
+            Some(s) => self.prog.method(s, "into_os_string"),
+            None => self.prog.index.get("__exr_os_string_from_ref").copied(),
+        }
+    }
+
     /// Select a function item with the inputs of its callable bound.
     pub(crate) fn callback_overload(&self, path: &Expr, id: u32, inputs: &[Ty], result: Option<Ty>) -> u32 {
         let selected = self.overload_fitting(id, inputs, result);
-        // OsString shares String's representation. Only the former has
-        // the blanket conversion from &T where T: AsRef<OsStr>.
-        if let [Ty::Ref(false, source)] = inputs
-            && **source != Ty::Str
+        if let [source] = inputs
             && let Expr::Path(None, p) = path
-            && matches!(p.segs.as_slice(), [.., owner, name] if owner.name == "OsString" && name.name == "from")
             && let [Ty::Ref(false, Ty::Str)] = self.prog.sigs[selected as usize].params.as_slice()
             && self.prog.item_of[selected as usize].is_some_and(|i| i >= self.prog.prelude_from)
-            && let Some(helper) = self.prog.index.get("__exr_os_string_from_ref")
+            && let Some(helper) = self.os_string_from(p, *source)
         {
-            return *helper;
+            return helper;
         }
         selected
     }
@@ -16022,10 +16035,12 @@ impl Cx<'_> {
     /// Of impls of one trait with different arguments that a receiver fits, the one whose arguments are those of a
     /// bound of the fn checked on the receiver's type (a parameter's, or a where clause's): None when no bound, or
     /// none or more than one impl, tells
-    fn overload_by_param_bound(&self, cands: &[u32], at: Ty, fits: &dyn Fn(u32, Ty) -> bool) -> Option<u32> {
+    pub(super) fn overload_by_param_bound(&self, cands: &[u32], at: Ty, owner: Option<&str>, fits: &dyn Fn(u32, Ty) -> bool) -> Option<u32> {
         let mut bare = at;
-        while let Ty::Ref(_, inner) = bare {
-            bare = *inner;
+        if owner.is_none() {
+            while let Ty::Ref(_, inner) = bare {
+                bare = *inner;
+            }
         }
         let base = |c: u32| {
             let t = self.prog.sigs[c as usize].impl_trait.as_deref()?;
@@ -16042,12 +16057,15 @@ impl Cx<'_> {
         let types: Vec<Ty> = names.iter().map(|name| self.env.params.iter().find(|g| g.0 == *name).map(|g| g.1)).collect::<Option<_>>()?;
         // (the bounds on the receiver's type: of the parameters it is, and of the where clauses whose subject it is)
         let mut bounds: Vec<&str> = Vec::new();
-        for ((_, bs), &t) in sig.generics.iter().zip(&types) {
-            if t == bare {
+        for ((name, bs), &t) in sig.generics.iter().zip(&types) {
+            if t == bare && owner.is_none_or(|o| o == name) {
                 bounds.extend(bs.iter().map(String::as_str));
             }
         }
         for (subject, qualifier, bs) in self.prog.fn_preds.get(&self.root).into_iter().flatten() {
+            if owner.is_some_and(|o| !matches!(subject, crate::types::TySyn::Named(n) if n == o)) {
+                continue;
+            }
             if self.prog.pred_subject(subject, qualifier, sig, &names, &types) == Some(bare) {
                 bounds.extend(bs.iter().map(String::as_str));
             }
@@ -16374,7 +16392,7 @@ impl Cx<'_> {
         // checked: the arguments of the trait its bound names, as rustc's method lookup through the bound, whatever
         // result is expected: `B: RangeBounds<i64>` with B = `RangeInclusive<&i64>` (clap's `.range(r.start()..=
         // r.end())`) is the impl for `RangeInclusive<&T>`, not the one for `RangeInclusive<T>`, whose argument is `&i64`)
-        if recv.is_some() && let Some(c) = self.overload_by_param_bound(cands, at, &fits) {
+        if recv.is_some() && let Some(c) = self.overload_by_param_bound(cands, at, None, &fits) {
             return c;
         }
         if let Some(receiver) = recv

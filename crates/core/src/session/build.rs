@@ -4467,6 +4467,7 @@ fn file_stat(p: &std::path::Path) -> Option<(u64, u128)> {
 /// What a workspace build's no-op stamp (out_dir/zust-ws.stamp) records, besides its key: the files the loading read
 /// or looked for (`mod x;`'s places, absent ones too) and the variables of the process's environment `env!` read
 const WS_STAMP: &str = "zust-ws.stamp";
+const WS_SEED: &str = "zust-ws.seed";
 
 /// Files and process environment read when preparing a workspace or generated source.
 #[derive(Default)]
@@ -4493,6 +4494,12 @@ impl WorkspaceInputs {
             }
         }
         Some((key, inputs))
+    }
+
+    /// Per-library outputs from a completed build may be used as a
+    /// starting point. Only the workspace stamp can vouch for all inputs.
+    pub fn can_seed_libraries(out_dir: &std::path::Path) -> bool {
+        out_dir.join(WS_STAMP).is_file() || out_dir.join(WS_SEED).is_file()
     }
 
     pub fn from_workspace(out_dir: &std::path::Path) -> Option<Self> {
@@ -5438,6 +5445,7 @@ impl Session {
             cfgs: c.cfgs.clone(),
             env: c.env.clone(),
             test_harness: c.test,
+            all_lints_capped: c.cap_lints && deps.iter().all(|&j| crates[j].cap_lints),
             // (only on the lines of the expanded text: an expansion keeps a call's lines)
             written: self.ws_written.get(i).cloned().flatten().filter(|w| n_lines(w) == own_lines - 1),
             editable_deps: deps.iter().enumerate().filter_map(|(k, &j)| {
@@ -5981,6 +5989,12 @@ impl Session {
             let mut seed = Session::new(options);
             let result = seed.build_workspace(libraries, seed_dir);
             seed.finish();
+            // Even a successful build can lack a stamp if a source file
+            // appears newer than the start of the build. Keep the completed
+            // libraries available for individual fingerprint checks.
+            if result.is_ok() && !seed_dir.join(WS_STAMP).is_file() {
+                let _ = std::fs::write(seed_dir.join(WS_SEED), []);
+            }
             // SAFETY: as in build_workspace's own workers, do not run
             // destructors for the calling process or release its locks.
             unsafe { c_exit(if result.is_ok() { 0 } else { 1 }) }
@@ -7274,7 +7288,9 @@ impl Session {
             for i in (0..crates.len()).filter(|&i| compiled[i]) {
                 let Some((own, _)) = own_v[i].as_mut() else { continue };
                 if crates[i].cap_lints {
-                    if let Some(capped) = super::cap_lint_levels(own) {
+                    // Keep the rewritten source for an uncapped downstream
+                    // crate, but avoid walking every byte without a lint level.
+                    if may_deny_lint(own) && let Some(capped) = super::cap_lint_levels(own) {
                         *own = capped;
                     }
                 } else if let Some((text, _)) = &loaded[i]

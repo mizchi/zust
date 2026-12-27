@@ -1695,13 +1695,63 @@ struct Moved {
     sp: Sp,
 }
 
+/// Most locals carry zero or one loan. Keep those entries inline when
+/// copying a block's input state to its successors.
+#[derive(Clone, PartialEq, Debug)]
+enum Held {
+    Empty,
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl Held {
+    fn sorted(loans: Vec<u32>) -> Self {
+        match loans.as_slice() {
+            [] => Self::Empty,
+            [x] => Self::One(*x),
+            _ => Self::Many(loans),
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Empty => &[],
+            Self::One(x) => std::slice::from_ref(x),
+            Self::Many(xs) => xs,
+        }
+    }
+
+    fn insert(&mut self, x: u32) -> bool {
+        *self = match self {
+            Self::Empty => Self::One(x),
+            Self::One(y) if *y == x => return false,
+            Self::One(y) => Self::Many(vec![x.min(*y), x.max(*y)]),
+            Self::Many(xs) => return add_sorted(xs, x),
+        };
+        true
+    }
+
+    fn retain(&mut self, keep: impl Fn(&u32) -> bool) {
+        match self {
+            Self::One(x) if !keep(x) => *self = Self::Empty,
+            Self::Many(xs) => {
+                xs.retain(keep);
+                if xs.len() < 2 {
+                    *self = Self::sorted(std::mem::take(xs));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Default, Debug)]
 struct State {
     moved: Vec<Moved>,
     /// Immutable locals that may have been assigned (sorted): assigning them again is an error
     inited: Vec<u32>,
     /// local → loans it may hold (sorted)
-    holds: Vec<(u32, Vec<u32>)>,
+    holds: Vec<(u32, Held)>,
     /// Loans of locals that went out of scope (a value made in a block may still carry one out)
     dead: Vec<u32>,
     /// Loans stored behind a reference the function was given (`*x = &local`): they outlive the function
@@ -1762,11 +1812,8 @@ impl State {
             };
             match entry {
                 Some(h) => {
-                    for x in ls {
-                        if let Err(i) = h.1.binary_search(x) {
-                            h.1.insert(i, *x);
-                            ch = true;
-                        }
+                    for &x in ls.as_slice() {
+                        ch |= h.1.insert(x);
                     }
                 }
                 None => {
@@ -1802,6 +1849,7 @@ impl State {
     fn set_holds(&mut self, l: u32, mut ls: Vec<u32>) {
         ls.sort_unstable();
         ls.dedup();
+        let ls = Held::sorted(ls);
         match self.holds.iter_mut().find(|h| h.0 == l) {
             Some(h) => h.1 = ls,
             None => self.holds.push((l, ls)),
@@ -2508,7 +2556,7 @@ impl Bk {
             let mut out = st.escaped.clone();
             for (l, ls) in &st.holds {
                 if is_live(live, *l) {
-                    out.extend_from_slice(ls);
+                    out.extend_from_slice(ls.as_slice());
                 }
             }
             out.sort_unstable();
@@ -2592,7 +2640,7 @@ impl Bk {
                                     let name = path_str(&self.locals, &BPlace { local: *l, proj: vec![] });
                                     if name == TEMP {
                                         let live = &live_at[i * w..(i + 1) * w];
-                                        let hs = st.holds.iter().filter(|h| h.0 != *l && is_live(live, h.0) && h.1.binary_search(&ln).is_ok()).map(|h| h.0).collect();
+                                        let hs = st.holds.iter().filter(|h| h.0 != *l && is_live(live, h.0) && h.1.as_slice().binary_search(&ln).is_ok()).map(|h| h.0).collect();
                                         self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: hs, name: None });
                                         errs.push(BkError { binding: None, sp: lo.sp, msg: "temporary value dropped while borrowed: it is freed while still in use (E0716)".to_string() });
                                         continue;
@@ -2602,7 +2650,7 @@ impl Bk {
                                     // (not a closure's capture: rustc's E0373 at the closure)
                                     if !lo.capture {
                                         let live = &live_at[i * w..(i + 1) * w];
-                                        let hs = st.holds.iter().filter(|h| h.0 != *l && is_live(live, h.0) && h.1.binary_search(&ln).is_ok()).map(|h| h.0).collect();
+                                        let hs = st.holds.iter().filter(|h| h.0 != *l && is_live(live, h.0) && h.1.as_slice().binary_search(&ln).is_ok()).map(|h| h.0).collect();
                                         self.ret_temps.borrow_mut().0.push(RetTemp { loan: ln, err: errs.len(), holders: hs, name: Some(name.clone()) });
                                     }
                                     errs.push(self.expired_loan(ln, &name, if sp.line == 0 { format!("`{name}` does not live long enough (dropped while still borrowed)") } else { format!("`{name}` does not live long enough (borrowed value dropped at {} while still borrowed)", at(self.origin, *sp)) }));
