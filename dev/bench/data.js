@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798377684397,
+  "lastUpdate": 1798377694909,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -646042,6 +646042,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/15fc684dd8013f091d2b89d5f5b546f117a43b82"
         },
         "date": 1798376431441,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3246ffe4ce5490b3e74dc864cfbcdbb1d629e955",
+          "message": "Preserve boxed values and borrowed payloads in inferred callbacks (#3040)\n\n* Preserve boxed values and borrowed payloads in inferred callbacks\n\n* Keep outer box loans separate from the lifetimes of their contents",
+          "timestamp": "2026-12-27T21:48:20+09:00",
+          "tree_id": "3680341b5548bdf8f8b20f301976230518837ce3",
+          "url": "https://github.com/mizchi/zust/commit/3246ffe4ce5490b3e74dc864cfbcdbb1d629e955"
+        },
+        "date": 1798377693395,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
