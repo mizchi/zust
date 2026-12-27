@@ -5700,7 +5700,12 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
         need.extend(["from_str", "FromStr"]);
     }
     // (std's `String: FromStr` for a bound that names the trait, `fn f<X: FromStr>()` given a String, without a parse)
-    if !need.contains(&STRING_PARSE) && need.contains("FromStr") && sc.has("FromStr") && (sc.has("String") || sc.has("OsString")) {
+    // A struct field can supply the type of a parse() in a different
+    // item. Only include these inferred calls from the current crate.
+    if !need.contains(&STRING_PARSE) && need.contains("FromStr")
+        && (sc.has("FromStr") && (sc.has("String") || sc.has("OsString"))
+            || need.contains("parse") && sc.has_crate("String") && sc.has_crate(".parse("))
+    {
         need.insert(STRING_PARSE);
     }
     if (need.contains("FromStr") || need.contains("from_str")) && need.iter().any(|name| name.starts_with("NonZero")) {
@@ -6837,6 +6842,9 @@ pub fn select_with_in(user_src: &str, user_items: &[SrcItem], cache: &mut Select
     if ["From", "Into", "from", "into"].iter().any(|name| need.contains(name))
         && ["Atomic", "Cell", "Mutex", "RwLock", "OnceLock"].iter().any(|t| sc.has_crate(t))
         && ([": From<", "+ From<", "convert::From<", ": Into<", "+ Into<", "convert::Into<"].iter().any(|t| sc.has_crate(t))
+            // A field or binding can name the destination separately from
+            // the value, as in a RefCell<State> initialized by state.into().
+            || need.contains("into") && [".into(", "Into::into", "into ("].iter().any(|t| sc.has_crate(t))
             || sc.has("::from(") && sc.any_at_by_part("prelude: a cell's or an atomic's from", "::from(", &cell_from_at))
     {
         op_impls.push("From");

@@ -1192,6 +1192,10 @@ mod tests {
             assert_eq!(tokenize_text(s), expected, "{s:?}");
             let compact: Vec<_> = expected.iter().map(|&(k, a, b)| (k, a as u32, b as u32)).collect();
             assert_eq!(tokenize_compact(s), compact);
+            let mut appended = vec![(0, 0, 4)];
+            append_tokens(s, 5, &mut appended);
+            assert_eq!(appended[0], (0, 0, 4));
+            assert!(appended[1..].iter().copied().eq(expected.iter().map(|&(k, a, b)| (k, a + 5, b + 5))));
         }
         for pad in 0..32 {
             let mut text = vec![b' '; pad];
@@ -4059,9 +4063,8 @@ pub fn tokenize_compact(s: &[u8]) -> Vec<(u8, u32, u32)> {
 // access to the entire remaining input, including the next block.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,bmi1,bmi2")]
-unsafe fn tokenize_avx<T>(s: &[u8], convert: impl Fn((u8, usize, usize)) -> T) -> Vec<T> {
+unsafe fn tokenize_avx<T>(s: &[u8], out: &mut Vec<T>, convert: impl Fn((u8, usize, usize)) -> T) {
     use std::arch::x86_64::*;
-    let mut out = Vec::with_capacity(s.len() / 4 + 8);
     let mut i = 0;
     while i + 32 <= s.len() {
         // SAFETY: there are at least 32 bytes left. No alignment required.
@@ -4134,22 +4137,34 @@ unsafe fn tokenize_avx<T>(s: &[u8], convert: impl Fn((u8, usize, usize)) -> T) -
         if let Some(t) = tok { out.push(convert(t)); }
         i = next;
     }
-    out
 }
 
 #[inline]
 fn tokenize_as<T>(s: &[u8], convert: impl Fn((u8, usize, usize)) -> T) -> Vec<T> {
+    // Expanded text often exceeds one token per four bytes. A little
+    // room avoids doubling and copying large token vectors.
+    let mut out = Vec::with_capacity(s.len() / 16 * 5 + 8);
+    extend_tokens(s, &mut out, convert);
+    out
+}
+
+/// Append a replacement's tokens at their final offsets, without
+/// allocating or caching a separate vector for each macro invocation.
+pub(crate) fn append_tokens(s: &[u8], start: usize, out: &mut Vec<(u8, usize, usize)>) {
+    extend_tokens(s, out, |(kind, a, b)| (kind, start + a, start + b));
+}
+
+#[inline]
+fn extend_tokens<T>(s: &[u8], toks: &mut Vec<T>, convert: impl Fn((u8, usize, usize)) -> T) {
     let n = s.len();
     #[cfg(target_arch = "x86_64")]
     if n >= 128 && std::is_x86_feature_detected!("avx2")
         && std::is_x86_feature_detected!("bmi1") && std::is_x86_feature_detected!("bmi2")
     {
         // SAFETY: the features required by tokenize_avx were detected.
-        return unsafe { tokenize_avx(s, convert) };
+        return unsafe { tokenize_avx(s, toks, convert) };
     }
     // (種類, 開始, 終了): 0 = 識別子, 1 = 記号 1 文字, 2 = リテラル
-    // (about a token for every four bytes of source: growing the vector one doubling at a time copied it again and again)
-    let mut toks = Vec::with_capacity(n / 4 + 8);
     let mut i = 0;
     while i < n {
         let (next, tok) = lex_step(s, i);
@@ -4158,7 +4173,6 @@ fn tokenize_as<T>(s: &[u8], convert: impl Fn((u8, usize, usize)) -> T) -> Vec<T>
         }
         i = next;
     }
-    toks
 }
 
 /// Is the byte at this offset the start of a token, with no
@@ -9308,7 +9322,7 @@ pub(crate) fn may_have_module_function(src: &str, module: &str, function: &str) 
 
 /// hay.match_indices(pat) of a str pattern, by memmem: the same matches, left to right and none overlapping (an empty
 /// pattern by std's, whose matches are at char boundaries)
-pub(crate) fn match_indices_mm<'a>(hay: &'a str, pat: &'a str) -> impl Iterator<Item = (usize, &'a str)> + 'a {
+pub fn match_indices_mm<'a>(hay: &'a str, pat: &'a str) -> impl Iterator<Item = (usize, &'a str)> + 'a {
     let empty = pat.is_empty();
     let by_std = empty.then(|| hay.match_indices(pat)).into_iter().flatten();
     let by_memmem = (!empty).then(|| memchr::memmem::find_iter(hay.as_bytes(), pat.as_bytes()).map(move |at| (at, &hay[at..at + pat.len()])))

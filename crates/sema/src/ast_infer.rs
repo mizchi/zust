@@ -1152,7 +1152,7 @@ fn infer_block(
     s.finish_sums();
     s.finish_assocs();
     if s.deferred_opaque.is_some() {
-        s.finish_deferred_opaque();
+        s.finish_deferred_opaque(false);
     }
     if s.waiting_opaque.is_some() {
         s.finish_waiting_opaque();
@@ -1216,7 +1216,7 @@ fn infer_block(
     }
     s.finish_try_errs();
     if s.deferred_opaque.is_some() {
-        s.finish_deferred_opaque();
+        s.finish_deferred_opaque(true);
     }
     s.finish_gen_fns();
     s.finish_open_sums();
@@ -4690,7 +4690,7 @@ impl Inf<'_> {
     }
 
     #[cold]
-    fn finish_deferred_opaque(&mut self) {
+    fn finish_deferred_opaque(&mut self, final_pass: bool) {
         let Some(mut pending) = self.deferred_opaque.take() else { return };
         loop {
             let before = pending.len();
@@ -4709,6 +4709,15 @@ impl Inf<'_> {
             }
             self.finish_assocs();
         }
+        // Resolving the error of a question-mark expression can complete
+        // a factory returning an opaque trait too, including a component
+        // of a parser tuple. Keep the same inference variables until then.
+        if !final_pass {
+            if !pending.is_empty() {
+                self.deferred_opaque = Some(pending);
+            }
+            return;
+        }
         // A callback tuple can need the stream type to resolve one
         // of its function items. Keep arguments already fixed by the
         // surrounding calls even when the opaque result is still open.
@@ -4723,12 +4732,6 @@ impl Inf<'_> {
         if !partial.is_empty() {
             let calls = self.opaque_call_types.get_or_insert_with(|| Box::new(Vec::new()));
             calls.splice(..0, partial);
-        }
-        // (an `impl Fn` result's whose type arguments a later step gives: the error of `take(2u8)(i)?`, which
-        // finish_try_errs makes the fn's own. Kept for the pass after it)
-        pending.retain(|call| call.callable);
-        if !pending.is_empty() {
-            self.deferred_opaque = Some(pending);
         }
     }
 
@@ -7118,6 +7121,14 @@ impl Inf<'_> {
         // (`concat!("a", "b").to_string()`: a string literal's type, for the method's receiver)
         if matches!(name, "concat" | "stringify") {
             return self.known(Ty::Ref(false, intern(Ty::Str)));
+        }
+        // An unset variable leaves option_env! unexpanded. Preserve
+        // its payload type for patterns and chained method calls.
+        if name == "option_env"
+            && let Some(&option) = self.prog.struct_index.get("Option")
+            && let Ok(sid) = self.prog.instantiate(option, vec![Ty::Ref(false, intern(Ty::Str))])
+        {
+            return self.known(Ty::Struct(sid));
         }
         if name == "format" && self.prog.struct_index.contains_key("String") {
             self.fmt_width_vars(p, g);
@@ -12306,13 +12317,14 @@ impl Inf<'_> {
             let avs = self.argument_vars(args, Some(id), Some(r), tf, None, expected);
             return self.apply_recv(Some(id), avs, r);
         }
-        if r != rv && args.is_empty() && tf.is_empty() && named_trait.is_none()
+        if r != rv && named_trait.is_none()
             && let referent = self.find(rv)
             && matches!(self.shape[referent as usize], Some(Shape::Known(Ty::Str)))
             && matches!(self.resolve(r), Some(Ty::Ref(false, Ty::Str)))
-            && let Some(id) = self.prog.str_callable_default(n)
+            && let Some(id) = self.prog.str_callable_default(n, args.len())
         {
-            return self.apply_recv(Some(id), Vec::new(), r);
+            let avs = self.argument_vars(args, Some(id), Some(r), tf, None, expected);
+            return self.apply_recv(Some(id), avs, r);
         }
         if tf.is_empty() && self.deferred_opaque.is_some()
             && let Some(result) = self.deferred_opaque_method(rv, n, args, expected)
@@ -12445,7 +12457,9 @@ impl Inf<'_> {
         // (a scalar method's name on a struct without it that derefs (`self.as_bytes()` with `self: &Box<str>` and the
         // program's `impl<T: ?Sized> Deref for Box<T>`, allocator-api2's): the target's, as the deref steps below take
         // other methods)
-        if is_builtin_scalar_method(n) {
+        // TryInto is implemented for the original receiver by value via
+        // TryFrom. Its destination can be learned later from the result.
+        if is_builtin_scalar_method(n) && n != "try_into" {
             for _ in 0..4 {
                 let sid = match self.shape[root as usize] {
                     Some(Shape::Known(Ty::Struct(sid))) => sid,

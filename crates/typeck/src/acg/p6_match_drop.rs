@@ -636,6 +636,7 @@ impl Cx<'_> {
             {
                 self.bk.scrut.retain(|source| *source != borrowck::Src::Loan(loan));
             }
+            self.bk_peek_pattern(pat, scrut, place.ty());
             self.bk.scrut_fields.clone_from(&bk_fields);
             self.bk.scrut_place = bk_sp.clone();
             self.rg.scrut = rg_ss.clone();

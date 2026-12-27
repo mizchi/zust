@@ -4108,6 +4108,11 @@ impl Cx<'_> {
             }
         }
         self.bk.scrut = srcs;
+        // Single-pattern scrutinees include if let, while let and let-else.
+        // A match with several arms checks each pattern when binding it.
+        if let ([pat], Some(ty)) = (pats, scrut_t) {
+            self.bk_peek_pattern(pat, e, ty);
+        }
         self.bk.scrut_storage_loan = own_loan;
         // (a pattern that writes `'static` (`Foo::Bar::<'static> { .. }`): checked from here on)
         if !self.rg.on && self.rg.eligible && self.inline_depth == 0 && pats.iter().any(|p| pat_any(p, &|q| matches!(q, Pat::TupleStruct(pp, _) | Pat::Struct(pp, _, _) if crate::regions::path_names_lt(pp)))) {
@@ -4172,6 +4177,34 @@ impl Cx<'_> {
             // The binding already holds the scrutinee sources appropriate to its type.
             self.bk_ev(Ev::Acc(p, a, sp));
         }
+    }
+
+    /// `peek()` on a Peekable of `&T` yields `Option<&&T>`. Destructuring T reborrows
+    /// through the shared item reference. Only the iterator's contents
+    /// reach those bindings, not the short borrow of its peek slot.
+    pub(crate) fn bk_peek_pattern(&mut self, pat: &Pat, scrut: &Expr, ty: Ty) {
+        if !self.bk_on() || self.bk.scrut.is_empty() { return; }
+        let Expr::MethodCall(recv, name, _, args, _) = strip_paren(scrut) else { return };
+        if name != "peek" || !args.is_empty() { return; }
+        let Pat::TupleStruct(path, fields) = pat else { return };
+        let [field] = fields.as_slice() else { return };
+        if path.segs.last().is_none_or(|s| s.name != "Some") { return; }
+        let mut inner = field;
+        while let Pat::Ref(false, item) = inner { inner = item; }
+        if !matches!(inner, Pat::TupleStruct(..) | Pat::Struct(..) | Pat::Tuple(..) | Pat::Slice(..)) { return; }
+        let Ty::Struct(opt) = ty else { return };
+        if self.std_struct_name(opt) != "Option"
+            || !matches!(self.prog.structs[opt as usize].args.as_slice(), [Ty::Ref(false, item)] if matches!(**item, Ty::Ref(false, _)))
+        {
+            return;
+        }
+        let Some((p, Some(Ty::Struct(sid)))) = self.bk_place(recv) else { return };
+        if self.std_struct_name(sid) != "Peekable" || !p.proj.is_empty() || !self.bk.scrut.contains(&Src::Local(p.local)) {
+            return;
+        }
+        self.bk.scrut.retain(|s| {
+            !matches!(s, Src::Loan(id) if self.bk.loans[*id as usize].mutable && self.bk.loans[*id as usize].place == p)
+        });
     }
 
     /// A `ref` / `ref mut` binding borrows the part of the scrutinee it binds: the loan flows into the binding.

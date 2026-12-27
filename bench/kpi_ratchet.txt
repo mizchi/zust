@@ -17,17 +17,17 @@ crates edit	4.061	0.5	84f278f3
 patterns check	0.407	0.5	e69c2e92
 patterns edit	0.665	0.5	e69c2e92
 rw errors no-op	0.951	2	e69c2e92
-rw errors edit-app	36.622	0.5	e8e8ed58
-rw errors edit-type	40.405	0.5	52e064ea
+rw errors edit-app	36.41	0.5	f9443396
+rw errors edit-type	39.571	0.5	3e82fd6a
 rw derive no-op	0.963	2	e69c2e92
 rw derive edit-app	191.435	0.5	e69c2e92
-rw derive edit-type	101.247	0.5	52e064ea
+rw derive edit-type	97.42	0.5	3e82fd6a
 rw async no-op	0.951	2	98f81451
 rw async edit-app	221.786	0.5	98f81451
-rw async edit-type	119.06	0.5	98f81451
+rw async edit-type	117.417	0.5	3422bc2d
 rw service no-op	1.011	2	98f81451
 rw service edit-app	339.214	0.5	98f81451
-rw service edit-type	290.068	0.5	6cd8a979
+rw service edit-type	286.55	0.5	c2f40baf
 gen5000 +line check	17.659	0.5	c27543d6
 gen5000 +line build	61.202	0.5	c27543d6
 traits +line check	6.365	0.5	c27543d6

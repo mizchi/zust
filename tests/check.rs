@@ -13,6 +13,39 @@ fn borrowed_slice_result_allows_argument_coercion_but_a_cast_keeps_the_source_el
 }
 
 #[test]
+fn peeked_shared_item_outlives_the_iterator_slot() {
+    let check = |iter: &str, body: &str| {
+        let src = format!(r#"
+            enum Token {{ Punct(u8), End }}
+            impl Token {{ fn is_punct(&self) -> bool {{ matches!(self, Self::Punct(_)) }} }}
+            fn main() {{
+                let mut tokens = vec![Token::Punct(42), Token::End];
+                let mut it = tokens.{iter}().peekable();
+                {body}
+            }}
+        "#);
+        Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(&src)
+    };
+    let matched = "match it.peek() { Some(Token::Punct(p)) => { it.next(); println!(\"{}\", p); }, _ => {} }";
+    for body in [
+        matched,
+        "if let Some(Token::Punct(p)) = it.peek() { it.next(); println!(\"{}\", p); }",
+        "let Some(Token::Punct(p)) = it.peek() else { return }; it.next(); println!(\"{}\", p);",
+    ] {
+        let ds = check("iter", body);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    for iter in ["into_iter", "iter_mut"] {
+        let ds = check(iter, matched);
+        assert!(ds.iter().any(|d| d.msg.contains("borrow")), "{ds:?}");
+    }
+    let ds = check("iter", "if let Some(all) = it.peek() { it.next(); println!(\"{}\", all.is_punct()); }");
+    assert!(ds.iter().any(|d| d.msg.contains("borrow")), "{ds:?}");
+    let ds = check("iter", &matched.replace("it.next();", "tokens.clear();"));
+    assert!(ds.iter().any(|d| d.msg.contains("borrow")), "{ds:?}");
+}
+
+#[test]
 fn iterator_borrow_bounds_preserve_distinct_query_types() {
     let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
     let source = include_str!("acg/borrowed_series.rs");

@@ -13597,7 +13597,7 @@ impl Program {
         }
         // Collect possible alias names once. Lexical resolution below
         // determines whether these are actual imports at the call site.
-        for (i, _) in source.match_indices("as") {
+        for (i, _) in crate::lexer::match_indices_mm(source, "as") {
             let rest = &source[i + 2..];
             if rest.starts_with(char::is_whitespace) {
                 let alias = rest.trim_start().split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("");
@@ -29363,17 +29363,18 @@ impl Program {
     /// A trait with a callable blanket impl can also define an adapter
     /// on a string literal. Keep &str as Self for a by-value default
     /// method, so its result carries the trait's arguments.
-    pub fn str_callable_default(&self, method: &str) -> Option<u32> {
+    pub fn str_callable_default(&self, method: &str, args: usize) -> Option<u32> {
         let id = self.blanket_method(method)?;
         let sig = &self.sigs[id as usize];
         let tr = sig.trait_of.as_deref()?;
-        if !sig.has_self || !sig.has_body || sig.params != [Ty::Param(0)]
-            || self.trait_ngen.get(tr) != Some(&sig.generics.len())
+        if !sig.has_self || !sig.has_body || sig.params.first() != Some(&Ty::Param(0))
+            || sig.params.len() != args + 1
             || !self.ref_impl_defaults(method).iter().any(|(ty, name)| name == tr && matches!(ty, Ty::Ref(false, Ty::Str)))
         {
             return None;
         }
-        self.tdb.callable_signature_template(tr, sig.generics.len().checked_sub(1)?)?;
+        // Method generics follow Self and the trait's own arguments.
+        self.tdb.callable_signature_template(tr, self.trait_ngen.get(tr)?.checked_sub(1)?)?;
         Some(id)
     }
 
@@ -34695,7 +34696,7 @@ mod subst_tests {
 fn renamed_in(src: &str, word: &str) -> bool {
     let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     let b = src.as_bytes();
-    src.match_indices(word).any(|(i, _)| {
+    crate::lexer::match_indices_mm(src, word).any(|(i, _)| {
         if i > 0 && id(b[i - 1]) {
             return false;
         }
@@ -34714,7 +34715,7 @@ fn renamed_in(src: &str, word: &str) -> bool {
 /// invoked (`{ use crate::a::A; $e.foo() }`)
 fn macro_bodies_name(src: &str, word: &str) -> bool {
     let id = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
-    src.match_indices("macro_rules!").any(|(at, _)| {
+    crate::lexer::match_indices_mm(src, "macro_rules!").any(|(at, _)| {
         let rest = &src.as_bytes()[at..];
         let Some(open) = rest.iter().position(|&c| matches!(c, b'{' | b'(' | b'[')) else { return false };
         let mut depth = 0i32;

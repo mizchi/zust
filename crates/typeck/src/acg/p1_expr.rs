@@ -2170,6 +2170,9 @@ impl Cx<'_> {
             let user = self.prog.struct_item.get(base as usize).is_some_and(|&i| i < self.prog.prelude_from)
                 || (!m2 && self.prog.is_prelude_rc(base))
                 || (!m2 && matches!(self.std_struct_name(base), "__CowSized" | "__CowOwned"))
+                // At a coercion site, force a lazy value through its
+                // deref method before e.g. converting Vec<T> to [T].
+                || (!self.trait_pick && matches!(self.std_struct_name(base), "LazyLock" | "LazyCell"))
                 || (!self.trait_pick && *wi == Ty::Str && self.prog.boxed_path_base == Some(base))
                 || (!m2 && self.prog.structs[base as usize].name == "CString" && matches!(wi, Ty::Struct(c) if self.prog.structs[*c as usize].name == "CStr"))
                 // std::io's vectored buffer wrappers dereference to their byte slices.

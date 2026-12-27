@@ -7344,7 +7344,17 @@ impl Session {
                 return Err(format!("{}:1: conflicting implementations of trait `{tr}` for `{subject}` (E0119)", items[later].line));
             }
         }
-        if let Some((later, earlier, tr, g)) = prog.tdb.conflict(&prog, &read_all, &|a, b| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &sums))) {
+        // A generated binding can have thousands of impls with the
+        // same head. Index the alias names once for all candidate pairs,
+        // only if two distinct written type arguments need checking.
+        let aliases = std::cell::OnceCell::<FxSet<&str>>::new();
+        let is_alias = |name: &str| aliases.get_or_init(|| {
+            sums.iter().flat_map(|s| s.aliases.iter().map(|alias| alias.0.as_str())).collect()
+        }).contains(name);
+        let distinct = |a: usize, b: usize| sums.get(a).zip(sums.get(b)).is_some_and(|(x, y)| {
+            crate::types::fn_quals_differ(x, y) || crate::types::written_args_differ(x, y, &is_alias)
+        });
+        if let Some((later, earlier, tr, g)) = prog.tdb.conflict(&prog, &read_all, &distinct) {
             // (an impl of a std trait that is not in scope, `impl Error for str::Utf8Error` with no import of Error, is
             // not std's trait: rustc's E0405 (resolve/issue-102946))
             if self.ctx.map.inputs.is_empty() && self.ctx.deps.is_empty()
@@ -8511,10 +8521,7 @@ fn record_opaque_bounds(prog: &mut Program, id: u32, ret: &Option<crate::parse::
     if st != 0 {
         prog.opaque_static.entry(id).or_insert(st == 2);
     }
-    if let Ok(mut bounds) = crate::ast_summary::bound_names(bs) {
-        // Opaque return types can expose auto traits of their hidden type.
-        // Assume them here because this approximation is used only to rule out dispatch candidates.
-        bounds.extend(["Sized", "Send", "Sync", "Unpin", "UnwindSafe", "RefUnwindSafe"].map(String::from));
+    if let Some(bounds) = crate::ast_summary::opaque_dispatch_bounds(bs) {
         prog.opaque_return_bounds.entry(id).or_insert(bounds);
     }
     prog.opaque_binds.entry(id).or_insert_with(|| {
@@ -26376,7 +26383,7 @@ fn join_tuple_parts(own: TupleParts, (dfp, dplain, dfirsts, droots): KeptTuplePa
 /// read as one in a lint list
 fn lint_names_inert(src: &str, names: &[&str]) -> bool {
     names.iter().filter(|n| !n.is_empty()).all(|n| {
-        src.match_indices(n).all(|(p, _)| {
+        memchr::memmem::find_iter(src.as_bytes(), n.as_bytes()).all(|p| {
             let line = &src[src[..p].rfind('\n').map_or(0, |i| i + 1)..p];
             if let Some(rest) = line.trim_start().strip_prefix("//")
                 && !rest.contains('"')
