@@ -2830,6 +2830,36 @@ pub fn abort(_: TokenStream) -> TokenStream {
 }
 
 #[test]
+fn zustc_proc_macro_worker_keeps_large_replies_separate() {
+    let sc = Scratch::new("proc-macro-worker-bulk");
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\nlarge = { path = \"macro\" }\n\n[workspace]\n"),
+        ("src/main.rs", r#"
+fn main() {
+    let first = large::bytes!(a);
+    let second = large::bytes!(b);
+    println!("{} {} {}", first.len(), second.len(), first != second);
+}
+"#),
+        ("macro/Cargo.toml", "[package]\nname = \"large\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\nproc-macro = true\n"),
+        ("macro/src/lib.rs", r#"
+extern crate proc_macro;
+use proc_macro::{Literal, TokenStream, TokenTree};
+#[proc_macro]
+pub fn bytes(input: TokenStream) -> TokenStream {
+    println!("building a large reply");
+    let text = input.to_string().repeat(131072);
+    TokenStream::from(TokenTree::Literal(Literal::string(&text)))
+}
+"#),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, actual, err) = zago_no_server(&["run", "--time"], &manifest, &sc.0.join("zust"));
+    assert!(ok && err.matches("expanded bytes:").count() == 2, "{err}");
+    assert_eq!(actual, "131072 131072 true\n");
+}
+
+#[test]
 fn zustc_proc_macro_worker_returns_empty_streams() {
     let sc = Scratch::new("proc-macro-worker-empty");
     sc.write(&[
