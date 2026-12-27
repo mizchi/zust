@@ -98,12 +98,12 @@ fn decimal_float_literal(source: &[u8], start: usize, end: usize) -> bool {
 
 // Classify each byte once. A digit continues an identifier but starts a
 // one-byte symbol. Non-ASCII bytes are identifier bytes in either position.
-const SYMBOL: u8 = 0;
-const IDENT: u8 = 1;
+const IDENT: u8 = 0;
+const LITERAL: u8 = 1;
 const DIGIT: u8 = 2;
+const SYMBOL: u8 = 3;
 const SPACE: u8 = 4;
 const SPECIAL: u8 = 5;
-const LITERAL: u8 = 3;
 const BYTE_CLASS: [u8; 256] = {
     let mut classes = [0; 256];
     let mut i = 0;
@@ -479,8 +479,10 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
     while i < n {
         let c = s[i];
         // 空白
-        if c.is_ascii_whitespace() {
+        let class = BYTE_CLASS[c as usize];
+        if class == SPACE {
             i += 1;
+            while i < n && BYTE_CLASS[s[i] as usize] == SPACE { i += 1; }
             st.prev_ws = true;
             continue;
         }
@@ -531,7 +533,7 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
         let start = i;
         // 文字列系リテラル (接頭辞 b / r / br / c / cr を含む)
         // (looked for only where one can start: most tokens start with another byte)
-        if let Some(end) = string_lit_at(s, i) {
+        if (class == LITERAL || c == b'"') && let Some(end) = string_lit(s, i) {
             i = end;
             if doc_attr_text(s, start, end) {
                 st.tok_text(start, end, 1u8, b"\"\"");
@@ -544,7 +546,7 @@ fn split_items(src: &str) -> Result<Vec<SrcItem>, String> {
             }
             continue;
         }
-        if is_ident_start(c) {
+        if matches!(class, IDENT | LITERAL) {
             if c == b'r' && i + 2 < n && s[i + 1] == b'#' && is_ident_start(s[i + 2]) {
                 i += 2; // raw ident
             }

@@ -4186,20 +4186,34 @@ fn indexed_brackets<const DEPTH: bool, const IMPORTS: bool, const CALLS: bool>(
     let mut st: Vec<usize> = vec![];
     let mut sites = vec![];
     let mut calls = vec![];
+    const OPEN: u8 = 1;
+    const CLOSE: u8 = 2;
+    const CALL: u8 = 3;
+    const IMPORT: u8 = 4;
+    const KIND: [u8; 256] = {
+        let mut table = [0; 256];
+        table[b'(' as usize] = OPEN;
+        table[b'[' as usize] = OPEN;
+        table[b'{' as usize] = OPEN;
+        table[b')' as usize] = CLOSE;
+        table[b']' as usize] = CLOSE;
+        table[b'}' as usize] = CLOSE;
+        table[b'!' as usize] = CALL;
+        table[b'u' as usize] = IMPORT;
+        table[b'e' as usize] = IMPORT;
+        table
+    };
     // Only this prefix of the current stack has already been emitted.
     let mut emitted = 0;
     for (k, t) in toks.iter().enumerate() {
         if DEPTH { depth[k] = st.len() as u32; }
-        if IMPORTS && t.0 == 0 && matches!(&s[t.1..t.2], b"use" | b"extern") {
-            sites.extend_from_slice(&st[emitted..]);
-            sites.push(k);
-            emitted = st.len();
-        }
-        if t.0 != 1 {
-            continue;
-        }
-        match s[t.1] {
-            b'(' | b'[' | b'{' => {
+        match KIND[s[t.1] as usize] {
+            IMPORT if IMPORTS && t.0 == 0 && matches!(&s[t.1..t.2], b"use" | b"extern") => {
+                sites.extend_from_slice(&st[emitted..]);
+                sites.push(k);
+                emitted = st.len();
+            }
+            OPEN if t.0 == 1 => {
                 st.push(k);
                 if IMPORTS && s[t.1] == b'{' && k >= 2 && toks[k - 1].0 == 0
                     && &s[toks[k - 2].1..toks[k - 2].2] == b"mod"
@@ -4208,7 +4222,7 @@ fn indexed_brackets<const DEPTH: bool, const IMPORTS: bool, const CALLS: bool>(
                     emitted = st.len();
                 }
             }
-            b')' | b']' | b'}' => {
+            CLOSE if t.0 == 1 => {
                 if let Some(o) = st.pop() {
                     close[o] = k;
                 }
@@ -4217,7 +4231,7 @@ fn indexed_brackets<const DEPTH: bool, const IMPORTS: bool, const CALLS: bool>(
             }
             // Keep candidates in source order, including nested invocations.
             // The token after the bang has no known matching close yet.
-            b'!' if CALLS && k > 0 && k + 1 < toks.len() && toks[k - 1].0 == 0 => calls.push(k - 1),
+            CALL if CALLS && t.0 == 1 && k > 0 && k + 1 < toks.len() && toks[k - 1].0 == 0 => calls.push(k - 1),
             _ => {}
         }
     }
