@@ -2252,11 +2252,29 @@ impl Inf<'_> {
         let (_, bounds) = self.prog.sigs[root as usize].generics.iter().find(|(name, _)| *name == owner.name)?;
         let mut candidates = bounds.iter().filter_map(|bound| {
             let (name, arguments) = crate::ast_summary::bound_args(bound)?;
-            let id = self.prog.traits.get(&name)?.iter().copied().find(|&id| {
+            let matches = |&id: &u32| {
                 let sig = &self.prog.sigs[id as usize];
                 !sig.has_self && self.prog.names[id as usize].rsplit("::").next() == Some(&member.name)
-            })?;
-            Some((id, name, arguments))
+            };
+            if let Some(id) = self.prog.traits.get(&name).and_then(|ds| ds.iter().copied().find(matches)) {
+                return Some((id, name, arguments));
+            }
+            // A method of an inherited bound needs its declaring trait's
+            // arguments. Keep the method's own parameters open so later
+            // uses of a destructured result can constrain the call.
+            if !self.prog.trait_supers.contains_key(&name) { return None; }
+            let mut inherited = self.prog.dyn_methods(&name).into_iter().filter(matches);
+            let id = inherited.next()?;
+            if inherited.next().is_some() { return None; }
+            let owner = self.prog.sigs[id as usize].trait_of.as_ref()?;
+            if self.prog.trait_parameters(owner).is_empty() {
+                return Some((id, owner.clone(), vec![]));
+            }
+            let (_, rest) = bound.split_once('<').unwrap_or((bound, ""));
+            let args = crate::program::written_type_args(rest.trim_end().strip_suffix('>').unwrap_or(rest));
+            let written = self.prog.super_written(&name, &args, owner.rsplit("::").next()?)?;
+            let (_, args) = crate::ast_summary::bound_args(&written)?;
+            Some((id, owner.clone(), args))
         });
         let (id, name, arguments) = candidates.next()?;
         if candidates.next().is_some() || self.prog.trait_ngen.get(&name).copied().unwrap_or(1) != arguments.len() + 1 {
