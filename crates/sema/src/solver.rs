@@ -4064,12 +4064,27 @@ impl<'p> Solver<'p> {
     pub(crate) fn callable_default_args(&mut self, id: u32, vars: &mut [Option<u32>]) {
         let prog = self.prog;
         let sig = &prog.sigs[id as usize];
-        if sig.has_self && sig.has_body && sig.self_ty.is_none() && prog.tdb.has_callable_signatures()
-            && let Some(tr) = sig.trait_of.as_deref()
-            && let Some(&count) = prog.trait_ngen.get(tr)
-            && count > 1 && vars.len() >= count
-            && let Some(recv) = vars[0]
-            && let Some(ty) = self.resolve(recv)
+        if !sig.has_self || !sig.has_body || sig.self_ty.is_some() || !prog.tdb.has_callable_signatures() {
+            return;
+        }
+        let Some(tr) = sig.trait_of.as_deref() else { return };
+        let Some(&count) = prog.trait_ngen.get(tr) else { return };
+        if count <= 1 || vars.len() < count {
+            return;
+        }
+        let Some(recv) = vars[0] else { return };
+        let root = self.find(recv);
+        // A tuple's impl relates its output to the parsers it contains.
+        // An unresolved function item can still learn its type from
+        // the callback of a default method like (key, value).map(...).
+        if matches!(self.shape[root as usize], Some(Shape::Adt(base, ..)) if prog.is_tuple(base))
+            && prog.tdb.callable_signature_template(tr, count - 1).is_some()
+        {
+            let args = vars[1..count].iter_mut().map(|x| *x.get_or_insert_with(|| self.var())).collect::<Vec<_>>();
+            self.hint_impl_args(root, tr, &args, None, 0);
+            return;
+        }
+        if let Some(ty) = self.resolve(recv)
             && (matches!(ty, Ty::Fn(_)) && !prog.fnptr_impls.iter().any(|(_, t)| t == tr)
                 || matches!(ty, Ty::Struct(s) if prog.is_closure(prog.base_of(s))))
             && let Some(args) = prog.tdb.callable_receiver_trait_args(prog, ty, tr, &vec![None; count - 1])
@@ -4838,6 +4853,13 @@ impl<'p> Solver<'p> {
                         let formal = self.known_g(arg, &mut vars);
                         self.unify(formal, actual);
                     }
+                } else if components && !self.gen_fns.is_empty()
+                    && let root = self.find(subject)
+                    && self.shape[root as usize].is_none()
+                    && prog.tdb.callable_signature_template(&predicate.tr, args.len()).is_some()
+                {
+                    let arguments = args.iter().map(|&arg| self.known_g(arg, &mut vars)).collect();
+                    self.hint_trait_bounded_fn_items(&[(subject, &predicate.tr, Some(arguments))], caller);
                 } else if components && predicate.tr == tr
                     && let Some(ty) = self.resolve(subject)
                     && (matches!(ty, Ty::Struct(s) if prog.is_closure(prog.base_of(s)))
