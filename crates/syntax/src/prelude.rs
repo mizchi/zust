@@ -78,8 +78,15 @@ fn iterator_values_and_direct_slice_loops() {
         "let r = 0..n; let c = r.clone().count();", "let r = 'a'..='e'; for c in r {}", "let r = 0..n; let s = r.clone(); for i in s {}"] {
         assert!(iter_chain(code), "{code}");
     }
+    for code in ["let rs = vec![0..2, 3..5];", "let rs = [(0..2), (5..7)];", "let r = if a { 0..3 } else { 5..7 };",
+        "let r = match k { 0 => 0..3, _ => 3..n };", "let cs = ['a'..='f', 'x'..='z'];", "let (a, b) = (0..2, 3..5);"] {
+        assert!(iter_chain(code), "{code}");
+    }
     for code in ["for x in xs.iter() {}", "for (i, x) in xs.iter_mut().enumerate() {}", "let r = (0..n);", "writer();",
-        "for i in (0..n).rev() {}", "let r = 0..n; let k = r.clone().len(); let s = r.start;", "let r = 0..n; for i in 0..r.end {}"] {
+        "for i in (0..n).rev() {}", "let r = 0..n; let k = r.clone().len(); let s = r.start;", "let r = 0..n; for i in 0..r.end {}",
+        "let t = &v[0..2];", "let t = &s.as_bytes()[1..n];", "let p = P { x: 1, ..base };", "match s { [a, ..] => 1, _ => 0 }",
+        "match c { 'a'..='z' | 'A'..='Z' => 1, 0..=9 => 2, _ => 0 }", "let ok = matches!(c, b'0'..=b'9');",
+        "let t = f(0..2);", "let t = f(0..2, 3);", "let s = Some(1..3);", "let x = S { r: 0..3 };", "println!(\"{}..{}\", a, b);"] {
         assert!(!iter_chain(code), "{code}");
     }
 }
@@ -167,6 +174,11 @@ fn iter_chain(src: &str) -> bool {
     let mut ranges = false;
     while let Some(k) = dots(i) {
         ranges = true;
+        // (a range that is a value of a list or a branch, `vec![0..2, 3..5]`, `if a { 0..3 } else { 5..7 }`, which a
+        // later loop goes over by its next)
+        if range_value(b, i + k) {
+            return true;
+        }
         let mut j = i + k + 2;
         // (`(0..v.len())`: calls inside the range's end are skipped over)
         let mut depth = 0u32;
@@ -241,6 +253,89 @@ fn iter_chain(src: &str) -> bool {
         }
     }
     false
+}
+
+/// Whether the range whose `..` is at dot is a value of a list or a branch: an element of an array or a tuple
+/// (`vec![0..2, 3..5]`, `[(0..2), (5..7)]`, `(0..2, 3..5)`), or the value of a block or a match arm (`if a { 0..3 } else { 5..7 }`, `=> 0..3,`). Not a range
+/// with no start (`..n`, a struct's `..base`, a slice pattern's `..`), an index (`v[0..2]`), an argument (`f(0..2)`), nor
+/// a pattern (`0..=9 =>`)
+fn range_value(b: &[u8], dot: usize) -> bool {
+    let operand = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'\'' | b'.' | b':');
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    // (the start: back over an operand's bytes, and a call's or an index's brackets)
+    let mut s = dot;
+    loop {
+        while s > 0 && operand(b[s - 1]) {
+            s -= 1;
+        }
+        if s == 0 || !matches!(b[s - 1], b')' | b']') {
+            break;
+        }
+        let mut d = 0u32;
+        loop {
+            s -= 1;
+            match b[s] {
+                b')' | b']' => d += 1,
+                b'(' | b'[' => d -= 1,
+                _ => {}
+            }
+            if d == 0 {
+                break;
+            }
+            if s == 0 || dot - s > 256 {
+                return false;
+            }
+        }
+    }
+    if s == dot {
+        return false;
+    }
+    // (the end: on over an operand's bytes and brackets)
+    let mut e = dot + 2;
+    if b.get(e) == Some(&b'=') {
+        e += 1;
+    }
+    loop {
+        while e < b.len() && operand(b[e]) {
+            e += 1;
+        }
+        if e >= b.len() || !matches!(b[e], b'(' | b'[') {
+            break;
+        }
+        let mut d = 0u32;
+        loop {
+            match b[e] {
+                b'(' | b'[' => d += 1,
+                b')' | b']' => d -= 1,
+                _ => {}
+            }
+            e += 1;
+            if d == 0 {
+                break;
+            }
+            if e >= b.len() || e - dot > 256 {
+                return false;
+            }
+        }
+    }
+    loop {
+        let (pre, post) = (b[..s].trim_ascii_end(), b[e..].trim_ascii_start());
+        let (Some(&p), Some(&q)) = (pre.last(), post.first()) else { return false };
+        let before = pre[..pre.len() - 1].trim_ascii_end().last().copied();
+        return match (p, q) {
+            // (out of parentheses that are no call's, `[(0..2), ..]`)
+            (b'(', b')') if !before.is_some_and(|c| word(c) || c == b'!') => {
+                (s, e) = (pre.len() - 1, b.len() - post.len() + 1);
+                continue;
+            }
+            (b'[', b',' | b']') => !before.is_some_and(|c| word(c) || matches!(c, b')' | b']' | b'>' | b'?')),
+            // (a tuple's first, `(0..2, 3..5)`)
+            (b'(', b',') => !before.is_some_and(|c| word(c) || c == b'!'),
+            (b',', b',' | b']') | (b'{', b'}') => true,
+            (b'>', b',' | b'}') => pre.ends_with(b"=>"),
+            _ => false,
+        };
+    }
 }
 
 fn entry_key_use(src: &str) -> bool {

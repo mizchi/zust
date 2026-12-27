@@ -25136,3 +25136,70 @@ fn main() { println!("{}", total(1..=4)); }
         assert!(errors.len() == 1 && errors[0].line == line && errors[0].msg.contains(msg), "{bad}\n{errors:?}");
     }
 }
+
+/// A range that is a value of a list or a branch, looped over later by its next (std's Iterator, which the prelude has
+/// only with the iterators): an element of an array, a `vec!` or a tuple (`[0..2, 3..5]`, `[(0..2), (5..7)]`,
+/// `(0..2, 3..5)`), or the value of an `if`'s block or a match arm (`if a { 0..3 } else { 5..7 }`)
+#[test]
+fn loops_over_ranges_of_lists_and_branches() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-range-values-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        (r#"fn main() {
+    let rs = [0..2, 3..5]; for r in rs { for i in r { print!("{}", i); } } println!();
+}
+"#, "0134\n"),
+        (r#"fn main() { let a = true; let r = if a { 0..3 } else { 5..7 }; for i in r { print!("{}", i); } println!(); }
+"#, "012\n"),
+        (r#"fn main() { let ranges = [(0..2), (5..7)]; for r in ranges.iter() { for i in r.clone() { print!("{}", i); } } println!(); }
+"#, "0156\n"),
+        (r#"fn main() {
+    let spans = vec![(0..2), (5..7)];
+    let mut n = 0;
+    for s in &spans { for i in s.clone() { n += i; } }
+    println!("{}", n);
+}
+"#, "12\n"),
+        (r#"fn main() {
+    let cs = ['a'..='c', 'x'..='z'];
+    let mut out = String::new();
+    for r in cs { for c in r { out.push(c); } }
+    println!("{}", out);
+}
+"#, "abcxyz\n"),
+        (r#"fn main() {
+    let (a, b) = (0..2, 3..5);
+    let mut v = vec![];
+    for i in a { v.push(i); }
+    for i in b { v.push(i); }
+    println!("{:?}", v);
+}
+"#, "[0, 1, 3, 4]\n"),
+        (r#"fn main() {
+    let k = 1;
+    let r = match k { 0 => 0..3, 1 => 3..5, _ => 5..9 };
+    for i in r { print!("{}", i); }
+    println!();
+}
+"#, "34\n"),
+        (r#"fn main() {
+    let s = "hello world";
+    let a = true;
+    let span = if a { 0..5 } else { 6..11 };
+    println!("{}", &s[span]);
+}
+"#, "hello\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("v{i}.rs")), dir.join(format!("v{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
