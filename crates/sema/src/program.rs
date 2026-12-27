@@ -24160,6 +24160,17 @@ impl Program {
             let a = crate::types::AssocTy { base: bt, name: name.to_string() };
             return self.projection_subject(&a, qtr, sig, args);
         }
+        // (a slice of a projection, image's `[P::Subpixel]: EncodableLayout`: the slice of the projection's type)
+        // (a placeholder's projection there, of a fn checked with nothing calling it: the projection's own
+        // placeholder (assoc_placeholder), which no impl normalizes)
+        if let TySyn::Slice(element) = syn && let TySyn::Assoc(base, member) = element.as_ref() {
+            let element = self.pred_subject(element, "", sig, names, args).or_else(|| {
+                let (member, _) = crate::ast_types::split_trait_assoc(member);
+                let Ty::Struct(sid) = self.subst(self.resolve_g(base, names).ok()?, args) else { return None };
+                self.is_placeholder(sid).then(|| self.assoc_placeholder(sid, member)).flatten().map(Ty::Struct)
+            })?;
+            return Some(Ty::Slice(intern(element)));
+        }
         let t = self.resolve_g(syn, names).ok()?;
         if self.mentions_assoc(t) {
             return None;

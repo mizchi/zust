@@ -5107,6 +5107,92 @@ impl<R: ChunksReader> Iterator for Decompressor<R> {{
     assert!(d.iter().any(|d| d.line == 18 && d.msg.contains("no method named `resize` found for type parameter `R`")), "{d:?}");
 }
 
+/// In a library, `v.into()` of a `T: Pixel` with v_frame's `trait Pixel: Primitive + Into<u32> + Into<i32>` converts
+/// to the U a supertrait gives (`let v: u32 = v.into()`, av-scenechange's intra predictors). It is not std's
+/// `From<NonZero<u32>> for u32`, which a use of NonZeroU32 brings in. A target that no bound gives (`i64`) is still an
+/// error
+#[test]
+fn into_by_a_supertrait_bound_of_a_type_parameter_beside_std_from_impls_of_the_target() {
+    let src = |target: &str| {
+        format!(
+            r#"#![crate_type = "lib"]
+use std::num::NonZeroU32;
+pub trait CastFrom<T>: Copy {{ fn cast_from(v: T) -> Self; }}
+impl CastFrom<u32> for u8 {{ fn cast_from(v: u32) -> Self {{ v as u8 }} }}
+pub trait Primitive: CastFrom<u32> + Copy {{}}
+impl Primitive for u8 {{}}
+pub trait Pixel: Primitive + Into<u32> + Into<i32> + 'static {{}}
+impl Pixel for u8 {{}}
+pub fn average<T: Pixel>(left: &[T]) -> T {{
+    let sum = left.iter().fold(0u32, |acc, &v| {{
+        let v: u32 = v.into();
+        v + acc
+    }});
+    T::cast_from(sum / left.len() as u32)
+}}
+pub fn signed<T: Pixel>(v: T) -> {target} {{
+    let s: {target} = v.into();
+    s - 1
+}}
+pub fn nonzero(n: u32) -> u32 {{ NonZeroU32::new(n).map_or(0, |n| n.into()) }}
+"#
+        )
+    };
+    let check = |target: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(&src(target));
+    let d = check("i32");
+    assert!(d.is_empty(), "{d:?}");
+    let d = check("i64");
+    assert!(d.iter().any(|d| d.line == 17), "{d:?}");
+}
+
+/// In a library, a method that a where clause on a slice of a projection gives is the bound's. That is image's
+/// `self.inner_pixels().as_bytes()` with `[P::Subpixel]: EncodableLayout`. It is not the program's impl for `[u8]`,
+/// whose `&[u8]` receiver a `&[P::Subpixel]` is not. Without the where clause the call is still an error
+#[test]
+fn where_clause_method_of_a_slice_of_a_projection_beside_impls_for_slices_of_numbers() {
+    let src = |bound: &str| {
+        format!(
+            r#"#![crate_type = "lib"]
+use std::ops::Deref;
+pub trait EncodableLayout {{
+    fn as_bytes(&self) -> &[u8];
+}}
+impl EncodableLayout for [u8] {{
+    fn as_bytes(&self) -> &[u8] {{ self }}
+}}
+impl EncodableLayout for [u16] {{
+    fn as_bytes(&self) -> &[u8] {{ &[] }}
+}}
+pub trait Pixel: Copy {{ type Subpixel: Copy; }}
+#[derive(Clone, Copy)]
+pub struct Luma<T>(T);
+impl Pixel for Luma<u8> {{ type Subpixel = u8; }}
+impl Pixel for Luma<u16> {{ type Subpixel = u16; }}
+pub struct Buffer<P: Pixel, C> {{ data: C, pixel: std::marker::PhantomData<P> }}
+impl<P: Pixel, C: Deref<Target = [P::Subpixel]>> Buffer<P, C> {{
+    pub fn samples(&self) -> &[P::Subpixel] {{ &self.data[..] }}
+}}
+impl<P, C> Buffer<P, C>
+where
+    P: Pixel,
+    {bound}
+    C: Deref<Target = [P::Subpixel]>,
+{{
+    pub fn byte_len(&self) -> usize {{
+        length(self.samples().as_bytes())
+    }}
+}}
+fn length(bytes: &[u8]) -> usize {{ bytes.len() }}
+"#
+        )
+    };
+    let check = |bound: &str| Session::new(Options { jobs: 1, ..Options::default() }).check(&src(bound));
+    let d = check("[P::Subpixel]: EncodableLayout,");
+    assert!(d.is_empty(), "{d:?}");
+    let d = check("");
+    assert!(d.iter().any(|d| d.line == 28), "{d:?}");
+}
+
 /// A constant whose value needs its own is E0391 at the constant, not an endless evaluation
 #[test]
 fn constant_cycles() {

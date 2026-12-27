@@ -2632,6 +2632,33 @@ impl Cx<'_> {
                     found.push(u);
                 }
             }
+            // (and each one a supertrait of a bound writes, `T: Pixel` of v_frame's `trait Pixel: RegisteredPrimitive +
+            // Into<u32> + Into<i32>`: its U, where the U names none of the trait's own parameters)
+            let mut todo: Vec<&str> = bs.iter().map(|b| b.split('<').next().unwrap_or(b).trim()).collect();
+            let mut seen: Vec<&str> = vec![];
+            while let Some(tr) = todo.pop() {
+                if seen.contains(&tr) || seen.len() > 16 {
+                    continue;
+                }
+                seen.push(tr);
+                if let Some((params, supers)) = self.prog.trait_super_args.get(tr) {
+                    for s in supers {
+                        let (head, rest) = s.split_once('<').unwrap_or((s, ""));
+                        if head.trim().rsplit("::").next() != Some(trait_name)
+                            || rest.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| params.iter().any(|p| p == w))
+                        {
+                            continue;
+                        }
+                        let args = crate::program::written_type_args(rest.trim_end().strip_suffix('>').unwrap_or(rest));
+                        let [arg] = args.as_slice() else { continue };
+                        let Some(u) = crate::ast_summary::ty_of_text(arg, None).and_then(|ty| self.prog.resolve_env_edition(&ty, &self.env, self.edition()).ok()) else { continue };
+                        if !found.contains(&u) {
+                            found.push(u);
+                        }
+                    }
+                }
+                todo.extend(self.prog.trait_supers.get(tr).into_iter().flatten().filter(|x| !x.starts_with('#')).map(String::as_str));
+            }
         }
         // (and a where clause on a projection, `where T::Z: Into<Box<str>>`: the bound of the placeholder the instance
         // gives the projection)
@@ -2807,7 +2834,12 @@ impl Cx<'_> {
         // The reference-to-parameter method path retains higher-ranked region obligations.
         let allow_ref = operator_trait.is_none() && matches!(receiver_ty, Ty::Ref(..))
             && !self.prog.is_placeholder_ty(pointee) && !Program::std_inherent(pointee, method);
-        if base.is_none() && !allow_ref {
+        // (or a slice or an array of a placeholder that a where clause bounds, image's `self.inner_pixels().as_bytes()`
+        // of `[P::Subpixel]: EncodableLayout`: the bound's method, not the program's impl for `[u8]` that the slices'
+        // table holds)
+        let seq = operator_trait.is_none() && matches!(pointee, Ty::Slice(_) | Ty::Array(..)) && self.prog.holds_placeholder(pointee, 0)
+            && !Program::std_inherent(pointee, method);
+        if base.is_none() && !allow_ref && !seq {
             return None;
         }
         if operator_trait.is_none() && self.prog.fns_named(method).is_some_and(|fns| fns.iter().any(|&id| {
@@ -2839,7 +2871,7 @@ impl Cx<'_> {
             });
             let Some(self_ty) = subject_ty else { continue };
             let reference = matches!(self_ty, Ty::Ref(..));
-            if !(base.is_some() && self_ty == pointee || allow_ref && reference) {
+            if !((base.is_some() || seq) && self_ty == pointee || allow_ref && reference) {
                 continue;
             }
             let Some(depth) = depth_of(self_ty) else { continue };

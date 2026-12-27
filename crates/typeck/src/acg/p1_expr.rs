@@ -11408,6 +11408,32 @@ impl Cx<'_> {
 
     fn call_inner(&mut self, c: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::Call(func, cargs) = c else { return err(SP, "internal: expected a call") };
+        // (`Self::from_f32(x)` in a trait's default method instantiated for a type that another trait gives a fn of the
+        // name too, exr's `trait Data { fn from_f32(f32) -> Self; fn from_f32s(..) { Self::from_f32(*from) } }` beside
+        // num-traits' `FromPrimitive::from_f32` for f32: the default method's own trait's fn,
+        // `<Self as Data>::from_f32(x)`, as rustc resolves the path by the trait's `Self: Data`; only where another
+        // trait's impl for the type has the name, as the path's own lookup picks the instance's impl otherwise)
+        if let Expr::Path(None, path) = strip_paren(func)
+            && let [owner, name] = path.segs.as_slice()
+            && owner.name == "Self" && owner.args.is_empty() && !path.global
+            && let Some(st) = self.env.self_ty
+            && let Some(tr) = self.prog.sigs.get(self.root as usize).and_then(|s| s.trait_of.as_deref())
+            && self.prog.trait_ngen.get(tr) == Some(&1)
+            && self.prog.traits.get(tr).is_some_and(|ds| ds.iter().any(|&d| self.prog.names[d as usize].path_tail() == Some(name.name.as_str())))
+            && self.prog.fns_named(&name.name).into_iter().flatten().any(|&id| {
+                let sg = &self.prog.sigs[id as usize];
+                sg.impl_trait.as_deref().is_some_and(|it| it.split('<').next().unwrap_or(it).trim().rsplit("::").next() != tr.rsplit("::").next())
+                    && sg.self_ty.is_some_and(|s| self.prog.match_ty(s, st, &mut vec![None; sg.generics.len()]))
+            })
+            && let Ok(Expr::Path(qualified, mut qpath)) = crate::parse::parse_expr(&format!("<Self as {tr}>::{}", name.name))
+        {
+            if let Some(last) = qpath.segs.last_mut() {
+                last.args = name.args.clone();
+            }
+            qpath.pos = path.pos;
+            let call: &Expr = self.keep_expr(Expr::Call(Box::new(Expr::Path(qualified, qpath)), cargs.clone()));
+            return self.expr(call, expected);
+        }
         // (`core::primitive::i32::from(u)`, as a module's `pub use core::primitive::{i32 as c_int}` is read through
         // (unsafe-libyaml's `libc::c_int::from`): the primitive's, `i32::from(u)`; str's own reading is below)
         if let Expr::Path(None, path) = strip_paren(func)

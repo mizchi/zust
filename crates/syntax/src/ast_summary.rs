@@ -8216,6 +8216,9 @@ fn hdr_assoc_preds(g: &Generics, out: &mut Vec<(String, String, Vec<String>)>, s
             PTy::Array(_, len) if matches!(&**len, Expr::Path(None, p) if p.segs.len() == 1
                 && g.params.iter().any(|param| matches!(param, GParam::Const(n, ..) if n == &p.segs[0].name))) => String::new(),
             PTy::Ref(..) => String::new(),
+            // (a slice of a parameter or of its projection, image's `[P::Subpixel]: EncodableLayout`: the bound that
+            // gives a member's `self.inner_pixels().as_bytes()` its method (method_from_where_bound))
+            PTy::Slice(inner) if parameter_projection(inner, &param) => String::new(),
             _ => continue,
         };
         let Ok(names) = bound_names(bs) else { continue };

@@ -2641,8 +2641,9 @@ impl Cx<'_> {
                                 let fmt = self.keep_expr(Expr::Lit("\"{}\"".into(), p.pos));
                                 self.fmt_macro_args(vec![fmt, &args[0]], "format")?
                             } else {
-                                let e: &Expr = self.keep_expr(Expr::Macro(path_of("format"), g.clone(), crate::parse::Span { start: self.mstart, at: self.mbase }));
-                                self.expr(e, None)?
+                                // (the arguments inference read, with their types: the literal of `panic!("{}", 8 *
+                                // size_of::<u8>())` a usize by the call's result)
+                                self.fmt_macro(&path_of("format"), g, "format")?
                             };
                             if let Some(s) = s {
                                 let pre = if head.is_empty() { String::new() } else { format!("{head}: ") };
@@ -2696,6 +2697,8 @@ impl Cx<'_> {
                     let (message, at) = crate::ast_closure::macro_tail_after(g, 1, self.mbase)
                         .unwrap_or_else(|| (format!("({})", texts[1..].join(",")).into(), self.mbase));
                     let sp = crate::parse::Span { start: self.mstart, at };
+                    // (the message's arguments as inference read them (margs_tail), with their types)
+                    self.margs_tail.insert(message.as_ptr() as usize, (g.as_ptr() as usize, 1));
                     let pm = Expr::Macro(path_of("panic"), message, sp);
                     let not = Expr::Unary("!".into(), Box::new(Expr::Paren(Box::new(c.clone()))), crate::parse::Span::default());
                     let body = crate::parse::Block { stmts: vec![crate::parse::Stmt::Expr(pm, true)], spos: Default::default() };
@@ -2783,6 +2786,7 @@ impl Cx<'_> {
                         let (message, at) = crate::ast_closure::macro_tail_after(g, 2, self.mbase)
                             .unwrap_or_else(|| (format!("({})", macro_arg_texts(g)[2..].join(",")).into(), self.mbase));
                         let sp = crate::parse::Span { start: self.mstart, at };
+                        self.margs_tail.insert(message.as_ptr() as usize, (g.as_ptr() as usize, 2));
                         fail.stmts[0] = let_stmt("__exr_m", Expr::Macro(path_of("format"), message, sp));
                     }
                     // (a number literal only on the left: the right goes first and gives the left its type (`assert_eq!(2, n)`))

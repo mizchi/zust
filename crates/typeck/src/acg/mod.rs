@@ -1293,6 +1293,7 @@ impl<'p> Cx<'p> {
             pending_label: None,
             keep: vec![],
             margs: std::sync::Arc::new(margs),
+            margs_tail: Default::default(),
             texts: Default::default(),
             mbase: Default::default(),
             mstart: Default::default(),
@@ -3189,6 +3190,9 @@ pub struct Cx<'p> {
     /// (shared, never cloned: the type records point at these expressions by address, and an inlined callee's are
     /// the cache's own (Inline::inferred), so a copy would leave the records pointing at freed memory)
     pub margs: std::sync::Arc<crate::ast_infer::MacroArgs>,
+    /// The arguments a macro rebuilt from another's tail reads from that one's (address of the new text → address of
+    /// the text inference read, the arguments it skips): `assert!(c, "{}", 8 * size_of::<T>())`'s message
+    pub margs_tail: crate::fxhash::FxMap<usize, (usize, usize)>,
     /// 式の形 → 型 (複製した式の型を引く)
     pub texts: crate::ast_infer::TextTypes,
     /// 今コード生成しているマクロの引数 (開き括弧) のソース上の位置 (引数を読み直すときの位置の基準)
@@ -4423,6 +4427,13 @@ impl Cx<'_> {
         if let Some(v) = self.margs.get(&(g.as_ptr() as usize)) {
             // SAFETY: margs の中身は Cx が生きている間動かない
             return Some(v.iter().map(|e| unsafe { &*(e as *const Expr) }).collect());
+        }
+        if let Some(&(from, skip)) = self.margs_tail.get(&(g.as_ptr() as usize))
+            && let Some(v) = self.margs.get(&from)
+            && v.len() > skip
+        {
+            // SAFETY: as above
+            return Some(v[skip..].iter().map(|e| unsafe { &*(e as *const Expr) }).collect());
         }
         None
     }

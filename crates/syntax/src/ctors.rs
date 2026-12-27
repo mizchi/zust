@@ -123,6 +123,10 @@ const STR_UNARY: &[&str] = &[
     "into_string", "into_boxed_str",
 ];
 
+/// A slice's methods of `&mut self` and of no other parameter, as values (`.map(<[u8]>::as_mut_ptr)`): closures of a
+/// `&mut [T]`
+const SLICE_MUT_UNARY: &[&str] = &["as_mut_ptr", "iter_mut"];
+
 /// std's OsStr's methods of str's names and of no other parameter, as values (`.map(OsStr::to_os_string)`): see
 /// STR_UNARY (its others, `to_str`, are the prelude's fns)
 const OS_STR_UNARY: &[&str] = &["len", "is_empty", "to_os_string", "to_owned", "is_ascii", "to_ascii_lowercase", "to_ascii_uppercase"];
@@ -431,12 +435,15 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
                 && let Ok(method) = std::str::from_utf8(tok(end + 3))
                 && (if is_sym(k + 1, b'[') {
                     matches!(method, "to_vec" | "to_owned" | "len" | "is_empty" | "first" | "last" | "iter" | "as_ptr")
+                        || SLICE_MUT_UNARY.contains(&method)
                 } else {
                     STR_UNARY.contains(&method) || method == "to_owned"
                 })
             {
                 let ty = &src[toks[k + 1].1..toks[end - 1].2];
-                repl.push((toks[k].1, toks[end + 3].2, format!("(|__fv: &{ty}| __fv.{method}())")));
+                // (one of `&mut self`, zune-jpeg's `out_bot.map(<[u8]>::as_mut_ptr)`: of a `&mut [T]`)
+                let r = if is_sym(k + 1, b'[') && SLICE_MUT_UNARY.contains(&method) { "&mut " } else { "&" };
+                repl.push((toks[k].1, toks[end + 3].2, format!("(|__fv: {r}{ty}| __fv.{method}())")));
                 k = end + 4;
                 continue;
             }

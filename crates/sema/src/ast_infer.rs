@@ -2916,6 +2916,22 @@ impl Inf<'_> {
         first
     }
 
+    /// The arguments of an assertion's message, from the one at `from` (its format string) on: inferred, recorded by
+    /// position as format!'s are, for the code generator's panic of them (rav1e's `assert!(c, "u{}", 8 *
+    /// size_of::<T>())`, the literal a usize by the call's result)
+    fn message_args(&mut self, ki: usize, from: usize) {
+        let args: Vec<*const Expr> = self.keep[ki].iter().skip(from + 1).map(|arg| match arg {
+            Expr::Assign(_, right, _) => &**right as *const Expr,
+            arg => arg as *const Expr,
+        }).collect();
+        self.pos_record += 1;
+        for arg in args {
+            // SAFETY: the cached argument trees stay allocated through inference.
+            self.expr(unsafe { &*arg });
+        }
+        self.pos_record -= 1;
+    }
+
     /// 書かれた型の型変数 (`Vec<_>` の `_` は新しい型変数)
     fn ty_var(&mut self, t: &PTy) -> u32 {
         // (`Box<_>`: Box is not a struct; its argument is a variable too)
@@ -4185,6 +4201,11 @@ impl Inf<'_> {
                     if let Expr::Macro(p, g, sp) = e {
                         self.mbase = sp.at;
                         if i + 1 == n && diverging_macro(p) {
+                            // (a panic's format arguments still, as format!'s: `if x > m { panic!("{}", 8 *
+                            // size_of::<u16>()); }`, the literal a usize by the call's result)
+                            if is_fmt_macro(p) {
+                                self.fmt_width_vars(p, g);
+                            }
                             res = Some(self.var());
                             continue;
                         }
@@ -6944,6 +6965,7 @@ impl Inf<'_> {
                     self.object_literal(va, vb, "PartialEq");
                 }
             }
+            self.message_args(ki, 2);
             return self.known(Ty::Unit);
         }
         // (`assert!(a == e)`: the condition constrains its locals, `let e = 5;` is the type of `a`)
@@ -6958,6 +6980,7 @@ impl Inf<'_> {
             self.pos_record -= 1;
             let b = self.known(Ty::Bool);
             self.unify(v, b);
+            self.message_args(ki, 1);
             return self.known(Ty::Unit);
         }
         if name == "vec" && self.prog.struct_index.contains_key("Vec") {

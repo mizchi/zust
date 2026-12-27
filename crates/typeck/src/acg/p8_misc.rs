@@ -270,13 +270,17 @@ fn calls_instance_overload(prog: &crate::program::Program, e: &Expr, depth: u32)
                 _ => false,
             };
             // (or an array of integer literals given to a fn: a const generic fn's `probs: [Prob; M]` types image-webp's
-            // `tree_nodes_from(SEGMENT_ID_TREE, [255; 3])` through the inference of the call, not as i32s)
-            let literals = |a: &Expr| match a {
-                Expr::Repeat(x, _) => matches!(&**x, Expr::Lit(..)),
-                Expr::Array(xs) => !xs.is_empty() && xs.iter().all(|x| matches!(x, Expr::Lit(..))),
-                _ => false,
-            };
-            overloaded || args.iter().any(literals) || go(f) || args.iter().any(go)
+            // `tree_nodes_from(SEGMENT_ID_TREE, [255; 3])` through the inference of the call, not as i32s; or an array
+            // of such arrays, rav1e's `cdf_2d([[19132, 25510, 30392], ..])` of `vars: [[u16; VARS]; N_2D]`)
+            fn literals(a: &Expr, depth: u32) -> bool {
+                let element = |x: &Expr| matches!(x, Expr::Lit(..)) || depth < 4 && literals(x, depth + 1);
+                match a {
+                    Expr::Repeat(x, _) => element(x),
+                    Expr::Array(xs) => !xs.is_empty() && xs.iter().all(element),
+                    _ => false,
+                }
+            }
+            overloaded || args.iter().any(|a| literals(a, 0)) || go(f) || args.iter().any(go)
         }
         Expr::MethodCall(r, _, _, args, _) => go(r) || args.iter().any(go),
         Expr::Struct(_, fields, base) => fields.iter().any(|(_, x)| go(x)) || base.as_deref().is_some_and(go),
