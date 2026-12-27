@@ -3935,8 +3935,9 @@ impl Cx<'_> {
                     k => k,
                 };
                 // OsStr extensions share str's primitive lookup key.
-                // A built-in str method at this receiver wins before them.
-                if k == Ty::Str && !self.prog.os_str_receivers.is_empty()
+                // A built-in str method at this receiver wins before them, as a number's own does before two traits'
+                // of its name (`self.count_ones()` of an `impl Block for u32` beside another trait's impl for u32)
+                if (k == Ty::Str && !self.prog.os_str_receivers.is_empty() || k.is_int() || k.is_float())
                     && matches!(self.prog.prim_probe(t, method, None), Some(crate::program::PrimPick::Own))
                 {
                     return None;
