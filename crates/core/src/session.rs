@@ -34309,7 +34309,16 @@ fn placeholder_wave(a: &Analysis, insts: &Mutex<Insts>, recheck_instances: bool,
                     && p.names[method as usize].rsplit("::").next().is_some_and(calls_spaced_method)
             }))
         });
-        let check_moves = calls_bound && (consumes_receiver() || derived_parameter());
+        // (or compare, clone or add its parameters by std's traits alone (`fn largest<T: PartialOrd>(xs: &[T]) -> T { let mut
+        // m = xs[0]; .. }` called with integers): the placeholder has those, and what moving a T does is E0507, E0508
+        // or E0382 whatever the instances are)
+        let compares_alone = || recheck && sig.generics.iter().flat_map(|(_, bounds)| bounds).all(|b| {
+            let name = b.split('<').next().unwrap_or(b).trim();
+            b.starts_with('\'') || matches!(name.rsplit("::").next().unwrap_or(name), "Clone" | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Default" | "Debug"
+                | "Display" | "Hash" | "Copy" | "Sized" | "?Sized" | "Send" | "Sync" | "Unpin" | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "AddAssign"
+                | "SubAssign" | "MulAssign" | "DivAssign" | "RemAssign") && !p.tdb.user.contains(name)
+        });
+        let check_moves = calls_bound && (consumes_receiver() || derived_parameter() || compares_alone());
         // (one left out for the calls of its bounds' methods is still checked for its calls of what they do not give
         // (recheck_method), and only those are reported)
         let mut method_alone = false;

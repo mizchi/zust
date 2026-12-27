@@ -366,6 +366,13 @@ impl Cx<'_> {
                 if self.prog.impls.contains(&(b, tr.to_string())) {
                     return true;
                 }
+                // (a type parameter's placeholder (zustc check of a generic fn): its bounds give the trait, `T: Display`
+                // or a trait with it among its supertraits. Its fmt glue is never run)
+                if let Some(bounds) = &self.prog.structs[sid as usize].placeholder
+                    && bounds.iter().any(|bound| self.prog.bound_implies(bound, &[tr], false, 0))
+                {
+                    return true;
+                }
                 debug && self.prog.is_tuple(b)
                     && self.prog.structs[sid as usize].args.iter().all(|&a| self.fmt_ok(a, true))
             }
@@ -1644,6 +1651,12 @@ impl Cx<'_> {
             Ty::Array(e, n) => {
                 let n = self.b.ins().iconst(types::I64, n as i64);
                 self.fmt_list(f, x, n, *e, me)?;
+            }
+            // (a type parameter's placeholder, which fmt_ok takes by its bounds: the glue of a placeholder instance, which
+            // zustc check makes and never runs)
+            Ty::Struct(sid) if self.prog.is_placeholder(sid) && !self.prog.index.contains_key(&format!("{}::<{}>::fmt", self.prog.structs[sid as usize].name, if debug { "Debug" } else { "Display" })) => {
+                self.b.ins().trap(TrapCode::unwrap_user(1));
+                return Ok(());
             }
             Ty::Struct(sid) => {
                 let b = self.prog.base_of(sid);
