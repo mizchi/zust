@@ -4700,7 +4700,23 @@ impl Cx<'_> {
             let mut discharged = Vec::new();
             let mut builtin = false;
             let mut callable_output = None;
-            for (index, pred) in clause.body.iter().enumerate() {
+            // One component of a tuple can fix a parameter needed to
+            // select another's impl. Retry an ambiguous predicate only
+            // after another predicate has bound a new parameter.
+            let mut pending = std::collections::VecDeque::new();
+            let mut order = 0..clause.body.len();
+            loop {
+                let index = if let Some(i) = order.next() {
+                    i
+                } else if let Some((i, known)) = pending.pop_front() {
+                    if sol.iter().flatten().count() <= known {
+                        return Err(());
+                    }
+                    i
+                } else {
+                    break;
+                };
+                let pred = &clause.body[index];
                 // Ground predicates can rule out an otherwise matching candidate.
                 let Some(subject) = self.isubst(pred.ty, &sol, 0) else { continue };
                 if matches!(pred.tr.as_str(), "Fn" | "FnMut" | "FnOnce" | "Future") {
@@ -4788,7 +4804,19 @@ impl Cx<'_> {
                     {
                         discharged.push(index);
                     }
-                } else if let Some(inferred) = self.infer_bound_args(subject, &pred.tr, &actual, depth - 1, assumed_trait, false)? {
+                } else {
+                    let inferred = match self.infer_bound_args(subject, &pred.tr, &actual, depth - 1, assumed_trait, false) {
+                        Ok(Some(inferred)) => inferred,
+                        Ok(None) => {
+                            excluded = true;
+                            break;
+                        }
+                        Err(()) if order.len() > 0 || !pending.is_empty() => {
+                            pending.push_back((index, sol.iter().flatten().count()));
+                            continue;
+                        }
+                        Err(()) => return Err(()),
+                    };
                     if !formals.iter().zip(inferred).all(|(&formal, actual)| mtch(self.p, formal, actual, &mut sol, false, 0)) {
                         excluded = true;
                         break;
@@ -4796,9 +4824,6 @@ impl Cx<'_> {
                     if pred.eqs_read && pred.eqs.is_empty() && pred.hr.is_none() {
                         discharged.push(index);
                     }
-                } else {
-                    excluded = true;
-                    break;
                 }
             }
             if excluded {
@@ -4866,6 +4891,7 @@ impl Cx<'_> {
                 std::borrow::Cow::Borrowed(clause)
             } else {
                 let mut remaining = clause.clone();
+                discharged.sort_unstable();
                 for index in discharged.into_iter().rev() {
                     remaining.body.remove(index);
                 }
