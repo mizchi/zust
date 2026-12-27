@@ -27720,6 +27720,50 @@ fn copied_field_callback_cannot_extend_a_borrow_of_the_field() {
 }
 
 #[test]
+fn direct_associated_type_alias_can_repeat_the_trait_method_lifetime_bound() {
+    let src = r#"
+        trait Readable {
+            type Target;
+            fn read(&self) where Self::Target: 'static;
+        }
+        struct Signal<T, U>(T, U);
+        impl<T, U> Readable for Signal<T, U> {
+            type Target = T;
+            fn read(&self) where T: 'static {}
+        }
+        fn main() {}
+    "#;
+    assert_eq!(check(src), vec![]);
+    assert_eq!(check(&src.replace("Self::Target", "<Self as Readable>::Target")), vec![]);
+    for ty in ["U", "Option<T>", "(T, U)"] {
+        let d = check(&src.replace("type Target = T;", &format!("type Target = {ty};")));
+        assert!(d.len() == 1 && d[0].1.contains("E0276"), "{ty}: {d:?}");
+    }
+}
+
+#[test]
+fn forwarding_an_associated_lifetime_bound_keeps_its_projection() {
+    let src = r#"
+        trait Source { type Target; type Other; }
+        trait Reader {
+            type Target;
+            fn read(&self) where Self::Target: 'static;
+        }
+        struct Wrapper<W>(W);
+        impl<W: Source> Reader for Wrapper<W> {
+            type Target = W::Target;
+            fn read(&self) where W::Target: 'static {}
+        }
+        fn main() {}
+    "#;
+    assert_eq!(check(src), vec![]);
+    for bound in ["W::Other: 'static", "W: 'static", "W::Target: 'static + Clone"] {
+        let d = check(&src.replace("W::Target: 'static", bound));
+        assert!(d.len() == 1 && d[0].1.contains("E0276"), "{bound}: {d:?}");
+    }
+}
+
+#[test]
 fn callback_reborrowing_a_parser_requires_an_output_independent_of_the_receiver() {
     let src = include_str!("acg/callback_method_output.rs");
     assert_eq!(check(src), vec![]);
