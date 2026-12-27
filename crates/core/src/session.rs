@@ -4494,7 +4494,13 @@ impl Session {
         // dependencies', after its own lines), where the lint is denied; an early lint, reported before the others.
         // The levels the items' text does not show, of the modules, impls and traits around them, are read from the
         // source as written)
-        let attrs_deny = has_attrs && attr_denies(own_src0);
+        // A workspace input includes all dependency interfaces. Scan
+        // attributes once and retain only the slices that can raise a lint.
+        let denials = if has_attrs { denying_attrs(own_src0).collect::<Option<Vec<_>>>() } else { Some(vec![]) };
+        let attrs_deny = denials.as_ref().is_none_or(|attrs| !attrs.is_empty());
+        let denies_any = |relevant: &dyn Fn(&str) -> bool| {
+            denials.as_ref().is_none_or(|attrs| attrs.iter().any(|attr| relevant(attr)))
+        };
         let mut scoped_dead_code = false;
         if standalone && own_lines == 0
             && sums[..user_src].iter().any(|sm| !sm.statics.is_empty())
@@ -4508,6 +4514,10 @@ impl Session {
             let own0 = if lib_wrap.is_some() { own0.trim_end().strip_suffix('}').unwrap_or(own0) } else { own0 };
             scoped_dead_code = self.ctx.lib.is_none() && !deny_dead_code
                 && memchr::memmem::find(own0.as_bytes(), b"dead_code").is_some()
+                // A literal containing an unmatched "#[" can make the
+                // conservative attribute scan inconclusive. An allow-only
+                // crate cannot raise dead_code without either level.
+                && has_deny_level(own0)
                 && attr_denies_matching(own0, |a| a.contains("dead_code"));
             // (a workspace crate's text as written, where its dependencies' macros were expanded in its source before:
             // the parentheses rustc looks at are the written ones, not an expansion's (`ready!(x)` as futures-core's
@@ -5734,7 +5744,7 @@ impl Session {
         {
             self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "rust_2021_incompatible_closure_captures", "rust_2021_compatibility")
         } else { vec![] };
-        prog.deny_unused_alloc = if attrs_deny && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains("unused")) {
+        prog.deny_unused_alloc = if attrs_deny && denies_any(&|attr| attr.contains("warnings") || attr.contains("unused")) {
             self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "unused_allocation", "unused")
         } else {
             vec![]
@@ -5767,18 +5777,18 @@ impl Session {
             prog.cast_lint_dependency_items[user_src..user].fill(false);
         }
         if attrs_deny && prog.index.contains_key("__core_transmute")
-            && attr_denies_matching(own_src0, |attr| attr.contains("unnecessary_transmutes") || attr.contains("warnings"))
+            && denies_any(&|attr| attr.contains("unnecessary_transmutes") || attr.contains("warnings"))
         {
             prog.unnecessary_transmute_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "unnecessary_transmutes", "");
         }
-        if attrs_deny && attr_denies_matching(own_src0, |attr| attr.contains("unsafe_op_in_unsafe_fn")
+        if attrs_deny && denies_any(&|attr| attr.contains("unsafe_op_in_unsafe_fn")
             || attr.contains("rust_2024_compatibility") || self.edition() >= 2024 && attr.contains("warnings"))
         {
             prog.unsafe_op_lints = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, "unsafe_op_in_unsafe_fn", "rust_2024_compatibility");
         }
         const CONST_TRANSMUTE_LINT: &str = "ptr_to_integer_transmute_in_consts";
         prog.const_transmute_lints = if attrs_deny && prog.index.contains_key("__core_transmute")
-            && attr_denies_matching(own_src0, |attr| attr.contains("warnings") || attr.contains(CONST_TRANSMUTE_LINT))
+            && denies_any(&|attr| attr.contains("warnings") || attr.contains(CONST_TRANSMUTE_LINT))
         {
             let mut scopes = self.lint_scopes_by_part(src0, dep_part_of(), &lint_items, CONST_TRANSMUTE_LINT, "");
             let probes: Vec<_> = self.const_places.iter().flatten()
@@ -13951,23 +13961,28 @@ fn cap_attr_levels(b: &[u8], from: usize, to: usize, out: &mut Option<Vec<u8>>) 
     out.get_or_insert_with(|| b.to_vec())[start..end].copy_from_slice(level);
 }
 
+fn has_deny_level(src: &str) -> bool {
+    memchr::memmem::find(src.as_bytes(), b"deny").is_some()
+        || memchr::memmem::find(src.as_bytes(), b"forbid").is_some()
+}
+
 fn attr_denies_matching(src: &str, relevant: impl Fn(&str) -> bool) -> bool {
-    let mut from = 0;
-    while let Some(k) = src[from..].find('#') {
-        let i = from + k;
-        from = i + 1;
+    denying_attrs(src).any(|attr| attr.is_none_or(&relevant))
+}
+
+// A malformed attribute may affect any lint. Keep that conservative
+// answer distinct from a well-formed attribute with no relevant levels.
+fn denying_attrs(src: &str) -> impl Iterator<Item = Option<&str>> {
+    src.match_indices('#').filter_map(|(i, _)| {
         let rest = src[i + 1..].trim_start();
         let rest = rest.strip_prefix('!').unwrap_or(rest).trim_start();
-        if !rest.starts_with('[') { continue; }
+        if !rest.starts_with('[') { return None; }
         let open = src.len() - rest.len();
         // Lint attributes can include nested brackets, strings and arbitrarily long cfg predicates.
-        let Some(end) = attr_close(src.as_bytes(), open) else { return true };
+        let Some(end) = attr_close(src.as_bytes(), open) else { return Some(None) };
         let attr = &src[open + 1..end];
-        if (attr.contains("deny") || attr.contains("forbid")) && relevant(attr) {
-            return true;
-        }
-    }
-    false
+        (attr.contains("deny") || attr.contains("forbid")).then_some(Some(attr))
+    })
 }
 
 /// First-line offsets for diagnostics and the editor's type table. Items are in source order,
@@ -44000,6 +44015,22 @@ fn reflection_paths(prog: &mut Program, src: &str, items: &[SrcItem], sums: &[Su
             prog.type_name_owners.push((name.clone(), owner));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn denying_attribute_index_keeps_nested_lists_and_conservative_misses() {
+    let src = r#"
+        #![allow(dead_code)]
+        #[cfg_attr(all(test, feature = "]"), deny(unsafe_op_in_unsafe_fn))]
+        #[forbid(unused_allocation)]
+    "#;
+    let levels = denying_attrs(src).collect::<Option<Vec<_>>>().unwrap();
+    assert_eq!(levels, [r#"cfg_attr(all(test, feature = "]"), deny(unsafe_op_in_unsafe_fn))"#, "forbid(unused_allocation)"]);
+    assert!(has_deny_level(src));
+    assert!(has_deny_level("#[forbid(dead_code)]"));
+    assert!(!has_deny_level(r##"#[allow(dead_code)] const OPEN: &str = "#[";"##));
+    assert!(denying_attrs("#[deny(warnings)").collect::<Option<Vec<_>>>().is_none());
 }
 
 #[cfg(test)]
