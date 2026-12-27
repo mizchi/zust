@@ -6761,10 +6761,27 @@ impl Session {
                 }
             }
         }
+        // Reuse only the two checks over impl and trait declarations. The
+        // program key covers item interfaces, the declaration order, owners,
+        // editions, target, compiler and the dependency boundary. In
+        // particular it changes if an impl, bound, or associated type changes.
+        // A cached layout alone is insufficient: it can come from a build
+        // that failed these obligations. Record success only after both.
+        let impl_checks = disk_key.filter(|_| !self.ctx.dep_ranges.is_empty() && !prog.tdb.user.is_empty()).map(|program| {
+            let mut h = KeyHasher::new();
+            h.add("impl supertraits and associated bounds 1");
+            h.add(&program);
+            h.finish()
+        });
+        let reuse_impl_checks = !built && impl_checks.is_some_and(|k| self.get_bytes(k) == Some(b"ok"))
+            && std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_none();
+        if reuse_impl_checks && std::env::var_os("ZUSTC_PROG_CACHE_LOG").is_some() {
+            eprintln!("program: reused impl bounds");
+        }
         // (E0277: an impl of a trait of the program's needs its supertraits, all the way up, of its self type, with the
         // impl's parameters as placeholders whose bounds are all the impl assumes (`impl<T> Complete for T` with `trait
         // Complete: Partial` and `trait Partial: Copy` needs `T: Copy`))
-        if !prog.tdb.user.is_empty() {
+        if !reuse_impl_checks && !prog.tdb.user.is_empty() {
             // (the program's trait declarations, for the supertraits written with arguments below: a scan of all the
             // items for each impl and supertrait is dear in a program of many impls)
             let trait_decls: Vec<(usize, &str)> = sums.iter().enumerate().take(user.min(items.len()))
@@ -7199,7 +7216,7 @@ impl Session {
         // (E0271 / E0277: the bounds a trait of the program's puts on its associated types (`type Sibling: Bar2<Ok =
         // Self::Ok>`) hold of each impl's definitions, with the impl's parameters as placeholders: reported at the
         // definition)
-        if !prog.tdb.user.is_empty() && !prog.assoc_bounds.is_empty() {
+        if !reuse_impl_checks && !prog.tdb.user.is_empty() && !prog.assoc_bounds.is_empty() {
             let mut checks: Vec<(usize, String, String, Ty)> = vec![];
             for cs in prog.tdb.clauses.values() {
                 for c in cs {
@@ -7287,6 +7304,9 @@ impl Session {
                     }
                 }
             }
+        }
+        if !reuse_impl_checks && let Some(key) = impl_checks {
+            self.put(key, b"ok".to_vec());
         }
         if let Some((item, message)) = prog.tdb.invalid_impl_projection(&prog) {
             return Err(format!("{}:1: {message} (E0277)", items[item].line));
