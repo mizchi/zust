@@ -776,14 +776,17 @@ impl std::ops::Deref for Summary {
     type Target = SummaryDetails;
 
     fn deref(&self) -> &Self::Target {
-        static EMPTY: std::sync::LazyLock<SummaryDetails> = std::sync::LazyLock::new(SummaryDetails::default);
-        self.details.as_deref().unwrap_or_else(|| std::sync::LazyLock::force(&EMPTY))
+        static EMPTY: OnceLock<SummaryDetails> = OnceLock::new();
+        match self.details.as_deref() {
+            Some(details) => details,
+            None => EMPTY.get_or_init(|| SummaryDetails::default()),
+        }
     }
 }
 
 impl std::ops::DerefMut for Summary {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.details.get_or_insert_with(Default::default)
+        self.details.get_or_insert_with(|| Box::new(SummaryDetails::default()))
     }
 }
 

@@ -6954,12 +6954,18 @@ impl Cx<'_> {
             let m = self.keep_expr(Expr::Match(Box::new(recv.clone()), vec![arm]));
             return self.expr(m, expected);
         }
-        // Calling an inherent mutable method on an explicit dereference borrows
-        // the target through DerefMut, before the arguments are evaluated.
+        // An inherent mutable method borrows through DerefMut before evaluating
+        // the arguments. This also applies to a field reached by auto-deref:
+        // the shared and mutable dereferences can even return different places.
         if !self.prog.deref_mut_of.is_empty()
             && recv_is_place && self.explicit_trait.is_none()
-            && matches!(strip_paren(recv), Expr::Unary(op, x, _) if op == "*"
-                && matches!(self.peek(x), Some(Ty::Struct(s)) if self.prog.deref_mut_of.contains(&self.prog.base_of(s))))
+            && match strip_paren(recv) {
+                Expr::Unary(op, x, _) if op == "*" => matches!(self.peek(x), Some(Ty::Struct(s))
+                    if self.prog.deref_mut_of.contains(&self.prog.base_of(s))),
+                Expr::Field(base, name, _) => matches!(self.peek(base).map(|t| self.strip_refs(t)), Some(Ty::Struct(s))
+                    if self.prog.deref_mut_of.contains(&self.prog.base_of(s)) && self.prog.field(s, name).is_none()),
+                _ => false,
+            }
             && let Some(target @ (Ty::Struct(_) | Ty::Box(Ty::Struct(_)))) = self.peek(recv)
             && let Ty::Struct(s) = match target { Ty::Box(i) => *i, _ => target }
             && let Some(id) = self.prog.self_method_of(s, method)
