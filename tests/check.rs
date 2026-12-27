@@ -2239,6 +2239,24 @@ fn main() { assert_eq!(Vec::length(b"abc"), 3); }
 }
 
 #[test]
+fn placeholder_preserves_concrete_arguments_of_a_generic_impl() {
+    let source = r#"struct Register;
+struct Mark<T>(T);
+trait FromFn<F, Output> { fn new(f: F) -> Self; }
+impl<F: FnOnce() -> T, T> FromFn<F, Mark<T>> for Register {
+    fn new(_: F) -> Self { Register }
+}
+fn main() { let _ = <Register as FromFn<_, Mark<RETURN>>>::new(|| true); }"#;
+    let check = |ty| Session::new(Options::default()).check(&source.replace("RETURN", ty));
+    for ty in ["bool", "_"] {
+        let errors = check(ty);
+        assert!(errors.is_empty(), "{ty}: {errors:?}");
+    }
+    let errors = check("u16");
+    assert!(errors.iter().any(|e| e.msg.contains("expected `u16`, found `bool`")), "{errors:?}");
+}
+
+#[test]
 fn default_method_requires_an_impl_for_its_inferred_trait_arguments() {
     let source = r#"trait Choose<T> { fn choose<M>(&self, value: T, _marker: M) -> T { value } }
 struct Choice;
