@@ -4087,13 +4087,17 @@ unsafe fn tokenize_avx<T>(s: &[u8], convert: impl Fn((u8, usize, usize)) -> T) -
         // symbols, even when immediately followed by an identifier.
         let words = ids | (d & !d.wrapping_add(d & (ids << 1)));
         let mut starts = non_space & !(words & (words << 1));
-        let more = words & (words >> 1);
+        // The final bit always terminates a run within the block.
+        let ends = !(words & (words >> 1));
         let mut next = i + 32;
+        // A literal or comment can consume several apparent starts.
+        // Find the next slow token only when that set changes.
+        let mut stop = (starts & slow).trailing_zeros();
         while starts != 0 {
             let bit = starts.trailing_zeros();
             let at = i + bit as usize;
             starts &= starts - 1;
-            if slow & (1 << bit) != 0 {
+            if bit == stop {
                 let (end, tok) = lex_step(s, at);
                 if let Some(t) = tok { out.push(convert(t)); }
                 if end >= next {
@@ -4101,8 +4105,9 @@ unsafe fn tokenize_avx<T>(s: &[u8], convert: impl Fn((u8, usize, usize)) -> T) -
                     break;
                 }
                 starts &= u32::MAX << (end - i);
+                stop = (starts & slow).trailing_zeros();
             } else {
-                let mut end = at + 1 + (more >> bit).trailing_ones() as usize;
+                let mut end = at + 1 + (ends >> bit).trailing_zeros() as usize;
                 let kind = ((!words >> bit) & 1) as u8;
                 if end == next && kind == 0 {
                     while end < s.len() && is_ident_cont(s[end]) { end += 1; }
