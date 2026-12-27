@@ -11996,17 +11996,18 @@ impl Inf<'_> {
                         return self.known(it);
                     }
                 }
-                // (an iterator's, std's `impl<I: Iterator> IntoIterator for I`: itself, `streams.into_iter().map(..)` of
-                // an instance's `I = Once<T>` (proc-macro2's Extend<TokenStream>, which quote calls))
-                let root = self.find(r);
-                let sid = match self.shape[root as usize] {
-                    Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
-                    Some(Shape::Adt(b, _, _)) => Some(b),
-                    _ => None,
-                };
-                if sid.is_some_and(|sid| self.prog.method(sid, "next").is_some() && self.prog.method(sid, "into_iter").is_none()) {
-                    return r;
-                }
+            }
+            // (an iterator's, std's `impl<I: Iterator> IntoIterator for I`: itself, `streams.into_iter().map(..)` of
+            // an instance's `I = Once<T>` (proc-macro2's Extend<TokenStream>, which quote calls), and of a value that
+            // is no place: `self.0.clone().into_iter()` of a Range, proptest's `-> impl Iterator<Item = usize>`)
+            let root = self.find(r);
+            let sid = match self.shape[root as usize] {
+                Some(Shape::Known(Ty::Struct(sid))) => Some(sid),
+                Some(Shape::Adt(b, _, _)) => Some(b),
+                _ => None,
+            };
+            if sid.is_some_and(|sid| self.prog.method(sid, "next").is_some() && self.prog.method(sid, "into_iter").is_none()) {
+                return r;
             }
         }
         // A repeat's Copy obligation is evaluated after method lookup.
