@@ -8962,13 +8962,16 @@ impl Cx<'_> {
             let flows = self.bk_ret_from(id, 0);
             // (a result of what self points to only (bk_ret_skips_self_region), of a receiver that is a local
             // reference: what that referent holds, not the reference's loan nor a reborrow of it)
-            let referent_only = (self.bk_ret_skips_self_region(id) || self.bk_ret_is_own_self(id))
+            // (not an item of an iterator, `(&mut nodes).next()`: items_apart_begin's, which reads through the reference
+            // once, and not through what an item of the iterator's own type refers to)
+            let item = yields_item(self.prog, id);
+            let referent_only = !item && (self.bk_ret_skips_self_region(id) || self.bk_ret_is_own_self(id))
                 && matches!(strip_paren(recv), Expr::Path(None, _))
                 && self.bk_place(recv).is_some_and(|(p, t)| p.proj.is_empty() && matches!(t, Some(Ty::Ref(..))));
             // (and of a receiver a call gave as a reference, pest's `self.stack.peek().expect("..").as_borrowed_or_rc()`
             // of `fn as_borrowed_or_rc(&self) -> BorrowedOrArc<'i>`: what its referent holds, not the loans the
             // reference is)
-            let referent_temp = !referent_only && !recv_is_place && self.bk_ret_skips_self_region(id)
+            let referent_temp = !referent_only && !item && !recv_is_place && self.bk_ret_skips_self_region(id)
                 && matches!(self.peek(recv), Some(Ty::Ref(..)));
             let flows = flows && !referent_only && !referent_temp;
             // (a Copy `self` taken by value out of the local reference it is reached by (`temp.unwrap()` of `temp:

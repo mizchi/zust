@@ -8745,6 +8745,8 @@ impl Cx<'_> {
                     }
                 } else if let Some((p, Some(Ty::Ref(_, u)))) = self.bk_place(strip_paren(b)).filter(|(p, _)| p.proj.is_empty())
                     && self.bk.locals[p.local as usize].refs
+                    // (not where the value may refer to a place that holds one: that loan is the copy's own)
+                    && !self.bk_copied_types(vec![*u]).is_empty()
                 {
                     // (a reference local, what its referent holds: pest's `for node in &self.nodes { push_node(&mut
                     // queue, self.input, node) }` with `node: &BuilderNode<'i, R>` stores into queue what the nodes hold,
