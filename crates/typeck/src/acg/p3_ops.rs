@@ -3014,25 +3014,55 @@ impl Cx<'_> {
     /// A field such as Decoder<R> can determine the target of reader.into()
     /// before R is known. Infer only a unique concrete target from From impls.
     fn field_into_target(&mut self, field: Ty, expr: &Expr, sol: &[Option<Ty>]) -> Option<Ty> {
-        let Ty::Struct(sid) = field else { return None };
         let Expr::MethodCall(receiver, method, generics, args, _) = strip_paren(expr) else { return None };
         if method != "into" || !generics.is_empty() || !args.is_empty() { return None; }
-        let prog = self.prog;
-        if prog.user_traits.contains("From") || prog.user_traits.contains("Into") { return None; }
         let source = self.peek(receiver)?;
-        if prog.has_param(source) || self.inherent_into_on(source) { return None; }
+        if self.inherent_into_on(source) { return None; }
+        self.adt_conversion_target(source, field, sol)
+    }
+
+    /// A field or an Into bound can give the target's constructor
+    /// before its type arguments are determined by the source.
+    pub(crate) fn adt_conversion_target(&self, source: Ty, field: Ty, sol: &[Option<Ty>]) -> Option<Ty> {
+        let Ty::Struct(sid) = field else { return None };
+        let prog = self.prog;
+        if prog.has_param(source) || prog.user_traits.contains("From") || prog.user_traits.contains("Into") { return None; }
         let base = prog.base_of(sid);
         let fits = |ty| prog.match_ty_exact(field, ty, &mut sol.to_vec());
         let mut choice = (matches!(source, Ty::Struct(s) if prog.base_of(s) == base) && fits(source)).then_some(source);
         // Include explicit Into impls as well as the blanket impl via From.
         for tr in ["From", "Into"] {
-            for &(owner, ref args, count) in prog.impl_targs.get(tr).into_iter().flatten() {
+            'candidate: for &(owner, ref args, count) in prog.impl_targs.get(tr).into_iter().flatten() {
                 let &[arg] = args.as_slice() else { continue };
                 let (input, target) = if tr == "From" { (arg, owner) } else { (owner, arg) };
                 if !matches!(target, Ty::Struct(s) if prog.base_of(s) == base) { continue; }
                 let mut params = vec![None; count];
                 if !prog.match_ty_exact(input, source, &mut params) { continue; }
-                let dest = prog.partial_subst(target, &params);
+                let mut dest = prog.partial_subst(target, &params);
+                if prog.has_param(dest) && let Ty::Struct(d) = dest
+                    && let Some(bounds) = prog.adt_signature_bounds.get(&base)
+                {
+                    let args = &prog.structs[d as usize].args;
+                    let mut slots: Vec<_> = args.iter().map(|&t| (!prog.has_param(t)).then_some(t)).collect();
+                    for (i, b) in bounds {
+                        if let Some(Some(ty)) = slots.get(*i)
+                            && b.split_once('<').is_some_and(|(tr, _)| tr.trim() == "IntoIterator")
+                            && !prog.user_traits.contains("IntoIterator")
+                        {
+                            let item = prog.std_into_iter_assoc(*ty, "Item");
+                            if item.is_none() && !prog.implements(*ty, "Iterator") && !prog.implements(*ty, "IntoIterator") {
+                                continue 'candidate;
+                            }
+                        }
+                    }
+                    self.sol_from_adt_bounds(base, &mut slots);
+                    for (&ty, got) in args.iter().zip(slots) {
+                        if let Some(got) = got && !prog.match_ty_exact(ty, got, &mut params) {
+                            continue 'candidate;
+                        }
+                    }
+                    dest = prog.partial_subst(target, &params);
+                }
                 if prog.has_param(dest) { return None; }
                 if !fits(dest) { continue; }
                 if choice.is_some_and(|prev| prev != dest) { return None; }
@@ -3267,7 +3297,7 @@ impl Cx<'_> {
         }
         self.finish_prefix(prefix);
         if inst.is_none() && alias_pattern.is_none() && sol.iter().any(Option::is_none) && !self.prog.adt_signature_bounds.is_empty() {
-            self.sol_from_fn_bounds(self.prog.base_of(base), &mut sol);
+            self.sol_from_adt_bounds(self.prog.base_of(base), &mut sol);
         }
         let inst = match inst.take() {
             Some(i) => i,
