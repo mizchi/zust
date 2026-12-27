@@ -2082,6 +2082,100 @@ pub fn derive_value(_: TokenStream) -> TokenStream {
     assert_eq!(actual, expected);
 }
 
+/// Proc macros a dependency's macro declares (synstructure's `decl_derive!`), by its path, imported, or through a
+/// renamed dependency, and a proc-macro crate whose features turn on none of its macros
+#[test]
+fn zustc_proc_macro_worker_reads_exports_from_dependency_macros() {
+    let sc = Scratch::new("proc-macro-worker-declared-exports");
+    let pm = "[lib]\nproc-macro = true\n";
+    sc.write(&[
+        ("Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nworker = { path = \"worker\" }\nnone = { path = \"none\" }\n[workspace]\n"),
+        ("src/main.rs", r#"
+#[derive(worker::Named)]
+struct First;
+#[derive(worker::Renamed)]
+#[kept(1)]
+struct Second;
+#[worker::tagged(40 + 2)]
+struct Third;
+fn main() { println!("{} {} {} {}", First::name(), Second::name(), Third::tag(), worker::plain!()); }
+"#),
+        ("worker/Cargo.toml", &format!("[package]\nname = \"worker\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{pm}[dependencies]\ndecl = {{ path = \"../decl\" }}\nother = {{ package = \"decl2\", path = \"../decl2\" }}\n")),
+        ("worker/src/lib.rs", r#"
+use decl::declare_attribute;
+use proc_macro::TokenStream;
+fn named(name: String) -> String { format!("impl {name} {{ fn name() -> &'static str {{ \"{name}\" }} }}") }
+fn tagged_with(attr: String, name: String) -> String { format!("struct {name}; impl {name} {{ fn tag() -> u32 {{ {attr} }} }}") }
+decl::declare!([Named] => named);
+other::declare!([Renamed, attributes(kept)] => /** Documented */ named);
+declare_attribute! { [tagged] => tagged_with }
+#[proc_macro]
+pub fn plain(_: TokenStream) -> TokenStream { "7".parse().unwrap() }
+"#),
+        ("decl/Cargo.toml", "[package]\nname = \"decl\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("decl/src/lib.rs", r#"
+extern crate proc_macro;
+#[doc(hidden)]
+pub mod macros { pub use proc_macro::TokenStream; }
+pub fn item_name(input: macros::TokenStream) -> String {
+    let words: Vec<String> = input.into_iter().map(|t| t.to_string()).collect();
+    let at = words.iter().position(|w| w == "struct").unwrap();
+    words[at + 1].clone()
+}
+#[macro_export]
+macro_rules! declare {
+    ([$name:ident $($rest:tt)*] => $(#[$($attrs:tt)*])* $inner:path) => {
+        #[proc_macro_derive($name $($rest)*)]
+        #[allow(non_snake_case)]
+        $(#[$($attrs)*])*
+        pub fn $name(input: $crate::macros::TokenStream) -> $crate::macros::TokenStream { $inner($crate::item_name(input)).parse().unwrap() }
+    };
+}
+#[macro_export]
+macro_rules! declare_attribute {
+    ([$name:ident] => $inner:path) => {
+        #[proc_macro_attribute]
+        pub fn $name(attr: $crate::macros::TokenStream, input: $crate::macros::TokenStream) -> $crate::macros::TokenStream { $inner(attr.to_string(), $crate::item_name(input)).parse().unwrap() }
+    };
+}
+"#),
+        ("decl2/Cargo.toml", "[package]\nname = \"decl2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        ("decl2/src/lib.rs", r#"
+extern crate proc_macro;
+pub type Tokens = proc_macro::TokenStream;
+#[macro_export]
+macro_rules! declare {
+    ([$name:ident $($rest:tt)*] => $(#[$($attrs:tt)*])* $inner:path) => {
+        #[proc_macro_derive($name $($rest)*)]
+        $(#[$($attrs)*])*
+        #[allow(non_snake_case)]
+        pub fn $name(input: $crate::Tokens) -> $crate::Tokens {
+            let _ = input;
+            $inner(String::from("Second")).parse().unwrap()
+        }
+    };
+}
+"#),
+        ("none/Cargo.toml", &format!("[package]\nname = \"none\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{pm}[features]\nextra = []\n")),
+        ("none/src/lib.rs", "macro_rules! make { ($f:literal, $n:ident) => { #[cfg(feature = $f)] #[proc_macro] pub fn $n(i: proc_macro::TokenStream) -> proc_macro::TokenStream { i } }; }\nmake!(\"extra\", extra);\n#[cfg(feature = \"extra\")]\n#[proc_macro]\npub fn more(i: proc_macro::TokenStream) -> proc_macro::TokenStream { i }\n"),
+    ]);
+    let manifest = sc.0.join("Cargo.toml");
+    let (ok, expected, err) = cargo(&["run", "-q", "--offline"], &manifest, &sc.0.join("cargo"));
+    assert!(ok, "cargo run: {err}");
+    assert_eq!(expected, "First Second 42 7\n");
+    // (the second run takes the exports from the stamp, also the crate without any)
+    for _ in 0..2 {
+        let (ok, actual, err) = zago_no_server(&["run", "--proc-macro-compiler", "zustc"], &manifest, &sc.0.join("zust"));
+        assert!(ok, "{err}");
+        assert_eq!(actual, expected);
+    }
+
+    // (a macro at the root that is not read may declare one: not taken for a crate without macros)
+    sc.write(&[("none/src/lib.rs", "missing::declare!(a);\n")]);
+    let (ok, _, err) = zago_no_server(&["run", "--proc-macro-compiler", "zustc"], &manifest, &sc.0.join("zust"));
+    assert!(!ok && err.contains("the macro `declare!` called at the crate's root may declare one"), "{err}");
+}
+
 #[test]
 fn zustc_proc_macro_worker_builds_host_dependencies() {
     let sc = Scratch::new("proc-macro-host-graph");

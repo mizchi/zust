@@ -206,6 +206,83 @@ fn worker_kind(tk: &Toks<'_>, k: usize) -> Option<Kind> {
     }
 }
 
+/// A macro called where the items of the crate's root are, `synstructure::decl_derive!(..);`: the first name of its
+/// path (None for `m!(..)`), its own, and the bytes of the call
+struct RootCall {
+    owner: Option<String>,
+    name: String,
+    range: std::ops::Range<usize>,
+}
+
+fn root_calls(tk: &Toks<'_>) -> Vec<RootCall> {
+    let mut calls = vec![];
+    let mut k = 0;
+    while k < tk.t.len() {
+        if matches!(tk.text(k), "(" | "[" | "{") && tk.t[k].0 == 1 {
+            k = tk.close_of(k) + 1;
+            continue;
+        }
+        let Some(path) = tk.path(k).filter(|p| tk.text(p.after) == "!" && matches!(tk.text(p.after + 1), "(" | "[" | "{")) else {
+            // (`macro_rules! m {..}` has a name before its bracket; a path's later names are no start of one)
+            k = tk.path(k).map_or(k + 1, |p| p.after);
+            continue;
+        };
+        let mut end = tk.close_of(path.after + 1).min(tk.t.len() - 1);
+        if tk.text(end + 1) == ";" {
+            end += 1;
+        }
+        calls.push(RootCall { owner: (path.segs > 1).then_some(path.first), name: path.last, range: tk.t[k].1..tk.t[end].2 });
+        k = end + 1;
+    }
+    calls
+}
+
+/// Whether the `macro_rules!` of the name among defs writes a proc-macro declaration
+fn writes_export(defs: &str, name: &str) -> bool {
+    let tk = Toks::new(defs);
+    (0..tk.t.len()).any(|k| {
+        tk.text(k) == "macro_rules" && tk.text(k + 1) == "!" && tk.text(k + 2) == name
+            && (k + 4..tk.close_of(k + 3)).any(|i| worker_kind(&tk, i).is_some())
+    })
+}
+
+/// Expand the calls at the crate's root of a dependency's macro that declares proc macros, `synstructure::decl_derive!(
+/// [Name, attributes(..)] => derive_name)`: the worker's exports are read from the source. The other calls are left to
+/// the compiler. dependency: the exported macros of the crate a path starts with, or of each one for `m!(..)`, with
+/// their `$crate` that crate
+pub(crate) fn expand_dependency_exports(
+    src: &str, cfg: &zust_core::cfg::CfgSet, mut dependency: impl FnMut(Option<&str>) -> Vec<String>,
+) -> Result<Option<String>, String> {
+    let tk = Toks::new(src);
+    let local = |name: &str| (0..tk.t.len()).any(|k| tk.text(k) == "macro_rules" && tk.text(k + 1) == "!" && tk.text(k + 2) == name);
+    let mut out = String::new();
+    let mut last = 0;
+    for call in root_calls(&tk) {
+        let outside = match call.owner.as_deref() {
+            Some(first) => !std_root(first) && !matches!(first, "crate" | "self" | "super"),
+            None => !zust_core::lexer::is_std_macro(&call.name) && !local(&call.name),
+        };
+        if !outside {
+            continue;
+        }
+        let Some(defs) = dependency(call.owner.as_deref()).into_iter().find(|defs| writes_export(defs, &call.name)) else { continue };
+        const MARKER: &str = "const __zpm_exports: () = ();";
+        // (by its name alone: the definitions are of this text)
+        let text = &src[call.range.clone()];
+        let bare = &text[text.find('!').unwrap_or(0)..];
+        let expanded = zust_core::macros::expand_cfg(&format!("{defs}\n{MARKER}\n{}{bare}", call.name), Some(cfg))?;
+        let Some((_, items)) = expanded.as_deref().and_then(|text| text.split_once(MARKER)) else { continue };
+        out.push_str(&src[last..call.range.start]);
+        out.push_str(items);
+        last = call.range.end;
+    }
+    if last == 0 {
+        return Ok(None);
+    }
+    out.push_str(&src[last..]);
+    Ok(Some(out))
+}
+
 /// Lower proc-macro declarations to ordinary functions and retain their exports for dispatch.
 pub(crate) fn worker_input(src: &str, cfg: &zust_core::cfg::CfgSet) -> Result<(String, Vec<WorkerEntry>), String> {
     let original = Toks::new(src);
@@ -244,8 +321,12 @@ pub(crate) fn worker_input(src: &str, cfg: &zust_core::cfg::CfgSet) -> Result<(S
         entries.push(WorkerEntry { name, function, kind });
         removes.push(tk.t[k].1..tk.t[end].2);
     }
-    if entries.is_empty() {
-        return Err("the experimental worker requires at least one proc-macro export".into());
+    // (a crate whose features turn on none of its macros has none. A macro called at its root that is still not
+    // expanded may declare one)
+    if entries.is_empty()
+        && let Some(call) = root_calls(&tk).iter().find(|call| !zust_core::lexer::is_std_macro(&call.name))
+    {
+        return Err(format!("no proc-macro export found, and the macro `{}!` called at the crate's root may declare one", call.name));
     }
     let mut lowered = expanded.unwrap_or_else(|| src.to_string());
     for range in removes.into_iter().rev() {

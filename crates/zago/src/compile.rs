@@ -295,7 +295,7 @@ impl<'a> SharedWorker<'a> {
         let configuration = compiler.fingerprint(&(opts.backend_id(), opts.opt, plan));
         Self {
             store,
-            key: store::key_of(&["zago-worker-1", &configuration]),
+            key: store::key_of(&["zago-worker-2", &configuration]),
             stamp: dir.join("worker.shared.inputs"),
             executable: dir.join("worker.shared"),
         }
@@ -375,7 +375,7 @@ fn worker_dir(bs: &Runner<'_>, pm: Node, name: &str) -> PathBuf {
 
 fn worker_configuration(opts: &Options, crates: &[CrateSpec], spec: &CrateSpec) -> u64 {
     let mut configuration = DefaultHasher::new();
-    ("worker inputs 4", opts.backend_id(), opts.opt, crates, spec).hash(&mut configuration);
+    ("worker inputs 5", opts.backend_id(), opts.opt, crates, spec).hash(&mut configuration);
     configuration.finish()
 }
 
@@ -387,6 +387,26 @@ struct WorkerSource {
     nested_workers: Vec<PathBuf>,
 }
 
+/// The `#[macro_export]` macros of the dependency of spec that it names owner, or of each of them for None, `$crate` in
+/// them that name
+fn exported_macros(opts: &Options, crates: &[CrateSpec], spec: &CrateSpec, owner: Option<&str>) -> Vec<String> {
+    spec.deps.iter().filter_map(|dep| {
+        let named = spec.aliases.iter().find(|(_, actual)| actual == dep).map_or(dep, |(alias, _)| alias);
+        if owner.is_some_and(|owner| owner != named) {
+            return None;
+        }
+        let library = crates.iter().find(|c| c.name == *dep && c.proc_macro.is_none())?;
+        let mut cfg = opts.cfg_of(&library.features, &library.cfgs, &library.env);
+        cfg.edition = library.edition.unwrap_or(opts.edition);
+        cfg.crate_name = Some(library.name.clone());
+        // (one that does not load is the error of its own build)
+        let (src, _) = zust_core::srcmap::load_crate(&library.root, &library.display, &cfg).ok()?;
+        let mut defs = String::new();
+        zust_core::macros::append_dependency_macros(&mut defs, &zust_core::macros::macro_defs(&src), named);
+        Some(defs)
+    }).collect()
+}
+
 fn write_worker_sources(
     dir: &Path, opts: &Options, crates: &mut Vec<CrateSpec>, mut spec: CrateSpec, fresh: bool, shared: bool,
 ) -> R<WorkerSource> {
@@ -396,7 +416,8 @@ fn write_worker_sources(
     cfg.crate_name = Some(spec.name.clone());
     let ((source, env), source_out_dir) = zust_core::cfg::recording_out_dir_read(fresh, || zust_core::cfg::recording_env_reads(|| {
         let (src, map) = zust_core::srcmap::load_crate_keeping_externs(&spec.root, &spec.display, &cfg)?;
-        let (text, entries) = proc_macro_stub::worker_input(&src, &cfg)?;
+        let expanded = proc_macro_stub::expand_dependency_exports(&src, &cfg, |owner| exported_macros(opts, crates, &spec, owner))?;
+        let (text, entries) = proc_macro_stub::worker_input(expanded.as_deref().unwrap_or(&src), &cfg)?;
         Ok::<_, String>((text, entries, map))
     }));
     let (mut text, entries, map) = source?;
