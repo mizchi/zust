@@ -25215,3 +25215,48 @@ fn loops_over_ranges_of_lists_and_branches() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The `len()` of an iterator a `let` holds (std's ExactSizeIterator, which the prelude has only for a program that
+/// asks one's len): of an adapter a slice's or a Vec's iterator makes (`let it = v.iter().skip(1); it.len()`, a map,
+/// an enumerate, a take, the chunks, a zip of a skip), of one of a range (`let r = (0..5isize).step_by(2); r.len()`,
+/// also of a range a `let` binds before), and of a str's bytes (`s.bytes().len()`, and one held in a variable)
+#[test]
+fn len_of_adapters_held_in_variables() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let dir = std::env::temp_dir().join(format!("zust-adapter-len-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (source, out)) in [
+        ("fn main() {\n    let v = vec![1, 2, 3]; let it = v.iter().skip(1); println!(\"{}\", it.len());\n}\n", "2\n"),
+        ("fn main() {\n    let v = vec![1, 2, 3]; let it = v.iter().map(|x| x * 2); println!(\"{}\", it.len());\n}\n", "3\n"),
+        ("fn main() {\n    let v = vec![1, 2, 3, 4]; let it = v.chunks(2); println!(\"{}\", it.len());\n}\n", "2\n"),
+        ("fn main() {\n    let v = vec![1, 2, 3]; let mut it = v.iter().skip(1); it.next(); println!(\"{}\", it.len());\n}\n", "1\n"),
+        ("fn main() {\n    let v = vec![1, 2, 3]; let it = v.into_iter().take(2); println!(\"{}\", it.len());\n}\n", "2\n"),
+        ("fn main() {\n    let a = [1, 2, 3]; let it = a.iter().zip(a.iter().skip(1)); println!(\"{}\", it.len());\n}\n", "2\n"),
+        ("fn main() {\n    let a = [1, 2, 3];\n    println!(\"{}\", a.iter().zip(a.iter().skip(1)).len());\n}\n", "2\n"),
+        ("fn main() {\n    let r = (0..5isize).step_by(2); println!(\"{}\", r.len());\n}\n", "3\n"),
+        ("fn main() {\n    let r = 0..10u32;\n    let s = r.step_by(3);\n    println!(\"{}\", s.len());\n}\n", "4\n"),
+        ("fn main() {\n    let w = (0..3usize).enumerate();\n    let v: Vec<u32> = (0..5).map(|x| x + 1).collect();\n    println!(\"{} {}\", v.len(), w.len());\n}\n", "5 3\n"),
+        ("fn main() {\n    let s = \"h\u{e9}llo\";\n    let b = s.bytes();\n    println!(\"{} {}\", b.len(), s.bytes().len());\n}\n", "6 6\n"),
+        ("fn main() {\n    let s = String::from(\"abcdef\");\n    let mut it = s.bytes().skip(2);\n    it.next();\n    println!(\"{}\", it.len());\n}\n", "3\n"),
+        ("fn main() {\n    let (a, b) = (\"hello\", \"world\");\n    let z = a.bytes().zip(b.bytes());\n    println!(\"{}\", z.len());\n}\n", "5\n"),
+    ].into_iter().enumerate() {
+        let errors = check(source);
+        assert!(errors.is_empty(), "{source}\n{errors:?}");
+        let (src, exe) = (dir.join(format!("l{i}.rs")), dir.join(format!("l{i}")));
+        std::fs::write(&src, source).unwrap();
+        let build = std::process::Command::new(env!("CARGO_BIN_EXE_zustc")).arg("--edition=2021").arg(&src).arg("-o").arg(&exe).output().unwrap();
+        assert!(build.status.success(), "{source}\n{}", String::from_utf8_lossy(&build.stderr));
+        let run = std::process::Command::new(&exe).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), out, "{source}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    // (an i64's range has no exact length, nor has a str's chars: rustc's E0599)
+    for bad in [
+        "fn main() {\n    let r = 0..5i64;\n    let it = r.step_by(2);\n    println!(\"{}\", it.len());\n}\n",
+        "fn main() {\n    let s = \"abc\";\n    let it = s.chars();\n    println!(\"{}\", it.len());\n}\n",
+    ] {
+        let errors = check(bad);
+        assert!(errors.len() == 1 && errors[0].line == 4, "{bad}\n{errors:?}");
+    }
+}
