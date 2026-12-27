@@ -118,17 +118,20 @@ Keep the build variant, CPU allocation and baseline commit with each result.
 Compare instruction counts and disk usage separately from elapsed times.
 
 The [local dashboard snapshot](site/dashboard/profiled.json) from 2026-12-27
-compares the `--static-cli` build of [1cc0ba84d](https://github.com/mizchi/zust/commit/1cc0ba84d1418ccef1a478f0a6b2627b05a17859)
+compares the `--static-cli` build of [26990e631](https://github.com/mizchi/zust/commit/26990e6316f03261bc781b62b6ee5600d4f72b1b)
 with a standard release of `39b8953a0`. Both ran on a Ryzen 7 7700 with
-Rust 1.101.0 and Valgrind 3.22.0. All 28 instruction counts fell by
-a factor of 5.65 or more. The LSP session went from 4.4208 billion instructions to
-0.5202 billion, and the gen5000 cache shrank from 2015.0 to 282.1 KiB.
+Rust 1.101.0 and Valgrind 3.22.0. Of the 29 metrics, 28 improved at least fivefold.
+The exception was the service edit (1.70×). The LSP session went from 4.4465 billion instructions to
+0.5192 billion, and the gen5000 cache shrank from 2015.0 to 282.1 KiB.
 Counts include process startup and reflect the change in CLI linkage.
+Both measurements used the benchmark scripts from `1cc0ba84d` and the
+same four cores with both hardware threads enabled.
 
-The [CI history](bench/kpi_log.md) uses standard releases. At `9cf43ad4a`,
-20 of the 23 measurements with a baseline at `39b8953a0` improved at least fivefold.
-The other three were the gen5000 no-op build (1.15×), the cratebench no-op builds
-(1.12×) and the cratebench app edits (3.36×). Six line-edit measurements were added
+The [CI history](bench/kpi_log.md) uses standard releases. At `26990e631`,
+19 of the 23 measurements with a baseline at `39b8953a0` improved at least fivefold.
+The other four were the gen5000 no-op build (1.15×), the cratebench no-op builds
+(1.12×), the cratebench app edits (3.38×), and the service edit
+(1.60×). Six line-edit measurements were added
 later. The optimized comparison includes fresh runs of those six workloads
 on both revisions.
 
@@ -150,7 +153,7 @@ the metadata from this run.
 ```sh
 python3 scripts/retro/profiled.py --date 2026-12-27 \
     --env 'Ryzen 7 7700 · Rust 1.101.0 · Valgrind 3.22.0' \
-    --baseline 39b8953a0 baseline.log --optimized 1cc0ba84d optimized.log \
+    --baseline 39b8953a0 baseline.log --optimized 26990e631 optimized.log \
     > profiled.json && mv profiled.json site/dashboard/
 ```
 
@@ -209,35 +212,33 @@ of the development loop on real code, zago against cargo:
   and a proc-macro crate of its own).
 
 The [live dashboard](https://mizchi.github.io/zust/compare/) shows the most recent measurements.
-The [run on 2026-12-27](https://github.com/mizchi/zust/actions/runs/52161475380) measured the standard release of
-[`a44ec1dc`](https://github.com/mizchi/zust/commit/a44ec1dc) against rustc 1.101.0.
-The runner had 4 logical CPUs on an AMD EPYC 9V74. The generated program and repeated edits
+The [run on 2026-12-27](https://github.com/mizchi/zust/actions/runs/52180273270) measured the standard release of
+[`26990e63`](https://github.com/mizchi/zust/commit/26990e63) against rustc 1.101.0.
+The runner had 4 logical CPUs on an Intel Xeon Platinum 8573C. The generated program and repeated edits
 use medians of 3 runs. Each application has one cold build per tool.
 
-**zustc and zago matched or beat rustc and Cargo on 147 of 147 timed paths.**
+**zustc and zago matched or beat rustc and Cargo on 146 of 147 timed paths.**
 Each ratio divides rustc or Cargo time by zustc or zago time. The lowest ratio was the
-service cold build at 1.057× (7,296.4 ms for zago and 7,709.1 ms for Cargo).
+service cold build at 0.965× (8,922.8 ms for zago and 8,613.5 ms for Cargo).
 Small margins can change on shared runners.
 
-The separate CI regression check missed its historical floors for service fix-mod,
-workspace check-build and workspace feature-off. The table reports the measured
-ratios. [The regression check](bench/rustc_ratio.py) sets a minimum of 10 ms
-for zago in the denominator. For example, at Cargo's 30.04 ms on workspace
-feature-off, that score cannot exceed 3.00×. The floor was 5.08×.
+The [regression check](bench/rustc_ratio.py) passed. It uses a minimum
+of 10 ms for zago in the denominator when checking historical floors.
+The table and dashboard use the measured times.
 
 | Scenario | Paths | Cold | No-op | Edit app | Enable feature | Disable feature | Check | Test |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| gen1000 | 3 | 11.03× | 199.80× | — | — | — | — | — |
-| deps | 5 | 1.82× | 21.50× | 4.65× | — | — | — | — |
-| base64 | 14 | 2.87× | 8.82× | 4.77× | — | — | 5.86× | 7.57× |
-| hashbrown | 14 | 1.76× | 9.03× | 9.75× | — | — | 4.16× | 5.16× |
-| rand | 14 | 1.17× | 9.23× | 5.59× | — | — | 4.02× | 5.67× |
-| syn | 14 | 1.28× | 7.91× | 4.37× | — | — | 4.92× | 7.93× |
-| async | 11 | 1.11× | 12.56× | 10.16× | — | — | 9.18× | 1.50× |
-| derive | 16 | 1.08× | 11.06× | 19.22× | 4.35× | 4.38× | 49.96× | 3.03× |
-| errors | 11 | 1.28× | 10.89× | 14.34× | — | — | 14.29× | 5.04× |
-| service | 21 | 1.06× | 14.00× | 8.72× | 3.07× | 3.10× | 10.39× | 2.81× |
-| workspace | 24 | 1.09× | 14.33× | 7.37× | 2.70× | 2.61× | 5.15× | 3.06× |
+| gen1000 | 3 | 10.31× | 204.67× | — | — | — | — | — |
+| deps | 5 | 1.66× | 20.00× | 5.29× | — | — | — | — |
+| base64 | 14 | 2.82× | 10.55× | 3.84× | — | — | 4.85× | 7.02× |
+| hashbrown | 14 | 1.65× | 12.12× | 9.00× | — | — | 3.38× | 4.47× |
+| rand | 14 | 1.08× | 12.69× | 5.33× | — | — | 3.56× | 4.87× |
+| syn | 14 | 1.25× | 10.58× | 4.06× | — | — | 4.05× | 6.83× |
+| async | 11 | 1.01× | 13.42× | 9.35× | — | — | 7.64× | 1.37× |
+| derive | 16 | 1.04× | 11.61× | 16.91× | 4.71× | 4.83× | 37.42× | 3.10× |
+| errors | 11 | 1.25× | 12.34× | 13.86× | — | — | 15.00× | 4.75× |
+| service | 21 | 0.97× | 16.58× | 2.73× | 4.32× | 4.28× | 9.54× | 3.01× |
+| workspace | 24 | 1.05× | 14.81× | 2.44× | 3.67× | 3.69× | 4.44× | 2.47× |
 
 The path count includes all measured operations in each scenario. The table shows selected operations.
 A dash means the scenario does not exercise that operation. The [published data](site/compare/data/rustc_ratio.json)
