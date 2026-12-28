@@ -4047,6 +4047,32 @@ fn owned_method_results_preserve_referent_borrows() {
 }
 
 #[test]
+fn rwlock_guards_keep_the_generic_receiver_borrowed() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let read = "use std::sync::{RwLock, RwLockReadGuard};
+    struct Holder<T>(RwLock<T>);
+    impl<T> Holder<T> {
+        fn view(&self) -> RwLockReadGuard<'_, T> { self.0.read().unwrap() }
+    }
+    fn main() {
+        let mut h = Holder(RwLock::new(12));
+        let guard = h.view();
+        h = Holder(RwLock::new(34));
+        assert_eq!(*guard, 12);
+        drop(h);
+    }";
+    let write = read.replace("ReadGuard", "WriteGuard").replace(".read()", ".write()");
+    for src in [read, write.as_str()] {
+        let ds = check(src);
+        assert!(ds.iter().any(|d| d.msg.contains("E0506")), "{ds:?}");
+        let ok = src.replace("h = Holder(RwLock::new(34));", "drop(guard); h = Holder(RwLock::new(34));")
+            .replace("assert_eq!(*guard, 12);", "");
+        let ds = check(&ok);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
 fn owned_generic_results_keep_loans_in_the_referent() {
     let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
     for result in ["parse(r)", "parse(&x)", "let u = parse(r); u", "let u = parse(&x); u"] {
