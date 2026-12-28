@@ -15238,6 +15238,28 @@ impl Program {
         }));
     }
 
+    /// Refresh the source held by a deserialized program after verified
+    /// equal-width changes to literal tokens. The imports, positions and
+    /// dependency suffix are unchanged. Textual name probes run again.
+    pub fn refresh_import_sources(&mut self, old: &str, new: &str) -> Option<()> {
+        if old.len() != new.len() { return None; }
+        let replace = |text: &mut String| {
+            if !text.starts_with(old) { return None; }
+            text.replace_range(..old.len(), new);
+            Some(())
+        };
+        if !self.own_src.is_empty() { replace(&mut self.own_src)?; }
+        if let Some(text) = &mut self.expanded_struct_trait_source { replace(text)?; }
+        if let Some(input) = &mut self.deferred_trait_imports {
+            replace(&mut Arc::get_mut(input)?.source)?;
+        }
+        if let Some(input) = &mut self.deferred_blanket_imports {
+            replace(&mut Arc::get_mut(input)?.source)?;
+        }
+        self.trait_source_mentions = Default::default();
+        Some(())
+    }
+
     /// The traits whose imports the deferred blanket scopes are of (root_scopes)
     pub fn blanket_import_traits(&self) -> Option<&[String]> {
         self.deferred_blanket_imports.as_ref().map(|input| input.traits.as_slice())
@@ -15679,7 +15701,7 @@ impl Program {
                 }
                 let bt = r(self_ty)?;
                 let args = args.iter().map(r).collect::<R<Vec<Ty>>>()?;
-                if let Some(value) = self.unique_assoc_of_targs(bt, tr, &args, member).or_else(|| self.own_impl_assoc(bt, tr, &args, member)) {
+                if let Some(value) = self.declared_assoc_of_targs(bt, tr, &args, member) {
                     return Ok(value);
                 }
                 let tuple = r(base)?;
@@ -25843,7 +25865,13 @@ impl Program {
         self.assoc_of_targs_matching(t, tr, args, name, false)
     }
 
-    /// Resolve a projection used as an inference constraint only when one impl matches.
+    /// A projection in a generic body can refer to the impl in its
+    /// original parameters. Matching that impl against itself does not
+    /// necessarily bind the parameters, even though its value is known.
+    pub fn declared_assoc_of_targs(&self, t: Ty, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
+        self.unique_assoc_of_targs(t, tr, args, name).or_else(|| self.own_impl_assoc(t, tr, args, name))
+    }
+
     /// The associated type of the impl whose self type and trait arguments are these very types, in its own
     /// parameters: `Self::Response` in the items of `impl<C> Service<u32> for Mk<C>`, which matching `Mk<C>` against
     /// itself leaves C unbound for (tonic's `type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>`)
@@ -25856,6 +25884,7 @@ impl Program {
         own.all(|a| a.value == value).then_some(value)
     }
 
+    /// Resolve a projection used as an inference constraint only when one impl matches.
     pub fn unique_assoc_of_targs(&self, t: Ty, tr: &str, args: &[Ty], name: &str) -> Option<Ty> {
         self.assoc_of_targs_matching(t, tr, args, name, true)
     }
@@ -31727,7 +31756,17 @@ struct ImplItems<'a> {
 /// parameter. Leave inferred types, projections and const expressions
 /// (which normalize_impl_header may rewrite) in the open set.
 fn impl_input_name(sm: &Summary) -> Option<&str> {
-    match sm.impl_trait_args.first()? {
+    // syn_unify compares a tuple of the receiver and all trait
+    // arguments, requiring identical tuple lengths. With no trait
+    // argument, use the first argument of the receiver instead.
+    let input = match sm.impl_trait_args.first() {
+        Some(t) => t,
+        None => {
+            let TySyn::App(_, args) = sm.impl_self_ty.as_ref()? else { return None };
+            args.first()?
+        }
+    };
+    match input {
         TySyn::Named(n) if !sm.impl_generics.iter().any(|(g, _)| g.strip_prefix('?').unwrap_or(g) == n) => Some(n),
         TySyn::App(n, _) => Some(n),
         _ => None,

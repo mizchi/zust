@@ -1100,14 +1100,15 @@ impl Cx<'_> {
             self.record_concrete_pattern(0);
         } else if let Pat::TupleStruct(path, fields) = &**lpat
             && path.segs.last().is_some_and(|segment| segment.name == "Some")
-            && let [Pat::Ident(false, _, name, None)] = fields.as_slice()
+            && let [Pat::Ident(by_ref, mutable, name, None)] = fields.as_slice()
             && let Some(Ty::Struct(option)) = self.gen_ty(lexpr, 0)
             && self.std_struct_name(option) == "Option"
             && let [payload] = self.prog.structs[option as usize].args.as_slice()
             && self.prog.has_param(*payload)
             && let Some((_, location, _)) = self.scopes.last().and_then(|scope| scope.iter().find(|(bound, _, _)| bound == name))
         {
-            self.gen_lets.push((*location, *payload));
+            let ty = if *by_ref { Ty::Ref(*mutable, intern(*payload)) } else { *payload };
+            self.gen_lets.push((*location, ty));
         } else {
             self.bind_next_item(lpat, next_item);
         }

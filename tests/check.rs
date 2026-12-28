@@ -3097,6 +3097,21 @@ fn main() {
 }
 
 #[test]
+fn index_operators_ignore_unrelated_method_names_in_other_modules() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let source = include_str!("acg/index_operator_scope.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    for (expr, call) in [("rows[id] = 42", "*rows.index_mut(id) = 42"), ("rows[id], 42", "*rows.index(id), 42")] {
+        let method = source.replace(expr, call);
+        let ds = check(&method);
+        assert!(ds.iter().any(|d| d.msg.contains("E0599")), "{ds:?}");
+        let ds = check(&format!("use std::ops::{{Index, IndexMut}};\n{method}"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
 fn fully_qualified_index_impl_brings_only_its_own_trait_into_scope() {
     let source = r#"
         struct Key(usize);
@@ -4021,6 +4036,35 @@ fn callbacks_can_copy_fields_but_keep_borrows_of_the_cursor() {
         let ds = check(&deferred);
         assert!(ds.iter().any(|d| d.msg.contains("E0506")), "edition {edition}: {ds:?}");
     }
+}
+
+#[test]
+fn owned_generic_results_keep_loans_inside_the_argument() {
+    let check = |src: &str| Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(src);
+    let source = include_str!("acg/owned_generic_result.rs");
+    let shared = source.replace("&mut ", "&");
+    for src in [source, shared.as_str()] {
+        let ds = check(src);
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+    for call in ["take(p)", "let out = take(p); out"] {
+        let leak = "struct Out<T>(T);
+            fn take<T: Clone>(p: &mut T) -> Out<T> { Out(p.clone()) }
+            fn bad<'a>() -> Out<&'a str> {
+                let owner = String::from(\"ok\");
+                let p = &mut owner.as_str();
+                CALL
+            }
+            fn main() { println!(\"{}\", bad().0); }".replace("CALL", call);
+        for src in [&leak, &leak.replace("&mut ", "&")] {
+            let ds = check(src);
+            assert!(ds.iter().any(|d| d.msg.contains("E0515") && d.msg.contains("owner")), "{ds:?}");
+        }
+    }
+    let ds = check("struct View<'a, T>(&'a T);
+        fn view<T>(p: &mut T) -> View<'_, T> { View(p) }
+        fn main() { let mut x = 5; let p = &mut x; let v = view(p); x = 9; println!(\"{}\", v.0); }");
+    assert!(ds.iter().any(|d| d.msg.contains("E0506")), "{ds:?}");
 }
 
 #[test]
@@ -16855,6 +16899,30 @@ fn recursive_box_assignments_point_to_unification() {
     ] {
         let ds = Session::new(Options::default()).check(src);
         assert!(ds.iter().any(|d| d.line == 2 && d.msg.contains("overflow assigning")), "{src}: {ds:?}");
+    }
+}
+
+#[test]
+fn many_receiver_arguments_preserve_overlapping_impls() {
+    let header = "trait Fit {} struct Wrapper<T>(T); struct A;\n";
+    let mut many = String::new();
+    for i in 0..40 {
+        many.push_str(&format!("struct T{i}; impl Fit for Wrapper<T{i}> {{}}\n"));
+    }
+    let check = |body: String| Session::new(Options { jobs: 1, ..Options::default() }).check(&format!("{header}{body}\nfn main() {{}}"));
+    let generic = "trait Marker {} impl Marker for A {} impl<T: Marker> Fit for Wrapper<T> {}\n";
+    let concrete = "impl Fit for Wrapper<A> {}\n";
+    let valid = check(format!("{many}{generic}"));
+    assert!(valid.is_empty(), "{valid:?}");
+    for (body, line) in [
+        (format!("{many}impl Fit for Wrapper<T2> {{}}\nimpl Fit for Wrapper<T1> {{}}"), 42),
+        (format!("{many}type Alias = T1; impl Fit for Wrapper<Alias> {{}}"), 42),
+        (format!("{generic}{many}{concrete}"), 43),
+        (format!("{many}{generic}{concrete}"), 43),
+        (format!("{many}{concrete}{generic}"), 43),
+    ] {
+        let errors = check(body);
+        assert!(errors.iter().any(|d| d.line == line && d.msg.contains("conflicting implementations")), "{errors:?}");
     }
 }
 

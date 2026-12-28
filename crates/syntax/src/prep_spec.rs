@@ -677,6 +677,39 @@ fn editable_literal(s: &[u8], tokens: &[(u8, usize, usize)], i: usize, value: &[
         && value[1..last].iter().all(|b| b.is_ascii_alphabetic() || *b == b' ') && text[0] == value[0]
 }
 
+/// Changed literals in the leading source of an optimized binary, before
+/// and after preparation. Validate all intervening bytes too (including
+/// comments, attributes and whitespace). Only one-byte unsuffixed digits
+/// and leading text in a direct format call may vary. Keep both scans
+/// bounded even on unrelated edits.
+pub fn body_edits(old: &str, new: &str) -> Option<Vec<(usize, usize)>> {
+    if old.len() != new.len() || old == new { return None; }
+    let (a, b) = (old.as_bytes(), new.as_bytes());
+    let tokens = crate::lexer::tokenize(a);
+    let mut edits = Vec::new();
+    let mut start = 0;
+    for (i, &(kind, lo, hi)) in tokens.iter().enumerate() {
+        if a[lo..hi] == b[lo..hi] { continue; }
+        if edits.len() == 8 || a[start..lo] != b[start..lo] || !editable_literal(a, &tokens, i, &b[lo..hi]) {
+            return None;
+        }
+        match kind {
+            1 if hi == lo + 1 => {}
+            2 if &a[tokens[i - 3].1..tokens[i - 3].2] == b"format" => {
+                let text = &old[lo..hi];
+                let before = text.find('{')?;
+                if a[lo + before..hi] != b[lo + before..hi] || text[before..].starts_with("{{") {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        edits.push((lo, hi));
+        start = hi;
+    }
+    (!edits.is_empty() && a[start..] == b[start..]).then_some(edits)
+}
+
 /// The leading text of a direct format! invocation in expanded code.
 /// Its first field ends the editable range. No escapes or substitutions
 /// in that range, and no changes to a field, delimiter or expression.
@@ -2319,6 +2352,30 @@ pub(crate) fn key(compiler: u128, crates: &[String], cfg: Option<&crate::cfg::Cf
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declaration_snapshot_only_allows_fixed_width_body_literals() {
+        let digit = "fn f(){ let f = || 1; }";
+        assert!(body_edits(digit, &digit.replace('1', "8")).is_some());
+        let label = r#"fn f(){ format!("Count: {count}"); }"#;
+        assert!(body_edits(label, &label.replace("Count", "Value")).is_some());
+        assert!(body_edits(label, &label.replace("count", "other")).is_none());
+        for src in [
+            "const N: u8 = 1;",
+            "fn f(){ let _ = 11; }",
+            "fn f(){ let _ = 1u8; }",
+            "fn f(){ let _ = [0; 1]; }",
+            "fn f(){ let _ = tuple.1; }",
+            "fn f(){ assert_eq!(v, 1); }",
+            "fn f(){ /* n = 1; */ }",
+            "fn f(){ #[test(n = 1)] fn g() {} }",
+            r#"fn f(){ let _ = "1"; }"#,
+        ] {
+            assert!(body_edits(src, &src.replace('1', "2")).is_none(), "{src}");
+        }
+        assert!(body_edits(digit, &digit.replace('1', "10")).is_none());
+        assert!(body_edits(digit, &digit.replace("|| 1", "|  8")).is_none());
+    }
 
     #[test]
     fn doc_on_expanded_item_preserves_columns_and_hoists() {

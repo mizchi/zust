@@ -19480,11 +19480,14 @@ impl Cx<'_> {
             // A shared reference coerced through another shared reference
             // copies the inner pointer. Keep the outer loan for the call,
             // but only the copied reference escapes into a collection.
+            let parameter_contents = self.bk_on() && matches!(pt, Ty::Ref(_, Ty::Param(_)))
+                && !store_args.contains(&(i + skip)) && self.bk_returns_parameter_contents(id, i + skip);
             let referent = if self.bk_on() && !top_ref && !ref_self && !apart
                 && matches!(strip_paren(a), Expr::Path(None, _))
-                && let Some((place, Some(Ty::Ref(false, inner)))) = self.bk_place(a)
+                && let Some((place, Some(Ty::Ref(mutable, inner)))) = self.bk_place(a)
                 && place.proj.is_empty()
-                && (matches!(pt, Ty::Ref(false, _))
+                && (parameter_contents && matches!(pt, Ty::Ref(m, _) if m == mutable)
+                    || !mutable && (matches!(pt, Ty::Ref(false, _))
                     && !store_args.contains(&(i + skip))
                     && self.bk_ret_skips_argument_region(id, i + skip)
                     || exp.is_some_and(|expected| {
@@ -19496,7 +19499,7 @@ impl Cx<'_> {
                             current = *next;
                         }
                         false
-                    }))
+                    })))
             {
                 Some((place.local, *inner))
             } else {
@@ -19619,7 +19622,7 @@ impl Cx<'_> {
                 for source in srcs {
                     if source == from {
                         let copied = self.bk_copy_out_of(local, inner);
-                        if !sig0.has_self && sig0.regions.is_none() && matches!(pt, Ty::Ref(false, Ty::Struct(_)))
+                        if parameter_contents || !sig0.has_self && sig0.regions.is_none() && matches!(pt, Ty::Ref(false, Ty::Struct(_)))
                             && self.bk_ret_skips_argument_region(id, i + skip)
                         {
                             self.bk.returned_calls.insert(*a as *const Expr as usize, vec![borrowck::Src::Local(copied)]);
@@ -22032,7 +22035,24 @@ impl Cx<'_> {
                 {
                     sid = *pointee;
                 }
-                self.written_field_ty(sid, f)
+                // A field reached through Deref is still written in terms
+                // of the caller's parameters. Keep them for pattern bindings,
+                // e.g. Some(ref r) = wrapper.reader where Target = Unit<R>.
+                for _ in 0..8 {
+                    if let Some(field) = self.written_field_ty(sid, f) {
+                        return Some(field);
+                    }
+                    if !self.prog.has_deref(sid)
+                        || self.prog.structs[self.prog.base_of(sid) as usize].fields.iter().any(|x| x.0 == *f)
+                    {
+                        return None;
+                    }
+                    let target = self.prog.declared_assoc_of_targs(Ty::Struct(sid), "Deref", &[], "Target")?;
+                    let Ty::Struct(next) = self.strip_refs(target) else { return None };
+                    if next == sid { return None; }
+                    sid = next;
+                }
+                None
             }
             _ => None,
         }

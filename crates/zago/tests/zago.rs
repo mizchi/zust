@@ -2027,6 +2027,7 @@ struct Example;
 fn main() {
     assert_eq!(worker::text!(), "quoted \"text\"\n");
     assert_eq!(worker::source!((a  + /* untouched */ b)), "(a  + /* untouched */ b)");
+    assert_eq!(worker::copies!((r#type "λ")), "λ");
     println!("{} {} {} {} {}", answer(), worker::input!(3), kept(), Example::value(), worker::constant!());
 }
 "#),
@@ -2044,6 +2045,28 @@ pub fn source(input: TokenStream) -> TokenStream {
     token.set_span(Span::mixed_site().located_at(span));
     let text = token.span().source_text().unwrap();
     TokenTree::from(Literal::string(&text)).into()
+}
+
+#[proc_macro]
+pub fn copies(input: TokenStream) -> TokenStream {
+    let mut copy = input.clone().into_iter().next().unwrap();
+    let original = input.into_iter().next().unwrap();
+    let span = original.span();
+    copy.set_span(Span::call_site());
+    assert_eq!(original.span().source_text().unwrap(), "(r#type \"λ\")");
+    let TokenTree::Group(group) = copy else { panic!() };
+    let mut changed = group.stream().into_iter();
+    let mut ident = changed.next().unwrap();
+    let mut literal = changed.next().unwrap();
+    ident.set_span(span);
+    literal.set_span(span);
+    assert_eq!(ident.span().source_text(), span.source_text());
+    assert_eq!(literal.span().source_text(), span.source_text());
+    let mut intact = group.stream().into_iter();
+    assert_eq!(intact.next().unwrap().span().source_text().unwrap(), "r#type");
+    let value = intact.next().unwrap();
+    assert_eq!(value.span().source_text().unwrap(), "\"λ\"");
+    value.into()
 }
 
 #[proc_macro]

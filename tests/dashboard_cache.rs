@@ -872,6 +872,71 @@ fn direct_object_reuse_requires_unmodified_single_file_input() {
 }
 
 #[test]
+fn optimized_workspace_snapshot_rechecks_edits_and_preserves_summary_cache() {
+    let dir = scratch("opt-bodies");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub fn value() -> u32 { 9 }\n").unwrap();
+    let source = r#"#[inline(always)]
+fn value() -> u32 { let v = 1; dep::value() + v }
+fn main() { let count = value(); let text = format!("Count: {count}"); println!("{}", text); }
+"#;
+    let run = |src: &str, expected: Option<&str>, hit: bool| {
+        fs::write(dir.join("app.rs"), src).unwrap();
+        let build = |dest: &str, extra: &[&str]| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_zustc"));
+            cmd.args(["build", "ws.txt", "-o", dest, "-j", "1", "-O"])
+                .args(extra)
+                .current_dir(&dir)
+                .env("XDG_CACHE_HOME", dir.join("cache"));
+            if dest == "out" {
+                cmd.env("ZUSTC_PROG_CACHE_LOG", "1").arg("--time");
+            }
+            cmd.output().unwrap()
+        };
+        let result = build("out", &[]);
+        let fresh = build("fresh", &["--no-cache"]);
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status, fresh.status, "{trace}");
+        assert_eq!(result.status.success(), expected.is_some(), "{trace}");
+        assert_eq!(trace.contains("program: restored body snapshot"), hit, "{trace}");
+        if let Some(value) = expected {
+            for path in ["out/app", "fresh/app"] {
+                let output = Command::new(dir.join(path)).output().unwrap();
+                assert!(output.status.success());
+                assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), value, "{trace}");
+            }
+        } else {
+            assert!(trace.contains(String::from_utf8_lossy(&fresh.stderr).trim()), "{trace}");
+        }
+        trace
+    };
+    run(source, Some("Count: 10"), false);
+    let label = source.replace("Count", "Value");
+    run(&label.replace("1;", "3;"), Some("Value: 12"), true);
+    run(&label.replace("1;", "8;"), Some("Value: 17"), true);
+    // An ordinary edit after the fast path should still find the unchanged summaries.
+    let change = source.replace("1;", "4;").replace("+ v", "- v");
+    let trace = run(&change, Some("Count: 5"), false);
+    assert!(trace.contains("1 items parsed"), "{trace}");
+    run(&change.replace("4;", "5;"), Some("Count: 4"), true);
+    fs::write(dir.join("dep.rs"), "pub fn value() -> u32 { 8 }\n").unwrap();
+    // Only the declaration of this non-inlined dependency enters the
+    // binary's analysis. Its new object must still be linked.
+    run(&change.replace("4;", "3;"), Some("Count: 5"), true);
+    fs::write(dir.join("dep.rs"), "pub fn value() -> bool { false }\n").unwrap();
+    run(&change.replace("4;", "6;"), None, false);
+    fs::write(dir.join("dep.rs"), "pub fn value() -> u32 { 8 }\n").unwrap();
+    let cache = dir.join("out/app.bprog");
+    let mut bytes = fs::read(&cache).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&cache, bytes).unwrap();
+    run(&change.replace("4;", "2;"), Some("Count: 6"), false);
+    run(&change.replace("4;", "1;"), Some("Count: 7"), true);
+    run(&change.replace("4;", "false;"), None, false);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn optimized_workspace_reuses_declarations_and_rebuilds_changed_bodies() {
     let dir = scratch("opt-declarations");
     fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
