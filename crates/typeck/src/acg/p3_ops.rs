@@ -161,7 +161,7 @@ impl Cx<'_> {
         })
     }
 
-    /// Keeps the call that `[]`, a `for` or std's glue makes of std's method on a receiver of type t to std's trait,
+    /// Keeps the call that a `for` or std's glue makes of std's method on a receiver of type t to std's trait,
     /// where the type has another method of the name (Program::std_beside_namesake)
     pub(crate) fn keep_to_std(&mut self, call: &Expr, t: Ty) {
         if let Expr::MethodCall(_, name, ..) = call && let Some(tr) = self.prog.std_beside_namesake(t, name) {

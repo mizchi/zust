@@ -3097,6 +3097,21 @@ fn main() {
 }
 
 #[test]
+fn index_operators_ignore_unrelated_method_names_in_other_modules() {
+    let check = |src: &str| Session::new(Options { jobs: 1, edition: 2021, ..Options::default() }).check(src);
+    let source = include_str!("acg/index_operator_scope.rs");
+    let ds = check(source);
+    assert!(ds.is_empty(), "{ds:?}");
+    for (expr, call) in [("rows[id] = 42", "*rows.index_mut(id) = 42"), ("rows[id], 42", "*rows.index(id), 42")] {
+        let method = source.replace(expr, call);
+        let ds = check(&method);
+        assert!(ds.iter().any(|d| d.msg.contains("E0599")), "{ds:?}");
+        let ds = check(&format!("use std::ops::{{Index, IndexMut}};\n{method}"));
+        assert!(ds.is_empty(), "{ds:?}");
+    }
+}
+
+#[test]
 fn fully_qualified_index_impl_brings_only_its_own_trait_into_scope() {
     let source = r#"
         struct Key(usize);
