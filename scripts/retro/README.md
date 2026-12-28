@@ -53,9 +53,12 @@ suite, benchmark or CI gate, and the first commit of each dated report under `do
 - The [rustc and Cargo comparison](../../site/compare/data/rustc_ratio.json) uses elapsed times from the same
   run as `/compare/`. For each workload, the dashboard counts the operations where zust matches or beats
   the reference time and shows the smallest ratio. The count uses the unrounded timings and includes ties.
-  The optional [similarity-rs results](../../site/dashboard/similarity.json) show local Cargo and zago
-  build times for a pinned application. The raw samples and tool revisions stay separate from the CI
-  history. [Reproduction steps](../../PERFORMANCE.md#building-similarity-rs) include the cache policy.
+- The [similarity-rs](../../site/dashboard/similarity.json) and [Dioxus counter](../../site/dashboard/dioxus.json)
+  panels compare local Cargo and zago builds of pinned applications. Each panel reports medians from
+  alternating pairs. Its raw samples and revisions stay separate from CI history. The Dioxus panel
+  also shows the first repeat and how often it rebuilt code before measuring no-change builds.
+  See the [similarity-rs](../../PERFORMANCE.md#building-similarity-rs) and
+  [Dioxus](../../PERFORMANCE.md#building-the-dioxus-counter) instructions for cache settings and output checks.
 - Code size: `.rs` lines on one first-parent commit per 3 hours. Tests are `tests/`, `crates/*/tests/` and each
   source file from its first `#[cfg(test)]` to its end; `crates/zustscript` is counted on its own and left out of both.
 - Sessions: commits grouped by their `Claude-Session` trailer.
