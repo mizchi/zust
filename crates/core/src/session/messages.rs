@@ -134,6 +134,18 @@ pub(super) fn save_formats(
     }
 }
 
+/// Keep only a format record belonging to this revision. The next edit
+/// still verifies the slots, object checksum and expanded inputs in update.
+pub(super) fn saved_format(op: &Path, fp: &str) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(op.with_extension("messages")).ok()?;
+    bytes.get(16..)?.strip_prefix(fp.as_bytes())?.strip_prefix(b"\n%")?;
+    let mut precise = std::fs::read(op.with_extension("fp2")).ok()?;
+    if precise.len() != 32 || !precise.iter().all(u8::is_ascii_hexdigit) { return None; }
+    u32::try_from(precise.len().checked_add(bytes.len())?).ok()?;
+    precise.extend_from_slice(&bytes);
+    Some(precise)
+}
+
 fn save_record(op: &Path, fp: &str, src: &str, tag: Option<u8>, slots: &[(u32, usize)], obj: &[u8], image: &Image) {
     use std::io::Write;
     let mut b = Vec::with_capacity(18 + fp.len() + src.len() + slots.len() * 32);

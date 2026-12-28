@@ -3843,7 +3843,16 @@ fn workspace_cache_keeps_build_and_check_predictions_separate() {
 
 #[test]
 fn workspace_cache_reuses_recent_sources_with_the_same_context() {
-    let p = Scratch::new("recent-sources");
+    check_recent_sources(false);
+}
+
+#[test]
+fn release_cache_reuses_recent_sources_with_the_same_context() {
+    check_recent_sources(true);
+}
+
+fn check_recent_sources(release: bool) {
+    let p = Scratch::new(if release { "recent-release-sources" } else { "recent-sources" });
     let target = p.0.join("target");
     p.write(&[
         ("Cargo.toml", "[workspace]\nmembers=['dep']\n[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='dep'}\n"),
@@ -3854,11 +3863,13 @@ fn workspace_cache_reuses_recent_sources_with_the_same_context() {
         let src = format!("fn main() {{ let n = {n}; println!(\"{{}}\", dep::OFFSET + n); }}\n");
         p.write(&[("src/main.rs", &src)]);
         let mut args = vec!["build", "--offline", "--time"];
+        if release { args.push("--release"); }
         if !cached { args.push("--no-cache"); }
         let (ok, _, err) = zago(&args, &p.0.join("Cargo.toml"), &target);
         assert!(ok, "{err}");
         assert_eq!(err.contains("fresh (previous source)"), reused, "{err}");
-        let (ok, out, err) = run(&mut Command::new(target.join("zust/debug/app")));
+        let executable = target.join(if release { "zust/release/app" } else { "zust/debug/app" });
+        let (ok, out, err) = run(&mut Command::new(executable));
         assert!(ok, "{err}");
         assert_eq!(out.trim(), expected.to_string());
     };
@@ -3871,7 +3882,9 @@ fn workspace_cache_reuses_recent_sources_with_the_same_context() {
     // Corrupt the saved bytes without touching the fingerprint.
     let saved = files_with(&target, "app.prev-obj").pop().unwrap();
     let mut bytes = std::fs::read(&saved).unwrap();
-    bytes[64] ^= 1;
+    // The object ends immediately before the 16-byte checksum.
+    let last = bytes.len() - 17;
+    bytes[last] ^= 1;
     std::fs::write(saved, bytes).unwrap();
     build(1, 11, false, true);
     // Even a complete object for source 3 cannot supply an outdated constant.
