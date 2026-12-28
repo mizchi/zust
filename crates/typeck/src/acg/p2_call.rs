@@ -3349,6 +3349,83 @@ impl Cx<'_> {
         }
     }
 
+    /// The call of the method id that rustc's probe found for a receiver of type rt after `derefs` derefs, by value or
+    /// by the reference `borrow` (Program::competing_receiver, own_call_probe)
+    #[allow(clippy::too_many_arguments)]
+    fn own_picked_call(
+        &mut self, recv: &Expr, rt: Ty, (id, derefs, borrow): (u32, usize, Option<bool>), gargs: &[GArg], margs: &[Expr], expected: Option<Ty>,
+        msp: crate::parse::Span,
+    ) -> R<V> {
+        self.check_unsafe_call(id, msp.at)?;
+        let (mut t, mut borrowed) = (rt, false);
+        for _ in 0..derefs {
+            t = match t {
+                Ty::Ref(m, inner) => {
+                    if !m && borrow == Some(true) {
+                        return err(msp.at, "cannot borrow data in a shared reference as mutable (E0596)");
+                    }
+                    borrowed = true;
+                    *inner
+                }
+                Ty::Box(inner) => *inner,
+                _ => break,
+            };
+        }
+        if borrowed && borrow.is_none() && !self.prog.implements(t, "Copy") && !self.has_structured_bound("Copy", t, &[]) {
+            return err(msp.at, format!("cannot move out of borrowed content of type `{}` (E0507)", self.prog.tn(t)));
+        }
+        self.ref_impl_call(recv, id, derefs, borrow, gargs, margs, expected, msp)
+    }
+
+    /// The call e of the method of std's trait tr that rustc's probe found for a receiver of type rt, its Self the type
+    /// `of` (Program::own_call_probe), where the call is not lowered as one that names the trait: a comparison by the
+    /// operator, `to_owned` as a clone. An error where the argument is not what the trait's impl for a reference or a
+    /// Box takes, a reference or a Box as well
+    fn std_picked_call(&mut self, e: &Expr, rt: Ty, (tr, of): (&'static str, Ty), expected: Option<Ty>) -> Option<R<V>> {
+        let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { return None };
+        if !gargs.is_empty() { return None; }
+        match (tr, margs.as_slice()) {
+            ("ToOwned", []) if !matches!(of, Ty::Str | Ty::Slice(_)) => {
+                let call: &Expr = self.keep_expr(Expr::MethodCall(recv.clone(), "clone".into(), Vec::new(), Vec::new(), *msp));
+                self.copy_lets(e, call);
+                if let Expr::MethodCall(copy, ..) = call {
+                    self.copy_lets(recv, copy);
+                    self.lets.insert(&**copy as *const Expr as usize, rt);
+                }
+                self.explicit_trait = Some(("clone".to_string(), "Clone".to_string()));
+                Some(self.method_call_inner(call, expected))
+            }
+            ("PartialEq" | "PartialOrd" | "Ord", [other]) => {
+                let given = self.peek(other).filter(|&t| !self.prog.has_param(t));
+                let given = if matches!(method.as_str(), "max" | "min") { given } else {
+                    given.and_then(|t| match t { Ty::Ref(_, t) => Some(*t), _ => None })
+                };
+                let agrees = given.is_none_or(|t| match of {
+                    // (`impl PartialEq<&B> for &A`, but `impl Ord for &A`)
+                    Ty::Ref(..) if tr != "Ord" => matches!(t, Ty::Ref(..)),
+                    Ty::Ref(..) | Ty::Box(_) => t == of || matches!(t, Ty::Never),
+                    _ => true,
+                });
+                if !agrees {
+                    let (of, given) = (self.prog.tn(of), given.map(|t| self.prog.tn(t)).unwrap_or_default());
+                    return Some(err(msp.at, if tr == "PartialEq" && of.starts_with('&') {
+                        format!("can't compare `{of}` with `{given}` (E0277)")
+                    } else {
+                        format!("mismatched types: expected `{of}`, found `{given}`")
+                    }));
+                }
+                // (the larger of two references, `a.max(&3)` of an `a: &i32`)
+                if matches!(method.as_str(), "max" | "min") && of == rt && matches!(of, Ty::Ref(..)) && self.prog.index.contains_key("__exr_max") {
+                    let f = if method == "max" { "__exr_max" } else { "__exr_min" };
+                    let call = self.keep_expr(Expr::Call(Box::new(path_expr(f)), vec![(**recv).clone(), other.clone()]));
+                    return Some(self.expr(call, expected));
+                }
+                matches!(method.as_str(), "eq" | "ne" | "lt" | "le" | "gt" | "ge").then(|| self.cmp_method_as_op(recv, method, other))
+            }
+            _ => None,
+        }
+    }
+
     fn method_call_inner(&mut self, e: &Expr, expected: Option<Ty>) -> R<V> {
         let Expr::MethodCall(recv, method, gargs, margs, msp) = e else { unreachable!() };
         let _blanket_call = if self.user_code && self.explicit_trait.is_none()
@@ -3609,19 +3686,43 @@ impl Cx<'_> {
                 Some(self.prog.trait_import_position(line, col.saturating_sub(1)))
             })
         {
-            self.check_unsafe_call(id, msp.at)?;
-            let mut t = rt;
-            for _ in 0..derefs {
-                let Ty::Ref(m, inner) = t else { break };
-                if !m && borrow == Some(true) {
-                    return err(msp.at, "cannot borrow data in a shared reference as mutable (E0596)");
+            return self.own_picked_call(recv, rt, (id, derefs, borrow), gargs, margs, expected, msp);
+        }
+        // (a type of the program's beside std's trait of the name: rustc's probe chooses, of the traits in scope, as the
+        // type inference's)
+        if self.user_code && self.explicit_trait.is_none() && msp.at.line != 0 && self.prog.own_call_name(method)
+            && !matches!(self.gen_ty(recv, 0).map(|t| self.strip_refs(t)), Some(Ty::Param(_)))
+            && let Some(rt) = self.peek(recv).filter(|&t| self.env.params.is_empty() || !self.prog.has_base_args(t))
+            && let Some(found) = self.prog.own_call_probe(rt, method, Some(self.root), || {
+                let (line, col) = self.origin.scope_pos(msp.at);
+                Some(self.prog.trait_import_position(line, col.saturating_sub(1)))
+            })
+        {
+            match found {
+                // (a name whose calls the lowering takes before the lookup)
+                crate::program::OwnCall::Own(id, derefs, autoref) if matches!(
+                    method.as_str(), "into_iter" | "write" | "write_str" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" | "partial_cmp"
+                ) => return self.own_picked_call(recv, rt, (id, derefs, autoref), gargs, margs, expected, msp),
+                crate::program::OwnCall::Own(id, ..) => {
+                    // (the lookup's own way to the receiver and its borrows, with the method given)
+                    let tr = self.prog.sigs[id as usize].impl_trait.as_deref().or(self.prog.sigs[id as usize].trait_of.as_deref()).unwrap_or_default().to_string();
+                    let named = self.explicit_trait.replace((method.clone(), tr));
+                    let picked = self.probe_pick.replace((&**recv as *const Expr as usize, id));
+                    let result = self.method_call_inner(e, expected);
+                    (self.explicit_trait, self.probe_pick) = (named, picked);
+                    return result;
                 }
-                t = *inner;
+                crate::program::OwnCall::Std(tr, of) => {
+                    if let Some(result) = self.std_picked_call(e, rt, (tr, of), expected) {
+                        return result;
+                    }
+                    self.explicit_trait = Some((method.clone(), tr.to_string()));
+                }
+                crate::program::OwnCall::Ambiguous => return err(msp.at, "multiple applicable items in scope (E0034)"),
+                crate::program::OwnCall::Missing => {
+                    return err(msp.at, format!("no method named `{method}` found for `{}` in the current scope (E0599)", self.prog.tn(self.strip_refs(rt))));
+                }
             }
-            if derefs != 0 && borrow.is_none() && !self.prog.implements(t, "Copy") && !self.has_structured_bound("Copy", t, &[]) {
-                return err(msp.at, format!("cannot move out of borrowed content of type `{}` (E0507)", self.prog.tn(t)));
-            }
-            return self.ref_impl_call(recv, id, derefs, borrow, gargs, margs, expected, msp);
         }
         // (a method of an impl for a reference of two levels or more, `x.foo()` of `x: &&&Foo` with `impl Tr for &&&Foo`
         // beside Foo's own `fn foo(self)`: rustc's probe takes the step whose self type the receiver is first
@@ -5893,9 +5994,12 @@ impl Cx<'_> {
         // itself is the receiver, as rustc's probe matches `&mut self` with it)
         // (not where Program::prim_probe found the number's own method first, #360)
         // (nor a blanket impl's for callables only, of a number or a `&str`: `path.into()` of a `&Path` beside nom's
-        // `Parser::into` is std's Into)
+        // `Parser::into` is std's Into, nor where the call is std's trait's: `1.cmp(&2)` where the program's is not in scope)
+        let of_std = self.user_code && self.explicit_trait.as_ref().is_some_and(|(m, tr)| m == method && self.prog.std_path_beside_namesake(tr, m));
         if let Some(&bid) = self.prog.blanket_method(method).as_ref()
-            .filter(|&&bid| !prim_own && !self.peek(recv).is_some_and(|t| self.prog.callable_blanket_misses(t, bid)))
+            .filter(|&&bid| !prim_own && !of_std && !self.peek(recv).is_some_and(|t| {
+                self.prog.callable_blanket_misses(t, bid) || self.user_code && self.prog.blanket_beside_std_misses(t, bid, method)
+            }))
         {
             let pt = self.peek(recv).or_else(|| {
                 let sig = &self.prog.sigs[self.fn_item(strip_paren(recv))? as usize];
@@ -6760,6 +6864,20 @@ impl Cx<'_> {
             {
                 return Err(self.at(msp.at, m));
             }
+            // (two references, std's `impl<A: Ord> Ord for &A` and for `&mut A`: the method is at the receiver's own step)
+            if gargs.is_empty() && !user_trait_method(self, method)
+                && self.explicit_trait.as_ref().is_none_or(|(m, tr)| m == method && tr == "Ord" && !self.prog.user_traits.contains("Ord"))
+                && self.peek(recv).is_some_and(|t| self.prog.ref_max_is_ord(t, method))
+            {
+                // (`v[..1].min(w)` and `(*v).min(w)` of a `v: &[i32]` are of the slice itself, whose reference was put here:
+                // one that is written is in parentheses)
+                if matches!(recv, Expr::Ref(..)) && let Some(Ty::Ref(_, unsized_ty @ (Ty::Str | Ty::Slice(_)))) = self.peek(recv) {
+                    return Err(self.at(msp.at, format!("the size for values of type `{}` cannot be known at compilation time (E0277)", self.prog.tn(*unsized_ty))));
+                }
+                let f = if method == "max" { "__exr_max" } else { "__exr_min" };
+                let e = self.keep_expr(Expr::Call(Box::new(path_expr(f)), vec![recv.clone(), margs[0].clone()]));
+                return self.expr(e, expected);
+            }
             if let Some(Ty::Struct(sid)) = self.peek(recv) {
                 // (a type parameter's whose bounds surely do not give it, `a.max(b)` with `T: PartialOrd`, in a
                 // placeholder instance whose environment is its bounds: rustc's E0599, as of the other methods)
@@ -6769,7 +6887,10 @@ impl Cx<'_> {
                     let tn = self.prog.tn(Ty::Struct(sid));
                     return Err(self.at(msp.at, format!("no method named `{method}` found for type parameter `{tn}` in the current scope {}", super::RIGID_METHOD_BOUND)));
                 }
-                if !own_method(self, sid) && self.prog.self_default_method(sid, method).is_none()
+                // (Ord's by the call's name of it or by the probe, whatever other method of the name the type has)
+                let named = self.user_code && self.explicit_trait.as_ref().is_some_and(|(m, tr)| m == method && tr == "Ord")
+                    && !self.prog.user_traits.contains("Ord");
+                if (named || !own_method(self, sid) && self.prog.self_default_method(sid, method).is_none())
                     && !self.deref_lacks_cmp(Ty::Struct(sid), method, "Ord")
                 {
                     // (E0599: one that surely lacks Ord, `Reverse(1.5).max(r)` or `S(1).max(S(2))` of an S with
@@ -8035,6 +8156,11 @@ impl Cx<'_> {
                 _ if through_ref => wrap,
                 _ => None,
             };
+            if let Some((_, id)) = self.probe_pick.filter(|&(of, id)| of == recv as *const Expr as usize && self.self_fits(id, Ty::Struct(sid))) {
+                self.probe_pick = None;
+                self.keep_overload.set(Some(id));
+                break (a, o, sid, id);
+            }
             // A bound's method must accept the receiver at this step, including any required pin.
             if let Some(id) = self.placeholder_method_probe(sid, &name, recv_ref).filter(|&id| fits_pin(id, sid)) {
                 break (a, o, sid, id);

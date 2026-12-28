@@ -1,0 +1,381 @@
+-- add_assign_htm0
+9
+-- add_assign_htm2
+9
+-- add_assign_htm3
+9
+-- add_assign_htr3
+9
+-- add_htm0
+9
+-- add_htm2
+9
+-- add_htr0
+9
+-- add_htr1
+9
+-- add_htr2
+9
+-- add_htr3
+9
+-- add_htr5
+9
+-- add_htv0
+9
+-- add_htv1
+9
+-- add_htv2
+9
+-- borrow_htr0
+9
+-- borrow_htr1
+9
+-- borrow_htr2
+9
+-- borrow_htr3
+9
+-- borrow_htr4
+10
+-- deref_htr0
+9
+-- deref_htr1
+9
+-- deref_htr2
+9
+-- deref_htr3
+9
+-- deref_htr4
+10
+-- hash_him0
+9
+-- hash_him2
+9
+-- hash_htm0
+9
+-- hash_htm2
+9
+-- hash_htr0
+9
+-- hash_htr1
+9
+-- hash_htr2
+9
+-- hash_htr3
+9
+-- hash_htr4
+10
+-- hash_htr5
+9
+-- index_him0
+9
+-- index_him2
+9
+-- index_htm0
+9
+-- index_htm2
+9
+-- index_htr0
+9
+-- index_htr1
+9
+-- index_htr2
+9
+-- index_htr3
+9
+-- index_htr4
+10
+-- index_htr5
+9
+-- into_iter_htr4
+10
+-- lt_him1
+false
+-- lt_htm1
+false
+-- ne_him1
+true
+-- ne_htm1
+true
+-- neg_htm0
+9
+-- neg_htm2
+9
+-- neg_htr0
+9
+-- neg_htr1
+9
+-- neg_htr2
+9
+-- neg_htr3
+9
+-- neg_htr5
+9
+-- neg_htv0
+9
+-- neg_htv1
+9
+-- neg_htv2
+9
+-- read_hir3
+9
+-- read_htm0
+9
+-- read_htm2
+9
+-- read_htm3
+9
+-- read_htr3
+9
+-- to_string_him1
+d
+-- to_string_htm1
+d
+-- write_hir3
+9
+-- write_htm0
+9
+-- write_htm2
+9
+-- write_htm3
+9
+-- write_htr3
+9
+-- write_str_hir3
+9
+-- write_str_htm0
+9
+-- write_str_htm2
+9
+-- write_str_htm3
+9
+-- write_str_htr3
+9
+-- add_no_met_imp_w
+9
+-- add_std_met_imp_w
+9
+-- as_ref_no_met_def_r
+9
+-- as_ref_no_met_imp_w
+9
+-- as_ref_std_un_def_w
+1
+-- borrow_no_met_def_r
+9
+-- borrow_no_met_imp_w
+9
+-- borrow_std_met_def_r
+9
+-- borrow_std_met_imp_w
+9
+-- clone_no_met_def_r
+9
+-- clone_no_met_imp_w
+9
+-- clone_std_un_def_w
+W1
+-- cmp_no_met_def_r
+9
+-- cmp_no_met_imp_w
+9
+-- cmp_std_un_def_w
+Less
+-- deref_no_met_def_r
+9
+-- deref_no_met_imp_w
+9
+-- deref_std_met_def_r
+9
+-- deref_std_met_imp_w
+9
+-- eq_no_met_def_r
+9
+-- eq_no_met_imp_w
+9
+-- eq_std_un_def_w
+false
+-- index_no_met_def_r
+9
+-- index_no_met_imp_w
+9
+-- index_std_met_def_r
+9
+-- index_std_met_imp_w
+9
+-- into_iter_no_met_imp_w
+9
+-- into_iter_std_un_def_w
+IntoIter([])
+-- lt_no_met_def_r
+9
+-- lt_no_met_imp_w
+9
+-- lt_std_un_def_w
+true
+-- max_no_met_imp_w
+9
+-- max_std_un_def_w
+W2
+-- ne_no_met_def_r
+9
+-- ne_no_met_imp_w
+9
+-- ne_std_un_def_w
+true
+-- neg_no_met_imp_w
+9
+-- neg_std_met_imp_w
+9
+-- next_no_met_def_r
+9
+-- next_no_met_imp_w
+9
+-- next_std_un_def_w
+Some(1)
+-- partial_cmp_no_met_def_r
+9
+-- partial_cmp_no_met_imp_w
+9
+-- partial_cmp_std_un_def_w
+Some(Less)
+-- to_owned_no_met_def_r
+9
+-- to_owned_no_met_imp_w
+9
+-- to_owned_std_un_def_w
+W1
+-- to_string_no_met_def_r
+9
+-- to_string_no_met_imp_w
+9
+-- to_string_std_un_def_w
+"d"
+-- b1
+2 [1, 2, 2]
+[1, 2, 2, 3, 4]
+-- b2
+[1, 2, 3, 4]
+-- b3
+5 2
+4
+-- b4
+Some(4)
+7
+-- b5
+2 3 abcdxyz
+-- b6
+3
+6
+1
+9
+-- c1
+3
+-- c2
+9
+4
+-- c3
+5
+7
+7
+-- c4
+15
+6
+-- c5
+100 -2
+3 2
+-- g1
+P(2, 3)
+P(5, 6)
+P(4, 5)
+-- g2
+P(2, 3)
+P(5, 6)
+P(4, 5)
+P(10, 11)
+-- p1
+W(1) W(1)
+9
+8
+-- p2
+W(4)
+Greater
+9
+8
+-- p3
+2
+2
+-- p4
+1
+7
+3 4
+-- p5
+1
+3
+-- p7
+5
+-- s1
+12
+W(6)
+W(4)
+-- s2
+W(6)
+15
+-- s3
+W(9)
+11
+-- s4
+6 15 27
+-- s5
+6 15 5 15
+-- s6
+6
+-- s7
+6
+15
+-- j2
+V(3)
+V(3)
+-- j4
+9
+-- j5
+Less
+Less
+"b"
+Some(1)
+"a"
+7
+9
+8
+Some(3)
+Greater
+-- j6
+9
+-- clone_0
+"b"
+-- eq_0
+true
+-- into_0
+"b"
+-- max_3
+Some(1)
+-- max_3m
+Some(1)
+-- max_4
+"a"
+-- partial_cmp_0
+Some(Equal)
+-- to_owned_0
+"b"
+-- to_owned_1
+1
+-- to_owned_3
+Some(1)
+-- to_owned_3m
+Some(1)
+-- to_string_0
+"b"
+"b"
+1
+"c"
+5
+1

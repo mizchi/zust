@@ -1245,6 +1245,7 @@ impl<'p> Cx<'p> {
             closure_ix: Default::default(),
             explicit_traits: HashMap::default(),
             explicit_trait: None,
+            probe_pick: None,
             keep_overload: std::cell::Cell::new(None),
             fn_value_bound: None,
             closure_hint: None,
@@ -3113,6 +3114,9 @@ pub struct Cx<'p> {
     pub explicit_traits: HashMap<usize, String>,
     /// while a method call that named its trait is being resolved: (the method, the trait)
     pub explicit_trait: Option<(String, String)>,
+    /// the method Program::own_call_probe found for the call being lowered, by its receiver's address: the lookup's, once
+    /// it is at the method's type
+    pub probe_pick: Option<(usize, u32)>,
     /// an overload already chosen (`X::__ref_eq#1`, PartialEq's among a reference's `eq`s): pick_overload keeps it once
     pub keep_overload: std::cell::Cell<Option<u32>>,
     /// The input and result types a closure-trait bound gives the argument being lowered (`F: FnMut(String) -> P` of

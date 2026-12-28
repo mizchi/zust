@@ -1091,6 +1091,14 @@ impl Analysis {
                 h.add(&("BorrowMut", bounds, mask));
             }
         }
+        if !self.prog.std_trait_scopes.is_empty() {
+            h.add(&self.prog.std_trait_scope_names);
+            for (lo, hi, mask) in &self.prog.std_trait_scopes {
+                if let Some(bounds) = relative(*lo, *hi) {
+                    h.add(&("std traits", bounds, mask));
+                }
+            }
+        }
         self.prog.io_scope_key(Some((line_base, first, last)), &mut h);
         h.finish()
     }
@@ -6296,6 +6304,20 @@ impl Session {
                 }
             }
         }
+        // (and std's traits that its prelude does not have, where the program calls by the name a method that one of its
+        // types has beside such a trait's (Program::own_call_probe): `w.add(1)` is Add's only where Add is imported)
+        let beside = prog.std_traits_beside_namesakes(&src[..user_end]);
+        if !beside.is_empty() {
+            let names: Vec<&str> = beside.iter().map(|(tr, _)| tr.as_str()).collect();
+            let shared = names.iter().take(63).enumerate().fold(0, |mask, (i, name)| mask | u64::from(prog.std_trait_name_shared(name)) << i);
+            prog.std_trait_scopes = lexer::std_trait_scopes(src0, src0_toks.as_deref(), &names, shared);
+            prog.std_trait_scope_names = beside;
+            prog.trait_import_hoists.clone_from(&marks);
+            prog.trait_import_item_cols.clone_from(&item_cols);
+            if prog.item_lines.is_empty() {
+                prog.item_lines = items.iter().map(|it| it.line as u32).collect();
+            }
+        }
         // Auto traits on Self constrain implementors. Bounds on trait parameters do not. (Before the well-formedness
         // check of the signatures: `F: Tr` of a `trait Tr: Send` is `F: Send`)
         if !prog.tdb.user.is_empty() {
@@ -7602,7 +7624,7 @@ impl Session {
         });
         let imported_try_into = legacy_try_into && prog.use_names.contains("TryInto");
         let trait_import_scope_key = (has_no_implicit_prelude || !prog.trait_import_scopes.is_empty() || !prog.borrow_mut_scopes.is_empty()
-            || !prog.borrow_scopes.is_empty()
+            || !prog.borrow_scopes.is_empty() || !prog.std_trait_scopes.is_empty()
             || !prog.any_import_scopes.is_empty() || !prog.borrow_name_scopes.is_empty() || deferred_trait_import_key.is_some() || scoped_io_methods
             || blanket_check_key.is_some() || imported_try_into).then(|| {
             let mut hash = KeyHasher::new();
@@ -7619,6 +7641,10 @@ impl Session {
             }
             if !prog.borrow_name_scopes.is_empty() {
                 hash.add(&prog.borrow_name_scopes);
+            }
+            if !prog.std_trait_scopes.is_empty() {
+                hash.add(&prog.std_trait_scope_names);
+                hash.add(&prog.std_trait_scopes);
             }
             if let Some(deferred_key) = deferred_trait_import_key {
                 hash.add(&deferred_key);
@@ -23042,38 +23068,39 @@ fn unresolved_import(src: &str, split: &str, items: &[SrcItem], deps: &[String],
             continue;
         }
         let pat = format!("mod {m} {{");
-        let Some(at) = src.match_indices(pat.as_str()).map(|(i, _)| i).find(|&i| i == 0 || !is_id(b[i - 1])) else { continue };
-        let open = at + pat.len();
-        let mut depth = 1;
-        let mut end = None;
-        for (k, c) in src[open..].char_indices() {
-            match c {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(open + k);
-                        break;
+        let body_from = |open: usize| {
+            let mut depth = 1;
+            for (k, c) in src[open..].char_indices() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(&src[open..open + k]);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
-        }
-        let Some(end) = end else { continue };
-        let body = &src[open..end];
+            None
+        };
+        // (each module of the name: `mod a { mod m { .. } }` and `mod b { mod m { pub struct W; } use m::W; }`)
+        let bodies: Option<Vec<&str>> = src.match_indices(pat.as_str()).filter(|&(i, _)| i == 0 || !is_id(b[i - 1]))
+            .map(|(i, _)| body_from(i + pat.len())).collect();
+        let Some(bodies) = bodies.filter(|all| !all.is_empty()) else { continue };
         // (defined there, or brought in by a `use` of it, or written by a macro / glob)
-        let bb = body.as_bytes();
-        let named = |name: &str| {
+        let named = |name: &str| bodies.iter().any(|body| {
+            let bb = body.as_bytes();
             ["mod", "struct", "enum", "trait", "fn", "type", "const", "static", "union", "as", "macro_rules!"].iter().any(|kw| {
                 let p = format!("{kw} {name}");
                 body.match_indices(p.as_str()).any(|(i, _)| (i == 0 || !is_id(bb[i - 1])) && bb.get(i + p.len()).is_none_or(|&c| !is_id(c)))
             }) || [format!("::{name};"), format!("::{name},"), format!("::{name} "), format!("{{{name}"), format!(" {name},"), format!(" {name}}}")].iter().any(|p| body.contains(p.as_str()))
-        };
+        });
         // Prepared text may prefix a name that shadows a prelude item. First
         // look for the literal name so user identifiers can use that prefix.
         let original = crate::prelude::unrenamed(&f);
         let named = named(&f) || original != f && named(original)
-            || body.contains('*') || body.contains('$') || body.contains("include!");
+            || bodies.iter().any(|body| body.contains('*') || body.contains('$') || body.contains("include!"));
         if !named {
             let col = src.lines().nth(line.saturating_sub(1)).and_then(|row| {
                 let toks = crate::lexer::tokenize(row.as_bytes());
@@ -24718,7 +24745,9 @@ impl Session {
         let scalar_scopes = a.prog.has_scoped_scalar_methods();
         let io_scopes = a.prog.has_scoped_io_methods();
         let blanket_scopes = a.prog.has_scoped_blanket_methods();
-        let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty() || !a.prog.borrow_scopes.is_empty();
+        let std_trait_scopes = !a.prog.std_trait_scopes.is_empty();
+        let borrow_scopes = !a.prog.borrow_mut_scopes.is_empty() || !a.prog.borrow_name_scopes.is_empty() || !a.prog.borrow_scopes.is_empty()
+            || std_trait_scopes;
         let hash_lexical_imports = |item: usize, h: &mut KeyHasher| {
             if !a.prog.fmt_write_scopes.is_empty() && item < pf
                 && may_write_macro(&a.src[a.items[item].start..a.items[item].end])
@@ -24757,6 +24786,7 @@ impl Session {
                         && a.prog.reexported_trait_methods.values().flatten().any(|method| source.contains(method.as_str()))
                     || io_scopes && a.prog.may_call_scoped_io_method(source)
                     || borrow_scopes && source.contains("borrow")
+                    || std_trait_scopes && a.prog.may_call_std_trait_method(source)
                     || !a.prog.any_import_scopes.is_empty() && source.contains("type_id")
                 {
                     match a.item_trait_scope_key(item) {

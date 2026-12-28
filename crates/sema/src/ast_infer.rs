@@ -11202,6 +11202,57 @@ impl Inf<'_> {
                 return result;
             }
         }
+        // (a type of the program's beside std's trait of the name: rustc's probe chooses, of the traits in scope)
+        if self.user && named.is_none() && at.line != 0 && self.prog.own_call_name(n) && !of_param(self) {
+            let receiver = self.expr(recv);
+            self.pre_recv = Some((recv as *const Expr as usize, receiver));
+            if let Some(ty) = self.resolve(receiver).filter(|&ty| self.env.params.is_empty() || !self.prog.has_base_args(ty)) {
+                let found = self.prog.own_call_probe(ty, n, self.body_root(), || {
+                    let (line_base, first_col) = self.source_origin?;
+                    let col = at.col + if at.line == 1 { first_col } else { 0 };
+                    Some(self.prog.trait_import_position(line_base + at.line, col))
+                });
+                match found {
+                    Some(crate::program::OwnCall::Own(id, derefs, autoref)) => {
+                        if let Some(result) = self.apply_pick(ty, id, derefs, autoref, tf, args, expected) {
+                            return result;
+                        }
+                    }
+                    // (std's `impl<T: Clone> ToOwned for T`: a clone)
+                    Some(crate::program::OwnCall::Std("ToOwned", of)) if args.is_empty() && tf.is_empty() && !matches!(of, Ty::Str | Ty::Slice(_)) => {
+                        self.named_trait = Some(("clone".to_string(), "Clone".to_string()));
+                        return self.method_call(recv, "clone", tf, args, at);
+                    }
+                    // (the larger of two references: std's `impl<A: Ord> Ord for &A`)
+                    Some(crate::program::OwnCall::Std("Ord", of)) if matches!(n, "max" | "min") && tf.is_empty()
+                        && of == ty && matches!(ty, Ty::Ref(..)) && let [other] = args =>
+                    {
+                        self.pre_recv = None;
+                        let given = self.expr(other);
+                        self.unify(given, receiver);
+                        return receiver;
+                    }
+                    Some(crate::program::OwnCall::Std(tr, _)) => {
+                        self.named_trait = Some((n.to_string(), tr.to_string()));
+                        return self.method_call(recv, n, tf, args, at);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // (the larger of two references, `a.max(b)` of an `a: &W`: std's `impl<A: Ord> Ord for &A`, at the receiver's
+        // own step)
+        if matches!(n, "max" | "min") && tf.is_empty() && let [other] = args
+            && named.as_deref().is_none_or(|tr| tr == "Ord")
+        {
+            let receiver = self.expr(recv);
+            if self.ref_is_ord(receiver, n) && self.prog.user_trait_methods(n).is_empty() {
+                let given = self.expr(other);
+                self.unify(given, receiver);
+                return receiver;
+            }
+            self.pre_recv = Some((recv as *const Expr as usize, receiver));
+        }
         if self.user && named.is_none() && self.prog.has_scoped_scalar_method(n) && !of_param(self)
             && let Some((line_base, first_col)) = self.source_origin
             && at.line != 0
@@ -11454,7 +11505,7 @@ impl Inf<'_> {
         let mut st = t;
         for _ in 0..derefs {
             st = match st {
-                Ty::Ref(_, i) => *i,
+                Ty::Ref(_, i) | Ty::Box(i) => *i,
                 _ => return None,
             };
         }
@@ -12800,7 +12851,9 @@ impl Inf<'_> {
                 Some(Shape::Adt(b, _, _)) => Some(b),
                 _ => None,
             };
-            if let Some(id) = sid.and_then(|s| self.prog.self_method(s, n)) {
+            // (not the type's own `try_into` where the call names std's TryInto)
+            let of_std = named_trait.is_some_and(|tr| self.prog.std_path_beside_namesake(tr, n));
+            if let Some(id) = sid.and_then(|s| self.prog.self_method(s, n)).filter(|&id| !of_std || self.prog.may_be_std_method(id, n)) {
                 // (a method of the program's own type that has a scalar method's name (`checked_add`): its overloads too,
                 // as below)
                 let id = self.pick_inherent_overload(id, rv).map(|id| self.pick_by_trait_args(id, &avs, 1));
@@ -14496,6 +14549,30 @@ impl Inf<'_> {
             return "split_chars";
         }
         "split_str"
+    }
+
+    /// Whether r is a reference to a type that is Ord by an impl and has no other method n: a struct, an enum, a tuple,
+    /// a std collection, a slice or an array. Not one to a number, whose own method the calls of a float are
+    fn ref_is_ord(&mut self, r: u32, n: &str) -> bool {
+        let root = self.find(r);
+        match self.shape[root as usize] {
+            Some(Shape::Ref(..) | Shape::Known(Ty::Ref(..))) => {}
+            _ => return false,
+        }
+        if let Some(t) = self.resolve(r) {
+            return self.prog.ref_max_is_ord(t, n);
+        }
+        // (an argument of the type is open: `&Some(1)`)
+        let mut inner = root;
+        while let Some(Shape::Ref(_, i) | Shape::Bx(i)) = self.shape[inner as usize] { inner = self.find(i); }
+        match self.shape[inner as usize] {
+            Some(Shape::Adt(base, ..)) => {
+                self.prog.self_method(base, n).is_none_or(|id| !self.prog.is_user_fn(id))
+                    && (self.prog.is_tuple(base) || self.prog.derived.get(&base).is_some_and(|d| d.iter().any(|t| t == "Ord"))
+                        || self.prog.impls.contains(&(base, "Ord".to_string())))
+            }
+            _ => false,
+        }
     }
 
     /// 整数 / &str / 生ポインタの組み込みメソッドの型

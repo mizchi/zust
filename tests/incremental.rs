@@ -360,6 +360,41 @@ fn main() { println!("{}", selected::result()); }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Whether a module imports std's trait decides which method a call in it is of, with no other change to the module
+#[test]
+fn std_trait_import_invalidates_cached_calls() {
+    let dir = std::env::temp_dir().join(format!("zust_std_trait_import_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = r#"
+mod w {
+    pub struct W;
+    impl std::ops::Add<i32> for W { type Output = i32; fn add(self, o: i32) -> i32 { o } }
+    impl W { pub fn add(&self, o: i32) -> i32 { o + 10 } }
+}
+mod selected {
+    use IMPORT;
+
+    pub fn result() -> i32 { super::w::W.add(1) }
+}
+fn main() { println!("{}", selected::result()); }
+"#;
+    for opt in [false, true] {
+        let out = dir.join(if opt { "optimized" } else { "debug" });
+        let cache = out.with_extension("cache");
+        let run = |name: &str| {
+            let mut session = Session::new(Options { opt, jobs: 1, ..Default::default() });
+            session.load_cache(&cache);
+            session.build(&source.replace("IMPORT", name), &out).unwrap();
+            session.save_cache(&cache).unwrap();
+            std::process::Command::new(&out).output().unwrap().stdout
+        };
+        assert_eq!(run("std::ops::Add as _"), b"1\n");
+        assert_eq!(run("std::ops::Sub as _"), b"11\n");
+        assert_eq!(run("std::ops::Add as _"), b"1\n");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn hoisted_impl_reuses_moved_scopes_but_not_a_changed_import() {
     let dir = std::env::temp_dir().join(format!("zust_hoisted_trait_{}", std::process::id()));

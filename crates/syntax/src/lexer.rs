@@ -8945,9 +8945,113 @@ pub fn borrow_name_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>) -> V
     trait_place_positions(src, tokens, places)
 }
 
+/// The std modules each of std's traits that its prelude does not have, and whose methods a program's type may have
+/// another of the name beside, is in (std_trait_scopes). `__FWr` is std::fmt::Write, `Write` std::io's
+const STD_TRAIT_MODULES: [(&[u8], &[&str]); 9] = [
+    (b"ops", &["Add", "Sub", "Mul", "Div", "Rem", "BitAnd", "BitOr", "BitXor", "Shl", "Shr", "Neg", "Not", "AddAssign", "SubAssign",
+        "MulAssign", "DivAssign", "RemAssign", "BitAndAssign", "BitOrAssign", "BitXorAssign", "ShlAssign", "ShrAssign",
+        "Deref", "DerefMut", "Index", "IndexMut"]),
+    (b"borrow", &["Borrow", "BorrowMut"]),
+    (b"hash", &["Hash"]),
+    (b"io", &["Read", "Write"]),
+    (b"fmt", &["__FWr"]),
+    (b"future", &["Future"]),
+    (b"error", &["Error"]),
+    (b"str", &["FromStr"]),
+    (b"iter", &["Sum", "Product"]),
+];
+
+/// The bit of std_trait_scopes' masks of a scope with a glob import that may bring any trait
+pub const ANY_TRAIT_IMPORT: u64 = 1 << 63;
+
+/// A scope and the bits of the traits imported in it (std_trait_scopes)
+pub type StdTraitScope = ((u32, u32), (u32, u32), u64);
+
+/// The scopes that std's traits of the given names (63 at most, a bit each: STD_TRAIT_MODULES' names) are imported
+/// in: by the trait's name wherever its path leads (`use crate::ops::Add;` of a re-export), by a glob of its module of
+/// std's or of std::io's prelude, by a module's `use super::*;` of what its parent imports. ANY_TRAIT_IMPORT of
+/// another glob that is not an enum's, and of what may as well bring a trait of the program's, for a name that one has
+/// too (shared, by the names' bits): only the trait's path from std is surely std's
+pub fn std_trait_scopes(src: &str, tokens: Option<&[(u8, usize, usize)]>, names: &[&str], shared: u64) -> Vec<StdTraitScope> {
+    let bit = |keep: &dyn Fn(&str) -> bool| names.iter().take(63).enumerate().fold(0u64, |mask, (i, name)| mask | u64::from(keep(name)) << i);
+    let own;
+    let tokens = match tokens {
+        Some(tokens) => tokens,
+        None => {
+            own = tokenize_shared(src.as_bytes());
+            &own
+        }
+    };
+    let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, lo, hi)| &src.as_bytes()[lo..hi]);
+    // (the names a `use .. as` gives a trait, which a `use` of the new name then imports)
+    let aliases: Vec<(&[u8], u64)> = (0..tokens.len()).filter(|&i| text(i) == b"as").filter_map(|i| {
+        let (name, alias) = (text(i.checked_sub(1)?), text(i + 1));
+        let mask = bit(&|n| n.as_bytes() == name || n == "__FWr" && name == b"Write");
+        (mask != 0 && alias != b"_").then_some((alias, mask))
+    }).collect();
+    let either = |mask: u64| if mask & shared == 0 { mask } else { mask & !shared | ANY_TRAIT_IMPORT };
+    trait_import_scopes_in::<u64, true>(src, Some(tokens), |path, binding| {
+        let Some(last) = path.last().map(Vec::as_slice) else { return 0 };
+        let std = matches!(path[0].as_slice(), b"std" | b"core" | b"alloc");
+        if binding == b"*" {
+            // (a glob over an enum brings its variants)
+            if last.first().is_some_and(u8::is_ascii_uppercase) {
+                return 0;
+            }
+            if !std {
+                return ANY_TRAIT_IMPORT;
+            }
+            let module = path.get(1).map_or(&b""[..], Vec::as_slice);
+            let of = STD_TRAIT_MODULES.iter().find(|(name, _)| *name == module).map_or(&[][..], |(_, traits)| *traits);
+            return either(bit(&|name| of.contains(&name)));
+        }
+        // (`fmt::Write` is not io's, nor `io::Write` fmt's; of another path either)
+        let module = path.len().checked_sub(2).map_or(&b""[..], |i| path[i].as_slice());
+        let direct = bit(&|name| match name {
+            "__FWr" => last == b"__FWr" || last == b"Write" && module != b"io",
+            "Write" => last == b"Write" && module != b"fmt",
+            name => name.as_bytes() == last,
+        });
+        let aliased = aliases.iter().filter(|(alias, _)| *alias == last).fold(0, |mask, (_, aliased)| mask | aliased);
+        (if std { direct } else { either(direct) }) | either(aliased)
+    })
+}
+
+#[test]
+fn std_trait_scopes_by_module() {
+    let at = |src: &str, line: u32| {
+        let scopes = std_trait_scopes(src, None, &["Add", "Write", "__FWr"], 0);
+        scopes.iter().rev().find(|(lo, hi, _)| *lo <= (line, 0) && (line, 0) < *hi).unwrap().2
+    };
+    let src = "use std::ops::Add;\nmod a {\n fn f() {}\n}\nmod b { use super::*;\n fn f() {}\n}\nfn g() { use std::io::prelude::*;\n f()\n}\n";
+    assert_eq!([1, 3, 6, 9].map(|line| at(src, line)), [1, 0, 1, 3]);
+    assert_eq!(at("use std::fmt::Write;\n", 1), 4);
+    assert_eq!(at("use fmt::Write as _;\n", 1), 4);
+    assert_eq!(at("use crate::Color::*;\n", 1), 0);
+    assert_eq!(at("use crate::prelude::*;\n", 1), ANY_TRAIT_IMPORT);
+    assert_eq!(at("use std::fmt::{self, *};\n", 1), 4);
+    assert_eq!(at("mod p { pub use std::ops::Add as Plus; }\nuse p::Plus;\n", 2), 1);
+    // (a name the program gives a trait of its own)
+    let shared = |src: &str| std_trait_scopes(src, None, &["Read", "Write"], 1)[0].2;
+    assert_eq!(shared("use std::io::{Read, Write};\n"), 3);
+    assert_eq!(shared("use dep::{Read, Write};\n"), 2 | ANY_TRAIT_IMPORT);
+    assert_eq!(shared("use std::io::prelude::*;\n"), 2 | ANY_TRAIT_IMPORT);
+    assert_eq!(shared("use dep::Read as _;\nuse std::io::Read;\n"), 1 | ANY_TRAIT_IMPORT);
+}
+
 fn trait_import_scopes(
     src: &str, tokens: Option<&[(u8, usize, usize)]>, mask: impl Fn(&[Vec<u8>], &[u8]) -> u8,
 ) -> Vec<UseScope> {
+    trait_import_scopes_in::<u8, false>(src, tokens, mask)
+}
+
+/// trait_import_scopes, with SUPER a module's `use super::*;` as what the module around it imports, not by mask
+fn trait_import_scopes_in<M, const SUPER: bool>(
+    src: &str, tokens: Option<&[(u8, usize, usize)]>, mask: impl Fn(&[Vec<u8>], &[u8]) -> M,
+) -> Vec<((u32, u32), (u32, u32), M)>
+where
+    M: Copy + Default + PartialEq + std::ops::BitOr<Output = M> + std::ops::BitAnd<Output = M> + std::ops::Not<Output = M>,
+{
     let bytes = src.as_bytes();
     let own;
     let tokens = match tokens {
@@ -8960,9 +9064,11 @@ fn trait_import_scopes(
     let text = |i: usize| tokens.get(i).map_or(&b""[..], |&(_, lo, hi)| &bytes[lo..hi]);
     // Most blocks inherit all imports. Defer line and column work
     // until we know which scopes a caller will actually look up.
-    let mut scopes = vec![(0usize, src.len(), 0u8)];
+    let mut scopes = vec![(0usize, src.len(), M::default())];
     let mut parents = vec![None];
     let mut stack = vec![0usize];
+    // (the scopes with a `use super::*;`, each with the scope of the module around its own)
+    let mut supers: Vec<(usize, usize)> = vec![];
     let mut i = 0;
     while i < tokens.len() {
         match text(i) {
@@ -8970,7 +9076,7 @@ fn trait_import_scopes(
                 let module = i >= 2 && text(i - 2) == b"mod";
                 parents.push(if module { None } else { stack.last().copied() });
                 stack.push(scopes.len());
-                scopes.push((tokens[i].1, src.len(), 0));
+                scopes.push((tokens[i].1, src.len(), M::default()));
             }
             b"}" if stack.len() > 1 => {
                 let scope = stack.pop().unwrap();
@@ -8982,7 +9088,13 @@ fn trait_import_scopes(
                 let mut imports = vec![];
                 use_walk(tokens, bytes, i + 1, end, vec![], &mut imports);
                 for (path, binding) in imports {
-                    scopes[scope].2 |= mask(&path, &binding);
+                    if SUPER && binding == b"*" && matches!(path.as_slice(), [root] if root == b"super") {
+                        let mut modules = stack.iter().rev().copied().filter(|&scope| parents[scope].is_none());
+                        let _ = modules.next();
+                        supers.extend(modules.next().map(|outer| (scope, outer)));
+                        continue;
+                    }
+                    scopes[scope].2 = scopes[scope].2 | mask(&path, &binding);
                 }
                 i = end;
             }
@@ -8990,15 +9102,20 @@ fn trait_import_scopes(
         }
         i += 1;
     }
+    // (a scope is after those around it, so the module's own mask is whole here)
+    supers.sort_unstable();
+    for (scope, outer) in supers {
+        scopes[scope].2 = scopes[scope].2 | scopes[outer].2;
+    }
     let mut offsets = vec![];
     let mut masks = vec![];
     for (i, parent) in parents.into_iter().enumerate() {
-        let inherited = parent.map_or(0, |parent| scopes[parent].2);
-        if parent.is_none() || scopes[i].2 & !inherited != 0 {
+        let inherited = parent.map_or(M::default(), |parent| scopes[parent].2);
+        if parent.is_none() || scopes[i].2 & !inherited != M::default() {
             offsets.extend([scopes[i].0, scopes[i].1]);
             masks.push(scopes[i].2 | inherited);
         }
-        scopes[i].2 |= inherited;
+        scopes[i].2 = scopes[i].2 | inherited;
     }
     let positions = offset_positions(src, &offsets);
     masks.into_iter().enumerate().map(|(i, mask)| {
