@@ -28222,6 +28222,8 @@ fn the_items_of_a_fn_body_are_checked_where_they_are_written() {
         ("mod m {\n    pub fn f() {\n        fn g(n: u8) -> u8 { n }\n        g();\n    }\n}\nfn main() { m::f(); }\n", 4, 9, "takes 1 argument"),
         ("struct Ω(u8);\nimpl Ω { fn m() -> Ω { fn z() -> Ω { let a = Self(1); let b: u8 = true; a } z() } }\nfn main() { Ω::m(); }\n", 2, 67, "mismatched types"),
         ("fn main() { fn b() { let x: u8 = true; struct S; } b(); }\n", 1, 34, "mismatched types"),
+        ("struct R { Ω: u8 }\nfn main() {\n    const Ω: u8 = 1;\n    let r = R { Ω }; let y: u8 = true;\n}\n", 4, 34, "mismatched types"),
+        ("struct S(i32);\nimpl crate::\nS {\n    fn a() -> i32 { fn b() -> S { Self(1) } b().0 }\n}\nfn main() { S::a();\n    let y: u8 = true; }\n", 7, 17, "mismatched types"),
     ];
     for (source, line, column, message) in programs {
         let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);

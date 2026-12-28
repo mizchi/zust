@@ -34971,14 +34971,17 @@ impl RecState {
             }
             let fixes: Vec<(u32, u32, i32)> = colfix[lo..hi].iter().map(|&(l, c, cum)| (l - s.start, c, cum)).collect();
             seen.insert(s.root.clone());
+            // (the item's own column on its first line, moved too by the names before it there)
+            let from = s.col0;
+            s.col0 = crate::srcmap::written_col(&fixes, 0, from);
             let hit = self.fixed.get(&s.root).filter(|e| std::sync::Arc::ptr_eq(&e.0, &s.ents) && e.1 == fixes).map(|e| e.2.clone());
             s.ents = hit.unwrap_or_else(|| {
                 // (the combined source's column of an entry of the item's first line counts from the line's start;
                 // kept from the item's start, as TypeSeg's are)
                 let e: std::sync::Arc<Vec<(u32, u32, std::sync::Arc<str>)>> = std::sync::Arc::new(s.ents.iter().map(|(l, c, ty)| {
-                    let sh = if *l == 1 { s.col0 } else { 0 };
+                    let (sh, to) = if *l == 1 { (from, s.col0) } else { (0, 0) };
                     let line = (*l as i64 + s.off) as u32 - s.start;
-                    (*l, crate::srcmap::written_col(&fixes, line, c + sh).saturating_sub(sh), ty.clone())
+                    (*l, crate::srcmap::written_col(&fixes, line, c + sh).saturating_sub(to), ty.clone())
                 }).collect());
                 self.fixed.insert(s.root.clone(), (s.ents.clone(), fixes, e.clone()));
                 e

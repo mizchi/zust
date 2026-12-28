@@ -4639,16 +4639,19 @@ pub(crate) struct HoistColumns<'a> {
 }
 
 impl HoistColumns<'_> {
-    /// The edits (their start and end in old, and the new length less what its characters have past a byte each, in
-    /// order; none has a newline)
-    fn note(&mut self, old: &[u8], edits: &[(usize, usize, usize)]) {
+    /// The edits of old into new (their start and end in old, and the new length, in order; none has a newline)
+    fn note(&mut self, old: &[u8], new: &[u8], edits: &[(usize, usize, usize)]) {
         // (each line's edits: where each ends, in the old text's characters from the line's start, and how many more
         // characters it leaves)
         let mut lines: Vec<(u32, Vec<(u32, i32)>)> = vec![];
         let (mut line, mut scanned) = (1u32, 0usize);
         let (mut at, mut chars) = (0usize, 0u32);
         let count = |t: &[u8]| t.iter().filter(|&&c| c & 0xC0 != 0x80).count();
+        // (how much longer the edits so far have made the text)
+        let mut grown = 0isize;
         for &(a, b, n) in edits {
+            let start = a.wrapping_add_signed(grown);
+            grown += n as isize - (b - a) as isize;
             if let Some(last) = memchr::memrchr(b'\n', &old[scanned..a]) {
                 line += count_newlines(&old[scanned..=scanned + last]) as u32;
                 (at, chars) = (scanned + last + 1, 0);
@@ -4656,8 +4659,7 @@ impl HoistColumns<'_> {
             scanned = a;
             chars += count(&old[at..b]) as u32;
             at = b;
-            // (what a rename adds and what a `Self` was are ASCII)
-            let more = n as i32 - (b - a) as i32;
+            let more = count(&new[start..start + n]) as i32 - count(&old[a..b]) as i32;
             if more == 0 {
                 continue;
             }
@@ -6496,7 +6498,7 @@ fn hoist_parts_at(
     let mut nest = 0i32;
     let mut moves: Vec<(usize, usize)> = vec![];
     // (the constructors an item moved out of an impl writes `Self`, and what they are out of it (self_ctors))
-    let mut owned_ctors: Vec<(usize, &[u8])> = vec![];
+    let mut owned_ctors: Vec<(usize, std::borrow::Cow<[u8]>)> = vec![];
     let mut anon_moves = LMap::default();
     let mut anon_traits: LMap<usize, Vec<&str>> = LMap::default();
     // 入れ子のアイテムの名前と、それを含む関数の本体 (開き括弧のトークン位置)。閉じた本体の (開き, 閉じ)
@@ -6975,19 +6977,18 @@ fn hoist_parts_at(
         let mut out = Vec::with_capacity(s.len() + 64);
         let mut last = 0;
         let mut edits = Vec::with_capacity(owned_ctors.len());
-        let mut chars = vec![];
-        for &(k, owner) in &owned_ctors {
+        for (k, owner) in &owned_ctors {
+            let k = *k;
             out.extend_from_slice(&s[last..toks[k].1]);
             out.extend_from_slice(owner);
             last = toks[k].2;
             edits.push((toks[k].1, last, owner.len()));
-            chars.push((toks[k].1, last, owner.iter().filter(|&&c| c & 0xC0 != 0x80).count()));
         }
         out.extend_from_slice(&s[last..]);
         let named = String::from_utf8(out).ok()?;
         note_rewrite(s, named.as_bytes(), &edits);
         if let Some(cols) = cols.as_deref_mut() {
-            cols.note(s, &chars);
+            cols.note(s, named.as_bytes(), &edits);
         }
         if let Some(p) = prefix {
             p.edits.borrow_mut().push(edits.clone());
@@ -7531,7 +7532,7 @@ fn hoist_parts_at(
         }
         note_rewrite(s, renamed.as_bytes(), &edits);
         if let Some(cols) = cols.as_deref_mut() {
-            cols.note(s, &edits);
+            cols.note(s, renamed.as_bytes(), &edits);
         }
         if let Some(p) = prefix {
             p.edits.borrow_mut().push(edits.clone());
@@ -7556,7 +7557,7 @@ fn hoist_parts_at(
 /// (`Self(1)`, `let Self(n) = s;`, `.map(Self)`, `{ Self }`), each with the type's name: rustc lets such an item use
 /// the constructor of an impl with no type parameters, and none of its types (E0401). body: the `{` of the outermost
 /// fn body around the item. Not those of an impl or a trait in the item, which are its own
-fn self_ctors<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], item: (usize, usize), body: usize, out: &mut Vec<(usize, &'a [u8])>) {
+fn self_ctors<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], item: (usize, usize), body: usize, out: &mut Vec<(usize, std::borrow::Cow<'a, [u8]>)>) {
     let tok = |k: usize| -> &'a [u8] { &s[toks[k].1..toks[k].2] };
     let sym = |k: usize, c: &[u8]| toks.get(k).is_some_and(|t| t.0 == 1 && s[t.1] == c[0]);
     let first = out.len();
@@ -7580,7 +7581,7 @@ fn self_ctors<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], item: (usize, usize)
                 // (a call's: `.map(Self)`, `apply(Self)`; not the type in `Fn(Self)` or `fn(Self)`)
                 let argument = sym(k - 1, b"(") && toks[k - 2].0 == 0 && (k >= 3 && sym(k - 3, b".") || tok(k - 2) != b"fn" && tok(k - 2)[0].is_ascii_lowercase());
                 if sym(k + 1, b"(") || ends && (sym(k - 1, b"{") || sym(k - 1, b";") || argument || tok(k - 1) == b"return") {
-                    out.push((k, b""));
+                    out.push((k, Default::default()));
                 }
             }
             _ => {}
@@ -7590,7 +7591,7 @@ fn self_ctors<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], item: (usize, usize)
     if out.len() == first {
         return;
     }
-    let owner = || -> Option<&'a [u8]> {
+    let owner = || -> Option<std::borrow::Cow<'a, [u8]>> {
         // (the `{` around the fn, and the impl whose head is before it)
         let (mut depth, mut open) = (0u32, body);
         loop {
@@ -7615,10 +7616,15 @@ fn self_ctors<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], item: (usize, usize)
         let from = words.clone().find(|&j| tok(j) == b"for").map_or(head + 1, |j| j + 1);
         let end = words.last()? + 1;
         // (a plain path: neither the impl nor the type has arguments. Not of `Self`, which is an error of its own there)
-        (from < end && !sym(head + 1, b"<") && (from..end).all(|j| toks[j].0 == 0 && tok(j) != b"Self" || sym(j, b":"))).then(|| &s[toks[from].1..toks[end - 1].2])
+        if from >= end || sym(head + 1, b"<") || !(from..end).all(|j| toks[j].0 == 0 && tok(j) != b"Self" || sym(j, b":")) {
+            return None;
+        }
+        let name = &s[toks[from].1..toks[end - 1].2];
+        // (on one line, whatever lines the head has it on: the lines after a `Self` keep their numbers)
+        Some(if name.contains(&b'\n') { (from..end).flat_map(tok).copied().collect::<Vec<_>>().into() } else { name.into() })
     };
     match owner() {
-        Some(name) => out[first..].iter_mut().for_each(|c| c.1 = name),
+        Some(name) => out[first..].iter_mut().for_each(|c| c.1 = name.clone()),
         None => out.truncate(first),
     }
 }
@@ -14647,9 +14653,9 @@ fn hoist_columns_add_to_the_shifts_before_them() {
     let written = "é S0 a M b S0 M c\nd\nS0 e M f\n";
     let mut fix = vec![];
     let mut text = written.to_string();
-    for (from, to) in [("M", "a__M"), ("S0", "S0__h12"), ("a__M", "Q")] {
+    for (from, to) in [("M", "é__M"), ("S0", "S0__h12"), ("é__M", "Q")] {
         let (next, edits) = edit(&text, from, to);
-        HoistColumns { fix: &mut fix, line_of: &|line| Some(line) }.note(text.as_bytes(), &edits);
+        HoistColumns { fix: &mut fix, line_of: &|line| Some(line) }.note(text.as_bytes(), next.as_bytes(), &edits);
         text = next;
     }
     fix.sort_unstable();

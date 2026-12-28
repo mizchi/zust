@@ -3002,7 +3002,10 @@ impl Cx<'_> {
                         Err(e) => return err(SP, e),
                     },
                     _ => {
-                        let (l, c) = self.loc(self.mstart);
+                        self.loc_used = true;
+                        // (the place as written: a body's items are moved, and their names before it on its line renamed)
+                        let (l, c) = self.origin.diagnostic_pos(self.mstart);
+                        let (l, c) = self.prog.trait_import_position(l, c);
                         let v = if name == "line" { l } else { c };
                         let e: &Expr = self.keep_expr(Expr::Lit(format!("{v}u32"), crate::parse::Pos::default()));
                         return self.expr(e, expected);
@@ -5007,7 +5010,8 @@ impl Cx<'_> {
             }
             for b in bs {
                 let head = b.split('<').next().unwrap_or(b).trim();
-                let key = self.prog.traits.keys().find(|k| *k == head || crate::lexer::unhoisted(k).rsplit("__").next() == head.rsplit("::").next().map(crate::lexer::unhoisted)).cloned();
+                let named = || self.prog.traits.keys().find(|k| crate::lexer::unhoisted(k).rsplit("__").next() == head.rsplit("::").next().map(crate::lexer::unhoisted));
+                let key = self.prog.traits.get_key_value(head).map(|(k, _)| k).or_else(named).cloned();
                 let Some(key) = key else { continue };
                 for ((t, a), abs) in &self.prog.assoc_bounds {
                     if *t == key && abs.iter().any(|ab| self.prog.bound_implies(ab, &[&tr], false, 0)) {

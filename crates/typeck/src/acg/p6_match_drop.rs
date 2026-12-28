@@ -3832,6 +3832,8 @@ impl Cx<'_> {
         if let Some((po, lo, e)) = self.vec_fields(sid) {
             let p = self.load_pointer_word(a, po as i32);
             let n = self.load_pointer_word(a, lo as i32);
+            // (a Vec or a String with no allocation has a null pointer, which an `Option<&[T]>` has for its None)
+            let p = self.slice_non_null_data(p, e);
             return Some((self.make_fat_v(p, n), Ty::Ref(m, intern(Ty::Slice(intern(e))))));
         }
         let sd = &self.prog.structs[sid as usize];
