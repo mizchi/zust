@@ -13168,6 +13168,29 @@ impl Cx<'_> {
         }
     }
 
+    /// Once argument inference has fixed the alias parameters, they
+    /// also fix the dependent parts of its owner. In Rows<R, Input<R>>
+    /// the second impl parameter need not occur in the method signature.
+    pub(crate) fn complete_alias_self(&self, sig: &FnSig, (pattern, arity): (Ty, usize), sol: &mut [Option<Ty>]) {
+        let Some(owner) = sig.self_ty else { return };
+        let mut parts = vec![None; sol.len()];
+        if !self.prog.match_ty_exact(owner, pattern, &mut parts) {
+            return;
+        }
+        let mut params = vec![None; arity];
+        for (&part, &actual) in parts.iter().zip(sol.iter()) {
+            if let (Some(part), Some(actual)) = (part, actual)
+                && !self.prog.has_param(actual) && !has_hole(self.prog, actual)
+                && !self.prog.match_ty_exact(part, actual, &mut params)
+            {
+                return;
+            }
+        }
+        if let Some(args) = params.into_iter().collect::<Option<Vec<_>>>() {
+            self.alias_self_arguments(sig, self.prog.subst(pattern, &args), sol);
+        }
+    }
+
     pub(crate) fn check_alias_self(&self, sig: &FnSig, (pattern, arity): (Ty, usize), at: Sp) -> R<()> {
         if let Some(owner) = sig.self_ty
             && !self.prog.match_ty_exact(pattern, owner, &mut vec![None; arity])
@@ -14929,7 +14952,7 @@ impl Cx<'_> {
     }
 
     pub(crate) fn resolve_call(&mut self, id: u32, arg_tys: &[Ty], sol: Vec<Option<Ty>>, ret_hint: Option<Ty>, span: Sp) -> R<(u32, FnSig)> {
-        self.resolve_call_with_exprs(id, arg_tys, sol, ret_hint, span, None)
+        self.resolve_call_with_exprs(id, arg_tys, sol, ret_hint, span, None, None)
     }
 
     /// A tuple pattern fixes the arity of an iterator adapter's item.
@@ -15151,7 +15174,7 @@ impl Cx<'_> {
 
     fn resolve_call_with_exprs(
         &mut self, id: u32, arg_tys: &[Ty], mut sol: Vec<Option<Ty>>, ret_hint: Option<Ty>, span: Sp,
-        expressions: Option<(&[&Expr], usize, u64)>,
+        expressions: Option<(&[&Expr], usize, u64)>, alias_owner: Option<(Ty, usize)>,
     ) -> R<(u32, FnSig)> {
         let sig = self.prog.sigs[id as usize].clone();
         if !sig.is_generic() {
@@ -15392,6 +15415,9 @@ impl Cx<'_> {
         self.trait_args_from_receiver(&sig, &mut sol);
         if sol.iter().any(|s| s.is_none()) && sig.impl_trait.is_some() && sig.self_ty.is_some() {
             self.impl_args_from_caller_bound(id, &sig, &mut sol);
+        }
+        if let Some(alias) = alias_owner && sol.contains(&None) {
+            self.complete_alias_self(&sig, alias, &mut sol);
         }
         if sol.iter().any(|s| s.is_none()) {
             self.args_from_bounds(&sig, &mut sol);
@@ -20350,7 +20376,7 @@ impl Cx<'_> {
         if let (Some(Ty::Dyn(d)), true) = (unsize_to, sol0.iter().any(|s| s.is_none())) {
             self.sol_from_dyn_bindings(d, sig0.ret, &mut sol0);
         }
-        let r = self.resolve_call_with_exprs(id, &arg_tys, sol0, expected, span, Some((args, skip, decided)));
+        let r = self.resolve_call_with_exprs(id, &arg_tys, sol0, expected, span, Some((args, skip, decided)), alias_owner);
         crate::traits::EXPLICIT_ARGS.with(|e| e.set(prev));
         let (mut target, mut sig) = r?;
         if sig.variadic && sig.has_body && !sig.is_extern { sig.params.pop(); }
