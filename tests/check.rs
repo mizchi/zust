@@ -28220,6 +28220,8 @@ fn the_items_of_a_fn_body_are_checked_where_they_are_written() {
         ("fn main() {\n    {\n        const N: u8 = \"a\";\n        N;\n    }\n}\n", 3, 23, "mismatched types"),
         ("struct A;\nfn main() {\n    let f = || { fn g(a: &A) { let b = *a; } g(&A) };\n    f();\n}\n", 3, 40, "cannot move out of `*a`"),
         ("mod m {\n    pub fn f() {\n        fn g(n: u8) -> u8 { n }\n        g();\n    }\n}\nfn main() { m::f(); }\n", 4, 9, "takes 1 argument"),
+        ("struct Ω(u8);\nimpl Ω { fn m() -> Ω { fn z() -> Ω { let a = Self(1); let b: u8 = true; a } z() } }\nfn main() { Ω::m(); }\n", 2, 67, "mismatched types"),
+        ("fn main() { fn b() { let x: u8 = true; struct S; } b(); }\n", 1, 34, "mismatched types"),
     ];
     for (source, line, column, message) in programs {
         let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(source);
@@ -28284,6 +28286,44 @@ fn a_static_of_a_fn_body_is_the_static_its_name_is() {
     assert!(errors.is_empty(), "{errors:?}");
     let errors = check("#![deny(warnings)]\nfn main() {\n    static mut CNT: u8 = 0;\n    unsafe { CNT += 1; }\n}\n");
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// An error of a fn's items where the build moves them out of the fn, as in a program of several files: at its column in
+/// its file, for the check and for the build
+#[test]
+fn an_error_beside_the_items_of_a_module_file_keeps_its_place() {
+    let dir = std::env::temp_dir().join(format!("zustc-module-items-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main = dir.join("main.rs");
+    std::fs::write(&main, "mod other;\nfn main() { other::k(); }\n").unwrap();
+    std::fs::write(dir.join("other.rs"), "pub fn k() { fn inner(a: u8) -> u8 { a } let z: bool = inner(1); inner(2); }\n").unwrap();
+    let options = || Options { edition: 2021, jobs: 1, no_cache: true, ..Options::default() };
+    let error = Session::new(options()).build_path(&main, "main.rs", &dir.join("app")).err().unwrap();
+    assert!(error.contains("other.rs:1:56: mismatched types"), "{error}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A `where` clause no call meets is taken as given by the body: the errors it does not bear on are reported
+#[test]
+fn a_body_under_an_unmeetable_clause_is_checked() {
+    let check = |body: &str| {
+        let source = format!("fn g<T: Clone>(_: T) {{}}\nfn f(x: &mut u8) where for<'a> &'a mut u8: Clone {{\n    {body}\n}}\nfn main() {{}}\n");
+        Session::new(Options { edition: 2021, jobs: 1, ..Options::default() }).check(&source)
+    };
+    for body in ["let _: &mut u8 = x.clone();", "g(x);", "*x = 1;"] {
+        let errors = check(body);
+        assert!(errors.is_empty(), "{body} {errors:?}");
+    }
+    let errors = check("let _: bool = 1;");
+    assert!(errors.iter().any(|e| (e.line, e.col) == (3, 19) && e.msg.contains("mismatched types")), "{errors:?}");
+}
+
+/// The type of an `impl` that is `Self` is an error of its own, with a fn's items in the impl too
+#[test]
+fn an_impl_of_self_is_an_error() {
+    let errors = Session::new(Options { edition: 2021, jobs: 1, ..Options::default() })
+        .check("impl Self {\n    fn f() { fn g() { Self(1); } }\n}\nfn main() {}\n");
+    assert!(errors.iter().any(|e| e.line == 1 && e.msg.contains("`Self`")), "{errors:?}");
 }
 
 /// An error in what a macro writes with the items of a fn in it is where rustc has it

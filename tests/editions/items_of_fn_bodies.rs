@@ -381,6 +381,65 @@ mod p_s1 {
     }
     pub fn main() { println!("{:?} {} {:?} {:?}", S0::foo(), S0(1).pat(), U::a(), m::T::a()); }
 }
+mod p_q1 {
+    // (the names a pattern's paths write, of the block's own items: none is a binding of the pattern)
+    trait N { const K: u8; }
+    #[derive(Clone, Copy)]
+    struct G<P>(P);
+    fn first() -> [u8; 8] {
+        trait Tr { const C: u8; const D: u8 = 9; }
+        struct S;
+        type Al = S;
+        enum E { V { y: u8 } }
+        impl<T> Tr for G<T> { const C: u8 = 1; }
+        impl Tr for u8 { const C: u8 = 2; }
+        impl Tr for S { const C: u8 = 3; }
+        impl S { const Q: u8 = 4; }
+        fn of<P>(x: u8) -> bool { match x { <G<P> as Tr>::C => true, _ => false } }
+        fn one(x: u8) -> u8 {
+            match x { <G<S> as Tr>::C => 10, 0 | <u8 as Tr>::C => 20, <Al as Tr>::C => 30, <S>::Q => 40, 8..=<S as Tr>::D => 50, _ => 0 }
+        }
+        fn two(x: u8) -> u8 {
+            let <u8 as Tr>::C = x else { return 1 };
+            match (E::V { y: x }) { E::V { y: <S as Tr>::C } => 2, E::V { y } => y + 3 }
+        }
+        let three = |x: u8| if let Some(<S as Tr>::C) = Some(x) { 6 } else { 7 };
+        [of::<u8>(1) as u8, one(1), one(2), one(3), one(4), one(9), two(2), three(3)]
+    }
+    fn second<T: N>() -> u8 {
+        trait Tr { const C: u8; }
+        impl<T: N> Tr for T { const C: u8 = T::K; }
+        struct S;
+        impl N for S { const K: u8 = 5; }
+        <S as Tr>::C + T::K
+    }
+    impl N for i8 { const K: u8 = 6; }
+    pub fn main() { println!("{:?} {}", first(), second::<i8>()); }
+}
+mod p_s2 {
+    // (`Self(..)` in an impl or a trait of the fn, after an attribute, `unsafe` or `pub`: of that one's type)
+    #[derive(Debug)]
+    struct S(u8);
+    #[derive(Debug)]
+    struct Q(String);
+    trait Mk { fn mk() -> Self; }
+    unsafe trait Uk { fn uk() -> Self; }
+    impl S {
+        fn a() -> (S, Q, Q, Q) {
+            fn b() -> (S, Q, Q, Q) {
+                #[allow(dead_code)]
+                impl Q { fn new(s: &str) -> Self { Self(s.to_string()) } }
+                #[allow(unused)]
+                impl Mk for Q { fn mk() -> Self { let q = Self("mk".to_string()); q } }
+                unsafe impl Uk for Q { fn uk() -> Self { Self("uk".to_string()) } }
+                fn plain(q: impl Fn(u8) -> S) -> impl Fn(u8) -> S { let _ = Self(0); q }
+                (plain(Self)(1), Q::new("new"), Q::mk(), Q::uk())
+            }
+            b()
+        }
+    }
+    pub fn main() { println!("{:?}", S::a()); }
+}
 fn main() {
     p_closure_param::main();
     p_field::main();
@@ -434,4 +493,6 @@ fn main() {
     p_d5::main();
     p_d8::main();
     p_s1::main();
+    p_q1::main();
+    p_s2::main();
 }

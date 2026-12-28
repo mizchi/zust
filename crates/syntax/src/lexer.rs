@@ -4639,7 +4639,8 @@ pub(crate) struct HoistColumns<'a> {
 }
 
 impl HoistColumns<'_> {
-    /// The edits (their start and end in old, and the new length, in order; none has a newline)
+    /// The edits (their start and end in old, and the new length less what its characters have past a byte each, in
+    /// order; none has a newline)
     fn note(&mut self, old: &[u8], edits: &[(usize, usize, usize)]) {
         // (each line's edits: where each ends, in the old text's characters from the line's start, and how many more
         // characters it leaves)
@@ -4655,7 +4656,7 @@ impl HoistColumns<'_> {
             scanned = a;
             chars += count(&old[at..b]) as u32;
             at = b;
-            // (what a rename adds is ASCII)
+            // (what a rename adds and what a `Self` was are ASCII)
             let more = n as i32 - (b - a) as i32;
             if more == 0 {
                 continue;
@@ -5680,7 +5681,8 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], tags: &[u32], ren
         // A field label, path, or type annotation never binds a value in the body.
         let pattern_names = |start: usize, end: usize, binding: &dyn Fn(usize) -> bool| {
             let mut names = vec![];
-            let (mut depth, mut angle, mut ty) = (0i32, 0i32, false);
+            // (path: the `<`s open around j in the pattern itself, where a path's types are: `<S as Tr>::C`)
+            let (mut depth, mut angle, mut ty, mut path) = (0i32, 0i32, false, 0i32);
             for j in start..end {
                 // (a one-character symbol by its character: read for every match arm's pattern too)
                 if toks[j].0 == 1 && toks[j].2 == toks[j].1 + 1 {
@@ -5689,6 +5691,8 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], tags: &[u32], ren
                         b')' | b']' | b'}' => depth -= 1,
                         b'<' if ty => angle += 1,
                         b'>' if ty && !is_sym(j - 1, b'-') => angle -= 1,
+                        b'<' => path += 1,
+                        b'>' if path > 0 && !is_sym(j - 1, b'-') => path -= 1,
                         b',' if depth == 0 && angle <= 0 => {
                             ty = false;
                             angle = 0;
@@ -5699,7 +5703,7 @@ fn local_binding_tokens(s: &[u8], toks: &[(u8, usize, usize)], tags: &[u32], ren
                 }
                 // (binding last: it looks the name up in the scope, and a match arm's `Value::Int(n)` or `Rc::new` of a
                 // renamed name is no binding by its tokens already)
-                else if !ty && toks[j].0 == 0 && is_renamed(tok(j))
+                else if !ty && path == 0 && toks[j].0 == 0 && is_renamed(tok(j))
                     && !matches!(tok(j), b"mut" | b"ref" | b"box" | b"_")
                     && !(j >= 2 && path_separator(j - 2))
                     && !(is_sym(j + 1, b':') && (depth > 0 || path_separator(j + 1)))
@@ -6971,17 +6975,19 @@ fn hoist_parts_at(
         let mut out = Vec::with_capacity(s.len() + 64);
         let mut last = 0;
         let mut edits = Vec::with_capacity(owned_ctors.len());
+        let mut chars = vec![];
         for &(k, owner) in &owned_ctors {
             out.extend_from_slice(&s[last..toks[k].1]);
             out.extend_from_slice(owner);
             last = toks[k].2;
             edits.push((toks[k].1, last, owner.len()));
+            chars.push((toks[k].1, last, owner.iter().filter(|&&c| c & 0xC0 != 0x80).count()));
         }
         out.extend_from_slice(&s[last..]);
         let named = String::from_utf8(out).ok()?;
         note_rewrite(s, named.as_bytes(), &edits);
         if let Some(cols) = cols.as_deref_mut() {
-            cols.note(s, &edits);
+            cols.note(s, &chars);
         }
         if let Some(p) = prefix {
             p.edits.borrow_mut().push(edits.clone());
@@ -7561,7 +7567,8 @@ fn self_ctors<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], item: (usize, usize)
             continue;
         }
         match tok(k) {
-            b"impl" | b"trait" if sym(k - 1, b"{") || sym(k - 1, b"}") || sym(k - 1, b";") => {
+            // (`impl` begins an item after another one, an attribute or `unsafe`: elsewhere it is a type, `-> impl Tr`)
+            word @ (b"impl" | b"trait") if word == b"trait" || [b"{", b"}", b";", b"]"].iter().any(|c| sym(k - 1, *c)) || tok(k - 1) == b"unsafe" => {
                 while k < item.1 && !sym(k, b"{") {
                     k += 1;
                 }
@@ -7570,7 +7577,8 @@ fn self_ctors<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], item: (usize, usize)
             b"Self" => {
                 // (a value where the tokens around it say so: a type is never before a `(`)
                 let ends = sym(k + 1, b")") || sym(k + 1, b"}") || sym(k + 1, b";") || sym(k + 1, b",");
-                let argument = sym(k - 1, b"(") && toks[k - 2].0 == 0 && k >= 3 && sym(k - 3, b".");
+                // (a call's: `.map(Self)`, `apply(Self)`; not the type in `Fn(Self)` or `fn(Self)`)
+                let argument = sym(k - 1, b"(") && toks[k - 2].0 == 0 && (k >= 3 && sym(k - 3, b".") || tok(k - 2) != b"fn" && tok(k - 2)[0].is_ascii_lowercase());
                 if sym(k + 1, b"(") || ends && (sym(k - 1, b"{") || sym(k - 1, b";") || argument || tok(k - 1) == b"return") {
                     out.push((k, b""));
                 }
@@ -7606,8 +7614,8 @@ fn self_ctors<'a>(s: &'a [u8], toks: &[(u8, usize, usize)], item: (usize, usize)
         let words = (head + 1..open).take_while(|&j| tok(j) != b"where");
         let from = words.clone().find(|&j| tok(j) == b"for").map_or(head + 1, |j| j + 1);
         let end = words.last()? + 1;
-        // (a plain path: neither the impl nor the type has arguments)
-        (from < end && !sym(head + 1, b"<") && (from..end).all(|j| toks[j].0 == 0 || sym(j, b":"))).then(|| &s[toks[from].1..toks[end - 1].2])
+        // (a plain path: neither the impl nor the type has arguments. Not of `Self`, which is an error of its own there)
+        (from < end && !sym(head + 1, b"<") && (from..end).all(|j| toks[j].0 == 0 && tok(j) != b"Self" || sym(j, b":"))).then(|| &s[toks[from].1..toks[end - 1].2])
     };
     match owner() {
         Some(name) => out[first..].iter_mut().for_each(|c| c.1 = name),

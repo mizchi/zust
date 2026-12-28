@@ -577,11 +577,14 @@ impl Session {
                 .filter(|c| a.ext_items.get(c.item as usize) != Some(&true))
                 .find_map(|c| super::unresolved_const_error(&a, src, c))
         {
-            return Err(error);
+            return Err(self.written_err(src, &a.src, error));
         }
         let mut mismatches = Vec::new();
         super::const_literal_errors(&a, src, &mut mismatches);
-        if !mismatches.is_empty() { return Err(mismatches.join("\n")); }
+        if !mismatches.is_empty() {
+            let placed: Vec<String> = mismatches.into_iter().map(|e| self.written_err(src, &a.src, e)).collect();
+            return Err(placed.join("\n"));
+        }
         let obj = self.compile_object(&a, src, &mut rep, Some(tm), editable)
             .map_err(|e| build_const_err(super::unhoist_err(&a, self.written_err(src, &a.src, e)), src, &a))?;
         if let Some(e) = &a.late_err {
@@ -5471,7 +5474,7 @@ impl Session {
             if map.files.len() == 1 {
                 return e;
             }
-            let e = self.ctx.map.relocate_err(&e);
+            let e = self.ctx.map.relocate_written(&e);
             match e.strip_prefix(map.files[0].as_str()).and_then(|rest| rest.strip_prefix(':')) {
                 Some(own) if map.inputs.len() == 1 && own.starts_with(|c: char| c.is_ascii_digit()) => own.to_string(),
                 _ => e,

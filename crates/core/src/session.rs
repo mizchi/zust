@@ -14345,7 +14345,25 @@ fn hoisted_start(line: &str, first: &str) -> Option<usize> {
     } else {
         &first[..end]
     };
-    memchr::memmem::find(line.as_bytes(), head.as_bytes()).filter(|_| !head.trim().is_empty())
+    if head.trim().is_empty() {
+        return None;
+    }
+    memchr::memmem::find(line.as_bytes(), head.as_bytes()).or_else(|| hoisted_start_before_change(line, head))
+}
+
+/// hoisted_start of an item whose text differs from the line's within its head: at an item of its own, moved out of it
+/// before (blank there), or at the name of the impl's type, which the line has as `Self` (lexer::self_ctors)
+#[cold]
+fn hoisted_start_before_change(line: &str, head: &str) -> Option<usize> {
+    let found = |text: &str| memchr::memmem::find(line.as_bytes(), text.as_bytes());
+    if let Some(at) = head.trim_start().find("  ").map(|n| n + head.len() - head.trim_start().len()).filter(|&n| n > 3).and_then(|n| found(&head[..n])) {
+        return Some(at);
+    }
+    if !line.contains("Self") {
+        return None;
+    }
+    head.match_indices(|c: char| !c.is_alphanumeric() && c != '_').map(|(n, c)| n + c.len()).filter(|&n| n > 3)
+        .find_map(|n| found(&format!("{}Self", &head[..n])))
 }
 
 /// (original_lines: original's lines, read for the hoisted items. fixes: where the names of src's lines are longer
@@ -32385,13 +32403,21 @@ impl Session {
         let cast_probe_prefix = (a.prog.deny_trivial_casts != (false, false) && !self.const_lines.is_empty())
             .then_some(self.const_fn.as_str());
         let mut wave: Vec<u32> = (0..n)
-            .filter(|&i| concrete(&a.prog, i) && a.prog.item_of[i].is_some_and(|ii| ii < a.prog.prelude_from) && !a.prog.unmeetable_where(i as u32))
+            .filter(|&i| concrete(&a.prog, i) && a.prog.item_of[i].is_some_and(|ii| ii < a.prog.prelude_from
+                && !(a.prog.unmeetable_where(i as u32) && a.items[ii as usize].idents.iter().any(|&(s, e)| &a.src[s as usize..e as usize] == "clone"))))
             .filter(|&i| !a.is_ext(i as u32) || cast_probe_prefix.is_some_and(|prefix| {
                 a.prog.names[i].strip_prefix(prefix).and_then(|index| index.parse::<usize>().ok())
                     .is_some_and(|index| index < self.const_lines.len())
             }))
             .map(|i| i as u32)
             .collect();
+        // (what a where clause no call meets (Program::unmeetable_where) decides in a body that takes it as given and does
+        // not clone by it, which the wave leaves out: a move of a `&mut` that is Copy there, a call whose bound it meets)
+        let by_clause = |id: u32, e: &str| {
+            (["(E0382)", "(E0499)", "(E0502)", "(E0505)", "(E0506)", "(E0507)"].iter().any(|code| e.trim_end().ends_with(code))
+                || e.contains(": Clone` is not satisfied") || e.contains(": Copy` is not satisfied"))
+                && a.prog.unmeetable_where(id)
+        };
         // (then, once: the program's generic fns nothing instantiated, with a placeholder type for each type
         // parameter: acg keeps only the borrow and region checks' errors of such an instance)
         let mut placeholders = !check_only || std::env::var_os("ZUSTC_NO_PLACEHOLDERS").is_some();
@@ -32500,6 +32526,10 @@ impl Session {
                                 self.put(if check_only { kc } else { k }, e);
                             }
                             Some(req)
+                        }
+                        Err(e) if by_clause(id, &e) => {
+                            ok = false;
+                            Some(vec![])
                         }
                         Err(e) => {
                             // (a fn that reads a constant: its type errors are the constant's, at its line; what

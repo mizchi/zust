@@ -1461,10 +1461,12 @@ impl Cx<'_> {
         let Some(cs) = self.prog.const_by_last.get(item) else { return false };
         let Ok(Ty::Struct(sid)) = self.parse_ty(q) else { return false };
         let base = self.prog.base_of(sid);
+        // (a trait written in a fn's block keeps the `__h<N>` that tells it from another block's of the same name)
         let tail = |s: &str| -> String {
             let s = s.split('<').next().unwrap_or(s).trim();
             let s = s.rsplit("::").next().unwrap_or(s);
-            crate::lexer::unhoisted(s).rsplit("__").next().unwrap_or(s).to_string()
+            let plain = crate::lexer::unhoisted(s);
+            format!("{}{}", plain.rsplit("__").next().unwrap_or(plain), &s[plain.len()..])
         };
         let written = tail(&t.name);
         let depends = |c: u32| self.prog.const_generics.get(&c).is_some_and(|g| g.init_uses_params || g.value_ty.is_some());

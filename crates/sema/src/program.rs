@@ -4531,9 +4531,12 @@ impl Program {
         let first = self.trait_import_position(line as u32, 0).0;
         let last = first + more as u32;
         let mut key: Vec<_> = self.body_traits.iter().map(|(name, &(lo, hi, ref around))| {
-            let lo = if lo.0 < first { (0, 0) } else { (lo.0 - first + 1, lo.1) };
-            let hi = if hi.0 > last { (last - first + 2, 0) } else { (hi.0 - first + 1, hi.1) };
-            (name.as_str(), around.binary_search(&(item as u32)).is_ok().then_some((lo, hi)))
+            let part = around.binary_search(&(item as u32)).is_ok().then(|| {
+                let lo = if lo.0 < first { (0, 0) } else { (lo.0 - first + 1, lo.1) };
+                let hi = if hi.0 > last { (last - first + 2, 0) } else { ((hi.0 + 1).saturating_sub(first), hi.1) };
+                (lo, hi)
+            });
+            (name.as_str(), part)
         }).collect();
         key.sort_unstable();
         key
@@ -29782,7 +29785,7 @@ impl Program {
 
     /// Whether a where clause of fn id's is one that no call meets, a `&mut` that is Clone or Copy (`for<'a> &'a mut T:
     /// Clone`): rustc's body takes the clause as given (`it.clone()` of an `it: &mut T` is another `&mut T`), which no
-    /// body lowered here can
+    /// body lowered here can (Session::check_bodies: of such a fn, only the errors that the clause does not bear on)
     pub fn unmeetable_where(&self, id: u32) -> bool {
         !self.fn_preds.is_empty() && self.fn_preds.get(&id).is_some_and(|preds| preds.iter().any(|(subject, qualifier, bounds)| {
             matches!(subject, crate::types::TySyn::Ref(true, _)) && qualifier.is_empty()

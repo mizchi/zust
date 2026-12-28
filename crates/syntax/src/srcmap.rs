@@ -388,6 +388,11 @@ impl SrcMap {
         self.relocate_diagnostic(e, Some(source), true)
     }
 
+    /// relocate_err for an error at the source's columns as written (Session::written_err)
+    pub fn relocate_written(&self, e: &str) -> String {
+        self.relocate_diagnostic(e, None, true)
+    }
+
     fn diagnostic_position(&self, line: u32, col: u32, source: Option<&str>, written: bool) -> (&str, u32, u32) {
         let col = if written { col } else { self.fix_col(line, col) };
         if let Some(spans) = self.macro_spans.as_ref().filter(|spans| spans.has_proc_locations())

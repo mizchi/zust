@@ -5031,7 +5031,10 @@ impl Cx<'_> {
             return name;
         }
         let name = crate::lexer::unhoisted(&name).to_string();
-        let tail = |n: &str| crate::lexer::unhoisted(n).rsplit_once("__").map_or(n, |(_, t)| t).to_string();
+        let tail = |n: &str| {
+            let n = crate::lexer::unhoisted(n);
+            n.rsplit_once("__").map_or(n, |(_, t)| t).to_string()
+        };
         let short = tail(&name);
         let shared = short != name
             && self.prog.names[..(self.prog.prelude_from as usize).min(self.prog.names.len())]
