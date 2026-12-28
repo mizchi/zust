@@ -16859,6 +16859,30 @@ fn recursive_box_assignments_point_to_unification() {
 }
 
 #[test]
+fn many_receiver_arguments_preserve_overlapping_impls() {
+    let header = "trait Fit {} struct Wrapper<T>(T); struct A;\n";
+    let mut many = String::new();
+    for i in 0..40 {
+        many.push_str(&format!("struct T{i}; impl Fit for Wrapper<T{i}> {{}}\n"));
+    }
+    let check = |body: String| Session::new(Options { jobs: 1, ..Options::default() }).check(&format!("{header}{body}\nfn main() {{}}"));
+    let generic = "trait Marker {} impl Marker for A {} impl<T: Marker> Fit for Wrapper<T> {}\n";
+    let concrete = "impl Fit for Wrapper<A> {}\n";
+    let valid = check(format!("{many}{generic}"));
+    assert!(valid.is_empty(), "{valid:?}");
+    for (body, line) in [
+        (format!("{many}impl Fit for Wrapper<T2> {{}}\nimpl Fit for Wrapper<T1> {{}}"), 42),
+        (format!("{many}type Alias = T1; impl Fit for Wrapper<Alias> {{}}"), 42),
+        (format!("{generic}{many}{concrete}"), 43),
+        (format!("{many}{generic}{concrete}"), 43),
+        (format!("{many}{concrete}{generic}"), 43),
+    ] {
+        let errors = check(body);
+        assert!(errors.iter().any(|d| d.line == line && d.msg.contains("conflicting implementations")), "{errors:?}");
+    }
+}
+
+#[test]
 fn many_trait_inputs_preserve_open_impls_and_the_first_conflict() {
     let header = "trait Conv<T> {} struct Reader; struct A;\n";
     let mut many = String::new();

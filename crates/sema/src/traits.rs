@@ -3401,6 +3401,19 @@ fn input_head(p: &Program, c: &Clause) -> Option<Head> {
 /// common instance of their self types when it is ground). `conflict_sound` of Coherence.lean: substitutions that
 /// make the heads equal (found by unification, and checked equal) under which the solver proves both impls' where
 /// clauses: both apply to one goal. What zustc cannot unify exactly (an associated type) or prove is not reported
+/// Many impls can share a receiver like Wrapper<T>. For ordinary
+/// monomorphic impls, unify also needs the same first type argument's
+/// head. Do not filter projected overlap or inputs subject to renaming.
+fn receiver_arg_head(p: &Program, c: &Clause) -> Option<Head> {
+    if c.n != 0 || !(c.exact || c.loose) {
+        return None;
+    }
+    let Ty::Struct(sid) = c.self_ty? else { return None };
+    let s = &p.structs[sid as usize];
+    if s.placeholder.is_some() { return None; }
+    head(p, *s.args.first()?)
+}
+
 impl TraitDb {
     /// `read_all(item)`: the caller's check that the impl's where clauses are all on its parameters (the summaries
     /// leave out the others without a trace: `where W<U>: Tr`)
@@ -3424,6 +3437,7 @@ impl TraitDb {
             // clauses, so the first conflict stays the same.
             let mut receivers = HeadIndex::default();
             let mut inputs = HeadIndex::default();
+            let mut inner = (cs.len() >= 24).then(HeadIndex::default);
             for (j, b) in cs.iter().enumerate() {
                 if !ok[j] {
                     continue;
@@ -3432,29 +3446,34 @@ impl TraitDb {
                 let input = input_head(p, b);
                 let by_self = receiver.map(|h| receivers.candidates(h));
                 let by_arg = input.map(|h| inputs.candidates(h));
-                let candidates = by_self.into_iter().chain(by_arg).min_by_key(|(same, open)| same.len() + open.len());
-                let earlier: Vec<usize> = match candidates {
-                    Some((same, open)) => merge_sorted(same, open).collect(),
-                    None => (0..j).filter(|&i| ok[i]).collect(),
-                };
-                for i in earlier {
+                let arg = inner.as_ref().and_then(|_| receiver_arg_head(p, b));
+                let by_inner = inner.as_ref().zip(arg).map(|(index, h)| index.candidates(h));
+                let candidates = by_self.into_iter().chain(by_arg).chain(by_inner)
+                    .min_by_key(|(same, open)| same.len() + open.len());
+                let overlap = |i: usize| {
                     let a = &cs[i];
-                    if two_written(p, a, b) || distinct(a.item, b.item) {
-                        continue;
-                    }
+                    let disjoint = || two_written(p, a, b) || distinct(a.item, b.item);
                     let shared = match (a.exact, b.exact) {
-                        _ if (a.exact || a.loose) && (b.exact || b.loose) => self.both_apply(p, a, b),
+                        _ if (a.exact || a.loose) && (b.exact || b.loose) => self.both_apply(p, a, b, disjoint),
+                        _ if disjoint() => None,
                         (true, false) => self.projected_overlap(p, b, a).and_then(ProjectedOverlap::shared).map(Some),
                         (false, true) => self.projected_overlap(p, a, b).and_then(ProjectedOverlap::shared).map(Some),
                         (true, true) | (false, false) => None,
                     };
-                    if let Some(g) = shared.filter(|_| read_all(a.item) && read_all(b.item)) {
-                        let (x, y) = if a.item > b.item { (a.item, b.item) } else { (b.item, a.item) };
-                        return Some((x, y, tr.clone(), g));
-                    }
+                    shared.filter(|_| read_all(a.item) && read_all(b.item)).map(|g| (a.item, g))
+                };
+                let found = match candidates {
+                    Some((same, open)) => merge_sorted(same, open).find_map(overlap),
+                    None => (0..j).filter(|&i| ok[i]).find_map(overlap),
+                };
+                if let Some((item, g)) = found {
+                    return Some((item.max(b.item), item.min(b.item), tr.clone(), g));
                 }
                 receivers.add(receiver, j);
                 inputs.add(input, j);
+                if let Some(index) = &mut inner {
+                    index.add(arg, j);
+                }
             }
         }
         None
@@ -3574,7 +3593,7 @@ impl TraitDb {
 
     /// Some(common self type, when ground) when both impls surely apply to one goal, or may for all this crate can
     /// tell (both `exact` or `loose`, neither of an `unknowable_head`: the caller's checks)
-    fn both_apply(&self, p: &Program, a: &Clause, b: &Clause) -> Option<Option<Ty>> {
+    fn both_apply(&self, p: &Program, a: &Clause, b: &Clause, disjoint: impl FnOnce() -> bool) -> Option<Option<Ty>> {
         let (sa, sb) = (a.self_ty?, b.self_ty?);
         let (aa, ba) = (a.args.as_ref()?, b.args.as_ref()?);
         let n = a.n + b.n;
@@ -3584,21 +3603,26 @@ impl TraitDb {
             return None;
         }
         // (b's parameters after a's: one namespace. An impl with none has nothing to rename)
-        let ba: std::borrow::Cow<[Ty]> = if b.n == 0 {
-            std::borrow::Cow::Borrowed(ba.as_slice())
-        } else {
-            let ren: Vec<Ty> = (0..b.n).map(|i| Ty::Param((a.n + i) as u8)).collect();
-            std::borrow::Cow::Owned(ba.iter().map(|&t| p.subst(t, &ren)).collect())
-        };
-        let sb = if b.n == 0 { sb } else { p.subst(sb, &(0..b.n).map(|i| Ty::Param((a.n + i) as u8)).collect::<Vec<Ty>>()) };
+        let ren: Vec<Ty> = (0..b.n).map(|i| Ty::Param((a.n + i) as u8)).collect();
+        let sb = if b.n == 0 { sb } else { p.subst(sb, &ren) };
         let mut sol: Vec<Option<Ty>> = vec![None; n];
         if unify(p, sa, sb, &mut sol, 0) != Some(true) {
             return None;
         }
+        let ba: std::borrow::Cow<[Ty]> = if b.n == 0 {
+            std::borrow::Cow::Borrowed(ba.as_slice())
+        } else {
+            std::borrow::Cow::Owned(ba.iter().map(|&t| p.subst(t, &ren)).collect())
+        };
         for (&x, &y) in aa.iter().zip(ba.iter()) {
             if unify(p, x, y, &mut sol, 0) != Some(true) {
                 return None;
             }
+        }
+        // Only unifiable headers need the original syntax (ABI, aliases,
+        // erased type arguments). Still rule those out before solving bounds.
+        if disjoint() {
+            return None;
         }
         // A concrete projection in either header can fix a shared variable
         // before testing another bound, e.g. (): Mirror<Assoc = T>.
@@ -4244,8 +4268,7 @@ fn unify(p: &Program, a: Ty, b: Ty, sol: &mut [Option<Ty>], depth: u32) -> Optio
             if sx.args.len() != sy.args.len() || sx.base.is_none() || sy.base.is_none() {
                 return None;
             }
-            let (xa, ya) = (sx.args.clone(), sy.args.clone());
-            all(&xa, &ya, sol)
+            all(&sx.args, &sy.args, sol)
         }
         (Ty::Dyn(x), Ty::Dyn(y)) => {
             // (`dyn Send + Sync` is `dyn Sync + Send`)
