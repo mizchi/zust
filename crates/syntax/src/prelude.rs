@@ -2882,6 +2882,65 @@ struct ScanPart<'a> {
     deps_tail: Option<Vec<(usize, usize)>>,
 }
 
+impl ScanPart<'_> {
+    /// Hoisted items after a dependency block are often unchanged across
+    /// app edits. The index and the hoist ranges are only needed on a miss.
+    fn has_tail(&mut self, src: &str, pat: &[u8], own_only: bool) -> bool {
+        let tail = &src[self.z..];
+        let own_lines = self.deps.own_lines;
+        let mut find = || {
+            let bytes = tail.as_bytes();
+            let index = self.after.get_or_insert_with(|| ByteIdx::new(bytes));
+            if !own_only {
+                return index.contains(bytes, pat).unwrap_or_else(|| memchr::memmem::find(bytes, pat).is_some());
+            }
+            let skip = self.deps_tail.get_or_insert_with(|| deps_hoisted(tail, own_lines));
+            let own = |at: usize| {
+                let i = skip.partition_point(|&(lo, _)| lo <= at);
+                i == 0 || at >= skip[i - 1].1
+            };
+            index.any_match(bytes, pat, own).unwrap_or_else(|| memchr::memmem::find_iter(bytes, pat).any(own))
+        };
+        let Some(text) = self.tail else { return find() };
+        let key = if own_only {
+            // Identical marks may belong to a different crate when the
+            // boundary moves. Include it only for ownership-sensitive scans.
+            let mut h = crate::key::KeyHasher::new();
+            h.add("prelude scan: own hoisted items");
+            h.add(&text);
+            h.add(&own_lines);
+            h.add(pat);
+            h.finish()
+        } else {
+            kept_key("prelude scan: the text after the dependencies' part has", &text, pat)
+        };
+        self.deps.get_bool(key, find)
+    }
+}
+
+#[test]
+fn cached_hoist_matches_respect_ownership_and_text() {
+    let mut deps = crate::front::DepMemo::default();
+    deps.on = true;
+    deps.newlines = 3;
+    let source = format!("root\nsecond\n{}\n/*zust:line=2*/struct Marker;\n{}", " ".repeat(1 << 18), " ".repeat(1 << 14));
+    let mut memo = Default::default();
+    for (lines, expected, warm) in [(1, false, false), (1, false, true), (2, true, false), (2, true, true)] {
+        deps.own_lines = lines;
+        let mut scan = PreludeScan::new(&source, &[], &mut memo).by_part(Some(&mut deps));
+        assert!(scan.has_own("Marker"));
+        assert_eq!(scan.has_crate("Marker"), expected);
+        if warm {
+            let part = scan.part.unwrap();
+            assert!(part.after.is_none() && part.deps_tail.is_none());
+        }
+    }
+    let edited = source.replace("Marker", "Change");
+    let mut scan = PreludeScan::new(&edited, &[], &mut memo).by_part(Some(&mut deps));
+    assert!(!scan.has_own("Marker") && !scan.has_crate("Marker"));
+    assert!(scan.has_own("Change") && scan.has_crate("Change"));
+}
+
 struct ScanChunk {
     a: usize,
     z: usize,
@@ -3081,20 +3140,10 @@ impl<'a> PreludeScan<'a> {
         {
             return Some(true);
         }
-        // (the text after the part: what was kept for its text, when it is kept so)
-        let (deps, after) = (&mut part.deps, &mut part.after);
-        let after_has = match &part.tail {
-            Some(t) => {
-                deps.get_bool(kept_key("prelude scan: the text after the dependencies' part has", t, p), || {
-                    let idx = after.get_or_insert_with(|| ByteIdx::new(&src[z..]));
-                    found_in(idx, &src[z..])
-                })
-            }
-            None => found_in(after.get_or_insert_with(|| ByteIdx::new(&src[z..])), &src[z..]),
-        };
-        if after_has {
+        if part.has_tail(self.src, p, false) {
             return Some(true);
         }
+        let deps = &mut part.deps;
         for chunk in &mut part.chunks {
             let (start, end) = (chunk.a, chunk.z);
             // An internal boundary follows a newline. A pattern without
@@ -3278,14 +3327,13 @@ impl<'a> PreludeScan<'a> {
         if p.is_empty() {
             return true;
         }
-        let (a, z) = (part.a, part.z);
+        let a = part.a;
         let found = |h: &[u8]| memchr::memmem::find(h, p).is_some();
         let before = part.before.get_or_insert_with(|| ByteIdx::new(&src[..a]));
         if before.contains(&src[..a], p).unwrap_or_else(|| found(&src[..a])) {
             return true;
         }
-        let after = part.after.get_or_insert_with(|| ByteIdx::new(&src[z..]));
-        after.contains(&src[z..], p).unwrap_or_else(|| found(&src[z..]))
+        part.has_tail(self.src, p, false)
     }
 
     /// Whether the crate's own text has `pat`: its own lines, before the dependencies' part, and of the items
@@ -3304,17 +3352,7 @@ impl<'a> PreludeScan<'a> {
         if before.contains(&src[..a], p).unwrap_or_else(|| memchr::memmem::find(&src[..a], p).is_some()) {
             return true;
         }
-        // (a match in the text after the part, by its index (the one has_text_by_part reads), outside the items
-        // hoisted out of a dependency's lines)
-        let (z, own_lines) = (part.z, part.deps.own_lines);
-        let tail = &src[z..];
-        let skip = part.deps_tail.get_or_insert_with(|| deps_hoisted(&whole[z..], own_lines));
-        let own = |at: usize| {
-            let i = skip.partition_point(|&(lo, _)| lo <= at);
-            i == 0 || at >= skip[i - 1].1
-        };
-        let after = part.after.get_or_insert_with(|| ByteIdx::new(tail));
-        after.any_match(tail, p, own).unwrap_or_else(|| memchr::memmem::find_iter(tail, p).any(own))
+        part.has_tail(whole, p, true)
     }
 
     /// Whether the crate's own text may have `pat`: has_crate where the source has a dependencies' part, else true (the
