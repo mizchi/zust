@@ -906,6 +906,44 @@ fn main() { println!("{}", value()); }
 }
 
 #[test]
+fn workspace_impl_members_revalidate_owners_declarations_and_cycles() {
+    let dir = scratch("workspace-impl-members");
+    fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
+    fs::write(dir.join("dep.rs"), "pub const N: u32 = 9;\n").unwrap();
+    let original = "trait Get { type Value; }\nstruct S;\nimpl Get for S { type Value = u32; }\nfn main() { let x: u32 = dep::N + 1; println!(\"{}\", x); }\n";
+    let check = |source: &str, reuse: bool, diagnostic: &str| {
+        fs::write(dir.join("app.rs"), source).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_zustc"))
+            .args(["build", "ws.txt", "-o", "out", "-j", "1"])
+            .current_dir(&dir)
+            .env("XDG_CACHE_HOME", dir.join("cache"))
+            .env("ZUSTC_PROG_CACHE_LOG", "1")
+            .env_remove("ZUSTC_DEP_PART_VERIFY")
+            .output()
+            .unwrap();
+        let trace = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(trace.contains("program: reused impl member checks"), reuse, "{trace}");
+        assert_eq!(result.status.success(), diagnostic.is_empty(), "{trace}");
+        assert!(trace.contains(diagnostic), "{trace}");
+        let fresh = cli(&dir, &["build", "ws.txt", "-o", "fresh", "-j", "1", "--no-cache"]);
+        assert_eq!(result.status, fresh.status, "{trace}");
+        assert!(trace.ends_with(&String::from_utf8(fresh.stderr).unwrap()), "{trace}");
+    };
+    check(original, false, "");
+    check(&original.replace("+ 1", "- 1"), true, "");
+    check(&original.replace("dep::N + 1", "false"), true, "mismatched types");
+    let extra = original.replace("type Value =", "type Extra =");
+    check(&extra, false, "E0437");
+    check(&extra.replace("+ 1", "+ 2"), false, "E0437");
+    check(&original.replace("type Value =", "type Value = u32; type Value ="), false, "E0201");
+    check(&original.replace("type Value;", "type Extra;"), false, "E0437");
+    let cycle = original.replace("impl Get for S {", "impl Get for S where Self::Value: Copy {");
+    check(&cycle, false, "E0275");
+    check(&cycle.replace("+ 1", "+ 2"), false, "E0275");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn workspace_impl_bounds_revalidate_declarations_and_changed_bodies() {
     let dir = scratch("workspace-impl-bounds");
     fs::write(dir.join("ws.txt"), "lib dep dep.rs\nbin app app.rs dep\n").unwrap();
