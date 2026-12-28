@@ -8197,6 +8197,36 @@ pub mod client {
 }
 
 #[test]
+fn named_module_alias_precedes_globs_across_reexports() {
+    let source = "\
+pub mod first { pub mod inner { pub trait Ext {} } }
+pub mod second { pub mod inner { pub trait Ext {} } }
+pub mod aliases { pub use crate::first::inner as picked; }
+pub mod facade {
+    pub use crate::aliases::*;
+    pub use crate::second::inner as picked;
+    pub use crate::first::inner as another;
+}
+pub mod client {
+    use crate::facade::picked::Ext;
+    fn selected() {}
+}
+pub mod neighbor {
+    use crate::facade::another::Ext;
+    fn selected() {}
+}
+";
+    let scopes = selected_trait_scopes(source, None, None, &[], &["first__inner__Ext", "second__inner__Ext"]);
+    for (line, expected) in [(11, "second__inner__Ext"), (15, "first__inner__Ext")] {
+        let position = (line, 4);
+        let (_, _, visible) = scopes.iter().rev()
+            .find(|(start, end, _)| *start <= position && position <= *end)
+            .unwrap();
+        assert_eq!(visible, &[expected], "line {line}");
+    }
+}
+
+#[test]
 fn private_dependency_module_cannot_shadow_the_crate_import() {
     let source = "\
 pub mod dep {
@@ -8548,9 +8578,11 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     for (name, scope, _) in &traits {
         traits_at.insert((slot_of(*scope), name.as_slice()), ());
     }
-    let mut types_at: LMap<(usize, &[u8]), Vec<bool>> = LMap::default();
+    // A type with any public binding is accessible everywhere. Otherwise
+    // all its bindings have the same test against the enclosing module.
+    let mut types_at: LMap<(usize, &[u8]), bool> = LMap::default();
     for (name, scope, public) in &types {
-        types_at.entry((slot_of(*scope), name.as_slice())).or_default().push(*public);
+        *types_at.entry((slot_of(*scope), name.as_slice())).or_default() |= *public;
     }
     let mut keys_in: LMap<usize, Vec<usize>> = LMap::default();
     for (k, (_, scope, _, _)) in keys.iter().enumerate() {
@@ -8571,20 +8603,20 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     // (a pass's: its aliases, type imports and imported traits by scope and name)
     #[derive(Default)]
     struct Ix<'a> {
-        alias_at: LMap<(usize, &'a [u8]), Vec<usize>>,
-        alias_in: LMap<usize, Vec<usize>>,
-        type_import_at: LMap<(usize, &'a [u8]), Vec<bool>>,
+        alias_in: LMap<usize, std::ops::Range<usize>>,
+        type_import_at: LMap<(usize, &'a [u8]), bool>,
         imported_at: LMap<(usize, &'a [u8]), Vec<usize>>,
         imported_in: LMap<usize, Vec<usize>>,
     }
-    fn index<'a>(names: &[&'a [u8]], aliases: &[ModuleAlias], type_imports: &'a [TypeImport], imported: &'a [Imported]) -> Ix<'a> {
+    fn index<'a>(aliases: &[ModuleAlias], type_imports: &'a [TypeImport], imported: &'a [Imported]) -> Ix<'a> {
         let mut ix = Ix::default();
+        // The fixed point sorts aliases by (scope, name, ...). Both
+        // lookup groups are contiguous, including shadowed glob aliases.
         for (k, alias) in aliases.iter().enumerate() {
-            ix.alias_at.entry((alias.scope, names[alias.name])).or_default().push(k);
-            ix.alias_in.entry(alias.scope).or_default().push(k);
+            ix.alias_in.entry(alias.scope).or_insert(k..k).end = k + 1;
         }
         for (scope, name, public) in type_imports {
-            ix.type_import_at.entry((*scope, name.as_slice())).or_default().push(*public);
+            *ix.type_import_at.entry((*scope, name.as_slice())).or_default() |= *public;
         }
         for (k, (scope, name, ..)) in imported.iter().enumerate() {
             ix.imported_at.entry((*scope, name.as_slice())).or_default().push(k);
@@ -8592,20 +8624,20 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
         }
         ix
     }
-    // (the first of a scope's aliases of a name that is no glob's, or else the first: min_by_key(glob) of the scan)
+    // The sort orders names by spelling and explicit aliases before globs.
+    // Search only this scope and stop at the first accessible match.
+    let candidates = |aliases: &[ModuleAlias], ix: &Ix, scope: usize, name: &[u8]| {
+        let mut range = ix.alias_in.get(&scope).cloned().unwrap_or_default();
+        range.start += aliases[range.clone()].partition_point(|alias| names[alias.name] < name);
+        range
+    };
     let first_alias = |aliases: &[ModuleAlias], ix: &Ix, scope: usize, name: &[u8], ok: &dyn Fn(&ModuleAlias) -> bool| {
-        let mut found: Option<usize> = None;
-        for &k in ix.alias_at.get(&(scope, name)).map_or(&[][..], Vec::as_slice) {
+        for k in candidates(aliases, ix, scope, name) {
             let alias = &aliases[k];
-            if !ok(alias) {
-                continue;
-            }
-            if !alias.glob {
-                return Some(alias.target);
-            }
-            found.get_or_insert(k);
+            if names[alias.name] != name { break; }
+            if ok(alias) { return Some(alias.target); }
         }
-        found.map(|k| aliases[k].target)
+        None
     };
     let module_path = |module: usize| mods.get(module).map_or(&[][..], |m| m.0.as_slice());
     let child_module = |module, name: &[u8]| {
@@ -8643,7 +8675,7 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
             || ix.imported_at.get(&(sc, n)).is_some_and(|v| v.iter().any(|&k| !imported[k].3))
             || LEXICAL && (types_at.contains_key(&(sc, n))
                 || ix.type_import_at.contains_key(&(sc, n))
-                || ix.alias_at.get(&(sc, n)).is_some_and(|v| v.iter().any(|&k| !aliases[k].glob)))
+                || candidates(aliases, ix, sc, n).next().is_some_and(|k| names[aliases[k].name] == n && !aliases[k].glob))
         )
     };
     // Recompute bindings at each step to account for named imports that shadow a glob's bindings.
@@ -8654,8 +8686,9 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
     // final bindings are identical to running the original pass limit.
     let mut checkpoint = None;
     let mut pass = 0;
-    while pass < max_passes {
-        let ix = index(&names, &aliases, &type_imports, &imported);
+    let ix = loop {
+        let ix = index(&aliases, &type_imports, &imported);
+        if pass >= max_passes { break ix; }
         let mut next: Vec<Imported> = vec![];
         let mut next_at: LMap<(usize, Vec<u8>, String), usize> = LMap::default();
         let mut next_aliases = Vec::new();
@@ -8704,7 +8737,7 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
                         scope: import.scope, name: name_id[name.as_slice()], target, public: import.public, glob,
                     })
                 }));
-                next_aliases.extend(ix.alias_in.get(&slot_of(m)).map_or(&[][..], Vec::as_slice).iter().map(|&k| &aliases[k]).filter(|alias| {
+                next_aliases.extend(aliases[ix.alias_in.get(&slot_of(m)).cloned().unwrap_or_default()].iter().filter(|alias| {
                     accessible(import.module, m, alias.public)
                 }).map(|alias| ModuleAlias {
                     scope: import.scope, name: alias.name, target: alias.target, public: import.public, glob,
@@ -8713,8 +8746,8 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
                 if let Some(target) = module_binding(&aliases, &ix, import.module, m, &import.name) {
                     next_aliases.push(ModuleAlias { scope: import.scope, name: name_id[import.binding.as_slice()], target, public: import.public, glob });
                 } else if traits_at.contains_key(&(slot_of(m), import.name.as_slice()))
-                    || types_at.get(&(slot_of(m), import.name.as_slice())).is_some_and(|v| v.iter().any(|&public| accessible(import.module, m, public)))
-                    || ix.type_import_at.get(&(slot_of(m), import.name.as_slice())).is_some_and(|v| v.iter().any(|&public| accessible(import.module, m, public)))
+                    || types_at.get(&(slot_of(m), import.name.as_slice())).is_some_and(|&public| accessible(import.module, m, public))
+                    || ix.type_import_at.get(&(slot_of(m), import.name.as_slice())).is_some_and(|&public| accessible(import.module, m, public))
                 {
                     next_type_imports.push((import.scope, import.binding.clone(), import.public));
                 }
@@ -8750,7 +8783,7 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
         });
         next_aliases.dedup();
         if next == imported && next_aliases == aliases && next_type_imports == type_imports {
-            break;
+            break ix;
         }
         drop(ix);
         if pass >= 4 && pass.is_power_of_two() {
@@ -8766,8 +8799,7 @@ fn trait_scope_places<const LEXICAL: bool, const NAMED_BORROW: bool, const FMT: 
         imported = next;
         aliases = next_aliases;
         type_imports = next_type_imports;
-    }
-    let ix = index(&names, &aliases, &type_imports, &imported);
+    };
     let mut glob_names = LMap::default();
     for (scope, name, key, glob, _) in &imported {
         // Rust currently permits a method of the first ambiguously
