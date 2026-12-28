@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798424944459,
+  "lastUpdate": 1798424954417,
   "repoUrl": "https://github.com/mizchi/zust",
   "entries": {
     "zustc": [
@@ -658285,6 +658285,70 @@ window.BENCHMARK_DATA = {
           "url": "https://github.com/mizchi/zust/commit/edd5bf54bfde8466020dc8064a5bc1144afd3a30"
         },
         "date": 1798423800507,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "tests/ui run-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui run-pass passing",
+            "value": 2622,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui check-pass pass rate",
+            "value": 99.95,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui check-pass passing",
+            "value": 1879,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui build-pass pass rate",
+            "value": 100,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui build-pass passing",
+            "value": 152,
+            "unit": "tests"
+          },
+          {
+            "name": "tests/ui compile-fail pass rate",
+            "value": 99.9,
+            "unit": "%"
+          },
+          {
+            "name": "tests/ui compile-fail passing",
+            "value": 7615,
+            "unit": "tests"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "miz404@gmail.com",
+            "name": "Kotaro Chikuba",
+            "username": "mizchi"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a23399234b7f41ab1285e8f3e80a634e469cc081",
+          "message": "Resolve inherent try_from before blanket conversions (#3133)\n\n* Resolve inherent try_from before blanket conversions\n\n* Exercise qualified and inferred conversions next to an inherent function\n\n* Record rustc output for the conversion regression",
+          "timestamp": "2026-12-28T11:02:24+09:00",
+          "tree_id": "13bdda655cb0a7b810f3478ba5d77c6dfb11686d",
+          "url": "https://github.com/mizchi/zust/commit/a23399234b7f41ab1285e8f3e80a634e469cc081"
+        },
+        "date": 1798424953228,
         "tool": "customBiggerIsBetter",
         "benches": [
           {
