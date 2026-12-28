@@ -247,6 +247,7 @@
     <details class="fold kpi-pair" id="kpi-similarity" hidden>
       <summary></summary>
       <p class="note" id="kpi-similarity-source"></p>
+      <p class="note" id="kpi-similarity-repeat" hidden></p>
       <p class="note">Median build times in milliseconds. Each pair starts with empty build and tool caches.
         The edits run in order and the final build undoes both. Each step checks the CLI output.
         The factor divides Cargo time by zago time. <a href="similarity.json">All samples</a> ·
@@ -584,7 +585,7 @@
     panel.querySelector('.note').append('Local run on ', date, ' · ', env, ' · ',
       link('zust', commit), ' · ', app, '. ',
       `${pairs} pairs with ${jobs} jobs. zustc built all ${build_scripts} build scripts and ${proc_macros} proc macros.`);
-    if (id === 'dioxus' && runs.every((r) => Number.isFinite(r.post_cold) &&
+    if (runs.every((r) => Number.isFinite(r.post_cold) &&
         r.post_cold > 0 && typeof r.post_cold_rebuilt === 'boolean')) {
       const repeat = (tool) => {
         const rows = runs.filter((r) => r.tool === tool).sort((a, b) => a.post_cold - b.post_cold);
@@ -592,7 +593,7 @@
         const ms = (rows[mid].post_cold + rows[rows.length - mid - 1].post_cold) / 2;
         return ms.toFixed(2) + ' ms (' + rows.filter((r) => r.post_cold_rebuilt).length + '/' + pairs + ' rebuilt)';
       };
-      const note = document.getElementById('kpi-dioxus-repeat');
+      const note = document.getElementById('kpi-' + id + '-repeat');
       note.textContent = 'First repeat after a cold build · Cargo ' + repeat('cargo') + ' · zago ' + repeat('zago') +
         '. “No change” uses the next three builds.';
       note.hidden = false;
