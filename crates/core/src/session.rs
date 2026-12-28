@@ -2732,13 +2732,25 @@ impl Session {
         let mut dyn_err: Option<String> = None;
         // (E0201 / E0592: two items of one name and namespace in one impl block, before the program is built (which
         // would report it as another error))
-        if let Some(e) = duplicate_impl_item(&src, &items[..user_src]) {
+        let members_key = (self.prog_path.is_some() && !self.ctx.dep_ranges.is_empty() && !self.opts.no_cache)
+            .then(|| member_source_key(self.cid, &src, &items[..user_src]));
+        let mut members = MemberChecks::default();
+        members.checked = members_key.is_some_and(|k| self.get_bytes(k) == Some(b"ok"))
+            && std::env::var_os("ZUSTC_DEP_PART_VERIFY").is_none();
+        if members.checked && std::env::var_os("ZUSTC_PROG_CACHE_LOG").is_some() {
+            eprintln!("program: reused impl member checks");
+        }
+        if !members.checked && let Some(e) = duplicate_impl_item(&src, &items[..user_src], &mut members.traits) {
             return Err(e);
         }
         // (E0116, E0118, E0091: an inherent impl's self type, a type alias's parameters)
-        if let Some(e) = item_decl_err(&src, src0, &marks, &items[..user_src], self.ctx.deps.is_empty(), &mut self.sel.deps) {
+        if let Some(e) = item_decl_err(&src, src0, &marks, &items[..user_src], self.ctx.deps.is_empty(), &mut self.sel.deps, &mut members) {
             return Err(e);
         }
+        if !members.checked && let Some(k) = members_key {
+            self.put(k, b"ok".to_vec());
+        }
+        drop(members);
         // (the dependencies' items in a workspace crate's source: past its own lines, and not hoisted out of them. The
         // checks of an item's own code skip them, their own builds having checked them)
         let ext_items: Vec<bool> = {
@@ -28685,6 +28697,36 @@ fn impl_trait_name<'a>(src: &'a str, hi: &SrcItem) -> Option<&'a str> {
     Some(impl_self_name(rest))
 }
 
+/// Duplicate associated names, membership and projection cycles read
+/// trait and impl items only. Keep successful checks across free function
+/// edits. Both checks can use the same lazily collected declarations.
+#[derive(Default)]
+struct MemberChecks<'a> {
+    checked: bool,
+    traits: Option<TraitMembers<'a>>,
+}
+
+fn member_source_key(compiler: Key, src: &str, items: &[SrcItem]) -> Key {
+    use crate::lexer::ItemKind as K;
+    let mut h = KeyHasher::new();
+    h.add("associated names and projection cycles 1");
+    h.add(&compiler);
+    for (i, it) in items.iter().enumerate() {
+        let (tag, owner) = match it.kind {
+            K::TraitHeader => (1u8, 0),
+            K::ImplHeader => (2, 0),
+            K::TraitMember(owner) => (3, owner),
+            K::ImplMember(owner) => (4, owner),
+            _ => continue,
+        };
+        // Item order, adjacency and ownership matter. Keep the raw text
+        // too since some checks read whitespace and attributes directly.
+        h.add(&(i, tag, owner));
+        h.add(&src[it.start..it.end]);
+    }
+    h.finish()
+}
+
 /// The program's traits, read once for E0437 / E0438: each name's header (None for a name two traits have), the
 /// (trait, a type?, name) of their associated types and consts, and each impl header's trait
 struct TraitMembers<'a> {
@@ -28863,7 +28905,7 @@ fn trait_static_nested_opaque(src: &str, items: &[SrcItem], sums: &[Summary], us
 /// A projection from this impl in its own applicability conditions would
 /// require selecting the impl before those conditions can be checked (E0275).
 #[cold]
-fn impl_projection_cycle(src: &str, items: &[SrcItem], index: usize, text: &str) -> Option<String> {
+fn impl_projection_cycle<'a>(src: &'a str, items: &[SrcItem], index: usize, text: &str, traits: &mut Option<TraitMembers<'a>>) -> Option<String> {
     use crate::lexer::ItemKind as K;
     use crate::parse::{Bound, GArg, GParam, ItemKind, Path, Ty};
     use crate::parse::{path_text, ty_text};
@@ -28918,7 +28960,7 @@ fn impl_projection_cycle(src: &str, items: &[SrcItem], index: usize, text: &str)
     }) || g.params.iter().any(|p| matches!(p, GParam::Ty(n, bounds, _) if has_path(self_ty, n) && assumes_trait(bounds))) {
         return None;
     }
-    let declarations = TraitMembers::new(src, items);
+    let declarations = traits.get_or_insert_with(|| TraitMembers::new(src, items));
     let header = (*declarations.traits.get(trait_name.as_str())?)?;
     let trait_text = &src[items[header as usize].start..items[header as usize].end];
     let trait_file = crate::parse::parse_file(&format!("{}}}", trait_text.trim_end())).ok()?;
@@ -29010,7 +29052,7 @@ fn impl_projection_cycle(src: &str, items: &[SrcItem], index: usize, text: &str)
 /// dependencies) or of a type parameter (E0118), a type parameter of a type alias that the alias's type does not
 /// name (E0091: `type Foo<T> = u32;`; a lifetime or a const parameter may go unused, and so may the parameters of an
 /// `impl Trait` alias)
-fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcItem], foreign: bool, deps: &mut crate::front::DepMemo) -> Option<String> {
+fn item_decl_err<'a>(src: &'a str, orig: &str, marks: &[(usize, usize)], items: &[SrcItem], foreign: bool, deps: &mut crate::front::DepMemo, members: &mut MemberChecks<'a>) -> Option<String> {
     use crate::lexer::ItemKind as K;
     let mut impl_check = None;
     let mut aliases = None;
@@ -29018,10 +29060,10 @@ fn item_decl_err(src: &str, orig: &str, marks: &[(usize, usize)], items: &[SrcIt
     let mut lts: Option<crate::fxhash::FxSet<&str>> = None;
     let sb = src.as_bytes();
     for (index, it) in items.iter().enumerate() {
-        if it.kind == K::ImplHeader {
+        if !members.checked && it.kind == K::ImplHeader {
             let text = &src[it.start..it.end];
             if text.contains("Self") && text.contains("where") {
-                if let Some(error) = impl_projection_cycle(src, items, index, text) {
+                if let Some(error) = impl_projection_cycle(src, items, index, text, &mut members.traits) {
                     return Some(error);
                 }
             }
@@ -29989,11 +30031,9 @@ fn unused_alias_param_in(src: &str, items: &[SrcItem], it: &SrcItem, lt: usize) 
     None
 }
 
-fn duplicate_impl_item(src: &str, items: &[SrcItem]) -> Option<String> {
+fn duplicate_impl_item<'a>(src: &'a str, items: &[SrcItem], traits: &mut Option<TraitMembers<'a>>) -> Option<String> {
     use crate::lexer::ItemKind as K;
     let mut seen: crate::fxhash::FxSet<(u32, bool, &str)> = Default::default();
-    // (the program's traits and their members, read once)
-    let mut traits: Option<TraitMembers> = None;
     for it in items {
         let K::ImplMember(h) = it.kind else { continue };
         let ids = || it.idents.iter().map(|&(a, b)| src.get(a as usize..b as usize).unwrap_or(""));
@@ -30020,7 +30060,7 @@ fn duplicate_impl_item(src: &str, items: &[SrcItem]) -> Option<String> {
         }
         // (E0437 / E0438: an associated type or const of a trait impl that the program's trait does not declare)
         if x_kind(ids()) != "fn" {
-            if let Some(e) = not_a_member(src, items, it, h, ty, name, &mut traits) {
+            if let Some(e) = not_a_member(src, items, it, h, ty, name, traits) {
                 return Some(e);
             }
         }
@@ -44530,7 +44570,7 @@ fn impl_elision_success_requires_matching_headers_and_type_lifetimes() {
     ] {
         let src = format!("struct Other<'a>(&'a u8);\n{decl}\n{header} {{}}\n");
         let items = crate::lexer::split(&src).unwrap();
-        let got = item_decl_err(&src, &src, &[], &items, false, &mut deps);
+        let got = item_decl_err(&src, &src, &[], &items, false, &mut deps, &mut MemberChecks::default());
         assert_eq!(got.as_ref().is_some_and(|e| e.contains("E0726")), error, "{src} gave {got:?}");
     }
 }
