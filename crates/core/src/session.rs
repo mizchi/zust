@@ -7464,7 +7464,15 @@ impl Session {
         // (ライブラリ: 自分の総称でない関数は全部外に見せる (使う側のクレートが呼ぶ))
         if self.ctx.lib.is_some() {
             for id in 0..prog.names.len() {
-                if concrete(&prog, id) && prog.item_of[id].is_some_and(|ii| (ii as usize) < user && !ext_items[ii as usize]) {
+                if concrete(&prog, id) && let Some(ii) = prog.item_of[id].map(|ii| ii as usize)
+                    && ii < user && !ext_items[ii]
+                {
+                    // A generated constructor shim has no crate prefix. Only
+                    // this object takes its address, never another library.
+                    let it = &items[ii];
+                    if prog.names[id].starts_with("__zust_ctor_") && crate::ctors::is_address_shim(&src[it.start..it.end]) {
+                        continue;
+                    }
                     prog.sigs[id].export = true;
                 }
             }

@@ -4,6 +4,14 @@
 //! The rewriting is done within the same line and does not change the line numbers after it.
 //! It depends on no external crates (only the lexer's tokenizing), so zustc itself can compile it too.
 
+/// Address shims are inserted after module flattening. Mark them so a
+/// workspace library can keep them local even when its code is exported.
+const SHIM_PREFIX: &str = "fn /*zust:ctor*/ ";
+
+pub fn is_address_shim(item: &str) -> bool {
+    item.strip_prefix(SHIM_PREFIX).is_some_and(|name| name.starts_with("__zust_ctor_"))
+}
+
 /// Plain named fields of a monomorphic tuple constructor. Skip field
 /// attributes and visibility, keeping the type itself for the shim.
 fn constructor_params(src: &[u8], tokens: &[(u8, usize, usize)]) -> Option<Vec<String>> {
@@ -280,7 +288,7 @@ pub(crate) fn rewrite_ctor_values_with_spans(src: &str, has_paths: bool, spans: 
             let path = if ty.is_empty() { name.clone() } else { format!("{ty}::{name}") };
             let args: Vec<_> = params.iter().enumerate().map(|(i,t)| format!("a{i}: {t}")).collect();
             let values: Vec<_> = (0..*count).map(|i| format!("a{i}")).collect();
-            helpers.push_str(&format!("fn {helper}({}) -> {ret} {{ {path}({}) }} ", args.join(", "), values.join(", ")));
+            helpers.push_str(&format!("{SHIM_PREFIX}{helper}({}) -> {ret} {{ {path}({}) }} ", args.join(", "), values.join(", ")));
             pointers.insert((ty.as_str(), name.as_str()), helper);
         }
     }
